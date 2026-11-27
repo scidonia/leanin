@@ -157,20 +157,19 @@ The first implementation milestone is complete when cancellation of one connect 
 
 Implemented in this revision:
 
-- `c/netuv.c` `np_uv_connect` with `EV_CONNECT`/`EV_CONNECT_FAIL`, a loop-thread slot allocation, and failure cleanup.
-- `Runtime.Io.connect` with a connect token that is independent of the eventual slot, plus client-only loop bootstrap.
-- `LeanIn.Net.Tcp`: native connect, one-reader/serialized-writer admission, `send`, `sendAll`, `shutdown`, idempotent
-  `close`, and `withClient`.
+- `c/netuv.c` `np_uv_connect` with a generation-bearing public id, `EV_CONNECT`/`EV_CONNECT_FAIL`, loop-thread
+  slot allocation, a connect deadline, and failure cleanup.
+- Every data event names the public id `(generation << 12) | slot`, and `Runtime.Io` matches parked operations on
+  that id. A queued event from a previous occupant cannot resolve a new occupant of the same slot.
+- `Runtime.Io.connect` with a connect token independent of the eventual slot, a timeout, and client-only loop
+  bootstrap.
+- `LeanIn.Net.Tcp`: native connect, one-reader/serialized-writer admission, `send`, `sendAll`, `shutdown`,
+  idempotent `close` that awaits the native close acknowledgement, receive deadline, and `withClient`.
 - `LeanIn.Net.WebSocket`: SHA-1/base64, RFC 6455 handshake validation, a masked client encoder, an unmasked server
   decoder, fragmentation assembly, control events, and close handling.
 - `tcpClient`, `wsClient`, and `wsCheck` executables; `tests/tcp-client-contract.*` and
   `tests/websocket-client-contract.*`.
 
-Still outstanding from the review:
-
-- Connect timeout is not wired: the native submission has no deadline, and a cancelled `connect` would need the
-  slot to be closed when the later completion arrives.
-- The native data events still name the shim slot, not a full generation-bearing identity. The existing shim's
-  event-before-reuse ordering is the current argument; the stronger generation contract in §2 is not implemented.
-- `close` requests the native close but does not await a close acknowledgement.
-- No idle receive timeout, TLS/`wss`, WebSocket extensions/subprotocols, or WebSocket server.
+Deliberate non-goals of this client design, not claimed as implemented: TLS/`wss`, DNS resolution, IPv6,
+WebSocket extensions and subprotocol negotiation, reconnect/pooling, and a WebSocket server. A future change that
+advertises one of those needs its own contract and evidence.

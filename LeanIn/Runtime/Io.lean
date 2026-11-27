@@ -84,7 +84,7 @@ block so the peer reads one segment. 1 submitted, 0 refused. -/
 /-- Submit an outbound IPv4 connect. `addr` is four host-order octets packed in the low 32 bits and `port` is
 host order; `token` identifies the Lean waiter. Returns 1 when the submission was accepted, 0 when the loop is
 gone or its submission queue is full. -/
-@[extern "np_uv_connect"] opaque npUvConnect (addr port token : UInt32) : IO UInt32
+@[extern "np_uv_connect"] opaque npUvConnect (addr port token timeout : UInt32) : IO UInt32
 
 /-- Create the shim's loop, bind `127.0.0.1:port` and listen; returns the port actually bound, or 0 on failure.
 The backlog is the shim's own (`511`, libuv's listen argument); the caller's backlog does not reach it. -/
@@ -130,12 +130,13 @@ inductive Op where
   | read
   | write
   | shutdown
+  | close
   deriving DecidableEq, BEq, Hashable
 
 /-- What the loop delivers to a parked operation. -/
 inductive Result where
-  /-- A connection libuv accepted, by its index. -/
-  | accepted (idx : UInt32)
+  /-- A connection libuv accepted, by its generation-bearing public id. -/
+  | accepted (id : UInt32)
   /-- A read's outcome: the bytes it returned, or `none` for end of stream. A *failed* read is delivered as an
   `IO.Error` instead, because a broken socket is not a value this layer has an encoding for. -/
   | read (data : Option ByteArray)
@@ -182,11 +183,18 @@ structure Listener where
 /-- A connection from this file's listener. -/
 structure Conn where
   private mk ::
-  /-- The shim's index for it, which is what every operation names. -/
+  /-- The shim's slot index, which is what the C submission names. -/
   private idx : UInt32
+  /-- The generation-bearing identity carried by every event. It is what a parked operation matches on, so an
+  event naming a previous occupant of this slot cannot resolve this connection. -/
+  private id : UInt32
   /-- The loop that owns it. An operation on a connection whose loop has been stopped is refused rather than
   parked: a retired listener's connection is a caller's error, and a hang would report it as a wait. -/
   private loop : Std.Mutex Table
+
+/-- Build a connection from a public id. The low 12 bits are the shallow slot index; the rest is the generation. -/
+private def connOf (id : UInt32) (loop : Std.Mutex Table) : Conn :=
+  ⟨id &&& 0xFFF, id, loop⟩
 
 
 /-- The pump thread, when one is driving the loop. A single-carrier driver (`Runtime.run`) drives the loop
@@ -311,6 +319,7 @@ private def opIdx : Op → UInt32
   | .read     => 1
   | .write    => 2
   | .shutdown => 3
+  | .close    => 5
 
 @[extern "np_raw_register"] opaque npRawRegister (conn : UInt32) (op : UInt32)
   (k : Except IO.Error Result → IO Unit) : IO UInt32
@@ -364,13 +373,13 @@ def rawRegistrySelfTest : IO Unit := do
   npUvStop
 
 /-- Hand an accepted connection to the oldest parked accept, or hold it until one registers. -/
-private def arrive (loop : Std.Mutex Table) (idx : UInt32) : IO Unit := do
+private def arrive (loop : Std.Mutex Table) (id : UInt32) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere (fun p => p.op == .accept)
-    set (if found.isSome then t' else { t' with arrived := t'.arrived ++ [idx] })
+    set (if found.isSome then t' else { t' with arrived := t'.arrived ++ [id] })
     return found
   match taken? with
-  | some p => Task.Join.resolveFirst p.cell p.push (.ok (.accepted idx))
+  | some p => Task.Join.resolveFirst p.cell p.push (.ok (.accepted id))
   | none   => pure ()
 
 /-- Fail the oldest parked accept: there is no free connection slot for the connection that arrived. -/
@@ -402,9 +411,10 @@ private def claim (l : Listener) (cell : Task.Join (Except IO.Error Result))
 
 /-- **A read completed.** The bytes are taken here, on the loop thread, so they are still this connection's; a
 failed read closes the connection, because a socket that reported one is not coming back and its slot must. -/
-private def readDone (loop : Std.Mutex Table) (idx : UInt32) (n : Int) : IO Unit := do
+private def readDone (loop : Std.Mutex Table) (id : UInt32) (n : Int) : IO Unit := do
+  let idx := id &&& 0xFFF
   let taken? ← loop.atomically do
-    let (found, t') := (← get).takeWhere (fun p => p.op == .read && p.conn == idx)
+    let (found, t') := (← get).takeWhere (fun p => p.op == .read && p.conn == id)
     set t'
     return found
   if n < 0 then
@@ -423,13 +433,13 @@ private def readDone (loop : Std.Mutex Table) (idx : UInt32) (n : Int) : IO Unit
 
 /-- **An outbound connect succeeded.** The slot is published under the token the carrier registered, so two
 connects completing out of order cannot swap their results. -/
-private def connectDone (loop : Std.Mutex Table) (idx token : UInt32) : IO Unit := do
+private def connectDone (loop : Std.Mutex Table) (id token : UInt32) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere (fun p => p.op == .connect && p.conn == token)
     set t'
     return found
   match taken? with
-  | some p => Task.Join.resolveFirst p.cell p.push (.ok (.accepted idx))
+  | some p => Task.Join.resolveFirst p.cell p.push (.ok (.accepted id))
   | none   => pure ()
 
 /-- **An outbound connect failed.** The shim has already closed the slot; the waiter is resolved with the
@@ -443,11 +453,23 @@ private def connectFailed (loop : Std.Mutex Table) (status token : UInt32) : IO 
     let e ← libuvError "a socket connect failed" (signed status)
     Task.Join.resolveFirst p.cell p.push (.error e)
 
+/-- **A close completed.** The close callback is the only acknowledgement that the native slot has been
+released, so a caller that reports a close has to await this event. -/
+private def closeDone (loop : Std.Mutex Table) (id : UInt32) : IO Unit := do
+  let taken? ← loop.atomically do
+    let (found, t') := (← get).takeWhere (fun p => p.op == .close && p.conn == id)
+    set t'
+    return found
+  match taken? with
+  | some p => Task.Join.resolveFirst p.cell p.push (.ok .done)
+  | none   => pure ()
+
 /-- **A write or a shutdown completed.** A failed write closes the connection for the same reason a failed read
 does; a failed shutdown does not, because the shim closes the handle on a shutdown's completion either way. -/
-private def opDone (loop : Std.Mutex Table) (idx : UInt32) (status : Int) (op : Op) : IO Unit := do
+private def opDone (loop : Std.Mutex Table) (id : UInt32) (status : Int) (op : Op) : IO Unit := do
+  let idx := id &&& 0xFFF
   let taken? ← loop.atomically do
-    let (found, t') := (← get).takeWhere (fun p => p.op == op && p.conn == idx)
+    let (found, t') := (← get).takeWhere (fun p => p.op == op && p.conn == id)
     set t'
     return found
   if status == 0 then
@@ -507,6 +529,7 @@ private def dispatch (loop : Std.Mutex Table) (evs : Array UInt32) : IO Unit := 
     | 7 => signalFired (signed conn)                                    -- a watched signal fired (signum in conn)
     | 8 => connectDone loop conn arg                                    -- outbound connect succeeded
     | 9 => connectFailed loop conn arg                                  -- outbound connect failed
+    | 10 => closeDone loop conn                                        -- native close acknowledged
     | k => throw (IO.userError s!"Io: unknown libuv event kind {k}")
 
 /-- Pop every wheel entry whose deadline has passed, earliest first, leaving only future timers. The map is
@@ -801,7 +824,7 @@ private def clientLoop : IO (Std.Mutex Table) := do
 /-- **Connect to an IPv4 peer**, awaited as one of ours. The shim allocates the slot on its own thread and
 reports it under this call's token, so the carrier never sees a slot before it exists. Only IPv4 is accepted;
 IPv6 is reported rather than silently mapped. -/
-def connect (addr : Std.Net.SocketAddress) : Task.EAsync IO.Error Conn :=
+def connect (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) : Task.EAsync IO.Error Conn :=
   ⟨fun k ctx => do
     let table ← clientLoop
     let (addrBits, port) ← match addr with
@@ -821,13 +844,13 @@ def connect (addr : Std.Net.SocketAddress) : Task.EAsync IO.Error Conn :=
     match ← register table token .connect cell ctx.resumeShared with
     | .error e => k (.error e) ctx
     | .ok () =>
-      if (← npUvConnect addrBits port.toUInt32 token) == 0 then
+      if (← npUvConnect addrBits port.toUInt32 token timeoutMs) == 0 then
         withdraw table token .connect
         k (.error (.userError "Io.connect: the loop refused a connect submission")) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
           (fun r ctx' => k (match r with
-            | .ok (.accepted idx) => .ok ⟨idx, table⟩
+            | .ok (.accepted id) => .ok (connOf id table)
             | .ok _               => .error (.userError "Io.connect: the loop delivered a mismatched completion")
             | .error e            => .error e) ctx') ctx⟩
 
@@ -843,11 +866,11 @@ def accept (l : Listener) : Task.EAsync IO.Error Conn :=
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     match ← claim l cell ctx.resumeShared with
     | .error e      => k (.error e) ctx
-    | .ok (some idx) => k (.ok ⟨idx, l.loop⟩) ctx
+    | .ok (some id) => k (.ok (connOf id l.loop)) ctx
     | .ok none =>
       (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
         (fun r ctx' => k (match r with
-          | .ok (.accepted idx) => .ok ⟨idx, l.loop⟩
+          | .ok (.accepted id) => .ok (connOf id l.loop)
           | .ok _               => .error (.userError "Io.accept: the loop delivered a mismatched completion")
           | .error e            => .error e) ctx') ctx⟩
 
@@ -860,11 +883,11 @@ def acceptRaw (l : Listener) (push : Task.Item → BaseIO Unit)
   let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
   match ← claim l cell push with
   | .error e       => resume (.error e)
-  | .ok (some idx) => resume (.ok ⟨idx, l.loop⟩)
+  | .ok (some id) => resume (.ok (connOf id l.loop))
   | .ok none =>
     let ctx := Task.Ctx.at (← Task.Cancel.new) (fun _ it => push it) push {} 0
     Task.Join.onReady cell ctx (fun r _ => resume (match r with
-      | .ok (.accepted idx) => .ok ⟨idx, l.loop⟩
+      | .ok (.accepted id) => .ok (connOf id l.loop)
       | .ok _               => .error (.userError "Io.acceptRaw: the loop delivered a mismatched completion")
       | .error e            => .error e))
 
@@ -876,7 +899,7 @@ def tryAccept (l : Listener) : IO (Option Conn) :=
   l.loop.atomically do
     let t ← get
     match t.arrived with
-    | idx :: rest => set { t with arrived := rest }; return (some ⟨idx, l.loop⟩)
+    | id :: rest => set { t with arrived := rest }; return (some (connOf id l.loop))
     | []          => return none
 
 /-- **Receive up to `size` bytes**, `none` at end of stream. The read is submitted and the operation parks; the
@@ -885,11 +908,11 @@ def recv (c : Conn) (size : UInt64) : Task.EAsync IO.Error (Option ByteArray) :=
   ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     let push := ctx.resumeShared
-    match ← register c.loop c.idx .read cell push with
+    match ← register c.loop c.id .read cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
       if (← npUvRead c.idx size) == 0 then
-        withdraw c.loop c.idx .read
+        withdraw c.loop c.id .read
         k (.error (.userError "Io.Conn.recv: the loop refused a read submission")) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
@@ -937,6 +960,24 @@ def recvStallRaw (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
     withdrawRaw c.idx .read
     closeOnRefusal c "a refused read submission"
     resume (some (Except.error (.userError "Io.recvStallRaw: the loop refused a read submission")))
+
+/-- **Receive with a stall deadline**, awaited as one of ours. `none` means the deadline expired; `some none`
+is end of stream. The deadline uses the driver's own stall sweep, so no live clock is read in the client. -/
+def recvStall (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64) :
+    Task.EAsync IO.Error (Option (Option ByteArray)) :=
+  ⟨fun k ctx => do
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error (Option (Option ByteArray)))))
+    let push := ctx.resumeShared
+    monadLift (recvStallRaw c d size fun r =>
+      let out : Except IO.Error (Option (Option ByteArray)) :=
+        match r with
+        | none             => .ok none
+        | some (.ok d)     => .ok (some d)
+        | some (.error e)  => .error e
+      Task.Join.resolveFirst cell push out)
+    (Task.Async.await
+      (show Task.Task (Except IO.Error (Option (Option ByteArray))) from ⟨cell, ctx.cancel⟩)).step
+      (fun r ctx' => k r ctx') ctx⟩
 
 /-- **Send, raw** (experiment): like `send`, with the completion run on the loop thread. A refused submission
 resumes an error rather than dropping the continuation: a write that never happened is not a completion. -/
@@ -1015,11 +1056,11 @@ def send (c : Conn) (data : ByteArray) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     let push := ctx.resumeShared
-    match ← register c.loop c.idx .write cell push with
+    match ← register c.loop c.id .write cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
       if (← npUvWrite c.idx data) == 0 then
-        withdraw c.loop c.idx .write
+        withdraw c.loop c.id .write
         k (.error (.userError "Io.Conn.send: the loop refused a write submission")) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
@@ -1036,11 +1077,11 @@ def sendAll (c : Conn) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     let push := ctx.resumeShared
-    match ← register c.loop c.idx .write cell push with
+    match ← register c.loop c.id .write cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
       if (← npUvWritev c.idx chunks) == 0 then
-        withdraw c.loop c.idx .write
+        withdraw c.loop c.id .write
         k (.error (.userError "Io.Conn.sendAll: the loop refused a write submission")) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
@@ -1055,17 +1096,36 @@ def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     let push := ctx.resumeShared
-    match ← register c.loop c.idx .shutdown cell push with
+    match ← register c.loop c.id .shutdown cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
       if (← npUvShutdown c.idx) == 0 then
-        withdraw c.loop c.idx .shutdown
+        withdraw c.loop c.id .shutdown
         k (.error (.userError "Io.Conn.shutdown: the loop refused a shutdown submission")) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
           (fun r ctx' => k (match r with
             | .ok .done => .ok ()
             | .ok _     => .error (.userError "Io.Conn.shutdown: the loop delivered a mismatched completion")
+            | .error e  => .error e) ctx') ctx⟩
+
+/-- **Close and await the native close acknowledgement.** The shim's close callback is the point at which the
+slot is released, so this distinction matters for a caller that reuses a slot or reports a clean close. -/
+def closeWait (c : Conn) : Task.EAsync IO.Error Unit :=
+  ⟨fun k ctx => do
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    let push := ctx.resumeShared
+    match ← register c.loop c.id .close cell push with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+      if (← npUvClose c.idx) == 0 then
+        withdraw c.loop c.id .close
+        k (.error (.userError "Io.Conn.closeWait: the loop refused a close submission")) ctx
+      else
+        (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+          (fun r ctx' => k (match r with
+            | .ok .done => .ok ()
+            | .ok _     => .error (.userError "Io.Conn.closeWait: the loop delivered a mismatched completion")
             | .error e  => .error e) ctx') ctx⟩
 
 /-- **Close the connection's handle**: the socket goes, the peer's read ends at the FIN, and the shim's slot

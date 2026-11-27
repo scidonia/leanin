@@ -78,6 +78,7 @@
 #define EV_NO_SLOT 6
 #define EV_CONNECT 8
 #define EV_CONNECT_FAIL 9
+#define EV_CLOSE 10
 
 #define SUB_READ 1
 #define MAX_BUF (256 * 1024)
@@ -103,6 +104,7 @@ typedef struct {
   int writes;        /* writes in flight through the queue; a loop-thread write goes direct only at 0 */
   int eof;
   int rerr;      /* SUB_SHUTDOWN was applied: the write side is going away, so a close must drain first */
+  uint32_t id;   /* slot index plus a generation, the identity every event carries */
 } conn_t;
 
 typedef struct {
@@ -113,11 +115,20 @@ typedef struct {
   size_t n;
   size_t want;
   uint32_t token;    /* SUB_CONNECT: the caller's one-shot identity */
+  uint32_t timeout;  /* SUB_CONNECT: milliseconds, 0 for no deadline */
 } submit_t;
 
 typedef struct { uv_write_t req; conn_t *c; char *p; } write_req_t;
 typedef struct { uv_shutdown_t req; conn_t *c; } shutdown_req_t;
-typedef struct { uv_connect_t req; conn_t *c; uint32_t token; } connect_req_t;
+typedef struct {
+  uv_connect_t req;
+  uv_timer_t timer;
+  conn_t *c;
+  uint32_t token;
+  int done;
+  int refs;
+  int timed;
+} connect_req_t;
 
 /* A connection taken off the backlog when no slot was free, so the listener does not spin on it. Heap-allocated
    because the handle outlives the callback that created it: libuv closes it in a later pass. */
@@ -131,6 +142,11 @@ static int g_wheel_timer_up = 0;
 static uv_signal_t g_signal;
 static int g_signal_up = 0;
 static conn_t g_conns[MAX_CONN];
+/* A generation is advanced for every slot allocation. The public id uses 20 generation bits and 12 slot bits,
+   so a queued event from a previous occupant can never name a new occupant of the same slot. */
+static uint32_t g_conn_gen = 1;
+#define CONN_IDX_MASK 0xFFFu
+static uint32_t public_id(uint32_t idx) { return idx < MAX_CONN ? g_conns[idx].id : 0; }
 /* The event queue grows: it holds the events of one loop iteration, and an iteration's worth of events is set by
    how many connections are ready at once, not by anything the shim can bound in advance. A fixed ring would have
    to drop events when it filled, and a dropped event is a completion a parked operation never receives. */
@@ -316,6 +332,9 @@ static conn_t *slot_alloc(void) {
       memset(&g_conns[i], 0, sizeof(conn_t));
       g_conns[i].used = 1;
       g_conns[i].idx = i;
+      g_conn_gen = (g_conn_gen + 1) & 0xFFFFFu;
+      if (g_conn_gen == 0) g_conn_gen = 1;
+      g_conns[i].id = (g_conn_gen << 12) | (uint32_t)i;
       return &g_conns[i];
     }
   return NULL;
@@ -323,9 +342,12 @@ static conn_t *slot_alloc(void) {
 
 static void on_close(uv_handle_t *h) {
   conn_t *c = (conn_t *)h->data;
+  uint32_t id = c->id;
   free(c->buf);
   c->buf = NULL; c->len = 0; c->cap = 0; c->want = 0; c->used = 0;
   c->reading = 0; c->pending = 0; c->eof = 0; c->rerr = 0;
+  c->id = 0;
+  push_ev(EV_CLOSE, id, 0);
 }
 
 static void on_reject_close(uv_handle_t *h) {
@@ -399,7 +421,7 @@ static void on_conn(uv_stream_t *server, int status) {
      than one segment otherwise waits on the peer's delayed ACK, which is tens of milliseconds on loopback. */
   uv_tcp_nodelay(&c->handle, 1);
   g_cnt[CNT_ACCEPT]++;
-  push_ev(EV_ACCEPT, (uint64_t)c->idx, 0);
+  push_ev(EV_ACCEPT, (uint64_t)c->id, 0);
 }
 
 static void alloc_cb(uv_handle_t *h, size_t suggested, uv_buf_t *out) {
@@ -428,17 +450,17 @@ static void deliver_read(conn_t *c) {
     size_t n = c->len;
     if (c->want != 0 && n > c->want) n = c->want;
     c->pending = 0; c->want = 0;
-    push_ev(EV_READ, (uint64_t)c->idx, (uint64_t)n);
+    push_ev(EV_READ, (uint64_t)c->id, (uint64_t)n);
     return;
   }
   if (c->eof) {
     c->pending = 0; c->want = 0;
-    push_ev(EV_READ, (uint64_t)c->idx, 0);
+    push_ev(EV_READ, (uint64_t)c->id, 0);
     return;
   }
   if (c->rerr) {
     int e = c->rerr; c->rerr = 0; c->pending = 0; c->want = 0;
-    push_ev(EV_READ, (uint64_t)c->idx, (uint64_t)(int64_t)e);
+    push_ev(EV_READ, (uint64_t)c->id, (uint64_t)(int64_t)e);
     return;
   }
 }
@@ -473,24 +495,51 @@ static void on_write(uv_write_t *req, int status) {
   if (c->writes > 0) c->writes--;
   free(w->p);
   free(w);
-  push_ev(EV_WRITE, (uint64_t)c->idx, (uint64_t)(int64_t)status);
+  push_ev(EV_WRITE, (uint64_t)c->id, (uint64_t)(int64_t)status);
+}
+
+static void cr_release(connect_req_t *cr) {
+  if (cr != NULL && --cr->refs == 0) free(cr);
+}
+
+static void on_connect_timer_close(uv_handle_t *h) {
+  cr_release((connect_req_t *)h->data);
 }
 
 static void on_connect(uv_connect_t *req, int status) {
   connect_req_t *cr = (connect_req_t *)req;
   conn_t *c = cr->c;
   uint32_t token = cr->token;
-  free(cr);
+  if (cr->done) { cr_release(cr); return; }
+  cr->done = 1;
+  if (cr->timed) {
+    uv_timer_stop(&cr->timer);
+    uv_close((uv_handle_t *)&cr->timer, on_connect_timer_close);
+  }
   if (status < 0) {
     /* A failed connect has no usable handle. Close it now; the close callback releases the slot.  The
        failure event is queued before the close callback runs, so Lean sees the cause before reuse. */
     if (!uv_is_closing((uv_handle_t *)&c->handle))
       uv_close((uv_handle_t *)&c->handle, on_close);
     push_ev(EV_CONNECT_FAIL, (uint64_t)(int64_t)status, token);
+    cr_release(cr);
     return;
   }
   uv_tcp_nodelay(&c->handle, 1);
-  push_ev(EV_CONNECT, (uint64_t)c->idx, token);
+  push_ev(EV_CONNECT, (uint64_t)c->id, token);
+  cr_release(cr);
+}
+
+static void on_connect_timeout(uv_timer_t *h) {
+  connect_req_t *cr = (connect_req_t *)h->data;
+  if (cr->done) return;
+  cr->done = 1;
+  uv_timer_stop(&cr->timer);
+  uv_close((uv_handle_t *)&cr->timer, on_connect_timer_close);
+  conn_t *c = cr->c;
+  if (c != NULL && !uv_is_closing((uv_handle_t *)&c->handle))
+    uv_close((uv_handle_t *)&c->handle, on_close);
+  push_ev(EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ETIMEDOUT, cr->token);
 }
 
 static void on_shutdown(uv_shutdown_t *req, int status) {
@@ -500,7 +549,7 @@ static void on_shutdown(uv_shutdown_t *req, int status) {
   /* The write side is done, so the peer can read the FIN. The handle is **not** closed here: closing it while the
      peer still has bytes in flight is what turns this clean end of stream into a reset. The close comes from
      `SUB_CLOSE`, which drains first (see `on_drain`). */
-  push_ev(EV_SHUTDOWN, (uint64_t)c->idx, (uint64_t)(int64_t)status);
+  push_ev(EV_SHUTDOWN, (uint64_t)c->id, (uint64_t)(int64_t)status);
 }
 
 /* Append one submission. Returns 1 when it was queued, 0 when the queue is full or the loop is gone -- a caller
@@ -510,7 +559,7 @@ static int push_submit(int kind, uint32_t conn, char *p, size_t n, size_t want) 
   uv_mutex_lock(&g_sub_lock);
   if (g_sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&g_sub_lock); free(p); return 0; }
   g_sub[g_sub_n].kind = kind; g_sub[g_sub_n].conn = conn; g_sub[g_sub_n].p = p;
-  g_sub[g_sub_n].n = n; g_sub[g_sub_n].want = want; g_sub[g_sub_n].token = 0;
+  g_sub[g_sub_n].n = n; g_sub[g_sub_n].want = want; g_sub[g_sub_n].token = 0; g_sub[g_sub_n].timeout = 0;
   g_sub[g_sub_n].buf = NULL; g_sub_n++;
   uv_mutex_unlock(&g_sub_lock);
   if (!g_stopping && g_async_up && !g_loop_running) uv_async_send(&g_async);
@@ -520,13 +569,13 @@ static int push_submit(int kind, uint32_t conn, char *p, size_t n, size_t want) 
 /* Submit an outbound IPv4 connect. The address and port are host order. The token identifies the Lean
    waiter; the loop allocates the slot, so a carrier never touches g_conns. Returns 1 when queued, 0 when the
    loop is gone or the submission queue is full. */
-LEAN_EXPORT lean_object *np_uv_connect(uint32_t addr, uint32_t port, uint32_t token) {
+LEAN_EXPORT lean_object *np_uv_connect(uint32_t addr, uint32_t port, uint32_t token, uint32_t timeout_ms) {
   if (g_loop == NULL || !g_mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
   uv_mutex_lock(&g_sub_lock);
   if (g_sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&g_sub_lock); return lean_io_result_mk_ok(lean_box_uint32(0)); }
   g_sub[g_sub_n].kind = SUB_CONNECT; g_sub[g_sub_n].conn = 0; g_sub[g_sub_n].p = NULL;
   g_sub[g_sub_n].buf = NULL; g_sub[g_sub_n].n = addr; g_sub[g_sub_n].want = port;
-  g_sub[g_sub_n].token = token; g_sub_n++;
+  g_sub[g_sub_n].token = token; g_sub[g_sub_n].timeout = timeout_ms; g_sub_n++;
   uv_mutex_unlock(&g_sub_lock);
   if (!g_stopping && g_async_up && !g_loop_running) uv_async_send(&g_async);
   return lean_io_result_mk_ok(lean_box_uint32(1));
@@ -568,7 +617,19 @@ static void apply_submit(submit_t *s) {
       push_ev(EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ENOMEM, s->token);
       return;
     }
-    cr->c = nc; cr->token = s->token;
+    cr->c = nc; cr->token = s->token; cr->done = 0; cr->refs = 2; cr->timed = s->timeout > 0;
+    if (s->timeout > 0) {
+      if (uv_timer_init(g_loop, &cr->timer) != 0) {
+        free(cr);
+        uv_close((uv_handle_t *)&nc->handle, on_close);
+        push_ev(EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_EINVAL, s->token);
+        return;
+      }
+      cr->timer.data = cr;
+      uv_timer_start(&cr->timer, on_connect_timeout, (uint64_t)s->timeout, 0);
+    } else {
+      cr->refs = 1;
+    }
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -576,10 +637,15 @@ static void apply_submit(submit_t *s) {
     addr.sin_port = htons((uint16_t)s->want);
     int r = uv_tcp_connect(&cr->req, &nc->handle, (const struct sockaddr *)&addr, on_connect);
     if (r != 0) {
-      free(cr);
+      cr->done = 1;
+      if (s->timeout > 0) {
+        uv_timer_stop(&cr->timer);
+        uv_close((uv_handle_t *)&cr->timer, on_connect_timer_close);
+      }
       if (!uv_is_closing((uv_handle_t *)&nc->handle))
         uv_close((uv_handle_t *)&nc->handle, on_close);
       push_ev(EV_CONNECT_FAIL, (uint64_t)(int64_t)r, s->token);
+      cr_release(cr);
     }
     return;
   }
@@ -589,7 +655,7 @@ static void apply_submit(submit_t *s) {
   switch (s->kind) {
     case SUB_READ:
       g_cnt[CNT_READ]++;
-      if (dead) { push_ev(EV_READ, s->conn, (uint64_t)(int64_t)UV_ECANCELED); break; }
+      if (dead) { push_ev(EV_READ, c->id, (uint64_t)(int64_t)UV_ECANCELED); break; }
       c->want = s->want ? s->want : READ_CHUNK;
       c->pending = 1;
       if (c->len > 0 || c->eof || c->rerr) {
@@ -597,7 +663,7 @@ static void apply_submit(submit_t *s) {
       } else if (!c->reading) {
         if (uv_read_start((uv_stream_t *)&c->handle, alloc_cb, on_read) != 0) {
           c->want = 0; c->pending = 0;
-          push_ev(EV_READ, s->conn, (uint64_t)(int64_t)UV_EIO);
+          push_ev(EV_READ, c->id, (uint64_t)(int64_t)UV_EIO);
         } else {
           c->reading = 1;
         }
@@ -607,52 +673,56 @@ static void apply_submit(submit_t *s) {
       g_cnt[CNT_WRITEV]++;
       /* one write for several buffers: copied into one block here, so the peer reads one segment rather than one
          per buffer. Two segments would be two writes back to back, which is exactly what Nagle holds back. */
-      if (s->buf == NULL || s->n == 0) { free(s->buf); push_ev(EV_WRITE, s->conn, 0); break; }
-      if (dead) { free(s->buf); push_ev(EV_WRITE, s->conn, (uint64_t)(int64_t)UV_ECANCELED); break; }
+      if (s->buf == NULL || s->n == 0) { free(s->buf); push_ev(EV_WRITE, c->id, 0); break; }
+      if (dead) { free(s->buf); push_ev(EV_WRITE, c->id, (uint64_t)(int64_t)UV_ECANCELED); break; }
       write_req_t *wv = malloc(sizeof(write_req_t));
-      if (wv == NULL) { free(s->buf); push_ev(EV_WRITE, s->conn, (uint64_t)(int64_t)UV_ENOMEM); break; }
+      if (wv == NULL) { free(s->buf); push_ev(EV_WRITE, c->id, (uint64_t)(int64_t)UV_ENOMEM); break; }
       wv->c = c; wv->p = s->buf;
       uv_buf_t bv = uv_buf_init(s->buf, (unsigned int)s->n);
       if (uv_write(&wv->req, (uv_stream_t *)&c->handle, &bv, 1, on_write) != 0) {
         free(wv->p); free(wv);
-        push_ev(EV_WRITE, s->conn, (uint64_t)(int64_t)UV_EIO);
+        push_ev(EV_WRITE, c->id, (uint64_t)(int64_t)UV_EIO);
       }
       break;
     }
     case SUB_WRITE: {
       g_cnt[CNT_WRITE]++;
-      if (s->n == 0) { free(s->p); push_ev(EV_WRITE, s->conn, 0); break; }   /* nothing to write is written */
-      if (dead) { free(s->p); push_ev(EV_WRITE, s->conn, (uint64_t)(int64_t)UV_ECANCELED); break; }
+      if (s->n == 0) { free(s->p); push_ev(EV_WRITE, c->id, 0); break; }   /* nothing to write is written */
+      if (dead) { free(s->p); push_ev(EV_WRITE, c->id, (uint64_t)(int64_t)UV_ECANCELED); break; }
       write_req_t *w = malloc(sizeof(write_req_t));
-      if (w == NULL) { free(s->p); push_ev(EV_WRITE, s->conn, (uint64_t)(int64_t)UV_ENOMEM); break; }
+      if (w == NULL) { free(s->p); push_ev(EV_WRITE, c->id, (uint64_t)(int64_t)UV_ENOMEM); break; }
       w->c = c; w->p = s->p;
       uv_buf_t b = uv_buf_init(s->p, (unsigned int)s->n);
       if (uv_write(&w->req, (uv_stream_t *)&c->handle, &b, 1, on_write) != 0) {
         free(w->p); free(w);
-        push_ev(EV_WRITE, s->conn, (uint64_t)(int64_t)UV_EIO);
+        push_ev(EV_WRITE, c->id, (uint64_t)(int64_t)UV_EIO);
       }
       break;
     }
     case SUB_SHUTDOWN: {
       g_cnt[CNT_SHUTDOWN]++;
-      if (dead) { push_ev(EV_SHUTDOWN, s->conn, (uint64_t)(int64_t)UV_ECANCELED); break; }
+      if (dead) { push_ev(EV_SHUTDOWN, c->id, (uint64_t)(int64_t)UV_ECANCELED); break; }
       c->shutting = 1;
       shutdown_req_t *sh = malloc(sizeof(shutdown_req_t));
-      if (sh == NULL) { push_ev(EV_SHUTDOWN, s->conn, (uint64_t)(int64_t)UV_ENOMEM); break; }
+      if (sh == NULL) { push_ev(EV_SHUTDOWN, c->id, (uint64_t)(int64_t)UV_ENOMEM); break; }
       sh->c = c;
       if (uv_shutdown(&sh->req, (uv_stream_t *)&c->handle, on_shutdown) != 0) {
         free(sh);
-        push_ev(EV_SHUTDOWN, s->conn, (uint64_t)(int64_t)UV_EIO);
+        push_ev(EV_SHUTDOWN, c->id, (uint64_t)(int64_t)UV_EIO);
       }
       break;
     }
     case SUB_CLOSE:
       g_cnt[CNT_CLOSE]++;
       /* A connection whose write side has already been shut down is drained before it is closed, so the peer
-         reads a clean end of stream; one that never got that far is closed here and now. */
+         reads a clean end of stream; one that never got that far is closed here and now. An already-closing
+         handle gets its acknowledgement here, because its close callback has already been or will be owned by
+         the first request. */
       if (c->used && !uv_is_closing((uv_handle_t *)&c->handle)) {
         if (c->shutting) { c->want = 0; uv_read_start((uv_stream_t *)&c->handle, alloc_cb, on_drain); }
         else uv_close((uv_handle_t *)&c->handle, on_close);
+      } else if (c->used) {
+        push_ev(EV_CLOSE, c->id, 0);
       }
       break;
     default:
@@ -873,9 +943,9 @@ LEAN_EXPORT lean_object *np_uv_writev(uint32_t idx, lean_object *chunks) {
       bufs[i].len = lean_sarray_size(ch);
       sum += bufs[i].len;
     }
-    if (sum == 0) { push_ev(EV_WRITE, idx, 0); return lean_io_result_mk_ok(lean_box_uint32(1)); }
+    if (sum == 0) { push_ev(EV_WRITE, public_id(idx), 0); return lean_io_result_mk_ok(lean_box_uint32(1)); }
     int r = uv_try_write((uv_stream_t *)&c->handle, bufs, (unsigned)k);
-    if (r == (int)sum) { push_ev(EV_WRITE, idx, 0); return lean_io_result_mk_ok(lean_box_uint32(1)); }
+    if (r == (int)sum) { push_ev(EV_WRITE, public_id(idx), 0); return lean_io_result_mk_ok(lean_box_uint32(1)); }
     if (r >= 0) {
       size_t rem = sum - (size_t)r, off = (size_t)r, done = 0;
       char *q = malloc(rem);
@@ -891,7 +961,7 @@ LEAN_EXPORT lean_object *np_uv_writev(uint32_t idx, lean_object *chunks) {
       c->writes++;
       return lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(SUB_WRITE, idx, q, rem, 0)));
     }
-    if (r != UV_EAGAIN) { push_ev(EV_WRITE, idx, (uint64_t)(int64_t)r); return lean_io_result_mk_ok(lean_box_uint32(1)); }
+    if (r != UV_EAGAIN) { push_ev(EV_WRITE, public_id(idx), (uint64_t)(int64_t)r); return lean_io_result_mk_ok(lean_box_uint32(1)); }
   }
   for (size_t i = 0; i < k; i++) total += lean_sarray_size(lean_array_get_core(chunks, i));
   char *p = NULL;

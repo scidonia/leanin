@@ -92,18 +92,28 @@ private def markClosed (c : Client) : IO Bool :=
 
 /-- **Connect** to a caller-resolved IPv4 address. A refused connect is an `IO.Error`; no `Client` is returned
 for a socket that never connected. -/
-def connect (addr : Std.Net.SocketAddress) : Task.EAsync IO.Error Client := do
-  let conn ← Runtime.Io.connect addr
+def connect (addr : Std.Net.SocketAddress)
+    (timeout : Std.Time.Millisecond.Offset := 10000) : Task.EAsync IO.Error Client := do
+  let ms := timeout.toInt
+  let timeoutMs : UInt32 := if ms <= 0 then 0 else ms.toNat.min 0xFFFFFFFF |>.toUInt32
+  let conn ← Runtime.Io.connect addr timeoutMs
   let state ← (monadLift (Std.Mutex.new ({} : State) : IO (Std.Mutex State)))
   return ⟨conn, state⟩
 
 /-- Receive up to `maxBytes`, or `none` at end of stream. A second concurrent receive is an error rather than a
 second reader racing the first. -/
-def recv (c : Client) (maxBytes : UInt64 := 65536) : Task.EAsync IO.Error (Option ByteArray) := do
+def recv (c : Client) (maxBytes : UInt64 := 65536)
+    (idleTimeout : Option Std.Time.Millisecond.Offset := none) : Task.EAsync IO.Error (Option ByteArray) := do
   unless (← monadLift (acquire c true)) do
     let s ← monadLift (readState c)
     if s.closed then throw closedError else throw (busy "a receive")
-  let r ← catchE (Runtime.Io.recv c.conn maxBytes)
+  let r ← catchE
+    (match idleTimeout with
+      | none => Runtime.Io.recv c.conn maxBytes
+      | some d => do
+        match ← Runtime.Io.recvStall c.conn d maxBytes with
+        | none => throw (IO.Error.userError "Tcp.Client: the receive deadline expired")
+        | some r => pure r)
     (fun e => do
       monadLift (release c true)
       throw e)
@@ -144,14 +154,15 @@ def shutdown (c : Client) : Task.EAsync IO.Error Unit := do
 /-- Close the connection. Idempotent; a second close returns immediately after the first one has requested the
 native close. -/
 def close (c : Client) : Task.EAsync IO.Error Unit := do
-  if ← monadLift (markClosed c) then monadLift (Runtime.Io.close c.conn)
+  if ← monadLift (markClosed c) then Runtime.Io.closeWait c.conn
 
 /-- **Acquire, run, and close on every path.** If cleanup fails, the cleanup failure is reported; the body's
 failure is retained only as a local diagnostic path and is not allowed to replace a failed close, matching the
 runtime's finalizer precedence. -/
 def withClient (addr : Std.Net.SocketAddress)
-    (body : Client → Task.EAsync IO.Error α) : Task.EAsync IO.Error α := do
-  let c ← connect addr
+    (body : Client → Task.EAsync IO.Error α)
+    (timeout : Std.Time.Millisecond.Offset := 10000) : Task.EAsync IO.Error α := do
+  let c ← connect addr timeout
   let bodyResult ← capture (body c)
   let closeResult ← capture (close c)
   match closeResult with

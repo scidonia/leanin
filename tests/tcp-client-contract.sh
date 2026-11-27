@@ -85,15 +85,41 @@ print(p)
   esac
 }
 
+tc3() {
+  local port output rc
+  python3 -u -c '
+import socket, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+print(s.getsockname()[1], flush=True)
+c, _ = s.accept()
+time.sleep(1)
+c.close(); s.close()
+' >"$tmp/tc3.port" 2>"$tmp/tc3.err" &
+  server_pid=$!
+  port="$(echo_port "$tmp/tc3.port")" || setup_error "the TCP fixture did not report its port"
+  output="$(bounded "$EXE" "$port" hello 100 2>&1)"
+  rc=$?
+  server_pid=""
+  [ "$rc" -ne 0 ] || { note "TC3 expected a deadline, got exit 0: $output"; return 1; }
+  case "$output" in
+    *"receive deadline expired"*) note "TC3|ok|$output" ;;
+    *) note "TC3 did not report the deadline: [$output]"; return 1 ;;
+  esac
+}
+
 for id in "$@"; do
   case "$id" in
     TC1) tc1 || failures=$((failures + 1)) ;;
     TC2) tc2 || failures=$((failures + 1)) ;;
-    *) setup_error "unknown scenario: $id" "expected TC1 or TC2" ;;
+    TC3) tc3 || failures=$((failures + 1)) ;;
+    *) setup_error "unknown scenario: $id" "expected TC1, TC2 or TC3" ;;
   esac
 done
 
 if [ "$#" -eq 0 ]; then
-  setup_error "no scenario named" "expected TC1 or TC2"
+  setup_error "no scenario named" "expected TC1, TC2 or TC3"
 fi
 exit "$failures"

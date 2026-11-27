@@ -33,3 +33,14 @@ the race is bounded to the local machine and the assertion is the failure mode, 
 The checks run on Linux loopback. They observe the public executable's stdout and exit status; they do not
 observe libuv internals, and they do not establish behavior under a real network partition or an OS-level
 connect timeout.
+
+## TC3 — an idle receive deadline expires
+
+**Actor:** the `tcpClient` executable.
+
+**When:** the fixture accepts the connection but sends nothing, and the client asks for a 100 ms receive
+deadline.
+
+**Then:** the client exits nonzero and prints `tcpClient|error=Tcp.Client: the receive deadline expired`. The
+fixture's silence is the condition under test, and the assertion names the deadline path rather than any
+socket failure.
