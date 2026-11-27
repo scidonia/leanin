@@ -76,6 +76,8 @@
 #define EV_SHUTDOWN 4
 #define EV_OVERFLOW 5
 #define EV_NO_SLOT 6
+#define EV_CONNECT 8
+#define EV_CONNECT_FAIL 9
 
 #define SUB_READ 1
 #define MAX_BUF (256 * 1024)
@@ -84,6 +86,7 @@
 #define SUB_CLOSE 4
 #define SUB_WRITEV 5
 #define SUB_SIGNAL 6
+#define SUB_CONNECT 7
 
 typedef struct {
   uv_tcp_t handle;
@@ -109,10 +112,12 @@ typedef struct {
   char *buf;         /* SUB_WRITEV: the one block the buffers were copied into */
   size_t n;
   size_t want;
+  uint32_t token;    /* SUB_CONNECT: the caller's one-shot identity */
 } submit_t;
 
 typedef struct { uv_write_t req; conn_t *c; char *p; } write_req_t;
 typedef struct { uv_shutdown_t req; conn_t *c; } shutdown_req_t;
+typedef struct { uv_connect_t req; conn_t *c; uint32_t token; } connect_req_t;
 
 /* A connection taken off the backlog when no slot was free, so the listener does not spin on it. Heap-allocated
    because the handle outlives the callback that created it: libuv closes it in a later pass. */
@@ -471,6 +476,23 @@ static void on_write(uv_write_t *req, int status) {
   push_ev(EV_WRITE, (uint64_t)c->idx, (uint64_t)(int64_t)status);
 }
 
+static void on_connect(uv_connect_t *req, int status) {
+  connect_req_t *cr = (connect_req_t *)req;
+  conn_t *c = cr->c;
+  uint32_t token = cr->token;
+  free(cr);
+  if (status < 0) {
+    /* A failed connect has no usable handle. Close it now; the close callback releases the slot.  The
+       failure event is queued before the close callback runs, so Lean sees the cause before reuse. */
+    if (!uv_is_closing((uv_handle_t *)&c->handle))
+      uv_close((uv_handle_t *)&c->handle, on_close);
+    push_ev(EV_CONNECT_FAIL, (uint64_t)(int64_t)status, token);
+    return;
+  }
+  uv_tcp_nodelay(&c->handle, 1);
+  push_ev(EV_CONNECT, (uint64_t)c->idx, token);
+}
+
 static void on_shutdown(uv_shutdown_t *req, int status) {
   shutdown_req_t *sh = (shutdown_req_t *)req;
   conn_t *c = sh->c;
@@ -488,11 +510,26 @@ static int push_submit(int kind, uint32_t conn, char *p, size_t n, size_t want) 
   uv_mutex_lock(&g_sub_lock);
   if (g_sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&g_sub_lock); free(p); return 0; }
   g_sub[g_sub_n].kind = kind; g_sub[g_sub_n].conn = conn; g_sub[g_sub_n].p = p;
-  g_sub[g_sub_n].n = n; g_sub[g_sub_n].want = want;
+  g_sub[g_sub_n].n = n; g_sub[g_sub_n].want = want; g_sub[g_sub_n].token = 0;
   g_sub[g_sub_n].buf = NULL; g_sub_n++;
   uv_mutex_unlock(&g_sub_lock);
   if (!g_stopping && g_async_up && !g_loop_running) uv_async_send(&g_async);
   return 1;
+}
+
+/* Submit an outbound IPv4 connect. The address and port are host order. The token identifies the Lean
+   waiter; the loop allocates the slot, so a carrier never touches g_conns. Returns 1 when queued, 0 when the
+   loop is gone or the submission queue is full. */
+LEAN_EXPORT lean_object *np_uv_connect(uint32_t addr, uint32_t port, uint32_t token) {
+  if (g_loop == NULL || !g_mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
+  uv_mutex_lock(&g_sub_lock);
+  if (g_sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&g_sub_lock); return lean_io_result_mk_ok(lean_box_uint32(0)); }
+  g_sub[g_sub_n].kind = SUB_CONNECT; g_sub[g_sub_n].conn = 0; g_sub[g_sub_n].p = NULL;
+  g_sub[g_sub_n].buf = NULL; g_sub[g_sub_n].n = addr; g_sub[g_sub_n].want = port;
+  g_sub[g_sub_n].token = token; g_sub_n++;
+  uv_mutex_unlock(&g_sub_lock);
+  if (!g_stopping && g_async_up && !g_loop_running) uv_async_send(&g_async);
+  return lean_io_result_mk_ok(lean_box_uint32(1));
 }
 
 #define EV_SIGNAL 7
@@ -515,6 +552,35 @@ static void apply_submit(submit_t *s) {
     g_signal_repeating = (int)s->n;
     uv_signal_start(&g_signal, on_signal, (int)s->want);
     free(s->p);
+    return;
+  }
+  if (s->kind == SUB_CONNECT) {
+    conn_t *nc = slot_alloc();
+    if (nc == NULL) {
+      push_ev(EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ENOMEM, s->token);
+      return;
+    }
+    uv_tcp_init(g_loop, &nc->handle);
+    nc->handle.data = nc;
+    connect_req_t *cr = malloc(sizeof(connect_req_t));
+    if (cr == NULL) {
+      uv_close((uv_handle_t *)&nc->handle, on_close);
+      push_ev(EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ENOMEM, s->token);
+      return;
+    }
+    cr->c = nc; cr->token = s->token;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl((uint32_t)s->n);
+    addr.sin_port = htons((uint16_t)s->want);
+    int r = uv_tcp_connect(&cr->req, &nc->handle, (const struct sockaddr *)&addr, on_connect);
+    if (r != 0) {
+      free(cr);
+      if (!uv_is_closing((uv_handle_t *)&nc->handle))
+        uv_close((uv_handle_t *)&nc->handle, on_close);
+      push_ev(EV_CONNECT_FAIL, (uint64_t)(int64_t)r, s->token);
+    }
     return;
   }
   if (s->conn >= MAX_CONN) { free(s->p); return; }

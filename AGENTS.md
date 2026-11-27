@@ -191,6 +191,23 @@
   `Sched/Pool.lean` and `Sched/Executor.lean` do; adding it per
   declaration produces a page of cascading synthesis failures.
 
+## Native clients
+
+- The TCP client contract is `tests/tcp-client-contract.md` with
+  `tests/tcp-client-contract.sh`: run `nix develop -c bash
+  tests/tcp-client-contract.sh TC1` (also TC2) after
+  `nix develop -c lake build tcpClient`. It drives the public `tcpClient`
+  executable against a local Python echo fixture and the refused-connect
+  path; no external network is used.
+- The WebSocket pure codec has `nix develop -c lake build wsCheck` followed by
+  `.lake/build/bin/wsCheck`; its RFC vectors and frame checks are a focused
+  check, not a network scenario. The client contract is
+  `tests/websocket-client-contract.md` with
+  `tests/websocket-client-contract.sh`: run
+  `nix develop -c bash tests/websocket-client-contract.sh WS1` (also WS2,
+  WS3) after `nix develop -c lake build wsClient wsCheck`. WS2 is a local
+  fragmented-message exchange; WS3 is the bad-accept refusal.
+
 ## Performance records
 
 - Every performance number in `docs/PERFORMANCE.md` or the README states the

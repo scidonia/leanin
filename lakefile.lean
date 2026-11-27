@@ -20,6 +20,7 @@ theory that verify them. It imports nothing from `LeanIn/Examples/` or `LeanIn/E
              .submodules `LeanIn.Data,
              .submodules `LeanIn.Model,
              .submodules `LeanIn.Runtime,
+             .submodules `LeanIn.Net,
              .submodules `LeanIn.Http,
              .submodules `LeanIn.Sched,
              .submodules `LeanIn.Task,
@@ -117,6 +118,17 @@ lean_exe streamEcho where
 lean_exe stdEcho where
   root := `LeanIn.Exe.StdEcho
   moreLinkArgs := netuvLinkArgs
+
+lean_exe tcpClient where
+  root := `LeanIn.Exe.TcpClient
+  moreLinkArgs := netuvLinkArgs
+
+lean_exe wsClient where
+  root := `LeanIn.Exe.WsClient
+  moreLinkArgs := netuvLinkArgs
+
+lean_exe wsCheck where
+  root := `LeanIn.Exe.WsCheck
 
 lean_exe dispatchBench where
   root := `LeanIn.Exe.DispatchBench

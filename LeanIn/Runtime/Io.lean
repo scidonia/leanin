@@ -81,6 +81,11 @@ block so the peer reads one segment. 1 submitted, 0 refused. -/
 /-- Close connection `idx`'s handle. 1 submitted, 0 refused. -/
 @[extern "np_uv_close"] opaque npUvClose (idx : UInt32) : IO UInt32
 
+/-- Submit an outbound IPv4 connect. `addr` is four host-order octets packed in the low 32 bits and `port` is
+host order; `token` identifies the Lean waiter. Returns 1 when the submission was accepted, 0 when the loop is
+gone or its submission queue is full. -/
+@[extern "np_uv_connect"] opaque npUvConnect (addr port token : UInt32) : IO UInt32
+
 /-- Create the shim's loop, bind `127.0.0.1:port` and listen; returns the port actually bound, or 0 on failure.
 The backlog is the shim's own (`511`, libuv's listen argument); the caller's backlog does not reach it. -/
 @[extern "np_uv_start"] opaque npUvStart (port : UInt32) : IO UInt32
@@ -121,6 +126,7 @@ completion's bytes are still that connection's, before the next read on it can s
 connection's read completion must never resolve that connection's write. -/
 inductive Op where
   | accept
+  | connect
   | read
   | write
   | shutdown
@@ -187,6 +193,10 @@ structure Conn where
 itself and starts none; the multi-carrier and virtual-clock entries (`Io.ensurePump`) start one, because their
 carriers park on the executor's condvar rather than on the loop. -/
 private initialize pumpRef : IO.Ref (Option (_root_.Task (Except IO.Error Unit))) ← IO.mkRef none
+
+/-- The next connect token. A token, not the slot index, is what the waiter is registered under: the shim
+allocates the slot on the loop thread after the submission, so the carrier cannot know it in advance. -/
+private initialize connectNext : IO.Ref UInt32 ← IO.mkRef 1
 
 /-- A timer the loop thread fires when it comes due: a monotone-nanosecond deadline, the token a winning read
 sets to disarm the loser, and the fire — the parked waiter's own continuation, enqueued on the shared route so
@@ -297,6 +307,7 @@ captures multi-threaded and disables exclusive updates; a C slot does not partic
 the shim still never calls Lean. The shim's own lock keeps the compound read/modify/write safe. -/
 private def opIdx : Op → UInt32
   | .accept   => 0
+  | .connect  => 4
   | .read     => 1
   | .write    => 2
   | .shutdown => 3
@@ -410,6 +421,28 @@ private def readDone (loop : Std.Mutex Table) (idx : UInt32) (n : Int) : IO Unit
       Task.Join.resolveFirst p.cell p.push (.ok (.read (if n == 0 then none else some bytes)))
     | none => rawResume idx .read (.ok (.read (if n == 0 then none else some bytes)))
 
+/-- **An outbound connect succeeded.** The slot is published under the token the carrier registered, so two
+connects completing out of order cannot swap their results. -/
+private def connectDone (loop : Std.Mutex Table) (idx token : UInt32) : IO Unit := do
+  let taken? ← loop.atomically do
+    let (found, t') := (← get).takeWhere (fun p => p.op == .connect && p.conn == token)
+    set t'
+    return found
+  match taken? with
+  | some p => Task.Join.resolveFirst p.cell p.push (.ok (.accepted idx))
+  | none   => pure ()
+
+/-- **An outbound connect failed.** The shim has already closed the slot; the waiter is resolved with the
+libuv failure that caused it. -/
+private def connectFailed (loop : Std.Mutex Table) (status token : UInt32) : IO Unit := do
+  let taken? ← loop.atomically do
+    let (found, t') := (← get).takeWhere (fun p => p.op == .connect && p.conn == token)
+    set t'
+    return found
+  if let some p := taken? then
+    let e ← libuvError "a socket connect failed" (signed status)
+    Task.Join.resolveFirst p.cell p.push (.error e)
+
 /-- **A write or a shutdown completed.** A failed write closes the connection for the same reason a failed read
 does; a failed shutdown does not, because the shim closes the handle on a shutdown's completion either way. -/
 private def opDone (loop : Std.Mutex Table) (idx : UInt32) (status : Int) (op : Op) : IO Unit := do
@@ -472,6 +505,8 @@ private def dispatch (loop : Std.Mutex Table) (evs : Array UInt32) : IO Unit := 
     | 5 => throw (IO.userError "Io: the shim's event queue overflowed; the loop was not being drained")
     | 6 => noSlot loop                                                  -- no free connection slot
     | 7 => signalFired (signed conn)                                    -- a watched signal fired (signum in conn)
+    | 8 => connectDone loop conn arg                                    -- outbound connect succeeded
+    | 9 => connectFailed loop conn arg                                  -- outbound connect failed
     | k => throw (IO.userError s!"Io: unknown libuv event kind {k}")
 
 /-- Pop every wheel entry whose deadline has passed, earliest first, leaving only future timers. The map is
@@ -750,6 +785,51 @@ def startListener (addr : Std.Net.SocketAddress) (_backlog : UInt32) : IO Listen
   loopRef.set (some table)
   unless ← flagGet driverActiveRef do ensurePump
   return ⟨.v4 ⟨⟨#v[127, 0, 0, 1]⟩, bound.toUInt16⟩, table⟩
+
+/-- **A loop with no listener**, for a client-only program. The shim creates its loop on demand; this installs
+the coordination table `connect` parks in and starts the pump unless a single-carrier driver owns the loop. -/
+private def clientLoop : IO (Std.Mutex Table) := do
+  match ← loopRef.get with
+  | some table => return table
+  | none =>
+    let _ ← npUvRunOnceTimeout 0
+    let table ← Std.Mutex.new ({} : Table)
+    loopRef.set (some table)
+    unless ← flagGet driverActiveRef do ensurePump
+    return table
+
+/-- **Connect to an IPv4 peer**, awaited as one of ours. The shim allocates the slot on its own thread and
+reports it under this call's token, so the carrier never sees a slot before it exists. Only IPv4 is accepted;
+IPv6 is reported rather than silently mapped. -/
+def connect (addr : Std.Net.SocketAddress) : Task.EAsync IO.Error Conn :=
+  ⟨fun k ctx => do
+    let table ← clientLoop
+    let (addrBits, port) ← match addr with
+      | .v4 a =>
+        let o := a.addr.octets
+        let bits : UInt32 :=
+          (o[0]!.toUInt32 <<< 24) ||| (o[1]!.toUInt32 <<< 16) ||| (o[2]!.toUInt32 <<< 8) ||| o[3]!.toUInt32
+        pure (bits, a.port)
+      | .v6 _ =>
+        k (.error (.userError "Io.connect: only IPv4 addresses are supported")) ctx
+        return
+    let token ← connectNext.modifyGet fun n => (n, n + 1)
+    if token == 0 then
+      k (.error (.userError "Io.connect: the connect-token space is exhausted")) ctx
+      return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← register table token .connect cell ctx.resumeShared with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+      if (← npUvConnect addrBits port.toUInt32 token) == 0 then
+        withdraw table token .connect
+        k (.error (.userError "Io.connect: the loop refused a connect submission")) ctx
+      else
+        (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+          (fun r ctx' => k (match r with
+            | .ok (.accepted idx) => .ok ⟨idx, table⟩
+            | .ok _               => .error (.userError "Io.connect: the loop delivered a mismatched completion")
+            | .error e            => .error e) ctx') ctx⟩
 
 /-- The address this listener is bound to — the one libuv reported at bind time, so an ephemeral port is the one
 the OS chose rather than the zero that asked for it. -/
