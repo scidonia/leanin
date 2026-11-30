@@ -72,8 +72,8 @@ the address form.
 
 **Then:** the control's bytes cross and are echoed; the target fails with a `Tls.Error.connect` whose message
 names the identity mismatch against `127.0.0.2`; the relay's record of the target's wire is a TLS handshake with
-no `application_data` record and no plaintext `CONNECT`; and the plain control's `CONNECT` is recognized by the
-same detector.
+no `application_data` record and no plaintext `CONNECT`; the plain control's `CONNECT` is recognized by the same
+detector, and the successful control connection reports `app=yes` with the same parser.
 
 ```
 tlsClient|hostname|received=ctl|close2=ok
