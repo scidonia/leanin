@@ -48,3 +48,9 @@ jobs:
             echo "== $s =="
             bash tests/bridge-contract.sh "$s"
           done
+      # The TCP and WebSocket client fixtures remain manual: they are run by hand against local loopback
+      # peers. The read-deadline and transport-slot contracts are harness-driven and run below.
+      - name: the read-deadline contract
+        run: bash tests/read-deadline-contract.sh T7
+      - name: the transport slot contract
+        run: bash tests/transport-slot-contract.sh

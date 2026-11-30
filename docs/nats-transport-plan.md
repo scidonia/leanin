@@ -1,0 +1,259 @@
+# `leanin` — NATS transport plan
+
+The requirements are [`docs/nats-client-transport-requirements.md`](nats-client-transport-requirements.md),
+written from the consumer's side. This is the `leanin`-side workplan: the deliverables, the order in which
+each unblocks the next, the files each owns so the work can proceed beside the others, and the evidence each
+owes. It is a workplan in the shape of [`docs/tokio-workplan.md`](tokio-workplan.md), not an implementation
+note.
+
+Consumer: `scidonia/nats-lean`, `Lean 4.35.0`.
+
+## 0. The oracle already exists
+
+`scidonia/nats-lean` ships working `nats://`, `tls://`, `ws://` and `wss://` carriers on `Std.Async`: a shared
+verified TLS stream (`packages/transport-tls/NatsTransportTls/TLS.lean`, `OpenSSL.c`), a TCP channel with
+`resolve`/`upgradeTls`/`read?`/`close` (`packages/transport-tcp/NatsTransport/Channel.lean`), a WebSocket
+channel, and the service runtime. Its contracts are the behavioural oracle for each scenario here:
+
+- nine direct-TLS contracts, `packages/transport-tcp/tests/TLS1–TLS9*.contract.md`;
+- four `wss://` contracts, `packages/transport-ws/tests/*.contract.md`;
+- the service drain/concurrency/failure contracts, `packages/transport-tcp/tests/*.contract.md`.
+
+Two consequences fix the shape of this plan:
+
+1. **TLS is a port, not new capability.** The OpenSSL memory-BIO bridge (`lean_nats_transport_tls_*`) already
+   exists and takes and returns buffers only; it never calls into Lean and never owns the socket. What is new is
+   the pump over `Task.EAsync` and `Tcp.Client`. Trust, chain and name decisions stay in the bridge; they are
+   not re-derived in Lean.
+2. **The consumer's own types are the interface.** `Nats.Transport.TLS.Config` and `Nats.Transport.TLS.Error`
+   are what callers classify on. `leanin` mirrors them; it does not mint a finer taxonomy that the adapter would
+   have to fold back down.
+
+## 1. Deliverables
+
+| id | issue | deliverable | owns | evidence |
+|---|---|---|---|---|
+| **N1** | #16 | Alignment: the transport record, the cancelable-read shape, the error types, and the `Tcp.Client` ownership handoff | new `LeanIn/Net/Transport.lean`, new `LeanIn/Net/Error.lean`, `LeanIn/Net/Tcp.lean` (the claim), a compile-time witness module, a slot runtime contract | `lake build`; the witness builds with `lake build LeanIn.Test.TransportContract`; the slot runtime contract passes with `tests/transport-slot-contract.sh`; the four §6 decisions recorded |
+| **N2a** | #17 | Read-deadline byte loss: a stall sweep that fires while a read is parked must not drop the bytes that arrive after it | `LeanIn/Runtime/Io.lean`, new `tests/read-deadline-contract.*` | T7 red on the current tree, green after; the raw-registry control still passes |
+| **N2** | #17 | TCP: `recv?`, IPv6 packing, DNS, typed connect errors | `LeanIn/Net/Tcp.lean`, `LeanIn/Runtime/Io.lean` (after N2a), `c/netuv.c`, `tests/tcp-client-contract.*` | T1–T6 |
+| **N3** | #20 | Runtime: closeable channel with drain, `WaitGroup`/drain, cancellation that reaches a parked read | `LeanIn/Task/Sync.lean`, new `tests/service-runtime-contract.*` | R1–R3 |
+| **N4** | #18 | TLS: the bridge and pump on LeanIn's loop, `connect`, `start`, trust, deadlines, truncation, `close_notify` | new `LeanIn/Net/Tls.lean`, new `c/tls.c`, `lakefile.lean`, `flake.nix`, new `tests/tls-client-contract.*`, the generated-CA fixture | S1–S9 |
+| **N5** | #19 | WebSocket: generic over the transport, `ws://` and `wss://`, cancelable read, bounded close | `LeanIn/Net/WebSocket.lean`, `LeanIn/Net/WebSocket/*`, `tests/websocket-client-contract.*` | W1–W8 |
+| **N6** | #16 | Acceptance: the four carriers together, docs for trust/cancel/close, examples | `docs/`, `README.md`, `LeanIn/Net.lean` | all of N2–N5's scenarios on one tree |
+| **N7** | #21 | Async handler authoring: an external-package surface, awaiting a plain operation, the service shell | `LeanIn/Async.lean`, `LeanIn/Async/*`, a new external-package check | the six acceptance items in #21 |
+
+N7 is the later layer: it is not an input to any carrier, and only its service shell consumes N3.
+
+## 2. Ordering graph
+
+```mermaid
+graph TD
+  N1["N1 · alignment<br/>transport record · read? · errors · handoff"]
+  N2A["N2a · read-deadline byte loss<br/>sweep must not drop bytes"]
+  N2["N2 · TCP<br/>recv? · IPv6 · DNS"]
+  N3["N3 · runtime<br/>closeable channel · WaitGroup"]
+  N4["N4 · TLS<br/>bridge · pump · trust"]
+  N5["N5 · WebSocket<br/>generic · ws:// · wss://"]
+  N6["N6 · acceptance<br/>four carriers · docs"]
+  N7["N7 · async handlers<br/>later layer"]
+
+  N2A -->|"no dropped bytes"| N4
+  N2A -->|"no dropped bytes"| N5
+  N1 --> N2
+  N1 --> N3
+  N1 --> N4
+  N1 --> N5
+  N1 --> N7
+  N2 -->|"recv? + handoff"| N4
+  N2 -->|"recv? semantics"| N5
+  N4 -->|"TLS Stream"| N5
+  N3 -->|"channel + WaitGroup"| N7
+  N2 --> N6
+  N3 --> N6
+  N4 --> N6
+  N5 --> N6
+  N7 --> N6
+```
+
+The edges are **artifacts, not whole deliverables**. N2a has no inbound edge at all: the sweep fix needs neither
+the transport record nor any other N1 decision, so it starts before G0. N4 starts on its bridge and trust checks
+before N2 is finished; only its pump integration waits for N2's `recv?` and handoff. N5 starts its generic
+refactor before N4 exists; only `wss` waits for N4's `Stream`. N7 starts its authoring surface before N3 exists;
+only the service shell waits.
+
+## 3. Start gates
+
+A gate is a named artifact, and a PR meets it only when the evidence named beside it passes on the merged
+tree. This table is the instrument for deciding what can start next.
+
+| gate | artifact | unblocks | how a PR shows it |
+|---|---|---|---|
+| **G0** | `LeanIn/Net/Transport.lean`, `LeanIn/Net/Error.lean`, the `recv?` signature, the `Tcp.Client` handoff signature, `Tls.Config`/`Tls.Error` | every workstream's start | `nix develop -c lake build`; the four §6 decisions recorded in this file; `tests/transport-slot-contract.sh` passes |
+| **G1** | the sweep byte-loss fix in `Runtime/Io.lean` | N4's pump integration, N5's read integration | T7 red on the unfixed tree, green after; the raw-registry control still passes |
+| **G2** | `Tcp.Client.recv?`, the ownership handoff, IPv6 and DNS | N4's `Tls.start`, N5's read, N6's `nats://` | T1–T6 in `tests/tcp-client-contract.sh` |
+| **G3** | `Tls.Stream` + `Tls.establish`/`start` | N5's `wss`, N6's `tls://` | S1–S9 in the new `tests/tls-client-contract.sh` |
+| **G4** | the closeable channel and `WaitGroup` | N7's service shell | R1–R3 in the new `tests/service-runtime-contract.sh` |
+| **G5** | N2–N5 merged | N6 | every scenario above on one tree |
+
+**Gate status** (update on merge, naming the PR and the command that passed):
+
+| gate | status | evidence |
+|---|---|---|
+| G0 | open | — |
+| G1 | met | #22 (`856303a`); `tests/read-deadline-contract.sh T7` passes |
+| G2 | open | — |
+| G3 | open | — |
+| G4 | open | — |
+| G5 | open | — |
+
+## 4. What can start now
+
+**N2a starts immediately**, before G0: it touches `Runtime/Io.lean` and a new `tests/read-deadline-contract.*`
+only, and depends on none of the interface decisions. After G0, four more workstreams start the same day.
+Nothing below waits for another workstream's *completion*:
+
+| workstream | first task with no inbound gate | what it waits on later |
+|---|---|---|
+| N2a | the sweep fix and T7 | nothing |
+| N2 | `recv?` and T5 | nothing |
+| N3 | closeable channel + R1 | nothing |
+| N4 | `c/tls.c` and the trust/verification checks, against the pinned `Config`/`Error` | N2's handoff and `recv?` for `Tls.start` and the pump |
+| N5 | generic-over-transport refactor, `ws://` green | N2's `recv?` for its read; N4's `Stream` for `wss` |
+| N7 | the external-package authoring surface and the effect extension | N3's channel and `WaitGroup` for the service shell |
+
+## 5. Scenarios and their oracle
+
+New scenarios join the existing files where one exists, keeping the IDs already there (`TC1–TC3`,
+`WS1–WS3`); new capabilities get adjacent files in the same idiom.
+
+| `leanin` | file | oracle |
+|---|---|---|
+| T1–T6 | `tests/tcp-client-contract.*` | requirements §8 TCP; T5 is the stop-path race (no bytes consumed by a cancelled caller read) |
+| T7 | new `tests/read-deadline-contract.*` | the deadline-path loss: bytes that arrive after a sweep fires stay readable |
+| S1–S9 | new `tests/tls-client-contract.*` | `TLS1–TLS9`; S9 is the plaintext-tail refusal (`TLS5`), which the requirements' list omits |
+| W1–W8 | `tests/websocket-client-contract.*` | W1–W7 plus W8, typed TLS errors through `wss` (`WSS4`) |
+| R1–R3 | new `tests/service-runtime-contract.*` | the consumer's service drain/concurrency/failure contracts |
+
+Every scenario keeps the repository's rules: a named actor, an external boundary, a public executable, no
+external network, and an absence assertion with an affirmative control in the same run. Deadline scenarios
+follow the existing bounded-wait idiom (`tests/stop-deadline.sh`, `tests/drain-deadline.sh`): a real bound
+against a deliberately stalled peer, asserting the bound, never a live-clock reading in the assertion.
+
+T7 is the exception, and it is why N2a is its own deliverable. The loss depends on the order of two events —
+the sweep taking a read's registration, and that read's completion dispatching before the caller resubmits —
+so a socket-timing test would be deciding the scenario by a race. T7 drives the loop itself in a scripted
+order, in the idiom of `tests/timeout-cancel-contract.sh`'s `--runtime-time-loser` mode: expire the stall,
+observe the timeout, deliver the read completion, then read again and assert the bytes are still there, with a
+same-run affirmative control that reads them normally when no expiry intervenes.
+
+## 6. Decisions recorded at N1
+
+These are §10 of the requirements taken down to one answer each. They are recorded before any dependent work
+starts; changing one later reopens the workstreams it names.
+
+1. **Cancelable read shape.** Landed as `LeanIn.Net.ReadSlot`, a capacity-one slot plus the existing
+   `race` in `LeanIn/Runtime/Leaf.lean`, not a new `Selector` type. A reader task owns the parked socket read
+   and publishes its completed outcome into the slot; a caller's stop or deadline cancels only the
+   non-consuming readiness wait, never the reader or a dequeue, and `recv?` removes the buffered outcome
+   atomically with `takeReady` only after readiness wins. A cancelled caller read therefore consumes nothing.
+   `publish` parks while the slot is occupied and never overwrites; `close` is idempotent, refuses later
+   publication, wakes parked takers, readiness waiters and publishers, and leaves a buffered outcome takeable
+   before reporting `.closed`. The slot's public operations are `new`, `publish`, `close`, `recv?`; the
+   parking `take` is private because `recv?` is the only safe consumer, and `readyCount` is a diagnostic for
+   the runtime contract rather than carrier surface:
+
+   ```lean
+   ReadSlot.new       : IO ReadSlot
+   ReadSlot.publish   : ReadSlot → Except LeanIn.Net.Error (Option ByteArray) →
+                        Task.EAsync LeanIn.Net.Error Unit
+   ReadSlot.close     : ReadSlot → IO Unit
+   ReadSlot.readyCount : ReadSlot → IO Nat     -- diagnostic, not carrier surface
+   ReadSlot.recv?     : ReadSlot → Runtime.Hooks → Runtime.Clock →
+                        Task.Task Unit → Option Std.Time.Millisecond.Offset →
+                        Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))
+   ```
+
+   `ReadSlot.recv?` races the readiness wait against the caller's stop handle and, when a deadline is given,
+   a clock-sleep watcher, and nothing else. Its result keeps the three read outcomes distinct: outer `none` is
+   the caller's stop, `some none` is end of stream, `some (some bytes)` is data; expiry is
+   `.error .deadline` and a closed slot `.error .closed`. The runtime contract
+   `tests/transport-slot-contract.sh` drives these outcomes through `controls --transport-slot-contract` on a
+   harness clock; the compile-time witness pins the signatures. If a real `Selector` is chosen instead, it
+   becomes G0 work and an inbound edge for N2, N4 and N5.
+2. **Transport shape.** Landed as `LeanIn.Net.Transport`, a record with `recv`, `sendAll`, `recv?`, `close`,
+   mirroring `Std.Http.Transport`'s four-method shape. A record rather than a typeclass: one dictionary passed
+   explicitly, no instance-search interaction across three modules.
+
+   ```lean
+   structure Transport (α : Type) where
+     recv : α → UInt64 → Task.EAsync LeanIn.Net.Error (Option ByteArray)
+     sendAll : α → Array ByteArray → Task.EAsync LeanIn.Net.Error Unit
+     recv? : Runtime.Hooks → Runtime.Clock → α →
+       Task.Task Unit → Option Std.Time.Millisecond.Offset →
+       Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))
+     close : α → Task.EAsync LeanIn.Net.Error Unit
+   ```
+
+   `Hooks` and `Clock` are explicit rather than hidden: the cancelable read races LeanIn tasks, so it needs the
+   runtime's registration bookkeeping and the caller's own clock. The carrier's `recv` owns the read size, so
+   `recv?` takes no size argument.
+
+3. **TLS error taxonomy.** Landed as `LeanIn.Net.Tls.Config` and `LeanIn.Net.Tls.Error`, copied from
+   `Nats.Transport.TLS`: `connect message`, `timeout`, `io message`. Not the six classes in requirements §3.3,
+   because the consumer classifies on three. A carrier's own `IO.Error` maps through the shared
+   `LeanIn.Net.Error.ofIO` (`.io` with the message preserved), so carriers do not each write their own fold.
+   The transport record reports on the general channel:
+
+   ```lean
+   inductive LeanIn.Net.Error where
+     | connect (message : String)
+     | dns (message : String)
+     | deadline
+     | busy
+     | closed
+     | io (message : String)
+
+   structure LeanIn.Net.Tls.Config where
+     caFile : Option System.FilePath := none
+     deriving Inhabited
+
+   inductive LeanIn.Net.Tls.Error where
+     | connect (message : String)
+     | timeout
+     | io (message : String)
+     deriving Repr, BEq, DecidableEq
+   ```
+
+4. **`Tcp.Client` handoff.** Landed as one public exclusive claim (read and write) that `Tls.start` takes, so a
+   pre-upgrade caller cannot keep reading the socket:
+
+   ```lean
+   def LeanIn.Net.Tcp.claim (c : Client) :
+       Task.EAsync LeanIn.Net.Error LeanIn.Runtime.Conn
+   ```
+
+   The admission bits stay private; the claim is the only new public operation. A closed or shut-down client
+   refuses with `.closed`, an active read, an active write, or an earlier claim with the typed `.busy`, and after
+   a claim `recv`, `send`, `sendAll` and `shutdown` refuse further socket work while `close` stays available and
+   idempotent. Behavior for an unclaimed client is unchanged.
+
+Two smaller ones belong here because they cross workstreams:
+
+- The generated CA and TLS fixture live in one place (`tests/tls-fixture*`), owned by N4 and read by N5.
+- `lakefile.lean` and `LeanIn/Net.lean` are append points for N2, N4 and N5; merge order N2 → N4 → N5 keeps
+  even those rebases trivial. They are not gates.
+
+## 7. Out of scope
+
+Requirements §6 stands unchanged: no Unix-domain sockets, MQTT, reconnect/replay, mTLS, WebSocket extensions,
+HTTP/2 or 3, QUIC, proxies. No change to the server, HTTP path, or proofs except where a shared primitive is
+genuinely extended, and every such extension keeps its existing controls green — `c/netuv.c`'s IPv4 path and
+the raw-registry check are the ones N2a and N2 touch.
+
+## 8. Updating this plan
+
+A gate is marked met when its artifact is on the default branch and the evidence command in §3 has passed
+there; record the PR and the command in the status table. A gate never goes from met back to open, and is never
+marked met from an unmerged branch. A workstream may be half-done while a gate is met: the gate is the artifact
+a dependent workstream needs, not the whole deliverable. When a workstream discovers a dependency this file
+does not name, add the edge and the gate here first, so the next start decision is made from the graph.

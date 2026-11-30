@@ -13,6 +13,7 @@ public import LeanIn.Runtime.Blocking
 public import LeanIn.Test.Machines
 public import LeanIn.Task.Sync
 public import LeanIn.Task.Registry
+public import LeanIn.Net.Transport
 
 public section
 
@@ -5487,6 +5488,96 @@ def controlVMAbort : IO Unit := do
     ++ "|later-throw-ordinary=yes|unscoped-abort-loud=yes|scoped-runners-complete=yes|fallback-scoped=yes"
     ++ "|writer-transport-aborts=yes|writer-500-detector=1")
 
+/-- **The transport slot's runtime contract.**
+
+Every scenario runs on one carrier with a harness clock: no socket, no live clock, no real sleep. A waiting
+`recv?` is woken by a publication; a stop winner and a deadline winner each leave a published outcome for the
+next read; repeated cancelled waits keep the readiness list bounded; and `close` lets a buffered outcome be
+taken before it reports `.closed`. The readiness count is the slot's diagnostic, not carrier surface, and the
+scenario asserts it stays small rather than trusting the sweep's shape.
+
+Diagnostic: `lake exe controls --transport-slot-contract`. -/
+private def runSlot {α : Type}
+    (prog : Runtime.Hooks → Runtime.Clock → LeanIn.Task.Async α) : IO α := do
+  let hooks ← Runtime.Hooks.new
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  Runtime.runVirtual hc e (prog hooks clock)
+
+def transportSlotContract : IO UInt32 := do
+  let neverStop : IO (LeanIn.Task.Task Unit) := do
+    let cell ← LeanIn.Task.Join.new
+    let token ← LeanIn.Task.Cancel.new
+    return ⟨cell, token⟩
+  let publishWakes ← runSlot fun hooks clock => do
+    let slot ← monadLift (LeanIn.Net.ReadSlot.new : IO LeanIn.Net.ReadSlot)
+    let stop ← monadLift neverStop
+    let h ← LeanIn.Task.Async.spawn
+      ((LeanIn.Net.ReadSlot.recv? slot hooks clock stop none))
+    Runtime.sleep clock 1
+    let _ ← (LeanIn.Net.ReadSlot.publish slot (.ok (some "abc".toUTF8)))
+    let r ← LeanIn.Task.Async.await h
+    return match r with
+      | .ok (some (some bytes)) => bytes == "abc".toUTF8
+      | _ => false
+  let (stopStopped, stopKept) ← runSlot fun hooks clock => do
+    let slot ← monadLift (LeanIn.Net.ReadSlot.new : IO LeanIn.Net.ReadSlot)
+    let cell ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+    let token ← monadLift (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
+    let stop : LeanIn.Task.Task Unit := ⟨cell, token⟩
+    let h ← LeanIn.Task.Async.spawn
+      ((LeanIn.Net.ReadSlot.recv? slot hooks clock stop none))
+    Runtime.sleep clock 1
+    let push ← LeanIn.Task.Async.push
+    monadLift (LeanIn.Task.Join.resolveFirst cell push ())
+    let r1 ← LeanIn.Task.Async.await h
+    let stopped := match r1 with | .ok none => true | _ => false
+    let _ ← (LeanIn.Net.ReadSlot.publish slot (.ok (some "def".toUTF8)))
+    let stop2 ← monadLift neverStop
+    let r2 ← (LeanIn.Net.ReadSlot.recv? slot hooks clock stop2 none)
+    let kept := match r2 with
+      | .ok (some (some bytes)) => bytes == "def".toUTF8
+      | _ => false
+    return (stopped, kept)
+  let (deadlineExpired, deadlineKept) ← runSlot fun hooks clock => do
+    let slot ← monadLift (LeanIn.Net.ReadSlot.new : IO LeanIn.Net.ReadSlot)
+    let stop ← monadLift neverStop
+    let r1 ← (LeanIn.Net.ReadSlot.recv? slot hooks clock stop (some 10))
+    let expired := match r1 with | .error .deadline => true | _ => false
+    let _ ← (LeanIn.Net.ReadSlot.publish slot (.ok (some "ghi".toUTF8)))
+    let r2 ← (LeanIn.Net.ReadSlot.recv? slot hooks clock stop none)
+    let kept := match r2 with
+      | .ok (some (some bytes)) => bytes == "ghi".toUTF8
+      | _ => false
+    return (expired, kept)
+  let (bounded, readyCount) ← runSlot fun hooks clock => do
+    let slot ← monadLift (LeanIn.Net.ReadSlot.new : IO LeanIn.Net.ReadSlot)
+    let _ ← (List.range 64).forM fun _ => do
+      let cell ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+      let token ← monadLift (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
+      let stop : LeanIn.Task.Task Unit := ⟨cell, token⟩
+      let push ← LeanIn.Task.Async.push
+      monadLift (LeanIn.Task.Join.resolveFirst cell push ())
+      let _ ← (LeanIn.Net.ReadSlot.recv? slot hooks clock stop none)
+      pure ()
+    let count ← monadLift (LeanIn.Net.ReadSlot.readyCount slot)
+    return (decide (count <= 2), count)
+  let (closeDrains, closedSecond) ← runSlot fun hooks clock => do
+    let slot ← monadLift (LeanIn.Net.ReadSlot.new : IO LeanIn.Net.ReadSlot)
+    let _ ← (LeanIn.Net.ReadSlot.publish slot (.ok (some "jkl".toUTF8)))
+    monadLift (LeanIn.Net.ReadSlot.close slot)
+    let stop ← monadLift neverStop
+    let r1 ← (LeanIn.Net.ReadSlot.recv? slot hooks clock stop none)
+    let r2 ← (LeanIn.Net.ReadSlot.recv? slot hooks clock stop none)
+    let drained := match r1 with
+      | .ok (some (some bytes)) => bytes == "jkl".toUTF8
+      | _ => false
+    let closed := match r2 with | .error .closed => true | _ => false
+    return (drained, closed)
+  IO.println s!"transportSlot|publishWakes={publishWakes}|stopStopped={stopStopped}|stopKept={stopKept}|deadlineExpired={deadlineExpired}|deadlineKept={deadlineKept}|bounded={bounded}|readyCount={readyCount}|closeDrains={closeDrains}|closedSecond={closedSecond}"
+  return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -5515,6 +5606,7 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-time" :: _ => return ← runtimeTime
   | "--runtime-time-loser" :: _ => return ← runtimeTimeLoser
   | "--runtime-read-deadline" :: rest => return ← runtimeReadDeadline rest
+  | "--transport-slot-contract" :: _ => return ← transportSlotContract
   | "--runtime-connect" :: _ => return ← runtimeConnect
   | "--runtime-drain" :: _ => return ← runtimeDrain
   | "--runtime-cancel" :: _ => return ← runtimeCancel
