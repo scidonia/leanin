@@ -2127,6 +2127,109 @@ def runtimeTimeLoser : IO UInt32 := do
   timeoutLoserObservation
   return 0
 
+/-- A read's outcome as the read-deadline record prints it: the bytes as text, `end` for an orderly end of
+stream, the failure otherwise, and `timeout` when a stall deadline won. -/
+private def readDeadlineText (r : Except IO.Error (Option ByteArray)) : String :=
+  match r with
+  | .ok (some bytes) =>
+    match String.fromUTF8? bytes with
+    | some s => if s.isEmpty then "<empty>" else s
+    | none   => "invalid"
+  | .ok none  => "end"
+  | .error e  => s!"error:{e}"
+
+/-- Drive the loop until `ref` holds a reading. `fuel` bounds a fixture that never completes; the bound is a
+defect of the invocation, not a scenario outcome, and the shell reports it as a setup error. -/
+private partial def driveUntilRead (ref : IO.Ref (Option String)) (fuel : Nat) : IO Bool := do
+  match ← ref.get with
+  | some _ => return true
+  | none   =>
+    if fuel == 0 then return false
+    let _ ← Runtime.Io.driveOnce false
+    driveUntilRead ref (fuel - 1)
+
+/-- **The read-deadline client: a stall expires on a parked read, then the read's bytes are read again.**
+
+The order is scripted through the driver's public entry points rather than decided by socket timing, so the
+race the defect lives in — whether the read's completion is dispatched before or after the caller resubmits —
+is not left to a reader thread:
+
+* the affirmative control reads the payload normally: one byte, then the remainder under a stall deadline far
+  beyond the run, so no sweep intervenes;
+* the expiring run reads one byte, lets the still-armed read move the payload's remainder into the shim's own
+  buffer, then submits a stall read whose deadline is already due and runs the driver once; the sweep takes
+  that read's registration and resumes it as timed out. A second driver step applies the queued submission,
+  which hands the buffered bytes to the completion whose registration the sweep just took, and a third read
+  then asks the same connection for what is left.
+
+Nothing here withdraws, repairs or re-delivers anything: the sweep, the submission and the read are the
+production operations, and the mode only decides when the driver runs. -/
+private def readDeadlineProg (port : UInt16)
+    (head1 control head2 : IO.Ref (Option String)) (expired : IO.Ref Bool)
+    (afterExpiry : IO.Ref (Option String)) : LeanIn.Task.EAsync IO.Error Unit := do
+  -- The affirmative control: the same two reads on a fresh connection, and no expiry.
+  let c1 ← Runtime.Io.connect (Runtime.loopback port) 5000
+  monadLift (Runtime.Io.recvRaw c1 1 (fun r => head1.set (some (readDeadlineText r))))
+  let _ ← monadLift (driveUntilRead head1 64)
+  monadLift (Runtime.Io.recvStallRaw c1 600000 64 (fun r =>
+    control.set (some (match r with
+      | none   => "timeout"
+      | some r => readDeadlineText r))))
+  let _ ← monadLift (driveUntilRead control 64)
+  let _ ← monadLift (Runtime.Io.closeRaw c1)
+  -- The expiring run.
+  let c2 ← Runtime.Io.connect (Runtime.loopback port) 5000
+  monadLift (Runtime.Io.recvRaw c2 1 (fun r => head2.set (some (readDeadlineText r))))
+  let _ ← monadLift (driveUntilRead head2 64)
+  -- The read completed, but the shim's handle stays armed; one non-blocking iteration moves the payload's
+  -- remainder into its buffer, where it waits with no read pending until the next submission.
+  let _ ← monadLift (Runtime.npUvRunNowait : IO UInt32)
+  monadLift (Runtime.Io.recvStallRaw c2 0 64 (fun r =>
+    match r with
+    | none   => expired.set true
+    | some _ => expired.set false))
+  -- The sweep closes the read's slot and resumes it as timed out; the submission is still queued.
+  let _ ← monadLift (Runtime.Io.driveOnce true)
+  -- Applying the submission hands the buffered bytes to that completion. Its registration is gone.
+  let _ ← monadLift (Runtime.Io.driveOnce false)
+  monadLift (Runtime.Io.recvRaw c2 64 (fun r => afterExpiry.set (some (readDeadlineText r))))
+  let _ ← monadLift (driveUntilRead afterExpiry 64)
+  let _ ← monadLift (Runtime.Io.closeRaw c2)
+  pure ()
+
+/-- **The read-deadline fixture's client.** One process, two connections to the same local peer: the
+affirmative control and the expiring run above. Prints one `readDeadline|` record per run, with the raw
+registry's live count after both, which must be zero (no registration was stranded by the sweep).
+
+Diagnostic: `lake exe controls --runtime-read-deadline --port <port> --payload <text>`; the peer sends
+`payload` and closes. -/
+def runtimeReadDeadline (args : List String) : IO UInt32 := do
+  let portStr := match argValue args "--port" with
+    | some v => some v
+    | none   => argAfter args "--port"
+  let payload := match argValue args "--payload" with
+    | some v => v
+    | none   => (argAfter args "--payload").getD ""
+  let portNat := (portStr.bind String.toNat?).getD 0
+  if portNat == 0 || portNat > 65535 || payload.isEmpty then
+    throw (IO.userError "runtimeReadDeadline: --port (1-65535) and --payload are required")
+  let head1 ← IO.mkRef (none : Option String)
+  let control ← IO.mkRef (none : Option String)
+  let head2 ← IO.mkRef (none : Option String)
+  let expired ← IO.mkRef false
+  let afterExpiry ← IO.mkRef (none : Option String)
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let _ ← Runtime.run e (readDeadlineProg portNat.toUInt16 head1 control head2 expired afterExpiry)
+  let h1 := (← head1.get).getD "missing"
+  let ctrl := (← control.get).getD "missing"
+  let h2 := (← head2.get).getD "missing"
+  let after := (← afterExpiry.get).getD "missing"
+  let exp := ← expired.get
+  let registry ← Runtime.Io.npRawCount
+  IO.println s!"readDeadline|run=control|head={h1}|rest={ctrl}|expired=false|registry={registry.toNat}"
+  IO.println s!"readDeadline|run=expiry|head={h2}|rest={after}|expired={exp}|registry={registry.toNat}"
+  return 0
+
 /-- **A deadline that fires from inside the computation it times out.**
 
 The deadline is armed at virtual instant 10 before the child's first step is taken, and the child advances the
@@ -5411,6 +5514,7 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-machine-time" :: _ => return ← runtimeMachineTime
   | "--runtime-time" :: _ => return ← runtimeTime
   | "--runtime-time-loser" :: _ => return ← runtimeTimeLoser
+  | "--runtime-read-deadline" :: rest => return ← runtimeReadDeadline rest
   | "--runtime-connect" :: _ => return ← runtimeConnect
   | "--runtime-drain" :: _ => return ← runtimeDrain
   | "--runtime-cancel" :: _ => return ← runtimeCancel
