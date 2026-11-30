@@ -56,6 +56,7 @@ tlsClient|exchange|received=ctl|close2=ok
 tlsClient|error=connect|the server's certificate chain did not verify: …
 conn0|sni=|handshake=ok|echoed=3
 conn1|sni=|handshake=fail
+relay0|tls=yes|connect=no|app=yes|records=22,23|parsed=…|bytes=…
 relay1|tls=yes|connect=no|app=no|records=22|parsed=1522|bytes=1522
 relay2|tls=no|connect=yes|app=no|records=|parsed=0|bytes=27
 ```
@@ -80,6 +81,7 @@ tlsClient|hostname|received=ctl|close2=ok
 tlsClient|error=connect|the server's certificate does not match 127.0.0.2: IP address mismatch
 conn0|sni=|handshake=ok|echoed=3
 conn1|sni=|handshake=fail
+relay0|tls=yes|connect=no|app=yes|records=22,23|parsed=…|bytes=…
 relay1|tls=yes|connect=no|app=no|records=22|parsed=1522|bytes=1522
 relay2|tls=no|connect=yes|app=no|records=|parsed=0|bytes=27
 ```

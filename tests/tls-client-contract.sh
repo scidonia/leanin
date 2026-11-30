@@ -339,6 +339,7 @@ s10() {
   stop_peer
   [ "$firstrc" -ne 0 ] || { note "S10 expected TLS 1.1 to be refused, got [$first]"; return 1; }
   need_contains S10 "$first" 'tlsClient|error=connect|' || return 1
+  need_contains S10 "$first" 'protocol version' || return 1
   [ "$secondrc" -eq 0 ] || { note "S10 TLS 1.2 control exit=$secondrc out=[$second]"; return 1; }
   need_line S10 "$second" 'tlsClient|exchange|received=hello|close2=ok' || return 1
   need_present "$tmp/s10.res" 'conn0|servermax=1.1|handshake=fail' S10 || return 1
