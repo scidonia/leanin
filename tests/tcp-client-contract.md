@@ -1,9 +1,13 @@
 # TCP client contract
 
-The public executable is `tcpClient`. These checks use a local Python TCP fixture; no external network is
+The public executable is `tcpClient`. These checks use local Python fixtures; no external network is
 involved. The executable is built separately with `nix develop -c lake build tcpClient`.
 
-## TC1 — a client exchange crosses the native connect path
+Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8`
+for T2–T6. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed
+connect result names the path that completed.
+
+## TC1 — T1: a client exchange crosses the native connect path
 
 **Actor:** the `tcpClient` executable, from LeanIn's own event loop.
 
@@ -28,12 +32,6 @@ assertion binds the sent and received values rather than only the presence of a 
 exchange line. The fixture obtains an unused port by binding and closing a socket immediately before the run;
 the race is bounded to the local machine and the assertion is the failure mode, not a timing value.
 
-## Limits
-
-The checks run on Linux loopback. They observe the public executable's stdout and exit status; they do not
-observe libuv internals, and they do not establish behavior under a real network partition or an OS-level
-connect timeout.
-
 ## TC3 — an idle receive deadline expires
 
 **Actor:** the `tcpClient` executable.
@@ -44,3 +42,112 @@ deadline.
 **Then:** the client exits nonzero and prints `tcpClient|error=Tcp.Client: the receive deadline expired`. The
 fixture's silence is the condition under test, and the assertion names the deadline path rather than any
 socket failure.
+
+## TC4 — T2: IPv6 loopback carries the same exchange
+
+**Actor:** the `tcpClient` executable in its `v6` mode.
+
+**When:** it connects to a local `::1` TCP echo fixture and sends `hello`.
+
+**Then:** it prints exactly
+
+```
+tcpClient|v6|sent=5|received=hello
+```
+
+and exits 0. Before `Tcp.connectAddr` accepted IPv6, the runtime refused the address, so this outcome depends
+on the IPv6 submission rather than on the IPv4 path.
+
+**Why:** the consumer needs `nats://` over IPv6, and the v6 submission must not be silently mapped to IPv4.
+
+## TC5 — T3: a hostname is resolved over A and AAAA
+
+**Actor:** the `tcpClient` executable in its `host` mode.
+
+**When:** it connects to `localhost:<port>` twice: once with only an A (`127.0.0.1`) listener, then with only an
+AAAA (`::1`) listener. `localhost` resolves with both families, AAAA first in this environment.
+
+**Then:** each run prints exactly
+
+```
+tcpClient|host=localhost|sent=5|received=hello
+```
+
+and exits 0. The A-only run succeeds only through the A record (the AAAA attempt is refused); the AAAA-only run
+succeeds only through the AAAA record (the A attempt is refused), so the pair binds both resolution results to
+the exchange rather than accepting a single family.
+
+**Why:** `Tcp.connect` by host and port is how the consumer reaches `nats://` and `tls://` endpoints, and a
+resolver that discarded one family would pass only one of the two runs.
+
+## TC6 — T4: a refused connect and a connect deadline are typed
+
+**Actor:** the `tcpClient` executable in its `refused` and `deadline` modes.
+
+**When:** it connects to an IPv4 loopback port with no listener; separately, it connects to a local listener
+whose accept queue the fixture fills with nonblocking sockets before the client runs, with a 200 ms connect
+deadline.
+
+**Then:** the refused run prints exactly `tcpClient|connectError=connect` and exits 0; the deadline run prints
+exactly `tcpClient|connectError=deadline` and exits 0. The deadline run is bounded by the fixture's watchdog,
+and the typed field — not the elapsed time — is the assertion. A connect that never armed its timer would stay
+parked until the fixture's sockets close and would then report `connect`, so `deadline` distinguishes the timer
+from the OS's refusal.
+
+**Why:** callers branch on `.connect` and `.deadline` rather than parsing prose, and the connect deadline is
+the bound the consumer's connection setup relies on.
+
+## TC7 — T5: a parked read loses to stop without consuming bytes
+
+**Actor:** the `tcpClient` executable in its `stop` mode, against a fixture that sends nothing until it has
+received both of the client's trigger lines.
+
+**When:** the client sends `go`, starts a `recv?` parked on the silent connection, calls a second `recv?` while
+the first holds the reader admission, resolves the first call's stop handle, then sends `after`; the fixture
+sends `after-payload` only after that second trigger.
+
+**Then:** the second call reports the typed busy refusal, the first reports the caller's stop
+(`tcpClient|stop|busy=busy|first=stopped|second=after-payload`), and the post-stop read receives exactly
+`after-payload`. If the stopped read had dequeued or cancelled the reader, the later bytes would not be
+available to the second read, so the second read is the affirmative control for the absence of consumption.
+
+**Why:** the consumer's read loop races socket input against stop and signatures; a stop that loses the bytes
+it was parked on is a silent defect.
+
+**Limits:** this is new-capability evidence, not a red: `Tcp.Client.recv?` has no pre-change behavior to fail
+against. The shell asserts the executable's stdout and exit status; it does not observe the reader task or the
+slot's internals.
+
+## TC8 — T6: close wakes a parked read and a parked write
+
+**Actor:** the `tcpClient` executable in its `close` mode, against a fixture that accepts the connection and
+never reads from it.
+
+**When:** the client starts a `recv?` and a 16 MiB `sendAll` on the silent connection, waits 200 ms, and then
+closes the client.
+
+**Then:** before the close neither operation has completed, and after it both have: the client prints exactly
+
+```
+tcpClient|close|readBefore=no|writeBefore=no|readAfter=yes|writeAfter=yes
+```
+
+and exits within the fixture's watchdog. The before/after fields come from the same completion flags, so the
+absence of a completion before the close has the after-close completion as its affirmative control.
+
+**Why:** close is the consumer's terminal path; a parked read or write that survives it leaves a carrier and a
+native request behind.
+
+**Limits:** the fixture's peer never reads, which is what parks the write; the shell bounds the whole run and
+does not measure the native close callback separately.
+
+## Running
+
+```
+nix develop -c lake build tcpClient
+nix develop -c bash tests/tcp-client-contract.sh TC1 TC2 TC3 TC4 TC5 TC6 TC7 TC8
+```
+
+The checks run on Linux loopback. They observe the public executable's stdout and exit status; they do not
+observe libuv internals, and they do not establish behavior under a real network partition or an OS-level
+connect timeout.

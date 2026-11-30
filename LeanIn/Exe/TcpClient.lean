@@ -4,36 +4,204 @@ import LeanIn
 import LeanIn.Net.Tcp
 
 /-! `lake exe tcpClient <port> <message>`: connect to `127.0.0.1:<port>`, send one message, read one reply,
-and print `tcpClient|sent=<n>|received=<text>`. The test fixture runs it against a local echo server. -/
+and print `tcpClient|sent=<n>|received=<text>`. The test fixture runs it against a local echo server.
+
+The additional modes are the public boundaries `tests/tcp-client-contract.sh` drives:
+
+* `v6 <port> <message>` — the same exchange over `::1`;
+* `host <host> <port> <message>` — connect by name, letting `connectHost` resolve A and AAAA;
+* `refused <port>` — report which typed connect failure a refused IPv4 connect produced;
+* `deadline <host> <port> <ms>` — the same report for a connect whose deadline expires;
+* `stop <port>` — a parked `recv?` loses to stop without consuming, a second concurrent read is `.busy`,
+  and the next read receives the bytes the fixture sends after the stop;
+* `close <port>` — a parked read and a parked write both complete within the fixture's bound after `close`.
+-/
 
 open LeanIn
 
-public def main (args : List String) : IO UInt32 := do
-  let port : UInt16 :=
-    match args with
-    | p :: _ => (p.toNat?.getD 0).toUInt16
-    | [] => 0
-  let message : String :=
-    match args with
-    | _ :: m :: _ => m
-    | _ => "hello"
-  let idleTimeout : Option Std.Time.Millisecond.Offset :=
-    match args with
-    | _ :: _ :: t :: _ => t.toNat?.map (fun n => Std.Time.Millisecond.Offset.ofNat n)
-    | _ => none
+private def modeErrorName : LeanIn.Net.Error → String
+  | .connect _ => "connect"
+  | .dns _     => "dns"
+  | .deadline  => "deadline"
+  | .busy      => "busy"
+  | .closed    => "closed"
+  | .io _      => "io"
+
+private def toNet {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
+    LeanIn.Task.EAsync LeanIn.Net.Error α :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v    => .ok v
+    | .error e => .error (.io (toString e))) ctx') ctx⟩
+
+private def ioNet {α : Type} (act : IO α) : LeanIn.Task.EAsync LeanIn.Net.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
+
+private def captureNet {α : Type} (a : LeanIn.Task.EAsync LeanIn.Net.Error α) :
+    LeanIn.Task.EAsync LeanIn.Net.Error (Except LeanIn.Net.Error α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+private def neverStop : IO (LeanIn.Task.Task Unit) := do
+  let cell ← LeanIn.Task.Join.new
+  let token ← LeanIn.Task.Cancel.new
+  return ⟨cell, token⟩
+
+private def runTyped (prog : LeanIn.Task.EAsync LeanIn.Net.Error Unit) : IO UInt32 := do
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
-  let prog : LeanIn.Task.EAsync IO.Error Unit := do
-    Net.Tcp.withClient (Runtime.loopback port) fun c => do
-      Net.Tcp.send c message.toUTF8
-      match ← Net.Tcp.recv c 4096 idleTimeout with
-      | some bytes =>
-        monadLift (IO.println s!"tcpClient|sent={message.toUTF8.size}|received={String.fromUTF8! bytes}")
-      | none =>
-        monadLift (IO.println "tcpClient|eof")
-  let outcome : Except IO.Error Unit ← Runtime.run e prog
+  let outcome : Except LeanIn.Net.Error Unit ← Runtime.run e prog
   Runtime.Io.stop
   match outcome with
   | .ok () => return 0
   | .error err =>
-    IO.eprintln s!"tcpClient|error={err}"
-    return 1
+      IO.eprintln s!"tcpClient|error={modeErrorName err}"
+      return 1
+
+private def ipv6Loopback (port : UInt16) : Std.Net.SocketAddress :=
+  .v6 ⟨Std.Net.IPv6Addr.ofParts 0 0 0 0 0 0 0 1, port⟩
+
+/-- Send one message and print the echo. Used by the `v6` and `host` modes after their own connect. -/
+private def exchange (label : String) (c : LeanIn.Net.Tcp.Client) (message : String) :
+    LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
+  toNet (LeanIn.Net.Tcp.send c message.toUTF8)
+  match ← toNet (LeanIn.Net.Tcp.recv c 4096 none) with
+  | some bytes =>
+      ioNet (IO.println s!"tcpClient|{label}|sent={message.toUTF8.size}|received={String.fromUTF8! bytes}")
+      toNet (LeanIn.Net.Tcp.close c)
+  | none => throw (.io "tcpClient: EOF instead of an echo")
+
+private def runV6 (port : UInt16) (message : String) : IO UInt32 :=
+  runTyped do
+    let c ← LeanIn.Net.Tcp.connectAddr (ipv6Loopback port)
+    exchange "v6" c message
+
+private def runHost (host : String) (port : UInt16) (message : String) : IO UInt32 :=
+  runTyped do
+    let c ← LeanIn.Net.Tcp.connectHost host port
+    exchange s!"host={host}" c message
+
+/-- Report which typed failure a connect produced, without deciding here whether it is the expected one. -/
+private def reportConnect (result : Except LeanIn.Net.Error LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
+  match result with
+  | .ok c =>
+      ioNet (IO.println "tcpClient|connectError=none")
+      toNet (LeanIn.Net.Tcp.close c)
+  | .error err =>
+      ioNet (IO.println s!"tcpClient|connectError={modeErrorName err}")
+
+private def runRefused (port : UInt16) : IO UInt32 :=
+  runTyped do
+    let result ← captureNet (LeanIn.Net.Tcp.connectAddr (Runtime.loopback port))
+    reportConnect result
+
+private def runDeadline (host : String) (port : UInt16) (ms : Nat) : IO UInt32 :=
+  runTyped do
+    let result ← captureNet (LeanIn.Net.Tcp.connectHost host port
+      (Std.Time.Millisecond.Offset.ofNat ms))
+    reportConnect result
+
+private def runStop (port : UInt16) : IO UInt32 :=
+  runTyped do
+    let c ← LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)
+    let hooks ← ioNet Runtime.Hooks.new
+    let clock := Runtime.Clock.live hooks
+    toNet (LeanIn.Net.Tcp.send c "go\n".toUTF8)
+    let stopCell ← ioNet LeanIn.Task.Join.new
+    let stopToken ← ioNet LeanIn.Task.Cancel.new
+    let stop : LeanIn.Task.Task Unit := ⟨stopCell, stopToken⟩
+    let h ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
+      (LeanIn.Net.Tcp.recv? c hooks clock stop none))
+    LeanIn.Task.EAsync.ofAsync (Runtime.sleep clock 50)
+    -- A second caller is refused while the first holds the reader admission.
+    let busy ← captureNet (LeanIn.Net.Tcp.recv? c hooks clock stop none)
+    match busy with
+    | .error .busy => pure ()
+    | _ => throw (.io "tcpClient: a second concurrent recv? was not .busy")
+    let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+    ioNet (LeanIn.Task.Join.resolveFirst stopCell push ())
+    let first ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h)
+    match first with
+    | .ok none => pure ()
+    | _ => throw (.io "tcpClient: the stopped read did not report the stop")
+    toNet (LeanIn.Net.Tcp.send c "after\n".toUTF8)
+    let stop2 ← ioNet neverStop
+    match ← LeanIn.Net.Tcp.recv? c hooks clock stop2 none with
+    | some (some bytes) =>
+        ioNet (IO.println s!"tcpClient|stop|busy=busy|first=stopped|second={String.fromUTF8! bytes}")
+        toNet (LeanIn.Net.Tcp.close c)
+    | _ => throw (.io "tcpClient: the read after the stop did not receive the later bytes")
+
+private def runClose (port : UInt16) : IO UInt32 :=
+  runTyped do
+    let c ← LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)
+    let hooks ← ioNet Runtime.Hooks.new
+    let clock := Runtime.Clock.live hooks
+    let readDone ← ioNet (IO.mkRef false)
+    let writeDone ← ioNet (IO.mkRef false)
+    let stop ← ioNet neverStop
+    let readRun : LeanIn.Task.Async Unit :=
+      ⟨fun k ctx => (LeanIn.Net.Tcp.recv? c hooks clock stop none).step
+        (fun _ ctx' => do readDone.set true; k () ctx') ctx⟩
+    let chunk : ByteArray := ByteArray.mk (Array.replicate (1024 * 1024) 0)
+    let chunks : Array ByteArray := Array.replicate 16 chunk
+    let writeRun : LeanIn.Task.Async Unit :=
+      ⟨fun k ctx => (toNet (LeanIn.Net.Tcp.sendAll c chunks)).step
+        (fun _ ctx' => do writeDone.set true; k () ctx') ctx⟩
+    let readTask ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn readRun)
+    let writeTask ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn writeRun)
+    LeanIn.Task.EAsync.ofAsync (Runtime.sleep clock 200)
+    let readBefore ← ioNet readDone.get
+    let writeBefore ← ioNet writeDone.get
+    toNet (LeanIn.Net.Tcp.close c)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await readTask)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await writeTask)
+    let readAfter ← ioNet readDone.get
+    let writeAfter ← ioNet writeDone.get
+    let b1 := if readBefore then "yes" else "no"
+    let b2 := if writeBefore then "yes" else "no"
+    let b3 := if readAfter then "yes" else "no"
+    let b4 := if writeAfter then "yes" else "no"
+    ioNet (IO.println s!"tcpClient|close|readBefore={b1}|writeBefore={b2}|readAfter={b3}|writeAfter={b4}")
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "v6" :: p :: m :: _ =>
+      return ← runV6 ((p.toNat?.getD 0).toUInt16) m
+  | "host" :: h :: p :: m :: _ =>
+      return ← runHost h ((p.toNat?.getD 0).toUInt16) m
+  | "refused" :: p :: _ =>
+      return ← runRefused ((p.toNat?.getD 0).toUInt16)
+  | "deadline" :: h :: p :: ms :: _ =>
+      return ← runDeadline h ((p.toNat?.getD 0).toUInt16) (ms.toNat?.getD 0)
+  | "stop" :: p :: _ =>
+      return ← runStop ((p.toNat?.getD 0).toUInt16)
+  | "close" :: p :: _ =>
+      return ← runClose ((p.toNat?.getD 0).toUInt16)
+  | _ =>
+      let port : UInt16 :=
+        match args with
+        | p :: _ => (p.toNat?.getD 0).toUInt16
+        | [] => 0
+      let message : String :=
+        match args with
+        | _ :: m :: _ => m
+        | _ => "hello"
+      let idleTimeout : Option Std.Time.Millisecond.Offset :=
+        match args with
+        | _ :: _ :: t :: _ => t.toNat?.map (fun n => Std.Time.Millisecond.Offset.ofNat n)
+        | _ => none
+      let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+      let prog : LeanIn.Task.EAsync IO.Error Unit := do
+        Net.Tcp.withClient (Runtime.loopback port) fun c => do
+          Net.Tcp.send c message.toUTF8
+          match ← Net.Tcp.recv c 4096 idleTimeout with
+          | some bytes =>
+            monadLift (IO.println s!"tcpClient|sent={message.toUTF8.size}|received={String.fromUTF8! bytes}")
+          | none =>
+            monadLift (IO.println "tcpClient|eof")
+      let outcome : Except IO.Error Unit ← Runtime.run e prog
+      Runtime.Io.stop
+      match outcome with
+      | .ok () => return 0
+      | .error err =>
+          IO.eprintln s!"tcpClient|error={err}"
+          return 1
