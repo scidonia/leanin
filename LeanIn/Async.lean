@@ -3,6 +3,7 @@ module
 public meta import Lean
 public meta import Lean.Parser.Term
 public meta import LeanIn.Async.Attr
+public import LeanIn.Async.Op
 public import LeanIn.Runtime.Net
 public import LeanIn.Runtime.Io
 public import LeanIn.Runtime.VM
@@ -262,6 +263,7 @@ private inductive Eff where
   | recvTimeout (conn : Term) (sched : Term) (deadline : Term) (size : Term)  -- `Io.recvTimeoutRaw c sched d sz` → `Option (Option ByteArray)`
   | sleep (sched : Term) (deadline : Term)  -- `Io.sleepRaw sched d` → `Unit`
   | runVM (m : Term)            -- `VM.runAsync m` → the machine's result (spawn + await a sub-computation)
+  | awaitOp (push : Term) (op : Term)  -- `LeanIn.Async.awaitOp push op` → the pending computation's result
   | runMachine (fn : Term) (args : List Term)  -- `Foo.run a b …` → the callee's callback payload
   | runMachineResult (fn : Term) (args : List Term)  -- a result machine's `run` → its `Completion` payload
   | spawn (push : Term) (fn : Term) (args : List Term)  -- `Foo.spawn push a …` → the machine's completion cell
@@ -281,6 +283,9 @@ private meta partial def unparen (s : Syntax) : Syntax :=
 
 private meta def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
   match unparen e with
+  -- The one public awaiting form for a pending computation owned by another package. Its resume value is the
+  -- computation's own result type, which the classifier does not read; a field it binds needs an ascription.
+  | `(LeanIn.Async.awaitOp $push $op) => pure (.awaitOp ⟨push⟩ ⟨op⟩)
   | `(LeanIn.Runtime.Io.recvStallRaw $c $d $z) => pure (.stallRead ⟨c⟩ ⟨d⟩ ⟨z⟩)
   | `(LeanIn.Runtime.Io.recvTimeoutRaw $c $s $d $z) => pure (.recvTimeout ⟨c⟩ ⟨s⟩ ⟨d⟩ ⟨z⟩)
   | `(LeanIn.Runtime.Io.sleepRaw $s $d) => pure (.sleep ⟨s⟩ ⟨d⟩)
@@ -506,7 +511,7 @@ private meta def resultBind (eff : Eff) : Bind :=
   | .recvTimeout .. => .recvTimeoutRes
   | .stallRead .. => .recvTimeoutRes
   | .sendAll .. | .send .. => .sendRes
-  | .runMachine .. | .runMachineResult .. => .pureB
+  | .runMachine .. | .runMachineResult .. | .awaitOp .. => .pureB
   | _ => .pureB
 
 /-- The suspension for one effect, with continuation `cont`. A source ascription (`let x : T := await …`)
@@ -563,6 +568,12 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     let bv := bnd.getD `v
     let k ← annot bv
     `(LeanIn.Runtime.VM.runAsync $m $k)
+  | .awaitOp push op =>
+    -- No cell and no carrier hop of the generator's own: `awaitOp` starts the computation as one step and
+    -- resumes this machine's continuation with its result.
+    let bv := bnd.getD `v
+    let k ← annot bv
+    `(LeanIn.Async.awaitOp $push $op $k)
   | .runMachine fn args =>
     let bv := bnd.getD `v
     let argTs := args.toArray
