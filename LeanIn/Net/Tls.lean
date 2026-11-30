@@ -546,8 +546,10 @@ terminal outcome rather than reporting a success it has not reached.
 
 The alert write itself is bounded at 1000 ms. It is a ~30-byte record, so parking it requires the socket's send
 buffer to be full to within that record's size at the moment of the close; a public caller cannot stage that
-deterministically, and the branch is a defensive bound rather than a path the socket contracts exercise. A timed
-alert is followed by the same socket close and quiet check, so the connection is still torn down. -/
+deterministically, and the branch is a defensive bound rather than a path the socket contracts exercise. The test
+that would exercise it is a controlled write injected at the stream's alert path — an interface change the settled
+shapes do not carry, so it is deliberately absent. A timed alert is followed by the same socket close and quiet
+check, so the connection is still torn down. -/
 def close (t : Stream) : Task.EAsync NetError Unit := do
   let i := t.impl
   match (← liftIO (beginClose i) : Option CloseState) with

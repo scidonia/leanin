@@ -214,5 +214,7 @@ S2/S3's target-wire check is a defense-in-depth cross-check, not an independentl
 fallback it rules out is also blocked by the claim contract (C1), and a cut that leaves C1 intact cannot make the
 wire check fail. The refusal outcomes themselves carry their reds from the same copy's verification cut. The
 close's bounded alert write has no scenario for the same kind of reason: a ~30-byte record parks only when the
-send buffer is full to within its size, which a public caller cannot stage deterministically; it is recorded as a
-defensive bound, and the close's quiescence bound is what the scenarios could exercise.
+send buffer is full to within its size, which a public caller cannot stage deterministically. It is recorded as a
+defensive bound; the only test that would exercise it is a controlled write injected at the stream's alert path,
+which needs an interface change and is deliberately absent. The close's quiescence bound is what the scenarios
+could exercise.
