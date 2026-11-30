@@ -154,6 +154,14 @@ lean_exe wsClient where
 lean_exe wsCheck where
   root := `LeanIn.Exe.WsCheck
 
+/-- The `ws://` and `wss://` binary-echo example under `examples/ws-echo/`. Its source is outside the library's
+directories, so the executable names its own source directory. Like every socket executable it links the shim,
+and the `wss` half also links the OpenSSL bridge. -/
+lean_exe wsEcho where
+  root := `WsEcho
+  srcDir := "examples/ws-echo"
+  moreLinkArgs := netuvLinkArgs ++ tlsLinkArgs
+
 lean_exe dispatchBench where
   root := `LeanIn.Exe.DispatchBench
   moreLinkArgs := netuvLinkArgs
