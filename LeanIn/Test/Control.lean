@@ -5515,6 +5515,7 @@ def transportSlotContract : IO UInt32 := do
     let stop ← monadLift neverStop
     let h ← LeanIn.Task.Async.spawn
       ((LeanIn.Net.ReadSlot.recv? slot hooks clock stop none))
+    Runtime.sleep clock 1
     let _ ← (LeanIn.Net.ReadSlot.publish slot (.ok (some "abc".toUTF8)))
     let r ← LeanIn.Task.Async.await h
     return match r with
@@ -5527,6 +5528,7 @@ def transportSlotContract : IO UInt32 := do
     let stop : LeanIn.Task.Task Unit := ⟨cell, token⟩
     let h ← LeanIn.Task.Async.spawn
       ((LeanIn.Net.ReadSlot.recv? slot hooks clock stop none))
+    Runtime.sleep clock 1
     let push ← LeanIn.Task.Async.push
     monadLift (LeanIn.Task.Join.resolveFirst cell push ())
     let r1 ← LeanIn.Task.Async.await h
