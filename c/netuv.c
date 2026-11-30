@@ -615,7 +615,7 @@ LEAN_EXPORT lean_object *np_uv_connect6(lean_object *addr, uint32_t port, uint32
    carries the family and the raw address bytes so Lean can rebuild a `Std.Net.SocketAddress` without a second
    allocation in C. Lean owns the slot from the EV_RESOLVE event until it calls `np_uv_resolved`. */
 #define MAX_RESOLVE 64
-#define MAX_RESOLVE_ADDR 16
+#define MAX_RESOLVE_ADDR 32
 typedef struct {
   uint32_t token;
   int used;
@@ -649,7 +649,8 @@ static void on_resolve(uv_getaddrinfo_t *req, int status, struct addrinfo *res) 
       push_ev(EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)UV_ENOMEM);
     } else {
       slot->used = 1; slot->token = token; slot->count = 0;
-      for (struct addrinfo *ai = res; ai != NULL && slot->count < MAX_RESOLVE_ADDR; ai = ai->ai_next) {
+      struct addrinfo *ai = res;
+      for (; ai != NULL && slot->count < MAX_RESOLVE_ADDR; ai = ai->ai_next) {
         unsigned char *p = slot->addr[slot->count];
         if (ai->ai_family == AF_INET) {
           p[0] = 4;
@@ -664,6 +665,10 @@ static void on_resolve(uv_getaddrinfo_t *req, int status, struct addrinfo *res) 
       if (slot->count == 0) {
         slot->used = 0;
         push_ev(EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)UV_ENOENT);
+      } else if (ai != NULL) {
+        /* More records than the slot holds: report the refusal rather than quietly trying a prefix. */
+        slot->used = 0;
+        push_ev(EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)UV_ENOBUFS);
       } else {
         push_ev(EV_RESOLVE, token, slot->count);
       }

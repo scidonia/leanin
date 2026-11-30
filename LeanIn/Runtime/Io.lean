@@ -161,6 +161,9 @@ inductive Result where
   | connectFailure (status : Int)
   /-- A name resolution completed. The addresses carry port `0`; `resolveHost` supplies the caller's port. -/
   | resolved (addrs : Array Std.Net.SocketAddress)
+  /-- A name resolution failed at the resolver layer; the status is libuv's, so the caller classifies the
+  cause rather than parsing a message. -/
+  | resolveFailure (status : Int)
   /-- The stall bound expired before the read completed. Delivered by the driver's sweep as *data*, so the
   stall slot need not publish the read's continuation into a global table. -/
   | timedOut
@@ -504,8 +507,7 @@ private def resolveFailed (loop : Std.Mutex Table) (status token : UInt32) : IO 
     set t'
     return found
   if let some p := taken? then
-    let e ← libuvError "a name resolution failed" (signed status)
-    Task.Join.resolveFirst p.cell p.push (.error e)
+    Task.Join.resolveFirst p.cell p.push (.ok (.resolveFailure (signed status)))
 
 /-- **An outbound connect succeeded.** The slot is published under the token the carrier registered, so two
 connects completing out of order cannot swap their results. -/
@@ -953,8 +955,10 @@ local loop. `failed` carries libuv's name and status, which a caller can report 
 inductive ConnectFailure where
   /-- The shim's connect timer expired. -/
   | timedOut
-  /-- The connect failed or the submission did; the message is libuv's description. -/
+  /-- The connect failed at libuv; the message is its name and status. -/
   | failed (message : String)
+  /-- The local loop could not accept or complete the connect. -/
+  | local (message : String)
 
 private def liftIOFail {α : Type} (act : IO α) : Task.EAsync ConnectFailure α :=
   Task.EAsync.ofAsync (Task.Async.ofIO act)
@@ -978,34 +982,78 @@ def connectChecked (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) 
       if name == "ETIMEDOUT" then throw .timedOut
       else throw (.failed s!"{name} ({st})")
 
+/-- **Why a name resolution did not produce addresses.** `failed` is the resolver's own refusal (libuv status);
+`local` is this runtime's loop, submission or registration failing, which a caller reports on its I/O channel. -/
+inductive ResolveFailure where
+  /-- The resolver failed; the message is libuv's name and status. -/
+  | failed (message : String)
+  /-- The local loop could not accept or complete the resolution. -/
+  | local (message : String)
+
+private def liftIOResolve {α : Type} (act : IO α) : Task.EAsync ResolveFailure α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+private def captureResolve {α : Type} (a : Task.EAsync IO.Error α) :
+    Task.EAsync ResolveFailure (Except IO.Error α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v => .ok (.ok v)
+    | .error e => .ok (.error e)) ctx') ctx⟩
+
 /-- **Resolve `host` to its A and AAAA addresses** (`AF_UNSPEC`, stream sockets), in the resolver's order. The
 resolution runs on the loop, through libuv's threadpool, so no carrier blocks on `getaddrinfo`; the returned
-addresses carry `port` and are ready for `connectChecked`. An empty array means the resolver returned no
-address of either family. -/
-def resolveHost (host : String) (port : UInt16) :
-    Task.EAsync IO.Error (Array Std.Net.SocketAddress) :=
-  ⟨fun k ctx => do
-    let table ← clientLoop
-    let token ← connectNext.modifyGet fun n => (n, n + 1)
-    if token == 0 then
-      k (.error (.userError "Io.resolveHost: the resolve-token space is exhausted")) ctx
-      return
-    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    match ← register table token .resolve cell ctx.resumeShared with
-    | .error e => k (.error e) ctx
-    | .ok () =>
-      if (← npUvResolve host token) == 0 then
-        withdraw table token .resolve
-        k (.error (.userError "Io.resolveHost: the loop refused a resolve submission")) ctx
+addresses carry `port`. A resolver refusal is `.failed`; a loop or submission refusal is `.local`. -/
+def resolveChecked (host : String) (port : UInt16) :
+    Task.EAsync ResolveFailure (Array Std.Net.SocketAddress) := do
+  let table ← liftIOResolve clientLoop
+  let token ← liftIOResolve (connectNext.modifyGet fun n => (n, n + 1))
+  if token == 0 then
+    throw (.local "Io.resolveHost: the resolve-token space is exhausted")
+  let cell ← liftIOResolve (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+  let push ← Task.EAsync.ofAsync Task.Async.resumeShared
+  match ← liftIOResolve (register table token .resolve cell push) with
+  | .error e => throw (.local (toString e))
+  | .ok () =>
+      if (← liftIOResolve (npUvResolve host token)) == 0 then
+        liftIOResolve (withdraw table token .resolve)
+        throw (.local "Io.resolveHost: the loop refused a resolve submission")
       else
-        (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
-          (fun r ctx' => k (match r with
-            | .ok (.resolved addrs) =>
-                .ok (addrs.map fun a => match a with
-                  | .v4 v => .v4 { v with port := port }
-                  | .v6 v => .v6 { v with port := port })
-            | .ok _        => .error (.userError "Io.resolveHost: the loop delivered a mismatched completion")
-            | .error e     => .error e) ctx') ctx⟩
+        let handle : Task.Task (Except IO.Error Result) :=
+          ⟨cell, ← liftIOResolve Task.Cancel.new⟩
+        match ← captureResolve (Task.Async.await handle) with
+        | .error e => throw (.local (toString e))
+        | .ok (.resolved addrs) =>
+            return addrs.map fun a => match a with
+              | .v4 v => .v4 { v with port := port }
+              | .v6 v => .v6 { v with port := port }
+        | .ok (.resolveFailure st) =>
+            let name ← liftIOResolve (npUvErrName st.natAbs.toUInt32)
+            throw (.failed s!"{name} ({st})")
+        | .ok _ => throw (.local "Io.resolveHost: the loop delivered a mismatched completion")
+
+private def captureResolveResult {α : Type} (a : Task.EAsync ResolveFailure α) :
+    Task.EAsync IO.Error (Except ResolveFailure α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+/-- **Resolve with the established `IO.Error` surface.** The resolver's refusal and the local failure both become
+a descriptive error; a caller that needs the distinction uses `resolveChecked`. -/
+def resolveHost (host : String) (port : UInt16) :
+    Task.EAsync IO.Error (Array Std.Net.SocketAddress) := do
+  match ← captureResolveResult (resolveChecked host port) with
+  | .ok addrs => return addrs
+  | .error (.failed m) => throw (.userError m)
+  | .error (.local m) => throw (.userError m)
+
+/-- **Fail a parked read on a connection**, for a teardown whose native close could not be submitted: the shim's
+close callback is what would otherwise wake the read, and a refused close leaves it parked. The read is taken
+from the parked table and resolved with a loud closed error; the reader that owned it then retires. -/
+def abortRead (c : Conn) : IO Unit := do
+  let taken? ← c.loop.atomically do
+    let (found, t') := (← get).takeWhere (fun p => p.op == .read && p.conn == c.id)
+    set t'
+    return found
+  if let some p := taken? then
+    Task.Join.resolveFirst p.cell p.push
+      (.error (.userError "Io: the connection was closed while a read was parked"))
 
 /-- The address this listener is bound to — the one libuv reported at bind time, so an ephemeral port is the one
 the OS chose rather than the zero that asked for it. -/

@@ -317,7 +317,8 @@ private def mapConnect {α : Type} (a : Task.EAsync Runtime.Io.ConnectFailure α
   ⟨fun k ctx => a.step (fun r ctx' => k (match r with
     | .ok v                => .ok v
     | .error .timedOut     => .error .deadline
-    | .error (.failed msg) => .error (.connect msg)) ctx') ctx⟩
+    | .error (.failed msg) => .error (.connect msg)
+    | .error (.local msg)  => .error (.io msg)) ctx') ctx⟩
 
 /-- Map a resolution failure onto `.dns`, keeping the resolver's description. -/
 private def mapDNS {α : Type} (a : Task.EAsync IO.Error α) : Task.EAsync LeanIn.Net.Error α :=
@@ -338,16 +339,32 @@ def connectAddr (addr : Std.Net.SocketAddress)
     Task.EAsync LeanIn.Net.Error Client :=
   connectOne addr (timeoutMs timeout)
 
-/-- **Connect by host and port**: resolve A and AAAA records, then try each address under one total connect
-deadline. A resolution failure is `.dns`; an expired budget, or an attempt whose own timer expired, is
-`.deadline`; a refusal on one address moves to the next, and the last connect failure is reported if none
-succeeds. -/
+/-- **Connect by host and port**: resolve A and AAAA records under the same total deadline, then try each
+address with the remaining budget. A resolution refusal is `.dns`, a local resolution/loop failure is `.io`, an
+expired budget or attempt is `.deadline`, a refusal on one address moves to the next, and the last connect
+failure is reported if none succeeds. -/
 def connectHost (host : String) (port : UInt16)
     (timeout : Std.Time.Millisecond.Offset := 10000) :
     Task.EAsync LeanIn.Net.Error Client := do
-  let total := (timeoutMs timeout).toNat * 1000000
+  let requested := timeoutMs timeout
+  let total := requested.toNat * 1000000
   let start ← liftIO IO.monoNanosNow
-  let addrs ← mapDNS (Runtime.Io.resolveHost host port)
+  let hooks ← liftIO Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let resolution ← Task.EAsync.ofAsync (Task.Async.spawn (Runtime.Io.resolveChecked host port))
+  let timeoutValue : Except Runtime.Io.ResolveFailure (Array Std.Net.SocketAddress) :=
+    .error (.failed "the connect deadline expired during resolution")
+  let timeoutTask : Task.Async (Except Runtime.Io.ResolveFailure (Array Std.Net.SocketAddress)) := do
+    let _ ← clock.sleep (Std.Time.Millisecond.Offset.ofNat requested.toNat)
+    pure timeoutValue
+  let limit ← Task.EAsync.ofAsync (Task.Async.spawn timeoutTask)
+  let (winner, value) ← Task.EAsync.ofAsync (Runtime.race hooks timeoutValue resolution [limit])
+  let addrs : Array Std.Net.SocketAddress ←
+    if winner != 0 then throw .deadline
+    else match value with
+      | .ok a                => pure a
+      | .error (.failed m)   => throw (.dns m)
+      | .error (.local m)    => throw (.io m)
   if addrs.isEmpty then throw (.dns s!"no A or AAAA records for {host}")
   let mut last : Option LeanIn.Net.Error := none
   for addr in addrs.toList do
@@ -362,22 +379,29 @@ def connectHost (host : String) (port : UInt16)
     | .error e         => last := some e
   throw (last.getD (.connect s!"no address of {host} connected"))
 
+/-- The read on the transport channel: admission failures are `.busy`/`.closed`, the slot's outcome is data, an
+end of stream is `none`, and a deadline or read failure keeps its typed cause. -/
+private def recvChecked (c : Client) (maxBytes : UInt64)
+    (idleTimeout : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option ByteArray) := do
+  unless (← liftIO (acquire c true)) do
+    let s ← liftIO (readState c)
+    if s.closed then throw .closed else throw .busy
+  liftIO (startRead c maxBytes)
+  let stop ← liftIO neverStop
+  let r ← captureError (consume c c.hooks c.clock stop idleTimeout)
+  liftIO (release c true)
+  match r with
+  | .ok (some bytes) => return bytes
+  | .ok none         => throw (.io "Tcp.Client: the receive stopped")
+  | .error e         => throw e
+
 /-- **Receive up to `maxBytes`**, or `none` at end of stream. The ordinary read has no caller stop; its idle
 deadline is the slot's deadline watcher, so an expiry consumes nothing and a later read still receives the bytes.
 A second concurrent receive is an error rather than a second reader racing the first. -/
 def recv (c : Client) (maxBytes : UInt64 := 65536)
-    (idleTimeout : Option Std.Time.Millisecond.Offset := none) : Task.EAsync IO.Error (Option ByteArray) := do
-  unless (← monadLift (acquire c true)) do
-    let s ← monadLift (readState c)
-    if s.closed then throw closedError else throw (busy "a receive")
-  monadLift (startRead c maxBytes)
-  let stop ← monadLift neverStop
-  let r ← capture (mapErrorToIO (consume c c.hooks c.clock stop idleTimeout))
-  monadLift (release c true)
-  match r with
-  | .ok (some bytes) => return bytes
-  | .ok none         => throw (IO.userError "Tcp.Client: the receive stopped")
-  | .error e         => throw e
+    (idleTimeout : Option Std.Time.Millisecond.Offset := none) : Task.EAsync IO.Error (Option ByteArray) :=
+  mapErrorToIO (recvChecked c maxBytes idleTimeout)
 
 /-- **The cancelable read.** It admits one reader, asks the reader task for one read if none is buffered or in
 flight, and delegates the wait to `ReadSlot.recv?`. A stop winner reports `.ok none`; a deadline winner
@@ -409,6 +433,21 @@ def send (c : Client) (bytes : ByteArray) : Task.EAsync IO.Error Unit := do
       throw e)
   monadLift (release c false)
 
+/-- The write on the transport channel: admission failures are `.busy`/`.closed`, and a write failure is `.io`. -/
+private def sendAllChecked (c : Client) (chunks : Array ByteArray) :
+    Task.EAsync LeanIn.Net.Error Unit := do
+  unless (← liftIO (acquire c false)) do
+    let s ← liftIO (readState c)
+    if s.closed then throw .closed
+    else if s.shutting then throw (.io "Tcp.Client: the write side is shut down")
+    else throw .busy
+  match ← captureIO (Runtime.Io.sendAll c.conn chunks) with
+  | .ok () =>
+      liftIO (release c false)
+  | .error e =>
+      liftIO (release c false)
+      throw (.ofIO e)
+
 /-- Send several buffers as one write. -/
 def sendAll (c : Client) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit := do
   unless (← monadLift (acquire c false)) do
@@ -437,6 +476,9 @@ def close (c : Client) : Task.EAsync IO.Error Unit := do
   | none              => pure ()
   monadLift (ReadSlot.close c.slot)
   let closed ← capture (Runtime.Io.closeWait c.conn)
+  match closed with
+  | .error _ => monadLift (Runtime.Io.abortRead c.conn)
+  | .ok ()   => pure ()
   let reader ← Task.EAsync.ofAsync (Task.Async.ofIO (c.reader.get))
   match reader with
   | some h =>
@@ -476,8 +518,8 @@ def claim (c : Client) : Task.EAsync LeanIn.Net.Error LeanIn.Runtime.Conn := do
 /-- **The `Transport` dictionary for a TCP client.** A failed carrier operation maps through
 `LeanIn.Net.Error.ofIO`; `recv?` is the slot-backed cancelable read and `close` is the idempotent teardown. -/
 def transport : Transport Client where
-  recv := fun c size => mapIO (recv c size)
-  sendAll := fun c chunks => mapIO (sendAll c chunks)
+  recv := fun c size => recvChecked c size none
+  sendAll := fun c chunks => sendAllChecked c chunks
   recv? := fun hooks clock c stop deadline => recv? c hooks clock stop deadline
   close := fun c => mapIO (close c)
 
