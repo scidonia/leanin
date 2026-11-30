@@ -40,6 +40,14 @@ paths cannot be loaded, a readable `caFile` is the sole anchor and setup fails w
 Making the *compiled* default additive with a set environment variable would require clearing the process
 environment around the loader, which this bridge does not do and the oracle does not do.
 
+**What is contracted and what is not.** The contracted trust sources are `caFile`, `SSL_CERT_FILE`,
+`SSL_CERT_DIR`, and the TLS 1.2 minimum (`tests/tls-client-contract.md` S1–S3, S10–S12). The one source
+implemented but not contracted is the **compiled default store** the same loader uses when neither variable is
+set: OpenSSL's `OPENSSLDIR` file and directory, `$OPENSSLDIR/cert.pem` and `$OPENSSLDIR/certs` — on this dev
+shell the OpenSSL build's `/nix/store/cxd8d2vg70c3pa31v2473hphaa1v0j44-openssl-3.5.8/etc/ssl`, as `openssl version -d` reports. Exercising it needs a certificate placed in that
+store (the host or nix CA bundle); no offline fixture can install one reproducibly, and this bridge does not
+mutate the host store. A certificate in the bundle would cover it.
+
 **Ownership.** The caller claims the `Tcp.Client` through `Tls.start`; the stream owns the underlying
 `Runtime.Conn` and the read side from then on. One **pump** task reads ciphertext, feeds it to the session under
 the state lock, and publishes decrypted plaintext into one `ReadSlot`; a caller's `recv?` races only the slot's

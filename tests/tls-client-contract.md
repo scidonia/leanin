@@ -266,10 +266,13 @@ The checks observe the public executable's stdout and exit status, and the fixtu
 socket. They do not observe OpenSSL internals, the private TLS state, or the kernel's socket buffers; the
 write-busy phase relies on 16 MiB exceeding the loopback socket buffer, which holds with default Linux settings,
 and on the writer having submitted before the probe runs (both are in one step on one carrier).
-S1–S3 exercise `caFile`; S10 exercises the TLS 1.2 minimum against a 1.1-only peer with a 1.2 control;
-S11 and S12 exercise `SSL_CERT_FILE` and `SSL_CERT_DIR` with no `caFile`. The compiled platform default store
-itself is not exercised: that needs a certificate installed in the host store or a public CA, and neither is
-available or allowed here. A host name is verified only when the
+The contracted trust sources are deliberately narrowed to the ones a fixture can establish offline: `caFile`
+(S1–S3), `SSL_CERT_FILE` (S11), `SSL_CERT_DIR` (S12), and the TLS 1.2 minimum (S10). The one source implemented
+but uncontracted is the **compiled default store** the same loader uses when neither variable is set: OpenSSL's
+`OPENSSLDIR` file and directory, `$OPENSSLDIR/cert.pem` and `$OPENSSLDIR/certs` — on this dev shell the OpenSSL
+build's `/nix/store/cxd8d2vg70c3pa31v2473hphaa1v0j44-openssl-3.5.8/etc/ssl`, as `openssl version -d` reports. A certificate in that store (the host or nix CA bundle) would
+exercise it; installing one is a host mutation that would not reproduce on another machine or in CI, so this
+contract does not stage it and claims no coverage of it. A host name is verified only when the
 caller supplies one to `Tls.start`; `Tls.connect host port` does not exist yet because it depends on the TCP
 client's host resolution (N2), so every scenario connects with `Tcp.connect` first. No check reaches a public CA,
 another host, or a network outside loopback.
