@@ -100,7 +100,7 @@ tree. This table is the instrument for deciding what can start next.
 | gate | status | evidence |
 |---|---|---|
 | G0 | open | — |
-| G1 | open | — |
+| G1 | met | #22 (`856303a`); `tests/read-deadline-contract.sh T7` passes |
 | G2 | open | — |
 | G3 | open | — |
 | G4 | open | — |
