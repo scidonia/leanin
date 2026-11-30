@@ -717,8 +717,17 @@ static void apply_submit(submit_t *s) {
       /* A connection whose write side has already been shut down is drained before it is closed, so the peer
          reads a clean end of stream; one that never got that far is closed here and now. An already-closing
          handle gets its acknowledgement here, because its close callback has already been or will be owned by
-         the first request. */
+         the first request.
+
+         A parked read is woken before the handle closes: libuv's `uv__stream_close` stops reading without
+         invoking the read callback, so without this event a close would leave the read's owner parked forever.
+         The event carries ECANCELED because a close is terminal for the read, and the queued data (if any) is
+         dropped with the socket. */
       if (c->used && !uv_is_closing((uv_handle_t *)&c->handle)) {
+        if (c->pending) {
+          c->pending = 0; c->want = 0;
+          push_ev(EV_READ, c->id, (uint64_t)(int64_t)UV_ECANCELED);
+        }
         if (c->shutting) { c->want = 0; uv_read_start((uv_stream_t *)&c->handle, alloc_cb, on_drain); }
         else uv_close((uv_handle_t *)&c->handle, on_close);
       } else if (c->used) {
