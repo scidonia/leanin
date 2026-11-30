@@ -132,9 +132,8 @@ The decision, recorded before the implementation:
   parameter is what lets the same machine run under any executor and keeps the effect non-blocking.
 
 Cancellation is not part of this form: the operation's own stop handle (the `Task.Task Unit` argument the
-transport operations take) is how a caller cancels it, and cancelling the enclosing request is the service
-shell's job, which needs the closeable channel and outstanding-work wait from #20 (N3). This tree does not
-contain that shell.
+transport operations take) is how a caller cancels it. Cancelling the enclosing request is the service shell's
+job (`LeanIn.Async.Service` below): it settles the entry and resolves the stop handle the handler was given.
 
 ### Authoring machines from another package
 
@@ -146,7 +145,9 @@ with the same `async def` form an in-tree module uses. It defines:
 - `outerHandler`, which awaits `echoHandler.run` — the generated runner of a machine declared in another module;
 - `spawnOuter`, which takes `echoHandler.spawn`'s `RawCell` and joins it;
 - `failingHandler` and `outerFailing`, whose uncaught `throw` arrives as `.error` on the public `EAsync` and on
-  the awaiting machine's failure channel.
+  the awaiting machine's failure channel;
+- `serviceEcho`, a handler adapted with `LeanIn.Async.Service.Handler.machine` and accepted, published and
+  drained through the service shell.
 
 The generated names are the public surface: `name.run` (the runner the classifier calls, taking a
 `LeanIn.Async.Completion` last), `name.spawn` (the push-taking spawner returning a `RawCell`), and the state
@@ -154,11 +155,45 @@ type `name.St` with its constructors. Their field layout is compiler-owned and m
 hand-written code depends only on the runner, the spawner, and the result type. A path that never reaches
 `return`, `throw`, or another terminal never resolves its completion.
 
-Run the check — it builds the external package from its own directory, then drives every machine on a
-`HarnessClock`; no live clock, no network:
+Run the check — it builds the external package from its own directory, then drives every machine, and one
+service, on a `HarnessClock`; no live clock, no network:
 
 ```bash
 nix develop -c bash tests/handler-package.sh
+```
+
+### A service shell over the closeable channel
+
+`LeanIn.Async.Service` (`LeanIn/Async/Service.lean`) is the shell between an accept loop and handlers.
+`Service.new` takes a handler, a publication (`Res → Task.EAsync ε Unit`), a fault sink, the executor's inject
+and the dispatch capacity. `accept` mints `Accepted (Request Req)` — the constructor is private, so a handler
+receives only a payload the shell accepted, together with the entry's stop handle — counts one outstanding unit
+in a `Task.Sync.WaitGroup`, hands the request to a `Task.Sync.Channel`, and starts one dispatcher (idempotently;
+`start` is public for a caller that wants the dispatcher's handle). The dispatcher spawns one handler
+computation per accepted request until the channel is closed and drained. The handoff does not park: a full
+dispatch queue reports `AcceptResult.full` and a draining service `AcceptResult.closed`, and both roll the unit
+back, so capacity is the caller's backpressure and no counted request is left unhanded.
+
+A handler result starts the publication computation as an `awaitOp`, and the unit is done only after that
+computation completes; a handler failure reaches the fault sink and done-counts without publishing an answer; a
+publication failure reaches the same sink and still done-counts. `drain` closes the accepted channel and waits
+on the wait group, so a request queued before the close is still handled, and an accepted handler and its
+publication are both waited for.
+
+`Handler.machine` adapts a compiled machine's generated `run` (the shell supplies the inject and the completion).
+`Handler.io` is the compatibility bridge: the action runs as one executor step, blocking the dispatcher's
+carrier until it returns, not interrupted by cancellation, and counted and waited for like a machine.
+
+`Entry.cancel` succeeds while the handler is running: it settles the unit immediately (so drain no longer waits
+for it), marks the entry cancelled, and resolves the stop handle, which is what a stop-aware operation returns
+on. A cancelled handler's later completion is dropped and publishes nothing; an entry whose answer is already
+being published returns `false` from `cancel`, because bytes already sent stand.
+
+The six acceptance behaviours, and the capacity refusal, run on a `HarnessClock` with scripted handles;
+`tests/handler-service-contract.md` states each scenario:
+
+```bash
+nix develop -c bash tests/handler-service-contract.sh HS1   # also HS2–HS7, or no argument for all
 ```
 
 ## Names and ascriptions
@@ -343,10 +378,10 @@ nix develop -c bash tests/async-diagnostics.sh
   `LeanIn.Async.awaitOp push op`, and another compiled machine through its generated `run`/`spawn`. Anything
   else is `async: unsupported effect`; a body needing a different dynamic effect can still await a
   `VM.runAsync` of the interpreted machine, at the cost of an interpreter step.
-- There is no service shell in this tree. Spawning one handler machine per accepted request, observing its
-  completion and response publication, supporting cancellation, and making drain wait for accepted handlers and
-  their publications depends on #20 (N3)'s closeable channel and outstanding-work wait, which are not both
-  present here; the six handler-service acceptance behaviours in #21 wait on that shell.
+- The service shell's cancellation is cooperative: it settles the entry and resolves the stop handle, but a
+  handler that never awaits or polls that handle keeps running uncounted, and drain does not wait for it. The
+  `IO` bridge blocks the dispatcher's carrier for the action's duration. Publication is the caller's effect; the
+  shell starts it and counts it, and does not retry it.
 - Machine calls take one continuation last; `select` is over two cells of one type (no heterogeneous race).
 - A declaration's public `name` is an `EAsync` value; compiled code calls its internal `name.run`, which the
   classifier fills with a `Completion`. `await (name …)` on the public value is not a classified effect.

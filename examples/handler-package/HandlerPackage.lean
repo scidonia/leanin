@@ -51,6 +51,11 @@ async def spawnOuter (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
   | .ok bytes => return bytes
   | .error e => throw e
 
+/-- An external service handler: awaits a harness-clock timer, then returns the payload with a suffix. -/
+async def serviceEcho (u : Unit) (clock : LeanIn.Runtime.Clock) (payload : ByteArray) : ByteArray := do
+  let _slept : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 5)
+  return payload ++ "!".toUTF8
+
 /-- An external machine that fails: the completion's failure channel carries the error. -/
 async def failingHandler (u : Unit) : ByteArray := do
   let unused := u

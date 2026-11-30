@@ -109,6 +109,10 @@ lean_exe asyncResult where
   root := `LeanIn.Exe.AsyncResult
   moreLinkArgs := netuvLinkArgs
 
+lean_exe handlerService where
+  root := `LeanIn.Exe.HandlerService
+  moreLinkArgs := netuvLinkArgs
+
 lean_exe h1bench where root := `LeanIn.Exe.H1Bench
 
 lean_exe streamEcho where

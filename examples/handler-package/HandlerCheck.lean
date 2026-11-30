@@ -4,6 +4,8 @@ import HandlerPackage
 import LeanIn
 import LeanIn.Async
 import LeanIn.Async.Op
+import LeanIn.Async.Service
+import LeanIn.Task.Sync
 
 open LeanIn
 
@@ -73,13 +75,36 @@ public def main : IO UInt32 := do
   let e5 ← Sched.Executor.new LeanIn.Task.Item 256 1
   let hc5 ← Runtime.HarnessClock.new
   let propagated ← Runtime.runVirtual hc5 e5 (outerFailing ())
+  -- The service shell with a handler declared in this package: accept, run, publish, drain.
+  let e6 ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc6 ← Runtime.HarnessClock.new
+  let clock6 := Runtime.HarnessClock.clock hc6
+  let published6 ← IO.mkRef ([] : List ByteArray)
+  let handler6 : LeanIn.Async.Service.Handler ByteArray ByteArray :=
+    LeanIn.Async.Service.Handler.machine (fun _push acc done =>
+      serviceEcho.run () clock6 acc.payload.payload done)
+  let svc ← (LeanIn.Async.Service.new handler6
+      (fun res => LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (published6.modify (· ++ [res]))))
+      (fun _f => pure ()) (Runtime.sharedPush e6) 4 :
+    IO (LeanIn.Async.Service.Service ByteArray ByteArray IO.Error))
+  let serviceProg : LeanIn.Task.EAsync IO.Error Unit := do
+    let acc ← LeanIn.Task.EAsync.ofAsync (LeanIn.Async.Service.accept svc "ext".toUTF8)
+    match acc with
+    | .full => throw (IO.userError "handler-package: the service accept was refused; the dispatch queue is full")
+    | .closed => throw (IO.userError "handler-package: the service accept was refused")
+    | .accepted _ => LeanIn.Task.EAsync.ofAsync (LeanIn.Async.Service.drain svc)
+  let serviceOutcome ← Runtime.runVirtual hc6 e6 serviceProg
+  let serviceLog ← published6.get
   Runtime.Io.stop
   let echoOk := matchesBytes echo "ping-pong".toUTF8
   let outerOk := matchesBytes outer "ping-pong!".toUTF8
   let spawnOk := matchesBytes spawned "ping-pong".toUTF8
   let failureOk := failed direct && failed propagated
-  IO.println s!"handler-package|echo={echoOk}|timerStopsAt={atInstant}|outer={outerOk}|spawn={spawnOk}|failure={failureOk}"
-  if echoOk && atInstant == 5 && outerOk && spawnOk && failureOk then
+  let serviceOk :=
+    (match serviceOutcome with | .ok () => true | .error _ => false) && serviceLog == ["ext!".toUTF8]
+  IO.println s!"handler-package|echo={echoOk}|timerStopsAt={atInstant}|outer={outerOk}|spawn={spawnOk}|\
+    failure={failureOk}|service={serviceOk}"
+  if echoOk && atInstant == 5 && outerOk && spawnOk && failureOk && serviceOk then
     IO.println "handler-package: external machines compiled and ran"
     return 0
   else

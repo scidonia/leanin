@@ -28,7 +28,7 @@ out="$(cd examples/handler-package && ./.lake/build/bin/handlerCheck)"
 rc=$?
 printf '%s\n' "$out"
 
-expected='handler-package|echo=true|timerStopsAt=5|outer=true|spawn=true|failure=true'
+expected='handler-package|echo=true|timerStopsAt=5|outer=true|spawn=true|failure=true|service=true'
 if ! printf '%s\n' "$out" | grep -qxF "$expected"; then
   echo "handler-package: the external check's record does not match the promised surface" >&2
   exit 1
