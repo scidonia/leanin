@@ -3,6 +3,7 @@ module
 public import LeanIn.Runtime.Basic
 public import LeanIn.Runtime.Io
 public import LeanIn.Task.Error
+public import LeanIn.Net.Error
 
 public section
 /-!
@@ -12,7 +13,9 @@ This is the client half of `Runtime.Io`: it uses the same shim, the same event q
 parking as the server-side `Conn`, and it imports neither `Std.Async` nor the HTTP server.
 
 One reader and one writer are admitted at a time. A copy of `Client` names the same lifecycle record, so the
-admission checks are shared across copies rather than copied with the structure.
+admission checks are shared across copies rather than copied with the structure. `claim` is the exclusive
+read-and-write handoff a later layer takes before it owns the socket itself; it is the only admission operation
+that reports on `LeanIn.Net.Error` rather than on `IO.Error`.
 -/
 
 namespace LeanIn.Net.Tcp
@@ -27,6 +30,8 @@ structure State where
   writing : Bool := false
   /-- `shutdown` has been requested. -/
   shutting : Bool := false
+  /-- `claim` has handed the socket to another owner. -/
+  claimed : Bool := false
   /-- `close` has been requested or completed. -/
   closed : Bool := false
 
@@ -46,6 +51,7 @@ private def acquire (c : Client) (reading : Bool) : IO Bool :=
   c.state.atomically do
     let s ← get
     if s.closed then return false
+    if s.claimed then return false
     if reading then
       if s.reading then return false
       set { s with reading := true }
@@ -76,10 +82,15 @@ without the `EAsync` monad's short-circuit hiding the failure. -/
 private def capture (a : Task.EAsync IO.Error α) : Task.EAsync IO.Error (Except IO.Error α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
+/-- An `IO` action in the transport's error channel. The task layer's own lift is for `EAsync IO.Error`, so the
+`LeanIn.Net.Error` channel spells the lift out here rather than gaining a second instance. -/
+private def liftIO {α : Type} (act : IO α) : Task.EAsync LeanIn.Net.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
 private def beginShutdown (c : Client) : IO Bool :=
   c.state.atomically do
     let s : State ← get
-    if s.closed || s.shutting then return false
+    if s.closed || s.shutting || s.claimed then return false
     set ({ s with shutting := true } : State)
     return true
 
@@ -89,6 +100,16 @@ private def markClosed (c : Client) : IO Bool :=
     if s.closed then return false
     set { s with closed := true, reading := false, writing := false }
     return true
+
+/-- The claim's one critical section: closed or shut down refuses with `.closed`, an active read, an active
+write, or an earlier claim refuses with `.busy`, and otherwise the claim bit is set and the socket handed out. -/
+private def beginClaim (c : Client) : IO (Except LeanIn.Net.Error LeanIn.Runtime.Conn) :=
+  c.state.atomically do
+    let s ← get
+    if s.closed || s.shutting then return .error .closed
+    if s.claimed || s.reading || s.writing then return .error .busy
+    set { s with claimed := true }
+    return .ok c.conn
 
 /-- **Connect** to a caller-resolved IPv4 address. A refused connect is an `IO.Error`; no `Client` is returned
 for a socket that never connected. -/
@@ -155,6 +176,18 @@ def shutdown (c : Client) : Task.EAsync IO.Error Unit := do
 native close. -/
 def close (c : Client) : Task.EAsync IO.Error Unit := do
   if ← monadLift (markClosed c) then Runtime.Io.closeWait c.conn
+
+/-- **Take exclusive read-and-write ownership of the socket.** The claim is atomic over the shared lifecycle
+record: a closed or shut-down client refuses with `.closed`, a client with an admitted read or write — or one
+already claimed — refuses with the typed `.busy`, and otherwise the claim bit is set and the underlying
+`Runtime.Conn` is returned, so a later layer can own both directions without the admission record escaping.
+
+After a claim, `recv`, `send`, `sendAll` and `shutdown` refuse further socket work, while `close` remains
+available and idempotent for teardown. An unclaimed client behaves exactly as before. -/
+def claim (c : Client) : Task.EAsync LeanIn.Net.Error LeanIn.Runtime.Conn := do
+  match ← liftIO (beginClaim c) with
+  | .ok conn  => return conn
+  | .error e  => throw e
 
 /-- **Acquire, run, and close on every path.** If cleanup fails, the cleanup failure is reported; the body's
 failure is retained only as a local diagnostic path and is not allowed to replace a failed close, matching the
