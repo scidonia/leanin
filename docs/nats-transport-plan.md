@@ -99,7 +99,7 @@ tree. This table is the instrument for deciding what can start next.
 
 | gate | status | evidence |
 |---|---|---|
-| G0 | open | — |
+| G0 | met | #23 (`ae433de`); `lake build`, `LeanIn.Test.TransportContract`, and `tests/transport-slot-contract.sh` pass on the merged tree |
 | G1 | met | #22 (`856303a`); `tests/read-deadline-contract.sh T7` passes |
 | G2 | open | — |
 | G3 | open | — |
