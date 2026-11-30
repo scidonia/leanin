@@ -147,11 +147,11 @@ tcpClient|close|readBefore=no|writeBefore=no|readAfter=yes|writeAfter=yes
 and exits within the fixture's watchdog. The before/after fields come from the same completion flags, so the
 absence of a completion before the close has the after-close completion as its affirmative control.
 
-A second run exercises the recovery branch. The client parks a read, yields once so the reader can register its
-native read — the assertion does not rest on that yield — then fills the shim's submission queue with connect
-submissions from one step (before the loop can apply them) and closes: the native close submission is refused,
-`close` aborts the still-parked read's registration, joins the reader, and returns the close failure. The client
-prints exactly
+A second run exercises the recovery branch. The client parks a read and waits for the reader's own
+registration acknowledgement (`Tcp.waitReaderStart`, which resolves only after the native read submission was
+accepted), then fills the shim's submission queue with connect submissions from one step (before the loop can
+apply them) and closes: the native close submission is refused, `close` aborts the still-parked read's
+registration, joins the reader, and returns the close failure. The client prints exactly
 
 ```
 tcpClient|close-failure|closeError=io|readerJoined=yes|abortedRead=yes

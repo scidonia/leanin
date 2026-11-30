@@ -1109,8 +1109,11 @@ def tryAccept (l : Listener) : IO (Option Conn) :=
     | []          => return none
 
 /-- **Receive up to `size` bytes**, `none` at end of stream. The read is submitted and the operation parks; the
-loop thread's own `uv_read_stop` after each read is what makes this one read per call rather than a stream. -/
-def recv (c : Conn) (size : UInt64) : Task.EAsync IO.Error (Option ByteArray) :=
+loop thread's own `uv_read_stop` after each read is what makes this one read per call rather than a stream.
+`recvCore` is the shared body; `onRegistered` runs on the submitting step once the read is registered and its
+native submission was accepted, before the operation parks. -/
+private def recvCore (c : Conn) (size : UInt64) (onRegistered : IO Unit) :
+    Task.EAsync IO.Error (Option ByteArray) :=
   ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     let push := ctx.resumeShared
@@ -1121,11 +1124,22 @@ def recv (c : Conn) (size : UInt64) : Task.EAsync IO.Error (Option ByteArray) :=
         withdraw c.loop c.id .read
         k (.error (.userError "Io.Conn.recv: the loop refused a read submission")) ctx
       else
+        onRegistered
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
           (fun r ctx' => k (match r with
             | .ok (.read d) => .ok d
             | .ok _         => .error (.userError "Io.Conn.recv: the loop delivered a mismatched completion")
             | .error e      => .error e) ctx') ctx⟩
+
+def recv (c : Conn) (size : UInt64) : Task.EAsync IO.Error (Option ByteArray) :=
+  recvCore c size (pure ())
+
+/-- **Receive, with a registration acknowledgement.** `onRegistered` runs after the read's partition entry exists
+and its native submission was accepted, and before the read parks. A reader that must know its native read is in
+place — a teardown that may have to abort it — waits on this instead of on a delay. -/
+def recvOnRegistered (c : Conn) (size : UInt64) (onRegistered : IO Unit) :
+    Task.EAsync IO.Error (Option ByteArray) :=
+  recvCore c size onRegistered
 
 /-- **A submission the loop refused owns its own cleanup.** This path never reaches `readDone`/`opDone` — no
 completion will arrive — so the primitive closes the connection here, and a shim that refuses the close too is

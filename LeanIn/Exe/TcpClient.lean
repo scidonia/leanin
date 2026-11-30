@@ -160,9 +160,9 @@ private def runCloseSaturated (port : UInt16) : IO UInt32 :=
     let h ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
       (signalBefore readSignal (LeanIn.Net.Tcp.recv? c hooks clock stop none)))
     awaitSignal readSignal
-    -- Let the reader task take its demand and register the native read before the queue is filled; the
-    -- assertion below observes that the abort actually took that registration.
-    LeanIn.Task.EAsync.ofAsync (clock.sleep (Std.Time.Millisecond.Offset.ofNat 5))
+    -- The reader acknowledges once its native read is registered; the fill then makes the close submission
+    -- fail while that registration is still parked.
+    LeanIn.Net.Tcp.waitReaderStart c
     let mut filled := false
     for _ in [:9000] do
       if !filled then

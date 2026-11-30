@@ -71,6 +71,10 @@ structure State where
   readerStop : Bool := false
   /-- The last close's recovery aborted a still-parked native read. Diagnostic, not carrier surface. -/
   abortedRead : Bool := false
+  /-- The reader has registered a native read at least once. Diagnostic. -/
+  readerStarted : Bool := false
+  /-- Diagnostic waiters for the reader's first registration. -/
+  startWaiters : List (Task.Join Unit × (Task.Item → BaseIO Unit)) := []
 
 /-- A connected TCP socket. The constructor is private; only `connect` creates one. -/
 structure Client where
@@ -189,6 +193,33 @@ private def neverStop : IO (Task.Task Unit) := do
   let token ← Task.Cancel.new
   return ⟨cell, token⟩
 
+/-- The reader's registration acknowledgement: set the started bit and resolve every diagnostic waiter outside
+the state lock. -/
+private def noteReaderStarted (c : Client) : IO Unit := do
+  let ws ← c.state.atomically do
+    let s ← get
+    set { s with readerStarted := true, startWaiters := [] }
+    return s.startWaiters
+  for (cell, push) in ws do Task.Join.resolveFirst cell push ()
+
+/-- **Wait until the reader has registered a native read.** Diagnostic in the same sense as
+`ReadSlot.readyCount`: a teardown scenario uses it to know the read is in place before it makes a native close
+fail. Not carrier surface. -/
+def waitReaderStart (c : Client) : Task.EAsync LeanIn.Net.Error Unit := do
+  let cell ← liftIO (Task.Join.new : IO (Task.Join Unit))
+  let token ← liftIO Task.Cancel.new
+  let immediate ← Task.EAsync.ofAsync (withCtx fun ctx =>
+    c.state.atomically do
+      let s ← get
+      if s.readerStarted then return true
+      else
+        set { s with startWaiters := (cell, ctx.resumeShared) :: s.startWaiters }
+        return false)
+  if immediate then return ()
+  let _ ← Task.EAsync.ofAsync
+    (Task.Async.await (show Task.Task Unit from ⟨cell, token⟩))
+  pure ()
+
 /-- Ask the reader for one read of at most `size` bytes, unless one is already outstanding or its outcome is
 already buffered. The reader is woken through the route it registered with, because this runs in the caller's
 step and the reader belongs to its own. -/
@@ -233,7 +264,7 @@ left to publish into. -/
 private partial def readerLoop (c : Client) : Task.EAsync LeanIn.Net.Error Unit := do
   waitGate c
   let size : UInt64 ← liftIO (c.state.atomically do return (← get).pendingSize)
-  let r ← captureIO (Runtime.Io.recv c.conn size)
+  let r ← captureIO (Runtime.Io.recvOnRegistered c.conn size (noteReaderStarted c))
   let outcome : Except LeanIn.Net.Error (Option ByteArray) :=
     match r with
     | .ok v    => .ok v
