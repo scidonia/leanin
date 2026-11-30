@@ -133,6 +133,7 @@ New scenarios join the existing files where one exists, keeping the IDs already 
 | S1–S9 | new `tests/tls-client-contract.*` | `TLS1–TLS9`; S9 is the plaintext-tail refusal (`TLS5`), which the requirements' list omits |
 | W1–W8 | `tests/websocket-client-contract.*` | W1–W7 plus W8, typed TLS errors through `wss` (`WSS4`) |
 | R1–R3 | new `tests/service-runtime-contract.*` | the consumer's service drain/concurrency/failure contracts |
+| C1 | new `tests/tcp-claim-contract.*` | `Tcp.Client.claim`'s busy, closed, refused-after-claim and idempotent-close branches; owed when N4's `Tls.start` first takes the handoff |
 
 Every scenario keeps the repository's rules: a named actor, an external boundary, a public executable, no
 external network, and an absence assertion with an affirmative control in the same run. Deadline scenarios

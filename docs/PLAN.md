@@ -8,6 +8,7 @@ algorithms taken from Tokio, and machine-checked proofs for the properties that 
 | [`docs/decisions.md`](docs/decisions.md) | **D0–D7 settled, O1–O3 open.** Read this first |
 | [`docs/primitive-theory.md`](docs/primitive-theory.md) | What the externs guarantee: axioms, discharge, control tests |
 | [`docs/interface.md`](docs/interface.md) | The fixed interface: one spec, two implementations |
+| [`docs/nats-transport-plan.md`](nats-transport-plan.md) | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next |
 | [`docs/lean-scheduler.md`](docs/lean-scheduler.md) | What scheduler Lean actually uses today, from the C++ runtime |
 | [`docs/tokio-map.md`](docs/tokio-map.md) | What we take from Tokio, component by component |
 | [`docs/proof-strategy.md`](docs/proof-strategy.md) | Property ladder, TCB, the hard parts |
