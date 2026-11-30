@@ -410,7 +410,15 @@ private def claim (l : Listener) (cell : Task.Join (Except IO.Error Result))
       return .ok none
 
 /-- **A read completed.** The bytes are taken here, on the loop thread, so they are still this connection's; a
-failed read closes the connection, because a socket that reported one is not coming back and its slot must. -/
+failed read closes the connection, because a socket that reported one is not coming back and its slot must.
+
+A completion can arrive with no consumer: a stall sweep or a withdraw takes the read's registration while the
+shim keeps the read armed, so the bytes it was parked on still turn up here. Taking them then would consume
+their only copy with nobody to hand it to, and the next read on the connection would see the stream as if they
+never arrived. So the take happens only once a consumer is bound — the parked table's entry or the raw
+registration — and otherwise the bytes stay in the shim's own buffer, where the next submission delivers them.
+End of stream carries no bytes and is marked on the connection instead, so leaving it is the same state a
+parked read would have found. -/
 private def readDone (loop : Std.Mutex Table) (id : UInt32) (n : Int) : IO Unit := do
   let idx := id &&& 0xFFF
   let taken? ← loop.atomically do
@@ -425,11 +433,17 @@ private def readDone (loop : Std.Mutex Table) (id : UInt32) (n : Int) : IO Unit 
     if (← npUvClose idx) == 0 then
       throw (IO.userError "Io: the shim refused to close a read-broken connection")
   else
-    let bytes ← npUvTake idx (UInt32.ofNat n.toNat)
     match taken? with
     | some p =>
+      let bytes ← npUvTake idx (UInt32.ofNat n.toNat)
       Task.Join.resolveFirst p.cell p.push (.ok (.read (if n == 0 then none else some bytes)))
-    | none => rawResume idx .read (.ok (.read (if n == 0 then none else some bytes)))
+    | none =>
+      match ← npRawTake idx (opIdx .read) with
+      | some resume =>
+        let bytes ← npUvTake idx (UInt32.ofNat n.toNat)
+        resume (.ok (.read (if n == 0 then none else some bytes)))
+      | none =>
+        pure ()
 
 /-- **An outbound connect succeeded.** The slot is published under the token the carrier registered, so two
 connects completing out of order cannot swap their results. -/
