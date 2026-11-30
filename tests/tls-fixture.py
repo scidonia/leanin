@@ -145,6 +145,31 @@ def serve_tls(conn, i, plain_last=False, listen_count=2):
             pass
 
 
+def versions_server():
+    """Two connections: the first caps the server at TLS 1.1, the second is a normal 1.2+ echo."""
+    s = listener()
+    conn, _ = s.accept()
+    ctx = server_context({"name": ""})
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_1
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_1
+    ctx.set_ciphers("DEFAULT@SECLEVEL=0")
+    try:
+        ss = ctx.wrap_socket(conn, server_side=True)
+        note("conn0|servermax=1.1|handshake=ok")
+        try:
+            ss.close()
+        except OSError:
+            pass
+    except Exception:
+        note("conn0|servermax=1.1|handshake=fail")
+        try:
+            conn.close()
+        except OSError:
+            pass
+    conn, _ = s.accept()
+    serve_tls(conn, 1, False, 2)
+
+
 def echo_server(connections, plain_last=False):
     s = listener()
     for i in range(connections):
@@ -355,6 +380,8 @@ if mode == "echo":
     echo_server(int(extra[0]), plain_last=len(extra) > 1 and extra[1] == "plain")
 elif mode == "relayecho":
     relay_echo(int(extra[0]))
+elif mode == "versions":
+    versions_server()
 elif mode == "cleanclose":
     clean_close()
 elif mode == "cut":

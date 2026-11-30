@@ -66,7 +66,7 @@ private def hexOf (bytes : ByteArray) : String :=
     ""
 
 private def configFor (ca : String) : LeanIn.Net.Tls.Config :=
-  { caFile := some ca }
+  if ca == "-" then {} else { caFile := some ca }
 
 private def connectPort (port : UInt16) : Task.EAsync IO.Error LeanIn.Net.Tcp.Client :=
   LeanIn.Net.Tcp.connect (Runtime.loopback port) 5000

@@ -198,14 +198,76 @@ tail2|tls=no|connect=no|bytes=0
 tlsClient|error=connect|the listener sent bytes after the plaintext line; refused before TLS: 20 byte(s)
 ```
 
+## S10 — a peer that offers only TLS 1.1 is refused, and 1.2 is not
+
+**Actor:** the `tlsClient` executable.
+
+**Given:** a fixture whose first connection caps the server at TLS 1.1 (with `SECLEVEL=0`) and whose second is a
+normal TLS 1.2+ echo.
+
+**When:** the executable connects to each in turn with the same `caFile`.
+
+**Then:** the 1.1 attempt fails with `Tls.Error.connect` naming the protocol-version alert; the 1.2 control
+exchanges `hello`; and the fixture records the cap and failure on connection 0 and the echo on connection 1.
+
+```
+tlsClient|error=connect|the TLS handshake failed: … tlsv1 alert protocol version
+tlsClient|exchange|received=hello|close2=ok
+conn0|servermax=1.1|handshake=fail
+conn1|sni=|handshake=ok|echoed=5
+```
+
+## S11 — `SSL_CERT_FILE` anchors a chain with no `caFile`
+
+**Actor:** the `tlsClient` executable.
+
+**Given:** the TLS echo fixture and a config with no `caFile`; the generated CA is named only through the
+environment.
+
+**When:** the executable exchanges `hi` with `SSL_CERT_FILE` pointing at that CA; then the same client runs with
+the ambient platform bundle (or with both variables absent) and no additional CA.
+
+**Then:** the first verifies and receives `hi`; the control is a typed chain refusal that never reaches an
+exchange; and the fixture records the successful echo and the refused handshake. The two runs differ only in the
+environment location.
+
+```
+tlsClient|exchange|received=hi|close2=ok
+tlsClient|error=connect|the server's certificate chain did not verify: …
+conn0|sni=|handshake=ok|echoed=2
+conn1|sni=|handshake=fail
+```
+
+## S12 — `SSL_CERT_DIR` anchors a chain with no `caFile`
+
+**Actor:** the `tlsClient` executable.
+
+**Given:** the TLS echo fixture, a directory holding the generated CA under its OpenSSL hash name
+(`openssl rehash`), an empty directory, and a config with no `caFile`.
+
+**When:** the executable exchanges `hi` with `SSL_CERT_DIR` naming the hashed directory; then the same client runs
+with `SSL_CERT_DIR` naming the empty directory.
+
+**Then:** the first verifies and receives `hi`; the control is a typed chain refusal; and the fixture records the
+echo and the refused handshake.
+
+```
+tlsClient|exchange|received=hi|close2=ok
+tlsClient|error=connect|the server's certificate chain did not verify: …
+conn0|sni=|handshake=ok|echoed=2
+conn1|sni=|handshake=fail
+```
+
 ## Limits
 
 The checks observe the public executable's stdout and exit status, and the fixture's records of what crossed the
 socket. They do not observe OpenSSL internals, the private TLS state, or the kernel's socket buffers; the
 write-busy phase relies on 16 MiB exceeding the loopback socket buffer, which holds with default Linux settings,
 and on the writer having submitted before the probe runs (both are in one step on one carrier).
-The TLS 1.2-or-later requirement, the system trust store and the `SSL_CERT_FILE`/`SSL_CERT_DIR` locations are
-implemented in the bridge and exercised only through the `caFile` path here. A host name is verified only when the
+S1–S3 exercise `caFile`; S10 exercises the TLS 1.2 minimum against a 1.1-only peer with a 1.2 control;
+S11 and S12 exercise `SSL_CERT_FILE` and `SSL_CERT_DIR` with no `caFile`. The compiled platform default store
+itself is not exercised: that needs a certificate installed in the host store or a public CA, and neither is
+available or allowed here. A host name is verified only when the
 caller supplies one to `Tls.start`; `Tls.connect host port` does not exist yet because it depends on the TCP
 client's host resolution (N2), so every scenario connects with `Tcp.connect` first. No check reaches a public CA,
 another host, or a network outside loopback.

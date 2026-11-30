@@ -70,6 +70,11 @@ need_result() {
   [ "$got" = "$want" ] || { note "$id: fixture line $n: [$got] expected [$want]"; return 1; }
 }
 
+need_present_re() {
+  local file="$1" pattern="$2" id="$3"
+  grep -Eq "$pattern" "$file" || { note "$id: no line matching [$pattern]"; return 1; }
+}
+
 need_present() {
   local file="$1" want="$2" id="$3"
   grep -Fxq "$want" "$file" || { note "$id: [$want] was not recorded"; return 1; }
@@ -118,6 +123,7 @@ s2() {
   toutrc=$rc; tout=$out
   run_client rawconnect "$port"
   plainrc=$rc; plain=$out
+  tls_wait_results "$tmp/s2.res" 6 || { note "S2 fixture produced fewer than six results"; return 1; }
   stop_peer
   [ "$coutrc" -eq 0 ] || { note "S2 control exit=$coutrc out=[$cout]"; return 1; }
   need_line S2 "$cout" 'tlsClient|exchange|received=ctl|close2=ok' || return 1
@@ -125,8 +131,8 @@ s2() {
   need_contains S2 "$tout" 'tlsClient|error=connect|' || return 1
   need_contains S2 "$tout" 'certificate chain did not verify' || return 1
   [ "$plainrc" -eq 0 ] || { note "S2 plain control exit=$plainrc out=[$plain]"; cat "$tmp/client.err" >&2; cat "$tmp/peer.err" >&2; return 1; }
-  tls_wait_results "$tmp/s2.res" 6 || { note "S2 fixture produced fewer than six results"; return 1; }
   need_present "$tmp/s2.res" 'conn0|sni=|handshake=ok|echoed=3' S2 || return 1
+  need_present_re "$tmp/s2.res" '^relay0\|tls=yes\|connect=no\|app=yes\|records=' S2 || return 1
   local target_wire control_wire
   target_wire="$(grep '^relay1|' "$tmp/s2.res" || true)"
   control_wire="$(grep '^relay2|' "$tmp/s2.res" || true)"
@@ -158,6 +164,7 @@ s3() {
   toutrc=$rc; tout=$out
   run_client rawconnect "$port"
   plainrc=$rc; plain=$out
+  tls_wait_results "$tmp/s3.res" 6 || { note "S3 fixture produced fewer than six results"; return 1; }
   stop_peer
   [ "$coutrc" -eq 0 ] || { note "S3 control exit=$coutrc out=[$cout]"; return 1; }
   need_line S3 "$cout" 'tlsClient|hostname|received=ctl|close2=ok' || return 1
@@ -165,8 +172,8 @@ s3() {
   need_contains S3 "$tout" 'tlsClient|error=connect|' || return 1
   need_contains S3 "$tout" 'does not match 127.0.0.2' || return 1
   [ "$plainrc" -eq 0 ] || { note "S3 plain control exit=$plainrc out=[$plain]"; cat "$tmp/client.err" >&2; cat "$tmp/peer.err" >&2; return 1; }
-  tls_wait_results "$tmp/s3.res" 6 || { note "S3 fixture produced fewer than six results"; return 1; }
   need_present "$tmp/s3.res" 'conn0|sni=|handshake=ok|echoed=3' S3 || return 1
+  need_present_re "$tmp/s3.res" '^relay0\|tls=yes\|connect=no\|app=yes\|records=' S3 || return 1
   local target_wire control_wire
   target_wire="$(grep '^relay1|' "$tmp/s3.res" || true)"
   control_wire="$(grep '^relay2|' "$tmp/s3.res" || true)"
@@ -319,6 +326,72 @@ s9() {
   note "S9|ok|$tgt"
 }
 
+s10() {
+  local port first firstrc second secondrc
+  tls_start_peer versions "$tmp/s10.port" "$tmp/s10.res"
+  wait_port "$tmp/s10.port" || setup_error "the versions fixture did not report its port"
+  port="$(head -n 1 "$tmp/s10.port")"
+  run_client exchange "$CA" "$port" hello
+  first=$out; firstrc=$rc
+  run_client exchange "$CA" "$port" hello
+  second=$out; secondrc=$rc
+  tls_wait_results "$tmp/s10.res" 2 || { note "S10 fixture produced fewer than two results"; return 1; }
+  stop_peer
+  [ "$firstrc" -ne 0 ] || { note "S10 expected TLS 1.1 to be refused, got [$first]"; return 1; }
+  need_contains S10 "$first" 'tlsClient|error=connect|' || return 1
+  [ "$secondrc" -eq 0 ] || { note "S10 TLS 1.2 control exit=$secondrc out=[$second]"; return 1; }
+  need_line S10 "$second" 'tlsClient|exchange|received=hello|close2=ok' || return 1
+  need_present "$tmp/s10.res" 'conn0|servermax=1.1|handshake=fail' S10 || return 1
+  need_present "$tmp/s10.res" 'conn1|sni=|handshake=ok|echoed=5' S10 || return 1
+  note "S10|ok|$first|$second"
+}
+
+s11() {
+  local port target targetrc control controlrc
+  tls_start_peer echo "$tmp/s11.port" "$tmp/s11.res" 2
+  wait_port "$tmp/s11.port" || setup_error "the echo fixture did not report its port"
+  port="$(head -n 1 "$tmp/s11.port")"
+  target="$(SSL_CERT_FILE="$CA" timeout "$WATCHDOG" "$EXE" exchange - "$port" hi 2>/dev/null)"; targetrc=$?
+  local ambient="${SSL_CERT_FILE-}"
+  if [ -n "$ambient" ]; then
+    control="$(SSL_CERT_FILE="$ambient" timeout "$WATCHDOG" "$EXE" exchange - "$port" hi 2>/dev/null)"; controlrc=$?
+  else
+    control="$(env -u SSL_CERT_FILE -u SSL_CERT_DIR timeout "$WATCHDOG" "$EXE" exchange - "$port" hi 2>/dev/null)"; controlrc=$?
+  fi
+  tls_wait_results "$tmp/s11.res" 2 || { note "S11 fixture produced fewer than two results"; return 1; }
+  stop_peer
+  [ "$targetrc" -eq 0 ] || { note "S11 SSL_CERT_FILE anchor exit=$targetrc out=[$target]"; return 1; }
+  need_line S11 "$target" 'tlsClient|exchange|received=hi|close2=ok' || return 1
+  [ "$controlrc" -ne 0 ] || { note "S11 expected a refusal without the CA, got [$control]"; return 1; }
+  need_contains S11 "$control" 'tlsClient|error=connect|' || return 1
+  need_present "$tmp/s11.res" 'conn0|sni=|handshake=ok|echoed=2' S11 || return 1
+  need_present "$tmp/s11.res" 'conn1|sni=|handshake=fail' S11 || return 1
+  note "S11|ok|$target|$control"
+}
+
+s12() {
+  local port dir empty target targetrc control controlrc
+  dir="$tmp/certs/cadir"
+  empty="$tmp/certs/emptydir"
+  mkdir -p "$dir" "$empty"
+  cp "$CA" "$dir/ca.crt"
+  openssl rehash "$dir" >/dev/null 2>&1 || { note "S12 could not hash the CA directory"; return 1; }
+  tls_start_peer echo "$tmp/s12.port" "$tmp/s12.res" 2
+  wait_port "$tmp/s12.port" || setup_error "the echo fixture did not report its port"
+  port="$(head -n 1 "$tmp/s12.port")"
+  target="$(env -u SSL_CERT_FILE SSL_CERT_DIR="$dir" timeout "$WATCHDOG" "$EXE" exchange - "$port" hi 2>/dev/null)"; targetrc=$?
+  control="$(env -u SSL_CERT_FILE SSL_CERT_DIR="$empty" timeout "$WATCHDOG" "$EXE" exchange - "$port" hi 2>/dev/null)"; controlrc=$?
+  tls_wait_results "$tmp/s12.res" 2 || { note "S12 fixture produced fewer than two results"; return 1; }
+  stop_peer
+  [ "$targetrc" -eq 0 ] || { note "S12 SSL_CERT_DIR anchor exit=$targetrc out=[$target]"; return 1; }
+  need_line S12 "$target" 'tlsClient|exchange|received=hi|close2=ok' || return 1
+  [ "$controlrc" -ne 0 ] || { note "S12 expected a refusal with an empty CA directory, got [$control]"; return 1; }
+  need_contains S12 "$control" 'tlsClient|error=connect|' || return 1
+  need_present "$tmp/s12.res" 'conn0|sni=|handshake=ok|echoed=2' S12 || return 1
+  need_present "$tmp/s12.res" 'conn1|sni=|handshake=fail' S12 || return 1
+  note "S12|ok|$target|$control"
+}
+
 for id in "$@"; do
   case "$id" in
     S1) s1 || failures=$((failures + 1)) ;;
@@ -330,7 +403,10 @@ for id in "$@"; do
     S7) s7 || failures=$((failures + 1)) ;;
     S8) s8 || failures=$((failures + 1)) ;;
     S9) s9 || failures=$((failures + 1)) ;;
-    *) setup_error "unknown scenario: $id" "expected S1, S2, S3, S4, S5, S6, S7, S8 or S9" ;;
+    S10) s10 || failures=$((failures + 1)) ;;
+    S11) s11 || failures=$((failures + 1)) ;;
+    S12) s12 || failures=$((failures + 1)) ;;
+    *) setup_error "unknown scenario: $id" "expected S1..S12" ;;
   esac
 done
 
