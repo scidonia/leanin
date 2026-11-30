@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # WebSocket client contract checks: see tests/websocket-client-contract.md.
 #
-#   nix develop -c bash tests/websocket-client-contract.sh WS1
-#   nix develop -c bash tests/websocket-client-contract.sh W3 W4 W6 W7
+#   nix develop -c bash tests/websocket-client-contract.sh WS1 W1 W5
+#   nix develop -c bash tests/websocket-client-contract.sh WS1 WS2 WS3 W1 W3 W4 W5 W6 W7
 #
-# WS2, WS3, W1, W5 need the TCP transport instance (N2); W2 and W8 need N4's TLS stream. With one of those named,
-# the fixture reports PREREQUISITE-BLOCKED and exits 2 instead of running a scenario it cannot observe. A watchdog
-# bounds a hang; it does not establish timing or causality.
+# W2 and W8 need N4's TLS stream; naming one reports PREREQUISITE-BLOCKED and exits 2 instead of running a
+# scenario it cannot observe. A watchdog bounds a hang; it does not establish timing or causality.
 set -u -o pipefail
 
 readonly WATCHDOG="${LEANIN_WATCHDOG:-60}"
@@ -27,6 +26,23 @@ blocked() {
   exit 2
 }
 
+tmp="$(mktemp -d)"
+server_pid=""
+cleanup() {
+  if [ -n "$server_pid" ]; then kill "$server_pid" 2>/dev/null || true; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+echo_port() {
+  local file="$1"
+  for _ in $(seq 1 100); do
+    [ -s "$file" ] && head -n 1 "$file" && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build wsClient"
 [ -x "$CHECK" ] || setup_error "missing executable: $CHECK" "run: nix develop -c lake build wsCheck"
 
@@ -37,8 +53,8 @@ ws1() {
   [ "$rc" -eq 0 ] || { note "wsCheck failed: $output"; return 1; }
   # Every check the scenario names must have printed ok; a missing check is not a pass.
   for name in sha1-abc base64-abc accept-rfc base64-empty decode-text decode-partial \
-      reject-masked-server encode-mask announced-short announced-125 announced-16 announced-64 \
-      head-end handshake-accept; do
+      reject-masked-server encode-mask encode-16-mask encode-64-mask announced-short announced-125 \
+      announced-16 announced-64 head-end handshake-accept; do
     case "$output" in
       *"wsCheck|$name|ok"*) ;;
       *) note "wsCheck did not report $name: [$output]"; return 1 ;;
@@ -46,7 +62,7 @@ ws1() {
   done
   # Exactly those lines and no failure or extra line.
   total="$(printf '%s\n' "$output" | wc -l)"
-  [ "$total" -eq 14 ] || { note "wsCheck printed $total lines, expected 14: [$output]"; return 1; }
+  [ "$total" -eq 16 ] || { note "wsCheck printed $total lines, expected 16: [$output]"; return 1; }
   if printf '%s\n' "$output" | grep -qv '^wsCheck|[a-z0-9-]*|ok$'; then
     note "wsCheck printed a line that is not an ok check: [$output]"
     return 1
@@ -67,6 +83,159 @@ scripted() {
   fi
   [ "$output" = "$expected" ] || { note "$mode: output mismatch: [$output]"; return 1; }
   return 0
+}
+
+# Start a local fixture. The mode decides the exchange:
+#   fragmented  WS2: validate the key, unmask the client's `hello`, reply with a split text message.
+#   bad-accept  WS3: answer with an accept value derived from the wrong key.
+#   binary      W1:  echo the client's binary payload as one binary frame.
+#   stop        W5:  send `one`, wait for the client's `go` marker, then send `two`.
+start_fixture() {
+  local mode="$1" file="$2"
+  python3 -u -c '
+import socket, base64, hashlib, sys
+
+mode = sys.argv[1]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+print(s.getsockname()[1], flush=True)
+c, _ = s.accept()
+buf = b""
+while b"\r\n\r\n" not in buf:
+    chunk = c.recv(4096)
+    if not chunk:
+        break
+    buf += chunk
+if mode == "bad-accept":
+    key = b"not-the-key"
+else:
+    key = [line.split(b":", 1)[1].strip() for line in buf.split(b"\r\n")
+           if line.lower().startswith(b"sec-websocket-key:")][0]
+accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+if mode == "bad-accept":
+    accept = b"AAAAAAAAAAAAAAAAAAAAAAAAAAA="
+c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+if mode == "bad-accept":
+    try:
+        c.settimeout(2)
+        c.recv(64)
+    except Exception:
+        pass
+    c.close(); s.close(); sys.exit(0)
+rest = buf.split(b"\r\n\r\n", 1)[1]
+def read_exact(n):
+    global rest
+    while len(rest) < n:
+        chunk = c.recv(4096)
+        if not chunk:
+            raise EOFError("the client closed")
+        rest += chunk
+    out, rest = rest[:n], rest[n:]
+    return out
+def read_frame():
+    h = read_exact(2)
+    op = h[0] & 0x0f
+    n = h[1] & 0x7f
+    if n == 126:
+        n = int.from_bytes(read_exact(2), "big")
+    elif n == 127:
+        n = int.from_bytes(read_exact(8), "big")
+    masked = bool(h[1] & 0x80)
+    mask = read_exact(4) if masked else b""
+    payload = read_exact(n)
+    if masked:
+        payload = bytes(x ^ mask[i % 4] for i, x in enumerate(payload))
+    return op, payload
+def send_frame(op, payload):
+    n = len(payload)
+    head = bytes([0x80 | op])
+    if n < 126:
+        head += bytes([n])
+    elif n < 65536:
+        head += bytes([126]) + n.to_bytes(2, "big")
+    else:
+        head += bytes([127]) + n.to_bytes(8, "big")
+    c.sendall(head + payload)
+def answer_close():
+    op, payload = read_frame()
+    assert op == 8, op
+    send_frame(8, payload)
+
+if mode == "fragmented":
+    op, payload = read_frame()
+    assert op == 1 and payload == b"hello", (op, payload)
+    # A text frame followed by a continuation; the client must assemble both.
+    c.sendall(bytes([0x01, 3]) + b"hel")
+    c.sendall(bytes([0x80, 2]) + b"lo")
+    answer_close()
+elif mode == "binary":
+    op, payload = read_frame()
+    assert op == 2, op
+    assert payload == bytes(range(256)) + b"leanin", len(payload)
+    send_frame(2, payload)
+    answer_close()
+elif mode == "stop":
+    send_frame(1, b"one")
+    op, payload = read_frame()
+    assert op == 1 and payload == b"go", (op, payload)
+    send_frame(1, b"two")
+    answer_close()
+c.close(); s.close()
+' "$mode" >"$file" 2>"$tmp/fixture.err" &
+  server_pid=$!
+}
+
+ws2() {
+  local port output rc
+  start_fixture "fragmented" "$tmp/ws2.port"
+  port="$(echo_port "$tmp/ws2.port")" || setup_error "the WS fixture did not report its port"
+  output="$(bounded "$EXE" "$port" hello 2>&1)"
+  rc=$?
+  server_pid=""
+  [ "$rc" -eq 0 ] || { note "exit=$rc output=$output"; cat "$tmp/fixture.err" >&2; return 1; }
+  [ "$output" = "wsClient|text=hello" ] || { note "unexpected output: [$output]"; return 1; }
+  note "WS2|ok|$output"
+}
+
+ws3() {
+  local port output rc
+  start_fixture "bad-accept" "$tmp/ws3.port"
+  port="$(echo_port "$tmp/ws3.port")" || setup_error "the WS fixture did not report its port"
+  output="$(bounded "$EXE" "$port" hello 2>&1)"
+  rc=$?
+  server_pid=""
+  [ "$rc" -ne 0 ] || { note "WS3 expected a bad accept to fail: [$output]"; return 1; }
+  case "$output" in
+    wsClient\|error=*) note "WS3|ok|$output" ;;
+    *) note "WS3 output does not report an error: [$output]"; return 1 ;;
+  esac
+}
+
+w1() {
+  local port output rc
+  start_fixture "binary" "$tmp/w1.port"
+  port="$(echo_port "$tmp/w1.port")" || setup_error "the W1 fixture did not report its port"
+  output="$(bounded "$EXE" "$port" ignored binary 2>&1)"
+  rc=$?
+  server_pid=""
+  [ "$rc" -eq 0 ] || { note "exit=$rc output=$output"; cat "$tmp/fixture.err" >&2; return 1; }
+  [ "$output" = "wsClient|binary=exact" ] || { note "unexpected output: [$output]"; cat "$tmp/fixture.err" >&2; return 1; }
+  note "W1|ok|$output"
+}
+
+w5() {
+  local port output rc expected
+  start_fixture "stop" "$tmp/w5.port"
+  port="$(echo_port "$tmp/w5.port")" || setup_error "the W5 fixture did not report its port"
+  output="$(bounded "$EXE" "$port" ignored stop 2>&1)"
+  rc=$?
+  server_pid=""
+  expected=$'wsClient|first=one\nwsClient|busy=busy\nwsClient|stop=stopped\nwsClient|next=two'
+  [ "$rc" -eq 0 ] || { note "exit=$rc output=$output"; cat "$tmp/fixture.err" >&2; return 1; }
+  [ "$output" = "$expected" ] || { note "unexpected output: [$output]"; return 1; }
+  note "W5|ok|$output"
 }
 
 w3() {
@@ -138,13 +307,13 @@ w7() {
 for id in "$@"; do
   case "$id" in
     WS1) ws1 || failures=$((failures + 1)) ;;
-    WS2) blocked "WS2 needs the TCP transport instance (N2) for its ws:// socket" ;;
-    WS3) blocked "WS3 needs the TCP transport instance (N2) for its ws:// socket" ;;
-    W1) blocked "W1 needs the TCP transport instance (N2) for its ws:// socket" ;;
+    WS2) ws2 || failures=$((failures + 1)) ;;
+    WS3) ws3 || failures=$((failures + 1)) ;;
+    W1) w1 || failures=$((failures + 1)) ;;
     W2) blocked "W2 needs N4's TLS Stream for its wss:// socket" ;;
     W3) w3 || failures=$((failures + 1)) ;;
     W4) w4 || failures=$((failures + 1)) ;;
-    W5) blocked "W5 needs the TCP transport instance (N2) for its ws:// socket" ;;
+    W5) w5 || failures=$((failures + 1)) ;;
     W6) w6 || failures=$((failures + 1)) ;;
     W7) w7 || failures=$((failures + 1)) ;;
     W8) blocked "W8 needs N4's TLS Stream and its typed Tls.Error" ;;

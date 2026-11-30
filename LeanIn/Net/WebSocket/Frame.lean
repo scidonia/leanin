@@ -61,11 +61,11 @@ def encode (mask : ByteArray) (frame : Frame) : Except String ByteArray := do
   if n ≤ 125 then
     out := out.push (0x80 ||| n.toUInt8)
   else if n ≤ 65535 then
-    out := out.push 126
+    out := out.push (0x80 ||| 126)
     out := out.push ((n >>> 8).toUInt8)
     out := out.push n.toUInt8
   else
-    out := out.push 127
+    out := out.push (0x80 ||| 127)
     for i in [0:8] do
       out := out.push ((n >>> (56 - i * 8)).toUInt8)
   out := ByteArray.append out mask

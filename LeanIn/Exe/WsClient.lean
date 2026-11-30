@@ -17,6 +17,15 @@ private abbrev WsAsync := Task.EAsync WebSocket.Error
 private def say (line : String) : WsAsync Unit :=
   Task.EAsync.ofAsync (Task.Async.ofIO (IO.println line))
 
+private def liftIO {α : Type} (act : IO α) : WsAsync α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+/-- A transport failure mapped onto the WebSocket channel. -/
+private def liftNet {α : Type} (a : Task.EAsync LeanIn.Net.Error α) : WsAsync α :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v    => .ok v
+    | .error e => .error (.transport e)) ctx') ctx⟩
+
 private def hex (b : ByteArray) : String :=
   let digits := "0123456789abcdef".toList.toArray
   String.join (b.toList.map fun x =>
@@ -101,6 +110,101 @@ private def badCloseBody (ws : Client Script) : WsAsync Unit := do
 
 private def noopBody (_ : Client Script) : WsAsync Unit := pure ()
 
+/-! ## The live `ws://` carrier
+
+The generic layer names no carrier; the executable wires the TCP transport instance to it. The transport's own
+reader owns the socket reads behind `recv?`, so a stop or deadline cancels only the caller's readiness wait. -/
+
+private def connectLive (port : UInt16) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    WsAsync (Client LeanIn.Net.Tcp.Client) := do
+  let client ← liftNet (LeanIn.Net.Tcp.connectAddr (Runtime.loopback port))
+  WebSocket.connectOver LeanIn.Net.Tcp.transport hooks clock client s!"127.0.0.1:{port}" "/"
+
+private def runLive (port : UInt16)
+    (body : Runtime.Clock → Client LeanIn.Net.Tcp.Client → WsAsync Unit) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let prog : WsAsync Unit := do
+    let ws ← connectLive port hooks clock
+    body clock ws
+  let outcome : Except WebSocket.Error Unit ← Runtime.run e prog
+  Runtime.Io.stop
+  match outcome with
+  | .ok () => return 0
+  | .error err =>
+    IO.println s!"wsClient|error={err.describe}"
+    return 1
+
+private def liveTextBody (message : String) (_ : Runtime.Clock)
+    (ws : Client LeanIn.Net.Tcp.Client) : WsAsync Unit := do
+  WebSocket.sendText ws message
+  match ← WebSocket.recv ws with
+  | some (.text value) => say s!"wsClient|text={value}"
+  | some (.binary value) => say s!"wsClient|binary={hex value}"
+  | some (.ping _) => say "wsClient|ping"
+  | some (.pong _) => say "wsClient|pong"
+  | some (.close code reason) => say s!"wsClient|close={code}|{reason}"
+  | none => say "wsClient|eof"
+  let _ ← WebSocket.close ws
+  pure ()
+
+/-- Every byte value followed by a few more, so a truncation, a re-chunking or a single-byte slip is visible. -/
+private def binaryPayload : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  for i in [0:256] do out := out.push i.toUInt8
+  for c in "leanin".toUTF8.toList do out := out.push c
+  return out
+
+private def liveBinaryBody (_ : Runtime.Clock) (ws : Client LeanIn.Net.Tcp.Client) : WsAsync Unit := do
+  let payload := binaryPayload
+  WebSocket.sendBinary ws payload
+  match ← WebSocket.recv ws with
+  | some (.binary got) =>
+    if got == payload then say "wsClient|binary=exact"
+    else say s!"wsClient|binary=mismatch|sent={hex payload}|got={hex got}"
+  | _ => say "wsClient|binary=missing"
+  let _ ← WebSocket.close ws
+  pure ()
+
+/-- Read one message, park a read whose stop fires while nothing is pending, check that a second concurrent read
+is refused, then read the message the fixture sends only after that stop returned. -/
+private def liveStopBody (clock : Runtime.Clock) (ws : Client LeanIn.Net.Tcp.Client) : WsAsync Unit := do
+  match ← WebSocket.recv ws with
+  | some (.text value) => say s!"wsClient|first={value}"
+  | _ => say "wsClient|first=unexpected"
+  let cell ← liftIO (Task.Join.new : IO (Task.Join Unit))
+  let token ← liftIO Task.Cancel.new
+  let stop : Task.Task Unit := ⟨cell, token⟩
+  let timer : Task.Async Unit := do
+    let _ ← clock.sleep (Std.Time.Millisecond.Offset.ofNat 500)
+    let push ← Task.Async.push
+    Task.Async.ofIO (Task.Join.resolveFirst cell push ())
+  let _ ← Task.EAsync.ofAsync (Task.Async.spawn timer)
+  let read1 : Task.Task (Except WebSocket.Error (Option (Option Message))) ←
+    Task.EAsync.ofAsync (Task.Async.spawn (WebSocket.recv? ws stop none))
+  let _ ← Task.EAsync.ofAsync (clock.sleep (Std.Time.Millisecond.Offset.ofNat 20))
+  let neverCell ← liftIO (Task.Join.new : IO (Task.Join Unit))
+  let neverToken ← liftIO Task.Cancel.new
+  let never : Task.Task Unit := ⟨neverCell, neverToken⟩
+  let busy ← MonadExcept.tryCatch (m := Task.EAsync WebSocket.Error)
+    (do let _ ← WebSocket.recv? ws never none; pure false)
+    (fun e => match e with
+      | .busy => pure true
+      | _ => throw e)
+  say (if busy then "wsClient|busy=busy" else "wsClient|busy=missing")
+  match ← Task.Async.await read1 with
+  | none => say "wsClient|stop=stopped"
+  | some _ => say "wsClient|stop=missing"
+  WebSocket.sendText ws "go"
+  match ← WebSocket.recv ws with
+  | some (.text value) => say s!"wsClient|next={value}"
+  | _ => say "wsClient|next=missing"
+  let _ ← WebSocket.close ws
+  pure ()
+
+private def parsePort (s : String) : UInt16 := (s.toNat?.getD 0).toUInt16
+
 private def repeatedA (count : Nat) : ByteArray := Id.run do
   let mut out := ByteArray.empty
   for _ in [0:count] do out := out.push 0x41
@@ -163,6 +267,10 @@ private def scripted (name : String) : IO UInt32 :=
 public def main (args : List String) : IO UInt32 := do
   match args with
   | ["scripted", name] => scripted name
+  | [port] => runLive (parsePort port) (liveTextBody "hello")
+  | [port, message] => runLive (parsePort port) (liveTextBody message)
+  | [port, _message, "binary"] => runLive (parsePort port) liveBinaryBody
+  | [port, _message, "stop"] => runLive (parsePort port) liveStopBody
   | _ => do
-    IO.eprintln "wsClient: the TCP transport instance is not present; only `wsClient scripted <mode>` is available"
+    IO.eprintln "wsClient: expected `wsClient <port> [message] [binary|stop]` or `wsClient scripted <mode>`"
     return 2

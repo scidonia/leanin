@@ -1,12 +1,12 @@
 # WebSocket client contract
 
 The public executable is `wsClient`; the pure codec has its own executable, `wsCheck`. The client is generic over
-`LeanIn.Net.Transport`. Two carriers are not present in this tree yet: the TCP transport instance (N2) and the
-verified TLS stream (N4). A scenario that needs one of them is reported as **prerequisite-blocked** by the shell
-fixture and is not run. The frame, message, upgrade and close logic of the generic layer is driven over the
-scripted byte transport in `LeanIn/Test/WebSocketScripted.lean`, which implements the four `Transport` operations
-in process: it answers the upgrade from the client's nonce, delivers scripted server frames, records the client's
-masked frames, and reaches no socket, clock or other external system.
+`LeanIn.Net.Transport`. The TCP transport instance drives the live `ws://` scenarios; the verified TLS stream is
+not present yet, so the `wss://` scenarios are reported **prerequisite-blocked** by the shell fixture and are not
+run. The frame, message, upgrade and close logic is also driven over the scripted byte transport in
+`LeanIn/Test/WebSocketScripted.lean`, which implements the four `Transport` operations in process: it answers the
+upgrade from the client's nonce, delivers scripted server frames, records the client's masked frames, and reaches
+no socket, clock or other external system.
 
 ## WS1 — handshake and frame vectors
 
@@ -15,11 +15,13 @@ masked frames, and reaches no socket, clock or other external system.
 **Boundary:** the public `wsCheck` executable's stdout and exit status.
 
 **When:** it runs the RFC 3174 SHA-1 vector, the RFC 4648 base64 vector, the RFC 6455 accept example, a server
-text frame, a partial frame, a masked server frame, a client-masked frame, the announced lengths of a short,
-16-bit and 64-bit frame header, the response-head terminator, and a valid upgrade response.
+text frame, a partial frame, a masked server frame, a client-masked frame at the 7-bit, 16-bit and 64-bit length
+encodings, the announced lengths of a short, 16-bit and 64-bit frame header, the response-head terminator, and a
+valid upgrade response.
 
-**Then:** every check prints `ok`, the executable exits 0, and the runner names all fourteen checks, requires
-exactly fourteen output lines, and rejects any line that is not `wsCheck|<name>|ok`. The accept check binds the
+**Then:** every check prints `ok`, the executable exits 0, and the runner names all sixteen checks, requires
+exactly sixteen output lines, and rejects any line that is not `wsCheck|<name>|ok`. The 16-bit and 64-bit checks
+bind the mask bit on the length byte and the mask bytes' position, not only the payload length. The accept check binds the
 nonce to the exact expected accept value, not merely to a present header.
 
 ## WS2 — upgrade, masked send, fragmented receive
@@ -38,9 +40,6 @@ wsClient|text=hello
 and exits 0. The fixture validates the client's `Sec-WebSocket-Key`, returns the matching accept value, and
 unmasks the client frame before deciding what to send back, so the assertion covers both directions.
 
-**Prerequisite:** blocked on the TCP transport instance (N2). Without it the client has no `ws://` carrier to
-connect over.
-
 ## WS3 — a bad accept value is refused
 
 **Actor:** `wsClient`.
@@ -51,22 +50,26 @@ client's nonce.
 **Then:** `wsClient` exits nonzero and prints `wsClient|error=`, and the fixture observes the connection close.
 The handshake failure is the scenario's own assertion, not a missing executable or fixture.
 
-**Prerequisite:** blocked on the TCP transport instance (N2), as WS2.
-
 ## W1 — plaintext binary echo preserves the payload exactly
 
 **Actor:** `wsClient` over `ws://`.
 
 **Boundary:** `WebSocket.connectOver` with a TCP transport and connection.
 
-**Given:** a local WebSocket fixture that echoes each binary message's payload as one binary message.
+**Given:** a local WebSocket fixture that unmasks the client's binary frame, checks its payload is exactly the
+262 bytes `00 01 … ff` followed by `leanin`, and echoes that payload as one binary message.
 
-**When:** the client sends one binary message whose payload contains every byte value and reads the echo.
+**When:** the client sends that binary message and reads the echo.
 
-**Then:** the received payload is byte-for-byte the sent payload, and the executable's stdout and exit status are
-the exchange's, not an error.
+**Then:** the executable compares the received array with the array it sent, prints exactly
 
-**Prerequisite:** blocked on the TCP transport instance (N2).
+```
+wsClient|binary=exact
+```
+
+and exits 0. A truncation, a chunk boundary, or a one-byte slip on either side prints a mismatch with both hex
+payloads instead. The 262-byte payload also puts the client's frame in the 16-bit length encoding, whose mask bit
+the pure check binds.
 
 **Why:** a binary payload is the transport's byte stream, and a client that alters its framing or its bytes
 cannot carry a protocol over it.
@@ -217,12 +220,20 @@ does.
 **When:** the client reads the first message, parks a read with a stop that fires while no bytes are pending, and
 then reads the second message.
 
-**Then:** the stopped read reports the stop, and the next read receives the second message's exact bytes. A second
-concurrent read attempted while the first is parked reports `.busy`. A normal read of the first message in the
-same run is the affirmative control that the fixture and the check read bytes at all.
+**Then:** the executable prints exactly
 
-**Prerequisite:** blocked on the TCP transport instance (N2). The stop semantic itself is the transport's
-`recv?`, which N2 supplies.
+```
+wsClient|first=one
+wsClient|busy=busy
+wsClient|stop=stopped
+wsClient|next=two
+```
+
+and exits 0. `first=one` is the affirmative control that the fixture and the read path carry bytes at all. The
+parked read's stop fires while nothing is pending, `busy=busy` shows a second concurrent read was refused, the
+stopped read reports the stop, and `next=two` is the message the fixture sends only after receiving the `go`
+marker that follows the stop. The fixture records the marker as a text frame and the second message as the exact
+bytes `two`.
 
 **Why:** a caller's stop must cancel its wait, not the socket read or the bytes already taken.
 
@@ -375,6 +386,7 @@ handshake timeout, and an I/O truncation — and never as a WebSocket protocol f
 The scripted double stands in for the byte transport at this layer's boundary. It establishes the upgrade's
 validation, frame decoding, fragmentation, the message bound, control-frame handling and the close path. It
 reaches no socket, so it does not establish anything about a real carrier's reads or writes, TCP segmentation, or
-a live network, and its deadline is a scripted `.error .deadline` rather than a clock reading. WS2, WS3, W1, W5,
-W2 and W8 are prerequisite-blocked on the TCP transport instance (N2) and the TLS stream (N4); they are not
-observed by this fixture.
+a live network, and its deadline is a scripted `.error .deadline` rather than a clock reading. WS2, WS3, W1 and W5
+run on Linux loopback against local Python fixtures through the TCP transport instance; they observe the public
+executable's stdout and exit status and no libuv internals. W2 and W8 remain prerequisite-blocked on the verified
+TLS stream (N4) and are not observed by this fixture.
