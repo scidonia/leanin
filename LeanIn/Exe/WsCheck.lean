@@ -53,6 +53,18 @@ public def main : IO UInt32 := do
   | .ok bytes =>
     -- The client encoder must set the mask bit and the four mask bytes.
     mark "encode-mask" (bytes.size == 11 && bytes[1]! == 0x85)
+  match Frame.announced? (ByteArray.mk #[0x82]) with
+  | none => mark "announced-short" true
+  | _ => mark "announced-short" false
+  match Frame.announced? (ByteArray.mk #[0x82, 0x05, 0x68]) with
+  | some (.binary, 5) => mark "announced-125" true
+  | _ => mark "announced-125" false
+  match Frame.announced? (ByteArray.mk #[0x82, 126, 0x01, 0x2c]) with
+  | some (_, 300) => mark "announced-16" true
+  | _ => mark "announced-16" false
+  match Frame.announced? (ByteArray.mk #[0x02, 127, 0, 0, 0, 0, 0, 1, 0x11, 0x70]) with
+  | some (.binary, 70000) => mark "announced-64" true
+  | _ => mark "announced-64" false
   match Handshake.headEnd "HTTP/1.1 101 OK\r\n\r\nrest".toUTF8 with
   | some n => mark "head-end" (n == 19)
   | none   => mark "head-end" false

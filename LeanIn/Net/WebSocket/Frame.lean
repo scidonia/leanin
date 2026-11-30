@@ -71,6 +71,28 @@ def encode (mask : ByteArray) (frame : Frame) : Except String ByteArray := do
   out := ByteArray.append out mask
   return ByteArray.append out (masked frame.payload mask)
 
+/-- **The opcode and payload length a frame's header announces**, once the length field is complete; `none`
+while fewer bytes than the header are present or the opcode is unknown.
+
+The decoder waits for a complete payload before returning, so a peer that announces a huge payload could grow a
+caller's buffer without bound while the decoder waits. A caller with a message bound reads this before it waits
+for more bytes, and refuses a data frame whose announced length is past its bound. -/
+def announced? (input : ByteArray) : Option (Opcode × Nat) := Id.run do
+  if input.size < 2 then return none
+  let opcode ← match opcodeOf? input[0]! with
+    | some o => pure o
+    | none   => return none
+  let len7 := input[1]! &&& 0x7F
+  if len7 < 126 then return some (opcode, len7.toNat)
+  if len7 == 126 then
+    if input.size < 4 then return none
+    return some (opcode, (input[2]!.toNat <<< 8) ||| input[3]!.toNat)
+  if input.size < 10 then return none
+  let mut n : Nat := 0
+  for i in [0:8] do
+    n := (n <<< 8) ||| input[2 + i]!.toNat
+  return some (opcode, n)
+
 /-- Decode one unmasked server frame, or `none` when more bytes are needed. -/
 def decode (input : ByteArray) : Except String (Option (Frame × ByteArray)) := do
   if input.size < 2 then return none
