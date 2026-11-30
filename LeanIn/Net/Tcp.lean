@@ -342,12 +342,14 @@ private def consume (c : Client) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
 /-- Public demand for one read of `size` bytes, used by both `recv` and `recv?`. -/
 private def startRead (c : Client) (size : UInt64) : IO Unit := requestRead c size
 
-private def beginShutdown (c : Client) : IO Bool :=
+private def beginShutdown (c : Client) : IO (Except IO.Error Bool) :=
   c.state.atomically do
     let s : State ← get
-    if s.closed || s.shutting || s.claimed then return false
+    if s.claimed then
+      return .error (IO.userError "Tcp.Client: the connection is claimed by another owner")
+    if s.closed || s.shutting then return .ok false
     set ({ s with shutting := true } : State)
-    return true
+    return .ok true
 
 /-- A relative deadline as the shim's millisecond budget. -/
 private def timeoutMs (timeout : Std.Time.Millisecond.Offset) : UInt32 :=
@@ -525,10 +527,14 @@ def sendAll (c : Client) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit 
       throw e)
   monadLift (release c false)
 
-/-- Shut down the write side. Repeated shutdown joins the same operation rather than becoming a second one. -/
+/-- Shut down the write side. Repeated shutdown joins the same operation rather than becoming a second one, and a
+closed client is left as it was because its write side is already down. A **claimed** client refuses with an
+error naming the state, rather than reporting a shutdown another owner did not ask for. -/
 def shutdown (c : Client) : Task.EAsync IO.Error Unit := do
-  let first ← monadLift (beginShutdown c)
-  if first then Runtime.Io.shutdown c.conn
+  match ← monadLift (beginShutdown c) with
+  | .error e => throw e
+  | .ok true => Runtime.Io.shutdown c.conn
+  | .ok false => pure ()
 
 /-- The role of one close call: already done, joining an attempt in flight, or leading a new attempt. -/
 private inductive CloseRole where
