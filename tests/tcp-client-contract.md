@@ -147,9 +147,22 @@ tcpClient|close|readBefore=no|writeBefore=no|readAfter=yes|writeAfter=yes
 and exits within the fixture's watchdog. The before/after fields come from the same completion flags, so the
 absence of a completion before the close has the after-close completion as its affirmative control.
 
+A second run exercises the recovery branch. The client parks a read, fills the shim's submission queue with
+connect submissions from one step (before the loop can apply them), then closes: the native close submission is
+refused, `close` aborts the still-parked read's registration, joins the reader, and returns the close failure.
+The client prints exactly
+
+```
+tcpClient|close-failure|closeError=io|readerJoined=yes
+```
+
+and exits 0. The `readerJoined` field follows the awaited reader handle, so a close that stranded the reader
+would not print it.
+
 **Why:** close is the consumer's terminal path; a parked read or write that survives it leaves a carrier and a
 native request behind. `Tcp.close` waits for the shim's native close acknowledgement before it returns, so the
-after-close completions and the bounded exit follow that acknowledgement.
+after-close completions and the bounded exit follow that acknowledgement, and a refused acknowledgement still
+returns its failure after the reader is joined.
 
 **Limits:** the fixture's peer never reads, which is what parks the write, and it waits for the client's FIN
 with `EPOLLRDHUP` rather than for a fixed interval. The shell bounds the whole run and observes the public

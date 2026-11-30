@@ -147,6 +147,32 @@ private def runStop (port : UInt16) : IO UInt32 :=
         toNet (LeanIn.Net.Tcp.close c)
     | _ => throw (.io "tcpClient: the read after the stop did not receive the later bytes")
 
+/-- Close while the shim's submission queue is full: `closeWait` is refused, so this drives the recovery
+branch (abort the still-parked read, join the reader, return the native close failure) without a test hook in
+the client API. The queue is saturated with connect submissions from one step, before the loop can apply them. -/
+private def runCloseSaturated (port : UInt16) : IO UInt32 :=
+  runTyped do
+    let c ← LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)
+    let hooks ← ioNet Runtime.Hooks.new
+    let clock := Runtime.Clock.live hooks
+    let stop ← ioNet neverStop
+    let readSignal ← ioNet LeanIn.Task.Join.new
+    let h ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
+      (signalBefore readSignal (LeanIn.Net.Tcp.recv? c hooks clock stop none)))
+    awaitSignal readSignal
+    let mut filled := false
+    for _ in [:9000] do
+      if !filled then
+        let r ← ioNet (Runtime.npUvConnect (0x7F000001 : UInt32) 9 (0xFFFFFFF0 : UInt32) 0)
+        if r == 0 then filled := true
+    unless filled do throw (.io "tcpClient: could not fill the shim submission queue")
+    let closed ← captureNet (toNet (LeanIn.Net.Tcp.close c))
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h)
+    let closeName := match closed with
+      | .error e => modeErrorName e
+      | .ok ()   => "none"
+    ioNet (IO.println s!"tcpClient|close-failure|closeError={closeName}|readerJoined=yes")
+
 private def runClose (port : UInt16) : IO UInt32 :=
   runTyped do
     let c ← LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)
@@ -196,6 +222,8 @@ public def main (args : List String) : IO UInt32 := do
       return ← runStop ((p.toNat?.getD 0).toUInt16)
   | "close" :: p :: _ =>
       return ← runClose ((p.toNat?.getD 0).toUInt16)
+  | "closesaturated" :: p :: _ =>
+      return ← runCloseSaturated ((p.toNat?.getD 0).toUInt16)
   | _ =>
       let port : UInt16 :=
         match args with

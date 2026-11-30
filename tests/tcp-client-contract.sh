@@ -305,8 +305,8 @@ c, _ = s.accept()
 # The peer never reads and waits for the client FIN rather than for a fixed interval: EPOLLRDHUP is
 # reported when the close reaches it, and no application byte is consumed.
 ep = select.epoll()
-ep.register(c.fileno(), select.EPOLLRDHUP)
-ep.poll(10)
+ep.register(c.fileno(), select.EPOLLRDHUP | select.EPOLLHUP | select.EPOLLERR)
+ep.poll(-1)
 ep.close()
 c.close()
 s.close()
@@ -324,6 +324,37 @@ s.close()
     return 1
   }
   note "TC8|ok|$output"
+
+  # The recovery branch: a parked read, then a close whose native submission is refused because the loop has
+  # been stopped. The close error must surface and the reader must be joined.
+  python3 -u -c '
+import select, socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+print(s.getsockname()[1], flush=True)
+c, _ = s.accept()
+ep = select.epoll()
+ep.register(c.fileno(), select.EPOLLRDHUP | select.EPOLLHUP | select.EPOLLERR)
+ep.poll(-1)
+ep.close()
+c.close()
+s.close()
+' >"$tmp/tc8f.port" 2>"$tmp/tc8f.err" &
+  server_pid=$!
+  port="$(echo_port "$tmp/tc8f.port")" || setup_error "the close-failure fixture did not report its port"
+  output="$(bounded "$EXE" closesaturated "$port" 2>&1)"
+  rc=$?
+  kill "$server_pid" 2>/dev/null || true
+  wait "$server_pid" 2>/dev/null || true
+  server_pid=""
+  [ "$rc" -eq 0 ] || { note "TC8 close-failure exit=$rc output=$output"; return 1; }
+  [ "$output" = "tcpClient|close-failure|closeError=io|readerJoined=yes" ] || {
+    note "TC8 close-failure unexpected output: [$output]"
+    return 1
+  }
+  note "TC8|close-failure|ok|$output"
 }
 
 for id in "$@"; do
