@@ -19,6 +19,11 @@ private def expect (name : String) (ok : Bool) : IO Bool := do
   IO.println s!"wsCheck|{name}|{if ok then "ok" else "fail"}"
   pure ok
 
+private def repeatByte (count : Nat) (value : UInt8) : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  for _ in [0:count] do out := out.push value
+  return out
+
 private def unmasked (opcode : UInt8) (payload : ByteArray) : ByteArray := Id.run do
   let mut b := ByteArray.empty
   b := b.push (0x80 ||| opcode)
@@ -53,6 +58,27 @@ public def main : IO UInt32 := do
   | .ok bytes =>
     -- The client encoder must set the mask bit and the four mask bytes.
     mark "encode-mask" (bytes.size == 11 && bytes[1]! == 0x85)
+  -- The mask bit belongs on the length byte of every encoding, not only the 7-bit one.
+  match Frame.encode mask { fin := true, opcode := .binary, payload := repeatByte 300 0x5a } with
+  | .error _ => mark "encode-16-mask" false
+  | .ok bytes =>
+    mark "encode-16-mask" (bytes.size == 8 + 300 && bytes[1]! == 0xFE && bytes[4]! == mask[0]!)
+  match Frame.encode mask { fin := true, opcode := .binary, payload := repeatByte 70000 0x5a } with
+  | .error _ => mark "encode-64-mask" false
+  | .ok bytes =>
+    mark "encode-64-mask" (bytes.size == 14 + 70000 && bytes[1]! == 0xFF && bytes[10]! == mask[0]!)
+  match Frame.announced? (ByteArray.mk #[0x82]) with
+  | none => mark "announced-short" true
+  | _ => mark "announced-short" false
+  match Frame.announced? (ByteArray.mk #[0x82, 0x05, 0x68]) with
+  | some (.binary, 5) => mark "announced-125" true
+  | _ => mark "announced-125" false
+  match Frame.announced? (ByteArray.mk #[0x82, 126, 0x01, 0x2c]) with
+  | some (_, 300) => mark "announced-16" true
+  | _ => mark "announced-16" false
+  match Frame.announced? (ByteArray.mk #[0x02, 127, 0, 0, 0, 0, 0, 1, 0x11, 0x70]) with
+  | some (.binary, 70000) => mark "announced-64" true
+  | _ => mark "announced-64" false
   match Handshake.headEnd "HTTP/1.1 101 OK\r\n\r\nrest".toUTF8 with
   | some n => mark "head-end" (n == 19)
   | none   => mark "head-end" false
