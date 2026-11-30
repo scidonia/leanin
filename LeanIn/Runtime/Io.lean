@@ -1045,15 +1045,20 @@ def resolveHost (host : String) (port : UInt16) :
 
 /-- **Fail a parked read on a connection**, for a teardown whose native close could not be submitted: the shim's
 close callback is what would otherwise wake the read, and a refused close leaves it parked. The read is taken
-from the parked table and resolved with a loud closed error; the reader that owned it then retires. -/
-def abortRead (c : Conn) : IO Unit := do
+from the parked table and resolved with a loud closed error; the reader that owned it then retires. Returns
+`true` when a registration was taken, so a teardown can distinguish a rescued read from one that had already
+ended. -/
+def abortRead (c : Conn) : IO Bool := do
   let taken? ← c.loop.atomically do
     let (found, t') := (← get).takeWhere (fun p => p.op == .read && p.conn == c.id)
     set t'
     return found
-  if let some p := taken? then
-    Task.Join.resolveFirst p.cell p.push
-      (.error (.userError "Io: the connection was closed while a read was parked"))
+  match taken? with
+  | some p =>
+      Task.Join.resolveFirst p.cell p.push
+        (.error (.userError "Io: the connection was closed while a read was parked"))
+      return true
+  | none => return false
 
 /-- The address this listener is bound to — the one libuv reported at bind time, so an ephemeral port is the one
 the OS chose rather than the zero that asked for it. -/

@@ -69,6 +69,8 @@ structure State where
   waiter : Option (Task.Join Unit × (Task.Item → BaseIO Unit)) := none
   /-- The reader must retire. -/
   readerStop : Bool := false
+  /-- The last close's recovery aborted a still-parked native read. Diagnostic, not carrier surface. -/
+  abortedRead : Bool := false
 
 /-- A connected TCP socket. The constructor is private; only `connect` creates one. -/
 structure Client where
@@ -477,7 +479,10 @@ def close (c : Client) : Task.EAsync IO.Error Unit := do
   monadLift (ReadSlot.close c.slot)
   let closed ← capture (Runtime.Io.closeWait c.conn)
   match closed with
-  | .error _ => monadLift (Runtime.Io.abortRead c.conn)
+  | .error _ =>
+      let took ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.Io.abortRead c.conn))
+      Task.EAsync.ofAsync (Task.Async.ofIO
+        (c.state.atomically (modify fun s => { s with abortedRead := took })))
   | .ok ()   => pure ()
   let reader ← Task.EAsync.ofAsync (Task.Async.ofIO (c.reader.get))
   match reader with
@@ -522,6 +527,11 @@ def transport : Transport Client where
   sendAll := fun c chunks => sendAllChecked c chunks
   recv? := fun hooks clock c stop deadline => recv? c hooks clock stop deadline
   close := fun c => mapIO (close c)
+
+/-- **Whether the last close's recovery aborted a still-parked native read.** Diagnostic for the
+close-recovery scenario, like `ReadSlot.readyCount`; it is not carrier surface and no carrier branches on it. -/
+def abortedRead (c : Client) : IO Bool :=
+  c.state.atomically do return (← get).abortedRead
 
 /-- **Acquire, run, and close on every path.** If cleanup fails, the cleanup failure is reported; the body's
 failure is retained only as a local diagnostic path and is not allowed to replace a failed close, matching the
