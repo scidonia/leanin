@@ -64,8 +64,8 @@ graph TD
   N1 --> N4
   N1 --> N5
   N1 --> N7
-  N2 -->|"recv? + handoff"| N4
-  N2 -->|"recv? semantics"| N5
+  N2 -->|"host connect (DNS)"| N4
+  N2 -->|"Transport Tcp.Client + recv?"| N5
   N4 -->|"TLS Stream"| N5
   N3 -->|"channel + WaitGroup"| N7
   N2 --> N6
@@ -75,11 +75,12 @@ graph TD
   N7 --> N6
 ```
 
-The edges are **artifacts, not whole deliverables**. N2a has no inbound edge at all: the sweep fix needs neither
-the transport record nor any other N1 decision, so it starts before G0. N4 starts on its bridge and trust checks
-before N2 is finished; only its pump integration waits for N2's `recv?` and handoff. N5 starts its generic
-refactor before N4 exists; only `wss` waits for N4's `Stream`. N7 starts its authoring surface before N3 exists;
-only the service shell waits.
+The edges are **artifacts, not whole deliverables**. N2a has no inbound edge at all: the sweep fix needs
+neither the transport record nor any other N1 decision. N4 needs nothing from N2 for `start` or the pump —
+G0's slot and the claim are enough — and only its convenience `connect host port` waits on N2's host connect.
+N5 is the most constrained track: its `ws://` read needs the `Transport Tcp.Client` instance and `recv?` from
+N2, and `wss` needs N4's `Stream`. N7 starts its authoring surface before N3 exists; only the service shell
+waits.
 
 ## 3. Start gates
 
@@ -90,7 +91,7 @@ tree. This table is the instrument for deciding what can start next.
 |---|---|---|---|
 | **G0** | `LeanIn/Net/Transport.lean`, `LeanIn/Net/Error.lean`, the `recv?` signature, the `Tcp.Client` handoff signature, `Tls.Config`/`Tls.Error` | every workstream's start | `nix develop -c lake build`; the four §6 decisions recorded in this file; `tests/transport-slot-contract.sh` passes |
 | **G1** | the sweep byte-loss fix in `Runtime/Io.lean` | N4's pump integration, N5's read integration | T7 red on the unfixed tree, green after; the raw-registry control still passes |
-| **G2** | `Tcp.Client.recv?`, the ownership handoff, IPv6 and DNS | N4's `Tls.start`, N5's read, N6's `nats://` | T1–T6 in `tests/tcp-client-contract.sh` |
+| **G2** | `Tcp.Client.recv?`, the `Transport Tcp.Client` instance, IPv6 and DNS | N5's `ws://` read, N4's host `connect`, N6's `nats://` | T1–T6 in `tests/tcp-client-contract.sh` |
 | **G3** | `Tls.Stream` + `Tls.establish`/`start` | N5's `wss`, N6's `tls://` | S1–S9 in the new `tests/tls-client-contract.sh` |
 | **G4** | the closeable channel and `WaitGroup` | N7's service shell | R1–R3 in the new `tests/service-runtime-contract.sh` |
 | **G5** | N2–N5 merged | N6 | every scenario above on one tree |
@@ -238,11 +239,14 @@ starts; changing one later reopens the workstreams it names.
    a claim `recv`, `send`, `sendAll` and `shutdown` refuse further socket work while `close` stays available and
    idempotent. Behavior for an unclaimed client is unchanged.
 
-Two smaller ones belong here because they cross workstreams:
+A few smaller ones belong here because they cross workstreams:
 
 - The generated CA and TLS fixture live in one place (`tests/tls-fixture*`), owned by N4 and read by N5.
-- `lakefile.lean` and `LeanIn/Net.lean` are append points for N2, N4 and N5; merge order N2 → N4 → N5 keeps
-  even those rebases trivial. They are not gates.
+- `lakefile.lean` and `LeanIn/Net.lean` are append points for N2, N4, N5 and N7; merge order N2 → N3 → N4 → N5
+  → N7 keeps even those rebases trivial. They are not gates.
+- `LeanIn/Exe/TcpClient.lean` belongs to N2; the claim's contract (C1) gets its own executable rather than a
+  second mode there. `LeanIn/Test/Control.lean` belongs to N3 for this wave; no other workstream adds a mode
+  there. This plan file is the conductor's: a workstream reports gate evidence rather than editing it.
 
 ## 7. Out of scope
 
