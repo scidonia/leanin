@@ -258,3 +258,31 @@ finding is again D13's: a new mechanism over already-registered primitives adds 
 `np_uv_peer_ipv4`/`np_uv_peer_port` call `uv_tcp_getpeername` on the shim's connection handle, synchronously on
 the caller's thread; they allocate nothing and touch no Lean state, and a refused lookup returns `(0,0)` which
 the backend reports as an unavailable remote address. They are the only primitive `Request.RemoteAddr` uses.
+
+## TCP client connect and name resolution
+
+Three shim calls carry the TCP client's IPv6 connect and DNS resolution (D25). None is a scheduler primitive;
+they belong to the socket seam's C shim.
+
+- `np_uv_connect6(addr, port, token, timeout)` cites libuv's `uv_tcp_connect` and `uv_tcp_init`. It copies the 16
+  address bytes into the shim's submission queue; the loop thread allocates the connection slot and reports the
+  result as the same `EV_CONNECT`/`EV_CONNECT_FAIL` events the IPv4 export uses. **Control:** TC4, an IPv6
+  loopback echo; the unchanged IPv4 path remains TC1 and SC9.
+- `np_uv_resolve(host, token)` cites `uv_getaddrinfo` with `AF_UNSPEC`/`SOCK_STREAM` and `uv_freeaddrinfo`. It
+  copies the host and submits the request on the shim's loop; libuv executes `getaddrinfo` on its **threadpool**
+  and delivers the callback on the loop thread. The callback records each `AF_INET`/`AF_INET6` result as a family
+  byte plus its address bytes in a loop-thread-only table. **Control:** TC5, an A-only and an AAAA-only
+  `localhost` exchange.
+- `np_uv_resolved(token)` is not a libuv call. It copies that table into a `ByteArray` and releases the slot; a
+  token with no slot yields an empty array, which Lean treats as a mismatched completion. **Control:** TC5.
+
+**The trusted assumption.** The DNS path assumes libuv's pool makes progress and that its callback is delivered
+on the shim's loop. No Lean carrier executes `getaddrinfo`, so a stalled resolver occupies a pool thread and its
+request, not a carrier. `Tcp.connectHost` races the resolution against the same total connect deadline with
+`Clock.live`, so the caller's wait is bounded even when the resolver is slow; the request itself stays until the
+callback or until `close_all` attempts to cancel it with `uv_cancel`; one already running in the pool completes and frees itself. The DNS-deadline race has no local stalled-resolver
+fixture, so it is source-level; the connect timer is TC6. Address order and the resolver's own OS timeout are not
+claimed.
+
+These calls add no Lean axiom, reach no `IO.Promise` and no atomics, and do not change `#print axioms`; D7's
+scheduler register is unchanged.
