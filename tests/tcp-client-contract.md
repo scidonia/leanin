@@ -145,6 +145,13 @@ tcpClient|close|readBefore=no|writeBefore=no|readAfter=yes|writeAfter=yes
 and exits within the fixture's watchdog. The before/after fields come from the same completion flags, so the
 absence of a completion before the close has the after-close completion as its affirmative control.
 
+A third run starts two closes before either can finish. They share one attempt: both report success, and
+`joined=1` is the second call's own count of the close attempts it joined. The client prints exactly
+
+```
+tcpClient|close-serial|closeA=ok|closeB=ok|joined=1
+```
+
 A second run exercises the recovery branch. The client parks a read and waits for the reader's own
 registration acknowledgement (`Tcp.waitReaderStart`, which resolves only after the native read submission was
 accepted), then fills the shim's submission queue with connect submissions from one step (before the loop can
@@ -152,11 +159,12 @@ apply them) and closes: the native close submission is refused, `close` aborts t
 registration, joins the reader, and returns the close failure. The client prints exactly
 
 ```
-tcpClient|close-failure|closeError=io|closeRetry=io|readerJoined=yes|abortedRead=yes
+tcpClient|close-failure|closeError=io|closeRetry=io|closeAttempts=2|readerJoined=yes|abortedRead=yes
 ```
 
-and exits 0. `closeRetry=io` shows a second close after the failed one attempts the native close again and
-reports its refusal rather than returning success. The `readerJoined` field follows the awaited reader handle,
+and exits 0. `closeRetry=io` shows a second close after the failed one reports the failure rather than success,
+and `closeAttempts=2` shows that a second attempt began. The `readerJoined` field follows the awaited reader
+handle,
 so a close that stranded the reader would not print it; `abortedRead=yes` is the close's own observation that
 `abortRead` took the still-parked read registration, so a close that never rescued the read prints `no` and
 fails the check.

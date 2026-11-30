@@ -81,6 +81,14 @@ structure State where
   setupWaiters : List (Task.Join Unit × (Task.Item → BaseIO Unit)) := []
   /-- The native close has been acknowledged; a failed close is retryable. -/
   nativeClosed : Bool := false
+  /-- One close attempt is in progress; later callers join it. -/
+  closeInFlight : Bool := false
+  /-- Callers waiting for the in-progress close's result. -/
+  closeWaiters : List (Task.Join (Except IO.Error Unit) × (Task.Item → BaseIO Unit)) := []
+  /-- Diagnostic: how many close calls joined another attempt. -/
+  closeJoins : Nat := 0
+  /-- Diagnostic: how many close attempts began. -/
+  closeAttempts : Nat := 0
 
 /-- A connected TCP socket. The constructor is private; only `connect` creates one. -/
 structure Client where
@@ -175,6 +183,11 @@ without the `EAsync` monad's short-circuit hiding the failure. -/
 private def capture (a : Task.EAsync IO.Error α) : Task.EAsync IO.Error (Except IO.Error α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
+/-- The close attempt's result as a value, so a leader can hand it to joiners before it rethrows. -/
+private def captureClose (a : Task.EAsync IO.Error Unit) :
+    Task.EAsync IO.Error (Except IO.Error Unit) :=
+  capture a
+
 /-- An `IO` action in the transport's error channel. The task layer's own lift is for `EAsync IO.Error`, so the
 `LeanIn.Net.Error` channel spells the lift out here rather than gaining a second instance. -/
 private def liftIO {α : Type} (act : IO α) : Task.EAsync LeanIn.Net.Error α :=
@@ -208,15 +221,6 @@ private def noteReaderStarted (c : Client) : IO Unit := do
                  startWaiters := [], setupWaiters := [] }
     return (s.startWaiters, s.setupWaiters)
   for (cell, push) in starts ++ setups do Task.Join.resolveFirst cell push ()
-
-/-- The reader's setup settled without registering (a refused submission or a failed registration): wake any
-teardown waiting for that setup, without claiming a registration exists. -/
-private def noteReaderSettled (c : Client) : IO Unit := do
-  let ws ← c.state.atomically do
-    let s ← get
-    set { s with setupWaiters := [] }
-    return s.setupWaiters
-  for (cell, push) in ws do Task.Join.resolveFirst cell push ()
 
 /-- Wait for the reader's current setup to finish (registered or failed), so a close cannot submit the native
 close while the reader is between taking its demand and registering the read. -/
@@ -298,15 +302,16 @@ private partial def readerLoop (c : Client) : Task.EAsync LeanIn.Net.Error Unit 
   waitGate c
   let size : UInt64 ← liftIO (c.state.atomically do return (← get).pendingSize)
   let r ← captureIO (Runtime.Io.recvOnRegistered c.conn size (noteReaderStarted c))
-  liftIO (noteReaderSettled c)
   let outcome : Except LeanIn.Net.Error (Option ByteArray) :=
     match r with
     | .ok v    => .ok v
     | .error e => .error (.ofIO e)
-  let live ← liftIO (c.state.atomically do
+  let (live, setups) ← liftIO (c.state.atomically do
     let s ← get
-    set { s with inflight := false, buffered := true }
-    return !s.closed && !s.readerStop)
+    set { s with inflight := false, buffered := true, setupWaiters := [] }
+    return (!s.closed && !s.readerStop, s.setupWaiters))
+  for (cell, push) in setups do
+    liftIO (Task.Join.resolveFirst cell push ())
   if !live then
     liftIO (c.state.atomically (modify fun s => { s with buffered := false }))
     return ()
@@ -534,10 +539,35 @@ def shutdown (c : Client) : Task.EAsync IO.Error Unit := do
   let first ← monadLift (beginShutdown c)
   if first then Runtime.Io.shutdown c.conn
 
-/-- Close the connection. The first close closes the slot, stops and joins the reader, and waits for the native
-close acknowledgement. A second close is a no-op once that acknowledgement arrived; if the native submission
-failed, a later close retries it and reports the failure rather than returning success for a socket still open. -/
-def close (c : Client) : Task.EAsync IO.Error Unit := do
+/-- The role of one close call: already done, joining an attempt in flight, or leading a new attempt. -/
+private inductive CloseRole where
+  | done
+  | follower
+  | leader
+
+private def closeRole (c : Client) (cell : Task.Join (Except IO.Error Unit)) :
+    Task.EAsync IO.Error CloseRole := do
+  let role ← Task.EAsync.ofAsync (withCtx fun ctx =>
+    c.state.atomically do
+      let s ← get
+      if s.nativeClosed then return CloseRole.done
+      else if s.closeInFlight then
+        set { s with closeWaiters := (cell, ctx.resumeShared) :: s.closeWaiters,
+                     closeJoins := s.closeJoins + 1 }
+        return CloseRole.follower
+      else
+        set { s with closeInFlight := true }
+        return CloseRole.leader)
+  return role
+
+/-- One close attempt: mark the client closed, close the slot, wait for the reader's setup, submit the native
+close, abort a still-parked read if it was refused, join the reader, and report the native result. A later call
+retries after a failure. -/
+private def closeOnce (c : Client) : Task.EAsync IO.Error Unit := do
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (c.state.atomically do
+      let s : State ← get
+      set { s with closeAttempts := s.closeAttempts + 1 }))
   let (first, wake, nativeClosed) ← monadLift (markClosed c)
   unless first || !nativeClosed do return
   if first then
@@ -570,6 +600,43 @@ def close (c : Client) : Task.EAsync IO.Error Unit := do
   match closed with
   | .ok ()   => pure ()
   | .error e => throw e
+
+/-- Close the connection. Callers racing one close share a single attempt and its result; after the native close
+is acknowledged later calls are no-ops, and after a failed attempt a later call retries and reports the failure
+rather than returning success for a socket still open. -/
+def close (c : Client) : Task.EAsync IO.Error Unit := do
+  let cell ← Task.EAsync.ofAsync
+    (Task.Async.ofIO (Task.Join.new : IO (Task.Join (Except IO.Error Unit))))
+  let token ← Task.EAsync.ofAsync (Task.Async.ofIO Task.Cancel.new)
+  match ← closeRole c cell with
+  | .done => pure ()
+  | .follower =>
+      let r ← Task.EAsync.ofAsync
+        (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, token⟩))
+      match r with
+      | .ok ()   => pure ()
+      | .error e => throw e
+  | .leader =>
+      let result ← captureClose (closeOnce c)
+      let ws ← Task.EAsync.ofAsync (Task.Async.ofIO
+        (c.state.atomically do
+          let s : State ← get
+          set { s with closeInFlight := false, closeWaiters := [] }
+          return s.closeWaiters))
+      for (cell, push) in ws do
+        Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolveFirst cell push result))
+      match result with
+      | .ok ()   => pure ()
+      | .error e => throw e
+
+/-- **How many close calls joined another attempt.** Diagnostic for the concurrent-close scenario, not carrier
+surface. -/
+def closeJoins (c : Client) : IO Nat :=
+  c.state.atomically do return (← get).closeJoins
+
+/-- **How many close attempts began.** Diagnostic for the retry scenario, not carrier surface. -/
+def closeAttemptCount (c : Client) : IO Nat :=
+  c.state.atomically do return (← get).closeAttempts
 
 /-- **Take exclusive read-and-write ownership of the socket.** The claim is atomic over the shared lifecycle
 record: a closed or shut-down client refuses with `.closed`, a client with an admitted read or write, an

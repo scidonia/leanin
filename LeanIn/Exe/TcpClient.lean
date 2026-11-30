@@ -181,7 +181,23 @@ private def runCloseSaturated (port : UInt16) : IO UInt32 :=
       | .ok ()   => "none"
     let aborted ← ioNet (LeanIn.Net.Tcp.abortedRead c)
     let abortedText := if aborted then "yes" else "no"
-    ioNet (IO.println s!"tcpClient|close-failure|closeError={closeName}|closeRetry={retryName}|readerJoined=yes|abortedRead={abortedText}")
+    let attempts ← ioNet (LeanIn.Net.Tcp.closeAttemptCount c)
+    ioNet (IO.println s!"tcpClient|close-failure|closeError={closeName}|closeRetry={retryName}|closeAttempts={attempts}|readerJoined=yes|abortedRead={abortedText}")
+
+/-- Two closes start before either can finish; the second joins the first attempt. -/
+private def runCloseSerial (port : UInt16) : IO UInt32 :=
+  runTyped do
+    let c ← LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)
+    let h1 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (LeanIn.Net.Tcp.close c))
+    let h2 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (LeanIn.Net.Tcp.close c))
+    let r1 ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.await (show LeanIn.Task.Task (Except IO.Error Unit) from h1))
+    let r2 ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.await (show LeanIn.Task.Task (Except IO.Error Unit) from h2))
+    let name1 := match r1 with | .ok () => "ok" | .error _ => "error"
+    let name2 := match r2 with | .ok () => "ok" | .error _ => "error"
+    let joined ← ioNet (LeanIn.Net.Tcp.closeJoins c)
+    ioNet (IO.println s!"tcpClient|close-serial|closeA={name1}|closeB={name2}|joined={joined}")
 
 private def runClose (port : UInt16) : IO UInt32 :=
   runTyped do
@@ -234,6 +250,8 @@ public def main (args : List String) : IO UInt32 := do
       return ← runClose ((p.toNat?.getD 0).toUInt16)
   | "closesaturated" :: p :: _ =>
       return ← runCloseSaturated ((p.toNat?.getD 0).toUInt16)
+  | "closeserial" :: p :: _ =>
+      return ← runCloseSerial ((p.toNat?.getD 0).toUInt16)
   | _ =>
       let port : UInt16 :=
         match args with
