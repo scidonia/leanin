@@ -31,7 +31,7 @@ none of them stands in for a working carrier. -/
 def refusedTransport : Transport Unit where
   recv := fun _ _ => Task.EAsync.fail .closed
   sendAll := fun _ _ => Task.EAsync.fail .closed
-  recv? := fun _ _ _ _ _ _ => Task.EAsync.fail .closed
+  recv? := fun _ _ _ _ _ => Task.EAsync.fail .closed
   close := fun _ => Task.EAsync.fail .closed
 
 /-- Each field, read at its exact declared type, so a changed parameter or result breaks compilation. -/
@@ -43,9 +43,9 @@ def sendAllAt (t : Transport Unit) : Unit → Array ByteArray →
     Task.EAsync LeanIn.Net.Error Unit :=
   Transport.sendAll t
 
-def recv?At (t : Transport Unit) : Runtime.Hooks → Runtime.Clock → Unit → UInt64 →
+def recv?At (t : Transport Unit) : Runtime.Hooks → Runtime.Clock → Unit →
     Task.Task Unit → Option Std.Time.Millisecond.Offset →
-    Task.EAsync LeanIn.Net.Error (Option ByteArray) :=
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) :=
   Transport.recv? t
 
 def closeAt (t : Transport Unit) : Unit → Task.EAsync LeanIn.Net.Error Unit :=
@@ -56,9 +56,8 @@ def closeAt (t : Transport Unit) : Unit → Task.EAsync LeanIn.Net.Error Unit :=
 /-- A fresh slot, at `ReadSlot.new`'s declared type. -/
 def freshSlot : IO ReadSlot := ReadSlot.new
 
-/-- Take the slot's one buffered outcome. -/
-def takeAt (slot : ReadSlot) : Task.EAsync LeanIn.Net.Error (Option ByteArray) :=
-  ReadSlot.take slot
+/-- The diagnostic readiness count the slot's runtime contract reads. -/
+def readyCountAt (slot : ReadSlot) : IO Nat := ReadSlot.readyCount slot
 
 /-- Publish a completed read's outcome into the slot. -/
 def publishAt (slot : ReadSlot) (outcome : Except LeanIn.Net.Error (Option ByteArray)) :
@@ -68,21 +67,21 @@ def publishAt (slot : ReadSlot) (outcome : Except LeanIn.Net.Error (Option ByteA
 /-- Close the slot; idempotent at the slot's own boundary. -/
 def closeSlot (slot : ReadSlot) : IO Unit := ReadSlot.close slot
 
-/-- The cancelable read at its declared type: the injected hooks and clock, the read's size bound, the caller's
-stop task, and the optional relative deadline. -/
+/-- The cancelable read at its declared type: the injected hooks and clock, the caller's stop task, and the
+optional relative deadline. -/
 def slotRecvAt (slot : ReadSlot) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
-    (maxBytes : UInt64) (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
-    Task.EAsync LeanIn.Net.Error (Option ByteArray) :=
-  ReadSlot.recv? slot hooks clock maxBytes stop deadline
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) :=
+  ReadSlot.recv? slot hooks clock stop deadline
 
 /-- One slot's whole lifecycle, sequenced and never run: a fresh slot, the cancelable read's computation built as
 a value, a publication built as a value, and the close action. -/
 def slotLifecycle (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stop : Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) :
-    IO (Task.EAsync LeanIn.Net.Error (Option ByteArray) ×
+    IO (Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) ×
       Task.EAsync LeanIn.Net.Error Unit) := do
   let slot ← ReadSlot.new
-  let pending := ReadSlot.recv? slot hooks clock (4096 : UInt64) stop deadline
+  let pending := ReadSlot.recv? slot hooks clock stop deadline
   let published := ReadSlot.publish slot (.ok none)
   ReadSlot.close slot
   return (pending, published)
@@ -100,6 +99,9 @@ def deadlineError : LeanIn.Net.Error := .deadline
 def busyError : LeanIn.Net.Error := .busy
 
 def closedError : LeanIn.Net.Error := .closed
+
+/-- The shared carrier-failure mapping, at its declared type. -/
+def errorOfIO (e : IO.Error) : LeanIn.Net.Error := LeanIn.Net.Error.ofIO e
 
 /-! ## The TLS config and error shapes -/
 

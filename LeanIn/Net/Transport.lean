@@ -65,12 +65,15 @@ structure Transport (α : Type) where
   /-- Write every buffer, in the array's order, completing when the last native write did. -/
   sendAll : α → Array ByteArray → Task.EAsync LeanIn.Net.Error Unit
   /-- **The cancelable read**: the slot's readiness wait raced against `stop` and an optional relative deadline.
-  `none` for the deadline is no deadline. The buffered outcome is dequeued only after readiness wins, so a stop
-  or deadline winner consumes nothing. A stop winner and end of stream both report `.ok none`; expiry reports
-  `.error .deadline`; a closed slot reports `.error .closed`. The socket read underneath is not cancelled. -/
-  recv? : Runtime.Hooks → Runtime.Clock → α → UInt64 →
+  The buffered outcome is dequeued only after readiness wins, so a stop or deadline winner consumes nothing.
+  The three read outcomes stay distinct: outer `none` is the caller's stop, `some none` is end of stream, and
+  `some (some bytes)` is data; expiry reports `.error .deadline` and a closed slot `.error .closed`. The socket
+  read underneath is not cancelled. `Hooks` and `Clock` are explicit because the race needs the runtime's
+  registration bookkeeping and the caller's own clock; the carrier's `recv` owns the read size, so `recv?` takes
+  no size argument. -/
+  recv? : Runtime.Hooks → Runtime.Clock → α →
     Task.Task Unit → Option Std.Time.Millisecond.Offset →
-    Task.EAsync LeanIn.Net.Error (Option ByteArray)
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))
   /-- Release the carrier. Idempotent at the carrier's own implementation boundary. -/
   close : α → Task.EAsync LeanIn.Net.Error Unit
 
@@ -325,10 +328,17 @@ private def withCtx {α : Type} (f : Task.Ctx → IO α) : Task.Async α :=
 /-- A slot with no outcome and nothing parked. -/
 def ReadSlot.new : IO ReadSlot := return ⟨← Std.Mutex.new ({} : SlotState)⟩
 
+/-- **The number of readiness registrations currently retained.** Diagnostic for the slot's runtime contract:
+it lets a control assert that repeated cancelled waits do not grow the readiness list without bound. It is not
+part of the carrier interface. -/
+def ReadSlot.readyCount (slot : ReadSlot) : IO Nat :=
+  slot.state.atomically do return (← get).readyLen
+
 /-- Take the slot's one buffered outcome, parking while it is empty. A buffered `.error` is reported as that
 error rather than as a value. The caller must not cancel this computation from another carrier: use the
-cancelable `recv?`, which races the non-consuming readiness wait and dequeues only after it wins. -/
-def ReadSlot.take (slot : ReadSlot) : Task.EAsync Error (Option ByteArray) :=
+cancelable `recv?`, which races the non-consuming readiness wait and dequeues only after it wins. Private
+because `recv?` is the only safe consumer; the public surface is `new`, `publish`, `close`, `recv?`. -/
+private def ReadSlot.take (slot : ReadSlot) : Task.EAsync Error (Option ByteArray) :=
   ⟨fun k ctx => takeStep slot k ctx⟩
 
 /-- Publish a completed read's outcome into the slot, parking while it is occupied. A closed slot refuses the
@@ -370,13 +380,14 @@ accumulate registrations.
 
 When readiness (index 0) wins, the dequeue happens *after* the race returned, in this same step, through the
 atomic non-parking `takeReady`; the race's cancellation therefore cannot interleave with a removal. A stop winner
-and a normal end of stream both report `.ok none`; expiry reports `.error .deadline`; a closed slot reports
-`.error .closed`. `maxBytes` is the bound the concrete reader uses when it starts its socket read; the slot hands
-out the bytes that read already completed, so this helper does not read again. -/
+reports `.ok none`; end of stream `.ok (some none)`; data `.ok (some (some bytes))`; expiry
+`.error .deadline`; a closed slot `.error .closed`. The carrier's own `recv` owns the read size, so this helper
+takes no size bound. Each call allocates two watcher tasks and two Join cells; that cost is on the read path and
+is to be measured before it is optimized. -/
 def ReadSlot.recv? (slot : ReadSlot) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
-    (_maxBytes : UInt64) (stop : Task.Task Unit)
+    (stop : Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) :
-    Task.EAsync Error (Option ByteArray) := do
+    Task.EAsync Error (Option (Option ByteArray)) := do
   let hReady : Task.Task Unit ←
     Task.EAsync.ofAsync (withCtx fun ctx => slot.waitReady ctx.resumeShared)
   let stopTask : Task.Async Unit := do
@@ -398,7 +409,8 @@ def ReadSlot.recv? (slot : ReadSlot) (hooks : Runtime.Hooks) (clock : Runtime.Cl
   if winner = 0 then
     -- Readiness won: dequeue in this same step, after the race returned, so no cancellation can reach it. A
     -- `.closed` or invariant `.io` failure from `takeReady` short-circuits the read here.
-    Task.Async.ofIO (ReadSlot.takeReady slot)
+    let buffered ← Task.Async.ofIO (ReadSlot.takeReady slot)
+    return some buffered
   else if winner = 1 then return none
   else throw .deadline
 

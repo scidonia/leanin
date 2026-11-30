@@ -35,6 +35,11 @@ inductive Error where
   /-- The carrier's I/O layer failed; the message is that layer's description. -/
   | io (message : String)
 
+/-- **A carrier's `IO.Error` on the transport channel.** The message is preserved verbatim; the constructor is
+`io`, because a carrier reports that it could not perform the operation rather than re-classifying the failure.
+Shared so every carrier maps the same way instead of writing its own fold. -/
+def Error.ofIO (e : IO.Error) : Error := .io (toString e)
+
 namespace Tls
 
 /-- **What a TLS connection needs from the caller.** `caFile` is the CA bundle the peer is verified against, or
