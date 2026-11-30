@@ -190,14 +190,18 @@ private def runCloseSerial (port : UInt16) : IO UInt32 :=
     let c ← LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)
     let h1 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (LeanIn.Net.Tcp.close c))
     let h2 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (LeanIn.Net.Tcp.close c))
+    let h3 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (LeanIn.Net.Tcp.close c))
     let r1 ← LeanIn.Task.EAsync.ofAsync
       (LeanIn.Task.Async.await (show LeanIn.Task.Task (Except IO.Error Unit) from h1))
     let r2 ← LeanIn.Task.EAsync.ofAsync
       (LeanIn.Task.Async.await (show LeanIn.Task.Task (Except IO.Error Unit) from h2))
+    let r3 ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.await (show LeanIn.Task.Task (Except IO.Error Unit) from h3))
     let name1 := match r1 with | .ok () => "ok" | .error _ => "error"
     let name2 := match r2 with | .ok () => "ok" | .error _ => "error"
+    let name3 := match r3 with | .ok () => "ok" | .error _ => "error"
     let joined ← ioNet (LeanIn.Net.Tcp.closeJoins c)
-    ioNet (IO.println s!"tcpClient|close-serial|closeA={name1}|closeB={name2}|joined={joined}")
+    ioNet (IO.println s!"tcpClient|close-serial|closeA={name1}|closeB={name2}|closeC={name3}|joined={joined}")
 
 private def runClose (port : UInt16) : IO UInt32 :=
   runTyped do

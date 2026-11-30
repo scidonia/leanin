@@ -541,11 +541,13 @@ private def closeRole (c : Client) (cell : Task.Join (Except IO.Error Unit)) :
   let role ← Task.EAsync.ofAsync (withCtx fun ctx =>
     c.state.atomically do
       let s ← get
-      if s.nativeClosed then return (CloseRole.done, none)
-      else if s.closeInFlight then
+      -- In-flight first: a successful native acknowledgement is recorded before the reader is joined, so a
+      -- caller in that interval must still join the attempt rather than observe "done" early.
+      if s.closeInFlight then
         set { s with closeWaiters := (cell, ctx.resumeShared) :: s.closeWaiters,
                      closeJoins := s.closeJoins + 1 }
         return (CloseRole.follower, none)
+      else if s.nativeClosed then return (CloseRole.done, none)
       else
         -- Election and the admission cut are one critical section: no read or write can be admitted after
         -- this point by observing a stale `closed`.
@@ -573,17 +575,13 @@ private def closeOnce (c : Client) (wake : Option (Task.Join Unit × (Task.Item 
   let _ ← mapErrorToIO (awaitReadSetup c)
   let closed ← capture (Runtime.Io.closeWait c.conn)
   match closed with
-  | .ok () =>
-      Task.EAsync.ofAsync (Task.Async.ofIO
-        (c.state.atomically do
-          let s : State ← get
-          set { s with nativeClosed := true }))
   | .error _ =>
       let took ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.Io.abortRead c.conn))
       Task.EAsync.ofAsync (Task.Async.ofIO
         (c.state.atomically do
           let s : State ← get
           set { s with abortedRead := s.abortedRead || took }))
+  | .ok () => pure ()
   let reader ← Task.EAsync.ofAsync (Task.Async.ofIO (c.reader.get))
   match reader with
   | some h =>
@@ -591,7 +589,12 @@ private def closeOnce (c : Client) (wake : Option (Task.Join Unit × (Task.Item 
       pure ()
   | none => pure ()
   match closed with
-  | .ok ()   => pure ()
+  | .ok () =>
+      -- The attempt is complete only once the reader retired, so a joiner has waited for all of it.
+      Task.EAsync.ofAsync (Task.Async.ofIO
+        (c.state.atomically do
+          let s : State ← get
+          set { s with nativeClosed := true }))
   | .error e => throw e
 
 /-- Close the connection. Callers racing one close share a single attempt and its result; after the native close

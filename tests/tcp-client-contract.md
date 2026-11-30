@@ -144,11 +144,11 @@ tcpClient|close|readBefore=no|writeBefore=no|readAfter=yes|writeAfter=yes
 and exits within the fixture's watchdog. The before/after fields come from the same completion flags, so the
 absence of a completion before the close has the after-close completion as its affirmative control.
 
-A third run starts two closes before either can finish. They share one attempt: both report success, and
-`joined=1` is the second call's own count of the close attempts it joined. The client prints exactly
+A third run starts three closes before any can finish. They share one attempt: all report success, and
+`joined=2` is the later calls' own count of the close attempts they joined. The client prints exactly
 
 ```
-tcpClient|close-serial|closeA=ok|closeB=ok|joined=1
+tcpClient|close-serial|closeA=ok|closeB=ok|closeC=ok|joined=2
 ```
 
 A second run exercises the recovery branch. The client parks a read and waits for the reader's own

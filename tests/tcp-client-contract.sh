@@ -380,7 +380,7 @@ s.close()
   wait "$server_pid" 2>/dev/null || true
   server_pid=""
   [ "$rc" -eq 0 ] || { note "TC8 close-serial exit=$rc output=$output"; return 1; }
-  [ "$output" = "tcpClient|close-serial|closeA=ok|closeB=ok|joined=1" ] || {
+  [ "$output" = "tcpClient|close-serial|closeA=ok|closeB=ok|closeC=ok|joined=2" ] || {
     note "TC8 close-serial unexpected output: [$output]"
     return 1
   }
