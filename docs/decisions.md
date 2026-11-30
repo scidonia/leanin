@@ -1313,9 +1313,44 @@ falsify these contracts and cannot establish them for requests it does not send.
 
 ______________________________________________________________________
 
+### D25 — The TCP client's IPv6 connect and name resolution are shim primitives with citations and controls.
+
+**What it is.** `c/netuv.c` gains `np_uv_connect6` (an IPv6 `uv_tcp_connect` on the loop's submission queue),
+`np_uv_resolve` (a `uv_getaddrinfo` request submitted to the shim loop), and `np_uv_resolved` (a copy of the
+completed request's family-and-address records). `LeanIn/Runtime/Io.lean` binds them; `LeanIn/Net/Tcp.lean` uses
+`connectChecked` and `resolveChecked` to map their causes, and races the resolution against the caller's total
+connect deadline. The IPv4 export and its path are unchanged.
+
+**Why a decision.** They are direct external operations the runtime now trusts, so each is named with a citation
+and a control. `np_uv_connect6` cites libuv's `uv_tcp_connect` and `uv_tcp_init`; it is the same primitive as
+`np_uv_connect`, with a `sockaddr_in6`, so it adds no substrate beyond W1's socket seam. `np_uv_resolve` cites
+`uv_getaddrinfo` and `uv_freeaddrinfo`, which libuv runs on its **threadpool**; the callback is delivered on the
+shim's loop thread, which our driver runs. `np_uv_resolved` is not a libuv call: it copies the loop-thread-only
+result table into a `ByteArray` and releases the slot; a missing slot returns an empty array, which Lean reports as
+a mismatched completion rather than as an empty result.
+
+**The threadpool assumption, stated.** The shim's DNS path assumes libuv's pool makes progress and that the
+request's callback arrives on the loop. No Lean carrier calls `getaddrinfo`; a stalled resolver holds a pool
+thread and the request, not a carrier. `Tcp.connectHost` races the resolution against the same total connect
+deadline with `Clock.live`, so the caller's wait is bounded even when the resolver is slow; the request itself
+remains until its callback or until loop teardown attempts to cancel it (`close_all` calls `uv_cancel` on outstanding
+requests; one already running in the pool completes and frees itself). Address order and the resolver's own OS timeout are not claimed.
+
+**Controls.** TC4 (`tests/tcp-client-contract.sh TC4`, an IPv6 loopback echo) exercises the IPv6 packing,
+submission and completion; TC5 (A-only and AAAA-only `localhost`) exercises resolution and the result decoding for
+both families; the unchanged IPv4 connect remains SC9/TC1. The DNS-deadline race has no local stalled-resolver
+fixture, so it is source-level rather than scenario-level; the connect timer itself is TC6.
+
+**Register and TCB.** D7's scheduler primitive list is unchanged: these are the socket seam's C shim, not
+scheduler primitives. No Lean axiom, no `IO.Promise`, no atomics and no `#print axioms` change. The one new
+trusted statement is libuv's threadpool progress and loop-thread callback delivery, recorded in
+[`proof-strategy.md`](proof-strategy.md) §2 and [`primitive-theory.md`](primitive-theory.md).
+
+______________________________________________________________________
+
 ## Open
 
-No decision is open: D19's residual is closed by D22, and D24 is this register's last entry. The limits those
+No decision is open: D19's residual is closed by D22, and D25 is this register's last entry. The limits those
 records leave open — the uncarried cumulative head deadline, the trickling peer, `withTimeout`'s inert wheel
 entry when its computation wins and the skipped step it leaves queued when its deadline wins, the second
 measurement condition as D21 reads it, the harness clock's single-advancer convention as D22 reads it, D23's

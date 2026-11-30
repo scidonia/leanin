@@ -92,6 +92,7 @@ If we prove the scheduler in Lean, then the trusted computing base is:
 | The **deque's atomics** — whichever C++/FFI primitives the implementation really calls | Iris reasoning is *about* a model of these; the model↔machine step is a leap | partially: keep the atomic set tiny and enumerate it |
 | The **thread creation/parking syscalls** (pthreads, `futex`, `eventfd`) | the OS scheduler is outside every proof | no |
 | **Lean's `Task`/`Promise`** if `leanin` is built *on top of* them — concretely `lean_task_spawn`, `lean_io_as_task`, `lean_task_map`, `lean_task_bind`, `lean_task_get_own`, `lean_io_wait`, `lean_io_wait_any`, `lean_io_cancel`, `lean_io_get_task_state`, `lean_io_promise_new/resolve/result_opt`, `lean_option_get_or_block` | they are the substrate we cannot replace, and they have **no semantics** (Gap A) | partially: use as few as possible, or replace with our own |
+| **libuv's `getaddrinfo` threadpool and loop-thread callback** (the socket shim's DNS path, D25) | `getaddrinfo` runs on libuv's pool and its callback is delivered on the shim's loop thread; neither is modelled | partially: libuv already owns the socket seam; a stalled resolver costs a pool thread, not a carrier, and the caller's connect deadline bounds the wait |
 | **The refinement from the proven model to the running Lean code** | unless the proven code *is* the running code | this is the hard one — see §4 |
 
 W4's blocking pool reaches a thread through `IO.asTask … Task.Priority.dedicated` (`lean_io_as_task`),
@@ -126,6 +127,17 @@ are the leaf layer's wholesale reuse D3 names rather than a new substrate; `IO.a
 is called by the test mode, not by library code, and is already controlled. No `IO.Promise` construction is
 added in the library, so `Blocking.lean`'s direct promise reach stays the only one. `#print axioms` is unchanged
 because W13 adds no theorem.
+
+**The TCP client's IPv6 connect and DNS add one trusted statement (D25).** `np_uv_connect6` is the same
+`uv_tcp_connect` primitive as the IPv4 export, with a `sockaddr_in6`; it adds nothing beyond the socket seam.
+`np_uv_resolve` submits `uv_getaddrinfo` to libuv's threadpool and receives its callback on our loop, and
+`np_uv_resolved` copies the shim's loop-thread-only result table. The new assumption is that the pool makes
+progress and the callback arrives on the loop: no Lean carrier calls `getaddrinfo`, and a stalled resolver costs a
+pool thread and its request, not a carrier. `Tcp.connectHost` races the resolution against the same total connect
+deadline, so the caller's wait is bounded even when the resolver is slow; the request stays until its callback or
+until `close_all` cancels it. Controls: TC4 (IPv6 echo) and TC5 (A-only and AAAA-only `localhost`); the deadline
+race is source-level because no local fixture stalls the resolver, and the connect timer is TC6. No Lean axiom, no
+`IO.Promise`, no atomics, and `#print axioms` is unchanged.
 
 **The streaming request's transport abort changes the TCB in no way (D23).** It adds no primitive and no axiom:
 the classification is Lean code over the machine's own constructors — `abortE`, `tryAbortE`, `Outcome`,
