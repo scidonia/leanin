@@ -37,7 +37,7 @@ Two consequences fix the shape of this plan:
 | **N2a** | #17 | Read-deadline byte loss: a stall sweep that fires while a read is parked must not drop the bytes that arrive after it | `LeanIn/Runtime/Io.lean`, new `tests/read-deadline-contract.*` | T7 red on the current tree, green after; the raw-registry control still passes |
 | **N2** | #17 | TCP: `recv?`, IPv6 packing, DNS, typed connect errors | `LeanIn/Net/Tcp.lean`, `LeanIn/Runtime/Io.lean` (after N2a), `c/netuv.c`, `tests/tcp-client-contract.*` | T1–T6 |
 | **N3** | #20 | Runtime: closeable channel with drain, `WaitGroup`/drain, cancellation that reaches a parked read | `LeanIn/Task/Sync.lean`, new `tests/service-runtime-contract.*` | R1–R3 |
-| **N4** | #18 | TLS: the bridge and pump on LeanIn's loop, `connect`, `start`, trust, deadlines, truncation, `close_notify` | new `LeanIn/Net/Tls.lean`, new `c/tls.c`, `lakefile.lean`, `flake.nix`, new `tests/tls-client-contract.*`, the generated-CA fixture | S1–S9 |
+| **N4** | #18 | TLS: the bridge and pump on LeanIn's loop, `connect`, `start`, trust, deadlines, truncation, `close_notify` | new `LeanIn/Net/Tls.lean`, new `c/tls.c`, `lakefile.lean`, `flake.nix`, new `tests/tls-client-contract.*`, the generated-CA fixture | S1–S12; trust sources narrowed to `caFile`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and the TLS 1.2 minimum, with the compiled default store recorded as uncontracted |
 | **N5** | #19 | WebSocket: generic over the transport, `ws://` and `wss://`, cancelable read, bounded close | `LeanIn/Net/WebSocket.lean`, `LeanIn/Net/WebSocket/*`, `tests/websocket-client-contract.*` | W1–W8 |
 | **N6** | #16 | Acceptance: the four carriers together, docs for trust/cancel/close, examples | `docs/`, `README.md`, `LeanIn/Net.lean` | all of N2–N5's scenarios on one tree |
 | **N7** | #21 | Async handler authoring: an external-package surface, awaiting a plain operation, the service shell | `LeanIn/Async.lean`, `LeanIn/Async/*`, a new external-package check | the six acceptance items in #21 |
@@ -92,7 +92,7 @@ tree. This table is the instrument for deciding what can start next.
 | **G0** | `LeanIn/Net/Transport.lean`, `LeanIn/Net/Error.lean`, the `recv?` signature, the `Tcp.Client` handoff signature, `Tls.Config`/`Tls.Error` | every workstream's start | `nix develop -c lake build`; the four §6 decisions recorded in this file; `tests/transport-slot-contract.sh` passes |
 | **G1** | the sweep byte-loss fix in `Runtime/Io.lean` | N4's pump integration, N5's read integration | T7 red on the unfixed tree, green after; the raw-registry control still passes |
 | **G2** | `Tcp.Client.recv?`, the `Transport Tcp.Client` instance, IPv6 and DNS | N5's `ws://` read, N4's host `connect`, N6's `nats://` | T1–T6 in `tests/tcp-client-contract.sh` |
-| **G3** | `Tls.Stream` + `Tls.establish`/`start` | N5's `wss`, N6's `tls://` | S1–S9 in the new `tests/tls-client-contract.sh` |
+| **G3** | `Tls.Stream` + `Tls.establish`/`start` | N5's `wss`, N6's `tls://` | S1–S12 in the new `tests/tls-client-contract.sh` |
 | **G4** | the closeable channel and `WaitGroup` | N7's service shell | R1–R3 in the new `tests/service-runtime-contract.sh` |
 | **G5** | N2–N5 merged | N6 | every scenario above on one tree |
 
@@ -102,10 +102,10 @@ tree. This table is the instrument for deciding what can start next.
 |---|---|---|
 | G0 | met | #23 (`ae433de`); `lake build`, `LeanIn.Test.TransportContract`, and `tests/transport-slot-contract.sh` pass on the merged tree |
 | G1 | met | #22 (`856303a`); `tests/read-deadline-contract.sh T7` passes |
-| G2 | open | — |
-| G3 | open | — |
-| G4 | open | — |
-| G5 | open | — |
+| G2 | met | #24 (`70cafa6`); TC1–TC8 pass on the merged tree |
+| G3 | met | #26 (`e4f42a0`); C1a–C1e and S1–S12 pass on the merged tree |
+| G4 | met | #25 (`0457aa1`); R1–R3 pass on the merged tree |
+| G5 | met | #24–#27 merged; every scenario above passes on the merged tree with the fixture-API fix |
 
 ## 4. What can start now
 
@@ -131,7 +131,7 @@ New scenarios join the existing files where one exists, keeping the IDs already 
 |---|---|---|
 | T1–T6 | `tests/tcp-client-contract.*` | requirements §8 TCP; T5 is the stop-path race (no bytes consumed by a cancelled caller read) |
 | T7 | new `tests/read-deadline-contract.*` | the deadline-path loss: bytes that arrive after a sweep fires stay readable |
-| S1–S9 | new `tests/tls-client-contract.*` | `TLS1–TLS9`; S9 is the plaintext-tail refusal (`TLS5`), which the requirements' list omits |
+| S1–S12 | new `tests/tls-client-contract.*` | `TLS1–TLS9`, plus S10 (TLS 1.2 minimum), S11/S12 (`SSL_CERT_FILE`/`SSL_CERT_DIR`); the compiled default store is uncontracted |
 | W1–W8 | `tests/websocket-client-contract.*` | W1–W7 plus W8, typed TLS errors through `wss` (`WSS4`) |
 | R1–R3 | new `tests/service-runtime-contract.*` | the consumer's service drain/concurrency/failure contracts |
 | C1 | new `tests/tcp-claim-contract.*` | `Tcp.Client.claim`'s busy, closed, refused-after-claim and idempotent-close branches; owed when N4's `Tls.start` first takes the handoff |
