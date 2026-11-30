@@ -39,6 +39,13 @@ by reading rather than taken on faith.
 blocking pool's liveness witness calls `IO.Promise.new`, `Promise.resolve` and `Promise.result?` itself
 (D7's second row, D13), not only transitively through the leaf seam. It still has no axiom here — it is
 trusted substrate, not one of the bridge contracts — but the reach is direct.
+
+**The socket shim's IPv6 connect and DNS are outside the bridge.** `np_uv_connect6` is libuv's
+`uv_tcp_connect` on a `sockaddr_in6`, the same primitive as `np_uv_connect`; `np_uv_resolve` submits
+`uv_getaddrinfo` to libuv's threadpool and delivers the callback on the shim's loop; `np_uv_resolved` copies the
+loop-thread-only result table. Their citations and controls are D25, `docs/primitive-theory.md` and
+`docs/proof-strategy.md` §2, and no theorem here consumes them — the shim's socket operations were already
+trusted substrate, not bridge axioms, so `#print axioms` is unchanged.
 -/
 
 namespace LeanIn
