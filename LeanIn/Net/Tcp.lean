@@ -30,6 +30,15 @@ outstanding when no caller has asked for one, so `claim` can take the socket wit
 layer's bytes: the demand gate is part of the same lifecycle record as the admission bits, and a claim or a close
 stops the reader under that lock. `close` closes the slot, stops the reader, wakes a parked readiness waiter with
 `.closed`, closes the socket and waits for both the native close acknowledgement and the reader's retirement.
+
+**Hostname connects resolve on the loop.** `connectHost` calls `Runtime.Io.resolveHost`, which submits
+`uv_getaddrinfo` to the client's own loop: libuv runs the resolver on its threadpool and completes the callback on
+the loop, so no carrier calls `getaddrinfo` and no carrier blocks. The resolver returns A and AAAA records in its
+own order, and `connectHost` tries each address under one total connect deadline.
+
+**Failures are typed where the operation reports them.** `connectAddr`/`connectHost` report `.dns`, `.connect` or
+`.deadline`; `recv?` reports `.deadline`, `.busy`, `.closed` or `.io`; `claim` reports `.busy` or `.closed`. The
+established `IO.Error` surface of `connect`, `recv`, `send`, `sendAll`, `shutdown` and `close` is unchanged.
 -/
 
 namespace LeanIn.Net.Tcp
@@ -276,13 +285,13 @@ private def markClosed (c : Client) : IO (Bool × Option (Task.Join Unit × (Tas
                  readerStop := true, waiter := none }
     return (true, s.waiter)
 
-/-- **Connect** to a caller-resolved address. A refused connect is an `IO.Error`; no `Client` is returned for a
-socket that never connected. The reader is started before the client is returned. -/
-def connect (addr : Std.Net.SocketAddress)
-    (timeout : Std.Time.Millisecond.Offset := 10000) : Task.EAsync IO.Error Client := do
+/-- A relative deadline as the shim's millisecond budget. -/
+private def timeoutMs (timeout : Std.Time.Millisecond.Offset) : UInt32 :=
   let ms := timeout.toInt
-  let timeoutMs : UInt32 := if ms <= 0 then 0 else ms.toNat.min 0xFFFFFFFF |>.toUInt32
-  let conn ← Runtime.Io.connect addr timeoutMs
+  if ms <= 0 then 0 else ms.toNat.min 0xFFFFFFFF |>.toUInt32
+
+/-- Build a client around an already connected socket and start its reader. -/
+private def makeClient (conn : Runtime.Conn) : Task.EAsync IO.Error Client := do
   let state ← (monadLift (Std.Mutex.new ({} : State) : IO (Std.Mutex State)))
   let slot ← (monadLift (ReadSlot.new : IO ReadSlot))
   let hooks ← (monadLift Runtime.Hooks.new)
@@ -293,6 +302,65 @@ def connect (addr : Std.Net.SocketAddress)
   let h ← Task.EAsync.ofAsync (Task.Async.spawn (discardNet (readerLoop c)))
   Task.EAsync.ofAsync (Task.Async.ofIO (reader.set (some h)))
   return c
+
+/-- **Connect** to a caller-resolved address. A refused connect is an `IO.Error`; no `Client` is returned for a
+socket that never connected. The reader is started before the client is returned. -/
+def connect (addr : Std.Net.SocketAddress)
+    (timeout : Std.Time.Millisecond.Offset := 10000) : Task.EAsync IO.Error Client := do
+  let conn ← Runtime.Io.connect addr (timeoutMs timeout)
+  makeClient conn
+
+/-- Map the runtime's typed connect failure onto the transport channel: an expired connect deadline is
+`.deadline`, and every other cause is `.connect` with libuv's description. -/
+private def mapConnect {α : Type} (a : Task.EAsync Runtime.Io.ConnectFailure α) :
+    Task.EAsync LeanIn.Net.Error α :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v                => .ok v
+    | .error .timedOut     => .error .deadline
+    | .error (.failed msg) => .error (.connect msg)) ctx') ctx⟩
+
+/-- Map a resolution failure onto `.dns`, keeping the resolver's description. -/
+private def mapDNS {α : Type} (a : Task.EAsync IO.Error α) : Task.EAsync LeanIn.Net.Error α :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v    => .ok v
+    | .error e => .error (.dns (toString e))) ctx') ctx⟩
+
+/-- Connect to one resolved address on the transport channel, with a typed connect deadline. -/
+private def connectOne (addr : Std.Net.SocketAddress) (ms : UInt32) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let conn ← mapConnect (Runtime.Io.connectChecked addr ms)
+  mapIO (makeClient conn)
+
+/-- **Connect to a caller-resolved address** on the transport channel: a refused connect is `.connect`, an
+expired connect deadline `.deadline`, and a local loop/socket failure `.io`. -/
+def connectAddr (addr : Std.Net.SocketAddress)
+    (timeout : Std.Time.Millisecond.Offset := 10000) :
+    Task.EAsync LeanIn.Net.Error Client :=
+  connectOne addr (timeoutMs timeout)
+
+/-- **Connect by host and port**: resolve A and AAAA records, then try each address under one total connect
+deadline. A resolution failure is `.dns`; an expired budget, or an attempt whose own timer expired, is
+`.deadline`; a refusal on one address moves to the next, and the last connect failure is reported if none
+succeeds. -/
+def connectHost (host : String) (port : UInt16)
+    (timeout : Std.Time.Millisecond.Offset := 10000) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let total := (timeoutMs timeout).toNat * 1000000
+  let start ← liftIO IO.monoNanosNow
+  let addrs ← mapDNS (Runtime.Io.resolveHost host port)
+  if addrs.isEmpty then throw (.dns s!"no A or AAAA records for {host}")
+  let mut last : Option LeanIn.Net.Error := none
+  for addr in addrs.toList do
+    let now ← liftIO IO.monoNanosNow
+    let spent := now - start
+    if spent >= total then throw .deadline
+    let remaining := total - spent
+    let ms : UInt32 := ((remaining / 1000000).max 1).min 0xFFFFFFFF |>.toUInt32
+    match ← captureError (connectOne addr ms) with
+    | .ok c            => return c
+    | .error .deadline => throw .deadline
+    | .error e         => last := some e
+  throw (last.getD (.connect s!"no address of {host} connected"))
 
 /-- **Receive up to `maxBytes`**, or `none` at end of stream. The ordinary read has no caller stop; its idle
 deadline is the slot's deadline watcher, so an expiry consumes nothing and a later read still receives the bytes.
