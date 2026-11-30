@@ -349,15 +349,6 @@ private def beginShutdown (c : Client) : IO Bool :=
     set ({ s with shutting := true } : State)
     return true
 
-private def markClosed (c : Client) :
-    IO (Bool × Option (Task.Join Unit × (Task.Item → BaseIO Unit)) × Bool) :=
-  c.state.atomically do
-    let s ← get
-    if s.closed then return (false, none, s.nativeClosed)
-    set { s with closed := true, reading := false, writing := false,
-                 readerStop := true, waiter := none }
-    return (true, s.waiter, false)
-
 /-- A relative deadline as the shim's millisecond budget. -/
 private def timeoutMs (timeout : Std.Time.Millisecond.Offset) : UInt32 :=
   let ms := timeout.toInt
@@ -546,35 +537,37 @@ private inductive CloseRole where
   | leader
 
 private def closeRole (c : Client) (cell : Task.Join (Except IO.Error Unit)) :
-    Task.EAsync IO.Error CloseRole := do
+    Task.EAsync IO.Error (CloseRole × Option (Task.Join Unit × (Task.Item → BaseIO Unit))) := do
   let role ← Task.EAsync.ofAsync (withCtx fun ctx =>
     c.state.atomically do
       let s ← get
-      if s.nativeClosed then return CloseRole.done
+      if s.nativeClosed then return (CloseRole.done, none)
       else if s.closeInFlight then
         set { s with closeWaiters := (cell, ctx.resumeShared) :: s.closeWaiters,
                      closeJoins := s.closeJoins + 1 }
-        return CloseRole.follower
+        return (CloseRole.follower, none)
       else
-        set { s with closeInFlight := true }
-        return CloseRole.leader)
+        -- Election and the admission cut are one critical section: no read or write can be admitted after
+        -- this point by observing a stale `closed`.
+        let wake := if s.closed then none else s.waiter
+        set { s with closeInFlight := true, closed := true, reading := false, writing := false,
+                     readerStop := true, waiter := none }
+        return (CloseRole.leader, wake))
   return role
 
 /-- One close attempt: mark the client closed, close the slot, wait for the reader's setup, submit the native
 close, abort a still-parked read if it was refused, join the reader, and report the native result. A later call
 retries after a failure. -/
-private def closeOnce (c : Client) : Task.EAsync IO.Error Unit := do
+private def closeOnce (c : Client) (wake : Option (Task.Join Unit × (Task.Item → BaseIO Unit))) :
+    Task.EAsync IO.Error Unit := do
   Task.EAsync.ofAsync (Task.Async.ofIO
     (c.state.atomically do
       let s : State ← get
       set { s with closeAttempts := s.closeAttempts + 1 }))
-  let (first, wake, nativeClosed) ← monadLift (markClosed c)
-  unless first || !nativeClosed do return
-  if first then
-    match wake with
-    | some (cell, push) => monadLift (Task.Join.resolveFirst cell push ())
-    | none              => pure ()
-    monadLift (ReadSlot.close c.slot)
+  match wake with
+  | some (cell, push) => monadLift (Task.Join.resolveFirst cell push ())
+  | none              => pure ()
+  monadLift (ReadSlot.close c.slot)
   -- A read that is between taking its demand and registering would race the native close: wait for that setup
   -- to settle (registered, or failed and retired) before submitting the close.
   let _ ← mapErrorToIO (awaitReadSetup c)
@@ -608,7 +601,8 @@ def close (c : Client) : Task.EAsync IO.Error Unit := do
   let cell ← Task.EAsync.ofAsync
     (Task.Async.ofIO (Task.Join.new : IO (Task.Join (Except IO.Error Unit))))
   let token ← Task.EAsync.ofAsync (Task.Async.ofIO Task.Cancel.new)
-  match ← closeRole c cell with
+  let (role, wake) ← closeRole c cell
+  match role with
   | .done => pure ()
   | .follower =>
       let r ← Task.EAsync.ofAsync
@@ -617,7 +611,7 @@ def close (c : Client) : Task.EAsync IO.Error Unit := do
       | .ok ()   => pure ()
       | .error e => throw e
   | .leader =>
-      let result ← captureClose (closeOnce c)
+      let result ← captureClose (closeOnce c wake)
       let ws ← Task.EAsync.ofAsync (Task.Async.ofIO
         (c.state.atomically do
           let s : State ← get

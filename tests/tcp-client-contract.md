@@ -22,9 +22,8 @@ tcpClient|sent=5|received=hello
 and exits 0. The fixture reads the bytes from the accepted connection and returns those same bytes, so the
 assertion binds the sent and received values rather than only the presence of a token.
 
-**Limits:** the peer observes one byte stream, so the check binds the received concatenation and cannot observe
-the caller's buffer boundaries. The executable sends the message as three buffers, and the echoed bytes must be
-their ordered concatenation.
+**Limits:** the peer observes one byte stream, so the check binds the received concatenation and does not
+observe how many caller buffers produced it. The executable's exchange is the existing exact-byte contract.
 
 ## TC2 — a refused connect is an error, not a client
 
