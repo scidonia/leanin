@@ -2907,7 +2907,9 @@ def syncBench : IO String := do
   let cap := n
   let c1 ← LeanIn.Task.Sync.Channel.new Nat cap
   let chanOursNs ← timeRun (do
-    for i in List.range n do LeanIn.Task.Sync.Channel.send c1 i
+    for i in List.range n do
+      let _ ← LeanIn.Task.Sync.Channel.send c1 i
+      pure ()
     for _ in List.range n do
       let _ ← LeanIn.Task.Sync.Channel.recv c1
       pure ())
@@ -2998,9 +3000,9 @@ def waiterBench : IO Unit := do
     let semNs ← parkRun n (LeanIn.Task.Sync.Semaphore.acquire s)
     let cs ← LeanIn.Task.Sync.Channel.new Unit 1
     let _ ← LeanIn.Task.Sync.Channel.trySend cs () noWaiterPush
-    let sendNs ← parkRun n (LeanIn.Task.Sync.Channel.send cs ())
+    let sendNs ← parkRun n (do let _ ← LeanIn.Task.Sync.Channel.send cs (); pure ())
     let cr ← LeanIn.Task.Sync.Channel.new Unit 1
-    let recvNs ← parkRun n (LeanIn.Task.Sync.Channel.recv cr)
+    let recvNs ← parkRun n (do let _ ← LeanIn.Task.Sync.Channel.recv cr; pure ())
     let (appNs, consNs, chk) ← nativeListNs n
     let perNs (x : Nat) : Nat := x / n
     let regNs (x : Nat) : Nat := (x - ctlNs) / n
@@ -3069,7 +3071,9 @@ def chanDecomp : IO String := do
     let c ← LeanIn.Task.Sync.Channel.new Nat n
     let e ← Sched.Executor.new LeanIn.Task.Item 256 1
     let _ ← Runtime.run e (do
-      for i in List.range n do LeanIn.Task.Sync.Channel.send c i
+      for i in List.range n do
+        let _ ← LeanIn.Task.Sync.Channel.send c i
+        pure ()
       for _ in List.range n do
         let _ ← LeanIn.Task.Sync.Channel.recv c
         pure ())
@@ -3236,9 +3240,9 @@ def runtimeSync : IO UInt32 := do
     for i in List.range sent do
       let push ← LeanIn.Task.Async.push
       let ok ← LeanIn.Task.Sync.Channel.trySend c (100 + i) push
-      addNat (if ok then tryAccRef else tryRejRef) 1
+      addNat (if ok == .sent then tryAccRef else tryRejRef) 1
     let senders ← (List.range sent).mapM (fun i => LeanIn.Task.Async.spawn (do
-      LeanIn.Task.Sync.Channel.send c (200 + i)
+      let _ ← LeanIn.Task.Sync.Channel.send c (200 + i)
       addNat parkedRef 1))
     for _ in List.range sent do
       let _ ← LeanIn.Task.Sync.Channel.recv c
@@ -3251,7 +3255,7 @@ def runtimeSync : IO UInt32 := do
     for i in List.range sent do
       let push ← LeanIn.Task.Async.push
       let ok ← LeanIn.Task.Sync.Channel.trySend ctl (300 + i) push
-      addNat (if ok then ctlAccRef else ctlRejRef) 1
+      addNat (if ok == .sent then ctlAccRef else ctlRejRef) 1
 
     -- the semaphore's count: two permits, a third refused, one release, one more admitted.
     let sem ← LeanIn.Task.Sync.Semaphore.new 2
@@ -3292,7 +3296,8 @@ def runtimeSync : IO UInt32 := do
     let _ ← Runtime.awaitPromiseE hooks rReady
     let rPush ← LeanIn.Task.Async.push
     Runtime.cancel hooks r rPush ()
-    LeanIn.Task.Sync.Channel.send rc 42
+    let _ ← LeanIn.Task.Sync.Channel.send rc 42
+    pure ()
     -- The receiver's value is taken by its own stock task once the send resolves its queue entry; that
     -- task runs on the pool, so the probe waits for a stock completion scheduled after the send before
     -- reading the channel. The wait is a completion, not a clock.
@@ -3300,7 +3305,7 @@ def runtimeSync : IO UInt32 := do
     let _ ← Runtime.awaitTask hooks settle
     let gotRPush ← LeanIn.Task.Async.push
     let gotR ← LeanIn.Task.Sync.Channel.tryRecv rc gotRPush
-    setStr recvRef (match gotR with | some _ => "present" | none => "lost")
+    setStr recvRef (match gotR with | .value _ => "present" | _ => "lost")
 
     -- (c) a cancelled sender consumes no slot: the sender parks on a full channel, is cancelled,
     -- one value is drained, and a non-parking trySend reads whether a slot is free and whether the
@@ -3311,17 +3316,18 @@ def runtimeSync : IO UInt32 := do
     let sReady ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
     let s ← LeanIn.Task.Async.spawn (do
       gateResolve sReady
-      LeanIn.Task.Sync.Channel.send sc 999)
+      let _ ← LeanIn.Task.Sync.Channel.send sc 999
+      pure ())
     let _ ← Runtime.awaitPromiseE hooks sReady
     let sPush ← LeanIn.Task.Async.push
     Runtime.cancel hooks s sPush ()
     let _ ← LeanIn.Task.Sync.Channel.tryRecv sc sPush
     let sentOk ← LeanIn.Task.Sync.Channel.trySend sc 555 sPush
     let held ← LeanIn.Task.Sync.Channel.tryRecv sc sPush
-    setStr sendAccRef (if sentOk then "yes" else "no")
+    setStr sendAccRef (if sentOk == .sent then "yes" else "no")
     setStr ghostRef (match held with
-      | some v => if v == 999 then "present" else "absent"
-      | none   => "absent")
+      | .value v => if v == 999 then "present" else "absent"
+      | _        => "absent")
     pure ()
 
   let runAt ← IO.monoNanosNow
@@ -5578,6 +5584,270 @@ def transportSlotContract : IO UInt32 := do
   IO.println s!"transportSlot|publishWakes={publishWakes}|stopStopped={stopStopped}|stopKept={stopKept}|deadlineExpired={deadlineExpired}|deadlineKept={deadlineKept}|bounded={bounded}|readyCount={readyCount}|closeDrains={closeDrains}|closedSecond={closedSecond}"
   return 0
 
+/-- A stop handle that is never resolved: the affirmative shape for a read that must wait or expire. -/
+private def neverStopTask : IO (LeanIn.Task.Task Unit) := do
+  let cell ← LeanIn.Task.Join.new
+  let token ← LeanIn.Task.Cancel.new
+  return ⟨cell, token⟩
+
+/-- **R1 — a closed channel drains before it reports closed.** Actor: the `controls` executable driving a
+`LeanIn.Task.Sync.Channel`. Boundary: `lake exe controls --service-runtime-contract R1`; the shell fixture reads
+the one `serviceChannel|` record. Given a channel of capacity 2 and four spawned senders, and a second channel
+with one spawned sender of three values. When the senders have all entered `send`, the channel is closed twice,
+the receiver drains, and a further send is attempted. Then every accepted value is still readable before
+`RecvResult.closed`; the senders parked at close all report `SendResult.closed` and none stays parked; a later
+send is refused rather than enqueued; the close is idempotent; and the single sender's values arrive in FIFO
+order. No socket, no live clock, no real sleep: barriers are promises and the harness clock. -/
+def serviceChannelContract : IO UInt32 := do
+  let prog : Runtime.Hooks → Runtime.Clock → LeanIn.Task.Async _ := fun hooks clock => do
+    let cap := 2
+    let n := 4
+    let c ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.new Nat cap)
+    let resultsRef ← IO.mkRef ([] : List (Nat × String))
+    let started ← (List.range n).mapM fun _ =>
+      LeanIn.Task.Async.ofIO (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+    -- the multi-sender phase: every sender enters `send` before the close, so two are accepted and two park
+    let senders ← (started.zip (List.range n)).mapM fun (p, i) => LeanIn.Task.Async.spawn (do
+      LeanIn.Task.Async.ofIO (p.resolve (Except.ok ()))
+      let r ← LeanIn.Task.Sync.Channel.send c (10 + i)
+      let text := match r with | .sent => "sent" | .full => "full" | .closed => "closed"
+      LeanIn.Task.Async.ofIO (resultsRef.modify (fun xs => (i, text) :: xs)))
+    for p in started do
+      let _ ← Runtime.awaitPromiseE hooks p
+    let mut parkedBefore : Nat := 0
+    for h in senders do
+      if (← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.value? h.cell)).isNone then parkedBefore := parkedBefore + 1
+    -- a further `send` is refused; the affirmative control is before the close, on a fresh channel
+    let ctl ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.new Nat 1)
+    let push ← LeanIn.Task.Async.push
+    let ctl1 ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.trySend ctl 7 push)
+    let ctl2 ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.tryRecv ctl push)
+    let ctlOpen := match (ctl1, ctl2) with
+      | (.sent, .value v) => v == 7
+      | _ => false
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close ctl)
+    let ctl3 ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.tryRecv ctl push)
+    let ctlClosed := ctl3 == .closed
+    let ctl4 ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.trySend ctl 8 push)
+    let ctlSendAfter := ctl4 == .closed
+    -- close, let the woken senders run, then inspect whether any is still parked
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close c)
+    Runtime.sleep clock 1
+    let mut senderParked : Bool := false
+    for h in senders do
+      if (← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.value? h.cell)).isNone then senderParked := true
+    let results ← LeanIn.Task.Async.ofIO (resultsRef.get)
+    let acceptedValues := (results.filter (fun (_, s) => s == "sent")).map (fun (i, _) => 10 + i)
+    let closedCount := (results.filter (fun (_, s) => s == "closed")).length
+    let drainedList ← LeanIn.Task.Sync.Channel.drain c
+    let sortedEq (xs ys : List Nat) : Bool := xs.mergeSort (· ≤ ·) == ys.mergeSort (· ≤ ·)
+    let valuesMatch := sortedEq drainedList acceptedValues
+    let afterDrain ← LeanIn.Task.Sync.Channel.recv c
+    let drainClosed := afterDrain == .closed
+    let sendAfterClose := (← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.trySend c 99 push)) == .closed
+    let nothingEnqueuedAfterClose := (← LeanIn.Task.Sync.Channel.tryRecv c push) == .closed
+    -- the second close, observed after the queue is drained: the channel stays closed and usable
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close c)
+    let secondClose := (← LeanIn.Task.Sync.Channel.tryRecv c push) == .closed
+    -- the FIFO clause: one sender of three values against capacity two, so its third send parks
+    let fc ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.new Nat 2)
+    let fStarted ← LeanIn.Task.Async.ofIO (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+    let fh ← LeanIn.Task.Async.spawn (do
+      LeanIn.Task.Async.ofIO (fStarted.resolve (Except.ok ()))
+      let _ ← LeanIn.Task.Sync.Channel.send fc 1
+      let _ ← LeanIn.Task.Sync.Channel.send fc 2
+      let _ ← LeanIn.Task.Sync.Channel.send fc 3
+      pure ())
+    let _ ← Runtime.awaitPromiseE hooks fStarted
+    let f1 ← LeanIn.Task.Sync.Channel.recv fc
+    let f2 ← LeanIn.Task.Sync.Channel.recv fc
+    let f3 ← LeanIn.Task.Sync.Channel.recv fc
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close fc)
+    let f4 ← LeanIn.Task.Sync.Channel.recv fc
+    let _ ← LeanIn.Task.Async.await fh
+    let fifo := [f1, f2, f3].filterMap fun r => match r with | .value v => some v | _ => none
+    let fifoClosed := f4 == .closed
+    return (acceptedValues.mergeSort (· ≤ ·), parkedBefore, !senderParked, closedCount, (drainedList.mergeSort (· ≤ ·)),
+            valuesMatch, drainClosed, secondClose, sendAfterClose, nothingEnqueuedAfterClose, ctlOpen, ctlClosed,
+            ctlSendAfter, fifo, fifoClosed)
+  let (acceptedValues, parkedBeforeClose, noSenderParked, closedSenders, drained, valuesMatch, drainClosed,
+       secondClose, sendAfterClose, nothingEnqueuedAfterClose, ctlOpen, ctlClosed, ctlSendAfter, fifo, fifoClosed) ←
+    runSlot prog
+  let br (xs : List Nat) : String := "[" ++ String.intercalate "," (xs.map toString) ++ "]"
+  IO.println s!"serviceChannel|acceptedCount={acceptedValues.length}|acceptedValues={br acceptedValues}|parkedBeforeClose={parkedBeforeClose}|noSenderParked={noSenderParked}|closedSenders={closedSenders}|drained={br drained}|valuesMatch={valuesMatch}|drainClosed={drainClosed}|secondClose={secondClose}|sendAfterClose={if sendAfterClose then "closed" else "other"}|nothingEnqueuedAfterClose={nothingEnqueuedAfterClose}|ctlOpen={if ctlOpen then "value" else "other"}|ctlClosed={if ctlClosed then "closed" else "other"}|ctlSendAfter={if ctlSendAfter then "closed" else "other"}|fifo={br fifo}|fifoClosed={fifoClosed}"
+  return 0
+
+/-- **R2 — a spawned consumer's cancel cancels only its wait; closing the carrier retires the reader.** Actor:
+the `controls` executable, with a reader task that owns the read and a spawned consumer awaiting the slot.
+Boundary: `lake exe controls --service-runtime-contract R2`; the fixture reads the one `serviceReader|` record.
+Given a `LeanIn.Net.ReadSlot` whose reader is parked on its own read and publishes when the read completes, a
+consumer spawned on `ReadSlot.recv?` with a stop handle. When the stop is resolved, the consumer returns; the
+read later completes and the next consumer takes the bytes; a deadline then expires on another consumer; and
+the slot is closed before the reader's next publication. Then the stopped read returns `.ok none` without a
+clock advance and with the reader still parked (the stop cancelled the wait, not the reader or a take); the
+bytes the reader publishes afterwards are still there for the next read; the deadline expires at its stated
+instant and likewise consumes nothing; and the close makes the reader's next publication `.error .closed`, so
+the reader returns. No socket, no live clock: a harness clock and promises. -/
+def serviceReaderContract : IO UInt32 := do
+  let prog : Runtime.Hooks → Runtime.Clock → LeanIn.Task.Async _ := fun hooks clock => do
+    let slot ← LeanIn.Task.Async.ofIO (LeanIn.Net.ReadSlot.new : IO LeanIn.Net.ReadSlot)
+    let gate1 ← LeanIn.Task.Async.ofIO (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+    let gate2 ← LeanIn.Task.Async.ofIO (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+    let gate3 ← LeanIn.Task.Async.ofIO (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+    let readerReady ← LeanIn.Task.Async.ofIO (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+    let retiredRef ← IO.mkRef false
+    -- The reader owns each read: it awaits the read's completion, then publishes; a closed slot refuses the
+    -- publication and the reader retires. Nothing here cancels the read.
+    let reader : LeanIn.Task.Async Unit := do
+      LeanIn.Task.Async.ofIO (readerReady.resolve (Except.ok ()))
+      let _ ← Runtime.awaitPromiseE hooks gate1
+      let r1 ← LeanIn.Net.ReadSlot.publish slot (.ok (some "first".toUTF8))
+      match r1 with
+      | .error .closed => LeanIn.Task.Async.ofIO (retiredRef.set true); return ()
+      | _ =>
+        let _ ← Runtime.awaitPromiseE hooks gate2
+        let r2 ← LeanIn.Net.ReadSlot.publish slot (.ok (some "second".toUTF8))
+        match r2 with
+        | .error .closed => LeanIn.Task.Async.ofIO (retiredRef.set true); return ()
+        | _ =>
+          let _ ← Runtime.awaitPromiseE hooks gate3
+          let r3 ← LeanIn.Net.ReadSlot.publish slot (.ok (some "third".toUTF8))
+          match r3 with
+          | .error .closed => LeanIn.Task.Async.ofIO (retiredRef.set true)
+          | _ => pure ()
+    let readerH ← LeanIn.Task.Async.spawn reader
+    let _ ← Runtime.awaitPromiseE hooks readerReady
+    -- the stopped consumer: it parks on the slot, the stop wins, and the reader must still be parked
+    let stopCell ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+    let stopToken ← LeanIn.Task.Async.ofIO (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
+    let stop : LeanIn.Task.Task Unit := ⟨stopCell, stopToken⟩
+    let consumer ← LeanIn.Task.Async.spawn (LeanIn.Net.ReadSlot.recv? slot hooks clock stop none)
+    Runtime.sleep clock 1
+    let before ← LeanIn.Task.Async.ofIO clock.now
+    let push ← LeanIn.Task.Async.push
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst stopCell push ())
+    let r1 ← LeanIn.Task.Async.await consumer
+    let after ← LeanIn.Task.Async.ofIO clock.now
+    let stopStopped := match r1 with | .ok none => true | _ => false
+    let stopBound := after == before
+    let readerAliveAfterStop := (← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.value? readerH.cell)).isNone
+    -- the cancelled wait consumed nothing: the read completes and the next consumer takes the bytes
+    LeanIn.Task.Async.ofIO (gate1.resolve (Except.ok ()))
+    let next ← LeanIn.Task.Async.ofIO neverStopTask
+    let r2 ← LeanIn.Net.ReadSlot.recv? slot hooks clock next none
+    let stopKept := match r2 with | .ok (some (some b)) => b == "first".toUTF8 | _ => false
+    -- a deadline cancels only its wait too, and expires at its own stated instant
+    let beforeD ← LeanIn.Task.Async.ofIO clock.now
+    let r3 ← LeanIn.Net.ReadSlot.recv? slot hooks clock next (some 10)
+    let afterD ← LeanIn.Task.Async.ofIO clock.now
+    let deadlineExpired := match r3 with | .error .deadline => true | _ => false
+    let deadlineBound := afterD == beforeD + 10
+    LeanIn.Task.Async.ofIO (gate2.resolve (Except.ok ()))
+    let r4 ← LeanIn.Net.ReadSlot.recv? slot hooks clock next none
+    let deadlineKept := match r4 with | .ok (some (some b)) => b == "second".toUTF8 | _ => false
+    let readerAliveBeforeClose := (← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.value? readerH.cell)).isNone
+    -- closing the carrier retires the reader at its next publication, not by cancelling the read
+    LeanIn.Task.Async.ofIO (LeanIn.Net.ReadSlot.close slot)
+    LeanIn.Task.Async.ofIO (gate3.resolve (Except.ok ()))
+    let _ ← LeanIn.Task.Async.await readerH
+    let readerCompleted := (← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.value? readerH.cell)).isSome
+    let readerRetired ← LeanIn.Task.Async.ofIO retiredRef.get
+    return (stopStopped, stopBound, stopKept, readerAliveAfterStop, deadlineExpired, deadlineBound,
+            deadlineKept, readerAliveBeforeClose, readerCompleted, readerRetired)
+  let (stopStopped, stopBound, stopKept, readerAliveAfterStop, deadlineExpired, deadlineBound,
+       deadlineKept, readerAliveBeforeClose, readerCompleted, readerRetired) ← runSlot prog
+  IO.println s!"serviceReader|stopStopped={stopStopped}|stopBound={stopBound}|stopKept={stopKept}|readerAliveAfterStop={readerAliveAfterStop}|deadlineExpired={deadlineExpired}|deadlineBound={deadlineBound}|deadlineKept={deadlineKept}|readerAliveBeforeClose={readerAliveBeforeClose}|readerCompleted={readerCompleted}|readerRetired={readerRetired}"
+  return 0
+
+/-- **R3 — outstanding handlers are counted and waited for, and a failed one is still counted out.** Actor: the
+`controls` executable running a service-shaped shell on `LeanIn.Task.Sync.WaitGroup` and `Channel`. Boundary:
+`lake exe controls --service-runtime-contract R3`; the fixture reads the one `serviceWait|` record. Given a
+wait group, one channel, and four spawned handlers (three publish and finish, one fails before publishing),
+with the group's waiter spawned first. When the handlers are all outstanding the group's `wait` is observed,
+the handlers' gate is opened, `wait` returns, and the channel is closed and drained. Then `wait` did not return
+while work was outstanding (`waitBlockedWhileOutstanding`) and did return after every handler finished,
+including the failed one (`failureCounted`); the count at return is zero; the drain returns exactly the three
+published values after the close; `wait` on a zero group returns without parking; and `done` with nothing
+outstanding is refused while a matched `done` is accepted. -/
+def serviceWaitContract : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let n := 4
+  let enteredRef ← IO.mkRef (0 : Nat)
+  let allEntered ← IO.Promise.new (α := Except IO.Error Unit)
+  let gate ← IO.Promise.new (α := Except IO.Error Unit)
+  let finishedRef ← IO.mkRef ([] : List Nat)
+  let failedRef ← IO.mkRef (0 : Nat)
+  let waitReturnedRef ← IO.mkRef false
+  let pendingAtReturnRef ← IO.mkRef (99 : Nat)
+  let zeroWaitRef ← IO.mkRef false
+  let program : LeanIn.Task.Async
+      (Bool × Bool × Bool × Nat × Nat × Nat × Nat × List Nat × Bool × String × String) := do
+    let wg ← LeanIn.Task.Async.ofIO LeanIn.Task.Sync.WaitGroup.new
+    -- a `wait` on a group with nothing outstanding returns without parking
+    LeanIn.Task.Sync.WaitGroup.wait wg
+    LeanIn.Task.Async.ofIO (zeroWaitRef.set true)
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.WaitGroup.add wg n)
+    let ch ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.new Nat n)
+    -- the waiter is spawned first, so it parks while the count is non-zero
+    let watcher ← LeanIn.Task.Async.spawn (do
+      LeanIn.Task.Sync.WaitGroup.wait wg
+      let p ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.WaitGroup.pending wg)
+      LeanIn.Task.Async.ofIO (pendingAtReturnRef.set p)
+      LeanIn.Task.Async.ofIO (waitReturnedRef.set true))
+    let handlers ← (List.range n).mapM fun i => LeanIn.Task.Async.spawn (do
+      let c ← LeanIn.Task.Async.ofIO (enteredRef.modifyGet fun c => (c + 1, c + 1))
+      if c == n then LeanIn.Task.Async.ofIO (allEntered.resolve (Except.ok ()))
+      let _ ← Runtime.awaitPromiseE hooks gate
+      -- the handler is a failing computation; its failure is caught at its own boundary, which still does
+      let body : LeanIn.Task.EAsync IO.Error Unit := do
+        if i == n - 1 then
+          throw (IO.userError "service-runtime-contract: handler failed")
+        else
+          let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.send ch (100 + i))
+          LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (finishedRef.modify (fun xs => i :: xs)))
+      let r ← body
+      match r with
+      | .ok _ => pure ()
+      | .error _ => LeanIn.Task.Async.ofIO (failedRef.modify (· + 1))
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.WaitGroup.done wg))
+    let _ ← Runtime.awaitPromiseE hooks allEntered
+    let blocked ← LeanIn.Task.Async.ofIO waitReturnedRef.get
+    LeanIn.Task.Async.ofIO (gate.resolve (Except.ok ()))
+    let _ ← LeanIn.Task.Async.await watcher
+    for h in handlers do
+      let _ ← LeanIn.Task.Async.await h
+    let pendingAfter ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.WaitGroup.pending wg)
+    let finished ← LeanIn.Task.Async.ofIO finishedRef.get
+    let failed ← LeanIn.Task.Async.ofIO failedRef.get
+    let waitReturned ← LeanIn.Task.Async.ofIO waitReturnedRef.get
+    let pendingAtReturn ← LeanIn.Task.Async.ofIO pendingAtReturnRef.get
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close ch)
+    let drained ← LeanIn.Task.Sync.Channel.drain ch
+    let sortedEq (xs ys : List Nat) : Bool := xs.mergeSort (· ≤ ·) == ys.mergeSort (· ≤ ·)
+    let drainedOk := sortedEq drained (finished.map (fun i => 100 + i))
+    -- a `done` with nothing outstanding is refused; a matched `done` is accepted (the affirmative control)
+    let fresh ← LeanIn.Task.Async.ofIO LeanIn.Task.Sync.WaitGroup.new
+    let overdone ← LeanIn.Task.Async.ofIO (show IO String from do
+      try
+        LeanIn.Task.Sync.WaitGroup.done fresh
+        pure "accepted"
+      catch _ => pure "refused")
+    let g2 ← LeanIn.Task.Async.ofIO LeanIn.Task.Sync.WaitGroup.new
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.WaitGroup.add g2 1)
+    let normalDone ← LeanIn.Task.Async.ofIO (show IO String from do
+      try
+        LeanIn.Task.Sync.WaitGroup.done g2
+        pure "accepted"
+      catch _ => pure "refused")
+    return (← LeanIn.Task.Async.ofIO zeroWaitRef.get, !blocked, waitReturned, finished.length, failed, pendingAfter,
+            pendingAtReturn, drained, drainedOk, overdone, normalDone)
+  let (zeroWait, blocked, returned, finishedN, failedN, pendingAfter, pendingAtReturn, drained, drainedOk,
+       overdone, normalDone) ← Runtime.run e program
+  let br (xs : List Nat) : String := "[" ++ String.intercalate "," ((xs.mergeSort (· ≤ ·)).map toString) ++ "]"
+  IO.println s!"serviceWait|zeroWait={zeroWait}|waitBlockedWhileOutstanding={blocked}|waitReturned={returned}|allFinished={finishedN}|failureCounted={failedN}|pendingAfter={pendingAfter}|pendingAtReturn={pendingAtReturn}|drained={br drained}|drainedMatch={drainedOk}|overdone={overdone}|normalDone={normalDone}"
+  return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -5607,6 +5877,14 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-time-loser" :: _ => return ← runtimeTimeLoser
   | "--runtime-read-deadline" :: rest => return ← runtimeReadDeadline rest
   | "--transport-slot-contract" :: _ => return ← transportSlotContract
+  | "--service-runtime-contract" :: rest =>
+    match rest with
+    | "R1" :: _ => return ← serviceChannelContract
+    | "R2" :: _ => return ← serviceReaderContract
+    | "R3" :: _ => return ← serviceWaitContract
+    | _ =>
+      IO.eprintln "controls --service-runtime-contract takes R1, R2 or R3"
+      return 2
   | "--runtime-connect" :: _ => return ← runtimeConnect
   | "--runtime-drain" :: _ => return ← runtimeDrain
   | "--runtime-cancel" :: _ => return ← runtimeCancel
