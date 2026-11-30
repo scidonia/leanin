@@ -25,7 +25,10 @@
  * Event kinds: 1 = accepted (the connection index), 2 = read completed (arg = the byte count, 0 for end of
  * stream, negative for a failure -- the negated libuv error code), 3 = write completed (arg = the status),
  * 4 = shutdown completed (arg = the status), 5 = the event queue could not be grown (an allocation failure, the
- * only way an event is ever dropped), 6 = no free connection slot. Read
+ * only way an event is ever dropped), 6 = no free connection slot, 7 = a watched signal fired, 8 = a connect
+ * completed, 9 = a connect failed (arg = the negated libuv status), 10 = a native close was acknowledged,
+ * 11 = a name resolution completed (arg = address count, token in conn), 12 = a name resolution failed
+ * (arg = the negated libuv status, token in conn). Read
  * end-of-stream arrives from libuv as `UV_EOF` (-4095) rather than as a zero length, and the shim normalizes it
  * to 0 so that a closed peer is not reported as a failure. A failed accept (ECONNABORTED and its relatives) is
  * deliberately *not* an event: it is the client's own departure, and there is no connection to report.
@@ -79,6 +82,8 @@
 #define EV_CONNECT 8
 #define EV_CONNECT_FAIL 9
 #define EV_CLOSE 10
+#define EV_RESOLVE 11
+#define EV_RESOLVE_FAIL 12
 
 #define SUB_READ 1
 #define MAX_BUF (256 * 1024)
@@ -88,6 +93,7 @@
 #define SUB_WRITEV 5
 #define SUB_SIGNAL 6
 #define SUB_CONNECT 7
+#define SUB_RESOLVE 8
 
 typedef struct {
   uv_tcp_t handle;
@@ -114,8 +120,10 @@ typedef struct {
   char *buf;         /* SUB_WRITEV: the one block the buffers were copied into */
   size_t n;
   size_t want;
-  uint32_t token;    /* SUB_CONNECT: the caller's one-shot identity */
+  uint32_t token;    /* SUB_CONNECT/SUB_RESOLVE: the caller's one-shot identity */
   uint32_t timeout;  /* SUB_CONNECT: milliseconds, 0 for no deadline */
+  int family;        /* SUB_CONNECT: 4 or 6; the IPv4 export leaves it at 4 */
+  unsigned char a6[16]; /* SUB_CONNECT with family 6: the address bytes, network order */
 } submit_t;
 
 typedef struct { uv_write_t req; conn_t *c; char *p; } write_req_t;
@@ -560,6 +568,7 @@ static int push_submit(int kind, uint32_t conn, char *p, size_t n, size_t want) 
   if (g_sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&g_sub_lock); free(p); return 0; }
   g_sub[g_sub_n].kind = kind; g_sub[g_sub_n].conn = conn; g_sub[g_sub_n].p = p;
   g_sub[g_sub_n].n = n; g_sub[g_sub_n].want = want; g_sub[g_sub_n].token = 0; g_sub[g_sub_n].timeout = 0;
+  g_sub[g_sub_n].family = 4; memset(g_sub[g_sub_n].a6, 0, 16);
   g_sub[g_sub_n].buf = NULL; g_sub_n++;
   uv_mutex_unlock(&g_sub_lock);
   if (!g_stopping && g_async_up && !g_loop_running) uv_async_send(&g_async);
@@ -575,13 +584,129 @@ LEAN_EXPORT lean_object *np_uv_connect(uint32_t addr, uint32_t port, uint32_t to
   if (g_sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&g_sub_lock); return lean_io_result_mk_ok(lean_box_uint32(0)); }
   g_sub[g_sub_n].kind = SUB_CONNECT; g_sub[g_sub_n].conn = 0; g_sub[g_sub_n].p = NULL;
   g_sub[g_sub_n].buf = NULL; g_sub[g_sub_n].n = addr; g_sub[g_sub_n].want = port;
-  g_sub[g_sub_n].token = token; g_sub[g_sub_n].timeout = timeout_ms; g_sub_n++;
+  g_sub[g_sub_n].token = token; g_sub[g_sub_n].timeout = timeout_ms;
+  g_sub[g_sub_n].family = 4; memset(g_sub[g_sub_n].a6, 0, 16); g_sub_n++;
+  uv_mutex_unlock(&g_sub_lock);
+  if (!g_stopping && g_async_up && !g_loop_running) uv_async_send(&g_async);
+  return lean_io_result_mk_ok(lean_box_uint32(1));
+}
+
+/* Submit an outbound IPv6 connect. `addr` is the 16 address bytes in network order; the port is host order. The
+   token identifies the Lean waiter exactly as the IPv4 export's does. Returns 1 when queued, 0 when the loop is
+   gone, the submission queue is full, or the byte array is not 16 bytes. */
+LEAN_EXPORT lean_object *np_uv_connect6(lean_object *addr, uint32_t port, uint32_t token, uint32_t timeout_ms) {
+  if (g_loop == NULL || !g_mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (lean_sarray_size(addr) < 16) return lean_io_result_mk_ok(lean_box_uint32(0));
+  uv_mutex_lock(&g_sub_lock);
+  if (g_sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&g_sub_lock); return lean_io_result_mk_ok(lean_box_uint32(0)); }
+  g_sub[g_sub_n].kind = SUB_CONNECT; g_sub[g_sub_n].conn = 0; g_sub[g_sub_n].p = NULL;
+  g_sub[g_sub_n].buf = NULL; g_sub[g_sub_n].n = 0; g_sub[g_sub_n].want = port;
+  g_sub[g_sub_n].token = token; g_sub[g_sub_n].timeout = timeout_ms;
+  g_sub[g_sub_n].family = 6; memcpy(g_sub[g_sub_n].a6, lean_sarray_cptr(addr), 16); g_sub_n++;
   uv_mutex_unlock(&g_sub_lock);
   if (!g_stopping && g_async_up && !g_loop_running) uv_async_send(&g_async);
   return lean_io_result_mk_ok(lean_box_uint32(1));
 }
 
 #define EV_SIGNAL 7
+
+/* Resolved-name slots. `uv_getaddrinfo` completes on the loop thread, and `np_uv_resolved` is called by the
+   driver while dispatching that completion, which is the same thread; the table therefore needs no lock. A slot
+   carries the family and the raw address bytes so Lean can rebuild a `Std.Net.SocketAddress` without a second
+   allocation in C. Lean owns the slot from the EV_RESOLVE event until it calls `np_uv_resolved`. */
+#define MAX_RESOLVE 64
+#define MAX_RESOLVE_ADDR 16
+typedef struct {
+  uint32_t token;
+  int used;
+  int count;
+  unsigned char addr[MAX_RESOLVE_ADDR][17]; /* [0] = family (4 or 6), [1..] = address bytes */
+} resolve_slot_t;
+static resolve_slot_t g_resolved[MAX_RESOLVE];
+
+/* An in-flight resolution. The heap object outlives the submission and the host string stays valid until the
+   callback, which frees both. The fixed table is what lets `close_all` cancel a resolution a stop interrupts. */
+typedef struct {
+  uv_getaddrinfo_t req;
+  uint32_t token;
+  char *host;
+} resolve_req_t;
+#define MAX_RESOLVE_REQ 32
+static resolve_req_t *g_res_requests[MAX_RESOLVE_REQ];
+
+static void on_resolve(uv_getaddrinfo_t *req, int status, struct addrinfo *res) {
+  resolve_req_t *rr = (resolve_req_t *)req;
+  uint32_t token = rr->token;
+  for (int i = 0; i < MAX_RESOLVE_REQ; i++)
+    if (g_res_requests[i] == rr) g_res_requests[i] = NULL;
+  if (status < 0) {
+    push_ev(EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)status);
+  } else {
+    resolve_slot_t *slot = NULL;
+    for (int i = 0; i < MAX_RESOLVE; i++)
+      if (!g_resolved[i].used) { slot = &g_resolved[i]; break; }
+    if (slot == NULL) {
+      push_ev(EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)UV_ENOMEM);
+    } else {
+      slot->used = 1; slot->token = token; slot->count = 0;
+      for (struct addrinfo *ai = res; ai != NULL && slot->count < MAX_RESOLVE_ADDR; ai = ai->ai_next) {
+        unsigned char *p = slot->addr[slot->count];
+        if (ai->ai_family == AF_INET) {
+          p[0] = 4;
+          memcpy(p + 1, &((struct sockaddr_in *)ai->ai_addr)->sin_addr, 4);
+          slot->count++;
+        } else if (ai->ai_family == AF_INET6) {
+          p[0] = 6;
+          memcpy(p + 1, &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr, 16);
+          slot->count++;
+        }
+      }
+      if (slot->count == 0) {
+        slot->used = 0;
+        push_ev(EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)UV_ENOENT);
+      } else {
+        push_ev(EV_RESOLVE, token, slot->count);
+      }
+    }
+  }
+  if (res != NULL) uv_freeaddrinfo(res);
+  free(rr->host);
+  free(rr);
+}
+
+/* Submit a name resolution. The host is copied before returning, because a Lean string may move. Returns 1 when
+   queued, 0 when the loop is gone, the submission queue is full, or the request table is full. */
+LEAN_EXPORT lean_object *np_uv_resolve(lean_object *host, uint32_t token) {
+  if (g_loop == NULL || !g_mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
+  char *h = strdup(lean_string_cstr(host));
+  if (h == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
+  uv_mutex_lock(&g_sub_lock);
+  if (g_sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&g_sub_lock); free(h); return lean_io_result_mk_ok(lean_box_uint32(0)); }
+  g_sub[g_sub_n].kind = SUB_RESOLVE; g_sub[g_sub_n].conn = 0; g_sub[g_sub_n].p = h;
+  g_sub[g_sub_n].buf = NULL; g_sub[g_sub_n].n = 0; g_sub[g_sub_n].want = 0;
+  g_sub[g_sub_n].token = token; g_sub[g_sub_n].timeout = 0;
+  g_sub[g_sub_n].family = 4; memset(g_sub[g_sub_n].a6, 0, 16); g_sub_n++;
+  uv_mutex_unlock(&g_sub_lock);
+  if (!g_stopping && g_async_up && !g_loop_running) uv_async_send(&g_async);
+  return lean_io_result_mk_ok(lean_box_uint32(1));
+}
+
+/* The addresses of one completed resolution, as `count` records of 17 bytes. The slot is released here; a token
+   with no slot reports an empty array, which the Lean side treats as a mismatched completion. */
+LEAN_EXPORT lean_object *np_uv_resolved(uint32_t token) {
+  for (int i = 0; i < MAX_RESOLVE; i++) {
+    resolve_slot_t *slot = &g_resolved[i];
+    if (slot->used && slot->token == token) {
+      size_t n = (size_t)slot->count * 17;
+      lean_object *arr = lean_alloc_sarray(1, n, n);
+      memcpy(lean_sarray_cptr(arr), slot->addr, n);
+      slot->used = 0;
+      return lean_io_result_mk_ok(arr);
+    }
+  }
+  lean_object *arr = lean_alloc_sarray(1, 0, 0);
+  return lean_io_result_mk_ok(arr);
+}
 
 /* A signal the Lean side asked to watch: the callback only records it, and the loop thread that drains the
    queue delivers it. libuv shares one disposition across watchers, so this coexists with the handler Lean's own
@@ -601,6 +726,34 @@ static void apply_submit(submit_t *s) {
     g_signal_repeating = (int)s->n;
     uv_signal_start(&g_signal, on_signal, (int)s->want);
     free(s->p);
+    return;
+  }
+  if (s->kind == SUB_RESOLVE) {
+    resolve_req_t *rr = malloc(sizeof(resolve_req_t));
+    int free_slot = -1;
+    for (int i = 0; i < MAX_RESOLVE_REQ; i++)
+      if (g_res_requests[i] == NULL) { free_slot = i; break; }
+    if (rr == NULL || free_slot < 0) {
+      free(rr);
+      free(s->p);
+      push_ev(EV_RESOLVE_FAIL, s->token, (uint64_t)(int64_t)UV_ENOMEM);
+      return;
+    }
+    memset(rr, 0, sizeof(resolve_req_t));
+    rr->token = s->token;
+    rr->host = s->p;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    int r = uv_getaddrinfo(g_loop, &rr->req, on_resolve, rr->host, NULL, &hints);
+    if (r != 0) {
+      free(rr->host);
+      free(rr);
+      push_ev(EV_RESOLVE_FAIL, s->token, (uint64_t)(int64_t)r);
+      return;
+    }
+    g_res_requests[free_slot] = rr;
     return;
   }
   if (s->kind == SUB_CONNECT) {
@@ -630,12 +783,22 @@ static void apply_submit(submit_t *s) {
     } else {
       cr->refs = 1;
     }
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl((uint32_t)s->n);
-    addr.sin_port = htons((uint16_t)s->want);
-    int r = uv_tcp_connect(&cr->req, &nc->handle, (const struct sockaddr *)&addr, on_connect);
+    int r;
+    if (s->family == 6) {
+      struct sockaddr_in6 addr6;
+      memset(&addr6, 0, sizeof(addr6));
+      addr6.sin6_family = AF_INET6;
+      addr6.sin6_port = htons((uint16_t)s->want);
+      memcpy(&addr6.sin6_addr, s->a6, 16);
+      r = uv_tcp_connect(&cr->req, &nc->handle, (const struct sockaddr *)&addr6, on_connect);
+    } else {
+      struct sockaddr_in addr;
+      memset(&addr, 0, sizeof(addr));
+      addr.sin_family = AF_INET;
+      addr.sin_addr.s_addr = htonl((uint32_t)s->n);
+      addr.sin_port = htons((uint16_t)s->want);
+      r = uv_tcp_connect(&cr->req, &nc->handle, (const struct sockaddr *)&addr, on_connect);
+    }
     if (r != 0) {
       cr->done = 1;
       if (s->timeout > 0) {
@@ -752,6 +915,8 @@ static void apply_submits(void) {
 }
 
 static void close_all(void) {
+  for (int i = 0; i < MAX_RESOLVE_REQ; i++)
+    if (g_res_requests[i] != NULL) { uv_cancel((uv_req_t *)&g_res_requests[i]->req); g_res_requests[i] = NULL; }
   if (g_async_up) { uv_close((uv_handle_t *)&g_async, NULL); g_async_up = 0; }
   if (g_wheel_timer_up) { uv_close((uv_handle_t *)&g_wheel_timer, NULL); g_wheel_timer_up = 0; }
   if (g_signal_up) { uv_close((uv_handle_t *)&g_signal, NULL); g_signal_up = 0; }

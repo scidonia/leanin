@@ -86,6 +86,19 @@ host order; `token` identifies the Lean waiter. Returns 1 when the submission wa
 gone or its submission queue is full. -/
 @[extern "np_uv_connect"] opaque npUvConnect (addr port token timeout : UInt32) : IO UInt32
 
+/-- Submit an outbound IPv6 connect. `addr` is the 16 address bytes in network order; `port` is host order and
+`token` identifies the Lean waiter. Returns 1 when the submission was accepted, 0 when the loop is gone, its
+submission queue is full, or the byte array is not 16 bytes. -/
+@[extern "np_uv_connect6"] opaque npUvConnect6 (addr : @& ByteArray) (port token timeout : UInt32) : IO UInt32
+
+/-- Submit a name resolution (`AF_UNSPEC`, `SOCK_STREAM`) for `host`, completed on the loop thread. Returns 1
+when queued, 0 when the loop is gone, the submission queue or the request table is full. -/
+@[extern "np_uv_resolve"] opaque npUvResolve (host : @& String) (token : UInt32) : IO UInt32
+
+/-- The `count * 17` bytes of one completed resolution, releasing its slot: family in the first byte of each
+record, then the address bytes. -/
+@[extern "np_uv_resolved"] opaque npUvResolved (token : UInt32) : IO ByteArray
+
 /-- Create the shim's loop, bind `127.0.0.1:port` and listen; returns the port actually bound, or 0 on failure.
 The backlog is the shim's own (`511`, libuv's listen argument); the caller's backlog does not reach it. -/
 @[extern "np_uv_start"] opaque npUvStart (port : UInt32) : IO UInt32
@@ -131,6 +144,7 @@ inductive Op where
   | write
   | shutdown
   | close
+  | resolve
   deriving DecidableEq, BEq, Hashable
 
 /-- What the loop delivers to a parked operation. -/
@@ -142,6 +156,11 @@ inductive Result where
   | read (data : Option ByteArray)
   /-- A write or a shutdown completed. -/
   | done
+  /-- A connect failed at the libuv layer; the shim carries the negated status, so the caller classifies the
+  cause rather than parsing a message. -/
+  | connectFailure (status : Int)
+  /-- A name resolution completed. The addresses carry port `0`; `resolveHost` supplies the caller's port. -/
+  | resolved (addrs : Array Std.Net.SocketAddress)
   /-- The stall bound expired before the read completed. Delivered by the driver's sweep as *data*, so the
   stall slot need not publish the read's continuation into a global table. -/
   | timedOut
@@ -320,6 +339,8 @@ private def opIdx : Op → UInt32
   | .write    => 2
   | .shutdown => 3
   | .close    => 5
+  -- A resolution has no raw registration; the index is unreachable because only `register` parks it.
+  | .resolve  => 0xFF
 
 @[extern "np_raw_register"] opaque npRawRegister (conn : UInt32) (op : UInt32)
   (k : Except IO.Error Result → IO Unit) : IO UInt32
@@ -445,6 +466,47 @@ private def readDone (loop : Std.Mutex Table) (id : UInt32) (n : Int) : IO Unit 
       | none =>
         pure ()
 
+/-- **A name resolution completed.** The records are exactly `count * 17` bytes; a shorter or longer payload is a
+contract defect, reported to the parked caller instead of parsed partially. The slot is released by the shim's
+`np_uv_resolved`, which the dispatch thread calls here. -/
+private def resolveDone (loop : Std.Mutex Table) (token count : UInt32) : IO Unit := do
+  let bytes ← npUvResolved token
+  let taken? ← loop.atomically do
+    let (found, t') := (← get).takeWhere (fun p => p.op == .resolve && p.conn == token)
+    set t'
+    return found
+  match taken? with
+  | none => pure ()
+  | some p =>
+    if bytes.size != count.toNat * 17 then
+      Task.Join.resolveFirst p.cell p.push
+        (.error (.userError s!"Io.resolveHost: resolution payload had {bytes.size} bytes, expected {count.toNat * 17}"))
+    else
+      let addrs := Id.run do
+        let mut out : Array Std.Net.SocketAddress := #[]
+        for i in [:count.toNat] do
+          let off := i * 17
+          match bytes[off]! with
+          | 4 =>
+            out := out.push (.v4 ⟨⟨#v[bytes[off + 1]!, bytes[off + 2]!, bytes[off + 3]!, bytes[off + 4]!]⟩, 0⟩)
+          | 6 =>
+            let seg (k : Nat) : UInt16 :=
+              ((bytes[off + 1 + 2 * k]!.toUInt16 <<< 8) ||| bytes[off + 2 + 2 * k]!.toUInt16)
+            out := out.push (.v6 ⟨⟨#v[seg 0, seg 1, seg 2, seg 3, seg 4, seg 5, seg 6, seg 7]⟩, 0⟩)
+          | _ => pure ()
+        return out
+      Task.Join.resolveFirst p.cell p.push (.ok (.resolved addrs))
+
+/-- **A name resolution failed**, with the libuv status that caused it. -/
+private def resolveFailed (loop : Std.Mutex Table) (status token : UInt32) : IO Unit := do
+  let taken? ← loop.atomically do
+    let (found, t') := (← get).takeWhere (fun p => p.op == .resolve && p.conn == token)
+    set t'
+    return found
+  if let some p := taken? then
+    let e ← libuvError "a name resolution failed" (signed status)
+    Task.Join.resolveFirst p.cell p.push (.error e)
+
 /-- **An outbound connect succeeded.** The slot is published under the token the carrier registered, so two
 connects completing out of order cannot swap their results. -/
 private def connectDone (loop : Std.Mutex Table) (id token : UInt32) : IO Unit := do
@@ -464,8 +526,7 @@ private def connectFailed (loop : Std.Mutex Table) (status token : UInt32) : IO 
     set t'
     return found
   if let some p := taken? then
-    let e ← libuvError "a socket connect failed" (signed status)
-    Task.Join.resolveFirst p.cell p.push (.error e)
+    Task.Join.resolveFirst p.cell p.push (.ok (.connectFailure (signed status)))
 
 /-- **A close completed.** The close callback is the only acknowledgement that the native slot has been
 released, so a caller that reports a close has to await this event. -/
@@ -544,6 +605,8 @@ private def dispatch (loop : Std.Mutex Table) (evs : Array UInt32) : IO Unit := 
     | 8 => connectDone loop conn arg                                    -- outbound connect succeeded
     | 9 => connectFailed loop conn arg                                  -- outbound connect failed
     | 10 => closeDone loop conn                                        -- native close acknowledged
+    | 11 => resolveDone loop conn arg                                   -- a name resolution completed
+    | 12 => resolveFailed loop conn arg                                 -- a name resolution failed
     | k => throw (IO.userError s!"Io: unknown libuv event kind {k}")
 
 /-- Pop every wheel entry whose deadline has passed, earliest first, leaving only future timers. The map is
@@ -835,21 +898,15 @@ private def clientLoop : IO (Std.Mutex Table) := do
     unless ← flagGet driverActiveRef do ensurePump
     return table
 
-/-- **Connect to an IPv4 peer**, awaited as one of ours. The shim allocates the slot on its own thread and
-reports it under this call's token, so the carrier never sees a slot before it exists. Only IPv4 is accepted;
-IPv6 is reported rather than silently mapped. -/
-def connect (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) : Task.EAsync IO.Error Conn :=
+/-- **One outbound connect attempt on either address family.** The shim allocates the slot on its own thread
+and reports it under this call's token, so the carrier never sees a slot before it exists. The libuv connect
+status is returned as a value (`Except Int Conn`) rather than folded into prose, so the typed wrapper below can
+classify a deadline and a resolution wrapper can try the next address. Submission failures stay on
+`IO.Error`. -/
+private def connectAttempt (addr : Std.Net.SocketAddress) (timeoutMs : UInt32) :
+    Task.EAsync IO.Error (Except Int Conn) :=
   ⟨fun k ctx => do
     let table ← clientLoop
-    let (addrBits, port) ← match addr with
-      | .v4 a =>
-        let o := a.addr.octets
-        let bits : UInt32 :=
-          (o[0]!.toUInt32 <<< 24) ||| (o[1]!.toUInt32 <<< 16) ||| (o[2]!.toUInt32 <<< 8) ||| o[3]!.toUInt32
-        pure (bits, a.port)
-      | .v6 _ =>
-        k (.error (.userError "Io.connect: only IPv4 addresses are supported")) ctx
-        return
     let token ← connectNext.modifyGet fun n => (n, n + 1)
     if token == 0 then
       k (.error (.userError "Io.connect: the connect-token space is exhausted")) ctx
@@ -858,15 +915,97 @@ def connect (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) : Task.
     match ← register table token .connect cell ctx.resumeShared with
     | .error e => k (.error e) ctx
     | .ok () =>
-      if (← npUvConnect addrBits port.toUInt32 token timeoutMs) == 0 then
+      let submitted ← match addr with
+        | .v4 a =>
+          let o := a.addr.octets
+          let bits : UInt32 :=
+            (o[0]!.toUInt32 <<< 24) ||| (o[1]!.toUInt32 <<< 16) ||| (o[2]!.toUInt32 <<< 8) ||| o[3]!.toUInt32
+          npUvConnect bits a.port.toUInt32 token timeoutMs
+        | .v6 a =>
+          let segs := a.addr.segments.toArray
+          let mut bytes := ByteArray.empty
+          for i in [:8] do
+            let seg := segs[i]!
+            bytes := (bytes.push (seg >>> 8).toUInt8).push (seg &&& 0xFF).toUInt8
+          npUvConnect6 bytes a.port.toUInt32 token timeoutMs
+      if submitted == 0 then
         withdraw table token .connect
         k (.error (.userError "Io.connect: the loop refused a connect submission")) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
           (fun r ctx' => k (match r with
-            | .ok (.accepted id) => .ok (connOf id table)
-            | .ok _               => .error (.userError "Io.connect: the loop delivered a mismatched completion")
-            | .error e            => .error e) ctx') ctx⟩
+            | .ok (.accepted id)        => .ok (.ok (connOf id table))
+            | .ok (.connectFailure st)  => .ok (.error st)
+            | .ok _                     => .error (.userError "Io.connect: the loop delivered a mismatched completion")
+            | .error e                  => .error e) ctx') ctx⟩
+
+/-- **Connect to a peer**, IPv4 or IPv6, awaited as one of ours. A refused or otherwise failed connect is an
+`IO.Error`; the message is libuv's name and status. -/
+def connect (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) : Task.EAsync IO.Error Conn := do
+  match ← connectAttempt addr timeoutMs with
+  | .ok c => return c
+  | .error status =>
+      let e ← Task.EAsync.ofAsync (Task.Async.ofIO (libuvError "a socket connect failed" status))
+      throw e
+
+/-- **Why a connect did not produce a connection**, when the cause is the peer or the deadline rather than the
+local loop. `failed` carries libuv's name and status, which a caller can report without parsing. -/
+inductive ConnectFailure where
+  /-- The shim's connect timer expired. -/
+  | timedOut
+  /-- The connect failed or the submission did; the message is libuv's description. -/
+  | failed (message : String)
+
+private def liftIOFail {α : Type} (act : IO α) : Task.EAsync ConnectFailure α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+private def captureConnect {α : Type} (a : Task.EAsync IO.Error α) :
+    Task.EAsync ConnectFailure (Except IO.Error α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v => .ok (.ok v)
+    | .error e => .ok (.error e)) ctx') ctx⟩
+
+/-- **Connect with a typed failure.** A connect deadline is `.timedOut`; every other failure is `.failed` with
+libuv's name and status. The deadline is the shim's connect timer, so a stalled peer is the case this reports
+without waiting for the OS's own timeout. -/
+def connectChecked (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) :
+    Task.EAsync ConnectFailure Conn := do
+  match ← captureConnect (connectAttempt addr timeoutMs) with
+  | .error e        => throw (.failed (toString e))
+  | .ok (.ok c)     => return c
+  | .ok (.error st) =>
+      let name ← liftIOFail (npUvErrName st.natAbs.toUInt32)
+      if name == "ETIMEDOUT" then throw .timedOut
+      else throw (.failed s!"{name} ({st})")
+
+/-- **Resolve `host` to its A and AAAA addresses** (`AF_UNSPEC`, stream sockets), in the resolver's order. The
+resolution runs on the loop, through libuv's threadpool, so no carrier blocks on `getaddrinfo`; the returned
+addresses carry `port` and are ready for `connectChecked`. An empty array means the resolver returned no
+address of either family. -/
+def resolveHost (host : String) (port : UInt16) :
+    Task.EAsync IO.Error (Array Std.Net.SocketAddress) :=
+  ⟨fun k ctx => do
+    let table ← clientLoop
+    let token ← connectNext.modifyGet fun n => (n, n + 1)
+    if token == 0 then
+      k (.error (.userError "Io.resolveHost: the resolve-token space is exhausted")) ctx
+      return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← register table token .resolve cell ctx.resumeShared with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+      if (← npUvResolve host token) == 0 then
+        withdraw table token .resolve
+        k (.error (.userError "Io.resolveHost: the loop refused a resolve submission")) ctx
+      else
+        (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+          (fun r ctx' => k (match r with
+            | .ok (.resolved addrs) =>
+                .ok (addrs.map fun a => match a with
+                  | .v4 v => .v4 { v with port := port }
+                  | .v6 v => .v6 { v with port := port })
+            | .ok _        => .error (.userError "Io.resolveHost: the loop delivered a mismatched completion")
+            | .error e     => .error e) ctx') ctx⟩
 
 /-- The address this listener is bound to — the one libuv reported at bind time, so an ephemeral port is the one
 the OS chose rather than the zero that asked for it. -/
