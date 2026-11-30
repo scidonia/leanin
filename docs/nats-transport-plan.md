@@ -37,7 +37,7 @@ Two consequences fix the shape of this plan:
 | **N2a** | #17 | Read-deadline byte loss: a stall sweep that fires while a read is parked must not drop the bytes that arrive after it | `LeanIn/Runtime/Io.lean`, new `tests/read-deadline-contract.*` | T7 red on the current tree, green after; the raw-registry control still passes |
 | **N2** | #17 | TCP: `recv?`, IPv6 packing, DNS, typed connect errors | `LeanIn/Net/Tcp.lean`, `LeanIn/Runtime/Io.lean` (after N2a), `c/netuv.c`, `tests/tcp-client-contract.*` | T1–T6 |
 | **N3** | #20 | Runtime: closeable channel with drain, `WaitGroup`/drain, cancellation that reaches a parked read | `LeanIn/Task/Sync.lean`, new `tests/service-runtime-contract.*` | R1–R3 |
-| **N4** | #18 | TLS: the bridge and pump on LeanIn's loop, `connect`, `start`, trust, deadlines, truncation, `close_notify` | new `LeanIn/Net/Tls.lean`, new `c/tls.c`, `lakefile.lean`, `flake.nix`, new `tests/tls-client-contract.*`, the generated-CA fixture | S1–S12; trust sources narrowed to `caFile`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and the TLS 1.2 minimum, with the compiled default store recorded as uncontracted |
+| **N4** | #18 | TLS: the bridge and pump on LeanIn's loop, `start` (the TLS-first `connect` convenience is deferred; both consumer carriers call `start`), trust, deadlines, truncation, `close_notify` | new `LeanIn/Net/Tls.lean`, new `c/tls.c`, `lakefile.lean`, `flake.nix`, new `tests/tls-client-contract.*`, the generated-CA fixture | S1–S12; trust sources narrowed to `caFile`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and the TLS 1.2 minimum, with the compiled default store recorded as uncontracted |
 | **N5** | #19 | WebSocket: generic over the transport, `ws://` and `wss://`, cancelable read, bounded close | `LeanIn/Net/WebSocket.lean`, `LeanIn/Net/WebSocket/*`, `tests/websocket-client-contract.*` | W1–W8 |
 | **N6** | #16 | Acceptance: the four carriers together, docs for trust/cancel/close, examples | `docs/`, `README.md`, `LeanIn/Net.lean` | all of N2–N5's scenarios on one tree |
 | **N7** | #21 | Async handler authoring: an external-package surface, awaiting a plain operation, the service shell | `LeanIn/Async.lean`, `LeanIn/Async/*`, a new external-package check | the six acceptance items in #21 |
@@ -92,7 +92,7 @@ tree. This table is the instrument for deciding what can start next.
 | **G0** | `LeanIn/Net/Transport.lean`, `LeanIn/Net/Error.lean`, the `recv?` signature, the `Tcp.Client` handoff signature, `Tls.Config`/`Tls.Error` | every workstream's start | `nix develop -c lake build`; the four §6 decisions recorded in this file; `tests/transport-slot-contract.sh` passes |
 | **G1** | the sweep byte-loss fix in `Runtime/Io.lean` | N4's pump integration, N5's read integration | T7 red on the unfixed tree, green after; the raw-registry control still passes |
 | **G2** | `Tcp.Client.recv?`, the `Transport Tcp.Client` instance, IPv6 and DNS | N5's `ws://` read, N4's host `connect`, N6's `nats://` | T1–T6 in `tests/tcp-client-contract.sh` |
-| **G3** | `Tls.Stream` + `Tls.establish`/`start` | N5's `wss`, N6's `tls://` | S1–S12 in the new `tests/tls-client-contract.sh` |
+| **G3** | `Tls.Stream` + `Tls.readPreface`/`start` | N5's `wss`, N6's `tls://` | S1–S12 in the new `tests/tls-client-contract.sh` |
 | **G4** | the closeable channel and `WaitGroup` | N7's service shell | R1–R3 in the new `tests/service-runtime-contract.sh` |
 | **G5** | N2–N5 merged | N6 | every scenario above on one tree |
 
