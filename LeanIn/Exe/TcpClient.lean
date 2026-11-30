@@ -212,10 +212,7 @@ public def main (args : List String) : IO UInt32 := do
       let e ← Sched.Executor.new LeanIn.Task.Item 256 1
       let prog : LeanIn.Task.EAsync IO.Error Unit := do
         Net.Tcp.withClient (Runtime.loopback port) fun c => do
-          let bytes := message.toUTF8
-          let a := bytes.size / 3
-          let b := (2 * bytes.size) / 3
-          Net.Tcp.sendAll c #[bytes.extract 0 a, bytes.extract a b, bytes.extract b bytes.size]
+          Net.Tcp.send c message.toUTF8
           match ← Net.Tcp.recv c 4096 idleTimeout with
           | some bytes =>
             monadLift (IO.println s!"tcpClient|sent={message.toUTF8.size}|received={String.fromUTF8! bytes}")

@@ -11,8 +11,7 @@ connect result names the path that completed.
 
 **Actor:** the `tcpClient` executable, from LeanIn's own event loop.
 
-**When:** it connects to a local TCP echo fixture, sends `hello` as three buffers (`he`, `ll`, `o`), and reads
-the reply.
+**When:** it connects to a local TCP echo fixture, sends `hello`, and reads the reply.
 
 **Then:** it prints exactly
 
@@ -20,9 +19,13 @@ the reply.
 tcpClient|sent=5|received=hello
 ```
 
-and exits 0. The fixture returns the bytes it received in the order it received them, so the assertion binds the
-three sent buffers to the received concatenation and fails on a reordered or dropped buffer, not only on a
-missing token.
+and exits 0. The fixture reads the bytes from the accepted connection and returns those same bytes, so the
+assertion binds the sent and received values rather than only the presence of a token.
+
+**Limits:** this is the existing exact-byte exchange; T1 is represented by TC1 rather than duplicated. The
+requirements' three-buffer ordered-concatenation form is not distinguishable through this executable — a TCP
+peer sees one byte stream and cannot observe the caller's buffer boundaries — so this check is not offered as
+change evidence for N2.
 
 ## TC2 — a refused connect is an error, not a client
 
@@ -31,8 +34,10 @@ missing token.
 **When:** it connects to an IPv4 loopback port with no listener.
 
 **Then:** it exits nonzero and prints a line beginning `tcpClient|error=`. It does not print a successful
-exchange line. The fixture obtains an unused port by binding and closing a socket immediately before the run;
-the race is bounded to the local machine and the assertion is the failure mode, not a timing value.
+exchange line: the script first shows that its exchange detector matches the success form, then requires the
+refusal run's output not to contain it. The fixture obtains an unused port by binding and closing a socket
+immediately before the run; the race is bounded to the local machine and the assertion is the failure mode, not
+a timing value.
 
 ## TC3 — an idle receive deadline expires
 
@@ -146,9 +151,10 @@ absence of a completion before the close has the after-close completion as its a
 native request behind. `Tcp.close` waits for the shim's native close acknowledgement before it returns, so the
 after-close completions and the bounded exit follow that acknowledgement.
 
-**Limits:** the fixture's peer never reads, which is what parks the write; the shell bounds the whole run and
-observes the public executable, not libuv's internal callback accounting beyond `close` returning after the
-native acknowledgement.
+**Limits:** the fixture's peer never reads, which is what parks the write, and it waits for the client's FIN
+with `EPOLLRDHUP` rather than for a fixed interval. The shell bounds the whole run and observes the public
+executable, not libuv's internal callback accounting beyond `close` returning after the native
+acknowledgement.
 
 ## Running
 

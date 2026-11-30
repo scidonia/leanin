@@ -975,7 +975,7 @@ without waiting for the OS's own timeout. -/
 def connectChecked (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) :
     Task.EAsync ConnectFailure Conn := do
   match ← captureConnect (connectAttempt addr timeoutMs) with
-  | .error e        => throw (.failed (toString e))
+  | .error e        => throw (.local (toString e))
   | .ok (.ok c)     => return c
   | .ok (.error st) =>
       let name ← liftIOFail (npUvErrName st.natAbs.toUInt32)

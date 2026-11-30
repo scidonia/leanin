@@ -85,6 +85,16 @@ print(p)
   output="$(bounded "$EXE" "$port" hello 2>&1)"
   rc=$?
   [ "$rc" -ne 0 ] || { note "TC2 expected a refused connect, got exit 0: $output"; return 1; }
+  # The same detector must find the exchange line while it is present, then the refusal run must not
+  # contain it. A success line appended to the error line would otherwise still match the prefix.
+  case "tcpClient|sent=5|received=hello" in
+    *"tcpClient|sent="*) : ;;
+    *) setup_error "TC2 exchange detector does not match the success line" ;;
+  esac
+  case "$output" in
+    *"tcpClient|sent="*|*"tcpClient|received="*)
+      note "TC2 printed an exchange line: [$output]"; return 1 ;;
+  esac
   case "$output" in
     tcpClient\|error=*) note "TC2|ok|$output" ;;
     *) note "TC2 output does not report an error: [$output]"; return 1 ;;
@@ -285,14 +295,19 @@ s.close()
 tc8() {
   local port output rc
   python3 -u -c '
-import socket, time
+import select, socket
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", 0))
 s.listen(1)
 print(s.getsockname()[1], flush=True)
 c, _ = s.accept()
-time.sleep(8)
+# The peer never reads and waits for the client FIN rather than for a fixed interval: EPOLLRDHUP is
+# reported when the close reaches it, and no application byte is consumed.
+ep = select.epoll()
+ep.register(c.fileno(), select.EPOLLRDHUP)
+ep.poll(10)
+ep.close()
 c.close()
 s.close()
 ' >"$tmp/tc8.port" 2>"$tmp/tc8.err" &
@@ -300,6 +315,8 @@ s.close()
   port="$(echo_port "$tmp/tc8.port")" || setup_error "the close fixture did not report its port"
   output="$(bounded "$EXE" close "$port" 2>&1)"
   rc=$?
+  kill "$server_pid" 2>/dev/null || true
+  wait "$server_pid" 2>/dev/null || true
   server_pid=""
   [ "$rc" -eq 0 ] || { note "TC8 exit=$rc output=$output"; return 1; }
   [ "$output" = "tcpClient|close|readBefore=no|writeBefore=no|readAfter=yes|writeAfter=yes" ] || {
