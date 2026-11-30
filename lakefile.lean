@@ -39,6 +39,18 @@ extern_lib netuv pkg := do
 the `libuv` it wraps, which stays a system dependency -- `uv.h` and `-luv` are needed to link it at all. -/
 def netuvLinkArgs : Array String := #["-L", ".lake/build/lib", "-lnetuv", "-luv"]
 
+/-- The OpenSSL TLS bridge: `c/tls.c`, compiled and archived by Lake beside the socket shim. It owns no socket
+and calls into no Lean code; it only transfers buffers between Lean and an OpenSSL memory-BIO session. -/
+extern_lib leanintls pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "tls.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "tls.o") srcJob
+    #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "leanintls") #[oJob]
+
+/-- Link arguments for the TLS bridge: the archive Lake builds above, and the OpenSSL it wraps. Only the
+executables that need TLS take these, so the library build stays free of the native dependency. -/
+def tlsLinkArgs : Array String := #["-L", ".lake/build/lib", "-lleanintls", "-lssl", "-lcrypto"]
+
 /- The library is the only default target, and that is deliberate. Every executable of this package links the
 socket shim, so building **any** of them needs `libuv` -- a bare `lake build` is what a registry and a
 first-time user run, and it must not need anything outside the Lean toolchain. The executables, and the shim
@@ -122,6 +134,14 @@ lean_exe stdEcho where
 lean_exe tcpClient where
   root := `LeanIn.Exe.TcpClient
   moreLinkArgs := netuvLinkArgs
+
+lean_exe tcpClaim where
+  root := `LeanIn.Exe.TcpClaim
+  moreLinkArgs := netuvLinkArgs
+
+lean_exe tlsClient where
+  root := `LeanIn.Exe.TlsClient
+  moreLinkArgs := netuvLinkArgs ++ tlsLinkArgs
 
 lean_exe wsClient where
   root := `LeanIn.Exe.WsClient
