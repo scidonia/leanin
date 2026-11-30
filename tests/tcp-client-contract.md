@@ -11,7 +11,8 @@ connect result names the path that completed.
 
 **Actor:** the `tcpClient` executable, from LeanIn's own event loop.
 
-**When:** it connects to a local TCP echo fixture, sends `hello`, and reads the reply.
+**When:** it connects to a local TCP echo fixture, sends `hello` as three buffers (`he`, `ll`, `o`), and reads
+the reply.
 
 **Then:** it prints exactly
 
@@ -19,8 +20,9 @@ connect result names the path that completed.
 tcpClient|sent=5|received=hello
 ```
 
-and exits 0. The fixture reads the bytes from the accepted connection and returns those same bytes, so the
-assertion binds the sent and received values rather than only the presence of a token.
+and exits 0. The fixture returns the bytes it received in the order it received them, so the assertion binds the
+three sent buffers to the received concatenation and fails on a reordered or dropped buffer, not only on a
+missing token.
 
 ## TC2 — a refused connect is an error, not a client
 
@@ -102,9 +104,10 @@ the bound the consumer's connection setup relies on.
 **Actor:** the `tcpClient` executable in its `stop` mode, against a fixture that sends nothing until it has
 received both of the client's trigger lines.
 
-**When:** the client sends `go`, starts a `recv?` parked on the silent connection, calls a second `recv?` while
-the first holds the reader admission, resolves the first call's stop handle, then sends `after`; the fixture
-sends `after-payload` only after that second trigger.
+**When:** the client sends `go`, starts a `recv?`, and waits for the signal that computation resolves immediately
+before the read starts — the waiting continuation runs only after the read has acquired the reader admission and
+parked. It then calls a second `recv?` while the first holds that admission, resolves the first call's stop
+handle, and sends `after`; the fixture sends `after-payload` only after that second trigger.
 
 **Then:** the second call reports the typed busy refusal, the first reports the caller's stop
 (`tcpClient|stop|busy=busy|first=stopped|second=after-payload`), and the post-stop read receives exactly
@@ -116,17 +119,21 @@ it was parked on is a silent defect.
 
 **Limits:** this is new-capability evidence, not a red: `Tcp.Client.recv?` has no pre-change behavior to fail
 against. The shell asserts the executable's stdout and exit status; it does not observe the reader task or the
-slot's internals.
+slot's internals. It establishes a parked caller and that bytes arriving after the stop are read; a publication
+that completes at the same instant the stop wins is covered separately by `tests/transport-slot-contract.sh`'s
+stop-keeps-the-outcome case, which drives the slot directly rather than through a socket.
 
 ## TC8 — T6: close wakes a parked read and a parked write
 
 **Actor:** the `tcpClient` executable in its `close` mode, against a fixture that accepts the connection and
 never reads from it.
 
-**When:** the client starts a `recv?` and a 16 MiB `sendAll` on the silent connection, waits 200 ms, and then
-closes the client.
+**When:** the client starts a `recv?` and a 16 MiB `sendAll` on the silent connection. Each operation resolves a
+signal immediately before it starts, and the main computation resumes only after both operations have either
+parked or completed; it then closes the client.
 
-**Then:** before the close neither operation has completed, and after it both have: the client prints exactly
+**Then:** before the close neither operation has completed (so both were parked rather than not started), and
+after it both have: the client prints exactly
 
 ```
 tcpClient|close|readBefore=no|writeBefore=no|readAfter=yes|writeAfter=yes
@@ -136,10 +143,12 @@ and exits within the fixture's watchdog. The before/after fields come from the s
 absence of a completion before the close has the after-close completion as its affirmative control.
 
 **Why:** close is the consumer's terminal path; a parked read or write that survives it leaves a carrier and a
-native request behind.
+native request behind. `Tcp.close` waits for the shim's native close acknowledgement before it returns, so the
+after-close completions and the bounded exit follow that acknowledgement.
 
 **Limits:** the fixture's peer never reads, which is what parks the write; the shell bounds the whole run and
-does not measure the native close callback separately.
+observes the public executable, not libuv's internal callback accounting beyond `close` returning after the
+native acknowledgement.
 
 ## Running
 

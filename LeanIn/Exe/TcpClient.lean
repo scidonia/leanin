@@ -45,6 +45,22 @@ private def neverStop : IO (LeanIn.Task.Task Unit) := do
   let token ← LeanIn.Task.Cancel.new
   return ⟨cell, token⟩
 
+/-- Resolve `signal` and then run `op` in the same step. The continuation of an awaited signal runs only after
+this step returns — which is when `op` has either parked or completed — so the main computation observes a
+started operation, not a merely spawned one. -/
+private def signalBefore (signal : LeanIn.Task.Join Unit) (op : LeanIn.Task.Async α) :
+    LeanIn.Task.Async α :=
+  ⟨fun k ctx => do
+    LeanIn.Task.Join.resolveFirst signal ctx.resumeShared ()
+    op.step k ctx⟩
+
+private def awaitSignal (signal : LeanIn.Task.Join Unit) :
+    LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
+  let token ← ioNet LeanIn.Task.Cancel.new
+  let _ ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.await (show LeanIn.Task.Task Unit from ⟨signal, token⟩))
+  pure ()
+
 private def runTyped (prog : LeanIn.Task.EAsync LeanIn.Net.Error Unit) : IO UInt32 := do
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
   let outcome : Except LeanIn.Net.Error Unit ← Runtime.run e prog
@@ -108,10 +124,11 @@ private def runStop (port : UInt16) : IO UInt32 :=
     let stopCell ← ioNet LeanIn.Task.Join.new
     let stopToken ← ioNet LeanIn.Task.Cancel.new
     let stop : LeanIn.Task.Task Unit := ⟨stopCell, stopToken⟩
+    let readSignal ← ioNet LeanIn.Task.Join.new
     let h ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
-      (LeanIn.Net.Tcp.recv? c hooks clock stop none))
-    LeanIn.Task.EAsync.ofAsync (Runtime.sleep clock 50)
-    -- A second caller is refused while the first holds the reader admission.
+      (signalBefore readSignal (LeanIn.Net.Tcp.recv? c hooks clock stop none)))
+    awaitSignal readSignal
+    -- The first read has acquired the reader admission and parked; a second caller is refused.
     let busy ← captureNet (LeanIn.Net.Tcp.recv? c hooks clock stop none)
     match busy with
     | .error .busy => pure ()
@@ -146,9 +163,12 @@ private def runClose (port : UInt16) : IO UInt32 :=
     let writeRun : LeanIn.Task.Async Unit :=
       ⟨fun k ctx => (toNet (LeanIn.Net.Tcp.sendAll c chunks)).step
         (fun _ ctx' => do writeDone.set true; k () ctx') ctx⟩
-    let readTask ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn readRun)
-    let writeTask ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn writeRun)
-    LeanIn.Task.EAsync.ofAsync (Runtime.sleep clock 200)
+    let readSignal ← ioNet LeanIn.Task.Join.new
+    let writeSignal ← ioNet LeanIn.Task.Join.new
+    let readTask ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (signalBefore readSignal readRun))
+    let writeTask ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (signalBefore writeSignal writeRun))
+    awaitSignal readSignal
+    awaitSignal writeSignal
     let readBefore ← ioNet readDone.get
     let writeBefore ← ioNet writeDone.get
     toNet (LeanIn.Net.Tcp.close c)
@@ -192,7 +212,10 @@ public def main (args : List String) : IO UInt32 := do
       let e ← Sched.Executor.new LeanIn.Task.Item 256 1
       let prog : LeanIn.Task.EAsync IO.Error Unit := do
         Net.Tcp.withClient (Runtime.loopback port) fun c => do
-          Net.Tcp.send c message.toUTF8
+          let bytes := message.toUTF8
+          let a := bytes.size / 3
+          let b := (2 * bytes.size) / 3
+          Net.Tcp.sendAll c #[bytes.extract 0 a, bytes.extract a b, bytes.extract b bytes.size]
           match ← Net.Tcp.recv c 4096 idleTimeout with
           | some bytes =>
             monadLift (IO.println s!"tcpClient|sent={message.toUTF8.size}|received={String.fromUTF8! bytes}")
