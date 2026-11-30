@@ -7,11 +7,12 @@ public import LeanIn.Task.Basic
 public import Std.Sync.Mutex
 public section
 /-!
-# Async synchronisation: a mutex, a semaphore and a bounded channel
+# Async synchronisation: a mutex, a semaphore, a bounded channel and a wait group
 
 `docs/interface.md` §4: the task layer needs synchronisation primitives that park a *computation* without
-parking the carrier. Three live here — an async mutex, an async semaphore and a bounded channel — behind the
-surface the interface fixes: awaiting operations are `Async`, and operations that cannot park are `IO`.
+parking the carrier. Four live here — an async mutex, an async semaphore, a bounded channel and an
+outstanding-work wait group — behind the surface the interface fixes: awaiting operations are `Async`, and
+operations that cannot park are `IO`.
 
 **The mechanism is the task layer's own, and the one idea it turns on is that a wake is a hint, never a
 hand-off.** A `Semaphore` is a permit count plus a waiter list, both under one `Std.Mutex`; a `Mutex` is a
@@ -46,6 +47,15 @@ no-op precisely because nothing was transferred. Nothing in `Hooks` changes: a s
 not a leaf registration — its wake is produced by another computation's step on the carrier — so there is
 nothing to retire, and `Runtime.pending` does not count a parked lock waiter.
 
+**Close, drain, and outstanding work.** A channel can be closed: later sends are refused with a visible
+`SendResult.closed`, queued values stay readable, a receiver drains them and then observes `RecvResult.closed`
+(never an inference from a value's absence), and every parked sender or receiver is woken so none stays parked.
+`close` is idempotent. A `WaitGroup` counts outstanding work with `add`/`done` and parks a `wait` computation
+until the count reaches zero, built from the same waiter list rather than a new scheduler mechanism. `close` and
+`done` are plain `IO` with no step context, so their wakes take each waiter's captured **shared** route — the
+inject, per `docs/interface.md` §3's off-owner push rule — while a wake issued by a served `send`, `recv` or
+`release` keeps using that step's own route.
+
 **What the interface promises, and what it deliberately does not.**
 
 * **No fairness or priority.** The order in which waiters are admitted is unspecified, and the order in which a
@@ -77,10 +87,17 @@ namespace LeanIn.Task.Sync
 /-- **A parked computation's cell, and the token that decides whether it is still wanted.** The cell is the
 waiter's own fresh `Join`; a wake resolves it, and the continuation registered on it re-enters the operation's
 step. The token is the waiting computation's, so a step enqueued after a cancellation is skipped by
-`Item.fire`. -/
+`Item.fire`.
+
+`resumeShared` is the waiting computation's **shared** route. The operations that wake a waiter from a step
+(`release`, a served `send` or `recv`) use that step's own route; `Channel.close` and `WaitGroup.done` are
+plain `IO` with no step context, so they wake through this captured route instead — the inject, whose push
+unparks a parked waiter under its own lock. A wake transfers nothing either way. -/
 structure Waiter where
   /-- The cell this waiter parks on. A wake resolves it; resolving it transfers nothing. -/
   wake : Join Unit
+  /-- The waiting computation's shared route, for a wake issued by an `IO` operation with no step context. -/
+  resumeShared : Item → BaseIO Unit
   /-- The waiting computation's cancellation token, read when the entry is pruned. -/
   token : Cancel
 
@@ -93,6 +110,12 @@ is an item on the route of the worker that runs the step that delivers it, so th
 parked waiter is not written to from another thread. -/
 private def wakeAll (push : Item → BaseIO Unit) (ws : List Waiter) : IO Unit :=
   for w in ws do Join.resolveFirst w.wake push ()
+
+/-- **Wake every taken waiter on its own captured shared route.** For an operation with no step context —
+`Channel.close` and `WaitGroup.done` — each waiter's `resumeShared` is the route that may be pushed from a
+thread that owns no queue (`docs/interface.md` §3). -/
+private def wakeAllShared (ws : List Waiter) : IO Unit :=
+  for w in ws do Join.resolveFirst w.wake w.resumeShared ()
 
 /-- **The semaphore's state**: the permits available, and the computations parked for one.
 
@@ -148,6 +171,8 @@ structure ChanState (α : Type) where
   back : List α
   /-- The queue's occupancy, `front.length + back.length`, kept so the bound check is O(1). -/
   size : Nat
+  /-- `close` has been requested. Later sends are refused; buffered values stay takeable. -/
+  closed : Bool
   /-- Senders parked because the queue was full. Order is not a guarantee. -/
   senders : List Waiter
   /-- Receivers parked because the queue was empty. Order is not a guarantee. -/
@@ -231,7 +256,7 @@ private partial def acquireStep (s : Semaphore) (k : Unit → Ctx → IO Unit) (
         set { st with permits := st.permits - 1 }
         return false
       else
-        set { st with waiters := Waiter.mk j ctx.cancel :: st.waiters, waitersLen := st.waitersLen + 1 }
+        set { st with waiters := Waiter.mk j ctx.resumeShared ctx.cancel :: st.waiters, waitersLen := st.waitersLen + 1 }
         return true
     if parked then
       Join.onReady j ctx (fun () ctx' => acquireStep s k ctx')
@@ -291,6 +316,32 @@ def tryLock (m : Mutex) : IO Bool :=
 
 end Mutex
 
+/-- **What a send did.** `sent` means the value entered the queue; `full` means a non-parking send found no
+room; `closed` means the channel is closed and the value was refused. A blocking `send` parks while the queue
+is full, so it reports only `.sent` or `.closed`. A refusal is visible to the sender; it is never a silent
+drop. -/
+inductive SendResult where
+  /-- The value entered the queue. -/
+  | sent
+  /-- A `trySend` found the queue full. A blocking `send` never reports this. -/
+  | full
+  /-- The channel is closed; nothing was enqueued. -/
+  | closed
+  deriving Repr, BEq, DecidableEq
+
+/-- **What a receive saw.** `value` is a dequeued value, `empty` means a non-parking receive found the queue
+empty and the channel open, and `closed` means the queue is drained and the channel closed. A blocking `recv`
+parks while the queue is empty and open, so it reports only `.value` or `.closed`; draining a closed channel
+therefore ends with `closed` rather than an inference from a value's absence. -/
+inductive RecvResult (α : Type) where
+  /-- A queued value, in FIFO order. -/
+  | value (v : α)
+  /-- A `tryRecv` found nothing queued and the channel open. A blocking `recv` never reports this. -/
+  | empty
+  /-- The queue is drained and the channel closed. -/
+  | closed
+  deriving Repr, BEq
+
 namespace Channel
 
 /-- Create a channel of capacity `cap`. Zero is refused: a channel with no room can serve no sender, and a
@@ -300,7 +351,7 @@ def new (α : Type) (cap : Nat) : IO (Channel α) := do
   if cap == 0 then
     throw (IO.userError s!"Sync.Channel.new: capacity {cap} leaves no room for a value, so a sender could \
       never be served; a rendezvous needs a different shape than a buffer")
-  return { state := ← Std.Mutex.new { front := ([] : List α), back := [], size := 0, senders := [], receivers := [], sendersLen := 0, receiversLen := 0, sendersScanned := 0, receiversScanned := 0 }, cap := cap }
+  return { state := ← Std.Mutex.new { front := ([] : List α), back := [], size := 0, closed := false, senders := [], receivers := [], sendersLen := 0, receiversLen := 0, sendersScanned := 0, receiversScanned := 0 }, cap := cap }
 
 /-- The channel state with a `sweep` over each waiter list, so a cancelled waiter is dropped only when its list
 has grown enough to earn the walk. Polymorphic in the monad so it can run inside a critical section without a
@@ -332,67 +383,85 @@ private def dequeue (st : ChanState α) : Option (α × ChanState α) :=
     | v :: rest  => some (v, { st with front := rest, back := [], size := st.size - 1 })
 
 /-- **The send step**, and the retry a wake schedules. The value is enqueued only inside this step — in the
-served case it never parks; in the parked case a wake re-enters the step, which re-checks the room. A cancelled
-sender's retry is skipped, so it enqueues nothing and consumes no slot. -/
-private partial def sendStep (c : Channel α) (v : α) (k : Unit → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
+served case it never parks; in the parked case a wake re-enters the step, which re-checks the room and the
+closed bit. A cancelled sender's retry is skipped, so it enqueues nothing and consumes no slot; a sender woken
+by a close finds the channel closed and reports `.closed` rather than waiting again, so no sender blocks
+forever on a closed channel. -/
+private partial def sendStep (c : Channel α) (v : α) (k : SendResult → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
   let ready ← c.state.atomically do
     let st ← prune (← get)
-    if st.size < c.cap then
+    if st.closed then
+      set st
+      return some (.closed, ([] : List Waiter))
+    else if st.size < c.cap then
       set { (enqueue st v) with receivers := [], receiversLen := 0, receiversScanned := 0 }
-      return some st.receivers
+      return some (.sent, st.receivers)
     else
       set st
       return none
   match ready with
-  | some ws => wakeAll ctx.resume ws; k () ctx
+  | some (r, ws) => wakeAll ctx.resume ws; k r ctx
   | none    =>
     let j : Join Unit ← Join.new
     let parked ← c.state.atomically do
       let st ← get
-      if st.size < c.cap then
+      if st.closed then
+        set st
+        return some (.closed, ([] : List Waiter))
+      else if st.size < c.cap then
         set { (enqueue st v) with receivers := [], receiversLen := 0, receiversScanned := 0 }
-        return some st.receivers
+        return some (.sent, st.receivers)
       else
-        set { st with senders := Waiter.mk j ctx.cancel :: st.senders, sendersLen := st.sendersLen + 1 }
+        set { st with senders := Waiter.mk j ctx.resumeShared ctx.cancel :: st.senders, sendersLen := st.sendersLen + 1 }
         return none
     match parked with
-    | some ws => wakeAll ctx.resume ws; k () ctx
+    | some (r, ws) => wakeAll ctx.resume ws; k r ctx
     | none    => Join.onReady j ctx (fun () ctx' => sendStep c v k ctx')
 
-/-- Send a value, parking the computation while the channel is full. -/
-def send (c : Channel α) (v : α) : Task.Async Unit :=
+/-- Send a value, parking the computation while the channel is full. The result is `.sent` when the value
+entered the queue and `.closed` when the channel was closed first; a value that was refused is reported to the
+sender, never dropped silently. -/
+def send (c : Channel α) (v : α) : Task.Async SendResult :=
   ⟨fun k ctx => sendStep c v k ctx⟩
 
 /-- Send a value if there is room, without parking. A send that finds room enqueues and wakes the receivers as
-a hint; one that finds none returns `false` and wakes no one. `push` is the sending step's own route — the
-caller's `Async.push` — so the receivers it wakes are delivered on the queue that step is running on. -/
-def trySend (c : Channel α) (v : α) (push : Item → BaseIO Unit) : IO Bool := do
+a hint; one that finds none returns `.full` and wakes no one; a closed channel returns `.closed` and enqueues
+nothing. `push` is the sending step's own route — the caller's `Async.push` — so the receivers it wakes are
+delivered on the queue that step is running on. -/
+def trySend (c : Channel α) (v : α) (push : Item → BaseIO Unit) : IO SendResult := do
   let r ← c.state.atomically do
     let st ← prune (← get)
-    if st.size < c.cap then
+    if st.closed then
+      set st
+      return (.closed, ([] : List Waiter))
+    else if st.size < c.cap then
       set { (enqueue st v) with receivers := [], receiversLen := 0, receiversScanned := 0 }
-      return some st.receivers
+      return (.sent, st.receivers)
     else
       set st
-      return none
-  match r with
-  | some ws => wakeAll push ws; return true
-  | none    => return false
+      return (.full, ([] : List Waiter))
+  wakeAll push r.2
+  return r.1
 
 /-- **The receive step**, and the retry a wake schedules. The dequeue happens only inside this step, so a
-cancelled receiver's retry is skipped and the message stays in the queue or goes to another receiver. -/
-private partial def recvStep (c : Channel α) (k : α → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
+cancelled receiver's retry is skipped and the message stays in the queue or goes to another receiver. A closed
+and drained channel reports `.closed`; a closed channel with buffered values still delivers them first. -/
+private partial def recvStep (c : Channel α) (k : RecvResult α → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
   let ready ← c.state.atomically do
     let st ← prune (← get)
     match dequeue st with
     | some (v, st') =>
       set { st' with senders := [], sendersLen := 0, sendersScanned := 0 }
-      return some (v, st.senders)
+      return some (.value v, st.senders)
     | none =>
-      set st
-      return none
+      if st.closed then
+        set st
+        return some (.closed, ([] : List Waiter))
+      else
+        set st
+        return none
   match ready with
-  | some (v, ws) => wakeAll ctx.resume ws; k v ctx
+  | some (r, ws) => wakeAll ctx.resume ws; k r ctx
   | none         =>
     let j : Join Unit ← Join.new
     let parked ← c.state.atomically do
@@ -400,35 +469,177 @@ private partial def recvStep (c : Channel α) (k : α → Ctx → IO Unit) (ctx 
       match dequeue st with
       | some (v, st') =>
         set { st' with senders := [], sendersLen := 0, sendersScanned := 0 }
-        return some (v, st.senders)
+        return some (.value v, st.senders)
       | none =>
-        set { st with receivers := Waiter.mk j ctx.cancel :: st.receivers, receiversLen := st.receiversLen + 1 }
-        return none
+        if st.closed then
+          set st
+          return some (.closed, ([] : List Waiter))
+        else
+          set { st with receivers := Waiter.mk j ctx.resumeShared ctx.cancel :: st.receivers, receiversLen := st.receiversLen + 1 }
+          return none
     match parked with
-    | some (v, ws) => wakeAll ctx.resume ws; k v ctx
+    | some (r, ws) => wakeAll ctx.resume ws; k r ctx
     | none         => Join.onReady j ctx (fun () ctx' => recvStep c k ctx')
 
-/-- Receive a value, parking the computation while the channel is empty. -/
-def recv (c : Channel α) : Task.Async α :=
+/-- Receive a value, parking the computation while the channel is empty and open. Queued values are delivered
+first; once the queue is drained and the channel closed the result is `.closed`, distinct from any value. -/
+def recv (c : Channel α) : Task.Async (RecvResult α) :=
   ⟨fun k ctx => recvStep c k ctx⟩
 
+/-- **Receive every queued value, then observe the close.** Parks while the channel is empty and open, collects
+values in FIFO order, and returns once the queue is drained and the channel closed. This is the drain a
+consumer runs on shutdown: values queued before the close are still delivered, and the terminal `closed` is the
+return itself rather than an inference.
+
+One receiver: the channel is drained by a single computation, and a second concurrent `recv` would take values
+from under it. -/
+private partial def drainStep (c : Channel α) (acc : List α)
+    (k : List α → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
+  recvStep c (fun r ctx' =>
+    match r with
+    | .value v => drainStep c (v :: acc) k ctx'
+    | .closed  => k acc.reverse ctx'
+    | .empty   => k acc.reverse ctx') ctx
+
+/-- Drain a channel into the values queued before it closed, in FIFO order. See `drainStep`: it returns when
+the channel is closed and empty. -/
+def drain (c : Channel α) : Task.Async (List α) :=
+  ⟨fun k ctx => drainStep c [] k ctx⟩
+
 /-- Take a value if one is waiting, without parking. A dequeue frees room, so the senders are woken as a hint
-on `push`, the receiving step's own route (the caller's `Async.push`). -/
-def tryRecv (c : Channel α) (push : Item → BaseIO Unit) : IO (Option α) := do
+on `push`, the receiving step's own route (the caller's `Async.push`). A closed channel still reports buffered
+values; once drained it reports `.closed`, and an open empty channel reports `.empty`. -/
+def tryRecv (c : Channel α) (push : Item → BaseIO Unit) : IO (RecvResult α) := do
   let r ← c.state.atomically do
     let st ← prune (← get)
     match dequeue st with
     | some (v, st') =>
       set { st' with senders := [], sendersLen := 0, sendersScanned := 0 }
-      return some (v, st.senders)
+      return (.value v, st.senders)
     | none =>
       set st
-      return none
-  match r with
-  | some (v, ws) => wakeAll push ws; return some v
-  | none         => return none
+      return (if st.closed then .closed else .empty, ([] : List Waiter))
+  wakeAll push r.2
+  return r.1
+
+/-- **Close the channel.** Idempotent: the second call is a no-op. Later sends are refused with `.closed` and
+enqueue nothing; buffered values stay readable; every parked sender and receiver is woken. A parked sender's
+retry finds the channel closed and reports `.closed`, and a parked receiver's retry takes a buffered value or
+reports `.closed`, so nothing stays parked.
+
+The wake takes each waiter's captured **shared** route, because this operation is plain `IO` and has no step
+context: a close may be issued from a handler step, a completion callback, or the thread that owns no queue.
+The closed bit is set and both waiter lists are cleared in one critical section, so a sender that registers
+after the bit is set cannot miss it — its own second critical section re-checks the bit. -/
+def close (c : Channel α) : IO Unit := do
+  let (senders, receivers) ← c.state.atomically do
+    let st ← get
+    if st.closed then return (([] : List Waiter), ([] : List Waiter))
+    else
+      set { st with closed := true, senders := [], receivers := [], sendersLen := 0,
+                     receiversLen := 0, sendersScanned := 0, receiversScanned := 0 }
+      return (st.senders, st.receivers)
+  wakeAllShared senders
+  wakeAllShared receivers
 
 end Channel
+
+/-- **The wait group's state**: the outstanding count and the computations parked for zero. The sweep fields
+are the same bounded walk the semaphore and the channel use, so cancelled waiters are collected by list length
+rather than on every operation. -/
+structure WgState where
+  /-- Units of work added but not yet done. -/
+  pending : Nat
+  /-- Computations parked for the count to reach zero, newest first. Order is not a guarantee. -/
+  waiters : List Waiter
+  /-- The length of `waiters`, kept so a `sweep` can decide whether to walk without walking. -/
+  waitersLen : Nat
+  /-- The `waiters` length at the previous `sweep`; the next walk is due when the list exceeds twice it. -/
+  waitersScanned : Nat
+
+/-- **An outstanding-work counter**: `add` before starting work, `done` when a unit finishes, and `wait` for
+every unit to finish. The service shell's shape: handlers are admitted, counted, drained, and waited for.
+
+`add` and `done` are `IO` and never park a carrier; `wait` parks the *computation* until the count reaches
+zero. Built from this file's own waiter idiom — a count and a waiter list under one `Std.Mutex`, a fresh `Join`
+cell per parked waiter, and a wake that transfers nothing — so nothing new is added to the scheduler. `done`
+has no step context and wakes through each waiter's captured shared route, exactly as `Channel.close` does; the
+woken waiter re-reads the count and parks again if it is still non-zero.
+
+`add` after `wait` has returned is allowed (a later batch), and `done` when nothing is outstanding is a defect
+this layer refuses loudly rather than underflowing a natural number. -/
+structure WaitGroup where
+  private mk ::
+  private state : Std.Mutex WgState
+
+namespace WaitGroup
+
+/-- A wait group with nothing outstanding. -/
+def new : IO WaitGroup :=
+  return ⟨← Std.Mutex.new { pending := 0, waiters := [], waitersLen := 0, waitersScanned := 0 }⟩
+
+/-- Add `n` units of outstanding work. A no-op for zero; never parks. -/
+def add (wg : WaitGroup) (n : Nat := 1) : IO Unit :=
+  wg.state.atomically do
+    let st ← get
+    set { st with pending := st.pending + n }
+
+/-- **Finish one unit.** When the count reaches zero every parked waiter is woken; when nothing was outstanding
+the call is refused loudly, because it means a `done` with no matching `add`. The wake uses each waiter's
+captured shared route, because this operation has no step context. -/
+def done (wg : WaitGroup) : IO Unit := do
+  let ws? ← wg.state.atomically do
+    let st ← get
+    if st.pending == 0 then return none
+    else
+      let st' := { st with pending := st.pending - 1 }
+      if st'.pending == 0 then
+        set { st' with waiters := [], waitersLen := 0, waitersScanned := 0 }
+        return some st.waiters
+      else
+        set st'
+        return some []
+  match ws? with
+  | none   => throw (IO.userError "Sync.WaitGroup.done: no unit of work is outstanding")
+  | some ws => wakeAllShared ws
+
+/-- **The wait step**, and the retry a wake schedules. A wake is a hint: the waiter re-reads the count, and
+finishes when it is zero or registers a fresh cell and parks again. -/
+private partial def waitStep (wg : WaitGroup) (k : Unit → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
+  let ready ← wg.state.atomically do
+    let st0 ← get
+    let swept ← sweep st0.waiters st0.waitersLen st0.waitersScanned
+    let st := match swept with
+      | some (ws, len) => { st0 with waiters := ws, waitersLen := len, waitersScanned := len }
+      | none           => st0
+    set st
+    return st.pending == 0
+  if ready then
+    k () ctx
+  else
+    let j : Join Unit ← Join.new
+    let parked ← wg.state.atomically do
+      let st ← get
+      if st.pending == 0 then return false
+      else
+        set { st with waiters := Waiter.mk j ctx.resumeShared ctx.cancel :: st.waiters,
+                       waitersLen := st.waitersLen + 1 }
+        return true
+    if parked then
+      Join.onReady j ctx (fun () ctx' => waitStep wg k ctx')
+    else
+      k () ctx
+
+/-- Wait until every added unit has been done. Returns at once when nothing is outstanding; otherwise parks
+the computation, not the carrier. -/
+def wait (wg : WaitGroup) : Task.Async Unit :=
+  ⟨fun k ctx => waitStep wg k ctx⟩
+
+/-- The outstanding count, for a diagnostic or a drain decision. Never parks. -/
+def pending (wg : WaitGroup) : IO Nat :=
+  wg.state.atomically do return (← get).pending
+
+end WaitGroup
 
 end LeanIn.Task.Sync
 

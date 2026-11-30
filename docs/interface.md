@@ -119,6 +119,7 @@ Protocol, stated as the obligations it must meet rather than the calls it makes:
 |---|---|
 | `pushLocal i x` | worker `i` is not parked; the item joins `i`'s own queue (slot, ring, or overflow to the inject) |
 | `pushShared x` | the inject gains one **and** one parked worker is unparked, in one step; every off-owner push takes this route |
+| `Channel.close` | a step-less `IO` wake: every parked sender and receiver is woken through that waiter's captured **shared** route (`pushShared`), and the wake transfers nothing |
 | `flushLocal i` | worker `i` is not parked; the spent allowance's slot item moves into the inject — a re-queue, so `held`, `pushed` and `taken` do not move |
 | `stealInto i j` | `i ≠ j` and `j`'s ring holds something; the thief takes **one** element, so `held` −1 and `taken` +1 |
 | `takeLocal i` | slot while the allowance lasts, else the ring; the inject fallback belongs to the inject-owning layer |
