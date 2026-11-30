@@ -2,6 +2,8 @@ module
 
 import LeanIn
 import LeanIn.Net.WebSocket
+import LeanIn.Net.Tls
+import LeanIn.Net.Tcp
 import LeanIn.Test.WebSocketScripted
 
 /-! `wsClient scripted <mode>`: drive the generic WebSocket client over the scripted byte transport and print one
@@ -205,6 +207,83 @@ private def liveStopBody (clock : Runtime.Clock) (ws : Client LeanIn.Net.Tcp.Cli
 
 private def parsePort (s : String) : UInt16 := (s.toNat?.getD 0).toUInt16
 
+/-! ## The live `wss://` carrier
+
+Establishment is the TLS layer's: `Tls.start` verifies the peer and reports a typed `Tls.Error`, which the
+executable prints as it stands. Once established, the same generic message layer runs over the TLS stream's
+transport. -/
+
+private def sayA (line : String) : Task.Async Unit := Task.Async.ofIO (IO.println line)
+
+/-- The underlying `Except` of a transport computation, so a mode can report the constructor it observed. -/
+private def captureE {ε α : Type} (a : Task.EAsync ε α) : Task.Async (Except ε α) := a
+
+private def netWord : LeanIn.Net.Error → String
+  | .connect m => s!"connect|{m}"
+  | .dns m => s!"dns|{m}"
+  | .deadline => "deadline|"
+  | .busy => "busy|"
+  | .closed => "closed|"
+  | .io m => s!"io|{m}"
+
+private def tlsWord : LeanIn.Net.Tls.Error → String
+  | .connect m => s!"connect|{m}"
+  | .timeout => "timeout|"
+  | .io m => s!"io|{m}"
+
+private def tlsConfig (ca : String) : LeanIn.Net.Tls.Config := { caFile := some ca }
+
+private def runWss (port : UInt16) (ca host : String) (timeoutMs : Nat)
+    (body : Runtime.Hooks → Runtime.Clock → LeanIn.Net.Tls.Stream → Task.Async UInt32) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let prog : Task.Async UInt32 := do
+    match ← captureE (LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)) with
+    | .error err => do sayA s!"wsClient|connect={netWord err}"; pure 1
+    | .ok tcp =>
+      match ← captureE (LeanIn.Net.Tls.start tcp host (tlsConfig ca)
+          (Std.Time.Millisecond.Offset.ofNat timeoutMs)) with
+      | .error err => do sayA s!"wsClient|tls={tlsWord err}"; pure 1
+      | .ok stream => body hooks clock stream
+  let rc ← Runtime.run e prog
+  Runtime.Io.stop
+  return rc
+
+private def wssBinaryBody (port : UInt16) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stream : LeanIn.Net.Tls.Stream) : Task.Async UInt32 := do
+  let tr := LeanIn.Net.Tls.Stream.transport stream
+  match ← captureE (WebSocket.connectOver tr hooks clock stream s!"127.0.0.1:{port}" "/") with
+  | .error err => do sayA s!"wsClient|error={err.describe}"; pure 1
+  | .ok ws =>
+    let payload := binaryPayload
+    match ← captureE (WebSocket.sendBinary ws payload) with
+    | .error err => do sayA s!"wsClient|error={err.describe}"; pure 1
+    | .ok () =>
+      match ← captureE (WebSocket.recv ws) with
+      | .error err => do sayA s!"wsClient|error={err.describe}"; pure 1
+      | .ok (some (.binary got)) =>
+        let _ ← captureE (WebSocket.close ws)
+        if got == payload then do sayA "wsClient|binary=exact"; pure 0
+        else do sayA s!"wsClient|binary=mismatch|sent={hex payload}|got={hex got}"; pure 1
+      | .ok _ => do sayA "wsClient|binary=missing"; pure 1
+
+private def wssStartBody (_ : Runtime.Hooks) (_ : Runtime.Clock)
+    (stream : LeanIn.Net.Tls.Stream) : Task.Async UInt32 := do
+  sayA "wsClient|tls=ok"
+  let _ ← captureE (LeanIn.Net.Tls.close stream)
+  pure 0
+
+private def wssCutBody (port : UInt16) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stream : LeanIn.Net.Tls.Stream) : Task.Async UInt32 := do
+  let tr := LeanIn.Net.Tls.Stream.transport stream
+  match ← captureE (WebSocket.connectOver tr hooks clock stream s!"127.0.0.1:{port}" "/") with
+  | .error err => do sayA s!"wsClient|error={err.describe}"; pure 1
+  | .ok ws =>
+    match ← captureE (WebSocket.recv ws) with
+    | .error err => do sayA s!"wsClient|error={err.describe}"; pure 1
+    | .ok _ => do sayA "wsClient|unexpected"; pure 1
+
 private def repeatedA (count : Nat) : ByteArray := Id.run do
   let mut out := ByteArray.empty
   for _ in [0:count] do out := out.push 0x41
@@ -271,6 +350,12 @@ public def main (args : List String) : IO UInt32 := do
   | [port, message] => runLive (parsePort port) (liveTextBody message)
   | [port, _message, "binary"] => runLive (parsePort port) liveBinaryBody
   | [port, _message, "stop"] => runLive (parsePort port) liveStopBody
+  | ["wss", port, ca, "binary"] =>
+    runWss (parsePort port) ca "127.0.0.1" 10000 (wssBinaryBody (parsePort port))
+  | ["wss-start", port, ca, host] => runWss (parsePort port) ca host 10000 wssStartBody
+  | ["wss-start", port, ca, host, timeoutMs] =>
+    runWss (parsePort port) ca host (timeoutMs.toNat?.getD 2000) wssStartBody
+  | ["wss-cut", port, ca] => runWss (parsePort port) ca "127.0.0.1" 10000 (wssCutBody (parsePort port))
   | _ => do
     IO.eprintln "wsClient: expected `wsClient <port> [message] [binary|stop]` or `wsClient scripted <mode>`"
     return 2

@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # WebSocket client contract checks: see tests/websocket-client-contract.md.
 #
-#   nix develop -c bash tests/websocket-client-contract.sh WS1 W1 W5
-#   nix develop -c bash tests/websocket-client-contract.sh WS1 WS2 WS3 W1 W3 W4 W5 W6 W7
+#   nix develop -c bash tests/websocket-client-contract.sh WS1 WS2 WS3 W1 W2 W3 W4 W5 W6 W7 W8
 #
-# W2 and W8 need N4's TLS stream; naming one reports PREREQUISITE-BLOCKED and exits 2 instead of running a
-# scenario it cannot observe. A watchdog bounds a hang; it does not establish timing or causality.
+# All scenarios are runnable: ws:// uses the TCP transport, wss:// the verified TLS stream, and the frame/message
+# scenarios a scripted byte transport. A watchdog bounds a hang; it does not establish timing or causality.
 set -u -o pipefail
 
 readonly WATCHDOG="${LEANIN_WATCHDOG:-60}"
@@ -21,10 +20,9 @@ setup_error() {
 note() { printf '%s\n' "$*"; }
 bounded() { timeout "$WATCHDOG" "$@"; }
 
-blocked() {
-  printf 'websocket-client-contract: PREREQUISITE-BLOCKED: %s\n' "$1" >&2
-  exit 2
-}
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tests/tls-fixture.sh
+source "$HERE/tls-fixture.sh"
 
 tmp="$(mktemp -d)"
 server_pid=""
@@ -238,6 +236,162 @@ w5() {
   note "W5|ok|$output"
 }
 
+ensure_certs() {
+  if [ ! -f "$tmp/certs/ca.crt" ]; then
+    tls_generate_certs "$tmp/certs"
+    [ -f "$tmp/certs/ca.crt" ] || setup_error "the TLS fixture needs openssl" "run: nix develop -c bash tests/websocket-client-contract.sh W2 W8"
+  fi
+}
+
+# A TLS WebSocket fixture. `binary` answers the upgrade, checks the client's 262-byte binary payload and echoes it
+# as one binary frame; `cut` answers the upgrade and then closes the raw socket without a TLS close_notify.
+start_wss_fixture() {
+  local mode="$1" file="$2"
+  python3 -u -c '
+import socket, ssl, base64, hashlib, sys, time
+
+mode, cert, key = sys.argv[1], sys.argv[2], sys.argv[3]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+print(s.getsockname()[1], flush=True)
+c, _ = s.accept()
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+try:
+    ss = ctx.wrap_socket(c, server_side=True)
+except Exception:
+    try:
+        c.close()
+    except Exception:
+        pass
+    s.close()
+    sys.exit(0)
+buf = b""
+while b"\r\n\r\n" not in buf:
+    d = ss.recv(4096)
+    if not d:
+        c.close(); s.close(); sys.exit(0)
+    buf += d
+key_line = [l.split(b":", 1)[1].strip() for l in buf.split(b"\r\n")
+            if l.lower().startswith(b"sec-websocket-key:")][0]
+accept = base64.b64encode(hashlib.sha1(key_line + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+ss.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+if mode == "cut":
+    time.sleep(0.2)
+    c.close()             # a FIN with no close_notify: the stream is truncated
+    s.close()
+    sys.exit(0)
+rest = buf.split(b"\r\n\r\n", 1)[1]
+def rx(n):
+    global rest
+    while len(rest) < n:
+        d = ss.recv(4096)
+        if not d:
+            raise EOFError
+        rest += d
+    out, rest = rest[:n], rest[n:]
+    return out
+def read_frame():
+    h = rx(2)
+    op = h[0] & 0x0f
+    n = h[1] & 0x7f
+    if n == 126:
+        n = int.from_bytes(rx(2), "big")
+    elif n == 127:
+        n = int.from_bytes(rx(8), "big")
+    mask = rx(4)
+    payload = rx(n)
+    return op, bytes(x ^ mask[i % 4] for i, x in enumerate(payload))
+op, payload = read_frame()
+assert op == 2 and payload == bytes(range(256)) + b"leanin", (op, len(payload))
+ss.sendall(bytes([0x82, 126]) + len(payload).to_bytes(2, "big") + payload)
+op, payload = read_frame()
+assert op == 8, op
+ss.sendall(bytes([0x88, len(payload)]) + payload)
+try:
+    ss.unwrap()
+except Exception:
+    pass
+try:
+    c.close()
+except Exception:
+    pass
+s.close()
+' "$mode" "$tmp/certs/server.crt" "$tmp/certs/server.key" >"$file" 2>"$tmp/wss.err" &
+  server_pid=$!
+}
+
+w2() {
+  local port output rc
+  ensure_certs
+  start_wss_fixture binary "$tmp/w2.port"
+  port="$(echo_port "$tmp/w2.port")" || setup_error "the wss fixture did not report its port"
+  output="$(bounded "$EXE" wss "$port" "$tmp/certs/ca.crt" binary 2>&1)"
+  rc=$?
+  server_pid=""
+  [ "$rc" -eq 0 ] || { note "exit=$rc output=$output"; cat "$tmp/wss.err" >&2; return 1; }
+  [ "$output" = "wsClient|binary=exact" ] || { note "unexpected output: [$output]"; return 1; }
+  note "W2|ok|$output"
+}
+
+w8() {
+  local port output rc ca other outa outb outc outd
+  ensure_certs
+  ca="$tmp/certs/ca.crt"
+  other="$tmp/certs/other.crt"
+  # a. an untrusted chain
+  start_wss_fixture binary "$tmp/w8a.port"
+  port="$(echo_port "$tmp/w8a.port")" || setup_error "the wss fixture did not report its port"
+  output="$(bounded "$EXE" wss-start "$port" "$other" 127.0.0.1 2>&1)"
+  rc=$?
+  server_pid=""
+  [ "$rc" -ne 0 ] || { note "W8a expected a chain refusal: [$output]"; return 1; }
+  outa="$output"
+  case "$output" in
+    *'wsClient|tls=connect|'*'certificate chain did not verify'*) ;;
+    *) note "W8a output is not a typed chain refusal: [$output]"; return 1 ;;
+  esac
+  # b. a certificate that does not name the host
+  start_wss_fixture binary "$tmp/w8b.port"
+  port="$(echo_port "$tmp/w8b.port")" || setup_error "the wss fixture did not report its port"
+  output="$(bounded "$EXE" wss-start "$port" "$ca" 127.0.0.2 2>&1)"
+  rc=$?
+  server_pid=""
+  [ "$rc" -ne 0 ] || { note "W8b expected a name refusal: [$output]"; return 1; }
+  outb="$output"
+  case "$output" in
+    *'wsClient|tls=connect|'*'does not match 127.0.0.2'*) ;;
+    *) note "W8b output is not a typed name refusal: [$output]"; return 1 ;;
+  esac
+  # c. a stalled handshake
+  tls_start_peer stall "$tmp/w8c.port" "$tmp/w8c.res"
+  server_pid=$peer_pid
+  port="$(echo_port "$tmp/w8c.port")" || setup_error "the stall fixture did not report its port"
+  output="$(bounded "$EXE" wss-start "$port" "$ca" 127.0.0.1 2000 2>&1)"
+  rc=$?
+  kill "$server_pid" 2>/dev/null || true
+  server_pid=""
+  [ "$rc" -ne 0 ] || { note "W8c expected a handshake timeout: [$output]"; return 1; }
+  outc="$output"
+  case "$output" in
+    *'wsClient|tls=timeout|'*) ;;
+    *) note "W8c output is not a typed timeout: [$output]"; return 1 ;;
+  esac
+  # d. a stream cut without close_notify
+  start_wss_fixture cut "$tmp/w8d.port"
+  port="$(echo_port "$tmp/w8d.port")" || setup_error "the wss fixture did not report its port"
+  output="$(bounded "$EXE" wss-cut "$port" "$ca" 2>&1)"
+  rc=$?
+  server_pid=""
+  [ "$rc" -ne 0 ] || { note "W8d expected a truncated stream: [$output]"; return 1; }
+  [ "$output" = 'wsClient|error=transport.io:the TLS stream ended without a close_notify (truncated)' ] || {
+    note "W8d output is not the typed truncation: [$output]"; return 1; }
+  outd="$output"
+  note "W8|ok|$outa|$outb|$outc|$outd"
+}
+
 w3() {
   scripted fragment zero $'wsClient|binary=667261676d656e74\nwsClient|sentClose=1000:\nwsClient|closed=true' || return 1
   scripted limit refuse $'wsClient|closed=true\nwsClient|error=messageLimit:64' || return 1
@@ -310,13 +464,13 @@ for id in "$@"; do
     WS2) ws2 || failures=$((failures + 1)) ;;
     WS3) ws3 || failures=$((failures + 1)) ;;
     W1) w1 || failures=$((failures + 1)) ;;
-    W2) blocked "W2 needs N4's TLS Stream for its wss:// socket" ;;
+    W2) w2 || failures=$((failures + 1)) ;;
     W3) w3 || failures=$((failures + 1)) ;;
     W4) w4 || failures=$((failures + 1)) ;;
     W5) w5 || failures=$((failures + 1)) ;;
     W6) w6 || failures=$((failures + 1)) ;;
     W7) w7 || failures=$((failures + 1)) ;;
-    W8) blocked "W8 needs N4's TLS Stream and its typed Tls.Error" ;;
+    W8) w8 || failures=$((failures + 1)) ;;
     *) setup_error "unknown scenario: $id" "expected WS1-WS3 or W1-W8" ;;
   esac
 done
