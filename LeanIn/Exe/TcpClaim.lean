@@ -76,11 +76,17 @@ private def readBusy (port : UInt16) : Task.EAsync IO.Error Unit := do
   let c ← connect port
   let started ← Task.EAsync.ofAsync (Task.Async.ofIO (Task.Sync.Channel.new Unit 1))
   let reader : Task.EAsync IO.Error Unit := do
-    Task.EAsync.ofAsync (started.send ())
+    match ← Task.EAsync.ofAsync (started.send ()) with
+    | .sent => pure ()
+    | .closed => throw (IO.userError "tcpClaim: the signal channel closed")
+    | .full => throw (IO.userError "tcpClaim: the signal channel was full")
     let _ ← Net.Tcp.recv c 4096
     pure ()
   let h : Task.Task (Except IO.Error Unit) ← Task.EAsync.ofAsync (Task.Async.spawn reader)
-  Task.EAsync.ofAsync (started.recv)
+  match ← Task.EAsync.ofAsync (started.recv) with
+  | .value () => pure ()
+  | .closed => throw (IO.userError "tcpClaim: the signal channel closed")
+  | .empty => throw (IO.userError "tcpClaim: the signal channel was empty")
   let claimed ← captureNet (Net.Tcp.claim c)
   say s!"tcpClaim|case=read-busy|control={control}|claim={claimWord claimed}"
   let _ ← outcome (Net.Tcp.close c)
@@ -93,11 +99,17 @@ private def writeBusy (port : UInt16) : Task.EAsync IO.Error Unit := do
   -- Larger than any kernel socket buffer, and the fixture never reads, so the admitted write cannot complete.
   let huge : ByteArray := ByteArray.mk (Array.replicate (16 * 1024 * 1024) (0 : UInt8))
   let writer : Task.EAsync IO.Error Unit := do
-    Task.EAsync.ofAsync (started.send ())
+    match ← Task.EAsync.ofAsync (started.send ()) with
+    | .sent => pure ()
+    | .closed => throw (IO.userError "tcpClaim: the signal channel closed")
+    | .full => throw (IO.userError "tcpClaim: the signal channel was full")
     let _ ← Net.Tcp.sendAll c #[huge]
     pure ()
   let h : Task.Task (Except IO.Error Unit) ← Task.EAsync.ofAsync (Task.Async.spawn writer)
-  Task.EAsync.ofAsync (started.recv)
+  match ← Task.EAsync.ofAsync (started.recv) with
+  | .value () => pure ()
+  | .closed => throw (IO.userError "tcpClaim: the signal channel closed")
+  | .empty => throw (IO.userError "tcpClaim: the signal channel was empty")
   let claimed ← captureNet (Net.Tcp.claim c)
   say s!"tcpClaim|case=write-busy|control={control}|claim={claimWord claimed}"
   let _ ← outcome (Net.Tcp.close c)

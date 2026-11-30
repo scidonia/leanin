@@ -229,11 +229,17 @@ private def writes (ca port : String) : Task.EAsync IO.Error Unit := do
       -- before the probe runs; 16 MiB cannot have been drained by then, so the write is still in flight.
       let huge : ByteArray := ByteArray.mk (Array.replicate (16 * 1024 * 1024) (65 : UInt8))
       let writer : Task.EAsync IO.Error Unit := do
-        Task.EAsync.ofAsync (started.send ())
+        match ← Task.EAsync.ofAsync (started.send ()) with
+        | .sent => pure ()
+        | .closed => throw (IO.userError "tlsClient: the signal channel closed")
+        | .full => throw (IO.userError "tlsClient: the signal channel was full")
         let _ ← captureNet (tr.sendAll stream #[huge])
         pure ()
       let h : Task.Task (Except IO.Error Unit) ← Task.EAsync.ofAsync (Task.Async.spawn writer)
-      Task.EAsync.ofAsync (started.recv)
+      match ← Task.EAsync.ofAsync (started.recv) with
+      | .value () => pure ()
+      | .closed => throw (IO.userError "tlsClient: the signal channel closed")
+      | .empty => throw (IO.userError "tlsClient: the signal channel was empty")
       let busy ← captureNet (tr.sendAll stream #["a".toUTF8])
       let busyWord := match busy with
         | Except.error .busy => "busy"
