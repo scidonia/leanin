@@ -11,7 +11,7 @@ connect result names the path that completed.
 
 **Actor:** the `tcpClient` executable, from LeanIn's own event loop.
 
-**When:** it connects to a local TCP echo fixture, sends `hello`, and reads the reply.
+**When:** it connects to a local TCP echo fixture, sends `hello` as three buffers, and reads the reply.
 
 **Then:** it prints exactly
 
@@ -22,10 +22,9 @@ tcpClient|sent=5|received=hello
 and exits 0. The fixture reads the bytes from the accepted connection and returns those same bytes, so the
 assertion binds the sent and received values rather than only the presence of a token.
 
-**Limits:** this is the existing exact-byte exchange; T1 is represented by TC1 rather than duplicated. The
-requirements' three-buffer ordered-concatenation form is not distinguishable through this executable — a TCP
-peer sees one byte stream and cannot observe the caller's buffer boundaries — so this check is not offered as
-change evidence for N2.
+**Limits:** the peer observes one byte stream, so the check binds the received concatenation and cannot observe
+the caller's buffer boundaries. The executable sends the message as three buffers, and the echoed bytes must be
+their ordered concatenation.
 
 ## TC2 — a refused connect is an error, not a client
 
@@ -122,8 +121,7 @@ available to the second read, so the second read is the affirmative control for 
 **Why:** the consumer's read loop races socket input against stop and signatures; a stop that loses the bytes
 it was parked on is a silent defect.
 
-**Limits:** this is new-capability evidence, not a red: `Tcp.Client.recv?` has no pre-change behavior to fail
-against. The shell asserts the executable's stdout and exit status; it does not observe the reader task or the
+**Limits:** the shell asserts the executable's stdout and exit status; it does not observe the reader task or the
 slot's internals. It establishes a parked caller and that bytes arriving after the stop are read; a publication
 that completes at the same instant the stop wins is covered separately by `tests/transport-slot-contract.sh`'s
 stop-keeps-the-outcome case, which drives the slot directly rather than through a socket.
@@ -154,12 +152,14 @@ apply them) and closes: the native close submission is refused, `close` aborts t
 registration, joins the reader, and returns the close failure. The client prints exactly
 
 ```
-tcpClient|close-failure|closeError=io|readerJoined=yes|abortedRead=yes
+tcpClient|close-failure|closeError=io|closeRetry=io|readerJoined=yes|abortedRead=yes
 ```
 
-and exits 0. The `readerJoined` field follows the awaited reader handle, so a close that stranded the reader
-would not print it; `abortedRead=yes` is the close's own observation that `abortRead` took the still-parked read
-registration, so a close that never rescued the read prints `no` and fails the check.
+and exits 0. `closeRetry=io` shows a second close after the failed one attempts the native close again and
+reports its refusal rather than returning success. The `readerJoined` field follows the awaited reader handle,
+so a close that stranded the reader would not print it; `abortedRead=yes` is the close's own observation that
+`abortRead` took the still-parked read registration, so a close that never rescued the read prints `no` and
+fails the check.
 
 **Why:** close is the consumer's terminal path; a parked read or write that survives it leaves a carrier and a
 native request behind. `Tcp.close` waits for the shim's native close acknowledgement before it returns, so the

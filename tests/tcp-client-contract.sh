@@ -350,7 +350,7 @@ s.close()
   wait "$server_pid" 2>/dev/null || true
   server_pid=""
   [ "$rc" -eq 0 ] || { note "TC8 close-failure exit=$rc output=$output"; return 1; }
-  [ "$output" = "tcpClient|close-failure|closeError=io|readerJoined=yes|abortedRead=yes" ] || {
+  [ "$output" = "tcpClient|close-failure|closeError=io|closeRetry=io|readerJoined=yes|abortedRead=yes" ] || {
     note "TC8 close-failure unexpected output: [$output]"
     return 1
   }

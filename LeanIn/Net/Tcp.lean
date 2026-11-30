@@ -73,8 +73,14 @@ structure State where
   abortedRead : Bool := false
   /-- The reader has registered a native read at least once. Diagnostic. -/
   readerStarted : Bool := false
+  /-- The reader's current setup has registered and submitted its native read. -/
+  readerRegistered : Bool := false
   /-- Diagnostic waiters for the reader's first registration. -/
   startWaiters : List (Task.Join Unit × (Task.Item → BaseIO Unit)) := []
+  /-- Callers waiting for the reader's current setup to settle (registered or failed). -/
+  setupWaiters : List (Task.Join Unit × (Task.Item → BaseIO Unit)) := []
+  /-- The native close has been acknowledged; a failed close is retryable. -/
+  nativeClosed : Bool := false
 
 /-- A connected TCP socket. The constructor is private; only `connect` creates one. -/
 structure Client where
@@ -196,11 +202,38 @@ private def neverStop : IO (Task.Task Unit) := do
 /-- The reader's registration acknowledgement: set the started bit and resolve every diagnostic waiter outside
 the state lock. -/
 private def noteReaderStarted (c : Client) : IO Unit := do
+  let (starts, setups) ← c.state.atomically do
+    let s ← get
+    set { s with readerStarted := true, readerRegistered := true,
+                 startWaiters := [], setupWaiters := [] }
+    return (s.startWaiters, s.setupWaiters)
+  for (cell, push) in starts ++ setups do Task.Join.resolveFirst cell push ()
+
+/-- The reader's setup settled without registering (a refused submission or a failed registration): wake any
+teardown waiting for that setup, without claiming a registration exists. -/
+private def noteReaderSettled (c : Client) : IO Unit := do
   let ws ← c.state.atomically do
     let s ← get
-    set { s with readerStarted := true, startWaiters := [] }
-    return s.startWaiters
+    set { s with setupWaiters := [] }
+    return s.setupWaiters
   for (cell, push) in ws do Task.Join.resolveFirst cell push ()
+
+/-- Wait for the reader's current setup to finish (registered or failed), so a close cannot submit the native
+close while the reader is between taking its demand and registering the read. -/
+private def awaitReadSetup (c : Client) : Task.EAsync LeanIn.Net.Error Unit := do
+  let cell ← liftIO (Task.Join.new : IO (Task.Join Unit))
+  let token ← liftIO Task.Cancel.new
+  let wait ← Task.EAsync.ofAsync (withCtx fun ctx =>
+    c.state.atomically do
+      let s ← get
+      if s.inflight && !s.readerRegistered then
+        set { s with setupWaiters := (cell, ctx.resumeShared) :: s.setupWaiters }
+        return true
+      else return false)
+  if wait then
+    let _ ← Task.EAsync.ofAsync
+      (Task.Async.await (show Task.Task Unit from ⟨cell, token⟩))
+    pure ()
 
 /-- **Wait until the reader has registered a native read.** Diagnostic in the same sense as
 `ReadSlot.readyCount`: a teardown scenario uses it to know the read is in place before it makes a native close
@@ -245,7 +278,7 @@ private partial def waitGate (c : Client) : Task.EAsync LeanIn.Net.Error Unit :=
       let s ← get
       if s.closed || s.readerStop then return GateStep.stop
       else if s.pending then
-        set { s with pending := false, inflight := true }
+        set { s with pending := false, inflight := true, readerRegistered := false }
         return GateStep.go
       else
         set { s with waiter := some (cell, ctx.resumeShared) }
@@ -265,6 +298,7 @@ private partial def readerLoop (c : Client) : Task.EAsync LeanIn.Net.Error Unit 
   waitGate c
   let size : UInt64 ← liftIO (c.state.atomically do return (← get).pendingSize)
   let r ← captureIO (Runtime.Io.recvOnRegistered c.conn size (noteReaderStarted c))
+  liftIO (noteReaderSettled c)
   let outcome : Except LeanIn.Net.Error (Option ByteArray) :=
     match r with
     | .ok v    => .ok v
@@ -310,13 +344,14 @@ private def beginShutdown (c : Client) : IO Bool :=
     set ({ s with shutting := true } : State)
     return true
 
-private def markClosed (c : Client) : IO (Bool × Option (Task.Join Unit × (Task.Item → BaseIO Unit))) :=
+private def markClosed (c : Client) :
+    IO (Bool × Option (Task.Join Unit × (Task.Item → BaseIO Unit)) × Bool) :=
   c.state.atomically do
     let s ← get
-    if s.closed then return (false, none)
+    if s.closed then return (false, none, s.nativeClosed)
     set { s with closed := true, reading := false, writing := false,
                  readerStop := true, waiter := none }
-    return (true, s.waiter)
+    return (true, s.waiter, false)
 
 /-- A relative deadline as the shim's millisecond budget. -/
 private def timeoutMs (timeout : Std.Time.Millisecond.Offset) : UInt32 :=
@@ -499,22 +534,33 @@ def shutdown (c : Client) : Task.EAsync IO.Error Unit := do
   let first ← monadLift (beginShutdown c)
   if first then Runtime.Io.shutdown c.conn
 
-/-- Close the connection. Idempotent; the first close closes the slot, stops and joins the reader, and waits for
-the native close acknowledgement. A second close returns immediately. -/
+/-- Close the connection. The first close closes the slot, stops and joins the reader, and waits for the native
+close acknowledgement. A second close is a no-op once that acknowledgement arrived; if the native submission
+failed, a later close retries it and reports the failure rather than returning success for a socket still open. -/
 def close (c : Client) : Task.EAsync IO.Error Unit := do
-  let (first, wake) ← monadLift (markClosed c)
-  unless first do return
-  match wake with
-  | some (cell, push) => monadLift (Task.Join.resolveFirst cell push ())
-  | none              => pure ()
-  monadLift (ReadSlot.close c.slot)
+  let (first, wake, nativeClosed) ← monadLift (markClosed c)
+  unless first || !nativeClosed do return
+  if first then
+    match wake with
+    | some (cell, push) => monadLift (Task.Join.resolveFirst cell push ())
+    | none              => pure ()
+    monadLift (ReadSlot.close c.slot)
+  -- A read that is between taking its demand and registering would race the native close: wait for that setup
+  -- to settle (registered, or failed and retired) before submitting the close.
+  let _ ← mapErrorToIO (awaitReadSetup c)
   let closed ← capture (Runtime.Io.closeWait c.conn)
   match closed with
+  | .ok () =>
+      Task.EAsync.ofAsync (Task.Async.ofIO
+        (c.state.atomically do
+          let s : State ← get
+          set { s with nativeClosed := true }))
   | .error _ =>
       let took ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.Io.abortRead c.conn))
       Task.EAsync.ofAsync (Task.Async.ofIO
-        (c.state.atomically (modify fun s => { s with abortedRead := took })))
-  | .ok ()   => pure ()
+        (c.state.atomically do
+          let s : State ← get
+          set { s with abortedRead := s.abortedRead || took }))
   let reader ← Task.EAsync.ofAsync (Task.Async.ofIO (c.reader.get))
   match reader with
   | some h =>

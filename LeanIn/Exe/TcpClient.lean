@@ -174,9 +174,14 @@ private def runCloseSaturated (port : UInt16) : IO UInt32 :=
     let closeName := match closed with
       | .error e => modeErrorName e
       | .ok ()   => "none"
+    -- A failed close must stay retryable: the second call must not report success while the socket is open.
+    let retried ← captureNet (toNet (LeanIn.Net.Tcp.close c))
+    let retryName := match retried with
+      | .error e => modeErrorName e
+      | .ok ()   => "none"
     let aborted ← ioNet (LeanIn.Net.Tcp.abortedRead c)
     let abortedText := if aborted then "yes" else "no"
-    ioNet (IO.println s!"tcpClient|close-failure|closeError={closeName}|readerJoined=yes|abortedRead={abortedText}")
+    ioNet (IO.println s!"tcpClient|close-failure|closeError={closeName}|closeRetry={retryName}|readerJoined=yes|abortedRead={abortedText}")
 
 private def runClose (port : UInt16) : IO UInt32 :=
   runTyped do
@@ -245,7 +250,10 @@ public def main (args : List String) : IO UInt32 := do
       let e ← Sched.Executor.new LeanIn.Task.Item 256 1
       let prog : LeanIn.Task.EAsync IO.Error Unit := do
         Net.Tcp.withClient (Runtime.loopback port) fun c => do
-          Net.Tcp.send c message.toUTF8
+          let bytes := message.toUTF8
+          let a := bytes.size / 3
+          let b := (2 * bytes.size) / 3
+          Net.Tcp.sendAll c #[bytes.extract 0 a, bytes.extract a b, bytes.extract b bytes.size]
           match ← Net.Tcp.recv c 4096 idleTimeout with
           | some bytes =>
             monadLift (IO.println s!"tcpClient|sent={message.toUTF8.size}|received={String.fromUTF8! bytes}")
