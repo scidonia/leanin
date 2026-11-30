@@ -74,6 +74,6 @@ end of stream is exactly what the defect produced before the fix.
 
 The checks run on Linux loopback and observe the public executable's stdout and exit status. They do not
 observe libuv internals, and the buffer's own capacity bound (`MAX_BUF`) is not exercised. The scripted order
-covers the sweep and the withdraw-then-resume shape; it does not exercise `recvTimeoutRaw`'s first-wins guard
-when a clock is advanced concurrently from another thread, where the guard can discard a completion that has
-already been taken. A bounded watchdog only bounds a hang; it does not establish timing or causality.
+covers the sweep; it does not exercise `recvTimeoutRaw`'s first-wins guard when a clock is advanced
+concurrently from another thread, where the guard can discard a completion that has already been taken. A
+bounded watchdog only bounds a hang; it does not establish timing or causality.
