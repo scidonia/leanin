@@ -87,12 +87,14 @@ private def capture (a : Task.EAsync IO.Error α) : Task.EAsync IO.Error (Except
 private def liftIO {α : Type} (act : IO α) : Task.EAsync LeanIn.Net.Error α :=
   Task.EAsync.ofAsync (Task.Async.ofIO act)
 
-private def beginShutdown (c : Client) : IO Bool :=
+private def beginShutdown (c : Client) : IO (Except IO.Error Bool) :=
   c.state.atomically do
     let s : State ← get
-    if s.closed || s.shutting || s.claimed then return false
+    if s.claimed then
+      return .error (IO.userError "Tcp.Client: the connection is claimed by another owner")
+    if s.closed || s.shutting then return .ok false
     set ({ s with shutting := true } : State)
-    return true
+    return .ok true
 
 private def markClosed (c : Client) : IO Bool :=
   c.state.atomically do
@@ -167,10 +169,14 @@ def sendAll (c : Client) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit 
       throw e)
   monadLift (release c false)
 
-/-- Shut down the write side. Repeated shutdown joins the same operation rather than becoming a second one. -/
+/-- Shut down the write side. Repeated shutdown joins the same operation rather than becoming a second one, and a
+closed client is left as it was because its write side is already down. A **claimed** client refuses with an
+error naming the state, rather than reporting a shutdown another owner did not ask for. -/
 def shutdown (c : Client) : Task.EAsync IO.Error Unit := do
-  let first ← monadLift (beginShutdown c)
-  if first then Runtime.Io.shutdown c.conn
+  match ← monadLift (beginShutdown c) with
+  | .error e => throw e
+  | .ok true => Runtime.Io.shutdown c.conn
+  | .ok false => pure ()
 
 /-- Close the connection. Idempotent; a second close returns immediately after the first one has requested the
 native close. -/
