@@ -121,6 +121,7 @@ private def connectLive (port : UInt16) (hooks : Runtime.Hooks) (clock : Runtime
     WsAsync (Client LeanIn.Net.Tcp.Client) := do
   let client ← liftNet (LeanIn.Net.Tcp.connectAddr (Runtime.loopback port))
   WebSocket.connectOver LeanIn.Net.Tcp.transport hooks clock client s!"127.0.0.1:{port}" "/"
+    (readSize := some 2)
 
 private def runLive (port : UInt16)
     (body : Runtime.Clock → Client LeanIn.Net.Tcp.Client → WsAsync Unit) : IO UInt32 := do
@@ -253,7 +254,8 @@ private def runWss (port : UInt16) (ca host : String) (timeoutMs : Nat)
 private def wssBinaryBody (port : UInt16) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stream : LeanIn.Net.Tls.Stream) : Task.Async UInt32 := do
   let tr := LeanIn.Net.Tls.Stream.transport stream
-  match ← captureE (WebSocket.connectOver tr hooks clock stream s!"127.0.0.1:{port}" "/") with
+  match ← captureE (WebSocket.connectOver tr hooks clock stream s!"127.0.0.1:{port}" "/"
+      (readSize := some 2)) with
   | .error err => do sayA s!"wsClient|error={err.describe}"; pure 1
   | .ok ws =>
     let payload := binaryPayload
@@ -277,7 +279,8 @@ private def wssStartBody (_ : Runtime.Hooks) (_ : Runtime.Clock)
 private def wssCutBody (port : UInt16) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stream : LeanIn.Net.Tls.Stream) : Task.Async UInt32 := do
   let tr := LeanIn.Net.Tls.Stream.transport stream
-  match ← captureE (WebSocket.connectOver tr hooks clock stream s!"127.0.0.1:{port}" "/") with
+  match ← captureE (WebSocket.connectOver tr hooks clock stream s!"127.0.0.1:{port}" "/"
+      (readSize := some 2)) with
   | .error err => do sayA s!"wsClient|error={err.describe}"; pure 1
   | .ok ws =>
     match ← captureE (WebSocket.recv ws) with

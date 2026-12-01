@@ -102,6 +102,9 @@ structure Client where
   private clock : Runtime.Clock
   /-- The reader task, published once it starts. -/
   private reader : IO.Ref (Option (Task.Task Unit))
+  /-- Plaintext from a completed slot outcome that a sized read did not return. One consumer (the admitted
+  reader) reaches it, and a later read of either shape drains it before asking the reader for more. -/
+  private suffix : Std.Mutex ByteArray
 
 private def busy (what : String) : IO.Error :=
   .userError s!"Tcp.Client: {what} is already in progress"
@@ -342,6 +345,27 @@ private def consume (c : Client) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
 /-- Public demand for one read of `size` bytes, used by both `recv` and `recv?`. -/
 private def startRead (c : Client) (size : UInt64) : IO Unit := requestRead c size
 
+/-- The number of bytes a read of `size` returns from a buffer of `total`: a zero size takes the whole buffer,
+matching the unsized read's "all pending plaintext" rule. -/
+private def splitAt (size : UInt64) (total : Nat) : Nat :=
+  if size == 0 then total else min size.toNat total
+
+/-- Bytes a previous sized read already took from the slot but did not return. One admitted reader reaches this;
+its own step is the only one that changes it. -/
+private def takeSuffix (c : Client) (size : UInt64) : IO (Option ByteArray) :=
+  c.suffix.atomically do
+    let buffered ← get
+    if buffered.isEmpty then return none
+    else
+      let count := splitAt size buffered.size
+      set (buffered.extract count buffered.size)
+      return some (buffered.extract 0 count)
+
+/-- Retain the part of a slot outcome the caller's maximum did not return, so the next read reports those
+bytes before any later socket read. -/
+private def storeSuffix (c : Client) (bytes : ByteArray) : IO Unit :=
+  c.suffix.atomically do set bytes
+
 private def beginShutdown (c : Client) : IO (Except IO.Error Bool) :=
   c.state.atomically do
     let s : State ← get
@@ -362,9 +386,10 @@ private def makeClient (conn : Runtime.Conn) : Task.EAsync IO.Error Client := do
   let slot ← (monadLift (ReadSlot.new : IO ReadSlot))
   let hooks ← (monadLift Runtime.Hooks.new)
   let reader ← (monadLift (IO.mkRef (none : Option (Task.Task Unit))))
+  let suffix ← (monadLift (Std.Mutex.new ByteArray.empty))
   let c : Client :=
     { conn := conn, state := state, slot := slot, hooks := hooks,
-      clock := Runtime.Clock.live hooks, reader := reader }
+      clock := Runtime.Clock.live hooks, reader := reader, suffix := suffix }
   let h ← Task.EAsync.ofAsync (Task.Async.spawn (discardNet (readerLoop c)))
   Task.EAsync.ofAsync (Task.Async.ofIO (reader.set (some h)))
   return c
@@ -453,14 +478,29 @@ private def recvChecked (c : Client) (maxBytes : UInt64)
   unless (← liftIO (acquire c true)) do
     let s ← liftIO (readState c)
     if s.closed then throw .closed else throw .busy
-  liftIO (startRead c maxBytes)
-  let stop ← liftIO neverStop
-  let r ← captureError (consume c c.hooks c.clock stop idleTimeout)
-  liftIO (release c true)
-  match r with
-  | .ok (some bytes) => return bytes
-  | .ok none         => throw (.io "Tcp.Client: the receive stopped")
-  | .error e         => throw e
+  match ← liftIO (takeSuffix c maxBytes) with
+  | some bytes =>
+      liftIO (release c true)
+      return some bytes
+  | none =>
+      liftIO (startRead c maxBytes)
+      let stop ← liftIO neverStop
+      let r ← captureError (consume c c.hooks c.clock stop idleTimeout)
+      match r with
+      | .ok (some none) =>
+          liftIO (release c true)
+          return none
+      | .ok (some (some bytes)) =>
+          let count := splitAt maxBytes bytes.size
+          if count < bytes.size then liftIO (storeSuffix c (bytes.extract count bytes.size))
+          liftIO (release c true)
+          return some (bytes.extract 0 count)
+      | .ok none =>
+          liftIO (release c true)
+          throw (.io "Tcp.Client: the receive stopped")
+      | .error e =>
+          liftIO (release c true)
+          throw e
 
 /-- **Receive up to `maxBytes`**, or `none` at end of stream. The ordinary read has no caller stop; its idle
 deadline is the slot's deadline watcher, so an expiry consumes nothing and a later read still receives the bytes.
@@ -479,12 +519,51 @@ def recv? (c : Client) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
   unless (← liftIO (acquire c true)) do
     let s ← liftIO (readState c)
     if s.closed then throw .closed else throw .busy
-  liftIO (startRead c 65536)
-  let r ← captureError (consume c hooks clock stop deadline)
-  liftIO (release c true)
-  match r with
-  | .ok v    => return v
-  | .error e => throw e
+  match ← liftIO (takeSuffix c 0) with
+  | some bytes =>
+      liftIO (release c true)
+      return some (some bytes)
+  | none =>
+      liftIO (startRead c 65536)
+      let r ← captureError (consume c hooks clock stop deadline)
+      liftIO (release c true)
+      match r with
+      | .ok v    => return v
+      | .error e => throw e
+
+/-- **The size-aware cancelable read.** Delegates to the same slot readiness wait as `recv?`, but the returned
+chunk is bounded by `maxBytes` after normalization: zero and values above 65,536 become 65,536. Plaintext a
+previous sized read took from the slot but did not return is reported first, so the bytes cross exactly once and
+in order. A stop winner reports `.ok none`; a deadline `.error .deadline`. -/
+def recvSized? (c : Client) (maxBytes : UInt64) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
+  unless (← liftIO (acquire c true)) do
+    let s ← liftIO (readState c)
+    if s.closed then throw .closed else throw .busy
+  let size := normalizeReadSize maxBytes
+  match ← liftIO (takeSuffix c size) with
+  | some bytes =>
+      liftIO (release c true)
+      return some (some bytes)
+  | none =>
+      liftIO (startRead c size)
+      let r ← captureError (consume c hooks clock stop deadline)
+      match r with
+      | .ok none =>
+          liftIO (release c true)
+          return none
+      | .ok (some none) =>
+          liftIO (release c true)
+          return some none
+      | .ok (some (some bytes)) =>
+          let count := splitAt size bytes.size
+          if count < bytes.size then liftIO (storeSuffix c (bytes.extract count bytes.size))
+          liftIO (release c true)
+          return some (some (bytes.extract 0 count))
+      | .error e =>
+          liftIO (release c true)
+          throw e
 
 /-- Send one buffer, completing when the native write completed. -/
 def send (c : Client) (bytes : ByteArray) : Task.EAsync IO.Error Unit := do
@@ -674,6 +753,7 @@ def transport : Transport Client where
   sendAll := fun c chunks => sendAllChecked c chunks
   recv? := fun hooks clock c stop deadline => recv? c hooks clock stop deadline
   close := fun c => mapIO (close c)
+  recvSized? := some (fun hooks clock c size stop deadline => recvSized? c size hooks clock stop deadline)
 
 /-- **Whether the last close's recovery aborted a still-parked native read.** Diagnostic for the
 close-recovery scenario, like `ReadSlot.readyCount`; it is not carrier surface and no carrier branches on it. -/
