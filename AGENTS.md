@@ -3,13 +3,32 @@
 ## Lean controls and behavior checks
 
 - Use the pinned toolchain with `nix develop -c lake build` to
-  compile the library, the model and the proofs. The executables are
+  compile the library, the model and the proofs. The default `LeanIn`
+  library leaves the HTTP modules out: `LeanIn.Http` is a separate
+  optional Lake library target, built on demand with
+  `nix develop -c lake build LeanIn.Http`, so a plain `lake build` does
+  not compile the HTTP server. The executables are
   not default targets -- every one of them links the socket shim, so
   building one needs libuv -- and are built on demand:
   `nix develop -c lake exe controls`, `nix develop -c lake exe server`.
   A build is not
   evidence that runtime behavior or the Lean source-to-IO
   correspondence is proved.
+- The HTTP build-target contract is `tests/http-target-contract.md` with
+  its executable check in `tests/http-target-contract.sh`: run
+  `nix develop -c bash tests/http-target-contract.sh HT1`. It copies the
+  tree to a fresh temporary directory -- keeping the resolved dependency
+  checkouts, not the subject's `.lake/build` -- runs a plain `lake build`
+  and then `lake build LeanIn.Http`, and asserts that
+  `LeanIn/Http/Server.olean` is absent after the first and present after
+  the second. The optional build is also the detector's affirmative
+  control, so the absence is a property of the default target and not of
+  a detector that can never see the file. Exit 2 is setup -- a tree
+  lacking the manifest or a resolved `.lake/packages`, a failed copy, or a
+  build that fails before its artifact state can be read; exit 1 is the
+  scenario's own Then. The check reads the artifact after the builds
+  finish: it does not trace which job produced it, and it says nothing
+  about incremental builds in a tree that already holds artifacts.
 - The flake's `lean4` is the official binary release for the version
   `lean-toolchain` names (`v4.35.0`), fetched from `releases.lean-lang.org`
   and patched into the store; a store that lacks it downloads the tarball,

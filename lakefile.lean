@@ -21,10 +21,15 @@ theory that verify them. It imports nothing from `LeanIn/Examples/` or `LeanIn/E
              .submodules `LeanIn.Model,
              .submodules `LeanIn.Runtime,
              .submodules `LeanIn.Net,
-             .submodules `LeanIn.Http,
              .submodules `LeanIn.Sched,
              .submodules `LeanIn.Task,
              .submodules `LeanIn.Theory]
+
+/-- The **HTTP library**: the HTTP/1.1 protocol, server, handler layer, and compatibility shims under
+`LeanIn/Http/`. It is a target of its own rather than part of the default `LeanIn` library, because its server
+layer pulls in the socket stack. Name this target to build it on demand. -/
+lean_lib LeanIn.Http where
+  globs := #[.andSubmodules `LeanIn.Http]
 
 /-- The socket shim: `c/netuv.c` compiled and archived by Lake rather than by the dev shell, so that a plain
 `lake build` produces it and no store path appears in any build flag. Lake traces the source, so editing the C
