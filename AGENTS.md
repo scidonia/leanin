@@ -213,11 +213,12 @@
 ## Native clients
 
 - The TCP client contract is `tests/tcp-client-contract.md` with
-  `tests/tcp-client-contract.sh`: run `nix develop -c bash
-  tests/tcp-client-contract.sh TC1` (also TC2, TC3) after
-  `nix develop -c lake build tcpClient`. It drives the public `tcpClient`
-  executable against a local Python echo fixture and the refused-connect
-  path; no external network is used.
+  `tests/tcp-client-contract.sh`: the client under test is `LeanIn.Net.Tcp`,
+  behind the public `tcpClient` executable. Run `nix develop -c bash
+  tests/tcp-client-contract.sh TC1` (also TC2–TC8) after
+  `nix develop -c lake build tcpClient`. It drives the executable against a
+  local Python echo fixture and the refused-connect path; no external
+  network is used.
 - The WebSocket pure codec has `nix develop -c lake build wsCheck` followed by
   `.lake/build/bin/wsCheck`; its RFC vectors and frame checks are a focused
   check, not a network scenario. The client contract is

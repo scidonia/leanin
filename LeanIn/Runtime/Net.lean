@@ -1,7 +1,6 @@
 module
 
 public import Std
-public import Std.Async.TCP
 public import LeanIn.Runtime.Io
 public import LeanIn.Runtime.Leaf
 public import LeanIn.Runtime.Time
@@ -14,26 +13,19 @@ public section
 /-!
 # Sockets on our carriers
 
-`interface.md` §4 said the leaf operations stay in `Std.Async` and are reached across W1's seam. That is true of
-the **client** half only today. The server's listener and connections are `LeanIn/Runtime/Io.lean`'s: one of our
-own libuv loops, driven by a stock task, parks each operation on one of our `Join` cells and resolves it through
-the runtime's inject — so no promise bridge stands between a socket completion and the carrier that resumes on
-it. This file keeps the operations' names, types and meanings, so `Http.lean` and the accept loops below did not
-change; what changed is what they run on.
+`interface.md` §4 records which leaf operations are ours. For sockets they are `LeanIn/Runtime/Io.lean`'s: one of
+our own libuv loops, driven by a stock task, parks each operation on one of our `Join` cells and resolves it
+through the runtime's inject — so no promise bridge stands between a socket completion and the carrier that
+resumes on it. This file keeps the operations' names, types and meanings, so `Http.lean` and the accept loops
+below did not change; what changed is what they run on.
 
-The client stays on `Std.Async` deliberately. `connect` and `echoConn` are the outbound half, exercising a
-library this task does not replace, and SC19's own client is `Std.Async`'s — a client that is not ours is what
-makes the thread identities it measures mean anything.
-
-**The two connection names.** `Conn` is the *server-side* connection: what an accept loop hands to a
-per-connection body, and what `Http.serveConn` drives. `ClientConn` is `Std.Async.TCP.Socket.Client`, which is
-what `connect` returns.
+**One connection name.** `Conn` is the connection: what an accept loop hands to a per-connection body, what
+`Http.serveConn` drives, and what `Runtime.Io.connect` returns.
 
 **A connection's lifetime is its body's.** The accept loops run every body through `Conn.serve`, which closes the
 connection when the body is done with it — on its return and on its failure. The socket has to go either way: the
 peer's read ends at the FIN, and the shim's slot comes back, which is what the service's own obligations count an
-admitted connection by. It is also what the `Std.Async` half gave for free, where a dropped socket was collected
-and its handle closed; here the shim holds the handle, so whoever handed the connection over says so.
+admitted connection by. The shim holds the handle, so whoever handed the connection over says so.
 
 **The accept loop is still ours, and that is W10's finding, not W9's convenience.** `Std.Http.Server` cannot give
 us one: its own loop runs as a stock `Task` (`Server.lean:193`), which is the observation SC19's carrier clause
@@ -47,8 +39,7 @@ process down for an event a server meets every day.
 **What the leaf registry no longer sees.** `Runtime.Hooks` counts registrations on `Std.Async` leaves. A server
 operation on this path registers no leaf — it parks on a cell the libuv loop resolves — so `Runtime.pending`
 does not count a parked read or write any more. The `hooks` parameter below is carried because the accept loops
-and `Http.lean` pass it and their signatures are theirs; nothing in the server half reads it. The client half
-does, exactly as before.
+and `Http.lean` pass it and their signatures are theirs; no socket operation here reads it.
 -/
 
 namespace LeanIn.Runtime
@@ -95,44 +86,14 @@ handle on that completion, so the peer reads the end of stream before the socket
 def Conn.shutdown (c : Conn) (_hooks : Hooks) : Task.EAsync IO.Error Unit :=
   Io.shutdown c
 
-/-- A connected socket as its *client* sees it: `Std.Async`'s, which is what `connect` yields. -/
-abbrev ClientConn := Std.Async.TCP.Socket.Client
-
-/-- **Connect, awaited as one of ours.** A client operation, and the one the error channel's own test needs: a
-refused connect is the ordinary way to make a socket operation fail on purpose.
-
-The socket is made through `ofAsync`/`ofIO` rather than by lifting the `IO` action implicitly: do-notation
-inserts a lift for a nested action but not for a bind here, so the two steps are written out. -/
-def connect (hooks : Hooks) (addr : Std.Net.SocketAddress) : Task.EAsync IO.Error ClientConn := do
-  let c ← Task.EAsync.ofAsync (Task.Async.ofIO Std.Async.TCP.Socket.Client.mk)
-  let _ ← awaitAsyncE hooks (Std.Async.TCP.Socket.Client.connect c addr)
-  return c
-
-/-- **Echo a connection until the peer stops, then shut it down.**
-
-A socket failure ends the connection rather than the loop: the peer going away mid-stream is the case this
-signature exists for, and the alternative — what the first version of this file did — is a process that dies
-because a client closed a socket.
-
-`partial` because a connection has no bound, and `Async` is `Inhabited`, which is what lets this be recursion
-rather than a `while` in a monad with no way to say it terminates. -/
-partial def echoConn (hooks : Hooks) (c : ClientConn) : Task.EAsync IO.Error Unit := do
-  try
-    match ← awaitAsyncE hooks (Std.Async.TCP.Socket.Client.recv? c 65536) with
-    | none      => awaitAsyncE hooks (Std.Async.TCP.Socket.Client.shutdown c)
-    | some ch   => awaitAsyncE hooks (Std.Async.TCP.Socket.Client.send c ch); echoConn hooks c
-  catch _ => pure ()
-
 /-- **Run a connection's body and then close its connection.**
 
 A connection's lifetime is its body's: when the body returns — or fails — the socket goes, so the peer's read
 ends at the FIN and the shim's slot comes back. This is the rule the accept loops below assume, and the rule the
 service's own obligations are stated over (`Service.NoDrop` and `Service.Bounded` count an admitted connection
-as gone when its body is done with it), and it is where the sockets of the `Std.Async` half got it: a dropped
-socket was collected and its handle closed, so a body that simply returned released its connection without
-saying so. Here the shim holds the handle, so the loop that handed the connection over says so on the body's
-behalf. `Http.serveConn` already shuts its write side down, and the close is a no-op for a connection that is
-already closing.
+as gone when its body is done with it). The shim holds the handle, so the loop that handed the connection over
+says so on the body's behalf. `Http.serveConn` already shuts its write side down, and the close is a no-op for a
+connection that is already closing.
 
 The close runs on both paths, before the body's own failure travels: if the close itself fails — the loop is
 going away, which is the larger fact and unrecoverable either way — that failure is the one reported. -/

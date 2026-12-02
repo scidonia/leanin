@@ -259,11 +259,19 @@ serves sooner, never that it runs sooner. The register is unchanged: `select`/`j
 operations and `ctx.resume`, `race` reuses `Runtime.cancel`, and `spawn`'s two destinations already exist — no
 new primitive, no new extern, no new direct promise call (D17).
 
-**Leaf operations are not ours.** Timers, sockets, DNS, signals and processes stay in `Std.Async` and
-are reached across one bridge: an external event attaches a continuation that pushes into `inject`
-and notifies — Tokio's `wake()` → `inject.push` + `unpark`
-(`scheduler/current_thread/mod.rs:734`). Our task bodies are never `Task`s. *This bridge is D3/O3, and it is built:
-`Runtime/Leaf.lean` is the whole of it, and SC7, SC9 and SC10 drive it at the public executable.*
+**The leaf operations the runtime depends on are ours.** `LeanIn.Runtime.Io` is a libuv loop of our own: it
+parks each operation on one of our `Join` cells and resolves it through the runtime's inject, so no promise
+bridge stands between a completion and the carrier. TCP sockets and DNS use it directly, and the current client
+is `LeanIn.Net.Tcp`; `Clock.live` schedules timers with `Io.liveSchedule`, and `Runtime.awaitSignal` watches
+signals with `Io.signalWatch`. Our task bodies are never `Task`s.
+
+**The `Std.Async` bridge remains for stock computations and promises.** `Runtime/Leaf.lean` is the whole of it:
+`awaitAsync`/`awaitAsyncE` run a `Std.Async` computation and attach a continuation that pushes into `inject` and
+notifies — Tokio's `wake()` → `inject.push` + `unpark` (`scheduler/current_thread/mod.rs:734`) —
+`awaitPromise`/`awaitPromiseE` do the same for an `IO.Promise`, and `awaitTask`/`awaitTaskE` for a stock `Task`.
+Its current `Std.Async`-leaf user is the throwaway `runtimeSleep` diagnostic
+(`lake exe controls --runtime-sleep`, in `LeanIn/Test/Control.lean`), not a public scenario; the scenario
+controls reach the bridge only to await the stock promises and tasks that stage their own work.
 
 **Blocking work gets off the carrier through a pool.** `Runtime.spawnBlocking (p : BlockingPool) (hooks : Hooks) (act : IO α) : Task.Async α`
 submits `act` to a `BlockingPool` — a bounded set of worker threads off the executor's queue, with its own
@@ -516,7 +524,7 @@ The operation correspondence is argued per operation, the shape of `Impl.push �
 | `Service.accept` | the loop's `tryAcquire`-then-`Listener.accept` (`Runtime.serveBounded`) | the loop admits only while a permit is held, so `live.length ≤ bound − permits`, with equality only when no accept is in flight and no body is in its release gap — a permit is held *during* the accept, before a connection exists for it, and a body holds its permit past its end event — and `Service.Bounded` follows; the loop assigns no id, so an admission ordinal is never a connection identity |
 | `Service.request` | the body's `recv` of the staged id | each admission begins at most one request at a time, because the body is serial |
 | `Service.respond` | the body's echo | a returned echo is exactly one `responded` |
-| `Service.deadline` | `withTimeout` returning `none` (`LeanIn/Runtime/Time.lean`) | the deadline transition's executor witness; that the timer *fires* is `Std.Async`'s leaf, not proved here |
+| `Service.deadline` | `withTimeout` returning `none` (`LeanIn/Runtime/Time.lean`) | the deadline transition's executor witness; that the timer *fires* is `Io.liveSchedule`'s wheel, not proved here |
 | `Service.complete` | the body's EOF return `.ok` | a connection that returns normally is `completed` |
 | `Service.close` | the body's `.error` (socket failure, a staged failure, EOF before a request) | a connection that terminates without completing is `closed`, and any request it owed is `errored` — `Service.close`'s `pending → errored` |
 

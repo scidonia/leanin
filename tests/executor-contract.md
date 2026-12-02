@@ -1290,7 +1290,7 @@ the listener's address read again afterwards.
 **Then.** There is exactly one `connect|` record, and its fields are exactly `refused`, `accepted` and `listener`
 in that order with nonempty values.
 
-`refused` is the *refusal* — its text carries `error code: 111`, and it arrived as a value, so the run reached
+`refused` is the *refusal* — its text carries the libuv refusal ending `(-111)`, and it arrived as a value, so the run reached
 its own record rather than dying. `accepted` is `ok`: a connect to a live listener succeeds, which is what makes
 the refusal a reading rather than a reader that reports failure for everything. And `listener` is non-empty,
 because the socket had to still exist at the end for either of the first two to mean anything.

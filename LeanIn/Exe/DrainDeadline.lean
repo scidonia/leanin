@@ -1,6 +1,7 @@
 module
 
 import LeanIn
+import Std.Async.TCP
 
 /-!
 `lake exe drainDeadline` starts an accept loop with a 100 ms drain deadline, connects a client, and parks the

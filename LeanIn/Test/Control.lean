@@ -1,6 +1,7 @@
 module
 
 public import Std
+public import Std.Async.TCP
 public import Std.Http
 public import LeanIn.Sched.Basic
 public import LeanIn.Sched.Executor
@@ -948,13 +949,12 @@ private def escBytes (b : ByteArray) : String :=
     else if c == 0x0A then ['\\', 'n']
     else [Char.ofNat c.toNat])
 
-/-- **Echo an accepted connection until the peer stops, then shut it down.** The server-side peer of
-`Runtime.echoConn`, which is the client's half: this one runs on a connection an accept loop produced, and its
-socket operations are the runtime's own path rather than `Std.Async`'s. A socket failure ends the connection
-rather than the mode, which is what the body of an accept loop wants: the peer going away mid-stream is an
-ordinary event here.
+/-- **Echo an accepted connection until the peer stops, then shut it down.** This is `runtimeNet`'s accept-loop
+body: it runs on a connection an accept loop produced, and its socket operations are the runtime's own path
+rather than `Std.Async`'s. A socket failure ends the connection rather than the mode, which is what the body of
+an accept loop wants: the peer going away mid-stream is an ordinary event here.
 
-`partial` for the same reason `Runtime.echoConn` is: a connection has no bound, and `Async` is `Inhabited`. -/
+`partial` because a connection has no bound, and `Async` is `Inhabited`. -/
 private partial def echoAccepted (hooks : Runtime.Hooks) (c : Runtime.Conn) :
     LeanIn.Task.EAsync IO.Error Unit := do
   try
@@ -1028,7 +1028,7 @@ def runtimeNet : IO UInt32 := do
   --   before anything is built on it.
   --
   -- What is *not* in doubt is the library: `EAsync` is in and the socket layer returns failures rather than
-  -- raising. `Runtime.connect` exists for the probe and for the driver's own tests.
+  -- raising. `Runtime.Io.connect` is the connect a client uses; `--runtime-connect` exercises its failure channel.
   let (inFlightAfter, _) ← e.observe
   -- A shipped-path echo server for the same workload was tried here and backed out: an accept loop with a
   -- per-connection `background` does not elaborate inside this module (`whnf` heartbeat exhaustion in the
@@ -2298,22 +2298,22 @@ def controlTimeoutOverlap : IO Unit := do
 
 Two connects and nothing else: one to a port nothing listens on, which must return the failure *as a value*, and
 one to a listener this program holds, which must return `ok` — the affirmative control for the first, in the same
-run. The failure text is printed rather than classified, because the point of this mode is to be read.
+run. The successful connection is closed again with `Io.closeWait` before the run returns, so the diagnostic
+leaves no socket open past its own record. The failure text is printed rather than classified, because the point
+of this mode is to be read.
 
-**The listener is held in a reference that is used again after the connect, and that is the finding this mode
-exists for.** A socket's descriptor dies with the *last use* of the Lean object that owns it, not at the end of
-its scope: the first version read the address immediately before connecting and the listener was collected in
-between, so the connect was reset by a socket that had been serving a moment earlier. Two of four runs also died
-with SIGSEGV rather than a reset, which is the same hazard losing a race. Holding it in a reference whose own
-last use is *after* the connect keeps both alive through it — which is also the rule a driver must follow for its
-listener and for every connection it is serving.
+**The listener is held in a reference that the later read uses.** In the `Std.Async` version of this mode a
+socket's descriptor died with the last use of the Lean object that owned it, so a listener collected between the
+address read and the connect reset the connection; keeping it in a reference whose last use is after the connect
+avoided that. `Runtime.Io` owns the listener and the connections in its shim and closes a connection explicitly,
+so the hazard is not the same, but the reference stays: the address is read from the same handle the connect
+uses, and the record reads it again afterwards.
 
 Diagnostic: `lake exe controls --runtime-connect`. -/
 def runtimeConnect : IO UInt32 := do
-  let hooks ← Runtime.Hooks.new
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
   let refusedProg : LeanIn.Task.EAsync IO.Error Unit := do
-    let _ ← Runtime.connect hooks (Runtime.loopback 1)
+    let _ ← Runtime.Io.connect (Runtime.loopback 1)
     pure ()
   let refused ← Runtime.run e refusedProg
   let refusedStr := match refused with | .ok _ => "ok" | .error err => s!"error:{err}"
@@ -2321,8 +2321,8 @@ def runtimeConnect : IO UInt32 := do
   let keep ← IO.mkRef l
   let acceptedProg : LeanIn.Task.EAsync IO.Error Unit := do
     let a ← monadLift (Runtime.Listener.sockName (← keep.get) : IO Std.Net.SocketAddress)
-    let _ ← Runtime.connect hooks a
-    pure ()
+    let c ← Runtime.Io.connect a
+    Runtime.Io.closeWait c
   let accepted ← Runtime.run e acceptedProg
   let stillBound ← Runtime.Listener.sockName (← keep.get)
   let acceptedStr := match accepted with | .ok _ => "ok" | .error err => s!"error:{err}"

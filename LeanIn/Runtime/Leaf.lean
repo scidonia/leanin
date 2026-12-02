@@ -11,17 +11,17 @@ public section
 /-!
 # The leaf seam
 
-`interface.md` §4: the leaf operations are not ours. Timers, sockets, DNS, signals and processes stay in
-`Std.Async`, and they are reached across one seam — "an external event attaches a continuation that pushes into
-`inject` and notifies". This file is that seam, in both directions.
+`interface.md` §4: the runtime owns the leaf operations. Timers, sockets, DNS and signals are driven by
+`Runtime.Io` and `Runtime.Clock`, and their completions arrive across one seam — "an external event attaches a
+continuation that pushes into `inject` and notifies". This file is that seam, in both directions.
 
 **Inward** (what this file does): a leaf produced by `Std.Async` becomes something our tasks can await without
 blocking. The continuation is registered on the leaf's `Task`, and all it does when it fires is *enqueue* our
 resume — so nothing of ours runs on the thread that completed the work.
 
-**`Std.Async` is referenced here and, by the boundary W1 sets, nowhere else in the tree.** Before this file the
-runtime called no `Std.Async` at all; the platform library was in the build only because `Std.Internal`
-re-exports it publicly. Everything outside this module stays on the C++ primitives.
+**`Std.Async` leaves are awaited through this seam.** The runtime's own I/O path is `Runtime.Io`; some modules and
+tests also construct `Std.Async` leaves directly — the clock seam and the server peer fixtures — and those are
+awaited here rather than becoming the runtime's I/O owner. Everything else stays on the C++ primitives.
 
 ## What the conversions carry, and what they do not
 
