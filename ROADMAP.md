@@ -51,6 +51,37 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "Issue #36 names docs/interface.md and LeanIn/Net/Tcp.lean; the item must own both.",
+      "changes": [
+        {
+          "item": "D8",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "docs/decisions.md",
+            "docs/transport.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "docs/decisions.md",
+            "docs/transport.md",
+            "docs/interface.md",
+            "README.md",
+            "AGENTS.md",
+            "LeanIn/Net/Tcp.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -397,11 +428,13 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Test/Control.lean",
         "docs/decisions.md",
         "docs/transport.md",
+        "docs/interface.md",
         "README.md",
-        "AGENTS.md"
+        "AGENTS.md",
+        "LeanIn/Net/Tcp.lean"
       ],
       "overlap": "serialize",
-      "order": 1,
+      "order": 4,
       "overlapNote": "shares LeanIn/Test/Control.lean with D1",
       "profile": "Standard",
       "workflow": "build-first",
@@ -426,7 +459,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Exe/Server.lean"
       ],
       "overlap": "serialize",
-      "order": 2,
+      "order": 5,
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
@@ -462,7 +495,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "tests/per-loop-context-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 3,
+      "order": 6,
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
@@ -494,7 +527,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "tests/per-carrier-loop-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 4,
+      "order": 7,
       "profile": "Assurance",
       "workflow": "build-first",
       "delivery": "pr",
@@ -529,7 +562,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "tests/raw-vm-multi-carrier-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 5,
+      "order": 8,
       "overlapNote": "shares LeanIn/Runtime/Io.lean with D13",
       "profile": "Standard",
       "workflow": "build-first",
@@ -560,7 +593,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "tests/per-loop-listener-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 6,
+      "order": 9,
       "overlapNote": "shares LeanIn/Runtime/Io.lean with D12",
       "profile": "Standard",
       "workflow": "build-first",
@@ -590,7 +623,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "tests/ipv6-listener-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 7,
+      "order": 10,
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
@@ -620,7 +653,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "tests/windows-accept-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 8,
+      "order": 11,
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
@@ -645,7 +678,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "tests/h1-core-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 9,
+      "order": 12,
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
@@ -675,7 +708,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "tests/effect-interface-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 10,
+      "order": 13,
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
@@ -699,7 +732,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "AGENTS.md"
       ],
       "overlap": "serialize",
-      "order": 11,
+      "order": 14,
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
@@ -729,7 +762,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "docs/decisions.md"
       ],
       "overlap": "serialize",
-      "order": 12,
+      "order": 15,
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
