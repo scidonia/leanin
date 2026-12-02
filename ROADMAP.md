@@ -28,6 +28,31 @@ library build; a build alone is compilation evidence, not runtime evidence.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "The public server records only the handler TID; observing the pump TID needs a minimal diagnostic surface.",
+      "changes": [
+        {
+          "item": "D9",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "tests/handler-thread-contract.md",
+            "tests/handler-thread-contract.sh"
+          ],
+          "to": [
+            "tests/handler-thread-contract.md",
+            "tests/handler-thread-contract.sh",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Exe/Server.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    }
+  ],
   "collector": "dag/net-release",
   "base": "origin/main",
   "merge": "merge",
@@ -396,7 +421,9 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "dependsOn": [],
       "ownedPaths": [
         "tests/handler-thread-contract.md",
-        "tests/handler-thread-contract.sh"
+        "tests/handler-thread-contract.sh",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Exe/Server.lean"
       ],
       "overlap": "serialize",
       "order": 2,
