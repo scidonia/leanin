@@ -13,6 +13,7 @@ A resolver returns `Resolved` records in the order they should be tried, and `co
 its own total connect deadline. A `Resolver` is an explicit value rather than an instance: `Resolver.default` is
 used when the caller does not supply one, and a supplied resolver replaces the lookup for the connection it is
 making.
+`ResolverCache` is an explicit wrapper for callers that want caching; it is never enabled automatically.
 
 **The default resolver is the runtime's cancellation-aware libuv lookup, and only the default carries the
 platform's lookup semantics.** `Resolver.default` delegates to `Runtime.Io.resolveChecked`, which submits
@@ -32,6 +33,12 @@ structure Resolved where
   address : Std.Net.SocketAddress
   /-- The address family `address` belongs to. -/
   family : Std.Net.AddressFamily
+  /-- An optional lifetime the producer attaches to the answer, in milliseconds. A cache uses it when present,
+  and reports the remaining lifetime on a completed hit. -/
+  ttl? : Option Std.Time.Millisecond.Offset := none
+  /-- An optional producer label for this answer. Completed cache hits label returned copies with `some "cache"`;
+  fresh upstream answers preserve the producer's label. -/
+  source? : Option String := none
   deriving Inhabited, DecidableEq
 
 /-- A resolved address with its family taken from the address itself. -/
