@@ -107,6 +107,33 @@ library build; a build alone is compilation evidence, not runtime evidence.
           ]
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#proposal",
+      "reason": "Moving awaitOp to Async.lean makes the async guide's location line stale.",
+      "changes": [
+        {
+          "item": "D17",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Http/Server.lean",
+            "tests/effect-interface-contract.md",
+            "tests/effect-interface-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Http/Server.lean",
+            "tests/effect-interface-contract.md",
+            "tests/effect-interface-contract.sh",
+            "docs/async-guide.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -730,7 +757,8 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Async/Op.lean",
         "LeanIn/Http/Server.lean",
         "tests/effect-interface-contract.md",
-        "tests/effect-interface-contract.sh"
+        "tests/effect-interface-contract.sh",
+        "docs/async-guide.md"
       ],
       "overlap": "serialize",
       "order": 13,
