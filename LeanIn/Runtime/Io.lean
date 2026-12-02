@@ -99,6 +99,26 @@ when queued, 0 when the loop is gone, the submission queue or the request table 
 record, then the address bytes. -/
 @[extern "np_uv_resolved"] opaque npUvResolved (token : UInt32) : IO ByteArray
 
+/-- Withdraw the resolution submitted under `token`. The statuses are distinct: `1` a queued submission was
+removed before the loop could apply it; `2` a cancellation was accepted for a submission the loop had claimed or
+already started; `3` nothing outstanding (no queued, claimed, or active request — including a loop that has
+already gone, whose closed state is empty); `4` a genuine refusal (a claimed or active request survived a loop
+that could not close, or the reserved cancellation path could not take the token). The reserved path is token-coalesced
+and sized for every active request plus the one claimed submission, so ordinary submission traffic filling the
+shared queue cannot turn an outstanding cancellation into a refusal. -/
+@[extern "np_uv_resolve_cancel"] opaque npUvResolveCancel (token : UInt32) : IO UInt32
+
+/-- Monotone count of every `uv_getaddrinfo` invocation, an immediate error included. A control reads it before
+and after an operation, so a delta of zero proves no lookup was started. -/
+@[extern "np_uv_resolve_started"] opaque npUvResolveStarted : IO UInt32
+
+/-- Resolutions libuv currently holds: handed to `uv_getaddrinfo` and not yet called back. -/
+@[extern "np_uv_resolve_live"] opaque npUvResolveLive : IO UInt32
+
+/-- Callbacks that ran after a cancellation was requested for their request — the late completion, counted once
+per request. -/
+@[extern "np_uv_resolve_late"] opaque npUvResolveLate : IO UInt32
+
 /-- Create the shim's loop, bind `127.0.0.1:port` and listen; returns the port actually bound, or 0 on failure.
 The backlog is the shim's own (`511`, libuv's listen argument); the caller's backlog does not reach it. -/
 @[extern "np_uv_start"] opaque npUvStart (port : UInt32) : IO UInt32
@@ -175,6 +195,10 @@ private structure Parked where
   op   : Op
   cell : Task.Join (Except IO.Error Result)
   push : Task.Item → BaseIO Unit
+  /-- The computation that parked this operation, when it is attributable. `Runtime.cancel` withdraws the
+  registrations of the computation it cancels, so a resolution it abandoned cannot leave a cell for a later
+  completion to resolve. Operations whose owner is not recorded carry `none`. -/
+  owner : Option Task.Cancel := none
 
 /-- The loop's table: the operations parked for it, and the connections it accepted with no accept parked to
 receive them. One lock, because the loop thread and the carriers both touch it — and the `stopped` flag lives
@@ -296,6 +320,26 @@ namespace Io
 /-- The running loop's connection table, if a listener is bound: `startListener` replaces it, and `Io.stop`
 retires it. The table is what operations park on and what `dispatch` resolves; it is *not* the loop's driver. -/
 private initialize loopRef : IO.Ref (Option (Std.Mutex Table)) ← IO.mkRef none
+
+/-- **What a cancellation did to parked resolutions.** The counters are read from a control on the calling
+thread while the loop may deliver on another, so they live under a lock. They count the withdrawal's own steps:
+registrations removed, native submissions removed before they could be applied, native cancellations submitted
+to the loop, and requests the queue refused to carry. The late-completion count is the shim's alone
+(`npUvResolveLate`), so it is not mirrored here. -/
+private structure ResolveTelemetry where
+  withdrawn       : Nat := 0
+  queuedRemoved   : Nat := 0
+  cancelRequested : Nat := 0
+  noOutstanding   : Nat := 0
+  cancelRefused   : Nat := 0
+  /-- The parked-resolution count at the last cancellation's outer-handle resolution point. -/
+  outerResolveParked : Nat := 0
+deriving Inhabited
+
+private initialize resolveTelemetry : Std.Mutex ResolveTelemetry ← Std.Mutex.new {}
+
+private def resolveTelemetryModify (f : ResolveTelemetry → ResolveTelemetry) : IO Unit :=
+  resolveTelemetry.atomically do modify f
 
 /-- The signed reading of an event argument. libuv reports a failure as the negated error code; the shim carries
 the argument as a `UInt32` (an immediate scalar, where a boxed `UInt64` allocated one object per field), so the
@@ -479,7 +523,11 @@ private def resolveDone (loop : Std.Mutex Table) (token count : UInt32) : IO Uni
     set t'
     return found
   match taken? with
-  | none => pure ()
+  | none =>
+    -- The registration was withdrawn by a cancellation or an abort. The slot has been released above; a
+    -- callback that ran after a cancellation is counted by the shim's own late counter, which is the one
+    -- authoritative reading for it.
+    pure ()
   | some p =>
     if bytes.size != count.toNat * 17 then
       Task.Join.resolveFirst p.cell p.push
@@ -508,6 +556,8 @@ private def resolveFailed (loop : Std.Mutex Table) (status token : UInt32) : IO 
     return found
   if let some p := taken? then
     Task.Join.resolveFirst p.cell p.push (.ok (.resolveFailure (signed status)))
+  -- With no registration left, the failure is dropped; a post-cancellation callback is counted by the shim's
+  -- late counter, not here.
 
 /-- **An outbound connect succeeded.** The slot is published under the token the carrier registered, so two
 connects completing out of order cannot swap their results. -/
@@ -727,8 +777,11 @@ def driveOnce (ownedWorkOnly : Bool) : IO Bool := do
       | some table => table.atomically do pure (← get).parked.isEmpty
     else
       pure !(← hasListener)
-  -- A raw operation is loop work even though it is not in the Join-based parked table.
-  let nothing := nothingOne && !(← rawLive)
+  -- A raw operation is loop work even though it is not in the Join-based parked table. So is a native
+  -- resolution libuv still holds: its callback is delivered only by a loop iteration, and a driver that
+  -- claimed there was nothing to drive would strand it until the executor happened to wake again.
+  let resolveLive ← npUvResolveLive
+  let nothing := nothingOne && !(← rawLive) && resolveLive == 0
   if nothing && nextDue.isNone then
     return false
   -- A single-carrier driver must return to its executor: its program can finish on another carrier,
@@ -999,36 +1052,190 @@ private def captureResolve {α : Type} (a : Task.EAsync IO.Error α) :
     | .ok v => .ok (.ok v)
     | .error e => .ok (.error e)) ctx') ctx⟩
 
-/-- **Resolve `host` to its A and AAAA addresses** (`AF_UNSPEC`, stream sockets), in the resolver's order. The
-resolution runs on the loop, through libuv's threadpool, so no carrier blocks on `getaddrinfo`; the returned
-addresses carry `port`. A resolver refusal is `.failed`; a loop or submission refusal is `.local`. -/
-def resolveChecked (host : String) (port : UInt16) :
+/-- The ambient computation's token, read at the step that is running. A resolution parks under it, which is
+what lets `Runtime.cancel` attribute and withdraw the registration (and the native submission) of the
+computation it cancels. -/
+private def currentCancel : Task.Async Task.Cancel := ⟨fun k ctx => k ctx.cancel ctx⟩
+
+/-- The outcome of publishing a resolution: registered and queued, refused because the loop will not take it, or
+stopped before either because the owning computation's token is already set. -/
+private inductive ResolveSubmit where
+  | submitted
+  | cancelled
+  | refused (e : IO.Error)
+
+/-- **Register and submit a resolution as one step.** Both happen under the loop table's lock — the same lock
+`cancelResolves` takes to withdraw them — so a cancellation either finds the registration and withdraws it, or
+is seen by the token check here, which then neither registers nor submits. The native submission is only queued
+here; the loop applies it on its own thread. A refused submission takes its own registration back under the same
+lock, so no completion can later be delivered to a cell nothing owns. -/
+private def submitResolve (loop : Std.Mutex Table) (token : UInt32) (host : String)
+    (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit)
+    (owner : Task.Cancel) : IO ResolveSubmit :=
+  loop.atomically do
+    let t : Table ← get
+    if t.stopped then return .refused (.userError "Io: the libuv loop has been stopped")
+    if ← owner.isSet then return .cancelled
+    let entry : Parked :=
+      { conn := token, op := .resolve, cell := cell, push := push, owner := some owner }
+    set { t with parked := t.parked ++ [entry] }
+    if (← npUvResolve host token) == 0 then
+      let (_, t') := (← get).takeWhere (fun p => p.op == .resolve && p.conn == token)
+      set t'
+      return .refused (.userError "Io.resolveHost: the loop refused a resolve submission")
+    else
+      return .submitted
+
+/-- A step that never resumes. It is what a resolution does when its owning computation's token is already set
+at publication: the cancellation has already resolved the computation's handle, so returning normally would
+complete it a second time. Nothing of the step runs after this. -/
+private def abandoned {α : Type} : Task.EAsync ResolveFailure α := ⟨fun _ _ => pure ()⟩
+
+/-- Resolve `host`, registering under the running computation's token, and run `onRegistered` on the submitting
+carrier once the native submission is queued and before the operation parks. -/
+private def resolveCore (host : String) (port : UInt16) (onRegistered : IO Unit) :
     Task.EAsync ResolveFailure (Array Std.Net.SocketAddress) := do
   let table ← liftIOResolve clientLoop
   let token ← liftIOResolve (connectNext.modifyGet fun n => (n, n + 1))
   if token == 0 then
     throw (.local "Io.resolveHost: the resolve-token space is exhausted")
+  let owner ← Task.EAsync.ofAsync currentCancel
   let cell ← liftIOResolve (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
   let push ← Task.EAsync.ofAsync Task.Async.resumeShared
-  match ← liftIOResolve (register table token .resolve cell push) with
-  | .error e => throw (.local (toString e))
-  | .ok () =>
-      if (← liftIOResolve (npUvResolve host token)) == 0 then
-        liftIOResolve (withdraw table token .resolve)
-        throw (.local "Io.resolveHost: the loop refused a resolve submission")
+  match ← liftIOResolve (submitResolve table token host cell push owner) with
+  | .cancelled => abandoned
+  | .refused e => throw (.local (toString e))
+  | .submitted =>
+      liftIOResolve onRegistered
+      let handle : Task.Task (Except IO.Error Result) := ⟨cell, owner⟩
+      match ← captureResolve (Task.Async.await handle) with
+      | .error e => throw (.local (toString e))
+      | .ok (.resolved addrs) =>
+          return addrs.map fun a => match a with
+            | .v4 v => .v4 { v with port := port }
+            | .v6 v => .v6 { v with port := port }
+      | .ok (.resolveFailure st) =>
+          let name ← liftIOResolve (npUvErrName st.natAbs.toUInt32)
+          throw (.failed s!"{name} ({st})")
+      | .ok _ => throw (.local "Io.resolveHost: the loop delivered a mismatched completion")
+
+/-- **Resolve `host` to its A and AAAA addresses** (`AF_UNSPEC`, stream sockets), in the resolver's order. The
+resolution runs on the loop, through libuv's threadpool, so no carrier blocks on `getaddrinfo`; the returned
+addresses carry `port`. A resolver refusal is `.failed`; a loop or submission refusal is `.local`. -/
+def resolveChecked (host : String) (port : UInt16) :
+    Task.EAsync ResolveFailure (Array Std.Net.SocketAddress) :=
+  resolveCore host port (pure ())
+
+/-- **Resolve with a registration acknowledgement.** `onRegistered` runs on the submitting carrier after
+`uv_getaddrinfo`'s submission is queued and before the operation parks, so a caller that must synchronise on the
+registration — a cancellation that has to arrive before the loop applies it, or a control that reads the parked
+state — waits on this rather than on a delay. -/
+def resolveCheckedOnRegistered (host : String) (port : UInt16) (onRegistered : IO Unit) :
+    Task.EAsync ResolveFailure (Array Std.Net.SocketAddress) :=
+  resolveCore host port onRegistered
+
+/-- **How many resolutions are parked on the loop right now.** A reading of the Lean-side table, separate from
+the native requests libuv holds; `resolveStats` reports both. -/
+def parkedResolves : IO Nat := do
+  match ← loopRef.get with
+  | none => return 0
+  | some table => table.atomically do
+      let t ← get
+      return t.parked.foldl (fun n p => if p.op == .resolve then n + 1 else n) 0
+
+/-- **Record the parked-resolution count at the cancelling computation's outer-handle resolution point.**
+`Runtime.cancel` calls this immediately before `Join.resolveFirst`, after the loop withdrawal, so a reading of
+`0` states that the cancelled resolution's registration was already gone at the moment its handle was settled. -/
+def observeOuterResolve : IO Unit := do
+  let n ← parkedResolves
+  resolveTelemetryModify fun s => { s with outerResolveParked := n }
+
+/-- The shim's cancellation statuses, kept named so the distinction between "nothing outstanding" and a
+genuine refusal is visible at every match. -/
+private def cancelStatusQueued   : UInt32 := 1
+private def cancelStatusAccepted : UInt32 := 2
+private def cancelStatusNothing  : UInt32 := 3
+
+/-- **Withdraw every parked resolution owned by `c`.** `Runtime.cancel` calls this after it sets the token, so a
+cancelled computation's registration leaves the table at the cancellation rather than at whatever completion
+arrives later. Each withdrawn registration asks the shim to withdraw the submission: one still in the queue is
+removed before the loop can apply it; one the loop has claimed is withdrawn in `apply_submit` if the claim is
+consumed before `uv_getaddrinfo`, so no request is started and no libuv cancellation applies; and one already
+submitted gets a reserved-path cancellation that the loop thread turns into `uv_cancel`, with the request
+retained through its callback.
+
+The registration's cell is not settled here. The cancelled computation's own token stops its continuation from
+running, and its handle is resolved by the caller's cancellation; settling the inner cell as well could deliver
+a second completion to a step whose outer handle is already resolved.
+
+A "nothing outstanding" answer is not a failure: the native request may have completed or may never have been
+applied. A genuine refusal is returned, not swallowed, so `Runtime.cancel` can finish the outer handle and the
+registry cleanup before surfacing it.
+
+A lookup that has already been applied to libuv cannot be guaranteed never to have started. That case is
+reported by the shim's monotone started count and its late-completion count, not asserted away: only the queued
+(not-yet-applied) cancellation is deterministic. -/
+def cancelResolves (c : Task.Cancel) : IO (Option IO.Error) := do
+  match ← loopRef.get with
+  | none => return none
+  | some table =>
+    let taken ← table.atomically do
+      let t ← get
+      let (mine, rest) := t.parked.partition fun p =>
+        p.op == .resolve && (match p.owner with | some o => o.id == c.id | none => false)
+      set { t with parked := rest }
+      return mine
+    let mut refusal : Option IO.Error := none
+    for p in taken do
+      let status ← npUvResolveCancel p.conn
+      if status == cancelStatusQueued then
+        resolveTelemetryModify fun s =>
+          { s with withdrawn := s.withdrawn + 1, queuedRemoved := s.queuedRemoved + 1 }
+      else if status == cancelStatusAccepted then
+        resolveTelemetryModify fun s =>
+          { s with withdrawn := s.withdrawn + 1, cancelRequested := s.cancelRequested + 1 }
+      else if status == cancelStatusNothing then
+        -- The registration is gone, but no native request needed withdrawing. This is not a refusal.
+        resolveTelemetryModify fun s =>
+          { s with withdrawn := s.withdrawn + 1, noOutstanding := s.noOutstanding + 1 }
       else
-        let handle : Task.Task (Except IO.Error Result) :=
-          ⟨cell, ← liftIOResolve Task.Cancel.new⟩
-        match ← captureResolve (Task.Async.await handle) with
-        | .error e => throw (.local (toString e))
-        | .ok (.resolved addrs) =>
-            return addrs.map fun a => match a with
-              | .v4 v => .v4 { v with port := port }
-              | .v6 v => .v6 { v with port := port }
-        | .ok (.resolveFailure st) =>
-            let name ← liftIOResolve (npUvErrName st.natAbs.toUInt32)
-            throw (.failed s!"{name} ({st})")
-        | .ok _ => throw (.local "Io.resolveHost: the loop delivered a mismatched completion")
+        resolveTelemetryModify fun s =>
+          { s with withdrawn := s.withdrawn + 1, cancelRefused := s.cancelRefused + 1 }
+        if refusal.isNone then
+          refusal := some (.userError
+            s!"Io.cancelResolves: the shim refused to cancel resolution {p.conn} (status {status})")
+    return refusal
+
+/-- **The resolution counts, in one reading.** `parked` is the Lean table's registrations; `native` is the
+requests libuv holds; `started` is the monotone count of `uv_getaddrinfo` invocations, so a per-run delta proves
+whether any lookup began; `late` counts callbacks after a cancellation was requested, and is the one
+authoritative late reading; the telemetry fields count the withdrawal's own steps. -/
+structure ResolveStats where
+  parked                : Nat
+  native                : Nat
+  started               : Nat
+  late                  : Nat
+  withdrawn             : Nat
+  queuedRemoved         : Nat
+  cancelRequested       : Nat
+  noOutstanding         : Nat
+  cancelRefused         : Nat
+  /-- The parked count sampled at the last cancellation's outer-handle resolution point. -/
+  parkedAtOuterResolve  : Nat
+deriving Repr
+
+/-- Read the resolution counts. Diagnostics only: `parked` and the native counters are read under their own
+locks, not as one transaction with each other. -/
+def resolveStats : IO ResolveStats := do
+  let parked ← parkedResolves
+  let native ← npUvResolveLive
+  let started ← npUvResolveStarted
+  let late ← npUvResolveLate
+  let t ← resolveTelemetry.atomically do pure (← get)
+  return { parked := parked, native := native.toNat, started := started.toNat, late := late.toNat,
+           withdrawn := t.withdrawn, queuedRemoved := t.queuedRemoved,
+           cancelRequested := t.cancelRequested, noOutstanding := t.noOutstanding,
+           cancelRefused := t.cancelRefused, parkedAtOuterResolve := t.outerResolveParked }
 
 private def captureResolveResult {α : Type} (a : Task.EAsync ResolveFailure α) :
     Task.EAsync IO.Error (Except ResolveFailure α) :=
