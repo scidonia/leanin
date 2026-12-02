@@ -220,6 +220,48 @@ library build; a build alone is compilation evidence, not runtime evidence.
           ]
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#proposal",
+      "reason": "A .cancelled Net.Error constructor requires every exhaustive consumer and the generated contract-driver helpers.",
+      "changes": [
+        {
+          "item": "D5",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Net/Resolver.lean",
+            "LeanIn/Net/ResolverCache.lean",
+            "LeanIn/Net/Error.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Net.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "tests/resolve-telemetry-contract.md",
+            "tests/resolve-telemetry-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Net/Resolver.lean",
+            "LeanIn/Net/ResolverCache.lean",
+            "LeanIn/Net/Error.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Net.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Net/Tls.lean",
+            "LeanIn/Net/WebSocket.lean",
+            "LeanIn/Exe/TcpClaim.lean",
+            "LeanIn/Exe/TlsClient.lean",
+            "LeanIn/Exe/WsClient.lean",
+            "tests/resolve-telemetry-contract.md",
+            "tests/resolve-telemetry-contract.sh",
+            "tests/resolver-contract.sh",
+            "tests/happy-eyeballs-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -464,8 +506,15 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Runtime/Leaf.lean",
         "LeanIn/Net.lean",
         "LeanIn/Exe/TcpClient.lean",
+        "LeanIn/Net/Tls.lean",
+        "LeanIn/Net/WebSocket.lean",
+        "LeanIn/Exe/TcpClaim.lean",
+        "LeanIn/Exe/TlsClient.lean",
+        "LeanIn/Exe/WsClient.lean",
         "tests/resolve-telemetry-contract.md",
-        "tests/resolve-telemetry-contract.sh"
+        "tests/resolve-telemetry-contract.sh",
+        "tests/resolver-contract.sh",
+        "tests/happy-eyeballs-contract.sh"
       ],
       "overlap": "serialize",
       "order": 3,
