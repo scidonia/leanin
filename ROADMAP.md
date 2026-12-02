@@ -134,6 +134,59 @@ library build; a build alone is compilation evidence, not runtime evidence.
           ]
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "The awaitOp cutover needs its four importers, and the advertised optional target needs its own route contract.",
+      "changes": [
+        {
+          "item": "D17",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Http/Server.lean",
+            "tests/effect-interface-contract.md",
+            "tests/effect-interface-contract.sh",
+            "docs/async-guide.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Http/Server.lean",
+            "LeanIn/Async/Service.lean",
+            "LeanIn/Exe/HandlerService.lean",
+            "tests/effect-interface-contract.md",
+            "tests/effect-interface-contract.sh",
+            "docs/async-guide.md",
+            "examples/handler-package/HandlerCheck.lean",
+            "examples/handler-package/HandlerPackage.lean"
+          ]
+        },
+        {
+          "item": "D18",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "lakefile.lean",
+            "LeanIn/Http.lean",
+            "LeanIn.lean",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "lakefile.lean",
+            "LeanIn/Http.lean",
+            "LeanIn.lean",
+            "README.md",
+            "AGENTS.md",
+            "tests/http-target-contract.md",
+            "tests/http-target-contract.sh"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -756,9 +809,13 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Async.lean",
         "LeanIn/Async/Op.lean",
         "LeanIn/Http/Server.lean",
+        "LeanIn/Async/Service.lean",
+        "LeanIn/Exe/HandlerService.lean",
         "tests/effect-interface-contract.md",
         "tests/effect-interface-contract.sh",
-        "docs/async-guide.md"
+        "docs/async-guide.md",
+        "examples/handler-package/HandlerCheck.lean",
+        "examples/handler-package/HandlerPackage.lean"
       ],
       "overlap": "serialize",
       "order": 13,
@@ -783,7 +840,9 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Http.lean",
         "LeanIn.lean",
         "README.md",
-        "AGENTS.md"
+        "AGENTS.md",
+        "tests/http-target-contract.md",
+        "tests/http-target-contract.sh"
       ],
       "overlap": "serialize",
       "order": 14,
