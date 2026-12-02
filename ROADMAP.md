@@ -531,8 +531,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "name": "per-loop shim context",
       "owner": "D10",
       "surface": [
-        "c/netuv.c",
-        "LeanIn/Runtime/Io.lean"
+        "c/netuv.c"
       ]
     },
     {
@@ -576,6 +575,15 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "owner": "D18",
       "surface": [
         "lakefile.lean"
+      ]
+    },
+    {
+      "id": "TASK-SETTLE",
+      "name": "task settlement and cancellation arbiter",
+      "owner": "D5",
+      "surface": [
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Runtime/Leaf.lean"
       ]
     }
   ],
@@ -878,24 +886,18 @@ library build; a build alone is compilation evidence, not runtime evidence.
     },
     {
       "id": "D10",
-      "title": "A per-loop shim context",
-      "outcome": "The socket shim holds loop state in a context instead of process globals; two loops can be created in one process with separate ids, submission queues and event queues, while the single-loop contracts stay green.",
+      "title": "A per-loop context in the socket shim",
+      "outcome": "The socket shim holds loop state in a context instead of process globals; two contexts can be created in one process with separate connection ids, submission queues and event queues, while the current single-loop API and contracts stay green. The Lean per-loop state is D11.",
       "dependsOn": [
-        "D1",
-        "D2",
-        "D3",
-        "D4",
-        "D5"
+        "D1"
       ],
       "consumes": [
-        "RESOLVE-CANCEL",
-        "RESOLVER",
-        "RESOLVE-CACHE"
+        "RESOLVE-CANCEL"
       ],
       "ownedPaths": [
         "c/netuv.c",
-        "LeanIn/Runtime/Io.lean",
-        "LeanIn/Runtime/Leaf.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
         "tests/per-loop-context-contract.md",
         "tests/per-loop-context-contract.sh"
       ],
@@ -907,8 +909,8 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "branch": "wi/per-loop-context",
       "evidence": [
         "two np_loop contexts in one process with distinct connection ids and queues",
-        "the existing transport and resolver contracts pass on loop 0",
-        "a context teardown leaves no live loop state"
+        "the current single-loop resolver/cancellation contracts pass through the default context",
+        "a context teardown releases only its own state"
       ],
       "commit": "runtime: give the socket shim a per-loop context"
     },
@@ -917,17 +919,19 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "title": "One loop per carrier",
       "outcome": "Every carrier owns and drives a uv loop and the Lean loop state; runCarriers starts one loop per carrier and returns only after each is stopped and joined; the single-loop contracts pass on the multi-loop path.",
       "dependsOn": [
-        "D10"
+        "D10",
+        "D5"
       ],
       "consumes": [
-        "LOOP-CTX"
+        "LOOP-CTX",
+        "TASK-SETTLE"
       ],
       "ownedPaths": [
-        "c/netuv.c",
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Runtime/Multi.lean",
         "LeanIn/Runtime/Basic.lean",
         "LeanIn/Runtime/Clock.lean",
+        "LeanIn/Runtime/Leaf.lean",
         "tests/per-carrier-loop-contract.md",
         "tests/per-carrier-loop-contract.sh"
       ],
