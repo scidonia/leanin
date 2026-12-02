@@ -417,6 +417,63 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 12,
+      "source": "#proposal",
+      "reason": "The withTimeout first-wins constructor is another runnable Task settlement path.",
+      "changes": [
+        {
+          "item": "D5",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Net/Resolver.lean",
+            "LeanIn/Net/ResolverCache.lean",
+            "LeanIn/Net/Error.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Net.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Net/Tls.lean",
+            "LeanIn/Net/WebSocket.lean",
+            "LeanIn/Exe/TcpClaim.lean",
+            "LeanIn/Exe/TlsClient.lean",
+            "LeanIn/Exe/WsClient.lean",
+            "examples/ws-echo/WsEcho.lean",
+            "tests/resolve-telemetry-contract.md",
+            "tests/resolve-telemetry-contract.sh",
+            "tests/resolver-contract.sh",
+            "tests/happy-eyeballs-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Net/Resolver.lean",
+            "LeanIn/Net/ResolverCache.lean",
+            "LeanIn/Net/Error.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Time.lean",
+            "LeanIn/Net.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Net/Tls.lean",
+            "LeanIn/Net/WebSocket.lean",
+            "LeanIn/Exe/TcpClaim.lean",
+            "LeanIn/Exe/TlsClient.lean",
+            "LeanIn/Exe/WsClient.lean",
+            "examples/ws-echo/WsEcho.lean",
+            "tests/resolve-telemetry-contract.md",
+            "tests/resolve-telemetry-contract.sh",
+            "tests/resolver-contract.sh",
+            "tests/happy-eyeballs-contract.sh"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -662,6 +719,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Task/Basic.lean",
         "LeanIn/Runtime/Basic.lean",
         "LeanIn/Runtime/Multi.lean",
+        "LeanIn/Runtime/Time.lean",
         "LeanIn/Net.lean",
         "LeanIn/Exe/TcpClient.lean",
         "LeanIn/Net/Tls.lean",
