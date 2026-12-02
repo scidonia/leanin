@@ -262,6 +262,55 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 9,
+      "source": "#proposal",
+      "reason": "The ws-echo example has another exhaustive Net.Error renderer.",
+      "changes": [
+        {
+          "item": "D5",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Net/Resolver.lean",
+            "LeanIn/Net/ResolverCache.lean",
+            "LeanIn/Net/Error.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Net.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Net/Tls.lean",
+            "LeanIn/Net/WebSocket.lean",
+            "LeanIn/Exe/TcpClaim.lean",
+            "LeanIn/Exe/TlsClient.lean",
+            "LeanIn/Exe/WsClient.lean",
+            "tests/resolve-telemetry-contract.md",
+            "tests/resolve-telemetry-contract.sh",
+            "tests/resolver-contract.sh",
+            "tests/happy-eyeballs-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Net/Resolver.lean",
+            "LeanIn/Net/ResolverCache.lean",
+            "LeanIn/Net/Error.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Net.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Net/Tls.lean",
+            "LeanIn/Net/WebSocket.lean",
+            "LeanIn/Exe/TcpClaim.lean",
+            "LeanIn/Exe/TlsClient.lean",
+            "LeanIn/Exe/WsClient.lean",
+            "examples/ws-echo/WsEcho.lean",
+            "tests/resolve-telemetry-contract.md",
+            "tests/resolve-telemetry-contract.sh",
+            "tests/resolver-contract.sh",
+            "tests/happy-eyeballs-contract.sh"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -511,6 +560,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Exe/TcpClaim.lean",
         "LeanIn/Exe/TlsClient.lean",
         "LeanIn/Exe/WsClient.lean",
+        "examples/ws-echo/WsEcho.lean",
         "tests/resolve-telemetry-contract.md",
         "tests/resolve-telemetry-contract.sh",
         "tests/resolver-contract.sh",
