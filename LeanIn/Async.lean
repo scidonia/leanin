@@ -4,6 +4,7 @@ public meta import Lean
 public meta import Lean.Parser.Term
 public meta import LeanIn.Async.Attr
 public import LeanIn.Async.Op
+public import LeanIn.Task.Basic
 public import LeanIn.Runtime.Net
 public import LeanIn.Runtime.Io
 public import LeanIn.Runtime.VM
@@ -61,6 +62,46 @@ callback syntax exposes this continuation directly; `async def` hides it behind 
 structure Completion (α : Type) where
   done : α → IO Unit
   fail : IO.Error → IO Unit
+
+/-- **Suspend a compiled machine on a pending computation.** `push` is the executor's inject (the shared
+route): the computation starts under a fresh token and every continuation it leaves is delivered through that
+inject. `op` is any `Task.Async α`, including a `Task.EAsync ε α` (which is `Task.Async (Except ε α)`), and
+`resume` receives its result unchanged.
+
+The generated machine lowers `await (LeanIn.Async.awaitOp push op)` to
+`LeanIn.Async.awaitOp push op cont`. The resume value is `op`'s result type, which the compiler does not know
+from the effect, so a binding that lives into the next state is ascribed:
+
+```lean
+async def fetch (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (op : LeanIn.Task.EAsync IO.Error ByteArray) : ByteArray := do
+  let answer : Except IO.Error ByteArray := await (LeanIn.Async.awaitOp push op)
+  match answer with
+  | .ok bytes => return bytes
+  | .error e => throw e
+```
+
+Cancellation is the operation's own: the stop handle a transport operation takes is what a caller resolves.
+This form creates the computation's token, but nothing outside can reach it, and it does not cancel a
+computation that ignores its stop handle.
+
+The computation runs with an **empty ambient `Local`**. A machine body has no firing context of its own, so a
+request id, deadline or trace a caller installed on the computation that started the machine is not visible
+inside the operation. An operation that needs one takes it as a parameter, which is also how the transport
+operations take their stop handle. -/
+def awaitOp {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
+    (op : LeanIn.Task.Async α) (resume : α → IO Unit) : IO Unit := do
+  let cancel ← LeanIn.Task.Cancel.new
+  -- The machine body has no firing worker, so no route can be local: the inject is the one queue that accepts
+  -- a push from whatever thread delivers a continuation. `routeAt` answers the same function for the same
+  -- reason — nothing here reads a worker index.
+  let ctx : LeanIn.Task.Ctx :=
+    { cancel := cancel
+      resume := push
+      routeAt := fun _ => push
+      resumeShared := push
+      «local» := {} }
+  op.step (fun v _ => resume v) ctx
 
 open Lean Lean.Macro Lean.Parser.Term
 
@@ -275,6 +316,10 @@ private inductive Eff where
   | sendAll (conn : Term) (data : Term)
   | send (conn : Term) (data : Term)
   | close (conn : Term)
+  | opRead (ops : Term) (duration : Term) (maxBytes : Term)  -- `Async.Op.read ops d n` → `Op.ReadResult`
+  | opSend (ops : Term) (data : Term)                        -- `Async.Op.send ops d`
+  | opSendAll (ops : Term) (data : Term)                     -- `Async.Op.sendAll ops d`
+  | opClose (ops : Term)                                     -- `Async.Op.close ops`
   | unknown
 
 /-- Strip a `Term.paren` wrapper: `(e)` becomes `e`. -/
@@ -283,6 +328,12 @@ private meta partial def unparen (s : Syntax) : Syntax :=
 
 private meta def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
   match unparen e with
+  -- The runtime-neutral operations: the generic machine names these, and the interface it receives implements
+  -- them. Each is lowered to the same call with the generated continuation appended.
+  | `(LeanIn.Async.Op.read $ops $d $n) => pure (.opRead ⟨ops⟩ ⟨d⟩ ⟨n⟩)
+  | `(LeanIn.Async.Op.send $ops $d) => pure (.opSend ⟨ops⟩ ⟨d⟩)
+  | `(LeanIn.Async.Op.sendAll $ops $d) => pure (.opSendAll ⟨ops⟩ ⟨d⟩)
+  | `(LeanIn.Async.Op.close $ops) => pure (.opClose ⟨ops⟩)
   -- The one public awaiting form for a pending computation owned by another package. Its resume value is the
   -- computation's own result type, which the classifier does not read; a field it binds needs an ascription.
   | `(LeanIn.Async.awaitOp $push $op) => pure (.awaitOp ⟨push⟩ ⟨op⟩)
@@ -510,7 +561,8 @@ private meta def resultBind (eff : Eff) : Bind :=
   | .recv .. => .recvRes
   | .recvTimeout .. => .recvTimeoutRes
   | .stallRead .. => .recvTimeoutRes
-  | .sendAll .. | .send .. => .sendRes
+  | .opRead .. => .recvTimeoutRes
+  | .sendAll .. | .send .. | .opSendAll .. | .opSend .. => .sendRes
   | .runMachine .. | .runMachineResult .. | .awaitOp .. => .pureB
   | _ => .pureB
 
@@ -580,7 +632,6 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     let k ← annot bv
     `($fn $argTs* $k)
   | .runMachineResult fn args =>
-    dbg_trace "async: result machine call lowered"
     let bv := bnd.getD `v
     let argTs := args.toArray
     let k ← annot bv
@@ -640,6 +691,26 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
       `(LeanIn.Runtime.Io.sendRaw $conn $d $k)
     | none =>
       `(LeanIn.Runtime.Io.sendRaw $conn $d (fun _ => $cont))
+  -- The neutral operations submit through the interface, which the machine receives as a parameter. The
+  -- continuation is the generator's, exactly as for the concrete forms; the interface owns the delivery.
+  | .opRead ops d n =>
+    let bv := bnd.getD `v
+    let k ← annot bv
+    `(LeanIn.Async.Op.read $ops $d $n $k)
+  | .opSend ops data =>
+    match bnd with
+    | some bv =>
+      let k ← annot bv
+      `(LeanIn.Async.Op.send $ops $data $k)
+    | none =>
+      `(LeanIn.Async.Op.send $ops $data (fun _ => $cont))
+  | .opSendAll ops data =>
+    match bnd with
+    | some bv =>
+      let k ← annot bv
+      `(LeanIn.Async.Op.sendAll $ops $data $k)
+    | none =>
+      `(LeanIn.Async.Op.sendAll $ops $data (fun _ => $cont))
   | _ => Macro.throwError "async: unsupported effect"
 
 /-- Whether a path's last item is a terminal — `recurse`, `break`, `continue`, `halt`, or a close — so
@@ -655,7 +726,7 @@ private meta partial def endsTerminal (ctx : Ctx) (items : List Item) : MacroM B
   | some (.throw_ _) => pure true
   | some (.await _ _ e) => do
     let eff ← classify ctx e
-    pure (match eff with | .close _ => true | _ => false)
+    pure (match eff with | .close _ => true | .opClose _ => true | _ => false)
   -- A close may be followed by a pure tail, so the check looks past pure items for the terminal.
   | some (.pureStmt _) | some (.pureBind ..) => endsTerminal ctx items.dropLast
   | _ => pure false
@@ -750,6 +821,17 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
         `(LeanIn.Runtime.Io.closeRaw $conn >>= fun accepted =>
           if accepted then $tail
           else throw (IO.userError "async: the loop refused the connection's close submission"))
+    | .opClose ops => do
+      let tail ← closeTail ctx rest
+      match bnd, ty? with
+      | some bv, some t =>
+        `(LeanIn.Async.Op.close $ops (fun ($(mkIdent bv) : $t) => $tail))
+      | some bv, none =>
+        `(LeanIn.Async.Op.close $ops (fun $(mkIdent bv) => $tail))
+      | none, _ =>
+        `(LeanIn.Async.Op.close $ops (fun accepted =>
+          if accepted then $tail
+          else throw (IO.userError "async: the loop refused the connection's close submission")))
     | .unknown => Macro.throwError "async: unsupported effect in await"
     | eff => do
       let scope' := scope ++ bnd.toList.map (fun n =>
@@ -969,5 +1051,19 @@ elab_rules : command
     LeanIn.Async.machineAttr.ext.addEntry env (declaredName env (ctx.ns ++ (n.getId ++ `run)))
 
 end LeanIn.Async
+
+namespace LeanIn.Async.Op
+
+def leanIn (c : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock) : Interface where
+  readFn := fun d n resume =>
+    if clock.swept then
+      LeanIn.Runtime.Io.recvStallRaw c d n resume
+    else
+      LeanIn.Runtime.Io.recvTimeoutRaw c clock.schedule d n resume
+  sendFn := fun bytes resume => LeanIn.Runtime.Io.sendRaw c bytes resume
+  sendAllFn := fun chunks resume => LeanIn.Runtime.Io.sendAllRaw c chunks resume
+  closeFn := fun resume => LeanIn.Runtime.Io.closeRaw c >>= fun accepted => resume accepted
+
+end LeanIn.Async.Op
 
 end

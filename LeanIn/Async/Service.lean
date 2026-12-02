@@ -1,7 +1,6 @@
 module
 
 public import LeanIn.Async
-public import LeanIn.Async.Op
 public import LeanIn.Task.Sync
 
 
