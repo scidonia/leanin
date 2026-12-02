@@ -82,6 +82,31 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "Issue #46 names the root LeanIn.lean doc, and the optional target may need the root imports.",
+      "changes": [
+        {
+          "item": "D18",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "lakefile.lean",
+            "LeanIn/Http.lean",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "lakefile.lean",
+            "LeanIn/Http.lean",
+            "LeanIn.lean",
+            "README.md",
+            "AGENTS.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -728,6 +753,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "ownedPaths": [
         "lakefile.lean",
         "LeanIn/Http.lean",
+        "LeanIn.lean",
         "README.md",
         "AGENTS.md"
       ],
