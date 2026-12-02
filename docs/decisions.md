@@ -70,15 +70,19 @@ inductive MaybeTask (α) | pure : α → MaybeTask α | ofTask : Task α → May
 pool**, so "put our scheduler under `Std.Async`" is not a smaller project — it is not a project at
 all. The task layer is ours by elimination.
 
-**But the leaf layer is reusable and orthogonal to scheduling**: timers, TCP/UDP/DNS, signals,
-processes, `Std.Http`, and the `Std.Sync` primitives are externs either way, and reusing them removes
-years of surface from our scope.
+**But the leaf layer is reusable and orthogonal to scheduling**: `Std.Http` and the `Std.Sync` primitives are
+externs either way, and reusing them removes years of surface from our scope. Sockets, DNS, timers and signals
+are not reused `Std.Async` leaves: `LeanIn.Runtime.Io` is our own libuv loop, the current client is
+`LeanIn.Net.Tcp`, and `interface.md` §4 records that split.
 
-**The seam.** `Task` is kept as the *external-event and waker substrate only*. An I/O or timer
-completion attaches a continuation that pushes back into our inject queue and notifies. That is
-Tokio's `wake()` → `inject.push` + `unpark` (`scheduler/current_thread/mod.rs:734`). Our task bodies
-are never `Task`s, so they never run on the stock pool. *This bridge is a design proposal, not a
-verified fact — it is the one item that must be spiked before it is relied on.*
+**The seam.** `Task` is kept as the *external-event and waker substrate only*. Sockets, DNS, timers and signals
+are not `Std.Async` leaves at all: `LeanIn.Runtime.Io` drives its own libuv loop, parks each operation on one of
+our `Join` cells, and resolves it through the runtime's inject; the current client is `LeanIn.Net.Tcp`. That
+resolution is Tokio's `wake()` → `inject.push` + `unpark`
+(`scheduler/current_thread/mod.rs:734`). `Runtime/Leaf.lean` keeps the bridge for a `Std.Async` computation or
+promise and for a stock `Task`: there a completion attaches a continuation that pushes back into our inject queue
+and notifies. Our task bodies are never `Task`s, so they never run on the stock pool. *This bridge is D3's design
+proposal, and it is built: `Runtime/Leaf.lean` is its whole extent.*
 
 **Free win.** `MonadAsync t m` and `MonadAwait t m` are typeclasses, so generic combinators
 (`race`, `concurrently`, `background`) can be written once and instantiated at `LeanIn.Task`.
@@ -553,7 +557,7 @@ argued, which is exactly where limit 2 above lives.
 
 **The register and the TCB are unchanged.** `serveBounded` adds no primitive and no citation: its mechanism is
 `Task.Sync.Semaphore` (one `Std.Mutex` critical section, A1) over `Listener.accept`/`Conn.recv`/`Conn.send`
-(W1's socket seam) and `Runtime.withTimeout` (W3's timer leaf, `Std.Async.sleep`). No atomics, no `IO.Promise`
+(`LeanIn.Runtime.Io`) and `Runtime.withTimeout` (the runtime's timer, `Io.liveSchedule`). No atomics, no `IO.Promise`
 reach, no new syscall, so D7's register is unchanged and `Blocking.lean`'s direct promise reach stays the only
 one; [`primitive-theory.md`](primitive-theory.md) §6 records the non-change, and `#print axioms` for the new
 theorems is clean.
@@ -817,9 +821,10 @@ outside a lock is D8's forbidden shape, and a model field would make the counter
 refinement would then have to relate; the projection makes them a *consequence* of the refinement instead.
 
 **The clock is injected and the harness drives time; the timer is not simulated away.** `Clock` is
-`{ now : IO Nat, sleep : Offset → Task.Async Unit }`, and `Clock.live hooks` is the composition that existed
-before it — `IO.monoNanosNow` for the reading and `awaitAsync hooks (Std.Async.sleep d)` for the wait — so the
-production path is the same code, reached through a record instead of directly. `HarnessClock` is a second
+`{ now : IO Nat, sleep : Offset → Task.Async Unit }`, and `Clock.live hooks` composes `IO.monoNanosNow` for the
+reading with a sleep parked on the runtime's own timing wheel (`Io.liveSchedule`); the seam's `Std.Async.sleep`
+was the original composition, and the wheel replaced it, so the production path is reached through a record
+instead of directly. `HarnessClock` is a second
 implementation of the same interface, not a mock: virtual `now`, a sorted timer list under its own mutex, and
 `advance : IO Bool` that sets `now` to the earliest deadline and runs that timer's fire outside the lock;
 `sleep d` schedules at `now + d` and registers nothing with libuv, so no live clock is read on a harness run.
@@ -833,11 +838,12 @@ model. **Rejected: a `sleep` that consults a flag** — it would put a branch an
 timer path for a test-only mode. The harness clock does not close W3's stated limit: a `withTimeout` that wins
 still leaves its timer pending, unchanged.
 
-**The signal path is W1's seam seen from the signal side.** `awaitSignal (hooks) (signum) (repeating)` wraps
-`Std.Async.Signal.Waiter`: the watcher is the leaf's own (`uv_signal_start`, `runtime/uv/signal.cpp`), whose handler
-resolves the promise on the libuv loop thread, and what the seam adds is that the continuation only *enqueues* —
-`ctx.resume (Item.ofAction (k v))` — so the handler's step runs on the carrier, which SC17 reads as tids
-(`handlerCarrier`). The boundary is the process: the fixture sends `kill -TERM` to the pid the executable publishes
+**The signal path is the shim's own, seen from the signal side.** `awaitSignal (hooks) (signum) (repeating)`
+watches through `Io.signalWatch`: a `uv_signal_t` on our loop (`uv_signal_start`, `c/netuv.c`), whose callback
+records a shim event the loop thread dispatches and which resolves the awaited cell, exactly as a socket
+completion resolves its parked operation. (D18 first built this on `Std.Async.Signal.Waiter`.) The continuation
+only *enqueues*, so the handler's step runs on the carrier, which SC17 reads as tids (`handlerCarrier`). The
+boundary is the process: the fixture sends `kill -TERM` to the pid the executable publishes
 in its ready marker, which is the one externally-delivered event in SC17 and the thing a fake cannot produce. The
 observation is a log relation (`accept:1 < stop-observed < body-echoed < drain-returned`, `stop-observed <
 offer:2`) with the affirmative control `acceptedAtStop = 1` alongside `acceptedFinal = 1` and `offered = 2`.
@@ -850,10 +856,10 @@ remain absent, and D18 records the trigger as met with the item open. W12's trig
 is argued from a drain deadline") therefore stands for the *policy*, not for the instrument.
 
 **The register and the TCB are unchanged.** New code reaches `Std.Mutex` (A1), `Std.Condvar` (A4/A5) and
-`IO.monoNanosNow` (A7) — all on D7's list — plus the leaf layer's `Std.Async.Signal` externs
-(`lean_uv_signal_mk`/`_next`/`_stop`, `Std/Internal/UV/Signal.lean` → `runtime/uv/signal.cpp`), which is exactly
-the wholesale leaf reuse D3 names ("timers, TCP/UDP/DNS, signals, processes") and which the sockets and timers
-already rely on; the one new import edge into `Std.Async` is `Std.Async.Signal` in `Leaf.lean`.
+`IO.monoNanosNow` (A7) — all on D7's list — plus the signal watcher's shim extern (`uv_signal_start`, reached
+through `Io.signalWatch`), the same `c/netuv.c` seam the runtime's sockets, DNS and timers use. `Std.Async.Signal`
+is imported in `Leaf.lean` for its signum enumeration, and no socket, DNS, timer or signal path goes through
+`Std.Async`.
 `IO.asTask … Task.Priority.dedicated` (A6) is called by the test mode, not by library code, and A6 is already
 controlled by `controlDedicated`. No `IO.Promise` construction is added in the library (the test executable
 constructs promises in every mode, as it always has). `#print axioms` is unchanged
