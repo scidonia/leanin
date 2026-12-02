@@ -22,6 +22,14 @@ both in place for the next call. The caller's admission bit makes a second concu
 rather than a second reader. The failures this layer adds to the transport's channel are its own: a protocol
 refusal, a message past the bound, and the concurrent-read refusal.
 
+**The ping answer.** A ping starts one pong writer and retains its payload and handle; the writer publishes its
+completion or failure into a one-result readiness slot. The read's stop or deadline races a waiter on that slot,
+never the writer, so the send is never cancelled. A lost race leaves the read lease suspended with its admission
+still held: exactly one later `recv?` claims it and resumes the same send before reading another frame, then
+reports the ping. Because the suspended lease keeps the reader bit set, unchanged `close` takes its active-reader
+branch and does not write a competing close frame. `readSize` optionally caps the internal transport chunks (the
+upgrade and frame reads), while callers still receive complete messages.
+
 The layer takes ownership of the connected value `connectOver` is handed: a failed upgrade or a failed protocol
 step closes it.
 -/
@@ -73,6 +81,17 @@ inductive CloseOutcome where
   /-- The bound elapsed, the transport ended, or a read owned the connection; the transport was still closed. -/
   | bounded
 
+/-- **The one pong write a suspended read retains.** The payload and the writer handle are kept so the same send
+is resumed exactly once; the writer publishes its result into the one-result, non-consuming readiness slot, and
+no waiter race ever cancels the writer itself. -/
+private structure PendingPong where
+  /-- The ping payload this pong must answer, kept so the resumed read can report the ping it consumed. -/
+  payload : ByteArray
+  /-- The one-result readiness slot the writer publishes its completion or failure into. -/
+  slot : ReadSlot
+  /-- The writer's handle. Retained only: the stop/deadline race waits on the slot, never on this cell. -/
+  writer : Task.Task (Except Error Unit)
+
 structure State where
   /-- Bytes read from the transport that are not yet one complete frame. -/
   pending : ByteArray := ByteArray.empty
@@ -86,6 +105,12 @@ structure State where
   fragmented : Option Frame.Opcode := none
   /-- The fragments collected so far. -/
   fragments : ByteArray := ByteArray.empty
+  /-- The read lease is held by a reader that lost its wait to a stop or deadline while a pong write was
+  pending. `reading` stays true, so the unchanged `close` sees an active reader and never sends a competing
+  close frame. Exactly one later `recv?` claims this suspended lease. -/
+  private suspended : Bool := false
+  /-- The pong write retained while suspended, if one is pending. -/
+  private pendingPong : Option PendingPong := none
 
 /-- **A WebSocket client over one connected transport value.** The transport, the connected value, and the
 runtime seams the cancelable read needs are kept together; the message state is private. -/
@@ -97,6 +122,9 @@ structure Client (α : Type) where
   private clock : Runtime.Clock
   private state : Std.Mutex State
   private maxMessage : Nat
+  /-- The internal transport-chunk maximum, or `none` for the carrier's own read size. It caps handshake and
+  frame chunks only; the caller still receives complete messages. -/
+  private readSize : Option UInt64 := none
 
 private def liftIO {α : Type} (act : IO α) : Async α :=
   Task.EAsync.ofAsync (Task.Async.ofIO act)
@@ -113,6 +141,11 @@ private def catchE {α : Type} (a : Async α) (h : Error → Async α) : Async �
 /-- Run an action and keep its failure as a value, so a teardown can run before it is reported. -/
 private def capture {α : Type} (a : Async α) : Async (Except Error α) :=
   catchE (do let v ← a; pure (.ok v)) (fun e => pure (.error e))
+
+/-- The same for a carrier-channel computation, used by the pong readiness wait. -/
+private def captureNet {α : Type} (a : Task.EAsync LeanIn.Net.Error α) :
+    Async (Except LeanIn.Net.Error α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
 private def readState (c : Client α) : IO State := c.state.atomically do return (← get)
 
@@ -147,19 +180,47 @@ private def setPeerClosed (c : Client α) (peer : Bool) : IO Unit :=
   c.state.atomically do set { (← get) with peerClosed := peer }
 
 /-- Take the one receive admission. A closed client refuses with the transport's `.closed`; a second concurrent
-receive refuses with `.busy`. -/
-private def acquireRead (c : Client α) : IO (Except Error Unit) :=
+receive refuses with `.busy`. A lease left suspended by a stop or deadline while a pong write is pending is
+claimed atomically by exactly one later receive, which returns `true` to say it must resume that send first. -/
+private def acquireRead (c : Client α) : IO (Except Error Bool) :=
   c.state.atomically do
     let s ← get
     if s.closed then return .error (.transport .closed)
-    if s.reading then return .error .busy
+    if s.reading then
+      if s.suspended && s.pendingPong.isSome then
+        set ({ s with suspended := false } : State)
+        return .ok true
+      else return .error .busy
     set ({ s with reading := true } : State)
-    return .ok ()
+    return .ok false
 
 private def releaseRead (c : Client α) : IO Unit :=
   c.state.atomically do
     let s ← get
     set ({ s with reading := false } : State)
+
+/-- Retain the one pending pong while the read that started it still holds the lease. The lease is not suspended
+yet: a concurrent `recv?` is `.busy` until this read actually loses to a stop or deadline. -/
+private def retainPending (c : Client α) (pending : PendingPong) : IO Unit :=
+  c.state.atomically do
+    let s ← get
+    set ({ s with pendingPong := some pending } : State)
+
+/-- Suspend the read lease after a stop or deadline won the pong wait. `reading` stays set, so the unchanged
+`close` takes its active-reader branch and exactly one later `recv?` can claim the suspension. -/
+private def markSuspended (c : Client α) : IO Unit :=
+  c.state.atomically do
+    let s ← get
+    set ({ s with suspended := true } : State)
+
+/-- Drop the retained pong once its result has been observed. -/
+private def clearPending (c : Client α) : IO Unit :=
+  c.state.atomically do
+    let s ← get
+    set ({ s with suspended := false, pendingPong := none } : State)
+
+private def pendingOf (c : Client α) : IO (Option PendingPong) :=
+  c.state.atomically do return (← get).pendingPong
 
 /-- A handle that never becomes ready, for a read with no caller stop. -/
 private def neverStop : IO (Task.Task Unit) := do
@@ -208,19 +269,28 @@ The upgrade reads through the same transport `recv?`, with a stop handle that is
 read in bounded chunks and nothing after the head is discarded. -/
 
 private def readChunk (transport : Transport β) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
-    (conn : β) (stop : Task.Task Unit) : Async ByteArray := do
-  let r ← mapError (Transport.recv? transport hooks clock conn stop none)
+    (conn : β) (stop : Task.Task Unit) (readSize : Option UInt64) : Async ByteArray := do
+  let r ← match readSize with
+    | none => mapError (Transport.recv? transport hooks clock conn stop none)
+    | some size =>
+        match Transport.recvSized? transport with
+        | none =>
+            throw (.transport (.io
+              "WebSocket: the transport does not support the configured read size"))
+        | some read => mapError (read hooks clock conn size stop none)
   match r with
   | none => throw (.protocol "the upgrade read was stopped")
   | some none => throw (.protocol "EOF during the upgrade")
   | some (some bytes) => return bytes
 
-/-- The upgrade head's byte bound. The read's fuel bounds the number of chunks; this bounds their total, so a
-peer that never terminates its response head cannot grow the buffer past a fixed size. -/
+/-- The upgrade head's byte bound. It bounds the total bytes buffered and is also the read's fuel, so a peer that
+never terminates its response head cannot grow the buffer past a fixed size (and a small configured read size
+cannot exhaust the budget before that byte bound does). -/
 private def maxHeadBytes : Nat := 65536
 
 private partial def readHead (transport : Transport β) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
-    (conn : β) (stop : Task.Task Unit) (buf : ByteArray) (fuel : Nat) : Async (String × ByteArray) := do
+    (conn : β) (stop : Task.Task Unit) (readSize : Option UInt64) (buf : ByteArray) (fuel : Nat) :
+    Async (String × ByteArray) := do
   if fuel == 0 then throw (.protocol "the upgrade head is too large")
   match Handshake.headEnd buf with
   | some stopAt =>
@@ -231,16 +301,18 @@ private partial def readHead (transport : Transport β) (hooks : Runtime.Hooks) 
     return (head, buf.extract stopAt buf.size)
   | none =>
     if buf.size > maxHeadBytes then throw (.protocol "the upgrade head is too large")
-    let bytes ← readChunk transport hooks clock conn stop
-    readHead transport hooks clock conn stop (append buf bytes) (fuel - 1)
+    let bytes ← readChunk transport hooks clock conn stop readSize
+    readHead transport hooks clock conn stop readSize (append buf bytes) (fuel - 1)
 
 private def handshake (transport : Transport β) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
-    (conn : β) (authority target : String) : Async ByteArray := do
+    (conn : β) (authority target : String) (readSize : Option UInt64) : Async ByteArray := do
   let nonce ← liftIO (IO.getRandomBytes 16)
   let key := Crypto.base64 nonce
   let _ ← mapError (Transport.sendAll transport conn #[(Handshake.request authority target key).toUTF8])
   let stop ← liftIO neverStop
-  let (head, rest) ← readHead transport hooks clock conn stop ByteArray.empty 8
+  -- The byte bound, not the chunk count, bounds the head: a small configured read size turns the same head into
+  -- many chunks, and `maxHeadBytes` already refuses a peer that never terminates it.
+  let (head, rest) ← readHead transport hooks clock conn stop readSize ByteArray.empty maxHeadBytes
   match Handshake.validate key head with
   | .ok _ => return rest
   | .error e => throw (.protocol e)
@@ -252,26 +324,33 @@ reassembled message. The client takes ownership of `conn`: a failed upgrade clos
 For `ws://` the caller passes a TCP transport and connection; for `wss://` the TLS stream's transport and stream.
 No TLS or socket code is reached from this module. -/
 def connectOver (transport : Transport α) (hooks : Runtime.Hooks) (clock : Runtime.Clock) (conn : α)
-    (authority target : String) (maxMessage : Nat := 8 * 1024 * 1024) : Async (Client α) := do
+    (authority target : String) (maxMessage : Nat := 8 * 1024 * 1024)
+    (readSize : Option UInt64 := none) : Async (Client α) := do
   match Handshake.validateTarget authority target with
   | .error e =>
     catchE (mapError (Transport.close transport conn)) (fun _ => pure ())
     throw (.protocol e)
   | .ok () => pure ()
-  let rest ← catchE (handshake transport hooks clock conn authority target)
+  let rest ← catchE (handshake transport hooks clock conn authority target readSize)
     (fun e => do
       catchE (mapError (Transport.close transport conn)) (fun _ => pure ())
       throw e)
   let state ← liftIO (Std.Mutex.new ({ pending := rest } : State))
-  return ⟨transport, conn, hooks, clock, state, maxMessage⟩
+  return ⟨transport, conn, hooks, clock, state, maxMessage, readSize⟩
 
 /-! ## Frames and messages -/
 
-/-- One step of a read: the caller's stop, end of stream, or an event. -/
+/-- **One step of a read**: the caller's stop, end of stream, an event, or a pong write the read left pending
+when its stop or deadline won. -/
 private inductive Step where
   | stopped
   | eof
   | message (message : Message)
+  /-- A stop won the pong wait; the read lease is suspended and the pong retained. -/
+  | pongStopped
+  /-- The read's deadline expired while the pong write was pending; the lease is suspended and the pong
+  retained. -/
+  | pongExpired
 
 /-- **The milliseconds still owed to this read**, measured from the read's start, so a peer that delivers one
 message in many chunks cannot extend the caller's bound past the deadline it chose. `none` means the read has no
@@ -285,6 +364,20 @@ private def remainingMs (c : Client α) (deadline : Option Std.Time.Millisecond.
       return some (offset.toInt - Int.ofNat elapsedMs)
   | _, _ => return none
 
+/-- One transport read on the configured path: the carrier's unsized cancelable read when no size is configured,
+and its sized capability otherwise. A transport without the capability is refused explicitly rather than read
+unsized, because silently ignoring the caller's size is the failure this option exists to avoid. -/
+private def transportRead (c : Client α) (stop : Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) : Async (Option (Option ByteArray)) :=
+  match c.readSize with
+  | none => mapError (Transport.recv? c.transport c.hooks c.clock c.conn stop deadline)
+  | some size =>
+      match Transport.recvSized? c.transport with
+      | none =>
+          throw (.transport (.io
+            "WebSocket: the transport does not support the configured read size"))
+      | some read => mapError (read c.hooks c.clock c.conn size stop deadline)
+
 /-- **One transport read with the deadline still owed to the whole read.** An exhausted budget reports
 `.transport .deadline` without reading again, so a peer that delivered chunks just under the bound cannot keep a
 message read alive indefinitely. -/
@@ -295,9 +388,57 @@ private def nextChunk (c : Client α) (stop : Task.Task Unit)
   | some ms =>
     if ms ≤ 0 then throw (.transport .deadline)
     else
-      mapError (Transport.recv? c.transport c.hooks c.clock c.conn stop
-        (some (Std.Time.Millisecond.Offset.ofInt ms)))
-  | none => mapError (Transport.recv? c.transport c.hooks c.clock c.conn stop none)
+      transportRead c stop (some (Std.Time.Millisecond.Offset.ofInt ms))
+  | none => transportRead c stop none
+
+/-- How a retained pong's wait ended. -/
+private inductive PongWait where
+  /-- The writer completed; the ping may now be delivered. -/
+  | done
+  /-- The caller's stop won; the lease stays suspended with the same payload and writer. -/
+  | stopped
+  /-- The caller's deadline expired; likewise retained. -/
+  | expired
+  /-- The writer failed; the failure is terminal for the read. -/
+  | failed (cause : Error)
+
+/-- Write the pong for one retained ping, then publish the result into the retained one-result readiness slot.
+The writer is a spawned child: a stop or deadline winner cancels only the wait, never this send. -/
+private def pongWriter (c : Client α) (slot : ReadSlot) (payload : ByteArray) : Async Unit := do
+  let sent ← capture (sendFrame c { fin := true, opcode := .pong, payload })
+  let outcome : Except LeanIn.Net.Error (Option ByteArray) :=
+    match sent with
+    | .ok () => .ok none
+    | .error e =>
+        .error (match e with
+          | .transport cause => cause
+          | other => .io (other.describe))
+  let _ ← captureNet (ReadSlot.publish slot outcome)
+  match sent with
+  | .ok () => pure ()
+  | .error e => throw e
+
+/-- Wait for the retained pong's result through its readiness slot, raced against the caller's stop and
+deadline. The writer's handle is not in this race and is never cancelled by it. -/
+private def awaitPong (c : Client α) (pending : PendingPong) (stop : Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) : Async PongWait := do
+  match ← captureNet (ReadSlot.recv? pending.slot c.hooks c.clock stop deadline) with
+  | .ok none => return .stopped
+  | .ok (some none) => return .done
+  | .ok (some (some _)) => return .done
+  | .error .deadline => return .expired
+  | .error e => return .failed (.transport e)
+
+/-- The deadline still owed to the whole read when the pong wait begins. Outer `none` means the read has no
+deadline; `some none` means it is already exhausted; `some (some d)` is the remaining bound to hand the slot
+wait, so a ping delivered late in a message read cannot extend the caller's deadline. -/
+private def pongDeadline (c : Client α) (deadline : Option Std.Time.Millisecond.Offset) (begun : Option Nat) :
+    Async (Option (Option Std.Time.Millisecond.Offset)) := do
+  match ← remainingMs c deadline begun with
+  | some ms =>
+      if ms ≤ 0 then return some none
+      else return some (some (Std.Time.Millisecond.Offset.ofInt ms))
+  | none => return none
 
 mutual
   /-- Read one frame's worth of input, appending to `pending` until a frame decodes. The announced length is
@@ -339,8 +480,34 @@ mutual
       (frame : Frame.Frame) : Async Step := do
     match frame.opcode with
     | .ping =>
-      sendFrame c { fin := true, opcode := .pong, payload := frame.payload }
-      return .message (.ping frame.payload)
+      let payload := frame.payload
+      let slot ← liftIO (ReadSlot.new : IO ReadSlot)
+      let writer ← Task.MonadAsync.spawn (pongWriter c slot payload)
+      let pending : PendingPong := ⟨payload, slot, writer⟩
+      liftIO (retainPending c pending)
+      match ← pongDeadline c deadline begun with
+      | some none =>
+          liftIO (markSuspended c)
+          return .pongExpired
+      | lim =>
+          let wait := match lim with
+            | some (some d) => some d
+            | _ => none
+          match ← awaitPong c pending stop wait with
+          | .done =>
+              liftIO (clearPending c)
+              return .message (.ping payload)
+          | .stopped =>
+              liftIO (markSuspended c)
+              return .pongStopped
+          | .expired =>
+              liftIO (markSuspended c)
+              return .pongExpired
+          | .failed cause =>
+              liftIO (clearPending c)
+              liftIO (markFailed c)
+              catchE (mapError (Transport.close c.transport c.conn)) (fun _ => pure ())
+              throw cause
     | .pong => return .message (.pong frame.payload)
     | .close =>
       let (code, reason) ← match closeInfo frame.payload with
@@ -396,12 +563,18 @@ mutual
           pump c stop deadline begun
 end
 
+/-- How one receive ended internally: an ordinary result, or a lease left suspended for a later resume. -/
+private inductive ReadEnd where
+  | value (r : Option (Option Message))
+  | suspended (stopped : Bool)
+
 /-- **Receive one message or control event, cancelably.** Outer `none` is the caller's stop; `some none` is end
 of stream; `some (some message)` is an event. A deadline reports `.transport .deadline`, a closed client
-`.transport .closed`, and a second concurrent receive `.busy`. A stop or deadline that wins consumes nothing: the
-transport keeps the unread outcome and this layer keeps every byte it had already taken. The deadline bounds the
-whole message read, measured from the call, so a peer that delivers one message in several chunks cannot extend
-it. -/
+`.transport .closed`, and a second concurrent receive `.busy`. A stop or deadline that wins while a pong write is
+pending consumes nothing: the transport keeps the unread outcome, this layer keeps every byte it had already
+taken, the read lease is left suspended, and the same pong payload and writer are retained. Exactly one later
+receive claims that lease and resumes the same send before reading another frame; the resumed receive then
+reports the ping whose pong it completed. -/
 def recv? (c : Client α) (stop : Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) : Async (Option (Option Message)) := do
   let begun ← match deadline with
@@ -411,18 +584,66 @@ def recv? (c : Client α) (stop : Task.Task Unit)
         pure (some now)
   match ← liftIO (acquireRead c) with
   | .error e => throw e
-  | .ok () =>
-    catchE
-      (do
+  | .ok resumed =>
+    let body : Async ReadEnd := do
+      if resumed then
+        match ← liftIO (pendingOf c) with
+        | none => return .value (some none)
+        | some pending =>
+          match ← pongDeadline c deadline begun with
+          | some none =>
+              liftIO (markSuspended c)
+              return .suspended false
+          | lim =>
+            let wait := match lim with
+              | some (some d) => some d
+              | _ => none
+            match ← awaitPong c pending stop wait with
+            | .done =>
+                liftIO (clearPending c)
+                return .value (some (some (.ping pending.payload)))
+            | .stopped =>
+                liftIO (markSuspended c)
+                return .suspended true
+            | .expired =>
+                liftIO (markSuspended c)
+                return .suspended false
+            | .failed cause =>
+                liftIO (clearPending c)
+                liftIO (markFailed c)
+                catchE (mapError (Transport.close c.transport c.conn)) (fun _ => pure ())
+                throw cause
+      else
         let step ← pump c stop deadline begun
-        liftIO (releaseRead c)
         match step with
-        | .stopped => return none
-        | .eof => return (some none)
-        | .message m => return (some (some m)))
-      (fun e => do
+        | .stopped => return .value none
+        | .eof => return .value (some none)
+        | .message m => return .value (some (some m))
+        | .pongStopped => return .suspended true
+        | .pongExpired => return .suspended false
+    match ← capture body with
+    | .ok (.value r) =>
         liftIO (releaseRead c)
-        throw e)
+        return r
+    | .ok (.suspended stopped) =>
+        if stopped then return none
+        else throw (.transport .deadline)
+    | .error e =>
+        liftIO (releaseRead c)
+        throw e
+
+/-- Diagnostic: `1` while exactly one pong write is retained by a suspended read, `0` otherwise. It is not
+carrier surface. -/
+def pendingPongCount (c : Client α) : IO Nat :=
+  c.state.atomically do return if (← get).pendingPong.isSome then 1 else 0
+
+/-- Diagnostic: the readiness registrations retained on the pending pong's readiness slot, if one is pending. It
+is not carrier surface; the runtime contract uses it to observe the bounded canceled-waiter sweep. -/
+def pendingPongReadyCount (c : Client α) : IO (Option Nat) := do
+  let pending ← pendingOf c
+  match pending with
+  | some p => return some (← ReadSlot.readyCount p.slot)
+  | none => return none
 
 /-- Receive one message or control event without a stop or deadline. `none` is end of stream. -/
 def recv (c : Client α) : Async (Option Message) := do

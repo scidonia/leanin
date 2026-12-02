@@ -4,16 +4,17 @@ public import LeanIn.Net.Error
 public import LeanIn.Net.Transport
 public import LeanIn.Net.Tcp
 public meta import LeanIn.Net.Error
+public meta import LeanIn.Net.Transport
 
 public section
 /-!
 # The transport surface, checked by compilation
 
-These definitions are compile-time witnesses for the surface the network carriers build on: the four-operation
-`Transport` record, the one-slot `ReadSlot` behind `recv?`, the shared error and TLS shapes, and
-`Tcp.Client.claim`. Nothing here runs: each definition either names a value at the exact type the surface
-declares, or builds a computation value without stepping it, so no socket, clock, or other external system is
-reached.
+These definitions are compile-time witnesses for the surface the network carriers build on: the `Transport`
+record (four operations plus the optional sized read), the one-slot `ReadSlot` behind `recv?`, the shared error
+and TLS shapes, and `Tcp.Client.claim`. Nothing here runs: each definition either names a value at the exact type
+the surface declares, or builds a computation value without stepping it, so no socket, clock, or other external
+system is reached.
 
 Changing an operation's parameter or result type, a constructor's arity, or a record field breaks this module's
 compilation. That is the contract form `docs/nats-transport-plan.md` §6 records for a surface no runtime consumer
@@ -47,6 +48,23 @@ def recv?At (t : Transport Unit) : Runtime.Hooks → Runtime.Clock → Unit →
     Task.Task Unit → Option Std.Time.Millisecond.Offset →
     Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) :=
   Transport.recv? t
+
+/-- The optional size-aware read at its declared type: `none` is a carrier that cannot honor an explicit size, so
+a caller must refuse rather than silently reading unsized. -/
+def recvSizedAt (t : Transport Unit) :
+    Option (Runtime.Hooks → Runtime.Clock → Unit → UInt64 →
+      Task.Task Unit → Option Std.Time.Millisecond.Offset →
+      Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))) :=
+  Transport.recvSized? t
+
+/-- The normalized maximum a sized read applies to a carrier. -/
+def normalizeAt (size : UInt64) : UInt64 := LeanIn.Net.normalizeReadSize size
+
+#guard LeanIn.Net.normalizeReadSize 0 == 65536
+#guard LeanIn.Net.normalizeReadSize 1 == 1
+#guard LeanIn.Net.normalizeReadSize 2 == 2
+#guard LeanIn.Net.normalizeReadSize 65536 == 65536
+#guard LeanIn.Net.normalizeReadSize 65537 == 65536
 
 def closeAt (t : Transport Unit) : Unit → Task.EAsync LeanIn.Net.Error Unit :=
   Transport.close t

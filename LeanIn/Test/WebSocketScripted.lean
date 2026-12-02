@@ -51,6 +51,10 @@ structure Fake where
   frames : List ByteArray := []
   /-- Chunks still to deliver. -/
   inbox : List ByteArray := []
+  /-- Whether the next write after the upgrade request parks until `writeGate` is resolved. -/
+  holdNextWrite : Bool := false
+  /-- The cell a gated write parks on; the scenario resolves it to let the retained pong proceed. -/
+  writeGate : Option (Task.Join Unit) := none
   /-- Every byte the client wrote. -/
   received : ByteArray := ByteArray.empty
   /-- Client bytes not yet a complete frame. -/
@@ -210,6 +214,17 @@ private def deliver (s : Script) (stop : Task.Task Unit)
         else if st.closed then return .error .closed
         else return .ok none
 
+/-- Record one write, with the transport's own refusal rules: a closed transport and a scripted post-upgrade
+failure are errors, and a pong gate does not bypass them once it is released. -/
+private def writeChunks (s : Script) (chunks : Array ByteArray) : IO (Except LeanIn.Net.Error Unit) := do
+  let st ← s.atomically do return (← get)
+  if st.closed then return .error .closed
+  else if st.failWritesAfterUpgrade && st.requestSeen then
+    return .error (.io "scripted write failure")
+  else
+    record s chunks
+    return .ok ()
+
 /-- The scripted transport. -/
 def scriptTransport : Transport Script where
   recv := fun s _ => ioE (s.atomically do
@@ -217,13 +232,20 @@ def scriptTransport : Transport Script where
     match st.inbox with
     | chunk :: rest => set { st with inbox := rest }; return (some chunk)
     | [] => return none)
-  sendAll := fun s chunks => Task.Async.ofIO do
-    let st ← s.atomically do return (← get)
-    if st.failWritesAfterUpgrade && st.requestSeen then
-      return .error (.io "scripted write failure")
-    else
-      record s chunks
-      return .ok ()
+  sendAll := fun s chunks => do
+    let gate ← ioE (s.atomically do
+      let st ← get
+      if st.requestSeen && st.holdNextWrite then
+        set { st with holdNextWrite := false }
+        return st.writeGate
+      else return none)
+    match gate with
+    | some cell =>
+        let token ← ioE (Task.Cancel.new : IO Task.Cancel)
+        let _ ← Task.EAsync.ofAsync
+          (Task.Async.await (show Task.Task Unit from ⟨cell, token⟩))
+        Task.Async.ofIO (writeChunks s chunks)
+    | none => Task.Async.ofIO (writeChunks s chunks)
   recv? := fun _ _ s stop deadline => Task.Async.ofIO (deliver s stop deadline)
   close := fun s => ioE (s.atomically do set { (← get) with closed := true })
 

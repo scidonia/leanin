@@ -3,6 +3,7 @@
 #
 #   nix develop -c bash tests/tls-client-contract.sh S1
 #   nix develop -c bash tests/tls-client-contract.sh S1 S2 S3 S4 S5 S6 S7 S8 S9
+#   nix develop -c bash tests/tls-client-contract.sh --read-size
 #
 # Manual by policy (the socket fixtures in .github/workflows/ci.yml stay out of CI). The fixtures are local
 # loopback only, and each run generates its own CA and certificate. A watchdog bounds a hang; it does not
@@ -370,6 +371,20 @@ s11() {
   note "S11|ok|$target|$control"
 }
 
+s_read_size() {
+  local port
+  tls_start_peer cleanclose "$tmp/readsize.port" "$tmp/readsize.res"
+  wait_port "$tmp/readsize.port" || setup_error "the cleanclose fixture did not report its port"
+  port="$(head -n 1 "$tmp/readsize.port")"
+  run_client readsize "$CA" "$port"
+  stop_peer
+  [ "$rc" -eq 0 ] || { note "--read-size exit=$rc out=[$out]"; cat "$tmp/client.err" >&2; return 1; }
+  need_line --read-size "$out" \
+    'tlsClient|readsize|payload=pong|chunks=2|maxChunk=2|bound=true|eof=true' || return 1
+  need_result "$tmp/readsize.res" 1 'cleanclose|notify=sent' --read-size || return 1
+  note "--read-size|ok|$out"
+}
+
 s12() {
   local port dir empty target targetrc control controlrc
   dir="$tmp/certs/cadir"
@@ -395,6 +410,7 @@ s12() {
 
 for id in "$@"; do
   case "$id" in
+    --read-size) s_read_size || failures=$((failures + 1)) ;;
     S1) s1 || failures=$((failures + 1)) ;;
     S2) s2 || failures=$((failures + 1)) ;;
     S3) s3 || failures=$((failures + 1)) ;;
@@ -407,11 +423,11 @@ for id in "$@"; do
     S10) s10 || failures=$((failures + 1)) ;;
     S11) s11 || failures=$((failures + 1)) ;;
     S12) s12 || failures=$((failures + 1)) ;;
-    *) setup_error "unknown scenario: $id" "expected S1..S12" ;;
+    *) setup_error "unknown scenario: $id" "expected S1..S12 or --read-size" ;;
   esac
 done
 
 if [ "$#" -eq 0 ]; then
-  setup_error "no scenario named" "expected S1, S2, S3, S4, S5, S6, S7, S8 or S9"
+  setup_error "no scenario named" "expected S1..S12 or --read-size"
 fi
 exit "$failures"
