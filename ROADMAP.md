@@ -187,6 +187,39 @@ library build; a build alone is compilation evidence, not runtime evidence.
           ]
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#proposal",
+      "reason": "The new .cancelled Net.Error constructor requires the exhaustive consumer in the TCP client executable.",
+      "changes": [
+        {
+          "item": "D5",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Net/Resolver.lean",
+            "LeanIn/Net/ResolverCache.lean",
+            "LeanIn/Net/Error.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Net.lean",
+            "tests/resolve-telemetry-contract.md",
+            "tests/resolve-telemetry-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Net/Resolver.lean",
+            "LeanIn/Net/ResolverCache.lean",
+            "LeanIn/Net/Error.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Net.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "tests/resolve-telemetry-contract.md",
+            "tests/resolve-telemetry-contract.sh"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -430,6 +463,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Net/Error.lean",
         "LeanIn/Runtime/Leaf.lean",
         "LeanIn/Net.lean",
+        "LeanIn/Exe/TcpClient.lean",
         "tests/resolve-telemetry-contract.md",
         "tests/resolve-telemetry-contract.sh"
       ],
