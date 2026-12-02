@@ -544,13 +544,17 @@ check_doc1() {
     { note "DOC1|fail|npUvResolve is not the np_uv_resolve extern"; bad=1; }
 
   resolve_block="$(awk '/^LEAN_EXPORT lean_object \*np_uv_resolve\(/{f=1} f{print} f && /^}$/{exit}' c/netuv.c)"
-  contains "$resolve_block" "g_sub[g_sub_n].kind = SUB_RESOLVE" ||
-    { note "DOC1|fail|c/netuv.c np_uv_resolve does not enqueue a SUB_RESOLVE submission"; bad=1; }
+  contains "$resolve_block" "np_uv_ctx_resolve(0, host, token)" ||
+    { note "DOC1|fail|c/netuv.c np_uv_resolve does not delegate to the default loop context"; bad=1; }
+
+  ctx_resolve_block="$(awk '/^LEAN_EXPORT lean_object \*np_uv_ctx_resolve\(/{f=1} f{print} f && /^}$/{exit}' c/netuv.c)"
+  contains "$ctx_resolve_block" "ctx->sub[ctx->sub_n].kind = SUB_RESOLVE" ||
+    { note "DOC1|fail|c/netuv.c the context resolver does not enqueue a SUB_RESOLVE submission"; bad=1; }
 
   # Only `apply_submit`'s `SUB_RESOLVE` branch, ending at that branch's own closing brace, so a call in a later
   # branch or elsewhere in the file cannot satisfy the check.
   resolve_branch="$(awk '
-    /^static void apply_submit\(submit_t \*s\) \{/ { in_fn = 1 }
+    /^static void apply_submit\(loop_ctx \*ctx, submit_t \*s\) \{/ { in_fn = 1 }
     in_fn && /^[[:space:]]*if \(s->kind == SUB_RESOLVE\) \{/ { in_branch = 1 }
     in_branch {
       n = length($0)
@@ -563,8 +567,8 @@ check_doc1() {
       if (depth == 0) exit
     }
   ' c/netuv.c)"
-  contains "$resolve_branch" "uv_getaddrinfo(g_loop" ||
-    { note "DOC1|fail|c/netuv.c apply_submit's SUB_RESOLVE branch does not call uv_getaddrinfo"; bad=1; }
+  contains "$resolve_branch" "uv_getaddrinfo(ctx->loop" ||
+    { note "DOC1|fail|c/netuv.c apply_submit's SUB_RESOLVE branch does not call uv_getaddrinfo on the context loop"; bad=1; }
 
   if [ "$bad" -ne 0 ]; then
     note "DOC1|fail|default resolver semantics and implementation backing"

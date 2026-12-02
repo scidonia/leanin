@@ -2294,6 +2294,154 @@ def controlTimeoutOverlap : IO Unit := do
   unless outcomeStr == "none" do
     throw (IO.userError s!"timeout overlap control: the deadline's first-wins outcome was not none ({record})")
 
+/- **Two loop contexts in one process.**
+
+`c/netuv.c` keeps every mutable loop object in a `loop_ctx`: the libuv loop and its handles, the connection
+slot table, the submission and event queues, the raw registry, the resolve state, the signal watcher and the
+timing-wheel timer. The legacy `np_uv_*` exports drive one default context, and the `np_uv_ctx_*` exports
+drive a context made by `np_uv_ctx_new`. This mode is the public boundary for that split: it creates two
+contexts, binds one loopback listener in each, queues one connect in each, and reads each context's own event
+queue.
+
+A connection id is a process-wide generation plus a slot, so the accepted ids in the two contexts must differ
+even though both start from an empty slot table. Both loops run before either event queue is read, so a queue
+shared across contexts would hold both contexts' records when the first queue is read, rather than looking
+empty because the other loop never ran; each queue must then contain exactly its own accept and its own
+connect token. The mode then frees the first context and makes a second connection through the second, which
+proves teardown released only the freed context's handles and state.
+
+Diagnostic: `lake exe controls --per-loop-context`. -/
+@[extern "np_uv_ctx_new"] opaque npUvCtxNew : IO UInt64
+@[extern "np_uv_ctx_free"] opaque npUvCtxFree (ctx : UInt64) : IO UInt32
+@[extern "np_uv_ctx_start"] opaque npUvCtxStart (ctx : UInt64) (port : UInt32) : IO UInt32
+@[extern "np_uv_ctx_connect"] opaque npUvCtxConnect (ctx : UInt64) (addr port token timeout : UInt32) : IO UInt32
+@[extern "np_uv_ctx_run_nowait"] opaque npUvCtxRunNowait (ctx : UInt64) : IO UInt32
+@[extern "np_uv_ctx_events"] opaque npUvCtxEvents (ctx : UInt64) : IO (Array UInt32)
+
+/-- The flat `(kind, connection, argument)` array a context's event queue drains to, grouped into records. -/
+def shimEventTriples (flat : Array UInt32) : Array (Nat × Nat × Nat) :=
+  (List.range (flat.size / 3)).toArray.map fun k =>
+    let i := k * 3
+    (flat[i]!.toNat, flat[i+1]!.toNat, flat[i+2]!.toNat)
+
+/-- Every accepted connection an event record names (`kind = 1`). -/
+def shimAcceptIds (evs : Array (Nat × Nat × Nat)) : List Nat :=
+  evs.toList.filterMap fun e =>
+    match e with
+    | (1, conn, _) => some conn
+    | _ => none
+
+/-- The connection a completion of `kind` carrying `token` names, if any (`kind = 8` is a connect success). -/
+def shimConnFor (evs : Array (Nat × Nat × Nat)) (kind token : Nat) : Option Nat :=
+  (evs.toList.filterMap fun e =>
+    match e with
+    | (k, conn, t) => if k == kind && t == token then some conn else none).head?
+
+/-- Run one context's loop a bounded number of non-blocking passes without draining its event queue. -/
+def runShimContext (ctx : UInt64) (runs : Nat) : IO Unit := do
+  for _ in List.range runs do
+    let _ ← npUvCtxRunNowait ctx
+  return ()
+
+/-- Drain one context's whole event queue as grouped records. -/
+def shimEventsOf (ctx : UInt64) : IO (Array (Nat × Nat × Nat)) := do
+  let flat ← npUvCtxEvents ctx
+  return shimEventTriples flat
+
+/-- Whether a connect completion carrying `token` is present. -/
+def shimHasToken (evs : Array (Nat × Nat × Nat)) (token : Nat) : Bool :=
+  evs.toList.any fun e =>
+    match e with
+    | (8, _, t) => t == token
+    | _ => false
+
+/-- **D10 at the public controls executable.** Two contexts, one process: separate queues, distinct accepted
+connection ids, and a teardown that releases only its own context. -/
+def perLoopContext : IO UInt32 := do
+  let a ← npUvCtxNew
+  let b ← npUvCtxNew
+  if a == 0 || b == 0 then
+    throw (IO.userError s!"per-loop context: the shim refused a context (a={a}, b={b})")
+  let aPort ← npUvCtxStart a 0
+  let bPort ← npUvCtxStart b 0
+  if aPort == 0 || bPort == 0 then
+    throw (IO.userError s!"per-loop context: a loopback listener did not bind (a={aPort}, b={bPort})")
+  let aTok : UInt32 := 0x0A01
+  let bTok : UInt32 := 0x0B01
+  let qa ← npUvCtxConnect a 0x7F000001 aPort aTok 0
+  let qb ← npUvCtxConnect b 0x7F000001 bPort bTok 0
+  if qa != 1 || qb != 1 then
+    throw (IO.userError s!"per-loop context: a connect was not queued (a={qa}, b={qb})")
+  -- Both loops run before either queue is drained. If the contexts shared one event queue, the first read
+  -- below would carry both contexts' records; each queue must instead hold only its own accept and token.
+  runShimContext a 64
+  runShimContext b 64
+  let aEvs ← shimEventsOf a
+  let bEvs ← shimEventsOf b
+  let aAccepts := shimAcceptIds aEvs
+  let bAccepts := shimAcceptIds bEvs
+  let aConnect? := shimConnFor aEvs 8 aTok.toNat
+  let bConnect? := shimConnFor bEvs 8 bTok.toNat
+  let aOwnToken := shimHasToken aEvs aTok.toNat
+  let bOwnToken := shimHasToken bEvs bTok.toNat
+  let aForeignToken := shimHasToken aEvs bTok.toNat
+  let bForeignToken := shimHasToken bEvs aTok.toNat
+  let isolated :=
+    aEvs.size > 0 && bEvs.size > 0 &&
+      aAccepts.length == 1 && bAccepts.length == 1 &&
+      aOwnToken && bOwnToken && !aForeignToken && !bForeignToken &&
+      aConnect?.isSome && bConnect?.isSome
+  IO.println s!"perLoopContext|phase=queues|aEvents={aEvs.size}|bEvents={bEvs.size}|aAccepts={aAccepts.length}|bAccepts={bAccepts.length}|aOwnToken={aOwnToken}|bOwnToken={bOwnToken}|aForeignToken={aForeignToken}|bForeignToken={bForeignToken}|isolated={isolated}"
+  unless isolated do
+    throw (IO.userError s!"per-loop context: the two contexts did not each own their queued events (aEvents={aEvs.size}, bEvents={bEvs.size}, aAccepts={aAccepts.length}, bAccepts={bAccepts.length}, aForeignToken={aForeignToken}, bForeignToken={bForeignToken})")
+  let some aAccept := aAccepts.head?
+    | throw (IO.userError s!"per-loop context: context A reported no accepted connection (events={aEvs.size})")
+  let some aConnect := aConnect?
+    | throw (IO.userError s!"per-loop context: context A reported no connect completion (events={aEvs.size})")
+  let some bAccept := bAccepts.head?
+    | throw (IO.userError s!"per-loop context: context B reported no accepted connection (events={bEvs.size})")
+  let some bConnect := bConnect?
+    | throw (IO.userError s!"per-loop context: context B reported no connect completion (events={bEvs.size})")
+  let distinct := aAccept != bAccept && aConnect != bConnect
+  IO.println s!"perLoopContext|phase=contextA|listener={aPort}|accept={aAccept}|connect={aConnect}|token={aTok}"
+  IO.println s!"perLoopContext|phase=contextB|listener={bPort}|accept={bAccept}|connect={bConnect}|token={bTok}"
+  IO.println s!"perLoopContext|phase=distinct|aAccept={aAccept}|bAccept={bAccept}|aConnect={aConnect}|bConnect={bConnect}|distinct={distinct}"
+  unless distinct do
+    throw (IO.userError s!"per-loop context: the two contexts reported colliding connection ids (aConnect={aConnect}, aAccept={aAccept}, bConnect={bConnect}, bAccept={bAccept})")
+  let freedA ← npUvCtxFree a
+  let bTok2 : UInt32 := 0x0B02
+  let qb2 ← npUvCtxConnect b 0x7F000001 bPort bTok2 0
+  if qb2 != 1 then
+    throw (IO.userError s!"per-loop context: context B refused a connect after context A was freed (queued={qb2})")
+  runShimContext b 64
+  let bEvs2 ← shimEventsOf b
+  let bAccepts2 := shimAcceptIds bEvs2
+  let bSecond? := bAccepts2.head?
+  let bSecondConnect? := shimConnFor bEvs2 8 bTok2.toNat
+  let bOwnToken2 := shimHasToken bEvs2 bTok2.toNat
+  let bNoA := !shimHasToken bEvs2 aTok.toNat
+  let bFreshAccept := match bSecond? with
+    | some id => id != bAccept && id != aAccept
+    | none => false
+  let bFreshConnect := match bSecondConnect? with
+    | some id => id != bConnect
+    | none => false
+  let bUsable := bAccepts2.length == 1 && bOwnToken2 && bNoA && bFreshAccept && bFreshConnect
+  IO.println s!"perLoopContext|phase=teardown|freedA={freedA}|bSecondEvents={bEvs2.size}|bSecondAccepts={bAccepts2.length}|bSecondAccept={bSecond?.getD 0}|bSecondOwnToken={bOwnToken2}|bUsable={bUsable}"
+  unless freedA == 1 do
+    throw (IO.userError s!"per-loop context: freeing context A did not release it (result={freedA})")
+  unless bUsable do
+    throw (IO.userError s!"per-loop context: after freeing context A, context B did not work with a fresh connection id (bSecondEvents={bEvs2.size}, bAccepts={bAccepts2.length}, bAccept={bAccept}, aAccept={aAccept})")
+  let some bSecond := bSecond?
+    | throw (IO.userError s!"per-loop context: context B reported no accepted connection after context A was freed (events={bEvs2.size})")
+  let some bSecondConnect := bSecondConnect?
+    | throw (IO.userError s!"per-loop context: context B reported no second connect completion (events={bEvs2.size})")
+  let freedB ← npUvCtxFree b
+  unless freedB == 1 do
+    throw (IO.userError s!"per-loop context: freeing context B did not release it (result={freedB})")
+  IO.println s!"perLoopContext|phase=done|aAccept={aAccept}|bAccept={bAccept}|aConnect={aConnect}|bConnect={bConnect}|distinct={distinct}|aEvents={aEvs.size}|bEvents={bEvs.size}|aAccepts={aAccepts.length}|bAccepts={bAccepts.length}|aForeignToken={aForeignToken}|bForeignToken={bForeignToken}|isolated={isolated}|freedA={freedA}|bSecondAccept={bSecond}|bSecondConnect={bSecondConnect}|bUsable={bUsable}|ok=true"
+  return 0
+
 /-- **The error channel, isolated.**
 
 Two connects and nothing else: one to a port nothing listens on, which must return the failure *as a value*, and
@@ -6001,6 +6149,7 @@ def runMode (args : List String) : IO UInt32 := do
       IO.eprintln "controls --service-runtime-contract takes R1, R2 or R3"
       return 2
   | "--runtime-connect" :: _ => return ← runtimeConnect
+  | "--per-loop-context" :: _ => return ← perLoopContext
   | "--runtime-drain" :: _ => return ← runtimeDrain
   | "--runtime-cancel" :: _ => return ← runtimeCancel
   | "--runtime-resolve-cancel" :: _ => return ← runtimeResolveCancel
