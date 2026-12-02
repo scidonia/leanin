@@ -6,11 +6,20 @@ This roadmap covers the open LeanIn network issues in one dependency order:
 - #30 — a resolver seam, a TTL cache, Happy Eyeballs, and observable resolution. R2 of that note is #32; the rest is split below so each item has one reviewable outcome.
 - #33 — the OpenSSL bridge and session move to `scidonia/sc-tls-lean`; LeanIn keeps its runtime pump.
 - #29 — a published tag whose tree contains `LeanIn/Net`.
+- #35-#43 — thread-per-core I/O and accept ownership.
+- #44-#47 — the runtime-neutral H1 core, its effect interface, the optional HTTP target, and the server boundary.
 
 The resolver items are ordered by the interface they share. D1 makes cancellation observable; D2
 wraps the lookup in a `Resolver` seam; D3 adds the cache behind that seam; D4 adds Happy Eyeballs;
 D5 reports what the connect path observed. D6 is independent of the DNS work and moves the TLS
 transport to the shared session package. D7 is the release item and depends on the whole set.
+
+The second track is thread-per-core I/O (#35-#43) and the HTTP boundary (#44-#47). It follows the
+DNS work because it reshapes the same shim and loop state: D10 gives the shim a loop context, D11
+drives one loop per carrier, D12 pins raw work, D13 gives each loop a listener, and D14-D15 add
+IPv6 and the Windows accept mode. D16-D18 extract the runtime-neutral H1 core, its effect
+interface, and an optional HTTP target; D19 records the server boundary. The TLS move (D6) is
+independent and is already on the collector. D7 waits for both tracks.
 
 Each item lands on the collector through its pull request; the release item publishes `v0.7.0`
 after the final gate is green. Behaviour gates are the per-item contracts named in `evidence`. The collector gate is the
@@ -30,31 +39,96 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "id": "RESOLVE-CANCEL",
       "name": "resolve cancellation and the parked/native readings",
       "owner": "D1",
-      "surface": ["LeanIn/Runtime/Io.lean", "c/netuv.c"]
+      "surface": [
+        "LeanIn/Runtime/Io.lean",
+        "c/netuv.c"
+      ]
     },
     {
       "id": "RESOLVER",
       "name": "Resolver seam and Resolved records",
       "owner": "D2",
-      "surface": ["LeanIn/Net/Resolver.lean", "LeanIn/Net/Tcp.lean"]
+      "surface": [
+        "LeanIn/Net/Resolver.lean",
+        "LeanIn/Net/Tcp.lean"
+      ]
     },
     {
       "id": "RESOLVE-CACHE",
       "name": "TTL cache, single-flight and cache source",
       "owner": "D3",
-      "surface": ["LeanIn/Net/ResolverCache.lean"]
+      "surface": [
+        "LeanIn/Net/ResolverCache.lean"
+      ]
     },
     {
       "id": "NET-SURFACE",
       "name": "public Net module surface",
       "owner": "D2",
-      "surface": ["LeanIn/Net.lean"]
+      "surface": [
+        "LeanIn/Net.lean"
+      ]
     },
     {
       "id": "NET-BUILD",
       "name": "TLS pump and build surface",
       "owner": "D6",
-      "surface": ["LeanIn/Net/Tls.lean", "lakefile.lean"]
+      "surface": [
+        "LeanIn/Net/Tls.lean",
+        "lakefile.lean"
+      ]
+    },
+    {
+      "id": "LOOP-CTX",
+      "name": "per-loop shim context",
+      "owner": "D10",
+      "surface": [
+        "c/netuv.c",
+        "LeanIn/Runtime/Io.lean"
+      ]
+    },
+    {
+      "id": "PER-LOOP",
+      "name": "per-carrier loop state",
+      "owner": "D11",
+      "surface": [
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Multi.lean"
+      ]
+    },
+    {
+      "id": "HANDLER-PLACEMENT",
+      "name": "handler placement scenario",
+      "owner": "D9",
+      "surface": [
+        "tests/handler-thread-contract.sh"
+      ]
+    },
+    {
+      "id": "ACCEPT-CTX",
+      "name": "per-loop listener and accept handoff",
+      "owner": "D13",
+      "surface": [
+        "c/netuv.c",
+        "LeanIn/Runtime/Io.lean"
+      ]
+    },
+    {
+      "id": "H1-CORE",
+      "name": "runtime-neutral H1 core",
+      "owner": "D16",
+      "surface": [
+        "LeanIn/Http/H1.lean",
+        "LeanIn/Http/Core.lean"
+      ]
+    },
+    {
+      "id": "HTTP-TARGET",
+      "name": "optional HTTP library target",
+      "owner": "D18",
+      "surface": [
+        "lakefile.lean"
+      ]
     }
   ],
   "settlements": [],
@@ -88,8 +162,12 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "id": "D2",
       "title": "A resolver seam over the libuv lookup",
       "outcome": "Callers can supply a Resolver producing Resolved addresses to connectHost and the TCP entry points; the default resolver is the cancellation-aware libuv path, and the default's /etc/hosts and search-domain semantics are documented where the seam is defined.",
-      "dependsOn": ["D1"],
-      "consumes": ["RESOLVE-CANCEL"],
+      "dependsOn": [
+        "D1"
+      ],
+      "consumes": [
+        "RESOLVE-CANCEL"
+      ],
       "ownedPaths": [
         "LeanIn/Net/Resolver.lean",
         "LeanIn/Runtime/Io.lean",
@@ -113,8 +191,12 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "id": "D3",
       "title": "TTL cache and single-flight behind the resolver seam",
       "outcome": "Repeated lookups for one (name, family) within a TTL perform one upstream resolve, concurrent lookups share one in-flight request, negative answers are cached briefly, expiry uses the injected clock, and a purge entry point exists.",
-      "dependsOn": ["D2"],
-      "consumes": ["RESOLVER"],
+      "dependsOn": [
+        "D2"
+      ],
+      "consumes": [
+        "RESOLVER"
+      ],
       "ownedPaths": [
         "LeanIn/Net/ResolverCache.lean",
         "LeanIn/Net/Resolver.lean",
@@ -141,8 +223,12 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "id": "D4",
       "title": "Happy Eyeballs as a connect option",
       "outcome": "connectHost can stagger attempts across address families under one total deadline with a configurable delay, and a dual-stack name whose first family refuses still connects before the first attempt would expire.",
-      "dependsOn": ["D2"],
-      "consumes": ["RESOLVER"],
+      "dependsOn": [
+        "D2"
+      ],
+      "consumes": [
+        "RESOLVER"
+      ],
       "ownedPaths": [
         "LeanIn/Net/Tcp.lean",
         "tests/happy-eyeballs-contract.md",
@@ -166,8 +252,16 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "id": "D5",
       "title": "Observable resolution",
       "outcome": "The connect path reports resolve start and end, duration, source (cache, libuv or custom), in-flight count, and the address that won, and distinguishes explicit cancellation from a deadline.",
-      "dependsOn": ["D1", "D2", "D3"],
-      "consumes": ["RESOLVE-CANCEL", "RESOLVER", "RESOLVE-CACHE"],
+      "dependsOn": [
+        "D1",
+        "D2",
+        "D3"
+      ],
+      "consumes": [
+        "RESOLVE-CANCEL",
+        "RESOLVER",
+        "RESOLVE-CACHE"
+      ],
       "ownedPaths": [
         "LeanIn/Net/Tcp.lean",
         "LeanIn/Net/Resolver.lean",
@@ -226,9 +320,37 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "id": "D7",
       "title": "Release a tag whose tree carries LeanIn/Net",
       "outcome": "Version 0.7.0 is tagged v0.7.0 on a pushed commit whose tree contains LeanIn/Net, and a fresh package requiring that tag builds a TCP client against LeanIn.Net.Tcp.",
-      "dependsOn": ["D1", "D2", "D3", "D4", "D5", "D6"],
-      "consumes": ["NET-SURFACE", "NET-BUILD"],
-      "ownedPaths": ["lakefile.lean"],
+      "dependsOn": [
+        "D1",
+        "D2",
+        "D3",
+        "D4",
+        "D5",
+        "D6",
+        "D8",
+        "D9",
+        "D10",
+        "D11",
+        "D12",
+        "D13",
+        "D14",
+        "D15",
+        "D16",
+        "D17",
+        "D18",
+        "D19"
+      ],
+      "consumes": [
+        "NET-SURFACE",
+        "NET-BUILD",
+        "PER-LOOP",
+        "ACCEPT-CTX",
+        "H1-CORE",
+        "HTTP-TARGET"
+      ],
+      "ownedPaths": [
+        "lakefile.lean"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
@@ -239,6 +361,358 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "a fresh project requiring v0.7.0 builds a TCP client against LeanIn.Net.Tcp"
       ],
       "commit": "chore: release 0.7.0 with the Net modules"
+    },
+    {
+      "id": "D8",
+      "title": "Remove the legacy Std.Async TCP client",
+      "outcome": "The legacy Std.Async TCP client and its test path are gone; docs name only the current runtime client, and the TCP and transport contracts still pass.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Test/Control.lean",
+        "docs/decisions.md",
+        "docs/transport.md",
+        "README.md",
+        "AGENTS.md"
+      ],
+      "overlap": "serialize",
+      "order": 1,
+      "overlapNote": "shares LeanIn/Test/Control.lean with D1",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/legacy-tcp-client",
+      "evidence": [
+        "rg finds no legacy Std.Async TCP client call path",
+        "tcp-client-contract.sh TC1-TC8 and transport-acceptance.sh pass",
+        "docs name only the current client"
+      ],
+      "commit": "net: remove the legacy Std.Async TCP client"
+    },
+    {
+      "id": "D9",
+      "title": "A multi-carrier handler runs on a carrier",
+      "outcome": "A workers=2 server scenario records the handler thread and loop thread and shows the handler runs on distinct carriers, not the pump thread; the scenario's own assertion is red on the current single-loop implementation.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "tests/handler-thread-contract.md",
+        "tests/handler-thread-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 2,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/handler-thread-red",
+      "evidence": [
+        "the scenario's own Then fails on the base revision",
+        "the same detector shows the expected thread ids after D12",
+        "an affirmative control records the pump thread on the single-loop path"
+      ],
+      "commit": "tests: pin handler placement on a carrier"
+    },
+    {
+      "id": "D10",
+      "title": "A per-loop shim context",
+      "outcome": "The socket shim holds loop state in a context instead of process globals; two loops can be created in one process with separate ids, submission queues and event queues, while the single-loop contracts stay green.",
+      "dependsOn": [
+        "D1",
+        "D2",
+        "D3",
+        "D4",
+        "D5"
+      ],
+      "consumes": [
+        "RESOLVE-CANCEL",
+        "RESOLVER",
+        "RESOLVE-CACHE"
+      ],
+      "ownedPaths": [
+        "c/netuv.c",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Leaf.lean",
+        "tests/per-loop-context-contract.md",
+        "tests/per-loop-context-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 3,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/per-loop-context",
+      "evidence": [
+        "two np_loop contexts in one process with distinct connection ids and queues",
+        "the existing transport and resolver contracts pass on loop 0",
+        "a context teardown leaves no live loop state"
+      ],
+      "commit": "runtime: give the socket shim a per-loop context"
+    },
+    {
+      "id": "D11",
+      "title": "One loop per carrier",
+      "outcome": "Every carrier owns and drives a uv loop and the Lean loop state; runCarriers starts one loop per carrier and returns only after each is stopped and joined; the single-loop contracts pass on the multi-loop path.",
+      "dependsOn": [
+        "D10"
+      ],
+      "consumes": [
+        "LOOP-CTX"
+      ],
+      "ownedPaths": [
+        "c/netuv.c",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Multi.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Clock.lean",
+        "tests/per-carrier-loop-contract.md",
+        "tests/per-carrier-loop-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 4,
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/per-carrier-loop",
+      "evidence": [
+        "runCarriers p=2 starts two loops and joins both",
+        "per-loop timer, close and cancellation contracts pass",
+        "transport-acceptance and tcp-client contracts pass on the per-loop path"
+      ],
+      "commit": "runtime: drive one loop per carrier"
+    },
+    {
+      "id": "D12",
+      "title": "Raw and VM safety with pinned connections",
+      "outcome": "Raw completion resumes on the owning loop's thread, RawCell/VM state is safe across carriers, accepted connections are pinned to their carrier, and the handler-placement scenario is green.",
+      "dependsOn": [
+        "D9",
+        "D11"
+      ],
+      "consumes": [
+        "PER-LOOP",
+        "HANDLER-PLACEMENT"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/VM.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Sched/Pool.lean",
+        "LeanIn/Model/Multi.lean",
+        "LeanIn/Http/Server.lean",
+        "tests/raw-vm-multi-carrier-contract.md",
+        "tests/raw-vm-multi-carrier-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 5,
+      "overlapNote": "shares LeanIn/Runtime/Io.lean with D13",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/raw-vm-pinning",
+      "evidence": [
+        "handler-thread-contract is green with two carriers",
+        "concurrent RawCell/VM control under two carriers",
+        "pinned handler TID while generic tasks still steal"
+      ],
+      "commit": "runtime: pin accepted work and harden raw completion"
+    },
+    {
+      "id": "D13",
+      "title": "Per-loop listeners and accept handoff",
+      "outcome": "Each loop owns its listener; Linux/BSD/macOS use SO_REUSEPORT and a portable acceptor-thread handoff exists elsewhere; N connections distribute across two loops and per-loop listener shutdown is clean.",
+      "dependsOn": [
+        "D11"
+      ],
+      "consumes": [
+        "PER-LOOP"
+      ],
+      "ownedPaths": [
+        "c/netuv.c",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Multi.lean",
+        "tests/per-loop-listener-contract.md",
+        "tests/per-loop-listener-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 6,
+      "overlapNote": "shares LeanIn/Runtime/Io.lean with D12",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/per-loop-listeners",
+      "evidence": [
+        "N connections land on two loops with a per-loop accepted id",
+        "fallback handoff control with SO_REUSEPORT unavailable",
+        "per-loop listener shutdown releases its handles"
+      ],
+      "commit": "net: give each loop its own listener"
+    },
+    {
+      "id": "D14",
+      "title": "IPv6 listener and peer address",
+      "outcome": "A listener can bind IPv6, dual-stack flags are set, the peer address reports IPv6, and a v4-mapped peer is observed.",
+      "dependsOn": [
+        "D13"
+      ],
+      "consumes": [
+        "ACCEPT-CTX"
+      ],
+      "ownedPaths": [
+        "c/netuv.c",
+        "LeanIn/Runtime/Io.lean",
+        "tests/ipv6-listener-contract.md",
+        "tests/ipv6-listener-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 7,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/ipv6-listener",
+      "evidence": [
+        "IPv6 loopback listener and echo",
+        "dual-stack bind control",
+        "v4-mapped peer address reading"
+      ],
+      "commit": "net: serve IPv6 and report IPv6 peers"
+    },
+    {
+      "id": "D15",
+      "title": "Windows compatibility mode for per-carrier accept",
+      "outcome": "The per-carrier accept path has a Windows compatibility mode or a documented single-reactor fallback, with the build boundary and contract stated.",
+      "dependsOn": [
+        "D13"
+      ],
+      "consumes": [
+        "ACCEPT-CTX"
+      ],
+      "ownedPaths": [
+        "c/netuv.c",
+        "flake.nix",
+        "docs/transport.md",
+        "tests/windows-accept-contract.md",
+        "tests/windows-accept-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 8,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/windows-accept",
+      "evidence": [
+        "the chosen mode is stated in docs and exercised by its control",
+        "the build boundary is explicit",
+        "the fallback path's accept handoff is observed"
+      ],
+      "commit": "net: choose the Windows accept mode"
+    },
+    {
+      "id": "D16",
+      "title": "Extract the runtime-neutral H1 core",
+      "outcome": "The HTTP/1.1 codec and exchange core is a runtime-neutral module or package that LeanIn.Http consumes, with no LeanIn runtime import in the core.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Http/H1.lean",
+        "LeanIn/Http/Core.lean",
+        "LeanIn/Http.lean",
+        "tests/h1-core-contract.md",
+        "tests/h1-core-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 9,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/h1-core",
+      "evidence": [
+        "the core's import closure contains no LeanIn runtime module",
+        "the H1 codec contracts pass through the core",
+        "LeanIn.Http re-exports or consumes it without duplication"
+      ],
+      "commit": "http: extract the runtime-neutral H1 core"
+    },
+    {
+      "id": "D17",
+      "title": "A runtime-neutral effect interface for the compiled machine",
+      "outcome": "The compiled HTTP machine targets a runtime-neutral effect interface, LeanIn supplies the runtime adapter, and the core imports no LeanIn runtime.",
+      "dependsOn": [
+        "D16"
+      ],
+      "consumes": [
+        "H1-CORE"
+      ],
+      "ownedPaths": [
+        "LeanIn/Async.lean",
+        "LeanIn/Async/Op.lean",
+        "LeanIn/Http/Server.lean",
+        "tests/effect-interface-contract.md",
+        "tests/effect-interface-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 10,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/effect-interface",
+      "evidence": [
+        "the machine's effect interface has no LeanIn import",
+        "the LeanIn adapter drives the existing server contracts",
+        "a runnable control exercises the interface"
+      ],
+      "commit": "async: give the compiled machine a neutral effect interface"
+    },
+    {
+      "id": "D18",
+      "title": "Make LeanIn.Http an optional library target",
+      "outcome": "A plain lake build does not compile the HTTP server; the HTTP modules are an optional library target and the runtime build is unchanged.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "lakefile.lean",
+        "LeanIn/Http.lean",
+        "README.md",
+        "AGENTS.md"
+      ],
+      "overlap": "serialize",
+      "order": 11,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/optional-http-target",
+      "evidence": [
+        "lake build does not build LeanIn.Http modules",
+        "the optional target builds on demand",
+        "the runtime contracts are unaffected"
+      ],
+      "commit": "build: make the HTTP server an optional target"
+    },
+    {
+      "id": "D19",
+      "title": "Decide the HTTP server package boundary",
+      "outcome": "A recorded decision names where the HTTP server lives after the per-loop Conn/listener surface and the H1 core, and does not put the server into sc-http-lean's client package.",
+      "dependsOn": [
+        "D11",
+        "D13",
+        "D16"
+      ],
+      "consumes": [
+        "PER-LOOP",
+        "ACCEPT-CTX",
+        "H1-CORE"
+      ],
+      "ownedPaths": [
+        "docs/decisions.md"
+      ],
+      "overlap": "serialize",
+      "order": 12,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/http-boundary",
+      "evidence": [
+        "a decision record names the package and its dependency direction",
+        "the record is consistent with the per-loop Conn/listener surface and the H1 core",
+        "no server code moves into the client package"
+      ],
+      "commit": "docs: decide the HTTP server boundary"
     }
   ]
 }
