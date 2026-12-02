@@ -4,6 +4,7 @@ public import LeanIn.Runtime.Basic
 public import LeanIn.Runtime.Io
 public import LeanIn.Task.Error
 public import LeanIn.Net.Error
+public import LeanIn.Net.Resolver
 public import LeanIn.Net.Transport
 
 public section
@@ -31,14 +32,20 @@ layer's bytes: the demand gate is part of the same lifecycle record as the admis
 stops the reader under that lock. `close` closes the slot, stops the reader, wakes a parked readiness waiter with
 `.closed`, closes the socket and waits for both the native close acknowledgement and the reader's retirement.
 
-**Hostname connects resolve on the loop.** `connectHost` calls `Runtime.Io.resolveHost`, which submits
-`uv_getaddrinfo` to the client's own loop: libuv runs the resolver on its threadpool and completes the callback on
-the loop, so no carrier calls `getaddrinfo` and no carrier blocks. The resolver returns A and AAAA records in its
-own order, and `connectHost` tries each address under one total connect deadline.
+**Hostname connects resolve through a `Resolver`.** `connectHost` calls the resolver it is given — by default
+`Resolver.default` — once, then tries the returned addresses in order under one total connect deadline.
+`connectAddr` and `connect` take an already resolved `SocketAddress` and never consult a resolver.
+
+The default resolver is `Runtime.Io.resolveChecked`, which submits `uv_getaddrinfo` to the client's own loop:
+libuv runs the platform's `getaddrinfo` on its threadpool and completes the callback on the loop, so no carrier
+blocks. That lookup follows the platform's `/etc/hosts` and search domains; those are the default resolver's
+semantics, and a custom resolver promises only its own implementation's behaviour. The default keeps the
+resolver's A/AAAA order, and the total-deadline race cancels it with the resolution task when the deadline wins.
 
 **Failures are typed where the operation reports them.** `connectAddr`/`connectHost` report `.dns`, `.connect` or
-`.deadline`; `recv?` reports `.deadline`, `.busy`, `.closed` or `.io`; `claim` reports `.busy` or `.closed`. The
-established `IO.Error` surface of `connect`, `recv`, `send`, `sendAll`, `shutdown` and `close` is unchanged.
+`.deadline`; a resolver's `.failed` is `.dns` and its `.local` is `.io`. `recv?` reports `.deadline`, `.busy`,
+`.closed` or `.io`; `claim` reports `.busy` or `.closed`. The established `IO.Error` surface of `connect`, `recv`,
+`send`, `sendAll`, `shutdown` and `close` is unchanged.
 -/
 
 namespace LeanIn.Net.Tcp
@@ -405,22 +412,24 @@ def connectAddr (addr : Std.Net.SocketAddress)
     Task.EAsync LeanIn.Net.Error Client :=
   connectOne addr (timeoutMs timeout)
 
-/-- **Connect by host and port**: resolve A and AAAA records under the same total deadline, then try each
-address with the remaining budget. A resolution refusal is `.dns`, a local resolution/loop failure is `.io`, an
-expired budget or attempt is `.deadline`, a refusal on one address moves to the next, and the last connect
-failure is reported if none succeeds. -/
+/-- **Connect by host and port**: resolve once through `resolver` (the cancellation-aware libuv default unless
+one is supplied), then try the returned addresses in order with the remaining budget under one total deadline. A
+resolution refusal is `.dns`, a local resolution/loop failure is `.io`, an expired budget or attempt is
+`.deadline`, a refusal on one address moves to the next, and the last connect failure is reported if none
+succeeds. -/
 def connectHost (host : String) (port : UInt16)
-    (timeout : Std.Time.Millisecond.Offset := 10000) :
+    (timeout : Std.Time.Millisecond.Offset := 10000)
+    (resolver : Resolver := Resolver.default) :
     Task.EAsync LeanIn.Net.Error Client := do
   let requested := timeoutMs timeout
   let total := requested.toNat * 1000000
   let start ← liftIO IO.monoNanosNow
   let hooks ← liftIO Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
-  let resolution ← Task.EAsync.ofAsync (Task.Async.spawn (Runtime.Io.resolveChecked host port))
-  let timeoutValue : Except Runtime.Io.ResolveFailure (Array Std.Net.SocketAddress) :=
+  let resolution ← Task.EAsync.ofAsync (Task.Async.spawn (resolver.resolve host port.toNat))
+  let timeoutValue : Except Runtime.Io.ResolveFailure (Array Resolved) :=
     .error (.failed "the connect deadline expired during resolution")
-  let timeoutTask : Task.Async (Except Runtime.Io.ResolveFailure (Array Std.Net.SocketAddress)) := do
+  let timeoutTask : Task.Async (Except Runtime.Io.ResolveFailure (Array Resolved)) := do
     let _ ← clock.sleep (Std.Time.Millisecond.Offset.ofNat requested.toNat)
     pure timeoutValue
   let limit ← Task.EAsync.ofAsync (Task.Async.spawn timeoutTask)
@@ -428,10 +437,10 @@ def connectHost (host : String) (port : UInt16)
   let addrs : Array Std.Net.SocketAddress ←
     if winner != 0 then throw .deadline
     else match value with
-      | .ok a                => pure a
+      | .ok resolved         => pure (resolved.map Resolved.address)
       | .error (.failed m)   => throw (.dns m)
       | .error (.local m)    => throw (.io m)
-  if addrs.isEmpty then throw (.dns s!"no A or AAAA records for {host}")
+  if addrs.isEmpty then throw (.dns s!"the resolver returned no addresses for {host}")
   let mut last : Option LeanIn.Net.Error := none
   for addr in addrs.toList do
     let now ← liftIO IO.monoNanosNow
