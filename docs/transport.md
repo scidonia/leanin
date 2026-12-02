@@ -9,11 +9,12 @@ requirements are in [`docs/nats-client-transport-requirements.md`](nats-client-t
 The evidence is manual, loopback-only, and public-boundary: the fixtures drive public executables
 (`tcpClient`, `tcpClaim`, `tlsClient`, `wsClient`, `wsCheck`, `controls`) and local Python peers, and assert on
 their stdout, exit status, and the fixture's record of what crossed the socket. None of it reaches a non-loopback
-address, and none of it proves OpenSSL or libuv internals; `c/tls.c` is trusted native code.
+address, and none of it proves OpenSSL or libuv internals; the pinned `sc-tls-lean` session is trusted native
+code.
 
 ## Trust
 
-**The contracted anchors.** The TLS loader's accepted trust sources are the caller's PEM file
+**The contracted anchors.** The shared `sc-tls-lean` session's loader accepts the caller's PEM file
 (`Tls.Config.caFile`), `SSL_CERT_FILE`, and `SSL_CERT_DIR`, together with the TLS 1.2 minimum. A generated CA
 verifies a connection through `caFile` (S1, S2's control, S3's control), through `SSL_CERT_FILE` (S11), and
 through a rehashed `SSL_CERT_DIR` (S12); a peer that offers only TLS 1.1 is refused while a TLS 1.2 control

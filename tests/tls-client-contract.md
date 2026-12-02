@@ -12,7 +12,7 @@ executables are built on demand.
 
 ## The trusted base
 
-`c/tls.c` is trusted native code. These scenarios observe what the stream reports — a chain refusal, a name
+The sc-tls-lean `Tls.Session` is backed by a trusted native OpenSSL bridge. These scenarios observe what the stream reports — a chain refusal, a name
 refusal, a typed deadline, a clean end, a truncation — and they do not prove that OpenSSL verified a chain,
 matched a name, or detected a truncation. That distinction is part of the contract: a green run is evidence about
 this client's routing of the peer's identity, deadline, and end-of-stream, not a proof of the library below it.
