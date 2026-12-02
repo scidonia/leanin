@@ -95,6 +95,10 @@
 #define SUB_CONNECT 7
 #define SUB_RESOLVE 8
 
+/* The in-flight resolution table's bound. Defined here because the cancellation state below is sized from it;
+   the table itself lives next to the callback. */
+#define MAX_RESOLVE_REQ 32
+
 typedef struct {
   uv_tcp_t handle;
   char *buf;
@@ -244,17 +248,19 @@ static int g_ev_dropped = 0;
    the queue is only re-checked after the poll returns, which is what needed the wake. `uv_async_send` is
    level-triggered, so a wake raised in the window between an iteration and the poll is serviced, not lost. */
 static int g_loop_running = 0;
-/* Set only while the loop thread is inside the *blocking* poll of `np_uv_run_once_timeout`. This is the precise
-   "the loop is parked" signal a wake needs: `g_loop_running` marks the non-blocking drain iterations, and a
-   driver running tasks between iterations is in neither, so checking it would fire spuriously on every push a
-   busy driver makes. A wake fires only when the loop is genuinely asleep in `epoll_wait` -- which is the one
-   case a cross-thread push (a stock-task completion, a `Handle.spawn`, an off-carrier resolution) must end,
-   because nothing else will. */
-static volatile int g_loop_parked = 0;
 static submit_t g_sub[MAX_SUBMIT];
 static int g_sub_head = 0, g_sub_n = 0;
 static uv_mutex_t g_sub_lock;
 static int g_mutex_up = 0;
+/* The submission mutex cannot guard its own initialization. `uv_once` serializes the first initialization for
+   every caller, and the flag is published only after the mutex is usable; a failed initialization leaves the
+   flag clear, so every later caller refuses instead of touching a half-initialized lock. */
+static uv_once_t g_sub_once = UV_ONCE_INIT;
+
+static void init_sub_lock(void) {
+  if (uv_mutex_init(&g_sub_lock) != 0) return;
+  g_mutex_up = 1;
+}
 /* Per-kind operation counters, and the loop's own progress. Held unconditionally -- an increment is three
    instructions -- and reported from the loop thread every few seconds as `npuv ops` when NPUV_OPS is set, so a
    measurement does not need a graceful exit to read them. Off by default, and the environment is consulted once. */
@@ -271,6 +277,8 @@ static uint64_t g_last_report_ms = 0;
 /* The report is off unless NPUV_OPS is set, and the environment is read once, at the first iteration. */
 static int g_ops_report = -1;
 
+static void res_counts_read(uint64_t *started, uint64_t *live, uint64_t *late);
+
 static uint64_t now_ms(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -284,16 +292,88 @@ static void report_counts(void) {
   if (g_last_report_ms == 0) { g_last_report_ms = now; return; }
   if (now - g_last_report_ms < 2000) return;
   g_last_report_ms = now;
-  dprintf(2, "npuv ops accept=%llu read=%llu write=%llu writev=%llu shutdown=%llu close=%llu events=%llu iters=%llu\n",
+  uint64_t res_started, res_live, res_late;
+  res_counts_read(&res_started, &res_live, &res_late);
+  dprintf(2, "npuv ops accept=%llu read=%llu write=%llu writev=%llu shutdown=%llu close=%llu events=%llu iters=%llu resolve=%llu resolve_live=%llu resolve_late=%llu\n",
           (unsigned long long)g_cnt[CNT_ACCEPT], (unsigned long long)g_cnt[CNT_READ],
           (unsigned long long)g_cnt[CNT_WRITE], (unsigned long long)g_cnt[CNT_WRITEV],
           (unsigned long long)g_cnt[CNT_SHUTDOWN], (unsigned long long)g_cnt[CNT_CLOSE],
-          (unsigned long long)g_cnt[CNT_EVENTS], (unsigned long long)g_cnt[CNT_ITER]);
+          (unsigned long long)g_cnt[CNT_EVENTS], (unsigned long long)g_cnt[CNT_ITER],
+          (unsigned long long)res_started, (unsigned long long)res_live, (unsigned long long)res_late);
 }
 
 static int g_stopping = 0;
 static int g_listening = 0;
 static int g_async_up = 0;
+
+/* The loop thread's synchronized view of a stop request. Every write of `g_stopping` (stop, start-failure,
+   teardown) is under the lifecycle lock, so this read shares that lock rather than racing them. */
+static int stopping_requested(void) {
+  uv_once(&g_sub_once, init_sub_lock);
+  if (!g_mutex_up) return 0;
+  uv_mutex_lock(&g_sub_lock);
+  int v = g_stopping;
+  uv_mutex_unlock(&g_sub_lock);
+  return v;
+}
+
+/* Resolution instrumentation, apart from the loop-thread-owned request table because it is read from carriers:
+   `started` is monotone and increments immediately before every `uv_getaddrinfo` call (an immediate error
+   included), `live` counts requests handed to libuv and not yet called back, and `late` counts callbacks that
+   arrived after a cancellation was requested for them. The lock is never held across a libuv call. */
+static uv_mutex_t g_res_lock;
+static int g_res_lock_up = 0;
+static uint64_t g_res_started = 0;
+static uint64_t g_res_live = 0;
+static uint64_t g_res_late = 0;
+
+/* Cancellation of resolutions, kept apart from the ordinary submission queue: that queue is shared with every
+   other operation family, and a resolver cancellation must not be refused because ordinary traffic filled it.
+   The state is:
+     `active`   tokens libuv currently holds (at most `MAX_RESOLVE_REQ`),
+     `claimed`  the one `SUB_RESOLVE` the loop has copied out of the queue and not yet applied,
+     `intent`   a cancellation recorded for a token, consumed exactly once — by `on_resolve` when the callback
+                wins, or by `apply_submit` when the lookup has not started,
+     `cancel`   the tokens the loop thread must try `uv_cancel` on.
+   Sizing `intent` and `cancel` at the active bound plus the one claimed item is what makes a coalesced
+   cancellation of an outstanding request impossible to refuse for lack of space. `g_resint_lock` is held only
+   for these short table operations: never across `uv_getaddrinfo`, `uv_cancel`, or a counter lock. */
+#define MAX_RES_CANCEL (MAX_RESOLVE_REQ + 1)
+#define RES_CANCEL_QUEUED 1
+#define RES_CANCEL_ACCEPTED 2
+#define RES_CANCEL_NOTHING 3
+#define RES_CANCEL_REFUSED 4
+
+static uv_mutex_t g_resint_lock;
+static int g_resint_up = 0;
+static uint32_t g_res_active[MAX_RESOLVE_REQ];
+static int g_res_active_n = 0;
+static int g_res_claimed = 0;
+static uint32_t g_res_claimed_token = 0;
+static uint32_t g_res_intent[MAX_RES_CANCEL];
+static int g_res_intent_n = 0;
+static uint32_t g_res_cancel[MAX_RES_CANCEL];
+static int g_res_cancel_n = 0;
+
+/* The token-table operations. Every caller holds `g_resint_lock`. */
+static int res_token_index(const uint32_t *tab, int n, uint32_t token) {
+  for (int i = 0; i < n; i++)
+    if (tab[i] == token) return i;
+  return -1;
+}
+
+static int res_token_add(uint32_t *tab, int *n, int cap, uint32_t token) {
+  if (res_token_index(tab, *n, token) >= 0) return 1;
+  if (*n >= cap) return 0;
+  tab[(*n)++] = token;
+  return 1;
+}
+
+static void res_token_remove(uint32_t *tab, int *n, uint32_t token) {
+  int i = res_token_index(tab, *n, token);
+  if (i < 0) return;
+  tab[i] = tab[--(*n)];
+}
 
 static void push_ev(uint64_t kind, uint64_t conn, uint64_t arg) {
   if ((size_t)g_ev_n == g_ev_cap) {
@@ -332,7 +412,7 @@ static void on_drain(uv_stream_t *s, ssize_t nread, const uv_buf_t *b) {
 }
 static void apply_submits(void);
 static void close_all(void);
-static void destroy_loop(void);
+static int destroy_loop(void);
 
 static conn_t *slot_alloc(void) {
   for (int i = 0; i < MAX_CONN; i++)
@@ -382,23 +462,55 @@ static void on_wheel_timer(uv_timer_t *h) {
    unreferenced handle just the same, and a listening loop stays alive on its listening handle regardless.
    Returns 1 when the loop is usable, 0 on failure. */
 static int ensure_loop(void) {
-  if (g_loop != NULL) return 1;
-  g_loop = malloc(sizeof(uv_loop_t));
-  if (g_loop == NULL) return 0;
-  if (uv_loop_init(g_loop) != 0) { free(g_loop); g_loop = NULL; return 0; }
-  if (!g_mutex_up) {
-    if (uv_mutex_init(&g_sub_lock) != 0) { uv_loop_close(g_loop); free(g_loop); g_loop = NULL; return 0; }
-    g_mutex_up = 1;
-  }
+  /* The submission mutex cannot guard its own initialization: `uv_once` serializes the first initialization,
+     and every concurrent caller blocks there until the mutex's publication is visible. The initialized lock is
+     then held across loop creation, handle initialization, and publication. A first initialization cannot
+     overlap a valid cancellation because no Lean loop table exists before this function returns; a later one
+     reuses the once-initialized lock. */
+  uv_once(&g_sub_once, init_sub_lock);
+  if (!g_mutex_up) return 0;
+  uv_mutex_lock(&g_sub_lock);
+  if (g_loop != NULL) { uv_mutex_unlock(&g_sub_lock); return 1; }
+  uv_loop_t *loop = malloc(sizeof(uv_loop_t));
+  if (loop == NULL) { uv_mutex_unlock(&g_sub_lock); return 0; }
+  if (uv_loop_init(loop) != 0) { free(loop); uv_mutex_unlock(&g_sub_lock); return 0; }
   if (!g_raw_up) {
-    if (uv_mutex_init(&g_raw_lock) != 0) { uv_loop_close(g_loop); free(g_loop); g_loop = NULL; return 0; }
+    if (uv_mutex_init(&g_raw_lock) != 0) {
+      uv_loop_close(loop); free(loop); uv_mutex_unlock(&g_sub_lock); return 0;
+    }
     g_raw_up = 1;
   }
-  uv_async_init(g_loop, &g_async, on_async);
-  g_async_up = 1;
+  if (!g_res_lock_up) {
+    if (uv_mutex_init(&g_res_lock) != 0) {
+      uv_loop_close(loop); free(loop); uv_mutex_unlock(&g_sub_lock); return 0;
+    }
+    g_res_lock_up = 1;
+  }
+  if (!g_resint_up) {
+    if (uv_mutex_init(&g_resint_lock) != 0) {
+      uv_loop_close(loop); free(loop); uv_mutex_unlock(&g_sub_lock); return 0;
+    }
+    g_resint_up = 1;
+  }
+  /* The loop is fully initialized before it is published: the wake and wheel handles exist, so a concurrent
+     `ensure_loop` that returns on the published pointer, or a resolve submission that sees the loop live,
+     finds the handles ready. The lock spans publication and the readiness flags, so no caller observes a
+     half-initialized loop. */
+  if (uv_async_init(loop, &g_async, on_async) != 0) {
+    uv_loop_close(loop); free(loop); uv_mutex_unlock(&g_sub_lock); return 0;
+  }
   uv_unref((uv_handle_t *)&g_async);
-  uv_timer_init(g_loop, &g_wheel_timer);
+  if (uv_timer_init(loop, &g_wheel_timer) != 0) {
+    /* The wake handle exists but the loop cannot be used; let its close run before discarding the loop, and
+       never publish readiness. */
+    uv_close((uv_handle_t *)&g_async, NULL);
+    while (uv_run(loop, UV_RUN_NOWAIT) != 0) { }
+    uv_loop_close(loop); free(loop); uv_mutex_unlock(&g_sub_lock); return 0;
+  }
+  g_loop = loop;
+  g_async_up = 1;
   g_wheel_timer_up = 1;
+  uv_mutex_unlock(&g_sub_lock);
   return 1;
 }
 
@@ -625,18 +737,64 @@ typedef struct {
 static resolve_slot_t g_resolved[MAX_RESOLVE];
 
 /* An in-flight resolution. The heap object outlives the submission and the host string stays valid until the
-   callback, which frees both. The fixed table is what lets `close_all` cancel a resolution a stop interrupts. */
+   callback, which frees both. The fixed table is what lets `close_all` cancel a resolution a stop interrupts.
+   The request stays in the table until its callback, even when `uv_cancel` reports success: the callback is
+   the only place that owns the request and can free it, and a lookup whose worker had already started still
+   completes normally. Whether a cancellation was requested lives in the shared intent table, not here. */
 typedef struct {
   uv_getaddrinfo_t req;
   uint32_t token;
   char *host;
 } resolve_req_t;
-#define MAX_RESOLVE_REQ 32
 static resolve_req_t *g_res_requests[MAX_RESOLVE_REQ];
+
+static void res_started_inc(void) {
+  if (!g_res_lock_up) return;
+  uv_mutex_lock(&g_res_lock); g_res_started++; uv_mutex_unlock(&g_res_lock);
+}
+
+static void res_live_inc(void) {
+  if (!g_res_lock_up) return;
+  uv_mutex_lock(&g_res_lock); g_res_live++; uv_mutex_unlock(&g_res_lock);
+}
+
+static void res_live_dec(void) {
+  if (!g_res_lock_up) return;
+  uv_mutex_lock(&g_res_lock); if (g_res_live > 0) g_res_live--; uv_mutex_unlock(&g_res_lock);
+}
+
+static void res_late_inc(void) {
+  if (!g_res_lock_up) return;
+  uv_mutex_lock(&g_res_lock); g_res_late++; uv_mutex_unlock(&g_res_lock);
+}
+
+static void res_counts_read(uint64_t *started, uint64_t *live, uint64_t *late) {
+  if (!g_res_lock_up) { *started = 0; *live = 0; *late = 0; return; }
+  uv_mutex_lock(&g_res_lock);
+  *started = g_res_started; *live = g_res_live; *late = g_res_late;
+  uv_mutex_unlock(&g_res_lock);
+}
 
 static void on_resolve(uv_getaddrinfo_t *req, int status, struct addrinfo *res) {
   resolve_req_t *rr = (resolve_req_t *)req;
   uint32_t token = rr->token;
+  /* One callback per request. The cancellation intent is consumed under the same lock the carrier recorded it
+     with, so a callback that wins the race against the loop's `uv_cancel` attempt still observes the request
+     and counts it exactly once. The late count and the counter lock are touched only after the state lock is
+     released. */
+  int late = 0;
+  if (g_resint_up) {
+    uv_mutex_lock(&g_resint_lock);
+    res_token_remove(g_res_active, &g_res_active_n, token);
+    res_token_remove(g_res_cancel, &g_res_cancel_n, token);  /* a pending drain will find no request */
+    if (res_token_index(g_res_intent, g_res_intent_n, token) >= 0) {
+      res_token_remove(g_res_intent, &g_res_intent_n, token);
+      late = 1;
+    }
+    uv_mutex_unlock(&g_resint_lock);
+  }
+  if (late) res_late_inc();
+  res_live_dec();
   for (int i = 0; i < MAX_RESOLVE_REQ; i++)
     if (g_res_requests[i] == rr) g_res_requests[i] = NULL;
   if (status < 0) {
@@ -682,18 +840,115 @@ static void on_resolve(uv_getaddrinfo_t *req, int status, struct addrinfo *res) 
 /* Submit a name resolution. The host is copied before returning, because a Lean string may move. Returns 1 when
    queued, 0 when the loop is gone, the submission queue is full, or the request table is full. */
 LEAN_EXPORT lean_object *np_uv_resolve(lean_object *host, uint32_t token) {
-  if (g_loop == NULL || !g_mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
+  uv_once(&g_sub_once, init_sub_lock);
+  if (!g_mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
   char *h = strdup(lean_string_cstr(host));
   if (h == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
+  /* Liveness, enqueue and wake are all decided under the lock that publishes `g_loop` and the async handle's
+     readiness and that serializes the handle's close: a submission either sees the loop live and enqueues
+     before teardown can publish it gone, or refuses rather than queueing into a dead loop; and its wake cannot
+     race the handle's teardown. */
   uv_mutex_lock(&g_sub_lock);
+  if (g_loop == NULL || g_stopping) {
+    uv_mutex_unlock(&g_sub_lock); free(h);
+    return lean_io_result_mk_ok(lean_box_uint32(0));
+  }
   if (g_sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&g_sub_lock); free(h); return lean_io_result_mk_ok(lean_box_uint32(0)); }
   g_sub[g_sub_n].kind = SUB_RESOLVE; g_sub[g_sub_n].conn = 0; g_sub[g_sub_n].p = h;
   g_sub[g_sub_n].buf = NULL; g_sub[g_sub_n].n = 0; g_sub[g_sub_n].want = 0;
   g_sub[g_sub_n].token = token; g_sub[g_sub_n].timeout = 0;
   g_sub[g_sub_n].family = 4; memset(g_sub[g_sub_n].a6, 0, 16); g_sub_n++;
+  /* Readiness is lock-published; an extra wake while the loop is running is harmless and avoids touching the
+     unsynchronized running flag. */
+  if (g_async_up) uv_async_send(&g_async);
   uv_mutex_unlock(&g_sub_lock);
-  if (!g_stopping && g_async_up && !g_loop_running) uv_async_send(&g_async);
   return lean_io_result_mk_ok(lean_box_uint32(1));
+}
+
+/* Withdraw one resolution. A submission still in the queue is removed under the queue's lock and its copied
+   host freed, so the lookup is never started; that is the one case that needs no loop pass. A submission the
+   loop has already claimed gets an intent in the dedicated cancellation state: if the claim is consumed before
+   `uv_getaddrinfo`, `apply_submit` withdraws it without starting a lookup (no request exists, so no `uv_cancel`
+   applies); once submitted, the token is put on the reserved cancel list the loop thread drains, where
+   `uv_cancel` is attempted and the request stays in the table until its callback. Returns RES_CANCEL_QUEUED
+   (removed from the queue), RES_CANCEL_ACCEPTED (intent
+   recorded), RES_CANCEL_NOTHING (no queued, claimed or active token remains — a gone loop with nothing
+   outstanding is this, not a refusal), or RES_CANCEL_REFUSED (a claimed or active token survived a loop that
+   could not close, or the reserved path cannot accept the token). The submission queue and its lock outlive the
+   loop, so the queued check runs even when the loop is gone; only a missing queue lock means nothing can have
+   been queued. The removal and the claim cannot both happen for one record: `apply_submits` copies the record
+   and marks it claimed under the same queue lock this removal takes. */
+LEAN_EXPORT lean_object *np_uv_resolve_cancel(uint32_t token) {
+  uint32_t status = RES_CANCEL_NOTHING;
+  int wake = 0;
+  /* The queue mutex's first initialization is serialized by `uv_once`; without it nothing was ever
+     initialized, so no submission and no request state can exist. */
+  uv_once(&g_sub_once, init_sub_lock);
+  if (!g_mutex_up) return lean_io_result_mk_ok(lean_box_uint32(RES_CANCEL_NOTHING));
+  /* The loop's teardown clears the loop and, on a clean close, the reserved state — but it leaves the
+     submission queue as it was. A cancellation that arrives after teardown can still find its queued
+     submission, and that is removed first; `g_sub` is inspected under its own lock whether or not a loop is
+     running. The queue lock is taken before the state lock everywhere, so the order stays consistent. */
+  uv_mutex_lock(&g_sub_lock);
+  /* The loop pointer is written under this same lock by `destroy_loop`, so the liveness decision below is
+     synchronized with teardown rather than a race against it. */
+  int live = g_loop != NULL;
+  int removed = 0;
+  for (int i = g_sub_head; i < g_sub_n; i++) {
+    if (g_sub[i].kind == SUB_RESOLVE && g_sub[i].token == token) {
+      free(g_sub[i].p);
+      memmove(&g_sub[i], &g_sub[i + 1], (size_t)(g_sub_n - i - 1) * sizeof(submit_t));
+      g_sub_n--;
+      removed = 1;
+      break;
+    }
+  }
+  if (removed) {
+    /* The lookup never started and no callback will come. */
+    status = RES_CANCEL_QUEUED;
+  } else if (g_resint_up) {
+    uv_mutex_lock(&g_resint_lock);
+    int claimed = g_res_claimed && g_res_claimed_token == token;
+    int active = res_token_index(g_res_active, g_res_active_n, token) >= 0;
+    if (claimed || active) {
+      if (!live) {
+        /* The loop is gone and this request survived it: there is no path to withdraw it. */
+        status = RES_CANCEL_REFUSED;
+      } else {
+        int intent = res_token_index(g_res_intent, g_res_intent_n, token) >= 0;
+        if (intent) {
+          /* A second request for the same token is coalesced; the callback (or the pending drain) owns it. */
+          status = RES_CANCEL_ACCEPTED;
+        } else if (!res_token_add(g_res_intent, &g_res_intent_n, MAX_RES_CANCEL, token)) {
+          status = RES_CANCEL_REFUSED;
+        } else if (res_token_index(g_res_cancel, g_res_cancel_n, token) >= 0) {
+          status = RES_CANCEL_ACCEPTED;
+        } else if (g_res_cancel_n >= MAX_RES_CANCEL) {
+          /* The reserved path has room for every active token plus the claimed one; reaching this is a genuine
+             refusal. The intent is withdrawn so a callback cannot count a cancellation that was never queued. */
+          res_token_remove(g_res_intent, &g_res_intent_n, token);
+          status = RES_CANCEL_REFUSED;
+        } else {
+          g_res_cancel[g_res_cancel_n++] = token;
+          wake = 1;
+          status = RES_CANCEL_ACCEPTED;
+        }
+      }
+    } else {
+      status = RES_CANCEL_NOTHING;
+    }
+    uv_mutex_unlock(&g_resint_lock);
+  } else {
+    /* The queue lock exists but the state lock never did, so nothing could have been claimed or active. */
+    status = RES_CANCEL_NOTHING;
+  }
+  /* The wake decision and the send are made while the queue lock is held: `close_all` closes the async handle
+     and clears `g_async_up` under that same lock, so a send cannot race the handle's teardown. A loop that is
+     merely running a non-blocking iteration may take one extra wake; that is harmless and avoids reading the
+     unsynchronized running flag here. */
+  if (wake && live && g_async_up) uv_async_send(&g_async);
+  uv_mutex_unlock(&g_sub_lock);
+  return lean_io_result_mk_ok(lean_box_uint32(status));
 }
 
 /* The addresses of one completed resolution, as `count` records of 17 bytes. The slot is released here; a token
@@ -738,9 +993,22 @@ static void apply_submit(submit_t *s) {
     int free_slot = -1;
     for (int i = 0; i < MAX_RESOLVE_REQ; i++)
       if (g_res_requests[i] == NULL) { free_slot = i; break; }
+    /* The pre-start decision and the submission itself are serialized by the lifecycle lock. A cancellation
+       either records its intent before this critical section — and is consumed here without starting anything —
+       or arrives after `uv_getaddrinfo` has been called, which is the post-submit case with `uv_cancel`,
+       callback lifetime, and one late count. The state lock is released before the libuv call. */
+    uv_mutex_lock(&g_sub_lock);
     if (rr == NULL || free_slot < 0) {
       free(rr);
       free(s->p);
+      if (g_resint_up) {
+        uv_mutex_lock(&g_resint_lock);
+        res_token_remove(g_res_intent, &g_res_intent_n, s->token);
+        res_token_remove(g_res_cancel, &g_res_cancel_n, s->token);
+        g_res_claimed = 0; g_res_claimed_token = 0;
+        uv_mutex_unlock(&g_resint_lock);
+      }
+      uv_mutex_unlock(&g_sub_lock);
       push_ev(EV_RESOLVE_FAIL, s->token, (uint64_t)(int64_t)UV_ENOMEM);
       return;
     }
@@ -751,14 +1019,53 @@ static void apply_submit(submit_t *s) {
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
+    int cancelled = 0;
+    if (g_resint_up) {
+      uv_mutex_lock(&g_resint_lock);
+      if (res_token_index(g_res_intent, g_res_intent_n, s->token) >= 0) {
+        res_token_remove(g_res_intent, &g_res_intent_n, s->token);
+        res_token_remove(g_res_cancel, &g_res_cancel_n, s->token);
+        g_res_claimed = 0; g_res_claimed_token = 0;
+        cancelled = 1;
+      }
+      uv_mutex_unlock(&g_resint_lock);
+    }
+    if (cancelled) {
+      uv_mutex_unlock(&g_sub_lock);
+      free(rr->host);
+      free(rr);
+      return;
+    }
+    /* The started count is monotone and is taken here, immediately before the call, so an immediate error is
+       counted as a start too. The live count covers requests libuv holds until their callback. */
+    res_started_inc();
+    res_live_inc();
     int r = uv_getaddrinfo(g_loop, &rr->req, on_resolve, rr->host, NULL, &hints);
     if (r != 0) {
+      res_live_dec();
+      if (g_resint_up) {
+        uv_mutex_lock(&g_resint_lock);
+        res_token_remove(g_res_intent, &g_res_intent_n, s->token);
+        res_token_remove(g_res_cancel, &g_res_cancel_n, s->token);
+        g_res_claimed = 0; g_res_claimed_token = 0;
+        uv_mutex_unlock(&g_resint_lock);
+      }
+      uv_mutex_unlock(&g_sub_lock);
       free(rr->host);
       free(rr);
       push_ev(EV_RESOLVE_FAIL, s->token, (uint64_t)(int64_t)r);
       return;
     }
+    /* The transition from claimed to active is one critical section under the same lifecycle lock, so a
+       cancellation recorded from here on is unambiguously post-submit. */
+    if (g_resint_up) {
+      uv_mutex_lock(&g_resint_lock);
+      res_token_add(g_res_active, &g_res_active_n, MAX_RESOLVE_REQ, s->token);
+      g_res_claimed = 0; g_res_claimed_token = 0;
+      uv_mutex_unlock(&g_resint_lock);
+    }
     g_res_requests[free_slot] = rr;
+    uv_mutex_unlock(&g_sub_lock);
     return;
   }
   if (s->kind == SUB_CONNECT) {
@@ -907,6 +1214,40 @@ static void apply_submit(submit_t *s) {
   }
 }
 
+/* The loop thread's half of the reserved cancellation path. The tokens are taken out of the pending list under
+   the state lock, then `uv_cancel` is attempted with the lock released. The intent is deliberately not consumed
+   here: the request's callback is where the late completion is counted, exactly once, even when that callback
+   wins the race against this attempt. With no request left there can be no callback, so a leftover intent is
+   withdrawn rather than left to be counted against a future request. */
+static void drain_resolve_cancels(void) {
+  if (!g_resint_up) return;
+  uint32_t tokens[MAX_RES_CANCEL];
+  int n;
+  uv_mutex_lock(&g_resint_lock);
+  n = g_res_cancel_n;
+  if (n > 0) {
+    memcpy(tokens, g_res_cancel, (size_t)n * sizeof(uint32_t));
+    g_res_cancel_n = 0;
+  }
+  uv_mutex_unlock(&g_resint_lock);
+  for (int k = 0; k < n; k++) {
+    int found = 0;
+    for (int i = 0; i < MAX_RESOLVE_REQ; i++) {
+      resolve_req_t *rr = g_res_requests[i];
+      if (rr != NULL && rr->token == tokens[k]) {
+        uv_cancel((uv_req_t *)&rr->req);
+        found = 1;
+        break;
+      }
+    }
+    if (!found) {
+      uv_mutex_lock(&g_resint_lock);
+      res_token_remove(g_res_intent, &g_res_intent_n, tokens[k]);
+      uv_mutex_unlock(&g_resint_lock);
+    }
+  }
+}
+
 /* The loop thread's half of the queue. Submissions are applied in arrival order, and one arriving while this
    runs is picked up in the same pass: the lock is held only for the take, never across a libuv call. */
 static void apply_submits(void) {
@@ -914,6 +1255,13 @@ static void apply_submits(void) {
     uv_mutex_lock(&g_sub_lock);
     if (g_sub_head >= g_sub_n) { g_sub_n = 0; g_sub_head = 0; uv_mutex_unlock(&g_sub_lock); return; }
     submit_t s = g_sub[g_sub_head++];
+    /* The claim is published while the queue lock is still held, so a cancellation either finds the record in
+       the queue and removes it, or finds it claimed. The two states cannot both be missed. */
+    if (s.kind == SUB_RESOLVE && g_resint_up) {
+      uv_mutex_lock(&g_resint_lock);
+      g_res_claimed = 1; g_res_claimed_token = s.token;
+      uv_mutex_unlock(&g_resint_lock);
+    }
     uv_mutex_unlock(&g_sub_lock);
     apply_submit(&s);
   }
@@ -921,8 +1269,28 @@ static void apply_submits(void) {
 
 static void close_all(void) {
   for (int i = 0; i < MAX_RESOLVE_REQ; i++)
-    if (g_res_requests[i] != NULL) { uv_cancel((uv_req_t *)&g_res_requests[i]->req); g_res_requests[i] = NULL; }
-  if (g_async_up) { uv_close((uv_handle_t *)&g_async, NULL); g_async_up = 0; }
+    if (g_res_requests[i] != NULL) {
+      /* A request cancelled by a stop is a cancellation too: its intent is recorded so the callback that
+         follows `uv_cancel` counts it late exactly once, and any pending drain for the token is superseded. */
+      uint32_t tok = g_res_requests[i]->token;
+      if (g_resint_up) {
+        uv_mutex_lock(&g_resint_lock);
+        res_token_add(g_res_intent, &g_res_intent_n, MAX_RES_CANCEL, tok);
+        res_token_remove(g_res_cancel, &g_res_cancel_n, tok);
+        uv_mutex_unlock(&g_resint_lock);
+      }
+      uv_cancel((uv_req_t *)&g_res_requests[i]->req);
+      g_res_requests[i] = NULL;
+    }
+  /* A cancellation may be sending on the async handle from another thread; the close and the readiness flag
+     are published under the same lock its send holds. */
+  if (g_mutex_up) {
+    uv_mutex_lock(&g_sub_lock);
+    if (g_async_up) { uv_close((uv_handle_t *)&g_async, NULL); g_async_up = 0; }
+    uv_mutex_unlock(&g_sub_lock);
+  } else if (g_async_up) {
+    uv_close((uv_handle_t *)&g_async, NULL); g_async_up = 0;
+  }
   if (g_wheel_timer_up) { uv_close((uv_handle_t *)&g_wheel_timer, NULL); g_wheel_timer_up = 0; }
   if (g_signal_up) { uv_close((uv_handle_t *)&g_signal, NULL); g_signal_up = 0; }
   if (g_listening) { uv_close((uv_handle_t *)&g_server, NULL); g_listening = 0; }
@@ -931,11 +1299,41 @@ static void close_all(void) {
       uv_close((uv_handle_t *)&g_conns[i].handle, on_close);
 }
 
-static void destroy_loop(void) {
+/* Returns 1 when the loop was closed, freed and published as gone, 0 when `uv_loop_close` refused: the loop
+   still owns live handles or requests, so it is neither freed nor erased. A failed close keeps `g_loop`, the
+   stop request and the resolver state reachable, which is what lets a later stop iteration retry the close;
+   erasing them would lose the only pointer to a loop that is still live. */
+static int destroy_loop(void) {
   raw_drain();
-  if (uv_loop_close(g_loop) == 0) free(g_loop);   /* a loop that will not close is leaked rather than freed */
+  /* The close/free, the NULL publication, and the old loop's resolver-state retirement are one critical section
+     of the lifecycle lock. A submission or an `ensure_loop` either runs before it (on the old loop) or after it
+     (refused, or the new loop), never against a freed loop; and a new loop's state cannot be erased by the old
+     loop's retirement. The state lock nests inside in the established sub→intent order. */
+  if (g_mutex_up) {
+    uv_mutex_lock(&g_sub_lock);
+    int status = uv_loop_close(g_loop);
+    if (status != 0) {
+      fprintf(stderr, "netuv: uv_loop_close failed: %s\n", uv_strerror(status));
+      uv_mutex_unlock(&g_sub_lock);
+      return 0;
+    }
+    free(g_loop);
+    g_loop = NULL;
+    g_stopping = 0;
+    /* A closed loop has no live request, so every callback that could consume a cancel intent has run;
+       anything left belongs to the destroyed loop. */
+    if (g_resint_up) {
+      uv_mutex_lock(&g_resint_lock);
+      g_res_active_n = 0; g_res_claimed = 0; g_res_claimed_token = 0;
+      g_res_intent_n = 0; g_res_cancel_n = 0;
+      uv_mutex_unlock(&g_resint_lock);
+    }
+    uv_mutex_unlock(&g_sub_lock);
+    return 1;
+  }
   g_loop = NULL;
   g_stopping = 0;
+  return 1;
 }
 
 LEAN_EXPORT lean_object *np_uv_start(uint32_t port) {
@@ -950,10 +1348,14 @@ LEAN_EXPORT lean_object *np_uv_start(uint32_t port) {
   if (uv_tcp_bind(&g_server, (const struct sockaddr *)&addr, 0) != 0 ||
       uv_listen((uv_stream_t *)&g_server, 511, on_conn) != 0) {
     g_listening = 1;
+    uv_mutex_lock(&g_sub_lock);
     g_stopping = 1;
+    uv_mutex_unlock(&g_sub_lock);
     close_all();
     while (uv_run(g_loop, UV_RUN_NOWAIT) != 0) { }
-    destroy_loop();
+    /* The start failure's result stays 0 either way; destroy_loop reports a refused close itself, and a retry
+       belongs to a later stop iteration. */
+    (void)destroy_loop();
     return lean_io_result_mk_ok(lean_box_uint32(0));
   }
   g_listening = 1;
@@ -972,7 +1374,8 @@ LEAN_EXPORT lean_object *np_uv_run_once_timeout(uint32_t timeout_ms) {
   g_cnt[CNT_ITER]++;
   report_counts();
   apply_submits();
-  if (g_stopping) {
+  drain_resolve_cancels();
+  if (stopping_requested()) {
     /* The stopped loop is closed and drained here, never by the thread that asked for the stop: the close
        callbacks would otherwise be run by a `uv_run` racing this one on the same loop. Everything is already
        closed, so the poll is given a zero timeout -- what is left to do is run those callbacks, and a poll with
@@ -983,7 +1386,9 @@ LEAN_EXPORT lean_object *np_uv_run_once_timeout(uint32_t timeout_ms) {
     close_all();
     int active = 1;
     for (int i = 0; i < 8 && active != 0; i++) active = uv_run(g_loop, UV_RUN_NOWAIT);
-    if (active == 0) { destroy_loop(); return lean_io_result_mk_ok(lean_box_uint32(2)); }
+    /* 2 means "the loop is gone for good"; report it only once the close actually succeeded. A refused close
+       leaves the loop and the stop request live, so report an active iteration and let a later call retry. */
+    if (active == 0) return lean_io_result_mk_ok(lean_box_uint32(destroy_loop() ? 2 : 1));
     return lean_io_result_mk_ok(lean_box_uint32(1));
   }
   /* Non-blocking iterations while submissions are queued: a submission landing during one is found by the next
@@ -999,11 +1404,10 @@ LEAN_EXPORT lean_object *np_uv_run_once_timeout(uint32_t timeout_ms) {
     uv_run(g_loop, UV_RUN_NOWAIT);
     g_loop_running = 0;
     apply_submits();
+    drain_resolve_cancels();
   }
   if (timeout_ms > 0) uv_timer_start(&g_wheel_timer, on_wheel_timer, timeout_ms, 0);
-  g_loop_parked = 1;
   int active = uv_run(g_loop, UV_RUN_ONCE);
-  g_loop_parked = 0;
   if (timeout_ms > 0) uv_timer_stop(&g_wheel_timer);
   return lean_io_result_mk_ok(lean_box_uint32(active ? 1 : 0));
 }
@@ -1015,11 +1419,14 @@ LEAN_EXPORT lean_object *np_uv_run_once_timeout(uint32_t timeout_ms) {
 LEAN_EXPORT lean_object *np_uv_run_nowait(void) {
   if (!ensure_loop()) return lean_io_result_mk_ok(lean_box_uint32(0));
   apply_submits();
-  if (g_stopping) {
+  drain_resolve_cancels();
+  if (stopping_requested()) {
     close_all();
     int active = 1;
     for (int i = 0; i < 8 && active != 0; i++) active = uv_run(g_loop, UV_RUN_NOWAIT);
-    if (active == 0) { destroy_loop(); return lean_io_result_mk_ok(lean_box_uint32(2)); }
+    /* 2 means "the loop is gone for good"; report it only once the close actually succeeded. A refused close
+       leaves the loop and the stop request live, so report an active iteration and let a later call retry. */
+    if (active == 0) return lean_io_result_mk_ok(lean_box_uint32(destroy_loop() ? 2 : 1));
     return lean_io_result_mk_ok(lean_box_uint32(1));
   }
   for (;;) {
@@ -1032,6 +1439,7 @@ LEAN_EXPORT lean_object *np_uv_run_nowait(void) {
     uv_run(g_loop, UV_RUN_NOWAIT);
     g_loop_running = 0;
     apply_submits();
+    drain_resolve_cancels();
   }
   int active = uv_run(g_loop, UV_RUN_NOWAIT);
   return lean_io_result_mk_ok(lean_box_uint32(active ? 1 : 0));
@@ -1039,10 +1447,18 @@ LEAN_EXPORT lean_object *np_uv_run_nowait(void) {
 
 /* End the poll the loop is parked in so it re-reads the wheel, and so a cross-thread push — a stock-task
    completion, a `Handle.spawn`, an off-carrier resolution — reaches a driver that has no other reason to wake.
-   Fires only when the loop is genuinely parked (`g_loop_parked`), so a driver running tasks or dispatching its
-   own completions is not woken spuriously. Level-triggered, so a wake raised between iterations is serviced. */
+   The wake is sent whenever the loop and its wake handle are live, under the lifecycle lock; it does not depend
+   on a parked flag, so a wake raised between the loop's timeout selection and its poll cannot be lost. The async
+   send is level-triggered and coalesced, so an extra wake costs nothing of consequence. */
 LEAN_EXPORT lean_object *np_uv_wheel_wake(void) {
-  if (g_loop != NULL && !g_stopping && g_async_up && g_loop_parked) uv_async_send(&g_async);
+  /* The loop, stop and readiness checks, and the send, share the lifecycle lock with stop/close/teardown, so a
+     wake neither targets a torn-down loop nor races the async handle's close. */
+  uv_once(&g_sub_once, init_sub_lock);
+  if (g_mutex_up) {
+    uv_mutex_lock(&g_sub_lock);
+    if (g_loop != NULL && !g_stopping && g_async_up) uv_async_send(&g_async);
+    uv_mutex_unlock(&g_sub_lock);
+  }
   return lean_io_result_mk_ok(lean_box(0));
 }
 
@@ -1175,9 +1591,17 @@ LEAN_EXPORT lean_object *np_uv_close(uint32_t idx) {
 }
 
 LEAN_EXPORT lean_object *np_uv_stop(void) {
-  if (g_loop != NULL) {
-    g_stopping = 1;
-    if (g_async_up) uv_async_send(&g_async);   /* end the poll the loop thread is parked in */
+  /* The stop flag is published under the same lock a resolve submission checks it under, so once a stop is
+     requested no further resolve can be queued for a loop that is about to be torn down. The wake is sent
+     under the lock too, serialized with the async handle's close. */
+  uv_once(&g_sub_once, init_sub_lock);
+  if (g_mutex_up) {
+    uv_mutex_lock(&g_sub_lock);
+    if (g_loop != NULL) {
+      g_stopping = 1;
+      if (g_async_up) uv_async_send(&g_async);   /* end the poll the loop thread is parked in */
+    }
+    uv_mutex_unlock(&g_sub_lock);
   }
   return lean_io_result_mk_ok(lean_box(0));
 }
@@ -1208,4 +1632,25 @@ LEAN_EXPORT lean_object *np_uv_peer_port(uint32_t idx) {
 
 LEAN_EXPORT lean_object *np_uv_err_name(uint32_t code) {
   return lean_io_result_mk_ok(lean_mk_string(uv_err_name(-(int)code)));
+}
+
+/* The resolution counters, for a control or a contract to read: `np_uv_resolve_started` is monotone and counts
+   every `uv_getaddrinfo` invocation (immediate errors included), `np_uv_resolve_live` counts requests libuv
+   still holds, and `np_uv_resolve_late` counts callbacks that ran after a cancellation was requested. */
+LEAN_EXPORT lean_object *np_uv_resolve_started(void) {
+  uint64_t started, live, late;
+  res_counts_read(&started, &live, &late);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)started));
+}
+
+LEAN_EXPORT lean_object *np_uv_resolve_live(void) {
+  uint64_t started, live, late;
+  res_counts_read(&started, &live, &late);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)live));
+}
+
+LEAN_EXPORT lean_object *np_uv_resolve_late(void) {
+  uint64_t started, live, late;
+  res_counts_read(&started, &live, &late);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)late));
 }

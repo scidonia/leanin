@@ -2527,6 +2527,121 @@ def runtimeCancel : IO UInt32 := do
     IO.println s!"cancel|disconnect={← disconnectRef.get}|second={← secondRef.get}|counterAtCancel={← atCancelRef.get}|counterFinal={counterFinal}|pendingAtCancel={← pendingAtRef.get}|pendingAfterCancel={← pendingAfterRef.get}|cancelled={cancelledStr}|doubleCancel={← doubleRef.get}|runUs={(returnedAt - (← runAt.get)) / 1000}"
     return 0
 
+/-- **D1 — a cancelled resolution releases its parked registration, and a queued lookup never starts.**
+
+Two runs on the single-carrier driver, with the same detector for each. The detector is the shim's monotone
+count of `uv_getaddrinfo` invocations (`resolveStats.started`), read as a delta around a run; a registration
+acknowledgement (`resolveCheckedOnRegistered`) marks the point after the native submission is queued and before
+the operation parks.
+
+* The **affirmative control** submits a numeric-only lookup (`127.0.0.1`, which `getaddrinfo` parses locally),
+  observes its parked registration, lets the driver apply it, and the started delta must be 1. That shows the
+  detector does see a lookup that runs.
+* The **cancelled case** submits the same numeric-only lookup, waits for the registration acknowledgement, and
+  cancels the owning computation from a step that runs before the driver returns to the loop — so the
+  submission is still queued. It then runs an explicit loop pass, and only after that reads the counts: the
+  started delta must stay 0, the parked registration must be gone, the native count must be 0, the shim's one
+  late counter must not move, and the withdrawal's own counts must show the submission removed from the queue.
+  `parkedAtOuterResolve`, sampled in `Runtime.cancel` immediately before the outer handle is resolved, must also
+  be 0, while `parkedAtRegister=1` in the same record affirms the detector.
+
+The **executing-lookup** case is not asserted. Once the loop has applied the submission, the lookup has been
+handed to libuv's threadpool and can complete inside the same loop iteration; `native = 1` is therefore not
+deterministic without a clock or a network hold, which this control does not use. The `started` delta is what
+separates "the queued cancellation prevented the lookup" from "it ran and completed before the reading".
+
+Diagnostic: `lake exe controls --runtime-resolve-cancel`. -/
+def runtimeResolveCancel : IO UInt32 := do
+  let numeric := "127.0.0.1"
+  let failureText : Runtime.Io.ResolveFailure → String
+    | .failed m => "failed:" ++ m
+    | .local m  => "local:" ++ m
+  -- The affirmative control: a lookup the detector must see start.
+  let e₁ ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let atRegister ← IO.mkRef (0 : Nat)
+  let parkedAtRegister ← IO.mkRef (0 : Nat)
+  let beforeControl ← Runtime.Io.resolveStats
+  let controlProg : LeanIn.Task.EAsync Runtime.Io.ResolveFailure Unit := do
+    let _ ← Runtime.Io.resolveCheckedOnRegistered numeric 80 (do
+      atRegister.set (← Runtime.Io.resolveStats).started
+      parkedAtRegister.set (← Runtime.Io.parkedResolves))
+    pure ()
+  let control ← Runtime.run e₁ controlProg
+  let afterControl ← Runtime.Io.resolveStats
+  let controlStarted := afterControl.started - beforeControl.started
+  let atRegisterDelta := (← atRegister.get) - beforeControl.started
+  match control with
+  | .error e =>
+    IO.println s!"resolveCancel|control|failed={failureText e}"
+    return 1
+  | .ok () => pure ()
+  -- The cancelled case: the same lookup, withdrawn before the loop applies its submission.
+  let e₂ ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hooks ← Runtime.Hooks.new
+  let gate ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let gateTok ← LeanIn.Task.Cancel.new
+  let gateTask : LeanIn.Task.Task Unit := ⟨gate, gateTok⟩
+  let parkedSeen ← IO.mkRef (0 : Nat)
+  let startedAtRegister ← IO.mkRef (0 : Nat)
+  let parkedAfterPass ← IO.mkRef (0 : Nat)
+  let startedAfterPass ← IO.mkRef (0 : Nat)
+  let nativeAfterPass ← IO.mkRef (0 : Nat)
+  let lateAfterPass ← IO.mkRef (0 : Nat)
+  let beforeCancel ← Runtime.Io.resolveStats
+  let cancelProg : LeanIn.Task.EAsync Runtime.Io.ResolveFailure Unit := do
+    let h ← LeanIn.Task.MonadAsync.spawn
+      (Runtime.Io.resolveCheckedOnRegistered numeric 80 (do
+        parkedSeen.set (← Runtime.Io.parkedResolves)
+        startedAtRegister.set (← Runtime.Io.resolveStats).started
+        LeanIn.Task.Join.resolveFirst gate (Runtime.sharedPush e₂) ()))
+    -- The acknowledgement is resolved from inside the resolving step, so this waits on the registration and
+    -- runs while the driver still has work: it never returns to the loop before the cancellation below.
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await gateTask)
+    let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+      (Runtime.cancel hooks h push
+        (.error (.local "the resolve-cancel control cancelled this resolution"))))
+    -- The explicit post-cancel loop pass. If the queued submission had survived the withdrawal, this is where
+    -- the loop would apply it and call `uv_getaddrinfo`; the readings are taken after it, not before.
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO Runtime.npUvRunNowait)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
+      let s ← Runtime.Io.resolveStats
+      parkedAfterPass.set s.parked
+      startedAfterPass.set s.started
+      nativeAfterPass.set s.native
+      lateAfterPass.set s.late)
+    pure ()
+  let canceled ← Runtime.run e₂ cancelProg
+  let afterCancel ← Runtime.Io.resolveStats
+  let outerResolveParked := afterCancel.parkedAtOuterResolve
+  let startedAfter := ← startedAfterPass.get
+  let nativeAfter := ← nativeAfterPass.get
+  let lateAfter := ← lateAfterPass.get
+  let canceledStarted := startedAfter - beforeCancel.started
+  let startedAtRegisterDelta := (← startedAtRegister.get) - beforeCancel.started
+  let lateDelta := lateAfter - beforeCancel.late
+  let withdrawn := afterCancel.withdrawn - beforeCancel.withdrawn
+  let queuedRemoved := afterCancel.queuedRemoved - beforeCancel.queuedRemoved
+  let parkedAtHook := ← parkedSeen.get
+  let parkedAfter := ← parkedAfterPass.get
+  match canceled with
+  | .error e =>
+    IO.println s!"resolveCancel|canceled|failed={failureText e}"
+    return 1
+  | .ok () => pure ()
+  IO.println s!"resolveCancel|control|parkedAtRegister={← parkedAtRegister.get}|startedAtRegisterDelta={atRegisterDelta}|startedDelta={controlStarted}|nativeAfter={afterControl.native}"
+  IO.println s!"resolveCancel|canceled|parkedAtRegister={parkedAtHook}|parkedAtOuterResolve={outerResolveParked}|startedAtRegisterDelta={startedAtRegisterDelta}|parkedAfterPass={parkedAfter}|startedDelta={canceledStarted}|nativeAfterPass={nativeAfter}|lateDelta={lateDelta}|withdrawn={withdrawn}|queuedRemoved={queuedRemoved}"
+  let controlOk := controlStarted == 1 && (← parkedAtRegister.get) == 1 && atRegisterDelta == 0 &&
+    afterControl.native == 0
+  let canceledOk := canceledStarted == 0 && parkedAtHook == 1 && parkedAfter == 0 &&
+    nativeAfter == 0 && withdrawn == 1 && queuedRemoved == 1 && lateDelta == 0 &&
+    outerResolveParked == 0
+  unless controlOk do
+    throw (IO.userError "resolve-cancel control: the affirmative lookup did not start exactly once")
+  unless canceledOk do
+    throw (IO.userError "resolve-cancel control: the cancelled queued lookup was not fully withdrawn")
+  return 0
+
 /- **The drain: does a stop, with a connection in flight, return the loop's own value?**
 
 It began as the first rung of a ladder — the loop with no connections at all, so that `tryAccept` returns `none`,
@@ -5888,6 +6003,7 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-connect" :: _ => return ← runtimeConnect
   | "--runtime-drain" :: _ => return ← runtimeDrain
   | "--runtime-cancel" :: _ => return ← runtimeCancel
+  | "--runtime-resolve-cancel" :: _ => return ← runtimeResolveCancel
   | "--runtime-blocking" :: _ => return ← runtimeBlocking
   | "--runtime-sync" :: _ => return ← runtimeSync
   | "--runtime-service" :: rest =>

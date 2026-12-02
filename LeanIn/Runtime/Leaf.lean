@@ -242,10 +242,21 @@ def awaitSignal (_hooks : Hooks) (signum : Std.Async.Signal) (repeating : Bool) 
 /-- **Cancel a computation**: its steps stop being run, its registrations are retired, and an awaiter of its
 handle is woken with `v`.
 
-`Task.cancel` does the stopping and the waking; this adds the registry half, which is why it is here rather than
-there. An entry belongs to the computation that left it, so a cancelled computation's entries are work that will
-never run: retiring them makes `pending` drop at the cancellation rather than at whatever the next await happens
-to be, which is what lets a drain read "nothing outstanding" as soon as the work it cancelled is gone.
+`Task.cancel`'s two halves are here in a fixed order, with the loop withdrawal between them: the token stops
+further steps, `Io.cancelResolves` removes the computation's loop registrations and native submissions, the
+handle's cell is resolved with `v`, and the registry is retired. Resolving the handle last is what keeps a step
+that is still running — one that saw the token clear just before it was set — from completing the same handle
+itself: by the time it could, the handle is already resolved and the step has stopped.
+
+An entry belongs to the computation that left it, so a cancelled computation's entries are work that will never
+run: retiring them makes `pending` drop at the cancellation rather than at whatever the next await happens to be,
+which is what lets a drain read "nothing outstanding" as soon as the work it cancelled is gone.
+
+A registration on the I/O loop is not in this registry: it is parked in the loop's table under the same token,
+and `Io.cancelResolves` withdraws it. The withdrawal happens before the handle is resolved and before the
+registry is retired, so a cancelled resolution's registration and native submission are gone at the
+cancellation rather than at a completion that may never arrive. A genuine refusal from the loop — not the
+ordinary "nothing outstanding" answer — is surfaced after both the handle and the registry are settled.
 
 `v` is the caller's: a connection's cancellation is `.error (.userError "…")` at a server's call site.
 
@@ -259,8 +270,21 @@ it and writes it back — a list operation, not one atomic update — so two can
 race it. That is stated here because this is a public `IO` operation and its callers cannot see the registry; a
 second carrier is where it becomes a defect rather than a comment. -/
 def cancel {α : Type} (hooks : Hooks) (t : Task.Task α) (push : Task.Item → BaseIO Unit) (v : α) : IO Unit := do
-  t.cancel push v
+  -- The order is the cancellation's contract. The token is set first, so a step that is still running cannot
+  -- publish a new loop registration or native submission past the withdrawal below. The loop registration is
+  -- withdrawn next, which is what keeps a queued lookup from starting. Only then is the outer handle resolved:
+  -- a step racing the cancellation sees the token and stops rather than completing the handle itself. The
+  -- registry is retired last, so the reading drops after the work that will never run is gone.
+  t.token.set
+  let refusal ← Io.cancelResolves t.token
+  -- The cancellation's own reading, taken at the instant the outer handle is settled: after the loop
+  -- withdrawal, before `resolveFirst`. A cancelled resolution must already be gone from the parked table here.
+  Io.observeOuterResolve
+  Task.Join.resolveFirst t.cell push v
   hooks.retire
+  -- A genuine refusal is propagated only after the handle and the registry are settled: the cancellation
+  -- itself is complete, and the caller still learns that a native submission could not be withdrawn.
+  if let some e := refusal then throw e
 
 /-- **Race a handle against others**: the first of them to become ready wins, and every non-winner is cancelled
 with `v`.
