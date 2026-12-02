@@ -33,14 +33,23 @@ stops the reader under that lock. `close` closes the slot, stops the reader, wak
 `.closed`, closes the socket and waits for both the native close acknowledgement and the reader's retirement.
 
 **Hostname connects resolve through a `Resolver`.** `connectHost` calls the resolver it is given — by default
-`Resolver.default` — once, then tries the returned addresses in order under one total connect deadline.
-`connectAddr` and `connect` take an already resolved `SocketAddress` and never consult a resolver.
+`Resolver.default` — once, then tries the returned addresses in order under one total connect deadline measured
+from before the lookup. With `happyEyeballsDelay := none` (the default) it keeps the sequential path: an address
+is attempted only after the previous one fails. With a delay configured it starts the first address at once and
+starts each later address after that delay — or at once when the previous attempt fails — in the resolver's
+order; the first success wins and the remaining attempts clean themselves up. `connectAddr` and `connect` take
+an already resolved `SocketAddress` and never consult a resolver.
 
 The default resolver is `Runtime.Io.resolveChecked`, which submits `uv_getaddrinfo` to the client's own loop:
 libuv runs the platform's `getaddrinfo` on its threadpool and completes the callback on the loop, so no carrier
 blocks. That lookup follows the platform's `/etc/hosts` and search domains; those are the default resolver's
 semantics, and a custom resolver promises only its own implementation's behaviour. The default keeps the
 resolver's A/AAAA order, and the total-deadline race cancels it with the resolution task when the deadline wins.
+
+**Staggered attempts are not cancelled.** A native connect attempt has no cancellation in the runtime, so
+`connectHost` never cancels an attempt it has started. If the caller's own computation is cancelled while a
+staggered connect is in flight, the attempt tasks continue; an attempt that claims the first success after that
+cancellation has no coordinator left to receive or close its `Client`, so that connection may remain unobserved.
 
 **Failures are typed where the operation reports them.** `connectAddr`/`connectHost` report `.dns`, `.connect` or
 `.deadline`; a resolver's `.failed` is `.dns` and its `.local` is `.io`. `recv?` reports `.deadline`, `.busy`,
@@ -97,6 +106,55 @@ structure State where
   /-- Diagnostic: how many close attempts began. -/
   closeAttempts : Nat := 0
 
+/- One event on the coordinator's channel for a staggered host connect: an attempt's outcome, the timer that
+starts the next address, or the one total budget expiring. It carries no `Client`, so a Retire group can hold
+the attempt handles before the client type is declared. -/
+private inductive StaggerEvent where
+  /-- The attempt at `index` finished; `error` is its typed connect failure when it had one. -/
+  | done (index : Nat) (error : Option LeanIn.Net.Error)
+  /-- The stagger timer for the next address elapsed. -/
+  | startNext
+  /-- The total connect budget elapsed. -/
+  | expired
+
+/- The Retire group of a staggered host connect. Admission and sealing are one critical section, so a start
+either joins the group before the winner is handed off and before the close snapshot, or never submits a native
+connect at all. -/
+private structure RetireState where
+  /-- Admission is closed: no further attempt handle can join. -/
+  sealed : Bool := false
+  /-- An attempt has claimed the first-success election. -/
+  winner : Bool := false
+  /-- Every admitted attempt handle, in start order. -/
+  handles : Array (Task.Task StaggerEvent) := #[]
+  /-- Closes that failed and must be retried, each retaining its client. -/
+  failed : Array (Task.EAsync IO.Error Unit) := #[]
+  /-- One group-level drain is retrying the retained closes; later callers join it. -/
+  draining : Bool := false
+  /-- Callers waiting for the active drain's result. -/
+  drainWaiters : List (Task.Join (Except IO.Error Unit) × (Task.Item → BaseIO Unit)) := []
+
+/- A shared Retire group for one staggered connect. -/
+private structure RetireGroup where
+  state : Std.Mutex RetireState
+
+private def RetireGroup.new : IO RetireGroup :=
+  return ⟨← Std.Mutex.new ({} : RetireState)⟩
+
+/-- An attempt's admission gate. A start refused by the Retire group wakes on `abort` and never connects. -/
+private inductive StartGate where
+  | go
+  | abort
+
+/-- The coordinator's mutable state for one staggered connect. -/
+private structure StaggerRun where
+  /-- The next resolver-order index to start. -/
+  nextIdx : Nat
+  /-- The started attempts, with their resolver-order indices. -/
+  active : List (Nat × Task.Task StaggerEvent)
+  /-- The armed timer for the next start, if one is pending. -/
+  timer? : Option (Task.Task StaggerEvent)
+
 /-- A connected TCP socket. The constructor is private; only `connect` creates one. -/
 structure Client where
   private mk ::
@@ -109,6 +167,8 @@ structure Client where
   private clock : Runtime.Clock
   /-- The reader task, published once it starts. -/
   private reader : IO.Ref (Option (Task.Task Unit))
+  /- The retained cleanup a staggered-connect winner owns; `none` for every other client. -/
+  private retire : IO.Ref (Option (Task.EAsync IO.Error Unit))
 
 private def busy (what : String) : IO.Error :=
   .userError s!"Tcp.Client: {what} is already in progress"
@@ -212,6 +272,147 @@ private def mapErrorToIO {α : Type} (a : Task.EAsync LeanIn.Net.Error α) : Tas
   ⟨fun k ctx => a.step (fun r ctx' => k (match r with
     | .ok v => .ok v
     | .error e => .error (ioErrorOf e)) ctx') ctx⟩
+
+/-- Admit one started attempt handle, unless the Retire group is already sealed. Admission and sealing share the
+group's lock, so a handle cannot register after the winner's close snapshot or the no-winner barrier. -/
+private def retireAdmit (g : RetireGroup) (h : Task.Task StaggerEvent) : IO Bool :=
+  g.state.atomically do
+    let s ← get
+    if s.sealed then return false
+    set { s with handles := s.handles.push h }
+    return true
+
+/-- Seal admission and report whether an attempt claimed the first-success election before the seal. -/
+private def retireSeal (g : RetireGroup) : IO Bool :=
+  g.state.atomically do
+    let s ← get
+    set { s with sealed := true }
+    return s.winner
+
+/-- Whether an attempt has already claimed the election. -/
+private def retireWon (g : RetireGroup) : IO Bool :=
+  g.state.atomically do return (← get).winner
+
+/-- Claim the first-success election. Every later success is a loser. -/
+private def retireClaimWinner (g : RetireGroup) : IO Bool :=
+  g.state.atomically do
+    let s ← get
+    if s.sealed || s.winner then return false
+    set { s with winner := true }
+    return true
+
+/-- Retain a failed loser close so a later close retries it. -/
+private def retireKeepFailed (g : RetireGroup) (a : Task.EAsync IO.Error Unit) : IO Unit :=
+  g.state.atomically do
+    let s ← get
+    set { s with failed := s.failed.push a }
+
+/-- Seal admission and snapshot the handles, in one critical section. -/
+private def retireSealAndHandles (g : RetireGroup) :
+    IO (Bool × Array (Task.Task StaggerEvent)) :=
+  g.state.atomically do
+    let s ← get
+    set { s with sealed := true }
+    return (s.winner, s.handles)
+
+/-- The role of one Retire drain call: nothing to retry, joining an active drain, or leading a new one. -/
+private inductive DrainRole where
+  | done
+  | follower
+  | leader
+
+/-- Elect the one leader for a group's retained closes, or register as a follower under the same lock. Every
+caller of `drainRetire` therefore either retries the queue itself or waits for the active retry, so a concurrent
+close cannot observe an emptied queue and return while the retry is still running. -/
+private def drainRole (g : RetireGroup) (cell : Task.Join (Except IO.Error Unit)) :
+    Task.EAsync IO.Error DrainRole :=
+  Task.EAsync.ofAsync (withCtx fun ctx =>
+    g.state.atomically do
+      let s ← get
+      if s.draining then
+        set { s with drainWaiters := (cell, ctx.resumeShared) :: s.drainWaiters }
+        return DrainRole.follower
+      else if s.failed.isEmpty then
+        return DrainRole.done
+      else
+        set { s with draining := true }
+        return DrainRole.leader)
+
+/-- Retry every retained loser close under one group-level leader. A close that fails again is retained for the
+next attempt, and the first failure is reported after the whole batch has run. Concurrent callers wait for the
+active leader's result instead of observing the cleared queue, and a failed close stays queued for a later
+sequential retry. -/
+private def drainRetire (g : RetireGroup) : Task.EAsync IO.Error Unit := do
+  let cell ← Task.EAsync.ofAsync
+    (Task.Async.ofIO (Task.Join.new : IO (Task.Join (Except IO.Error Unit))))
+  let token ← Task.EAsync.ofAsync (Task.Async.ofIO Task.Cancel.new)
+  match ← drainRole g cell with
+  | .done => pure ()
+  | .follower =>
+      let r ← Task.EAsync.ofAsync
+        (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, token⟩))
+      match r with
+      | .ok ()   => pure ()
+      | .error e => throw e
+  | .leader =>
+      let actions ← Task.EAsync.ofAsync (Task.Async.ofIO (g.state.atomically do
+        let s ← get
+        let pending := s.failed
+        set { s with failed := #[] }
+        return pending))
+      let mut retained : Array (Task.EAsync IO.Error Unit) := #[]
+      let mut firstErr : Option IO.Error := none
+      for a in actions do
+        match ← capture a with
+        | .ok () => pure ()
+        | .error e =>
+            retained := retained.push a
+            if firstErr.isNone then firstErr := some e
+            pure ()
+      let result : Except IO.Error Unit :=
+        match firstErr with
+        | some e => .error e
+        | none   => .ok ()
+      let ws ← Task.EAsync.ofAsync (Task.Async.ofIO (g.state.atomically do
+        let s ← get
+        set { s with draining := false, failed := s.failed ++ retained, drainWaiters := [] }
+        return s.drainWaiters))
+      for (cell, push) in ws do
+        Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolveFirst cell push result))
+      match result with
+      | .ok ()   => pure ()
+      | .error e => throw e
+
+/-- Await every admitted attempt, then retry the loser closes that failed. The attempt handles are snapshotted
+only after admission is sealed, and each handle completes after its own cleanup attempt, so the Retire drain
+that follows sees every retained close. -/
+private def retireGroupBarrier (g : RetireGroup) : Task.EAsync IO.Error Unit := do
+  let (_, hs) ← Task.EAsync.ofAsync (Task.Async.ofIO (retireSealAndHandles g))
+  for h in hs do
+    let _ ← Task.EAsync.ofAsync (Task.Async.await h)
+    pure ()
+  drainRetire g
+
+/-- Run the cleanup a client retained, if it has one. -/
+private def retireBarrier (c : Client) : Task.EAsync IO.Error Unit := do
+  let cleanup? ← Task.EAsync.ofAsync (Task.Async.ofIO c.retire.get)
+  match cleanup? with
+  | none          => pure ()
+  | some cleanup  => cleanup
+
+/-- Arm a one-shot timer that resolves an event cell on the shared route, so a returning coordinator leaves no
+parked task and no unarmed start. -/
+private def armStaggerTimer (clock : Runtime.Clock) (shared : Task.Item → BaseIO Unit)
+    (ms : Nat) (ev : StaggerEvent) : IO (Task.Task StaggerEvent) := do
+  let cell ← Task.Join.new
+  let token ← Task.Cancel.new
+  clock.schedule (Std.Time.Millisecond.Offset.ofNat ms) token
+    (Task.Join.resolveFirst cell shared ev)
+  return ⟨cell, token⟩
+
+/-- Make a timer inert without cancelling any connect attempt. -/
+private def inertStaggerTask (t : Task.Task StaggerEvent) : IO Unit :=
+  t.token.set
 
 /-- A stop handle that is never set: the ordinary read's race has no caller stop. -/
 private def neverStop : IO (Task.Task Unit) := do
@@ -369,9 +570,10 @@ private def makeClient (conn : Runtime.Conn) : Task.EAsync IO.Error Client := do
   let slot ← (monadLift (ReadSlot.new : IO ReadSlot))
   let hooks ← (monadLift Runtime.Hooks.new)
   let reader ← (monadLift (IO.mkRef (none : Option (Task.Task Unit))))
+  let retire ← (monadLift (IO.mkRef (none : Option (Task.EAsync IO.Error Unit))))
   let c : Client :=
     { conn := conn, state := state, slot := slot, hooks := hooks,
-      clock := Runtime.Clock.live hooks, reader := reader }
+      clock := Runtime.Clock.live hooks, reader := reader, retire := retire }
   let h ← Task.EAsync.ofAsync (Task.Async.spawn (discardNet (readerLoop c)))
   Task.EAsync.ofAsync (Task.Async.ofIO (reader.set (some h)))
   return c
@@ -411,48 +613,6 @@ def connectAddr (addr : Std.Net.SocketAddress)
     (timeout : Std.Time.Millisecond.Offset := 10000) :
     Task.EAsync LeanIn.Net.Error Client :=
   connectOne addr (timeoutMs timeout)
-
-/-- **Connect by host and port**: resolve once through `resolver` (the cancellation-aware libuv default unless
-one is supplied), then try the returned addresses in order with the remaining budget under one total deadline. A
-resolution refusal is `.dns`, a local resolution/loop failure is `.io`, an expired budget or attempt is
-`.deadline`, a refusal on one address moves to the next, and the last connect failure is reported if none
-succeeds. -/
-def connectHost (host : String) (port : UInt16)
-    (timeout : Std.Time.Millisecond.Offset := 10000)
-    (resolver : Resolver := Resolver.default) :
-    Task.EAsync LeanIn.Net.Error Client := do
-  let requested := timeoutMs timeout
-  let total := requested.toNat * 1000000
-  let start ← liftIO IO.monoNanosNow
-  let hooks ← liftIO Runtime.Hooks.new
-  let clock := Runtime.Clock.live hooks
-  let resolution ← Task.EAsync.ofAsync (Task.Async.spawn (resolver.resolve host port.toNat))
-  let timeoutValue : Except Runtime.Io.ResolveFailure (Array Resolved) :=
-    .error (.failed "the connect deadline expired during resolution")
-  let timeoutTask : Task.Async (Except Runtime.Io.ResolveFailure (Array Resolved)) := do
-    let _ ← clock.sleep (Std.Time.Millisecond.Offset.ofNat requested.toNat)
-    pure timeoutValue
-  let limit ← Task.EAsync.ofAsync (Task.Async.spawn timeoutTask)
-  let (winner, value) ← Task.EAsync.ofAsync (Runtime.race hooks timeoutValue resolution [limit])
-  let addrs : Array Std.Net.SocketAddress ←
-    if winner != 0 then throw .deadline
-    else match value with
-      | .ok resolved         => pure (resolved.map Resolved.address)
-      | .error (.failed m)   => throw (.dns m)
-      | .error (.local m)    => throw (.io m)
-  if addrs.isEmpty then throw (.dns s!"the resolver returned no addresses for {host}")
-  let mut last : Option LeanIn.Net.Error := none
-  for addr in addrs.toList do
-    let now ← liftIO IO.monoNanosNow
-    let spent := now - start
-    if spent >= total then throw .deadline
-    let remaining := total - spent
-    let ms : UInt32 := ((remaining / 1000000).max 1).min 0xFFFFFFFF |>.toUInt32
-    match ← captureError (connectOne addr ms) with
-    | .ok c            => return c
-    | .error .deadline => throw .deadline
-    | .error e         => last := some e
-  throw (last.getD (.connect s!"no address of {host} connected"))
 
 /-- The read on the transport channel: admission failures are `.busy`/`.closed`, the slot's outcome is data, an
 end of stream is `none`, and a deadline or read failure keeps its typed cause. -/
@@ -620,24 +780,33 @@ def close (c : Client) : Task.EAsync IO.Error Unit := do
     (Task.Async.ofIO (Task.Join.new : IO (Task.Join (Except IO.Error Unit))))
   let token ← Task.EAsync.ofAsync (Task.Async.ofIO Task.Cancel.new)
   let (role, wake) ← closeRole c cell
-  match role with
-  | .done => pure ()
-  | .follower =>
-      let r ← Task.EAsync.ofAsync
-        (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, token⟩))
-      match r with
-      | .ok ()   => pure ()
-      | .error e => throw e
-  | .leader =>
-      let result ← captureClose (closeOnce c wake)
-      let ws ← Task.EAsync.ofAsync (Task.Async.ofIO
-        (c.state.atomically do
-          let s : State ← get
-          set { s with closeInFlight := false, closeWaiters := [] }
-          return s.closeWaiters))
-      for (cell, push) in ws do
-        Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolveFirst cell push result))
-      match result with
+  let own : Except IO.Error Unit ← capture (match role with
+    | .done => pure ()
+    | .follower => do
+        let r ← Task.EAsync.ofAsync
+          (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, token⟩))
+        match r with
+        | .ok ()   => pure ()
+        | .error e => throw e
+    | .leader => do
+        let result ← captureClose (closeOnce c wake)
+        let ws ← Task.EAsync.ofAsync (Task.Async.ofIO
+          (c.state.atomically do
+            let s : State ← get
+            set { s with closeInFlight := false, closeWaiters := [] }
+            return s.closeWaiters))
+        for (cell, push) in ws do
+          Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolveFirst cell push result))
+        match result with
+        | .ok ()   => pure ()
+        | .error e => throw e)
+  -- A staggered winner owns the Retire group, and every close call — including one whose own native close is
+  -- already done — awaits the admitted attempts and retries the loser closes that failed.
+  let cleanup : Except IO.Error Unit ← capture (retireBarrier c)
+  match own with
+  | .error e => throw e
+  | .ok () =>
+      match cleanup with
       | .ok ()   => pure ()
       | .error e => throw e
 
@@ -649,6 +818,277 @@ def closeJoins (c : Client) : IO Nat :=
 /-- **How many close attempts began.** Diagnostic for the retry scenario, not carrier surface. -/
 def closeAttemptCount (c : Client) : IO Nat :=
   c.state.atomically do return (← get).closeAttempts
+
+/-- Map one attempt's outcome onto the coordinator's event channel. -/
+private def attemptEvent (index : Nat) (a : Task.EAsync LeanIn.Net.Error Unit) :
+    Task.Async StaggerEvent :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.done index (match r with
+    | .ok ()    => none
+    | .error e  => some e)) ctx') ctx⟩
+
+/-- One staggered attempt: wait until its handle is admitted, connect within the budget left at its start, then
+take part in the first-success election. The first success moves its client to the winner; any later success
+closes its own client and retains it there when that close fails. -/
+private def staggeredAttempt (group : RetireGroup) (winnerCell : Task.Join Client)
+    (gate : Task.Task StartGate) (addr : Std.Net.SocketAddress) (ms : UInt32) :
+    Task.EAsync LeanIn.Net.Error Unit := do
+  match ← Task.EAsync.ofAsync (Task.Async.await gate) with
+  | .abort => pure ()
+  | .go =>
+      match ← captureError (connectOne addr ms) with
+      | .error e => throw e
+      | .ok c =>
+          if ← liftIO (retireClaimWinner group) then
+            liftIO (c.retire.set (some (retireGroupBarrier group)))
+            let push ← Task.EAsync.ofAsync Task.Async.push
+            liftIO (Task.Join.resolveFirst winnerCell push c)
+            pure ()
+          else
+            match ← captureError (mapIO (close c)) with
+            | .ok () => pure ()
+            | .error _ =>
+                liftIO (retireKeepFailed group (close c))
+
+/-- Spawn one attempt behind an admission gate and admit its handle atomically with the Retire group's seal.
+The gate is resolved only after admission, so a refused start never submits a native connect. -/
+private def startStaggeredAttempt (group : RetireGroup) (winnerCell : Task.Join Client)
+    (index : Nat) (addr : Std.Net.SocketAddress) (ms : UInt32) :
+    Task.EAsync LeanIn.Net.Error (Option (Task.Task StaggerEvent)) := do
+  let gateCell ← liftIO (Task.Join.new : IO (Task.Join StartGate))
+  let gateToken ← liftIO Task.Cancel.new
+  let gate : Task.Task StartGate := ⟨gateCell, gateToken⟩
+  let handle ← Task.EAsync.ofAsync
+    (Task.Async.spawn (attemptEvent index (staggeredAttempt group winnerCell gate addr ms)))
+  let admitted ← liftIO (retireAdmit group handle)
+  let push ← Task.EAsync.ofAsync Task.Async.push
+  liftIO (Task.Join.resolveFirst gateCell push
+    (if admitted then StartGate.go else StartGate.abort))
+  if admitted then return some handle else return none
+
+/-- The native connect timeout left before the total deadline, floored to at least one millisecond as the
+existing sequential path does. -/
+private def remainingConnectMs (start total : Nat) : IO (Option UInt32) := do
+  let now ← IO.monoNanosNow
+  let spent := now - start
+  if spent >= total then return none
+  let remaining := total - spent
+  return some ((((remaining / 1000000).max 1).min 0xFFFFFFFF).toUInt32)
+
+/-- The total budget left, rounded up so the coordinator's own deadline does not fire before the budget the
+attempts were given. -/
+private def remainingCeilMs (start total : Nat) : IO (Option Nat) := do
+  let now ← IO.monoNanosNow
+  let spent := now - start
+  if spent >= total then return none
+  let remaining := total - spent
+  return some ((remaining + 999999) / 1000000)
+
+/-- Start the next resolver-order address and arm the timer for the one after it. `none` means the total budget
+had already expired, so the coordinator finishes without starting anything else. -/
+private def startAttemptNow (group : RetireGroup) (winnerCell : Task.Join Client)
+    (clock : Runtime.Clock) (shared : Task.Item → BaseIO Unit)
+    (addrs : Array Std.Net.SocketAddress) (start total delayMs : Nat) (st : StaggerRun) :
+    Task.EAsync LeanIn.Net.Error (Option StaggerRun) := do
+  match ← liftIO (remainingConnectMs start total) with
+  | none => return none
+  | some ms =>
+      let index := st.nextIdx
+      match addrs[index]? with
+      | none => return none
+      | some addr =>
+        match ← startStaggeredAttempt group winnerCell index addr ms with
+        | none => return none
+        | some handle =>
+          let next := index + 1
+          let timer? ←
+            if next < addrs.size then
+              let t ← liftIO (armStaggerTimer clock shared delayMs StaggerEvent.startNext)
+              pure (some t)
+            else
+              pure (none : Option (Task.Task StaggerEvent))
+          return some { nextIdx := next, active := st.active ++ [(index, handle)], timer? := timer? }
+
+/-- Finish a staggered connect that collected no winner: seal admission first, then await every admitted attempt,
+then drain and propagate the retained loser closes. If an attempt claimed the election before the seal, hand
+its client off instead so a pre-deadline success is not lost. -/
+private def finishStagger (group : RetireGroup) (winnerTask : Task.Task Client)
+    (terminal : LeanIn.Net.Error) : Task.EAsync LeanIn.Net.Error Client := do
+  let (won, hs) ← liftIO (retireSealAndHandles group)
+  if won then
+    Task.EAsync.ofAsync (Task.Async.await winnerTask)
+  else
+    for h in hs do
+      let _ ← Task.EAsync.ofAsync (Task.Async.await h)
+      pure ()
+    match ← captureError (mapIO (drainRetire group)) with
+    | .ok ()   => throw terminal
+    | .error e => throw e
+
+/-- The last failure in resolver order, which is the failure the sequential path reports when every address
+fails. -/
+private def lastStaggerError (errors : Array (Option LeanIn.Net.Error)) :
+    Option LeanIn.Net.Error :=
+  errors.toList.foldl (fun acc e => match e with
+    | some x => some x
+    | none   => acc) none
+
+/-- Run the staggered attempts: start the next address when its delay is due or when the previous attempt
+fails, elect the first success, and let every later success clean itself up. The winner is returned without
+joining the other attempts; admission is sealed first so nothing can start after the handoff. -/
+private partial def staggeredLoop
+    (group : RetireGroup) (winnerCell : Task.Join Client) (winnerTask : Task.Task Client)
+    (clock : Runtime.Clock) (shared : Task.Item → BaseIO Unit)
+    (addrs : Array Std.Net.SocketAddress) (host : String) (start total delayMs : Nat)
+    (deadlineTask : Task.Task StaggerEvent)
+    (errors : Array (Option LeanIn.Net.Error)) (st : StaggerRun) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let events : List (Task.Task StaggerEvent) :=
+    match st.active with
+    | [] => deadlineTask :: st.timer?.toList
+    | (_, h) :: rest =>
+        h :: (rest.map (fun p => p.2) ++ st.timer?.toList ++ [deadlineTask])
+  let (_, ev) ← Task.EAsync.ofAsync
+    (match events with
+     | [] => Task.select deadlineTask []
+     | h :: hs => Task.select h hs)
+  if ← liftIO (retireWon group) then
+    -- Seal admission before the client is handed off; no attempt can join after this point.
+    let _ ← liftIO (retireSeal group)
+    liftIO (inertStaggerTask deadlineTask)
+    match st.timer? with
+    | some t => liftIO (inertStaggerTask t)
+    | none   => pure ()
+    Task.EAsync.ofAsync (Task.Async.await winnerTask)
+  else
+    match ev with
+    | .startNext =>
+        let st' := { st with timer? := none }
+        if st'.nextIdx >= addrs.size then
+          staggeredLoop group winnerCell winnerTask clock shared addrs host start total delayMs
+            deadlineTask errors st'
+        else
+          match ← startAttemptNow group winnerCell clock shared addrs start total delayMs st' with
+          | none =>
+              liftIO (inertStaggerTask deadlineTask)
+              finishStagger group winnerTask .deadline
+          | some run =>
+              staggeredLoop group winnerCell winnerTask clock shared addrs host start total delayMs
+                deadlineTask errors run
+    | .done index err =>
+        let active := st.active.filter (fun p => p.1 != index)
+        let errors := match err with
+          | some e => errors.set! index (some e)
+          | none   => errors
+        match err with
+        | some .deadline =>
+            liftIO (inertStaggerTask deadlineTask)
+            match st.timer? with
+            | some t => liftIO (inertStaggerTask t)
+            | none   => pure ()
+            finishStagger group winnerTask .deadline
+        | _ =>
+            if st.nextIdx < addrs.size then
+              -- A failed attempt starts the next address at once rather than holding the stagger.
+              match st.timer? with
+              | some t => liftIO (inertStaggerTask t)
+              | none   => pure ()
+              match ← startAttemptNow group winnerCell clock shared addrs start total delayMs
+                  { nextIdx := st.nextIdx, active := active, timer? := none } with
+              | none =>
+                  liftIO (inertStaggerTask deadlineTask)
+                  finishStagger group winnerTask .deadline
+              | some run =>
+                  staggeredLoop group winnerCell winnerTask clock shared addrs host start total delayMs
+                    deadlineTask errors run
+            else if active.isEmpty then
+              liftIO (inertStaggerTask deadlineTask)
+              finishStagger group winnerTask
+                ((lastStaggerError errors).getD (.connect s!"no address of {host} connected"))
+            else
+              staggeredLoop group winnerCell winnerTask clock shared addrs host start total delayMs
+                deadlineTask errors { st with active := active }
+    | .expired =>
+        liftIO (inertStaggerTask deadlineTask)
+        match st.timer? with
+        | some t => liftIO (inertStaggerTask t)
+        | none   => pure ()
+        finishStagger group winnerTask .deadline
+
+/-- The staggered branch of `connectHost`. One absolute budget is measured from before resolution; the first
+address starts at once and later addresses are staggered. -/
+private def staggeredConnect (host : String) (addrs : Array Std.Net.SocketAddress)
+    (start total : Nat) (delay : Std.Time.Millisecond.Offset) (clock : Runtime.Clock) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let delayMs := if delay.toInt <= 0 then 0 else delay.toInt.toNat
+  let shared ← Task.EAsync.ofAsync Task.Async.resumeShared
+  match ← liftIO (remainingCeilMs start total) with
+  | none => throw .deadline
+  | some deadlineMs =>
+      let deadlineTask ← liftIO (armStaggerTimer clock shared deadlineMs StaggerEvent.expired)
+      let winnerCell ← liftIO (Task.Join.new : IO (Task.Join Client))
+      let winnerToken ← liftIO Task.Cancel.new
+      let winnerTask : Task.Task Client := ⟨winnerCell, winnerToken⟩
+      let group ← liftIO RetireGroup.new
+      let errors : Array (Option LeanIn.Net.Error) :=
+        addrs.map (fun _ => (none : Option LeanIn.Net.Error))
+      let st0 : StaggerRun := { nextIdx := 0, active := [], timer? := none }
+      match ← startAttemptNow group winnerCell clock shared addrs start total delayMs st0 with
+      | none =>
+          liftIO (inertStaggerTask deadlineTask)
+          throw .deadline
+      | some st =>
+          staggeredLoop group winnerCell winnerTask clock shared addrs host start total delayMs
+            deadlineTask errors st
+
+/-- **Connect by host and port**: resolve once through `resolver` (the cancellation-aware libuv default unless
+one is supplied), then try the returned addresses in order with the remaining budget under one total deadline
+measured from before the lookup. `happyEyeballsDelay := none` (the default) keeps the sequential path; with a
+delay configured the first address starts at once and each later one is staggered in resolver order, with the
+first success winning. A resolution refusal is `.dns`, a local resolution/loop failure is `.io`, an expired
+budget or attempt is `.deadline`, a refusal on one address moves to the next, and the last connect failure is
+reported if none succeeds. Native connect attempts are never cancelled; if the caller's computation is cancelled
+while a staggered connect is in flight, an attempt that claims the election afterwards has no coordinator left
+to receive or close its `Client`. -/
+def connectHost (host : String) (port : UInt16)
+    (timeout : Std.Time.Millisecond.Offset := 10000)
+    (resolver : Resolver := Resolver.default)
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let requested := timeoutMs timeout
+  let total := requested.toNat * 1000000
+  let start ← liftIO IO.monoNanosNow
+  let hooks ← liftIO Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let resolution ← Task.EAsync.ofAsync (Task.Async.spawn (resolver.resolve host port.toNat))
+  let timeoutValue : Except Runtime.Io.ResolveFailure (Array Resolved) :=
+    .error (.failed "the connect deadline expired during resolution")
+  let timeoutTask : Task.Async (Except Runtime.Io.ResolveFailure (Array Resolved)) := do
+    let _ ← clock.sleep (Std.Time.Millisecond.Offset.ofNat requested.toNat)
+    pure timeoutValue
+  let limit ← Task.EAsync.ofAsync (Task.Async.spawn timeoutTask)
+  let (winner, value) ← Task.EAsync.ofAsync (Runtime.race hooks timeoutValue resolution [limit])
+  let addrs : Array Std.Net.SocketAddress ←
+    if winner != 0 then throw .deadline
+    else match value with
+      | .ok resolved         => pure (resolved.map Resolved.address)
+      | .error (.failed m)   => throw (.dns m)
+      | .error (.local m)    => throw (.io m)
+  if addrs.isEmpty then throw (.dns s!"the resolver returned no addresses for {host}")
+  match happyEyeballsDelay with
+  | none =>
+      let mut last : Option LeanIn.Net.Error := none
+      for addr in addrs.toList do
+        let now ← liftIO IO.monoNanosNow
+        let spent := now - start
+        if spent >= total then throw .deadline
+        let remaining := total - spent
+        let ms : UInt32 := ((remaining / 1000000).max 1).min 0xFFFFFFFF |>.toUInt32
+        match ← captureError (connectOne addr ms) with
+        | .ok c            => return c
+        | .error .deadline => throw .deadline
+        | .error e         => last := some e
+      throw (last.getD (.connect s!"no address of {host} connected"))
+  | some delay => staggeredConnect host addrs start total delay clock
 
 /-- **Take exclusive read-and-write ownership of the socket.** The claim is atomic over the shared lifecycle
 record: a closed or shut-down client refuses with `.closed`, a client with an admitted read or write, an
