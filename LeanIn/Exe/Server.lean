@@ -70,6 +70,11 @@ public def main (args : List String) : IO UInt32 := do
   -- `static` answers with a response built once, so a measurement separates this runtime's cost from the cost of
   -- formatting the echoed body per request.
   let static := args.contains "static"
+  -- Test-only knob for the handler-thread contract, not a default server behavior: `--handler-sleep-ms=N` parks
+  -- the handler for N ms after it reports its carrier and the pump, so a scenario can observe which carrier
+  -- resumes it across a real suspension. Absent, or given as 0, leaves ordinary request handling untouched.
+  let handlerSleepMs :=
+    args.findSome? (fun a => (a.dropPrefix? "--handler-sleep-ms=").bind (fun n => n.toNat?)) |>.getD 0
   let staticBody : ByteArray := "hello from leanin\nmethod=GET path=/bench version=HTTP/1.1\n".toUTF8
   let staticHead : H1.ResponseHead :=
     { status := 200, reason := "OK", headers := #[("Content-Length", toString staticBody.size)] }
@@ -82,7 +87,11 @@ public def main (args : List String) : IO UInt32 := do
       pure ()
     else
       let tid ← monadLift (IO.getTID : IO UInt64)
-      monadLift (IO.println s!"  {head.method} {head.targetString} -> 200, on carrier {tid}")
+      let pumpTidOpt ← monadLift (Runtime.Io.pumpTid? : IO (Option Nat))
+      let pumpTid := pumpTidOpt.map toString |>.getD "none"
+      monadLift (IO.println s!"  {head.method} {head.targetString} -> 200, on carrier {tid}, pump {pumpTid}")
+    if handlerSleepMs > 0 then
+      Runtime.VM.sleep cfg.clock (Std.Time.Millisecond.Offset.ofNat handlerSleepMs)
     return reply head
   IO.println s!"leanin server listening on {addr}"
   -- `count=N` serves exactly N connections and then exits: the finite workload a profiler needs, so the process

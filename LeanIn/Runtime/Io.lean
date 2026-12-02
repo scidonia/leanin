@@ -248,6 +248,12 @@ itself and starts none; the multi-carrier and virtual-clock entries (`Io.ensureP
 carriers park on the executor's condvar rather than on the loop. -/
 private initialize pumpRef : IO.Ref (Option (_root_.Task (Except IO.Error Unit))) ← IO.mkRef none
 
+/-- The running pump thread's OS thread id, and `none` when no pump is running — before the task's body has
+begun, and again once it has exited. The pump task writes it and a carrier reads it through `Io.pumpTid?`, so it
+is cross-thread state like the driver flags: a plain `IO.Ref` would be a data race, with the reading thread not
+guaranteed to see the write. -/
+private initialize pumpTidRef : Std.Mutex (Option Nat) ← Std.Mutex.new none
+
 /-- The next connect token. A token, not the slot index, is what the waiter is registered under: the shim
 allocates the slot on the loop thread after the submission, so the carrier cannot know it in advance. -/
 private initialize connectNext : IO.Ref UInt32 ← IO.mkRef 1
@@ -825,6 +831,15 @@ def takeover : IO Unit := do
 can start a pump again. -/
 def releaseDriver : IO Unit := flagSet driverActiveRef false
 
+/-- Record the pump thread's id under the lock that makes it safe to read from a carrier. -/
+private def pumpTidSet (v : Option Nat) : IO Unit := pumpTidRef.atomically do set v
+
+/-- **The pump thread's OS thread id**, when one is driving the loop, or `none` when none is. Diagnostic only:
+a handler reads it to report the thread on the loop beside the carrier running the handler. The pump task
+records it with `IO.getTID` *inside* its own body — `IO.asTask` returns before that body runs, so its caller
+cannot — and clears it on exit, so a value here names a live thread. -/
+def pumpTid? : IO (Option Nat) := pumpTidRef.atomically do pure (← get)
+
 /-- **Start a pump thread** for an entry whose carriers do not drive the loop — the multi-carrier entry and the
 virtual-clock driver, whose carriers park on the executor's condvar while real sockets still need a thread on
 the loop. No-op while a single-carrier driver is active or a pump is already running. -/
@@ -834,7 +849,12 @@ def ensurePump : IO Unit := do
     match ← pumpRef.get with
     | some _ => pure ()
     | none   =>
-        let t ← IO.asTask pumpLoop _root_.Task.Priority.dedicated
+        let t ← IO.asTask (do
+          pumpTidSet (some (← IO.getTID).toNat)
+          try
+            pumpLoop
+          finally
+            pumpTidSet none) _root_.Task.Priority.dedicated
         pumpRef.set (some t)
 
 /-- **Retire one timer by identity.** If it is still queued or wheeled it is removed and its cancellation
