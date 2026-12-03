@@ -849,6 +849,54 @@ library build; a build alone is compilation evidence, not runtime evidence.
           ]
         }
       ]
+    },
+    {
+      "revision": 21,
+      "source": "#proposal",
+      "reason": "The nanoseconds harness clock invalidated the millisecond expectations in TC1 and R2, whose test contracts must be normalized too.",
+      "changes": [
+        {
+          "item": "D11",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Clock.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "tests/executor-contract.md",
+            "tests/executor-contract.sh",
+            "docs/TODO.md",
+            "tests/handler-thread-contract.md",
+            "tests/handler-thread-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Clock.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "tests/executor-contract.md",
+            "tests/executor-contract.sh",
+            "tests/timeout-cancel-contract.md",
+            "tests/timeout-cancel-contract.sh",
+            "tests/service-runtime-contract.md",
+            "tests/service-runtime-contract.sh",
+            "docs/TODO.md",
+            "tests/handler-thread-contract.md",
+            "tests/handler-thread-contract.sh"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1316,6 +1364,10 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "tests/per-carrier-loop-contract.sh",
         "tests/executor-contract.md",
         "tests/executor-contract.sh",
+        "tests/timeout-cancel-contract.md",
+        "tests/timeout-cancel-contract.sh",
+        "tests/service-runtime-contract.md",
+        "tests/service-runtime-contract.sh",
         "docs/TODO.md",
         "tests/handler-thread-contract.md",
         "tests/handler-thread-contract.sh"
