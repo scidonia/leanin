@@ -659,6 +659,37 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 16,
+      "source": "#proposal",
+      "reason": "The executor contract's SC23 note says the multi-carrier entry cannot serve its socket shape; the per-loop serving fix makes that stale.",
+      "changes": [
+        {
+          "item": "D11",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Clock.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Clock.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "tests/executor-contract.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1121,7 +1152,8 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Runtime/Clock.lean",
         "LeanIn/Runtime/Leaf.lean",
         "tests/per-carrier-loop-contract.md",
-        "tests/per-carrier-loop-contract.sh"
+        "tests/per-carrier-loop-contract.sh",
+        "tests/executor-contract.md"
       ],
       "overlap": "serialize",
       "order": 7,
