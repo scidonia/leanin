@@ -725,6 +725,45 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 18,
+      "source": "#proposal",
+      "reason": "The per-carrier topology removes the separate pump thread, so HT1's pump-distinct assertion must follow the per-loop listener semantics.",
+      "changes": [
+        {
+          "item": "D11",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Clock.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Exe/Server.lean",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "tests/executor-contract.md",
+            "docs/TODO.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Clock.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Exe/Server.lean",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "tests/executor-contract.md",
+            "docs/TODO.md",
+            "tests/handler-thread-contract.md",
+            "tests/handler-thread-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1190,7 +1229,9 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "tests/per-carrier-loop-contract.md",
         "tests/per-carrier-loop-contract.sh",
         "tests/executor-contract.md",
-        "docs/TODO.md"
+        "docs/TODO.md",
+        "tests/handler-thread-contract.md",
+        "tests/handler-thread-contract.sh"
       ],
       "overlap": "serialize",
       "order": 7,
