@@ -1025,6 +1025,76 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 24,
+      "source": "#proposal",
+      "reason": "README's raw-inline delivery claim is inaccurate for carrier-bound Conn bodies.",
+      "changes": [
+        {
+          "item": "D11",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Clock.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Exe/HandlerService.lean",
+            "LeanIn/Test/Control.lean",
+            "examples/handler-package/HandlerCheck.lean",
+            "tests/handler-service-contract.md",
+            "tests/handler-service-contract.sh",
+            "tests/handler-package.sh",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "tests/executor-contract.md",
+            "tests/executor-contract.sh",
+            "tests/timeout-cancel-contract.md",
+            "tests/timeout-cancel-contract.sh",
+            "tests/service-runtime-contract.md",
+            "tests/service-runtime-contract.sh",
+            "docs/TODO.md",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "tests/handler-thread-contract.md",
+            "tests/handler-thread-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Clock.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Exe/HandlerService.lean",
+            "LeanIn/Test/Control.lean",
+            "examples/handler-package/HandlerCheck.lean",
+            "tests/handler-service-contract.md",
+            "tests/handler-service-contract.sh",
+            "tests/handler-package.sh",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "tests/executor-contract.md",
+            "tests/executor-contract.sh",
+            "tests/timeout-cancel-contract.md",
+            "tests/timeout-cancel-contract.sh",
+            "tests/service-runtime-contract.md",
+            "tests/service-runtime-contract.sh",
+            "docs/TODO.md",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "README.md",
+            "tests/handler-thread-contract.md",
+            "tests/handler-thread-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1505,6 +1575,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "docs/TODO.md",
         "docs/interface.md",
         "docs/decisions.md",
+        "README.md",
         "tests/handler-thread-contract.md",
         "tests/handler-thread-contract.sh"
       ],
