@@ -764,6 +764,48 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 19,
+      "source": "#proposal",
+      "reason": "The fixed HarnessClock is nanoseconds; SC17's millisecond expectation is stale and lives in the test module.",
+      "changes": [
+        {
+          "item": "D11",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Clock.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Exe/Server.lean",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "tests/executor-contract.md",
+            "docs/TODO.md",
+            "tests/handler-thread-contract.md",
+            "tests/handler-thread-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Clock.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "tests/executor-contract.md",
+            "docs/TODO.md",
+            "tests/handler-thread-contract.md",
+            "tests/handler-thread-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1226,6 +1268,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Runtime/Clock.lean",
         "LeanIn/Runtime/Leaf.lean",
         "LeanIn/Exe/Server.lean",
+        "LeanIn/Test/Control.lean",
         "tests/per-carrier-loop-contract.md",
         "tests/per-carrier-loop-contract.sh",
         "tests/executor-contract.md",
