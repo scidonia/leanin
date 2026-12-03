@@ -20,9 +20,10 @@ A failure before the check's own assertion — the executable did not run, the l
 are absent, repeated or malformed, a required reading is missing, or the affirmative control did not hold — is
 reported as a setup error with exit 2, separately from the check's own assertion, which exits 1. The affirmative
 control is the same started detector's reading of a lookup that runs; if it does not hold, the cancelled reading
-says nothing about a lookup that did not run. The executable exits nonzero after printing complete
-records when its own diagnostic rejects them; that status is context, not this check's result, and the fixture
-still parses the records and reaches its own assertion.
+says nothing about a lookup that did not run. After complete, well-shaped records are parsed and the affirmative
+control is valid, a nonzero executable status is a check failure rather than context. Timeout, missing, repeated
+or malformed records/readings, and an invalid affirmative control remain setup errors with exit 2 even when the
+status is nonzero, separately from the check's own assertion.
 
 ## RC1 — a cancellation withdraws a queued resolution before it starts
 
@@ -59,9 +60,10 @@ registration, even if the subsequent loop pass later clears the table.
   in the cancellation immediately before the outer handle is resolved, so it distinguishes withdrawing the
   registration first from resolving the handle and only withdrawing afterwards: the former reads `0`, the
   latter reads `1` even if the later pass removes the entry.
-- `nativeAfter`, `nativeAfterPass` and `lateDelta` are required fields and are parsed as numeric readings. They
-  are not asserted to be zero: under the allowed deterministic setup there is no affirmative active-native or
-  late-callback reading to justify an absence claim, so none is made.
+- `nativeAfter`, `nativeAfterPass` and `lateDelta` are required numeric readings. The affirmative control gates
+  `nativeAfter=0`; after the canceled lookup's explicit pass, the canceled case gates `nativeAfterPass=0` and
+  `lateDelta=0`. These are post-completion/withdrawal readings, not assertions immediately after submission; the
+  control does not claim a positive active-native midpoint.
 
 **Why.** A cancelled lookup must leave neither a parked resolver nor a queued native submission that starts
 after the cancellation. A registration that outlives its computation, or a queue entry the driver applies after

@@ -133,6 +133,7 @@ private def errorName : LeanIn.Net.Error → String
   | .connect _ => "connect"
   | .dns _     => "dns"
   | .deadline  => "deadline"
+  | .cancelled => "cancelled"
   | .busy      => "busy"
   | .closed    => "closed"
   | .io _      => "io"

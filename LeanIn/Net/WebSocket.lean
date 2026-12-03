@@ -47,6 +47,7 @@ def Error.describe : Error → String
   | .transport (.connect message) => "transport.connect:" ++ message
   | .transport (.dns message)     => "transport.dns:" ++ message
   | .transport .deadline          => "transport.deadline"
+  | .transport .cancelled         => "transport.cancelled"
   | .transport .busy              => "transport.busy"
   | .transport .closed            => "transport.closed"
   | .transport (.io message)      => "transport.io:" ++ message

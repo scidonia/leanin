@@ -19,8 +19,13 @@ to the channel it reports on.
 namespace LeanIn.Net
 
 /-- **What a transport operation can fail with.** `connect` and `dns` name their stage so a caller can report the
-failure without parsing a message; `deadline`, `busy` and `closed` are the state failures a caller branches on
-rather than prints; `io` carries the carrier's own description verbatim. -/
+failure without parsing a message; `deadline`, `cancelled`, `busy` and `closed` are the state failures a caller
+branches on rather than prints; `io` carries the carrier's own description verbatim.
+
+`cancelled` is the caller's explicit cancellation of the operation, delivered as the cancellation value. It is
+deliberately distinct from `deadline`: a budget that expires is `.deadline`, while an operation the caller
+withdrew is `.cancelled`, and a consumer that treats the two the same loses that distinction. The library never
+turns one into the other. -/
 inductive Error where
   /-- A connection could not be established; the message is the carrier's description. -/
   | connect (message : String)
@@ -28,6 +33,8 @@ inductive Error where
   | dns (message : String)
   /-- A read or write deadline expired. -/
   | deadline
+  /-- The caller explicitly cancelled the operation; this is not a deadline. -/
+  | cancelled
   /-- A second reader or writer was refused, or the connection was already claimed. -/
   | busy
   /-- The connection, or the read slot behind `recv?`, is closed. -/

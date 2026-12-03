@@ -28,7 +28,7 @@ def spawnShared (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) := do
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new
   let it := Task.Item.ofIndexed (some cancel)
-    (fired cancel e a (fun v ctx => Task.Join.resolve cell ctx.resumeShared v))
+    (fired cancel e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resumeShared v))
   e.pushInject (Task.Item.sendable it)
   return ⟨cell, cancel⟩
 
@@ -60,8 +60,10 @@ def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carri
   e.clearFinished
   let cancel ← Task.Cancel.new
   let finish : α → Task.Ctx → IO Unit := fun v _ => do
+    let (_, failure) ← Task.Cancel.settle cancel .completed
     done.atomically do set (some v)
     e.noteFinished
+    if let some e := failure then throw e
   let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
   e.pushInject (Task.Item.sendable it)
   try

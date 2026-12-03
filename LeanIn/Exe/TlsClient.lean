@@ -34,6 +34,7 @@ private def netWord : LeanIn.Net.Error → String
   | .connect m => s!"connect|{m}"
   | .dns m => s!"dns|{m}"
   | .deadline => "deadline|"
+  | .cancelled => "cancelled|"
   | .busy => "busy|"
   | .closed => "closed|"
   | .io m => s!"io|{m}"

@@ -84,7 +84,7 @@ def spawn (e : Executor cap) (prio : Priority) (a : Task.Async α) : IO (Task.Ta
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new
   let it := Task.Item.ofIndexed (some cancel)
-    (fired cancel e a (fun v ctx => Task.Join.resolve cell ctx.resume v))
+    (fired cancel e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resume v))
   match prio with
   | .high   => e.spawnLocal 0 (Task.Item.sendable it)
   | .normal => e.submitLocal 0 (Task.Item.sendable it)
@@ -136,7 +136,7 @@ def Handle.spawn (h : Handle Task.Item cap) (_prio : Priority) (a : Task.Async �
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new
   let it := Task.Item.ofIndexed (some cancel)
-    (fired cancel h.e a (fun v ctx => Task.Join.resolve cell ctx.resume v))
+    (fired cancel h.e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resume v))
   h.e.pushInject (Task.Item.sendable it)
   return ⟨cell, cancel⟩
 
@@ -323,8 +323,10 @@ def runWith (e : Executor cap) (now : IO Nat) (idle : IO Bool) (a : Task.Async �
   -- The driver's completion needs no route: it records itself in the cell the driver waits on, and the driver
   -- is the thread that waits, so nothing is delivered to a queue. The context is therefore ignored.
   let finish : α → Task.Ctx → IO Unit := fun v _ => do
+    let (_, failure) ← Task.Cancel.settle cancel .completed
     done.atomically do set (some v)
     e.noteFinished
+    if let some e := failure then throw e
   let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
   e.pushInject (Task.Item.sendable it)
   blockOnWith e now idle (do return (← done.atomically do return (← get)).isSome)
@@ -339,8 +341,10 @@ def run (e : Executor cap) (a : Task.Async α) : IO α := do
   e.clearFinished
   let cancel ← Task.Cancel.new
   let finish : α → Task.Ctx → IO Unit := fun v _ => do
+    let (_, failure) ← Task.Cancel.settle cancel .completed
     done.atomically do set (some v)
     e.noteFinished
+    if let some e := failure then throw e
   let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
   e.pushInject (Task.Item.sendable it)
   blockOnIo e IO.monoNanosNow (do return (← done.atomically do return (← get)).isSome)
@@ -365,8 +369,10 @@ def runCarriers (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carriers 
   -- The driver's completion needs no route: it records itself in the cell the driver waits on, and the driver
   -- is the thread that waits, so nothing is delivered to a queue. The context is therefore ignored.
   let finish : α → Task.Ctx → IO Unit := fun v _ => do
+    let (_, failure) ← Task.Cancel.settle cancel .completed
     done.atomically do set (some v)
     e.noteFinished
+    if let some e := failure then throw e
   let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
   e.pushInject (Task.Item.sendable it)
   e.waitFinished

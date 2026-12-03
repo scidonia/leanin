@@ -58,11 +58,17 @@ def never {α : Type} : Task.Async α :=
   ⟨fun _ _ => pure ()⟩
 
 /-- **A spawned computation whose handle is resolved first-wins.** `Task.Async.spawn` completes its handle with
-`Join.resolve`, which is loud on a second write; that is right for an ordinary computation and wrong for this
-race, where the deadline's cancellation and the computation's own completion are two writers by design. This is
-the same spawn shape with `Join.resolveFirst` at the completion, so whichever arrives first is the handle's value
-and the other is ignored. It is private to the timeout combinator: the ordinary `Async.spawn`/`Join.resolve`
-pair keeps its one-writer check. -/
+`LeanIn.Task.settleCompleted`, which writes the cell only when completion wins first-wins settlement; cancellation that reserves
+first makes it skip the cell write, and observer failures are rethrown after settlement. That is right for an
+ordinary computation and unnecessary for this private race, where the deadline's cancellation and the computation's
+own completion both resolve the same cell. This is the same spawn shape with
+`Join.resolveFirst` at the completion, so whichever arrives first is the handle's value and the other is ignored.
+
+**Exempt from direct-root settlement.** This is a private nested child of `withTimeout`, not a
+`Task.Async.spawnRoot`: its token is not a root token, it registers no outer-cell observer, and a `Client` it
+returns still belongs to the enclosing computation after handoff. Root cleanup and terminal callbacks therefore
+never run after the value was delivered. Its existing first-wins cell semantics are unchanged; re-open this
+exemption only if the helper itself becomes a direct-root route. -/
 private def spawnFirstWins (a : Task.Async α) : Task.Async (Task.Task α) := ⟨fun k ctx => do
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new

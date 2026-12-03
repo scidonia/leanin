@@ -239,14 +239,162 @@ def awaitSignal (_hooks : Hooks) (signum : Std.Async.Signal) (repeating : Bool) 
     Io.signalWatch (signalNumber signum) repeating cell ctx.resumeShared
     (LeanIn.Task.Async.await (show LeanIn.Task.Task Int from ⟨cell, ← LeanIn.Task.Cancel.new⟩)).step k ctx⟩
 
-/-- **Cancel a computation**: its steps stop being run, its registrations are retired, and an awaiter of its
-handle is woken with `v`.
+/-- One cancellation registration. The identity is what lets `unwatchCancel` remove only its own registration
+when several observers share a token. -/
+private structure CancelObserver where
+  id : Nat
+  token : Nat
+  act : IO Unit
 
-`Task.cancel`'s two halves are here in a fixed order, with the loop withdrawal between them: the token stops
-further steps, `Io.cancelResolves` removes the computation's loop registrations and native submissions, the
-handle's cell is resolved with `v`, and the registry is retired. Resolving the handle last is what keeps a step
-that is still running — one that saw the token clear just before it was set — from completing the same handle
-itself: by the time it could, the handle is already resolved and the step has stopped.
+/-- The process-wide observer table: the next identity to hand out and the live registrations. -/
+private structure CancelObserverState where
+  nextId : Nat := 0
+  entries : List CancelObserver := []
+  deriving Inhabited, Nonempty
+
+/-- **Observers of one computation's cancellation**, keyed by the token's process-wide id and kept outside any
+one `Hooks` because a cancellation is performed through whichever `Hooks` the cancelling computation holds. A
+registration is removed when it runs or when `unwatchCancel` removes it, so an observer cannot outlive the
+computation it names. -/
+private initialize cancelObservers : Std.Mutex CancelObserverState ← Std.Mutex.new ({} : CancelObserverState)
+
+/-- A cheap hint that no registration is live, so the ordinary cancellation path need not take the observer
+lock. It is only a hint: a registration publishes it inside its observer-table critical section before reading
+the token, so a cancellation that reads it false does so before that section begins, and the registration's token
+read then follows the cancellation's `token.set` and adds no entry. A registration that overlaps a cancellation
+is still not ordered against the cancellation's settlement. -/
+private initialize cancelObserverGate : IO.Ref Bool ← IO.mkRef false
+
+/-- Write the gate from inside an observer-table critical section. The explicit `AtomicT` result keeps the
+`IO` lift concrete, so an `if`/statement inside `atomically` does not leave the monad ambiguous. -/
+private def setObserverGate (enabled : Bool) : Std.AtomicT CancelObserverState IO Unit :=
+  StateRefT'.lift (cancelObserverGate.set enabled)
+
+/-- **Observe a computation's cancellation.** A registration that returns its identity — `some id` — before the
+token is set has its `act` drained and awaited before the handle cell is resolved only when the cancellation
+also wins its settlement reservation: `act` then runs on the thread that performs the cancellation, in its
+pre-settlement phase, after the token is set, together with the loop withdrawal and registry retirement that
+cancellation performs. That thread may be outside any runtime carrier, since `Task.cancel` may itself be invoked
+from a dedicated `IO.asTask` thread. A completion that settled `.completed` before the cancellation took its
+reservation is the winner instead, so the cancellation loses the reservation, runs no pre-settlement phase, and
+does not invoke the registered `act`; the operation's completion cleanup removes that registration with
+`unwatchCancel`. A registration that overlaps a cancellation is not ordered against that settlement: its `act`
+runs exactly once, either in the drain or on the registering thread, and may run before or after the handle is
+resolved. Returns the registration's identity, or `none` when cancellation was observed during registration, in
+which case the caller must stop and not continue its own computation. `unwatchCancel` removes only that one
+registration for a computation that finished without being cancelled. -/
+def watchCancel (c : Task.Cancel) (act : IO Unit) : IO (Option Nat) := do
+  let registered ← cancelObservers.atomically do
+    -- Publish the gate before the token read: a drain that reads it false does so before this critical section
+    -- begins, so this token read then follows `token.set` and adds no entry.
+    setObserverGate true
+    let s ← get
+    if ← c.isSet then
+      setObserverGate (!s.entries.isEmpty)
+      return none
+    let id := s.nextId
+    set { s with
+      nextId := id + 1
+      entries := { id := id, token := c.id, act := act } :: s.entries }
+    return some id
+  match registered with
+  | none =>
+      act
+      return none
+  | some id =>
+      -- Recheck after publishing: a cancellation may have set the token and drained, or missed, this entry.
+      let (cancelled, tookMine) ← cancelObservers.atomically do
+        if !(← c.isSet) then return (false, false)
+        let s ← get
+        let (mine, rest) := s.entries.partition (fun e => e.id == id)
+        set { s with entries := rest }
+        setObserverGate (!rest.isEmpty)
+        return (true, !mine.isEmpty)
+      if !cancelled then
+        return (some id)
+      else if tookMine then
+        act
+        return none
+      else
+        -- The cancellation drained this entry and runs `act` itself, exactly once.
+        return none
+
+/-- **Remove one cancellation observer** that has not run, because its computation finished without being
+cancelled. Only the registration `id` for this token is removed, so another observer sharing the token survives. -/
+def unwatchCancel (c : Task.Cancel) (id : Nat) : IO Unit :=
+  cancelObservers.atomically do
+    let s ← get
+    let rest := s.entries.filter (fun e => !(e.id == id && e.token == c.id))
+    set { s with entries := rest }
+    setObserverGate (!rest.isEmpty)
+
+/-- **Drain the cancellation observers registered for one token.** Their entries leave the table under its lock
+and run outside it, so an observer that cancels a child computation cannot deadlock against the table; the first
+failure is returned and the remaining observers still run. -/
+private def drainCancelObservers (c : Task.Cancel) : IO (Option IO.Error) := do
+  let observers ←
+    if ← cancelObserverGate.get then
+      cancelObservers.atomically do
+        let s ← get
+        let (mine, rest) := s.entries.partition (fun e => e.token == c.id)
+        set { s with entries := rest }
+        setObserverGate (!rest.isEmpty)
+        return mine
+    else
+      pure []
+  let mut failure : Option IO.Error := none
+  for observer in observers do
+    try
+      observer.act
+    catch e =>
+      if failure.isNone then failure := some e
+  return failure
+
+/-- **The cancellation's runtime phase**, run after the token is set and the cancellation has reserved its
+settlement, before that settlement is finalized: the registered cancellation observers withdraw their work,
+`Io.cancelResolves` removes the computation's loop registrations and native submissions, and
+`Io.observeOuterResolve` samples the reading at that point. Only the cancellation that won the reservation runs
+it. The first failure is returned with the refusal taking precedence over an observer failure, so the caller can
+finish the handle and the registry cleanup before surfacing it.
+
+`Runtime.cancel` runs this phase directly, and the runtime installs it as `Task.Cancel.preSettlement` so a task
+owner's `Task.cancel` performs the same work. An observer that captures a `Hooks` the task layer never sees — a
+traced `connectHost`'s withdrawal and terminal reporting — retires it during its own finalization. -/
+private def cancelPreSettlement (c : Task.Cancel) : IO (Option IO.Error) := do
+  let observerFailure ← drainCancelObservers c
+  let refusal ← Io.cancelResolves c
+  -- The cancellation's own reading, taken once the reservation is held: after the loop withdrawal, before the
+  -- settlement is finalized and the cell resolved. A cancelled resolution must already be gone from the parked
+  -- table here.
+  Io.observeOuterResolve
+  return match refusal with
+    | some e => some e
+    | none   => observerFailure
+
+initialize Task.Cancel.installPreSettlement cancelPreSettlement
+
+/-- **Cancel a computation**: its steps stop being run, the cancellation reserves the token's settlement, the
+runtime's pre-settlement phase runs if it won that reservation, its registrations are retired, and an awaiter of
+its handle is woken with `v`.
+
+A cancellation observer registered for the token runs after the token is set and before the handle is settled, so
+an observer that withdraws a child computation's queued work is visible in the cancellation's own readings. A
+failing observer does not replace the cancellation's state: the handle is still resolved and the registry is
+still retired, and the first observer failure is reported after them rather than instead of them.
+
+The phases are here in a fixed order: the token stops further steps, the cancellation reserves the settlement
+(`Task.Cancel.reserveCancellation`), the runtime phase (`cancelPreSettlement`, which `Task.cancel` runs through
+the same installation) runs only if the reservation was won — running the observers and withdrawing the loop
+registrations and native submissions — the settlement is finalized `.cancelled`, the handle is resolved with `v`,
+and the registry is retired. The reservation holds every `.completed` settlement off, so a cancellation that
+reserved first runs its direct-root cleanup — the staged client's admission cut and native close submission —
+before the cell is resolved, and the completion's later `settleCompleted` loses and writes nothing. A completion
+that settled `.completed` before the reservation is the winner instead: the reservation fails, this call runs no
+phase and emits no root freeze, and it writes no cell value while still retiring its registrations. A second
+cancellation that loses the reservation likewise runs no phase and writes nothing, so the phase runs exactly
+once. Resolving the handle last is what keeps a step that is still running — one that saw the token clear just
+before it was set — from completing the same handle itself: by the time it could, the settlement has decided and
+the step has stopped.
 
 An entry belongs to the computation that left it, so a cancelled computation's entries are work that will never
 run: retiring them makes `pending` drop at the cancellation rather than at whatever the next await happens to be,
@@ -265,26 +413,48 @@ cancelled handle's cell, and a resolution delivers the cell's waiters as items o
 caller that is not running a step — a thread that holds no queue — passes the runtime's shared route instead
 (`Runtime.sharedPush`), which unparks a waiter under its own lock.
 
-Both halves are called from inside a step, on the carrier. Retiring the registrations reads the registry, rebuilds
-it and writes it back — a list operation, not one atomic update — so two cancellations running concurrently would
-race it. That is stated here because this is a public `IO` operation and its callers cannot see the registry; a
-second carrier is where it becomes a defect rather than a comment. -/
+The observer table is a process-wide mutex and a cancellation drains its own token's entries under it, so
+concurrent cancellations do not race the registry. `cancelObserverGate` is only a hint: when it reads false the
+ordinary path skips the lock, and a registration that races that read rechecks its token itself and runs or
+leaves its entry for the cancellation. A registration carries its own identity, so `unwatchCancel` removes only
+that observer and never another one sharing the token. -/
 def cancel {α : Type} (hooks : Hooks) (t : Task.Task α) (push : Task.Item → BaseIO Unit) (v : α) : IO Unit := do
   -- The order is the cancellation's contract. The token is set first, so a step that is still running cannot
-  -- publish a new loop registration or native submission past the withdrawal below. The loop registration is
-  -- withdrawn next, which is what keeps a queued lookup from starting. Only then is the outer handle resolved:
-  -- a step racing the cancellation sees the token and stops rather than completing the handle itself. The
-  -- registry is retired last, so the reading drops after the work that will never run is gone.
+  -- publish a new loop registration or native submission past the withdrawal in the phase below. The
+  -- reservation is taken next, and it decides the winning writer before the phase runs: while it is held every
+  -- `.completed` settlement loses, so a completion cannot settle `.completed` after the phase has frozen a direct
+  -- root's tracing, and the cancellation that reserved finalizes `.cancelled`, runs its root cleanup before the
+  -- cell is visible, and resolves the handle. A completion that already settled `.completed` is the winner
+  -- instead, and then the reservation below fails, this call runs no phase, and it writes no value. The phase
+  -- runs the observers, so a child they withdraw is already gone from the parked table at its reading, and then
+  -- withdraws the loop registration, which is what keeps a queued lookup from starting. The registry is retired
+  -- last, so the reading drops after the work that will never run is gone. `Task.cancel` runs the same phase
+  -- through the installation above, so the two cancellation routes share it rather than maintaining two orders.
   t.token.set
-  let refusal ← Io.cancelResolves t.token
-  -- The cancellation's own reading, taken at the instant the outer handle is settled: after the loop
-  -- withdrawal, before `resolveFirst`. A cancelled resolution must already be gone from the parked table here.
-  Io.observeOuterResolve
-  Task.Join.resolveFirst t.cell push v
+  let failure ←
+    if ← Task.Cancel.reserveCancellation t.token then
+      -- An unexpected phase exception is captured rather than propagated from here: the settlement and the
+      -- handle write below must complete first, or the awaiter would be stranded, and it is rethrown once the
+      -- registry is retired.
+      let phaseFailure ←
+        try
+          Task.Cancel.preSettlement t.token
+        catch e =>
+          pure (some e)
+      let (_, cleanupFailure) ← Task.Cancel.settle t.token .cancelled
+      let _ ← Task.Join.resolveFirst? t.cell push v
+      pure (match phaseFailure with
+        | some e => some e
+        | none   => cleanupFailure)
+    else
+      -- A completion settled first, or another cancellation reserved this token: no phase, no cell write.
+      pure none
   hooks.retire
   -- A genuine refusal is propagated only after the handle and the registry are settled: the cancellation
-  -- itself is complete, and the caller still learns that a native submission could not be withdrawn.
-  if let some e := refusal then throw e
+  -- itself is complete, and the caller still learns that a native submission could not be withdrawn. A
+  -- cancellation observer or root-cleanup failure is reported the same way, after the cancellation it observed
+  -- is complete.
+  if let some e := failure then throw e
 
 /-- **Race a handle against others**: the first of them to become ready wins, and every non-winner is cancelled
 with `v`.

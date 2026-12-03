@@ -9,15 +9,20 @@ public section
 
 `ResolverCache.new` wraps an existing resolver only when a caller explicitly constructs the wrapper. Supply the
 positive fallback `ttl`, `negativeTtl`, and `maxEntries` in `Config`, then pass `Cache.resolver cache` anywhere a
-`Resolver` is accepted. This does not change `Resolver.default`, which remains the uncached libuv lookup.
+`Resolver` is accepted. This does not change `Resolver.default`, which remains the uncached libuv lookup. A cache
+constructed over a traced resolver forwards that resolver's sink and in-flight gauge rather than replacing the
+resolver identity the gauge is scoped to.
 
 For positive answers, each record's `ttl?` takes precedence over the configured fallback. Records are retained
 by name and address family, then merged back into the resolver's original array order; an expired family bucket
 causes a fresh full-name lookup. Cache hits rewrite addresses to the current caller's port, set `source?` to
-`some "cache"`, and report each record's remaining lifetime. Successful empty answers and `.failed` refusals use
-`negativeTtl`; `.local` failures are not cached. `maxEntries` bounds settled positive and negative answers in
-FIFO insertion order; hits do not refresh that order. Setting `enabled := false` bypasses both storage and
-in-flight sharing. `clock` can supply a clock for expiry control; otherwise a live clock is used.
+`some "cache"`, set the typed `source` to `.cache`, and report each record's remaining lifetime. A negative hit
+is also `.cache`; a miss reports the typed source of the path that actually ran, including when it fails or
+returns no addresses — so a miss over a resolver that is itself a cache reports the lower cache's `.cache` when
+that cache answered from its own entry, not a label assumed from the outer resolver. Successful empty answers
+and `.failed` refusals use `negativeTtl`; `.local` failures are not cached. `maxEntries` bounds settled positive
+and negative answers in FIFO insertion order; hits do not refresh that order. Setting `enabled := false` bypasses
+both storage and in-flight sharing. `clock` can supply a clock for expiry control; otherwise a live clock is used.
 
 Concurrent lookups for the same name share one upstream request. Cancelling a caller ends only that caller's wait.
 Implementation note: the shared fill is detached from caller cancellation and may continue after all waiters leave.
@@ -75,11 +80,17 @@ private structure Negative where
   expiresAt : Nat
   seq : Nat
 
-/-- The join cell one in-flight upstream request fills, and the identity used to retire it. -/
+/-- One shared upstream outcome: the wrapped resolver's result together with the typed source of the path that
+produced it, on both channels, so every caller of a fill reports what actually ran. -/
+private abbrev SharedOutcome :=
+  Except (Runtime.Io.ResolveFailure × ResolvedSource) (Array Resolved × ResolvedSource)
+
+/-- The join cell one in-flight upstream request fills, and the identity used to retire it. The cell carries the
+tracked outcome so followers of a shared fill see the same per-call source the leader received. -/
 private structure Inflight where
   name : String
   id : Nat
-  cell : Task.Join (Except Runtime.Io.ResolveFailure (Array Resolved))
+  cell : Task.Join SharedOutcome
 
 /-- The cache's mutable state. Plain lists rather than a hash map: `Std.Net.AddressFamily` has no `Hashable`
 instance, and the entry bound keeps these lists small. -/
@@ -208,6 +219,7 @@ private def answerHit? (s : State) (now : Nat) (name : String) : Option (Array R
             ({ r with resolved :=
                 { r.resolved with
                     source? := some "cache"
+                    source := .cache
                     ttl? := some (remainingTtl now r.expiresAt) } } : CachedRecord))) #[]
         some ((records.qsort (fun x y => x.index < y.index)).map (fun r => r.resolved))
       else none
@@ -219,17 +231,17 @@ private def negativeHit? (s : State) (now : Nat) (name : String) : Option Negati
   | none   => none
 
 /-- Which way one `resolve` call proceeds. The leader registers a fresh join cell before this decision returns;
-the detached fill resolves it. -/
+the detached fill resolves it with the tracked outcome. -/
 private inductive Lookup where
   | hit (records : Array Resolved)
   | negative (result : NegativeResult)
-  | follow (cell : Task.Join (Except Runtime.Io.ResolveFailure (Array Resolved)))
+  | follow (cell : Task.Join SharedOutcome)
   | lead (id : Nat) (generation : Nat)
-      (cell : Task.Join (Except Runtime.Io.ResolveFailure (Array Resolved)))
+      (cell : Task.Join SharedOutcome)
 
 /-- Read the cache and register this call as a follower or as the leader of one upstream request. -/
 private def decide (cache : Cache) (name : String) (now : Nat)
-    (cell : Task.Join (Except Runtime.Io.ResolveFailure (Array Resolved))) : IO Lookup :=
+    (cell : Task.Join SharedOutcome) : IO Lookup :=
   cache.state.atomically do
     let s ← get
     match answerHit? s now name with
@@ -249,9 +261,9 @@ private def decide (cache : Cache) (name : String) (now : Nat)
                 return (.lead id generation cell : Lookup)
 
 /-- Retire the in-flight entry and publish what the upstream request produced, unless a purge happened while it
-was running. -/
+was running. Only the records decide publication; the typed source is carried by the shared cell, not stored. -/
 private def settle (cache : Cache) (name : String) (id : Nat) (generation : Nat) (now : Nat)
-    (result : Except Runtime.Io.ResolveFailure (Array Resolved)) : IO Unit :=
+    (result : SharedOutcome) : IO Unit :=
   cache.state.atomically do
     let s ← get
     let s := { s with inflight := s.inflight.filter (fun i => i.id != id) }
@@ -259,38 +271,45 @@ private def settle (cache : Cache) (name : String) (id : Nat) (generation : Nat)
       set s
     else
       match result with
-      | .ok records =>
+      | .ok (records, _) =>
           if records.isEmpty then set (putNegative cache.config s name now .empty)
           else set (putAnswer cache.config s name now records)
-      | .error (.failed message) => set (putNegative cache.config s name now (.failed message))
-      | .error (.local _) => set s
+      | .error ((.failed message), _) => set (putNegative cache.config s name now (.failed message))
+      | .error ((.local _), _) => set s
 
-/-- The detached upstream request: resolve once, publish the result and retire the in-flight entry, then release
-every waiter on `cell` outside the state lock, and return the value to the (unobserved) spawned task. -/
+/-- The detached upstream request: resolve once through the wrapped resolver's tracked lookup, so the shared cell
+carries the actual source of this call on both channels, publish the result and retire the in-flight entry, then
+release every waiter on `cell` outside the state lock, and return the value to the (unobserved) spawned task. -/
 private def fill (cache : Cache) (name : String) (port : Nat) (id : Nat) (generation : Nat)
-    (cell : Task.Join (Except Runtime.Io.ResolveFailure (Array Resolved))) :
-    Task.EAsync Runtime.Io.ResolveFailure (Array Resolved) := do
-  let captured : Except Runtime.Io.ResolveFailure (Array Resolved) ←
-    ⟨fun k ctx => cache.inner.resolve name port |>.step
+    (cell : Task.Join SharedOutcome) :
+    Task.EAsync (Runtime.Io.ResolveFailure × ResolvedSource) (Array Resolved × ResolvedSource) := do
+  let captured : SharedOutcome ←
+    ⟨fun k ctx => (cache.inner.resolveTraced name port).step
       (fun r ctx' => k (.ok r) ctx') ctx⟩
   let now ← Task.EAsync.ofAsync (Task.Async.ofIO cache.clock.now)
   Task.EAsync.ofAsync (Task.Async.ofIO (cache.settle name id generation now captured))
   let push ← Task.EAsync.ofAsync Task.Async.push
   Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolve cell push captured))
   match captured with
-  | .ok records => return records
+  | .ok outcome => return outcome
   | .error failure => throw failure
+
+/-- Drop the typed source from a shared outcome for an ordinary `resolve` caller. -/
+private def untrackedOutcome :
+    SharedOutcome → Except Runtime.Io.ResolveFailure (Array Resolved)
+  | .ok (records, _) => .ok records
+  | .error (failure, _) => .error failure
 
 /-- Await one shared cell without allocating a handle of its own: this is the same registration `Async.await`
 performs, but the token on a per-caller handle is never read by `await` and a caller's cancellation must not
-retire the shared fill. The cell's failure is rethrown on this caller's channel. -/
-private def awaitCell {α : Type} (cell : Task.Join (Except Runtime.Io.ResolveFailure α)) :
-    Task.EAsync Runtime.Io.ResolveFailure α :=
+retire the shared fill. The cell's failure is rethrown on this caller's channel; the typed source is dropped
+because an ordinary `resolve` caller has no field for it. -/
+private def awaitCell (cell : Task.Join SharedOutcome) :
+    Task.EAsync Runtime.Io.ResolveFailure (Array Resolved) :=
   ⟨fun k ctx => do
     match ← Task.Join.value? cell with
-    | some (.ok value) => k (.ok value) ctx
-    | some (.error failure) => k (.error failure) ctx
-    | none => Task.Join.onReady cell ctx k⟩
+    | some outcome => k (untrackedOutcome outcome) ctx
+    | none => Task.Join.onReady cell ctx (fun outcome ctx' => k (untrackedOutcome outcome) ctx')⟩
 
 /-- Rewrite an address to the port of the current `resolve` call. The port is deliberately not part of the cache
 key, so both a hit and a shared in-flight answer have to be re-targeted for each caller. -/
@@ -302,16 +321,58 @@ private def withPort (port : Nat) (address : Std.Net.SocketAddress) : Std.Net.So
 private def rewritePort (port : Nat) (records : Array Resolved) : Array Resolved :=
   records.map fun r => { r with address := withPort port r.address }
 
-/-- The `Resolver` value for `cache`. -/
+/-- Await a shared fill and report the tracked outcome for this caller exactly as the fill recorded it: a cache
+hit below reports `.cache`, and a forwarded miss reports the wrapped resolver's source, including for an empty
+or failed outcome that carries no record. -/
+private def awaitCellTracked (cell : Task.Join SharedOutcome) :
+    Task.EAsync (Runtime.Io.ResolveFailure × ResolvedSource) (Array Resolved × ResolvedSource) :=
+  ⟨fun k ctx => do
+    match ← Task.Join.value? cell with
+    | some outcome => k outcome ctx
+    | none => Task.Join.onReady cell ctx k⟩
+
+/-- The tracked lookup: identical resolution to `resolve`, also reporting the path that actually ran. A cache
+hit (positive or negative) is `.cache`; a forwarded miss reports the source the shared fill observed, including
+for an empty or failed outcome that carries no record. -/
+private def resolveTracked (cache : Cache) (name : String) (port : Nat) :
+    Task.EAsync (Runtime.Io.ResolveFailure × ResolvedSource) (Array Resolved × ResolvedSource) := do
+  if !cache.config.enabled then
+    Resolver.resolveTraced cache.inner name port
+  else
+    let now ← Task.EAsync.ofAsync (Task.Async.ofIO cache.clock.now)
+    let cell ← Task.EAsync.ofAsync
+      (Task.Async.ofIO (Task.Join.new : IO (Task.Join SharedOutcome)))
+    let lookup ← Task.EAsync.ofAsync (Task.Async.ofIO (cache.decide name now cell))
+    match lookup with
+    | .hit records => return (rewritePort port records, .cache)
+    | .negative (.empty) => return ((#[] : Array Resolved), .cache)
+    | .negative (.failed message) => throw ((.failed message), .cache)
+    | .follow cell =>
+        let (records, source) ← awaitCellTracked cell
+        return (rewritePort port records, source)
+    | .lead id generation cell =>
+        let _ ← Task.EAsync.ofAsync
+          (Task.Async.spawn (cache.fill name port id generation cell))
+        let (records, source) ← awaitCellTracked cell
+        return (rewritePort port records, source)
+
+/-- The `Resolver` value for `cache`. Its optional trace sink and in-flight gauge are the wrapped resolver's, so
+constructing the cache does not silently drop telemetry or replace the count scope a caller attached below it.
+Its declared no-record source is the wrapped resolver's, because an outcome with no record is forwarded upstream;
+a cache's own hits report `.cache` through `resolveTracked?`, and a miss reports the source the shared fill
+observed — the wrapped resolver's own, or `.cache` when that resolver's own hit produced the outcome. -/
 def resolver (cache : Cache) : Resolver where
+  trace? := cache.inner.trace?
+  traceGauge? := cache.inner.traceGauge?
+  source := cache.inner.source
+  resolveTracked? := some (resolveTracked cache)
   resolve := fun name port => do
     if !cache.config.enabled then
       let result ← cache.inner.resolve name port
       return result
     let now ← Task.EAsync.ofAsync (Task.Async.ofIO cache.clock.now)
     let cell ← Task.EAsync.ofAsync
-      (Task.Async.ofIO (Task.Join.new :
-        IO (Task.Join (Except Runtime.Io.ResolveFailure (Array Resolved)))))
+      (Task.Async.ofIO (Task.Join.new : IO (Task.Join SharedOutcome)))
     let lookup ← Task.EAsync.ofAsync (Task.Async.ofIO (cache.decide name now cell))
     match lookup with
     | .hit records => return rewritePort port records
