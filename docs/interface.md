@@ -380,9 +380,10 @@ printed and never asserted, the `runUs` precedent. *This is D18's design, and it
 `Runtime.withTimeout` take one, and `Clock.live hooks` is today's exact composition — `IO.monoNanosNow` for
 the reading and the libuv timer behind W1's seam for the wait — so the production path is the same code it
 was, reached through a record instead of directly. `HarnessClock` is the second implementation: a virtual
-`now` and a sorted list of timers under its own mutex, with `advance : IO Bool` moving `now` to the earliest
-deadline and firing that timer; its `sleep d` schedules at `now + d` and registers nothing with libuv, so no
-live clock is read on a harness run. `Runtime.runVirtual (hc) (e) (a)` is `Runtime.runWith (e) (now := hc.now)
+`now` in nanoseconds and a sorted list of timers under its own mutex, with `advance : IO Bool` moving `now` to
+the earliest deadline and firing that timer; its `sleep d` converts the millisecond offset to nanoseconds
+(`d.toInt.toNat * 1000000`) before adding it to `Clock.now`, and registers nothing with libuv, so no live clock
+is read on a harness run. `Runtime.runVirtual (hc) (e) (a)` is `Runtime.runWith (e) (now := hc.now)
 (idle := fun _ => hc.advance)` — the general driver with the harness's reading for the metered path and one
 advance per idle round — so it parks exactly as `blockOn` does when nothing can be advanced to, which keeps
 it composable with a live leaf or another thread's delivery. No production primitive is added: `Clock.live`

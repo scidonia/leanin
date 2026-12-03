@@ -12,10 +12,13 @@ public section
 `interface.md` §3's `blockOn` and §4's task layer wired to `Sched.Executor`: the executor holds `Item`s, and
 this file is what decides *where* they run.
 
-**One loop, used twice.** `Runtime.startCarriers e p` runs `Executor.workerLoop` on `p` dedicated threads; the
-driver (`run`/`runWith`/`blockOn`) runs worker `0`'s loop **on the calling thread**, through the same
-operations. That is why no existing scenario's driver changed: a single-carrier run is worker `0`, and the
-instrument it uses is the one a carrier uses.
+**A loop per carrier.** `Runtime.startCarriers e p` runs the runtime's carrier shift on `p` dedicated threads.
+Each carrier gets a shim loop context of its own, adopts it as its owner, drives it whenever its executor queue
+is empty (a bounded poll, then a recheck for work before parking), and frees it on the way out. The driver
+(`run`/`runWith`/`blockOn`) runs worker `0`'s executor loop **on the calling thread**, through the same
+executor operations. `run` gives that driver a loop context of its own — a single-carrier run is worker `0`
+driving the caller's loop — unless a default-context loop is already bound for a listener, where the existing
+default driver is kept.
 
 **Routes.** A computation's re-enqueue route is never captured at a spawn site: the *worker that fires a step*
 supplies it. `fired` builds a root's `Ctx` with that worker's own route as the local one and the runtime's route
@@ -57,8 +60,11 @@ def sharedPush (e : Executor cap) : Task.Item → BaseIO Unit :=
     -- A delivery from a thread that owns no queue — a stock-task completion, a `Handle.spawn`, an off-carrier
     -- resolution — must also end the I/O loop's park, because a single-carrier driver parks on the loop, not on
     -- the executor's condvar, and only this wake reaches it there. The shim fires it only when the loop is
-    -- genuinely parked, so a busy driver's own pushes are not woken spuriously.
+    -- genuinely parked, so a busy driver's own pushes are not woken spuriously. A carrier may instead be parked
+    -- in its own loop's bounded poll, which the executor's notification does not reach, so every carrier loop is
+    -- woken too.
     npUvWheelWake
+    Io.wakeCarrierLoops
 
 /-- **The fire entry for an `ofIndexed` root**: run computation `a` on the worker whose index is `i`, with that
 worker's own route and the runtime's route *table* on the `Ctx`.
@@ -152,8 +158,25 @@ def Handle.metrics (h : Handle α cap) [Inhabited α] : IO Metrics := do
 /-- The handle's own carrier count, for a client that reads the composition rather than the counters. -/
 def Handle.workerCount (h : Handle α cap) [Inhabited α] : Nat := h.e.workerCount
 
-/-- **The carriers, as a capability**: the executor they run on, the threads themselves, and the thread ids
-they recorded as they started.
+/-- **One carrier's loop, as the carrier capability reports it.** The owner, poll count and signal-waiter
+record are read from the same loop object the worker was recorded with, so a record cannot pair one carrier's
+owner with another carrier's context. `pollCount` moves only when that loop's owner runs the native context
+poll; `signalWaiter` is the last terminal resolution or refusal that loop recorded. -/
+structure CarrierLoopObservation where
+  /-- The executor worker index this loop belongs to. -/
+  workerIndex  : Nat
+  /-- The OS thread id of the carrier that adopted the loop, or `none` before adoption. -/
+  ownerTid     : Option Nat
+  /-- The shim's native context handle for this loop. -/
+  nativeHandle : UInt64
+  /-- Bounded native polls the owner has run on this context. -/
+  pollCount    : Nat
+  /-- The last terminal signal-waiter resolution or refusal this loop recorded, when it has one. -/
+  signalWaiter : Option Io.SignalWaiterObservation
+deriving Repr
+
+/-- **The carriers, as a capability**: the executor they run on, the threads themselves, the thread ids they
+recorded as they started, and the native loop context each carrier owns.
 
 The fields are private and the constructor with them, so a caller can stop, join and read the carriers but
 cannot reach the carrier-side operations on them. -/
@@ -162,21 +185,64 @@ structure Carriers (cap : Nat) where
     e               : Executor cap
     private threads : Array (_root_.Task (Except IO.Error Unit))
     private ids     : Std.Mutex (List UInt64)
+    /-- Each carrier's worker index and the loop it adopted, read for the owner and poll count. -/
+    private loops   : Std.Mutex (List (Nat × Io.CarrierLoop))
+
+/-- **A carrier's shift with its own loop.** Take work for worker `i` and run it; when the queue is empty, drive
+this carrier's loop once and look for executor work again before parking. The recheck is what keeps a fired
+timer's continuation, which the driver pushed onto the inject, from waiting behind a park; the loop's own
+bounded poll is the only wait, and a park follows only when it reports nothing to drive.
+
+The executor's public carrier primitives are used as they are (`takeFor`, `fireMetered`, `isStopping`, `park`),
+so the scheduler needs no idle hook. A loop is adopted, driven and released by the same thread, which is the
+thread the shim's context contract names. -/
+private def carrierShift (e : Executor cap) (fire : Nat → Task.Item → IO Unit) (i : Nat)
+    (lp : Io.CarrierLoop) : IO Unit := do
+  e.noteTid i
+  let mut go := true
+  while go do
+    match ← e.takeFor i with
+    | some x => e.fireMetered i fire x
+    | none   =>
+      if ← e.isStopping then go := false
+      else
+        let drove ← lp.driveOnce true
+        match ← e.takeFor i with
+        | some x => e.fireMetered i fire x
+        | none   =>
+          if ← e.isStopping then go := false
+          else
+            if drove then pure ()
+            else
+              let _ ← e.park i
+              pure ()
 
 /-- **Start `p` carriers for worker indices beginning at `first`** — `first`, `first + 1`, …, `first + p - 1`.
-Each is a dedicated thread running `Executor.workerLoop` on the index it was given, with the runtime's fire
-function: the step runs on the worker's own route, so a chain stays where its parent ran. The thread records
-its id before entering the loop, which is what makes "which carriers were started" readable without the client
-keeping a log. -/
+Each is a dedicated thread that adopts the shim loop context started for it — it records itself as the loop's
+owner before doing anything else — and runs the runtime's carrier shift on the index it was given: the step runs
+on the worker's own route, so a chain stays where its parent ran, and an idle step drives that carrier's own
+loop. The loop association and the thread's id are recorded before the shift, which is what makes "which
+carriers, and which loop each owns" readable without the client keeping a log. On the way out the carrier
+releases its loop's Lean bookkeeping and frees its native context. -/
 def startCarriersFrom (e : Executor cap) (first p : Nat) : IO (Carriers cap) := do
   let tids ← Std.Mutex.new ([] : List UInt64)
+  let loops ← Std.Mutex.new ([] : List (Nat × Io.CarrierLoop))
   let mut ts : Array (_root_.Task (Except IO.Error Unit)) := #[]
   for i in List.range p do
+    let worker := first + i
+    let lp ← Io.CarrierLoop.newUnbound
+    loops.atomically do set ((← get) ++ [(worker, lp)])
     let t ← IO.asTask (do
         tids.atomically do set ((← get) ++ [← IO.getTID])
-        e.workerLoop (fun idx it => it.fireWith idx) (first + i)) _root_.Task.Priority.dedicated
+        try
+          lp.bindOwner
+          lp.bootstrap
+          Io.registerCarrierLoop lp
+          carrierShift e (fun idx it => it.fireWith idx) worker lp
+        finally
+          lp.shutdownAndFree) _root_.Task.Priority.dedicated
     ts := ts.push t
-  return ⟨e, ts, tids⟩
+  return ⟨e, ts, tids, loops⟩
 
 /-- **Start `p` carriers**, one for each of worker indices `0 … p - 1`. -/
 def startCarriers (e : Executor cap) (p : Nat) : IO (Carriers cap) :=
@@ -186,20 +252,62 @@ def startCarriers (e : Executor cap) (p : Nat) : IO (Carriers cap) :=
 worker's loop leaves only when the flag is set and it has nothing left to take. -/
 @[expose] def Carriers.stop (c : Carriers cap) : IO Unit := c.e.stop
 
-/-- Wait for every carrier thread to exit. A worker that never returns makes this wait unbounded, which is
-stated rather than promised away — `BlockingPool.shutdownAndWait`'s existing wording. -/
+/-- Wait for every carrier thread to exit, then surface the first failure a worker reported. A carrier's
+teardown reports a refused native close or a refused loop release as a task error, and a worker's own work can
+end that way too; a join that dropped it would report a clean shutdown for a worker that did not have one. Every
+thread is awaited before the error is raised, so one worker's failure does not leave the others running.
+
+A worker that never returns makes this wait unbounded, which is stated rather than promised away —
+`BlockingPool.shutdownAndWait`'s existing wording. -/
 def Carriers.join (c : Carriers cap) : IO Unit := do
+  let mut failure : Option IO.Error := none
   for t in c.threads do
     match ← IO.wait t with
-    | .ok _    => pure ()
-    | .error _ => pure ()
+    | .ok _ => pure ()
+    | .error e =>
+        if failure.isNone then failure := some e
+  match failure with
+  | some e => throw e
+  | none => pure ()
 
 /-- How many carriers this capability started. -/
 def Carriers.count (c : Carriers cap) : Nat := c.threads.size
 
+/-- **Whether any carrier has stopped running.** Read-only: it asks each carrier thread's own task state and
+reports `true` as soon as one is no longer running, whether that thread returned or failed. It waits on nothing,
+so a carrier that finished still contributes its result to `Carriers.join`, which is where its failure is raised.
+
+The capability exists because a carrier that raises ends its thread without delivering anything: a caller
+waiting only for the program's completion would wait for an arrival that cannot happen. It exposes the fact that
+a carrier left, not the tasks themselves — the array and the thread handles stay private. -/
+def Carriers.anyFinished (c : Carriers cap) : IO Bool := do
+  let mut any := false
+  for t in c.threads do
+    if !any then any ← IO.hasFinished t
+  return any
+
 /-- The thread ids the carriers recorded as they started. -/
 def Carriers.tids (c : Carriers cap) : IO (List UInt64) :=
   c.ids.atomically do return (← get)
+
+/-- **One observation per carrier that started**, in the order the carriers were recorded: the worker index, the
+owner that adopted its loop, the context handle, how many bounded native polls that owner has completed on it,
+and the last terminal signal-waiter resolution or refusal the loop recorded. The identity, the activity and the
+waiter record are read from the loop object itself, so they belong to the same loop. Read-only: it changes no
+loop state and no decision reads it. -/
+def Carriers.loopObservations (c : Carriers cap) : IO (List CarrierLoopObservation) := do
+  let loops ← c.loops.atomically do return (← get)
+  loops.mapM fun entry => do
+    let owner ← (entry.2).ownerTid?
+    let polls ← (entry.2).pollCount
+    let waiter ← (entry.2).signalWaiterObservation
+    let observation : CarrierLoopObservation :=
+      { workerIndex := entry.1
+      , ownerTid := owner
+      , nativeHandle := (entry.2).nativeHandle
+      , pollCount := polls
+      , signalWaiter := waiter }
+    return observation
 
 /-- The carriers' metrics, read through the shared cell and the per-carrier counters. -/
 def Carriers.metrics (c : Carriers cap) : IO Metrics := (handle c.e).metrics
@@ -293,6 +401,26 @@ def blockOnIo (e : Executor cap) (now : IO Nat) (finished : IO Bool) : IO Unit :
   finally
     Io.releaseDriver
 
+/-- **Drive a caller-owned carrier loop on the calling thread.** The shape of `blockOnIo` with the caller's own
+loop in place of the default context: while the executor has nothing to run, drive that loop once; when it has
+nothing to drive either, park on the executor's own condition variable. On finish, run the loop's context twice
+without parking so the last submissions a step queued — a final write or the close that ends a connection — are
+applied before the loop is released. -/
+private def blockOnCarrierLoop (e : Executor cap) (lp : Io.CarrierLoop) (now : IO Nat)
+    (finished : IO Bool) : IO Unit := do
+  let mut go := true
+  while go do
+    if ← finished then
+      let _ ← npUvCtxRunNowait lp.nativeHandle
+      let _ ← npUvCtxRunNowait lp.nativeHandle
+      go := false
+    else
+      match ← e.takeFor 0 with
+      | some it => fireAt e now it
+      | none   =>
+        let drove ← lp.driveOnce true
+        if !drove then e.waitForWork
+
 /-- **Drive worker `0`'s loop on the caller's thread** until `finished` holds.
 
 The single-carrier driver — `blockOnIo` with a clock that is read for metering only — which every existing
@@ -334,49 +462,89 @@ def runWith (e : Executor cap) (now : IO Nat) (idle : IO Bool) (a : Task.Async �
   | some v => return v
   | none   => throw (IO.userError "Runtime.run: the driver stopped before the computation finished")
 
-/-- Run one computation to completion on the caller's thread and return its value: the single-carrier driver,
-which pumps the I/O loop itself (`blockOnIo`) rather than handing it to a second thread. -/
-def run (e : Executor cap) (a : Task.Async α) : IO α := do
-  let done ← Std.Mutex.new (none : Option α)
-  e.clearFinished
-  let cancel ← Task.Cancel.new
-  let finish : α → Task.Ctx → IO Unit := fun v _ => do
-    let (_, failure) ← Task.Cancel.settle cancel .completed
-    done.atomically do set (some v)
-    e.noteFinished
-    if let some e := failure then throw e
-  let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
-  e.pushInject (Task.Item.sendable it)
-  blockOnIo e IO.monoNanosNow (do return (← done.atomically do return (← get)).isSome)
-  match ← done.atomically do return (← get) with
-  | some v => return v
-  | none   => throw (IO.userError "Runtime.run: the driver stopped before the computation finished")
+/-- Run one computation to completion on the caller's thread and return its value.
 
-/-- **The parallel entry**: run a computation and return the dedicated carriers that were started alongside it,
-so a caller can read what was started and stop it.
+The caller-thread API is unchanged: the program and its continuations run on this thread, through worker `0`'s
+executor loop. What the client operations reach depends on the loop the thread has. A default-context loop that
+was already bound for a listener keeps the existing driver (`blockOnIo`), so a listener bound before this entry
+is served exactly as before. Otherwise `run` creates a loop context of the caller's own, records it for this
+thread's carrier identity, and drives it on this thread — the single-carrier shape with the caller as the
+carrier — releasing it on the way out. Client submits made during the program therefore name that context and
+park in its table, instead of the default one. -/
+def run (e : Executor cap) (a : Task.Async α) : IO α := do
+  let body (drive : (IO Bool) → IO Unit) : IO α := do
+    let done ← Std.Mutex.new (none : Option α)
+    e.clearFinished
+    let cancel ← Task.Cancel.new
+    let finish : α → Task.Ctx → IO Unit := fun v _ => do
+      let (_, failure) ← Task.Cancel.settle cancel .completed
+      done.atomically do set (some v)
+      e.noteFinished
+      if let some e := failure then throw e
+    let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
+    e.pushInject (Task.Item.sendable it)
+    drive (do return (← done.atomically do return (← get)).isSome)
+    match ← done.atomically do return (← get) with
+    | some v => return v
+    | none   => throw (IO.userError "Runtime.run: the driver stopped before the computation finished")
+  if ← Io.hasListener then
+    body (fun finished => blockOnIo e IO.monoNanosNow finished)
+  else
+    let lp ← Io.CarrierLoop.new
+    try
+      lp.bootstrap
+      Io.registerCarrierLoop lp
+      body (fun finished => blockOnCarrierLoop e lp IO.monoNanosNow finished)
+    finally
+      lp.shutdownAndFree
+
+/-- **The parallel entry**: run a computation on `p` dedicated carriers, stop and join them, then return them
+with the program's value.
 
 `p` dedicated carriers for workers `0 … p − 1` — `startCarriersFrom e 0 p` — with the computation's root on
 the shared list, so any carrier may take it and each step's children follow the worker that ran their parent.
 The caller **only waits** on the program's own cell: it does not run worker `0`'s loop, because worker `0`
 already has a carrier thread, and a second thread on the same worker is not a wider driver but a second
 consumer of one queue. The completion records itself in the cell the caller waits on (`noteFinished`), so a
-program finished on a carrier ends the wait. -/
+program finished on a carrier ends the wait.
+
+Once the program has completed, the entry stops the carriers and joins them before it returns. A stop is a
+drain, so a carrier that still holds work finishes it. The join awaits every carrier thread before raising the
+first worker failure it reports; that failure is not returned as a clean run. The same cleanup runs before a
+caller-side error after `startCarriersFrom` returns is propagated. A carrier that exits before recording program
+completion can leave the completion wait unfulfilled. The returned capability is the one that was started; its
+recorded ids and loop observations stay
+readable after the join. -/
 def runCarriers (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carriers cap × α) := do
   let c ← startCarriersFrom e 0 p
-  let done ← Std.Mutex.new (none : Option α)
-  e.clearFinished
-  let cancel ← Task.Cancel.new
-  -- The driver's completion needs no route: it records itself in the cell the driver waits on, and the driver
-  -- is the thread that waits, so nothing is delivered to a queue. The context is therefore ignored.
-  let finish : α → Task.Ctx → IO Unit := fun v _ => do
-    let (_, failure) ← Task.Cancel.settle cancel .completed
-    done.atomically do set (some v)
-    e.noteFinished
-    if let some e := failure then throw e
-  let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
-  e.pushInject (Task.Item.sendable it)
-  e.waitFinished
-  match ← done.atomically do return (← get) with
+  -- Everything after startup is under one cleanup: a failure in this thread — allocating the completion
+  -- cell, clearing the flag, pushing the root, or the wait itself — stops the carriers it started and joins
+  -- them before it is propagated. `Carriers.join` awaits every thread before raising, so a failure does not
+  -- skip the carriers after the one that reported it.
+  let result ←
+    try
+      let done ← Std.Mutex.new (none : Option α)
+      e.clearFinished
+      let cancel ← Task.Cancel.new
+      -- The driver's completion needs no route: it records itself in the cell the driver waits on, and the
+      -- driver is the thread that waits, so nothing is delivered to a queue. The context is therefore ignored.
+      let finish : α → Task.Ctx → IO Unit := fun v _ => do
+        let (_, failure) ← Task.Cancel.settle cancel .completed
+        done.atomically do set (some v)
+        e.noteFinished
+        if let some e := failure then throw e
+      let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
+      e.pushInject (Task.Item.sendable it)
+      e.waitFinished
+      done.atomically do return (← get)
+    finally
+      -- A stop that throws must not skip the join: joining is what awaits every carrier and surfaces a
+      -- worker's failure, so it is attempted unconditionally.
+      try
+        c.stop
+      finally
+        c.join
+  match result with
   | some v => return (c, v)
   | none   => throw (IO.userError "Runtime.runCarriers: the carriers stopped before the computation finished")
 

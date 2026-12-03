@@ -1354,6 +1354,29 @@ trusted statement is libuv's threadpool progress and loop-thread callback delive
 
 ______________________________________________________________________
 
+### Correction (2026-12-03) — `Clock.now` is nanoseconds, and an offset is converted before it is added.
+
+**The current unit.** `Clock.now` is the clock's own instant in nanoseconds: `Clock.live` reads
+`IO.monoNanosNow`, and `HarnessClock`'s virtual instant is nanoseconds (`HarnessState.now`, "Virtual
+nanoseconds"). The offset-taking operations stay millisecond API values — `Clock.sleep`, `Clock.schedule` and
+`Clock.scheduleCancel`, and therefore `Runtime.sleep` and `Runtime.withTimeout`, take a
+`Std.Time.Millisecond.Offset` — and both clock implementations convert that offset to nanoseconds before adding
+it to the reading: `d.toInt.toNat * 1000000`. `HarnessClock` does it in `harnessClockOffsetNanos`, arming the
+deadline at `now0 + harnessClockOffsetNanos d`; `Clock.live` spells the same multiplication at its three arm
+sites. A 30 ms offset is therefore harness instant `30000000`, and a 10 ms deadline `10000000`; the records print
+the clock's nanoseconds, while the configuration and the deadline arguments stay `30`, `10` and `5`.
+
+**What this distinguishes from the earlier entries.** D18's clock paragraph says `HarnessClock`'s `sleep d`
+schedules at `now + d`, and D20's evidence reads SC20's `at == stall` with `stall = 30`; both describe records
+from when the harness instant and the printed records were milliseconds. Those entries are historical and are
+left as written — this section is the correction a reader needs, not a rewrite of their evidence. The current
+records are nanosecond readings: SC17's `clock|` literals already read `30000000`, and the SC20 and SC24 clauses,
+`controlTimeoutOverlap`, R2, HS1 and the handler-package check compare `30000000`, `10000000` and `5000000`
+respectively, each against the same millisecond input it always took. No production behaviour changed with this
+correction: the clock already reports nanoseconds and the implementations already convert.
+
+______________________________________________________________________
+
 ## Open
 
 No decision is open: D19's residual is closed by D22, and D25 is this register's last entry. The limits those

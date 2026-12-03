@@ -1199,19 +1199,16 @@ Records: `ka|` (clause one), `fa|` (clause two), `idle|` (clause three), plus th
 after — `heldBefore` being the same `e.observe` reader as `inFlightAfter`, read while three items are
 deliberately queued.
 
-The client's reads are bounded in **live time**. That bound is an invocation bound so that no clause can hang,
-and it is never the relation a clause asserts: clause three asserts the harness clock's own stated instant
-(`stall`), which is why it alone records `bounded=`. When the bound fires, the client closes its write side —
-which is what ends the peer's read — and this mode then drives its loop in bounded rounds until the peer's run
-returns, so the clause reports the peer's behaviour rather than a hang.
+The client's reads are bounded in **live time**. That bound applies only to `clientRead`, and it is never the
+relation a clause asserts: clause three asserts the harness clock's own stated instant (`stall`), which is why it
+alone records `bounded=`. When the bound fires, the client closes its write side — which is what ends the peer's
+read — and this mode then awaits the peer's own run directly with `IO.wait server3T`. A server task that does not
+return from that wait is classified by the outer 300 s executor-contract watchdog as a setup failure rather than
+as this clause's reading, so the clause reports the peer's behaviour rather than inventing one.
 
 The drive path is ours: `Runtime.serveNJoin` is the accept loop and `LeanIn.Http.Server.serveConn` the per-connection
 body, driving a `LeanIn.Http.H1` machine built from its `Limits` alone. The records the mode prints are the ones the frozen
 fixture reads, so a red here is about the connection's behaviour rather than about a missing binding.
-
-Beside the drive path, and the mode's own rather than the driver's, clause three drives its executor once past
-its run: it waits for the one step the race's losing read arm leaves queued there and fires it, so the holding it records is
-taken after that step rather than with it still in the queue.
 
 Diagnostic: `lake exe controls --runtime-http-service`. -/
 def runtimeHttpService : IO UInt32 := do
@@ -1328,7 +1325,9 @@ def runtimeHttpService : IO UInt32 := do
 
   -- ================= clause three: a stalled peer — bounded at the mode's stated instant =================
   let stall : Std.Time.Millisecond.Offset := 30
-  let stallMs : Nat := stall.val.toNat
+  -- The configuration takes milliseconds; the record reads the harness clock's own nanoseconds, so the stated
+  -- instant is converted before it is printed and compared.
+  let stallNs : Nat := stall.val.toNat * 1000000
   let idleStart ← IO.monoNanosNow
   let hooks3 ← Runtime.Hooks.new
   let l3 ← Runtime.Listener.bind (Runtime.loopback 0)
@@ -1361,44 +1360,20 @@ def runtimeHttpService : IO UInt32 := do
   let (clientGot, bounded) := match idleClient with
     | .ok rb => rb
     | .error _ => (ByteArray.empty, false)
-  -- The bound fired, so the peer's run is still parked on a read that only the socket's own completions can
-  -- resume: drive this loop in bounded rounds until that run returns, so the clause records the peer's behaviour
-  -- rather than hanging. A round bound, not a clock read, and it changes nothing on the path where the peer's own
-  -- deadline ended the connection.
-  if bounded then
-    let mut rounds := 0
-    while (← IO.getTaskState server3T) != .finished && rounds < 500 do
-      let _ ← Std.Async.Async.block (Std.Async.sleep 20)
-      rounds := rounds + 1
   let idleOutcome ← IO.wait server3T
+  let (inFlightAfter3, _) ← e3.observe
   let _ ← Runtime.Listener.sockName (← keep3.get)
-  let atMs ← Runtime.HarnessClock.now hc
+  let atNs ← Runtime.HarnessClock.now hc
   let pendingAfter3 ← Runtime.HarnessClock.pending hc
   let tids3 ← srvTids3.get
   let distinct3 := distinctOf tids3
-  -- **Drive once more, then read.** A deadline that wins sets the `Task.Async` computation token, so the
-  -- loser's later steps are skipped; an already-submitted raw peer read is not withdrawn, though, and can
-  -- still complete after the peer's run, enqueueing the stamped continuation here as an item nothing else
-  -- takes. Wait for that one item (a bounded live-time wait, because the socket's completion lands after the
-  -- run returns rather than during it) and fire it, so what this clause reads below is the queue *after* the
-  -- leftover has been taken. `Item.fire` sees the cancelled token and skips its action, so no residual
-  -- executor work remains: not a claim that the raw I/O registration or operation is cancelled, nor that
-  -- another item's behaviour changes. A dropped step that was *not* this loser would still be held
-  -- afterwards, and a step that resumed the connection loop would write to the wire and queue again.
-  let driveStart ← IO.monoNanosNow
-  let mut leftover? ← e3.takeFor 0
-  while leftover?.isNone && (← IO.monoNanosNow) - driveStart < 200000000 do
-    IO.sleep 1
-    leftover? ← e3.takeFor 0
-  if let some leftover := leftover? then leftover.fire
-  let (inFlightAfter3, _) ← e3.observe
   let pendingHooks3 ← Runtime.pending hooks3
   let idleUs := ((← IO.monoNanosNow) - idleStart) / 1000
   match idleOutcome with
   | .error err => IO.println s!"idle|failed={err}"; return 1
   | .ok (.error err) => IO.println s!"idle|failed={err}"; return 1
   | .ok (.ok ()) =>
-    IO.println s!"idle|stall={stallMs}|at={atMs}|pendingAfter={pendingAfter3}|clientGot={escBytes clientGot}|bounded={if bounded then "yes" else "no"}|carrierThreads={distinct3.length}|clientAmongServer={distinct3.contains clientTid}|heldBefore={heldBefore3}|inFlightAfter={inFlightAfter3}|pendingHooks={pendingHooks3}|runUs={idleUs}"
+    IO.println s!"idle|stall={stallNs}|at={atNs}|pendingAfter={pendingAfter3}|clientGot={escBytes clientGot}|bounded={if bounded then "yes" else "no"}|carrierThreads={distinct3.length}|clientAmongServer={distinct3.contains clientTid}|heldBefore={heldBefore3}|inFlightAfter={inFlightAfter3}|pendingHooks={pendingHooks3}|runUs={idleUs}"
 
   IO.println s!"connctl|threadsOnTwo={(distinctOf [0, 1]).length}|threadsOnRepeat={(distinctOf [7, 7]).length}"
   return 0
@@ -1424,7 +1399,9 @@ Diagnostic: `lake exe controls --runtime-machine-time`. -/
 def runtimeMachineTime : IO UInt32 := do
   let request : ByteArray := "tick tock".toUTF8
   let d : Std.Time.Millisecond.Offset := 30
-  let dMs : Nat := d.val.toNat
+  -- The machine and the deadline are armed with this millisecond offset; the records print the harness
+  -- clock's own nanoseconds, so the stated instant is converted here.
+  let dNs : Nat := d.val.toNat * 1000000
   let clientBound : Std.Time.Millisecond.Offset := 5000
 
   -- ================= clause one: a delayed answer (`dl|`) — sleepRaw on the harness clock =================
@@ -1461,19 +1438,12 @@ def runtimeMachineTime : IO UInt32 := do
   let (got1, bounded1) := match dlClient with
     | .ok rb => rb
     | .error _ => (ByteArray.empty, true)
-  -- Grace rounds on **both** paths: on the normal one the run has already completed (the machine's terminal
-  -- step resolved the cell the run awaits), so these rounds cost nothing; on a bounded read they give the
-  -- stalled run a bounded chance to finish. Expiry is loud rather than an unbounded wait.
-  let mut rounds1 := 0
-  while (← IO.getTaskState server1T) != .finished && rounds1 < 500 do
-    let _ ← Std.Async.Async.block (Std.Async.sleep 20)
-    rounds1 := rounds1 + 1
-  if (← IO.getTaskState server1T) != .finished then
-    IO.eprintln "runtime-machine-time: the delayed-answer server is still running after the grace rounds"
-    return 1
+  -- The run's own task is the completion barrier: `IO.wait` returns once the machine's terminal step has
+  -- resolved the cell the run awaits, so the record below is taken after the run has returned. No grace
+  -- rounds and no elapsed-time reading take part in that ordering.
   let dlOutcome ← IO.wait server1T
   let _ ← Runtime.Listener.sockName (← keep1.get)
-  let at1Ms ← Runtime.HarnessClock.now hc1
+  let at1Ns ← Runtime.HarnessClock.now hc1
   let pendingAfter1 ← Runtime.HarnessClock.pending hc1
   let tids1 ← srvTids1.get
   let distinct1 := distinctOf tids1
@@ -1483,7 +1453,7 @@ def runtimeMachineTime : IO UInt32 := do
   | .error err => IO.println s!"dl|failed={err}"; return 1
   | .ok (.error err) => IO.println s!"dl|failed={err}"; return 1
   | .ok (.ok ()) =>
-    IO.println s!"dl|delay={dMs}|at={at1Ms}|got={escBytes got1}|bounded={if bounded1 then "yes" else "no"}|pendingAfter={pendingAfter1}|carrierThreads={distinct1.length}|heldBefore={heldBefore1}|inFlightAfter={inFlightAfter1}|runUs={dlUs}"
+    IO.println s!"dl|delay={dNs}|at={at1Ns}|got={escBytes got1}|bounded={if bounded1 then "yes" else "no"}|pendingAfter={pendingAfter1}|carrierThreads={distinct1.length}|heldBefore={heldBefore1}|inFlightAfter={inFlightAfter1}|runUs={dlUs}"
 
   -- ================= clause two: a stalled peer (`st|`) — the recvTimeout race on the harness clock ==========
   let stStart ← IO.monoNanosNow
@@ -1515,19 +1485,12 @@ def runtimeMachineTime : IO UInt32 := do
   let (got2, bounded2) := match stClient with
     | .ok rb => rb
     | .error _ => (ByteArray.empty, true)
-  -- Grace rounds on **both** paths: on the normal one the run has already completed (the machine's terminal
-  -- step resolved the cell the run awaits), so these rounds cost nothing; on a bounded read they give the
-  -- stalled run a bounded chance to finish. Expiry is loud rather than an unbounded wait.
-  let mut rounds2 := 0
-  while (← IO.getTaskState server2T) != .finished && rounds2 < 500 do
-    let _ ← Std.Async.Async.block (Std.Async.sleep 20)
-    rounds2 := rounds2 + 1
-  if (← IO.getTaskState server2T) != .finished then
-    IO.eprintln "runtime-machine-time: the stalled-peer server is still running after the grace rounds"
-    return 1
+  -- The run's own task is the completion barrier here too: `IO.wait` returns once the machine's terminal step
+  -- has resolved the cell the run awaits, so the record below is taken after the run has returned. No grace
+  -- rounds and no elapsed-time reading take part in that ordering.
   let stOutcome ← IO.wait server2T
   let _ ← Runtime.Listener.sockName (← keep2.get)
-  let at2Ms ← Runtime.HarnessClock.now hc2
+  let at2Ns ← Runtime.HarnessClock.now hc2
   let pendingAfter2 ← Runtime.HarnessClock.pending hc2
   let tids2 ← srvTids2.get
   let distinct2 := distinctOf tids2
@@ -1537,7 +1500,7 @@ def runtimeMachineTime : IO UInt32 := do
   | .error err => IO.println s!"st|failed={err}"; return 1
   | .ok (.error err) => IO.println s!"st|failed={err}"; return 1
   | .ok (.ok ()) =>
-    IO.println s!"st|stall={dMs}|at={at2Ms}|clientGot={escBytes got2}|bounded={if bounded2 then "yes" else "no"}|pendingAfter={pendingAfter2}|carrierThreads={distinct2.length}|heldBefore={heldBefore2}|inFlightAfter={inFlightAfter2}|runUs={stUs}"
+    IO.println s!"st|stall={dNs}|at={at2Ns}|clientGot={escBytes got2}|bounded={if bounded2 then "yes" else "no"}|pendingAfter={pendingAfter2}|carrierThreads={distinct2.length}|heldBefore={heldBefore2}|inFlightAfter={inFlightAfter2}|runUs={stUs}"
   return 0
 
 /-- Throwaway, for W1's outbound direction and W3's acceptance: do `Std.Async`'s leaves work through the seam,
@@ -2233,7 +2196,8 @@ def runtimeReadDeadline (args : List String) : IO UInt32 := do
 
 /-- **A deadline that fires from inside the computation it times out.**
 
-The deadline is armed at virtual instant 10 before the child's first step is taken, and the child advances the
+The deadline is armed at virtual instant 10,000,000 ns — the 10 ms API offset converted to the harness clock's
+nanoseconds — before the child's first step is taken, and the child advances the
 harness clock *while it is executing*: the fire runs on the child's own step, cancels the child's handle and
 resolves the outer cell with `none`, and only then does the child return. Cancellation is therefore the first
 writer to the child's handle, and the ordinary completion path that follows it is the second — so completing a
@@ -2245,8 +2209,8 @@ driver the run goes through.
 failure at all; the overlap run is then read through that already-fired detector. The remaining fields are what
 the child itself did: that it started, that advancing the clock from inside it actually fired the armed
 deadline (`HarnessClock.advance` reports whether it had a pending timer to run), and that it returned.
-`harnessAt=10` is the harness clock's own reading afterwards. The failure text is not classified, only its
-presence.
+`harnessAt=10000000` is the harness clock's own reading afterwards, in nanoseconds. The failure text is not
+classified, only its presence.
 
 Nothing here reads a live clock, sleeps for real or touches the loop: one carrier and one `HarnessClock`,
 advanced by the child's own step.
@@ -2271,7 +2235,8 @@ def controlTimeoutOverlap : IO Unit := do
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
   let child : LeanIn.Task.Async Unit := do
     childStarted.set true
-    -- Armed at instant 10 by the `withTimeout` below, and fired from inside the computation it times out.
+    -- Armed at 10 ms by the `withTimeout` below — instant 10000000 on the harness clock — and fired from
+    -- inside the computation it times out.
     let advanced ← Runtime.HarnessClock.advance hc
     timerAdvancedFromChild.set advanced
     childReturned.set true
@@ -2289,8 +2254,8 @@ def controlTimeoutOverlap : IO Unit := do
   (← IO.getStdout).flush
   unless failureDetectedWhenPresent do
     throw (IO.userError s!"timeout overlap control: the failure detector missed a deliberately thrown error ({record})")
-  unless started && advancedFromChild && returned && harnessAt == 10 do
-    throw (IO.userError s!"timeout overlap control: the child did not advance the armed deadline from its own step and return at instant 10 ({record})")
+  unless started && advancedFromChild && returned && harnessAt == 10_000_000 do
+    throw (IO.userError s!"timeout overlap control: the child did not advance the armed deadline from its own step and return at instant 10000000 ns ({record})")
   unless outcomeStr == "none" do
     throw (IO.userError s!"timeout overlap control: the deadline's first-wins outcome was not none ({record})")
 
@@ -4669,10 +4634,10 @@ def handleNearCaller : String := handleGoodRec.replace "ranTid=200" "ranTid=100"
 
 /-- A well-formed `clock|` record, likewise. -/
 def clockGoodRec : String :=
-  "completesAt=30|longDeadline=100|longOutcome=some:7|longElapsed=30|shortDeadline=20|shortOutcome=none|shortElapsed=20|pendingAfter=1|deadlineAt=30|deadlineWinner=timer|runUs=1"
+  "completesAt=30000000|longDeadline=100000000|longOutcome=some:7|longElapsed=30000000|shortDeadline=20000000|shortOutcome=none|shortElapsed=20000000|pendingAfter=1|deadlineAt=30000000|deadlineWinner=timer|runUs=1"
 
 /-- The harness clock never advanced: every timer fired at instant zero. -/
-def clockNearElapsed : String := clockGoodRec.replace "longElapsed=30" "longElapsed=0"
+def clockNearElapsed : String := clockGoodRec.replace "longElapsed=30000000" "longElapsed=0"
 
 /-- A well-formed `signal|` record, likewise. -/
 def signalGoodRec : String :=
@@ -4713,9 +4678,9 @@ def runtimeHandle (readyFile : String) : IO UInt32 := do
   let completesAtMs : Std.Time.Millisecond.Offset := 30
   let longDeadlineMs : Std.Time.Millisecond.Offset := 100
   let shortDeadlineMs : Std.Time.Millisecond.Offset := 20
-  let completesAt : Nat := completesAtMs.val.toNat
-  let longDeadline : Nat := longDeadlineMs.val.toNat
-  let shortDeadline : Nat := shortDeadlineMs.val.toNat
+  let completesAt : Nat := completesAtMs.val.toNat * 1_000_000
+  let longDeadline : Nat := longDeadlineMs.val.toNat * 1_000_000
+  let shortDeadline : Nat := shortDeadlineMs.val.toNat * 1_000_000
   -- ================= clause one: a handle spawns from a thread that is not a carrier =================
   let hStart ← IO.monoNanosNow
   let e1 ← Sched.Executor.new LeanIn.Task.Item 256 1
@@ -6004,7 +5969,8 @@ def serviceReaderContract : IO UInt32 := do
     let r3 ← LeanIn.Net.ReadSlot.recv? slot hooks clock next (some 10)
     let afterD ← LeanIn.Task.Async.ofIO clock.now
     let deadlineExpired := match r3 with | .error .deadline => true | _ => false
-    let deadlineBound := afterD == beforeD + 10
+    -- The deadline is armed with the 10 ms API offset; the clock's reading is nanoseconds.
+    let deadlineBound := afterD == beforeD + 10_000_000
     LeanIn.Task.Async.ofIO (gate2.resolve (Except.ok ()))
     let r4 ← LeanIn.Net.ReadSlot.recv? slot hooks clock next none
     let deadlineKept := match r4 with | .ok (some (some b)) => b == "second".toUTF8 | _ => false

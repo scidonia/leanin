@@ -103,7 +103,7 @@ public def main : IO UInt32 := do
     (match serviceOutcome with | .ok () => true | .error _ => false) && serviceLog == ["ext!".toUTF8]
   IO.println s!"handler-package|echo={echoOk}|timerStopsAt={atInstant}|outer={outerOk}|spawn={spawnOk}|\
     failure={failureOk}|service={serviceOk}"
-  if echoOk && atInstant == 5 && outerOk && spawnOk && failureOk && serviceOk then
+  if echoOk && atInstant == 5_000_000 && outerOk && spawnOk && failureOk && serviceOk then
     IO.println "handler-package: external machines compiled and ran"
     return 0
   else

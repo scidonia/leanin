@@ -77,10 +77,12 @@ fields of state 0**: a parameter the body does not rebind keeps its value across
 handler), and one it rebinds advances (the H1 machine — which is how keep-alive state survives across
 requests). The connection is the `step` function's own argument.
 
-A suspension allocates no `Join` cell, `Item`, inject or carrier fire. A completion **resumes its continuation
-on the loop thread** — raw delivery — so resuming is a direct call rather than a wakeup round trip. That is
-also the scaling trade: every connection's steps and their resumes run on that one loop thread, which is the
-ceiling the measurements below read.
+On the default-context path, a suspension allocates no `Join` cell, `Item`, inject or carrier fire. Its completion
+resumes the continuation on the loop thread by raw delivery, a direct call rather than a wakeup round trip.
+Carrier-bound `Conn` bodies capture shared delivery in their first step, so raw socket completions enqueue their
+continuation for a carrier instead of resuming it inline. The loop-thread scaling trade below describes the
+default-context path: each connection's steps and resumes run on that one loop thread, which is the ceiling the
+measurements below read.
 
 Details are in [`docs/async-vm.md`](docs/async-vm.md).
 
