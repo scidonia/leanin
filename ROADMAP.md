@@ -595,6 +595,70 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 15,
+      "source": "#proposal",
+      "reason": "The RC1 shell must enforce the native/late readings the control and amended contract gate.",
+      "changes": [
+        {
+          "item": "D5",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Net/Resolver.lean",
+            "LeanIn/Net/ResolverCache.lean",
+            "LeanIn/Net/Error.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Time.lean",
+            "LeanIn/Net.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Net/Tls.lean",
+            "LeanIn/Net/WebSocket.lean",
+            "LeanIn/Exe/TcpClaim.lean",
+            "LeanIn/Exe/TlsClient.lean",
+            "LeanIn/Exe/WsClient.lean",
+            "examples/ws-echo/WsEcho.lean",
+            "docs/nats-transport-plan.md",
+            "tests/resolve-cancel-contract.md",
+            "tests/resolve-telemetry-contract.md",
+            "tests/resolve-telemetry-contract.sh",
+            "tests/resolver-contract.sh",
+            "tests/happy-eyeballs-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Net/Resolver.lean",
+            "LeanIn/Net/ResolverCache.lean",
+            "LeanIn/Net/Error.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Time.lean",
+            "LeanIn/Net.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Net/Tls.lean",
+            "LeanIn/Net/WebSocket.lean",
+            "LeanIn/Exe/TcpClaim.lean",
+            "LeanIn/Exe/TlsClient.lean",
+            "LeanIn/Exe/WsClient.lean",
+            "examples/ws-echo/WsEcho.lean",
+            "docs/nats-transport-plan.md",
+            "tests/resolve-cancel-contract.md",
+            "tests/resolve-cancel-contract.sh",
+            "tests/resolve-telemetry-contract.md",
+            "tests/resolve-telemetry-contract.sh",
+            "tests/resolver-contract.sh",
+            "tests/happy-eyeballs-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -859,6 +923,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "examples/ws-echo/WsEcho.lean",
         "docs/nats-transport-plan.md",
         "tests/resolve-cancel-contract.md",
+        "tests/resolve-cancel-contract.sh",
         "tests/resolve-telemetry-contract.md",
         "tests/resolve-telemetry-contract.sh",
         "tests/resolver-contract.sh",
