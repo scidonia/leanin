@@ -22,11 +22,19 @@ own machinery measures 11 µs.
 loop thread drains that queue with `npUvEvents` and `npUvTake` and delivers what it finds. No libuv callback
 calls back into Lean, and no Lean code runs on a thread Lean did not create.
 
-**The loop thread is a stock task, not a carrier.** `uv_run` blocks, so a carrier here would stall the executor
-it belongs to. The thread is `IO.asTask … .dedicated`, and it runs `npUvRunOnce` until the shim reports the loop
-drained. Everything it delivers it delivers as work: resolving a cell calls the registering step's own
-`ctx.resumeShared`, which is `Runtime.sharedPush e` — the inject — so the resumed step runs on a carrier, and a
-handler keeps running on the carrier its connection was accepted on.
+**A loop per carrier.** `CarrierLoop` pairs one of the shim's contexts with the Lean state its events need — the
+connection table, stalled-read slots, the timer queue and wheel, the signal waiter, and the connect-token
+counter — and records the carrier thread that owns it. Carrier startup creates one per carrier; the carrier
+adopts it, drives it on its idle step and frees it. The default context keeps the singleton path below until the
+single-loop entry is moved onto the per-loop object.
+
+**The default context's loop thread is a stock task, not a carrier.** `uv_run` blocks, so a carrier driving the
+default loop would stall the executor it belongs to. The thread is `IO.asTask … .dedicated`, and it runs
+`npUvRunOnce` until the shim reports the loop drained. A carrier's own loop is driven differently: with a bounded
+poll from the carrier's idle step, so it never parks the executor it belongs to. Everything a loop delivers it
+delivers as work: resolving a cell calls the registering step's own `ctx.resumeShared`, which is
+`Runtime.sharedPush e` — the inject — so the resumed step runs on a carrier, and a handler keeps running on the
+carrier its connection was accepted on.
 
 **Where the executor comes from, and why it is not a parameter.** A step's `Ctx` carries `resumeShared`, and
 `Runtime.Ctx.at` builds it as `sharedPush e` — the same function for every worker of a given executor. So the
@@ -36,10 +44,11 @@ clock's fire), and the loop thread never needs the executor itself: what it hold
 submitting step parked. Threading an `Executor` through these signatures would be a second way of reading one
 function.
 
-**One listener at a time, and that is the shim's shape rather than a preference.** `c/netuv.c` owns one loop and
-one listening handle, so `startListener` retires a running loop before it binds its own: the previous loop's
-thread is asked to stop, drained, and joined. A listener whose loop has been retired fails its parked operations
-loudly rather than hanging — a connection or an accept from it is a caller error, and it is reported as one.
+**One listener at a time on the default context, and that is the shim's shape rather than a preference.** A
+shim context owns one loop and one listening handle, so the default context's `startListener` retires a running
+loop before it binds its own: the previous loop's thread is asked to stop, drained, and joined. A listener whose
+loop has been retired fails its parked operations loudly rather than hanging — a connection or an accept from it
+is a caller error, and it is reported as one.
 
 **The loop thread outlives the work, so a program that bound a listener stops it before returning.** `stop` is
 that call. Lean's task manager waits for every dedicated task when the runtime shuts down, and the loop thread is
@@ -154,6 +163,87 @@ completion's bytes are still that connection's, before the next read on it can s
 
 /-- The libuv name of an error code — `ECONNRESET`, `ECANCELED` — for a failure a caller can read. -/
 @[extern "np_uv_err_name"] opaque npUvErrName (code : UInt32) : IO String
+
+/-! **Per-context exports.** Each binding below drives the loop context named by `ctx`; a handle of `0` names the
+default context and is therefore what each legacy binding above calls. A context made by `npUvCtxNew` carries its
+own loop, handles, submission and event queues, connection slots and resolver and signal state
+(`c/netuv.c:26-34`), and one caller drives it on one thread. -/
+
+/-- Create a loop context of its own. Never returns the default context's `0` handle. -/
+@[extern "np_uv_ctx_new"] opaque npUvCtxNew : IO UInt64
+
+/-- Release a context made by `npUvCtxNew`: its handles, requests, event buffer, raw registrations and locks.
+Returns 1 on a complete teardown and 0 when the loop still owns a close, so a caller can retry. -/
+@[extern "np_uv_ctx_free"] opaque npUvCtxFree (ctx : UInt64) : IO UInt32
+
+/-- Bind `127.0.0.1:port` on `ctx` and listen; the port actually bound, or 0. -/
+@[extern "np_uv_ctx_start"] opaque npUvCtxStart (ctx : UInt64) (port : UInt32) : IO UInt32
+
+/-- One read on connection `idx` of `ctx`, held to at most `size` bytes. 1 submitted, 0 refused. -/
+@[extern "np_uv_ctx_read"] opaque npUvCtxRead (ctx : UInt64) (idx : UInt32) (size : UInt64) : IO UInt32
+
+/-- One write on connection `idx` of `ctx`, copying the buffer into memory the request owns. 1 submitted. -/
+@[extern "np_uv_ctx_write"] opaque npUvCtxWrite (ctx : UInt64) (idx : UInt32) (bytes : @& ByteArray) : IO UInt32
+
+/-- One vectored write on connection `idx` of `ctx`. 1 submitted, 0 refused. -/
+@[extern "np_uv_ctx_writev"] opaque npUvCtxWritev (ctx : UInt64) (idx : UInt32)
+  (chunks : @& Array ByteArray) : IO UInt32
+
+/-- Shut down connection `idx` of `ctx`'s write side. 1 submitted, 0 refused. -/
+@[extern "np_uv_ctx_shutdown"] opaque npUvCtxShutdown (ctx : UInt64) (idx : UInt32) : IO UInt32
+
+/-- Close connection `idx`'s handle in `ctx`. 1 submitted, 0 refused. -/
+@[extern "np_uv_ctx_close"] opaque npUvCtxClose (ctx : UInt64) (idx : UInt32) : IO UInt32
+
+/-- Submit an outbound IPv4 connect on `ctx`. 1 accepted, 0 refused. -/
+@[extern "np_uv_ctx_connect"] opaque npUvCtxConnect (ctx : UInt64)
+  (addr port token timeout : UInt32) : IO UInt32
+
+/-- Submit an outbound IPv6 connect on `ctx`. 1 accepted, 0 refused. -/
+@[extern "np_uv_ctx_connect6"] opaque npUvCtxConnect6 (ctx : UInt64)
+  (addr : @& ByteArray) (port token timeout : UInt32) : IO UInt32
+
+/-- Submit a name resolution on `ctx`. 1 queued, 0 refused. -/
+@[extern "np_uv_ctx_resolve"] opaque npUvCtxResolve (ctx : UInt64) (host : @& String)
+  (token : UInt32) : IO UInt32
+
+/-- The `count * 17` bytes of one resolution completed on `ctx`, releasing its slot. -/
+@[extern "np_uv_ctx_resolved"] opaque npUvCtxResolved (ctx : UInt64) (token : UInt32) : IO ByteArray
+
+/-- Withdraw a resolution submitted on `ctx`; the statuses are the legacy binding's. -/
+@[extern "np_uv_ctx_resolve_cancel"] opaque npUvCtxResolveCancel (ctx : UInt64) (token : UInt32) : IO UInt32
+
+/-- Resolutions `ctx` currently holds. -/
+@[extern "np_uv_ctx_resolve_live"] opaque npUvCtxResolveLive (ctx : UInt64) : IO UInt32
+
+/-- Apply `ctx`'s queued submissions and run one iteration, parking at most `timeoutMs`; 0 arms no timer. -/
+@[extern "np_uv_ctx_run_once_timeout"] opaque npUvCtxRunOnceTimeout (ctx : UInt64)
+  (timeoutMs : UInt32) : IO UInt32
+
+/-- Drain `ctx`'s submissions and run one non-blocking poll. -/
+@[extern "np_uv_ctx_run_nowait"] opaque npUvCtxRunNowait (ctx : UInt64) : IO UInt32
+
+/-- End the poll `ctx` is parked in so it re-reads its wheel. -/
+@[extern "np_uv_ctx_wheel_wake"] opaque npUvCtxWheelWake (ctx : UInt64) : BaseIO Unit
+
+/-- Watch a signal on `ctx`. 1 submitted, 0 refused. -/
+@[extern "np_uv_ctx_signal_watch"] opaque npUvCtxSignalWatch (ctx : UInt64)
+  (signum repeating : UInt32) : IO UInt32
+
+/-- Drain `ctx`'s event queue: `(kind, conn, arg)` triples, flat in one array. -/
+@[extern "np_uv_ctx_events"] opaque npUvCtxEvents (ctx : UInt64) : IO (Array UInt32)
+
+/-- The bytes accumulated on connection `idx` of `ctx`, clearing them. -/
+@[extern "np_uv_ctx_take"] opaque npUvCtxTake (ctx : UInt64) (idx : UInt32) (n : UInt64) : IO ByteArray
+
+/-- Ask `ctx`'s loop to stop and drain. Callable from any thread. -/
+@[extern "np_uv_ctx_stop"] opaque npUvCtxStop (ctx : UInt64) : IO Unit
+
+/-- The peer's IPv4 address for connection `idx` of `ctx`, packed into the low 32 bits. -/
+@[extern "np_uv_ctx_peer_ipv4"] opaque npUvCtxPeerIpv4 (ctx : UInt64) (idx : UInt32) : IO UInt32
+
+/-- The peer's port for connection `idx` of `ctx`. -/
+@[extern "np_uv_ctx_peer_port"] opaque npUvCtxPeerPort (ctx : UInt64) (idx : UInt32) : IO UInt32
 
 /-- Which operation parked on the loop. Used to match an event to the operation that asked for it: one
 connection's read completion must never resolve that connection's write. -/
@@ -347,6 +437,14 @@ private initialize resolveTelemetry : Std.Mutex ResolveTelemetry ← Std.Mutex.n
 private def resolveTelemetryModify (f : ResolveTelemetry → ResolveTelemetry) : IO Unit :=
   resolveTelemetry.atomically do modify f
 
+/-- **A stalled read's slot**: the connection's outstanding read and the instant it must be answered by. The
+request path writes one entry and the completion erases it; nothing is scheduled, so there is no timer
+registration on the hot path at all. The driver sweeps expired slots on its own poll timeout (see
+`driveOnce`), which is where the stall bound is enforced. A loop keeps its own slots: a connection belongs to
+the loop that accepted it. -/
+private structure StallSlot where
+  deadline : Nat
+
 /-- The signed reading of an event argument. libuv reports a failure as the negated error code; the shim carries
 the argument as a `UInt32` (an immediate scalar, where a boxed `UInt64` allocated one object per field), so the
 sign comes back here from two's complement. -/
@@ -358,6 +456,286 @@ private def signed (arg : UInt32) : Int :=
 private def libuvError (what : String) (status : Int) : IO IO.Error := do
   let name ← npUvErrName status.natAbs.toUInt32
   return .userError s!"{what}: {name} ({status})"
+
+/-- The next identity handed to a harness clock. A counter rather than a pointer: two clocks must be told apart
+by something a carrier loop can store and compare without holding either clock's state, and a token is what a
+wheel's domain record holds. Only the token's `fresh` operation reads it. -/
+private initialize wheelClockNextId : IO.Ref Nat ← IO.mkRef 1
+
+namespace WheelClockId
+
+/-- The operations behind an identity token, kept in a private spec so the token type has no public eliminator:
+nothing outside this module can reach the representation or compare two tokens. -/
+private structure Spec where
+  /-- The token type itself. -/
+  ty : Type
+  /-- Mint a token no other caller holds. -/
+  fresh : IO ty
+  /-- Whether two tokens name the same harness clock. -/
+  eq : ty → ty → Bool
+
+private def specImpl : Spec where
+  ty := Nat
+  fresh := wheelClockNextId.modifyGet fun n => (n, n + 1)
+  eq := (· == ·)
+
+private opaque spec : Spec := specImpl
+
+end WheelClockId
+
+/-- **A harness clock's identity as a carrier loop sees it.** A token rather than a number: its representation
+and its comparison are private, so a caller can hold one and hand it back to this module but cannot read it,
+forge one, compare two, or reuse another clock's. `WheelClockId.fresh` is the only way to obtain one, and every
+call returns a token no other clock holds. -/
+def WheelClockId : Type := (WheelClockId.spec).ty
+
+/-- A fresh harness-clock identity, distinct from every token handed out before it. The token is opaque: its
+representation stays in this module, so a caller cannot pair an identity already in use with a state of its
+own. -/
+def WheelClockId.fresh : IO WheelClockId := (WheelClockId.spec).fresh
+
+/-- Whether two tokens name the same harness clock. Private: this is how a loop recognises the clock already
+driving it, not an operation callers may use, so no `BEq` instance is public. -/
+private def WheelClockId.eq (a b : WheelClockId) : Bool := (WheelClockId.spec).eq a b
+
+/-- Which clock one carrier loop's wheel reads. `none` is the live clock (`IO.monoNanosNow`), which is what a
+loop no harness clock has armed reads and what keeps the production path unchanged. `some (clockId, now)` is a
+harness clock's domain: `clockId` is that clock's opaque identity token, so a repeat arm from the same clock is
+accepted and an arm from a different one is refused, and `now` is its virtual reading, which the wheel's due
+test and poll timeout use instead of the live one. -/
+private structure WheelDomain where
+  /-- The harness clock driving this loop, if any: its identity token and its reading. -/
+  harness : Option (WheelClockId × IO Nat) := none
+
+/-- **One carrier's loop, both halves.** The native half is a shim context created by `npUvCtxNew`; the Lean
+half is every piece of loop-scoped state that context's events need — the connection and operation table, the
+stalled-read slots, the pending timers and the wheel that orders them, the signal waiter, and the token counter
+a connection submitted on this loop is identified by. A loop belongs to one carrier thread: startup creates it
+for that carrier, the carrier records itself with `bindOwner`, and then only that thread drives it (`driveOnce`),
+schedules its timers, and tears it down (`shutdownAndFree`). Nothing here is shared with another carrier's loop,
+and the default context's legacy state is untouched while the single-loop entry still uses it. -/
+structure CarrierLoop where
+  private mk ::
+  /-- The shim context this loop drives (`0` is the default context). -/
+  private handle : UInt64
+  /-- The OS thread id of the carrier that created the loop, and so the only thread that may drive it. -/
+  private owner : Std.Mutex (Option Nat)
+  /-- The connection table this loop's events land in. A fresh loop starts with an empty one, so a signal
+  completion has a dispatch route before any listener or client operation asks for a table. -/
+  private tableRef : IO.Ref (Option (Std.Mutex Table))
+  /-- Stalled read slots, this loop's own. -/
+  private stallRef : Std.Mutex (Std.TreeMap UInt32 StallSlot)
+  /-- Timers carriers handed the loop, newest first, not yet taken into the wheel. -/
+  private timerPending : Std.Mutex (List WheelTimer)
+  /-- The timing wheel, ordered on the deadline. Its driver alone touches it. -/
+  private wheel : Std.Mutex (Std.TreeMap Nat (Array WheelTimer))
+  /-- The next wheel entry's identity. -/
+  private timerNextId : IO.Ref Nat
+  /-- The signal waiter registered on this loop's watcher. -/
+  private signalWaiter : Std.Mutex (Option (Nat × Task.Join Int × (Task.Item → BaseIO Unit)))
+  /-- The next connect token submitted on this loop. -/
+  private connectNext : IO.Ref UInt32
+  /-- Bounded polls the owner has run on this context. Diagnostic only: nothing reads it to make a decision. -/
+  private polls : Std.Mutex Nat
+  /-- The clock this loop's wheel reads: the live one until the first harness arm installs that clock's
+  identity token and reading, after which the loop accepts deadlines only from that clock. A loop's wheel has
+  one time base at a time, and a loop that has never been handed a harness deadline reads the live clock
+  exactly as it always did. -/
+  private wheelDomain : Std.Mutex WheelDomain
+
+/-- Build a loop record around a native context handle, owned by `owner`. -/
+private def CarrierLoop.create (handle : UInt64) (owner : Option Nat) : IO CarrierLoop := do
+  let ownerRef ← Std.Mutex.new owner
+  let table ← Std.Mutex.new ({} : Table)
+  let tableRef ← IO.mkRef (some table : Option (Std.Mutex Table))
+  let stallRef ← Std.Mutex.new (Std.TreeMap.empty : Std.TreeMap UInt32 StallSlot)
+  let timerPending ← Std.Mutex.new ([] : List WheelTimer)
+  let wheel ← Std.Mutex.new (Std.TreeMap.empty : Std.TreeMap Nat (Array WheelTimer))
+  let timerNextId ← IO.mkRef (0 : Nat)
+  let signalWaiter ← Std.Mutex.new (none : Option (Nat × Task.Join Int × (Task.Item → BaseIO Unit)))
+  let connectNext ← IO.mkRef (1 : UInt32)
+  let polls ← Std.Mutex.new (0 : Nat)
+  let wheelDomain ← Std.Mutex.new ({} : WheelDomain)
+  return ⟨handle, ownerRef, tableRef, stallRef, timerPending, wheel, timerNextId, signalWaiter, connectNext,
+    polls, wheelDomain⟩
+
+/-- **A loop with no owner yet**, for the carrier startup path: startup creates one per carrier before the
+carrier thread runs, and the carrier records itself with `bindOwner` as its first act. Nothing drives the loop
+before that call. -/
+def CarrierLoop.newUnbound : IO CarrierLoop := do
+  let handle ← npUvCtxNew
+  if handle == 0 then
+    throw (.userError "Io.CarrierLoop.newUnbound: the shim refused to create a loop context")
+  return (← CarrierLoop.create handle none)
+
+/-- Record the calling carrier as `l`'s owner. A loop has one owner; a second carrier claiming it is an error
+rather than a quiet takeover. -/
+def CarrierLoop.bindOwner (l : CarrierLoop) : IO Unit := do
+  let tid := (← IO.getTID).toNat
+  let owner ← l.owner.atomically do pure (← get)
+  match owner with
+  | none => l.owner.atomically do set (some tid)
+  | some other =>
+      unless other == tid do
+        throw (.userError
+          s!"Io.CarrierLoop.bindOwner: the loop already belongs to carrier thread {other}, not {tid}")
+
+/-- **A loop of the calling thread's own**: a fresh shim context, owned by this carrier, with empty Lean state. -/
+def CarrierLoop.new : IO CarrierLoop := do
+  let l ← CarrierLoop.newUnbound
+  l.bindOwner
+  return l
+
+/-- The native context handle this loop drives, for a caller that must name it. -/
+def CarrierLoop.nativeHandle (l : CarrierLoop) : UInt64 := l.handle
+
+/-- The carrier thread that owns this loop, when it has one. -/
+def CarrierLoop.ownerTid? (l : CarrierLoop) : IO (Option Nat) := l.owner.atomically do pure (← get)
+
+/-- The reading this loop's wheel compares deadlines against: the harness clock's virtual instant when one
+has been installed here, and the live monotone reading otherwise. -/
+private def CarrierLoop.wheelNow (l : CarrierLoop) : IO Nat := do
+  let d ← l.wheelDomain.atomically do pure (← get)
+  match d.harness with
+  | some (_, now) => now
+  | none          => IO.monoNanosNow
+
+/-- How many times this loop's owner has run one bounded poll of its context (`np_uv_ctx_run_nowait` or
+`np_uv_ctx_run_once_timeout`). Diagnostic only: no decision reads it. -/
+def CarrierLoop.pollCount (l : CarrierLoop) : IO Nat :=
+  l.polls.atomically do pure (← get)
+
+/-- Count one bounded poll the owner just ran. The increment happens after the native call returns, so the
+count names completed polls. -/
+private def CarrierLoop.notePoll (l : CarrierLoop) : IO Unit :=
+  l.polls.atomically do modify (fun n => n + 1)
+
+/-- The loops currently owned by running carriers, keyed by the OS thread id of the owner. A step that
+schedules a timer or watches a signal looks its own loop up here; a thread with no entry uses the default
+context, which is what keeps the single-loop entry's behavior unchanged. -/
+private initialize carrierLoops : Std.Mutex (List (Nat × CarrierLoop)) ←
+  Std.Mutex.new ([] : List (Nat × CarrierLoop))
+
+/-- Record `l` as the calling carrier's loop. A thread has at most one. -/
+def registerCarrierLoop (l : CarrierLoop) : IO Unit := do
+  let tid := (← IO.getTID).toNat
+  carrierLoops.atomically do
+    set ((← get).filter (fun p => p.1 != tid) ++ [(tid, l)])
+
+/-- Drop `l` from the registry by its handle, whichever thread is retiring it. Teardown does this under the
+registry's lock before it frees the context, so a wake can never name a context that has gone. -/
+private def forgetCarrierLoop (l : CarrierLoop) : IO Unit := do
+  carrierLoops.atomically do
+    set ((← get).filter (fun p => (p.2).nativeHandle != l.nativeHandle))
+
+/-- The calling thread's carrier loop, or `none` on a thread with no loop of its own. -/
+private def currentCarrierLoop? : IO (Option CarrierLoop) := do
+  let tid := (← IO.getTID).toNat
+  let loops ← carrierLoops.atomically do pure (← get)
+  return (loops.find? (fun p => p.1 == tid)).map (fun p => p.2)
+
+/-- **End a native park on every carrier's loop.** An executor push from a thread that owns no carrier loop
+notifies the executor's own park but cannot reach a carrier that is parked in its loop's bounded poll, and that
+carrier may be the one that will run the pushed item one loop-iteration earlier. The registry's lock is held
+across the wakes, and a carrier removes itself under the same lock before it frees its context, so no wake can
+name a context that has already gone. -/
+def wakeCarrierLoops : BaseIO Unit :=
+  carrierLoops.atomically do
+    for p in (← get) do
+      npUvCtxWheelWake p.2.nativeHandle
+
+/-- Refuse a drive from a thread other than the loop's owner. A shim context is driven on one thread
+(`c/netuv.c:26-34`), so a second driver would race the owner rather than widen it. -/
+private def CarrierLoop.requireOwner (l : CarrierLoop) : IO Unit := do
+  let owner ← l.owner.atomically do pure (← get)
+  match owner with
+  | none => pure ()
+  | some tid =>
+      let here := (← IO.getTID).toNat
+      unless here == tid do
+        throw (.userError s!"Io.CarrierLoop: a loop is driven only by its owning carrier thread ({tid}), not {here}")
+
+/-- Allocate the next connect token on this loop. A token names the waiter of one connect submitted on the
+loop, so two loops cannot consume each other's token space. -/
+def CarrierLoop.nextToken (l : CarrierLoop) : IO UInt32 := do
+  l.connectNext.modifyGet fun n => (n, n + 1)
+
+/-- **Watch a signal on this loop**, resolving `cell` through the loop's own waiter when the watcher fires. -/
+private def CarrierLoop.signalWatch (l : CarrierLoop) (signum : Nat) (repeating : Bool)
+    (cell : Task.Join Int) (push : Task.Item → BaseIO Unit) : IO Unit := do
+  l.signalWaiter.atomically do
+    set (some (signum, cell, push) : Option (Nat × Task.Join Int × (Task.Item → BaseIO Unit)))
+  let ok ← npUvCtxSignalWatch l.handle signum.toUInt32 (if repeating then 1 else 0)
+  unless ok == 1 do
+    l.signalWaiter.atomically do set (none : Option (Nat × Task.Join Int × (Task.Item → BaseIO Unit)))
+    throw (.userError "Io.CarrierLoop.signalWatch: the shim refused the signal watch")
+
+/-- Retire one timer of this loop by identity. Used by the scheduler that armed it. -/
+def CarrierLoop.liveCancelTimer (l : CarrierLoop) (id : Nat) : IO Unit := do
+  let takenPending ← l.timerPending.atomically do
+    let ts ← get
+    let (hit, rest) := ts.partition (·.id == id)
+    set rest
+    return hit
+  let takenWheel ← l.wheel.atomically do
+    let w ← get
+    let mut hit : Array WheelTimer := #[]
+    let mut w' : Std.TreeMap Nat (Array WheelTimer) := Std.TreeMap.empty
+    for (d, ts) in w.toList do
+      let (mine, rest) := ts.partition (·.id == id)
+      hit := hit ++ mine
+      unless rest.isEmpty do w' := w'.insert d rest
+    set w'
+    return hit
+  for t in takenPending ++ takenWheel.toList do t.onCancel
+
+/-- **Arm one live timer on this loop and return the call that retires it.** A loop a harness clock drives
+orders every deadline in its wheel against that clock's virtual reading, so a live deadline here would be
+compared against a number it was never measured on. The arm is refused loudly, before anything is queued;
+a loop with no harness clock keeps its ordinary live path. -/
+def CarrierLoop.liveScheduleCancel (l : CarrierLoop) (deadline : Nat) (cancel : Task.Cancel)
+    (fire onCancel : IO Unit) : IO (IO Unit) := do
+  let id ← l.timerNextId.modifyGet fun n => (n, n + 1)
+  l.wheelDomain.atomically do
+    let d ← get
+    match d.harness with
+    | some _ =>
+        throw (.userError
+          "Io.CarrierLoop.liveScheduleCancel: this loop's wheel is driven by a harness clock; a live deadline cannot be armed on it")
+    | none =>
+        l.timerPending.atomically do modify ({ id, deadline, cancel, fire, onCancel } :: ·)
+  npUvCtxWheelWake l.handle
+  return (l.liveCancelTimer id : IO Unit)
+
+/-- **Abort everything waiting on this loop without freeing it**: retire its timers (running each cancellation
+continuation), fail its parked operations, and mark its table stopped. The loop stays usable for cleanup, which
+is what a teardown needs before its final drain. -/
+def CarrierLoop.abortAll (l : CarrierLoop) : IO Unit := do
+  let pending ← l.timerPending.atomically do
+    let ts ← get; set ([] : List WheelTimer); return ts.reverse
+  let wheeled ← l.wheel.atomically do
+    let w ← get; set (Std.TreeMap.empty : Std.TreeMap Nat (Array WheelTimer))
+    return w.toList.flatMap (fun (_, ts) => ts.toList)
+  for t in pending ++ wheeled do
+    t.onCancel
+  match ← l.tableRef.get with
+  | none => pure ()
+  | some table =>
+      let parked ← table.atomically do
+        let t ← get
+        let ps := t.parked
+        set { t with parked := [], arrived := [], stopped := true }
+        return ps
+      for p in parked do
+        Task.Join.resolveFirst p.cell p.push
+          (.error (.userError "Io: the loop aborted an operation that was parked"))
+
+/-- **Ask this loop to stop**: retire its timers and parked operations, then raise the native stop. The owner
+frees the context afterwards, and the shim's `npUvCtxFree` closes and drains the loop. -/
+def CarrierLoop.stop (l : CarrierLoop) : IO Unit := do
+  l.abortAll
+  npUvCtxStop l.handle
+  npUvCtxWheelWake l.handle
 
 /-- **Park an operation for the loop to complete**, or refuse it because the loop has been stopped. The refusal
 is what keeps a retired listener's operation from parking until the process ends. -/
@@ -405,14 +783,21 @@ private def opIdx : Op → UInt32
 
 @[extern "np_raw_live"] opaque npRawLive : IO Bool
 
+/-- A context's raw registration: the same registry the legacy exports drive, named by its context handle. -/
+@[extern "np_ctx_raw_take"] opaque npRawCtxTake (ctx : UInt64) (conn : UInt32) (op : UInt32) :
+  IO (Option (Except IO.Error Result → IO Unit))
+
+/-- Whether a context has any raw registration outstanding. -/
+@[extern "np_ctx_raw_live"] opaque npRawCtxLive (ctx : UInt64) : IO Bool
+
 /-- **Park a raw completion** for the loop to run on completion (experiment path). -/
 def registerRaw (conn : UInt32) (op : Op) (resume : Except IO.Error Result → IO Unit) : IO Unit := do
   unless (← npRawRegister conn (opIdx op) resume) != 0 do
     throw (IO.userError s!"Io: raw registration refused for connection {conn} (registry uninitialised or index out of range)")
 
-/-- Take and run the raw completion for `conn`/`op`, if one is parked. -/
-private def rawResume (conn : UInt32) (op : Op) (res : Except IO.Error Result) : IO Unit := do
-  match ← npRawTake conn (opIdx op) with
+/-- Take and run the raw completion for `conn`/`op` of `ctx`, if one is parked. -/
+private def rawResume (ctx : UInt64) (conn : UInt32) (op : Op) (res : Except IO.Error Result) : IO Unit := do
+  match ← npRawCtxTake ctx conn (opIdx op) with
   | some resume => resume res
   | none        => pure ()
 
@@ -493,7 +878,7 @@ never arrived. So the take happens only once a consumer is bound — the parked 
 registration — and otherwise the bytes stay in the shim's own buffer, where the next submission delivers them.
 End of stream carries no bytes and is marked on the connection instead, so leaving it is the same state a
 parked read would have found. -/
-private def readDone (loop : Std.Mutex Table) (id : UInt32) (n : Int) : IO Unit := do
+private def readDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (n : Int) : IO Unit := do
   let idx := id &&& 0xFFF
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere (fun p => p.op == .read && p.conn == id)
@@ -503,18 +888,18 @@ private def readDone (loop : Std.Mutex Table) (id : UInt32) (n : Int) : IO Unit 
     let e ← libuvError "a socket read failed" n
     match taken? with
     | some p => Task.Join.resolveFirst p.cell p.push (.error e)
-    | none   => rawResume idx .read (.error e)
-    if (← npUvClose idx) == 0 then
+    | none   => rawResume ctx idx .read (.error e)
+    if (← npUvCtxClose ctx idx) == 0 then
       throw (IO.userError "Io: the shim refused to close a read-broken connection")
   else
     match taken? with
     | some p =>
-      let bytes ← npUvTake idx (UInt32.ofNat n.toNat)
+      let bytes ← npUvCtxTake ctx idx (UInt64.ofNat n.toNat)
       Task.Join.resolveFirst p.cell p.push (.ok (.read (if n == 0 then none else some bytes)))
     | none =>
-      match ← npRawTake idx (opIdx .read) with
+      match ← npRawCtxTake ctx idx (opIdx .read) with
       | some resume =>
-        let bytes ← npUvTake idx (UInt32.ofNat n.toNat)
+        let bytes ← npUvCtxTake ctx idx (UInt64.ofNat n.toNat)
         resume (.ok (.read (if n == 0 then none else some bytes)))
       | none =>
         pure ()
@@ -522,8 +907,8 @@ private def readDone (loop : Std.Mutex Table) (id : UInt32) (n : Int) : IO Unit 
 /-- **A name resolution completed.** The records are exactly `count * 17` bytes; a shorter or longer payload is a
 contract defect, reported to the parked caller instead of parsed partially. The slot is released by the shim's
 `np_uv_resolved`, which the dispatch thread calls here. -/
-private def resolveDone (loop : Std.Mutex Table) (token count : UInt32) : IO Unit := do
-  let bytes ← npUvResolved token
+private def resolveDone (ctx : UInt64) (loop : Std.Mutex Table) (token count : UInt32) : IO Unit := do
+  let bytes ← npUvCtxResolved ctx token
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere (fun p => p.op == .resolve && p.conn == token)
     set t'
@@ -599,7 +984,8 @@ private def closeDone (loop : Std.Mutex Table) (id : UInt32) : IO Unit := do
 
 /-- **A write or a shutdown completed.** A failed write closes the connection for the same reason a failed read
 does; a failed shutdown does not, because the shim closes the handle on a shutdown's completion either way. -/
-private def opDone (loop : Std.Mutex Table) (id : UInt32) (status : Int) (op : Op) : IO Unit := do
+private def opDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (status : Int) (op : Op) :
+    IO Unit := do
   let idx := id &&& 0xFFF
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere (fun p => p.op == op && p.conn == id)
@@ -608,21 +994,24 @@ private def opDone (loop : Std.Mutex Table) (id : UInt32) (status : Int) (op : O
   if status == 0 then
     match taken? with
     | some p => Task.Join.resolveFirst p.cell p.push (.ok .done)
-    | none   => rawResume idx op (.ok .done)
+    | none   => rawResume ctx idx op (.ok .done)
   else
     let e ← libuvError
       (if op == .write then "a socket write failed" else "shutting a socket's write side down failed") status
     match taken? with
     | some p => Task.Join.resolveFirst p.cell p.push (.error e)
-    | none   => rawResume idx op (.error e)
+    | none   => rawResume ctx idx op (.error e)
     if op == .write then
-      unless (← npUvClose idx) == 1 do
+      unless (← npUvCtxClose ctx idx) == 1 do
         throw (IO.userError "Io: the shim refused to close a write-broken connection")
 
-/-- A watched signal fired: resolve the registered waiter with the signum, one watch at a time. The waiter's
-route was stored when it was registered, so the resumed step takes it exactly as a socket completion's would. -/
-private def signalFired (signum : Int) : IO Unit := do
-  let w ← signalWaiterRef.atomically do
+/-- A watched signal fired: resolve the waiter registered on `waiter` with the signum, one watch at a time. The
+waiter's route was stored when it was registered, so the resumed step takes it exactly as a socket completion's
+would. The cell is a parameter because each loop keeps its own; the default context's is `signalWaiterRef`. -/
+private def signalFiredOf
+    (waiter : Std.Mutex (Option (Nat × Task.Join Int × (Task.Item → BaseIO Unit))))
+    (signum : Int) : IO Unit := do
+  let w ← waiter.atomically do
     let cur ← get
     set (none : Option (Nat × Task.Join Int × (Task.Item → BaseIO Unit)))
     return cur
@@ -630,11 +1019,10 @@ private def signalFired (signum : Int) : IO Unit := do
   | some (_, cell, push) => Task.Join.resolveFirst cell push signum
   | none => pure ()
 
-/-- **Watch a signal**: submit a one-shot or repeating watch to the loop and register the cell the shim's
-`EV_SIGNAL` resolves with the signum when it fires. The watch is a submission the loop applies on its own
-thread, like every other operation on it; the signal itself ends the loop's park, so no separate wake is needed. -/
-def signalWatch (signum : Nat) (repeating : Bool) (cell : Task.Join Int) (push : Task.Item → BaseIO Unit) :
-    IO Unit := do
+/-- **Watch a signal on the calling carrier's loop**, or on the default context from a thread that owns no
+loop. -/
+private def signalWatchDefault (signum : Nat) (repeating : Bool) (cell : Task.Join Int)
+    (push : Task.Item → BaseIO Unit) : IO Unit := do
   signalWaiterRef.atomically do
     set (some (signum, cell, push) : Option (Nat × Task.Join Int × (Task.Item → BaseIO Unit)))
   let ok ← npUvSignalWatch signum.toUInt32 (if repeating then 1 else 0)
@@ -642,10 +1030,24 @@ def signalWatch (signum : Nat) (repeating : Bool) (cell : Task.Join Int) (push :
     signalWaiterRef.atomically do set (none : Option (Nat × Task.Join Int × (Task.Item → BaseIO Unit)))
     throw (IO.userError "Io.signalWatch: the shim refused the signal watch")
 
+/-- **Watch a signal**: submit a one-shot or repeating watch to the loop and register the cell the shim's
+`EV_SIGNAL` resolves with the signum when it fires. The watch is a submission the loop applies on its own
+thread, like every other operation on it; the signal itself ends the loop's park, so no separate wake is needed.
+The watch goes to the loop of the carrier the step runs on, so its completion is delivered by that loop's own
+driver. -/
+def signalWatch (signum : Nat) (repeating : Bool) (cell : Task.Join Int) (push : Task.Item → BaseIO Unit) :
+    IO Unit := do
+  match ← currentCarrierLoop? with
+  | some l => l.signalWatch signum repeating cell push
+  | none   => signalWatchDefault signum repeating cell push
+
 /-- **Deliver one batch of shim events**, in the order the shim recorded them. An unrecognised kind, or an
 overflowed queue, is a defect in this file's contract with `c/netuv.c` rather than a connection's behaviour, so
-it throws and the loop thread dies loudly instead of continuing with a queue it cannot read. -/
-private def dispatch (loop : Std.Mutex Table) (evs : Array UInt32) : IO Unit := do
+it throws and the loop thread dies loudly instead of continuing with a queue it cannot read. `ctx` names the
+context the events came from, and `signal` the waiter its watcher registered. -/
+private def dispatch (ctx : UInt64) (loop : Std.Mutex Table)
+    (signal : Std.Mutex (Option (Nat × Task.Join Int × (Task.Item → BaseIO Unit))))
+    (evs : Array UInt32) : IO Unit := do
   let mut i := 0
   while i + 2 < evs.size do
     let kind := evs[i]!
@@ -654,16 +1056,16 @@ private def dispatch (loop : Std.Mutex Table) (evs : Array UInt32) : IO Unit := 
     i := i + 3
     match kind.toNat with
     | 1 => arrive loop conn                                             -- accepted
-    | 2 => readDone loop conn (signed arg)                              -- read completed
-    | 3 => opDone loop conn (signed arg) .write                         -- write completed
-    | 4 => opDone loop conn (signed arg) .shutdown                      -- shutdown completed
+    | 2 => readDone ctx loop conn (signed arg)                          -- read completed
+    | 3 => opDone ctx loop conn (signed arg) .write                     -- write completed
+    | 4 => opDone ctx loop conn (signed arg) .shutdown                  -- shutdown completed
     | 5 => throw (IO.userError "Io: the shim's event queue overflowed; the loop was not being drained")
     | 6 => noSlot loop                                                  -- no free connection slot
-    | 7 => signalFired (signed conn)                                    -- a watched signal fired (signum in conn)
+    | 7 => signalFiredOf signal (signed conn)                           -- a watched signal fired (signum in conn)
     | 8 => connectDone loop conn arg                                    -- outbound connect succeeded
     | 9 => connectFailed loop conn arg                                  -- outbound connect failed
     | 10 => closeDone loop conn                                        -- native close acknowledged
-    | 11 => resolveDone loop conn arg                                   -- a name resolution completed
+    | 11 => resolveDone ctx loop conn arg                               -- a name resolution completed
     | 12 => resolveFailed loop conn arg                                 -- a name resolution failed
     | k => throw (IO.userError s!"Io: unknown libuv event kind {k}")
 
@@ -681,13 +1083,6 @@ private partial def popDue (wheel : Std.TreeMap Nat (Array WheelTimer)) (now : N
 /-- **Is a listener bound?** Whether the loop has accepted connections whose final bytes it owes — the exit
 flush's condition. -/
 def hasListener : IO Bool := return (← loopRef.get).isSome
-
-/-- **A stalled read's slot**: the connection's outstanding read and the instant it must be answered by. The
-request path writes one entry and the completion erases it; nothing is scheduled, so there is no timer
-registration on the hot path at all. The driver sweeps expired slots on its own poll timeout (see
-`driveOnce`), which is where the stall bound is enforced. -/
-private structure StallSlot where
-  deadline : Nat
 
 private initialize stallRef : Std.Mutex (Std.TreeMap UInt32 StallSlot) ←
   Std.Mutex.new Std.TreeMap.empty
@@ -720,7 +1115,7 @@ private def sweepDue : IO Bool := do
     set (due.foldl (fun m (c, _) => m.erase c) m)
     pure due
   for (c, _) in due do
-    rawResume c .read (.ok .timedOut)
+    rawResume 0 c .read (.ok .timedOut)
   pure (!due.isEmpty)
 
 /-- **One pump of the I/O loop**, the loop's only driver. Drain the timers carriers scheduled into the wheel,
@@ -760,7 +1155,7 @@ def driveOnce (ownedWorkOnly : Bool) : IO Bool := do
   if !due.isEmpty then
     let active ← npUvRunNowait
     match ← loopRef.get with
-    | some table => dispatch table (← npUvEvents)
+    | some table => dispatch 0 table signalWaiterRef (← npUvEvents)
     | none => pure ()
     return active != 2
   let wheelDue ← wheelRef.atomically do return (← get).minKey?
@@ -803,9 +1198,118 @@ def driveOnce (ownedWorkOnly : Bool) : IO Bool := do
     | none => if nothing then 0 else (min capMs 1000).toUInt32
   let active ← npUvRunOnceTimeout timeoutMs
   match ← loopRef.get with
-  | some table => dispatch table (← npUvEvents)
+  | some table => dispatch 0 table signalWaiterRef (← npUvEvents)
   | none => pure ()
   return active != 2
+
+/-- Close the expired stalled-read slots of `l`, resuming each on this loop's own raw registry. `now` is the
+reading the driver already took — the loop's own when a harness clock drives it — so the whole owner step
+reads one clock, and a harness run never falls back to the live one here. -/
+private def CarrierLoop.sweepDue (l : CarrierLoop) (now : Nat) : IO Bool := do
+  let due ← l.stallRef.atomically do
+    let m ← get
+    let due := m.toList.filter (fun (_, s) => s.deadline ≤ now)
+    set (due.foldl (fun m (c, _) => m.erase c) m)
+    pure due
+  for (c, _) in due do
+    rawResume l.handle c .read (.ok .timedOut)
+  pure (!due.isEmpty)
+
+/-- **One pump of this carrier's loop.** Drain the timers its carriers handed it, fire every one that has come
+due, sweep the stall slots, run one iteration of its native context parked at most on the earliest remaining
+deadline, and dispatch what it records into its own table. Only the owning carrier calls this; the shim states
+that a context is driven on one thread (`c/netuv.c:26-34`).
+
+`ownedWorkOnly` is the carrier's shape: with no parked operation the loop has nothing to serve, so the call
+returns instead of parking. `false` is the pump shape, which keeps serving while a listener is bound. Returns
+`true` when it drove the loop and `false` when there is nothing to drive, so the carrier can fall back to its
+executor's own park. -/
+def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := do
+  l.requireOwner
+  -- The reading the wheel's due test uses, and the base of the poll timeout below. A live loop reads the
+  -- monotone clock as before; a loop a harness clock has armed reads that clock's virtual instant, so an
+  -- advance moves every harness deadline on this loop without any wall time passing.
+  let now ← l.wheelNow
+  if ← l.sweepDue now then return true
+  let fresh ← l.timerPending.atomically do
+    let ps ← get
+    set ([] : List WheelTimer)
+    return ps.reverse
+  l.wheel.atomically do
+    modify (fun w => fresh.foldl (fun acc t =>
+      match acc.get? t.deadline with
+      | some ts => acc.insert t.deadline (ts.push t)
+      | none    => acc.insert t.deadline #[t]) w)
+  let due ← l.wheel.atomically do
+    let w ← get
+    let (w', due) := popDue w now #[]
+    set w'
+    return due
+  for t in due do
+    if ← Task.Cancel.isSet t.cancel then t.onCancel else t.fire
+  if !due.isEmpty then
+    let active ← npUvCtxRunNowait l.handle
+    l.notePoll
+    match ← l.tableRef.get with
+    | some table => dispatch l.handle table l.signalWaiter (← npUvCtxEvents l.handle)
+    | none => pure ()
+    return active != 2
+  let wheelDue ← l.wheel.atomically do return (← get).minKey?
+  let stallDue ← l.stallRef.atomically do
+    let m ← get
+    pure (m.toList.foldl (fun acc (_, s) => match acc with
+      | none => some s.deadline
+      | some d => some (if s.deadline < d then s.deadline else d)) none)
+  let nextDue := match wheelDue, stallDue with
+    | none, x => x
+    | x, none => x
+    | some a, some b => some (if a ≤ b then a else b)
+  let signalArmed ← l.signalWaiter.atomically do pure (← get).isSome
+  let table? ← l.tableRef.get
+  let nothingOne ← if ownedWorkOnly then
+      match table? with
+      | none => pure true
+      | some table => table.atomically do pure ((← get).parked.isEmpty && !signalArmed)
+    else
+      pure (table?.isNone && !signalArmed)
+  let rawLive ← npRawCtxLive l.handle
+  let resolveLive ← npUvCtxResolveLive l.handle
+  let nothing := nothingOne && !rawLive && resolveLive == 0
+  if nothing && nextDue.isNone then
+    return false
+  let capMs : Nat := if ownedWorkOnly then 100 else 60000
+  let timeoutMs : UInt32 := match nextDue with
+    | some d => if d > now then (min capMs (max 1 ((d - now) / 1000000))).toUInt32 else 1
+    | none => if nothing then 0 else (min capMs 1000).toUInt32
+  let active ← npUvCtxRunOnceTimeout l.handle timeoutMs
+  l.notePoll
+  match ← l.tableRef.get with
+  | some table => dispatch l.handle table l.signalWaiter (← npUvCtxEvents l.handle)
+  | none => pure ()
+  return active != 2
+
+/-- **Bring the loop's native context up before any work can use it.** A fresh shim context has no uv loop until
+something drives it, and a signal watch submitted before then is refused. The owner runs one non-blocking
+iteration here — before the carrier takes any queued task — counts it as a completed poll, and dispatches
+whatever it recorded into the loop's own table. -/
+def CarrierLoop.bootstrap (l : CarrierLoop) : IO Unit := do
+  l.requireOwner
+  let _ ← npUvCtxRunNowait l.handle
+  l.notePoll
+  match ← l.tableRef.get with
+  | some table => dispatch l.handle table l.signalWaiter (← npUvCtxEvents l.handle)
+  | none => pure ()
+
+/-- **Stop and release this carrier's loop.** Abort what is parked, ask the context to stop, then free it: the
+shim's `npUvCtxFree` closes and drains the loop and refuses (0) when a close still owns it, so this never drives
+an unbounded drain on the carrier's way out. A refusal is raised rather than dropped: the context still holds
+native state, and the carrier that owned it is exiting. -/
+def CarrierLoop.shutdownAndFree (l : CarrierLoop) : IO Unit := do
+  l.stop
+  l.tableRef.set none
+  forgetCarrierLoop l
+  unless (← npUvCtxFree l.handle) == 1 do
+    throw (.userError "Io.CarrierLoop.shutdownAndFree: the shim refused to release the loop context")
 
 /-- The pump thread's loop: drive until the loop is stopped or there is nothing left to drive, or until a
 single-carrier driver takes it over (`pumpQuitRef`). -/
@@ -861,7 +1365,7 @@ def ensurePump : IO Unit := do
 continuation runs; if the driver has already taken it as due, the caller has set the token, so the driver runs
 the cancellation continuation there instead. Callers that set the token before this call (a scope cancel does)
 therefore get exactly one of fire and onCancel. -/
-def liveCancelTimer (id : Nat) : IO Unit := do
+private def liveCancelTimerDefault (id : Nat) : IO Unit := do
   let takenPending ← timerPending.atomically do
     let ts ← get
     let (hit, rest) := ts.partition (·.id == id)
@@ -879,15 +1383,89 @@ def liveCancelTimer (id : Nat) : IO Unit := do
     return hit
   for t in takenPending ++ takenWheel.toList do t.onCancel
 
-def liveScheduleCancel (deadline : Nat) (cancel : Task.Cancel) (fire onCancel : IO Unit) : IO (IO Unit) := do
+private def liveScheduleCancelDefault (deadline : Nat) (cancel : Task.Cancel) (fire onCancel : IO Unit) :
+    IO (IO Unit) := do
   let id ← timerNextId.modifyGet fun n => (n, n + 1)
   timerPending.atomically (modify ({ id, deadline, cancel, fire, onCancel } :: ·))
   unless ← flagGet driverActiveRef do ensurePump
   npUvWheelWake
-  return (liveCancelTimer id : IO Unit)
+  return (liveCancelTimerDefault id : IO Unit)
 
+/-- **Retire one timer by identity** on the calling carrier's loop, or on the default context's wheel from a
+thread that owns no loop. -/
+def liveCancelTimer (id : Nat) : IO Unit := do
+  match ← currentCarrierLoop? with
+  | some l => l.liveCancelTimer id
+  | none   => liveCancelTimerDefault id
+
+/-- Arm a timer on the calling carrier's loop, returning its retirement call. -/
+def liveScheduleCancel (deadline : Nat) (cancel : Task.Cancel) (fire onCancel : IO Unit) : IO (IO Unit) := do
+  match ← currentCarrierLoop? with
+  | some l => l.liveScheduleCancel deadline cancel fire onCancel
+  | none   => liveScheduleCancelDefault deadline cancel fire onCancel
+
+/-- Arm a timer on the calling carrier's loop, or on the default context's wheel from a thread that owns no
+loop. The owning carrier's idle step drains and fires it. -/
 def liveSchedule (deadline : Nat) (cancel : Task.Cancel) (fire : IO Unit) : IO Unit := do
   let _ ← liveScheduleCancel deadline cancel fire (pure ())
+
+/-- Whether the calling thread owns a carrier loop, so a caller can choose its route before it arms. -/
+def ownsCarrierLoop : IO Bool := return (← currentCarrierLoop?).isSome
+
+/-- **Put this loop's wheel on `clockId`'s time base**, recording `now` as its reading the first time. The
+decision is one locked step with the live arm's check (`CarrierLoop.liveScheduleCancel`), so either the install
+sees a live timer already queued and refuses, or the live arm sees the installed clock and refuses — never
+both. A repeat from the same clock leaves the reading already recorded in place; a different clock is refused.
+The loop's own `timerPending` and `wheel` are read under that same lock, so a live deadline cannot slip in
+between the check and the record. -/
+private def CarrierLoop.checkHarnessDomain (l : CarrierLoop) (clockId : WheelClockId) (now : IO Nat) : IO Unit :=
+  l.wheelDomain.atomically do
+    let d ← get
+    match d.harness with
+    | some (installed, _) =>
+        unless WheelClockId.eq installed clockId do
+          throw (.userError
+            "Io.armOnOwnCarrierLoop?: this carrier loop is driven by another harness clock; a deadline from a different clock cannot be armed on it")
+    | none =>
+        let pending ← l.timerPending.atomically do pure (← get).length
+        let wheeled ← l.wheel.atomically do pure (← get).toList.length
+        unless pending == 0 && wheeled == 0 do
+          throw (.userError
+            s!"Io.armOnOwnCarrierLoop?: this carrier loop still has {pending + wheeled} live timer(s); installing a harness clock over them would compare them against the wrong reading")
+        set { d with harness := some (clockId, now) }
+
+/-- **Install this loop's harness clock and arm one deadline on it.** The domain is accepted first, which is
+where a live deadline or another harness clock is refused, so a rejected arm neither records a marker nor
+queues a timer. `recordMarker` records the instant the advancing driver must move to, and runs before the
+deadline is queued so the wheel's due test and the advance see the same arm; the deadline then joins
+`timerPending` under its own lock. Returns the marker identity and the retirement call. -/
+private def CarrierLoop.armHarness (l : CarrierLoop) (clockId : WheelClockId) (now : IO Nat) (instant : Nat)
+    (cancel : Task.Cancel) (fire onCancel : IO Unit) (recordMarker : IO Nat) : IO (Nat × IO Unit) := do
+  let id ← l.timerNextId.modifyGet fun n => (n, n + 1)
+  l.checkHarnessDomain clockId now
+  let marker ← recordMarker
+  l.timerPending.atomically do
+    modify ({ id := id, deadline := instant, cancel := cancel, fire := fire, onCancel := onCancel } :: ·)
+  npUvCtxWheelWake l.handle
+  return (marker, l.liveCancelTimer id)
+
+/-- **Arm a timer on the calling thread's own carrier loop under `clockId`'s domain.** The loop's time base
+is installed (or confirmed from a repeat arm) before the deadline is queued, so the timer's deadline and the
+wheel's due test share one reading; the arm then takes the loop's ordinary path — queued in its
+`timerPending`, woken through its own native context, drained by its owner into its own wheel. A loop driven
+by a different harness clock, or one still carrying a live deadline, is refused loudly. `recordMarker` runs
+once the domain is accepted and before the deadline is queued, so the harness's advance list and the loop's
+timer stay in step. `none` when the calling thread owns no loop, which is the default-context and
+`runVirtual` shape; the caller keeps its own route there.
+
+This is the seam a harness clock arms through: the owner fires an expiry inside `CarrierLoop.driveOnce`. If a
+timer is retired before expiry, `onCancel` runs on the thread invoking retirement, not necessarily the owner.
+An advance of the clock only has to move the instant and end the owner's native park. -/
+def armOnOwnCarrierLoop? (clockId : WheelClockId) (now : IO Nat) (instant : Nat) (cancel : Task.Cancel)
+    (fire onCancel : IO Unit) (recordMarker : IO Nat) : IO (Option (Nat × IO Unit)) := do
+  match ← currentCarrierLoop? with
+  | none => return none
+  | some l => return some (← l.armHarness clockId now instant cancel fire onCancel recordMarker)
 
 /-- **Abort everything waiting, without stopping the loop**: fail parked operations, retire queued and
 wheeled timers (running each cancellation continuation), and mark the table stopped so accepts fail.
