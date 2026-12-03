@@ -690,6 +690,41 @@ library build; a build alone is compilation evidence, not runtime evidence.
           ]
         }
       ]
+    },
+    {
+      "revision": 17,
+      "source": "#proposal",
+      "reason": "Server and TODO describe the pump-thread serving mechanism the per-loop change replaces.",
+      "changes": [
+        {
+          "item": "D11",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Clock.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "tests/executor-contract.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Clock.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Exe/Server.lean",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "tests/executor-contract.md",
+            "docs/TODO.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1151,9 +1186,11 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Runtime/Basic.lean",
         "LeanIn/Runtime/Clock.lean",
         "LeanIn/Runtime/Leaf.lean",
+        "LeanIn/Exe/Server.lean",
         "tests/per-carrier-loop-contract.md",
         "tests/per-carrier-loop-contract.sh",
-        "tests/executor-contract.md"
+        "tests/executor-contract.md",
+        "docs/TODO.md"
       ],
       "overlap": "serialize",
       "order": 7,
