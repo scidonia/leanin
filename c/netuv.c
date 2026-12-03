@@ -40,11 +40,15 @@
  * Submissions are applied in arrival order, which is what keeps the bytes of two writes on one connection in the
  * order the caller made them.
  *
- * One read per submission. `on_read` stops reading as soon as it has something to report, so bytes are only ever
- * read where Lean asked for them, and the read callback hands back exactly one read's worth. The read path
- * copies nothing: `alloc_cb` hands libuv the tail of the connection's own buffer, so the kernel reads straight
- * into it and `on_read` only advances a length. `np_uv_take` is called from the loop thread alone, so the bytes
- * a completion names are still that connection's bytes when they are copied into Lean.
+ * Read completions, and the read-ahead that keeps them cheap. The handle stays armed while `reading` is set, so
+ * bytes that arrive with no submission pending are buffered below `MAX_BUF` (`alloc_cb` offers `READ_CHUNK` for
+ * them). With a submission pending, `alloc_cb` offers at most the requested size, capped at `MAX_READ`, and
+ * `deliver_read` reports at most that size even when more has been buffered: one completion never returns more
+ * than Lean asked for, and the rest waits for the next submission. Reaching `MAX_BUF` stops the read as
+ * backpressure, and a later `np_uv_take` that frees capacity re-arms it. The read path copies nothing on
+ * arrival: `alloc_cb` hands libuv the tail of the connection's own buffer, so the kernel reads straight into it
+ * and `on_read` only advances a length. `np_uv_take` is called from the loop thread alone, so the bytes a
+ * completion names are still that connection's bytes when they are copied into Lean.
  *
  * Slot reuse, and the order that makes it safe. A connection's index is its slot in `g_conns`, and a slot is
  * marked free only in `on_close`, after its handle is closed. libuv delivers a pending read callback (with
@@ -437,10 +441,20 @@ static void alloc_cb(uv_handle_t *h, size_t suggested, uv_buf_t *out) {
   conn_t *c = (conn_t *)h->data;
   size_t want = c->want ? c->want : READ_CHUNK;
   if (want > MAX_READ) want = MAX_READ;
-  if (c->cap < want) {
-    char *p = realloc(c->buf, want);
-    if (p == NULL) { out->base = NULL; out->len = 0; return; }
-    c->buf = p; c->cap = want;
+  /* Leave room for this submission's `want` bytes after what is already buffered, never past the MAX_BUF stop.
+     Comparing the requested size with the capacity alone ignores `c->len`: once the buffer's tail has been filled
+     exactly, the comparison can still pass while the tail is empty, so libuv receives a zero-length slice and a
+     read below MAX_BUF fails with ENOBUFS. Grow to the needed total when the tail is exhausted, or when an
+     explicit request needs more room than the buffer has; a keep-armed read-ahead with a positive tail keeps
+     using that tail, so a stream of partial reads does not realloc on every callback. */
+  if (c->len < MAX_BUF) {
+    size_t need = c->len + want;
+    if (need > MAX_BUF) need = MAX_BUF;
+    if (c->cap == c->len || (c->want != 0 && c->cap < need)) {
+      char *p = realloc(c->buf, need);
+      if (p == NULL) { out->base = NULL; out->len = 0; return; }
+      c->buf = p; c->cap = need;
+    }
   }
   out->base = c->buf + c->len;
   out->len = (c->cap - c->len < want) ? (c->cap - c->len) : want;
