@@ -361,15 +361,16 @@ lock, and a handle's spawn allocates a token off the carrier, so the allocator n
 in one `Std.Mutex` critical section — a correction of D8's rule, not a new primitive. *This is D18's design,
 and it is built: `LeanIn/Runtime/Basic.lean`, and SC17-O1 drives it at the public executable.*
 
-**The counters are read through the model projection, so a counter cannot disagree with the model.** `Metrics`
-is `ready : Nat`, `parked : Nat` and `carriers : Option (List CarrierCounters)`, where `CarrierCounters` is
-`fired` and `busyNanos` per carrier. `ready` is `Pool.inFlight`, which `State.Aligned` proves equals
-`Scheduler.work`, and `parked` is `Scheduler.parked`; `Executor.observe` reports the model projection's own two
-fields — `work` and `parked` out of `Scheduler.toModel` — in one critical section that mutates nothing, enqueues
-nothing and notifies nobody, so a read cannot perturb what it measures and cannot disagree with the model that
-the scheduler's half of the refinement is stated over. `carriers` is `some` only for an executor built metered
-(`Executor.newMetered`), and metering is opt-in so the default item path pays one `Bool` test and neither a
-lock nor a clock read. Busy time is a duration in nanoseconds of whichever clock the driver was given, so
+**The counters are the composition's own held and parked numbers, so a counter cannot disagree with the model.**
+`Metrics` is `ready : Nat`, `parked : Nat` and `carriers : Option (List CarrierCounters)`, where
+`CarrierCounters` is `fired` and `busyNanos` per carrier. `ready` is `Snapshot.held`, the same sum
+`Model.Multi.held` names — every worker's pool, every worker's owner-only pinned lane, and the shared inject —
+and `parked` is the shared cell's parked-waiter count. `Executor.observe` reads both off one
+`Executor.snapshot`, taking each cell's own lock, and mutates nothing, enqueues nothing and notifies nobody, so
+a read cannot perturb what it measures and cannot disagree with the composition about what it holds. `carriers`
+is `some` only for an executor built metered (`Executor.newMetered`), and metering is opt-in so the default item
+path pays one `Bool` test and neither a lock nor a clock read. Busy time is a duration in nanoseconds of
+whichever clock the driver was given, so
 under a harness clock it is zero by construction (virtual time does not advance while work runs); it is
 printed and never asserted, the `runUs` precedent. *This is D18's design, and it is built:
 `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/Basic.lean`, and SC17-O1 reads `readyBefore`/`parkedBefore`/

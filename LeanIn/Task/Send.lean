@@ -27,7 +27,8 @@ rather than implied.
 the two ends that use it, because Lean's `private` is module-scoped: the only place a `Sendable Item` can be
 minted is the module that declares the constructor. `LeanIn.Sched.Executor` therefore holds the raw
 transactions — a queue push over plain `α` — and the boundary operations that *require* the marker are
-declared here, taking a `Sendable`. The runtime never calls a raw push.
+declared here, taking a `Sendable`. Group connection bodies and completion steps use
+`Executor.pushPinnedRaw` with the `.val` of a freshly minted `Sendable Item`.
 
 There is deliberately no instance for a cell, a closure or a `Task.Async`: the values the library is willing
 to hand to another carrier are its own, and the compiler is what refuses the rest.

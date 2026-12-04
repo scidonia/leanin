@@ -12,8 +12,11 @@ public section
 # The I/O path on our own libuv loop
 
 This is the server-side socket layer: a listener and Conn use our own libuv loop. In the default context, raw socket
-completions resume inline on the loop thread. Carrier-bound Conn bodies capture shared delivery in their first step,
-so raw socket completions enqueue their continuation through the runtime's inject. This replaces the leaf seam on
+completions resume inline on the loop thread. Carrier-bound Conn bodies on the ordinary exclusive route capture
+shared delivery in their first step, so raw socket completions enqueue their continuation through the runtime's
+inject; a connection a group listener accepted has the accepting worker's pinned enqueue installed as its
+route, so its raw and awaited completions are enqueued for that carrier and resume there, whichever thread
+delivered them. This replaces the leaf seam on
 this path — `Runtime.Leaf.awaitAsyncE` and the `Std.Async` leaf behind it — so completions here come from our own
 loop, not the promise bridge.
 
@@ -31,11 +34,16 @@ callers outside a carrier loop.
 default loop would stall the executor it belongs to. The thread is `IO.asTask … .dedicated`, and it runs
 `npUvRunOnce` until the shim reports the loop drained. A carrier's own loop uses bounded polls in its idle step
 instead, so it never blocks the executor it belongs to.
-Carrier-owned loop completions are delivered as shared executor work: resolving a cell calls the registering step's
-`ctx.resumeShared`, and a carrier-bound connection body captures its shared route through `Conn.serveBody` in its
-first step, so asynchronous socket completions enqueue the body's continuation instead of running it on the loop's
-callback thread. In the default context, `Conn` has no shared route and a raw completion runs inline on the loop
-thread.
+Carrier-owned loop completions are delivered as shared executor work on the ordinary route: resolving a cell calls
+the registering step's `ctx.resumeShared`, and a carrier-bound connection body captures its shared route through
+`Conn.serveBody` in its first step, so asynchronous socket completions enqueue the body's continuation instead of
+running it on the loop's callback thread. A group listener's connection is the scoped exception: its route is
+the accepting worker's pinned enqueue, installed before the body starts, so both a raw completion and an awaited
+one — including a timeout that fires on another thread — are enqueued for that carrier and the owning loop is
+woken to take them. That installation belongs to the group wrapper (`Runtime.serveGroupCarriers`), not to the
+listener: `Io.accept`, `Io.acceptRaw` and `Io.tryAccept` do not perform it, so calling them directly on a group
+listener does not give a connection's body the owner placement described here. In the default context, `Conn`
+has no shared route and a raw completion runs inline on the loop thread.
 
 **Where the executor comes from, and why it is not a parameter.** A step's `Ctx` carries `resumeShared`, and
 `Runtime.Ctx.at` builds it as `sharedPush e` — the same function for every worker of a given executor. So the
@@ -365,6 +373,14 @@ inductive ListenerRoute where
   | handoff
   deriving DecidableEq, Repr
 
+/-- Whether this route pins an accepted connection's raw completions to the accepting loop's own thread. The
+explicit group routes do — their loop owner is the connection's carrier — while an ordinary bind keeps the
+shared delivery so a handler can be placed on another carrier. -/
+private def ListenerRoute.pinsOwner : ListenerRoute → Bool
+  | .exclusive => false
+  | .reuseport => true
+  | .handoff   => true
+
 /-- A listener bound by the shim in this file: the address libuv bound it to, and the loop its connections
 belong to. Private: the public `Listener` below is the only type a caller sees. -/
 private structure ListenerImpl where
@@ -398,15 +414,21 @@ private structure ConnImpl where
   /-- The native shim context that owns the connection's slot. Every socket submission names it, so an
   operation submitted from a handler on another worker still reaches the loop that accepted the connection. -/
   ctx : UInt64
-  /-- The shared executor route an asynchronous completion resumes its suspended body through. `Conn.serveBody`
-  records it from the body's first step, so a completion the loop delivers is enqueued for a carrier instead of
-  running the body's continuation on the loop thread. `none` keeps the inline delivery for a connection served
-  outside that wrapper, and for every connection on the default context. -/
+  /-- The route an asynchronous completion resumes its suspended body through. `Conn.serveBody` records the
+  shared route from the body's first step on the ordinary exclusive path, so a completion the loop delivers is
+  enqueued for a carrier instead of running the body's continuation on the loop thread. A group listener's
+  connection has the accepting worker's pinned enqueue installed here before its body starts, and `none` keeps
+  the inline delivery for a connection served outside that wrapper and for every default-context connection. -/
   route : Std.Mutex (Option (Task.Item → BaseIO Unit))
   /-- The carrier thread owning the loop that accepted this connection. It is copied from the accepting
   listener, so it is the loop the connection's submissions reach rather than a process-global reading; a
   connection produced by `connect` has none. -/
   acceptedLoop : Option Nat
+  /-- Whether this connection's completions belong to the accepting loop's owner. Set for a connection a group
+  listener accepted (`reuseport`/`handoff`): its route is that worker's pinned enqueue, so a raw or awaited
+  completion is taken by that carrier and resumes there, and the owning loop is woken natively after the
+  enqueue. An exclusive listener and a `connect` connection leave it `false` and keep the shared route. -/
+  pinned : Bool
 
 namespace Listener
 
@@ -466,19 +488,50 @@ private def Conn.ofImpl (c : ConnImpl) : Conn := (Conn.spec).ofImpl c
 private def Conn.toImpl (c : Conn) : ConnImpl := (Conn.spec).toImpl c
 
 /-- Build a connection from a public id. The low 12 bits are the shallow slot index; the rest is the generation.
-`ctx` is the native shim context that owns the slot (`0` for the default context). -/
+`ctx` is the native shim context that owns the slot (`0` for the default context), `acceptedLoop` the loop that
+accepted it, and `pinned` whether its raw completions stay on that loop's own thread (a group listener). -/
 private def connOf (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0)
-    (acceptedLoop : Option Nat := none) : IO Conn := do
+    (acceptedLoop : Option Nat := none) (pinned : Bool := false) : IO Conn := do
   let route ← Std.Mutex.new (none : Option (Task.Item → BaseIO Unit))
-  return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, route, acceptedLoop⟩
+  return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, route, acceptedLoop, pinned⟩
 
-/-- **Deliver an asynchronous completion to the connection.** When the body bound a shared route, the
-continuation is enqueued as an executor item, so it runs on a carrier and wakes a parked one; otherwise it runs
-inline on the loop thread, the legacy shape. `closeRaw` is a synchronous submission and does not use this. -/
+/-- **Deliver an asynchronous completion to the connection.** When a route is installed, the continuation is
+enqueued through it; otherwise it runs inline on the delivering thread. A group listener's connection has the
+owner's pinned enqueue installed (`Conn.setDelivery`), so a completion that arrives off the owner — a timeout
+expiring on a timer thread is the standing case — is enqueued for that carrier and resumes there.
+
+The enqueue alone reaches a carrier parked on the executor's condition variable, but not one parked in its
+native loop poll; for a pinned connection the owning loop is woken through its own context after the enqueue.
+An ordinary route is the shared push, which already wakes every carrier loop. `closeRaw` is a synchronous
+submission and does not use this. -/
 private def Conn.deliver (c : Conn) (act : IO Unit) : IO Unit := do
-  match ← (c.toImpl).route.atomically do pure (← get) with
-  | some push => push (Task.Item.ofAction act)
+  let ci := c.toImpl
+  match ← ci.route.atomically do pure (← get) with
+  | some push =>
+      push (Task.Item.ofAction act)
+      if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
   | none => act
+
+/-- **Install the route a connection's raw completions are delivered through.** The accepting carrier's owner
+passes its pinned enqueue before the body's first step starts, so every later completion — including one the
+timer delivers from another thread — is enqueued for that carrier instead of running where it arrived.
+`Conn.deliver` wakes the owning loop after the enqueue. -/
+def Conn.setDelivery (c : Conn) (push : Task.Item → BaseIO Unit) : IO Unit :=
+  (c.toImpl).route.atomically do set (some push)
+
+/-- **The push an awaited completion of a connection delivers through.** A pinned connection uses the owner
+route installed on the connection (`Conn.setDelivery`), wrapped so the native owning loop is woken after the
+enqueue; an ordinary connection, and a pinned one whose route is not installed yet, keep the registering
+step's shared route. This is what keeps a multi-step handler on its carrier across awaited reads, sends,
+shutdowns and closes, not only across the raw callbacks. -/
+private def ConnImpl.joinPush (c : ConnImpl) (ctx : Task.Ctx) : IO (Task.Item → BaseIO Unit) := do
+  if !c.pinned || c.ctx == 0 then return ctx.resumeShared
+  match ← c.route.atomically do pure (← get) with
+  | some push =>
+      return fun it => do
+        push it
+        npUvCtxWheelWake c.ctx
+  | none => return ctx.resumeShared
 
 
 /-- The pump thread for the default-context loop, when no driver owns it. A single-carrier driver (`Runtime.run`)
@@ -2633,6 +2686,11 @@ listener at accept time, so it names the connection's own accept loop rather tha
 reading. `none` for a connection produced by `connect`. -/
 def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := return (c.toImpl).acceptedLoop
 
+/-- **The loop this listener's accepts belong to.** A group listener is bound on a carrier's own loop, so this
+is the owner every connection it accepts records; a caller that assigns work by carrier can compare it with
+`Conn.acceptedLoopId?` instead of trusting the assignment implicitly. -/
+def Listener.acceptedLoopId? (l : Listener) : IO (Option Nat) := return (l.toImpl).loopId
+
 private def routeOfMode (mode : UInt32) : ListenerRoute :=
   if mode == 1 then .reuseport else .handoff
 
@@ -2768,7 +2826,17 @@ def Listener.acceptWasStopped (l : Listener) : IO Bool :=
 
 /-- **Accept, awaited as one of ours.** A connection libuv has already accepted but that no accept has claimed
 is returned in this step; otherwise the operation parks on a cell the loop thread resolves when a connection
-arrives. An accept that the loop can no longer complete is a failure rather than a wait. -/
+arrives. An accept that the loop can no longer complete is a failure rather than a wait.
+
+The completion takes the registering step's shared route, so an accept loop is free to run the continuation on
+any carrier; a group route that needs the continuation on the accepting loop's owner uses `acceptRaw` with that
+owner's pinned lane as its `push` instead.
+
+A direct call on a group listener does not install the connection's owner route: none of `accept`, `acceptRaw`
+or `tryAccept` does. Owner placement for the accepted body is supported only through the group wrapper
+`Runtime.serveGroupCarriers`, which installs the owner's pinned enqueue with `Conn.setDelivery` before the
+body's first step. Serving a group listener directly through these APIs is unsupported when the body's
+continuations must stay on that loop's owner; an ordinary `.exclusive` listener keeps the shared route. -/
 def accept (l : Listener) : Task.EAsync IO.Error Conn :=
   ⟨fun k ctx => do
     let li := l.toImpl
@@ -2776,14 +2844,14 @@ def accept (l : Listener) : Task.EAsync IO.Error Conn :=
     match ← claim l cell ctx.resumeShared with
     | .error e      => k (.error e) ctx
     | .ok (some id) => do
-        let c ← connOf id li.loop li.ctx li.loopId
+        let c ← connOf id li.loop li.ctx li.loopId li.route.pinsOwner
         k (.ok c) ctx
     | .ok none =>
       (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
         (fun r ctx' => do
           let out ← match r with
             | .ok (.accepted id) => do
-                let c ← connOf id li.loop li.ctx li.loopId
+                let c ← connOf id li.loop li.ctx li.loopId li.route.pinsOwner
                 pure (.ok c)
             | .ok _               => pure (.error (.userError "Io.accept: the loop delivered a mismatched completion"))
             | .error e            => pure (.error e)
@@ -2792,22 +2860,36 @@ def accept (l : Listener) : Task.EAsync IO.Error Conn :=
 /-- **Accept, raw**: the callback form of `accept`, for compiled machines. An already-arrived connection is
 handed over in this step; otherwise the accept parks and the loop delivers the resume through `push` — the
 app's inject — when a connection arrives. A resume therefore runs as an executor item on a carrier, never on
-the loop thread. -/
+the loop thread.
+
+For a group listener the caller may pass its owner's pinned enqueue; the push then also wakes the listener's
+own loop after enqueueing, so a continuation resolved from another thread — a sibling acceptor's abort is the
+standing case — cannot leave the owner parked in its native loop poll. An ordinary listener keeps its push
+untouched.
+
+Passing the owner's pinned enqueue here routes this accept's own continuation only; it does not install the
+accepted connection's delivery route. Owner placement for the connection and its body is supported only through
+`Runtime.serveGroupCarriers`, whose wrapper installs that route with `Conn.setDelivery` before the body's first
+step, so a direct call on a group listener is unsupported when the body's continuations must stay on the
+accepting loop's owner. An ordinary `.exclusive` listener keeps the shared route. -/
 def acceptRaw (l : Listener) (push : Task.Item → BaseIO Unit)
     (resume : Except IO.Error Conn → IO Unit) : IO Unit := do
   let li := l.toImpl
+  let push' : Task.Item → BaseIO Unit := fun it => do
+    push it
+    if li.route != .exclusive && li.ctx != 0 then npUvCtxWheelWake li.ctx
   let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-  match ← claim l cell push with
+  match ← claim l cell push' with
   | .error e       => resume (.error e)
   | .ok (some id) => do
-      let c ← connOf id li.loop li.ctx li.loopId
+      let c ← connOf id li.loop li.ctx li.loopId li.route.pinsOwner
       resume (.ok c)
   | .ok none =>
-    let ctx := Task.Ctx.at (← Task.Cancel.new) (fun _ it => push it) push {} 0
+    let ctx := Task.Ctx.at (← Task.Cancel.new) (fun _ it => push' it) push' {} 0
     Task.Join.onReady cell ctx (fun r _ => do
       let out ← match r with
         | .ok (.accepted id) => do
-            let c ← connOf id li.loop li.ctx li.loopId
+            let c ← connOf id li.loop li.ctx li.loopId li.route.pinsOwner
             pure (.ok c)
         | .ok _               => pure (.error (.userError "Io.acceptRaw: the loop delivered a mismatched completion"))
         | .error e            => pure (.error e)
@@ -2816,14 +2898,20 @@ def acceptRaw (l : Listener) (push : Task.Item → BaseIO Unit)
 /-- **Accept without waiting**: a connection the loop has already accepted and no accept has claimed, or `none`.
 This is the non-blocking attempt `Runtime.serveUntilStopped` polls with, so its cost is the table's lock and not
 a scheduling round; a connection still in the kernel's backlog is `none` until the loop reports it, which is the
-same interval the polling driver already lives with. -/
+same interval the polling driver already lives with.
+
+The connection this returns carries whatever delivery route its accept left on it; this call installs none.
+Owner placement for the body is supported only through `Runtime.serveGroupCarriers`, whose wrapper installs that
+route with `Conn.setDelivery` before the body's first step, so polling a group listener with `tryAccept`
+directly is unsupported when the body's continuations must stay on the accepting loop's owner. An ordinary
+`.exclusive` listener keeps the shared route. -/
 def tryAccept (l : Listener) : IO (Option Conn) :=
   let li := l.toImpl
   li.loop.atomically do
     let t ← get
     match t.arrived with
     | id :: rest => do
-        let c ← connOf id li.loop li.ctx li.loopId
+        let c ← connOf id li.loop li.ctx li.loopId li.route.pinsOwner
         set { t with arrived := rest }
         return (some c)
     | []          => return none
@@ -2836,7 +2924,7 @@ private def recvCore (c : ConnImpl) (size : UInt64) (onRegistered : IO Unit) :
     Task.EAsync IO.Error (Option ByteArray) :=
   ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    let push := ctx.resumeShared
+    let push ← c.joinPush ctx
     let admitted : Except IO.Error Unit ←
       if c.ctx == 0 then
         (do
@@ -2976,7 +3064,7 @@ def recvStall (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64) :
     Task.EAsync IO.Error (Option (Option ByteArray)) :=
   ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error (Option (Option ByteArray)))))
-    let push := ctx.resumeShared
+    let push ← (c.toImpl).joinPush ctx
     monadLift (recvStallRaw c d size fun r =>
       let out : Except IO.Error (Option (Option ByteArray)) :=
         match r with
@@ -3073,7 +3161,7 @@ def send (c : Conn) (data : ByteArray) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    let push := ctx.resumeShared
+    let push ← ci.joinPush ctx
     match ← register ci.loop ci.id .write cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
@@ -3095,7 +3183,7 @@ def sendAll (c : Conn) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    let push := ctx.resumeShared
+    let push ← ci.joinPush ctx
     match ← register ci.loop ci.id .write cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
@@ -3115,7 +3203,7 @@ def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    let push := ctx.resumeShared
+    let push ← ci.joinPush ctx
     match ← register ci.loop ci.id .shutdown cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
@@ -3135,7 +3223,7 @@ def closeWait (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    let push := ctx.resumeShared
+    let push ← ci.joinPush ctx
     match ← register ci.loop ci.id .close cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
@@ -3204,6 +3292,9 @@ def Listener.abortAccept (l : Listener) : IO Unit := Io.Listener.abortAccept l
 /-- The loop that accepted this connection, copied from its accepting listener. -/
 def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := Io.Conn.acceptedLoopId? c
 
+/-- The loop a group listener's accepted connections belong to. -/
+def Listener.acceptedLoopId? (l : Listener) : IO (Option Nat) := Io.Listener.acceptedLoopId? l
+
 /-- **Run a connection's body and then close its connection.**
 
 A connection's lifetime is its body's: when the body returns — or fails — the socket goes, so the peer's read
@@ -3231,11 +3322,14 @@ private def Conn.serve (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : 
 
 The body's own first step records its shared route on the connection, so an asynchronous socket completion the
 loop delivers enqueues the body's continuation for a carrier instead of running it inline on the loop thread. A
-connection on the default context records no route and keeps that inline delivery. -/
+connection on the default context records no route and keeps that inline delivery. A connection a group
+listener accepted (`pinned`) already has the accepting owner's pinned enqueue installed by `Conn.setDelivery`
+before its first step, so this wrapper leaves that route alone: its completions are enqueued for that carrier
+and resume there, whichever thread delivered them. -/
 def Conn.serveBody (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
-    if ci.ctx != 0 then
+    if ci.ctx != 0 && !ci.pinned then
       ci.route.atomically do
         set (some ctx.resumeShared : Option (Task.Item → BaseIO Unit))
     (Conn.serve body c).step k ctx⟩

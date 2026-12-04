@@ -80,7 +80,7 @@ The reservation is what a cancellation takes before its pre-settlement phase. It
 and `settle` refuses a `.completed` settlement while one is held, so a completion cannot decide the outcome
 inside the window that phase opens. A completion that settles first leaves the reservation to fail instead, and
 the cancellation then runs no phase and writes nothing. -/
-structure CancelSettlement where
+private structure CancelSettlement where
   /-- The outcome once its writer has finalized it. -/
   settled : Option Settlement := none
   /-- The outcome a writer has reserved and will finalize; set by `reserveCancellation`. -/
@@ -88,6 +88,37 @@ structure CancelSettlement where
   nextId : Nat := 0
   observers : List (Nat × (Settlement → IO Unit)) := []
   deriving Inhabited, Nonempty
+
+/-- The representation behind a `Cancel`: one flag under the mutex its `set` and `isSet` share, the token's id,
+whether it is a direct root's, and the settlement cell. Private: the public `Cancel` below is the only type a
+caller sees. -/
+private structure CancelImpl where
+  /-- The cancellation flag, under the same mutex its `set` and `isSet` share: a step reads it on one carrier
+  while a cancellation may set it from another. -/
+  flag : Std.Mutex Bool
+  id : Nat
+  /-- Whether this token belongs to a direct root started by `Task.Async.spawnRoot`. -/
+  root : Bool
+  /-- The settlement state: the outcome once decided, a cancellation's reservation of it, and the root observers
+  waiting for it. -/
+  settlement : Std.Mutex CancelSettlement
+
+/-- The operations behind a cancellation token, kept in a private spec so the public type has no public
+eliminator: no `cases` can reach the flag, id, root marker or settlement cell behind a token. -/
+private structure CancelSpec where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation value a constructor produced. -/
+  ofImpl : CancelImpl → ty
+  /-- Unwrap a value for an operation inside this module. -/
+  toImpl : ty → CancelImpl
+
+private def cancelSpecImpl : CancelSpec where
+  ty := CancelImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque cancelSpec : CancelSpec := cancelSpecImpl
 
 /-- **A computation's cancellation token.** One flag, with the two operations a cancellation needs: `set`, which
 is what requesting one does, and `isSet`, which is what a step asks before running.
@@ -97,19 +128,21 @@ rather than about the runtime, whose total includes every other computation's an
 read. `BaseIO` and not `IO` for the flag, because the read happens on a step's path and scheduling is `BaseIO`;
 idempotent, because a cancellation is a request rather than a state transition, so a second one is not a defect.
 
+The flag is a `Std.Mutex`, not a plain `IO.Ref`. A step may read it on one carrier while a cancellation sets it
+from another — a request's cancellation reaches a parked handler's token from whichever thread runs the cancel —
+so the read and the write share one lock rather than relying on a reference update being ordered.
+
 `root` marks the token of a handle started by `Task.Async.spawnRoot`. Only that token's settlement is observed:
 `Tcp.connectHostRoot` running as the direct root registers its staged-client cleanup and terminal callbacks there,
 while a plain `Tcp.connectHost` and an ordinary or nested computation keep their existing ownership and register
 none. The marker is on the token, not on `Ctx`: a bind continuation of the root keeps the token, and a nested
-`Async.spawn` mints a fresh non-root token. -/
-structure Cancel where
-  flag : IO.Ref Bool
-  id : Nat
-  /-- Whether this token belongs to a direct root started by `Task.Async.spawnRoot`. -/
-  root : Bool
-  /-- The settlement state: the outcome once decided, a cancellation's reservation of it, and the root observers
-  waiting for it. -/
-  settlement : Std.Mutex CancelSettlement
+`Async.spawn` mints a fresh non-root token. A token rather than a record: its representation is the private spec
+above, so a caller can hold one and hand it to the operations here but cannot construct one, read its fields, or
+pattern-match it. -/
+def Cancel : Type := cancelSpec.ty
+
+private def Cancel.ofImpl (c : CancelImpl) : Cancel := cancelSpec.ofImpl c
+private def Cancel.toImpl (c : Cancel) : CancelImpl := cancelSpec.toImpl c
 
 namespace Cancel
 
@@ -126,7 +159,7 @@ private def fresh (root : Bool) : IO Cancel := do
     let n ← get
     set (n + 1)
     return n
-  return ⟨← IO.mkRef false, n, root, ← Std.Mutex.new ({} : CancelSettlement)⟩
+  return Cancel.ofImpl ⟨← Std.Mutex.new false, n, root, ← Std.Mutex.new ({} : CancelSettlement)⟩
 
 /-- A token for an ordinary computation or a nested spawn: its cell is settled by whoever wins, but it is not a
 direct root and registers no outer-cell observer. -/
@@ -136,7 +169,11 @@ def new : IO Cancel := fresh false
 def newRoot : IO Cancel := fresh true
 
 /-- Whether this token is a direct root's. -/
-def isRoot (c : Cancel) : Bool := c.root
+def isRoot (c : Cancel) : Bool := (Cancel.toImpl c).root
+
+/-- **The token's identity**: what a question about one computation asks, and what attributes a registration to
+the token it was made for. An id only has to distinguish the tokens alive at one moment. -/
+def id (c : Cancel) : Nat := (Cancel.toImpl c).id
 
 /-- The runtime-installed phase a direct `Task.cancel` runs after the token is set and after the cancellation has
 reserved the token's settlement, before that settlement is finalized. The task layer owns no cancellation
@@ -162,8 +199,9 @@ ordinary or nested one, whose settlement has no outer-cell observer; a caller th
 behavior checks the result. A registration made after the settlement runs the callback immediately with the
 recorded outcome, so a callback cannot be left waiting on a cell that was already decided. -/
 def onSettled (c : Cancel) (act : Settlement → IO Unit) : IO (Option Nat) := do
-  if !c.root then return none
-  let (id, now?) ← c.settlement.atomically do
+  let ci := Cancel.toImpl c
+  if !ci.root then return none
+  let (id, now?) ← ci.settlement.atomically do
     let s ← get
     let id := s.nextId
     match s.settled with
@@ -186,7 +224,7 @@ single decision: while it is held every `.completed` settlement loses, and only 
 it a completion could settle `.completed` after the phase had already frozen a direct root's tracing, leaving the
 completion to suppress its own terminal event while the cancellation's callback never ran. A registration made
 with `onSettled` while the reservation is held stays queued and runs when the holder finalizes. -/
-def reserveCancellation (c : Cancel) : IO Bool := c.settlement.atomically do
+def reserveCancellation (c : Cancel) : IO Bool := (Cancel.toImpl c).settlement.atomically do
   let s ← get
   if s.settled.isSome || s.claim.isSome then return false
   set { s with claim := some .cancelled }
@@ -201,7 +239,7 @@ is therefore written by exactly one writer. Returns whether this call won, toget
 failure — a failing observer neither undoes the settlement nor skips the remaining observers, so the caller can
 rethrow it once the settlement it observed is complete. -/
 def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
-  let observers? ← c.settlement.atomically do
+  let observers? ← (Cancel.toImpl c).settlement.atomically do
     let s ← get
     match s.settled with
     | some _ => return none
@@ -227,9 +265,9 @@ def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
           if failure.isNone then failure := some e
       return (true, failure)
 
-def set (c : Cancel) : BaseIO Unit := c.flag.set true
+def set (c : Cancel) : BaseIO Unit := (Cancel.toImpl c).flag.atomically do modify (fun _ => true)
 
-def isSet (c : Cancel) : BaseIO Bool := c.flag.get
+def isSet (c : Cancel) : BaseIO Bool := (Cancel.toImpl c).flag.atomically do get
 
 end Cancel
 

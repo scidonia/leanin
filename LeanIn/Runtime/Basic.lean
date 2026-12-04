@@ -99,11 +99,11 @@ def spawn (e : Executor cap) (prio : Priority) (a : Task.Async α) : IO (Task.Ta
 /-- **The counters a handle reports.**
 
 `ready` and `parked` are the composition's own two numbers, read through `Executor.observe` — every worker's
-own queue plus the shared list, and the parked count out of the shared cell — so a counter cannot disagree
-with the composition about what the executor holds. `carriers` is per carrier, index `i` for worker `i`, and
-`some` only for an executor built metered. -/
+own queue and pinned lane, plus the shared list, and the parked count out of the shared cell — so a counter
+cannot disagree with the composition about what the executor holds. `carriers` is per carrier, index `i` for
+worker `i`, and `some` only for an executor built metered. -/
 structure Metrics where
-  /-- Work ready to be taken: every worker's own queue plus the shared list. -/
+  /-- Work ready to be taken: every worker's own queue and pinned lane, plus the shared list. -/
   ready    : Nat
   /-- Waiters parked now: carriers and the calling-thread driver, each wait having recorded itself. -/
   parked   : Nat
@@ -223,8 +223,15 @@ owner before doing anything else — and runs the runtime's carrier shift on the
 on the worker's own route, so a chain stays where its parent ran, and an idle step drives that carrier's own
 loop. The loop association and the thread's id are recorded before the shift, which is what makes "which
 carriers, and which loop each owns" readable without the client keeping a log. On the way out the carrier
-releases its loop's Lean bookkeeping and frees its native context. -/
+releases its loop's Lean bookkeeping and frees its native context.
+
+A nonempty range outside `[0, e.workerCount)` is refused before any carrier is allocated or started, because a
+worker index the executor has no lane for would alias another carrier's readiness state. The bound is checked as
+`first <= e.workerCount` and then `p <= e.workerCount - first`, so the test never forms the `first + p` sum; a
+zero-carrier range starts nothing and remains valid. -/
 def startCarriersFrom (e : Executor cap) (first p : Nat) : IO (Carriers cap) := do
+  if p > 0 && (first > e.workerCount || p > e.workerCount - first) then
+    throw (IO.userError s!"Runtime.startCarriersFrom: carriers {first}..{first + p - 1} exceed the executor's {e.workerCount} workers")
   let tids ← Std.Mutex.new ([] : List UInt64)
   let loops ← Std.Mutex.new ([] : List (Nat × Io.CarrierLoop))
   let mut ts : Array (_root_.Task (Except IO.Error Unit)) := #[]

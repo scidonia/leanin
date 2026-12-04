@@ -15,8 +15,14 @@ public section
 
 `interface.md` §4 records which leaf operations are ours. For sockets, `LeanIn/Runtime/Io.lean` owns the shim loops
 and operations. In the default context, raw completions are delivered inline on their loop. A listener bound inside
-a carrier program is driven by that carrier; carrier-bound `Conn` bodies capture shared delivery in their first
-step, so raw socket completions enqueue their continuation for a carrier. This file keeps the operations' names,
+a carrier program is driven by that carrier; on the ordinary exclusive route a carrier-bound `Conn` body captures
+shared delivery in its first step, so raw socket completions enqueue their continuation for a carrier. The scoped
+exception is a connection accepted through `Runtime.serveGroupCarriers`: the group wrapper installs the accepting
+worker's pinned enqueue with `Conn.setDelivery` before the body's first step, so its raw and awaited completions
+are enqueued for that carrier and resume on its owner, whichever thread delivered them. A group listener served
+directly through this file's accept loops, or through `Io.accept`, `Io.acceptRaw` or `Io.tryAccept`, gets no such
+installation, so those routes are unsupported when the body's continuations must stay on the accepting loop's
+owner; an ordinary `.exclusive` listener keeps the shared route. This file keeps the operations' names,
 types and meanings; what changed is what they run on.
 
 **One connection name.** `Conn` is the connection: what an accept loop hands to a per-connection body, what
@@ -88,9 +94,12 @@ def Conn.shutdown (c : Conn) (_hooks : Hooks) : Task.EAsync IO.Error Unit :=
 
 /-- **An accept loop of our own.** It accepts `n` connections — one task each through `background`. On
 `MonadAsync`, this is the local route for the initial spawn, not a guarantee of later connection-continuation
-affinity: carrier-bound `Conn.serveBody` captures shared delivery in its first step, so later socket completions
-may resume on another carrier; default-context raw completions remain inline. The accept chain itself stays on
-the carrier that ran it, and then the loop awaits all bodies.
+affinity: on the ordinary exclusive route, carrier-bound `Conn.serveBody` captures shared delivery in its first
+step, so later socket completions may resume on another carrier, and default-context raw completions remain
+inline. It accepts from a generic `Listener` and installs no delivery route itself, so a connection it accepts
+from a group listener is not owner-placed: owner placement belongs to `Runtime.serveGroupCarriers`, whose
+wrapper installs the accepting worker's pinned enqueue before the body's first step. The accept chain itself
+stays on the carrier that ran it, and then the loop awaits all bodies.
 
 Awaiting is what makes "the executor holds nothing afterwards" an observation rather than a guess, so this is
 the loop the scenario uses. A fire-and-forget variant existed here and was deleted rather than kept: nothing

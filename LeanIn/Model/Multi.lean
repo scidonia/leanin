@@ -17,12 +17,17 @@ statement.
 
 ## What is shared and what is not
 
-A carrier's ring and its LIFO slot are written by that carrier alone, under its own lock. The **inject is
-shared by every carrier**, and so are the park flags and the two totals, which is why `Pool` holds no
-inject: `Pool.inFlight` is what one carrier's own queue holds, while the global count `Multi.held` is the
-sum of every carrier's `inFlight` plus the shared list. The shared list's own laws are
-`LeanIn.Model.Inject`'s; the **global conservation law over the composition is `Multi.Consistent`**, and
+A carrier's ring, its LIFO slot and its pinned lane are written by that carrier alone, under its own lock.
+The **inject is shared by every carrier**, and so are the park flags and the two totals, which is why `Pool`
+holds no inject: `Pool.inFlight` is what one carrier's own queue holds, while the global count `Multi.held`
+is the sum of every carrier's `inFlight`, its pinned lane, plus the shared list. The shared list's own laws
+are `LeanIn.Model.Inject`'s; the **global conservation law over the composition is `Multi.Consistent`**, and
 `Pool.Consistent` is one carrier's own part of it.
+
+The pinned lane is `Multi.pinned`, one FIFO per carrier. A push is owner-made and clears the target's park
+flag, so pinned work makes its carrier live rather than sitting behind a parked one; a take is owner-only and
+a thief cannot see the lane. `Multi.PinnedAligned` keeps one lane per carrier and `Multi.PinnedZero` keeps a
+parked carrier's lane empty.
 
 The park flags are why this structure exists rather than a count: a *carrier-level* wake is about which
 carrier parked, not only how many. `Multi.Live` states the obligation as a count, because that is what
@@ -60,6 +65,9 @@ namespace Model
 structure Multi (α : Type) (cap : Nat) where
   /-- One pool per carrier; inject-free, because the inject is shared. -/
   workers  : List (Pool α) := []
+  /-- Per-worker pinned FIFO lanes: work a carrier enqueued for itself and that only it takes. An entry here
+  never enters the shared list, a ring, or a steal. Aligned with `workers` in a reachable state. -/
+  pinned   : List (List α) := []
   /-- The shared list: external wakes, and every carrier's overflow and flush. -/
   inject   : Inject α := { items := [] }
   /-- One flag per carrier, which is what a carrier-level wake is about. -/
@@ -279,7 +287,7 @@ def Multi.parkedCount (m : Multi α cap) : Nat := (m.parked.filter id).length
 
 /-- Everything held: every carrier's own queue, plus the shared list. -/
 @[expose] def Multi.held (m : Multi α cap) : Nat :=
-  (m.workers.map Pool.inFlight).sum + m.inject.items.length
+  (m.workers.map Pool.inFlight).sum + (m.pinned.map List.length).sum + m.inject.items.length
 
 /-- **The projection onto the abstract protocol.** `work` is the composition's `held`, `parked` is how
 many carriers are parked, `total` is how many there are; this is what the single-carrier statement is
@@ -307,6 +315,14 @@ def Multi.Consistent (m : Multi α cap) : Prop := m.held + m.taken = m.pushed
 def Multi.ZeroParked (m : Multi α cap) : Prop :=
   ∀ i p, m.workers[i]? = some p → m.parkedAt i = true → p.inFlight = 0
 
+/-- The pinned lanes are one per carrier, so a lane index names the carrier that owns it. -/
+def Multi.PinnedAligned (m : Multi α cap) : Prop := m.pinned.length = m.workers.length
+
+/-- A parked carrier's pinned lane is empty: pinned work is a reason to be unparked, not work a parked
+carrier holds. The pinned push clears the target's flag, and `park` requires the lane to be empty. -/
+def Multi.PinnedZero (m : Multi α cap) : Prop :=
+  ∀ i, m.parkedAt i = true → (m.pinned[i]?).getD [] = []
+
 /-- A non-empty shared list implies some carrier is not parked — the invariant `ZeroParked` does not
 give, because a flush and a local overflow both add to the shared list without un-parking anyone. -/
 def Multi.InjectWatched (m : Multi α cap) : Prop :=
@@ -319,6 +335,7 @@ def Multi.Bounded (m : Multi α cap) : Prop := ∀ p ∈ m.workers, p.lifoPolls 
 capacity the type parameter's. -/
 @[expose] def Multi.initial (α : Type) (cap : Nat) (n : Nat) : Multi α cap :=
   { workers := List.replicate n { emptyPool α with cap := cap }
+    pinned := List.replicate n []
     inject := { items := [] }
     parked := List.replicate n false }
 
@@ -449,6 +466,28 @@ not separable: a notification has no memory, so one that lands before the carrie
 def Multi.pushShared (m : Multi α cap) (x : α) : Multi α cap :=
   { m with inject := m.inject.push x, parked := unparkOne m.parked, pushed := m.pushed + 1 }
 
+/-- **A pinned push by carrier `i`.** The item joins `i`'s own lane, which only it takes; the step also
+clears `i`'s park flag, because a carrier makes this push on its own thread and a parked target must not be
+left holding pinned work. -/
+def Multi.pushPinned (m : Multi α cap) (i : Nat) (x : α) : Option (Multi α cap) :=
+  match m.pinned[i]? with
+  | none => none
+  | some lane =>
+      some { m with pinned := setAt m.pinned i (lane ++ [x]),
+                    parked := setAt m.parked i false,
+                    pushed := m.pushed + 1 }
+
+/-- **A pinned take by carrier `i`**, from its own lane only: first-in, first-out. No other carrier can reach
+this lane, and a steal cannot see it. -/
+def Multi.takePinned (m : Multi α cap) (i : Nat) : Option (Multi α cap) :=
+  match m.pinned[i]? with
+  | some lane =>
+      match lane with
+      | [] => none
+      | x :: rest =>
+          some { m with pinned := setAt m.pinned i rest, taken := m.taken + 1 }
+  | none => none
+
 /-- **A carrier's own take**, from its own queue: the slot while the tick's allowance lasts, else the
 ring. The shared list is the layer's fallback, not this pool's, so the carrier's whole step is
 `takeStep_returns_if_present` rather than this function alone. -/
@@ -482,18 +521,15 @@ def Multi.stealInto (m : Multi α cap) (i j : Nat) : Option (Multi α cap) :=
           some { m with workers := setAt m.workers j (pv.takeFromRing).2, taken := m.taken + 1 }
         else none
 
-/-- **A carrier parks.** Only from its own empty queue *and* an empty shared list, so the check and the
-park are one step and nothing can arrive between them. -/
+/-- **A carrier parks.** Only from its own empty queue, an empty pinned lane *and* an empty shared list, so
+the check and the park are one step and nothing can arrive between them. The pinned-lane requirement is what
+keeps `PinnedZero`: pinned work is a reason a carrier is not parked. -/
 @[expose] def Multi.park (m : Multi α cap) (i : Nat) : Option (Multi α cap) :=
   match m.workers[i]? with
   | none => none
   | some p =>
-    if p.inFlight = 0 then
-      if m.inject.items = [] then
-        if m.parkedAt i = false then
-          some { m with parked := setAt m.parked i true }
-        else none
-      else none
+    if p.inFlight = 0 ∧ (m.pinned[i]?).getD [] = [] ∧ m.inject.items = [] ∧ m.parkedAt i = false then
+      some { m with parked := setAt m.parked i true }
     else none
 
 /-- A tick at one carrier: its allowance refreshes and nothing else moves. -/
@@ -561,6 +597,31 @@ theorem bounded_setWorker {m : Multi α cap} (h : m.Bounded) {i : Nat} {q : Pool
   rcases mem_setAt hr with rfl | hr'
   · exact hq
   · exact h r hr'
+
+theorem pinnedAligned_setWorker {m : Multi α cap} (h : m.PinnedAligned) {i : Nat} {q : Pool α} :
+    ({ m with workers := setAt m.workers i q } : Multi α cap).PinnedAligned := by
+  simpa only [Multi.PinnedAligned, setAt_length] using h
+
+theorem pinnedZero_setWorker {m : Multi α cap} (h : m.PinnedZero) {i : Nat} {q : Pool α} :
+    ({ m with workers := setAt m.workers i q } : Multi α cap).PinnedZero := by
+  intro j hj
+  exact h j hj
+
+
+theorem parkedAt_setAt_false_self (m : Multi α cap) (i : Nat) :
+    ({ m with parked := setAt m.parked i false } : Multi α cap).parkedAt i = false := by
+  simp only [Multi.parkedAt]
+  by_cases hi : i < m.parked.length
+  · rw [getElem?_setAt_self hi]; rfl
+  · have hnone : (setAt m.parked i false)[i]? = none := by
+      rw [getElem?_eq_none_iff, setAt_length]
+      omega
+    rw [hnone]; rfl
+
+theorem parkedAt_setAt_false_other {m : Multi α cap} {i j : Nat} (h : j ≠ i) :
+    ({ m with parked := setAt m.parked i false } : Multi α cap).parkedAt j = m.parkedAt j := by
+  simp only [Multi.parkedAt]
+  rw [getElem?_setAt_ne (l := m.parked) (i := i) (j := j) (b := false) (fun hh => h hh.symm)]
 
 /-! ### What each step is
 
@@ -656,23 +717,43 @@ theorem stealInto_spec {m m' : Multi α cap} {i j : Nat} (hs : m.stealInto i j =
         · exact absurd hs (by simp)
 
 theorem park_spec {m m' : Multi α cap} {i : Nat} (hs : m.park i = some m') :
-    ∃ p, m.workers[i]? = some p ∧ p.inFlight = 0 ∧ m.inject.items = [] ∧ m.parkedAt i = false
+    ∃ p, m.workers[i]? = some p ∧ p.inFlight = 0 ∧ (m.pinned[i]?).getD [] = []
+      ∧ m.inject.items = [] ∧ m.parkedAt i = false
       ∧ m' = { m with parked := setAt m.parked i true } := by
   unfold Multi.park at hs
   split at hs
   · exact absurd hs (by simp)
   · rename_i p hp
     split at hs
-    · rename_i h1
-      split at hs
-      · rename_i h2
-        split at hs
-        · rename_i h3
-          simp only [Option.some.injEq] at hs
-          exact ⟨p, hp, h1, h2, h3, hs.symm⟩
-        · exact absurd hs (by simp)
-      · exact absurd hs (by simp)
+    · rename_i hcond
+      simp only [Option.some.injEq] at hs
+      exact ⟨p, hp, hcond.1, hcond.2.1, hcond.2.2.1, hcond.2.2.2, hs.symm⟩
     · exact absurd hs (by simp)
+
+theorem pushPinned_spec {m m' : Multi α cap} {i : Nat} {x : α} (hs : m.pushPinned i x = some m') :
+    ∃ lane, m.pinned[i]? = some lane
+      ∧ m' = { m with pinned := setAt m.pinned i (lane ++ [x]),
+                      parked := setAt m.parked i false,
+                      pushed := m.pushed + 1 } := by
+  unfold Multi.pushPinned at hs
+  split at hs
+  · exact absurd hs (by simp)
+  · rename_i lane hp
+    simp only [Option.some.injEq] at hs
+    exact ⟨lane, hp, hs.symm⟩
+
+theorem takePinned_spec {m m' : Multi α cap} {i : Nat} (hs : m.takePinned i = some m') :
+    ∃ x rest, m.pinned[i]? = some (x :: rest)
+      ∧ m' = { m with pinned := setAt m.pinned i rest, taken := m.taken + 1 } := by
+  unfold Multi.takePinned at hs
+  split at hs
+  · rename_i lane hp
+    split at hs
+    · exact absurd hs (by simp)
+    · rename_i x rest
+      simp only [Option.some.injEq] at hs
+      exact ⟨x, rest, hp, hs.symm⟩
+  · exact absurd hs (by simp)
 
 /-! ### What each step does to the count
 
@@ -745,9 +826,25 @@ theorem held_stealInto {m m' : Multi α cap} {i j : Nat} (hs : m.stealInto i j =
 
 theorem held_park {m m' : Multi α cap} {i : Nat} (hs : m.park i = some m') :
     m'.held = m.held := by
-  obtain ⟨p, hp, _, _, _, heq⟩ := park_spec hs
+  obtain ⟨p, hp, _, _, _, _, heq⟩ := park_spec hs
   rw [heq]
   rfl
+
+theorem held_pushPinned {m m' : Multi α cap} {i : Nat} {x : α}
+    (hs : m.pushPinned i x = some m') : m'.held = m.held + 1 := by
+  obtain ⟨lane, hp, heq⟩ := pushPinned_spec hs
+  rw [heq]
+  have hsum := sum_map_setAt (l := m.pinned) (f := List.length) (b := lane ++ [x]) hp
+  simp only [Multi.held, List.length_append, List.length_cons, List.length_nil] at hsum ⊢
+  omega
+
+theorem held_takePinned {m m' : Multi α cap} {i : Nat}
+    (hs : m.takePinned i = some m') : m'.held + 1 = m.held := by
+  obtain ⟨x, rest, hp, heq⟩ := takePinned_spec hs
+  rw [heq]
+  have hsum := sum_map_setAt (l := m.pinned) (f := List.length) (b := rest) hp
+  simp only [Multi.held, List.length_cons] at hsum ⊢
+  omega
 
 theorem held_tick_at {m : Multi α cap} {i : Nat} {p : Pool α} (hw : m.workers[i]? = some p) :
     ({ m with workers := setAt m.workers i p.tick } : Multi α cap).held = m.held := by
@@ -773,6 +870,10 @@ inductive Multi.Reachable : Multi α cap → Prop where
   | flushLocal {m m' : Multi α cap} (h : Reachable m) (i : Nat)
       (hs : m.flushLocal i = some m') : Reachable m'
   | pushShared {m : Multi α cap} (h : Reachable m) (x : α) : Reachable (m.pushShared x)
+  | pushPinned {m m' : Multi α cap} (h : Reachable m) (i : Nat) (x : α)
+      (hs : m.pushPinned i x = some m') : Reachable m'
+  | takePinned {m m' : Multi α cap} (h : Reachable m) (i : Nat)
+      (hs : m.takePinned i = some m') : Reachable m'
   | takeLocal {m m' : Multi α cap} (h : Reachable m) (i : Nat)
       (hs : m.takeLocal i = some m') : Reachable m'
   | takeShared {m m' : Multi α cap} (h : Reachable m) (hs : m.takeShared = some m') :
@@ -814,24 +915,48 @@ theorem initial_bounded : (Multi.initial α cap n).Bounded := by
   decide
 
 theorem initial_consistent : (Multi.initial α cap n).Consistent := by
-  have hheld : (Multi.initial α cap n).held = 0 := by
-    have hp : Pool.inFlight ({ emptyPool α with cap := cap } : Pool α) = 0 := by
-      simp [Pool.inFlight, Pool.contents, emptyPool]
-    simp only [Multi.held, Multi.initial, List.map_replicate, hp, List.length_nil, Nat.add_zero]
+  have hp : Pool.inFlight ({ emptyPool α with cap := cap } : Pool α) = 0 := by
+    simp [Pool.inFlight, Pool.contents, emptyPool]
+  have hworkers :
+      ((List.replicate n ({ emptyPool α with cap := cap } : Pool α)).map Pool.inFlight).sum = 0 := by
+    rw [List.map_replicate, hp]
     exact sum_replicate_zero n
+  have hpinned : ((List.replicate n ([] : List α)).map List.length).sum = 0 := by
+    rw [List.map_replicate, List.length_nil]
+    exact sum_replicate_zero n
+  have hheld : (Multi.initial α cap n).held = 0 := by
+    simp only [Multi.held, Multi.initial]
+    rw [hworkers, hpinned]
+    simp
   unfold Multi.Consistent
   rw [hheld]
   rfl
 
+theorem initial_pinnedAligned : (Multi.initial α cap n).PinnedAligned := by
+  simp only [Multi.PinnedAligned, Multi.initial, List.length_replicate]
+
+theorem initial_pinnedZero : (Multi.initial α cap n).PinnedZero := by
+  intro i hp
+  exfalso
+  have h := replicate_false_get n i
+  simp only [Multi.initial, Multi.parkedAt] at hp
+  rw [h] at hp
+  exact absurd hp (by simp)
+
 /-- What the obligations need of a reachable state: the carrier lists stay aligned, a parked carrier's
-own pool is empty, a non-empty shared list has a running carrier, the allowances stay bounded, and the
-conservation law holds. `Live` is derived from the first three below rather than carried here. -/
+own pool and pinned lane are empty, a non-empty shared list has a running carrier, the allowances stay
+bounded, and the conservation law holds. `Live` is derived from the first three below rather than carried
+here. -/
 structure Multi.Invariant (m : Multi α cap) : Prop where
   wf : m.WF
   zeroParked : m.ZeroParked
   injectWatched : m.InjectWatched
   bounded : m.Bounded
   consistent : m.Consistent
+  /-- The pinned lanes are one per carrier. -/
+  pinnedAligned : m.PinnedAligned
+  /-- A parked carrier's pinned lane is empty. -/
+  pinnedZero : m.PinnedZero
 
 theorem pushLocal_invariant {m m' : Multi α cap} {i : Nat} {x : α}
     (hs : m.pushLocal i x = some m') (h : m.Invariant) : m'.Invariant := by
@@ -840,7 +965,9 @@ theorem pushLocal_invariant {m m' : Multi α cap} {i : Nat} {x : α}
   have hcap : (p.submit m.inject.items x).2.cap = cap := by
     rw [submit_cap p m.inject.items x]
     exact h.wf.2.2 p (mem_of_getElem? hp)
-  refine ⟨wf_setWorker h.wf hcap, zeroParked_setWorker h.zeroParked hp (Or.inl hnp), ?_, ?_, ?_⟩
+  refine ⟨wf_setWorker h.wf hcap, zeroParked_setWorker h.zeroParked hp (Or.inl hnp),
+    ?_, ?_, ?_, pinnedAligned_setWorker h.pinnedAligned,
+    pinnedZero_setWorker (i := i) (q := (p.submit m.inject.items x).2) h.pinnedZero⟩
   · intro _
     exact ⟨i, by simpa only [setAt_length] using length_of_getElem? hp, hnp⟩
   · refine bounded_setWorker h.bounded ?_
@@ -862,7 +989,9 @@ theorem spawnLocal_invariant {m m' : Multi α cap} {i : Nat} {x : α}
   have hcap : (p.spawn m.inject.items x).2.cap = cap := by
     rw [spawn_cap p m.inject.items x]
     exact h.wf.2.2 p (mem_of_getElem? hp)
-  refine ⟨wf_setWorker h.wf hcap, zeroParked_setWorker h.zeroParked hp (Or.inl hnp), ?_, ?_, ?_⟩
+  refine ⟨wf_setWorker h.wf hcap, zeroParked_setWorker h.zeroParked hp (Or.inl hnp),
+    ?_, ?_, ?_, pinnedAligned_setWorker h.pinnedAligned,
+    pinnedZero_setWorker (i := i) (q := (p.spawn m.inject.items x).2) h.pinnedZero⟩
   · intro _
     exact ⟨i, by simpa only [setAt_length] using length_of_getElem? hp, hnp⟩
   · refine bounded_setWorker h.bounded ?_
@@ -884,7 +1013,9 @@ theorem flushLocal_invariant {m m' : Multi α cap} {i : Nat}
   have hcap : (p.flushSlot).2.cap = cap := by
     rw [flushSlot_cap p]
     exact h.wf.2.2 p (mem_of_getElem? hp)
-  refine ⟨wf_setWorker h.wf hcap, zeroParked_setWorker h.zeroParked hp (Or.inl hnp), ?_, ?_, ?_⟩
+  refine ⟨wf_setWorker h.wf hcap, zeroParked_setWorker h.zeroParked hp (Or.inl hnp),
+    ?_, ?_, ?_, pinnedAligned_setWorker h.pinnedAligned,
+    pinnedZero_setWorker (i := i) (q := (p.flushSlot).2) h.pinnedZero⟩
   · intro _
     exact ⟨i, by simpa only [setAt_length] using length_of_getElem? hp, hnp⟩
   · refine bounded_setWorker h.bounded ?_
@@ -901,7 +1032,8 @@ theorem flushLocal_invariant {m m' : Multi α cap} {i : Nat}
 
 theorem pushShared_invariant {m : Multi α cap} (h : m.Invariant) (x : α) :
     (m.pushShared x).Invariant := by
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_,
+    by simpa only [Multi.PinnedAligned, Multi.pushShared] using h.pinnedAligned, ?_⟩
   · refine ⟨by simpa only [Multi.pushShared] using h.wf.1, ?_, ?_⟩
     · simpa only [Multi.pushShared, unparkOne_length] using h.wf.2.1
     · intro p hp
@@ -922,6 +1054,13 @@ theorem pushShared_invariant {m : Multi α cap} (h : m.Invariant) (x : α) :
     simp only [Multi.Consistent] at hc
     simp only [Multi.Consistent, Multi.held, Multi.pushShared, Inject.push] at hh hc ⊢
     omega
+  · intro j hj
+    have hj' : m.parkedAt j = true := by
+      have h1 : (unparkOne m.parked)[j]? = some true :=
+        option_eq_some_true_of_getD (by simpa only [Multi.pushShared, Multi.parkedAt] using hj)
+      have h2 := unparkOne_getElem?_true h1
+      simp only [Multi.parkedAt, h2, Option.getD_some]
+    exact h.pinnedZero j hj'
 
 theorem takeLocal_invariant {m m' : Multi α cap} {i : Nat}
     (hs : m.takeLocal i = some m') (h : m.Invariant) : m'.Invariant := by
@@ -930,7 +1069,9 @@ theorem takeLocal_invariant {m m' : Multi α cap} {i : Nat}
   have hcap : (p.take).2.cap = cap := by
     rw [take_cap p]
     exact h.wf.2.2 p (mem_of_getElem? hp)
-  refine ⟨wf_setWorker h.wf hcap, ?_, injectWatched_setWorker h.injectWatched, ?_, ?_⟩
+  refine ⟨wf_setWorker h.wf hcap, ?_, injectWatched_setWorker h.injectWatched, ?_, ?_,
+    pinnedAligned_setWorker h.pinnedAligned,
+    pinnedZero_setWorker (i := i) (q := (p.take).2) h.pinnedZero⟩
   · refine zeroParked_setWorker h.zeroParked hp ?_
     by_cases hf : m.parkedAt i = false
     · exact Or.inl hf
@@ -951,7 +1092,8 @@ theorem takeShared_invariant {m m' : Multi α cap} (hs : m.takeShared = some m')
     (h : m.Invariant) : m'.Invariant := by
   obtain ⟨hsome, heq⟩ := takeShared_spec hs
   rw [heq]
-  refine ⟨h.wf, h.zeroParked, ?_, h.bounded, ?_⟩
+  refine ⟨h.wf, h.zeroParked, ?_, h.bounded, ?_, by simpa only [Multi.PinnedAligned] using h.pinnedAligned,
+    by simpa only [Multi.PinnedZero, Multi.parkedAt] using h.pinnedZero⟩
   · intro hinj
     obtain ⟨j, hj, hf⟩ := h.injectWatched (by
       intro hnil
@@ -976,7 +1118,9 @@ theorem stealInto_invariant {m m' : Multi α cap} {i j : Nat}
   have hcap : (pv.takeFromRing).2.cap = cap := by
     rw [takeFromRing_cap pv]
     exact h.wf.2.2 pv (mem_of_getElem? hpv)
-  refine ⟨wf_setWorker h.wf hcap, ?_, injectWatched_setWorker h.injectWatched, ?_, ?_⟩
+  refine ⟨wf_setWorker h.wf hcap, ?_, injectWatched_setWorker h.injectWatched, ?_, ?_,
+    pinnedAligned_setWorker h.pinnedAligned,
+    pinnedZero_setWorker (i := j) (q := (pv.takeFromRing).2) h.pinnedZero⟩
   · refine zeroParked_setWorker h.zeroParked hpv ?_
     by_cases hf : m.parkedAt j = false
     · exact Or.inl hf
@@ -999,9 +1143,9 @@ theorem stealInto_invariant {m m' : Multi α cap} {i j : Nat}
 
 theorem park_invariant {m m' : Multi α cap} {i : Nat}
     (hs : m.park i = some m') (h : m.Invariant) : m'.Invariant := by
-  obtain ⟨p, hp, hempty, hinj, hfree, heq⟩ := park_spec hs
+  obtain ⟨p, hp, hempty, hpinned, hinj, hfree, heq⟩ := park_spec hs
   rw [heq]
-  refine ⟨?_, ?_, ?_, h.bounded, ?_⟩
+  refine ⟨?_, ?_, ?_, h.bounded, ?_, by simpa only [Multi.PinnedAligned] using h.pinnedAligned, ?_⟩
   · refine ⟨h.wf.1, ?_, h.wf.2.2⟩
     rw [setAt_length]
     exact h.wf.2.1
@@ -1026,6 +1170,16 @@ theorem park_invariant {m m' : Multi α cap} {i : Nat}
     simp only [Multi.Consistent] at hc
     simp only [Multi.Consistent, Multi.held] at hh hc ⊢
     omega
+  · intro j hj
+    by_cases hji : j = i
+    · subst j
+      exact hpinned
+    · have hj' : m.parkedAt j = true := by
+        have h1 := hj
+        simp only [Multi.parkedAt] at h1 ⊢
+        rwa [getElem?_setAt_ne (l := m.parked) (i := i) (j := j) (b := true)
+          (fun hh => hji hh.symm)] at h1
+      exact h.pinnedZero j hj'
 
 theorem tick_invariant {m : Multi α cap} (h : m.Invariant) (i : Nat) :
     (m.tick i).Invariant := by
@@ -1037,7 +1191,8 @@ theorem tick_invariant {m : Multi α cap} (h : m.Invariant) (i : Nat) :
       rw [tick_cap p]
       exact h.wf.2.2 p (mem_of_getElem? hw)
     refine ⟨wf_setWorker h.wf hcap, zeroParked_setWorker h.zeroParked hw ?_,
-      injectWatched_setWorker h.injectWatched, ?_, ?_⟩
+      injectWatched_setWorker h.injectWatched, ?_, ?_, pinnedAligned_setWorker h.pinnedAligned,
+      pinnedZero_setWorker h.pinnedZero⟩
     · by_cases hf : m.parkedAt i = false
       · exact Or.inl hf
       · refine Or.inr ?_
@@ -1054,18 +1209,104 @@ theorem tick_invariant {m : Multi α cap} (h : m.Invariant) (i : Nat) :
       simp only [Multi.Consistent, Multi.held] at hh hc ⊢
       omega
 
+theorem pushPinned_invariant {m m' : Multi α cap} {i : Nat} {x : α}
+    (hs : m.pushPinned i x = some m') (h : m.Invariant) : m'.Invariant := by
+  obtain ⟨lane, hp, heq⟩ := pushPinned_spec hs
+  rw [heq]
+  refine ⟨?_, ?_, ?_, h.bounded, ?_, ?_, ?_⟩
+  · refine ⟨h.wf.1, ?_, h.wf.2.2⟩
+    rw [setAt_length]
+    exact h.wf.2.1
+  · intro j p hj hq
+    by_cases hji : j = i
+    · subst j
+      change Multi.parkedAt
+        ({ m with parked := setAt m.parked i false } : Multi α cap) i = true at hq
+      rw [parkedAt_setAt_false_self m i] at hq
+      exact absurd hq (by simp)
+    · have hq' : m.parkedAt j = true := by
+        have h1 := hq
+        simp only [Multi.parkedAt] at h1 ⊢
+        rwa [getElem?_setAt_ne (l := m.parked) (i := i) (j := j) (b := false)
+          (fun hh => hji hh.symm)] at h1
+      exact h.zeroParked j p hj hq'
+  · intro hinj
+    obtain ⟨j, hj, hf⟩ := h.injectWatched hinj
+    refine ⟨j, by simpa only [setAt_length] using hj, ?_⟩
+    by_cases hji : j = i
+    · subst j
+      change Multi.parkedAt
+        ({ m with parked := setAt m.parked i false } : Multi α cap) i = false
+      exact parkedAt_setAt_false_self m i
+    · change Multi.parkedAt
+        ({ m with parked := setAt m.parked i false } : Multi α cap) j = false
+      rw [parkedAt_setAt_false_other (i := i) (j := j) hji]
+      exact hf
+  · have hh := held_pushPinned hs
+    have hc := h.consistent
+    rw [heq] at hh
+    simp only [Multi.Consistent] at hc
+    simp only [Multi.Consistent, Multi.held] at hh hc ⊢
+    omega
+  · simpa only [Multi.PinnedAligned, setAt_length] using h.pinnedAligned
+  · intro j hj
+    by_cases hji : j = i
+    · subst j
+      change Multi.parkedAt
+        ({ m with parked := setAt m.parked i false } : Multi α cap) i = true at hj
+      rw [parkedAt_setAt_false_self m i] at hj
+      exact absurd hj (by simp)
+    · have hj' : m.parkedAt j = true := by
+        change Multi.parkedAt
+          ({ m with parked := setAt m.parked i false } : Multi α cap) j = true at hj
+        rw [parkedAt_setAt_false_other (i := i) (j := j) hji] at hj
+        exact hj
+      have hpj := h.pinnedZero j hj'
+      have hget : (setAt m.pinned i (lane ++ [x]))[j]? = m.pinned[j]? :=
+        getElem?_setAt_ne (l := m.pinned) (i := i) (j := j) (b := lane ++ [x])
+          (fun hh => hji hh.symm)
+      simpa only [hget] using hpj
+
+theorem takePinned_invariant {m m' : Multi α cap} {i : Nat}
+    (hs : m.takePinned i = some m') (h : m.Invariant) : m'.Invariant := by
+  obtain ⟨x, rest, hp, heq⟩ := takePinned_spec hs
+  rw [heq]
+  refine ⟨h.wf, h.zeroParked, h.injectWatched, h.bounded, ?_, ?_, ?_⟩
+  · have hh := held_takePinned hs
+    have hc := h.consistent
+    rw [heq] at hh
+    simp only [Multi.Consistent] at hc
+    simp only [Multi.Consistent, Multi.held] at hh hc ⊢
+    omega
+  · simpa only [Multi.PinnedAligned, setAt_length] using h.pinnedAligned
+  · intro j hj
+    by_cases hji : j = i
+    · subst j
+      have hempty := h.pinnedZero i hj
+      rw [hp] at hempty
+      exact absurd hempty (by simp)
+    · have hpj := h.pinnedZero j hj
+      have hget : (setAt m.pinned i rest)[j]? = m.pinned[j]? :=
+        getElem?_setAt_ne (l := m.pinned) (i := i) (j := j) (b := rest)
+          (fun hh => hji hh.symm)
+      simpa only [hget] using hpj
+
 theorem stop_invariant {m : Multi α cap} (h : m.Invariant) : m.stop.Invariant :=
-  ⟨h.wf, h.zeroParked, h.injectWatched, h.bounded, h.consistent⟩
+  ⟨h.wf, h.zeroParked, h.injectWatched, h.bounded, h.consistent,
+    by simpa only [Multi.PinnedAligned, Multi.stop] using h.pinnedAligned,
+    by simpa only [Multi.PinnedZero, Multi.parkedAt, Multi.stop] using h.pinnedZero⟩
 
 theorem Multi.reachable_invariant {m : Multi α cap} (h : m.Reachable) : m.Invariant := by
   induction h with
   | init n hn =>
     exact ⟨initial_wf hn, initial_zeroParked, initial_injectWatched, initial_bounded,
-      initial_consistent⟩
+      initial_consistent, initial_pinnedAligned, initial_pinnedZero⟩
   | pushLocal _ _ _ hs ih => exact pushLocal_invariant hs ih
   | spawnLocal _ _ _ hs ih => exact spawnLocal_invariant hs ih
   | flushLocal _ _ hs ih => exact flushLocal_invariant hs ih
   | pushShared _ x ih => exact pushShared_invariant ih x
+  | pushPinned _ _ _ hs ih => exact pushPinned_invariant hs ih
+  | takePinned _ _ hs ih => exact takePinned_invariant hs ih
   | takeLocal _ _ hs ih => exact takeLocal_invariant hs ih
   | takeShared _ hs ih => exact takeShared_invariant hs ih
   | stealInto _ _ _ hs ih => exact stealInto_invariant hs ih
@@ -1093,6 +1334,7 @@ own queues and `InjectWatched` empties the shared list. This is the step `Live` 
 theorem Multi.held_eq_zero_of_allParked {m : Multi α cap} (h : m.Invariant)
     (hall : m.parkedCount = m.workers.length) : m.held = 0 := by
   have hlen : m.parked.length = m.workers.length := h.wf.2.1
+  have hpa : m.pinned.length = m.workers.length := h.pinnedAligned
   have halltrue : ∀ b ∈ m.parked, b = true :=
     all_true_of_filter_id_length_eq (by rw [Multi.parkedCount] at hall; omega)
   have hsum : (m.workers.map Pool.inFlight).sum = 0 := by
@@ -1118,7 +1360,22 @@ theorem Multi.held_eq_zero_of_allParked {m : Multi α cap} (h : m.Invariant)
         exact hbt
       rw [hpark] at hf
       exact absurd hf (by simp)
-  simp only [Multi.held, hsum, hinj, List.length_nil, Nat.add_zero]
+  have hpins : (m.pinned.map List.length).sum = 0 := by
+    refine sum_eq_zero_of_forall_getElem m.pinned List.length ?_
+    intro i hi
+    have hlt : i < m.parked.length := by
+      rw [hlen, ← hpa]
+      exact hi
+    have hb := List.getElem?_eq_getElem hlt
+    have hbt : m.parked[i] = true := halltrue m.parked[i] (List.getElem_mem hlt)
+    have hpark : m.parkedAt i = true := by
+      simp only [Multi.parkedAt, hb, Option.getD_some]
+      exact hbt
+    have hlane := h.pinnedZero i hpark
+    have hsome : m.pinned[i]? = some m.pinned[i] := List.getElem?_eq_getElem hi
+    have : m.pinned[i] = [] := by simpa [hsome] using hlane
+    simp [this]
+  simp only [Multi.held, hsum, hpins, hinj, List.length_nil, Nat.add_zero]
 
 /-- **No lost wakeup.** Every reachable state either holds nothing or has a carrier that is not
 parked. -/
@@ -1191,9 +1448,12 @@ theorem takeShared_isSome_of {m : Multi α cap} (h : m.inject.items ≠ []) : m.
 
 /-- **No stranded work at a carrier's step.** The step a carrier takes over its own queue and the shared
 list — clear a spent slot for the shared list, then serve the ring, then the shared list — serves
-something whenever the carrier's own view holds anything. This is the multi-carrier form of the pool's
-`take_returns_if_present`: the pool cannot promise it alone, because the spent slot's destination is
-shared. -/
+something whenever the carrier's ordinary queue or the shared list holds anything. This is the
+multi-carrier form of the pool's `take_returns_if_present`: the pool cannot promise it alone, because the
+spent slot's destination is shared.
+
+Pinned work is a separate lane with its own step, `Multi.takePinned`: a carrier whose lane is the only lane
+holding work is served by that transition, which the hypothesis here deliberately does not count. -/
 theorem Multi.takeStep_returns_if_present {m : Multi α cap} {i : Nat} {p : Pool α}
     (hp : m.workers[i]? = some p) (hnp : m.parkedAt i = false)
     (h : p.inFlight + m.inject.items.length ≠ 0) :
@@ -1266,6 +1526,7 @@ itself. Needs room in the ring, which is what `0 < cap` says. -/
 def oneRing (α : Type) (cap : Nat) (x : α) : Multi α cap :=
   let p := ({ emptyPool α with cap := cap } : Pool α)
   { workers := [(p.submit [] x).2]
+    pinned := [[]]
     inject := { items := (p.submit [] x).1 }
     parked := [false]
     pushed := 1 }
@@ -1282,6 +1543,7 @@ carrier. Needs room in the ring, which is what `0 < cap` says. -/
 def twoRing (α : Type) (cap : Nat) (x : α) : Multi α cap :=
   let p := ({ emptyPool α with cap := cap } : Pool α)
   { workers := [p, (p.submit [] x).2]
+    pinned := [[], []]
     inject := { items := (p.submit [] x).1 }
     parked := [false, false]
     pushed := 1 }
@@ -1294,6 +1556,7 @@ theorem twoRing_reachable (α : Type) (cap : Nat) (x : α) : (twoRing α cap x).
 def twoRingStolen (α : Type) (cap : Nat) (x : α) : Multi α cap :=
   let p := ({ emptyPool α with cap := cap } : Pool α)
   { workers := [p, (p.submit [] x).2.takeFromRing.2]
+    pinned := [[], []]
     inject := { items := (p.submit [] x).1 }
     parked := [false, false]
     pushed := 1 }
@@ -1384,6 +1647,7 @@ def stagedState (α : Type) (cap : Nat) (x : α) (polls : Nat) (held : Bool) : M
                   lifoPolls := polls
                   pushed := polls + (if held then 1 else 0)
                   taken := polls }]
+    pinned := [[]]
     inject := { items := [] }
     parked := [false]
     pushed := polls + (if held then 1 else 0)

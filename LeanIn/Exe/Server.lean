@@ -24,8 +24,10 @@ group's listener(s) and fans out after the first bind. Where TCP SO_REUSEPORT is
 listens independently; otherwise one acceptor owns the only listening socket and dispatches each client to a
 carrier loop. A connection then belongs to the loop that accepted it, which is not necessarily the carrier
 that performed the group's initial bind; the group's per-connection record reports that accepted loop from
-the connection itself. `--per-loop-listeners=handoff` forces the single-acceptor fallback on a platform that
-also supports SO_REUSEPORT.
+the connection itself. That route pins the connection to its carrier: the handler's first step is spawned on
+the accepting loop's owner, and its socket completions — raw and awaited, including a timeout — are enqueued
+for that owner's lane instead of the shared inject, while generic tasks still take the shared route. `--per-loop-listeners=handoff` forces the
+single-acceptor fallback on a platform that also supports SO_REUSEPORT.
 
 `Runtime.serveNJoinShared` is the accept loop when `count=N` is given, and `Runtime.serveForeverShared` is the
 loop otherwise: both spawn each connection's body on the shared inject, and the finite form awaits every body
@@ -70,9 +72,9 @@ private def HandlerRendezvous.arrive (r : HandlerRendezvous) (k : Unit → IO Un
 private def HandlerRendezvous.await (r : HandlerRendezvous) : LeanIn.Runtime.VM Unit :=
   LeanIn.Runtime.VM.ioE fun kok _ => r.arrive kok
 
-/-- Report the counters the executor already keeps, every 20 000 requests. `taken` is cumulative items served —
-every worker's pool plus the shared cell's — so `taken / requests` is the number of scheduling round-trips one
-request costs. Nothing on the hot path is instrumented but one `IO.Ref` bump. -/
+/-- Report the counters the executor already keeps, every 20 000 requests. `taken` is the cumulative items served —
+every worker's pool, its owner-only pinned lane, and the shared inject — so `taken / requests` is the number of
+scheduling round-trips one request costs. Nothing on the hot path is instrumented but one `IO.Ref` bump. -/
 def reportMetrics (e : Sched.Executor LeanIn.Task.Item 256) (hooks : Runtime.Hooks)
     (served : IO.Ref Nat) (t0 : Option Nat) : IO Unit := do
   let n ← served.modifyGet fun n => (n + 1, n + 1)
@@ -114,8 +116,8 @@ public def main (args : List String) : IO UInt32 := do
       stallTimeout := if bigstall then 3600000 else 12000 }
   let quiet := args.contains "quiet"
   -- `metrics` reports, every 20 000 requests, the counters the executor already keeps: `taken` is cumulative
-  -- items served (every worker's pool plus the shared cell), so `taken / requests` is the number of scheduling
-  -- round-trips one request costs. Nothing on the hot path is instrumented — one `IO.Ref` bump per request.
+  -- items served (every worker's pool, its owner-only pinned lane, and the shared inject), so `taken / requests`
+  -- is the number of scheduling round-trips one request costs. Nothing on the hot path is instrumented — one `IO.Ref` bump per request.
   let metrics := args.contains "metrics"
   let served ← IO.mkRef (0 : Nat)
   -- A test-clock run must not read the live clock anywhere: the metric's elapsed window is left out and the
@@ -202,7 +204,8 @@ public def main (args : List String) : IO UInt32 := do
   -- its accepted connections and every socket submission belong to that carrier's own shim context, and that
   -- carrier drives the loop. The explicit group route binds one listener per carrier through
   -- `Runtime.serveGroupCarriers`; a connection belongs to the loop that accepted it, which need not be the
-  -- loop that performed the group's initial bind.
+  -- loop that performed the group's initial bind, and the group route keeps that connection's handler and raw
+  -- completions on the accepting loop's owner (the route is installed before the body starts).
   let (carriers, outcome) ←
     if perLoop then
       Runtime.serveGroupCarriers e hooks workers (Runtime.loopback port) count? forceHandoff announce body

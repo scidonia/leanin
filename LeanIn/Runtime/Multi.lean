@@ -14,11 +14,11 @@ timer or signal a step arms on that carrier is delivered by that carrier's loop.
 shared inject and any free carrier takes it.
 
 **Where a connection runs.** Its submissions stay bound to the listener's context, so an operation from a
-handler on another worker still reaches the loop that accepted it. The body captures its shared executor route
-in its first step, and asynchronous completions use that route so the suspended body resumes on a carrier
-rather than on the loop's callback thread. The accept chain stays on the carrier that ran it; the
-handler is a carrier step, not a loop thread. The pool is widened; a single connection's protocol state machine
-is not split across two loops.
+handler on another worker still reaches the loop that accepted it. On the ordinary exclusive route the body
+captures its shared executor route in its first step, and asynchronous completions use that route so the
+suspended body resumes on a carrier rather than on the loop's callback thread. The accept chain stays on the
+carrier that ran it; the handler is a carrier step, not a loop thread. The pool is widened; a single
+connection's protocol state machine is not split across two loops.
 
 The completion wait polls rather than parking on the carriers' condition variable: a push uses `notifyOne`, and
 a caller competing for that wake can leave the intended carrier asleep. It polls the carriers as well, so a
@@ -34,6 +34,14 @@ cannot target. A
 connection is accepted on, and submits to, the loop that owns its listener; `Conn.acceptedLoopId?` reports that
 loop per connection. With a count, one shared counter stops every sibling acceptor, each loop closes its own
 listener, and every accepted body is drained before the group returns.
+
+The group route delivers differently from the ordinary one, and the difference is what pins a connection to
+its carrier. Its accept loop and each body's first step are enqueued on the accepting worker's owner-only
+pinned lane instead of the shared inject or a stealable ring, so the accept chain and the handler's first step
+stay on the loop's owner. The connection's route is that same pinned enqueue, installed before the body starts,
+so a socket completion — raw or awaited, including a timeout fired on another thread — is enqueued for the
+accepting carrier and the owning loop is woken to take it; the body's completion still takes the ordinary local
+route so the registry's join can collect it.
 -/
 
 namespace LeanIn.Runtime
@@ -48,6 +56,31 @@ def spawnShared (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) := do
     (fired cancel e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resumeShared v))
   e.pushInject (Task.Item.sendable it)
   return ⟨cell, cancel⟩
+
+/-- **Run `a` with the local route replaced for its own first step**, restoring the caller's route for the
+continuation. A spawn reads `ctx.resume` to enqueue the child, so the override has to wrap the *spawn
+computation*, not the child: wrapping the child would be too late. -/
+private def withResume (resume : Task.Item → BaseIO Unit) (a : Task.Async α) : Task.Async α :=
+  ⟨fun k ctx => a.step (fun v ctx' => k v { ctx' with resume := ctx.resume }) { ctx with resume := resume }⟩
+
+/-- **Spawn onto worker `worker`'s pinned lane.** The item `Async.spawn` enqueues through the parent's local
+route is placed on that worker's owner-only FIFO instead; the child's context is rebuilt at fire time from the
+unchanged route table, so its later steps take the ordinary route. -/
+private def spawnPinned (e : Executor cap) (worker : Nat) (a : Task.Async α) :
+    Task.Async (Task.Task α) :=
+  -- The item crosses through the same `Sendable` marker every carrier push uses; the executor's pinned
+  -- transaction is reached only with a minted marker, so the call below reads `.val` immediately.
+  withResume (fun it => Sched.Executor.pushPinnedRaw e worker (Task.Item.sendable it).val)
+    (Task.Async.spawn a)
+
+/-- **The group accept loop's own continuation on the accepting worker's pinned lane.** `acceptRaw`'s `push`
+is the lane, so the loop owner's resolution enqueues the continuation where only that carrier can take it and
+it cannot be stolen; the last step re-binds the context to that worker's ordinary route. -/
+private def acceptPinned (e : Executor cap) (worker : Nat) (l : Listener) : Task.EAsync IO.Error Conn :=
+  ⟨fun k ctx => do
+    Io.acceptRaw l
+      (fun it => Sched.Executor.pushPinnedRaw e worker (Task.Item.sendable it).val)
+      (fun r => k r (ctx.rebind worker))⟩
 
 /-- The accept loop with shared dispatch: an accepted connection is served through `Conn.serveBody` and
 spawned on the shared inject. The loop itself stays on the carrier that ran its first step. -/
@@ -279,8 +312,16 @@ private def groupAcquire (worker p : Nat) (addr : Std.Net.SocketAddress) (forceH
 /-- Accept until the group's shared count reaches zero, or without a bound when `count?` is `none`. A stopped
 accept is how this loop learns the group is finished, but only when the stop was deliberate; an operational
 accept failure stops the siblings and is rethrown so the group reports it instead of returning a short run as
-a clean finish. The bodies it already spawned stay in `reg` and are drained by the caller. -/
-private partial def groupAcceptLoop (e : Sched.Executor Task.Item cap) (hooks : Hooks) (l : Listener)
+a clean finish. The bodies it already spawned stay in `reg` and are drained by the caller.
+
+The loop's own continuation is delivered on the accepting worker's pinned lane (`acceptPinned`), so it
+cannot be stolen off that carrier, and each body is spawned on the same lane. The spawn's initial item goes to
+that worker's lane instead of the ordinary slot/ring the placement rule could move, and only that carrier takes
+it, so the body's first step stays pinned. Before that spawn, the connection's route is installed as the same
+lane, so later completions — a timeout included — are enqueued for the owner and wake its loop. The body's
+completion still takes the ordinary local route, so it may finish on any carrier and the registry's join finds
+it. -/
+private partial def groupAcceptLoop (e : Executor cap) (worker : Nat) (l : Listener)
     (count? : Option Nat) (remaining : IO.Ref Nat) (group : GroupListeners)
     (body : Conn → Task.EAsync IO.Error Unit) (reg : Task.Registry (Except IO.Error Unit)) :
     Task.EAsync IO.Error Unit := do
@@ -293,7 +334,7 @@ private partial def groupAcceptLoop (e : Sched.Executor Task.Item cap) (hooks : 
     monadLift group.abortAccepts
   else
     let accepted : Except IO.Error Conn ←
-      try pure (.ok (← Listener.accept l hooks))
+      try pure (.ok (← acceptPinned e worker l))
       catch e => pure (.error e)
     match accepted with
     | .error e =>
@@ -308,12 +349,24 @@ private partial def groupAcceptLoop (e : Sched.Executor Task.Item cap) (hooks : 
           monadLift group.abortAccepts
           throw e
     | .ok c =>
+        -- The pinned lane is named by this worker's index. The connection must be the one that loop
+        -- accepted, so the enqueue and the body's first step cannot silently land on another carrier.
+        let owner? ← monadLift (Conn.acceptedLoopId? c)
+        let expected? ← monadLift (Listener.acceptedLoopId? l)
+        unless owner? == expected? do
+          throw (IO.userError
+            "Runtime.serveGroupCarriers: the accepted connection belongs to another loop")
         let take : Bool ← match count? with
           | none => pure true
           | some _ => monadLift ((remaining.modifyGet fun n =>
               if n == 0 then (false, n) else (true, n - 1)) : IO Bool)
         if take then
-          let h ← monadLift (spawnShared e (Conn.serveBody body c))
+          -- Install the owner-delivery route before the body's first step can start a read, a send or a timer:
+          -- every later completion, including a timeout that fires on a non-owner thread, is enqueued on this
+          -- worker's pinned lane and the owning loop is woken to take it.
+          monadLift (Conn.setDelivery c (fun it =>
+            Sched.Executor.pushPinnedRaw e worker (Task.Item.sendable it).val))
+          let h ← Task.EAsync.ofAsync (spawnPinned e worker (Conn.serveBody body c))
           monadLift (Task.Registry.add reg h)
         else
           monadLift (Io.close c)
@@ -323,16 +376,16 @@ private partial def groupAcceptLoop (e : Sched.Executor Task.Item cap) (hooks : 
               let n ← monadLift (remaining.get : IO Nat)
               pure (n == 0)
         if nowDone then monadLift group.abortAccepts
-        groupAcceptLoop e hooks l count? remaining group body reg
+        groupAcceptLoop e worker l count? remaining group body reg
 
 /-- Serve one group listener on the carrier that bound it. The listener is closed after its acceptors stop and
 its accepted bodies drain, so a per-loop shutdown releases that loop's handle while its siblings keep the port. -/
-private def serveGroupListener (e : Sched.Executor Task.Item cap) (hooks : Hooks) (l : Listener)
+private def serveGroupListener (e : Executor cap) (worker : Nat) (l : Listener)
     (count? : Option Nat) (remaining : IO.Ref Nat) (group : GroupListeners)
     (body : Conn → Task.EAsync IO.Error Unit) : Task.EAsync IO.Error Unit := do
   let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
   let failure? ← try
-      groupAcceptLoop e hooks l count? remaining group body reg
+      groupAcceptLoop e worker l count? remaining group body reg
       Task.EAsync.ofAsync (Task.Registry.joinAll reg)
       pure (none : Option IO.Error)
     catch e => pure (some e)
@@ -344,7 +397,7 @@ private def serveGroupListener (e : Sched.Executor Task.Item cap) (hooks : Hooks
   | some e => throw e
   | none   => pure ()
 
-private def groupBootstrap (e : Sched.Executor Task.Item cap) (hooks : Hooks) (p worker : Nat)
+private def groupBootstrap (e : Executor cap) (p worker : Nat)
     (addr : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
     (body : Conn → Task.EAsync IO.Error Unit)
@@ -358,7 +411,7 @@ private def groupBootstrap (e : Sched.Executor Task.Item cap) (hooks : Hooks) (p
         if worker == 0 then
           let route ← monadLift (Listener.routeOf l)
           monadLift (announce cfg.addr route)
-        serveGroupListener e hooks l count? remaining group body
+        serveGroupListener e worker l count? remaining group body
         pure ()
       catch e =>
         monadLift group.abortAccepts
@@ -421,13 +474,19 @@ SO_REUSEPORT; otherwise the first bind attempts an owned SO_REUSEPORT listener, 
 kernel refuses reuseport worker `0` owns the only listener and dispatches accepted sockets to the other
 workers' loops.
 
-The bootstrap tasks are placed in each worker's own LIFO slot before the carriers start, so the owner that
-binds a loop is fixed by placement rather than by a wake that cannot target it. -/
-def serveGroupCarriers (e : Executor cap) (hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
+A connection belongs to the loop that accepted it. The accept loop's own continuation and every body's first
+step are enqueued on that loop's owner-only pinned lane, named by the bootstrap's explicit worker index, and the
+connection's raw-completion route is that same lane, installed before its body starts; so the accept chain, the
+first step and every later completion stay on the accepting carrier, and `Conn.deliver` wakes that loop natively
+after enqueueing. The bootstrap tasks are placed in each worker's own LIFO slot before the carriers start, so
+the owner that binds a loop is fixed by placement rather than by a wake that cannot target it. -/
+def serveGroupCarriers (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
     (body : Conn → Task.EAsync IO.Error Unit) : IO (Carriers cap × Except IO.Error Unit) := do
   if p == 0 then throw (.userError "Runtime.serveGroupCarriers: at least one carrier is required")
+  if p > e.workerCount then
+    throw (.userError s!"Runtime.serveGroupCarriers: {p} carriers exceed the executor's {e.workerCount} workers")
   let start ← GroupStart.new
   let group ← GroupListeners.new
   let remaining ← IO.mkRef (count?.getD 0)
@@ -435,7 +494,7 @@ def serveGroupCarriers (e : Executor cap) (hooks : Hooks) (p : Nat) (addr : Std.
   let result ← (Task.Join.new : IO (Task.Join (Except IO.Error Unit)))
   for worker in List.range p do
     let a : Task.EAsync IO.Error Unit :=
-      groupBootstrap e hooks p worker addr count? forceHandoff announce body start group remaining
+      groupBootstrap e p worker addr count? forceHandoff announce body start group remaining
     let cancel ← Task.Cancel.new
     let done : Except IO.Error Unit → Task.Ctx → IO Unit := fun r _ => do
       let last ← doneLeft.modifyGet fun n => if n <= 1 then (true, 0) else (false, n - 1)

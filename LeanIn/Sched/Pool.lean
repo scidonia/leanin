@@ -106,6 +106,10 @@ inductive Served where
   | flushed
   /-- Neither: the ring. -/
   | queue
+  /-- The worker's owner-only pinned lane served the take. Not a pool decision — a pool has no such lane —
+  so no `Pool` operation produces it: it is the name the executor's public take record uses when its pinned
+  lane is the source of the item it returns. -/
+  | pinned
 deriving Repr, BEq, DecidableEq
 
 /-- **A take and the decision it made.** `observed` is the LIFO slot's occupant as the decision read it,
@@ -119,7 +123,7 @@ a fourth `slot`. -/
 structure TakeReport (α : Type) (cap : Nat) where
   /-- The LIFO slot's occupant before this take, as the decision observed it. -/
   observed : Option α
-  /-- Which way the decision went. -/
+  /-- Which way the decision went, or `.pinned` when the executor's pinned lane served the item. -/
   served   : Served
   /-- The item taken, if any. -/
   item     : Option α

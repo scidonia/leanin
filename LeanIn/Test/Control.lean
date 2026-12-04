@@ -6,6 +6,7 @@ public import Std.Http
 public import LeanIn.Sched.Basic
 public import LeanIn.Sched.Executor
 public import LeanIn.Runtime.Basic
+public import LeanIn.Runtime.Multi
 public import LeanIn.Http.Server
 public import LeanIn.Runtime.Leaf
 public import LeanIn.Runtime.Net
@@ -1655,6 +1656,8 @@ def executorQueue : IO UInt32 := do
       | Sched.Served.slot    => lifo.modify (· ++ [x]); polls := polls + 1
       | Sched.Served.flushed => flushed := true; flush.modify (· ++ [x])
       | Sched.Served.queue   => if flushed then flush.modify (· ++ [x]) else pure ()
+      -- This mode stages no pinned work, so a take the lane served cannot occur here.
+      | Sched.Served.pinned  => pure ()
       delivered.modify (· ++ [x])
       -- The body that just ran: the chained continuations locally spawn the next of 401..403.
       if 400 ≤ x && x < 403 then
@@ -1673,11 +1676,12 @@ def executorQueue : IO UInt32 := do
   return 0
 
 /-- The decision kind's own name in SC21's record: the LIFO slot served it, the spent slot was cleared for the
-shared list, or neither — the ring. -/
+shared list, the worker's pinned lane served it, or neither — the ring. -/
 private def servedName : Sched.Served → String
   | Sched.Served.slot    => "slot"
   | Sched.Served.flushed => "flushed"
   | Sched.Served.queue   => "queue"
+  | Sched.Served.pinned  => "pinned"
 
 /-- **SC21 — a chain that keeps the LIFO slot occupied is interrupted at the allowance.**
 
@@ -1735,6 +1739,99 @@ def executorLifoTurns : IO UInt32 := do
     ++ s!"|delivered=[{String.intercalate "," ((← delivered.get).map toString)}]"
     ++ s!"|flushes={flushes}|held={st.held}|taken={st.taken}|pendingAfter={st.inject.length}"
     ++ s!"|runUs={(t1 - t0) / 1000}")
+  return 0
+
+/-- **The public worker-`0` take and report on pinned work.**
+
+Each marker is staged only in worker `0`'s pinned lane, with the pool, the LIFO slot and the shared list empty,
+so the driver's two public operations are read on one lane each: `takeReport` must return the staged item and
+name the lane as its source, and `take` — which delegates to the same path — must return the next one. An item
+that went missing, or a report that named another source, throws instead of printing a record, so the mode's
+exit status is the assertion.
+
+Before that, the same executor is asked for too many carriers at both public entry points: the group wrapper
+with more carriers than workers, and `startCarriersFrom` with a nonempty range outside the workers. Each must be
+refused with its own range error, before a carrier, listener, group start or bootstrap item exists. A call that
+unexpectedly starts carriers is stopped and joined before the control fails, so a missing guard leaves no
+threads behind.
+
+Diagnostic: `lake exe controls --executor-pinned-take`. -/
+def executorPinnedTake : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 2
+  let ce ← Sched.Executor.new Task.Item 256 2
+  -- The group wrapper refuses more carriers than the executor has workers before it creates a group start, a
+  -- listener or a bootstrap item; `Executor.observe` is the public reading that nothing was enqueued or parked.
+  -- A call that unexpectedly returns carriers is stopped and joined before the control fails, and the zero count
+  -- bounds such a call to no accepted connections rather than a wait for clients.
+  let groupAddr := Runtime.loopback 0
+  let hooks ← Runtime.Hooks.new
+  let groupBody : Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit := fun _ =>
+    LeanIn.Task.EAsync.fail (IO.userError "carrier range control: a refused group call reached its body")
+  let expectedGroup := s!"Runtime.serveGroupCarriers: 3 carriers exceed the executor's {ce.workerCount} workers"
+  let before ← ce.observe
+  let mut groupStarted : Option (Runtime.Carriers 256) := none
+  let mut groupRefusal : Option IO.Error := none
+  try
+    let (c, _) ← Runtime.serveGroupCarriers ce hooks 3 groupAddr (some 0) false (fun _ _ => pure ()) groupBody
+    groupStarted := some c
+  catch ex =>
+    groupRefusal := some ex
+  let after ← ce.observe
+  match groupStarted with
+  | some c =>
+      try c.stop catch _ => pure ()
+      try c.join catch _ => pure ()
+      throw (IO.userError s!"carrier range control: serveGroupCarriers with 3 carriers started carriers, expected {expectedGroup}")
+  | none =>
+      match groupRefusal with
+      | some ex =>
+          unless toString ex == expectedGroup do
+            throw (IO.userError s!"carrier range control: serveGroupCarriers with 3 carriers refused with {ex}, expected {expectedGroup}")
+          unless after == before do
+            throw (IO.userError s!"carrier range control: serveGroupCarriers changed the executor's held/parked counts from ({before.1}, {before.2}) to ({after.1}, {after.2})")
+      | none => pure ()
+  -- A nonempty carrier range outside the executor's workers must be refused before any carrier exists, so it
+  -- is safe to ask this executor directly: on refusal nothing was allocated or started, and on an unexpected
+  -- success the started carriers are stopped and joined before the control fails, rather than leaked.
+  let expectRefusal (first p : Nat) : IO Unit := do
+    let expected := s!"Runtime.startCarriersFrom: carriers {first}..{first + p - 1} exceed the executor's {ce.workerCount} workers"
+    let mut started : Option (Runtime.Carriers 256) := none
+    let mut refusal : Option IO.Error := none
+    try
+      started := some (← Runtime.startCarriersFrom ce first p)
+    catch ex =>
+      refusal := some ex
+    match started with
+    | some c =>
+        try c.stop catch _ => pure ()
+        try c.join catch _ => pure ()
+        throw (IO.userError s!"carrier range control: startCarriersFrom {first} {p} started carriers, expected {expected}")
+    | none =>
+        match refusal with
+        | some ex =>
+            unless toString ex == expected do
+              throw (IO.userError s!"carrier range control: startCarriersFrom {first} {p} refused with {ex}, expected {expected}")
+        | none => pure ()
+  expectRefusal 2 1
+  expectRefusal 1 2
+  expectRefusal 3 1
+  let itemText : Option Nat → String
+    | some x => toString x
+    | none   => "<none>"
+  e.pushPinnedRaw 0 701
+  let report ← e.takeReport
+  e.pushPinnedRaw 0 702
+  let taken ← e.take
+  let reportItem := itemText report.item
+  let reportSource := servedName report.served
+  let takeItem := itemText taken
+  unless report.item == some 701 do
+    throw (IO.userError s!"pinned take control: takeReport returned {reportItem}, expected 701")
+  unless report.served == Sched.Served.pinned do
+    throw (IO.userError s!"pinned take control: takeReport reported {reportSource}, expected pinned")
+  unless taken == some 702 do
+    throw (IO.userError s!"pinned take control: take returned {takeItem}, expected 702")
+  IO.println s!"pinnedtake|reportItem={reportItem}|reportSource={reportSource}|takeItem={takeItem}"
   return 0
 
 /-- **SC22, the route clause's arm — where a step's deferred enqueue lands.**
@@ -6088,6 +6185,7 @@ def runMode (args : List String) : IO UInt32 := do
   | "--executor-park" :: _ => return ← executorPark 256
   | "--executor-queue" :: _ => return ← executorQueue
   | "--executor-lifo-turns" :: _ => return ← executorLifoTurns
+  | "--executor-pinned-take" :: _ => return ← executorPinnedTake
   | "--executor-route" :: rest => return ← executorRoute (argNat rest "--bound" 200000)
   | "--runtime-threads" :: _ => return ← runtimeThreads
   | "--runtime-bench" :: _ => return ← runtimeBench
