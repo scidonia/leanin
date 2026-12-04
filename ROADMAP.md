@@ -1368,6 +1368,32 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 33,
+      "source": "#proposal",
+      "reason": "Windows is documented unavailable; the fallback is a deferred follow-up issue.",
+      "changes": [
+        {
+          "item": "D15",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "c/netuv.c",
+            "LeanIn/Exe/Server.lean",
+            "flake.nix",
+            "docs/transport.md",
+            "tests/windows-accept-contract.md",
+            "tests/windows-accept-contract.sh"
+          ],
+          "to": [
+            "c/netuv.c",
+            "flake.nix",
+            "docs/transport.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1985,11 +2011,8 @@ library build; a build alone is compilation evidence, not runtime evidence.
       ],
       "ownedPaths": [
         "c/netuv.c",
-        "LeanIn/Exe/Server.lean",
         "flake.nix",
-        "docs/transport.md",
-        "tests/windows-accept-contract.md",
-        "tests/windows-accept-contract.sh"
+        "docs/transport.md"
       ],
       "overlap": "serialize",
       "order": 11,
