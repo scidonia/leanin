@@ -16,6 +16,8 @@ public import LeanIn.Test.Machines
 public import LeanIn.Task.Sync
 public import LeanIn.Task.Registry
 public import LeanIn.Net.Transport
+public import LeanIn.Net.Tcp
+public import LeanIn.Test.WebSocketScripted
 
 public section
 
@@ -5915,6 +5917,385 @@ private def neverStopTask : IO (LeanIn.Task.Task Unit) := do
   let token ← LeanIn.Task.Cancel.new
   return ⟨cell, token⟩
 
+/-- One carrier error in the shape a control record prints. -/
+private def sizeNetWord : LeanIn.Net.Error → String
+  | .connect m => s!"connect|{m}"
+  | .dns m => s!"dns|{m}"
+  | .deadline => "deadline"
+  | .cancelled => "cancelled"
+  | .busy => "busy"
+  | .closed => "closed"
+  | .io m => s!"io|{m}"
+
+/-- **One sized-read round over a real loopback socket.** The peer is gated until the seed read has stopped, so
+the reader's 65,536-byte native read is still in flight when the seed returns and the next chips arrive. The
+round then reads with `size` until end of stream and reports each returned chunk length, the concatenation, and
+whether EOF was observed. No polling and no new diagnostic hook: the seed's own stop and `waitReaderStart` are the
+barrier. -/
+private def tcpSizedRound (size : UInt64) (payload : ByteArray) :
+    IO (Except String (List Nat × ByteArray × Bool)) := do
+  let hooks ← Runtime.Hooks.new
+  let l ← Runtime.Listener.bind (Runtime.loopback 0)
+  let addr ← Runtime.Listener.sockName l
+  let release ← IO.Promise.new (α := Except IO.Error Unit)
+  let released ← IO.mkRef false
+  let fireRelease : IO Unit := do
+    unless (← released.get) do
+      released.set true
+      release.resolve (Except.ok ())
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let prog : LeanIn.Task.EAsync LeanIn.Net.Error
+      (Except LeanIn.Net.Error (List Nat × ByteArray × Bool)) := do
+    let c ← LeanIn.Net.Tcp.connectAddr addr 5000
+    let server ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.spawn
+        (Runtime.serveNJoin hooks l 1 (fun c => do
+          let _ ← Runtime.awaitPromiseE hooks release
+          let _ ← LeanIn.Runtime.Io.sendAll c #[payload]
+          pure ())))
+    let hooks2 ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO Runtime.Hooks.new)
+    let clock := Runtime.Clock.live hooks2
+    let stopCell ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit)))
+    let stopToken ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new)
+    let stopPush ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+    let stop : LeanIn.Task.Task Unit := ⟨stopCell, stopToken⟩
+    let stopRead : IO Unit := LeanIn.Task.Join.resolveFirst stopCell stopPush ()
+    let clientOutcome : Except LeanIn.Net.Error (List Nat × ByteArray × Bool) ← try
+      let seed ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
+        (LeanIn.Net.Tcp.recv? c hooks2 clock stop none))
+      let _ ← LeanIn.Net.Tcp.waitReaderStart c
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO stopRead)
+      match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await seed) with
+      | .ok none => pure ()
+      | _ => throw (.io "the seed read did not stop before the payload was sent")
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO fireRelease)
+      let stop2 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO neverStopTask)
+      let mut acc : ByteArray := ByteArray.empty
+      let mut sizes : List Nat := []
+      let mut eof := false
+      let mut fuel : Nat := 8
+      while !eof && fuel > 0 do
+        fuel := fuel - 1
+        match ← LeanIn.Net.Tcp.recvSized? c size hooks2 clock stop2 (some 2000) with
+        | none => eof := true
+        | some none => eof := true
+        | some (some bytes) =>
+            sizes := sizes ++ [bytes.size]
+            acc := acc ++ bytes
+      pure (.ok (sizes, acc, eof))
+    catch err =>
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO stopRead)
+      pure (.error err)
+    LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO fireRelease)
+    let serverOutcome ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await server)
+    match serverOutcome with
+    | .ok () => pure clientOutcome
+    | .error err => pure (.error (.io s!"TCP read-size server failed: {err}"))
+  let outcome : Except LeanIn.Net.Error
+      (Except LeanIn.Net.Error (List Nat × ByteArray × Bool)) ← Runtime.run e prog
+  match outcome with
+  | .ok (.ok r) => return .ok r
+  | .ok (.error err) => return .error (sizeNetWord err)
+  | .error err => return .error (sizeNetWord err)
+
+/-- **Bound, normalization and suffix conservation for the sized read.** Actor: the `controls` executable
+driving a fresh TCP client against a gated loopback peer. Boundary: `lake exe controls --transport-read-size`.
+Given a reader with a 65,536-byte read in flight and a stopped seed read, and five bytes arriving, when sized
+reads at 1, 2, 0 and above the cap consume them, then the size-1 round returns five one-byte chunks, the size-2
+round returns 2+2+1, each exactly once and in order, the zero and above-cap rounds return the whole payload, and
+the normalizer maps zero and above-cap to 65,536. -/
+def transportReadSizeContract : IO UInt32 := do
+  let normalizeOk :=
+    LeanIn.Net.normalizeReadSize 0 == 65536 &&
+    LeanIn.Net.normalizeReadSize 1 == 1 &&
+    LeanIn.Net.normalizeReadSize 2 == 2 &&
+    LeanIn.Net.normalizeReadSize 65536 == 65536 &&
+    LeanIn.Net.normalizeReadSize 65537 == 65536
+  let payload : ByteArray := "hello".toUTF8
+  let one ← tcpSizedRound 1 payload
+  let small ← tcpSizedRound 2 payload
+  let zero ← tcpSizedRound 0 payload
+  let above ← tcpSizedRound 65537 payload
+  let roundOk (expect : List Nat) (r : Except String (List Nat × ByteArray × Bool)) : Bool :=
+    match r with
+    | .ok (sizes, bytes, eof) => sizes == expect && bytes == payload && eof
+    | .error _ => false
+  let oneOk := roundOk [1, 1, 1, 1, 1] one
+  let smallOk := roundOk [2, 2, 1] small
+  let zeroOk := roundOk [5] zero
+  let aboveOk := roundOk [5] above
+  let oneDetail := match one with
+    | .ok (sizes, bytes, eof) => s!"oneSizes={sizes}|oneBytes={String.fromUTF8! bytes}|oneEof={eof}"
+    | .error m => s!"oneError={m}"
+  let detail := match small with
+    | .ok (sizes, bytes, eof) => s!"smallSizes={sizes}|smallBytes={String.fromUTF8! bytes}|smallEof={eof}"
+    | .error m => s!"smallError={m}"
+  let zeroDetail := match zero with
+    | .ok (sizes, bytes, _) => s!"zeroSizes={sizes}|zeroBytes={String.fromUTF8! bytes}"
+    | .error m => s!"zeroError={m}"
+  let aboveDetail := match above with
+    | .ok (sizes, bytes, _) => s!"aboveSizes={sizes}|aboveBytes={String.fromUTF8! bytes}"
+    | .error m => s!"aboveError={m}"
+  IO.println s!"transportReadSize|normalize={normalizeOk}|one={oneOk}|small={smallOk}|zero={zeroOk}|above={aboveOk}|{oneDetail}|{detail}|{zeroDetail}|{aboveDetail}"
+  return if normalizeOk && oneOk && smallOk && zeroOk && aboveOk then 0 else 1
+
+/-- The record the pong control prints, one field per observable clause. -/
+private structure PongReport where
+  stopPrompt : Bool := false
+  busyWhileReading : Bool := false
+  retainedAfterStop : Nat := 0
+  noPongBeforeResume : Bool := false
+  resumedPing : Bool := false
+  resumedNext : Bool := false
+  pongsAfterResume : Nat := 0
+  deadlineExpired : Bool := false
+  repeatedRetained : Nat := 0
+  sweepBounded : Bool := false
+  sweepReady : Nat := 999
+  closeBounded : Bool := false
+  closeFrame : Bool := false
+  transportClosed : Bool := false
+  afterClose : String := ""
+  failureSurfaced : String := ""
+  failureTerminal : String := ""
+  unsupportedExplicit : String := ""
+
+private abbrev WsErr := LeanIn.Net.WebSocket.Error
+
+private def wsConnect (script : LeanIn.Test.WebSocketScripted.Script) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) (readSize : Option UInt64 := none) :
+    LeanIn.Task.EAsync WsErr (LeanIn.Net.WebSocket.Client LeanIn.Test.WebSocketScripted.Script) :=
+  LeanIn.Net.WebSocket.connectOver LeanIn.Test.WebSocketScripted.scriptTransport hooks clock script
+    "127.0.0.1" "/" (readSize := readSize)
+
+private def wsNever : LeanIn.Task.EAsync WsErr (LeanIn.Task.Task Unit) :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO neverStopTask)
+
+private def wsFake (plan : LeanIn.Test.WebSocketScripted.Fake) :
+    LeanIn.Task.EAsync WsErr LeanIn.Test.WebSocketScripted.Script :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (Std.Mutex.new plan))
+
+private def wsPush : LeanIn.Task.EAsync WsErr (LeanIn.Task.Item → BaseIO Unit) :=
+  LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+
+private def wsJoin : LeanIn.Task.EAsync WsErr (LeanIn.Task.Join Unit) :=
+  LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit)))
+
+private def wsCancel : LeanIn.Task.EAsync WsErr LeanIn.Task.Cancel :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new)
+
+private def wsSleep (clock : Runtime.Clock) (ms : Nat) : LeanIn.Task.EAsync WsErr Unit :=
+  LeanIn.Task.EAsync.ofAsync
+    (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat ms))
+
+private def wsState (script : LeanIn.Test.WebSocketScripted.Script) :
+    LeanIn.Task.EAsync WsErr LeanIn.Test.WebSocketScripted.Fake :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+    (script.atomically do return (← get)))
+
+private def wsPending (ws : LeanIn.Net.WebSocket.Client LeanIn.Test.WebSocketScripted.Script) :
+    LeanIn.Task.EAsync WsErr Nat :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+    (LeanIn.Net.WebSocket.pendingPongCount ws))
+
+private def wsCatch {α : Type} (a : LeanIn.Task.EAsync WsErr α)
+    (h : WsErr → LeanIn.Task.EAsync WsErr α) :
+    LeanIn.Task.EAsync WsErr α :=
+  MonadExcept.tryCatch (m := LeanIn.Task.EAsync WsErr) a h
+
+/-- **One retained pong under stop/deadline, exclusive resume, bounded sweep, terminal failure, and the
+unchanged close's active-reader path.** Actor: the `controls` executable driving the generic WebSocket client
+over the scripted byte transport, whose pong write is gated. Boundary: `lake exe controls --websocket-pong-stop`.
+Each clause is observed through the message API, the client's diagnostic pong count/readiness count, and the
+scripted transport's record of what the client wrote; no socket or live clock is reached. -/
+private def websocketPongProgram (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    LeanIn.Task.EAsync WsErr PongReport := do
+  -- A: stop while the pong is pending, retain it, then resume the same send from one later read.
+  let gateA ← wsJoin
+  let scriptA ← wsFake ({
+      frames :=
+        [LeanIn.Test.WebSocketScripted.serverFrame true 0x9 "p".toUTF8,
+         LeanIn.Test.WebSocketScripted.serverFrame true 0x1 "hi".toUTF8],
+      holdNextWrite := true, writeGate := some gateA } : LeanIn.Test.WebSocketScripted.Fake)
+  let wsA ← wsConnect scriptA hooks clock
+  let stopACell ← wsJoin
+  let stopAToken ← wsCancel
+  let firstA ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
+    (LeanIn.Net.WebSocket.recv? wsA ⟨stopACell, stopAToken⟩ none))
+  wsSleep clock 1
+  let neverA ← wsNever
+  let busyA ← wsCatch
+    (do let _ ← LeanIn.Net.WebSocket.recv? wsA neverA none; pure false)
+    (fun e => match e with
+      | .busy => pure true
+      | _ => throw e)
+  let pushA ← wsPush
+  LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst stopACell pushA ()))
+  let stoppedA ← match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await firstA) with
+    | .ok none => pure true
+    | _ => pure false
+  let retainedA ← wsPending wsA
+  let stateA0 ← wsState scriptA
+  LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst gateA pushA ()))
+  let resumedA ← LeanIn.Net.WebSocket.recv? wsA neverA none
+  let nextA ← LeanIn.Net.WebSocket.recv? wsA neverA none
+  let stateA1 ← wsState scriptA
+  let _ ← LeanIn.Net.WebSocket.close wsA
+  -- B: the unchanged close while the lease is suspended uses the active-reader branch.
+  let gateB ← wsJoin
+  let scriptB ← wsFake ({
+      frames := [LeanIn.Test.WebSocketScripted.serverFrame true 0x9 "q".toUTF8],
+      holdNextWrite := true, writeGate := some gateB } : LeanIn.Test.WebSocketScripted.Fake)
+  let wsB ← wsConnect scriptB hooks clock
+  let stopBCell ← wsJoin
+  let stopBToken ← wsCancel
+  let firstB ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
+    (LeanIn.Net.WebSocket.recv? wsB ⟨stopBCell, stopBToken⟩ none))
+  wsSleep clock 1
+  let pushB ← wsPush
+  LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst stopBCell pushB ()))
+  let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await firstB)
+  let closeB ← LeanIn.Net.WebSocket.close wsB
+  let stateB0 ← wsState scriptB
+  LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst gateB pushB ()))
+  wsSleep clock 1
+  let neverB ← wsNever
+  let afterCloseB ← wsCatch
+    (do let _ ← LeanIn.Net.WebSocket.recv? wsB neverB none; pure "open")
+    (fun e => pure e.describe)
+  -- C: a deadline while the pong is pending.
+  let gateC ← wsJoin
+  let scriptC ← wsFake ({
+      frames := [LeanIn.Test.WebSocketScripted.serverFrame true 0x9 "r".toUTF8],
+      holdNextWrite := true, writeGate := some gateC } : LeanIn.Test.WebSocketScripted.Fake)
+  let wsC ← wsConnect scriptC hooks clock
+  let neverC ← wsNever
+  let deadlineC ← wsCatch
+    (do let _ ← LeanIn.Net.WebSocket.recv? wsC neverC (some 5); pure "read")
+    (fun e => pure e.describe)
+  let retainedC ← wsPending wsC
+  let pushC ← wsPush
+  LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst gateC pushC ()))
+  let resumedC ← LeanIn.Net.WebSocket.recv? wsC neverC none
+  -- D: repeated canceled waits leave only a bounded readiness list on the retained pong.
+  let gateD ← wsJoin
+  let scriptD ← wsFake ({
+      frames := [LeanIn.Test.WebSocketScripted.serverFrame true 0x9 "s".toUTF8],
+      holdNextWrite := true, writeGate := some gateD } : LeanIn.Test.WebSocketScripted.Fake)
+  let wsD ← wsConnect scriptD hooks clock
+  let stopDCell ← wsJoin
+  let stopDToken ← wsCancel
+  let firstD ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
+    (LeanIn.Net.WebSocket.recv? wsD ⟨stopDCell, stopDToken⟩ none))
+  wsSleep clock 1
+  let pushD ← wsPush
+  LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst stopDCell pushD ()))
+  let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await firstD)
+  for _ in [0:40] do
+    let cell ← wsJoin
+    let token ← wsCancel
+    let push ← wsPush
+    LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst cell push ()))
+    let _ ← wsCatch
+      (do let _ ← LeanIn.Net.WebSocket.recv? wsD ⟨cell, token⟩ none; pure ())
+      (fun _ => pure ())
+  let readyD ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+    (LeanIn.Net.WebSocket.pendingPongReadyCount wsD))
+  let retainedD ← wsPending wsD
+  LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst gateD pushD ()))
+  let resumedD ← do
+    let neverD ← wsNever
+    LeanIn.Net.WebSocket.recv? wsD neverD none
+  let stateD ← wsState scriptD
+  -- E: a failed pong write is surfaced and leaves the client terminal.
+  let scriptE ← wsFake ({
+      frames := [LeanIn.Test.WebSocketScripted.serverFrame true 0x9 "t".toUTF8],
+      failWritesAfterUpgrade := true } : LeanIn.Test.WebSocketScripted.Fake)
+  let wsE ← wsConnect scriptE hooks clock
+  let neverE ← wsNever
+  let failureE ← wsCatch
+    (do let _ ← LeanIn.Net.WebSocket.recv? wsE neverE none; pure "read")
+    (fun e => pure e.describe)
+  let terminalE ← wsCatch
+    (do let _ ← LeanIn.Net.WebSocket.recv? wsE neverE none; pure "open")
+    (fun e => pure e.describe)
+  -- F: asking for a size on a transport without the capability is refused explicitly.
+  let gateF ← wsJoin
+  let scriptF ← wsFake ({ holdNextWrite := true, writeGate := some gateF }
+    : LeanIn.Test.WebSocketScripted.Fake)
+  let unsupportedF ← wsCatch
+    (do let _ ← wsConnect scriptF hooks clock (some 2); pure "connected")
+    (fun e => pure e.describe)
+  let pingA := match resumedA with
+    | some (some (.ping value)) => value == "p".toUTF8
+    | _ => false
+  let nextAok := match nextA with
+    | some (some (.text value)) => value == "hi"
+    | _ => false
+  let pingC := match resumedC with
+    | some (some (.ping value)) => value == "r".toUTF8
+    | _ => false
+  let pingD := match resumedD with
+    | some (some (.ping value)) => value == "s".toUTF8
+    | _ => false
+  return {
+    stopPrompt := stoppedA && pingA,
+    busyWhileReading := busyA,
+    retainedAfterStop := retainedA,
+    noPongBeforeResume := stateA0.pongs.isEmpty,
+    resumedPing := pingA,
+    resumedNext := nextAok,
+    pongsAfterResume := stateA1.pongs.length,
+    deadlineExpired := deadlineC == "transport.deadline" && retainedC == 1 && pingC,
+    repeatedRetained := retainedD,
+    sweepBounded := pingD && (match readyD with | some n => n ≤ 2 | none => false),
+    sweepReady := readyD.getD 999,
+    closeBounded := (match closeB with | .bounded => true | .peerClosed => false),
+    closeFrame := stateB0.sentClose.isSome,
+    transportClosed := stateB0.closed,
+    afterClose := afterCloseB,
+    failureSurfaced := failureE,
+    failureTerminal := terminalE,
+    unsupportedExplicit := unsupportedF
+  }
+
+/-- **The observable record.** Actor and boundary as `websocketPongProgram`; it prints one
+`websocketPong|…` line and returns nonzero unless every clause holds. -/
+def websocketPongContract : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let outcome ← Runtime.runVirtual hc e (websocketPongProgram hooks clock)
+  match outcome with
+  | .error err =>
+      IO.println s!"websocketPong|failed={err.describe}"
+      return 1
+  | .ok r =>
+      let ok := r.stopPrompt && r.busyWhileReading && r.retainedAfterStop == 1 &&
+        r.noPongBeforeResume && r.resumedPing && r.resumedNext && r.pongsAfterResume == 1 &&
+        r.deadlineExpired && r.repeatedRetained == 1 && r.sweepBounded &&
+        r.closeBounded && !r.closeFrame && r.transportClosed &&
+        r.afterClose == "transport.closed" &&
+        r.failureSurfaced == "transport.io:scripted write failure" &&
+        r.failureTerminal == "transport.closed" &&
+        r.unsupportedExplicit ==
+          "transport.io:WebSocket: the transport does not support the configured read size"
+      IO.println s!"websocketPong|stopPrompt={r.stopPrompt}|busy={r.busyWhileReading}|retained={r.retainedAfterStop}|noPongBeforeResume={r.noPongBeforeResume}|resumedPing={r.resumedPing}|resumedNext={r.resumedNext}|pongs={r.pongsAfterResume}|deadline={r.deadlineExpired}|repeatedRetained={r.repeatedRetained}|sweepBounded={r.sweepBounded}|ready={r.sweepReady}|closeBounded={r.closeBounded}|closeFrame={r.closeFrame}|transportClosed={r.transportClosed}|afterClose={r.afterClose}|failure={r.failureSurfaced}|terminal={r.failureTerminal}|unsupported={r.unsupportedExplicit}"
+      return if ok then 0 else 1
+
 /-- **R1 — a closed channel drains before it reports closed.** Actor: the `controls` executable driving a
 `LeanIn.Task.Sync.Channel`. Boundary: `lake exe controls --service-runtime-contract R1`; the shell fixture reads
 the one `serviceChannel|` record. Given a channel of capacity 2 and four spawned senders, and a second channel
@@ -6204,6 +6585,8 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-time-loser" :: _ => return ← runtimeTimeLoser
   | "--runtime-read-deadline" :: rest => return ← runtimeReadDeadline rest
   | "--transport-slot-contract" :: _ => return ← transportSlotContract
+  | "--transport-read-size" :: _ => return ← transportReadSizeContract
+  | "--websocket-pong-stop" :: _ => return ← websocketPongContract
   | "--service-runtime-contract" :: rest =>
     match rest with
     | "R1" :: _ => return ← serviceChannelContract

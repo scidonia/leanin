@@ -68,6 +68,32 @@ nothing, and the reader remains alive until its publication is refused by close 
 is the typed deadline path (TC3), the scripted WebSocket close wait requests a deadline and releases rather than
 parking on silence (W4), and close wakes a parked read and a parked write (TC8).
 
+**The additive sized read.** `Transport.recvSized?` is an optional capability:
+
+```lean
+recvSized? : Option (Hooks → Clock → α → UInt64 →
+             Task.Task Unit → Option Millisecond.Offset →
+             Task.EAsync Error (Option (Option ByteArray))) := none
+```
+
+`none` is a carrier that cannot honor an explicit size; a caller that supplies `WebSocket` `readSize` to such a
+transport is refused with a typed `.io` naming the unsupported capability rather than silently reading unsized.
+`WebSocket.connectOver` takes `readSize : Option UInt64 := none` after its `maxMessage` bound, and the client it
+returns keeps it: `none` leaves each underlying transport read at the carrier's own size, while `some n` bounds
+every handshake and frame chunk through the sized capability. The message layer still assembles and returns
+complete messages, so this option caps internal chunks and never truncates a message.
+`LeanIn.Net.normalizeReadSize` maps zero and values above 65,536 to the native cap and keeps smaller values. TCP
+and TLS provide the capability: a returned chunk is bounded by the normalized size, and plaintext the caller did
+not receive stays buffered for the next read, including when a larger read was already completed. `controls
+--transport-read-size` seeds that case with an in-flight 65,536-byte read, stops the seed, then reads five bytes
+at size two as 2+2+1 exactly once; the zero and above-cap rounds return the same five bytes whole.
+
+**The direct-cancellation limit.** Explicit `Task.cancel` of an outer `EAsync` task still has no
+cancellation-to-settlement observer and no atomic ownership transfer, so releasing a read admission after the
+carrier settles on cancellation remains prerequisite-blocked. This page does not promise a post-cancel cleanup
+callback, waits for a cancelled task to finish its carrier read, or a detached consuming read; `recv?`'s stop and
+deadline remain the supported cancellation path, and no model of the trace substitutes for source behavior.
+
 For TLS, the pump is that reader: it owns the socket read and publishes decrypted plaintext into one `ReadSlot`,
 so a caller's stop or deadline races only the slot's readiness wait. No scenario stops a live TLS read; the
 socket-level stop evidence is TC7 and W5, and the slot's own stop, deadline, and reader ownership are asserted
@@ -97,6 +123,17 @@ hanging (W4, close-silent). A close-frame write the transport refuses, a close w
 code that may not appear on the wire are loud failures, not a plausible `bounded` (W4); the transport is still
 released on those paths. The close payload the peer parses binds what the client actually sent (W4).
 
+A ping is answered by one retained pong write. The payload and writer handle stay with the client, the writer
+publishes its result into a one-result readiness slot, and a read's stop or deadline races a waiter on that slot
+rather than the writer, so the send completes or fails on its own. A losing read leaves the lease suspended with
+its admission still held; exactly one later `recv?` claims it and waits for that same send before reading another
+frame, then reports the ping it consumed. Repeated canceled waits are retired by the slot's bounded sweep, and a
+failed pong write is surfaced and leaves the client terminal. Because the suspended lease keeps the active-reader
+bit set, unchanged `close` takes its existing active-reader branch: it marks the client closed, releases the
+transport, and reports `bounded` without writing a competing close frame. `controls --websocket-pong-stop`
+observes the stop and deadline cases, the exclusive resume, the bounded readiness count, the failed-write terminal
+state, and that close path.
+
 **Channel and runtime.** Closing the closeable channel drains queued values before the next receive reports
 closed; parked senders are refused rather than stranded; a send after close enqueues nothing; and a second close
 leaves the channel closed rather than reopening it (R1). Closing the carrier retires a parked reader at its next
@@ -116,8 +153,8 @@ quiescence path is what the scenarios can exercise, not the alert write.
 |---|---|---|
 | `nats://` | `Tcp.connect` (untyped `IO.Error` channel), or `Tcp.connectAddr`/`Tcp.connectHost` (typed), then `Tcp.transport` | TC1–TC8; C1a–C1e |
 | `tls://` | `Tcp.connectAddr`/`connectHost`, `Tls.readPreface` for the plaintext greeting, `Tls.start tcp host config`, `Tls.Stream.transport`, `Tls.close` | S1–S12; S7, S8; C1 |
-| `ws://` | `Tcp.connectAddr`, then `WebSocket.connectOver Tcp.transport hooks clock tcp authority target` | WS2, W1, W4, W5, W7 |
-| `wss://` | `Tcp.connectAddr`, `Tls.start`, then `WebSocket.connectOver` with `Tls.Stream.transport` over the stream | W2, W8; WS3 |
+| `ws://` | `Tcp.connectAddr`, then `WebSocket.connectOver Tcp.transport hooks clock tcp authority target` (with `readSize`) | WS2, W1, W4, W5, W7 |
+| `wss://` | `Tcp.connectAddr`, `Tls.start`, then `WebSocket.connectOver` with `Tls.Stream.transport` over the stream (with `readSize`) | W2, W8; WS3 |
 
 **TCP.** `Tcp.connect` opens the same client on the untyped `IO.Error` channel; `Tcp.connectAddr` and
 `Tcp.connectHost` are the typed forms the carriers use. `Tcp.connectAddr` takes a `Std.Net.SocketAddress` in
@@ -204,6 +241,10 @@ The carrier contracts are manual and run on Linux loopback from the dev shell:
 
 ```sh
 nix develop -c lake build tcpClient wsClient wsCheck tlsClient tcpClaim controls
+nix develop -c lake exe controls --transport-read-size
+nix develop -c lake exe controls --websocket-pong-stop
+nix develop -c bash tests/tls-client-contract.sh --read-size
+nix develop -c bash tests/websocket-client-contract.sh WS2 W2 W1 W3 W4 W5 W6
 nix develop -c bash tests/transport-acceptance.sh
 ```
 

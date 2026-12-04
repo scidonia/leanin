@@ -521,6 +521,31 @@ private partial def writeChunkGo (i : Impl) (bytes : ByteArray) (offset : USize)
 
 private def writeChunk (i : Impl) (bytes : ByteArray) : Task.EAsync NetError Unit :=
   writeChunkGo i bytes 0
+/-- **The size-aware cancelable read.** Pending plaintext that a previous sized read did not return is reported
+first; otherwise the slot readiness wait is `recv?`'s. The returned chunk is bounded by `maxBytes` after
+normalization (zero and values above 65,536 become 65,536), and any unreturned plaintext stays in `pending` for
+the next read, so the bytes cross exactly once. -/
+def recvSized? (t : Stream) (maxBytes : UInt64) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync NetError (Option (Option ByteArray)) := do
+  let i := t.impl
+  let size := normalizeReadSize maxBytes
+  match ← liftIO (takePending i size) with
+  | some bytes => return some (some bytes)
+  | none =>
+      match (← capture (ReadSlot.recv? i.slot hooks clock stop deadline) :
+          Except NetError (Option (Option ByteArray))) with
+      | Except.ok none => return none
+      | Except.ok (some none) => return some none
+      | Except.ok (some (some bytes)) =>
+          return some (some (← liftIO (splitPending i bytes size)))
+      | Except.error .closed =>
+          match ← liftIO (getTerminal i) with
+          | some (.ok none) => return some none
+          | some (.ok (some bytes)) => return some (some (← liftIO (splitPending i bytes size)))
+          | some (.error e) => throw e
+          | none => throw .closed
+      | Except.error e => throw e
 
 /-- **Write every buffer, in order.** One writer is admitted at a time; a concurrent second call is the typed
 `.busy` rather than two records interleaving. The whole sequence holds the ciphertext write lock, so a record
@@ -661,7 +686,8 @@ def Stream.transport : Stream → Transport Stream := fun _ => {
   recv := fun s size => recv s size
   sendAll := fun s chunks => sendAll s chunks
   recv? := fun hooks clock s stop deadline => recv? s hooks clock stop deadline
-  close := fun s => close s }
+  close := fun s => close s
+  recvSized? := some (fun hooks clock s size stop deadline => recvSized? s size hooks clock stop deadline) }
 
 /-! ## Direct-TLS preface -/
 

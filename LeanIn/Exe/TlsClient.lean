@@ -20,6 +20,7 @@ Modes:
   cut        <caFile> <port>                    read `pong`, then report a cut stream as a typed I/O failure
   stall      <caFile> <port> <timeoutMs>        bound a handshake against a peer that withholds its flight
   writes     <caFile> <port>                    one-writer admission and ordered writes
+  readsize   <caFile> <port>                    read `pong` in at-most-two-byte cancelable sized chunks to EOF
   rawconnect <port>                             send a literal CONNECT line over plain TCP (a detector control)
 -/
 
@@ -254,6 +255,47 @@ private def writes (ca port : String) : Task.EAsync IO.Error Unit := do
           let _ ← captureNet (tr.close stream)
           say s!"tlsClient|busy={busyWord}|ordered={String.fromUTF8! echo}"
 
+/-- A stop handle that is never resolved: the sized harness read has no caller stop. -/
+private def neverStop : IO (Task.Task Unit) := do
+  return ⟨← Task.Join.new, ← Task.Cancel.new⟩
+
+/-- Read through the transport's sized capability until the verified end of stream, retaining every chunk and
+the largest one observed. The stop handle stays unresolved and no deadline is given, so a chunk can only arrive
+from a readiness win; `fuel` bounds the loop rather than the read. -/
+private partial def readSizedChunks (tr : LeanIn.Net.Transport LeanIn.Net.Tls.Stream)
+    (stream : LeanIn.Net.Tls.Stream) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stop : Task.Task Unit) (acc : ByteArray) (chunks maxChunk fuel : Nat) :
+    Task.EAsync IO.Error (ByteArray × Nat × Nat × Bool) := do
+  if fuel == 0 then throw (IO.userError "tlsClient: the sized read did not reach end of stream")
+  let read ← match LeanIn.Net.Transport.recvSized? tr with
+    | none => throw (IO.userError "tlsClient: the TLS transport has no sized read")
+    | some read => pure read
+  match ← captureNet (read hooks clock stream 2 stop none) with
+  | Except.error e => failNet e
+  | Except.ok none =>
+      throw (IO.userError "tlsClient: the sized read reported a stop that was never signalled")
+  | Except.ok (some none) => return (acc, chunks, maxChunk, true)
+  | Except.ok (some (some bytes)) =>
+      readSizedChunks tr stream hooks clock stop (acc ++ bytes) (chunks + 1)
+        (max maxChunk bytes.size) (fuel - 1)
+
+private def readsize (ca port : String) : Task.EAsync IO.Error Unit := do
+  let tcp ← connectPort (port.toNat?.getD 0).toUInt16
+  match ← startStream tcp "127.0.0.1" ca with
+  | Except.error e => failTls e
+  | Except.ok stream =>
+      let tr := LeanIn.Net.Tls.Stream.transport stream
+      let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
+      let clock := Runtime.Clock.live hooks
+      let stop ← Task.EAsync.ofAsync (Task.Async.ofIO neverStop)
+      let (bytes, chunks, maxChunk, sawEof) ← readSizedChunks tr stream hooks clock stop
+        ByteArray.empty 0 0 64
+      let _ ← captureNet (LeanIn.Net.Transport.close tr stream)
+      let bound : Bool := decide (maxChunk ≤ 2)
+      say s!"tlsClient|readsize|payload={String.fromUTF8! bytes}|chunks={chunks}|maxChunk={maxChunk}|bound={bound}|eof={sawEof}"
+      unless bound && sawEof && bytes == "pong".toUTF8 do
+        throw (IO.userError "tlsClient: the sized read did not conserve pong within its bound")
+
 /-- Send a real ClientHello and ignore what the peer does: the detector control for the tail scenario. -/
 private def tlsprobe (ca port : String) : Task.EAsync IO.Error Unit := do
   let tcp ← connectPort (port.toNat?.getD 0).toUInt16
@@ -284,6 +326,7 @@ public def main (args : List String) : IO UInt32 := do
     | "cut", _ :: ca :: port :: _ => cut ca port
     | "stall", _ :: ca :: port :: timeout :: _ => stall ca port timeout
     | "writes", _ :: ca :: port :: _ => writes ca port
+    | "readsize", _ :: ca :: port :: _ => readsize ca port
     | "tlsprobe", _ :: ca :: port :: _ => tlsprobe ca port
     | "rawconnect", _ :: port :: _ => rawconnect port
     | other, _ => throw (IO.userError s!"tlsClient: unknown mode {other}")

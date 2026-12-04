@@ -10,13 +10,15 @@ public section
 /-!
 # The transport interface and the one-slot read behind `recv?`
 
-A carrier — TCP, TLS, WebSocket — is used through one record of four operations, mirroring
-`Std.Http.Transport`'s shape while reporting on `LeanIn.Net.Error`:
+A carrier — TCP, TLS, WebSocket — is used through one record of four operations (plus an optional sized read),
+mirroring `Std.Http.Transport`'s shape while reporting on `LeanIn.Net.Error`:
 
 * `recv` is the ordinary read with no stop or deadline.
 * `sendAll` writes buffers in the order given.
 * `recv?` is the cancelable read: it races a caller's **readiness wait** against the caller's stop and an
   optional deadline, never a dequeue and never the socket read underneath.
+* `recvSized?` is the optional size-aware form of `recv?`; `none` means the carrier cannot honor an explicit
+  size, so a caller must refuse rather than read unsized.
 * `close` releases the carrier.
 
 **Why the read is a slot.** Cancelling a parked *socket* read loses whatever the read was about to consume: the
@@ -26,6 +28,11 @@ caller's stop or deadline cancels only the caller's **readiness wait**, which co
 that races with that wait stays in the slot for the next caller. The caller dequeues atomically with `takeReady`
 only after readiness has won, so no cancelled wait can remove bytes. That ownership rule is the decision
 `docs/nats-transport-plan.md` §6.1 records.
+
+The supported cancellation of a read is therefore the caller's stop or deadline. Explicit `Task.cancel` of the
+outer computation has no cancellation-to-settlement observer here and no atomic ownership transfer, so releasing a
+read admission after the carrier settles on cancellation is not implemented: a cancelled outer step neither waits
+for the parked carrier read nor releases its slot admission.
 
 **The slot's mechanism**, following `LeanIn.Task.Sync`'s waiter idiom: one `Std.Mutex` over the buffered outcome,
 a closed bit and the three waiter lists — `space` for publishers, `ready` for `recv?` callers waiting on
@@ -56,6 +63,12 @@ violation of the single-consumer rule rather than as a silent end of stream.
 
 namespace LeanIn.Net
 
+/-- **The maximum one sized read may return.** Zero and any value above the native 65,536-byte read cap
+normalize to the cap; a caller's smaller maximum is kept. The cap is the one the TCP reader uses, so a sized
+read never asks a carrier for more than an ordinary read already could. -/
+def normalizeReadSize (size : UInt64) : UInt64 :=
+  if size == 0 || size > 65536 then 65536 else size
+
 /-- **A carrier's four operations**, one dictionary passed explicitly. `α` is the carrier's own value — a
 connected socket, a TLS stream, a WebSocket channel — and every operation reports on `LeanIn.Net.Error`. -/
 structure Transport (α : Type) where
@@ -76,6 +89,13 @@ structure Transport (α : Type) where
     Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))
   /-- Release the carrier. Idempotent at the carrier's own implementation boundary. -/
   close : α → Task.EAsync LeanIn.Net.Error Unit
+  /-- **The optional size-aware cancelable read.** `none` means the carrier cannot honor an explicit read size;
+  a caller that wants one must refuse rather than silently using the unsized `recv?`. When present, the size is
+  a maximum returned chunk: zero and values above 65,536 normalize to the cap, and any unreturned suffix stays
+  buffered for the next read. The stop, deadline and result shapes are `recv?`'s. -/
+  recvSized? : Option (Runtime.Hooks → Runtime.Clock → α → UInt64 →
+    Task.Task Unit → Option Std.Time.Millisecond.Offset →
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))) := none
 
 /-- **A parked computation's wake cell, and the shared route that can wake it from plain `IO`.**
 

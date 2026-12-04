@@ -182,9 +182,10 @@ starts; changing one later reopens the workstreams it names.
    `tests/transport-slot-contract.sh` drives these outcomes through `controls --transport-slot-contract` on a
    harness clock; the compile-time witness pins the signatures. If a real `Selector` is chosen instead, it
    becomes G0 work and an inbound edge for N2, N4 and N5.
-2. **Transport shape.** Landed as `LeanIn.Net.Transport`, a record with `recv`, `sendAll`, `recv?`, `close`,
-   mirroring `Std.Http.Transport`'s four-method shape. A record rather than a typeclass: one dictionary passed
-   explicitly, no instance-search interaction across three modules.
+2. **Transport shape.** Landed as `LeanIn.Net.Transport`, a record with `recv`, `sendAll`, `recv?`, `close`, and
+   an optional `recvSized?` capability, mirroring `Std.Http.Transport`'s shape with that one optional addition. A
+   record rather than a typeclass: one dictionary passed explicitly, no instance-search interaction across three
+   modules.
 
    ```lean
    structure Transport (α : Type) where
@@ -194,11 +195,19 @@ starts; changing one later reopens the workstreams it names.
        Task.Task Unit → Option Std.Time.Millisecond.Offset →
        Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))
      close : α → Task.EAsync LeanIn.Net.Error Unit
+     recvSized? : Option (Runtime.Hooks → Runtime.Clock → α → UInt64 →
+       Task.Task Unit → Option Std.Time.Millisecond.Offset →
+       Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))) := none
    ```
 
    `Hooks` and `Clock` are explicit rather than hidden: the cancelable read races LeanIn tasks, so it needs the
    runtime's registration bookkeeping and the caller's own clock. The carrier's `recv` owns the read size, so
-   `recv?` takes no size argument.
+   `recv?` takes no size argument. The optional `recvSized?` is additive: it keeps the same stop/deadline/result
+   shapes and treats the size as a maximum returned chunk, normalizing zero and values above 65,536 to the cap.
+   TCP and TLS provide it and retain any unreturned suffix; a transport that does not provide it makes an explicit
+   size an explicit refusal, never a silent unsized read. `WebSocket.connectOver` takes
+   `readSize : Option UInt64 := none` to cap its internal handshake and frame chunks through this capability while
+   still returning complete messages.
 
 3. **TLS error taxonomy.** Landed as `LeanIn.Net.Tls.Config` and `LeanIn.Net.Tls.Error`, copied from
    `Nats.Transport.TLS`: `connect message`, `timeout`, `io message`. Not the six classes in requirements §3.3,
@@ -239,6 +248,15 @@ starts; changing one later reopens the workstreams it names.
    refuses with `.closed`, an active read, an active write, or an earlier claim with the typed `.busy`, and after
    a claim `recv`, `send`, `sendAll` and `shutdown` refuse further socket work while `close` stays available and
    idempotent. Behavior for an unclaimed client is unchanged.
+
+5. **WebSocket pending pong and the read lease.** On a ping the message layer retains one pong payload and one
+   writer Task, and publishes the writer's completion or failure into a one-result, non-consuming readiness slot.
+   A read's stop or deadline races a waiter on that slot, never the writer's handle, so the send is not
+   cancelled. The read lease is left suspended with `reading` still set: ordinary concurrent reads stay `.busy`,
+   exactly one later `recv?` claims the lease and resumes the same send before reading another frame, and the
+   unchanged `close` takes its existing active-reader branch without writing a competing close frame. Repeated
+   canceled waiters are retired by the slot's bounded sweep, and a failed write is surfaced and leaves the client
+   terminal. Explicit `Task.cancel` cleanup remains prerequisite-blocked as D26 records.
 
 A few smaller ones belong here because they cross workstreams:
 

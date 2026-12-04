@@ -1380,7 +1380,45 @@ correction: the clock already reports nanoseconds and the implementations alread
 
 ______________________________________________________________________
 
-### D26 — The HTTP server lives in `leanin`'s optional `LeanIn.Http` target, not in `sc-http-lean`'s client package.
+### D26 — Sized reads are additive, and a pending pong is one retained send behind a suspended read lease.
+
+**What it is.** `LeanIn.Net.Transport` gains an optional `recvSized?` capability that defaults to `none`, so every
+existing transport literal and `recv?` call keeps its behavior; a caller that supplies a size to a carrier without
+the capability is refused explicitly instead of silently reading unsized. `LeanIn.Net.normalizeReadSize` maps zero
+and values above 65,536 to the native cap and keeps smaller values. `Tcp.Client.recvSized?` bounds the returned
+chunk even when a larger outcome was already buffered, retains the unreturned suffix in one consumer-only buffer,
+and drains that suffix before a later read of either shape; `Tls.Stream.recvSized?` splits the pump's pending
+plaintext the same way. `WebSocket.connectOver` and `Client` gain `readSize : Option UInt64 := none`, which caps
+the internal handshake and frame chunks through that capability; a WebSocket message is still returned whole.
+
+On a ping, the WebSocket layer now starts one pong writer as a spawned child, retains its payload and handle, and
+publishes its completion or failure into a one-result readiness slot. A read's stop or deadline races a waiter on
+that slot, not the writer's handle, so the writer is never cancelled. A losing read leaves the lease suspended
+with `reading` still set; exactly one later `recv?` claims it and waits for the same send before reading another
+frame, then reports the ping whose pong completed. Repeated canceled waiters are retired by the slot's existing
+bounded sweep. A failed pong write is surfaced and leaves the client terminal.
+
+**Why.** The user asked that a size-aware read respect the caller's `readSize` across TCP/TLS/WS/WSS without
+losing bytes, and that the WebSocket pong/reader path not make stop/deadline cancellation unbounded. Keeping the
+old `recv?` names and defaults makes the change additive; retaining the suffix is what makes a smaller request
+safe over an outcome a larger one already fetched.
+
+**Unchanged close.** `WebSocket.close` is not modified. Because a suspended lease keeps `reading` set, the
+existing active-reader branch is the one it takes: it marks the client closed, closes the transport, and returns
+`bounded` without writing a competing close frame.
+
+**What it does not claim.** Explicit `Task.cancel` of an outer EAsync task still has no cancellation-to-settlement
+observer or atomic ownership transfer, so releasing a read admission after the carrier settles on cancellation
+remains prerequisite-blocked: no finalizer, detached consuming child, or early release was added, and awaiting a
+cancelled task still does not wait for cleanup. The WebSocket `readSize` caps internal chunks only; it does not
+truncate a message. No source/IO refinement theorem is claimed.
+
+**Evidence.** `controls --transport-read-size` (in-flight 65,536-byte seed read, size-2 suffix, normalization),
+`controls --websocket-pong-stop` (stop/deadline retain one pong, exclusive resume, bounded sweep, terminal write
+failure, unchanged close), `tests/tls-client-contract.sh --read-size`, and the live `ws://`/`wss://` scenarios
+with small internal chunks.
+
+### D27 — The HTTP server lives in `leanin`'s optional `LeanIn.Http` target, not in `sc-http-lean`'s client package.
 
 **What it is.** The per-connection HTTP/1.1 driver and the handler adapters under `LeanIn/Http/` belong to the
 `leanin` package. They are built through the optional `LeanIn.Http` Lake library target, which is separate from
@@ -1416,7 +1454,7 @@ ______________________________________________________________________
 
 ## Open
 
-No decision is open: D19's residual is closed by D22, and D26 is this register's last entry. The limits those
+No decision is open: D19's residual is closed by D22, and D27 is this register's last entry. The limits those
 records leave open — the uncarried cumulative head deadline, the trickling peer, `withTimeout`'s inert wheel
 entry when its computation wins and the skipped step it leaves queued when its deadline wins, the second
 measurement condition as D21 reads it, the harness clock's single-advancer convention as D22 reads it, D23's
