@@ -1286,6 +1286,32 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 30,
+      "source": "#proposal",
+      "reason": "The IPv6 bind makes the Net.lean wrapper policy doc stale.",
+      "changes": [
+        {
+          "item": "D14",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "c/netuv.c",
+            "LeanIn/Runtime/Io.lean",
+            "tests/ipv6-listener-contract.md",
+            "tests/ipv6-listener-contract.sh"
+          ],
+          "to": [
+            "c/netuv.c",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "tests/ipv6-listener-contract.md",
+            "tests/ipv6-listener-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1872,6 +1898,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "ownedPaths": [
         "c/netuv.c",
         "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Net.lean",
         "tests/ipv6-listener-contract.md",
         "tests/ipv6-listener-contract.sh"
       ],
