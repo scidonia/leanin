@@ -298,6 +298,10 @@ structure Executor (α : Type) (cap : Nat) where
   /-- One pinned FIFO per carrier, behind its own lock. Only that carrier takes from it; it is not a pool
   lane, so no placement rule, flush or steal can move an entry. -/
   private pinned            : Array (Std.Mutex (PinnedLane α))
+  /-- **Both per-carrier arrays hold one cell per carrier, and neither is empty.** `Executor.new` builds them
+  from one count and never from zero, so an index taken modulo `workers.size` — or `pinned.size`, which is
+  that same count — is always in range: there is no fallback cell for an index that cannot occur. -/
+  private sizePos : 0 < workers.size ∧ 0 < pinned.size
   /-- The shared list and the idle counters. The *cell* says a carrier is parked; only the condvar makes a
   thread sleep, and a push notifies under the same lock a park re-checks its predicate under. -/
   private inject            : Std.Mutex (InjectState α)
@@ -309,12 +313,6 @@ structure Executor (α : Type) (cap : Nat) where
   it starts and around each item it runs, and read by a metrics read; a read copies a few scalars per
   carrier, mutates nothing and notifies nobody, so it cannot perturb what it measures. -/
   private counters          : Std.Mutex (List CarrierCounters)
-  /-- The value a worker index that is out of range resolves to. `Array.getD` is the total accessor and an
-  array of mutexes has no default, so the fallback exists; every index this file resolves is taken modulo
-  the carrier count, so it is never the cell a transaction runs on. -/
-  private spare             : Std.Mutex (Pool α cap)
-  /-- The pinned lane an out-of-range worker index resolves to, for the same reason `spare` exists. -/
-  private pinnedSpare       : Std.Mutex (PinnedLane α)
   /-- **What a transaction writes into a pool's cell while it holds that pool's lock.**
 
 Writing this value releases the cell's hold on the pool the transaction read, which is necessary for an in-place
@@ -334,26 +332,34 @@ def countersAt (i : Nat) (f : CarrierCounters → CarrierCounters) : List Carrie
     | 0 => f c :: rest
     | n + 1 => c :: countersAt n f rest
 
+/-- Build `n` cells by running `mk` once per cell, returning the array with the proof that it holds exactly
+`n`. Every per-carrier array is built this way, so the executor carries the proof that a modulo index is in
+range rather than reserving an unreachable fallback cell. -/
+private def buildCells {β : Type} : (n : Nat) → IO β → IO { a : Array β // a.size = n }
+  | 0, _ => do return ⟨#[], rfl⟩
+  | n + 1, mk => do
+      let ⟨a, ha⟩ ← buildCells n mk
+      let x ← mk
+      return ⟨a.push x, by simp [Array.size_push, ha]⟩
+
 def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) := do
-  -- A pool per carrier, and never zero: every transaction resolves its worker index modulo this count, so an
-  -- empty array would leave the driver with nothing to run on.
+  -- A pool and a pinned lane per carrier, and never zero: every transaction resolves its worker index modulo
+  -- these counts, and the proof each array carries is what makes that index land inside one of them.
   let n := max 1 workers
-  let mut ws : Array (Std.Mutex (Pool α cap)) := #[]
-  for _ in List.range n do
-    ws := ws.push (← Std.Mutex.new (emptyPool α cap))
-  let mut ps : Array (Std.Mutex (PinnedLane α)) := #[]
-  for _ in List.range n do
-    ps := ps.push (← Std.Mutex.new ({} : PinnedLane α))
+  let ⟨ws, hws⟩ ← buildCells n (Std.Mutex.new (emptyPool α cap))
+  let ⟨ps, hps⟩ ← buildCells n (Std.Mutex.new ({} : PinnedLane α))
+  have hn : 0 < n := Nat.lt_of_lt_of_le Nat.zero_lt_one (Nat.le_max_left 1 workers)
+  have hw : 0 < ws.size := by rw [hws]; exact hn
+  have hp : 0 < ps.size := by rw [hps]; exact hn
   return { workers           := ws
            pinned            := ps
+           sizePos           := ⟨hw, hp⟩
            inject            := ← Std.Mutex.new
              { items := {}, parked := 0, total := n, stopping := false, served := 0,
                pinnedReady := List.replicate n false }
            cv                := ← Std.Condvar.new
            metered           := false
            counters          := ← Std.Mutex.new ((List.range n).map (fun _ => ({} : CarrierCounters)))
-           spare             := ← Std.Mutex.new (emptyPool α cap)
-           pinnedSpare       := ← Std.Mutex.new ({} : PinnedLane α)
            poolPlaceholder   := emptyPool α cap }
 
 /-- How many carriers this executor was built with. -/
@@ -373,13 +379,14 @@ def Executor.newMetered (α : Type) (cap : Nat) (workers : Nat) : IO (Executor �
   let e ← Executor.new α cap workers
   return { e with metered := true }
 
-/-- Worker `i`'s lock, taken modulo the carrier count so a caller cannot index past the array. -/
+/-- Worker `i`'s lock, taken modulo the carrier count. The executor carries the proof that its worker array is
+nonempty, so the modulo index is always in range and there is no fallback cell. -/
 def Executor.cell (e : Executor α cap) (i : Nat) : Std.Mutex (Pool α cap) :=
-  if h : i % e.workers.size < e.workers.size then e.workers[i % e.workers.size]'h else e.spare
+  e.workers[i % e.workers.size]'(Nat.mod_lt _ e.sizePos.1)
 
 /-- Worker `i`'s pinned lane, resolved the same way as its pool. -/
 private def Executor.pinnedCell (e : Executor α cap) (i : Nat) : Std.Mutex (PinnedLane α) :=
-  if h : i % e.pinned.size < e.pinned.size then e.pinned[i % e.pinned.size]'h else e.pinnedSpare
+  e.pinned[i % e.pinned.size]'(Nat.mod_lt _ e.sizePos.2)
 
 /-- Replace position `i` of a per-worker flag list, leaving a list that is too short alone — the same partial
 behaviour `countersAt` has, so an out-of-range index cannot disturb another worker's bit. -/

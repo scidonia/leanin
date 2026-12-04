@@ -1862,7 +1862,11 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
     | none => if nothing then 0 else (min capMs 1000).toUInt32
   let active ← npUvCtxRunOnceTimeout l.handle timeoutMs
   l.notePoll
-  match ← l.tableRef.get with
+  -- Dispatch into the table this drive already read for its idle test: only the owner drives the loop, and
+  -- the one writer of `tableRef` (`shutdownAndFree`) runs on the owner's way out, so the reference cannot
+  -- change between that read and this dispatch. The table's contents are read under their own lock inside
+  -- `dispatch`.
+  match table? with
   | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEvents l.handle)
   | none => pure ()
   return active != 2
