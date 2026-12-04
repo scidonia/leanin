@@ -166,6 +166,62 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#steering",
+      "reason": "The pinned default changes the SC34 server record; its parser must observe the route instead of rejecting it, and P1's stale per-carrier evidence must be re-run.",
+      "changes": [
+        {
+          "item": "P3",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Pinned.lean",
+            "LeanIn/Http/Server.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Exe/StreamEcho.lean",
+            "LeanIn/Exe/StdEcho.lean",
+            "LeanIn/Exe/StdBench.lean",
+            "LeanIn/Exe/DrainDeadline.lean",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh",
+            "tests/executor-contract.md",
+            "tests/handler-thread-contract.md",
+            "tests/handler-thread-contract.sh",
+            "tests/per-loop-listener-contract.md",
+            "tests/per-loop-listener-contract.sh",
+            "docs/decisions.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Pinned.lean",
+            "LeanIn/Http/Server.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Exe/StreamEcho.lean",
+            "LeanIn/Exe/StdEcho.lean",
+            "LeanIn/Exe/StdBench.lean",
+            "LeanIn/Exe/DrainDeadline.lean",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh",
+            "tests/executor-contract.md",
+            "tests/handler-thread-contract.md",
+            "tests/handler-thread-contract.sh",
+            "tests/per-loop-listener-contract.md",
+            "tests/per-loop-listener-contract.sh",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "docs/decisions.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "feat/pinned-local",
@@ -270,6 +326,8 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
         "tests/handler-thread-contract.sh",
         "tests/per-loop-listener-contract.md",
         "tests/per-loop-listener-contract.sh",
+        "tests/per-carrier-loop-contract.md",
+        "tests/per-carrier-loop-contract.sh",
         "docs/decisions.md"
       ],
       "overlap": "serialize",
