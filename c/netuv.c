@@ -80,6 +80,9 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <stdint.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -101,6 +104,7 @@
 #define EV_CLOSE 10
 #define EV_RESOLVE 11
 #define EV_RESOLVE_FAIL 12
+#define EV_ACCEPT_FAIL 13
 
 #define SUB_READ 1
 #define MAX_BUF (256 * 1024)
@@ -111,6 +115,12 @@
 #define SUB_SIGNAL 6
 #define SUB_CONNECT 7
 #define SUB_RESOLVE 8
+#define SUB_LISTENER_STOP 9
+#define SUB_ACCEPT_FD 10
+
+/* The most carriers one fallback listener can dispatch to. A group larger than this refuses to start rather
+   than silently dropping a target's share of the connections. */
+#define MAX_ACCEPT_TARGETS 64
 
 /* The in-flight resolution table's bound. Defined here because the cancellation state below is sized from it;
    the table itself lives next to the callback. */
@@ -148,6 +158,7 @@ typedef struct {
   uint32_t timeout;  /* SUB_CONNECT: milliseconds, 0 for no deadline */
   int family;        /* SUB_CONNECT: 4 or 6; the IPv4 export leaves it at 4 */
   unsigned char a6[16]; /* SUB_CONNECT with family 6: the address bytes, network order */
+  int fd;            /* SUB_ACCEPT_FD: the accepted descriptor the target opens, or -1 */
 } submit_t;
 
 typedef struct { uv_write_t req; conn_t *c; char *p; } write_req_t;
@@ -165,6 +176,10 @@ typedef struct {
 /* A connection taken off the backlog when no slot was free, so the listener does not spin on it. Heap-allocated
    because the handle outlives the callback that created it: libuv closes it in a later pass. */
 typedef struct { uv_tcp_t handle; } reject_t;
+
+/* One accepted socket, held only long enough to duplicate its descriptor for the target loop. The handle is
+   closed on the acceptor's loop after the duplicate exists, so the target owns the only remaining reference. */
+typedef struct { uv_tcp_t handle; } accept_tmp_t;
 
 /* Resolved-name slots. `uv_getaddrinfo` completes on the loop thread, and `np_uv_resolved` is called by the
    driver while dispatching that completion, which is the same thread; a slot table therefore needs no lock. A
@@ -229,6 +244,21 @@ struct loop_ctx {
   int ops_report;
   int stopping;
   int listening;
+  /* How this context's listening handle was obtained: 0 none, 1 SO_REUSEPORT, 2 plain listener (the
+     fallback acceptor's own socket, which it alone accepts from). */
+  int listener_mode;
+  /* The fallback group route. One context owns the sole listening handle and its `on_conn` callback; each
+     accepted socket's descriptor is duplicated and queued to a target context round-robin, whose owner opens
+     it as a normal connection slot. `accept_targets` is filled before the callback is installed and stays
+     immutable while `accept_armed` is set. */
+  loop_ctx *accept_targets[MAX_ACCEPT_TARGETS];
+  int accept_target_count;
+  int accept_target_rr;
+  int accept_dispatch;
+  int accept_armed;
+  /* A target rejects a queued descriptor once its accept side is stopped, so a shutdown never turns an
+     already-accepted socket into a connection nobody will serve. */
+  int accepts_stopped;
   int async_up;
   uv_mutex_t res_lock;
   int res_lock_up;
@@ -511,6 +541,15 @@ static void on_reject_close(uv_handle_t *h) {
   free(h);
 }
 
+/* A target's descriptor could not be opened into its slot. The slot stays reserved until this close finishes,
+   so `slot_alloc` cannot hand the same handle out with a close still pending. */
+static void on_open_fail_close(uv_handle_t *h) {
+  conn_t *c = (conn_t *)h->data;
+  c->used = 0;
+  c->id = 0;
+  c->owner = NULL;
+}
+
 static void on_async(uv_async_t *h) {
   /* Nothing to do here: the wake only ends the poll, and `np_uv_run_once` applies the queue before the next
      `uv_run` whether or not this callback ran. A callback that did the work would be a second place submissions
@@ -563,8 +602,70 @@ static int ensure_loop(loop_ctx *ctx) {
   return 1;
 }
 
+static void on_accept_tmp_close(uv_handle_t *h) {
+  free(h);
+}
+
+/* Queue an accepted descriptor to a target context's owner. Returns 1 when the record is queued, 0 when the
+   target's loop or queue cannot take it; the caller closes the descriptor on 0. */
+static int push_accept_fd(loop_ctx *target, int fd) {
+  if (target == NULL || target->loop == NULL || !target->mutex_up) return 0;
+  uv_mutex_lock(&target->sub_lock);
+  if (target->sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&target->sub_lock); return 0; }
+  submit_t *s = &target->sub[target->sub_n++];
+  memset(s, 0, sizeof(*s));
+  s->kind = SUB_ACCEPT_FD;
+  s->fd = fd;
+  uv_mutex_unlock(&target->sub_lock);
+  if (!target->stopping && target->async_up && !target->loop_running) uv_async_send(&target->async);
+  return 1;
+}
+
+/* Take one client off the acceptor's backlog and hand its descriptor to a target. The temporary handle is
+   closed on this loop after `dup`, so the target loop's `uv_tcp_open` owns the only remaining reference. The
+   target set and the round-robin cursor are the owner thread's alone here: registration finishes before the
+   listening callback is installed. */
+static void on_conn_dispatch(loop_ctx *ctx, uv_stream_t *server, int status) {
+  if (status < 0) return;
+  accept_tmp_t *t = malloc(sizeof(accept_tmp_t));
+  if (t == NULL) { push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_ENOMEM); return; }
+  uv_tcp_init(ctx->loop, &t->handle);
+  t->handle.data = NULL;
+  if (uv_accept(server, (uv_stream_t *)&t->handle) != 0) {
+    uv_close((uv_handle_t *)&t->handle, on_accept_tmp_close);
+    return;
+  }
+  uv_os_fd_t fd;
+  int dupfd = -1;
+  if (uv_fileno((uv_handle_t *)&t->handle, &fd) == 0) dupfd = dup((int)fd);
+  uv_close((uv_handle_t *)&t->handle, on_accept_tmp_close);
+  uv_mutex_lock(&ctx->sub_lock);
+  int stopped = ctx->accepts_stopped;
+  uv_mutex_unlock(&ctx->sub_lock);
+  int n = ctx->accept_target_count;
+  if (stopped) {
+    /* The listener is retiring: take the client off the backlog and close it rather than turning it into a
+       connection no owner will serve. */
+    if (dupfd >= 0) close(dupfd);
+    return;
+  }
+  if (dupfd < 0 || n <= 0) {
+    if (dupfd >= 0) close(dupfd);
+    push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)(dupfd < 0 ? UV_EIO : UV_ECANCELED));
+    return;
+  }
+  int slot = ctx->accept_target_rr;
+  ctx->accept_target_rr = (slot + 1) % n;
+  if (!push_accept_fd(ctx->accept_targets[slot], dupfd)) {
+    /* The target could not take the record: close the descriptor and surface the failure on this loop. */
+    close(dupfd);
+    push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_ENOMEM);
+  }
+}
+
 static void on_conn(uv_stream_t *server, int status) {
   loop_ctx *ctx = (loop_ctx *)server->data;
+  if (ctx->accept_dispatch) { on_conn_dispatch(ctx, server, status); return; }
   if (status < 0) return;   /* the client left before we took it: nothing to report and no connection */
   conn_t *c = slot_alloc(ctx);
   if (c == NULL) {
@@ -746,7 +847,7 @@ static int push_submit(loop_ctx *ctx, int kind, uint32_t conn, char *p, size_t n
   ctx->sub[ctx->sub_n].kind = kind; ctx->sub[ctx->sub_n].conn = conn; ctx->sub[ctx->sub_n].p = p;
   ctx->sub[ctx->sub_n].n = n; ctx->sub[ctx->sub_n].want = want; ctx->sub[ctx->sub_n].token = 0; ctx->sub[ctx->sub_n].timeout = 0;
   ctx->sub[ctx->sub_n].family = 4; memset(ctx->sub[ctx->sub_n].a6, 0, 16);
-  ctx->sub[ctx->sub_n].buf = NULL; ctx->sub_n++;
+  ctx->sub[ctx->sub_n].buf = NULL; ctx->sub[ctx->sub_n].fd = -1; ctx->sub_n++;
   uv_mutex_unlock(&ctx->sub_lock);
   if (!ctx->stopping && ctx->async_up && !ctx->loop_running) uv_async_send(&ctx->async);
   return 1;
@@ -763,7 +864,8 @@ LEAN_EXPORT lean_object *np_uv_ctx_connect(uint64_t handle, uint32_t addr, uint3
   ctx->sub[ctx->sub_n].kind = SUB_CONNECT; ctx->sub[ctx->sub_n].conn = 0; ctx->sub[ctx->sub_n].p = NULL;
   ctx->sub[ctx->sub_n].buf = NULL; ctx->sub[ctx->sub_n].n = addr; ctx->sub[ctx->sub_n].want = port;
   ctx->sub[ctx->sub_n].token = token; ctx->sub[ctx->sub_n].timeout = timeout_ms;
-  ctx->sub[ctx->sub_n].family = 4; memset(ctx->sub[ctx->sub_n].a6, 0, 16); ctx->sub_n++;
+  ctx->sub[ctx->sub_n].family = 4; memset(ctx->sub[ctx->sub_n].a6, 0, 16);
+  ctx->sub[ctx->sub_n].fd = -1; ctx->sub_n++;
   uv_mutex_unlock(&ctx->sub_lock);
   if (!ctx->stopping && ctx->async_up && !ctx->loop_running) uv_async_send(&ctx->async);
   return lean_io_result_mk_ok(lean_box_uint32(1));
@@ -781,7 +883,8 @@ LEAN_EXPORT lean_object *np_uv_ctx_connect6(uint64_t handle, lean_object *addr, 
   ctx->sub[ctx->sub_n].kind = SUB_CONNECT; ctx->sub[ctx->sub_n].conn = 0; ctx->sub[ctx->sub_n].p = NULL;
   ctx->sub[ctx->sub_n].buf = NULL; ctx->sub[ctx->sub_n].n = 0; ctx->sub[ctx->sub_n].want = port;
   ctx->sub[ctx->sub_n].token = token; ctx->sub[ctx->sub_n].timeout = timeout_ms;
-  ctx->sub[ctx->sub_n].family = 6; memcpy(ctx->sub[ctx->sub_n].a6, lean_sarray_cptr(addr), 16); ctx->sub_n++;
+  ctx->sub[ctx->sub_n].family = 6; memcpy(ctx->sub[ctx->sub_n].a6, lean_sarray_cptr(addr), 16);
+  ctx->sub[ctx->sub_n].fd = -1; ctx->sub_n++;
   uv_mutex_unlock(&ctx->sub_lock);
   if (!ctx->stopping && ctx->async_up && !ctx->loop_running) uv_async_send(&ctx->async);
   return lean_io_result_mk_ok(lean_box_uint32(1));
@@ -904,7 +1007,8 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve(uint64_t handle, lean_object *host, u
   ctx->sub[ctx->sub_n].kind = SUB_RESOLVE; ctx->sub[ctx->sub_n].conn = 0; ctx->sub[ctx->sub_n].p = h;
   ctx->sub[ctx->sub_n].buf = NULL; ctx->sub[ctx->sub_n].n = 0; ctx->sub[ctx->sub_n].want = 0;
   ctx->sub[ctx->sub_n].token = token; ctx->sub[ctx->sub_n].timeout = 0;
-  ctx->sub[ctx->sub_n].family = 4; memset(ctx->sub[ctx->sub_n].a6, 0, 16); ctx->sub_n++;
+  ctx->sub[ctx->sub_n].family = 4; memset(ctx->sub[ctx->sub_n].a6, 0, 16);
+  ctx->sub[ctx->sub_n].fd = -1; ctx->sub_n++;
   /* Readiness is lock-published; an extra wake while the loop is running is harmless and avoids touching the
      unsynchronized running flag. */
   if (ctx->async_up) uv_async_send(&ctx->async);
@@ -1028,6 +1132,33 @@ static void on_signal(uv_signal_t *h, int signum) {
 }
 
 static void apply_submit(loop_ctx *ctx, submit_t *s) {
+  if (s->kind == SUB_ACCEPT_FD) {
+    int fd = s->fd;
+    uv_mutex_lock(&ctx->sub_lock);
+    int stopped = ctx->accepts_stopped;
+    uv_mutex_unlock(&ctx->sub_lock);
+    if (stopped) { close(fd); return; }
+    conn_t *c = slot_alloc(ctx);
+    if (c == NULL) {
+      close(fd);
+      push_ev(ctx, EV_NO_SLOT, 0, 0);
+      return;
+    }
+    uv_tcp_init(ctx->loop, &c->handle);
+    c->handle.data = c;
+    if (uv_tcp_open(&c->handle, (uv_os_sock_t)fd) != 0) {
+      /* The target could not adopt the descriptor. Release the slot only after its handle closes, and report
+         the failure so the parked accept learns about it instead of waiting forever. */
+      close(fd);
+      uv_close((uv_handle_t *)&c->handle, on_open_fail_close);
+      push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_EIO);
+      return;
+    }
+    uv_tcp_nodelay(&c->handle, 1);
+    ctx->cnt[CNT_ACCEPT]++;
+    push_ev(ctx, EV_ACCEPT, (uint64_t)c->id, 0);
+    return;
+  }
   if (s->kind == SUB_SIGNAL) {
     /* A signal watch: registered here, on the loop's own thread, which is the only thread that may touch a
        libuv handle. `s->want` is the signal number, `s->n` the one-shot (0) or repeating (1) flag. */
@@ -1174,6 +1305,24 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     }
     return;
   }
+  if (s->kind == SUB_LISTENER_STOP) {
+    /* Close this loop's own listening handle without stopping the loop (a reuseport sibling, a shared
+       socket join, or the fallback's target set may still be serving the port). The handle is closed on
+       the thread that owns the context, which is the only thread libuv allows to touch it. A target loop
+       has no listening handle; the flag is what rejects a descriptor already queued for it. */
+    uv_mutex_lock(&ctx->sub_lock);
+    ctx->accepts_stopped = 1;
+    ctx->accept_armed = 0;
+    uv_mutex_unlock(&ctx->sub_lock);
+    if (ctx->listening) {
+      if (!uv_is_closing((uv_handle_t *)&ctx->server))
+        uv_close((uv_handle_t *)&ctx->server, NULL);
+      ctx->listening = 0;
+      ctx->listener_mode = 0;
+    }
+    free(s->p);
+    return;
+  }
   if (s->conn >= MAX_CONN) { free(s->p); return; }
   conn_t *c = &ctx->conns[s->conn];
   int dead = !c->used || uv_is_closing((uv_handle_t *)&c->handle);
@@ -1307,6 +1456,7 @@ static void drain_submissions(loop_ctx *ctx) {
   for (int i = ctx->sub_head; i < ctx->sub_n; i++) {
     free(ctx->sub[i].p);
     free(ctx->sub[i].buf);
+    if (ctx->sub[i].kind == SUB_ACCEPT_FD && ctx->sub[i].fd >= 0) close(ctx->sub[i].fd);
   }
   ctx->sub_head = 0; ctx->sub_n = 0;
   uv_mutex_unlock(&ctx->sub_lock);
@@ -1332,6 +1482,17 @@ static void apply_submits(loop_ctx *ctx) {
 }
 
 static void close_all(loop_ctx *ctx) {
+  /* No accepted descriptor may be adopted once teardown starts: the owner is about to retire every
+     connection, and a descriptor applied to a slot now would only be closed again. */
+  if (ctx->mutex_up) {
+    uv_mutex_lock(&ctx->sub_lock);
+    ctx->accepts_stopped = 1;
+    ctx->accept_armed = 0;
+    uv_mutex_unlock(&ctx->sub_lock);
+  } else {
+    ctx->accepts_stopped = 1;
+    ctx->accept_armed = 0;
+  }
   for (int i = 0; i < MAX_RESOLVE_REQ; i++)
     if (ctx->res_requests[i] != NULL) {
       /* A request cancelled by a stop is a cancellation too: its intent is recorded so the callback that
@@ -1357,7 +1518,12 @@ static void close_all(loop_ctx *ctx) {
   }
   if (ctx->wheel_timer_up) { uv_close((uv_handle_t *)&ctx->wheel_timer, NULL); ctx->wheel_timer_up = 0; }
   if (ctx->signal_up) { uv_close((uv_handle_t *)&ctx->signal, NULL); ctx->signal_up = 0; }
-  if (ctx->listening) { uv_close((uv_handle_t *)&ctx->server, NULL); ctx->listening = 0; }
+  if (ctx->listening) {
+    if (!uv_is_closing((uv_handle_t *)&ctx->server))
+      uv_close((uv_handle_t *)&ctx->server, NULL);
+    ctx->listening = 0;
+    ctx->listener_mode = 0;
+  }
   for (int i = 0; i < MAX_CONN; i++)
     if (ctx->conns[i].used && !uv_is_closing((uv_handle_t *)&ctx->conns[i].handle))
       uv_close((uv_handle_t *)&ctx->conns[i].handle, on_close);
@@ -1426,9 +1592,199 @@ LEAN_EXPORT lean_object *np_uv_ctx_start(uint64_t handle, uint32_t port) {
     return lean_io_result_mk_ok(lean_box_uint32(0));
   }
   ctx->listening = 1;
+  ctx->listener_mode = 0;
   int len = sizeof(addr);
   uv_tcp_getsockname(&ctx->server, (struct sockaddr *)&addr, &len);
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ntohs(addr.sin_port)));
+}
+
+/* Close a listening handle whose bind/listen attempt failed, without touching the rest of the loop.
+   A failed group bind must leave the context usable: the multi-loop caller rolls the failure back and
+   its sibling loops may still need their own contexts. `uv_run` with a zero timeout runs the close
+   callback so the handle's memory is reusable; the caller is the loop's owner, so no other thread is
+   driving it. */
+static void discard_server(loop_ctx *ctx) {
+  if (!uv_is_closing((uv_handle_t *)&ctx->server))
+    uv_close((uv_handle_t *)&ctx->server, NULL);
+  int active = 1;
+  for (int i = 0; i < 8 && active != 0; i++)
+    active = uv_run(ctx->loop, UV_RUN_NOWAIT);
+}
+
+/* **Bind one loop's listener for a group**, optionally only as the portable fallback's single bind.
+
+   The group route is the only caller of this export; ordinary `np_uv_ctx_start` keeps an exclusive
+   bind. `force_handoff` skips the reuseport attempt so a caller can exercise the fallback path on a
+   platform that supports reuseport. The fallback binds the socket here but installs no listening
+   callback: `np_uv_ctx_arm_accept` does that after every target context registered, so the single
+   acceptor never sees a client before its dispatch set exists.
+
+   The platform matrix is libuv's documented one: Linux 3.9+, FreeBSD 12.0+, DragonFlyBSD 3.6+,
+   Solaris 11.4 and AIX 7.2.5+ load-balance TCP SO_REUSEPORT; Darwin, OpenBSD, NetBSD and Windows use
+   the fallback path. The descriptor is created here so the option is set explicitly before `bind(2)`.
+
+   The server statically links the Lean toolchain's libuv 1.48.0, whose `uv_tcp_bind` masks the
+   flags argument down to `UV_TCP_IPV6ONLY`, so `UV_TCP_REUSEPORT` is silently ignored there even
+   though the devshell's 1.52.1 header declares it. This route therefore sets `SO_REUSEPORT`
+   explicitly on the descriptor before handing it to `uv_tcp_open`; a plain libuv bind is the
+   fallback in all other cases. Revisit this mechanism if the linked libuv changes. */
+#if defined(__linux__) || defined(__DragonFly__) || defined(__sun) || defined(_AIX) || \
+    (defined(__FreeBSD__) && __FreeBSD_version >= 1200000)
+#define NP_CAN_TRY_REUSEPORT 1
+#else
+#define NP_CAN_TRY_REUSEPORT 0
+#endif
+
+/* Try an independent SO_REUSEPORT listener on `ctx`. Returns 1 when the loop now owns a listening
+   handle, 0 when no libuv handle was initialized (platform/kernel refusal before `uv_tcp_init`), and
+   -1 when a handle was initialized and then discarded. Only 0 is followed by a plain bind in the
+   same call; a -1 reply makes the caller return without touching `ctx->server` again, because
+   `uv_close` has already been issued on it. The discard drains the loop, so the close callback has
+   run before this returns and a later call may initialize `ctx->server` again. */
+static int start_reuseport(loop_ctx *ctx, uint32_t port) {
+#if !NP_CAN_TRY_REUSEPORT
+  (void)ctx; (void)port;
+  return 0;
+#else
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return 0;
+  int on = 1;
+  if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0) {
+    close(fd);
+    return 0;
+  }
+  if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) != 0) {
+    close(fd);
+    return 0;
+  }
+  struct sockaddr_in addr;
+  uv_ip4_addr("127.0.0.1", (int)port, &addr);
+  if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    close(fd);
+    return 0;
+  }
+  if (listen(fd, 511) != 0) {
+    close(fd);
+    return 0;
+  }
+  uv_tcp_init(ctx->loop, &ctx->server);
+  ctx->server.data = ctx;
+  if (uv_tcp_open(&ctx->server, (uv_os_sock_t)fd) != 0) {
+    close(fd);
+    discard_server(ctx);
+    return -1;
+  }
+  if (uv_listen((uv_stream_t *)&ctx->server, 511, on_conn) != 0) {
+    discard_server(ctx);
+    return -1;
+  }
+  ctx->listening = 1;
+  ctx->listener_mode = 1;
+  return 1;
+#endif
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_start_group(uint64_t handle, uint32_t port, uint32_t force_handoff) {
+  loop_ctx *ctx = ctx_of(handle);
+  if (ctx->listening) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!ensure_loop(ctx)) return lean_io_result_mk_ok(lean_box_uint32(0));
+  int reuse = force_handoff ? 0 : start_reuseport(ctx, port);
+  if (reuse == 1) {
+    struct sockaddr_in bound_addr;
+    int len = sizeof(bound_addr);
+    uv_tcp_getsockname(&ctx->server, (struct sockaddr *)&bound_addr, &len);
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ntohs(bound_addr.sin_port)));
+  }
+  if (reuse < 0) return lean_io_result_mk_ok(lean_box_uint32(0));
+  uv_tcp_init(ctx->loop, &ctx->server);
+  ctx->server.data = ctx;
+  struct sockaddr_in addr;
+  uv_ip4_addr("127.0.0.1", (int)port, &addr);
+  int bound = uv_tcp_bind(&ctx->server, (const struct sockaddr *)&addr, 0);
+  if (bound != 0) {
+    discard_server(ctx);
+    return lean_io_result_mk_ok(lean_box_uint32(0));
+  }
+  /* The listening callback is installed by `np_uv_ctx_arm_accept` after every target has registered, so no
+     accepted socket can arrive before the dispatch set exists. `listening` is set here so the handle is
+     closed by the ordinary listener-stop path whether or not the group ever arms it. */
+  ctx->listening = 1;
+  ctx->listener_mode = 2;
+  ctx->accept_dispatch = 1;
+  int len = sizeof(addr);
+  uv_tcp_getsockname(&ctx->server, (struct sockaddr *)&addr, &len);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ntohs(addr.sin_port)));
+}
+
+/* **The listener-route reading** for a bound context: 0 none, 1 SO_REUSEPORT, 2 the fallback acceptor. */
+LEAN_EXPORT lean_object *np_uv_ctx_listener_mode(uint64_t handle) {
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ctx_of(handle)->listener_mode));
+}
+
+/* **Register a target for the fallback acceptor.** Each accepted socket's descriptor is queued to one of
+   these contexts round-robin. Registration happens before `np_uv_ctx_arm_accept`, so the set is immutable
+   while the listening callback runs. Returns 1 on registration, 0 when the acceptor is already armed, its
+   loop is gone, or the set is full. */
+LEAN_EXPORT lean_object *np_uv_ctx_add_accept_target(uint64_t acceptor, uint64_t target) {
+  loop_ctx *a = ctx_of(acceptor);
+  loop_ctx *t = ctx_of(target);
+  ensure_ctx_locks(a);
+  if (!a->mutex_up || a->loop == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
+  /* The caller registers on the target's own owner thread, so its loop may be created here: a descriptor
+     queued after the acceptor is armed needs that loop to apply it. */
+  if (!ensure_loop(t)) return lean_io_result_mk_ok(lean_box_uint32(0));
+  uv_mutex_lock(&a->sub_lock);
+  int ok = !a->accept_armed && a->accept_target_count < MAX_ACCEPT_TARGETS;
+  if (ok) a->accept_targets[a->accept_target_count++] = t;
+  uv_mutex_unlock(&a->sub_lock);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ok));
+}
+
+/* **Install the fallback acceptor's listening callback.** The bound socket exists from
+   `np_uv_ctx_start_group`; this call is made on the acceptor's owner thread after every target registered.
+   Returns 1 armed, 0 refused (not a dispatch listener, no targets, already armed, or `uv_listen` failed). */
+LEAN_EXPORT lean_object *np_uv_ctx_arm_accept(uint64_t handle) {
+  loop_ctx *ctx = ctx_of(handle);
+  ensure_ctx_locks(ctx);
+  if (!ctx->mutex_up || ctx->loop == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
+  uv_mutex_lock(&ctx->sub_lock);
+  int ok = ctx->accept_dispatch && !ctx->accept_armed && !ctx->accepts_stopped && ctx->listening &&
+           ctx->accept_target_count > 0;
+  if (ok) ctx->accept_armed = 1;
+  uv_mutex_unlock(&ctx->sub_lock);
+  if (!ok) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (uv_listen((uv_stream_t *)&ctx->server, 511, on_conn) != 0) {
+    uv_mutex_lock(&ctx->sub_lock);
+    ctx->accept_armed = 0;
+    uv_mutex_unlock(&ctx->sub_lock);
+    return lean_io_result_mk_ok(lean_box_uint32(0));
+  }
+  return lean_io_result_mk_ok(lean_box_uint32(1));
+}
+
+/* **Stop a target from adopting queued descriptors.** A descriptor already queued is closed when its owner
+   applies it, and no further one is turned into a connection. Returns 1 whether or not the loop remains. */
+LEAN_EXPORT lean_object *np_uv_ctx_stop_accepts(uint64_t handle) {
+  loop_ctx *ctx = ctx_of(handle);
+  ensure_ctx_locks(ctx);
+  if (!ctx->mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
+  uv_mutex_lock(&ctx->sub_lock);
+  ctx->accepts_stopped = 1;
+  int wake = ctx->loop != NULL && !ctx->stopping && ctx->async_up;
+  uv_mutex_unlock(&ctx->sub_lock);
+  if (wake) uv_async_send(&ctx->async);
+  return lean_io_result_mk_ok(lean_box_uint32(1));
+}
+
+/* **Queue the close of this loop's listening handle.** The close is applied by the loop's owner in
+   `apply_submits`, because a libuv handle may be touched only by that thread. A reuseport sibling is an
+   independent socket and a fallback target holds no listening handle, so this retires only the caller's
+   own accept side. Returns 1 when the request was queued and 0 when the loop is gone. */
+LEAN_EXPORT lean_object *np_uv_ctx_stop_listener(uint64_t handle) {
+  loop_ctx *ctx = ctx_of(handle);
+  if (ctx->loop == NULL || !ctx->mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
+  return lean_io_result_mk_ok(lean_box_uint32(
+    (uint32_t)push_submit(ctx, SUB_LISTENER_STOP, 0, NULL, 0, 0)));
 }
 
 /* One loop iteration with a park timeout, in milliseconds: the wheel timer is armed to fire after `timeout_ms`
@@ -1652,7 +2008,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_writev(uint64_t handle, uint32_t idx, lean_ob
                                return lean_io_result_mk_ok(lean_box_uint32(0)); }
   ctx->sub[ctx->sub_n].kind = SUB_WRITEV; ctx->sub[ctx->sub_n].conn = idx;
   ctx->sub[ctx->sub_n].p = NULL; ctx->sub[ctx->sub_n].buf = p; ctx->sub[ctx->sub_n].n = total;
-  ctx->sub[ctx->sub_n].want = 0; ctx->sub_n++;
+  ctx->sub[ctx->sub_n].want = 0; ctx->sub[ctx->sub_n].fd = -1; ctx->sub_n++;
   uv_mutex_unlock(&ctx->sub_lock);
   if (!ctx->stopping && ctx->async_up && !ctx->loop_running) uv_async_send(&ctx->async);
   return lean_io_result_mk_ok(lean_box_uint32(1));

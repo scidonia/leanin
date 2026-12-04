@@ -180,8 +180,36 @@ own loop, handles, submission and event queues, connection slots and resolver an
 Returns 1 on a complete teardown and 0 when the loop still owns a close, so a caller can retry. -/
 @[extern "np_uv_ctx_free"] opaque npUvCtxFree (ctx : UInt64) : IO UInt32
 
-/-- Bind `127.0.0.1:port` on `ctx` and listen; the port actually bound, or 0. -/
+/-- Bind `127.0.0.1:port` on `ctx` and listen; the port actually bound, or 0. This is the ordinary
+exclusive bind, used by `Listener.bind`. -/
 @[extern "np_uv_ctx_start"] opaque npUvCtxStart (ctx : UInt64) (port : UInt32) : IO UInt32
+
+/-- Bind one loop's listener for the explicit group route. `forceHandoff = 0` first attempts an owned
+SO_REUSEPORT listener; when the platform or kernel refuses reuseport it binds a plain socket for the
+single-acceptor fallback. `1` skips the reuseport attempt so that fallback can be exercised on a platform
+that supports reuseport. The fallback's listening callback is installed later by `npUvCtxArmAccept`.
+Returns the bound port, or 0. -/
+@[extern "np_uv_ctx_start_group"] opaque npUvCtxStartGroup (ctx : UInt64) (port : UInt32)
+  (forceHandoff : UInt32) : IO UInt32
+
+/-- The route `ctx`'s listening handle was obtained by: 0 none, 1 SO_REUSEPORT, 2 single-acceptor
+fallback. -/
+@[extern "np_uv_ctx_listener_mode"] opaque npUvCtxListenerMode (ctx : UInt64) : IO UInt32
+
+/-- Register `target` as a destination for the fallback acceptor's accepted sockets. Registration happens
+before the acceptor is armed; 1 registered, 0 refused. -/
+@[extern "np_uv_ctx_add_accept_target"] opaque npUvCtxAddAcceptTarget (acceptor target : UInt64) : IO UInt32
+
+/-- Install the fallback acceptor's listening callback after every target registered. Runs on the
+acceptor's owner loop thread; 1 armed, 0 refused. -/
+@[extern "np_uv_ctx_arm_accept"] opaque npUvCtxArmAccept (acceptor : UInt64) : IO UInt32
+
+/-- Stop `target` from adopting a queued accepted socket; 1 acknowledged, 0 when the loop is gone. -/
+@[extern "np_uv_ctx_stop_accepts"] opaque npUvCtxStopAccepts (target : UInt64) : IO UInt32
+
+/-- Queue the close of `ctx`'s own listening handle, applied by that loop's owner. A sibling listener
+keeps the port; 1 queued, 0 when the loop is gone. -/
+@[extern "np_uv_ctx_stop_listener"] opaque npUvCtxStopListener (ctx : UInt64) : IO UInt32
 
 /-- One read on connection `idx` of `ctx`, held to at most `size` bytes. 1 submitted, 0 refused. -/
 @[extern "np_uv_ctx_read"] opaque npUvCtxRead (ctx : UInt64) (idx : UInt32) (size : UInt64) : IO UInt32
@@ -308,6 +336,14 @@ private structure Table where
   parked  : List Parked := []
   arrived : List UInt32 := []
   stopped : Bool := false
+  /-- No new accept may park on this loop's listener. Distinct from `stopped`, which retires every
+  operation on the loop: a group closes its acceptors while the connections they already accepted keep
+  using the same table. -/
+  acceptStopped : Bool := false
+  /-- An operational accept failure that arrived with no accept parked to fail. It is held here until the
+  next accept claims it, so a failure is never dropped just because the acceptor was between calls. A
+  deliberate stop is not retained: `acceptStopped` is a shutdown, not a failure. -/
+  acceptError : Option IO.Error := none
 
 /-- The oldest entry matching `p`, and the table without it. -/
 private def Table.takeWhere (t : Table) (p : Parked → Bool) : Option Parked × Table :=
@@ -317,50 +353,130 @@ private def Table.takeWhere (t : Table) (p : Parked → Bool) : Option Parked ×
   let (found, rest) := go t.parked []
   (found, { t with parked := rest })
 
+/-- How a listener obtained its port: the ordinary exclusive bind, an independent SO_REUSEPORT bind, or
+the portable fallback in which one loop accepts and dispatches each socket to a sibling loop. -/
+inductive ListenerRoute where
+  /-- The ordinary `Listener.bind`: one listener, no port sharing. -/
+  | exclusive
+  /-- A group member that bound the port itself with SO_REUSEPORT. -/
+  | reuseport
+  /-- A group member on a platform without TCP SO_REUSEPORT: one loop owns the plain listening socket and
+  dispatches each accepted socket to a sibling loop, whose owner opens it as its own connection. -/
+  | handoff
+  deriving DecidableEq, Repr
+
 /-- A listener bound by the shim in this file: the address libuv bound it to, and the loop its connections
-belong to. -/
-structure Listener where
-  private mk ::
+belong to. Private: the public `Listener` below is the only type a caller sees. -/
+private structure ListenerImpl where
   /-- The address bound. -/
-  private addr : Std.Net.SocketAddress
+  addr : Std.Net.SocketAddress
   /-- The loop this listener's connections belong to. -/
-  private loop : Std.Mutex Table
+  loop : Std.Mutex Table
   /-- The native shim context the listener and its connections belong to: `0` is the default context, and any
   other value is the loop context a carrier owns. Every submit on this listener's connections names it, so a
   connection stays on the context that accepted it even when a handler runs on another worker. -/
-  private ctx : UInt64
+  ctx : UInt64
+  /-- How this listener obtained its port. Ordinary `bind` is `.exclusive`; only the explicit group route
+  reaches `.reuseport` or `.handoff`. -/
+  route : ListenerRoute
+  /-- The carrier thread owning the loop that accepted on this listener, when that loop is a carrier's own
+  context. A connection copies it from the listener that accepted it, so a body can report the loop a
+  connection belongs to without consulting a process-global driver reading. -/
+  loopId : Option Nat
 
-/-- A connection from this file's listener. -/
-structure Conn where
-  private mk ::
+/-- A connection from this file's listener. Private: the public `Conn` below is the only type a caller
+sees. -/
+private structure ConnImpl where
   /-- The shim's slot index, which is what the C submission names. -/
-  private idx : UInt32
+  idx : UInt32
   /-- The generation-bearing identity carried by every event. It is what a parked operation matches on, so an
   event naming a previous occupant of this slot cannot resolve this connection. -/
-  private id : UInt32
+  id : UInt32
   /-- The loop that owns it. An operation on a connection whose loop has been stopped is refused rather than
   parked: a retired listener's connection is a caller's error, and a hang would report it as a wait. -/
-  private loop : Std.Mutex Table
+  loop : Std.Mutex Table
   /-- The native shim context that owns the connection's slot. Every socket submission names it, so an
   operation submitted from a handler on another worker still reaches the loop that accepted the connection. -/
-  private ctx : UInt64
+  ctx : UInt64
   /-- The shared executor route an asynchronous completion resumes its suspended body through. `Conn.serveBody`
   records it from the body's first step, so a completion the loop delivers is enqueued for a carrier instead of
   running the body's continuation on the loop thread. `none` keeps the inline delivery for a connection served
   outside that wrapper, and for every connection on the default context. -/
-  private route : Std.Mutex (Option (Task.Item → BaseIO Unit))
+  route : Std.Mutex (Option (Task.Item → BaseIO Unit))
+  /-- The carrier thread owning the loop that accepted this connection. It is copied from the accepting
+  listener, so it is the loop the connection's submissions reach rather than a process-global reading; a
+  connection produced by `connect` has none. -/
+  acceptedLoop : Option Nat
+
+namespace Listener
+
+/-- The operations behind a listener, kept in a private spec so the public type has no public eliminator:
+no `cases` can reach the loop, context or route behind a listener. -/
+private structure Spec where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation value a constructor produced. -/
+  ofImpl : ListenerImpl → ty
+  /-- Unwrap a value for an operation inside this module. -/
+  toImpl : ty → ListenerImpl
+
+private def specImpl : Spec where
+  ty := ListenerImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end Listener
+
+namespace Conn
+
+/-- The operations behind a connection, kept in a private spec so the public type has no public eliminator:
+no `cases` can reach the slot, generation or delivery route behind a connection. -/
+private structure Spec where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation value a constructor produced. -/
+  ofImpl : ConnImpl → ty
+  /-- Unwrap a value for an operation inside this module. -/
+  toImpl : ty → ConnImpl
+
+private def specImpl : Spec where
+  ty := ConnImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end Conn
+
+/-- **A listener bound by this shim.** A token rather than a record: its representation is the private spec
+above, so a caller can hold one and hand it back to the operations in this file but cannot construct one,
+read its fields, or pattern-match it. -/
+def Listener : Type := (Listener.spec).ty
+
+/-- **A connection from a listener or a connect.** Like `Listener`, its representation is private; the
+operations in this file are the only way to use it, and `Conn.acceptedLoopId?` is the read-only observation
+it offers. -/
+def Conn : Type := (Conn.spec).ty
+
+private def Listener.ofImpl (l : ListenerImpl) : Listener := (Listener.spec).ofImpl l
+private def Listener.toImpl (l : Listener) : ListenerImpl := (Listener.spec).toImpl l
+private def Conn.ofImpl (c : ConnImpl) : Conn := (Conn.spec).ofImpl c
+private def Conn.toImpl (c : Conn) : ConnImpl := (Conn.spec).toImpl c
 
 /-- Build a connection from a public id. The low 12 bits are the shallow slot index; the rest is the generation.
 `ctx` is the native shim context that owns the slot (`0` for the default context). -/
-private def connOf (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0) : IO Conn := do
+private def connOf (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0)
+    (acceptedLoop : Option Nat := none) : IO Conn := do
   let route ← Std.Mutex.new (none : Option (Task.Item → BaseIO Unit))
-  return ⟨id &&& 0xFFF, id, loop, ctx, route⟩
+  return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, route, acceptedLoop⟩
 
 /-- **Deliver an asynchronous completion to the connection.** When the body bound a shared route, the
 continuation is enqueued as an executor item, so it runs on a carrier and wakes a parked one; otherwise it runs
 inline on the loop thread, the legacy shape. `closeRaw` is a synchronous submission and does not use this. -/
 private def Conn.deliver (c : Conn) (act : IO Unit) : IO Unit := do
-  match ← c.route.atomically do pure (← get) with
+  match ← (c.toImpl).route.atomically do pure (← get) with
   | some push => push (Task.Item.ofAction act)
   | none => act
 
@@ -516,8 +632,9 @@ private def reapPump : IO Unit := do
 
 /-- The peer's socket address, when the shim can read it. -/
 def peerAddr (c : Conn) : IO (Option Std.Net.SocketAddress) := do
-  let ip ← npUvCtxPeerIpv4 c.ctx c.idx
-  let port ← npUvCtxPeerPort c.ctx c.idx
+  let ci := c.toImpl
+  let ip ← npUvCtxPeerIpv4 ci.ctx ci.idx
+  let port ← npUvCtxPeerPort ci.ctx ci.idx
   if ip == 0 && port == 0 then return none
   let oct (shift : UInt32) : UInt8 := ((ip >>> shift) &&& 0xFF).toUInt8
   return some (.v4 ⟨⟨#v[oct 24, oct 16, oct 8, oct 0]⟩, port.toUInt16⟩)
@@ -1120,25 +1237,63 @@ def rawRegistrySelfTest : IO Unit := do
   npUvStop
 
 /-- Hand an accepted connection to the oldest parked accept, or hold it until one registers. -/
-private def arrive (loop : Std.Mutex Table) (id : UInt32) : IO Unit := do
-  let taken? ← loop.atomically do
-    let (found, t') := (← get).takeWhere (fun p => p.op == .accept)
-    set (if found.isSome then t' else { t' with arrived := t'.arrived ++ [id] })
-    return found
-  match taken? with
-  | some p => Task.Join.resolveFirst p.cell p.push (.ok (.accepted id))
-  | none   => pure ()
+private def arrive (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) : IO Unit := do
+  let (stopped, taken?) ← loop.atomically do
+    let t : Table ← get
+    if t.acceptStopped then pure (true, (none : Option Parked))
+    else
+      let (found, t') := t.takeWhere (fun p => p.op == .accept)
+      set (if found.isSome then t' else { t' with arrived := t'.arrived ++ [id] })
+      pure (false, found)
+  if stopped then
+    -- The listener no longer takes connections. Close the socket instead of holding it in `arrived` until
+    -- teardown with no body to serve it.
+    let _ ← npUvCtxClose ctx (id &&& 0xFFF)
+    pure ()
+  else
+    match taken? with
+    | some p => Task.Join.resolveFirst p.cell p.push (.ok (.accepted id))
+    | none   => pure ()
 
-/-- Fail the oldest parked accept: there is no free connection slot for the connection that arrived. -/
+/-- Fail the oldest parked accept: there is no free connection slot for the connection that arrived. With no
+accept parked the failure is retained, so the next accept observes it rather than waiting on a group that
+already lost a connection. A stopped accept side drops it: that is a shutdown, not an operational failure. -/
 private def noSlot (loop : Std.Mutex Table) : IO Unit := do
+  let slotError : IO.Error :=
+    .userError "Io: no free connection slot (the shim's slot table is full)"
   let taken? ← loop.atomically do
-    let (found, t') := (← get).takeWhere (fun p => p.op == .accept)
-    set t'
-    return found
+    let t : Table ← get
+    let (found, t') := t.takeWhere (fun p => p.op == .accept)
+    if found.isSome then
+      set t'
+      pure found
+    else if t.acceptStopped then
+      pure none
+    else
+      set { t' with acceptError := some slotError }
+      pure none
   match taken? with
-  | some p =>
-    Task.Join.resolveFirst p.cell p.push
-      (.error (.userError "Io: no free connection slot (the shim's slot table is full)"))
+  | some p => Task.Join.resolveFirst p.cell p.push (.error slotError)
+  | none => pure ()
+
+/-- Fail the oldest parked accept: an accepted socket could not be handed to this loop's context. With no
+accept parked the failure is retained for the next accept, so an operational failure is not mistaken for the
+group finishing; a stopped accept side drops it. -/
+private def acceptFailed (loop : Std.Mutex Table) (status : Int) : IO Unit := do
+  let e ← libuvError "an accept dispatch failed" status
+  let taken? ← loop.atomically do
+    let t : Table ← get
+    let (found, t') := t.takeWhere (fun p => p.op == .accept)
+    if found.isSome then
+      set t'
+      pure found
+    else if t.acceptStopped then
+      pure none
+    else
+      set { t' with acceptError := some e }
+      pure none
+  match taken? with
+  | some p => Task.Join.resolveFirst p.cell p.push (.error e)
   | none => pure ()
 
 /-- **Register an accept**, taking a connection the loop has already accepted if there is one. Three outcomes:
@@ -1146,15 +1301,19 @@ a connection to hand back in this step (`some` of an `ok` index), a parked opera
 because the loop has been stopped. -/
 private def claim (l : Listener) (cell : Task.Join (Except IO.Error Result))
     (push : Task.Item → BaseIO Unit) : IO (Except IO.Error (Option UInt32)) :=
-  l.loop.atomically do
+  (l.toImpl).loop.atomically do
     let t : Table ← get
     if t.stopped then return .error (.userError "Io: the libuv loop has been stopped")
-    match t.arrived with
-    | idx :: rest => set { t with arrived := rest }; return .ok (some idx)
-    | [] =>
-      let entry : Parked := { conn := 0, op := .accept, cell := cell, push := push }
-      set { t with parked := t.parked ++ [entry] }
-      return .ok none
+    if t.acceptStopped then return .error (.userError "Io: the listener's accept loop was stopped")
+    match t.acceptError with
+    | some e => set { t with acceptError := none }; return .error e
+    | none =>
+      match t.arrived with
+      | idx :: rest => set { t with arrived := rest }; return .ok (some idx)
+      | [] =>
+        let entry : Parked := { conn := 0, op := .accept, cell := cell, push := push }
+        set { t with parked := t.parked ++ [entry] }
+        return .ok none
 
 /-- **A read completed.** The bytes are taken here, on the loop thread, so they are still this connection's; a
 failed read closes the connection, because a socket that reported one is not coming back and its slot must.
@@ -1354,7 +1513,7 @@ private def dispatch (ctx : UInt64) (loop : Std.Mutex Table)
     let arg  := evs[i + 2]!
     i := i + 3
     match kind.toNat with
-    | 1 => arrive loop conn                                             -- accepted
+    | 1 => arrive ctx loop conn                                         -- accepted
     | 2 => readDone ctx loop conn (signed arg)                          -- read completed
     | 3 => opDone ctx loop conn (signed arg) .write                     -- write completed
     | 4 => opDone ctx loop conn (signed arg) .shutdown                  -- shutdown completed
@@ -1366,6 +1525,7 @@ private def dispatch (ctx : UInt64) (loop : Std.Mutex Table)
     | 10 => closeDone loop conn                                        -- native close acknowledged
     | 11 => resolveDone ctx loop conn arg                               -- a name resolution completed
     | 12 => resolveFailed loop conn arg                                 -- a name resolution failed
+    | 13 => acceptFailed loop (signed arg)                              -- an accepted socket could not be dispatched
     | k => throw (IO.userError s!"Io: unknown libuv event kind {k}")
 
 /-- Pop every wheel entry whose deadline has passed, earliest first, leaving only future timers. The map is
@@ -2049,7 +2209,7 @@ def startListener (addr : Std.Net.SocketAddress) (_backlog : UInt32) : IO Listen
           listenerLoopRef.atomically do set (some (l.nativeHandle, tid) : Option (UInt64 × Nat))
       | none =>
           throw (IO.userError "Io.startListener: the carrier loop has no owner to drive the listener")
-      return ⟨.v4 ⟨⟨#v[127, 0, 0, 1]⟩, bound.toUInt16⟩, table, l.nativeHandle⟩
+      return Listener.ofImpl ⟨.v4 ⟨⟨#v[127, 0, 0, 1]⟩, bound.toUInt16⟩, table, l.nativeHandle, .exclusive, owner⟩
   | none =>
       stop
       let bound ← npUvStart port.toUInt32
@@ -2059,7 +2219,7 @@ def startListener (addr : Std.Net.SocketAddress) (_backlog : UInt32) : IO Listen
       loopRef.set (some table)
       listenerLoopRef.atomically do set (none : Option (UInt64 × Nat))
       unless ← driverActive? do ensurePump
-      return ⟨.v4 ⟨⟨#v[127, 0, 0, 1]⟩, bound.toUInt16⟩, table, 0⟩
+      return Listener.ofImpl ⟨.v4 ⟨⟨#v[127, 0, 0, 1]⟩, bound.toUInt16⟩, table, 0, .exclusive, none⟩
 
 /-- **A loop with no listener**, for a client-only program outside a carrier loop. The shim creates its loop
 on demand; this installs the coordination table `connect` parks in and starts the pump unless a single-carrier
@@ -2449,8 +2609,9 @@ from the parked table and resolved with a loud closed error; the reader that own
 `true` when a registration was taken, so a teardown can distinguish a rescued read from one that had already
 ended. -/
 def abortRead (c : Conn) : IO Bool := do
-  let taken? ← c.loop.atomically do
-    let (found, t') := (← get).takeWhere (fun p => p.op == .read && p.conn == c.id)
+  let ci := c.toImpl
+  let taken? ← ci.loop.atomically do
+    let (found, t') := (← get).takeWhere (fun p => p.op == .read && p.conn == ci.id)
     set t'
     return found
   match taken? with
@@ -2462,25 +2623,167 @@ def abortRead (c : Conn) : IO Bool := do
 
 /-- The address this listener is bound to — the one libuv reported at bind time, so an ephemeral port is the one
 the OS chose rather than the zero that asked for it. -/
-def sockName (l : Listener) : IO Std.Net.SocketAddress := return l.addr
+def sockName (l : Listener) : IO Std.Net.SocketAddress := return (l.toImpl).addr
+
+/-- How this listener obtained its port. Ordinary `Listener.bind` reports `.exclusive`. -/
+def Listener.routeOf (l : Listener) : IO ListenerRoute := return (l.toImpl).route
+
+/-- **The loop that accepted this connection**, when it came from a listener. The value is copied from that
+listener at accept time, so it names the connection's own accept loop rather than a process-global driver
+reading. `none` for a connection produced by `connect`. -/
+def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := return (c.toImpl).acceptedLoop
+
+private def routeOfMode (mode : UInt32) : ListenerRoute :=
+  if mode == 1 then .reuseport else .handoff
+
+private def carrierLoopbackPort (addr : Std.Net.SocketAddress) : IO UInt16 :=
+  match addr with
+    | .v4 a => do
+      unless a.addr.octets == #v[127, 0, 0, 1] do
+        throw (IO.userError "Io: the shim binds 127.0.0.1 and no other address")
+      pure a.port
+    | .v6 _ =>
+      throw (IO.userError "Io: the shim binds the IPv4 loopback address only")
+
+private def listenerAddress (port : UInt16) : Std.Net.SocketAddress :=
+  .v4 ⟨⟨#v[127, 0, 0, 1]⟩, port⟩
+
+/-- **The explicit group-compatible single bind** used by the multi-carrier server. It must run on a carrier
+loop; the address must be IPv4 loopback. The bind attempts an owned SO_REUSEPORT listener and, when the
+platform or kernel refuses reuseport, binds one plain socket whose single acceptor dispatches each accepted
+client to a registered sibling loop. Ordinary `Listener.bind` is unchanged and never takes this path.
+
+The scoped consequence of the reuseport route: on platforms that support TCP reuseport, a socket or process
+of the same user may join this port while the group is listening. Only this explicit route opts into that;
+an ordinary `Listener.bind` remains exclusive. -/
+def startGroupListener (addr : Std.Net.SocketAddress) (forceHandoff : Bool := false) : IO Listener := do
+  let port ← carrierLoopbackPort addr
+  match ← currentCarrierLoop? with
+  | none =>
+      throw (.userError "Io.startGroupListener: a group listener must be bound on a carrier loop")
+  | some l =>
+      let bound ← npUvCtxStartGroup l.handle port.toUInt32 (if forceHandoff then 1 else 0)
+      if bound == 0 then
+        throw (IO.userError s!"Io.startGroupListener: could not bind 127.0.0.1:{port} on the carrier loop")
+      let route := routeOfMode (← npUvCtxListenerMode l.handle)
+      if route == .handoff then
+        unless (← npUvCtxAddAcceptTarget l.handle l.handle) == 1 do
+          throw (IO.userError "Io.startGroupListener: the fallback acceptor refused its own loop as a target")
+      let table ← match ← l.tableRef.get with
+        | some table => pure table
+        | none => throw (IO.userError "Io.startGroupListener: the carrier loop is shutting down and has no table")
+      let owner ← l.ownerTid?
+      match owner with
+      | none => throw (IO.userError "Io.startGroupListener: the carrier loop has no owner to drive the listener")
+      | some tid =>
+          listenerLoopRef.atomically do set (some (l.nativeHandle, tid) : Option (UInt64 × Nat))
+          return Listener.ofImpl ⟨listenerAddress bound.toUInt16, table, l.nativeHandle, route, some tid⟩
+
+/-- **Join a sibling loop to a group listener.** On the reuseport route the sibling binds the same port for
+itself with SO_REUSEPORT. On the fallback route it registers its context as a target of the acceptor and
+returns a listener with no native handle, so its accepts park on its own table and resolve when the acceptor
+dispatches a socket to it. Either way the returned listener belongs to the calling carrier's own loop, so its
+connections and their submissions stay on that loop. Must run on the target carrier's owner thread. -/
+def Listener.joinGroup (source : Listener) : IO Listener := do
+  let src := source.toImpl
+  let port ← match src.addr with
+    | .v4 a => pure a.port
+    | .v6 _ => throw (IO.userError "Io.Listener.joinGroup: only the IPv4 loopback listener can be joined")
+  match ← currentCarrierLoop? with
+  | none =>
+      throw (.userError "Io.Listener.joinGroup: a group listener must be bound on a carrier loop")
+  | some l =>
+      let route ← match src.route with
+        | .reuseport =>
+            let joined ← npUvCtxStartGroup l.handle port.toUInt32 0
+            if joined == 0 then
+              throw (IO.userError
+                s!"Io.Listener.joinGroup: could not bind 127.0.0.1:{port} with SO_REUSEPORT on the carrier loop")
+            pure (routeOfMode (← npUvCtxListenerMode l.handle))
+        | .handoff =>
+            unless (← npUvCtxAddAcceptTarget src.ctx l.handle) == 1 do
+              throw (IO.userError
+                "Io.Listener.joinGroup: the fallback acceptor refused this loop as an accept target")
+            pure .handoff
+        | .exclusive =>
+            throw (IO.userError
+              "Io.Listener.joinGroup: an exclusive listener cannot be joined; only a group listener can")
+      if src.route == .reuseport && route != .reuseport then
+        let _ ← npUvCtxStopListener l.handle
+        throw (IO.userError "Io.Listener.joinGroup: the loop could not bind the group port with SO_REUSEPORT")
+      let table ← match ← l.tableRef.get with
+        | some table => pure table
+        | none => throw (IO.userError "Io.Listener.joinGroup: the carrier loop is shutting down and has no table")
+      let owner ← l.ownerTid?
+      match owner with
+      | none => throw (IO.userError "Io.Listener.joinGroup: the carrier loop has no owner to drive the listener")
+      | some tid =>
+          return Listener.ofImpl ⟨listenerAddress port, table, l.nativeHandle, route, some tid⟩
+
+/-- **Arm the fallback acceptor.** Called on the acceptor's owner after every target registered; the
+listening callback is installed only then, so no accepted client can arrive before the dispatch set is
+complete. The reuseport route installs its own callback during the bind and never calls this. -/
+def Listener.armAccept (l : Listener) : IO Unit := do
+  let li := l.toImpl
+  unless (← npUvCtxArmAccept li.ctx) == 1 do
+    throw (IO.userError "Io.Listener.armAccept: the group listener could not start its acceptor")
+
+/-- **Queue this loop's listener close.** The loop's owner applies it, so a caller on another carrier does not
+touch a native handle it does not own. A fallback target holds no listening handle and a reuseport sibling owns
+its own socket, so this retires only the caller's accept side. -/
+def Listener.close (l : Listener) : IO Unit := do
+  let li := l.toImpl
+  -- Stop the accept side first so a descriptor already queued for a fallback target is rejected rather than
+  -- adopted into a connection the group is retiring.
+  let _ ← npUvCtxStopAccepts li.ctx
+  -- A raw registration is loop work even with no accept parked, so the owner keeps driving until it has
+  -- applied the queued close. The registration is released with the context at teardown; there is no
+  -- completion to deliver.
+  let _ ← npRawCtxRegister li.ctx 0 (opIdx .accept) (fun _ => pure ())
+  unless (← npUvCtxStopListener li.ctx) == 1 do
+    throw (.userError "Io.Listener.close: the listener's loop is gone or the close could not be queued")
+
+/-- **Stop accepting from this listener without retiring its loop.** It marks the table's accept side stopped
+and fails the accept parked there, so an accept loop on another carrier leaves instead of waiting for a
+connection the group no longer intends to take. Connections already accepted keep using the same table, and
+reads, writes and closes on them are unaffected. -/
+def Listener.abortAccept (l : Listener) : IO Unit := do
+  let li := l.toImpl
+  let _ ← npUvCtxStopAccepts li.ctx
+  let taken? ← li.loop.atomically do
+    let t : Table ← get
+    let (found, t') := t.takeWhere (fun p => p.op == .accept)
+    set { t' with acceptStopped := true }
+    return found
+  match taken? with
+  | some p =>
+      Task.Join.resolveFirst p.cell p.push
+        (.error (.userError "Io: the listener's accept loop was stopped"))
+  | none => pure ()
+
+/-- **Whether this listener's accept side was deliberately stopped.** A failed accept is a normal end of the
+group only when this is `true`; otherwise it is an operational failure that the group must report. -/
+def Listener.acceptWasStopped (l : Listener) : IO Bool :=
+  (l.toImpl).loop.atomically do return (← get).acceptStopped
 
 /-- **Accept, awaited as one of ours.** A connection libuv has already accepted but that no accept has claimed
 is returned in this step; otherwise the operation parks on a cell the loop thread resolves when a connection
 arrives. An accept that the loop can no longer complete is a failure rather than a wait. -/
 def accept (l : Listener) : Task.EAsync IO.Error Conn :=
   ⟨fun k ctx => do
+    let li := l.toImpl
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     match ← claim l cell ctx.resumeShared with
     | .error e      => k (.error e) ctx
     | .ok (some id) => do
-        let c ← connOf id l.loop l.ctx
+        let c ← connOf id li.loop li.ctx li.loopId
         k (.ok c) ctx
     | .ok none =>
       (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
         (fun r ctx' => do
           let out ← match r with
             | .ok (.accepted id) => do
-                let c ← connOf id l.loop l.ctx
+                let c ← connOf id li.loop li.ctx li.loopId
                 pure (.ok c)
             | .ok _               => pure (.error (.userError "Io.accept: the loop delivered a mismatched completion"))
             | .error e            => pure (.error e)
@@ -2492,18 +2795,19 @@ app's inject — when a connection arrives. A resume therefore runs as an execut
 the loop thread. -/
 def acceptRaw (l : Listener) (push : Task.Item → BaseIO Unit)
     (resume : Except IO.Error Conn → IO Unit) : IO Unit := do
+  let li := l.toImpl
   let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
   match ← claim l cell push with
   | .error e       => resume (.error e)
   | .ok (some id) => do
-      let c ← connOf id l.loop l.ctx
+      let c ← connOf id li.loop li.ctx li.loopId
       resume (.ok c)
   | .ok none =>
     let ctx := Task.Ctx.at (← Task.Cancel.new) (fun _ it => push it) push {} 0
     Task.Join.onReady cell ctx (fun r _ => do
       let out ← match r with
         | .ok (.accepted id) => do
-            let c ← connOf id l.loop l.ctx
+            let c ← connOf id li.loop li.ctx li.loopId
             pure (.ok c)
         | .ok _               => pure (.error (.userError "Io.acceptRaw: the loop delivered a mismatched completion"))
         | .error e            => pure (.error e)
@@ -2514,11 +2818,12 @@ This is the non-blocking attempt `Runtime.serveUntilStopped` polls with, so its 
 a scheduling round; a connection still in the kernel's backlog is `none` until the loop reports it, which is the
 same interval the polling driver already lives with. -/
 def tryAccept (l : Listener) : IO (Option Conn) :=
-  l.loop.atomically do
+  let li := l.toImpl
+  li.loop.atomically do
     let t ← get
     match t.arrived with
     | id :: rest => do
-        let c ← connOf id l.loop l.ctx
+        let c ← connOf id li.loop li.ctx li.loopId
         set { t with arrived := rest }
         return (some c)
     | []          => return none
@@ -2527,7 +2832,7 @@ def tryAccept (l : Listener) : IO (Option Conn) :=
 loop thread's own `uv_read_stop` after each read is what makes this one read per call rather than a stream.
 `recvCore` is the shared body; `onRegistered` runs on the submitting step once the read is registered and its
 native submission was accepted, before the operation parks. -/
-private def recvCore (c : Conn) (size : UInt64) (onRegistered : IO Unit) :
+private def recvCore (c : ConnImpl) (size : UInt64) (onRegistered : IO Unit) :
     Task.EAsync IO.Error (Option ByteArray) :=
   ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
@@ -2561,19 +2866,19 @@ private def recvCore (c : Conn) (size : UInt64) (onRegistered : IO Unit) :
           | .error e      => .error e) ctx') ctx⟩
 
 def recv (c : Conn) (size : UInt64) : Task.EAsync IO.Error (Option ByteArray) :=
-  recvCore c size (pure ())
+  recvCore c.toImpl size (pure ())
 
 /-- **Receive, with a registration acknowledgement.** `onRegistered` runs after the read's partition entry exists
 and its native submission was accepted, and before the read parks. A reader that must know its native read is in
 place — a teardown that may have to abort it — waits on this instead of on a delay. -/
 def recvOnRegistered (c : Conn) (size : UInt64) (onRegistered : IO Unit) :
     Task.EAsync IO.Error (Option ByteArray) :=
-  recvCore c size onRegistered
+  recvCore c.toImpl size onRegistered
 
 /-- **A submission the loop refused owns its own cleanup.** This path never reaches `readDone`/`opDone` — no
 completion will arrive — so the primitive closes the connection here, and a shim that refuses the close too is
 raised: the alternative is a connection left open with a step that has ended. -/
-private def closeOnRefusal (c : Conn) (what : String) : IO Unit := do
+private def closeOnRefusal (c : ConnImpl) (what : String) : IO Unit := do
   unless (← npUvCtxClose c.ctx c.idx) == 1 do
     throw (IO.userError s!"Io: the shim refused the cleanup close of connection {c.idx} after {what}")
 
@@ -2581,26 +2886,27 @@ private def closeOnRefusal (c : Conn) (what : String) : IO Unit := do
 enqueues the resume for a carrier; a connection without one resumes inline on the loop thread (the legacy and
 client shape). The bytes arrive by the same `read`/`readDone` shim path; only the delivery differs. -/
 def recvRaw (c : Conn) (size : UInt64) (resume : Except IO.Error (Option ByteArray) → IO Unit) : IO Unit := do
+  let ci := c.toImpl
   let complete : Except IO.Error Result → IO Unit := fun r => c.deliver (resume (match r with
     | .ok (.read d) => .ok d
     | .ok _         => .error (.userError "Io.recvRaw: the loop delivered a mismatched completion")
     | .error e      => .error e))
-  if c.ctx == 0 then
-    registerRawCtx c.ctx c.idx .read complete
-    unless (← npUvRead c.idx size) != 0 do
-      withdrawRaw c.idx .read
-      closeOnRefusal c "a refused read submission"
+  if ci.ctx == 0 then
+    registerRawCtx ci.ctx ci.idx .read complete
+    unless (← npUvRead ci.idx size) != 0 do
+      withdrawRaw ci.idx .read
+      closeOnRefusal ci "a refused read submission"
       c.deliver (resume (.error (.userError "Io.recvRaw: the loop refused a read submission")))
   else
-    match ← carrierLoopForCtx? c.ctx with
+    match ← carrierLoopForCtx? ci.ctx with
     | none =>
         c.deliver (resume (.error (.userError "Io.recvRaw: the connection's carrier loop is no longer registered")))
     | some l =>
-        match ← l.admitRead (tryRegisterRawCtx c.ctx c.idx .read complete)
-            (npUvCtxRead c.ctx c.idx size)
+        match ← l.admitRead (tryRegisterRawCtx ci.ctx ci.idx .read complete)
+            (npUvCtxRead ci.ctx ci.idx size)
             (do
-              withdrawRawCtx c.ctx c.idx .read
-              closeOnRefusal c "a refused read submission") with
+              withdrawRawCtx ci.ctx ci.idx .read
+              closeOnRefusal ci "a refused read submission") with
         | .error e => c.deliver (resume (.error e))
         | .ok () => pure ()
 
@@ -2613,6 +2919,7 @@ the same lock order the harness install uses: a harness-driven wheel refuses a l
 it against the wrong clock. The default context keeps the file's singleton slot as before. -/
 def recvStallRaw (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
     (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO Unit := do
+  let ci := c.toImpl
   let offsetNanos := d.toInt.toNat * 1000000
   let finish : Except IO.Error Result → IO Unit := fun r => do
     match r with
@@ -2620,42 +2927,42 @@ def recvStallRaw (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
     | .ok (.read data) => resume (some (Except.ok data))
     | .ok _            => resume (some (Except.error (.userError "Io.recvStallRaw: the loop delivered a mismatched completion")))
     | .error e         => resume (some (Except.error e))
-  match ← (if c.ctx == 0 then pure none else carrierLoopForCtx? c.ctx) with
+  match ← (if ci.ctx == 0 then pure none else carrierLoopForCtx? ci.ctx) with
   | some l =>
       -- Registered directly rather than through `recvRaw`, whose wrapper maps any non-`read` result to an
       -- error: the sweep's `timedOut` must arrive here as `none`, the driver's timeout signal.
       let complete : Except IO.Error Result → IO Unit := fun r => c.deliver (do
-        l.eraseStallSlot c.idx
+        l.eraseStallSlot ci.idx
         finish r)
       match ← l.admitRead
           (do
-            match ← l.insertLiveStall c.idx offsetNanos with
+            match ← l.insertLiveStall ci.idx offsetNanos with
             | .error e => pure (.error e)
             | .ok () =>
-                match ← tryRegisterRawCtx c.ctx c.idx .read complete with
+                match ← tryRegisterRawCtx ci.ctx ci.idx .read complete with
                 | .error e => do
-                    l.eraseStallSlot c.idx
+                    l.eraseStallSlot ci.idx
                     pure (.error e)
                 | .ok () => pure (.ok ()))
-          (npUvCtxRead c.ctx c.idx size)
+          (npUvCtxRead ci.ctx ci.idx size)
           (do
-            l.eraseStallSlot c.idx
-            withdrawRawCtx c.ctx c.idx .read
-            closeOnRefusal c "a refused read submission") with
+            l.eraseStallSlot ci.idx
+            withdrawRawCtx ci.ctx ci.idx .read
+            closeOnRefusal ci "a refused read submission") with
       | .error e => c.deliver (resume (some (.error e)))
       | .ok () => pure ()
   | none =>
-      if c.ctx == 0 then
+      if ci.ctx == 0 then
         let now ← IO.monoNanosNow
         stallRef.atomically do
-          modify (·.insert c.idx { deadline := now + offsetNanos })
-        registerRaw c.idx .read (fun r => c.deliver (do
-          stallRef.atomically do modify (·.erase c.idx)
+          modify (·.insert ci.idx { deadline := now + offsetNanos })
+        registerRaw ci.idx .read (fun r => c.deliver (do
+          stallRef.atomically do modify (·.erase ci.idx)
           finish r))
-        unless (← npUvRead c.idx size) != 0 do
-          stallRef.atomically do modify (·.erase c.idx)
-          withdrawRaw c.idx .read
-          closeOnRefusal c "a refused read submission"
+        unless (← npUvRead ci.idx size) != 0 do
+          stallRef.atomically do modify (·.erase ci.idx)
+          withdrawRaw ci.idx .read
+          closeOnRefusal ci "a refused read submission"
           c.deliver (resume (some (Except.error (.userError "Io.recvStallRaw: the loop refused a read submission"))))
       else
         -- The owning loop has retired or was never registered; no wheel remains to sweep a live slot and the
@@ -2686,12 +2993,13 @@ route when it has one, so it runs on a carrier; otherwise it runs inline on the 
 submission resumes an error rather than dropping the continuation: a write that never happened is not a
 completion. -/
 def sendRaw (c : Conn) (data : ByteArray) (resume : Except IO.Error Unit → IO Unit) : IO Unit := do
-  registerRawCtx c.ctx c.idx .write (fun r => c.deliver (resume (match r with
+  let ci := c.toImpl
+  registerRawCtx ci.ctx ci.idx .write (fun r => c.deliver (resume (match r with
     | .ok _    => .ok ()
     | .error e => .error e)))
-  unless (← npUvCtxWrite c.ctx c.idx data) != 0 do
-    withdrawRawCtx c.ctx c.idx .write
-    closeOnRefusal c "a refused write submission"
+  unless (← npUvCtxWrite ci.ctx ci.idx data) != 0 do
+    withdrawRawCtx ci.ctx ci.idx .write
+    closeOnRefusal ci "a refused write submission"
     c.deliver (resume (.error (.userError "Io.sendRaw: the loop refused a write submission")))
 
 /-- **Sleep, raw**: resume after `d` on the clock's `schedule` (passed in so this file does not import the
@@ -2706,7 +3014,9 @@ def sleepRaw (schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit
 /-- **Close, raw** (experiment): close the connection's handle on the loop thread. The result is `true` when
 the shim accepted the submission, `false` when it refused -- a caller that reports a clean close must read it,
 because a refused close left the handle's end unreported. -/
-def closeRaw (c : Conn) : IO Bool := return (← npUvCtxClose c.ctx c.idx) == 1
+def closeRaw (c : Conn) : IO Bool :=
+  let ci := c.toImpl
+  return (← npUvCtxClose ci.ctx ci.idx) == 1
 
 /-- **Close a connection a step is done with, loudly.** The cleanup a failed write or an end of stream owes:
 `closeRaw` answers `false` when the loop refuses the submission (the loop is stopped, or its submission queue
@@ -2717,7 +3027,7 @@ already ended. -/
 def closeAfterFailure (c : Conn) : IO Unit := do
   unless ← closeRaw c do
     throw (IO.userError
-      s!"Io.closeAfterFailure: the loop refused the cleanup close of connection {c.idx} — it is left open")
+      s!"Io.closeAfterFailure: the loop refused the cleanup close of connection {(c.toImpl).idx} — it is left open")
 
 /-- **Receive with a deadline, raw**: race a read against a timer armed via `schedule` (a clock's `schedule`,
 passed in so this file does not import the clock seam). The first to fire wins: a completed read cancels the
@@ -2729,13 +3039,14 @@ def recvTimeoutRaw (c : Conn)
     (schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit → IO Unit)
     (d : Std.Time.Millisecond.Offset) (size : UInt64)
     (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO Unit := do
+  let ci := c.toImpl
   let won ← Std.Mutex.new false
   let timerCancel ← Task.Cancel.new
   schedule d timerCancel (do
     let first ← won.atomically do
       if ← get then pure false else do set true; pure true
     if first then do
-      withdrawRawCtx c.ctx c.idx .read
+      withdrawRawCtx ci.ctx ci.idx .read
       c.deliver (resume none))
   recvRaw c size (fun r => do
     Task.Cancel.set timerCancel
@@ -2747,25 +3058,27 @@ def recvTimeoutRaw (c : Conn)
 recorded shared route when it has one; otherwise it runs inline on the loop thread. A refused submission resumes
 an error rather than dropping the continuation, exactly as `sendRaw`. -/
 def sendAllRaw (c : Conn) (chunks : Array ByteArray) (resume : Except IO.Error Unit → IO Unit) : IO Unit := do
-  registerRawCtx c.ctx c.idx .write (fun r => c.deliver (resume (match r with
+  let ci := c.toImpl
+  registerRawCtx ci.ctx ci.idx .write (fun r => c.deliver (resume (match r with
     | .ok _    => .ok ()
     | .error e => .error e)))
-  unless (← npUvCtxWritev c.ctx c.idx chunks) != 0 do
-    withdrawRawCtx c.ctx c.idx .write
-    closeOnRefusal c "a refused write submission"
+  unless (← npUvCtxWritev ci.ctx ci.idx chunks) != 0 do
+    withdrawRawCtx ci.ctx ci.idx .write
+    closeOnRefusal ci "a refused write submission"
     c.deliver (resume (.error (.userError "Io.sendAllRaw: the loop refused a write submission")))
 
 /-- **Send one buffer**, awaiting its completion. The bytes are copied into memory the write request owns at the
 submission, so the caller's buffer can go away before the write finishes. -/
 def send (c : Conn) (data : ByteArray) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
+    let ci := c.toImpl
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     let push := ctx.resumeShared
-    match ← register c.loop c.id .write cell push with
+    match ← register ci.loop ci.id .write cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
-      if (← npUvCtxWrite c.ctx c.idx data) == 0 then
-        withdraw c.loop c.id .write
+      if (← npUvCtxWrite ci.ctx ci.idx data) == 0 then
+        withdraw ci.loop ci.id .write
         k (.error (.userError "Io.Conn.send: the loop refused a write submission")) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
@@ -2780,13 +3093,14 @@ what keeps Nagle out of it — two separate writes on a connection with unacknow
 the second waits on the peer's delayed ACK. -/
 def sendAll (c : Conn) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
+    let ci := c.toImpl
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     let push := ctx.resumeShared
-    match ← register c.loop c.id .write cell push with
+    match ← register ci.loop ci.id .write cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
-      if (← npUvCtxWritev c.ctx c.idx chunks) == 0 then
-        withdraw c.loop c.id .write
+      if (← npUvCtxWritev ci.ctx ci.idx chunks) == 0 then
+        withdraw ci.loop ci.id .write
         k (.error (.userError "Io.Conn.sendAll: the loop refused a write submission")) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
@@ -2799,13 +3113,14 @@ def sendAll (c : Conn) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit :=
 the end of stream before the socket goes, and this returns once the shutdown did. -/
 def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
+    let ci := c.toImpl
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     let push := ctx.resumeShared
-    match ← register c.loop c.id .shutdown cell push with
+    match ← register ci.loop ci.id .shutdown cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
-      if (← npUvCtxShutdown c.ctx c.idx) == 0 then
-        withdraw c.loop c.id .shutdown
+      if (← npUvCtxShutdown ci.ctx ci.idx) == 0 then
+        withdraw ci.loop ci.id .shutdown
         k (.error (.userError "Io.Conn.shutdown: the loop refused a shutdown submission")) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
@@ -2818,13 +3133,14 @@ def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
 slot is released, so this distinction matters for a caller that reuses a slot or reports a clean close. -/
 def closeWait (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
+    let ci := c.toImpl
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     let push := ctx.resumeShared
-    match ← register c.loop c.id .close cell push with
+    match ← register ci.loop ci.id .close cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
-      if (← npUvCtxClose c.ctx c.idx) == 0 then
-        withdraw c.loop c.id .close
+      if (← npUvCtxClose ci.ctx ci.idx) == 0 then
+        withdraw ci.loop ci.id .close
         k (.error (.userError "Io.Conn.closeWait: the loop refused a close submission")) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
@@ -2842,7 +3158,8 @@ checks `uv_is_closing`, so a second close is a no-op that reports success. It fa
 the submission at all — a loop that has been stopped, or a full submission queue — where there is nothing the
 caller can do but hear it. -/
 def close (c : Conn) : IO Unit := do
-  if (← npUvCtxClose c.ctx c.idx) == 0 then
+  let ci := c.toImpl
+  if (← npUvCtxClose ci.ctx ci.idx) == 0 then
     throw (IO.userError "Io.close: the shim refused to close the connection")
 
 /-- **Apply the calling thread's loop's queued submissions and run one non-blocking iteration.** A single-carrier
@@ -2866,6 +3183,26 @@ def npUvConnect (addr port token timeout : UInt32) : IO UInt32 := do
   | none   => npUvConnectDefault addr port token timeout
 
 end Io
+
+/-- The explicit group-compatible bind (see `Io.startGroupListener`). Called only by the multi-carrier
+server route; ordinary `Listener.bind` stays exclusive. -/
+def startGroupListener (addr : Std.Net.SocketAddress) (forceHandoff : Bool := false) : IO Listener :=
+  Io.startGroupListener addr forceHandoff
+
+/-- How a listener obtained its port. -/
+def Listener.routeOf (l : Listener) : IO ListenerRoute := Io.Listener.routeOf l
+
+/-- Join this carrier's loop to this group listener (see `Io.Listener.joinGroup`). -/
+def Listener.joinGroup (source : Listener) : IO Listener := Io.Listener.joinGroup source
+
+/-- Queue this loop's listener close (see `Io.Listener.close`). -/
+def Listener.close (l : Listener) : IO Unit := Io.Listener.close l
+
+/-- Stop accepting from this listener without retiring its loop (see `Io.Listener.abortAccept`). -/
+def Listener.abortAccept (l : Listener) : IO Unit := Io.Listener.abortAccept l
+
+/-- The loop that accepted this connection, copied from its accepting listener. -/
+def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := Io.Conn.acceptedLoopId? c
 
 /-- **Run a connection's body and then close its connection.**
 
@@ -2897,8 +3234,9 @@ loop delivers enqueues the body's continuation for a carrier instead of running 
 connection on the default context records no route and keeps that inline delivery. -/
 def Conn.serveBody (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
-    if c.ctx != 0 then
-      c.route.atomically do
+    let ci := c.toImpl
+    if ci.ctx != 0 then
+      ci.route.atomically do
         set (some ctx.resumeShared : Option (Task.Item → BaseIO Unit))
     (Conn.serve body c).step k ctx⟩
 

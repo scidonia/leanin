@@ -23,6 +23,17 @@ is not split across two loops.
 The completion wait polls rather than parking on the carriers' condition variable: a push uses `notifyOne`, and
 a caller competing for that wake can leave the intended carrier asleep. It polls the carriers as well, so a
 carrier that ends before the program finishes ends the wait, and its failure is raised by the join.
+
+**The explicit group route.** `serveGroupCarriers` gives each carrier a listener of its own. Worker `0` performs
+one group-compatible bind on its own loop. Where the platform supports TCP SO_REUSEPORT, every other worker
+binds the same port independently on its own loop. Where it does not, worker `0` alone owns the listening
+socket and dispatches each accepted client to a registered worker loop, whose owner opens it as a connection;
+the other workers park accepts with no native listener. The bootstrap is queued in each worker's own LIFO slot
+before the carriers start, so the owner that binds a loop is fixed by placement, not by a wake the executor
+cannot target. A
+connection is accepted on, and submits to, the loop that owns its listener; `Conn.acceptedLoopId?` reports that
+loop per connection. With a count, one shared counter stops every sibling acceptor, each loop closes its own
+listener, and every accepted body is drained before the group returns.
 -/
 
 namespace LeanIn.Runtime
@@ -55,6 +66,303 @@ def serveNJoinShared (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Lis
     let h ← monadLift (spawnShared e (Conn.serveBody body c))
     monadLift (Task.Registry.add reg h)
   Task.EAsync.ofAsync (Task.Registry.joinAll reg)
+
+/-- **One group listener's loop set, shared by its acceptors.** Membership is added before the startup
+barrier releases, so every acceptor sees the same set when it begins; `abortAccepts` then reaches every
+member. The listeners themselves stay owned by their carrier loops, so only Lean state is touched here and
+each loop closes its own native handle. -/
+private structure GroupListeners where
+  members : Std.Mutex (List Listener)
+  terminalError : Std.Mutex (Option IO.Error)
+
+private def GroupListeners.new : IO GroupListeners :=
+  return ⟨← Std.Mutex.new ([] : List Listener), ← Std.Mutex.new (none : Option IO.Error)⟩
+
+private def GroupListeners.add (g : GroupListeners) (l : Listener) : IO Unit :=
+  g.members.atomically do modify (l :: ·)
+
+private def GroupListeners.recordTerminalError (g : GroupListeners) (e : IO.Error) : IO Unit :=
+  g.terminalError.atomically do
+    let current ← get
+    if current.isNone then set (some e)
+
+private def GroupListeners.terminalError? (g : GroupListeners) : IO (Option IO.Error) :=
+  g.terminalError.atomically do return (← get)
+
+private def GroupListeners.abortAccepts (g : GroupListeners) : IO Unit := do
+  let ls ← g.members.atomically do pure (← get)
+  for l in ls do
+    try
+      l.abortAccept
+    catch _ =>
+      pure ()
+
+/-- Close every registered member's accept side, best effort. Used by a startup rollback: a failed arming must
+not leave a sibling listening on a group that will never accept, so each loop's close is queued even though
+the sibling also closes its own listener after the terminal result reaches it. -/
+private def GroupListeners.closeAll (g : GroupListeners) : IO Unit := do
+  let ls ← g.members.atomically do pure (← get)
+  for l in ls do
+    try
+      Listener.close l
+    catch _ =>
+      pure ()
+
+private structure GroupConfig where
+  addr  : Std.Net.SocketAddress
+  first : Listener
+
+/-- The one-shot startup hand-off. The first worker binds the group's initial listener and publishes its
+address and mode; the others wait for it and then join on their own loops. A second barrier holds every
+worker until all join attempts have reported, so a partial startup rolls its earlier binds back instead of
+accepting on a group that will never be whole. A third barrier releases acceptors only after the group is
+ready — the fallback acceptor armed, or every reuseport bind installed — and carries a single terminal
+failure to every worker when readiness cannot be reached. -/
+private structure GroupStartState where
+  config   : Option (Except IO.Error GroupConfig) := none
+  attempts : Nat := 0
+  bindError : Option IO.Error := none
+  armed    : Option (Except IO.Error Unit) := none
+
+private structure GroupStart where
+  state : Std.Mutex GroupStartState
+  cv    : Std.Condvar
+
+private def GroupStart.new : IO GroupStart :=
+  return ⟨← Std.Mutex.new {}, ← Std.Condvar.new⟩
+
+private def GroupStart.publish (s : GroupStart) (r : Except IO.Error GroupConfig) : IO Unit := do
+  s.state.atomically do
+    set { (← get) with config := some r }
+    s.cv.notifyAll
+
+private def GroupStart.waitConfig (s : GroupStart) : IO (Except IO.Error GroupConfig) :=
+  s.state.atomicallyOnce s.cv
+    (pred := do return (← get).config.isSome)
+    (k := do
+      match (← get).config with
+      | some r => return r
+      | none =>
+          throw (IO.userError "Runtime: group startup woke without a configuration"))
+
+private def GroupStart.attempt (s : GroupStart) (err : Option IO.Error) : IO Unit := do
+  s.state.atomically do
+    let st ← get
+    let firstError := match st.bindError with
+      | some e => some e
+      | none   => err
+    set { st with attempts := st.attempts + 1, bindError := firstError }
+    s.cv.notifyAll
+
+private def GroupStart.waitBound (s : GroupStart) (p : Nat) : IO (Option IO.Error) :=
+  s.state.atomicallyOnce s.cv
+    (pred := do
+      let st ← get
+      return st.attempts >= p || st.armed.isSome)
+    (k := do return (← get).bindError)
+
+/-- Publish the group's readiness — or the one failure that ends it — so every acceptor either starts after the
+whole group is ready or leaves together on the same result. -/
+private def GroupStart.publishArmed (s : GroupStart) (r : Except IO.Error Unit) : IO Unit := do
+  s.state.atomically do
+    set { (← get) with armed := some r }
+    s.cv.notifyAll
+
+private def GroupStart.waitArmed (s : GroupStart) : IO (Except IO.Error Unit) :=
+  s.state.atomicallyOnce s.cv
+    (pred := do return (← get).armed.isSome)
+    (k := do
+      match (← get).armed with
+      | some r => return r
+      | none =>
+          throw (IO.userError "Runtime: group startup woke without an arming result"))
+
+/-- Bind this worker's place in the group. Worker `0` performs the explicit group-compatible single bind and
+publishes its address; every other worker waits for that and joins on its own carrier loop. The blocking
+waits are deliberate: a bootstrap must stay on the carrier whose loop it binds, because `currentCarrierLoop?`
+is the thread-local that names that loop. -/
+private def groupAcquire (worker p : Nat) (addr : Std.Net.SocketAddress) (forceHandoff : Bool)
+    (start : GroupStart) (group : GroupListeners) :
+    IO (Except IO.Error (Option (Listener × GroupConfig))) := do
+  if worker == 0 then
+    let mut bound? : Option Listener := none
+    let mut attempted := false
+    let mut published := false
+    try
+      let l ← startGroupListener addr forceHandoff
+      bound? := some l
+      let boundAddr ← Listener.sockName l
+      let cfg : GroupConfig := { addr := boundAddr, first := l }
+      group.add l
+      start.attempt none
+      attempted := true
+      start.publish (.ok cfg)
+      published := true
+      match ← start.waitBound p with
+      | some e =>
+          -- A sibling could not join. Close every listener this group registered — the source included —
+          -- so no partial group keeps the port, and release the others on the same result.
+          group.abortAccepts
+          group.closeAll
+          start.publishArmed (.error e)
+          pure (.error e)
+      | none =>
+          -- Every worker has joined or registered by now, so the fallback's dispatch set is complete. Only
+          -- the binding worker owns the single listener, and only it arms the accept callback. The other
+          -- workers do not accept until this result is published.
+          let route ← Listener.routeOf l
+          let armed : Except IO.Error Unit ←
+            if route == .handoff then
+              try
+                Io.Listener.armAccept l
+                pure (.ok ())
+              catch e => pure (.error e)
+            else pure (.ok ())
+          match armed with
+          | .ok () =>
+              start.publishArmed (.ok ())
+              pure (.ok (some (l, cfg)))
+          | .error e =>
+              -- Arming failed: stop every sibling acceptor, close every registered listener (the source
+              -- included), and publish one terminal result. The workers are joined by the carrier wait.
+              group.abortAccepts
+              group.closeAll
+              start.publishArmed (.error e)
+              pure (.error e)
+    catch e =>
+      if !attempted then
+        attempted := true
+        start.attempt (some e)
+      unless published do
+        start.publish (.error e)
+      start.publishArmed (.error e)
+      group.abortAccepts
+      group.closeAll
+      match bound? with
+      | some l => (try Listener.close l catch _ => pure ())
+      | none => pure ()
+      pure (.error e)
+  else
+    match ← start.waitConfig with
+    | .error e => pure (.error e)
+    | .ok cfg =>
+        let mut joined? : Option Listener := none
+        try
+          let l ← cfg.first.joinGroup
+          joined? := some l
+          group.add l
+          start.attempt none
+          match ← start.waitBound p with
+          | some e =>
+              match joined? with
+              | some l => (try Listener.close l catch _ => pure ())
+              | none => pure ()
+              pure (.error e)
+          | none =>
+              -- The join barrier is not enough: acceptance starts only after the group is armed, so a
+              -- failed arming reaches every sibling as the same terminal result.
+              match ← start.waitArmed with
+              | .error e =>
+                  match joined? with
+                  | some l => (try Listener.close l catch _ => pure ())
+                  | none => pure ()
+                  pure (.error e)
+              | .ok () => pure (.ok (some (l, cfg)))
+        catch e =>
+          start.attempt (some e)
+          let _ ← start.waitBound p
+          match joined? with
+          | some l => (try Listener.close l catch _ => pure ())
+          | none => pure ()
+          pure (.error e)
+
+/-- Accept until the group's shared count reaches zero, or without a bound when `count?` is `none`. A stopped
+accept is how this loop learns the group is finished, but only when the stop was deliberate; an operational
+accept failure stops the siblings and is rethrown so the group reports it instead of returning a short run as
+a clean finish. The bodies it already spawned stay in `reg` and are drained by the caller. -/
+private partial def groupAcceptLoop (e : Sched.Executor Task.Item cap) (hooks : Hooks) (l : Listener)
+    (count? : Option Nat) (remaining : IO.Ref Nat) (group : GroupListeners)
+    (body : Conn → Task.EAsync IO.Error Unit) (reg : Task.Registry (Except IO.Error Unit)) :
+    Task.EAsync IO.Error Unit := do
+  let finished : Bool ← match count? with
+    | none => pure false
+    | some _ =>
+        let n ← monadLift (remaining.get : IO Nat)
+        pure (n == 0)
+  if finished then
+    monadLift group.abortAccepts
+  else
+    let accepted : Except IO.Error Conn ←
+      try pure (.ok (← Listener.accept l hooks))
+      catch e => pure (.error e)
+    match accepted with
+    | .error e =>
+        -- A stopped accept is terminal for this worker, whether the stop came from finite completion or
+        -- another worker's failure. Only the worker that observes an operational error publishes it.
+        let stopped ← monadLift (Io.Listener.acceptWasStopped l)
+        if stopped then
+          monadLift group.abortAccepts
+          return
+        else
+          monadLift (group.recordTerminalError e)
+          monadLift group.abortAccepts
+          throw e
+    | .ok c =>
+        let take : Bool ← match count? with
+          | none => pure true
+          | some _ => monadLift ((remaining.modifyGet fun n =>
+              if n == 0 then (false, n) else (true, n - 1)) : IO Bool)
+        if take then
+          let h ← monadLift (spawnShared e (Conn.serveBody body c))
+          monadLift (Task.Registry.add reg h)
+        else
+          monadLift (Io.close c)
+        let nowDone : Bool ← match count? with
+          | none => pure false
+          | some _ =>
+              let n ← monadLift (remaining.get : IO Nat)
+              pure (n == 0)
+        if nowDone then monadLift group.abortAccepts
+        groupAcceptLoop e hooks l count? remaining group body reg
+
+/-- Serve one group listener on the carrier that bound it. The listener is closed after its acceptors stop and
+its accepted bodies drain, so a per-loop shutdown releases that loop's handle while its siblings keep the port. -/
+private def serveGroupListener (e : Sched.Executor Task.Item cap) (hooks : Hooks) (l : Listener)
+    (count? : Option Nat) (remaining : IO.Ref Nat) (group : GroupListeners)
+    (body : Conn → Task.EAsync IO.Error Unit) : Task.EAsync IO.Error Unit := do
+  let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
+  let failure? ← try
+      groupAcceptLoop e hooks l count? remaining group body reg
+      Task.EAsync.ofAsync (Task.Registry.joinAll reg)
+      pure (none : Option IO.Error)
+    catch e => pure (some e)
+  try
+    monadLift (Listener.close l)
+  catch _ =>
+    pure ()
+  match failure? with
+  | some e => throw e
+  | none   => pure ()
+
+private def groupBootstrap (e : Sched.Executor Task.Item cap) (hooks : Hooks) (p worker : Nat)
+    (addr : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
+    (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
+    (body : Conn → Task.EAsync IO.Error Unit)
+    (start : GroupStart) (group : GroupListeners) (remaining : IO.Ref Nat) :
+    Task.EAsync IO.Error Unit := do
+  match ← monadLift (groupAcquire worker p addr forceHandoff start group) with
+  | .error e => throw e
+  | .ok none => throw (IO.userError "Runtime.serveGroupCarriers: startup produced no listener")
+  | .ok (some (l, cfg)) =>
+      try
+        if worker == 0 then
+          let route ← monadLift (Listener.routeOf l)
+          monadLift (announce cfg.addr route)
+        serveGroupListener e hooks l count? remaining group body
+        pure ()
+      catch e =>
+        monadLift group.abortAccepts
+        throw e
 
 /-- **Run `a` on `p` carriers and wait for it.** The caller does not park on the carriers' condition
 variable: it polls the program's completion cell, so a `notifyOne` meant for a worker cannot be taken by the
@@ -103,6 +411,45 @@ def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carri
       c.stop
     finally
       c.join
+
+/-- **Serve one listener per carrier for the explicit group route.** Worker `0` binds the first listener on
+its own loop and publishes the address; every other worker joins on its own loop after that single bind, so
+fanout happens here rather than in `Listener.bind`. With `count? = some n` the acceptors share one counter and
+the zero hit aborts every sibling's parked accept before each loop closes its own listener and drains its
+accepted bodies. `forceHandoff` selects the portable fallback for a test or for a platform without TCP
+SO_REUSEPORT; otherwise the first bind attempts an owned SO_REUSEPORT listener, and when the platform or
+kernel refuses reuseport worker `0` owns the only listener and dispatches accepted sockets to the other
+workers' loops.
+
+The bootstrap tasks are placed in each worker's own LIFO slot before the carriers start, so the owner that
+binds a loop is fixed by placement rather than by a wake that cannot target it. -/
+def serveGroupCarriers (e : Executor cap) (hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
+    (count? : Option Nat) (forceHandoff : Bool)
+    (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
+    (body : Conn → Task.EAsync IO.Error Unit) : IO (Carriers cap × Except IO.Error Unit) := do
+  if p == 0 then throw (.userError "Runtime.serveGroupCarriers: at least one carrier is required")
+  let start ← GroupStart.new
+  let group ← GroupListeners.new
+  let remaining ← IO.mkRef (count?.getD 0)
+  let doneLeft ← IO.mkRef p
+  let result ← (Task.Join.new : IO (Task.Join (Except IO.Error Unit)))
+  for worker in List.range p do
+    let a : Task.EAsync IO.Error Unit :=
+      groupBootstrap e hooks p worker addr count? forceHandoff announce body start group remaining
+    let cancel ← Task.Cancel.new
+    let done : Except IO.Error Unit → Task.Ctx → IO Unit := fun r _ => do
+      let last ← doneLeft.modifyGet fun n => if n <= 1 then (true, 0) else (false, n - 1)
+      if last then
+        let outcome ← match ← group.terminalError? with
+          | some e => pure (.error e)
+          | none => pure r
+        Task.Join.resolveFirst result (sharedPush e) outcome
+    e.spawnInto worker (Task.Item.ofIndexed (some cancel) (fired cancel e a done))
+  let program : Task.EAsync IO.Error Unit := do
+    let cancel ← monadLift Task.Cancel.new
+    Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨result, cancel⟩)
+  let (c, outcome) ← runCarriersWait e p program
+  return (c, outcome)
 
 end LeanIn.Runtime
 end

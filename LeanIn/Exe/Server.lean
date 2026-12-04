@@ -15,13 +15,22 @@ machine compiled by `async`. The protocol is ours as well (parsing, framing, kee
 `LeanIn.Http.H1`), and the driver, the accept loop and every await are ours, so a handler runs on one of our
 carriers rather than on the stock `Task` pool.
 
-The listener is bound inside the program `Runtime.runCarriersWait` runs, so the bind lands on a carrier and that
-carrier's own shim context owns the listener and its accepted connections. No separate pump thread drives the
-socket loop: the carrier that bound it does.
+By default the listener is bound inside the program `Runtime.runCarriersWait` runs, so the bind lands on a
+carrier and that carrier's own shim context owns the listener and its accepted connections. No separate pump
+thread drives the socket loop: the carrier that bound it does.
+
+`--per-loop-listeners` selects the explicit group route instead: `Runtime.serveGroupCarriers` binds the
+group's listener(s) and fans out after the first bind. Where TCP SO_REUSEPORT is available each carrier
+listens independently; otherwise one acceptor owns the only listening socket and dispatches each client to a
+carrier loop. A connection then belongs to the loop that accepted it, which is not necessarily the carrier
+that performed the group's initial bind; the group's per-connection record reports that accepted loop from
+the connection itself. `--per-loop-listeners=handoff` forces the single-acceptor fallback on a platform that
+also supports SO_REUSEPORT.
 
 `Runtime.serveNJoinShared` is the accept loop when `count=N` is given, and `Runtime.serveForeverShared` is the
 loop otherwise: both spawn each connection's body on the shared inject, and the finite form awaits every body
-before the program returns.
+before the program returns. The group route has its own finite and unbounded acceptors and drains every body it
+spawned before a member loop closes its listener.
 -/
 
 open LeanIn
@@ -126,7 +135,20 @@ public def main (args : List String) : IO UInt32 := do
   let staticBody : ByteArray := "hello from leanin\nmethod=GET path=/bench version=HTTP/1.1\n".toUTF8
   let staticHead : H1.ResponseHead :=
     { status := 200, reason := "OK", headers := #[("Content-Length", toString staticBody.size)] }
-  let handler : LeanIn.Http.Server.Handler := fun head _body => do
+  -- `--per-loop-listeners` selects the explicit group route: one listener per carrier under SO_REUSEPORT,
+  -- or one acceptor dispatching to every carrier where it is unavailable, plus a per-connection accepted-loop
+  -- field on the handler record. `=handoff` forces the single-acceptor fallback instead of SO_REUSEPORT.
+  -- Neither selector is default server behavior, so the ordinary record and route stay unchanged.
+  -- The environment gate is the form a scenario can apply unchanged to a base server: base ignores
+  -- the variable and keeps its single-listener behavior, while this route reads it. `handoff` also
+  -- forces the single-acceptor fallback; any other value selects the automatic reuseport-or-fallback
+  -- decision.
+  let envGate ← IO.getEnv "LEANIN_PER_LOOP_LISTENERS"
+  let groupSelector := args.contains "--per-loop-listeners"
+  let forceHandoff := args.contains "--per-loop-listeners=handoff"
+    || envGate == some "handoff"
+  let perLoop := groupSelector || forceHandoff || envGate.isSome
+  let handlerFor (acceptedLoop? : Option Nat) : LeanIn.Http.Server.Handler := fun head _body => do
     if metrics then
       monadLift (reportMetrics e hooks served metricsT0)
     if static then
@@ -137,7 +159,15 @@ public def main (args : List String) : IO UInt32 := do
       let tid ← monadLift (IO.getTID : IO UInt64)
       let pumpTidOpt ← monadLift (Runtime.Io.pumpTid? : IO (Option Nat))
       let pumpTid := pumpTidOpt.map toString |>.getD "none"
-      monadLift (IO.println s!"  {head.method} {head.targetString} -> 200, on carrier {tid}, pump {pumpTid}")
+      -- The accepted-loop field is printed only for the group route. It comes from the connection itself,
+      -- so two connections served by the same handler step can name their own accept loops.
+      let loopField :=
+        if perLoop then
+          match acceptedLoop? with
+          | some id => s!" acceptedLoop={id}"
+          | none    => " acceptedLoop=none"
+        else ""
+      monadLift (IO.println s!"  {head.method} {head.targetString} -> 200, on carrier {tid}, pump {pumpTid}{loopField}")
     if handlerSleepMs > 0 then
       Runtime.VM.sleep cfg.clock (Std.Time.Millisecond.Offset.ofNat handlerSleepMs)
     match rendezvous with
@@ -148,19 +178,43 @@ public def main (args : List String) : IO UInt32 := do
   -- writes one complete profile instead of being killed mid-run.
   let count? := args.findSome? (fun a =>
     (a.dropPrefix? "count=").bind (fun n => n.toNat?))
+  let defaultHandler := handlerFor none
   let body : Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit :=
-    fun c => LeanIn.Http.Server.serveConn cfg c handler
-  -- The bind runs inside the program the carriers execute, so it lands on a carrier: the listener, its accepted
-  -- connections and every socket submission belong to that carrier's own shim context, and that carrier drives
-  -- the loop. The address is announced only after the bind, from that same step.
-  let prog : LeanIn.Task.EAsync IO.Error Unit := do
-    let l ← monadLift (Runtime.Listener.bind (Runtime.loopback port))
-    let addr ← monadLift (Runtime.Listener.sockName l)
-    monadLift (IO.println s!"leanin server listening on {addr}")
-    match count? with
-    | some n => Runtime.serveNJoinShared hooks e l n body
-    | none   => Runtime.serveForeverShared hooks e l body
-  let (carriers, outcome) ← Runtime.runCarriersWait e workers prog
+    fun c =>
+      if perLoop then do
+        -- The accepted loop is read from this connection, not from the handler thread or a process-global
+        -- pump reading; a handoff or reuseport group can have a connection accepted by any member loop.
+        let acceptedLoop? ← monadLift (Runtime.Conn.acceptedLoopId? c)
+        LeanIn.Http.Server.serveConn cfg c (handlerFor acceptedLoop?)
+      else
+        LeanIn.Http.Server.serveConn cfg c defaultHandler
+  let routeText : Runtime.ListenerRoute → String
+    | .exclusive => "exclusive"
+    | .reuseport => "reuseport"
+    | .handoff   => "handoff"
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr route => do
+    IO.println s!"leanin server listening on {addr}"
+    -- Test-only: the group contract's positive control that the selected route really is the handoff one
+    -- rather than a reuseport bind that happened to distribute.
+    if perLoop then
+      IO.println s!"perLoop|route={routeText route}"
+  -- The ordinary route binds inside the program the carriers execute, so it lands on a carrier: the listener,
+  -- its accepted connections and every socket submission belong to that carrier's own shim context, and that
+  -- carrier drives the loop. The explicit group route binds one listener per carrier through
+  -- `Runtime.serveGroupCarriers`; a connection belongs to the loop that accepted it, which need not be the
+  -- loop that performed the group's initial bind.
+  let (carriers, outcome) ←
+    if perLoop then
+      Runtime.serveGroupCarriers e hooks workers (Runtime.loopback port) count? forceHandoff announce body
+    else
+      let prog : LeanIn.Task.EAsync IO.Error Unit := do
+        let l ← monadLift (Runtime.Listener.bind (Runtime.loopback port))
+        let addr ← monadLift (Runtime.Listener.sockName l)
+        monadLift (IO.println s!"leanin server listening on {addr}")
+        match count? with
+        | some n => Runtime.serveNJoinShared hooks e l n body
+        | none   => Runtime.serveForeverShared hooks e l body
+      Runtime.runCarriersWait e workers prog
   -- Test-mode observation for the per-carrier loop contract: after the run, report each returned
   -- carrier loop's owner row so a caller can bind the thread that drove the connection's loop to the
   -- placement record. Test-only, reached only by `test-clock`; the default server prints nothing here.
