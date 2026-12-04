@@ -2028,8 +2028,8 @@ library build; a build alone is compilation evidence, not runtime evidence.
     },
     {
       "id": "D15",
-      "title": "Windows compatibility mode for per-carrier accept",
-      "outcome": "The per-carrier accept path has a Windows compatibility mode or a documented single-reactor fallback, with the build boundary and contract stated.",
+      "title": "Windows support boundary for per-carrier accept",
+      "outcome": "Windows is documented as unavailable for LeanIn for now: the Linux/POSIX-only build boundary and the non-Windows per-carrier accept route are stated, and the follow-up is tracked in scidonia/leanin#60; no fallback is advertised.",
       "dependsOn": [
         "D13"
       ],
@@ -2052,11 +2052,11 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "delivery": "pr",
       "branch": "wi/windows-accept",
       "evidence": [
-        "the chosen mode is stated in docs and exercised by its control",
-        "the build boundary is explicit",
-        "the fallback path's accept handoff is observed"
+        "the docs state the Linux/POSIX-only build boundary and the non-Windows accept route",
+        "the tracked follow-up is named",
+        "no fallback or selector is advertised"
       ],
-      "commit": "net: choose the Windows accept mode"
+      "commit": "docs: document Windows unavailable"
     },
     {
       "id": "D16",
