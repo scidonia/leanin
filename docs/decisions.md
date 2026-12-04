@@ -1377,9 +1377,43 @@ correction: the clock already reports nanoseconds and the implementations alread
 
 ______________________________________________________________________
 
+### D26 — The HTTP server lives in `leanin`'s optional `LeanIn.Http` target, not in `sc-http-lean`'s client package.
+
+**What it is.** The per-connection HTTP/1.1 driver and the handler adapters under `LeanIn/Http/` belong to the
+`leanin` package. They are built through the optional `LeanIn.Http` Lake library target, which is separate from
+the default `LeanIn` library because the server layer pulls in the socket stack. The server is not part of
+`sc-http-lean`'s client package, and no source moves there.
+
+**The dependency direction as it stands.** The server-facing layer is `LeanIn.Http.Server`: it imports
+`LeanIn.Http.H1` and the runtime connection surfaces — `LeanIn.Runtime.Net` for `Conn`, `Listener` and the
+accept loops, together with `LeanIn.Runtime.Io`, `Clock`, `Time`, `VM`, `LeanIn.Async` and `LeanIn.Task.Error` —
+and its per-connection driver is an `async` those loops run. The runtime-neutral core, `LeanIn.Http.Core`
+(re-exported as `LeanIn.Http.H1`), imports only `Std`. The default `LeanIn` library imports no HTTP module:
+`LeanIn.lean` names the toolkit only, so `lake build` leaves `LeanIn.Http` unbuilt. The edge therefore runs from
+the server layer into the H1 core and the runtime's `Conn`/`Listener` and loop-serving APIs, including the
+per-carrier group listeners in `LeanIn.Runtime.Multi`; no edge runs from the default runtime into the server.
+This record claims nothing about imports between `LeanIn.Http` and `sc-http-lean` in either direction.
+
+**Why these layers sit there.** The server needs the runtime host: its accept loops are this runtime's, and a
+connection's lifetime and owner placement are properties of that `Conn`/`Listener` surface, so the driver cannot
+be runtime-neutral without losing what it depends on. The H1 core is the opposite case — it parses and encodes
+bytes with `Std` alone, so keeping it in its own module leaves it usable without the scheduler, socket stack or
+adapters. Packaging the server in `leanin` keeps `LeanIn.Http` outside the default `LeanIn` target: the default
+target still includes runtime network modules such as `LeanIn.Runtime.Net` and `LeanIn.Runtime.Io`, while
+consumers build the HTTP server by naming the separate `LeanIn.Http` target.
+
+**Evidence and scope.** `lakefile.lean` gives the default target globs that exclude `LeanIn/Http` and a separate
+`lean_lib LeanIn.Http`; `LeanIn.lean` states that `import LeanIn` does not bring in `LeanIn.Http`;
+`LeanIn/Http/Core.lean` imports only `Std`, and `LeanIn/Http/Server.lean` imports the H1 and runtime APIs.
+`tests/http-target-contract.md` HT1 checks the built set with an affirmative control: `LeanIn/Http/Server.olean`
+is absent after `lake build` and found after `lake build LeanIn.Http` by the same detector. This is a record of
+the current package and module boundary; it moves no source and changes no package metadata.
+
+______________________________________________________________________
+
 ## Open
 
-No decision is open: D19's residual is closed by D22, and D25 is this register's last entry. The limits those
+No decision is open: D19's residual is closed by D22, and D26 is this register's last entry. The limits those
 records leave open — the uncarried cumulative head deadline, the trickling peer, `withTimeout`'s inert wheel
 entry when its computation wins and the skipped step it leaves queued when its deadline wins, the second
 measurement condition as D21 reads it, the harness clock's single-advancer convention as D22 reads it, D23's
