@@ -78,6 +78,44 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#steering",
+      "reason": "The outcome names the default server handler; the ordinary serving routes live in Runtime/Net.lean and their callers must follow the new default.",
+      "changes": [
+        {
+          "item": "P3",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Pinned.lean",
+            "LeanIn/Http/Server.lean",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh",
+            "docs/decisions.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Pinned.lean",
+            "LeanIn/Http/Server.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Exe/StreamEcho.lean",
+            "LeanIn/Exe/StdEcho.lean",
+            "LeanIn/Exe/StdBench.lean",
+            "LeanIn/Exe/DrainDeadline.lean",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh",
+            "tests/executor-contract.md",
+            "docs/decisions.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "feat/pinned-local",
@@ -166,10 +204,18 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       "ownedPaths": [
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Runtime/Multi.lean",
+        "LeanIn/Runtime/Net.lean",
         "LeanIn/Pinned.lean",
         "LeanIn/Http/Server.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Server.lean",
+        "LeanIn/Exe/StreamEcho.lean",
+        "LeanIn/Exe/StdEcho.lean",
+        "LeanIn/Exe/StdBench.lean",
+        "LeanIn/Exe/DrainDeadline.lean",
         "tests/pinned-api-contract.md",
         "tests/pinned-api-contract.sh",
+        "tests/executor-contract.md",
         "docs/decisions.md"
       ],
       "overlap": "serialize",
