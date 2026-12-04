@@ -19,7 +19,10 @@ a carrier program is driven by that carrier; on the ordinary exclusive route a c
 shared delivery in its first step, so raw socket completions enqueue their continuation for a carrier. The scoped
 exception is a connection accepted through `Runtime.serveGroupCarriers`: the group wrapper installs the accepting
 worker's pinned enqueue with `Conn.setDelivery` before the body's first step, so its raw and awaited completions
-are enqueued for that carrier and resume on its owner, whichever thread delivered them. A group listener served
+are enqueued for that carrier and resume on its owner, whichever thread delivered them. The route has two verbs:
+the owning carrier's own loop callback takes the lane alone (no readiness bit, no wake), while a delivery from
+another thread — a timeout on a timer thread, a sibling acceptor's abort — sets the owner's readiness bit and
+wakes its loop. A group listener served
 directly through this file's accept loops, or through `Io.accept`, `Io.acceptRaw` or `Io.tryAccept`, gets no such
 installation, so those routes are unsupported when the body's continuations must stay on the accepting loop's
 owner; an ordinary `.exclusive` listener keeps the shared route. This file keeps the operations' names,
