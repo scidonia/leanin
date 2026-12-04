@@ -1095,6 +1095,34 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 25,
+      "source": "#proposal",
+      "reason": "The existing multi-carrier serve fans out to per-loop listeners; the Server claim needs correction.",
+      "changes": [
+        {
+          "item": "D13",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "c/netuv.c",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "tests/per-loop-listener-contract.md",
+            "tests/per-loop-listener-contract.sh"
+          ],
+          "to": [
+            "c/netuv.c",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Exe/Server.lean",
+            "tests/per-loop-listener-contract.md",
+            "tests/per-loop-listener-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1642,6 +1670,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "c/netuv.c",
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Runtime/Multi.lean",
+        "LeanIn/Exe/Server.lean",
         "tests/per-loop-listener-contract.md",
         "tests/per-loop-listener-contract.sh"
       ],
