@@ -220,6 +220,7 @@ starts; changing one later reopens the workstreams it names.
      | connect (message : String)
      | dns (message : String)
      | deadline
+     | cancelled
      | busy
      | closed
      | io (message : String)

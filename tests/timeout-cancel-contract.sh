@@ -25,9 +25,11 @@ cd "$repo_root" || {
 # Seconds the invocation is allowed before it is bounded. Generous: it bounds a hang, it does not budget a run.
 watchdog_seconds="${LEANIN_WATCHDOG:-300}"
 
-# The instant the fixture makes the loser sleep to. The run is asserted to have advanced at least this far, so
-# the loser's own wake was reached before the record was read.
-readonly loser_wake_instant=30
+# The instant the fixture makes the loser sleep to, in the harness clock's nanoseconds: the sleep is armed with
+# the millisecond API offset 30, and the record's `advanced` is the raw `HarnessClock` nanosecond reading, so it
+# must reach 30,000,000. The run is asserted to have advanced at least this far, so the loser's own wake was
+# reached before the record was read.
+readonly loser_wake_instant=30000000
 
 fail() {
   printf '%s\n' "$1" >&2
@@ -174,14 +176,14 @@ check_tc1() {
     setup_error "TC1: the timeout-loser detector rejected a well-formed record" \
       "the detector's own control, not the TC1 Then"
   for near in \
-    'outcome=none|start=true|after=true|advanced=50|afterDetectedWhenPresent=true' \
-    'outcome=none|start=false|after=false|advanced=50|afterDetectedWhenPresent=true' \
-    'outcome=some|start=true|after=false|advanced=50|afterDetectedWhenPresent=true' \
+    'outcome=none|start=true|after=true|advanced=50000000|afterDetectedWhenPresent=true' \
+    'outcome=none|start=false|after=false|advanced=50000000|afterDetectedWhenPresent=true' \
+    'outcome=some|start=true|after=false|advanced=50000000|afterDetectedWhenPresent=true' \
     "outcome=none|start=true|after=false|advanced=$((loser_wake_instant - 1))|afterDetectedWhenPresent=true" \
-    'outcome=none|start=true|after=false|advanced=50|afterDetectedWhenPresent=true|after=false' \
+    'outcome=none|start=true|after=false|advanced=50000000|afterDetectedWhenPresent=true|after=false' \
     'outcome=none|start=true|after=false|afterDetectedWhenPresent=true' \
-    'outcome=none|start=true|after=false|advanced=50|afterDetectedWhenPresent=false' \
-    'outcome=none|start=true|after=false|advanced=50'; do
+    'outcome=none|start=true|after=false|advanced=50000000|afterDetectedWhenPresent=false' \
+    'outcome=none|start=true|after=false|advanced=50000000'; do
     if loser_ok "$near"; then
       setup_error "TC1: the timeout-loser detector accepted a near miss" \
         "record: [$near]" \
@@ -208,7 +210,7 @@ check_tc1() {
       "outcome=$outcome (expected none: this race's own result)" \
       "start=$started (expected true: the same recorder must see the loser start)" \
       "after=$after (expected false: no effect recorded after the deadline won)" \
-      "advanced=$advanced (expected at least $loser_wake_instant, the instant the loser sleeps to)" \
+      "advanced=$advanced (expected at least $loser_wake_instant nanoseconds, the harness instant the loser sleeps to)" \
       "afterDetectedWhenPresent=$detected (expected true: the affirmative control's own reading)"
 
   printf 'TC1 ok: outcome=%s start=%s after=%s advanced=%s (>=%s) afterDetectedWhenPresent=%s — the deadline won and the loser recorded nothing after its wake\n' \

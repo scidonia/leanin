@@ -560,8 +560,12 @@ per clause. **Clause one.** A `Runtime.Handle` over `e1`; the run's program park
 `Std.Mutex`-guarded event log, an `IO.Promise` gate the served body parks on, an `IO.Promise` for "the
 stop was observed", and a 9-byte payload; the run's program publishes the listener address, spawns
 `Runtime.serveUntilStopped hooks e2 l 1 body []`, registers a `.sigterm` waiter and awaits it through
-`Runtime.awaitSignal`. **Clause three.** A fresh `HarnessClock` per arm, `Clock := HarnessClock.clock
-hc`, and the stated instants `completesAt = 30`, `longDeadline = 100`, `shortDeadline = 20`.
+`Runtime.awaitSignal`. **Clause three.** A fresh `HarnessClock` per arm and `Clock :=
+HarnessClock.clock hc`. The timeout and sleep API is armed with the millisecond offsets 30, 100 and
+20; the `clock|` record the mode prints reports every timing quantity normalized to nanoseconds, so on
+the fixed tree it emits `completesAt = 30000000`, `longDeadline = 100000000` and `shortDeadline =
+20000000`. Those are emitted values, not assertions: the `Then` relates them and asserts only the
+relations.
 
 **When.** One invocation, three clauses, with every ordering enforced by the mode's own awaits and never
 by which thread wins:
@@ -608,12 +612,18 @@ contendedDistinct`. The clauses are read from their own named fields:
   after the drain). The log relation is exactly one `accept:1`, one `offer:2`, one `stop-observed`, one
   `body-echoed`, one `drain-returned`, with `accept:1 < stop-observed < body-echoed < drain-returned`
   and `stop-observed < offer:2`.
-- **SC17-O3 — a timeout whose elapsed time is read from the harness clock.** `longOutcome == some:7` and
-  `longElapsed == completesAt`; `shortDeadline < completesAt` (the control is proved shorter, so the
-  pair is a relation and not two numbers), `shortOutcome == none` and `shortElapsed == shortDeadline`;
-  `pendingAfter == 1` (the run ended at the winning instant without advancing to the loser); and
-  `deadlineWinner == timer` with `deadlineAt == completesAt`. `runUs` on every record, `carrierTid`, the
-  counters' per-carrier `carriers` field and the three measurement rows are printed and never asserted.
+- **SC17-O3 — a timeout whose elapsed time is read from the harness clock.** The record's clock fields
+  are the harness clock's timing quantities normalized to nanoseconds, while the offsets the mode arms
+  are the millisecond values 30, 100 and 20. On the fixed tree the printed sample reads
+  `completesAt = 30000000`, `longDeadline = 100000000`, `shortDeadline = 20000000`,
+  `longElapsed = 30000000`, `shortElapsed = 20000000` and `deadlineAt = 30000000`; those are the
+  emitted values, and the `Then` reads them as relations below rather than as fixed equalities. The
+  asserted relations are: `longOutcome == some:7` and `longElapsed == completesAt`;
+  `shortDeadline < completesAt` (the control is proved shorter, so the pair is a relation and not two
+  numbers), `shortOutcome == none` and `shortElapsed == shortDeadline`; `pendingAfter == 1` (the run
+  ended at the winning instant without advancing to the loser); and `deadlineWinner == timer` with
+  `deadlineAt == completesAt`. `longDeadline`, `runUs` on every record, `carrierTid`, the counters'
+  per-carrier `carriers` field and the three measurement rows are printed and never asserted.
 
 **The detectors' own control, in the same run.** `handle_ok`, `signal_ok`, `clock_ok` and `tokens_ok`
 are the record-string detectors the assertions are built from, and `signal_log_ok` is the log relation
@@ -630,35 +640,6 @@ well-formed set, `rejected` for each of the four near misses, and `variants = 4`
 `tokens|` control after them, so the first assertion a run reports is never the one whose failure is
 interleaving-dependent.
 
-**The failure this scenario records on the staged tree.** The operations are new, and the staging is a
-plausible first cut per clause. `Handle.spawn` fires the item on the calling thread instead of routing
-through `Executor.spawnBase`/`submitBase`, so `ranTid = spawnTid`; `Runtime.awaitSignal` creates the
-waiter and calls `wait` — the watcher is registered — but returns at once rather than awaiting the
-returned task, so the handler stops the executor before the first connection is offered and the accept
-counter never moves; and `HarnessClock.clock`'s `sleep` schedules at `now` rather than `now + d`, so
-every timer fires at instant zero. The check reports the first failing clause — SC17-O1 — as its own
-`Then`:
-
-```
-SC17 Then: the spawned work did not run on a carrier
-  observed: spawnTid=<main> ranTid=<main> carrierTid=<carrier> parkedBefore=1
-```
-
-The same run's `clock|` record carries `longElapsed=0 completesAt=30 longOutcome=some:7` (and
-`shortOutcome=none`, `shortElapsed=0`), and its `signal|` record carries `acceptedAtStop=0
-acceptedFinal=0 offered=2 signalSeen=no stopSeen=yes bodyDone=no log=[stop-observed,drain-returned,
-offer:2]`. On the fixed tree the three read `ranTid=carrierTid ≠ spawnTid`, `longElapsed=30` with
-`shortOutcome=none`, and `signal=15 signalSeen=yes acceptedAtStop=1 acceptedFinal=1 bodyDone=yes`. The
-`tokens|` control's sequential half stayed `sequential=64 sequentialDistinct=64` on every staged run —
-deterministic, and it holds. Its contended half read `contended=128 contendedDistinct=126` on the staged
-tree in the run that caught it: two duplicate token ids handed out by the unfixed allocator under two
-foreign threads. That run is the defect the control exists for; other runs read `contendedDistinct=128`
-because the interleaving has to go unluckily, and the reading holds on every run once the allocator's
-read-modify-write is inside a critical section. The contended half can therefore pass on the unfixed
-tree, which is why it is a control and the fourth `handlectl|` variant rather than a clause or a gate's
-red. A red is only a red if it is a clause's own assertion: a missing or malformed record, a signal that
-killed the process, a marker that never appeared, or a watchdog expiry is a setup error, not the `Then`.
-
 **Why, and what it rests on.** Clause one is the reason the handle exists: a thread that is not a carrier
 originates work, the wake is delivered by `submitBase`'s check-and-notify under the same lock the
 parking predicate is re-checked under, and the counters are read through the model projection across the
@@ -674,7 +655,7 @@ the stop promise for `stop-observed < offer:2` — never by which thread wins; a
 cannot be accepted because the accept is non-blocking and the loop checks `isStopping` before every
 accept attempt, so a connection created after the stop meets a check, not a `tryAccept`. Clause three
 states the clock claim in its strongest clock-free form: the elapsed time is read from `HarnessClock`'s
-virtual instant and compared against the instants the mode stated, so no scenario reads a live clock.
+virtual instant and compared against the instants the mode stated, so no scenario uses a live clock for its asserted timing outcome.
 
 ______________________________________________________________________
 
@@ -1290,7 +1271,7 @@ the listener's address read again afterwards.
 **Then.** There is exactly one `connect|` record, and its fields are exactly `refused`, `accepted` and `listener`
 in that order with nonempty values.
 
-`refused` is the *refusal* — its text carries `error code: 111`, and it arrived as a value, so the run reached
+`refused` is the *refusal* — its text carries the libuv refusal ending `(-111)`, and it arrived as a value, so the run reached
 its own record rather than dying. `accepted` is `ok`: a connect to a live listener succeeds, which is what makes
 the refusal a reading rather than a reader that reports failure for everything. And `listener` is non-empty,
 because the socket had to still exist at the end for either of the first two to mean anything.
@@ -1465,11 +1446,11 @@ which SC17's clause three already uses.
    `fa|status=<the code the client parsed out of the status line>|got=<escaped bytes read>|carrierThreads=<n>|heldBefore=<n>|inFlightAfter=<n>|pendingHooks=<n>|runUs=<n>`.
 3. **Clause three — a stalled peer (`idle|`).** A third listener and run, driven by
    `IO.asTask (Runtime.runVirtual hc e prog)` on its own thread, with `cfg.clock := HarnessClock.clock hc` and
-   `cfg.stallTimeout := 30` — the mode's stated instant, `stall`. The client connects and **never sends a byte**,
-   then reads under the invocation bound and closes if it fires. Once that run has returned the mode waits for one
-   queued step, bounded in live time, and fires it before it reads its executor, so the holding in the record is
-   taken after the losing read arm's own step has run. The record is
-   `idle|stall=<stated ms>|at=<hc.now after the run>|pendingAfter=<hc.pending>|clientGot=<escaped bytes, empty>|bounded=<yes|no>|carrierThreads=<n>|clientAmongServer=<b>|heldBefore=<n>|inFlightAfter=<n>|pendingHooks=<n>|runUs=<n>`.
+   `cfg.stallTimeout := 30` — the mode's stated instant as a millisecond API offset, while the record's `stall`
+   and `at` are the harness clock's own nanoseconds (`30000000`). The client connects and **never sends a byte**,
+   then reads under the invocation bound and closes if it fires. Once that run has returned the mode observes its
+   executor immediately. The record is
+   `idle|stall=<stallTimeout in ns>|at=<hc.now after the run>|pendingAfter=<hc.pending>|clientGot=<escaped bytes, empty>|bounded=<yes|no>|carrierThreads=<n>|clientAmongServer=<b>|heldBefore=<n>|inFlightAfter=<n>|pendingHooks=<n>|runUs=<n>`.
 
 **Then.** Each clause has its own record, its own detector and its own `Then`, evaluated in the order O1, O2, O3,
 and the tid control's `connctl|` reading after them, so the first assertion a run reports is never
@@ -1491,14 +1472,15 @@ outcomes this scenario must be able to observe.
   with `pendingHooks` printed and asserted in no clause (this clause's reading of it is 1 — the one request read
   that won — and once in 60 runs of the mode it read 2, which is why the field is a reading and not an assertion).
   The failure response is followed by the write side shutting down, which is what ends the client's read.
-- **SC20-O3.** `at == stall` with `stall != 0` — a relation between two stated values, not a constant compared
-  against a literal — `clientGot` empty and `bounded == no`, so the end the client read came from the server's own
+- **SC20-O3.** `at == stall` with `stall != 0` — a relation between two stated harness-clock values, both in
+  nanoseconds (`30000000` here) and neither the 30 ms API offset, rather than a constant compared against a
+  literal — `clientGot` empty and `bounded == no`, so the end the client read came from the server's own
   deadline and not from the client giving up; `pendingAfter == 0` (the timer fired, and no other is outstanding in
   the timer list — the clause where the timer itself resolved the read); `carrierThreads == 1` and
-  `clientAmongServer == false`; `heldBefore != 0`; and `inFlightAfter == 0`, read **after** the mode has driven its
-  executor once past the run — the deadline beat the read, so the losing read arm's step is still queued once the
-  run has returned, and the mode waits for that one step (bounded in live time) and fires it before reading. The
-  leftovers are set out below. This clause is also the only evidence that the loop reached its read and
+  `clientAmongServer == false`; `heldBefore != 0`; and `inFlightAfter == 0`, read **after** the run has returned,
+  from an observation the mode takes immediately: the deadline beat the read, and no further executor step is
+  awaited or taken before the holding is read. The leftover timer is set out below. This
+  clause is also the only evidence that the loop reached its read and
   parked there: a loop that spun instead would schedule no timer, so the harness clock would never advance and `at`
   would read `0`.
 
@@ -1516,13 +1498,10 @@ response with one byte appended, a client on the server thread, a task left in f
 with one byte appended, a response whose `\r\n` was rewritten to `\n`, a task left in flight; for O3 a run that never
 reached the stated instant, a client that read a byte, a client that gave up first, a timer left outstanding.
 
-**The two leftovers, and why no clause asserts the count of them.** `Runtime.withTimeout` cancels the `Task.Async`
-computation when the deadline wins: the loser's token is set, so a later step of it is skipped rather than run.
-That does not withdraw a read already submitted to the socket, nor preempt an operation already executing, so a
-leftover exists because the race left it, not because the loser was cancelled. A winning computation leaves the
-timer's own wheel entry registered until the deadline reaps it; removing it eagerly is a separate deferral over
-`Runtime/Time.lean`'s timer machinery, and asserting either leftover would make these clauses assert that
-rather than the driver. What the race leaves is a relic on whichever side lost, and the records read it:
+**The leftover, and why no clause asserts its count.** A winning computation leaves the timer's own wheel entry
+registered until the deadline reaps it; removing it eagerly is a separate deferral over `Runtime/Time.lean`'s
+timer machinery, and asserting the count would make these clauses assert that rather than the driver. The record
+reads it:
 
 - **Where the read won, the timer stays registered.** A `withTimeout` whose read won leaves its sleep arm's timer
   registered until it fires with nobody waiting, so `pendingHooks` reads one registration per read that won: clause
@@ -1532,20 +1511,9 @@ rather than the driver. What the race leaves is a relic on whichever side lost, 
   count is a reading of the instant it is taken rather than a quantity a clause can assert — clause two read 2 once
   in 60 runs of the mode and 1 in the other 59, because the connection's own last await can still be in flight when
   the record is read — so `pendingHooks` is printed in all three records and compared in none.
-- **Where the timer won, the read arm's step is left queued.** The deadline beats the read in clause three, so the
-  losing read arm is still parked on its socket leaf when the run returns; the peer's socket closing then completes
-  that read on the loop's own thread, which enqueues the arm's continuation — the item's own token is the losing
-  arm's — and nothing takes it, because the run has already returned. That queued step is what `inFlightAfter` reads
-  as 1 while it is there. The mode now waits for one queued step past the run (bounded in live time, because that
-  socket completion lands after the run returns) and fires it before reading, so the value this clause asserts is 0;
-  firing it finds the loser's token already set — the deadline's cancellation — so it runs nothing and enqueues
-  nothing.
-- **What that establishes, and the guard it keeps.** The step left behind is the race's loser and not live
-  connection work: it is attributed to the losing arm's own token, the connection loop's own continuation is a
-  different computation — the connection body's token — which has already been consumed, and firing the leftover
-  writes nothing, schedules no timer and queues no second step. Live connection work left queued by a run's exit
-  would be work dropped against `Service.NoDrop`, and that is a defect this clause must report rather than a reading
-  it may print away; the assertion is kept only because the leftover is the loser's own step.
+
+Clause three's record is taken from an immediate observation after its run returns: the mode awaits that run
+directly and then reads its executor, with no further executor step awaited or taken for the record.
 
 **The bound, and what it does not bound.** One deadline, in one place: it wraps the read for request bytes, so a
 peer that sends nothing, one that stops mid-head and one that idles between requests are the same case — the socket
@@ -1565,11 +1533,12 @@ bytes are already buffered when the next read would have happened — is a **con
 not a claim of this scenario: SC20's client is sequential and asserts nothing about it. The client's own reads are
 bounded in live time; that bound is an invocation bound so that no clause can hang, and it is never the relation a
 clause asserts — which is exactly why clause three, and only clause three, records whether it fired. When it fires
-the client closes its write side, which is what ends the peer's read, and the mode then drives its own loop in
-bounded rounds until that run returns, so the clause records the peer's behaviour rather than hanging on it. That
-drive ends a *bounded* clause; the drive the leftovers paragraph describes runs after the run has already returned,
-in every clause-three run, and exists so that the holding the clause reads is taken past the losing read arm's
-queued step rather than with it still in the queue.
+the client closes its write side, which is what ends the peer's read. The mode then awaits that run directly with
+`IO.wait server3T` before taking the clause's record, so the clause reports the peer's behaviour rather than
+hanging on it. Clause three's record is taken from an immediate observation after that run returns; no further
+executor step is awaited or taken for it, and a run that does not return is reported by the outer watchdog as a
+setup error rather than as this `Then`. The assertion is the holding that observation reads, not the mechanics of
+any later step.
 
 ______________________________________________________________________
 
@@ -2084,22 +2053,29 @@ answer, close); clause two is `amStall` (a `recvTimeoutRaw` race against the sam
 `Std.Async`'s, driven by `Async.block` on the mode's thread.
 
 **Boundary.** `nix develop -c bash tests/executor-contract.sh SC24`, which invokes the public `controls`
-executable. Both listeners are bound by the invocation (`Runtime.loopback 0`); no live clock is read on a
-harness run — an instant is a number, and the virtual driver advances to the earliest pending timer one idle
-round at a time.
+executable. Both listeners are bound by the invocation (`Runtime.loopback 0`). The asserted timer instants
+come from `HarnessClock`, while `runUs` is unasserted live-time diagnostic data and the local client-read limit
+is a live-time safety bound whose elapsed duration is not asserted; neither elapsed-time value drives the
+`Then` or synchronization.
 
-**When.** Clause one: the client sends `tick tock`; the machine must not answer until the harness clock reaches
-`delay` (30). Clause two: the client connects and never sends; the deadline must win at `stall` (30), with
-nothing written.
+**When.** Clause one: the client sends `tick tock`; the machine is armed with a 30 ms `sleepRaw` offset and must
+not answer until the harness clock reaches `delay` — the record's `delay` and `at` are that clock's nanoseconds,
+so both read `30000000`. Clause two: the client connects and never sends; the deadline is armed with the same
+30 ms offset and must win at `stall` — the record's `stall` and `at` likewise read `30000000` — with nothing
+written. Each clause awaits its run's own task directly with `IO.wait`: a task-completion barrier, not a set of
+bounded `Std.Async.sleep` grace rounds, so the record is taken once that task has actually returned while the
+client's read keeps its own local live-time bound.
 
 **Then.** Two records, read by their named fields.
 
 - **SC24-O1 (`dl|`).** `at == delay` — the answer arrived at the harness clock's own stated instant, not
   before it and not after (the virtual driver stops when the run's cell resolves, so `at` is the instant the
-  machine's close fired). `got == "tick tock"` — the answer carried the request. `bounded == no` — the
+  machine's close fired); both are nanosecond readings (`30000000`), and the offset the machine was armed with is
+  the 30 ms API value. `got == "tick tock"` — the answer carried the request. `bounded == no` — the
   client's live-time bound never fired, so the answer was not a bound-truncated reading. `pendingAfter == 0`
   and `inFlightAfter == 0` — the clause left no timer and no step behind.
-- **SC24-O2 (`st|`).** `at == stall`, `clientGot` empty, `pendingAfter == 0`, `inFlightAfter == 0`,
+- **SC24-O2 (`st|`).** `at == stall` — both `30000000`, the clock's nanoseconds, against a 30 ms armed offset —
+  `clientGot` empty, `pendingAfter == 0`, `inFlightAfter == 0`,
   `carrierThreads == 1` (the single server-side thread recorded at entry): the deadline ended the connection
   at its stated instant with nothing written and nothing left in flight. O2's empty reading is controlled
   by O1's non-empty `got` in the same invocation — the same client-read detector reported bytes in one clause
@@ -2107,11 +2083,15 @@ nothing written.
 
 **Limits, stated.** `at` is the harness clock's own reading, not a wall-clock measurement: the virtual driver
 advances exactly to the next pending instant and stops when the run completes, so the relation `at == stated
-instant` is about the machine's scheduling against its injected clock, never about real elapsed time. The
-client's live-time bound is an invocation bound, recorded (`bounded`) and asserted only as `no`. The mode's
-clock wrapper is the harness's own composition — arming a timer from the loop's thread also nudges the parked
-driver through the executor's inject, the load-bearing wake `Io.liveSchedule` documents for the live clock;
-without it the arm strands.
+instant` is about the machine's scheduling against its injected clock, never about real elapsed time.
+`delay`, `stall` and `at` are all reported in the harness clock's nanoseconds (`30000000` here), while the
+machine's sleep and deadline offsets and the client's bound are millisecond API values (`30` and `5000`); no
+relation compares the two units. Each clause's `IO.wait` on its run's own task is the completion barrier that
+replaces the bounded `Std.Async.sleep` grace rounds, and it makes no elapsed-time claim — it only fixes that the
+record is taken after the run has returned. The client's live-time bound is an invocation bound, recorded
+(`bounded`) and asserted only as `no`. The mode's clock wrapper is the harness's own composition — arming a
+timer from the loop's thread also nudges the parked driver through the executor's inject, the load-bearing wake
+`Io.liveSchedule` documents for the live clock; without it the arm strands.
 
 ### SC25 — spawn: a machine scheduled as an executor item, joined through its completion cell
 

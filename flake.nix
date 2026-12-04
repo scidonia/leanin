@@ -16,6 +16,10 @@
   outputs =
     inputs@{ flake-parts, ... }:
     flake-parts.lib.mkFlake { inherit inputs; } {
+      # The supported build systems. LeanIn's socket path is POSIX C (`c/netuv.c`) and its accept-group
+      # handoff duplicates POSIX descriptors, so there is no Windows system here and no Windows selector:
+      # Windows is unsupported for now (https://github.com/scidonia/leanin/issues/60). libuv has a Windows
+      # IOCP backend, but this flake does not build or wire it.
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -98,13 +102,14 @@
               pkgs.coreutils
               pkgs.zstd
               # The event loop for the I/O path: `libuv` is the portable one (epoll on Linux, kqueue on the BSDs
-              # and macOS, IOCP on Windows), which a raw `epoll` shim is not. Both outputs are listed so the
-              # headers (`dev`) and the shared object (`out`) reach the compiler and the linker.
+              # and macOS, IOCP on Windows), which a raw `epoll` shim is not. Those are libuv's backends; this
+              # shell still targets only the Linux systems above, and Windows is unsupported. Both outputs are
+              # listed so the headers (`dev`) and the shared object (`out`) reach the compiler and the linker.
               pkgs.libuv
               pkgs.libuv.dev
-              # The verified TLS client's bridge: OpenSSL's headers and `-lssl -lcrypto` for the executable that
-              # links `c/tls.c`. The library's default build does not link it, and the pure `lake build` needs
-              # neither the headers nor the libraries.
+              # The shared TLS session's native bridge: OpenSSL's headers and `-lssl -lcrypto` for the executables
+              # whose pinned session package is built and linked. The library's default build does not link it,
+              # and the pure `lake build` needs neither the headers nor the libraries.
               pkgs.openssl
               # The profiler, for the one question it answers: `callgrind` counts instructions, so it says where a
               # request's CPU goes without the I/O waits a wall-clock run is dominated by. In the shell rather than

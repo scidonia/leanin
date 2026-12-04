@@ -2,7 +2,6 @@ module
 
 import LeanIn
 import LeanIn.Async
-import LeanIn.Async.Op
 import LeanIn.Async.Service
 import LeanIn.Task.Sync
 import LeanIn.Test.ServiceNarrowing
@@ -144,7 +143,7 @@ private def runHs1 : IO Bool := do
       let instant ← hc.now
       let log ← published.get
       let faultLog ← faults.get
-      let ok := log == ["req!".toUTF8] && instant == 5 && outstanding == 0 && faultLog.isEmpty
+      let ok := log == ["req!".toUTF8] && instant == 5_000_000 && outstanding == 0 && faultLog.isEmpty
       IO.println s!"HS1|published={showList log}|at={instant}|outstanding={outstanding}|faults={faultLog.length}"
       return ok
 

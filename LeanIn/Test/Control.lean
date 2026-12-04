@@ -1,10 +1,12 @@
 module
 
 public import Std
+public import Std.Async.TCP
 public import Std.Http
 public import LeanIn.Sched.Basic
 public import LeanIn.Sched.Executor
 public import LeanIn.Runtime.Basic
+public import LeanIn.Runtime.Multi
 public import LeanIn.Http.Server
 public import LeanIn.Runtime.Leaf
 public import LeanIn.Runtime.Net
@@ -950,13 +952,12 @@ private def escBytes (b : ByteArray) : String :=
     else if c == 0x0A then ['\\', 'n']
     else [Char.ofNat c.toNat])
 
-/-- **Echo an accepted connection until the peer stops, then shut it down.** The server-side peer of
-`Runtime.echoConn`, which is the client's half: this one runs on a connection an accept loop produced, and its
-socket operations are the runtime's own path rather than `Std.Async`'s. A socket failure ends the connection
-rather than the mode, which is what the body of an accept loop wants: the peer going away mid-stream is an
-ordinary event here.
+/-- **Echo an accepted connection until the peer stops, then shut it down.** This is `runtimeNet`'s accept-loop
+body: it runs on a connection an accept loop produced, and its socket operations are the runtime's own path
+rather than `Std.Async`'s. A socket failure ends the connection rather than the mode, which is what the body of
+an accept loop wants: the peer going away mid-stream is an ordinary event here.
 
-`partial` for the same reason `Runtime.echoConn` is: a connection has no bound, and `Async` is `Inhabited`. -/
+`partial` because a connection has no bound, and `Async` is `Inhabited`. -/
 private partial def echoAccepted (hooks : Runtime.Hooks) (c : Runtime.Conn) :
     LeanIn.Task.EAsync IO.Error Unit := do
   try
@@ -1030,7 +1031,7 @@ def runtimeNet : IO UInt32 := do
   --   before anything is built on it.
   --
   -- What is *not* in doubt is the library: `EAsync` is in and the socket layer returns failures rather than
-  -- raising. `Runtime.connect` exists for the probe and for the driver's own tests.
+  -- raising. `Runtime.Io.connect` is the connect a client uses; `--runtime-connect` exercises its failure channel.
   let (inFlightAfter, _) ← e.observe
   -- A shipped-path echo server for the same workload was tried here and backed out: an accept loop with a
   -- per-connection `background` does not elaborate inside this module (`whnf` heartbeat exhaustion in the
@@ -1201,19 +1202,16 @@ Records: `ka|` (clause one), `fa|` (clause two), `idle|` (clause three), plus th
 after — `heldBefore` being the same `e.observe` reader as `inFlightAfter`, read while three items are
 deliberately queued.
 
-The client's reads are bounded in **live time**. That bound is an invocation bound so that no clause can hang,
-and it is never the relation a clause asserts: clause three asserts the harness clock's own stated instant
-(`stall`), which is why it alone records `bounded=`. When the bound fires, the client closes its write side —
-which is what ends the peer's read — and this mode then drives its loop in bounded rounds until the peer's run
-returns, so the clause reports the peer's behaviour rather than a hang.
+The client's reads are bounded in **live time**. That bound applies only to `clientRead`, and it is never the
+relation a clause asserts: clause three asserts the harness clock's own stated instant (`stall`), which is why it
+alone records `bounded=`. When the bound fires, the client closes its write side — which is what ends the peer's
+read — and this mode then awaits the peer's own run directly with `IO.wait server3T`. A server task that does not
+return from that wait is classified by the outer 300 s executor-contract watchdog as a setup failure rather than
+as this clause's reading, so the clause reports the peer's behaviour rather than inventing one.
 
 The drive path is ours: `Runtime.serveNJoin` is the accept loop and `LeanIn.Http.Server.serveConn` the per-connection
 body, driving a `LeanIn.Http.H1` machine built from its `Limits` alone. The records the mode prints are the ones the frozen
 fixture reads, so a red here is about the connection's behaviour rather than about a missing binding.
-
-Beside the drive path, and the mode's own rather than the driver's, clause three drives its executor once past
-its run: it waits for the one step the race's losing read arm leaves queued there and fires it, so the holding it records is
-taken after that step rather than with it still in the queue.
 
 Diagnostic: `lake exe controls --runtime-http-service`. -/
 def runtimeHttpService : IO UInt32 := do
@@ -1330,7 +1328,9 @@ def runtimeHttpService : IO UInt32 := do
 
   -- ================= clause three: a stalled peer — bounded at the mode's stated instant =================
   let stall : Std.Time.Millisecond.Offset := 30
-  let stallMs : Nat := stall.val.toNat
+  -- The configuration takes milliseconds; the record reads the harness clock's own nanoseconds, so the stated
+  -- instant is converted before it is printed and compared.
+  let stallNs : Nat := stall.val.toNat * 1000000
   let idleStart ← IO.monoNanosNow
   let hooks3 ← Runtime.Hooks.new
   let l3 ← Runtime.Listener.bind (Runtime.loopback 0)
@@ -1363,44 +1363,20 @@ def runtimeHttpService : IO UInt32 := do
   let (clientGot, bounded) := match idleClient with
     | .ok rb => rb
     | .error _ => (ByteArray.empty, false)
-  -- The bound fired, so the peer's run is still parked on a read that only the socket's own completions can
-  -- resume: drive this loop in bounded rounds until that run returns, so the clause records the peer's behaviour
-  -- rather than hanging. A round bound, not a clock read, and it changes nothing on the path where the peer's own
-  -- deadline ended the connection.
-  if bounded then
-    let mut rounds := 0
-    while (← IO.getTaskState server3T) != .finished && rounds < 500 do
-      let _ ← Std.Async.Async.block (Std.Async.sleep 20)
-      rounds := rounds + 1
   let idleOutcome ← IO.wait server3T
+  let (inFlightAfter3, _) ← e3.observe
   let _ ← Runtime.Listener.sockName (← keep3.get)
-  let atMs ← Runtime.HarnessClock.now hc
+  let atNs ← Runtime.HarnessClock.now hc
   let pendingAfter3 ← Runtime.HarnessClock.pending hc
   let tids3 ← srvTids3.get
   let distinct3 := distinctOf tids3
-  -- **Drive once more, then read.** A deadline that wins sets the `Task.Async` computation token, so the
-  -- loser's later steps are skipped; an already-submitted raw peer read is not withdrawn, though, and can
-  -- still complete after the peer's run, enqueueing the stamped continuation here as an item nothing else
-  -- takes. Wait for that one item (a bounded live-time wait, because the socket's completion lands after the
-  -- run returns rather than during it) and fire it, so what this clause reads below is the queue *after* the
-  -- leftover has been taken. `Item.fire` sees the cancelled token and skips its action, so no residual
-  -- executor work remains: not a claim that the raw I/O registration or operation is cancelled, nor that
-  -- another item's behaviour changes. A dropped step that was *not* this loser would still be held
-  -- afterwards, and a step that resumed the connection loop would write to the wire and queue again.
-  let driveStart ← IO.monoNanosNow
-  let mut leftover? ← e3.takeFor 0
-  while leftover?.isNone && (← IO.monoNanosNow) - driveStart < 200000000 do
-    IO.sleep 1
-    leftover? ← e3.takeFor 0
-  if let some leftover := leftover? then leftover.fire
-  let (inFlightAfter3, _) ← e3.observe
   let pendingHooks3 ← Runtime.pending hooks3
   let idleUs := ((← IO.monoNanosNow) - idleStart) / 1000
   match idleOutcome with
   | .error err => IO.println s!"idle|failed={err}"; return 1
   | .ok (.error err) => IO.println s!"idle|failed={err}"; return 1
   | .ok (.ok ()) =>
-    IO.println s!"idle|stall={stallMs}|at={atMs}|pendingAfter={pendingAfter3}|clientGot={escBytes clientGot}|bounded={if bounded then "yes" else "no"}|carrierThreads={distinct3.length}|clientAmongServer={distinct3.contains clientTid}|heldBefore={heldBefore3}|inFlightAfter={inFlightAfter3}|pendingHooks={pendingHooks3}|runUs={idleUs}"
+    IO.println s!"idle|stall={stallNs}|at={atNs}|pendingAfter={pendingAfter3}|clientGot={escBytes clientGot}|bounded={if bounded then "yes" else "no"}|carrierThreads={distinct3.length}|clientAmongServer={distinct3.contains clientTid}|heldBefore={heldBefore3}|inFlightAfter={inFlightAfter3}|pendingHooks={pendingHooks3}|runUs={idleUs}"
 
   IO.println s!"connctl|threadsOnTwo={(distinctOf [0, 1]).length}|threadsOnRepeat={(distinctOf [7, 7]).length}"
   return 0
@@ -1426,7 +1402,9 @@ Diagnostic: `lake exe controls --runtime-machine-time`. -/
 def runtimeMachineTime : IO UInt32 := do
   let request : ByteArray := "tick tock".toUTF8
   let d : Std.Time.Millisecond.Offset := 30
-  let dMs : Nat := d.val.toNat
+  -- The machine and the deadline are armed with this millisecond offset; the records print the harness
+  -- clock's own nanoseconds, so the stated instant is converted here.
+  let dNs : Nat := d.val.toNat * 1000000
   let clientBound : Std.Time.Millisecond.Offset := 5000
 
   -- ================= clause one: a delayed answer (`dl|`) — sleepRaw on the harness clock =================
@@ -1463,19 +1441,12 @@ def runtimeMachineTime : IO UInt32 := do
   let (got1, bounded1) := match dlClient with
     | .ok rb => rb
     | .error _ => (ByteArray.empty, true)
-  -- Grace rounds on **both** paths: on the normal one the run has already completed (the machine's terminal
-  -- step resolved the cell the run awaits), so these rounds cost nothing; on a bounded read they give the
-  -- stalled run a bounded chance to finish. Expiry is loud rather than an unbounded wait.
-  let mut rounds1 := 0
-  while (← IO.getTaskState server1T) != .finished && rounds1 < 500 do
-    let _ ← Std.Async.Async.block (Std.Async.sleep 20)
-    rounds1 := rounds1 + 1
-  if (← IO.getTaskState server1T) != .finished then
-    IO.eprintln "runtime-machine-time: the delayed-answer server is still running after the grace rounds"
-    return 1
+  -- The run's own task is the completion barrier: `IO.wait` returns once the machine's terminal step has
+  -- resolved the cell the run awaits, so the record below is taken after the run has returned. No grace
+  -- rounds and no elapsed-time reading take part in that ordering.
   let dlOutcome ← IO.wait server1T
   let _ ← Runtime.Listener.sockName (← keep1.get)
-  let at1Ms ← Runtime.HarnessClock.now hc1
+  let at1Ns ← Runtime.HarnessClock.now hc1
   let pendingAfter1 ← Runtime.HarnessClock.pending hc1
   let tids1 ← srvTids1.get
   let distinct1 := distinctOf tids1
@@ -1485,7 +1456,7 @@ def runtimeMachineTime : IO UInt32 := do
   | .error err => IO.println s!"dl|failed={err}"; return 1
   | .ok (.error err) => IO.println s!"dl|failed={err}"; return 1
   | .ok (.ok ()) =>
-    IO.println s!"dl|delay={dMs}|at={at1Ms}|got={escBytes got1}|bounded={if bounded1 then "yes" else "no"}|pendingAfter={pendingAfter1}|carrierThreads={distinct1.length}|heldBefore={heldBefore1}|inFlightAfter={inFlightAfter1}|runUs={dlUs}"
+    IO.println s!"dl|delay={dNs}|at={at1Ns}|got={escBytes got1}|bounded={if bounded1 then "yes" else "no"}|pendingAfter={pendingAfter1}|carrierThreads={distinct1.length}|heldBefore={heldBefore1}|inFlightAfter={inFlightAfter1}|runUs={dlUs}"
 
   -- ================= clause two: a stalled peer (`st|`) — the recvTimeout race on the harness clock ==========
   let stStart ← IO.monoNanosNow
@@ -1517,19 +1488,12 @@ def runtimeMachineTime : IO UInt32 := do
   let (got2, bounded2) := match stClient with
     | .ok rb => rb
     | .error _ => (ByteArray.empty, true)
-  -- Grace rounds on **both** paths: on the normal one the run has already completed (the machine's terminal
-  -- step resolved the cell the run awaits), so these rounds cost nothing; on a bounded read they give the
-  -- stalled run a bounded chance to finish. Expiry is loud rather than an unbounded wait.
-  let mut rounds2 := 0
-  while (← IO.getTaskState server2T) != .finished && rounds2 < 500 do
-    let _ ← Std.Async.Async.block (Std.Async.sleep 20)
-    rounds2 := rounds2 + 1
-  if (← IO.getTaskState server2T) != .finished then
-    IO.eprintln "runtime-machine-time: the stalled-peer server is still running after the grace rounds"
-    return 1
+  -- The run's own task is the completion barrier here too: `IO.wait` returns once the machine's terminal step
+  -- has resolved the cell the run awaits, so the record below is taken after the run has returned. No grace
+  -- rounds and no elapsed-time reading take part in that ordering.
   let stOutcome ← IO.wait server2T
   let _ ← Runtime.Listener.sockName (← keep2.get)
-  let at2Ms ← Runtime.HarnessClock.now hc2
+  let at2Ns ← Runtime.HarnessClock.now hc2
   let pendingAfter2 ← Runtime.HarnessClock.pending hc2
   let tids2 ← srvTids2.get
   let distinct2 := distinctOf tids2
@@ -1539,7 +1503,7 @@ def runtimeMachineTime : IO UInt32 := do
   | .error err => IO.println s!"st|failed={err}"; return 1
   | .ok (.error err) => IO.println s!"st|failed={err}"; return 1
   | .ok (.ok ()) =>
-    IO.println s!"st|stall={dMs}|at={at2Ms}|clientGot={escBytes got2}|bounded={if bounded2 then "yes" else "no"}|pendingAfter={pendingAfter2}|carrierThreads={distinct2.length}|heldBefore={heldBefore2}|inFlightAfter={inFlightAfter2}|runUs={stUs}"
+    IO.println s!"st|stall={dNs}|at={at2Ns}|clientGot={escBytes got2}|bounded={if bounded2 then "yes" else "no"}|pendingAfter={pendingAfter2}|carrierThreads={distinct2.length}|heldBefore={heldBefore2}|inFlightAfter={inFlightAfter2}|runUs={stUs}"
   return 0
 
 /-- Throwaway, for W1's outbound direction and W3's acceptance: do `Std.Async`'s leaves work through the seam,
@@ -1694,6 +1658,8 @@ def executorQueue : IO UInt32 := do
       | Sched.Served.slot    => lifo.modify (· ++ [x]); polls := polls + 1
       | Sched.Served.flushed => flushed := true; flush.modify (· ++ [x])
       | Sched.Served.queue   => if flushed then flush.modify (· ++ [x]) else pure ()
+      -- This mode stages no pinned work, so a take the lane served cannot occur here.
+      | Sched.Served.pinned  => pure ()
       delivered.modify (· ++ [x])
       -- The body that just ran: the chained continuations locally spawn the next of 401..403.
       if 400 ≤ x && x < 403 then
@@ -1712,11 +1678,12 @@ def executorQueue : IO UInt32 := do
   return 0
 
 /-- The decision kind's own name in SC21's record: the LIFO slot served it, the spent slot was cleared for the
-shared list, or neither — the ring. -/
+shared list, the worker's pinned lane served it, or neither — the ring. -/
 private def servedName : Sched.Served → String
   | Sched.Served.slot    => "slot"
   | Sched.Served.flushed => "flushed"
   | Sched.Served.queue   => "queue"
+  | Sched.Served.pinned  => "pinned"
 
 /-- **SC21 — a chain that keeps the LIFO slot occupied is interrupted at the allowance.**
 
@@ -1774,6 +1741,99 @@ def executorLifoTurns : IO UInt32 := do
     ++ s!"|delivered=[{String.intercalate "," ((← delivered.get).map toString)}]"
     ++ s!"|flushes={flushes}|held={st.held}|taken={st.taken}|pendingAfter={st.inject.length}"
     ++ s!"|runUs={(t1 - t0) / 1000}")
+  return 0
+
+/-- **The public worker-`0` take and report on pinned work.**
+
+Each marker is staged only in worker `0`'s pinned lane, with the pool, the LIFO slot and the shared list empty,
+so the driver's two public operations are read on one lane each: `takeReport` must return the staged item and
+name the lane as its source, and `take` — which delegates to the same path — must return the next one. An item
+that went missing, or a report that named another source, throws instead of printing a record, so the mode's
+exit status is the assertion.
+
+Before that, the same executor is asked for too many carriers at both public entry points: the group wrapper
+with more carriers than workers, and `startCarriersFrom` with a nonempty range outside the workers. Each must be
+refused with its own range error, before a carrier, listener, group start or bootstrap item exists. A call that
+unexpectedly starts carriers is stopped and joined before the control fails, so a missing guard leaves no
+threads behind.
+
+Diagnostic: `lake exe controls --executor-pinned-take`. -/
+def executorPinnedTake : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 2
+  let ce ← Sched.Executor.new Task.Item 256 2
+  -- The group wrapper refuses more carriers than the executor has workers before it creates a group start, a
+  -- listener or a bootstrap item; `Executor.observe` is the public reading that nothing was enqueued or parked.
+  -- A call that unexpectedly returns carriers is stopped and joined before the control fails, and the zero count
+  -- bounds such a call to no accepted connections rather than a wait for clients.
+  let groupAddr := Runtime.loopback 0
+  let hooks ← Runtime.Hooks.new
+  let groupBody : Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit := fun _ =>
+    LeanIn.Task.EAsync.fail (IO.userError "carrier range control: a refused group call reached its body")
+  let expectedGroup := s!"Runtime.serveGroupCarriers: 3 carriers exceed the executor's {ce.workerCount} workers"
+  let before ← ce.observe
+  let mut groupStarted : Option (Runtime.Carriers 256) := none
+  let mut groupRefusal : Option IO.Error := none
+  try
+    let (c, _) ← Runtime.serveGroupCarriers ce hooks 3 groupAddr (some 0) false (fun _ _ => pure ()) groupBody
+    groupStarted := some c
+  catch ex =>
+    groupRefusal := some ex
+  let after ← ce.observe
+  match groupStarted with
+  | some c =>
+      try c.stop catch _ => pure ()
+      try c.join catch _ => pure ()
+      throw (IO.userError s!"carrier range control: serveGroupCarriers with 3 carriers started carriers, expected {expectedGroup}")
+  | none =>
+      match groupRefusal with
+      | some ex =>
+          unless toString ex == expectedGroup do
+            throw (IO.userError s!"carrier range control: serveGroupCarriers with 3 carriers refused with {ex}, expected {expectedGroup}")
+          unless after == before do
+            throw (IO.userError s!"carrier range control: serveGroupCarriers changed the executor's held/parked counts from ({before.1}, {before.2}) to ({after.1}, {after.2})")
+      | none => pure ()
+  -- A nonempty carrier range outside the executor's workers must be refused before any carrier exists, so it
+  -- is safe to ask this executor directly: on refusal nothing was allocated or started, and on an unexpected
+  -- success the started carriers are stopped and joined before the control fails, rather than leaked.
+  let expectRefusal (first p : Nat) : IO Unit := do
+    let expected := s!"Runtime.startCarriersFrom: carriers {first}..{first + p - 1} exceed the executor's {ce.workerCount} workers"
+    let mut started : Option (Runtime.Carriers 256) := none
+    let mut refusal : Option IO.Error := none
+    try
+      started := some (← Runtime.startCarriersFrom ce first p)
+    catch ex =>
+      refusal := some ex
+    match started with
+    | some c =>
+        try c.stop catch _ => pure ()
+        try c.join catch _ => pure ()
+        throw (IO.userError s!"carrier range control: startCarriersFrom {first} {p} started carriers, expected {expected}")
+    | none =>
+        match refusal with
+        | some ex =>
+            unless toString ex == expected do
+              throw (IO.userError s!"carrier range control: startCarriersFrom {first} {p} refused with {ex}, expected {expected}")
+        | none => pure ()
+  expectRefusal 2 1
+  expectRefusal 1 2
+  expectRefusal 3 1
+  let itemText : Option Nat → String
+    | some x => toString x
+    | none   => "<none>"
+  e.pushPinnedRaw 0 701
+  let report ← e.takeReport
+  e.pushPinnedRaw 0 702
+  let taken ← e.take
+  let reportItem := itemText report.item
+  let reportSource := servedName report.served
+  let takeItem := itemText taken
+  unless report.item == some 701 do
+    throw (IO.userError s!"pinned take control: takeReport returned {reportItem}, expected 701")
+  unless report.served == Sched.Served.pinned do
+    throw (IO.userError s!"pinned take control: takeReport reported {reportSource}, expected pinned")
+  unless taken == some 702 do
+    throw (IO.userError s!"pinned take control: take returned {takeItem}, expected 702")
+  IO.println s!"pinnedtake|reportItem={reportItem}|reportSource={reportSource}|takeItem={takeItem}"
   return 0
 
 /-- **SC22, the route clause's arm — where a step's deferred enqueue lands.**
@@ -2235,7 +2295,8 @@ def runtimeReadDeadline (args : List String) : IO UInt32 := do
 
 /-- **A deadline that fires from inside the computation it times out.**
 
-The deadline is armed at virtual instant 10 before the child's first step is taken, and the child advances the
+The deadline is armed at virtual instant 10,000,000 ns — the 10 ms API offset converted to the harness clock's
+nanoseconds — before the child's first step is taken, and the child advances the
 harness clock *while it is executing*: the fire runs on the child's own step, cancels the child's handle and
 resolves the outer cell with `none`, and only then does the child return. Cancellation is therefore the first
 writer to the child's handle, and the ordinary completion path that follows it is the second — so completing a
@@ -2247,8 +2308,8 @@ driver the run goes through.
 failure at all; the overlap run is then read through that already-fired detector. The remaining fields are what
 the child itself did: that it started, that advancing the clock from inside it actually fired the armed
 deadline (`HarnessClock.advance` reports whether it had a pending timer to run), and that it returned.
-`harnessAt=10` is the harness clock's own reading afterwards. The failure text is not classified, only its
-presence.
+`harnessAt=10000000` is the harness clock's own reading afterwards, in nanoseconds. The failure text is not
+classified, only its presence.
 
 Nothing here reads a live clock, sleeps for real or touches the loop: one carrier and one `HarnessClock`,
 advanced by the child's own step.
@@ -2273,7 +2334,8 @@ def controlTimeoutOverlap : IO Unit := do
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
   let child : LeanIn.Task.Async Unit := do
     childStarted.set true
-    -- Armed at instant 10 by the `withTimeout` below, and fired from inside the computation it times out.
+    -- Armed at 10 ms by the `withTimeout` below — instant 10000000 on the harness clock — and fired from
+    -- inside the computation it times out.
     let advanced ← Runtime.HarnessClock.advance hc
     timerAdvancedFromChild.set advanced
     childReturned.set true
@@ -2291,31 +2353,179 @@ def controlTimeoutOverlap : IO Unit := do
   (← IO.getStdout).flush
   unless failureDetectedWhenPresent do
     throw (IO.userError s!"timeout overlap control: the failure detector missed a deliberately thrown error ({record})")
-  unless started && advancedFromChild && returned && harnessAt == 10 do
-    throw (IO.userError s!"timeout overlap control: the child did not advance the armed deadline from its own step and return at instant 10 ({record})")
+  unless started && advancedFromChild && returned && harnessAt == 10_000_000 do
+    throw (IO.userError s!"timeout overlap control: the child did not advance the armed deadline from its own step and return at instant 10000000 ns ({record})")
   unless outcomeStr == "none" do
     throw (IO.userError s!"timeout overlap control: the deadline's first-wins outcome was not none ({record})")
+
+/- **Two loop contexts in one process.**
+
+`c/netuv.c` keeps every mutable loop object in a `loop_ctx`: the libuv loop and its handles, the connection
+slot table, the submission and event queues, the raw registry, the resolve state, the signal watcher and the
+timing-wheel timer. The legacy `np_uv_*` exports drive one default context, and the `np_uv_ctx_*` exports
+drive a context made by `np_uv_ctx_new`. This mode is the public boundary for that split: it creates two
+contexts, binds one loopback listener in each, queues one connect in each, and reads each context's own event
+queue.
+
+A connection id is a process-wide generation plus a slot, so the accepted ids in the two contexts must differ
+even though both start from an empty slot table. Both loops run before either event queue is read, so a queue
+shared across contexts would hold both contexts' records when the first queue is read, rather than looking
+empty because the other loop never ran; each queue must then contain exactly its own accept and its own
+connect token. The mode then frees the first context and makes a second connection through the second, which
+proves teardown released only the freed context's handles and state.
+
+Diagnostic: `lake exe controls --per-loop-context`. -/
+@[extern "np_uv_ctx_new"] opaque npUvCtxNew : IO UInt64
+@[extern "np_uv_ctx_free"] opaque npUvCtxFree (ctx : UInt64) : IO UInt32
+@[extern "np_uv_ctx_start"] opaque npUvCtxStart (ctx : UInt64) (port : UInt32) : IO UInt32
+@[extern "np_uv_ctx_connect"] opaque npUvCtxConnect (ctx : UInt64) (addr port token timeout : UInt32) : IO UInt32
+@[extern "np_uv_ctx_run_nowait"] opaque npUvCtxRunNowait (ctx : UInt64) : IO UInt32
+@[extern "np_uv_ctx_events"] opaque npUvCtxEvents (ctx : UInt64) : IO (Array UInt32)
+
+/-- The flat `(kind, connection, argument)` array a context's event queue drains to, grouped into records. -/
+def shimEventTriples (flat : Array UInt32) : Array (Nat × Nat × Nat) :=
+  (List.range (flat.size / 3)).toArray.map fun k =>
+    let i := k * 3
+    (flat[i]!.toNat, flat[i+1]!.toNat, flat[i+2]!.toNat)
+
+/-- Every accepted connection an event record names (`kind = 1`). -/
+def shimAcceptIds (evs : Array (Nat × Nat × Nat)) : List Nat :=
+  evs.toList.filterMap fun e =>
+    match e with
+    | (1, conn, _) => some conn
+    | _ => none
+
+/-- The connection a completion of `kind` carrying `token` names, if any (`kind = 8` is a connect success). -/
+def shimConnFor (evs : Array (Nat × Nat × Nat)) (kind token : Nat) : Option Nat :=
+  (evs.toList.filterMap fun e =>
+    match e with
+    | (k, conn, t) => if k == kind && t == token then some conn else none).head?
+
+/-- Run one context's loop a bounded number of non-blocking passes without draining its event queue. -/
+def runShimContext (ctx : UInt64) (runs : Nat) : IO Unit := do
+  for _ in List.range runs do
+    let _ ← npUvCtxRunNowait ctx
+  return ()
+
+/-- Drain one context's whole event queue as grouped records. -/
+def shimEventsOf (ctx : UInt64) : IO (Array (Nat × Nat × Nat)) := do
+  let flat ← npUvCtxEvents ctx
+  return shimEventTriples flat
+
+/-- Whether a connect completion carrying `token` is present. -/
+def shimHasToken (evs : Array (Nat × Nat × Nat)) (token : Nat) : Bool :=
+  evs.toList.any fun e =>
+    match e with
+    | (8, _, t) => t == token
+    | _ => false
+
+/-- **D10 at the public controls executable.** Two contexts, one process: separate queues, distinct accepted
+connection ids, and a teardown that releases only its own context. -/
+def perLoopContext : IO UInt32 := do
+  let a ← npUvCtxNew
+  let b ← npUvCtxNew
+  if a == 0 || b == 0 then
+    throw (IO.userError s!"per-loop context: the shim refused a context (a={a}, b={b})")
+  let aPort ← npUvCtxStart a 0
+  let bPort ← npUvCtxStart b 0
+  if aPort == 0 || bPort == 0 then
+    throw (IO.userError s!"per-loop context: a loopback listener did not bind (a={aPort}, b={bPort})")
+  let aTok : UInt32 := 0x0A01
+  let bTok : UInt32 := 0x0B01
+  let qa ← npUvCtxConnect a 0x7F000001 aPort aTok 0
+  let qb ← npUvCtxConnect b 0x7F000001 bPort bTok 0
+  if qa != 1 || qb != 1 then
+    throw (IO.userError s!"per-loop context: a connect was not queued (a={qa}, b={qb})")
+  -- Both loops run before either queue is drained. If the contexts shared one event queue, the first read
+  -- below would carry both contexts' records; each queue must instead hold only its own accept and token.
+  runShimContext a 64
+  runShimContext b 64
+  let aEvs ← shimEventsOf a
+  let bEvs ← shimEventsOf b
+  let aAccepts := shimAcceptIds aEvs
+  let bAccepts := shimAcceptIds bEvs
+  let aConnect? := shimConnFor aEvs 8 aTok.toNat
+  let bConnect? := shimConnFor bEvs 8 bTok.toNat
+  let aOwnToken := shimHasToken aEvs aTok.toNat
+  let bOwnToken := shimHasToken bEvs bTok.toNat
+  let aForeignToken := shimHasToken aEvs bTok.toNat
+  let bForeignToken := shimHasToken bEvs aTok.toNat
+  let isolated :=
+    aEvs.size > 0 && bEvs.size > 0 &&
+      aAccepts.length == 1 && bAccepts.length == 1 &&
+      aOwnToken && bOwnToken && !aForeignToken && !bForeignToken &&
+      aConnect?.isSome && bConnect?.isSome
+  IO.println s!"perLoopContext|phase=queues|aEvents={aEvs.size}|bEvents={bEvs.size}|aAccepts={aAccepts.length}|bAccepts={bAccepts.length}|aOwnToken={aOwnToken}|bOwnToken={bOwnToken}|aForeignToken={aForeignToken}|bForeignToken={bForeignToken}|isolated={isolated}"
+  unless isolated do
+    throw (IO.userError s!"per-loop context: the two contexts did not each own their queued events (aEvents={aEvs.size}, bEvents={bEvs.size}, aAccepts={aAccepts.length}, bAccepts={bAccepts.length}, aForeignToken={aForeignToken}, bForeignToken={bForeignToken})")
+  let some aAccept := aAccepts.head?
+    | throw (IO.userError s!"per-loop context: context A reported no accepted connection (events={aEvs.size})")
+  let some aConnect := aConnect?
+    | throw (IO.userError s!"per-loop context: context A reported no connect completion (events={aEvs.size})")
+  let some bAccept := bAccepts.head?
+    | throw (IO.userError s!"per-loop context: context B reported no accepted connection (events={bEvs.size})")
+  let some bConnect := bConnect?
+    | throw (IO.userError s!"per-loop context: context B reported no connect completion (events={bEvs.size})")
+  let distinct := aAccept != bAccept && aConnect != bConnect
+  IO.println s!"perLoopContext|phase=contextA|listener={aPort}|accept={aAccept}|connect={aConnect}|token={aTok}"
+  IO.println s!"perLoopContext|phase=contextB|listener={bPort}|accept={bAccept}|connect={bConnect}|token={bTok}"
+  IO.println s!"perLoopContext|phase=distinct|aAccept={aAccept}|bAccept={bAccept}|aConnect={aConnect}|bConnect={bConnect}|distinct={distinct}"
+  unless distinct do
+    throw (IO.userError s!"per-loop context: the two contexts reported colliding connection ids (aConnect={aConnect}, aAccept={aAccept}, bConnect={bConnect}, bAccept={bAccept})")
+  let freedA ← npUvCtxFree a
+  let bTok2 : UInt32 := 0x0B02
+  let qb2 ← npUvCtxConnect b 0x7F000001 bPort bTok2 0
+  if qb2 != 1 then
+    throw (IO.userError s!"per-loop context: context B refused a connect after context A was freed (queued={qb2})")
+  runShimContext b 64
+  let bEvs2 ← shimEventsOf b
+  let bAccepts2 := shimAcceptIds bEvs2
+  let bSecond? := bAccepts2.head?
+  let bSecondConnect? := shimConnFor bEvs2 8 bTok2.toNat
+  let bOwnToken2 := shimHasToken bEvs2 bTok2.toNat
+  let bNoA := !shimHasToken bEvs2 aTok.toNat
+  let bFreshAccept := match bSecond? with
+    | some id => id != bAccept && id != aAccept
+    | none => false
+  let bFreshConnect := match bSecondConnect? with
+    | some id => id != bConnect
+    | none => false
+  let bUsable := bAccepts2.length == 1 && bOwnToken2 && bNoA && bFreshAccept && bFreshConnect
+  IO.println s!"perLoopContext|phase=teardown|freedA={freedA}|bSecondEvents={bEvs2.size}|bSecondAccepts={bAccepts2.length}|bSecondAccept={bSecond?.getD 0}|bSecondOwnToken={bOwnToken2}|bUsable={bUsable}"
+  unless freedA == 1 do
+    throw (IO.userError s!"per-loop context: freeing context A did not release it (result={freedA})")
+  unless bUsable do
+    throw (IO.userError s!"per-loop context: after freeing context A, context B did not work with a fresh connection id (bSecondEvents={bEvs2.size}, bAccepts={bAccepts2.length}, bAccept={bAccept}, aAccept={aAccept})")
+  let some bSecond := bSecond?
+    | throw (IO.userError s!"per-loop context: context B reported no accepted connection after context A was freed (events={bEvs2.size})")
+  let some bSecondConnect := bSecondConnect?
+    | throw (IO.userError s!"per-loop context: context B reported no second connect completion (events={bEvs2.size})")
+  let freedB ← npUvCtxFree b
+  unless freedB == 1 do
+    throw (IO.userError s!"per-loop context: freeing context B did not release it (result={freedB})")
+  IO.println s!"perLoopContext|phase=done|aAccept={aAccept}|bAccept={bAccept}|aConnect={aConnect}|bConnect={bConnect}|distinct={distinct}|aEvents={aEvs.size}|bEvents={bEvs.size}|aAccepts={aAccepts.length}|bAccepts={bAccepts.length}|aForeignToken={aForeignToken}|bForeignToken={bForeignToken}|isolated={isolated}|freedA={freedA}|bSecondAccept={bSecond}|bSecondConnect={bSecondConnect}|bUsable={bUsable}|ok=true"
+  return 0
 
 /-- **The error channel, isolated.**
 
 Two connects and nothing else: one to a port nothing listens on, which must return the failure *as a value*, and
 one to a listener this program holds, which must return `ok` — the affirmative control for the first, in the same
-run. The failure text is printed rather than classified, because the point of this mode is to be read.
+run. The successful connection is closed again with `Io.closeWait` before the run returns, so the diagnostic
+leaves no socket open past its own record. The failure text is printed rather than classified, because the point
+of this mode is to be read.
 
-**The listener is held in a reference that is used again after the connect, and that is the finding this mode
-exists for.** A socket's descriptor dies with the *last use* of the Lean object that owns it, not at the end of
-its scope: the first version read the address immediately before connecting and the listener was collected in
-between, so the connect was reset by a socket that had been serving a moment earlier. Two of four runs also died
-with SIGSEGV rather than a reset, which is the same hazard losing a race. Holding it in a reference whose own
-last use is *after* the connect keeps both alive through it — which is also the rule a driver must follow for its
-listener and for every connection it is serving.
+**The listener is held in a reference that the later read uses.** In the `Std.Async` version of this mode a
+socket's descriptor died with the last use of the Lean object that owned it, so a listener collected between the
+address read and the connect reset the connection; keeping it in a reference whose last use is after the connect
+avoided that. `Runtime.Io` owns the listener and the connections in its shim and closes a connection explicitly,
+so the hazard is not the same, but the reference stays: the address is read from the same handle the connect
+uses, and the record reads it again afterwards.
 
 Diagnostic: `lake exe controls --runtime-connect`. -/
 def runtimeConnect : IO UInt32 := do
-  let hooks ← Runtime.Hooks.new
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
   let refusedProg : LeanIn.Task.EAsync IO.Error Unit := do
-    let _ ← Runtime.connect hooks (Runtime.loopback 1)
+    let _ ← Runtime.Io.connect (Runtime.loopback 1)
     pure ()
   let refused ← Runtime.run e refusedProg
   let refusedStr := match refused with | .ok _ => "ok" | .error err => s!"error:{err}"
@@ -2323,8 +2533,8 @@ def runtimeConnect : IO UInt32 := do
   let keep ← IO.mkRef l
   let acceptedProg : LeanIn.Task.EAsync IO.Error Unit := do
     let a ← monadLift (Runtime.Listener.sockName (← keep.get) : IO Std.Net.SocketAddress)
-    let _ ← Runtime.connect hooks a
-    pure ()
+    let c ← Runtime.Io.connect a
+    Runtime.Io.closeWait c
   let accepted ← Runtime.run e acceptedProg
   let stillBound ← Runtime.Listener.sockName (← keep.get)
   let acceptedStr := match accepted with | .ok _ => "ok" | .error err => s!"error:{err}"
@@ -2528,6 +2738,121 @@ def runtimeCancel : IO UInt32 := do
   | .ok (.ok ()) =>
     IO.println s!"cancel|disconnect={← disconnectRef.get}|second={← secondRef.get}|counterAtCancel={← atCancelRef.get}|counterFinal={counterFinal}|pendingAtCancel={← pendingAtRef.get}|pendingAfterCancel={← pendingAfterRef.get}|cancelled={cancelledStr}|doubleCancel={← doubleRef.get}|runUs={(returnedAt - (← runAt.get)) / 1000}"
     return 0
+
+/-- **D1 — a cancelled resolution releases its parked registration, and a queued lookup never starts.**
+
+Two runs on the single-carrier driver, with the same detector for each. The detector is the shim's monotone
+count of `uv_getaddrinfo` invocations (`resolveStats.started`), read as a delta around a run; a registration
+acknowledgement (`resolveCheckedOnRegistered`) marks the point after the native submission is queued and before
+the operation parks.
+
+* The **affirmative control** submits a numeric-only lookup (`127.0.0.1`, which `getaddrinfo` parses locally),
+  observes its parked registration, lets the driver apply it, and the started delta must be 1. That shows the
+  detector does see a lookup that runs.
+* The **cancelled case** submits the same numeric-only lookup, waits for the registration acknowledgement, and
+  cancels the owning computation from a step that runs before the driver returns to the loop — so the
+  submission is still queued. It then runs an explicit loop pass, and only after that reads the counts: the
+  started delta must stay 0, the parked registration must be gone, the native count must be 0, the shim's one
+  late counter must not move, and the withdrawal's own counts must show the submission removed from the queue.
+  `parkedAtOuterResolve`, sampled in `Runtime.cancel` immediately before the outer handle is resolved, must also
+  be 0, while `parkedAtRegister=1` in the same record affirms the detector.
+
+The **executing-lookup** case is not asserted. Once the loop has applied the submission, the lookup has been
+handed to libuv's threadpool and can complete inside the same loop iteration; `native = 1` is therefore not
+deterministic without a clock or a network hold, which this control does not use. The `started` delta is what
+separates "the queued cancellation prevented the lookup" from "it ran and completed before the reading".
+
+Diagnostic: `lake exe controls --runtime-resolve-cancel`. -/
+def runtimeResolveCancel : IO UInt32 := do
+  let numeric := "127.0.0.1"
+  let failureText : Runtime.Io.ResolveFailure → String
+    | .failed m => "failed:" ++ m
+    | .local m  => "local:" ++ m
+  -- The affirmative control: a lookup the detector must see start.
+  let e₁ ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let atRegister ← IO.mkRef (0 : Nat)
+  let parkedAtRegister ← IO.mkRef (0 : Nat)
+  let beforeControl ← Runtime.Io.resolveStats
+  let controlProg : LeanIn.Task.EAsync Runtime.Io.ResolveFailure Unit := do
+    let _ ← Runtime.Io.resolveCheckedOnRegistered numeric 80 (do
+      atRegister.set (← Runtime.Io.resolveStats).started
+      parkedAtRegister.set (← Runtime.Io.parkedResolves))
+    pure ()
+  let control ← Runtime.run e₁ controlProg
+  let afterControl ← Runtime.Io.resolveStats
+  let controlStarted := afterControl.started - beforeControl.started
+  let atRegisterDelta := (← atRegister.get) - beforeControl.started
+  match control with
+  | .error e =>
+    IO.println s!"resolveCancel|control|failed={failureText e}"
+    return 1
+  | .ok () => pure ()
+  -- The cancelled case: the same lookup, withdrawn before the loop applies its submission.
+  let e₂ ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hooks ← Runtime.Hooks.new
+  let gate ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let gateTok ← LeanIn.Task.Cancel.new
+  let gateTask : LeanIn.Task.Task Unit := ⟨gate, gateTok⟩
+  let parkedSeen ← IO.mkRef (0 : Nat)
+  let startedAtRegister ← IO.mkRef (0 : Nat)
+  let parkedAfterPass ← IO.mkRef (0 : Nat)
+  let startedAfterPass ← IO.mkRef (0 : Nat)
+  let nativeAfterPass ← IO.mkRef (0 : Nat)
+  let lateAfterPass ← IO.mkRef (0 : Nat)
+  let beforeCancel ← Runtime.Io.resolveStats
+  let cancelProg : LeanIn.Task.EAsync Runtime.Io.ResolveFailure Unit := do
+    let h ← LeanIn.Task.MonadAsync.spawn
+      (Runtime.Io.resolveCheckedOnRegistered numeric 80 (do
+        parkedSeen.set (← Runtime.Io.parkedResolves)
+        startedAtRegister.set (← Runtime.Io.resolveStats).started
+        LeanIn.Task.Join.resolveFirst gate (Runtime.sharedPush e₂) ()))
+    -- The acknowledgement is resolved from inside the resolving step, so this waits on the registration and
+    -- runs while the driver still has work: it never returns to the loop before the cancellation below.
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await gateTask)
+    let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+      (Runtime.cancel hooks h push
+        (.error (.local "the resolve-cancel control cancelled this resolution"))))
+    -- The explicit post-cancel loop pass. If the queued submission had survived the withdrawal, this is where
+    -- the loop would apply it and call `uv_getaddrinfo`; the readings are taken after it, not before.
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO Runtime.npUvRunNowait)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
+      let s ← Runtime.Io.resolveStats
+      parkedAfterPass.set s.parked
+      startedAfterPass.set s.started
+      nativeAfterPass.set s.native
+      lateAfterPass.set s.late)
+    pure ()
+  let canceled ← Runtime.run e₂ cancelProg
+  let afterCancel ← Runtime.Io.resolveStats
+  let outerResolveParked := afterCancel.parkedAtOuterResolve
+  let startedAfter := ← startedAfterPass.get
+  let nativeAfter := ← nativeAfterPass.get
+  let lateAfter := ← lateAfterPass.get
+  let canceledStarted := startedAfter - beforeCancel.started
+  let startedAtRegisterDelta := (← startedAtRegister.get) - beforeCancel.started
+  let lateDelta := lateAfter - beforeCancel.late
+  let withdrawn := afterCancel.withdrawn - beforeCancel.withdrawn
+  let queuedRemoved := afterCancel.queuedRemoved - beforeCancel.queuedRemoved
+  let parkedAtHook := ← parkedSeen.get
+  let parkedAfter := ← parkedAfterPass.get
+  match canceled with
+  | .error e =>
+    IO.println s!"resolveCancel|canceled|failed={failureText e}"
+    return 1
+  | .ok () => pure ()
+  IO.println s!"resolveCancel|control|parkedAtRegister={← parkedAtRegister.get}|startedAtRegisterDelta={atRegisterDelta}|startedDelta={controlStarted}|nativeAfter={afterControl.native}"
+  IO.println s!"resolveCancel|canceled|parkedAtRegister={parkedAtHook}|parkedAtOuterResolve={outerResolveParked}|startedAtRegisterDelta={startedAtRegisterDelta}|parkedAfterPass={parkedAfter}|startedDelta={canceledStarted}|nativeAfterPass={nativeAfter}|lateDelta={lateDelta}|withdrawn={withdrawn}|queuedRemoved={queuedRemoved}"
+  let controlOk := controlStarted == 1 && (← parkedAtRegister.get) == 1 && atRegisterDelta == 0 &&
+    afterControl.native == 0
+  let canceledOk := canceledStarted == 0 && parkedAtHook == 1 && parkedAfter == 0 &&
+    nativeAfter == 0 && withdrawn == 1 && queuedRemoved == 1 && lateDelta == 0 &&
+    outerResolveParked == 0
+  unless controlOk do
+    throw (IO.userError "resolve-cancel control: the affirmative lookup did not start exactly once")
+  unless canceledOk do
+    throw (IO.userError "resolve-cancel control: the cancelled queued lookup was not fully withdrawn")
+  return 0
 
 /- **The drain: does a stop, with a connection in flight, return the loop's own value?**
 
@@ -4408,10 +4733,10 @@ def handleNearCaller : String := handleGoodRec.replace "ranTid=200" "ranTid=100"
 
 /-- A well-formed `clock|` record, likewise. -/
 def clockGoodRec : String :=
-  "completesAt=30|longDeadline=100|longOutcome=some:7|longElapsed=30|shortDeadline=20|shortOutcome=none|shortElapsed=20|pendingAfter=1|deadlineAt=30|deadlineWinner=timer|runUs=1"
+  "completesAt=30000000|longDeadline=100000000|longOutcome=some:7|longElapsed=30000000|shortDeadline=20000000|shortOutcome=none|shortElapsed=20000000|pendingAfter=1|deadlineAt=30000000|deadlineWinner=timer|runUs=1"
 
 /-- The harness clock never advanced: every timer fired at instant zero. -/
-def clockNearElapsed : String := clockGoodRec.replace "longElapsed=30" "longElapsed=0"
+def clockNearElapsed : String := clockGoodRec.replace "longElapsed=30000000" "longElapsed=0"
 
 /-- A well-formed `signal|` record, likewise. -/
 def signalGoodRec : String :=
@@ -4452,9 +4777,9 @@ def runtimeHandle (readyFile : String) : IO UInt32 := do
   let completesAtMs : Std.Time.Millisecond.Offset := 30
   let longDeadlineMs : Std.Time.Millisecond.Offset := 100
   let shortDeadlineMs : Std.Time.Millisecond.Offset := 20
-  let completesAt : Nat := completesAtMs.val.toNat
-  let longDeadline : Nat := longDeadlineMs.val.toNat
-  let shortDeadline : Nat := shortDeadlineMs.val.toNat
+  let completesAt : Nat := completesAtMs.val.toNat * 1_000_000
+  let longDeadline : Nat := longDeadlineMs.val.toNat * 1_000_000
+  let shortDeadline : Nat := shortDeadlineMs.val.toNat * 1_000_000
   -- ================= clause one: a handle spawns from a thread that is not a carrier =================
   let hStart ← IO.monoNanosNow
   let e1 ← Sched.Executor.new LeanIn.Task.Item 256 1
@@ -5597,6 +5922,7 @@ private def sizeNetWord : LeanIn.Net.Error → String
   | .connect m => s!"connect|{m}"
   | .dns m => s!"dns|{m}"
   | .deadline => "deadline"
+  | .cancelled => "cancelled"
   | .busy => "busy"
   | .closed => "closed"
   | .io m => s!"io|{m}"
@@ -6121,7 +6447,8 @@ def serviceReaderContract : IO UInt32 := do
     let r3 ← LeanIn.Net.ReadSlot.recv? slot hooks clock next (some 10)
     let afterD ← LeanIn.Task.Async.ofIO clock.now
     let deadlineExpired := match r3 with | .error .deadline => true | _ => false
-    let deadlineBound := afterD == beforeD + 10
+    -- The deadline is armed with the 10 ms API offset; the clock's reading is nanoseconds.
+    let deadlineBound := afterD == beforeD + 10_000_000
     LeanIn.Task.Async.ofIO (gate2.resolve (Except.ok ()))
     let r4 ← LeanIn.Net.ReadSlot.recv? slot hooks clock next none
     let deadlineKept := match r4 with | .ok (some (some b)) => b == "second".toUTF8 | _ => false
@@ -6239,6 +6566,7 @@ def runMode (args : List String) : IO UInt32 := do
   | "--executor-park" :: _ => return ← executorPark 256
   | "--executor-queue" :: _ => return ← executorQueue
   | "--executor-lifo-turns" :: _ => return ← executorLifoTurns
+  | "--executor-pinned-take" :: _ => return ← executorPinnedTake
   | "--executor-route" :: rest => return ← executorRoute (argNat rest "--bound" 200000)
   | "--runtime-threads" :: _ => return ← runtimeThreads
   | "--runtime-bench" :: _ => return ← runtimeBench
@@ -6268,8 +6596,10 @@ def runMode (args : List String) : IO UInt32 := do
       IO.eprintln "controls --service-runtime-contract takes R1, R2 or R3"
       return 2
   | "--runtime-connect" :: _ => return ← runtimeConnect
+  | "--per-loop-context" :: _ => return ← perLoopContext
   | "--runtime-drain" :: _ => return ← runtimeDrain
   | "--runtime-cancel" :: _ => return ← runtimeCancel
+  | "--runtime-resolve-cancel" :: _ => return ← runtimeResolveCancel
   | "--runtime-blocking" :: _ => return ← runtimeBlocking
   | "--runtime-sync" :: _ => return ← runtimeSync
   | "--runtime-service" :: rest =>

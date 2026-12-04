@@ -11,10 +11,11 @@ techniques found in tokio and node to get a runtime for concurrency that is on p
 languages but which lives in a proof assistant. The basic trick is to use **data, not closures** — i.e.
 defunctionalisation rather than vanilla `do`.
 
-The library is the concurrency toolkit: `import LeanIn` brings in the runtime, scheduler, task and async
-interfaces, data structures and their model. The HTTP/1.1 protocol and serving layer live in `LeanIn.Http`, part
-of the same library; LeanIO consumes that serving layer as its native backend. Requests to
-`/bench`, both sides pinned to distinct P-cores:
+The default `LeanIn` library is the concurrency toolkit: `import LeanIn` brings in the runtime, scheduler, task
+and async interfaces, data structures and their model. The HTTP/1.1 codec, server, handler layer and
+compatibility shims are a separate optional Lake library target, `LeanIn.Http`: `import LeanIn` does not bring it
+in, and `lake build LeanIn.Http` builds it on demand. LeanIO consumes that serving layer as its native backend.
+Requests to `/bench`, both sides pinned to distinct P-cores:
 
 | shape | server | C=1 | C=8 | C=32 |
 |---|---|---|---|---|
@@ -76,10 +77,12 @@ fields of state 0**: a parameter the body does not rebind keeps its value across
 handler), and one it rebinds advances (the H1 machine — which is how keep-alive state survives across
 requests). The connection is the `step` function's own argument.
 
-A suspension allocates no `Join` cell, `Item`, inject or carrier fire. A completion **resumes its continuation
-on the loop thread** — raw delivery — so resuming is a direct call rather than a wakeup round trip. That is
-also the scaling trade: every connection's steps and their resumes run on that one loop thread, which is the
-ceiling the measurements below read.
+On the default-context path, a suspension allocates no `Join` cell, `Item`, inject or carrier fire. Its completion
+resumes the continuation on the loop thread by raw delivery, a direct call rather than a wakeup round trip.
+Carrier-bound `Conn` bodies capture shared delivery in their first step, so raw socket completions enqueue their
+continuation for a carrier instead of resuming it inline. The loop-thread scaling trade below describes the
+default-context path: each connection's steps and resumes run on that one loop thread, which is the ceiling the
+measurements below read.
 
 Details are in [`docs/async-vm.md`](docs/async-vm.md).
 
@@ -98,10 +101,12 @@ tracks `nixos-unstable` with no revision written in the flake: `flake.lock` reco
 resolved, and `nix flake update` advances it.
 
 ```sh
-nix develop -c lake build          # the library and its proofs; nothing else is a default target
+nix develop -c lake build              # the default `LeanIn` library and its proofs
+nix develop -c lake build LeanIn.Http  # the optional HTTP/1.1 library target, on demand
 ```
 
-That build needs nothing but the Lean toolchain. The executables are built on demand — `lake exe controls`,
+Both library builds need nothing but the Lean toolchain. `LeanIn.Http` is not a default target, so a plain
+`lake build` leaves the HTTP modules and their server unbuilt. The executables are built on demand — `lake exe controls`,
 `lake exe server` — and **those** need one thing more: `c/netuv.c`, the socket shim, is an `extern_lib`, so Lake
 compiles it, archives it and links it into every executable of this package, which needs **libuv** (`uv.h` to
 compile, `-luv` to link). It is the only dependency outside the toolchain; the dev shell provides it, and a
@@ -122,6 +127,9 @@ the bridge theorems additionally name the primitive specifications they consume 
 [`docs/proof-strategy.md`](docs/proof-strategy.md) describes.
 
 ## Run
+
+Naming an HTTP executable such as `lake exe server` compiles the HTTP modules it imports on demand; the
+`LeanIn.Http` library target itself is built only by naming it, `lake build LeanIn.Http`.
 
 ```sh
 nix develop -c lake exe controls        # runtime controls: the primitive bridge, executor scenarios, HTTP

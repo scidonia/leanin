@@ -23,7 +23,7 @@ a compiled `async def` machine.
 
 **When.** The driver accepts `req`, then drains the service.
 
-**Then.** `published = [req!]` (the handler's answer, not the request); `at = 5` (the handler's timer was the
+**Then.** `published = [req!]` (the handler's answer, not the request); `at = 5000000` (the handler's timer was the
 only clock advance and the answer came after it); `outstanding = 0` (handler and publication both settled);
 `faults = 0`.
 

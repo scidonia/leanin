@@ -4,6 +4,7 @@ public import LeanIn.Runtime.Basic
 public import LeanIn.Runtime.Io
 public import LeanIn.Task.Error
 public import LeanIn.Net.Error
+public import LeanIn.Net.Resolver
 public import LeanIn.Net.Transport
 
 public section
@@ -31,19 +32,61 @@ layer's bytes: the demand gate is part of the same lifecycle record as the admis
 stops the reader under that lock. `close` closes the slot, stops the reader, wakes a parked readiness waiter with
 `.closed`, closes the socket and waits for both the native close acknowledgement and the reader's retirement.
 
-**Hostname connects resolve on the loop.** `connectHost` calls `Runtime.Io.resolveHost`, which submits
-`uv_getaddrinfo` to the client's own loop: libuv runs the resolver on its threadpool and completes the callback on
-the loop, so no carrier calls `getaddrinfo` and no carrier blocks. The resolver returns A and AAAA records in its
-own order, and `connectHost` tries each address under one total connect deadline.
+**Hostname connects resolve through a `Resolver`.** `connectHost` calls the resolver it is given — by default
+`Resolver.default` — once, then tries the returned addresses in order under one total connect deadline measured
+from before the lookup. With `happyEyeballsDelay := none` (the default) it keeps the sequential path: an address
+is attempted only after the previous one fails. With a delay configured it starts the first address at once and
+starts each later address after that delay — or at once when the previous attempt fails — in the resolver's
+order; the first success wins and the remaining attempts clean themselves up. `connectAddr` and `connect` take
+an already resolved `SocketAddress` and never consult a resolver.
+
+The default resolver is `Runtime.Io.resolveChecked`, which submits `uv_getaddrinfo` to the client's own loop:
+libuv runs the platform's `getaddrinfo` on its threadpool and completes the callback on the loop, so no carrier
+blocks. That lookup follows the platform's `/etc/hosts` and search domains; those are the default resolver's
+semantics, and a custom resolver promises only its own implementation's behaviour. The default keeps the
+resolver's A/AAAA order, and the total-deadline race cancels it with the resolution task when the deadline wins.
+
+**Staggered attempts are not cancelled.** A native connect attempt has no cancellation in the runtime, so
+`connectHost` never cancels an attempt it has started. If the caller's own computation is cancelled while a
+staggered connect is in flight, the attempt tasks continue. A connect entered through `connectHostRoot` publishes
+its winning client to the root stage from the attempt's own body, so one that succeeds after the root was
+cancelled closes its client instead of leaving it open. Plain `connectHost` — including one called inside a
+composition that itself runs as a direct root — has no root stage, and an attempt that claims the first success
+after that cancellation has no coordinator left to receive or close its `Client`, so that connection may remain
+unobserved.
 
 **Failures are typed where the operation reports them.** `connectAddr`/`connectHost` report `.dns`, `.connect` or
-`.deadline`; `recv?` reports `.deadline`, `.busy`, `.closed` or `.io`; `claim` reports `.busy` or `.closed`. The
-established `IO.Error` surface of `connect`, `recv`, `send`, `sendAll`, `shutdown` and `close` is unchanged.
+`.deadline`; a resolver's `.failed` is `.dns` and its `.local` is `.io`. An explicitly cancelled computation
+observes the cancellation value its caller supplied — `.cancelled` on the public path — which stays distinct from
+the budget's `.deadline`. `recv?` reports `.deadline`, `.busy`, `.closed` or `.io`; `claim` reports `.busy` or
+`.closed`. The established `IO.Error` surface of `connect`, `recv`, `send`, `sendAll`, `shutdown` and `close` is
+unchanged.
 -/
 
 namespace LeanIn.Net.Tcp
 
 abbrev Async (α : Type) := Task.EAsync IO.Error α
+
+/-- **Who owns the client's one native close submission.** A native close may be submitted once: a second
+submission is a second `SUB_CLOSE`, not a harmless repeat. An ordinary close records `intent` as soon as it is
+elected, then submits after the reader's setup settles; a direct root's cancellation cleanup may take that
+submission over instead, because a close waiting there belongs to the cancelled computation and cannot resume.
+`Client.closeGate` serializes the two submitters, so a state that says a submission has started is also a state
+no other submitter can be inside. It is public because `State`, which carries it, is a public structure and a
+public field may not name a private type. -/
+inductive CloseSubmission where
+  /-- No close call has recorded submission intent. -/
+  | idle
+  /-- An ordinary close leader is elected; it will submit once the reader's setup settles. -/
+  | intent
+  /-- The holder of `Client.closeGate` is issuing, or has just issued, the native submission. Another path
+  never observes this for long: the holder keeps the gate until the outcome is recorded. -/
+  | starting
+  /-- A native close submission was accepted. -/
+  | submitted
+  /-- A native close submission was refused; the failure is retained so a path that did not make the
+  submission reports it rather than submitting again. -/
+  | refused (failure : IO.Error)
 
 /-- The mutable part of a client: the admission bits, the reader's demand gate, and the terminal state. -/
 structure State where
@@ -89,12 +132,66 @@ structure State where
   closeJoins : Nat := 0
   /-- Diagnostic: how many close attempts began. -/
   closeAttempts : Nat := 0
+  /-- Who owns the client's one native close submission. -/
+  closeSubmission : CloseSubmission := .idle
+
+/- One event on the coordinator's channel for a staggered host connect: an attempt's outcome, the timer that
+starts the next address, or the one total budget expiring. It carries no `Client`, so a Retire group can hold
+the attempt handles before the client type is declared. -/
+private inductive StaggerEvent where
+  /-- The attempt at `index` finished; `error` is its typed connect failure when it had one. -/
+  | done (index : Nat) (error : Option LeanIn.Net.Error)
+  /-- The stagger timer for the next address elapsed. -/
+  | startNext
+  /-- The total connect budget elapsed. -/
+  | expired
+
+/- The Retire group of a staggered host connect. Admission and sealing are one critical section, so a start
+either joins the group before the winner is handed off and before the close snapshot, or never submits a native
+connect at all. -/
+private structure RetireState where
+  /-- Admission is closed: no further attempt handle can join. -/
+  sealed : Bool := false
+  /-- An attempt has claimed the first-success election. -/
+  winner : Bool := false
+  /-- Every admitted attempt handle, in start order. -/
+  handles : Array (Task.Task StaggerEvent) := #[]
+  /-- Closes that failed and must be retried, each retaining its client. -/
+  failed : Array (Task.EAsync IO.Error Unit) := #[]
+  /-- One group-level drain is retrying the retained closes; later callers join it. -/
+  draining : Bool := false
+  /-- Callers waiting for the active drain's result. -/
+  drainWaiters : List (Task.Join (Except IO.Error Unit) × (Task.Item → BaseIO Unit)) := []
+
+/- A shared Retire group for one staggered connect. -/
+private structure RetireGroup where
+  state : Std.Mutex RetireState
+
+private def RetireGroup.new : IO RetireGroup :=
+  return ⟨← Std.Mutex.new ({} : RetireState)⟩
+
+/-- An attempt's admission gate. A start refused by the Retire group wakes on `abort` and never connects. -/
+private inductive StartGate where
+  | go
+  | abort
+
+/-- The coordinator's mutable state for one staggered connect. -/
+private structure StaggerRun where
+  /-- The next resolver-order index to start. -/
+  nextIdx : Nat
+  /-- The started attempts, with their resolver-order indices. -/
+  active : List (Nat × Task.Task StaggerEvent)
+  /-- The armed timer for the next start, if one is pending. -/
+  timer? : Option (Task.Task StaggerEvent)
 
 /-- A connected TCP socket. The constructor is private; only `connect` creates one. -/
 structure Client where
   private mk ::
   private conn : LeanIn.Runtime.Conn
   private state : Std.Mutex State
+  /-- Serializes the ordinary close's native submission step with the direct root's cleanup submission, so
+  exactly one of them calls `Runtime.Io.closeWait`/`Runtime.Io.close` for the connection. -/
+  private closeGate : Std.BaseMutex
   private slot : ReadSlot
   /-- The hooks used by this client's own non-cancelable `recv` (`recv?` takes the caller's). -/
   private hooks : Runtime.Hooks
@@ -102,6 +199,8 @@ structure Client where
   private clock : Runtime.Clock
   /-- The reader task, published once it starts. -/
   private reader : IO.Ref (Option (Task.Task Unit))
+  /- The retained cleanup a staggered-connect winner owns; `none` for every other client. -/
+  private retire : IO.Ref (Option (Task.EAsync IO.Error Unit))
   /-- Plaintext from a completed slot outcome that a sized read did not return. One consumer (the admitted
   reader) reaches it, and a later read of either shape drains it before asking the reader for more. -/
   private suffix : Std.Mutex ByteArray
@@ -116,9 +215,10 @@ private def closedError : IO.Error :=
 established `TC3` check asserts. -/
 private def ioErrorOf (e : LeanIn.Net.Error) : IO.Error :=
   match e with
-  | .deadline => .userError "Tcp.Client: the receive deadline expired"
-  | .closed   => closedError
-  | .busy     => busy "a receive"
+  | .deadline  => .userError "Tcp.Client: the receive deadline expired"
+  | .cancelled => .userError "Tcp.Client: the operation was cancelled"
+  | .closed    => closedError
+  | .busy      => busy "a receive"
   | .connect m | .dns m | .io m => .userError m
 
 /-- An `IO.Error` channel's result as a value on the transport channel, so `recv?` can clear its buffered bit
@@ -208,6 +308,147 @@ private def mapErrorToIO {α : Type} (a : Task.EAsync LeanIn.Net.Error α) : Tas
   ⟨fun k ctx => a.step (fun r ctx' => k (match r with
     | .ok v => .ok v
     | .error e => .error (ioErrorOf e)) ctx') ctx⟩
+
+/-- Admit one started attempt handle, unless the Retire group is already sealed. Admission and sealing share the
+group's lock, so a handle cannot register after the winner's close snapshot or the no-winner barrier. -/
+private def retireAdmit (g : RetireGroup) (h : Task.Task StaggerEvent) : IO Bool :=
+  g.state.atomically do
+    let s ← get
+    if s.sealed then return false
+    set { s with handles := s.handles.push h }
+    return true
+
+/-- Seal admission and report whether an attempt claimed the first-success election before the seal. -/
+private def retireSeal (g : RetireGroup) : IO Bool :=
+  g.state.atomically do
+    let s ← get
+    set { s with sealed := true }
+    return s.winner
+
+/-- Whether an attempt has already claimed the election. -/
+private def retireWon (g : RetireGroup) : IO Bool :=
+  g.state.atomically do return (← get).winner
+
+/-- Claim the first-success election. Every later success is a loser. -/
+private def retireClaimWinner (g : RetireGroup) : IO Bool :=
+  g.state.atomically do
+    let s ← get
+    if s.sealed || s.winner then return false
+    set { s with winner := true }
+    return true
+
+/-- Retain a failed loser close so a later close retries it. -/
+private def retireKeepFailed (g : RetireGroup) (a : Task.EAsync IO.Error Unit) : IO Unit :=
+  g.state.atomically do
+    let s ← get
+    set { s with failed := s.failed.push a }
+
+/-- Seal admission and snapshot the handles, in one critical section. -/
+private def retireSealAndHandles (g : RetireGroup) :
+    IO (Bool × Array (Task.Task StaggerEvent)) :=
+  g.state.atomically do
+    let s ← get
+    set { s with sealed := true }
+    return (s.winner, s.handles)
+
+/-- The role of one Retire drain call: nothing to retry, joining an active drain, or leading a new one. -/
+private inductive DrainRole where
+  | done
+  | follower
+  | leader
+
+/-- Elect the one leader for a group's retained closes, or register as a follower under the same lock. Every
+caller of `drainRetire` therefore either retries the queue itself or waits for the active retry, so a concurrent
+close cannot observe an emptied queue and return while the retry is still running. -/
+private def drainRole (g : RetireGroup) (cell : Task.Join (Except IO.Error Unit)) :
+    Task.EAsync IO.Error DrainRole :=
+  Task.EAsync.ofAsync (withCtx fun ctx =>
+    g.state.atomically do
+      let s ← get
+      if s.draining then
+        set { s with drainWaiters := (cell, ctx.resumeShared) :: s.drainWaiters }
+        return DrainRole.follower
+      else if s.failed.isEmpty then
+        return DrainRole.done
+      else
+        set { s with draining := true }
+        return DrainRole.leader)
+
+/-- Retry every retained loser close under one group-level leader. A close that fails again is retained for the
+next attempt, and the first failure is reported after the whole batch has run. Concurrent callers wait for the
+active leader's result instead of observing the cleared queue, and a failed close stays queued for a later
+sequential retry. -/
+private def drainRetire (g : RetireGroup) : Task.EAsync IO.Error Unit := do
+  let cell ← Task.EAsync.ofAsync
+    (Task.Async.ofIO (Task.Join.new : IO (Task.Join (Except IO.Error Unit))))
+  let token ← Task.EAsync.ofAsync (Task.Async.ofIO Task.Cancel.new)
+  match ← drainRole g cell with
+  | .done => pure ()
+  | .follower =>
+      let r ← Task.EAsync.ofAsync
+        (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, token⟩))
+      match r with
+      | .ok ()   => pure ()
+      | .error e => throw e
+  | .leader =>
+      let actions ← Task.EAsync.ofAsync (Task.Async.ofIO (g.state.atomically do
+        let s ← get
+        let pending := s.failed
+        set { s with failed := #[] }
+        return pending))
+      let mut retained : Array (Task.EAsync IO.Error Unit) := #[]
+      let mut firstErr : Option IO.Error := none
+      for a in actions do
+        match ← capture a with
+        | .ok () => pure ()
+        | .error e =>
+            retained := retained.push a
+            if firstErr.isNone then firstErr := some e
+            pure ()
+      let result : Except IO.Error Unit :=
+        match firstErr with
+        | some e => .error e
+        | none   => .ok ()
+      let ws ← Task.EAsync.ofAsync (Task.Async.ofIO (g.state.atomically do
+        let s ← get
+        set { s with draining := false, failed := s.failed ++ retained, drainWaiters := [] }
+        return s.drainWaiters))
+      for (cell, push) in ws do
+        Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolveFirst cell push result))
+      match result with
+      | .ok ()   => pure ()
+      | .error e => throw e
+
+/-- Await every admitted attempt, then retry the loser closes that failed. The attempt handles are snapshotted
+only after admission is sealed, and each handle completes after its own cleanup attempt, so the Retire drain
+that follows sees every retained close. -/
+private def retireGroupBarrier (g : RetireGroup) : Task.EAsync IO.Error Unit := do
+  let (_, hs) ← Task.EAsync.ofAsync (Task.Async.ofIO (retireSealAndHandles g))
+  for h in hs do
+    let _ ← Task.EAsync.ofAsync (Task.Async.await h)
+    pure ()
+  drainRetire g
+
+/-- Run the cleanup a client retained, if it has one. -/
+private def retireBarrier (c : Client) : Task.EAsync IO.Error Unit := do
+  let cleanup? ← Task.EAsync.ofAsync (Task.Async.ofIO c.retire.get)
+  match cleanup? with
+  | none          => pure ()
+  | some cleanup  => cleanup
+
+/-- Arm a one-shot timer that resolves an event cell on the shared route, so a returning coordinator leaves no
+parked task and no unarmed start. -/
+private def armStaggerTimer (clock : Runtime.Clock) (shared : Task.Item → BaseIO Unit)
+    (ms : Nat) (ev : StaggerEvent) : IO (Task.Task StaggerEvent) := do
+  let cell ← Task.Join.new
+  let token ← Task.Cancel.new
+  clock.schedule (Std.Time.Millisecond.Offset.ofNat ms) token
+    (Task.Join.resolveFirst cell shared ev)
+  return ⟨cell, token⟩
+
+/-- Make a timer inert without cancelling any connect attempt. -/
+private def inertStaggerTask (t : Task.Task StaggerEvent) : IO Unit :=
+  t.token.set
 
 /-- A stop handle that is never set: the ordinary read's race has no caller stop. -/
 private def neverStop : IO (Task.Task Unit) := do
@@ -383,13 +624,15 @@ private def timeoutMs (timeout : Std.Time.Millisecond.Offset) : UInt32 :=
 /-- Build a client around an already connected socket and start its reader. -/
 private def makeClient (conn : Runtime.Conn) : Task.EAsync IO.Error Client := do
   let state ← (monadLift (Std.Mutex.new ({} : State) : IO (Std.Mutex State)))
+  let closeGate ← (monadLift (Std.BaseMutex.new : IO Std.BaseMutex))
   let slot ← (monadLift (ReadSlot.new : IO ReadSlot))
   let hooks ← (monadLift Runtime.Hooks.new)
   let reader ← (monadLift (IO.mkRef (none : Option (Task.Task Unit))))
+  let retire ← (monadLift (IO.mkRef (none : Option (Task.EAsync IO.Error Unit))))
   let suffix ← (monadLift (Std.Mutex.new ByteArray.empty))
   let c : Client :=
-    { conn := conn, state := state, slot := slot, hooks := hooks,
-      clock := Runtime.Clock.live hooks, reader := reader, suffix := suffix }
+    { conn := conn, state := state, closeGate := closeGate, slot := slot, hooks := hooks,
+      clock := Runtime.Clock.live hooks, reader := reader, retire := retire, suffix := suffix }
   let h ← Task.EAsync.ofAsync (Task.Async.spawn (discardNet (readerLoop c)))
   Task.EAsync.ofAsync (Task.Async.ofIO (reader.set (some h)))
   return c
@@ -429,46 +672,6 @@ def connectAddr (addr : Std.Net.SocketAddress)
     (timeout : Std.Time.Millisecond.Offset := 10000) :
     Task.EAsync LeanIn.Net.Error Client :=
   connectOne addr (timeoutMs timeout)
-
-/-- **Connect by host and port**: resolve A and AAAA records under the same total deadline, then try each
-address with the remaining budget. A resolution refusal is `.dns`, a local resolution/loop failure is `.io`, an
-expired budget or attempt is `.deadline`, a refusal on one address moves to the next, and the last connect
-failure is reported if none succeeds. -/
-def connectHost (host : String) (port : UInt16)
-    (timeout : Std.Time.Millisecond.Offset := 10000) :
-    Task.EAsync LeanIn.Net.Error Client := do
-  let requested := timeoutMs timeout
-  let total := requested.toNat * 1000000
-  let start ← liftIO IO.monoNanosNow
-  let hooks ← liftIO Runtime.Hooks.new
-  let clock := Runtime.Clock.live hooks
-  let resolution ← Task.EAsync.ofAsync (Task.Async.spawn (Runtime.Io.resolveChecked host port))
-  let timeoutValue : Except Runtime.Io.ResolveFailure (Array Std.Net.SocketAddress) :=
-    .error (.failed "the connect deadline expired during resolution")
-  let timeoutTask : Task.Async (Except Runtime.Io.ResolveFailure (Array Std.Net.SocketAddress)) := do
-    let _ ← clock.sleep (Std.Time.Millisecond.Offset.ofNat requested.toNat)
-    pure timeoutValue
-  let limit ← Task.EAsync.ofAsync (Task.Async.spawn timeoutTask)
-  let (winner, value) ← Task.EAsync.ofAsync (Runtime.race hooks timeoutValue resolution [limit])
-  let addrs : Array Std.Net.SocketAddress ←
-    if winner != 0 then throw .deadline
-    else match value with
-      | .ok a                => pure a
-      | .error (.failed m)   => throw (.dns m)
-      | .error (.local m)    => throw (.io m)
-  if addrs.isEmpty then throw (.dns s!"no A or AAAA records for {host}")
-  let mut last : Option LeanIn.Net.Error := none
-  for addr in addrs.toList do
-    let now ← liftIO IO.monoNanosNow
-    let spent := now - start
-    if spent >= total then throw .deadline
-    let remaining := total - spent
-    let ms : UInt32 := ((remaining / 1000000).max 1).min 0xFFFFFFFF |>.toUInt32
-    match ← captureError (connectOne addr ms) with
-    | .ok c            => return c
-    | .error .deadline => throw .deadline
-    | .error e         => last := some e
-  throw (last.getD (.connect s!"no address of {host} connected"))
 
 /-- The read on the transport channel: admission failures are `.busy`/`.closed`, the slot's outcome is data, an
 end of stream is `none`, and a deadline or read failure keeps its typed cause. -/
@@ -621,30 +824,132 @@ private inductive CloseRole where
   | follower
   | leader
 
+/-- The role decision. It is taken under `Client.closeGate`, so a submission in progress (`starting` in the
+record) is either invisible here or has already recorded its `submitted`/`refused` outcome. -/
 private def closeRole (c : Client) (cell : Task.Join (Except IO.Error Unit)) :
     Task.EAsync IO.Error (CloseRole × Option (Task.Join Unit × (Task.Item → BaseIO Unit))) := do
-  let role ← Task.EAsync.ofAsync (withCtx fun ctx =>
-    c.state.atomically do
+  let role ← Task.EAsync.ofAsync (withCtx fun ctx => do
+    Std.BaseMutex.lock c.closeGate
+    let decided ← c.state.atomically do
       let s ← get
-      -- In-flight first: a successful native acknowledgement is recorded before the reader is joined, so a
-      -- caller in that interval must still join the attempt rather than observe "done" early.
+      -- In-flight first: the attempt is concluded only after its own result is recorded, so a caller in that
+      -- interval must still join the attempt rather than observe "done" early.
       if s.closeInFlight then
         set { s with closeWaiters := (cell, ctx.resumeShared) :: s.closeWaiters,
                      closeJoins := s.closeJoins + 1 }
         return (CloseRole.follower, none)
       else if s.nativeClosed then return (CloseRole.done, none)
       else
-        -- Election and the admission cut are one critical section: no read or write can be admitted after
-        -- this point by observing a stale `closed`.
-        let wake := if s.closed then none else s.waiter
-        set { s with closeInFlight := true, closed := true, reading := false, writing := false,
-                     readerStop := true, waiter := none }
-        return (CloseRole.leader, wake))
+        match s.closeSubmission with
+        | .submitted => return (CloseRole.done, none)
+        | _ =>
+            -- Election and the admission cut are one critical section: no read or write can be admitted
+            -- after this point by observing a stale `closed`. A direct root's cleanup may take this
+            -- submission over while the attempt waits at `awaitReadSetup`.
+            let wake := if s.closed then none else s.waiter
+            set { s with closeInFlight := true, closed := true, reading := false, writing := false,
+                         readerStop := true, waiter := none, closeSubmission := .intent }
+            return (CloseRole.leader, wake)
+    Std.BaseMutex.unlock c.closeGate
+    return decided)
   return role
 
+/-- What one close submission's first step and its continuation have published. The continuation may run
+inline (a refusal, or an acknowledgement already ready) or later on another carrier, and `Client.closeGate` is
+a native, non-reentrant mutex: only the thread that locked it may release it, so only that thread may report a
+continuation. A continuation arriving before the release stores its result and context here, and the owning
+thread reports it once the gate is gone. -/
+private structure CloseSubmitGate where
+  /-- The gate has been released: a continuation arriving now reports its own result directly. -/
+  released : Bool := false
+  /-- The result and context a continuation reported while the gate was still held. -/
+  inline   : Option (Task.Ctx × Except IO.Error Unit) := none
+
+/-- **Make the ordinary close's native submission, exactly once.** The attempt holds `Client.closeGate` across
+`closeWait`'s first step: that step registers and calls the native submission synchronously, then either reports
+a refusal inline or parks on the acknowledgement. Because the gate is held until that step returns, a direct
+root's cleanup — which takes the same gate — cannot interleave its own submission. The `submitted`/`refused`
+outcome is recorded before the gate is released, so no other path can observe `starting`, and an acceptance
+(`.ok true`) is reported only for a submission this attempt itself awaited. A `false` result means the outcome
+belongs to another path's submission, which is reported rather than repeated.
+
+The gate is released by this thread alone: `closeWait`'s continuation can be delivered on another carrier, and a
+native mutex must be released by the thread that locked it. A continuation that arrives while the gate is held
+therefore does not report to the caller itself — a public continuation can re-enter `close`, which takes the
+same non-reentrant gate, so reporting it there would deadlock. It leaves its result and context in the
+handshake instead, and this thread reports them after `finally` has recorded the outcome and released the gate.
+A continuation that arrives after the release reports its result directly and cannot change the recorded
+submission. -/
+private def submitClose (c : Client) : Task.EAsync IO.Error Bool :=
+  ⟨fun k ctx => do
+    Std.BaseMutex.lock c.closeGate
+    let (own, known) ← c.state.atomically do
+      let s : State ← get
+      match s.closeSubmission with
+      | .idle | .intent =>
+          set { s with closeSubmission := .starting }
+          return (true, (none : Option (Except IO.Error Unit)))
+      | .submitted => return (false, some (.ok ()))
+      | .refused e => return (false, some (.error e))
+      | .starting =>
+          -- Unreachable: only the holder of the gate writes `starting`.
+          return (false, none)
+    match own with
+    | false =>
+        Std.BaseMutex.unlock c.closeGate
+        match known with
+        | some result => k (match result with | .ok () => .ok false | .error e => .error e) ctx
+        | none => k (.ok false) ctx
+    | true =>
+        let gateState ← (Std.Mutex.new ({} : CloseSubmitGate) : IO (Std.Mutex CloseSubmitGate))
+        let report (result : Except IO.Error Unit) (ctx' : Task.Ctx) : IO Unit :=
+          k (match result with | .ok () => .ok true | .error e => .error e) ctx'
+        let finish (result : Except IO.Error Unit) (ctx' : Task.Ctx) : IO Unit := do
+          let late ← gateState.atomically do
+            let g ← get
+            if g.released then
+              return true
+            else
+              set { g with inline := some (ctx', result) }
+              return false
+          if late then report result ctx'
+        -- The first step has returned. Take any result its continuation reported inline, record the
+        -- submission outcome, release the gate, and only then report the held results to the caller.
+        let settle : IO Unit := do
+          let first ← gateState.atomically do
+            let g ← get
+            set { g with inline := none }
+            return g.inline
+          match first with
+          | some (_, .error e) =>
+              c.state.atomically do
+                let s : State ← get
+                set { s with closeSubmission := .refused e }
+          | _ =>
+              c.state.atomically do
+                let s : State ← get
+                set { s with closeSubmission := .submitted }
+          Std.BaseMutex.unlock c.closeGate
+          -- A continuation may have arrived after the capture above but before the release; it is
+          -- reported here too, by the thread that no longer holds the gate.
+          let rest ← gateState.atomically do
+            let g ← get
+            set { g with released := true, inline := none }
+            return g.inline
+          match first with
+          | some (ctx', result) => report result ctx'
+          | none => pure ()
+          match rest with
+          | some (ctx', result) => report result ctx'
+          | none => pure ()
+        try
+          (Runtime.Io.closeWait c.conn).step finish ctx
+        finally
+          settle⟩
+
 /-- One close attempt: mark the client closed, close the slot, wait for the reader's setup, submit the native
-close, abort a still-parked read if it was refused, join the reader, and report the native result. A later call
-retries after a failure. -/
+close — or observe the direct root's cleanup submission — abort a still-parked read if it was refused, join the
+reader, and report the native result. A later call retries after a failure. -/
 private def closeOnce (c : Client) (wake : Option (Task.Join Unit × (Task.Item → BaseIO Unit))) :
     Task.EAsync IO.Error Unit := do
   Task.EAsync.ofAsync (Task.Async.ofIO
@@ -658,7 +963,7 @@ private def closeOnce (c : Client) (wake : Option (Task.Join Unit × (Task.Item 
   -- A read that is between taking its demand and registering would race the native close: wait for that setup
   -- to settle (registered, or failed and retired) before submitting the close.
   let _ ← mapErrorToIO (awaitReadSetup c)
-  let closed ← capture (Runtime.Io.closeWait c.conn)
+  let closed ← capture (submitClose c)
   match closed with
   | .error _ =>
       let took ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.Io.abortRead c.conn))
@@ -666,7 +971,7 @@ private def closeOnce (c : Client) (wake : Option (Task.Join Unit × (Task.Item 
         (c.state.atomically do
           let s : State ← get
           set { s with abortedRead := s.abortedRead || took }))
-  | .ok () => pure ()
+  | .ok _ => pure ()
   let reader ← Task.EAsync.ofAsync (Task.Async.ofIO (c.reader.get))
   match reader with
   | some h =>
@@ -674,40 +979,57 @@ private def closeOnce (c : Client) (wake : Option (Task.Join Unit × (Task.Item 
       pure ()
   | none => pure ()
   match closed with
-  | .ok () =>
-      -- The attempt is complete only once the reader retired, so a joiner has waited for all of it.
+  | .ok true =>
+      -- This attempt made the submission and awaited its acknowledgement; the attempt is complete only once
+      -- the reader retired, so a joiner has waited for all of it.
       Task.EAsync.ofAsync (Task.Async.ofIO
         (c.state.atomically do
           let s : State ← get
           set { s with nativeClosed := true }))
+  | .ok false =>
+      -- The direct root's cleanup made the submission. It makes no acknowledgement claim, and this attempt
+      -- must not claim one for it.
+      pure ()
   | .error e => throw e
 
 /-- Close the connection. Callers racing one close share a single attempt and its result; after the native close
 is acknowledged later calls are no-ops, and after a failed attempt a later call retries and reports the failure
-rather than returning success for a socket still open. -/
+rather than returning success for a socket still open. A direct root's cancellation cleanup may take the native
+submission over while an attempt is still waiting for the reader's setup; that attempt then reports the
+cleanup's submission outcome instead of submitting a second close, and later calls are no-ops because the
+submission is recorded even though its acknowledgement is not awaited on the cleanup path. This takeover occurs only while the client is staged by a direct-root `connectHostRoot` before handoff; a client already delivered to an ordinary or nested caller remains that caller's close responsibility. -/
 def close (c : Client) : Task.EAsync IO.Error Unit := do
   let cell ← Task.EAsync.ofAsync
     (Task.Async.ofIO (Task.Join.new : IO (Task.Join (Except IO.Error Unit))))
   let token ← Task.EAsync.ofAsync (Task.Async.ofIO Task.Cancel.new)
   let (role, wake) ← closeRole c cell
-  match role with
-  | .done => pure ()
-  | .follower =>
-      let r ← Task.EAsync.ofAsync
-        (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, token⟩))
-      match r with
-      | .ok ()   => pure ()
-      | .error e => throw e
-  | .leader =>
-      let result ← captureClose (closeOnce c wake)
-      let ws ← Task.EAsync.ofAsync (Task.Async.ofIO
-        (c.state.atomically do
-          let s : State ← get
-          set { s with closeInFlight := false, closeWaiters := [] }
-          return s.closeWaiters))
-      for (cell, push) in ws do
-        Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolveFirst cell push result))
-      match result with
+  let own : Except IO.Error Unit ← capture (match role with
+    | .done => pure ()
+    | .follower => do
+        let r ← Task.EAsync.ofAsync
+          (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, token⟩))
+        match r with
+        | .ok ()   => pure ()
+        | .error e => throw e
+    | .leader => do
+        let result ← captureClose (closeOnce c wake)
+        let ws ← Task.EAsync.ofAsync (Task.Async.ofIO
+          (c.state.atomically do
+            let s : State ← get
+            set { s with closeInFlight := false, closeWaiters := [] }
+            return s.closeWaiters))
+        for (cell, push) in ws do
+          Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolveFirst cell push result))
+        match result with
+        | .ok ()   => pure ()
+        | .error e => throw e)
+  -- A staggered winner owns the Retire group, and every close call — including one whose own native close is
+  -- already done — awaits the admitted attempts and retries the loser closes that failed.
+  let cleanup : Except IO.Error Unit ← capture (retireBarrier c)
+  match own with
+  | .error e => throw e
+  | .ok () =>
+      match cleanup with
       | .ok ()   => pure ()
       | .error e => throw e
 
@@ -719,6 +1041,1108 @@ def closeJoins (c : Client) : IO Nat :=
 /-- **How many close attempts began.** Diagnostic for the retry scenario, not carrier surface. -/
 def closeAttemptCount (c : Client) : IO Nat :=
   c.state.atomically do return (← get).closeAttempts
+
+/-! ## The direct root's staged client
+
+A connect entered through the public `Tcp.connectHostRoot` does not hand its client over when the body finishes:
+the root cell has not settled yet, and the result-ready continuation may still park. The client is staged instead,
+and the root token's settlement decides what happens. A completion takes the staged client and leaves it usable; a
+cancellation disposes of it before its value is visible. Staging applies with or without a trace sink; only the
+events a settlement reports are conditional. Plain `connectHost` never stages, even when a composition that calls
+it runs as a direct root.
+
+A staggered attempt publishes here from its own body at the moment it claims the first-success election. An
+attempt runs on its own token rather than the root's, so it still reaches that publication after the root's
+cancellation has skipped every continuation of the root's body: a winner whose coordinator is gone is closed by
+the attempt instead of being left in a handoff no continuation will read. -/
+
+/-- A produced client waiting for the direct root's settlement. -/
+private structure RootStagedClient where
+  client : Client
+  addr   : Std.Net.SocketAddress
+  wonAt  : Nat
+
+/-- The direct root's stage: the client it would hand over, and whether a winning cancellation already claimed
+the handoff. The two writers publish or take under this state's lock, so a client produced after the cancellation
+is closed by its producer rather than leaking. -/
+private structure RootStageState where
+  staged : Option RootStagedClient := none
+  cancelled : Bool := false
+
+private structure RootStage where
+  state : Std.Mutex RootStageState
+
+private def RootStage.new : IO RootStage := return ⟨← Std.Mutex.new ({} : RootStageState)⟩
+
+/-- Publish a produced client for a root whose settlement has not cancelled it. `false` means the cancellation
+already took the handoff, so the producer must close the client it holds instead of returning it. -/
+private def RootStage.publish (g : RootStage) (c : Client) (addr : Std.Net.SocketAddress) (wonAt : Nat) :
+    IO Bool :=
+  g.state.atomically do
+    let s ← get
+    if s.cancelled then return false
+    set { s with staged := some { client := c, addr := addr, wonAt := wonAt } }
+    return true
+
+/-- Take the staged client for the completion's success callback. The client is not closed: the root is handing
+it to the caller. -/
+private def RootStage.takeWon (g : RootStage) : IO (Option RootStagedClient) :=
+  g.state.atomically do
+    let s ← get
+    set { s with staged := none }
+    return s.staged
+
+/-- Mark the root cancelled and take any staged client for IO cleanup. A later publication is refused. -/
+private def RootStage.takeCancelled (g : RootStage) : IO (Option RootStagedClient) :=
+  g.state.atomically do
+    let s ← get
+    set { s with staged := none, cancelled := true }
+    return s.staged
+
+/-- **Ensure the client's one native close has been submitted.** The direct root's cleanup calls this after it
+cuts admission. It takes `Client.closeGate`, the gate the ordinary close holds across its own submission step,
+so the two submissions cannot interleave. From `idle` or `intent` it takes the submission — an ordinary close
+waiting at `awaitReadSetup` is exactly the `intent` case — calls the synchronous `Runtime.Io.close`, and records
+`submitted` or `refused` before releasing the gate. From `submitted` it does nothing. From `refused` it reports
+the retained failure instead of submitting a second close. The outcome, and therefore a refusal's propagation,
+exists before the gate is released and before the cancellation value is visible. -/
+private def ensureCloseSubmitted (c : Client) : IO Unit := do
+  Std.BaseMutex.lock c.closeGate
+  let (own, known) ← c.state.atomically do
+    let s : State ← get
+    match s.closeSubmission with
+    | .idle | .intent =>
+        set { s with closeSubmission := .starting }
+        return (true, (none : Option IO.Error))
+    | .submitted => return (false, none)
+    | .refused e => return (false, some e)
+    | .starting =>
+        -- Unreachable: only the holder of the gate writes `starting`, and this call holds it.
+        return (false, none)
+  if !own then
+    Std.BaseMutex.unlock c.closeGate
+    match known with
+    | some e => throw e
+    | none => pure ()
+  else
+    let failure ←
+      try
+        Runtime.Io.close c.conn
+        pure (none : Option IO.Error)
+      catch e => pure (some e)
+    c.state.atomically do
+      let s : State ← get
+      let s := match failure with
+        | some e => { s with closeSubmission := .refused e }
+        | none   => { s with closeSubmission := .submitted }
+      set s
+    Std.BaseMutex.unlock c.closeGate
+    match failure with
+    | some e => throw e
+    | none => pure ()
+
+/-- **Cut admission and ensure the native close has been submitted, without waiting.** The direct root's
+cancellation cleanup. Before it returns — and therefore before the cancellation value is visible — admission is
+cut, the slot is closed, and one native close submission has either been accepted or its refusal has been
+thrown. A close already waiting at `awaitReadSetup` is taken over exactly once by `ensureCloseSubmitted`; a
+close that already submitted is never submitted again, and a retained refusal is propagated rather than
+resubmitted. It makes no claim about the native close acknowledgement, the reader's retirement, or the Retire
+barrier; those continue asynchronously. -/
+private def closePending (c : Client) : IO Unit := do
+  let wake ← c.state.atomically do
+    let s ← get
+    if s.closed then return none
+    let wake := s.waiter
+    set { s with closed := true, reading := false, writing := false, readerStop := true, waiter := none }
+    return wake
+  match wake with
+  | some (cell, push) => Task.Join.resolveFirst cell push ()
+  | none => pure ()
+  -- The slot close stays ahead of the native submission, as it does on the ordinary path. An ordinary close
+  -- that already reached the submission closed the slot itself, so this is idempotent for that case.
+  let slotFailure ←
+    try
+      ReadSlot.close c.slot
+      pure (none : Option IO.Error)
+    catch e => pure (some e)
+  let closeFailure ←
+    try
+      ensureCloseSubmitted c
+      pure (none : Option IO.Error)
+    catch e => pure (some e)
+  let failure := match slotFailure with
+    | some e => some e
+    | none   => closeFailure
+  if let some e := failure then throw e
+
+/-- Close a just-produced client on the transport channel and report the refusal to the step that made it. A step
+whose caller is gone but whose own handle must still settle uses this rather than `closeLoser`, which never
+resumes: the attempt's completion is what lets the Retire group see it. -/
+private def closePendingNet (c : Client) : Task.EAsync LeanIn.Net.Error Unit := do
+  let failure ← liftIO
+    (try
+      closePending c
+      pure (none : Option IO.Error)
+    catch e => pure (some e))
+  match failure with
+  | some e => throw (.io (toString e))
+  | none   => pure ()
+
+/-- Map one attempt's outcome onto the coordinator's event channel. -/
+private def attemptEvent (index : Nat) (a : Task.EAsync LeanIn.Net.Error Unit) :
+    Task.Async StaggerEvent :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.done index (match r with
+    | .ok ()    => none
+    | .error e  => some e)) ctx') ctx⟩
+
+/-- One staggered attempt: wait until its handle is admitted, connect within the budget left at its start, then
+take part in the first-success election. A direct root's first success publishes its client to the root stage
+from its own body, so the publication does not depend on a continuation of the root's body running: a winner that
+arrives after the root was cancelled is closed by this attempt rather than left in a handoff no continuation will
+read. A first success on the ordinary route moves its client to the winner. Any later success closes its own
+client and retains it there when that close fails. -/
+private def staggeredAttempt (group : RetireGroup)
+    (winnerCell : Task.Join (Client × Std.Net.SocketAddress))
+    (root? : Option RootStage)
+    (gate : Task.Task StartGate) (addr : Std.Net.SocketAddress) (ms : UInt32) :
+    Task.EAsync LeanIn.Net.Error Unit := do
+  match ← Task.EAsync.ofAsync (Task.Async.await gate) with
+  | .abort => pure ()
+  | .go =>
+      match ← captureError (connectOne addr ms) with
+      | .error e => throw e
+      | .ok c =>
+          if ← liftIO (retireClaimWinner group) then
+            liftIO (c.retire.set (some (retireGroupBarrier group)))
+            match root? with
+            | some stage =>
+                let wonAt ← liftIO IO.monoNanosNow
+                if ← liftIO (stage.publish c addr wonAt) then
+                  let push ← Task.EAsync.ofAsync Task.Async.push
+                  liftIO (Task.Join.resolveFirst winnerCell push (c, addr))
+                  pure ()
+                else
+                  -- The root's settlement took the handoff first. This attempt runs on its own token, while the
+                  -- root's body has stopped running, so the disposal is synchronous here and the attempt still
+                  -- settles: a close refusal is its own outcome, reported through `attemptEvent`.
+                  closePendingNet c
+            | none =>
+                let push ← Task.EAsync.ofAsync Task.Async.push
+                liftIO (Task.Join.resolveFirst winnerCell push (c, addr))
+                pure ()
+          else
+            match ← captureError (mapIO (close c)) with
+            | .ok () => pure ()
+            | .error _ =>
+                liftIO (retireKeepFailed group (close c))
+
+/-- Spawn one attempt behind an admission gate and admit its handle atomically with the Retire group's seal.
+The gate is resolved only after admission, so a refused start never submits a native connect. -/
+private def startStaggeredAttempt (group : RetireGroup)
+    (winnerCell : Task.Join (Client × Std.Net.SocketAddress))
+    (root? : Option RootStage)
+    (index : Nat) (addr : Std.Net.SocketAddress) (ms : UInt32) :
+    Task.EAsync LeanIn.Net.Error (Option (Task.Task StaggerEvent)) := do
+  let gateCell ← liftIO (Task.Join.new : IO (Task.Join StartGate))
+  let gateToken ← liftIO Task.Cancel.new
+  let gate : Task.Task StartGate := ⟨gateCell, gateToken⟩
+  let handle ← Task.EAsync.ofAsync
+    (Task.Async.spawn (attemptEvent index (staggeredAttempt group winnerCell root? gate addr ms)))
+  let admitted ← liftIO (retireAdmit group handle)
+  let push ← Task.EAsync.ofAsync Task.Async.push
+  liftIO (Task.Join.resolveFirst gateCell push
+    (if admitted then StartGate.go else StartGate.abort))
+  if admitted then return some handle else return none
+
+/-- The native connect timeout left before the total deadline, floored to at least one millisecond as the
+existing sequential path does. -/
+private def remainingConnectMs (start total : Nat) : IO (Option UInt32) := do
+  let now ← IO.monoNanosNow
+  let spent := now - start
+  if spent >= total then return none
+  let remaining := total - spent
+  return some ((((remaining / 1000000).max 1).min 0xFFFFFFFF).toUInt32)
+
+/-- The total budget left, rounded up so the coordinator's own deadline does not fire before the budget the
+attempts were given. -/
+private def remainingCeilMs (start total : Nat) : IO (Option Nat) := do
+  let now ← IO.monoNanosNow
+  let spent := now - start
+  if spent >= total then return none
+  let remaining := total - spent
+  return some ((remaining + 999999) / 1000000)
+
+/-- Start the next resolver-order address and arm the timer for the one after it. `none` means the total budget
+had already expired, so the coordinator finishes without starting anything else. -/
+private def startAttemptNow (group : RetireGroup)
+    (winnerCell : Task.Join (Client × Std.Net.SocketAddress))
+    (root? : Option RootStage)
+    (clock : Runtime.Clock) (shared : Task.Item → BaseIO Unit)
+    (addrs : Array Std.Net.SocketAddress) (start total delayMs : Nat) (st : StaggerRun) :
+    Task.EAsync LeanIn.Net.Error (Option StaggerRun) := do
+  match ← liftIO (remainingConnectMs start total) with
+  | none => return none
+  | some ms =>
+      let index := st.nextIdx
+      match addrs[index]? with
+      | none => return none
+      | some addr =>
+        match ← startStaggeredAttempt group winnerCell root? index addr ms with
+        | none => return none
+        | some handle =>
+          let next := index + 1
+          let timer? ←
+            if next < addrs.size then
+              let t ← liftIO (armStaggerTimer clock shared delayMs StaggerEvent.startNext)
+              pure (some t)
+            else
+              pure (none : Option (Task.Task StaggerEvent))
+          return some { nextIdx := next, active := st.active ++ [(index, handle)], timer? := timer? }
+
+/-- Finish a staggered connect that collected no winner: seal admission first, then await every admitted attempt,
+then drain and propagate the retained loser closes. If an attempt claimed the election before the seal, hand
+its client off instead so a pre-deadline success is not lost. -/
+private def finishStagger (group : RetireGroup)
+    (winnerTask : Task.Task (Client × Std.Net.SocketAddress))
+    (terminal : LeanIn.Net.Error) :
+    Task.EAsync LeanIn.Net.Error (Client × Std.Net.SocketAddress) := do
+  let (won, hs) ← liftIO (retireSealAndHandles group)
+  if won then
+    Task.EAsync.ofAsync (Task.Async.await winnerTask)
+  else
+    for h in hs do
+      let _ ← Task.EAsync.ofAsync (Task.Async.await h)
+      pure ()
+    match ← captureError (mapIO (drainRetire group)) with
+    | .ok ()   => throw terminal
+    | .error e => throw e
+
+/-- The last failure in resolver order, which is the failure the sequential path reports when every address
+fails. -/
+private def lastStaggerError (errors : Array (Option LeanIn.Net.Error)) :
+    Option LeanIn.Net.Error :=
+  errors.toList.foldl (fun acc e => match e with
+    | some x => some x
+    | none   => acc) none
+
+/-- Run the staggered attempts: start the next address when its delay is due or when the previous attempt
+fails, elect the first success, and let every later success clean itself up. The winner is returned without
+joining the other attempts; admission is sealed first so nothing can start after the handoff. -/
+private partial def staggeredLoop
+    (group : RetireGroup) (winnerCell : Task.Join (Client × Std.Net.SocketAddress))
+    (root? : Option RootStage)
+    (winnerTask : Task.Task (Client × Std.Net.SocketAddress))
+    (clock : Runtime.Clock) (shared : Task.Item → BaseIO Unit)
+    (addrs : Array Std.Net.SocketAddress) (host : String) (start total delayMs : Nat)
+    (deadlineTask : Task.Task StaggerEvent)
+    (errors : Array (Option LeanIn.Net.Error)) (st : StaggerRun) :
+    Task.EAsync LeanIn.Net.Error (Client × Std.Net.SocketAddress) := do
+  let events : List (Task.Task StaggerEvent) :=
+    match st.active with
+    | [] => deadlineTask :: st.timer?.toList
+    | (_, h) :: rest =>
+        h :: (rest.map (fun p => p.2) ++ st.timer?.toList ++ [deadlineTask])
+  let (_, ev) ← Task.EAsync.ofAsync
+    (match events with
+     | [] => Task.select deadlineTask []
+     | h :: hs => Task.select h hs)
+  if ← liftIO (retireWon group) then
+    -- Seal admission before the client is handed off; no attempt can join after this point.
+    let _ ← liftIO (retireSeal group)
+    liftIO (inertStaggerTask deadlineTask)
+    match st.timer? with
+    | some t => liftIO (inertStaggerTask t)
+    | none   => pure ()
+    Task.EAsync.ofAsync (Task.Async.await winnerTask)
+  else
+    match ev with
+    | .startNext =>
+        let st' := { st with timer? := none }
+        if st'.nextIdx >= addrs.size then
+          staggeredLoop group winnerCell root? winnerTask clock shared addrs host start total delayMs
+            deadlineTask errors st'
+        else
+          match ← startAttemptNow group winnerCell root? clock shared addrs start total delayMs st' with
+          | none =>
+              liftIO (inertStaggerTask deadlineTask)
+              finishStagger group winnerTask .deadline
+          | some run =>
+              staggeredLoop group winnerCell root? winnerTask clock shared addrs host start total delayMs
+                deadlineTask errors run
+    | .done index err =>
+        let active := st.active.filter (fun p => p.1 != index)
+        let errors := match err with
+          | some e => errors.set! index (some e)
+          | none   => errors
+        match err with
+        | some .deadline =>
+            liftIO (inertStaggerTask deadlineTask)
+            match st.timer? with
+            | some t => liftIO (inertStaggerTask t)
+            | none   => pure ()
+            finishStagger group winnerTask .deadline
+        | _ =>
+            if st.nextIdx < addrs.size then
+              -- A failed attempt starts the next address at once rather than holding the stagger.
+              match st.timer? with
+              | some t => liftIO (inertStaggerTask t)
+              | none   => pure ()
+              match ← startAttemptNow group winnerCell root? clock shared addrs start total delayMs
+                  { nextIdx := st.nextIdx, active := active, timer? := none } with
+              | none =>
+                  liftIO (inertStaggerTask deadlineTask)
+                  finishStagger group winnerTask .deadline
+              | some run =>
+                  staggeredLoop group winnerCell root? winnerTask clock shared addrs host start total delayMs
+                    deadlineTask errors run
+            else if active.isEmpty then
+              liftIO (inertStaggerTask deadlineTask)
+              finishStagger group winnerTask
+                ((lastStaggerError errors).getD (.connect s!"no address of {host} connected"))
+            else
+              staggeredLoop group winnerCell root? winnerTask clock shared addrs host start total delayMs
+                deadlineTask errors { st with active := active }
+    | .expired =>
+        liftIO (inertStaggerTask deadlineTask)
+        match st.timer? with
+        | some t => liftIO (inertStaggerTask t)
+        | none   => pure ()
+        finishStagger group winnerTask .deadline
+
+/-- The staggered branch of `connectHost`. One absolute budget is measured from before resolution; the first
+address starts at once and later addresses are staggered. On a direct root the winning attempt has already
+published its client to `root?` when this returns it, so the caller delivers or disposes of that same client
+instead of publishing a second time. -/
+private def staggeredConnect (host : String) (addrs : Array Std.Net.SocketAddress)
+    (start total : Nat) (delay : Std.Time.Millisecond.Offset) (clock : Runtime.Clock)
+    (root? : Option RootStage) :
+    Task.EAsync LeanIn.Net.Error (Client × Std.Net.SocketAddress) := do
+  let delayMs := if delay.toInt <= 0 then 0 else delay.toInt.toNat
+  let shared ← Task.EAsync.ofAsync Task.Async.resumeShared
+  match ← liftIO (remainingCeilMs start total) with
+  | none => throw .deadline
+  | some deadlineMs =>
+      let deadlineTask ← liftIO (armStaggerTimer clock shared deadlineMs StaggerEvent.expired)
+      let winnerCell ← liftIO
+        (Task.Join.new : IO (Task.Join (Client × Std.Net.SocketAddress)))
+      let winnerToken ← liftIO Task.Cancel.new
+      let winnerTask : Task.Task (Client × Std.Net.SocketAddress) := ⟨winnerCell, winnerToken⟩
+      let group ← liftIO RetireGroup.new
+      let errors : Array (Option LeanIn.Net.Error) :=
+        addrs.map (fun _ => (none : Option LeanIn.Net.Error))
+      let st0 : StaggerRun := { nextIdx := 0, active := [], timer? := none }
+      match ← startAttemptNow group winnerCell root? clock shared addrs start total delayMs st0 with
+      | none =>
+          liftIO (inertStaggerTask deadlineTask)
+          throw .deadline
+      | some st =>
+          staggeredLoop group winnerCell root? winnerTask clock shared addrs host start total delayMs
+            deadlineTask errors st
+
+/-! ## Connect-path telemetry
+
+`connectHost` reports what it observed only when its resolver carries a trace sink. Nothing here runs as a
+continuous tracer: each event is emitted from the step that observed it, and with no sink no trace state is
+allocated and the path is unchanged.
+
+The in-flight reading belongs to the **traced resolver**, not to the process: `Resolver.withTrace` installs a
+gauge with the sink, a lookup through that resolver increments it just before its child is spawned, and the child's
+terminal step or the connect that withdraws it decrements it exactly once. Another resolver instance's lookups are
+not counted, and a resolver without a sink has no gauge and pays no count update. The runtime's native gauge
+(`Runtime.Io.resolveStats`) remains the separate process-wide reading D1 defines. A submitted `uv_getaddrinfo` is
+not promised to abort: an already-started lookup may complete after its cancellation is requested, and the
+gauge's zero reading is asserted for the queued-before-submission case, not while submitted work is outstanding.
+
+With a sink, an observer is registered on this computation's own token before the resolution and budget children
+are published. Publication of both handles and the cancellation's claim happen inside `TraceRun`'s one lock, so
+the observer either sees every published child — and withdraws both before reporting `resolveCancelled …
+.caller` and `connectCancelled` — or the publication is refused and no child is spawned. The resolution child
+claims its own terminal outcome under that lock as it completes, so a cancellation that arrives before the
+connect body resumes reports the completion that exists rather than a withdrawal, and the body and the observer
+never both report the same resolution. A terminal event that has no resolved record (empty answer, failure,
+deadline or caller cancellation) carries the resolver's actual source, not a label inferred from records. With no
+sink there is no trace cancellation observer and no trace state; a direct root still registers its settlement
+callbacks for staging and disposal. A native connect attempt that has started is still not cancelled: a direct
+root's staggered winner publishes to the root stage from the attempt itself, which closes its client when the
+stage was already cancelled, while the same winner on an ordinary or nested route has no coordinator left to
+receive its `Client`. -/
+
+/-- The value a resolution child produces under the connect path: the resolver's addresses and the actual source
+of the path that produced them, on both the success and failure channels. -/
+private abbrev TracedResult :=
+  Except (Runtime.Io.ResolveFailure × ResolvedSource) (Array Resolved × ResolvedSource)
+
+/-- A handle to one resolution child. -/
+private abbrev ResolutionTask := Task.Task TracedResult
+
+/-- The per-call trace state: the resolution and timer children an observer may have to withdraw, the outcome the
+resolution child observed, whether the resolution's terminal event and the connect have already been claimed,
+and whether this lookup has been retired from its resolver's gauge. Publication and cancellation are serialized by
+this state's lock: a child is spawned and stored inside one critical section, and a cancellation claims `finished`
+inside the same section, so an observer either sees every published child or the publication never happens. The
+resolution child claims `outcome?` under the same lock before it delivers, so exactly one of the body, the
+observer and the child decides what the resolution's terminal event is. -/
+private structure TraceRun where
+  startNanos : Nat
+  /-- The resolver child, once spawned and published. -/
+  resolution : Option ResolutionTask := none
+  /-- The budget timer child, once spawned and published. -/
+  limit : Option ResolutionTask := none
+  /-- The resolution child's own outcome, recorded before it delivered it. -/
+  outcome? : Option TracedResult := none
+  /-- The resolution's terminal event has been claimed for emission: the connect body, or a cancellation that
+  found no claim, emits it, and never both. -/
+  emitted : Bool := false
+  /-- The connect's terminal observation has been claimed. -/
+  finished : Bool := false
+  /-- A direct root's cancellation has claimed the handoff: no later child publication is allowed, no result
+  completion after this claim is recorded, and both terminal events are left to the root's settlement
+  callback. -/
+  cancelling : Bool := false
+  /-- The gauge reading recorded when this lookup was retired, so a terminal event the cancellation emits at
+  settlement time reports the reading it was retired with. -/
+  inflight : Nat := 0
+  /-- The lookup has been retired from its resolver's gauge. -/
+  retired : Bool := false
+  /-- The actual source the resolution reported before it delivered its outcome, when it got that far. -/
+  source? : Option ResolvedSource := none
+  /-- The monotonic instant at which the resolution child recorded its outcome. A terminal event that reports an
+  already-completed resolution uses this instant, not the later one at which the cancellation or the connect
+  observed it; only a resolution that has not finished is reported with a cancellation- or deadline-time end. -/
+  resolutionEndNanos? : Option Nat := none
+
+/-- Retire this connect's lookup from its traced resolver's gauge exactly once, and return the gauge's reading.
+The resolution child, the connect body and a cancellation observer can all reach a retirement path; the per-call
+`retired` claim makes every later one a read rather than a second decrement. Without a gauge this is the no-sink
+path and does nothing. -/
+private def traceRetireInFlight (gauge? : Option TraceGauge) (run? : Option (Std.Mutex TraceRun)) : IO Nat :=
+  match gauge?, run? with
+  | some gauge, some run =>
+      run.atomically do
+        let s ← get
+        if s.retired then
+          liftM (TraceGauge.current gauge)
+        else do
+          let n ← liftM (TraceGauge.lookupFinished gauge)
+          set { s with retired := true, inflight := n }
+          return n
+  | _, _ => return 0
+
+/-- The traced resolution child claims its own terminal outcome under the run's lock before it delivers it: it
+records the result, its actual source and the instant it completed, so a cancellation arriving before the connect
+body resumes reports the completion that exists rather than a withdrawal. A cancellation that already claimed the
+terminal, or a direct root's cancellation claim, keeps it: a result that completes after that claim is not
+recorded, so the root reports the cancellation rather than a completion it outran. The lookup is retired from its
+resolver's gauge exactly once before delivery. -/
+private def countedTracedResolution (gauge : TraceGauge) (run : Std.Mutex TraceRun)
+    (a : Task.Async TracedResult) : Task.Async TracedResult :=
+  ⟨fun k ctx => a.step (fun r ctx' => do
+    let endNanos ← IO.monoNanosNow
+    let source := match r with
+      | .ok (_, source) => source
+      | .error (_, source) => source
+    run.atomically do
+      modify fun s =>
+        if s.emitted || s.finished || s.cancelling then s
+        else { s with outcome? := some r, source? := some source, resolutionEndNanos? := some endNanos }
+    let _ ← traceRetireInFlight (some gauge) (some run)
+    k r ctx') ctx⟩
+
+/-- The source to report for a terminal event that has no resolved record: the recorded completion source when
+the lookup finished before the event, and the resolver's declared source when it did not. -/
+private def traceEventSource (resolver : Resolver) (run? : Option (Std.Mutex TraceRun)) :
+    IO ResolvedSource :=
+  match run? with
+  | none => return resolver.source
+  | some run =>
+      run.atomically do return ((← get).source?).getD resolver.source
+
+private def emitTrace (resolver : Resolver) (event : TraceEvent) : IO Unit :=
+  match resolver.trace? with
+  | some sink => sink event
+  | none      => pure ()
+
+/-- What the connect body got when it claimed the resolution's terminal observation. -/
+private structure ResolveTerminalClaim where
+  /-- The body emits the resolution's terminal event. -/
+  emit : Bool
+  /-- The outcome the resolution child recorded before the race was decided, when it got that far. -/
+  completed? : Option TracedResult := none
+  /-- The instant the resolution child recorded that outcome, when it recorded one. -/
+  resolutionEndNanos? : Option Nat := none
+
+/-- Claim the resolution's terminal observation for the connect body. A cancellation, or the child, that already
+claimed it makes this non-emitting; so does a direct root's cancellation claim, whose settlement callback owns
+the events from that point on. Without a sink there is nothing to claim and the body's ordinary observation is
+emitted. -/
+private def traceResolveEnded (run? : Option (Std.Mutex TraceRun)) : IO ResolveTerminalClaim :=
+  match run? with
+  | none => return { emit := true }
+  | some run =>
+      run.atomically do
+        let s ← get
+        if s.finished || s.emitted || s.cancelling then return { emit := false }
+        set { s with emitted := true }
+        return { emit := true, completed? := s.outcome?,
+                 resolutionEndNanos? := s.resolutionEndNanos? }
+
+/-- Emit the resolution's terminal event for an outcome the resolution child recorded. -/
+private def emitResolveTerminal (resolver : Resolver) (host : String) (port : Nat)
+    (startNanos endNanos inflight : Nat) (result : TracedResult) : IO Unit :=
+  match result with
+  | .ok (resolved, source) =>
+      emitTrace resolver
+        (.resolveDone host port startNanos endNanos inflight source resolved.size)
+  | .error ((.failed m), source) =>
+      emitTrace resolver
+        (.resolveFailed host port startNanos endNanos inflight (.failed m) source)
+  | .error ((.local m), source) =>
+      emitTrace resolver
+        (.resolveFailed host port startNanos endNanos inflight (.local m) source)
+
+/-- Claim the connect's terminal observation. `false` means a cancellation already claimed it, or a direct
+root's cancellation claimed the handoff and left the event to its settlement callback; without a sink there is
+nothing to claim. -/
+private def traceConnectEnded (run? : Option (Std.Mutex TraceRun)) : IO Bool :=
+  match run? with
+  | none => return true
+  | some run =>
+      run.atomically do
+        let s ← get
+        if s.finished || s.cancelling then return false
+        set { s with finished := true }
+        return true
+
+/-- What an explicit cancellation must report, decided under the run's lock against the resolution child's and
+the body's claims. -/
+private structure CancellationClaim where
+  /-- The run's state at the claim: the children to withdraw and the source already recorded. -/
+  state : TraceRun
+  /-- No one claimed the resolution's terminal event yet, so this cancellation emits it. -/
+  mustEmit : Bool
+  /-- The outcome the resolution child recorded before the cancellation, when it got that far. -/
+  completed? : Option TracedResult
+
+/-- Claim both observations for an explicit cancellation. `none` means the connect already reported its end; the
+outcome it reports is the one recorded before this claim. -/
+private def traceCancellation (run : Std.Mutex TraceRun) : IO (Option CancellationClaim) :=
+  run.atomically do
+    let s ← get
+    if s.finished then return none
+    set { s with emitted := true, finished := true }
+    return some { state := s, mustEmit := !s.emitted, completed? := s.outcome? }
+
+/-- Spawn one child and return its handle. `Async.spawn` always calls its continuation synchronously, so the
+reference is filled before this returns; an empty reference would be an invariant violation, not a fallback. -/
+private def spawnChild {α : Type} (step : Task.Async (Task.Task α)) (ctx : Task.Ctx) :
+    IO (Task.Task α) := do
+  let cell ← IO.mkRef (none : Option (Task.Task α))
+  step.step (fun t _ => cell.set (some t)) ctx
+  match ← cell.get with
+  | some t => return t
+  | none   => throw (IO.userError "Tcp.connectHost: a spawned child produced no handle")
+
+/-- **A child whose handle is settled first-wins.** The traced resolution and budget children are cancelled with
+`Runtime.cancel`, which settles their cells with `Join.resolveFirst`, while the child's own callback settles its
+cell as it completes. `Async.spawn` completes through `Join.resolve`, which is loud on a second write; it is right
+for an ordinary computation whose one writer owns the handle, and wrong here: `Item.fireWith` checks the token
+only before it runs a step, so a callback already executing can outlive its token being set and then find a cell
+the cancellation has already settled. This is the same spawn shape — fresh cell and token, the parent's ambient
+context, the first step enqueued on the parent's own route with the rebind at the firing index — with
+`Join.resolveFirst` at the completion, so whichever writer arrives first is the handle's value and the other is
+ignored rather than a defect. The no-sink path keeps `Async.spawn`. -/
+private def spawnChildFirst {α : Type} (a : Task.Async α) : Task.Async (Task.Task α) := ⟨fun k ctx => do
+  let cell ← Task.Join.new
+  let cancel ← Task.Cancel.new
+  ctx.resume (Task.Item.ofIndexed (some cancel) (fun i =>
+    a.step (fun v ctx' => Task.Join.resolveFirst cell ctx'.resume v)
+           { ctx.rebind i with cancel := cancel }))
+  k ⟨cell, cancel⟩ ctx⟩
+
+/-- **Publish the resolution and budget children atomically against cancellation.** The lock is held across both
+spawns and their stores, so a cancellation either runs before publication and leaves `finished` set (the body
+then spawns nothing), or runs after it and sees both handles to withdraw. This is the linearization that the
+previous separate spawn/store sequence lacked. -/
+private def publishChildren (run : Std.Mutex TraceRun) (ctx : Task.Ctx)
+    (resolutionStep limitStep : Task.Async ResolutionTask) :
+    IO (Option ResolutionTask × Option ResolutionTask) :=
+  run.atomically do
+    let s ← get
+    if s.finished || s.cancelling then return (none, none)
+    let resolution ← liftM (spawnChild resolutionStep ctx)
+    let limit ← liftM (spawnChild limitStep ctx)
+    set { s with resolution := some resolution, limit := some limit }
+    return (some resolution, some limit)
+
+/-- The observer installed when a trace sink is present. It claims the cancellation against publication, so every
+published child is in `state`, then withdraws both children even if the first withdrawal refuses, retires the
+lookup from the gauge, and reports the terminal events. A resolution that already completed reports its own
+outcome, not a withdrawal. The first withdrawal failure is rethrown after the events, so a native refusal cannot
+suppress the gauge retirement or the events; the cancellation still does not claim that a submitted lookup aborted.
+-/
+private def traceCancelled (resolver : Resolver) (run : Std.Mutex TraceRun) (gauge : TraceGauge)
+    (host : String) (port : Nat) (hooks : Runtime.Hooks) (push : Task.Item → BaseIO Unit)
+    (cancelValue : TracedResult) : IO Unit := do
+  match ← traceCancellation run with
+  | none => pure ()
+  | some claim =>
+      let state := claim.state
+      let failures ← IO.mkRef (none : Option IO.Error)
+      let withdraw (child? : Option ResolutionTask) : IO Unit := do
+        match child? with
+        | some child =>
+            try
+              Runtime.cancel hooks child push cancelValue
+            catch e => do
+              if (← failures.get).isNone then failures.set (some e) else pure ()
+        | none => pure ()
+      withdraw state.resolution
+      withdraw state.limit
+      let endNanos ← IO.monoNanosNow
+      let resolutionEnd := (state.resolutionEndNanos?).getD endNanos
+      let inflight ← traceRetireInFlight (some gauge) (some run)
+      let source := (state.source?).getD resolver.source
+      if claim.mustEmit then
+        match claim.completed? with
+        | some result =>
+            emitResolveTerminal resolver host port state.startNanos resolutionEnd inflight result
+        | none =>
+            emitTrace resolver
+              (.resolveCancelled host port state.startNanos endNanos inflight .caller source)
+      emitTrace resolver (.connectCancelled host port endNanos source)
+      -- The task layer cannot reach this computation's registry, so an observer that captures the `Hooks` its
+      -- own runtime paths registered under retires them here, during the cancellation's finalization. A
+      -- `Task.cancel` that drains this observer therefore retires the same registrations `Runtime.cancel` would.
+      hooks.retire
+      match ← failures.get with
+      | some e => throw e
+      | none => pure ()
+
+/-- Run a connect's final step and then remove its cancellation observer on every ordinary outcome. A
+cancellation itself removes the observer before it runs, so the cleanup never races it. -/
+private def traceFinally {ε α : Type} (a : Task.EAsync ε α) (cleanup : IO Unit) :
+    Task.EAsync ε α :=
+  ⟨fun k ctx => a.step (fun r ctx' => do cleanup; k r ctx') ctx⟩
+
+/-- A step that never resumes: the caller's cancellation owns the handle, so the body must not resolve it. -/
+private def abandonConnect {α : Type} : Task.EAsync LeanIn.Net.Error α := ⟨fun _ _ => pure ()⟩
+
+/-! ## The direct root's settlement callbacks
+
+The root stage itself is defined beside the staggered attempts, because a direct root's winning attempt publishes
+there from its own body. A completion takes the staged client and leaves it usable, reporting `.connectWon` when
+the resolver carries a trace sink; a cancellation runs the loser cleanup — admission cut and native close
+submission — before its value is visible, so the staged client refuses writes and a traced root reports
+`.connectCancelled` exactly once. Cleanup applies with or without a sink; only the events are conditional. An
+ordinary `Task.Async.spawn` or a nested `connectHost` call registers no root observer and keeps its existing
+ownership: its client transfers ownership at the handoff, so a later enclosing-task cancellation is the caller's
+exposure rather than a root cleanup. -/
+
+/-- **Dispose a client whose handoff a cancellation took.** The producing step is already past the point where a
+caller could receive the client, so the cleanup is the synchronous admission cut and native-close submission:
+a public `Tcp.send` observes the client-closed refusal and the loop owns the close. It runs in the step's own
+body rather than as a task step, so a set token does not skip it, and the IO refusal is rethrown once the
+cancellation's terminal events have claimed the result. -/
+private def closeLoser {α : Type} (c : Client) : Task.EAsync LeanIn.Net.Error α := do
+  let failure ← liftIO
+    (try
+      closePending c
+      pure (none : Option IO.Error)
+    catch e => pure (some e))
+  match failure with
+  | some e => throw (.io (toString e))
+  | none   => abandonConnect
+
+/-- The direct root's pre-cancellation observer: stop a later child publication, withdraw the resolution and
+budget children, and retire the lookup from its gauge. Its claim under the run's lock is the linearization
+point that freezes the record: a resolution completion recorded before it is reported with its own instant, and
+one that completes after it is refused. It deliberately does not claim or emit the connect's terminal event;
+that is the settlement callback's job, so the event follows the root cell's actual winner. -/
+private def traceWithdrawRoot (run : Std.Mutex TraceRun) (gauge : TraceGauge)
+    (hooks : Runtime.Hooks) (push : Task.Item → BaseIO Unit) (cancelValue : TracedResult) : IO Unit := do
+  let state ← run.atomically do
+    let s ← get
+    set { s with cancelling := true }
+    return s
+  let failures ← IO.mkRef (none : Option IO.Error)
+  let withdraw (child? : Option ResolutionTask) : IO Unit := do
+    match child? with
+    | some child =>
+        try
+          Runtime.cancel hooks child push cancelValue
+        catch e => do
+          if (← failures.get).isNone then failures.set (some e) else pure ()
+    | none => pure ()
+  withdraw state.resolution
+  withdraw state.limit
+  let _ ← traceRetireInFlight (some gauge) (some run)
+  -- The observer's own `Hooks` retire here: a `Task.cancel` drains this observer and has no `Hooks` of its own,
+  -- so finalization is where the traced connect's registrations leave the registry.
+  hooks.retire
+  match ← failures.get with
+  | some e => throw e
+  | none   => pure ()
+
+/-- The direct root's cancellation settlement callback: dispose the staged client and report the cancellation
+terminal events. The pre-observer already withdrew the children, retired the gauge and froze the record; this
+claims both terminal observations under the run's lock, so exactly one `.connectCancelled` is emitted for the
+winning cancellation. A resolution recorded before the freeze is reported with its own completion instant, and a
+resolution with no such record is reported as a withdrawal. -/
+private def rootCancelled (resolver : Resolver) (run? : Option (Std.Mutex TraceRun)) (stage : RootStage)
+    (host : String) (port : Nat) (hooks : Runtime.Hooks) : IO Unit := do
+  let closeFailure ←
+    match ← stage.takeCancelled with
+    | some s =>
+        try
+          closePending s.client
+          pure (none : Option IO.Error)
+        catch e => pure (some e)
+    | none => pure none
+  -- A `Task.cancel` reaches this callback without holding the connect's `Hooks`, so the finalization retires
+  -- them here; a traced root also reports its terminal events. A no-sink root has no trace state and reports
+  -- none, but its pending client is disposed by the same callback.
+  hooks.retire
+  match run? with
+  | none => pure ()
+  | some run =>
+      match ← traceCancellation run with
+      | none => pure ()
+      | some claim =>
+          let endNanos ← IO.monoNanosNow
+          let resolutionEnd := (claim.state.resolutionEndNanos?).getD endNanos
+          let source := (claim.state.source?).getD resolver.source
+          if claim.mustEmit then
+            match claim.completed? with
+            | some result =>
+                emitResolveTerminal resolver host port claim.state.startNanos resolutionEnd
+                  claim.state.inflight result
+            | none =>
+                emitTrace resolver
+                  (.resolveCancelled host port claim.state.startNanos endNanos claim.state.inflight .caller
+                    source)
+          emitTrace resolver (.connectCancelled host port endNanos source)
+  match closeFailure with
+  | some e => throw e
+  | none   => pure ()
+
+/-- The direct root's completion settlement callback: claim the winning connect and emit `.connectWon` for the
+staged client before the root cell is written. A body that already emitted a terminal (a failure) has set
+`finished`, so a completion that carries no client emits nothing. A no-sink root has no trace state: its callback
+only clears the stage, so the client is handed over exactly as an ordinary successful completion would. -/
+private def rootCompleted (resolver : Resolver) (run? : Option (Std.Mutex TraceRun)) (stage : RootStage)
+    (host : String) (port : Nat) (start : Nat) : IO Unit := do
+  match ← stage.takeWon with
+  | none => pure ()
+  | some s =>
+      match run? with
+      | none => pure ()
+      | some run =>
+          if ← traceConnectEnded (some run) then
+            emitTrace resolver (.connectWon host port s.addr start s.wonAt)
+          else
+            pure ()
+
+/-- The connect body shared by both paths. `start` is the connect's monotonic start, `gauge?` this resolver's
+traced in-flight gauge (absent without a sink), `run?` the per-call trace state (absent without a sink),
+`timeoutValue` the budget's own value, and `hooks` the runtime hooks every child registration is attributed to.
+`root?` is present only when the caller entered through `connectHostRoot`: a winning client is staged there
+instead of being handed over, so the root token's settlement decides whether it is delivered or disposed. Whether
+the resolver has a trace sink changes only the events, not the staging. -/
+private def connectHostBody (host : String) (port : UInt16)
+    (timeout : Std.Time.Millisecond.Offset) (resolver : Resolver)
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset)
+    (start : Nat) (hooks : Runtime.Hooks) (gauge? : Option TraceGauge)
+    (run? : Option (Std.Mutex TraceRun)) (timeoutValue : TracedResult)
+    (clock : Runtime.Clock) (resolution limit : ResolutionTask) (root? : Option RootStage) :
+    Task.EAsync LeanIn.Net.Error (Client × Std.Net.SocketAddress) := do
+  let requested := timeoutMs timeout
+  let total := requested.toNat * 1000000
+  let (winner, value) ← Task.EAsync.ofAsync (Runtime.race hooks timeoutValue resolution [limit])
+  let endNanos ← liftIO IO.monoNanosNow
+  let claim ← liftIO (traceResolveEnded run?)
+  -- A resolution that recorded its own outcome reports that instant. Only a resolution the budget or the
+  -- caller cancelled before it finished is reported with the instant this observation noticed it.
+  let resolutionEnd := claim.resolutionEndNanos?.getD endNanos
+  if !claim.emit then
+    -- A caller cancellation claimed the resolution; the observer owns the handle and the terminal events.
+    abandonConnect
+  else if winner != 0 then do
+    -- The budget won the race, so it cancelled the resolution: this is a deadline, not a caller cancellation.
+    -- A resolution that completed before the budget did records its own terminal instead of a withdrawal.
+    let source ← liftIO (traceEventSource resolver run?)
+    let inflight ← liftIO (traceRetireInFlight gauge? run?)
+    match claim.completed? with
+    | some result =>
+        liftIO (emitResolveTerminal resolver host port.toNat start resolutionEnd inflight result)
+    | none =>
+        liftIO (emitTrace resolver
+          (.resolveCancelled host port.toNat start endNanos inflight .deadline source))
+    let finished ← liftIO (traceConnectEnded run?)
+    if finished then do
+      liftIO (emitTrace resolver
+        (.connectFailed host port.toNat endNanos .deadline source))
+      throw .deadline
+    else
+      abandonConnect
+  else match value with
+    | .error ((.failed m), source) => do
+        let inflight ← liftIO (traceRetireInFlight gauge? run?)
+        liftIO (emitTrace resolver
+          (.resolveFailed host port.toNat start resolutionEnd inflight (.failed m) source))
+        let finished ← liftIO (traceConnectEnded run?)
+        if finished then do
+          liftIO (emitTrace resolver (.connectFailed host port.toNat endNanos (.dns m) source))
+          throw (.dns m)
+        else
+          abandonConnect
+    | .error ((.local m), source) => do
+        let inflight ← liftIO (traceRetireInFlight gauge? run?)
+        liftIO (emitTrace resolver
+          (.resolveFailed host port.toNat start resolutionEnd inflight (.local m) source))
+        let finished ← liftIO (traceConnectEnded run?)
+        if finished then do
+          liftIO (emitTrace resolver (.connectFailed host port.toNat endNanos (.io m) source))
+          throw (.io m)
+        else
+          abandonConnect
+    | .ok (resolved, source) => do
+        let inflight ← liftIO (traceRetireInFlight gauge? run?)
+        liftIO (emitTrace resolver
+          (.resolveDone host port.toNat start resolutionEnd inflight source resolved.size))
+        let addrs : Array Std.Net.SocketAddress := resolved.map Resolved.address
+        if addrs.isEmpty then do
+          let message := s!"the resolver returned no addresses for {host}"
+          let finished ← liftIO (traceConnectEnded run?)
+          if finished then do
+            liftIO (emitTrace resolver
+              (.connectFailed host port.toNat endNanos (.dns message) source))
+            throw (.dns message)
+          else
+            abandonConnect
+        else match happyEyeballsDelay with
+        | none =>
+            let mut last : Option LeanIn.Net.Error := none
+            for addr in addrs.toList do
+              let now ← liftIO IO.monoNanosNow
+              let spent := now - start
+              if spent >= total then do
+                let finished ← liftIO (traceConnectEnded run?)
+                if finished then do
+                  liftIO (emitTrace resolver
+                    (.connectFailed host port.toNat now .deadline source))
+                  throw .deadline
+                else
+                  abandonConnect
+              let remaining := total - spent
+              let ms : UInt32 := ((remaining / 1000000).max 1).min 0xFFFFFFFF |>.toUInt32
+              match ← captureError (connectOne addr ms) with
+              | .ok c =>
+                  match root? with
+                  | some stage =>
+                      let wonAt ← liftIO IO.monoNanosNow
+                      if ← liftIO (stage.publish c addr wonAt) then
+                        return (c, addr)
+                      else do
+                        -- A winning cancellation took the handoff; do not hand the client to a caller that is
+                        -- already gone. The cleanup is synchronous, because this computation's token is set and
+                        -- an async close's steps would be skipped.
+                        closeLoser c
+                  | none =>
+                      let wonAt ← liftIO IO.monoNanosNow
+                      let finished ← liftIO (traceConnectEnded run?)
+                      if finished then do
+                        liftIO (emitTrace resolver (.connectWon host port.toNat addr start wonAt))
+                        return (c, addr)
+                      else do
+                        -- A cancellation claimed the end after this attempt connected; do not hand the client
+                        -- to a caller that is already gone. The cleanup is synchronous, because this
+                        -- computation's token is set and an async close's steps would be skipped.
+                        closeLoser c
+              | .error .deadline => do
+                  let now ← liftIO IO.monoNanosNow
+                  let finished ← liftIO (traceConnectEnded run?)
+                  if finished then do
+                    liftIO (emitTrace resolver
+                      (.connectFailed host port.toNat now .deadline source))
+                    throw .deadline
+                  else
+                    abandonConnect
+              | .error e => last := some e
+            let failure := last.getD (.connect s!"no address of {host} connected")
+            let now ← liftIO IO.monoNanosNow
+            let finished ← liftIO (traceConnectEnded run?)
+            if finished then do
+              liftIO (emitTrace resolver (.connectFailed host port.toNat now failure source))
+              throw failure
+            else
+              abandonConnect
+        | some delay =>
+            match ← captureError (staggeredConnect host addrs start total delay clock root?) with
+            | .ok (c, addr) =>
+                match root? with
+                | some _ =>
+                    -- The winning attempt published this client to the root stage when it claimed the election,
+                    -- so the settlement delivers or disposes of it; the body adds no second publication.
+                    return (c, addr)
+                | none =>
+                    let wonAt ← liftIO IO.monoNanosNow
+                    let finished ← liftIO (traceConnectEnded run?)
+                    if finished then do
+                      liftIO (emitTrace resolver (.connectWon host port.toNat addr start wonAt))
+                      return (c, addr)
+                    else do
+                      closeLoser c
+            | .error e => do
+                let now ← liftIO IO.monoNanosNow
+                let finished ← liftIO (traceConnectEnded run?)
+                if finished then do
+                  liftIO (emitTrace resolver (.connectFailed host port.toNat now e source))
+                  throw e
+                else
+                  abandonConnect
+
+/-- One connect, returning the client and the address whose attempt produced it. With a trace sink, this
+resolver's own gauge counts the lookup, an observer is registered before the children are published, and
+publication and cancellation share `TraceRun`'s lock, so an observer either sees both children or the publication
+is refused and nothing is spawned. Without a sink no trace state is allocated, no gauge is touched, and no trace
+cancellation observer is installed.
+
+The staged-client route is selected only by the caller: `connectHostRoot` enables it, and the winning client is
+staged so the root token's settlement decides the outcome. A winning completion reports `.connectWon` (a traced
+root only) before handing the client over; a winning cancellation cuts the staged client's admission and submits
+its native close, reporting `.connectCancelled` when the root is traced. This applies with or without a sink.
+Plain `connectHost` never enables it — neither as an ordinary `Task.Async.spawn` nor as a nested call inside a
+composition that runs as a direct root — so its client transfers ownership at the `connectHost` handoff, and a
+later cancellation of an enclosing task is the caller's exposure. -/
+private def connectHostCore (host : String) (port : UInt16)
+    (timeout : Std.Time.Millisecond.Offset) (resolver : Resolver)
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset) (stageRoot : Bool) :
+    Task.EAsync LeanIn.Net.Error (Client × Std.Net.SocketAddress) :=
+  ⟨fun k ctx => do
+    let start ← IO.monoNanosNow
+    let hooks ← Runtime.Hooks.new
+    let clock := Runtime.Clock.live hooks
+    let requested := timeoutMs timeout
+    let timeoutValue : TracedResult :=
+      .error ((.failed "the connect deadline expired during resolution"), resolver.source)
+    let timeoutTask : Task.Async TracedResult := do
+      let _ ← clock.sleep (Std.Time.Millisecond.Offset.ofNat requested.toNat)
+      pure timeoutValue
+    -- Only `connectHostRoot` enables staging: it stages its winning client and registers its settlement callbacks
+    -- whether or not the resolver carries a trace sink, so the root cell's winner decides whether the client is
+    -- handed over or disposed. A plain `connectHost` call registers nothing, whatever token it runs on.
+    let rootStage? ← if stageRoot then some <$> RootStage.new else pure none
+    match resolver.trace? with
+    | none =>
+        -- No sink: no trace state, no gauge update, and no trace cancellation observer. A direct root still stages
+        -- its client and registers its settlement callbacks for staging and disposal, because that does not
+        -- depend on tracing; an ordinary or nested spawn is unchanged.
+        match rootStage? with
+        | some stage =>
+            let _ ← Task.Cancel.onSettled ctx.cancel (fun outcome =>
+              match outcome with
+              | .completed => rootCompleted resolver none stage host port.toNat start
+              | .cancelled => rootCancelled resolver none stage host port.toNat hooks)
+            pure ()
+        | none => pure ()
+        let resolutionStep : Task.Async ResolutionTask :=
+          Task.Async.spawn (resolver.resolveUntracked host port.toNat)
+        let limitStep : Task.Async ResolutionTask := Task.Async.spawn timeoutTask
+        (do
+          let resolution ← Task.EAsync.ofAsync resolutionStep
+          let limit ← Task.EAsync.ofAsync limitStep
+          connectHostBody host port timeout resolver happyEyeballsDelay start hooks none
+            none timeoutValue clock resolution limit rootStage?).step k ctx
+    | some _ =>
+        let run ← Std.Mutex.new ({ startNanos := start } : TraceRun)
+        -- `withTrace` installs the resolver's gauge. A sink installed directly on the raw field has no shared
+        -- gauge; give that connect its own so its events still report a truthful count.
+        let gauge ← match resolver.traceGauge? with
+          | some gauge => pure gauge
+          | none       => TraceGauge.new
+        let inflight ← TraceGauge.lookupStarted gauge
+        emitTrace resolver (.resolveStart host port.toNat start inflight)
+        let resolutionStep : Task.Async ResolutionTask :=
+          spawnChildFirst
+            (countedTracedResolution gauge run (resolver.resolveTraced host port.toNat))
+        -- Both traced children can be cancelled through their cells while a callback is still executing.
+        let limitStep : Task.Async ResolutionTask := spawnChildFirst timeoutTask
+        let cancelValue : TracedResult :=
+          .error ((.failed "the connect was cancelled"), resolver.source)
+        -- The direct-root route reports the terminal event from the root token's settlement; an ordinary or
+        -- nested call keeps the existing in-body terminal event and ownership.
+        match rootStage? with
+        | some stage =>
+            let _ ← Task.Cancel.onSettled ctx.cancel (fun outcome =>
+              match outcome with
+              | .completed => rootCompleted resolver (some run) stage host port.toNat start
+              | .cancelled => rootCancelled resolver (some run) stage host port.toNat hooks)
+            pure ()
+        | none => pure ()
+        let observer := match rootStage? with
+          | some _ => traceWithdrawRoot run gauge hooks ctx.resumeShared cancelValue
+          | none   =>
+              traceCancelled resolver run gauge host port.toNat hooks ctx.resumeShared cancelValue
+        match ← Runtime.watchCancel ctx.cancel observer with
+        | none =>
+            -- The observer already ran: no child was published, and its events are complete.
+            pure ()
+        | some registration =>
+            let (resolution?, limit?) ← publishChildren run ctx resolutionStep limitStep
+            match resolution?, limit? with
+            | some resolution, some limit =>
+                let body := connectHostBody host port timeout resolver happyEyeballsDelay start hooks
+                  (some gauge) (some run) timeoutValue clock resolution limit rootStage?
+                (traceFinally body (Runtime.unwatchCancel ctx.cancel registration)).step k ctx
+            | _, _ =>
+                -- A cancellation claimed the publication; the observer owns the children and the events.
+                pure ()⟩
+
+/-- **Connect by host and port**: resolve once through `resolver` (the cancellation-aware libuv default unless
+one is supplied), then try the returned addresses in order with the remaining budget under one total deadline
+measured from before the lookup. `happyEyeballsDelay := none` (the default) keeps the sequential path; with a
+delay configured the first address starts at once and each later one is staggered in resolver order, with the
+first success winning. A resolution refusal is `.dns`, a local resolution/loop failure is `.io`, an expired
+budget or attempt is `.deadline`, a refusal on one address moves to the next, and the last connect failure is
+reported if none succeeds. A caller's own cancellation is delivered as the cancellation value it supplies
+(`.error .cancelled` on the public path, which the caller then observes unchanged); with a trace sink present the
+connect withdraws its resolution child and reports that cancellation as `.caller`, never as the budget's
+`.deadline`. Every terminal event reports the source of the path that actually ran, including one with no
+resolved record, and a resolution that had already completed reports the instant it recorded its own outcome
+rather than the later instant a cancellation or deadline noticed it. A result that completes after a direct
+root's cancellation claim is not reported as completed; the root reports the cancellation instead.
+
+**The direct-root cleanup boundary.** A connect entered through `connectHostRoot` — with or without a trace sink
+— stages its winning client until the root handle settles. A winning completion hands the client over (reporting
+`.connectWon` when traced) before the value is delivered; a winning cancellation cuts the staged client's
+admission and submits its native close before the cancellation value is visible, and a traced root also reports
+`.connectCancelled` exactly once. Plain `connectHost`, including a nested call inside a composition that runs as a
+direct root, and `withClient` transfer the client's ownership at the connect handoff, so cancelling an enclosing
+task later is the caller's exposure: no root cleanup and no `.connectWon`/`.connectCancelled` guarantee is made
+for those routes. Native connect attempts are never cancelled; a `connectHostRoot` attempt that claims the
+election after the root was cancelled closes its own client before returning, while the same case on an ordinary
+or nested route has no coordinator left to receive or close its `Client`. -/
+def connectHost (host : String) (port : UInt16)
+    (timeout : Std.Time.Millisecond.Offset := 10000)
+    (resolver : Resolver := Resolver.default)
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay false
+  return client
+
+/-- **Connect by host and port, taking the direct root's ownership.** This is the entry for a computation run as
+`Task.Async.spawnRoot`: the winning client is staged instead of handed over when the connect body finishes, and
+the root token's settlement delivers it on completion or disposes of it on cancellation. The option is explicit,
+so a plain `connectHost` — even one called inside a composition that runs as a direct root — never stages and
+keeps the ordinary handoff. Otherwise resolution, attempts, trace events and error mapping are the same as
+`connectHost`. -/
+def connectHostRoot (host : String) (port : UInt16)
+    (timeout : Std.Time.Millisecond.Offset := 10000)
+    (resolver : Resolver := Resolver.default)
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay true
+  return client
 
 /-- **Take exclusive read-and-write ownership of the socket.** The claim is atomic over the shared lifecycle
 record: a closed or shut-down client refuses with `.closed`, a client with an admitted read or write, an

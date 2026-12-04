@@ -36,7 +36,7 @@ if [ "$rc" -eq 124 ]; then
 fi
 
 case "$id" in
-  HS1) expected='HS1|published=[req!]|at=5|outstanding=0|faults=0' ;;
+  HS1) expected='HS1|published=[req!]|at=5000000|outstanding=0|faults=0' ;;
   HS2) expected='HS2|pendingHeld=1|drainEarly=false|publishStarted=true|pendingPublishing=1|drainWhilePublishing=false|drained=true|published=[hold!]|outstanding=0|faults=0' ;;
   HS3) expected='HS3|canceled=true|retired=true|publishedCanceled=[]|pendingCanceled=0|retiredControl=true|publishedControl=[control!]|pendingControl=0|at=0|faults=0' ;;
   HS4) expected='HS4|published=[req-pong]|outstanding=0|faults=0' ;;

@@ -50,10 +50,11 @@ serving, then what the ports exposed as ergonomics or performance, then backend 
   (HTTP/1.1 only; a non-1xx status raises), and `sendContinue` remains the 100 case.
   - Evidence: `tests/http-stream.sh` reads `103 Early Hints` before the final `200` from the
     `/hints` route.
-- [x] **Multi-carrier serving.** The bind starts the shim's pump thread; `runCarriersWait` starts
-  `workers` carriers and waits for the shared-spawned accept loop, and every connection is spawned on
-  the shared inject. A connection stays on the carrier that took its first step; the accept chain stays
-  on the carrier that ran it. The earlier intermittent stall was `waitFinished` parking the caller on
+- [x] **Multi-carrier serving.** `runCarriersWait` starts `workers` carriers; binding, accept, and native
+  socket submissions use the listener carrier's context and loop. Each connection is spawned on the shared
+  inject, then captures shared delivery in its body's first step, so asynchronous completions resume on a
+  carrier rather than inline on the loop callback thread. The accept chain stays on the carrier that ran it.
+  The earlier intermittent stall was `waitFinished` parking the caller on
   the carriers' condition variable: a `notifyOne` from a join resolution could wake the caller (whose
   predicate is only `finished`) and leave the worker parked. `waitFinished` now polls the flag, leaving
   the condition variable to the carriers.

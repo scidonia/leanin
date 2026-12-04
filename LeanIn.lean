@@ -36,10 +36,12 @@ public import LeanIn.Theory.World
 # `LeanIn`
 
 The library's root module: the concurrency toolkit — the runtime, the scheduler, the task and async interfaces,
-the data structures, and the model and theory that verify them. `import LeanIn` brings the toolkit in.
+the data structures, and the model and theory that verify them. `import LeanIn` brings the toolkit in; it does
+not bring in `LeanIn.Http`.
 
-The HTTP/1.1 protocol and server are an **example**, not part of the library: they live under
-`LeanIn/Examples/` and `LeanIn/Exe/`, are imported by nothing in the toolkit, and are published as the separate
-`LeanIn` library. The executable roots live under `LeanIn/Exe/` and the scenario harnesses under
-`LeanIn/Test/`; neither is part of the library.
+The HTTP/1.1 codec — the runtime-neutral H1 core — together with the server, handler layer and compatibility
+shims under `LeanIn/Http/` are a separate optional Lake library target, `LeanIn.Http`, and no module of this
+library imports them. A plain `lake build` compiles the default library and not the HTTP modules;
+`lake build LeanIn.Http` compiles them on demand. The executable roots live under `LeanIn/Exe/` and the
+scenario harnesses under `LeanIn/Test/`; neither is part of the `LeanIn` library.
 -/

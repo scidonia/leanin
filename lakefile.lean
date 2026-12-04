@@ -2,7 +2,7 @@ import Lake
 open System Lake DSL
 
 package leanin where
-  version := v!"0.6.0"
+  version := v!"0.7.0"
   description := "A concurrency runtime and work-stealing scheduler for Lean 4: Tokio's algorithms, an async that compiles to data rather than closures, and machine-checked proofs for the properties that matter."
   keywords := #["concurrency", "scheduler", "async", "runtime", "software-verification", "ffi"]
   license := "Apache-2.0"
@@ -21,10 +21,15 @@ theory that verify them. It imports nothing from `LeanIn/Examples/` or `LeanIn/E
              .submodules `LeanIn.Model,
              .submodules `LeanIn.Runtime,
              .submodules `LeanIn.Net,
-             .submodules `LeanIn.Http,
              .submodules `LeanIn.Sched,
              .submodules `LeanIn.Task,
              .submodules `LeanIn.Theory]
+
+/-- The **HTTP library**: the HTTP/1.1 protocol, server, handler layer, and compatibility shims under
+`LeanIn/Http/`. It is a target of its own rather than part of the default `LeanIn` library, because its server
+layer pulls in the socket stack. Name this target to build it on demand. -/
+lean_lib LeanIn.Http where
+  globs := #[.andSubmodules `LeanIn.Http]
 
 /-- The socket shim: `c/netuv.c` compiled and archived by Lake rather than by the dev shell, so that a plain
 `lake build` produces it and no store path appears in any build flag. Lake traces the source, so editing the C
@@ -39,17 +44,16 @@ extern_lib netuv pkg := do
 the `libuv` it wraps, which stays a system dependency -- `uv.h` and `-luv` are needed to link it at all. -/
 def netuvLinkArgs : Array String := #["-L", ".lake/build/lib", "-lnetuv", "-luv"]
 
-/-- The OpenSSL TLS bridge: `c/tls.c`, compiled and archived by Lake beside the socket shim. It owns no socket
-and calls into no Lean code; it only transfers buffers between Lean and an OpenSSL memory-BIO session. -/
-extern_lib leanintls pkg := do
-  let srcJob ← inputFile (pkg.dir / "c" / "tls.c") true
-  let oJob ← buildO (pkg.buildDir / "c" / "tls.o") srcJob
-    #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
-  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "leanintls") #[oJob]
+/-- The shared TLS session: `scidonia/sc-tls-lean` carries one OpenSSL session bridge and the runtime-free
+`Tls.Session` this package pumps. Pinned to its `v0.2.0` release tag; Lake records the exact resolved commit in
+`lake-manifest.json`. -/
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.2.0"
 
-/-- Link arguments for the TLS bridge: the archive Lake builds above, and the OpenSSL it wraps. Only the
-executables that need TLS take these, so the library build stays free of the native dependency. -/
-def tlsLinkArgs : Array String := #["-L", ".lake/build/lib", "-lleanintls", "-lssl", "-lcrypto"]
+/-- Link arguments for a TLS consumer: the OpenSSL the shared session's bridge wraps. The bridge archive is a
+dependency's `extern_lib`, which Lake links into an executable, and it does not export these system libraries, so
+each consumer names them. Only the executables that need TLS take these, so the library build stays free of the
+native dependency. -/
+def tlsLinkArgs : Array String := #["-lssl", "-lcrypto"]
 
 /- The library is the only default target, and that is deliberate. Every executable of this package links the
 socket shim, so building **any** of them needs `libuv` -- a bare `lake build` is what a registry and a
@@ -149,7 +153,7 @@ lean_exe tlsClient where
 
 lean_exe wsClient where
   root := `LeanIn.Exe.WsClient
-  moreLinkArgs := netuvLinkArgs
+  moreLinkArgs := netuvLinkArgs ++ tlsLinkArgs
 
 lean_exe wsCheck where
   root := `LeanIn.Exe.WsCheck

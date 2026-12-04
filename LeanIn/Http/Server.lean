@@ -170,18 +170,18 @@ def pump (handler : Handler) (m : H1.Machine) : Pump := pumpGo handler m #[]
 --
 -- A docstring here would not parse: `async` is a command syntax registered by `elab`, and that form does
 -- not take one.
-async def drive (c : LeanIn.Runtime.Conn) (cfg : Config) (handler : Handler)
-    (m : LeanIn.Http.H1.Machine) : Unit := do
+async def driveWithOps (c : LeanIn.Runtime.Conn) (ops : LeanIn.Async.Op.Interface) (cfg : Config)
+    (handler : Handler) (m : LeanIn.Http.H1.Machine) : Unit := do
   let r : Pump := pump handler m
   let machine : H1.Machine := r.machine
   let out : Array ByteArray := r.out
   match r.stop with
   | .needHandler =>
     if out.size > 0 then
-      let sw := await (LeanIn.Runtime.Io.sendAllRaw c out)
+      let sw := await (LeanIn.Async.Op.sendAll ops out)
       match sw with
       | .error e =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
+        let closed := await (LeanIn.Async.Op.close ops)
         throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
       | .ok _ => pure ()
     let req : H1.Head × ByteArray := r.req?.getD (default, .empty)
@@ -197,54 +197,43 @@ async def drive (c : LeanIn.Runtime.Conn) (cfg : Config) (handler : Handler)
       recurse
   | .needRead =>
     if out.size > 0 then
-      let sw := await (LeanIn.Runtime.Io.sendAllRaw c out)
+      let sw := await (LeanIn.Async.Op.sendAll ops out)
       match sw with
       | .error e =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
+        let closed := await (LeanIn.Async.Op.close ops)
         throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
       | .ok _ => pure ()
-    -- A live clock's deadline is a slot the driver sweeps on its own poll timeout; a harness clock's is an
-    -- armed instant the virtual driver advances to, and it must be retired exactly.
-    if cfg.clock.swept then
-      let rt := await (LeanIn.Runtime.Io.recvStallRaw c cfg.stallTimeout 65536)
-      match rt with
-      | none =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
-        if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
-      | some (.error e) =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
-        throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
-      | some (.ok none) =>
-        let m := H1.Machine.noMoreInput machine
-        recurse
-      | some (.ok (some bs)) =>
-        let m := H1.Machine.feed machine bs
-        recurse
-    else
-      let rt := await (LeanIn.Runtime.Io.recvTimeoutRaw c cfg.clock.schedule cfg.stallTimeout 65536)
-      match rt with
-      | none =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
-        if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
-      | some (.error e) =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
-        throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
-      | some (.ok none) =>
-        let m := H1.Machine.noMoreInput machine
-        recurse
-      | some (.ok (some bs)) =>
-        let m := H1.Machine.feed machine bs
-        recurse
+    -- The interface's read is the one timed read: the adapter chooses the clock's swept stall bound or its
+    -- armed deadline, so the loop does not branch on the clock.
+    let rt := await (LeanIn.Async.Op.read ops cfg.stallTimeout 65536)
+    match rt with
+    | none =>
+      let closed := await (LeanIn.Async.Op.close ops)
+      if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
+    | some (.error e) =>
+      let closed := await (LeanIn.Async.Op.close ops)
+      throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
+    | some (.ok none) =>
+      let m := H1.Machine.noMoreInput machine
+      recurse
+    | some (.ok (some bs)) =>
+      let m := H1.Machine.feed machine bs
+      recurse
   | .done =>
     if out.size > 0 then
-      let sw := await (LeanIn.Runtime.Io.sendAllRaw c out)
+      let sw := await (LeanIn.Async.Op.sendAll ops out)
       match sw with
       | .error e =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
+        let closed := await (LeanIn.Async.Op.close ops)
         throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
       | .ok _ => pure ()
-    let closed := await (LeanIn.Runtime.Io.closeRaw c)
+    let closed := await (LeanIn.Async.Op.close ops)
     if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
+
+async def drive (c : LeanIn.Runtime.Conn) (cfg : Config) (handler : Handler)
+    (m : LeanIn.Http.H1.Machine) : Unit := do
+  await (driveWithOps.run c (LeanIn.Async.Op.leanIn c cfg.clock) cfg handler m)
+  return ()
 
 
 /-! ## Streaming session
@@ -374,8 +363,28 @@ def liftGet {α : Type} (r : IO.Ref α) : VM α := monadLift (r.get : IO α)
 /-- Write a state reference as a `VM` effect. -/
 def liftSet {α : Type} (r : IO.Ref α) (a : α) : VM Unit := monadLift (r.set a : IO Unit)
 
+def recvVia (ops : LeanIn.Async.Op.Interface) (d : Std.Time.Millisecond.Offset) :
+    VM (Option (Option ByteArray)) :=
+  VM.abortOnFailure fun kok fail =>
+    ops.readFn d 65536 (fun
+      | none            => kok none
+      | some (.ok data) => kok (some data)
+      | some (.error e) => fail e)
+
+def sendVia (ops : LeanIn.Async.Op.Interface) (bs : ByteArray) : VM Unit :=
+  VM.abortOnFailure fun kok fail =>
+    ops.sendFn bs (fun
+      | .ok _    => kok ()
+      | .error e => fail e)
+
+def sendAllVia (ops : LeanIn.Async.Op.Interface) (chunks : Array ByteArray) : VM Unit :=
+  VM.abortOnFailure fun kok fail =>
+    ops.sendAllFn chunks (fun
+      | .ok _    => kok ()
+      | .error e => fail e)
+
 /-- `recv` over a body state: decode from the buffer, reading the socket only when it runs out. -/
-partial def recvSome (st : IO.Ref BodyState) (c : Conn) (clock : Clock)
+partial def recvSome (st : IO.Ref BodyState) (ops : LeanIn.Async.Op.Interface)
     (stall : Std.Time.Millisecond.Offset) (n : Nat) : VM (Option ByteArray) := do
   let s ← (liftGet st)
   if s.tooLarge then throw bodyTooLarge
@@ -383,14 +392,14 @@ partial def recvSome (st : IO.Ref BodyState) (c : Conn) (clock : Clock)
     liftSet st { s with leftover := s.buf.extract s.pos s.buf.size }
     return none
   if s.pos >= s.buf.size then
-    let rt ← VM.recvTimeoutTransport c clock stall
+    let rt ← recvVia ops stall
     match rt with
     | none => VM.abort (.userError "Http: the peer stalled while sending a request body")
     | some none => VM.abort (.userError "Http: the peer closed while sending a request body")
     | some (some bs) =>
       let s ← (liftGet st)
       liftSet st { s with buf := s.buf ++ bs }
-      recvSome st c clock stall n
+      recvSome st ops stall n
   else if let some rem := s.remaining then
     let avail := s.buf.size - s.pos
     let k := min (min n rem) avail
@@ -405,35 +414,35 @@ partial def recvSome (st : IO.Ref BodyState) (c : Conn) (clock : Clock)
   | some H1.ChunkState.sizeLine =>
     match H1.findLF s.buf s.pos with
     | none =>
-      let rt ← VM.recvTimeoutTransport c clock stall
+      let rt ← recvVia ops stall
       match rt with
       | none => VM.abort (.userError "Http: the peer stalled in a chunk-size line")
       | some none => VM.abort (.userError "Http: the peer closed in a chunk-size line")
       | some (some bs) =>
         let s ← (liftGet st)
         liftSet st { s with buf := s.buf ++ bs }
-        recvSome st c clock stall n
+        recvSome st ops stall n
     | some nl =>
       let lineStop := if nl > s.pos && s.buf.get! (nl - 1) == 0x0D then nl - 1 else nl
       match H1.chunkSize? s.buf s.pos lineStop with
       | none => throw (.userError "Http: malformed chunk size")
       | some 0 =>
         liftSet st { s with pos := nl + 1, chunk := some .trailers }
-        recvSome st c clock stall n
+        recvSome st ops stall n
       | some sz =>
         liftSet st { s with pos := nl + 1, chunk := some (.data sz) }
-        recvSome st c clock stall n
+        recvSome st ops stall n
   | some (.data rem) =>
     let avail := s.buf.size - s.pos
     if avail == 0 then
-      let rt ← VM.recvTimeoutTransport c clock stall
+      let rt ← recvVia ops stall
       match rt with
       | none => VM.abort (.userError "Http: the peer stalled in a chunk")
       | some none => VM.abort (.userError "Http: the peer closed in a chunk")
       | some (some bs) =>
         let s ← (liftGet st)
         liftSet st { s with buf := s.buf ++ bs }
-        recvSome st c clock stall n
+        recvSome st ops stall n
     else
       let k := min (min n rem) avail
       let data := s.buf.extract s.pos (s.pos + k)
@@ -445,28 +454,28 @@ partial def recvSome (st : IO.Ref BodyState) (c : Conn) (clock : Clock)
       return some data
   | some .dataCRLF =>
     if s.buf.size - s.pos < 2 then
-      let rt ← VM.recvTimeoutTransport c clock stall
+      let rt ← recvVia ops stall
       match rt with
       | none => VM.abort (.userError "Http: the peer stalled after a chunk")
       | some none => VM.abort (.userError "Http: the peer closed after a chunk")
       | some (some bs) =>
         let s ← (liftGet st)
         liftSet st { s with buf := s.buf ++ bs }
-        recvSome st c clock stall n
+        recvSome st ops stall n
     else
       liftSet st { s with pos := s.pos + 2, chunk := some .sizeLine }
-      recvSome st c clock stall n
+      recvSome st ops stall n
   | some .trailers =>
     match H1.findLF s.buf s.pos with
     | none =>
-      let rt ← VM.recvTimeoutTransport c clock stall
+      let rt ← recvVia ops stall
       match rt with
       | none => VM.abort (.userError "Http: the peer stalled in trailers")
       | some none => VM.abort (.userError "Http: the peer closed in trailers")
       | some (some bs) =>
         let s ← (liftGet st)
         liftSet st { s with buf := s.buf ++ bs }
-        recvSome st c clock stall n
+        recvSome st ops stall n
     | some nl =>
       let lineStop := if nl > s.pos && s.buf.get! (nl - 1) == 0x0D then nl - 1 else nl
       if lineStop == s.pos then
@@ -475,15 +484,16 @@ partial def recvSome (st : IO.Ref BodyState) (c : Conn) (clock : Clock)
         return none
       else
         liftSet st { s with pos := nl + 1 }
-        recvSome st c clock stall n
+        recvSome st ops stall n
   | some .done =>
     liftSet st { s with done := true, leftover := s.buf.extract s.pos s.buf.size }
     return none
   | none => throw (.userError "Http: body framing lost")
 
 /-- Build the reader for a head and the bytes already buffered behind it. -/
-def bodyReader (head : H1.Head) (initial : ByteArray) (c : Conn) (clock : Clock)
-    (stall : Std.Time.Millisecond.Offset) (limit : Nat) : IO BodyReader := do
+def bodyReader (head : H1.Head) (initial : ByteArray) (c : Conn)
+    (ops : LeanIn.Async.Op.Interface) (stall : Std.Time.Millisecond.Offset) (limit : Nat) :
+    IO BodyReader := do
   let chunked := H1.chunked? head
   let cl := if chunked then 0 else (H1.contentLength? head.buf head.headers).getD 0
   let st ← IO.mkRef ({ buf := initial
@@ -495,7 +505,7 @@ def bodyReader (head : H1.Head) (initial : ByteArray) (c : Conn) (clock : Clock)
   let peer ← LeanIn.Runtime.peerAddr c
   return {
     peer
-    recv := fun n => recvSome st c clock stall n
+    recv := fun n => recvSome st ops stall n
     drained := (do
       let s ← (liftGet st)
       return s.done)
@@ -504,20 +514,21 @@ def bodyReader (head : H1.Head) (initial : ByteArray) (c : Conn) (clock : Clock)
       return s.leftover)
   }
 
-/-- The writer for one response on `c`. Framing is chosen once, at `start`. -/
-def responseWriter (c : Conn) (version : H1.Version) (keepAlive : Bool) (bodyAllowed : Bool) : IO ResponseWriter := do
+/-- The writer for one response. Framing is chosen once, at `start`. -/
+def responseWriter (ops : LeanIn.Async.Op.Interface) (version : H1.Version) (keepAlive : Bool)
+    (bodyAllowed : Bool) : IO ResponseWriter := do
   let st ← IO.mkRef ((false, false, (none : Option Bool), (none : Option Nat)) :
     Bool × Bool × Option Bool × Option Nat)
   let set (f : Bool × Bool × Option Bool × Option Nat → Bool × Bool × Option Bool × Option Nat) : VM Unit := do
     let s ← (liftGet st)
     liftSet st (f s)
   return {
-    sendContinue := VM.sendAllTransport c #[H1.continueBytes]
+    sendContinue := sendAllVia ops #[H1.continueBytes]
     interim := fun rh => do
       unless 100 ≤ rh.status && rh.status < 200 do
         throw (.userError s!"Http.ResponseWriter.interim: status {rh.status} is not 1xx")
       if version == .v11 then
-        VM.sendAllTransport c #[H1.encodeResponseHead rh]
+        sendAllVia ops #[H1.encodeResponseHead rh]
     start := fun rh => do
       let declared := rh.headers.any (fun (n, _) => n.toLower == "content-length")
       let closeAsked := rh.headers.any (fun (n, v) =>
@@ -527,7 +538,7 @@ def responseWriter (c : Conn) (version : H1.Version) (keepAlive : Bool) (bodyAll
       let rh := { rh with headers := rh.headers.filter (fun (n, _) => n.toLower != "transfer-encoding") }
       let rh := if chunked then { rh with headers := rh.headers.push ("Transfer-Encoding", "chunked") } else rh
       let rh := if closeAsked then { rh with headers := rh.headers.push ("Connection", "close") } else rh
-      VM.sendAllTransport c #[H1.encodeResponseHead rh]
+      sendAllVia ops #[H1.encodeResponseHead rh]
       set (fun _ => (true, false, some chunked, some rh.status))
     write := fun bs => do
       let s ← (liftGet st)
@@ -539,8 +550,8 @@ def responseWriter (c : Conn) (version : H1.Version) (keepAlive : Bool) (bodyAll
       | (false, _, _, _) => throw (.userError "Http: response body written before its head")
       | (_, true, _, _) => throw (.userError "Http: response body written after finish")
       | (_, false, some true, _) =>
-        VM.sendAllTransport c #[s!"{hexOf bs.size}\r\n".toUTF8, bs, "\r\n".toUTF8]
-      | (_, false, _, _) => VM.sendTransport c bs
+        sendAllVia ops #[s!"{hexOf bs.size}\r\n".toUTF8, bs, "\r\n".toUTF8]
+      | (_, false, _, _) => sendVia ops bs
     finish := do
       let s ← (liftGet st)
       let allowed := bodyAllowed && match s.2.2.2 with
@@ -553,7 +564,7 @@ def responseWriter (c : Conn) (version : H1.Version) (keepAlive : Bool) (bodyAll
       | (false, _, _, _) => pure ()
       | (_, true, _, _) => pure ()
       | (_, false, some true, _) =>
-        VM.sendAllTransport c #["0\r\n\r\n".toUTF8]
+        sendAllVia ops #["0\r\n\r\n".toUTF8]
         set (fun (a, _, b, c) => (a, true, b, c))
       | (_, false, _, _) => set (fun (a, _, b, c) => (a, true, b, c))
     status := do
@@ -604,18 +615,18 @@ private partial def pumpStreamGo (m : H1.Machine) (acc : Array ByteArray) : Pump
 /-- The streaming connection loop. The head is dispatched as soon as it parses; the body and the response are
 the handler's to read and write, so neither is buffered. The connection is reused only when the body was fully
 read, the response was started and finished, and the machine's disposition keeps it alive. -/
-async def driveStream (c : LeanIn.Runtime.Conn) (cfg : Config) (handler : StreamHandler)
-    (m : LeanIn.Http.H1.Machine) : Unit := do
+async def driveStreamWithOps (c : LeanIn.Runtime.Conn) (ops : LeanIn.Async.Op.Interface)
+    (cfg : Config) (handler : StreamHandler) (m : LeanIn.Http.H1.Machine) : Unit := do
   let r : Pump := pumpStreamGo m #[]
   let machine : H1.Machine := r.machine
   let out : Array ByteArray := r.out
   match r.stop with
   | .needHandler =>
     if out.size > 0 then
-      let sw := await (LeanIn.Runtime.Io.sendAllRaw c out)
+      let sw := await (LeanIn.Async.Op.sendAll ops out)
       match sw with
       | .error e =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
+        let closed := await (LeanIn.Async.Op.close ops)
         throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
       | .ok _ => pure ()
     let req : H1.Head × ByteArray := r.req?.getD (default, .empty)
@@ -623,8 +634,8 @@ async def driveStream (c : LeanIn.Runtime.Conn) (cfg : Config) (handler : Stream
     let initial : ByteArray := req.2
     let answered : Outcome (Bool × ByteArray × (Bool × Bool × Bool)) :=
       await (LeanIn.Runtime.VM.runAsync (LeanIn.Runtime.VM.withScope (cfg.onScope head) (VM.requestScope (do
-      let reader ← (monadLift (Stream.bodyReader head initial c cfg.clock cfg.stallTimeout cfg.h1.maxBody) : VM BodyReader)
-      let writer ← (monadLift (Stream.responseWriter c head.version machine.keepAlive
+      let reader ← (monadLift (Stream.bodyReader head initial c ops cfg.stallTimeout cfg.h1.maxBody) : VM BodyReader)
+      let writer ← (monadLift (Stream.responseWriter ops head.version machine.keepAlive
         (head.method != .head)) : VM ResponseWriter)
       let chunked := H1.chunked? head
       let declared := if chunked then 0 else (H1.contentLength? head.buf head.headers).getD 0
@@ -665,65 +676,54 @@ async def driveStream (c : LeanIn.Runtime.Conn) (cfg : Config) (handler : Stream
         let m := H1.Machine.feed { machine with buf := .empty, pos := 0 } left
         recurse
       else
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
+        let closed := await (LeanIn.Async.Op.close ops)
         if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
     | .error e =>
-      let closed := await (LeanIn.Runtime.Io.closeRaw c)
+      let closed := await (LeanIn.Async.Op.close ops)
       throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
     | .aborted reason =>
       -- The request's own cancellation: the transport cannot carry this request's completion, so no further
       -- response — no 500, no keep-alive — is attempted, and the connection's outcome is the transport failure.
       -- Bytes already sent stand and are not retracted; the peer may still be able to read them.
-      let closed := await (LeanIn.Runtime.Io.closeRaw c)
+      let closed := await (LeanIn.Async.Op.close ops)
       throw (if closed then reason else .userError s!"{reason}; and the shim refused the cleanup close")
   | .needRead =>
     if out.size > 0 then
-      let sw := await (LeanIn.Runtime.Io.sendAllRaw c out)
+      let sw := await (LeanIn.Async.Op.sendAll ops out)
       match sw with
       | .error e =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
+        let closed := await (LeanIn.Async.Op.close ops)
         throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
       | .ok _ => pure ()
-    if cfg.clock.swept then
-      let rt := await (LeanIn.Runtime.Io.recvStallRaw c cfg.stallTimeout 65536)
-      match rt with
-      | none =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
-        if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
-      | some (.error e) =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
-        throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
-      | some (.ok none) =>
-        let m := H1.Machine.noMoreInput machine
-        recurse
-      | some (.ok (some bs)) =>
-        let m := H1.Machine.feed machine bs
-        recurse
-    else
-      let rt := await (LeanIn.Runtime.Io.recvTimeoutRaw c cfg.clock.schedule cfg.stallTimeout 65536)
-      match rt with
-      | none =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
-        if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
-      | some (.error e) =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
-        throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
-      | some (.ok none) =>
-        let m := H1.Machine.noMoreInput machine
-        recurse
-      | some (.ok (some bs)) =>
-        let m := H1.Machine.feed machine bs
-        recurse
+    let rt := await (LeanIn.Async.Op.read ops cfg.stallTimeout 65536)
+    match rt with
+    | none =>
+      let closed := await (LeanIn.Async.Op.close ops)
+      if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
+    | some (.error e) =>
+      let closed := await (LeanIn.Async.Op.close ops)
+      throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
+    | some (.ok none) =>
+      let m := H1.Machine.noMoreInput machine
+      recurse
+    | some (.ok (some bs)) =>
+      let m := H1.Machine.feed machine bs
+      recurse
   | .done =>
     if out.size > 0 then
-      let sw := await (LeanIn.Runtime.Io.sendAllRaw c out)
+      let sw := await (LeanIn.Async.Op.sendAll ops out)
       match sw with
       | .error e =>
-        let closed := await (LeanIn.Runtime.Io.closeRaw c)
+        let closed := await (LeanIn.Async.Op.close ops)
         throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
       | .ok _ => pure ()
-    let closed := await (LeanIn.Runtime.Io.closeRaw c)
+    let closed := await (LeanIn.Async.Op.close ops)
     if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
+
+async def driveStream (c : LeanIn.Runtime.Conn) (cfg : Config) (handler : StreamHandler)
+    (m : LeanIn.Http.H1.Machine) : Unit := do
+  await (driveStreamWithOps.run c (LeanIn.Async.Op.leanIn c cfg.clock) cfg handler m)
+  return ()
 
 /-- Serve a streaming handler on one connection. -/
 def serveConnStream (cfg : Config) (c : Conn) (handler : StreamHandler) : Task.EAsync IO.Error Unit :=

@@ -47,54 +47,91 @@ connection loops), and `runK` interprets incrementally by raw resume.
 
 namespace LeanIn.Runtime
 
-/-- **A raw completion cell**: a result slot plus the raw waiters to run on resolution, first-wins. The task
-analogue of the socket layer's raw delivery — a `resolve` runs its waiters directly on the resolving thread,
-never through a `Join` cell's `Item`.
-
-**Single-carrier, so a plain `IO.Ref`, not a mutex.** Every access — a spawned machine's `resolve` on
-completion, a parent's `await` — runs on the one carrier thread, so there is no contention to exclude. And it
-is correct, not merely cheaper: a carrier's step runs to its next effect without yielding, so the
-read-modify-write in `resolve`/`await` is atomic on that thread — no other computation can interleave between
-the `get` and the `set`. A `Std.Mutex` would buy an atomic lock for a race that cannot occur, and would
-misstate the design (it would imply a second thread could hold the cell). If the engine ever grows a second
-carrier, this becomes a mutex again; today it is not. -/
-structure RawCellState (α : Type) where
+/-- The cell's coordination state: where a completion lands and who is waiting for it. -/
+private structure RawCellState (α : Type) where
   result : Option α := none
   waiters : List (α → IO Unit) := []
 
-structure RawCell (α : Type) where
-  state : IO.Ref (RawCellState α)
+/-- The representation behind a `RawCell`: one mutex-guarded cell. A resolution and a wait may run on
+different carriers — the loop completion that resolves the cell and the parked awaiter — so the
+read-modify-write in `resolve`/`await` must exclude the other thread. Continuations run after the lock is
+released. -/
+private structure RawCellImpl (α : Type) where
+  state : Std.Mutex (RawCellState α)
+
+/-- The operations behind a raw cell, kept in a private spec so the public type has no public eliminator:
+the result slot and its mutex cannot be reached from outside this module. -/
+private structure RawCellSpec (α : Type) where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation value a constructor produced. -/
+  ofImpl : RawCellImpl α → ty
+  /-- Unwrap a value for an operation inside this module. -/
+  toImpl : ty → RawCellImpl α
+
+private def rawCellSpecImpl (α : Type) : RawCellSpec α where
+  ty := RawCellImpl α
+  ofImpl := id
+  toImpl := id
+
+private opaque rawCellSpec (α : Type) : RawCellSpec α := rawCellSpecImpl α
+
+/-- **A raw completion cell**: a result slot plus the raw waiters to run on resolution, first-wins. The task
+analogue of the socket layer's raw delivery — a `resolve` runs its waiters on the resolving thread, never
+through a `Join` cell's `Item`. A token rather than a record: its representation is the private spec above, so
+a caller can hold one and hand it to `new`/`resolve`/`await` but cannot read the slot or construct one. -/
+def RawCell (α : Type) : Type := (rawCellSpec α).ty
+
+private def RawCell.ofImpl (c : RawCellImpl α) : RawCell α := (rawCellSpec α).ofImpl c
+private def RawCell.toImpl (c : RawCell α) : RawCellImpl α := (rawCellSpec α).toImpl c
 
 namespace RawCell
 
-def new : IO (RawCell α) := return ⟨← IO.mkRef {}⟩
+/-- A fresh cell with no result and no waiter. -/
+def new : IO (RawCell α) := return RawCell.ofImpl ⟨← Std.Mutex.new {}⟩
 
-/-- Resolve, first-wins: a later resolve is ignored (a race's loser, or a redundant completion). -/
+/-- Resolve, first-wins: a later resolve is ignored (a race's loser, or a redundant completion). The waiters
+are taken inside the lock and run after it is released, so a continuation that resolves or awaits another
+cell cannot deadlock against this one. -/
 def resolve (cell : RawCell α) (v : α) : IO Unit := do
-  let st ← cell.state.get
-  match st.result with
-  | some _ => pure ()
-  | none   =>
-    cell.state.set { st with result := some v, waiters := [] }
-    for w in st.waiters do w v
+  let waiters ← (RawCell.toImpl cell).state.atomically do
+    let st ← get
+    match st.result with
+    | some _ => return ([] : List (α → IO Unit))
+    | none   =>
+        set { st with result := some v, waiters := [] }
+        return st.waiters
+  for w in waiters do w v
 
 /-- Park a raw waiter, or run it now if the cell already holds a value. -/
 def await (cell : RawCell α) (resume : α → IO Unit) : IO Unit := do
-  let st ← cell.state.get
-  match st.result with
+  let ready? ← (RawCell.toImpl cell).state.atomically do
+    let st ← get
+    match st.result with
+    | some v => return some v
+    | none   =>
+        set { st with waiters := st.waiters ++ [resume] }
+        return none
+  match ready? with
   | some v => resume v
-  | none   => cell.state.set { st with waiters := st.waiters ++ [resume] }
+  | none   => pure ()
 
 end RawCell
 
 /-- **Select, raw**: first-wins over two completion cells of one type. The first cell to resolve resumes the
 waiter with its index and value; the other's resolution is ignored (its waiter stays registered and no-ops
 when it fires). Registration order is the tie rule — the first cell registers first, so an already-resolved
-first handle wins — as `Task.select` documents. -/
+first handle wins — as `Task.select` documents. The two cells may complete on different carriers, so the
+winner is claimed under a mutex and the chosen continuation runs after that lock is released. -/
 def selectRaw (h0 : RawCell α) (h1 : RawCell α) (resume : Nat × α → IO Unit) : IO Unit := do
-  let won ← IO.mkRef false
+  let won ← Std.Mutex.new false
   let once (i : Nat) : α → IO Unit := fun v => do
-    let first ← won.modifyGet fun b => if b then (false, b) else (true, true)
+    let first ← won.atomically do
+      let taken ← get
+      if taken then return false
+      else
+        set true
+        return true
     if first then resume (i, v)
   RawCell.await h0 (once 0)
   RawCell.await h1 (once 1)
@@ -113,7 +150,7 @@ inductive Outcome (α : Type) where
 cleanup actions a request registered. Cancellation sets the token and runs the registered timer retirements;
 the computation aborts at its next interpreter step or at the timer it was parked on. `exit` runs the cleanup
 list exactly once, whether the computation succeeded, raised, or aborted. -/
-structure ScopeState where
+private structure ScopeState where
   /-- Live timers: identity and the action that retires one. -/
   waits : List (Nat × IO Unit) := []
   /-- Actions run once when the scope exits. -/
@@ -125,36 +162,68 @@ structure ScopeState where
   /-- The cancellation abort has been delivered; a late step or timer must not deliver a second. -/
   cancelDelivered : Bool := false
 
-structure Scope where
-  id : Nat := 0
+/-- The representation behind a `Scope`: its id, its cancellation token, the parent's state cell for
+unregistering on exit, and its own state cell. Private: the public `Scope` below is the only type a caller
+sees. -/
+private structure ScopeImpl where
+  id : Nat
   cancel : Task.Cancel
   /-- The parent's state cell, for unregistering on exit. -/
-  parent : Option (Std.Mutex ScopeState) := none
+  parent : Option (Std.Mutex ScopeState)
   state : Std.Mutex ScopeState
+
+/-- The operations behind a scope, kept in a private spec so the public type has no public eliminator: no
+`cases` can reach the token, parent cell or state behind a scope. -/
+private structure ScopeSpec where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation value a constructor produced. -/
+  ofImpl : ScopeImpl → ty
+  /-- Unwrap a value for an operation inside this module. -/
+  toImpl : ty → ScopeImpl
+
+private def scopeSpecImpl : ScopeSpec where
+  ty := ScopeImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque scopeSpec : ScopeSpec := scopeSpecImpl
+
+/-- **A cancellation scope.** A token rather than a record: its representation is the private spec above, so a
+caller can hold one and hand it to the operations here but cannot construct one, read its fields, or
+pattern-match it. -/
+def Scope : Type := scopeSpec.ty
+
+private def Scope.ofImpl (s : ScopeImpl) : Scope := scopeSpec.ofImpl s
+private def Scope.toImpl (s : Scope) : ScopeImpl := scopeSpec.toImpl s
 
 namespace Scope
 
 def new : IO Scope := do
-  return { cancel := ← Task.Cancel.new, state := ← Std.Mutex.new ({} : ScopeState) }
+  let cancel ← Task.Cancel.new
+  let state ← Std.Mutex.new ({} : ScopeState)
+  return Scope.ofImpl { id := 0, cancel := cancel, parent := none, state := state }
 
 /-- Register a timer retirement; the returned action removes it (a normal fire or abort). -/
 def addWait (s : Scope) (retire : IO Unit) : IO (IO Unit) := do
-  let id ← s.state.atomically do
+  let si := Scope.toImpl s
+  let id ← si.state.atomically do
     let st ← get
     let id := st.nextId
     set { st with nextId := id + 1, waits := (id, retire) :: st.waits }
     return id
-  return (s.state.atomically (modify (fun st => { st with waits := st.waits.filter (·.1 != id) })) : IO Unit)
+  return (si.state.atomically (modify (fun st => { st with waits := st.waits.filter (·.1 != id) })) : IO Unit)
 
 /-- Register cleanup to run on the scope's single exit. -/
 def onExit (s : Scope) (act : IO Unit) : IO Unit :=
-  s.state.atomically (modify (fun st => { st with exits := act :: st.exits }))
+  (Scope.toImpl s).state.atomically (modify (fun st => { st with exits := act :: st.exits }))
 
 /-- Cancel: set the token, take the live timers and children, then retire the timers and cancel the children.
 Their abort continuations (or the interpreter's next step) deliver the abort; `exit` then runs cleanup once. -/
 def cancelNow (s : Scope) : IO Unit := do
-  Task.Cancel.set s.cancel
-  let (waits, children) ← s.state.atomically do
+  let si := Scope.toImpl s
+  Task.Cancel.set si.cancel
+  let (waits, children) ← si.state.atomically do
     let st ← get
     set { st with waits := [], children := [] }
     return (st.waits.map (·.2), st.children.map (·.2))
@@ -163,18 +232,20 @@ def cancelNow (s : Scope) : IO Unit := do
 
 /-- A child scope: it is cancelled with its parent and unregisters itself when it exits. -/
 def child (p : Scope) : IO Scope := do
+  let pi := Scope.toImpl p
   let c ← Scope.new
-  let id ← p.state.atomically do
+  let ci := Scope.toImpl c
+  let id ← pi.state.atomically do
     let st ← get
     let id := st.nextId
     set { st with nextId := id + 1, children := (id, c.cancelNow) :: st.children }
     return id
-  return { c with id, parent := some p.state }
+  return Scope.ofImpl { ci with id := id, parent := some pi.state }
 
 /-- First request for the cancellation abort. False once one was delivered, so a step and a timer cannot both
 run the abort continuation. -/
 def claimCancel (s : Scope) : IO Bool := do
-  s.state.atomically do
+  (Scope.toImpl s).state.atomically do
     let st ← get
     if st.cancelDelivered then return false
     set { st with cancelDelivered := true }
@@ -183,7 +254,8 @@ def claimCancel (s : Scope) : IO Bool := do
 /-- Run the cleanup list once. A second call, whether from another terminal path or an explicit call, does
 nothing. -/
 def exit (s : Scope) : IO Unit := do
-  let exits? ← s.state.atomically do
+  let si := Scope.toImpl s
+  let exits? ← si.state.atomically do
     let st ← get
     if st.exited then return none
     set { st with exited := true, waits := [], children := [] }
@@ -192,10 +264,10 @@ def exit (s : Scope) : IO Unit := do
   | none => pure ()
   | some exits =>
       for act in exits do act
-      match s.parent with
+      match si.parent with
       | none => pure ()
       | some p =>
-          p.atomically (modify (fun st => { st with children := st.children.filter (·.1 != s.id) }))
+          p.atomically (modify (fun st => { st with children := st.children.filter (·.1 != si.id) }))
 
 end Scope
 
@@ -245,7 +317,7 @@ partial def runK (scope : Option Scope) (m : VM α) (kok : α → IO Unit) (kerr
     (kab : IO.Error → IO Unit) : IO Unit := do
   match scope with
   | some s =>
-      if ← Task.Cancel.isSet s.cancel then
+      if ← Task.Cancel.isSet (Scope.toImpl s).cancel then
         if ← s.claimCancel then
           kab (.userError "VM: the scope was cancelled")
           return
@@ -267,10 +339,15 @@ partial def runK (scope : Option Scope) (m : VM α) (kok : α → IO Unit) (kerr
     | some (.error e) => kerr e)
   | .sleepE cl d kk => do
     let cancel ← match scope with
-      | some s => (Pure.pure s.cancel : IO Task.Cancel)
+      | some s => (Pure.pure (Scope.toImpl s).cancel : IO Task.Cancel)
       | none   => Task.Cancel.new
-    let unregRef ← IO.mkRef ((Pure.pure () : IO Unit))
-    let unregister : IO Unit := do (← unregRef.get)
+    -- The retirement action is installed by one thread and read by the clock's fire (or by the cancel path),
+    -- so the slot is mutex-guarded rather than a plain `IO.Ref`: the timer and a cancelling carrier can reach
+    -- it from different threads.
+    let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
+    let unregister : IO Unit := do
+      let retire ← unreg.atomically do get
+      retire
     let fire : IO Unit := do
       unregister
       runK scope kk kok kerr kab
@@ -282,7 +359,8 @@ partial def runK (scope : Option Scope) (m : VM α) (kok : α → IO Unit) (kerr
     let retire ← cl.scheduleCancel d cancel fire onCancel
     match scope with
     | some s =>
-        unregRef.set (← s.addWait retire)
+        let retireWait ← s.addWait retire
+        unreg.atomically do set retireWait
         -- A cancel that took the wait list before this registration still owns the token.
         if ← Task.Cancel.isSet cancel then retire
     | none => (Pure.pure () : IO Unit)

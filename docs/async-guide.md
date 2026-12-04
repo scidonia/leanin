@@ -102,11 +102,23 @@ compiler needs no new effect (D23).
 The effect set keeps one public entry for a pending computation that is not one of the forms above:
 `LeanIn.Async.awaitOp push op`.
 
-`LeanIn.Async.awaitOp` (`LeanIn/Async/Op.lean`) takes the executor's inject (`push : Task.Item → BaseIO Unit`,
+`LeanIn.Async.awaitOp` (`LeanIn/Async.lean`) takes the executor's inject (`push : Task.Item → BaseIO Unit`,
 normally `LeanIn.Runtime.sharedPush e`), an ordinary `Task.Async α`, and the continuation the generator fills.
 Its resume value is `α`; a `Task.EAsync ε α` is `Task.Async (Except ε α)`, so awaiting one yields
 `Except ε α` and the author matches the error channel. The bound value needs an ascription, because the
 compiler reads a field's type from the effect and this form carries only the author's declared parameter type.
+
+**Direct-import compatibility.** `LeanIn.Async.awaitOp` is declared in `LeanIn/Async.lean`;
+`LeanIn/Async/Op.lean` no longer declares it and now imports only `Std`. A module that imported
+`LeanIn.Async.Op` solely for `awaitOp` must import `LeanIn.Async` instead — the qualified name and signature
+are unchanged, and `LeanIn.lean` still re-exports `LeanIn.Async`. A module that relied on `LeanIn.Task.Basic`
+or `LeanIn.Sched.Executor` being exposed transitively by `LeanIn.Async.Op` must now import the module that
+declares the name it uses.
+
+**Generated server surface.** `LeanIn.Http.Server.drive` and `driveStream` remain result-bearing `async`
+machines, so their generated `run`, `spawn` and `step` names keep their signatures and the public
+`drive.St`/`driveStream.St` type names remain available. The generated constructors and fields of those state
+types are internal and are not preserved against the previous layout.
 
 The operation runs as one step on whichever carrier fires the item. It is not wrapped in an `IO` action and
 nothing blocks: if it suspends, its continuation is delivered through the same inject. A synchronous
@@ -151,8 +163,8 @@ with the same `async def` form an in-tree module uses. It defines:
 
 The generated names are the public surface: `name.run` (the runner the classifier calls, taking a
 `LeanIn.Async.Completion` last), `name.spawn` (the push-taking spawner returning a `RawCell`), and the state
-type `name.St` with its constructors. Their field layout is compiler-owned and may change between cuts; the
-hand-written code depends only on the runner, the spawner, and the result type. A path that never reaches
+type name `name.St`. The constructors and fields of that state type are internal and may change between cuts;
+the hand-written code depends only on the runner, the spawner, and the result type. A path that never reaches
 `return`, `throw`, or another terminal never resolves its completion.
 
 Run the check — it builds the external package from its own directory, then drives every machine, and one

@@ -39,7 +39,9 @@ affirmative control is that action executed for real: on a separate harness cloc
 and single-carrier and the clock is fresh at instant `0`: a child computation appends `start` to the same list,
 sleeps to virtual instant `30`, and takes the same `recordAfter` action after waking. The deadline is instant
 `10`. The root, after the timeout returns, sleeps to instant `50`, so `10 < 30 < 50` strictly, and the child's
-sleep is reached before the root's.
+sleep is reached before the root's. Those three instants are the runtime API's millisecond offsets, while the
+record's `advanced` is the harness clock's own nanosecond reading: the same instants are `10,000,000`,
+`30,000,000` and `50,000,000` on the clock, and the relation is read in that unit.
 
 **When.** The client invokes `Runtime.withTimeout` at virtual instant `0` with the deadline of `10` and that
 child as its computation, waits for the `Option` result, sleeps until instant `50`, and reads the harness
@@ -51,8 +53,10 @@ the deadline won, so the result is the timeout's and not a value. `start` is `tr
 must not see a post-sleep effect did see the child begin, which is what makes `after=false` an observation
 about the child rather than about a recorder that never ran. `after` is `false`: the same `List.contains` that
 observed the marker in the affirmative control found nothing recorded after the child's sleep. `advanced` is at
-least `30`, so the clock reached the instant the child wakes at, and the absence is read after the child could
-have resumed rather than before it ever could. `afterDetectedWhenPresent` is `true`: the affirmative control's
+least `30,000,000` — the harness clock's raw nanosecond reading, at least the child's 30 ms wake instant — so the
+clock reached the instant the child wakes at, and the absence is read after the child could have resumed rather
+than before it ever could. That threshold is a clock nanosecond value and never the millisecond sleep offset
+compared against it. `afterDetectedWhenPresent` is `true`: the affirmative control's
 actual reading, required before the absence may be accepted, because a `false` there is a fixture or control
 setup failure rather than this `Then`.
 

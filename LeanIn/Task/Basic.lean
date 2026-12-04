@@ -65,16 +65,84 @@ completion), the harness clock's fire (`Runtime/Clock.lean`), `Runtime.Handle.sp
 
 namespace LeanIn.Task
 
+/-- **How a task handle was settled**: the first writer that decided it. A completion and a cancellation race,
+and exactly one of them is recorded, so a terminal observer runs for one outcome rather than for whichever
+write happened to arrive. -/
+inductive Settlement where
+  | completed
+  | cancelled
+
+/-- The settlement state of a token: the outcome once a writer has finalized it, a writer's reservation of the
+outcome it is about to finalize, and the root observers still waiting for it. Ordinary and nested tokens carry
+the state but no observers; only a direct root registers them.
+
+The reservation is what a cancellation takes before its pre-settlement phase. It is a claim on `.cancelled`,
+and `settle` refuses a `.completed` settlement while one is held, so a completion cannot decide the outcome
+inside the window that phase opens. A completion that settles first leaves the reservation to fail instead, and
+the cancellation then runs no phase and writes nothing. -/
+private structure CancelSettlement where
+  /-- The outcome once its writer has finalized it. -/
+  settled : Option Settlement := none
+  /-- The outcome a writer has reserved and will finalize; set by `reserveCancellation`. -/
+  claim : Option Settlement := none
+  nextId : Nat := 0
+  observers : List (Nat × (Settlement → IO Unit)) := []
+  deriving Inhabited, Nonempty
+
+/-- The representation behind a `Cancel`: one flag under the mutex its `set` and `isSet` share, the token's id,
+whether it is a direct root's, and the settlement cell. Private: the public `Cancel` below is the only type a
+caller sees. -/
+private structure CancelImpl where
+  /-- The cancellation flag, under the same mutex its `set` and `isSet` share: a step reads it on one carrier
+  while a cancellation may set it from another. -/
+  flag : Std.Mutex Bool
+  id : Nat
+  /-- Whether this token belongs to a direct root started by `Task.Async.spawnRoot`. -/
+  root : Bool
+  /-- The settlement state: the outcome once decided, a cancellation's reservation of it, and the root observers
+  waiting for it. -/
+  settlement : Std.Mutex CancelSettlement
+
+/-- The operations behind a cancellation token, kept in a private spec so the public type has no public
+eliminator: no `cases` can reach the flag, id, root marker or settlement cell behind a token. -/
+private structure CancelSpec where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation value a constructor produced. -/
+  ofImpl : CancelImpl → ty
+  /-- Unwrap a value for an operation inside this module. -/
+  toImpl : ty → CancelImpl
+
+private def cancelSpecImpl : CancelSpec where
+  ty := CancelImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque cancelSpec : CancelSpec := cancelSpecImpl
+
 /-- **A computation's cancellation token.** One flag, with the two operations a cancellation needs: `set`, which
 is what requesting one does, and `isSet`, which is what a step asks before running.
 
 The id is here so that a question can be asked *about one computation* — how many registrations it still holds —
 rather than about the runtime, whose total includes every other computation's and is not stable at the moment of a
 read. `BaseIO` and not `IO` for the flag, because the read happens on a step's path and scheduling is `BaseIO`;
-idempotent, because a cancellation is a request rather than a state transition, so a second one is not a defect. -/
-structure Cancel where
-  flag : IO.Ref Bool
-  id : Nat
+idempotent, because a cancellation is a request rather than a state transition, so a second one is not a defect.
+
+The flag is a `Std.Mutex`, not a plain `IO.Ref`. A step may read it on one carrier while a cancellation sets it
+from another — a request's cancellation reaches a parked handler's token from whichever thread runs the cancel —
+so the read and the write share one lock rather than relying on a reference update being ordered.
+
+`root` marks the token of a handle started by `Task.Async.spawnRoot`. Only that token's settlement is observed:
+`Tcp.connectHostRoot` running as the direct root registers its staged-client cleanup and terminal callbacks there,
+while a plain `Tcp.connectHost` and an ordinary or nested computation keep their existing ownership and register
+none. The marker is on the token, not on `Ctx`: a bind continuation of the root keeps the token, and a nested
+`Async.spawn` mints a fresh non-root token. A token rather than a record: its representation is the private spec
+above, so a caller can hold one and hand it to the operations here but cannot construct one, read its fields, or
+pattern-match it. -/
+def Cancel : Type := cancelSpec.ty
+
+private def Cancel.ofImpl (c : CancelImpl) : Cancel := cancelSpec.ofImpl c
+private def Cancel.toImpl (c : Cancel) : CancelImpl := cancelSpec.toImpl c
 
 namespace Cancel
 
@@ -86,16 +154,120 @@ same `n` and hand out the same id. That matters because an id is how a question 
 make that answer wrong. An id only has to distinguish the tokens alive at one moment. -/
 initialize counter : Std.Mutex Nat ← Std.Mutex.new 0
 
-def new : IO Cancel := do
+private def fresh (root : Bool) : IO Cancel := do
   let n ← counter.atomically do
     let n ← get
     set (n + 1)
     return n
-  return ⟨← IO.mkRef false, n⟩
+  return Cancel.ofImpl ⟨← Std.Mutex.new false, n, root, ← Std.Mutex.new ({} : CancelSettlement)⟩
 
-def set (c : Cancel) : BaseIO Unit := c.flag.set true
+/-- A token for an ordinary computation or a nested spawn: its cell is settled by whoever wins, but it is not a
+direct root and registers no outer-cell observer. -/
+def new : IO Cancel := fresh false
 
-def isSet (c : Cancel) : BaseIO Bool := c.flag.get
+/-- A token for a direct root: its settlement observers are the root's cleanup and terminal callbacks. -/
+def newRoot : IO Cancel := fresh true
+
+/-- Whether this token is a direct root's. -/
+def isRoot (c : Cancel) : Bool := (Cancel.toImpl c).root
+
+/-- **The token's identity**: what a question about one computation asks, and what attributes a registration to
+the token it was made for. An id only has to distinguish the tokens alive at one moment. -/
+def id (c : Cancel) : Nat := (Cancel.toImpl c).id
+
+/-- The runtime-installed phase a direct `Task.cancel` runs after the token is set and after the cancellation has
+reserved the token's settlement, before that settlement is finalized. The task layer owns no cancellation
+registry and no I/O loop, so the phase is installed by the runtime that does; without an installed phase the task
+layer's cancellation keeps its own steps and no runtime work runs. -/
+private initialize preSettlementHook : IO.Ref (Option (Cancel → IO (Option IO.Error))) ← IO.mkRef none
+
+/-- **Install the runtime's pre-settlement cancellation phase.** `Runtime.cancel` runs the same phase directly;
+this is what makes a task owner's `Task.cancel` reach the same observer drain, loop withdrawal and reading. Only
+the cancellation that reserved the token's settlement runs it, and the phase reports the first IO failure it
+observed, which the cancellation reports after the handle is settled. -/
+def installPreSettlement (phase : Cancel → IO (Option IO.Error)) : IO Unit :=
+  preSettlementHook.set (some phase)
+
+/-- **Run the installed pre-settlement phase**, if the runtime has installed one. -/
+def preSettlement (c : Cancel) : IO (Option IO.Error) := do
+  match ← preSettlementHook.get with
+  | some phase => phase c
+  | none       => pure none
+
+/-- **Register a direct root's settlement observer.** Returns `some id` for a root token and `none` for an
+ordinary or nested one, whose settlement has no outer-cell observer; a caller that needs to keep its existing
+behavior checks the result. A registration made after the settlement runs the callback immediately with the
+recorded outcome, so a callback cannot be left waiting on a cell that was already decided. -/
+def onSettled (c : Cancel) (act : Settlement → IO Unit) : IO (Option Nat) := do
+  let ci := Cancel.toImpl c
+  if !ci.root then return none
+  let (id, now?) ← ci.settlement.atomically do
+    let s ← get
+    let id := s.nextId
+    match s.settled with
+    | some o => return (id, some o)
+    | none =>
+        set { s with nextId := id + 1, observers := (id, act) :: s.observers }
+        return (id, none)
+  match now? with
+  | some o => act o
+  | none   => pure ()
+  return some id
+
+/-- **Reserve the cancellation outcome.** Returns whether this call reserved it. `true` makes this cancellation
+the winner: it is then the only caller that runs the pre-settlement phase and finalizes `.cancelled`. `false`
+means a completion has already settled the token, or another cancellation has reserved it and will finalize it,
+so this call runs no phase and writes nothing.
+
+The reservation is taken under the settlement's own lock, which makes the cancellation's phase and its outcome a
+single decision: while it is held every `.completed` settlement loses, and only the holder may finalize. Without
+it a completion could settle `.completed` after the phase had already frozen a direct root's tracing, leaving the
+completion to suppress its own terminal event while the cancellation's callback never ran. A registration made
+with `onSettled` while the reservation is held stays queued and runs when the holder finalizes. -/
+def reserveCancellation (c : Cancel) : IO Bool := (Cancel.toImpl c).settlement.atomically do
+  let s ← get
+  if s.settled.isSome || s.claim.isSome then return false
+  set { s with claim := some .cancelled }
+  return true
+
+/-- **Settle a token first-wins** — the finalizer for an outcome its writer owns. A `.cancelled` settlement
+requires the reservation `reserveCancellation` took, so only the winning cancellation finalizes a cancellation;
+`.completed` wins only while no reservation is held, so a reserved cancellation cannot be overtaken by a
+completion. The first call to win records the outcome and runs every observer registered for it; a later call, or
+one whose outcome another writer reserved, is a loser and runs nothing, and the cell `Join.resolveFirst?` writes
+is therefore written by exactly one writer. Returns whether this call won, together with the first observer
+failure — a failing observer neither undoes the settlement nor skips the remaining observers, so the caller can
+rethrow it once the settlement it observed is complete. -/
+def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
+  let observers? ← (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    match s.settled with
+    | some _ => return none
+    | none =>
+        let owned :=
+          match o with
+          | .cancelled =>
+              match s.claim with
+              | some .cancelled => true
+              | _               => false
+          | .completed => s.claim.isNone
+        if !owned then return none
+        set { s with settled := some o, observers := [] }
+        return some s.observers
+  match observers? with
+  | none => return (false, none)
+  | some observers =>
+      let mut failure : Option IO.Error := none
+      for (_, f) in observers do
+        try
+          f o
+        catch e =>
+          if failure.isNone then failure := some e
+      return (true, failure)
+
+def set (c : Cancel) : BaseIO Unit := (Cancel.toImpl c).flag.atomically do modify (fun _ => true)
+
+def isSet (c : Cancel) : BaseIO Bool := (Cancel.toImpl c).flag.atomically do get
 
 end Cancel
 
@@ -277,22 +449,31 @@ def Join.resolve (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO Unit 
     | none   => set (some v, ([] : List (Join.Waiter α))); return st.2
   for w in ws do Join.deliver push w v
 
-/-- **Resolve unless it is already resolved**: the first writer wins and a later one is *ignored* rather than a
-defect.
+/-- **Resolve unless it is already resolved**, reporting whether this call won: the first writer wins and a later
+one is *ignored* rather than a defect.
 
 Separate from `resolve` on purpose, and the difference is a law rather than a convenience. `resolve` states
 that a handle has one writer, and is loud when that is broken; this states that several writers may race and
-the result is the first of them, which is what a timeout or a `select`-shaped operation needs and what a
-computation which is simply finishing normally must not rely on. -/
-def Join.resolveFirst (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
+the result is the first of them, which is what a timeout or a `select`-shaped operation needs. The `Bool` is what
+a task completion checks against its token's settlement: only the winner writes, and a loser never replaces the
+value. -/
+def Join.resolveFirst? (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO Bool := do
   let ws? ← j.lock.atomically do
     let st ← get
     match st.1 with
     | some _ => return none
     | none   => set (some v, ([] : List (Join.Waiter α))); return some st.2
   match ws? with
-  | some ws => for w in ws do Join.deliver push w v
-  | none    => pure ()
+  | some ws =>
+      for w in ws do Join.deliver push w v
+      return true
+  | none    => return false
+
+/-- The former `IO Unit` shape of `resolveFirst?`, kept for the many callers that only need the cell settled and
+do not ask who won. -/
+def Join.resolveFirst (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
+  let _ ← Join.resolveFirst? j push v
+  pure ()
 
 /-- **Register, or run now.** An awaiter that arrives after the value did must not be left waiting: it runs
 immediately under its own context — the same worker's step, so nothing is deferred and no route is needed. That
@@ -374,14 +555,30 @@ structure Task (α : Type) where
   computation leaves behind is attributed to it. -/
   token : Cancel
 
-/-- **Cancel a handle's computation**: its token is set, so `Item.fire` skips its steps from now on, and its cell
-is resolved with `v` through `resolveFirst`.
+/-- **Cancel a handle's computation**: its token is set, so `Item.fire` skips its steps from now on, the
+cancellation reserves the token's settlement, and the caller whose reservation succeeded runs the runtime's
+pre-settlement phase and settles the cell with `v` through `resolveFirst?`.
 
-`resolveFirst` is the law for this race rather than `resolve`: `resolve` states that a handle has one writer and is
-loud when that is broken, while here a computation finishing and a cancellation arriving genuinely race, and the
-first of them is the result. So a computation that has already produced its value keeps it — a cancellation never
-replaces a value that exists — and a cancellation that arrives first is delivered exactly once and immediately,
-rather than leaving an awaiter parked forever on a value that will never come.
+The pre-settlement phase is the one the runtime installs with `Cancel.installPreSettlement`: the cancellation
+observers registered for this token, the loop registrations and native submissions it owns, and the
+outer-resolution reading. It is the same phase `Runtime.cancel` runs, so a task owner's cancellation withdraws a
+queued lookup and runs the observers — a traced `connectHost`'s withdrawal and terminal reporting among them —
+before the handle is settled. The task layer cannot retire a `Runtime.Hooks` registry itself: a `Task`/`Cancel`
+carries no `Hooks`, so a stock-task registration left under a `Hooks` the caller owns is retired by
+`Runtime.cancel`, which holds one. A cancellation observer that captures its own `Hooks` retires them during its
+finalization, which is how a `Task.cancel` draining the observer still retires a traced connect's registrations.
+
+The settlement is a reservation rather than a bare write. `reserveCancellation` claims `.cancelled` under the
+token's settlement before the phase runs, so while the reservation is held every `.completed` settlement loses: a
+completion cannot decide a direct root between the phase's trace freeze and the cancellation's own callback, and
+the winning cancellation finalizes `.cancelled` and runs the token's `onSettled` callbacks — a `connectHost`'s
+pending-client cleanup among them — before the cell value is visible. A completion that settled `.completed`
+before the reservation is the winner instead: the reservation fails, this call runs no phase, and the value that
+completion delivered is never replaced. A second cancellation that loses the reservation returns without a phase
+or a write, so the phase runs exactly once. The winner resolves the cell with `v` exactly once and immediately,
+rather than leaving an awaiter parked forever on a value that will never come; `resolveFirst?` remains the cell's
+own first-wins check. A phase failure — including an unexpected `IO` exception — is reported only after the
+settlement and the cell write are complete, so it cannot strand the awaiter.
 
 `push` is the **cancelling step's own route** — `Async.ctx`'s `resume` — because a resolution delivers the cell's
 waiters as items on the resolving step's queue: the route comes from the firer and the token from the waiter, so a
@@ -390,10 +587,36 @@ cancelled awaiter's continuation runs on the worker that cancelled, not on the o
 `v` is the caller's because this layer has no error of its own to give: `EAsync`'s handles are `Task (Except ε α)`,
 so a server passes `.error (.userError "…")`.
 
-Retiring the computation's registrations is not here but in the runtime, which is where the registry is. -/
+Retiring the computation's `Hooks` registrations is not here but in the runtime, which is where the registry is;
+the installed pre-settlement phase performs the runtime half of the cancellation. -/
 def Task.cancel (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
   t.token.set
-  Join.resolveFirst t.cell push v
+  if ← Cancel.reserveCancellation t.token then
+    -- This call holds the reservation, so it is the one that runs the phase and finalizes. An unexpected phase
+    -- exception is captured rather than propagated here: the settlement and the cell write below must complete
+    -- first, or the awaiter would be stranded, and the exception is rethrown after them.
+    let phaseFailure ←
+      try
+        Cancel.preSettlement t.token
+      catch e =>
+        pure (some e)
+    let (_, failure) ← Cancel.settle t.token .cancelled
+    let _ ← Join.resolveFirst? t.cell push v
+    if let some e := phaseFailure then throw e
+    if let some e := failure then throw e
+
+/-- **Complete a task handle first-wins.** A completion wins the token's settlement only while no cancellation
+has reserved or settled it; a winning completion runs the root's registered observers — a `Tcp.connectHost`'s
+`.connectWon`, for the one direct-root route — *before* the cell is written, and then sets the cell through
+`Join.resolveFirst?`. A token a cancellation reserved or already settled does not write, so a losing completion
+neither replaces the cancellation's value nor delays it. The error of a failing observer is rethrown after the
+cell is settled, because the settlement it observed is complete either way. -/
+def settleCompleted (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
+  let (won, failure) ← Cancel.settle t.token .completed
+  if won then
+    let _ ← Join.resolveFirst? t.cell push v
+    pure ()
+  if let some e := failure then throw e
 
 /-- **Start a computation on the current worker.** The child's first step is enqueued through the *parent's* local
 route, which the parent is running on, so that push is owner-made; and the child's own context is built **at fire
@@ -404,14 +627,41 @@ that ran each parent rather than the worker that created it.
 Only the token is fresh and the ambient context inherited: `cancel` is the child's own, and `«local»` is the
 parent's, the innermost enclosing value at this spawn site. Cancelling the parent therefore does not stop the
 child, whether it has started or not: every spawned computation is cancellable on its own, which is `abort`
-rather than structured cancellation. A computation that wants its children to stop with it has to cancel them. -/
+rather than structured cancellation. A computation that wants its children to stop with it has to cancel them.
+
+The completion is `settleCompleted`: the child's own finish and a `Runtime.cancel` are the two writers a
+handle may have, and the token's settlement decides the one that writes. -/
 def Async.spawn (a : Async α) : Async (Task α) := ⟨fun k ctx => do
   let cell ← Join.new
   let cancel ← Cancel.new
   ctx.resume (Item.ofIndexed (some cancel) (fun i =>
-    a.step (fun v ctx' => Join.resolve cell ctx'.resume v)
+    a.step (fun v ctx' => settleCompleted ⟨cell, cancel⟩ ctx'.resume v)
            { ctx.rebind i with cancel := cancel }))
   k ⟨cell, cancel⟩ ctx⟩
+
+/-- **Start a computation as a direct root, and settle its cell only after the result is ready.** This is the
+one route whose token is a root token: a production operation run as `a` — `Tcp.connectHostRoot`, with or without
+a trace sink — registers its staged-client cleanup and terminal callbacks with `Cancel.onSettled` on the
+computation token it is given, and the callbacks observe the handle's first-wins settlement. A plain
+`Tcp.connectHost` run here stages nothing and keeps the ordinary ownership handoff.
+
+`resultReady` runs after `a` produced its value and before the root cell is written, and it may park. A
+cancellation that reserves the token while it is parked finalizes it `.cancelled`, runs the registered cleanup
+before the cancellation value is visible, and the completion's later `settleCompleted` loses and writes nothing.
+A completion that settles `.completed` before that reservation wins instead: it runs the registered success
+callback before the value is delivered — handing the staged client over, and for a traced connect reporting
+`.connectWon` — and then writes the cell, while a later cancellation's reservation fails and runs no phase.
+Ordinary and nested spawns mint a non-root token, so their cells and ownership are unchanged. -/
+def Async.spawnRoot (a : Async α) (resultReady : α → Async Unit) : Async (Task α) :=
+  ⟨fun k ctx => do
+    let cell ← Join.new
+    let cancel ← Cancel.newRoot
+    ctx.resume (Item.ofIndexed (some cancel) (fun i =>
+      a.step (fun v ctx' =>
+        (resultReady v).step (fun _ ctx'' =>
+          settleCompleted ⟨cell, cancel⟩ ctx''.resume v) ctx')
+        { ctx.rebind i with cancel := cancel }))
+    k ⟨cell, cancel⟩ ctx⟩
 
 /-- **The value, if it is already there.** -/
 def Join.value? (j : Join α) : IO (Option α) := j.lock.atomically do return (← get).1

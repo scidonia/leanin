@@ -1,7 +1,6 @@
 module
 
 public import Std
-public import Std.Async.TCP
 public import LeanIn.Runtime.Io
 public import LeanIn.Runtime.Leaf
 public import LeanIn.Runtime.Time
@@ -14,26 +13,25 @@ public section
 /-!
 # Sockets on our carriers
 
-`interface.md` §4 said the leaf operations stay in `Std.Async` and are reached across W1's seam. That is true of
-the **client** half only today. The server's listener and connections are `LeanIn/Runtime/Io.lean`'s: one of our
-own libuv loops, driven by a stock task, parks each operation on one of our `Join` cells and resolves it through
-the runtime's inject — so no promise bridge stands between a socket completion and the carrier that resumes on
-it. This file keeps the operations' names, types and meanings, so `Http.lean` and the accept loops below did not
-change; what changed is what they run on.
+`interface.md` §4 records which leaf operations are ours. For sockets, `LeanIn/Runtime/Io.lean` owns the shim loops
+and operations. In the default context, raw completions are delivered inline on their loop. A listener bound inside
+a carrier program is driven by that carrier; on the ordinary exclusive route a carrier-bound `Conn` body captures
+shared delivery in its first step, so raw socket completions enqueue their continuation for a carrier. The scoped
+exception is a connection accepted through `Runtime.serveGroupCarriers`: the group wrapper installs the accepting
+worker's pinned enqueue with `Conn.setDelivery` before the body's first step, so its raw and awaited completions
+are enqueued for that carrier and resume on its owner, whichever thread delivered them. A group listener served
+directly through this file's accept loops, or through `Io.accept`, `Io.acceptRaw` or `Io.tryAccept`, gets no such
+installation, so those routes are unsupported when the body's continuations must stay on the accepting loop's
+owner; an ordinary `.exclusive` listener keeps the shared route. This file keeps the operations' names,
+types and meanings; what changed is what they run on.
 
-The client stays on `Std.Async` deliberately. `connect` and `echoConn` are the outbound half, exercising a
-library this task does not replace, and SC19's own client is `Std.Async`'s — a client that is not ours is what
-makes the thread identities it measures mean anything.
+**One connection name.** `Conn` is the connection: what an accept loop hands to a per-connection body, what
+`Http.serveConn` drives, and what `Runtime.Io.connect` returns.
 
-**The two connection names.** `Conn` is the *server-side* connection: what an accept loop hands to a
-per-connection body, and what `Http.serveConn` drives. `ClientConn` is `Std.Async.TCP.Socket.Client`, which is
-what `connect` returns.
-
-**A connection's lifetime is its body's.** The accept loops run every body through `Conn.serve`, which closes the
+**A connection's lifetime is its body's.** The accept loops run every body through `Conn.serveBody`, which closes the
 connection when the body is done with it — on its return and on its failure. The socket has to go either way: the
 peer's read ends at the FIN, and the shim's slot comes back, which is what the service's own obligations count an
-admitted connection by. It is also what the `Std.Async` half gave for free, where a dropped socket was collected
-and its handle closed; here the shim holds the handle, so whoever handed the connection over says so.
+admitted connection by. The shim holds the handle, so whoever handed the connection over says so.
 
 **The accept loop is still ours, and that is W10's finding, not W9's convenience.** `Std.Http.Server` cannot give
 us one: its own loop runs as a stock `Task` (`Server.lean:193`), which is the observation SC19's carrier clause
@@ -47,8 +45,7 @@ process down for an event a server meets every day.
 **What the leaf registry no longer sees.** `Runtime.Hooks` counts registrations on `Std.Async` leaves. A server
 operation on this path registers no leaf — it parks on a cell the libuv loop resolves — so `Runtime.pending`
 does not count a parked read or write any more. The `hooks` parameter below is carried because the accept loops
-and `Http.lean` pass it and their signatures are theirs; nothing in the server half reads it. The client half
-does, exactly as before.
+and `Http.lean` pass it and their signatures are theirs; no socket operation here reads it.
 -/
 
 namespace LeanIn.Runtime
@@ -57,10 +54,20 @@ namespace LeanIn.Runtime
 anything is served, so a client that connects immediately meets a listening socket rather than a race.
 
 `backlog` is carried for the callers' signature and does not reach the shim, whose listen backlog is libuv's own
-argument; the address must be the IPv4 loopback one, because the shim binds `127.0.0.1` and refuses any other
-address loudly rather than binding a different one than the caller asked for. -/
-def Listener.bind (addr : Std.Net.SocketAddress) (backlog : UInt32 := 1024) : IO Listener :=
-  Io.startListener addr backlog
+argument.
+
+The address policy is loopback-only by default: `127.0.0.1` binds the IPv4 loopback, `::1` the IPv6 loopback
+with IPv6-only set, and `::ffff:127.0.0.1` the v4-mapped loopback whose IPv4 mapping accepts `127.0.0.1` clients
+and reports them as mapped IPv6 peers. Any other address is refused loudly rather than bound differently from
+what the caller asked for.
+
+`dualStack` is off by default, and enabling it is the only way to bind the IPv6 wildcard `::`: the socket is
+then bound dual-stack, so one handle accepts native IPv6 and IPv4 peers. Enabling it for an IPv4 address is
+refused rather than silently ignored, because the wildcard bind is the network-exposure boundary and must be
+requested explicitly. -/
+def Listener.bind (addr : Std.Net.SocketAddress) (backlog : UInt32 := 1024)
+    (dualStack : Bool := false) : IO Listener :=
+  Io.startListener addr backlog dualStack
 
 /-- The address actually bound, which is what a client needs when the port was ephemeral. -/
 def Listener.sockName (l : Listener) : IO Std.Net.SocketAddress :=
@@ -95,79 +102,27 @@ handle on that completion, so the peer reads the end of stream before the socket
 def Conn.shutdown (c : Conn) (_hooks : Hooks) : Task.EAsync IO.Error Unit :=
   Io.shutdown c
 
-/-- A connected socket as its *client* sees it: `Std.Async`'s, which is what `connect` yields. -/
-abbrev ClientConn := Std.Async.TCP.Socket.Client
-
-/-- **Connect, awaited as one of ours.** A client operation, and the one the error channel's own test needs: a
-refused connect is the ordinary way to make a socket operation fail on purpose.
-
-The socket is made through `ofAsync`/`ofIO` rather than by lifting the `IO` action implicitly: do-notation
-inserts a lift for a nested action but not for a bind here, so the two steps are written out. -/
-def connect (hooks : Hooks) (addr : Std.Net.SocketAddress) : Task.EAsync IO.Error ClientConn := do
-  let c ← Task.EAsync.ofAsync (Task.Async.ofIO Std.Async.TCP.Socket.Client.mk)
-  let _ ← awaitAsyncE hooks (Std.Async.TCP.Socket.Client.connect c addr)
-  return c
-
-/-- **Echo a connection until the peer stops, then shut it down.**
-
-A socket failure ends the connection rather than the loop: the peer going away mid-stream is the case this
-signature exists for, and the alternative — what the first version of this file did — is a process that dies
-because a client closed a socket.
-
-`partial` because a connection has no bound, and `Async` is `Inhabited`, which is what lets this be recursion
-rather than a `while` in a monad with no way to say it terminates. -/
-partial def echoConn (hooks : Hooks) (c : ClientConn) : Task.EAsync IO.Error Unit := do
-  try
-    match ← awaitAsyncE hooks (Std.Async.TCP.Socket.Client.recv? c 65536) with
-    | none      => awaitAsyncE hooks (Std.Async.TCP.Socket.Client.shutdown c)
-    | some ch   => awaitAsyncE hooks (Std.Async.TCP.Socket.Client.send c ch); echoConn hooks c
-  catch _ => pure ()
-
-/-- **Run a connection's body and then close its connection.**
-
-A connection's lifetime is its body's: when the body returns — or fails — the socket goes, so the peer's read
-ends at the FIN and the shim's slot comes back. This is the rule the accept loops below assume, and the rule the
-service's own obligations are stated over (`Service.NoDrop` and `Service.Bounded` count an admitted connection
-as gone when its body is done with it), and it is where the sockets of the `Std.Async` half got it: a dropped
-socket was collected and its handle closed, so a body that simply returned released its connection without
-saying so. Here the shim holds the handle, so the loop that handed the connection over says so on the body's
-behalf. `Http.serveConn` already shuts its write side down, and the close is a no-op for a connection that is
-already closing.
-
-The close runs on both paths, before the body's own failure travels: if the close itself fails — the loop is
-going away, which is the larger fact and unrecoverable either way — that failure is the one reported. -/
-private def Conn.serve (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : Task.EAsync IO.Error Unit := do
-  let bodyFailed? ← try
-      body c
-      pure none
-    catch e => pure (some e)
-  monadLift (Io.close c)
-  match bodyFailed? with
-  | none   =>
-      pure ()
-  | some e =>
-      throw e
-
-/-- Public wrapper for a connection body with the close-on-exit lifetime rule. -/
-def Conn.serveBody (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : Task.EAsync IO.Error Unit :=
-  Conn.serve body c
-
-/-- **An accept loop of our own.** It accepts `n` connections — one task each, through `background`, which
-against `MonadAsync` is the local route, so a connection stays on the carrier its accept ran on — and then
-awaits them all.
+/-- **An accept loop of our own.** It accepts `n` connections — one task each through `background`. On
+`MonadAsync`, this is the local route for the initial spawn, not a guarantee of later connection-continuation
+affinity: on the ordinary exclusive route, carrier-bound `Conn.serveBody` captures shared delivery in its first
+step, so later socket completions may resume on another carrier, and default-context raw completions remain
+inline. It accepts from a generic `Listener` and installs no delivery route itself, so a connection it accepts
+from a group listener is not owner-placed: owner placement belongs to `Runtime.serveGroupCarriers`, whose
+wrapper installs the accepting worker's pinned enqueue before the body's first step. The accept chain itself
+stays on the carrier that ran it, and then the loop awaits all bodies.
 
 Awaiting is what makes "the executor holds nothing afterwards" an observation rather than a guess, so this is
 the loop the scenario uses. A fire-and-forget variant existed here and was deleted rather than kept: nothing
 called it, and an untested export is worse than a missing one, since the driver that will want it can add it
 back where it is used.
 
-Each body runs through `Conn.serve`, so the connection is closed when the body is done with it. -/
+Each body runs through `Conn.serveBody`, so the connection is closed when the body is done with it. -/
 def serveNJoin (hooks : Hooks) (l : Listener) (n : Nat) (body : Conn → Task.EAsync IO.Error Unit) :
     Task.EAsync IO.Error Unit := do
   let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
   for _ in List.range n do
     let client ← Listener.accept l hooks
-    let h ← Task.MonadAsync.spawn (Conn.serve body client)
+    let h ← Task.MonadAsync.spawn (Conn.serveBody body client)
     monadLift (Task.Registry.add reg h)
   Task.EAsync.ofAsync (Task.Registry.joinAll reg)
 
@@ -186,7 +141,7 @@ private partial def serveUntilStoppedLoop (hooks : Hooks) (e : Sched.Executor Ta
   else
     match ← monadLift (Listener.tryAccept l : IO (Option Conn)) with
     | some client =>
-      let h ← Task.MonadAsync.spawn (Conn.serve body client)
+      let h ← Task.MonadAsync.spawn (Conn.serveBody body client)
       monadLift (Task.Registry.add reg h)
       serveUntilStoppedLoop hooks e l clock interval body beginStop reg
     | none =>
@@ -262,12 +217,12 @@ write side of a connection, not a listener's. A programme that must stop accepti
 whose stop is a drain over a registry; this loop is for a server that runs until the process is killed.
 
 Each accepted connection is spawned on the accepting worker's own route, and its handle is dropped: nothing
-awaits it, and the connection's own end is what retires it. The body runs through `Conn.serve`, so the connection
-is closed when the body is done with it. -/
+awaits it, and the connection's own end is what retires it. The body runs through `Conn.serveBody`, so the
+connection is closed when the body is done with it. -/
 partial def serveForever (hooks : Hooks) (l : Listener) (body : Conn → Task.EAsync IO.Error Unit) :
     Task.EAsync IO.Error Unit := do
   let c ← Listener.accept l hooks
-  let _ ← Task.MonadAsync.spawn (Conn.serve body c)
+  let _ ← Task.MonadAsync.spawn (Conn.serveBody body c)
   serveForever hooks l body
 
 /-- The admission loop of `serveBounded`: one admission per iteration, with the handles accepted so
@@ -325,9 +280,9 @@ def serveBounded (hooks : Hooks) (l : Listener) (bound : Nat) (n : Nat)
   let serve (c : Conn) : Task.EAsync IO.Error Unit := do
     let push ← Task.EAsync.ofAsync Task.Async.push
     -- The body's own failure is what this reports, and the permit comes back *before* it travels, so no path
-    -- out of a body can leak one. `Conn.serve` closes the connection on the same two paths.
+    -- out of a body can leak one. `Conn.serveBody` closes the connection on the same two paths.
     let failed? ← try
-        Conn.serve body c
+        Conn.serveBody body c
         pure none
       catch e => pure (some e)
     monadLift (Task.Sync.Semaphore.release sem push)

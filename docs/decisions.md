@@ -70,15 +70,19 @@ inductive MaybeTask (α) | pure : α → MaybeTask α | ofTask : Task α → May
 pool**, so "put our scheduler under `Std.Async`" is not a smaller project — it is not a project at
 all. The task layer is ours by elimination.
 
-**But the leaf layer is reusable and orthogonal to scheduling**: timers, TCP/UDP/DNS, signals,
-processes, `Std.Http`, and the `Std.Sync` primitives are externs either way, and reusing them removes
-years of surface from our scope.
+**But the leaf layer is reusable and orthogonal to scheduling**: `Std.Http` and the `Std.Sync` primitives are
+externs either way, and reusing them removes years of surface from our scope. Sockets, DNS, timers and signals
+are not reused `Std.Async` leaves: `LeanIn.Runtime.Io` is our own libuv loop, the current client is
+`LeanIn.Net.Tcp`, and `interface.md` §4 records that split.
 
-**The seam.** `Task` is kept as the *external-event and waker substrate only*. An I/O or timer
-completion attaches a continuation that pushes back into our inject queue and notifies. That is
-Tokio's `wake()` → `inject.push` + `unpark` (`scheduler/current_thread/mod.rs:734`). Our task bodies
-are never `Task`s, so they never run on the stock pool. *This bridge is a design proposal, not a
-verified fact — it is the one item that must be spiked before it is relied on.*
+**The seam.** `Task` is kept as the *external-event and waker substrate only*. Sockets, DNS, timers and signals
+are not `Std.Async` leaves at all: `LeanIn.Runtime.Io` drives its own libuv loop, parks each operation on one of
+our `Join` cells, and resolves it through the runtime's inject; the current client is `LeanIn.Net.Tcp`. That
+resolution is Tokio's `wake()` → `inject.push` + `unpark`
+(`scheduler/current_thread/mod.rs:734`). `Runtime/Leaf.lean` keeps the bridge for a `Std.Async` computation or
+promise and for a stock `Task`: there a completion attaches a continuation that pushes back into our inject queue
+and notifies. Our task bodies are never `Task`s, so they never run on the stock pool. *This bridge is D3's design
+proposal, and it is built: `Runtime/Leaf.lean` is its whole extent.*
 
 **Free win.** `MonadAsync t m` and `MonadAwait t m` are typeclasses, so generic combinators
 (`race`, `concurrently`, `background`) can be written once and instantiated at `LeanIn.Task`.
@@ -228,9 +232,12 @@ and shared with the kernel, and the ring's head and tail are **atomics shared wi
 man page's own submission snippet ends
 `atomic_store_explicit(sqring->tail, tail, memory_order_release)`. So adopting it presupposes exactly
 the atomics extern and the weak-memory reasoning that D4 and D6 deliberately left out. It is also
-Linux-only (libuv buys us macOS and Windows for free), it is *completion*-based rather than
-*readiness*-based so it replaces the reactor rather than extending it, and it is disabled by default in
-some environments via the `io_uring_disabled` sysctl (kernel 6.6+) and container seccomp profiles.
+Linux-only, it is *completion*-based rather than *readiness*-based so it replaces the reactor rather than
+extending it, and it is disabled by default in some environments via the `io_uring_disabled` sysctl
+(kernel 6.6+) and container seccomp profiles. libuv also serves macOS and Windows through its kqueue and
+IOCP backends, but those are libuv's backends, not LeanIn support: the flake builds only its two Linux
+systems, the shim is POSIX C, and Windows is tracked at
+[`scidonia/leanin#60`](https://github.com/scidonia/leanin/issues/60).
 
 **The architecture is already agnostic, though.** Whichever way completions are produced, they arrive
 at the same place: the inject queue from D3's seam. So io_uring would change *how* an external event
@@ -553,7 +560,7 @@ argued, which is exactly where limit 2 above lives.
 
 **The register and the TCB are unchanged.** `serveBounded` adds no primitive and no citation: its mechanism is
 `Task.Sync.Semaphore` (one `Std.Mutex` critical section, A1) over `Listener.accept`/`Conn.recv`/`Conn.send`
-(W1's socket seam) and `Runtime.withTimeout` (W3's timer leaf, `Std.Async.sleep`). No atomics, no `IO.Promise`
+(`LeanIn.Runtime.Io`) and `Runtime.withTimeout` (the runtime's timer, `Io.liveSchedule`). No atomics, no `IO.Promise`
 reach, no new syscall, so D7's register is unchanged and `Blocking.lean`'s direct promise reach stays the only
 one; [`primitive-theory.md`](primitive-theory.md) §6 records the non-change, and `#print axioms` for the new
 theorems is clean.
@@ -817,9 +824,10 @@ outside a lock is D8's forbidden shape, and a model field would make the counter
 refinement would then have to relate; the projection makes them a *consequence* of the refinement instead.
 
 **The clock is injected and the harness drives time; the timer is not simulated away.** `Clock` is
-`{ now : IO Nat, sleep : Offset → Task.Async Unit }`, and `Clock.live hooks` is the composition that existed
-before it — `IO.monoNanosNow` for the reading and `awaitAsync hooks (Std.Async.sleep d)` for the wait — so the
-production path is the same code, reached through a record instead of directly. `HarnessClock` is a second
+`{ now : IO Nat, sleep : Offset → Task.Async Unit }`, and `Clock.live hooks` composes `IO.monoNanosNow` for the
+reading with a sleep parked on the runtime's own timing wheel (`Io.liveSchedule`); the seam's `Std.Async.sleep`
+was the original composition, and the wheel replaced it, so the production path is reached through a record
+instead of directly. `HarnessClock` is a second
 implementation of the same interface, not a mock: virtual `now`, a sorted timer list under its own mutex, and
 `advance : IO Bool` that sets `now` to the earliest deadline and runs that timer's fire outside the lock;
 `sleep d` schedules at `now + d` and registers nothing with libuv, so no live clock is read on a harness run.
@@ -833,11 +841,12 @@ model. **Rejected: a `sleep` that consults a flag** — it would put a branch an
 timer path for a test-only mode. The harness clock does not close W3's stated limit: a `withTimeout` that wins
 still leaves its timer pending, unchanged.
 
-**The signal path is W1's seam seen from the signal side.** `awaitSignal (hooks) (signum) (repeating)` wraps
-`Std.Async.Signal.Waiter`: the watcher is the leaf's own (`uv_signal_start`, `runtime/uv/signal.cpp`), whose handler
-resolves the promise on the libuv loop thread, and what the seam adds is that the continuation only *enqueues* —
-`ctx.resume (Item.ofAction (k v))` — so the handler's step runs on the carrier, which SC17 reads as tids
-(`handlerCarrier`). The boundary is the process: the fixture sends `kill -TERM` to the pid the executable publishes
+**The signal path is the shim's own, seen from the signal side.** `awaitSignal (hooks) (signum) (repeating)`
+watches through `Io.signalWatch`: a `uv_signal_t` on our loop (`uv_signal_start`, `c/netuv.c`), whose callback
+records a shim event the loop thread dispatches and which resolves the awaited cell, exactly as a socket
+completion resolves its parked operation. (D18 first built this on `Std.Async.Signal.Waiter`.) The continuation
+only *enqueues*, so the handler's step runs on the carrier, which SC17 reads as tids (`handlerCarrier`). The
+boundary is the process: the fixture sends `kill -TERM` to the pid the executable publishes
 in its ready marker, which is the one externally-delivered event in SC17 and the thing a fake cannot produce. The
 observation is a log relation (`accept:1 < stop-observed < body-echoed < drain-returned`, `stop-observed <
 offer:2`) with the affirmative control `acceptedAtStop = 1` alongside `acceptedFinal = 1` and `offered = 2`.
@@ -850,10 +859,10 @@ remain absent, and D18 records the trigger as met with the item open. W12's trig
 is argued from a drain deadline") therefore stands for the *policy*, not for the instrument.
 
 **The register and the TCB are unchanged.** New code reaches `Std.Mutex` (A1), `Std.Condvar` (A4/A5) and
-`IO.monoNanosNow` (A7) — all on D7's list — plus the leaf layer's `Std.Async.Signal` externs
-(`lean_uv_signal_mk`/`_next`/`_stop`, `Std/Internal/UV/Signal.lean` → `runtime/uv/signal.cpp`), which is exactly
-the wholesale leaf reuse D3 names ("timers, TCP/UDP/DNS, signals, processes") and which the sockets and timers
-already rely on; the one new import edge into `Std.Async` is `Std.Async.Signal` in `Leaf.lean`.
+`IO.monoNanosNow` (A7) — all on D7's list — plus the signal watcher's shim extern (`uv_signal_start`, reached
+through `Io.signalWatch`), the same `c/netuv.c` seam the runtime's sockets, DNS and timers use. `Std.Async.Signal`
+is imported in `Leaf.lean` for its signum enumeration, and no socket, DNS, timer or signal path goes through
+`Std.Async`.
 `IO.asTask … Task.Priority.dedicated` (A6) is called by the test mode, not by library code, and A6 is already
 controlled by `controlDedicated`. No `IO.Promise` construction is added in the library (the test executable
 constructs promises in every mode, as it always has). `#print axioms` is unchanged
@@ -1348,6 +1357,29 @@ trusted statement is libuv's threadpool progress and loop-thread callback delive
 
 ______________________________________________________________________
 
+### Correction (2026-12-03) — `Clock.now` is nanoseconds, and an offset is converted before it is added.
+
+**The current unit.** `Clock.now` is the clock's own instant in nanoseconds: `Clock.live` reads
+`IO.monoNanosNow`, and `HarnessClock`'s virtual instant is nanoseconds (`HarnessState.now`, "Virtual
+nanoseconds"). The offset-taking operations stay millisecond API values — `Clock.sleep`, `Clock.schedule` and
+`Clock.scheduleCancel`, and therefore `Runtime.sleep` and `Runtime.withTimeout`, take a
+`Std.Time.Millisecond.Offset` — and both clock implementations convert that offset to nanoseconds before adding
+it to the reading: `d.toInt.toNat * 1000000`. `HarnessClock` does it in `harnessClockOffsetNanos`, arming the
+deadline at `now0 + harnessClockOffsetNanos d`; `Clock.live` spells the same multiplication at its three arm
+sites. A 30 ms offset is therefore harness instant `30000000`, and a 10 ms deadline `10000000`; the records print
+the clock's nanoseconds, while the configuration and the deadline arguments stay `30`, `10` and `5`.
+
+**What this distinguishes from the earlier entries.** D18's clock paragraph says `HarnessClock`'s `sleep d`
+schedules at `now + d`, and D20's evidence reads SC20's `at == stall` with `stall = 30`; both describe records
+from when the harness instant and the printed records were milliseconds. Those entries are historical and are
+left as written — this section is the correction a reader needs, not a rewrite of their evidence. The current
+records are nanosecond readings: SC17's `clock|` literals already read `30000000`, and the SC20 and SC24 clauses,
+`controlTimeoutOverlap`, R2, HS1 and the handler-package check compare `30000000`, `10000000` and `5000000`
+respectively, each against the same millisecond input it always took. No production behaviour changed with this
+correction: the clock already reports nanoseconds and the implementations already convert.
+
+______________________________________________________________________
+
 ### D26 — Sized reads are additive, and a pending pong is one retained send behind a suspended read lease.
 
 **What it is.** `LeanIn.Net.Transport` gains an optional `recvSized?` capability that defaults to `none`, so every
@@ -1386,11 +1418,43 @@ truncate a message. No source/IO refinement theorem is claimed.
 failure, unchanged close), `tests/tls-client-contract.sh --read-size`, and the live `ws://`/`wss://` scenarios
 with small internal chunks.
 
+### D27 — The HTTP server lives in `leanin`'s optional `LeanIn.Http` target, not in `sc-http-lean`'s client package.
+
+**What it is.** The per-connection HTTP/1.1 driver and the handler adapters under `LeanIn/Http/` belong to the
+`leanin` package. They are built through the optional `LeanIn.Http` Lake library target, which is separate from
+the default `LeanIn` library because the server layer pulls in the socket stack. The server is not part of
+`sc-http-lean`'s client package, and no source moves there.
+
+**The dependency direction as it stands.** The server-facing layer is `LeanIn.Http.Server`: it imports
+`LeanIn.Http.H1` and the runtime connection surfaces — `LeanIn.Runtime.Net` for `Conn`, `Listener` and the
+accept loops, together with `LeanIn.Runtime.Io`, `Clock`, `Time`, `VM`, `LeanIn.Async` and `LeanIn.Task.Error` —
+and its per-connection driver is an `async` those loops run. The runtime-neutral core, `LeanIn.Http.Core`
+(re-exported as `LeanIn.Http.H1`), imports only `Std`. The default `LeanIn` library imports no HTTP module:
+`LeanIn.lean` names the toolkit only, so `lake build` leaves `LeanIn.Http` unbuilt. The edge therefore runs from
+the server layer into the H1 core and the runtime's `Conn`/`Listener` and loop-serving APIs, including the
+per-carrier group listeners in `LeanIn.Runtime.Multi`; no edge runs from the default runtime into the server.
+This record claims nothing about imports between `LeanIn.Http` and `sc-http-lean` in either direction.
+
+**Why these layers sit there.** The server needs the runtime host: its accept loops are this runtime's, and a
+connection's lifetime and owner placement are properties of that `Conn`/`Listener` surface, so the driver cannot
+be runtime-neutral without losing what it depends on. The H1 core is the opposite case — it parses and encodes
+bytes with `Std` alone, so keeping it in its own module leaves it usable without the scheduler, socket stack or
+adapters. Packaging the server in `leanin` keeps `LeanIn.Http` outside the default `LeanIn` target: the default
+target still includes runtime network modules such as `LeanIn.Runtime.Net` and `LeanIn.Runtime.Io`, while
+consumers build the HTTP server by naming the separate `LeanIn.Http` target.
+
+**Evidence and scope.** `lakefile.lean` gives the default target globs that exclude `LeanIn/Http` and a separate
+`lean_lib LeanIn.Http`; `LeanIn.lean` states that `import LeanIn` does not bring in `LeanIn.Http`;
+`LeanIn/Http/Core.lean` imports only `Std`, and `LeanIn/Http/Server.lean` imports the H1 and runtime APIs.
+`tests/http-target-contract.md` HT1 checks the built set with an affirmative control: `LeanIn/Http/Server.olean`
+is absent after `lake build` and found after `lake build LeanIn.Http` by the same detector. This is a record of
+the current package and module boundary; it moves no source and changes no package metadata.
+
 ______________________________________________________________________
 
 ## Open
 
-No decision is open: D19's residual is closed by D22, and D26 is this register's last entry. The limits those
+No decision is open: D19's residual is closed by D22, and D27 is this register's last entry. The limits those
 records leave open — the uncarried cumulative head deadline, the trickling peer, `withTimeout`'s inert wheel
 entry when its computation wins and the skipped step it leaves queued when its deadline wins, the second
 measurement condition as D21 reads it, the harness clock's single-advancer convention as D22 reads it, D23's

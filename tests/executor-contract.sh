@@ -1660,11 +1660,16 @@ fa_ok() {
 # idle_ok <record> — SC20-O3: the run ended at the mode's own stated instant with no other timer outstanding,
 # the client read nothing, and the client's own bound did not fire first.
 #
-# `inFlightAfter` is asserted here, against the reading the mode takes *after* it has driven its executor once
-# past the run: the deadline beat the read, so the losing read arm's step is still queued once the run has
-# returned, and firing that one step — its own `resolveFirst`, which the race has already decided — leaves the
-# queue empty. `pendingHooks` is bound by its own named field and compared nowhere: here it counts nothing of
-# this driver's at all, because the timer that resolved the read is the harness clock's and registers no hook.
+# `stall` and `at` are harness-clock nanoseconds, so both read 30000000 for the mode's 30 ms `stallTimeout` API
+# offset: the relation is between the two record fields, never between the millisecond offset and the clock.
+#
+# `inFlightAfter` is asserted here against the immediate post-completion snapshot the mode takes once
+# `server3T` returns: no queued losing-read step is awaited or taken, and no native I/O cancellation
+# is claimed. The read of `inFlightAfter` follows the returned run directly, with no further executor
+# step in between; a run that never returns is reported by the check's watchdog as a setup error
+# rather than this
+# `Then`. `pendingHooks` is bound by its own named field and compared nowhere: here it counts nothing
+# of this driver's at all, because the timer that resolved the read is the harness clock's and registers no hook.
 idle_ok() {
   local rec="$1" stall at pa got bounded ct cam hb ifa ph
   stall="$(field stall "$rec")" || return 1
@@ -1748,15 +1753,15 @@ check_sc20() {
   done
   printf 'SC20 control: fa rejected a 200, a response with a byte appended, a response whose CRLF was rewritten to LF, and a task left in flight\n'
 
-  base="stall=30|at=30|pendingAfter=0|clientGot=|bounded=no|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0"
+  base="stall=30000000|at=30000000|pendingAfter=0|clientGot=|bounded=no|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0"
   idle_ok "$base" ||
     setup_error "SC20: the stalled-peer detector rejected a well-formed record" \
       "the detectors' own control, not the SC20 Then"
   for near in \
-    "stall=30|at=0|pendingAfter=0|clientGot=|bounded=no|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
-    "stall=30|at=30|pendingAfter=0|clientGot=x|bounded=no|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
-    "stall=30|at=30|pendingAfter=0|clientGot=|bounded=yes|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
-    "stall=30|at=30|pendingAfter=1|clientGot=|bounded=no|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0"; do
+    "stall=30000000|at=0|pendingAfter=0|clientGot=|bounded=no|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
+    "stall=30000000|at=30000000|pendingAfter=0|clientGot=x|bounded=no|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
+    "stall=30000000|at=30000000|pendingAfter=0|clientGot=|bounded=yes|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
+    "stall=30000000|at=30000000|pendingAfter=1|clientGot=|bounded=no|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0"; do
     if idle_ok "$near"; then
       setup_error "SC20: the stalled-peer detector accepted a near miss" \
         "record: [$near]" \
@@ -3267,11 +3272,13 @@ signal_ok() {
   signal_log_ok "$log"
 }
 
-# clock_ok <record> — SC17-O3 as a detector: the longer deadline did not trip and the harness clock
-# says so (`longOutcome = some:7`, `longElapsed = completesAt`); the shorter deadline — proved shorter
-# — tripped (`shortDeadline < completesAt`, `shortOutcome = none`, `shortElapsed = shortDeadline`); the
-# run ended without advancing to the loser (`pendingAfter = 1`); and a deadline raced against a timer
-# handle is decided at the stated instant (`deadlineWinner = timer`, `deadlineAt = completesAt`).
+# clock_ok <record> — SC17-O3 as a detector. The recorded and control timing quantities are
+# nanoseconds, while the Runtime timeout and sleep offset arguments remain milliseconds (30, 100 and
+# 20). The longer deadline did not trip and the harness clock says so (`longOutcome = some:7`,
+# `longElapsed = completesAt`); the shorter deadline — proved shorter — tripped (`shortDeadline <
+# completesAt`, `shortOutcome = none`, `shortElapsed = shortDeadline`); the run ended without advancing
+# to the loser (`pendingAfter = 1`); and a deadline raced against a timer handle is decided at the
+# stated instant (`deadlineWinner = timer`, `deadlineAt = completesAt`).
 clock_ok() {
   local rec="$1" completesAt longOutcome longElapsed shortDeadline shortOutcome shortElapsed
   local pendingAfter deadlineAt deadlineWinner
@@ -3335,7 +3342,7 @@ check_sc17() {
   signal_ok 'signal=15|signalSeen=yes|stopSeen=yes|handlerCarrier=yes|acceptedAtStop=1|acceptedFinal=1|offered=2|bodyDone=yes|inFlightAfter=0|pendingHooks=0|listener=127.0.0.1:1|log=[accept:1,stop-observed,body-echoed,drain-returned,offer:2]|runUs=1' ||
     setup_error "SC17: the signal detector rejected a well-formed record" \
       "the detectors' own control, not the SC17 Then"
-  clock_ok 'completesAt=30|longDeadline=100|longOutcome=some:7|longElapsed=30|shortDeadline=20|shortOutcome=none|shortElapsed=20|pendingAfter=1|deadlineAt=30|deadlineWinner=timer|runUs=1' ||
+  clock_ok 'completesAt=30000000|longDeadline=100000000|longOutcome=some:7|longElapsed=30000000|shortDeadline=20000000|shortOutcome=none|shortElapsed=20000000|pendingAfter=1|deadlineAt=30000000|deadlineWinner=timer|runUs=1' ||
     setup_error "SC17: the clock detector rejected a well-formed record" \
       "the detectors' own control, not the SC17 Then"
   tokens_ok 'sequential=8|sequentialDistinct=8|contended=8|contendedDistinct=8' ||
@@ -3351,7 +3358,7 @@ check_sc17() {
       "record: [a connection accepted after the stop]" \
       "the detectors' own control, not the SC17 Then"
   fi
-  if clock_ok 'completesAt=30|longDeadline=100|longOutcome=some:7|longElapsed=0|shortDeadline=20|shortOutcome=none|shortElapsed=20|pendingAfter=1|deadlineAt=30|deadlineWinner=timer|runUs=1'; then
+  if clock_ok 'completesAt=30000000|longDeadline=100000000|longOutcome=some:7|longElapsed=0|shortDeadline=20000000|shortOutcome=none|shortElapsed=20000000|pendingAfter=1|deadlineAt=30000000|deadlineWinner=timer|runUs=1'; then
     setup_error "SC17: the clock detector accepted a near miss" \
       "record: [the harness clock never advanced]" \
       "the detectors' own control, not the SC17 Then"
@@ -4926,10 +4933,14 @@ check_sc27() {
 # --- SC24 — time as an effect: sleeps and deadline races at the harness clock's stated instants ————————
 # The server is the public `controls` executable in its `--runtime-machine-time` mode: two clauses, each a
 # compiled machine served under `Runtime.runVirtual` with its completion awaited through a Join cell so the run
-# holds until the machine's close. Clause one (`dl|`) sleeps 30 on the harness clock between read and answer;
-# clause two (`st|`) races a read against the same instant and the peer never sends. The client is
-# `Std.Async`'s. The records are the mode's own readings of the harness clock (`at`), so the relation each
-# clause asserts is `at == stated instant` — never a wall-clock measurement.
+# holds until the machine's close. Clause one (`dl|`) arms a 30 ms harness-clock sleep between read and answer;
+# clause two (`st|`) races a read against the same 30 ms instant and the peer never sends. The client is
+# `Std.Async`'s. Those are the API millisecond offsets; the records' `delay`, `stall` and `at` are the harness
+# clock's own nanoseconds, so each reads 30000000 and the relation each clause asserts is `at == stated instant`
+# between record fields — never a wall-clock measurement and never the millisecond offset compared against the
+# clock. Each clause awaits its run's own task with `IO.wait`, a task-completion barrier rather than grace
+# polling, and the client's read stays under its own local live-time bound (`bounded`), which is recorded and
+# never asserted as elapsed time.
 check_sc24() {
   local out status line ctl line2 acc comp clo lhw pap
   local delay at got bounded pending threads held inflight

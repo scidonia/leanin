@@ -47,6 +47,49 @@ through the same operations, which is why no existing scenario's driver changed.
 operations: the calling thread stands in for worker `0`, so a single-carrier path takes the same critical
 sections a carrier does.
 
+## Overlapping runs, and the one default-context session
+
+Overlapping public `Runtime.run` calls on one executor are supported **only when a listener is bound and both
+calls take that listener-bound default-context route**. What supports them there is one *serialized*
+default-context driver rather than one driver per executor. A run's driver takes the default loop over for the
+whole run (`Runtime.Io.takeover`), pumps it whenever the executor has nothing to take
+(`Runtime.Io.driveOnce`), and gives it back when the run ends (`Runtime.Io.releaseDriver`). The lease behind
+those calls is exclusive: the first caller to reach `takeover` drives, and a second caller on the same
+executor waits there until that session is released. The waiting caller's root is already on the shared list,
+so it needs no second loop — the active driver takes as worker `0` does (worker `0`'s pool, one steal when
+the executor has several workers, then the shared list) and fires the waiting run's items as well. Executor
+work and native submissions from both runs therefore interleave inside the one session, and the shim keeps
+the submission queue's own arrival order under its own lock.
+
+On this route completion is per run; the shared cell carries only the waits. Each `Runtime.run` keeps its own
+`done` cell, so a completion ends the run that recorded it and no other. A run whose completion was recorded
+while another session was driving finds its own completion as soon as it acquires the lease, and releases it
+at once. The cell's `wakes` counts completion tokens for a driver parked in `waitForWork`: a token recorded
+before the park is seen by it, and the wait it releases consumes one, so under the lease one run's completion
+cannot erase an unfinished driver's latest wake or make it spin. `finished` remains the level-triggered
+condition a `waitFinished` poll reads. Neither is a stop condition for another run's driver.
+
+**Overlapping `Runtime.run` calls with no listener bound are not supported on one executor.** Such a call
+creates a loop context of the caller's own and drives it on the caller's thread (`Runtime.Io.CarrierLoop`),
+so two of them are two drivers on one executor with no lease between their parks. The shared cell's wake
+tokens are a single pool for every driver on the executor, not one pool per run: with both drivers parked, one
+run's return can consume the token that was the other run's wake, and the other then waits for a completion it
+was never told arrived. That is a possible lost wake, which is why the listener-bound route above is the only
+supported overlapping `Runtime.run` shape on one shared executor.
+
+`runCarriersWait` is a different rule, not a variant of this one. It starts its own carriers, each drives the
+loop context it owns (`Runtime.Io.CarrierLoop`), and the calling thread only polls the completion cell without
+driving anything. Those loops are independent and stay owner-bound, driven only by the thread that owns them;
+they are a distinct mechanism from the listener-bound route, which does not replace them. That route uses one
+default context with one active driver, and its exclusive session is not a claim that any loop may be driven
+from two threads.
+
+**What is not supported:** two threads driving one loop at once — a `uv_run` iteration or its event drain — is
+not made safe by any of this. The lease is the exclusion that keeps it from happening on the default context:
+a second driver of the same default context waits for the session instead of running beside it. The supported
+shape for overlapping listener-bound runs is this serialized driver with interleaved work, not concurrent
+`uv_run` of the same context.
+
 ## The local route, and why a local push owes no wake
 
 A push a step makes on its own worker is the owner's, and the owner is running the step that makes it, so it
@@ -132,15 +175,25 @@ structure InjectState (α : Type) where
   stopping : Bool := false
   /-- Items this cell has served. -/
   served   : Nat := 0
-  /-- **The driver's own stop condition, in the cell it waits on.**
+  /-- **The completion condition a `waitFinished` poll reads.**
 
-A wait whose predicate omits the condition it waits *for* is the same defect class as a missing wake: the
-driver parks on this cell, and the program's last step may run on a carrier, so nothing else can make the top
-of the driver's loop reachable again. The completion records itself here and notifies in one section, and the
-driver's predicate reads it in the same section as the shared list — one cell, S1's discipline, no second lock
-and so no second order. A *further refusal* on a park cannot lose a wakeup (`Live` is monotone in refusals),
-so the model's `park` premise is untouched. One driver per executor, so one flag. -/
+Set by `noteFinished`, cleared by `clearFinished` at a run's start. It is level-triggered, which is what a
+polling caller needs: a completion that arrived before the poll is still read. It is deliberately *not* the
+driver's park predicate any more — one flag cleared by another run's start erases an in-flight driver's last
+wake, and one flag left set makes an unfinished driver return from its park and spin. The driver's park waits
+on `wakes`. -/
   finished : Bool := false
+  /-- **Completion wake tokens for the driver's shared-cell wait.** One per `noteFinished`, consumed by the
+wait the notification releases. A token recorded before a driver parks is still seen by that park, so a
+completion cannot fall between the driver's own completion check and its wait; and a driver that wakes for a
+completion that is not its own consumes at most one token and parks again, so no unfinished driver spins on a
+stale completion. Overlapping runs therefore neither erase each other's wake nor inherit one without bound. -/
+  wakes    : Nat := 0
+  /-- **A per-worker readiness bit for its pinned lane.** Set by a pinned enqueue, cleared when the owner takes
+  the lane's last item. A park reads *its own* bit, so a pinned enqueue can wake its target without the parker
+  consulting a queue it does not own; the enqueue broadcasts because a one-waiter notification could be taken
+  by a carrier whose bit is still clear. -/
+  pinnedReady : List Bool := []
 deriving Inhabited
 
 /-- The composition's own accounting, as one reading: every worker's pool, the shared list, and the two
@@ -149,6 +202,11 @@ record read through it a reading of the specification's own quantity rather than
 structure Snapshot (α : Type) (cap : Nat) where
   /-- Every worker's pool, read under its own lock. -/
   workers      : List (Pool α cap)
+  /-- Every worker's owner-only pinned FIFO, in worker order. -/
+  pinned       : List (List α)
+  /-- The pinned lane's take count per worker, in worker order: an owner's take from its own lane is work
+  served, so it belongs in `taken` beside the pools' own count. -/
+  pinnedTaken  : List Nat
   /-- The shared list's contents, oldest first. -/
   inject       : List α
   /-- What the shared cell has served. -/
@@ -160,18 +218,25 @@ structure Snapshot (α : Type) (cap : Nat) where
   /-- Set by `stop`. -/
   stopping     : Bool
 
-/-- Work ready to be taken anywhere: every worker's own queue plus the shared list. -/
+/-- Work ready to be taken anywhere: every worker's own queue, its pinned lane, and the shared list. -/
 def Snapshot.held (s : Snapshot α cap) : Nat :=
-  (s.workers.map Pool.inFlight).sum + s.inject.length
+  (s.workers.map Pool.inFlight).sum + (s.pinned.map List.length).sum + s.inject.length
 
-/-- Work taken so far: what the workers served plus what the shared cell did. -/
+/-- Work taken so far: what the workers served from their pools and pinned lanes, plus what the shared cell
+did. -/
 def Snapshot.taken (s : Snapshot α cap) : Nat :=
-  (s.workers.map Pool.taken).sum + s.injectServed
+  (s.workers.map Pool.taken).sum + s.pinnedTaken.sum + s.injectServed
 
 /-- **The projection onto the model.** The same composition `Model.Multi` describes, with the park flags
-rebuilt from the count the cell keeps. -/
+rebuilt from the count the cell keeps.
+
+The reconstruction chooses which carriers were parked (the first `parked` of them), because the cell keeps a
+count rather than flags; with pinned work in flight that choice can name a carrier whose lane is not empty,
+which is not a state `Multi.PinnedZero` admits. The projection is a diagnostic reading, not a claimed reachable
+state. -/
 def Snapshot.toModel (s : Snapshot α cap) : Model.Multi α cap :=
   { workers  := s.workers.map Pool.toModel
+    pinned   := s.pinned
     inject   := { items := s.inject }
     -- `parked` counts waiters, and the driver that waits on the shared cell is not a carrier, so a parked
     -- driver can carry the count past the carrier count; the model's flags are one per carrier, and `min`
@@ -181,12 +246,58 @@ def Snapshot.toModel (s : Snapshot α cap) : Model.Multi α cap :=
     pushed   := s.held + s.taken
     taken    := s.taken }
 
-/-- An executor: one mutex per worker's pool, one over the shared cell, and one condvar every park waits
-on. -/
+/-- **A worker's pinned FIFO**, the owner-only lane a group listener's connection bodies take their first step
+from. Its entries never enter the ring, the LIFO slot, the shared inject, a flush, or a thief's reach, so the
+only way one leaves is the owner taking it.
+
+Two lists keep both ends O(1) amortized: `front` is oldest-first, `back` is newest-first, and a pop with an
+empty `front` reverses `back` once. `prefer` alternates this lane with ordinary work: a pinned take clears it
+and an ordinary take sets it, so two ready lanes are served in turn rather than one starving the other.
+`bitSet` mirrors the shared cell's per-worker readiness bit, so an empty-lane attempt that is already clear
+does not take the inject lock merely to confirm it. `taken` is what the lane has served, for the
+composition's own take count. -/
+private structure PinnedLane (α : Type) where
+  front  : List α := []
+  back   : List α := []
+  prefer : Bool := true
+  /-- Whether the shared cell's readiness bit for this lane is set. Written only under this lane's lock. -/
+  bitSet : Bool := false
+  taken  : Nat := 0
+
+namespace PinnedLane
+
+/-- Whether the lane holds nothing. -/
+private def isEmpty (lane : PinnedLane α) : Bool := lane.front.isEmpty && lane.back.isEmpty
+
+/-- The lane's entries, oldest first. A diagnostic reading: `back` is reversed here, not in the take path. -/
+private def toList (lane : PinnedLane α) : List α := lane.front ++ lane.back.reverse
+
+/-- Append at the back: O(1). -/
+private def push (lane : PinnedLane α) (x : α) : PinnedLane α :=
+  { lane with back := x :: lane.back }
+
+/-- Take the oldest entry, refilling `front` from `back` when it runs out (amortized O(1)). A served take
+clears `prefer` so the next take consults ordinary work first. -/
+private def pop (lane : PinnedLane α) : Option (α × PinnedLane α) :=
+  match lane.front with
+  | x :: rest => some (x, { lane with front := rest, prefer := false, taken := lane.taken + 1 })
+  | [] =>
+    match lane.back.reverse with
+    | [] => none
+    | x :: rest =>
+        some (x, { lane with front := rest, back := [], prefer := false, taken := lane.taken + 1 })
+
+end PinnedLane
+
+/-- An executor: one mutex per worker's pool, one per worker's pinned lane, one over the shared cell, and one
+condvar every park waits on. -/
 structure Executor (α : Type) (cap : Nat) where
   private mk ::
   /-- One pool per carrier, each behind its own lock. -/
   private workers           : Array (Std.Mutex (Pool α cap))
+  /-- One pinned FIFO per carrier, behind its own lock. Only that carrier takes from it; it is not a pool
+  lane, so no placement rule, flush or steal can move an entry. -/
+  private pinned            : Array (Std.Mutex (PinnedLane α))
   /-- The shared list and the idle counters. The *cell* says a carrier is parked; only the condvar makes a
   thread sleep, and a push notifies under the same lock a park re-checks its predicate under. -/
   private inject            : Std.Mutex (InjectState α)
@@ -202,6 +313,8 @@ structure Executor (α : Type) (cap : Nat) where
   array of mutexes has no default, so the fallback exists; every index this file resolves is taken modulo
   the carrier count, so it is never the cell a transaction runs on. -/
   private spare             : Std.Mutex (Pool α cap)
+  /-- The pinned lane an out-of-range worker index resolves to, for the same reason `spare` exists. -/
+  private pinnedSpare       : Std.Mutex (PinnedLane α)
   /-- **What a transaction writes into a pool's cell while it holds that pool's lock.**
 
 Writing this value releases the cell's hold on the pool the transaction read, which is necessary for an in-place
@@ -228,13 +341,19 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
   let mut ws : Array (Std.Mutex (Pool α cap)) := #[]
   for _ in List.range n do
     ws := ws.push (← Std.Mutex.new (emptyPool α cap))
+  let mut ps : Array (Std.Mutex (PinnedLane α)) := #[]
+  for _ in List.range n do
+    ps := ps.push (← Std.Mutex.new ({} : PinnedLane α))
   return { workers           := ws
+           pinned            := ps
            inject            := ← Std.Mutex.new
-             { items := {}, parked := 0, total := n, stopping := false, served := 0 }
+             { items := {}, parked := 0, total := n, stopping := false, served := 0,
+               pinnedReady := List.replicate n false }
            cv                := ← Std.Condvar.new
            metered           := false
            counters          := ← Std.Mutex.new ((List.range n).map (fun _ => ({} : CarrierCounters)))
            spare             := ← Std.Mutex.new (emptyPool α cap)
+           pinnedSpare       := ← Std.Mutex.new ({} : PinnedLane α)
            poolPlaceholder   := emptyPool α cap }
 
 /-- How many carriers this executor was built with. -/
@@ -257,6 +376,18 @@ def Executor.newMetered (α : Type) (cap : Nat) (workers : Nat) : IO (Executor �
 /-- Worker `i`'s lock, taken modulo the carrier count so a caller cannot index past the array. -/
 def Executor.cell (e : Executor α cap) (i : Nat) : Std.Mutex (Pool α cap) :=
   if h : i % e.workers.size < e.workers.size then e.workers[i % e.workers.size]'h else e.spare
+
+/-- Worker `i`'s pinned lane, resolved the same way as its pool. -/
+private def Executor.pinnedCell (e : Executor α cap) (i : Nat) : Std.Mutex (PinnedLane α) :=
+  if h : i % e.pinned.size < e.pinned.size then e.pinned[i % e.pinned.size]'h else e.pinnedSpare
+
+/-- Replace position `i` of a per-worker flag list, leaving a list that is too short alone — the same partial
+behaviour `countersAt` has, so an out-of-range index cannot disturb another worker's bit. -/
+private def boolAt (i : Nat) (b : Bool) : List Bool → List Bool
+  | [] => []
+  | x :: rest => match i with
+    | 0 => b :: rest
+    | n + 1 => x :: boolAt n b rest
 
 /-! ### The shared cell's transactions -/
 
@@ -284,16 +415,108 @@ def Executor.popInject (e : Executor α cap) : IO (Option α) :=
     | some x => set { st with items := r.2, served := st.served + 1 }; return (some x)
     | none   => set st; return none
 
+/-! ### The owner's pinned lane
+
+A pinned entry belongs to one worker and leaves only when that worker takes it. It is not a placement the
+ring's rule can move, not a slot a spawn can displace, and not a shared item a thief or another carrier can
+take. The lane's two locks are taken in the composition's order — the worker's own lane first, the shared cell
+second — and a park's predicate reads only the parker's own readiness bit, under the shared cell's lock.
+-/
+
+/-- **Enqueue on worker `i`'s pinned lane**, and make the target live: the lane's mutex first, then the shared
+cell, where the worker's readiness bit is set and every waiter is notified.
+
+Broadcast rather than one-wake: the woken carrier must be the one whose bit this section set, and a single
+notification can be taken by a carrier whose own bit is still clear. A push is made by the lane's owner while
+it runs, so its own thread cannot be parked at this moment; the broadcast is what makes the operation safe if
+a caller ever reaches it from another thread. -/
+def Executor.pushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
+  (e.pinnedCell i).atomically do
+    let lane ← get
+    set { (lane.push x) with bitSet := true }
+    let idx := i % e.pinned.size
+    e.inject.atomically do
+      let st ← get
+      set { st with pinnedReady := boolAt idx true st.pinnedReady }
+      if 0 < st.parked then e.cv.notifyAll
+
+/-- Clear worker `i`'s readiness bit when the lane's mirror says it is set. It runs under the lane's lock (the
+caller holds it), so the bit and the lane contents can never be observed disagreeing by a park: a drain clears
+the bit before the lock is released, and an enqueue sets it in the same section. The mirror is why an
+already-empty lane's attempt pays no inject lock. -/
+private def Executor.clearPinnedReady (e : Executor α cap) (i : Nat) (bitSet : Bool) : BaseIO Unit := do
+  if bitSet then
+    let idx := i % e.pinned.size
+    e.inject.atomically do
+      let st ← get
+      set { st with pinnedReady := boolAt idx false st.pinnedReady }
+
+/-- Pop one entry off worker `i`'s pinned lane. The take and, when the lane becomes empty, the readiness bit's
+clearance are one critical section under the lane's lock, so no park can see a ready bit whose lane is empty. -/
+private def Executor.popPinnedRaw (e : Executor α cap) (i : Nat) : IO (Option α) :=
+  (e.pinnedCell i).atomically do
+    let lane ← get
+    match lane.pop with
+    | none =>
+        e.clearPinnedReady i lane.bitSet
+        set { lane with bitSet := false }
+        return none
+    | some (x, rest) =>
+        if rest.isEmpty then
+          e.clearPinnedReady i lane.bitSet
+          set { rest with bitSet := false }
+        else
+          set rest
+        return some x
+
+/-- **The first pinned attempt of a take.** The lane is consulted only when `prefer` names it; an ordinary
+take flips `prefer` back so the two ready lanes are served in turn.
+
+* `some (some x)` — the lane was preferred and served `x`.
+* `some none` — the lane was preferred and empty, so ordinary work goes first; a stale readiness bit is
+  cleared here, in the lane's own section, so a park that reads it cannot spin.
+* `none` — ordinary work is preferred; `prefer` was flipped to the pinned lane for the next take. -/
+private def Executor.attemptPinned (e : Executor α cap) (i : Nat) : IO (Option (Option α)) :=
+  (e.pinnedCell i).atomically do
+    let lane ← get
+    if lane.prefer then
+      match lane.pop with
+      | none =>
+          e.clearPinnedReady i lane.bitSet
+          set { lane with bitSet := false }
+          return some (none : Option α)
+      | some (x, rest) =>
+          if rest.isEmpty then
+            e.clearPinnedReady i lane.bitSet
+            set { rest with bitSet := false }
+          else
+            set rest
+          return some (some x)
+    else
+      set { lane with prefer := true }
+      return none
+
+/-- Take one entry from worker `i`'s pinned lane if it has one, for the fall-through after ordinary work
+found nothing. -/
+def Executor.takePinned (e : Executor α cap) (i : Nat) : IO (Option α) := e.popPinnedRaw i
+
 /-- **Record that the driver's program has produced its value**, and wake every waiter, in the shared cell's
-own section. Called by a driver's completion, which may be running on a carrier. -/
+own section. Called by a driver's completion, which may be running on a carrier.
+
+It sets the polling condition `finished` and adds one wake token for the driver's park; both are written in
+the one section the park predicate reads them in, so a driver either sees the token before it parks or is
+woken after it. -/
 def Executor.noteFinished (e : Executor α cap) : IO Unit :=
   e.inject.atomically do
     let st ← get
-    set { st with finished := true }
+    set { st with finished := true, wakes := st.wakes + 1 }
     e.cv.notifyAll
 
-/-- Clear the driver's stop condition before a run starts. One driver per executor, so one flag, and a second
-run on the same executor must not inherit the first one's. -/
+/-- Clear the polling completion condition before a run starts, so a sequential run does not inherit the
+previous one's. The wake tokens (`wakes`) are not cleared: another run may still be in flight and waiting for
+its own completion, and clearing them here is what let one run's start erase another run's last wake. A token a
+finished run left behind is consumed by the next wait without parking, so a stale one costs one re-check at
+most. -/
 def Executor.clearFinished (e : Executor α cap) : IO Unit :=
   e.inject.atomically do
     let st ← get
@@ -360,30 +583,32 @@ def Executor.stealInto (e : Executor α cap) (_i j : Nat) : IO (Option α) := do
     set r.2
     return r.1
 
-/-- **T1 and S2: take one item for worker `i`.**
+/-- **The ordinary take's record for worker `i`**: its own pool's decision, with what that decision flushed
+appended to the shared list inside the same pool section.
 
-Worker `i`'s own queue first — the slot while the allowance lasts, else the slot cleared for the shared
-list and then the ring — then one steal attempt against one other worker, round-robin, then the shared list.
-The flush runs inside this pool's section and appends to the shared list there, which is the pool → inject
-order again.
+The pool's decision carries the allowance's refresh: a take the slot served spends it, and any other decision
+— a flush, or a ring take — refreshes it, so the slot's *consecutive* polls are bounded at `lifoCap` while a
+chain that yields is never demoted. Folding the refresh into `Pool.takeReport` rather than ticking here is
+what makes this spelling and the driver's `takeReport` read one transaction, so the two cannot disagree about
+the allowance.
 
-`@[inline]`: this is the per-item hot path, and the body's cost is all in its single pool transaction — a
-call boundary here costs as much as the transaction, measured. -/
-@[inline]
-def Executor.takeFor (e : Executor α cap) (i : Nat) : IO (Option α) := do
-  let item ← (e.cell i).atomically do
+The record stops at the pool because what the caller adds differs: `takeOrdinary` adds one steal attempt and
+the shared list, and the driver's `takeReport` adds the shared list alone. -/
+private def Executor.takeOrdinaryReport (e : Executor α cap) (i : Nat) : IO (TakeReport α cap) := do
+  (e.cell i).atomically do
     let p ← get
     set e.poolPlaceholder
-    -- The pool's decision carries the allowance's refresh: a take the slot served spends it, and any other
-    -- decision — a flush, or a ring take — refreshes it, so the slot's *consecutive* polls are bounded at
-    -- `lifoCap` while a chain that yields is never demoted. Folding the refresh into `takeReport` rather than
-    -- ticking here is what makes this spelling and the driver's `takeReport` read one transaction, so the
-    -- two cannot disagree about the allowance.
     let rep := p.takeReport
     set rep.pool
     if !rep.flushed.isEmpty then e.pushItems rep.flushed
-    return rep.item
-  match item with
+    return rep
+
+/-- **The ordinary take for worker `i`**: its own queue first — the slot while the allowance lasts, else the
+slot cleared for the shared list and then the ring — then one steal attempt against one other worker,
+round-robin, then the shared list. The flush runs inside this pool's section and appends to the shared list
+there, which is the pool → inject order again. -/
+private def Executor.takeOrdinary (e : Executor α cap) (i : Nat) : IO (Option α) := do
+  match (← e.takeOrdinaryReport i).item with
   | some x => return some x
   | none =>
     if 1 < e.workers.size then
@@ -392,27 +617,56 @@ def Executor.takeFor (e : Executor α cap) (i : Nat) : IO (Option α) := do
       | none   => pure ()
     e.popInject
 
-/-! ### Parking -/
+/-- **T1 and S2: take one item for worker `i`**, alternating the owner-only pinned lane with ordinary work.
 
-/-- **S3, park worker `i`**: refused while its own queue or the shared list holds anything, recorded and
-waited for otherwise.
+The lane's `prefer` says which comes first: after a pinned take ordinary work goes first, and after an ordinary
+take the lane does, so neither ready lane starves the other. When the preferred lane is empty the other is
+consulted; when there is no pinned work the order is exactly the ordinary one — its queue, one steal, the
+shared list.
 
-The worker's own emptiness is read under its own lock first — only worker `i` writes that queue while it is
-not running a step — and the inject's contents and the stopping flag are re-checked **inside** the shared
-section that records the park and waits. That re-check is what a push cannot slip past: a push either happened
-before this section and appears in the shared list, or happens after it and sees the park.
+`@[inline]`: this is the per-item hot path. The ordinary path is one pool transaction, as before; a worker
+that has never received pinned work pays one uncontended lane lock and, because the lane's mirror says the
+readiness bit is already clear, no inject lock. A push that lands after an empty preferred attempt sets the
+readiness bit, which keeps `park` from sleeping, so the fall-through needs no second lane inspection. -/
+@[inline]
+def Executor.takeFor (e : Executor α cap) (i : Nat) : IO (Option α) := do
+  match ← e.attemptPinned i with
+  | some (some x) => return some x
+  | some none =>
+      -- The preferred lane was inspected and empty. A push that lands after this point sets the readiness
+      -- bit, which keeps `park` from sleeping; the next take serves it. So the ordinary path is the whole
+      -- take here, with no second lane lock.
+      return (← e.takeOrdinary i)
+  | none =>
+      match ← e.takeOrdinary i with
+      | some x => return some x
+      | none   => e.takePinned i
 
-The park is recorded in the shared cell, which is what makes `parked` readable — and what a push tests before
-it notifies. -/
+/-- **S3, park worker `i`**: refused while its own queue, its pinned lane or the shared list holds anything,
+recorded and waited for otherwise.
+
+The worker's own pool emptiness is read under its own lock first — only worker `i` writes that queue while it
+is not running a step — and the shared list, the stopping flag and *its own* pinned readiness bit are
+re-checked **inside** the shared section that records the park and waits. The pinned bit stands in for the
+lane because a lane lock cannot be taken inside the shared section without inverting the lane → inject order;
+every lane mutation updates the bit in that same order. That re-check is what a push cannot slip past: a push
+either happened before this section and appears in the list or the bit, or happens after it and sees the
+park.
+
+The readiness bit is read at the same modulo-normalized index `pushPinnedRaw` writes and `pinnedCell` resolves, so
+an index past the carrier count reads the bit of the lane that index aliases rather than missing the bit
+entirely. The park is recorded in the shared cell, which is what makes `parked` readable — and what a push
+tests before it notifies. -/
 def Executor.park (e : Executor α cap) (i : Nat) : IO Bool := do
   let empty ← (e.cell i).atomically do return (← get).inFlight == 0
   if !empty then return false
   else
     let recorded ← IO.mkRef false
+    let idx := i % e.pinned.size
     e.inject.atomicallyOnce e.cv
       (pred := do
         let st ← get
-        if st.stopping ∨ st.items.size ≠ 0 then
+        if st.stopping ∨ st.items.size ≠ 0 ∨ (st.pinnedReady[idx]?).getD false then
           return true
         else
           -- Every waiter records itself, once per wait. The predicate is re-evaluated after every wake, and a
@@ -437,16 +691,20 @@ by that field. A wait that did not record itself is a wait nothing wakes: the sh
 always counted itself (`Executor.parkUntilWork` set `sched.parked := 1` while waiting), and a second source of
 truth for who waits is exactly what the protocol's one-cell design exists to avoid.
 
+It also reads worker `0`'s pinned readiness lane, because the driver stands in for worker `0`: a pinned enqueue
+for that lane releases the wait exactly as a shared push does.
+
 It does *not* treat `stopping` as a reason to proceed, because a stop is a drain and the driver is the thread
 that keeps draining it: a continuation registered on a leaf is not in any queue, and abandoning the wait
-abandons it. It does read `finished`, because the program's last step may run on a carrier while the driver
-waits here. -/
+abandons it. It does read `wakes`, because the program's last step may run on a carrier while the driver waits
+here: a token recorded before this park is still seen, and the one this park consumes is dropped so an
+unfinished driver cannot spin on a completion that was not its own. -/
 def Executor.waitForWork (e : Executor α cap) : IO Unit := do
   let recorded ← IO.mkRef false
   e.inject.atomicallyOnce e.cv
     (pred := do
       let st ← get
-      if st.items.size ≠ 0 ∨ st.finished then
+      if st.items.size ≠ 0 ∨ st.wakes ≠ 0 ∨ (st.pinnedReady[0]?).getD false then
         return true
       else
         -- Every waiter records itself, once per wait, the driver included: a wait that did not record itself
@@ -458,9 +716,13 @@ def Executor.waitForWork (e : Executor α cap) : IO Unit := do
         return false)
     (k := do
       let st ← get
-      if ← recorded.get then
-        set { st with parked := if 0 < st.parked then st.parked - 1 else 0 }
-        recorded.set false)
+      let st := if ← recorded.get then
+          { st with parked := if 0 < st.parked then st.parked - 1 else 0 }
+        else st
+      recorded.set false
+      -- Consume the completion token this park was released for, if any. Leaving it set would make the next
+      -- park of an unfinished driver return at once on a completion that was not its own.
+      set (if st.wakes ≠ 0 then { st with wakes := st.wakes - 1 } else st))
 
 /-- **The parallel entry's wait**: block the calling thread until the program records its completion.
 
@@ -502,8 +764,8 @@ def Executor.noteTid (e : Executor α cap) (i : Nat) : IO Unit := do
 
 Take or park, until `stopping` is seen with nothing left to take; `fire` is the caller's, because what an item
 is and how it runs belong to the layer above. A stop is a *drain*: the loop leaves when the flag is set **and**
-this worker's own queue and the shared list are both empty, which is what `takeFor` returning `none` with
-`stopping` set means.
+this worker's own queue, its owner-only pinned lane and the shared list are all empty, which is what `takeFor`
+returning `none` with `stopping` set means.
 
 There is deliberately **no** staged cut on this path. A cut on the wake half — the shared push's notify, this
 predicate's re-check of the shared list, the take's consultation of it — reds the shipped single-carrier
@@ -545,20 +807,18 @@ def Executor.spawnInto (e : Executor α cap) (i : Nat) (x : α) : IO Unit := do 
 /-- **The driver's tick**: worker `0`'s allowance refreshes. -/
 def Executor.tick (e : Executor α cap) : IO Unit := e.tickFor 0
 
-/-- **A take for worker `0`, with the decision its record reads.**
+/-- **A take the pinned lane served, as a record for worker `0`.** The lane already returned the item, so the
+pool is read as it stands: the pinned take did not touch it, which is why a read after the pop is still the
+pool after the take. `observed` is empty because no slot was consulted, and `served` names the lane. -/
+private def Executor.pinnedReport (e : Executor α cap) (x : α) : IO (TakeReport α cap) := do
+  let p ← (e.cell 0).atomically do return (← get)
+  return { observed := none, served := .pinned, item := some x, pool := p, flushed := [] }
 
-The driver's take is the carrier's: the pool's own decision first (slot, flush, ring) and then the shared
-list, so a `queue`-served item is whichever of the two held it. The record's `observed`/`served` come from
-the pool's decision, which is the only place the allowance is observable. The decision carries the allowance's
-refresh, so this spelling and the carrier's `takeFor` read one transaction and one bound. -/
-def Executor.takeReport (e : Executor α cap) : IO (TakeReport α cap) := do
-  let rep ← (e.cell 0).atomically do
-    let p ← get
-    set e.poolPlaceholder
-    let rep := p.takeReport
-    set rep.pool
-    if !rep.flushed.isEmpty then e.pushItems rep.flushed
-    return rep
+/-- **The driver's ordinary take, with the record**: worker `0`'s pool decision (slot, flush, ring) and then
+the shared list, so a `queue`-served item is whichever of the two held it. No steal attempt: the driver's take
+report covers worker `0`'s own pool and the shared list. -/
+private def Executor.ordinaryReport (e : Executor α cap) : IO (TakeReport α cap) := do
+  let rep ← e.takeOrdinaryReport 0
   match rep.item with
   | some _ => return rep
   | none   =>
@@ -566,7 +826,36 @@ def Executor.takeReport (e : Executor α cap) : IO (TakeReport α cap) := do
     | some x => return { rep with item := some x }
     | none   => return rep
 
-/-- Take one item of work: the decision without its report. -/
+/-- **The driver's take for worker `0`, with the decision its record reads.**
+
+The driver's take covers the same worker-`0` sources the carrier's does, plus the shared list: the pinned lane
+first while its `prefer` names it and after ordinary work otherwise, exactly as `takeFor 0` alternates them,
+and only worker `0`'s lane — another worker's lane is never reachable from here. The pool's own decision
+follows (slot, flush, ring) and then the shared list, so a `queue`-served item is whichever of the two held it;
+a take the pinned lane served reports `.pinned` with the pool untouched. The record's `observed` comes from the
+pool's decision, which is the only place the allowance is observable, and `served` names the source — that
+decision, or the pinned lane. The decision carries the allowance's refresh, so this spelling and the carrier's
+`takeFor` read one transaction and one bound. -/
+def Executor.takeReport (e : Executor α cap) : IO (TakeReport α cap) := do
+  match ← e.attemptPinned 0 with
+  | some (some x) => return (← e.pinnedReport x)
+  | some none     =>
+      -- The preferred lane was inspected and empty. A push that lands after this point sets the readiness
+      -- bit, which keeps `park` from sleeping; the next take serves it, so ordinary work is the whole take.
+      return (← e.ordinaryReport)
+  | none          =>
+      let rep ← e.ordinaryReport
+      match rep.item with
+      | some _ =>
+          -- Ordinary work was preferred and served; the lane is next (`attemptPinned` flipped `prefer`).
+          return rep
+      | none =>
+          match ← e.takePinned 0 with
+          | some x => return { rep with item := some x, served := .pinned }
+          | none   => return rep
+
+/-- **Take one item of work**: the decision without its report, from worker `0`'s own sources — its pinned
+lane included — or the shared list. -/
 @[expose] def Executor.take (e : Executor α cap) : IO (Option α) := do
   return (← e.takeReport).item
 
@@ -597,14 +886,20 @@ def Executor.workWith (e : Executor α cap) (idle : IO Bool) : IO (Option α) :=
 def Executor.work (e : Executor α cap) : IO (Option α) := e.workWith (do return false)
 
 /-- **The whole composition as one reading**, for a client that needs more than the two counts: every
-worker's pool under its own lock, the shared list, and the idle counters. -/
+worker's pool and pinned lane under their own locks, the shared list, and the idle counters. -/
 def Executor.snapshot (e : Executor α cap) : IO (Snapshot α cap) := do
   let mut ps : List (Pool α cap) := []
+  let mut pins : List (List α) := []
+  let mut pinTakes : List Nat := []
   for i in List.range e.workers.size do
     let p ← (e.cell i).atomically do return (← get)
     ps := ps ++ [p]
+    let lane ← (e.pinnedCell i).atomically do return (← get)
+    pins := pins ++ [lane.toList]
+    pinTakes := pinTakes ++ [lane.taken]
   let st ← e.inject.atomically do return (← get)
-  return { workers := ps, inject := st.items.toList, injectServed := st.served,
+  return { workers := ps, pinned := pins, pinnedTaken := pinTakes,
+           inject := st.items.toList, injectServed := st.served,
            parked := st.parked, total := st.total, stopping := st.stopping }
 
 /-- **What the executor currently holds and how many carriers are parked**: the composition's own two

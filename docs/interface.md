@@ -259,11 +259,19 @@ serves sooner, never that it runs sooner. The register is unchanged: `select`/`j
 operations and `ctx.resume`, `race` reuses `Runtime.cancel`, and `spawn`'s two destinations already exist — no
 new primitive, no new extern, no new direct promise call (D17).
 
-**Leaf operations are not ours.** Timers, sockets, DNS, signals and processes stay in `Std.Async` and
-are reached across one bridge: an external event attaches a continuation that pushes into `inject`
-and notifies — Tokio's `wake()` → `inject.push` + `unpark`
-(`scheduler/current_thread/mod.rs:734`). Our task bodies are never `Task`s. *This bridge is D3/O3, and it is built:
-`Runtime/Leaf.lean` is the whole of it, and SC7, SC9 and SC10 drive it at the public executable.*
+**The leaf operations the runtime depends on are ours.** `LeanIn.Runtime.Io` is a libuv loop of our own: it
+parks each operation on one of our `Join` cells and resolves it through the runtime's inject, so no promise
+bridge stands between a completion and the carrier. TCP sockets and DNS use it directly, and the current client
+is `LeanIn.Net.Tcp`; `Clock.live` schedules timers with `Io.liveSchedule`, and `Runtime.awaitSignal` watches
+signals with `Io.signalWatch`. Our task bodies are never `Task`s.
+
+**The `Std.Async` bridge remains for stock computations and promises.** `Runtime/Leaf.lean` is the whole of it:
+`awaitAsync`/`awaitAsyncE` run a `Std.Async` computation and attach a continuation that pushes into `inject` and
+notifies — Tokio's `wake()` → `inject.push` + `unpark` (`scheduler/current_thread/mod.rs:734`) —
+`awaitPromise`/`awaitPromiseE` do the same for an `IO.Promise`, and `awaitTask`/`awaitTaskE` for a stock `Task`.
+Its current `Std.Async`-leaf user is the throwaway `runtimeSleep` diagnostic
+(`lake exe controls --runtime-sleep`, in `LeanIn/Test/Control.lean`), not a public scenario; the scenario
+controls reach the bridge only to await the stock promises and tasks that stage their own work.
 
 **Blocking work gets off the carrier through a pool.** `Runtime.spawnBlocking (p : BlockingPool) (hooks : Hooks) (act : IO α) : Task.Async α`
 submits `act` to a `BlockingPool` — a bounded set of worker threads off the executor's queue, with its own
@@ -353,15 +361,16 @@ lock, and a handle's spawn allocates a token off the carrier, so the allocator n
 in one `Std.Mutex` critical section — a correction of D8's rule, not a new primitive. *This is D18's design,
 and it is built: `LeanIn/Runtime/Basic.lean`, and SC17-O1 drives it at the public executable.*
 
-**The counters are read through the model projection, so a counter cannot disagree with the model.** `Metrics`
-is `ready : Nat`, `parked : Nat` and `carriers : Option (List CarrierCounters)`, where `CarrierCounters` is
-`fired` and `busyNanos` per carrier. `ready` is `Pool.inFlight`, which `State.Aligned` proves equals
-`Scheduler.work`, and `parked` is `Scheduler.parked`; `Executor.observe` reports the model projection's own two
-fields — `work` and `parked` out of `Scheduler.toModel` — in one critical section that mutates nothing, enqueues
-nothing and notifies nobody, so a read cannot perturb what it measures and cannot disagree with the model that
-the scheduler's half of the refinement is stated over. `carriers` is `some` only for an executor built metered
-(`Executor.newMetered`), and metering is opt-in so the default item path pays one `Bool` test and neither a
-lock nor a clock read. Busy time is a duration in nanoseconds of whichever clock the driver was given, so
+**The counters are the composition's own held and parked numbers, so a counter cannot disagree with the model.**
+`Metrics` is `ready : Nat`, `parked : Nat` and `carriers : Option (List CarrierCounters)`, where
+`CarrierCounters` is `fired` and `busyNanos` per carrier. `ready` is `Snapshot.held`, the same sum
+`Model.Multi.held` names — every worker's pool, every worker's owner-only pinned lane, and the shared inject —
+and `parked` is the shared cell's parked-waiter count. `Executor.observe` reads both off one
+`Executor.snapshot`, taking each cell's own lock, and mutates nothing, enqueues nothing and notifies nobody, so
+a read cannot perturb what it measures and cannot disagree with the composition about what it holds. `carriers`
+is `some` only for an executor built metered (`Executor.newMetered`), and metering is opt-in so the default item
+path pays one `Bool` test and neither a lock nor a clock read. Busy time is a duration in nanoseconds of
+whichever clock the driver was given, so
 under a harness clock it is zero by construction (virtual time does not advance while work runs); it is
 printed and never asserted, the `runUs` precedent. *This is D18's design, and it is built:
 `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/Basic.lean`, and SC17-O1 reads `readyBefore`/`parkedBefore`/
@@ -372,9 +381,10 @@ printed and never asserted, the `runUs` precedent. *This is D18's design, and it
 `Runtime.withTimeout` take one, and `Clock.live hooks` is today's exact composition — `IO.monoNanosNow` for
 the reading and the libuv timer behind W1's seam for the wait — so the production path is the same code it
 was, reached through a record instead of directly. `HarnessClock` is the second implementation: a virtual
-`now` and a sorted list of timers under its own mutex, with `advance : IO Bool` moving `now` to the earliest
-deadline and firing that timer; its `sleep d` schedules at `now + d` and registers nothing with libuv, so no
-live clock is read on a harness run. `Runtime.runVirtual (hc) (e) (a)` is `Runtime.runWith (e) (now := hc.now)
+`now` in nanoseconds and a sorted list of timers under its own mutex, with `advance : IO Bool` moving `now` to
+the earliest deadline and firing that timer; its `sleep d` converts the millisecond offset to nanoseconds
+(`d.toInt.toNat * 1000000`) before adding it to `Clock.now`, and registers nothing with libuv, so no live clock
+is read on a harness run. `Runtime.runVirtual (hc) (e) (a)` is `Runtime.runWith (e) (now := hc.now)
 (idle := fun _ => hc.advance)` — the general driver with the harness's reading for the metered path and one
 advance per idle round — so it parks exactly as `blockOn` does when nothing can be advanced to, which keeps
 it composable with a live leaf or another thread's delivery. No production primitive is added: `Clock.live`
@@ -516,7 +526,7 @@ The operation correspondence is argued per operation, the shape of `Impl.push �
 | `Service.accept` | the loop's `tryAcquire`-then-`Listener.accept` (`Runtime.serveBounded`) | the loop admits only while a permit is held, so `live.length ≤ bound − permits`, with equality only when no accept is in flight and no body is in its release gap — a permit is held *during* the accept, before a connection exists for it, and a body holds its permit past its end event — and `Service.Bounded` follows; the loop assigns no id, so an admission ordinal is never a connection identity |
 | `Service.request` | the body's `recv` of the staged id | each admission begins at most one request at a time, because the body is serial |
 | `Service.respond` | the body's echo | a returned echo is exactly one `responded` |
-| `Service.deadline` | `withTimeout` returning `none` (`LeanIn/Runtime/Time.lean`) | the deadline transition's executor witness; that the timer *fires* is `Std.Async`'s leaf, not proved here |
+| `Service.deadline` | `withTimeout` returning `none` (`LeanIn/Runtime/Time.lean`) | the deadline transition's executor witness; that the timer *fires* is `Io.liveSchedule`'s wheel, not proved here |
 | `Service.complete` | the body's EOF return `.ok` | a connection that returns normally is `completed` |
 | `Service.close` | the body's `.error` (socket failure, a staged failure, EOF before a request) | a connection that terminates without completing is `closed`, and any request it owed is `errored` — `Service.close`'s `pending → errored` |
 
