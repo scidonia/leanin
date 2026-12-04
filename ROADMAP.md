@@ -1199,6 +1199,47 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 28,
+      "source": "#proposal",
+      "reason": "The pinned body enqueue makes the Send.lean raw-push comment false.",
+      "changes": [
+        {
+          "item": "D12",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Sched/Pool.lean",
+            "LeanIn/Model/Multi.lean",
+            "LeanIn/Http/Server.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Task/Basic.lean",
+            "tests/raw-vm-multi-carrier-contract.md",
+            "tests/raw-vm-multi-carrier-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Sched/Pool.lean",
+            "LeanIn/Model/Multi.lean",
+            "LeanIn/Http/Server.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Send.lean",
+            "tests/raw-vm-multi-carrier-contract.md",
+            "tests/raw-vm-multi-carrier-contract.sh"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1719,6 +1760,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Http/Server.lean",
         "LeanIn/Exe/Server.lean",
         "LeanIn/Task/Basic.lean",
+        "LeanIn/Task/Send.lean",
         "tests/raw-vm-multi-carrier-contract.md",
         "tests/raw-vm-multi-carrier-contract.sh"
       ],
