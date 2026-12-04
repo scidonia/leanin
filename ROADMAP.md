@@ -1340,6 +1340,34 @@ library build; a build alone is compilation evidence, not runtime evidence.
           ]
         }
       ]
+    },
+    {
+      "revision": 32,
+      "source": "#proposal",
+      "reason": "The single-reactor fallback route lives in the server executable.",
+      "changes": [
+        {
+          "item": "D15",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "c/netuv.c",
+            "flake.nix",
+            "docs/transport.md",
+            "tests/windows-accept-contract.md",
+            "tests/windows-accept-contract.sh"
+          ],
+          "to": [
+            "c/netuv.c",
+            "LeanIn/Exe/Server.lean",
+            "flake.nix",
+            "docs/transport.md",
+            "tests/windows-accept-contract.md",
+            "tests/windows-accept-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1957,6 +1985,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
       ],
       "ownedPaths": [
         "c/netuv.c",
+        "LeanIn/Exe/Server.lean",
         "flake.nix",
         "docs/transport.md",
         "tests/windows-accept-contract.md",
