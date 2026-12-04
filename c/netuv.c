@@ -510,6 +510,7 @@ static void on_drain(uv_stream_t *s, ssize_t nread, const uv_buf_t *b) {
 }
 static void apply_submits(loop_ctx *ctx);
 static void close_all(loop_ctx *ctx);
+static void discard_server(loop_ctx *ctx);
 static int destroy_loop(loop_ctx *ctx);
 
 static conn_t *slot_alloc(loop_ctx *ctx) {
@@ -1567,18 +1568,48 @@ static int destroy_loop(loop_ctx *ctx) {
   return 1;
 }
 
-LEAN_EXPORT lean_object *np_uv_ctx_start(uint64_t handle, uint32_t port) {
-  loop_ctx *ctx = ctx_of(handle);
-  /* One listener at a time, but not one loop: a bare connect or a timer may already have created the loop
-     (`ensure_loop`), and it has no listening handle, so it is reused rather than refused. `ctx->listening`, not
-     `ctx->loop`, is the thing a second bind would collide with. */
-  if (ctx->listening) return lean_io_result_mk_ok(lean_box_uint32(0));
-  if (!ensure_loop(ctx)) return lean_io_result_mk_ok(lean_box_uint32(0));
+/* Pack a socket address as `[family][address bytes][port, big endian]`: family 4 with four address bytes, or
+   family 6 with sixteen, and an unsupported address as the empty array. `pack_sockaddr` is the one encoding the
+   listener bind result and the peer lookup share, so Lean reads both through the same decoder. */
+static lean_object *pack_sockaddr(const struct sockaddr *sa) {
+  if (sa->sa_family == AF_INET) {
+    const struct sockaddr_in *a = (const struct sockaddr_in *)sa;
+    lean_object *arr = lean_alloc_sarray(1, 7, 7);
+    unsigned char *p = lean_sarray_cptr(arr);
+    uint16_t port = ntohs(a->sin_port);
+    p[0] = 4;
+    memcpy(p + 1, &a->sin_addr, 4);
+    p[5] = (unsigned char)(port >> 8);
+    p[6] = (unsigned char)(port & 0xFF);
+    return arr;
+  }
+  if (sa->sa_family == AF_INET6) {
+    const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)sa;
+    lean_object *arr = lean_alloc_sarray(1, 19, 19);
+    unsigned char *p = lean_sarray_cptr(arr);
+    uint16_t port = ntohs(a->sin6_port);
+    p[0] = 6;
+    memcpy(p + 1, &a->sin6_addr, 16);
+    p[17] = (unsigned char)(port >> 8);
+    p[18] = (unsigned char)(port & 0xFF);
+    return arr;
+  }
+  return lean_alloc_sarray(1, 0, 0);
+}
+
+/* Bind `sa` and install the accept callback. `flags` is passed to `uv_tcp_bind`; the address-form caller uses
+   `UV_TCP_IPV6ONLY` for an IPv6 address that must stay IPv6-only and 0 when its IPv4 mapping must work.
+   Returns 1 when the context now owns a listening handle.
+
+   One listener at a time, but not one loop: a bare connect or a timer may already have created the loop
+   (`ensure_loop`), and it has no listening handle, so it is reused rather than refused. `ctx->listening`, not
+   `ctx->loop`, is the thing a second bind would collide with. */
+static int start_listener(loop_ctx *ctx, const struct sockaddr *sa, int flags) {
+  if (ctx->listening) return 0;
+  if (!ensure_loop(ctx)) return 0;
   uv_tcp_init(ctx->loop, &ctx->server);
   ctx->server.data = ctx;
-  struct sockaddr_in addr;
-  uv_ip4_addr("127.0.0.1", (int)port, &addr);
-  if (uv_tcp_bind(&ctx->server, (const struct sockaddr *)&addr, 0) != 0 ||
+  if (uv_tcp_bind(&ctx->server, sa, flags) != 0 ||
       uv_listen((uv_stream_t *)&ctx->server, 511, on_conn) != 0) {
     ctx->listening = 1;
     uv_mutex_lock(&ctx->sub_lock);
@@ -1589,20 +1620,76 @@ LEAN_EXPORT lean_object *np_uv_ctx_start(uint64_t handle, uint32_t port) {
     /* The start failure's result stays 0 either way; destroy_loop reports a refused close itself, and a retry
        belongs to a later stop iteration. */
     (void)destroy_loop(ctx);
-    return lean_io_result_mk_ok(lean_box_uint32(0));
+    return 0;
   }
   ctx->listening = 1;
   ctx->listener_mode = 0;
-  int len = sizeof(addr);
-  uv_tcp_getsockname(&ctx->server, (struct sockaddr *)&addr, &len);
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ntohs(addr.sin_port)));
+  return 1;
 }
 
-/* Close a listening handle whose bind/listen attempt failed, without touching the rest of the loop.
-   A failed group bind must leave the context usable: the multi-loop caller rolls the failure back and
-   its sibling loops may still need their own contexts. `uv_run` with a zero timeout runs the close
-   callback so the handle's memory is reusable; the caller is the loop's owner, so no other thread is
-   driving it. */
+LEAN_EXPORT lean_object *np_uv_ctx_start(uint64_t handle, uint32_t port) {
+  loop_ctx *ctx = ctx_of(handle);
+  struct sockaddr_in addr;
+  uv_ip4_addr("127.0.0.1", (int)port, &addr);
+  if (!start_listener(ctx, (const struct sockaddr *)&addr, 0))
+    return lean_io_result_mk_ok(lean_box_uint32(0));
+  struct sockaddr_in bound;
+  socklen_t len = sizeof(bound);
+  if (uv_tcp_getsockname(&ctx->server, (struct sockaddr *)&bound, &len) != 0)
+    return lean_io_result_mk_ok(lean_box_uint32(port));
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ntohs(bound.sin_port)));
+}
+
+/* **Bind an explicit address.** `family` is 4 or 6, and `addr` holds that many address bytes in network order.
+   `clear_ipv6_only` applies to IPv6 only: 0 passes `UV_TCP_IPV6ONLY`, 1 passes no flag so the socket accepts
+   IPv4-mapped peers. Returns the address the bound handle reports, in `pack_sockaddr`'s encoding, or the empty
+   array when the bind or listen failed, the bound address cannot be read, or the context already has a
+   listener. */
+LEAN_EXPORT lean_object *np_uv_ctx_start_addr(uint64_t handle, uint32_t family, lean_object *addr,
+                                              uint32_t port, uint32_t clear_ipv6_only) {
+  loop_ctx *ctx = ctx_of(handle);
+  struct sockaddr_storage ss;
+  memset(&ss, 0, sizeof(ss));
+  int flags = 0;
+  if (family == 4) {
+    if (lean_sarray_size(addr) < 4) return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+    struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+    a->sin_family = AF_INET;
+    a->sin_port = htons((uint16_t)port);
+    memcpy(&a->sin_addr, lean_sarray_cptr(addr), 4);
+  } else if (family == 6) {
+    if (lean_sarray_size(addr) < 16) return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+    struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+    a->sin6_family = AF_INET6;
+    a->sin6_port = htons((uint16_t)port);
+    memcpy(&a->sin6_addr, lean_sarray_cptr(addr), 16);
+    flags = clear_ipv6_only ? 0 : UV_TCP_IPV6ONLY;
+  } else {
+    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  }
+  if (!start_listener(ctx, (const struct sockaddr *)&ss, flags))
+    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  struct sockaddr_storage bound;
+  socklen_t len = sizeof(bound);
+  int status = uv_tcp_getsockname(&ctx->server, (struct sockaddr *)&bound, &len);
+  if (status != 0) {
+    /* The handle is listening but its endpoint cannot be read, so the requested address is not what the OS
+       bound: report the failure rather than a fabricated sockName. Discarding the listener keeps the context
+       reusable, because the caller cannot name or retire a handle it was never told about. */
+    fprintf(stderr, "netuv: uv_tcp_getsockname failed after binding: %s\n", uv_strerror(status));
+    discard_server(ctx);
+    ctx->listening = 0;
+    ctx->listener_mode = 0;
+    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  }
+  return lean_io_result_mk_ok(pack_sockaddr((const struct sockaddr *)&bound));
+}
+
+/* Close a listening handle whose bind/listen attempt failed or whose bound address cannot be read, without
+   touching the rest of the loop. A failed group bind must leave the context usable: the multi-loop caller
+   rolls the failure back and its sibling loops may still need their own contexts. `uv_run` with a zero
+   timeout runs the close callback so the handle's memory is reusable; the caller is the loop's owner, so no
+   other thread is driving it. */
 static void discard_server(loop_ctx *ctx) {
   if (!uv_is_closing((uv_handle_t *)&ctx->server))
     uv_close((uv_handle_t *)&ctx->server, NULL);
@@ -2041,13 +2128,24 @@ LEAN_EXPORT lean_object *np_uv_ctx_stop(uint64_t handle) {
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* The peer's address, for the request's RemoteAddr. The IPv4 address is returned as four octets packed in the
- * low 32 bits (network order) so Lean builds the SocketAddress without parsing, and the port separately. A
- * missing or refused lookup is (0, 0), which Lean reports as unavailable. */
+/* The peer's address, for the request's RemoteAddr. Family 4 returns its four octets packed in the low 32 bits
+ * (network order) so Lean builds the SocketAddress without parsing; family 6 returns the sixteen address bytes.
+ * The port is read separately, and a refused lookup is family 0 and port 0, which Lean reports as unavailable.
+ * An IPv4 client accepted on a dual-stack socket is AF_INET6 here with its v4-mapped address, not normalized. */
 static int peer_addr(loop_ctx *ctx, uint32_t idx, struct sockaddr_storage *ss, socklen_t *len) {
   if (idx >= MAX_CONN || !ctx->conns[idx].used) return 0;
   *len = sizeof(*ss);
   return uv_tcp_getpeername(&ctx->conns[idx].handle, (struct sockaddr *)ss, len) == 0;
+}
+
+/* The peer's address family as 4 or 6, or 0 when the lookup is refused or the family is neither. */
+LEAN_EXPORT lean_object *np_uv_ctx_peer_family(uint64_t handle, uint32_t idx) {
+  loop_ctx *ctx = ctx_of(handle);
+  struct sockaddr_storage ss; socklen_t len;
+  if (!peer_addr(ctx, idx, &ss, &len)) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (ss.ss_family == AF_INET) return lean_io_result_mk_ok(lean_box_uint32(4));
+  if (ss.ss_family == AF_INET6) return lean_io_result_mk_ok(lean_box_uint32(6));
+  return lean_io_result_mk_ok(lean_box_uint32(0));
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_peer_ipv4(uint64_t handle, uint32_t idx) {
@@ -2059,12 +2157,26 @@ LEAN_EXPORT lean_object *np_uv_ctx_peer_ipv4(uint64_t handle, uint32_t idx) {
   return lean_io_result_mk_ok(lean_box_uint32(ip));
 }
 
+/* The peer's sixteen IPv6 address bytes, or the empty array when the peer is not AF_INET6. */
+LEAN_EXPORT lean_object *np_uv_ctx_peer_ipv6(uint64_t handle, uint32_t idx) {
+  loop_ctx *ctx = ctx_of(handle);
+  struct sockaddr_storage ss; socklen_t len;
+  if (!peer_addr(ctx, idx, &ss, &len) || ss.ss_family != AF_INET6)
+    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  lean_object *arr = lean_alloc_sarray(1, 16, 16);
+  memcpy(lean_sarray_cptr(arr), &((struct sockaddr_in6 *)&ss)->sin6_addr, 16);
+  return lean_io_result_mk_ok(arr);
+}
+
 LEAN_EXPORT lean_object *np_uv_ctx_peer_port(uint64_t handle, uint32_t idx) {
   loop_ctx *ctx = ctx_of(handle);
   struct sockaddr_storage ss; socklen_t len;
-  if (!peer_addr(ctx, idx, &ss, &len) || ss.ss_family != AF_INET)
-    return lean_io_result_mk_ok(lean_box(0));
-  return lean_io_result_mk_ok(lean_box_uint32(ntohs(((struct sockaddr_in *)&ss)->sin_port)));
+  if (!peer_addr(ctx, idx, &ss, &len)) return lean_io_result_mk_ok(lean_box(0));
+  if (ss.ss_family == AF_INET)
+    return lean_io_result_mk_ok(lean_box_uint32(ntohs(((struct sockaddr_in *)&ss)->sin_port)));
+  if (ss.ss_family == AF_INET6)
+    return lean_io_result_mk_ok(lean_box_uint32(ntohs(((struct sockaddr_in6 *)&ss)->sin6_port)));
+  return lean_io_result_mk_ok(lean_box(0));
 }
 
 LEAN_EXPORT lean_object *np_uv_err_name(uint32_t code) {
@@ -2144,7 +2256,9 @@ LEAN_EXPORT lean_object *np_uv_writev(uint32_t idx, lean_object *chunks) {
 LEAN_EXPORT lean_object *np_uv_shutdown(uint32_t idx) { return np_uv_ctx_shutdown(0, idx); }
 LEAN_EXPORT lean_object *np_uv_close(uint32_t idx) { return np_uv_ctx_close(0, idx); }
 LEAN_EXPORT lean_object *np_uv_stop(void) { return np_uv_ctx_stop(0); }
+LEAN_EXPORT lean_object *np_uv_peer_family(uint32_t idx) { return np_uv_ctx_peer_family(0, idx); }
 LEAN_EXPORT lean_object *np_uv_peer_ipv4(uint32_t idx) { return np_uv_ctx_peer_ipv4(0, idx); }
+LEAN_EXPORT lean_object *np_uv_peer_ipv6(uint32_t idx) { return np_uv_ctx_peer_ipv6(0, idx); }
 LEAN_EXPORT lean_object *np_uv_peer_port(uint32_t idx) { return np_uv_ctx_peer_port(0, idx); }
 LEAN_EXPORT lean_object *np_uv_resolve_started(void) { return np_uv_ctx_resolve_started(0); }
 LEAN_EXPORT lean_object *np_uv_resolve_live(void) { return np_uv_ctx_resolve_live(0); }

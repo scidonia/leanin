@@ -253,11 +253,23 @@ handle's critical-section claim and the counters' consistency are stated and arg
 finding is again D13's: a new mechanism over already-registered primitives adds a design, not a primitive.
 
 
-## Peer address lookup
+## Socket bind and peer address lookup
 
-`np_uv_peer_ipv4`/`np_uv_peer_port` call `uv_tcp_getpeername` on the shim's connection handle, synchronously on
-the caller's thread; they allocate nothing and touch no Lean state, and a refused lookup returns `(0,0)` which
-the backend reports as an unavailable remote address. They are the only primitive `Request.RemoteAddr` uses.
+`np_uv_ctx_start_addr` binds an explicit address on a shim loop, passing `UV_TCP_IPV6ONLY` when the caller
+requires an IPv6-only socket and leaving it unset for the v4-mapped loopback bind and the opt-in `::` dual-stack
+bind, whose IPv4 mapping the kernel must be able to accept. It cites libuv's `uv_tcp_bind`, `uv_listen` and
+`uv_tcp_getsockname`, the last because the bound address it returns is the one the OS reports rather than the
+one requested.
+**Control:** the IPv6 listener contract in `tests/ipv6-listener-contract.*`; the unchanged IPv4 loopback bind
+remains TC1 and SC10.
+
+`np_uv_ctx_peer_family`/`np_uv_ctx_peer_ipv4`/`np_uv_ctx_peer_ipv6`/`np_uv_ctx_peer_port` call
+`uv_tcp_getpeername` on the shim's connection handle, synchronously on the caller's thread; they allocate only
+the returned address bytes and touch no Lean state, and a refused lookup is family 0 and port 0, which the
+backend reports as an unavailable remote address. They are the only primitives `Request.RemoteAddr` uses. A
+peer the kernel reports as `AF_INET6` is returned as IPv6 rather than normalized to IPv4, so an IPv4 client
+accepted on a dual-stack listener is reported with its v4-mapped address `::ffff:127.0.0.1`. **Control:** the
+IPv6 and v4-mapped peer readings in the same contract; the unchanged IPv4 path remains SH1.
 
 ## TCP client connect and name resolution
 

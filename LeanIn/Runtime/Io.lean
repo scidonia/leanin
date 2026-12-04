@@ -192,6 +192,13 @@ Returns 1 on a complete teardown and 0 when the loop still owns a close, so a ca
 exclusive bind, used by `Listener.bind`. -/
 @[extern "np_uv_ctx_start"] opaque npUvCtxStart (ctx : UInt64) (port : UInt32) : IO UInt32
 
+/-- Bind an explicit address on `ctx` and listen. `family` is 4 or 6 and `addr` carries that many address
+bytes; `clearIpv6Only` passes no IPv6-only flag for IPv6 so the socket's IPv4 mapping works, and 0 keeps
+`UV_TCP_IPV6ONLY`. Returns the bound address packed as `[family][address bytes][port, big endian]`, or the
+empty array on failure. -/
+@[extern "np_uv_ctx_start_addr"] opaque npUvCtxStartAddr (ctx : UInt64) (family : UInt32)
+  (addr : ByteArray) (port : UInt32) (clearIpv6Only : UInt32) : IO ByteArray
+
 /-- Bind one loop's listener for the explicit group route. `forceHandoff = 0` first attempts an owned
 SO_REUSEPORT listener; when the platform or kernel refuses reuseport it binds a plain socket for the
 single-acceptor fallback. `1` skips the reuseport attempt so that fallback can be exercised on a platform
@@ -285,10 +292,17 @@ keeps the port; 1 queued, 0 when the loop is gone. -/
 /-- Ask `ctx`'s loop to stop and drain. Callable from any thread. -/
 @[extern "np_uv_ctx_stop"] opaque npUvCtxStop (ctx : UInt64) : IO Unit
 
+/-- The peer's address family for connection `idx` of `ctx`: 4 or 6, or 0 when unavailable. -/
+@[extern "np_uv_ctx_peer_family"] opaque npUvCtxPeerFamily (ctx : UInt64) (idx : UInt32) : IO UInt32
+
 /-- The peer's IPv4 address for connection `idx` of `ctx`, packed into the low 32 bits. -/
 @[extern "np_uv_ctx_peer_ipv4"] opaque npUvCtxPeerIpv4 (ctx : UInt64) (idx : UInt32) : IO UInt32
 
-/-- The peer's port for connection `idx` of `ctx`. -/
+/-- The peer's sixteen IPv6 address bytes for connection `idx` of `ctx`, or an empty array when the peer is
+not IPv6. -/
+@[extern "np_uv_ctx_peer_ipv6"] opaque npUvCtxPeerIpv6 (ctx : UInt64) (idx : UInt32) : IO ByteArray
+
+/-- The peer's port for connection `idx` of `ctx`, for either address family. -/
 @[extern "np_uv_ctx_peer_port"] opaque npUvCtxPeerPort (ctx : UInt64) (idx : UInt32) : IO UInt32
 
 /-- Which operation parked on the loop. Used to match an event to the operation that asked for it: one
@@ -683,14 +697,36 @@ private def reapPump : IO Unit := do
 /-- The peer's port; 0 when unavailable. -/
 @[extern "np_uv_peer_port"] opaque npUvPeerPort (idx : UInt32) : IO UInt32
 
-/-- The peer's socket address, when the shim can read it. -/
+/-- Decode the shim's packed socket address: family 4 with four address bytes, or family 6 with sixteen, then
+the port in big-endian order. -/
+private def unpackSockAddr (raw : ByteArray) : Option Std.Net.SocketAddress :=
+  if raw.size == 7 && raw[0]! == 4 then
+    let port := (raw[5]!.toUInt16 <<< 8) ||| raw[6]!.toUInt16
+    some (.v4 ⟨⟨#v[raw[1]!, raw[2]!, raw[3]!, raw[4]!]⟩, port⟩)
+  else if raw.size == 19 && raw[0]! == 6 then
+    let port := (raw[17]!.toUInt16 <<< 8) ||| raw[18]!.toUInt16
+    let seg (k : Nat) : UInt16 := (raw[1 + 2 * k]!.toUInt16 <<< 8) ||| raw[2 + 2 * k]!.toUInt16
+    some (.v6 ⟨⟨#v[seg 0, seg 1, seg 2, seg 3, seg 4, seg 5, seg 6, seg 7]⟩, port⟩)
+  else
+    none
+
+/-- The peer's socket address, when the shim can read it. An IPv4 client accepted on a dual-stack socket is
+reported as its v4-mapped IPv6 address, because the kernel's peer address is `AF_INET6` there and is not
+normalized back to IPv4. -/
 def peerAddr (c : Conn) : IO (Option Std.Net.SocketAddress) := do
   let ci := c.toImpl
-  let ip ← npUvCtxPeerIpv4 ci.ctx ci.idx
+  let family ← npUvCtxPeerFamily ci.ctx ci.idx
   let port ← npUvCtxPeerPort ci.ctx ci.idx
-  if ip == 0 && port == 0 then return none
-  let oct (shift : UInt32) : UInt8 := ((ip >>> shift) &&& 0xFF).toUInt8
-  return some (.v4 ⟨⟨#v[oct 24, oct 16, oct 8, oct 0]⟩, port.toUInt16⟩)
+  if family == 4 then
+    let ip ← npUvCtxPeerIpv4 ci.ctx ci.idx
+    let oct (shift : UInt32) : UInt8 := ((ip >>> shift) &&& 0xFF).toUInt8
+    return some (.v4 ⟨⟨#v[oct 24, oct 16, oct 8, oct 0]⟩, port.toUInt16⟩)
+  if family == 6 then
+    let raw ← npUvCtxPeerIpv6 ci.ctx ci.idx
+    if raw.size != 16 then return none
+    let seg (k : Nat) : UInt16 := (raw[2 * k]!.toUInt16 <<< 8) ||| raw[2 * k + 1]!.toUInt16
+    return some (.v6 ⟨⟨#v[seg 0, seg 1, seg 2, seg 3, seg 4, seg 5, seg 6, seg 7]⟩, port.toUInt16⟩)
+  return none
 
 namespace Io
 
@@ -2231,27 +2267,63 @@ def stop : IO Unit := do
           active ← npUvRunOnceTimeout 0
       loopRef.set none
 
-/-- **Bind a listener.** The port must be an IPv4 loopback one: the shim binds `127.0.0.1` itself, so a different
-address is refused loudly rather than silently binding loopback.
+/-- The eight IPv6 segments of `::1`, `::`, and the v4-mapped loopback `::ffff:127.0.0.1`. -/
+private def ipv6LoopbackSegments : Array UInt16 := #[0, 0, 0, 0, 0, 0, 0, 1]
+private def ipv6UnspecifiedSegments : Array UInt16 := #[0, 0, 0, 0, 0, 0, 0, 0]
+private def ipv6MappedLoopbackSegments : Array UInt16 := #[0, 0, 0, 0, 0, 0xffff, 0x7f00, 1]
+
+/-- The sixteen address bytes of an IPv6 address, in wire order. -/
+private def ipv6Wire (a : Std.Net.IPv6Addr) : ByteArray := Id.run do
+  let segs := a.segments.toArray
+  let mut bytes := ByteArray.empty
+  for i in [:8] do
+    let seg := segs[i]!
+    bytes := (bytes.push (seg >>> 8).toUInt8).push (seg &&& 0xFF).toUInt8
+  return bytes
+
+/-- **Bind a listener.** A default bind accepts the IPv4 loopback `127.0.0.1`, the IPv6 loopback `::1` with
+`UV_TCP_IPV6ONLY`, and the v4-mapped loopback `::ffff:127.0.0.1` with its IPv4 mapping preserved. Any other
+address is refused loudly rather than silently binding a different one than the caller asked for.
+
+`dualStack` is off by default and is the only way to bind the IPv6 wildcard `::`: with it enabled the socket
+is bound dual-stack, accepting IPv4 peers on the same handle. It is refused for an IPv4 address rather than
+silently ignored; the explicit option is the only route that exposes the wildcard.
 
 When the calling thread owns a carrier loop — the server's bind runs inside the program passed to
 `Runtime.runCarriersWait` — the listener is bound on that carrier's own shim context, its connection table is the
 loop's table, and that carrier drives the accept and socket completions. No pump thread is started: the carrier
 is the driver. On a thread with no loop the default context is used as before, a running loop is stopped first
 (`stop`), and a pump thread is started unless a single-carrier driver is active. -/
-def startListener (addr : Std.Net.SocketAddress) (_backlog : UInt32) : IO Listener := do
-  let port ← match addr with
+def startListener (addr : Std.Net.SocketAddress) (_backlog : UInt32) (dualStack : Bool := false) :
+    IO Listener := do
+  let (family, wire, port, clearIpv6Only) ← match addr with
     | .v4 a =>
+      if dualStack then
+        throw (IO.userError "Io.startListener: dualStack is an IPv6 option and the address is IPv4")
       unless a.addr.octets == #v[127, 0, 0, 1] do
-        throw (IO.userError "Io.startListener: the shim binds 127.0.0.1 and no other address")
-      pure a.port
-    | .v6 _ =>
-      throw (IO.userError "Io.startListener: the shim binds the IPv4 loopback address only")
+        throw (IO.userError "Io.startListener: the shim binds 127.0.0.1 and no other IPv4 address")
+      pure ((4 : UInt32), ByteArray.mk a.addr.octets.toArray, a.port, (0 : UInt32))
+    | .v6 a =>
+      let segs := a.addr.segments.toArray
+      let mappedLoopback := segs == ipv6MappedLoopbackSegments
+      if dualStack then
+        unless segs == ipv6UnspecifiedSegments do
+          throw (IO.userError "Io.startListener: dualStack binds the IPv6 wildcard :: and no other address")
+      else
+        unless segs == ipv6LoopbackSegments || mappedLoopback do
+          throw (IO.userError "Io.startListener: the shim binds the IPv6 loopback ::1 or the v4-mapped loopback ::ffff:127.0.0.1; dualStack binds ::")
+      -- A v4-mapped loopback socket must leave IPV6ONLY unset for its IPv4 mapping to work.
+      pure ((6 : UInt32), ipv6Wire a.addr, a.port, if dualStack || mappedLoopback then (1 : UInt32) else 0)
+  let actual (packed : ByteArray) : IO Std.Net.SocketAddress :=
+    match unpackSockAddr packed with
+    | some a => pure a
+    | none => throw (IO.userError "Io.startListener: the shim returned an unreadable bound address")
   match ← currentCarrierLoop? with
   | some l =>
-      let bound ← npUvCtxStart l.handle port.toUInt32
-      if bound == 0 then
-        throw (IO.userError s!"Io.startListener: could not bind 127.0.0.1:{port} on the carrier loop")
+      let packed ← npUvCtxStartAddr l.handle family wire port.toUInt32 clearIpv6Only
+      if packed.size == 0 then
+        throw (IO.userError "Io.startListener: the shim could not bind the requested address on the carrier loop")
+      let boundAddr ← actual packed
       let table ← match ← l.tableRef.get with
         | some table => pure table
         | none =>
@@ -2262,17 +2334,18 @@ def startListener (addr : Std.Net.SocketAddress) (_backlog : UInt32) : IO Listen
           listenerLoopRef.atomically do set (some (l.nativeHandle, tid) : Option (UInt64 × Nat))
       | none =>
           throw (IO.userError "Io.startListener: the carrier loop has no owner to drive the listener")
-      return Listener.ofImpl ⟨.v4 ⟨⟨#v[127, 0, 0, 1]⟩, bound.toUInt16⟩, table, l.nativeHandle, .exclusive, owner⟩
+      return Listener.ofImpl ⟨boundAddr, table, l.nativeHandle, .exclusive, owner⟩
   | none =>
       stop
-      let bound ← npUvStart port.toUInt32
-      if bound == 0 then
-        throw (IO.userError s!"Io.startListener: could not bind 127.0.0.1:{port}")
+      let packed ← npUvCtxStartAddr 0 family wire port.toUInt32 clearIpv6Only
+      if packed.size == 0 then
+        throw (IO.userError "Io.startListener: the shim could not bind the requested address")
+      let boundAddr ← actual packed
       let table ← Std.Mutex.new ({} : Table)
       loopRef.set (some table)
       listenerLoopRef.atomically do set (none : Option (UInt64 × Nat))
       unless ← driverActive? do ensurePump
-      return Listener.ofImpl ⟨.v4 ⟨⟨#v[127, 0, 0, 1]⟩, bound.toUInt16⟩, table, 0, .exclusive, none⟩
+      return Listener.ofImpl ⟨boundAddr, table, 0, .exclusive, none⟩
 
 /-- **A loop with no listener**, for a client-only program outside a carrier loop. The shim creates its loop
 on demand; this installs the coordination table `connect` parks in and starts the pump unless a single-carrier
@@ -2327,11 +2400,7 @@ private def connectAttempt (addr : Std.Net.SocketAddress) (timeoutMs : UInt32) :
           if loopCtx == 0 then npUvConnectDefault bits a.port.toUInt32 token timeoutMs
           else npUvCtxConnect loopCtx bits a.port.toUInt32 token timeoutMs
         | .v6 a =>
-          let segs := a.addr.segments.toArray
-          let mut bytes := ByteArray.empty
-          for i in [:8] do
-            let seg := segs[i]!
-            bytes := (bytes.push (seg >>> 8).toUInt8).push (seg &&& 0xFF).toUInt8
+          let bytes := ipv6Wire a.addr
           if loopCtx == 0 then npUvConnect6 bytes a.port.toUInt32 token timeoutMs
           else npUvCtxConnect6 loopCtx bytes a.port.toUInt32 token timeoutMs
       if submitted == 0 then

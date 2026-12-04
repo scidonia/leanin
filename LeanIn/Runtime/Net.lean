@@ -54,10 +54,20 @@ namespace LeanIn.Runtime
 anything is served, so a client that connects immediately meets a listening socket rather than a race.
 
 `backlog` is carried for the callers' signature and does not reach the shim, whose listen backlog is libuv's own
-argument; the address must be the IPv4 loopback one, because the shim binds `127.0.0.1` and refuses any other
-address loudly rather than binding a different one than the caller asked for. -/
-def Listener.bind (addr : Std.Net.SocketAddress) (backlog : UInt32 := 1024) : IO Listener :=
-  Io.startListener addr backlog
+argument.
+
+The address policy is loopback-only by default: `127.0.0.1` binds the IPv4 loopback, `::1` the IPv6 loopback
+with IPv6-only set, and `::ffff:127.0.0.1` the v4-mapped loopback whose IPv4 mapping accepts `127.0.0.1` clients
+and reports them as mapped IPv6 peers. Any other address is refused loudly rather than bound differently from
+what the caller asked for.
+
+`dualStack` is off by default, and enabling it is the only way to bind the IPv6 wildcard `::`: the socket is
+then bound dual-stack, so one handle accepts native IPv6 and IPv4 peers. Enabling it for an IPv4 address is
+refused rather than silently ignored, because the wildcard bind is the network-exposure boundary and must be
+requested explicitly. -/
+def Listener.bind (addr : Std.Net.SocketAddress) (backlog : UInt32 := 1024)
+    (dualStack : Bool := false) : IO Listener :=
+  Io.startListener addr backlog dualStack
 
 /-- The address actually bound, which is what a client needs when the port was ephemeral. -/
 def Listener.sockName (l : Listener) : IO Std.Net.SocketAddress :=
