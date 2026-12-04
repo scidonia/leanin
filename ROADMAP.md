@@ -1159,6 +1159,46 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 27,
+      "source": "#proposal",
+      "reason": "The cancellation flag is a plain IO.Ref read and written across carriers.",
+      "changes": [
+        {
+          "item": "D12",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Sched/Pool.lean",
+            "LeanIn/Model/Multi.lean",
+            "LeanIn/Http/Server.lean",
+            "LeanIn/Exe/Server.lean",
+            "tests/raw-vm-multi-carrier-contract.md",
+            "tests/raw-vm-multi-carrier-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Sched/Pool.lean",
+            "LeanIn/Model/Multi.lean",
+            "LeanIn/Http/Server.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Task/Basic.lean",
+            "tests/raw-vm-multi-carrier-contract.md",
+            "tests/raw-vm-multi-carrier-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1678,6 +1718,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Model/Multi.lean",
         "LeanIn/Http/Server.lean",
         "LeanIn/Exe/Server.lean",
+        "LeanIn/Task/Basic.lean",
         "tests/raw-vm-multi-carrier-contract.md",
         "tests/raw-vm-multi-carrier-contract.sh"
       ],
