@@ -28,7 +28,10 @@ the two ends that use it, because Lean's `private` is module-scoped: the only pl
 minted is the module that declares the constructor. `LeanIn.Sched.Executor` therefore holds the raw
 transactions — a queue push over plain `α` — and the boundary operations that *require* the marker are
 declared here, taking a `Sendable`. Group connection bodies and completion steps use
-`Executor.pushPinnedRaw` with the `.val` of a freshly minted `Sendable Item`.
+`Executor.pushPinnedOwnerRaw` when the step runs on the owning carrier — the lane alone, no readiness bit and
+no wake, because that owner is already running — and `Executor.pushPinnedRaw` for a foreign delivery (a timer,
+a sibling abort), which also sets the owner's readiness bit and wakes it; both take the `.val` of a freshly
+minted `Sendable Item`.
 
 There is deliberately no instance for a cell, a closure or a `Task.Async`: the values the library is willing
 to hand to another carrier are its own, and the compiler is what refuses the rest.

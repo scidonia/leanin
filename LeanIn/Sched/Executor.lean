@@ -93,13 +93,26 @@ shape for overlapping listener-bound runs is this serialized driver with interle
 ## The local route, and why a local push owes no wake
 
 A push a step makes on its own worker is the owner's, and the owner is running the step that makes it, so it
-owes no wake — and after the route rebinding it is the *only* kind of local push there is. A step's own
-re-enqueue takes the route of the worker firing it (`Ctx.resume`), and every resume that is not a step's own —
-the two seam completions (`Runtime/Leaf.lean`'s leaf continuations and `Runtime/Blocking.lean`'s blocking
-completion), the harness clock's fire, `Runtime.Handle.spawn`, the root pushes — takes the **shared** route,
-whose push appends to the inject and unparks a parked waiter *inside that section* (`Executor.pushItems`). So
-nothing outside a worker's own step writes that worker's queue, which is the model's `pushLocal` premise
-(`docs/interface.md`'s obligation table) as an implementation fact rather than a convention.
+owes no wake — and on the ordinary route that is the only kind of local push there is. A step's own re-enqueue
+takes the route of the worker firing it (`Ctx.resume`), and a resume that is not a step's own — the two seam
+completions (`Runtime/Leaf.lean`'s leaf continuations and `Runtime/Blocking.lean`'s blocking completion), the
+harness clock's fire, `Runtime.Handle.spawn`, the root pushes — takes the **shared** route, whose push appends
+to the inject and unparks a parked waiter *inside that section* (`Executor.pushItems`). That is the model's
+`pushLocal` premise (`docs/interface.md`'s obligation table) as an implementation fact for the ordinary route,
+rather than a convention.
+
+**The group-connection exception.** A connection accepted through `Runtime.serveGroupCarriers` is placed by its
+own route: its wrapper installs the accepting worker and the connection's two pinned verbs (`Conn.setDelivery`)
+before the body's first step, so the accept loop, that first step and the connection's completions are enqueued
+on that worker's pinned lane. A push the owner makes — the loop draining a raw completion, or an awaited delivery
+from the worker recorded on the connection — takes `Executor.pushPinnedOwnerRaw`: the lane alone, no readiness
+bit, no wake. A delivery from another thread — a timer firing off-owner, or a sibling acceptor aborting this
+accept (`Listener.abortAcceptForeign`) — takes `Executor.pushPinnedRaw`: the lane, the readiness bit and the
+broadcast. An awaited completion picks between the two verbs by comparing the registering step's recorded worker
+with the accepting worker recorded on the connection, and an unknown worker takes the foreign verb; a raw
+completion states its identity at the call site. On this route, therefore, a thread other than the owner can
+write the lane. The body's completion still takes the ordinary local route, so the registry's join can collect
+it.
 
 **This section is history, kept because it is what the code used to do.** The third off-owner local push —
 `LeanIn/Task/Basic.lean`'s `Async.await` and `select`, which registered `ctx.resume` on a `Join` cell and had
@@ -189,11 +202,16 @@ completion cannot fall between the driver's own completion check and its wait; a
 completion that is not its own consumes at most one token and parks again, so no unfinished driver spins on a
 stale completion. Overlapping runs therefore neither erase each other's wake nor inherit one without bound. -/
   wakes    : Nat := 0
-  /-- **A per-worker readiness bit for its pinned lane.** Set by a pinned enqueue, cleared when the owner takes
-  the lane's last item. A park reads *its own* bit, so a pinned enqueue can wake its target without the parker
-  consulting a queue it does not own; the enqueue broadcasts because a one-waiter notification could be taken
-  by a carrier whose bit is still clear. -/
+  /-- **A per-worker readiness bit for its pinned lane.** Set by a foreign pinned enqueue, cleared when the
+  owner takes the lane's last item. A park reads *its own* bit, so a foreign enqueue can wake its target without
+  the parker consulting a queue it does not own; the enqueue broadcasts because a one-waiter notification could
+  be taken by a carrier whose bit is still clear. An owner-made enqueue sees no bit: the owner is running the
+  step that makes it and takes the lane itself, so it neither sets a bit nor wakes anyone. -/
   pinnedReady : List Bool := []
+  /-- **How many foreign pinned enqueues broadcast.** Counted only where the foreign path issues `notifyAll`
+  with a waiter parked, so a reading separates an owner-made enqueue (which cannot wake anyone) from a foreign
+  delivery (which must). A diagnostic reading, not a scheduling input. -/
+  pinnedBroadcasts : Nat := 0
 deriving Inhabited
 
 /-- The composition's own accounting, as one reading: every worker's pool, the shared list, and the two
@@ -213,6 +231,9 @@ structure Snapshot (α : Type) (cap : Nat) where
   injectServed : Nat
   /-- Waiters parked now, each wait having recorded itself. -/
   parked       : Nat
+  /-- How many foreign pinned enqueues broadcast to a parked waiter. An owner-made enqueue cannot increment
+  this; a foreign delivery with a waiter parked does. -/
+  pinnedBroadcasts : Nat
   /-- Carriers in total. -/
   total        : Nat
   /-- Set by `stop`. -/
@@ -298,6 +319,10 @@ structure Executor (α : Type) (cap : Nat) where
   /-- One pinned FIFO per carrier, behind its own lock. Only that carrier takes from it; it is not a pool
   lane, so no placement rule, flush or steal can move an entry. -/
   private pinned            : Array (Std.Mutex (PinnedLane α))
+  /-- **Both per-carrier arrays hold one cell per carrier, and neither is empty.** `Executor.new` builds them
+  from one count and never from zero, so an index taken modulo `workers.size` — or `pinned.size`, which is
+  that same count — is always in range: there is no fallback cell for an index that cannot occur. -/
+  private sizePos : 0 < workers.size ∧ 0 < pinned.size
   /-- The shared list and the idle counters. The *cell* says a carrier is parked; only the condvar makes a
   thread sleep, and a push notifies under the same lock a park re-checks its predicate under. -/
   private inject            : Std.Mutex (InjectState α)
@@ -309,12 +334,6 @@ structure Executor (α : Type) (cap : Nat) where
   it starts and around each item it runs, and read by a metrics read; a read copies a few scalars per
   carrier, mutates nothing and notifies nobody, so it cannot perturb what it measures. -/
   private counters          : Std.Mutex (List CarrierCounters)
-  /-- The value a worker index that is out of range resolves to. `Array.getD` is the total accessor and an
-  array of mutexes has no default, so the fallback exists; every index this file resolves is taken modulo
-  the carrier count, so it is never the cell a transaction runs on. -/
-  private spare             : Std.Mutex (Pool α cap)
-  /-- The pinned lane an out-of-range worker index resolves to, for the same reason `spare` exists. -/
-  private pinnedSpare       : Std.Mutex (PinnedLane α)
   /-- **What a transaction writes into a pool's cell while it holds that pool's lock.**
 
 Writing this value releases the cell's hold on the pool the transaction read, which is necessary for an in-place
@@ -334,26 +353,34 @@ def countersAt (i : Nat) (f : CarrierCounters → CarrierCounters) : List Carrie
     | 0 => f c :: rest
     | n + 1 => c :: countersAt n f rest
 
+/-- Build `n` cells by running `mk` once per cell, returning the array with the proof that it holds exactly
+`n`. Every per-carrier array is built this way, so the executor carries the proof that a modulo index is in
+range rather than reserving an unreachable fallback cell. -/
+private def buildCells {β : Type} : (n : Nat) → IO β → IO { a : Array β // a.size = n }
+  | 0, _ => do return ⟨#[], rfl⟩
+  | n + 1, mk => do
+      let ⟨a, ha⟩ ← buildCells n mk
+      let x ← mk
+      return ⟨a.push x, by simp [Array.size_push, ha]⟩
+
 def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) := do
-  -- A pool per carrier, and never zero: every transaction resolves its worker index modulo this count, so an
-  -- empty array would leave the driver with nothing to run on.
+  -- A pool and a pinned lane per carrier, and never zero: every transaction resolves its worker index modulo
+  -- these counts, and the proof each array carries is what makes that index land inside one of them.
   let n := max 1 workers
-  let mut ws : Array (Std.Mutex (Pool α cap)) := #[]
-  for _ in List.range n do
-    ws := ws.push (← Std.Mutex.new (emptyPool α cap))
-  let mut ps : Array (Std.Mutex (PinnedLane α)) := #[]
-  for _ in List.range n do
-    ps := ps.push (← Std.Mutex.new ({} : PinnedLane α))
+  let ⟨ws, hws⟩ ← buildCells n (Std.Mutex.new (emptyPool α cap))
+  let ⟨ps, hps⟩ ← buildCells n (Std.Mutex.new ({} : PinnedLane α))
+  have hn : 0 < n := Nat.lt_of_lt_of_le Nat.zero_lt_one (Nat.le_max_left 1 workers)
+  have hw : 0 < ws.size := by rw [hws]; exact hn
+  have hp : 0 < ps.size := by rw [hps]; exact hn
   return { workers           := ws
            pinned            := ps
+           sizePos           := ⟨hw, hp⟩
            inject            := ← Std.Mutex.new
              { items := {}, parked := 0, total := n, stopping := false, served := 0,
                pinnedReady := List.replicate n false }
            cv                := ← Std.Condvar.new
            metered           := false
            counters          := ← Std.Mutex.new ((List.range n).map (fun _ => ({} : CarrierCounters)))
-           spare             := ← Std.Mutex.new (emptyPool α cap)
-           pinnedSpare       := ← Std.Mutex.new ({} : PinnedLane α)
            poolPlaceholder   := emptyPool α cap }
 
 /-- How many carriers this executor was built with. -/
@@ -373,13 +400,14 @@ def Executor.newMetered (α : Type) (cap : Nat) (workers : Nat) : IO (Executor �
   let e ← Executor.new α cap workers
   return { e with metered := true }
 
-/-- Worker `i`'s lock, taken modulo the carrier count so a caller cannot index past the array. -/
+/-- Worker `i`'s lock, taken modulo the carrier count. The executor carries the proof that its worker array is
+nonempty, so the modulo index is always in range and there is no fallback cell. -/
 def Executor.cell (e : Executor α cap) (i : Nat) : Std.Mutex (Pool α cap) :=
-  if h : i % e.workers.size < e.workers.size then e.workers[i % e.workers.size]'h else e.spare
+  e.workers[i % e.workers.size]'(Nat.mod_lt _ e.sizePos.1)
 
 /-- Worker `i`'s pinned lane, resolved the same way as its pool. -/
 private def Executor.pinnedCell (e : Executor α cap) (i : Nat) : Std.Mutex (PinnedLane α) :=
-  if h : i % e.pinned.size < e.pinned.size then e.pinned[i % e.pinned.size]'h else e.pinnedSpare
+  e.pinned[i % e.pinned.size]'(Nat.mod_lt _ e.sizePos.2)
 
 /-- Replace position `i` of a per-worker flag list, leaving a list that is too short alone — the same partial
 behaviour `countersAt` has, so an out-of-range index cannot disturb another worker's bit. -/
@@ -423,13 +451,28 @@ take. The lane's two locks are taken in the composition's order — the worker's
 second — and a park's predicate reads only the parker's own readiness bit, under the shared cell's lock.
 -/
 
-/-- **Enqueue on worker `i`'s pinned lane**, and make the target live: the lane's mutex first, then the shared
-cell, where the worker's readiness bit is set and every waiter is notified.
+/-- **Enqueue on worker `i`'s pinned lane from its owner**: one lane transaction, and nothing else.
 
-Broadcast rather than one-wake: the woken carrier must be the one whose bit this section set, and a single
-notification can be taken by a carrier whose own bit is still clear. A push is made by the lane's owner while
-it runs, so its own thread cannot be parked at this moment; the broadcast is what makes the operation safe if
-a caller ever reaches it from another thread. -/
+The owner is the carrier running the step that makes this push, so it will take the lane itself: no
+executor-wide readiness bit is set and no waiter is notified. That is the whole point of the verb — a pinned
+step's own re-enqueue takes one lane lock and does not enter the executor-wide readiness or broadcast path.
+
+Safe only for a caller that is worker `i`'s carrier. A delivery that may arrive from another thread takes
+`pushPinnedRaw` instead. -/
+def Executor.pushPinnedOwnerRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
+  (e.pinnedCell i).atomically do
+    set ((← get).push x)
+
+/-- **Enqueue on worker `i`'s pinned lane from any thread**, and make the target live: the lane's mutex first,
+then the shared cell, where the worker's readiness bit is set and every waiter is notified.
+
+This is the **foreign** verb: a delivery that can arrive off the owning carrier — a timer on another thread, a
+cancellation or sibling abort from another carrier. Broadcast rather than one-wake, because the woken carrier
+must be the one whose bit this section set and a single notification can be taken by a carrier whose own bit is
+still clear. A call from the owner itself is safe but pays for a wake it does not need; an owner-made push uses
+`pushPinnedOwnerRaw`.
+
+`pinnedBroadcasts` counts the broadcast, and only in the branch that actually issues it. -/
 def Executor.pushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
   (e.pinnedCell i).atomically do
     let lane ← get
@@ -437,8 +480,12 @@ def Executor.pushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Uni
     let idx := i % e.pinned.size
     e.inject.atomically do
       let st ← get
-      set { st with pinnedReady := boolAt idx true st.pinnedReady }
-      if 0 < st.parked then e.cv.notifyAll
+      let st := { st with pinnedReady := boolAt idx true st.pinnedReady }
+      if 0 < st.parked then
+        set { st with pinnedBroadcasts := st.pinnedBroadcasts + 1 }
+        e.cv.notifyAll
+      else
+        set st
 
 /-- Clear worker `i`'s readiness bit when the lane's mirror says it is set. It runs under the lane's lock (the
 caller holds it), so the bit and the lane contents can never be observed disagreeing by a park: a drain clears
@@ -625,17 +672,18 @@ consulted; when there is no pinned work the order is exactly the ordinary one �
 shared list.
 
 `@[inline]`: this is the per-item hot path. The ordinary path is one pool transaction, as before; a worker
-that has never received pinned work pays one uncontended lane lock and, because the lane's mirror says the
-readiness bit is already clear, no inject lock. A push that lands after an empty preferred attempt sets the
-readiness bit, which keeps `park` from sleeping, so the fall-through needs no second lane inspection. -/
+that has never received pinned work pays one lane lock and, because the lane's mirror says the
+readiness bit is already clear, no inject lock. A **foreign** push that lands after an empty preferred attempt
+sets the readiness bit, which keeps `park` from sleeping, so the fall-through needs no second lane inspection;
+an owner-made push cannot land here from another thread, because its caller is this worker running the step. -/
 @[inline]
 def Executor.takeFor (e : Executor α cap) (i : Nat) : IO (Option α) := do
   match ← e.attemptPinned i with
   | some (some x) => return some x
   | some none =>
-      -- The preferred lane was inspected and empty. A push that lands after this point sets the readiness
-      -- bit, which keeps `park` from sleeping; the next take serves it. So the ordinary path is the whole
-      -- take here, with no second lane lock.
+      -- The preferred lane was inspected and empty. A foreign push that lands after this point sets the
+      -- readiness bit, which keeps `park` from sleeping; the next take serves it. So the ordinary path is the
+      -- whole take here, with no second lane lock.
       return (← e.takeOrdinary i)
   | none =>
       match ← e.takeOrdinary i with
@@ -649,9 +697,10 @@ The worker's own pool emptiness is read under its own lock first — only worker
 is not running a step — and the shared list, the stopping flag and *its own* pinned readiness bit are
 re-checked **inside** the shared section that records the park and waits. The pinned bit stands in for the
 lane because a lane lock cannot be taken inside the shared section without inverting the lane → inject order;
-every lane mutation updates the bit in that same order. That re-check is what a push cannot slip past: a push
-either happened before this section and appears in the list or the bit, or happens after it and sees the
-park.
+a foreign lane mutation updates the bit in that same order. An owner-made enqueue needs no bit: its caller is
+the owner running a step, so it cannot be the parked wait this predicate protects. That re-check is what a
+foreign push cannot slip past: it either happened before this section and appears in the list or the bit, or
+happens after it and sees the park.
 
 The readiness bit is read at the same modulo-normalized index `pushPinnedRaw` writes and `pinnedCell` resolves, so
 an index past the carrier count reads the bit of the lane that index aliases rather than missing the bit
@@ -691,8 +740,9 @@ by that field. A wait that did not record itself is a wait nothing wakes: the sh
 always counted itself (`Executor.parkUntilWork` set `sched.parked := 1` while waiting), and a second source of
 truth for who waits is exactly what the protocol's one-cell design exists to avoid.
 
-It also reads worker `0`'s pinned readiness lane, because the driver stands in for worker `0`: a pinned enqueue
-for that lane releases the wait exactly as a shared push does.
+It also reads worker `0`'s pinned readiness lane, because the driver stands in for worker `0`: a foreign pinned
+enqueue for that lane releases the wait exactly as a shared push does. An owner-made enqueue cannot be the wake
+this wait needs — its caller is the driver itself, running a step — so it sets no bit.
 
 It does *not* treat `stopping` as a reason to proceed, because a stop is a drain and the driver is the thread
 that keeps draining it: a continuation registered on a leaf is not in any queue, and abandoning the wait
@@ -840,8 +890,9 @@ def Executor.takeReport (e : Executor α cap) : IO (TakeReport α cap) := do
   match ← e.attemptPinned 0 with
   | some (some x) => return (← e.pinnedReport x)
   | some none     =>
-      -- The preferred lane was inspected and empty. A push that lands after this point sets the readiness
-      -- bit, which keeps `park` from sleeping; the next take serves it, so ordinary work is the whole take.
+      -- The preferred lane was inspected and empty. A foreign push that lands after this point sets the
+      -- readiness bit, which keeps `park` from sleeping; the next take serves it, so ordinary work is the
+      -- whole take.
       return (← e.ordinaryReport)
   | none          =>
       let rep ← e.ordinaryReport
@@ -900,7 +951,8 @@ def Executor.snapshot (e : Executor α cap) : IO (Snapshot α cap) := do
   let st ← e.inject.atomically do return (← get)
   return { workers := ps, pinned := pins, pinnedTaken := pinTakes,
            inject := st.items.toList, injectServed := st.served,
-           parked := st.parked, total := st.total, stopping := st.stopping }
+           parked := st.parked, pinnedBroadcasts := st.pinnedBroadcasts,
+           total := st.total, stopping := st.stopping }
 
 /-- **What the executor currently holds and how many carriers are parked**: the composition's own two
 numbers, read as one snapshot. -/

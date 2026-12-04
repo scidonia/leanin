@@ -185,8 +185,11 @@ structure Carriers (cap : Nat) where
     e               : Executor cap
     private threads : Array (_root_.Task (Except IO.Error Unit))
     private ids     : Std.Mutex (List UInt64)
-    /-- Each carrier's worker index and the loop it adopted, read for the owner and poll count. -/
-    private loops   : Std.Mutex (List (Nat × Io.CarrierLoop))
+    /-- Each carrier's worker index and the loop it adopted, in worker order. Filled while
+    `startCarriersFrom` runs — an entry is appended before that iteration's thread is launched — and published
+    with the returned `Carriers` only after startup completes; it is read-only thereafter. The collection
+    therefore needs no lock of its own, and any loop state a read needs is taken under that loop's own lock. -/
+    private loops   : Array (Nat × Io.CarrierLoop)
 
 /-- **A carrier's shift with its own loop.** Take work for worker `i` and run it; when the queue is empty, drive
 this carrier's loop once and look for executor work again before parking. The recheck is what keeps a fired
@@ -233,12 +236,12 @@ def startCarriersFrom (e : Executor cap) (first p : Nat) : IO (Carriers cap) := 
   if p > 0 && (first > e.workerCount || p > e.workerCount - first) then
     throw (IO.userError s!"Runtime.startCarriersFrom: carriers {first}..{first + p - 1} exceed the executor's {e.workerCount} workers")
   let tids ← Std.Mutex.new ([] : List UInt64)
-  let loops ← Std.Mutex.new ([] : List (Nat × Io.CarrierLoop))
   let mut ts : Array (_root_.Task (Except IO.Error Unit)) := #[]
+  let mut loops : Array (Nat × Io.CarrierLoop) := #[]
   for i in List.range p do
     let worker := first + i
     let lp ← Io.CarrierLoop.newUnbound
-    loops.atomically do set ((← get) ++ [(worker, lp)])
+    loops := loops.push (worker, lp)
     let t ← IO.asTask (do
         tids.atomically do set ((← get) ++ [← IO.getTID])
         try
@@ -303,8 +306,7 @@ and the last terminal signal-waiter resolution or refusal the loop recorded. The
 waiter record are read from the loop object itself, so they belong to the same loop. Read-only: it changes no
 loop state and no decision reads it. -/
 def Carriers.loopObservations (c : Carriers cap) : IO (List CarrierLoopObservation) := do
-  let loops ← c.loops.atomically do return (← get)
-  loops.mapM fun entry => do
+  c.loops.toList.mapM fun entry => do
     let owner ← (entry.2).ownerTid?
     let polls ← (entry.2).pollCount
     let waiter ← (entry.2).signalWaiterObservation

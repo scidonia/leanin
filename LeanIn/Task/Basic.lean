@@ -53,14 +53,29 @@ re-read one by one:
 
 The rule those sites are the reason for has **two halves**. A *step's own re-enqueue* takes the route of the
 worker that fires it — `Ctx.resume`, the worker's own queue — which is the model's `pushLocal` premise
-(`docs/interface.md`'s obligation table) and every push into a worker's own queue is owner-made because of it.
-Every resume that is **not** a step's own — a leaf completion, a blocking completion, a harness-clock fire, a
-resolution made by a thread that owns no queue — takes the **shared** route (`Ctx.resumeShared`, the inject),
-whose push unparks a parked waiter under the shared cell's own lock. The shared-by-design set is therefore the
-two seam completions (`Runtime/Leaf.lean`'s leaf continuations and `Runtime/Blocking.lean`'s blocking
-completion), the harness clock's fire (`Runtime/Clock.lean`), `Runtime.Handle.spawn`, and the root pushes of
-`Runtime.run`/`runWith`/`runCarriers`. `Runtime.spawn` and the child a step starts (`Async.spawn`) push on the
-*spawning* worker's own route, which that worker is running when it makes the push.
+(`docs/interface.md`'s obligation table). A resume that is **not** a step's own — a leaf completion, a blocking
+completion, a harness-clock fire, a resolution made by a thread that owns no queue — takes the **shared** route
+(`Ctx.resumeShared`, the inject), whose push unparks a parked waiter under the shared cell's own lock. The
+shared-by-design set is the two seam completions (`Runtime/Leaf.lean`'s leaf continuations and
+`Runtime/Blocking.lean`'s blocking completion), the harness clock's fire (`Runtime/Clock.lean`),
+`Runtime.Handle.spawn`, and the root pushes of `Runtime.run`/`runWith`/`runCarriers`. `Runtime.spawn` and the
+child a step starts (`Async.spawn`) push on the *spawning* worker's own route, which that worker is running when
+it makes the push.
+
+**The group-connection exception.** A connection accepted through `Runtime.serveGroupCarriers` takes neither of
+those routes. Before the body's first step its wrapper installs the accepting worker and the connection's two
+pinned verbs on the connection (`Conn.setDelivery`); the accept loop and the body's first step are then enqueued
+on that worker's owner-only pinned lane, and the connection's raw and awaited completions are enqueued there
+too. A push the owner makes — the loop draining a raw completion, or an awaited delivery from the worker
+recorded on the connection — takes the lane alone (`Executor.pushPinnedOwnerRaw`). A delivery from another
+thread — a timer that fires off-owner, or a sibling acceptor's abort of this accept
+(`Listener.abortAcceptForeign`) — takes the lane, the readiness bit and the broadcast
+(`Executor.pushPinnedRaw`). An awaited completion chooses between the two verbs by comparing the registering
+step's recorded worker with the accepting worker recorded on the connection, and an unknown worker takes the
+foreign verb; a raw completion states at its call site whether it is the owning loop's. This route therefore
+writes a worker's pinned lane from outside the worker; it is a runtime placement fact, not a premise of the
+model's `pushLocal` obligation. The body's completion still takes the ordinary local route, so the registry's
+join can collect it.
 -/
 
 namespace LeanIn.Task
@@ -364,8 +379,14 @@ registration belongs to — so they are one parameter rather than two. The token
 leaf await attribute its registration to the computation that is waiting, which is the difference between a
 registry that can be retired and one that can only grow.
 
-No field has a default, so every construction site states all of them and the route rule is a reviewed line
-rather than a silent omission. -/
+No route field has a default, so every construction site states all of them and the route rule is a reviewed
+line rather than a silent omission. The two identity fields do have defaults — `worker := 0`,
+`workerKnown := false` — because synthetic contexts exist outside the runtime; a default index is explicitly
+*not* an identity, so such a context reads as unknown and every delivery from it takes the foreign path.
+Runtime code populates and rebinds an identity through `Ctx.at` and `Ctx.rebind`, but `worker` and
+`workerKnown` are public writable fields: what they hold is scheduling metadata a caller can forge, not proof
+of the caller's identity and not an authorization capability, so a delivery path reads it to choose a route
+verb rather than to establish who is calling. -/
 structure Ctx where
   /-- The token of the computation this step belongs to. -/
   cancel : Cancel
@@ -374,23 +395,54 @@ structure Ctx where
   /-- The runtime's route table: `routeAt n` is worker `n`'s own queue. A continuation deferred to another
   worker reads its route here, at the index it is fired with. -/
   routeAt : Nat → Item → BaseIO Unit
-  /-- The **shared** route: the inject, whose push unparks a waiter. Every delivery made from a thread that is
-  not the owning carrier takes this route — the two seam completions above. -/
+  /-- The **shared** route: the inject, whose push unparks a waiter. The named non-step completions — the two
+  seam completions above, the harness clock's fire, `Runtime.Handle.spawn`, and the runtime's root pushes —
+  take this route, as does a resolution made by a thread that owns no queue. A connection accepted through
+  `Runtime.serveGroupCarriers` is the runtime exception: its installed route records the accepting worker and
+  the connection's pinned owner and foreign verbs, so its deliveries take that worker's pinned lane instead. -/
   resumeShared : Item → BaseIO Unit
+  /-- The worker index this context claims, read as a carrier index only when `workerKnown` is true. A pinned
+  step's owner check is a `Nat` compare against this value: `Ctx.at` sets it at the firing index and
+  `Ctx.rebind` moves it to the worker that fires the step, so a computation's identity follows the worker
+  that ran it rather than the worker that created it. -/
+  worker : Nat := 0
+  /-- Whether this context claims a carrier identity. `Ctx.at` sets it and `Ctx.rebind` keeps it; a synthetic
+  context built outside the runtime leaves it `false`, which a delivery path reads as "unknown caller" and
+  treats as foreign. That is the difference between a step that may take the owner's pinned verb and one that
+  must take the foreign verb, and it is stated separately from `worker` because a default index is not
+  evidence of an identity. Both fields are writable, so a caller can set either to any value: the pair is
+  scheduling metadata, not a capability. -/
+  workerKnown : Bool := false
   /-- The ambient context, inherited by a spawned child from its parent. -/
   «local» : Local
 
+/-- **The worker this context claims, when `workerKnown` is true.** `none` for a context that claims no
+identity, which no delivery may treat as an owner; a `some` answer is the field's scheduling hint, not proof
+of the caller. -/
+def Ctx.worker? (c : Ctx) : Option Nat := if c.workerKnown then some c.worker else none
+
 /-- **The context a step runs under when worker `i` fires it**: that worker's own route as the local route, the
 runtime's route table beside it, and the computation's token and ambient context. The one place the invariant
-`resume = routeAt i` is stated for a runtime-built context. -/
+`resume = routeAt i` is stated for a runtime-built context; it also names worker `i` as this step's identity,
+which is what an owner-only delivery compares against. -/
 def Ctx.at (cancel : Cancel) (table : Nat → Item → BaseIO Unit) (shared : Item → BaseIO Unit)
     (l : Local) (i : Nat) : Ctx :=
-  { cancel := cancel, resume := table i, routeAt := table, resumeShared := shared, «local» := l }
+  { cancel := cancel, resume := table i, routeAt := table, resumeShared := shared, «local» := l,
+    worker := i, workerKnown := true }
 
 /-- **The same context, with the local route read for the worker that fires the step about to run.** This is
 what makes a route fire-time: the context travels — its token, its ambient context and the route table travel
-with it — and the route is read here, at the index the item is fired with. -/
-def Ctx.rebind (c : Ctx) (i : Nat) : Ctx := { c with resume := c.routeAt i }
+with it — and the route is read here, at the index the item is fired with. The identity travels the same way:
+the firing worker becomes the context's `worker`, and a context a runtime built stays known, so a step
+delivered to another carrier is the owner there rather than where it was created. -/
+def Ctx.rebind (c : Ctx) (i : Nat) : Ctx := { c with resume := c.routeAt i, worker := i }
+
+/-- **A context for a thread that owns no worker**: one push for every route, and no identity. A callback
+that registers a continuation on behalf of no carrier step uses this, so a delivery path that reads
+`Ctx.worker?` gets `none` and takes the foreign verb rather than trusting a worker index no thread supplied. -/
+def Ctx.unbound (cancel : Cancel) (push : Item → BaseIO Unit) : Ctx :=
+  { cancel := cancel, resume := push, routeAt := fun _ => push, resumeShared := push,
+    «local» := {}, workerKnown := false }
 
 /-- **A continuation delivered to whichever worker fires it**: the waiting computation's token, and an action
 whose context is re-bound at the firing index. The token is the *waiter's* and only the route is the *firer's*

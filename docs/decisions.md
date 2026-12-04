@@ -1452,10 +1452,58 @@ the current package and module boundary; it moves no source and changes no packa
 
 ______________________________________________________________________
 
+### D28 — Pinned work stays on its carrier; crossing it is the explicit path.
+
+**What it decides.** The carrier-local path is the default for the server and service surface: an accepted
+connection's raw and awaited completions, and the continuations of the step that handles it, run on the
+accepting carrier's own loop and queue. A task that leaves its carrier is a separate, explicit surface.
+
+Three rules follow.
+- **Two push verbs.** An owner-made pinned push takes the owner's lane only: no executor-wide readiness bit and
+  no wake, because the owner is running the step that makes it. A foreign delivery — a timeout on a timer
+  thread, a cancellation or sibling abort arriving from another carrier — takes the lane, the readiness bit and
+  the broadcast. The connection's delivery route chooses the verb from the caller's identity against the
+  connection's recorded worker, never from the OS thread id.
+- **The owner index travels in the context.** A pinned step carries `worker : Nat` in its `Ctx`; the owner check
+  is a `Nat` compare. The connection-derived value is an OS thread id (`Io.lean` passes `some tid` into the
+  listener's impl), and using it as a worker index aliases carriers. `IO.getTID` costs 265 ns, ten mutexes' worth,
+  and cannot be the fast path's check either.
+- **Cells split by ownership.** Owner-local `Join`-shaped state is plain for a pinned computation; `Shared` /
+  `SharedTask` cells are the mutexed, explicit surface; a cancellation is delivered as an item to the owner, so
+  the canceller never writes the owner's cell.
+
+**Evidence.** A service-shape spike (pinned connections, 16-byte request/reply, a shared subject registry,
+`p=1` and `p=4`, paired rounds) measured server CPU per exchange: base 10.1 µs (`p=1`) and 14–15 µs (`p=4`); an
+owner-only pinned push cut 4–5% (`p=1`) and 14–16% (`p=4`); owner-only awaits and route cut ~3% and ~10%; the
+two together 6.7% and 24%. The p-scaling term is the push's executor-wide readiness bit and `notifyAll` waking
+idle carriers, not the lane lock (68 vs 11 ns per push). A read under the shared subject registry costs +5–7% at
+`p=4`; the cross-carrier reply hand-off showed no measurable CPU. The HTTP server's raw path showed no request
+change: it does not use `Join`/`ReadSlot`, and route/`won` locks are ~0.6–1.2% of its request.
+
+**What is not sound yet.** A plain one-shot cell (the connection route, the carrier's owner record) is only safe
+where the writer and every reader are the owner. The pinned connection's route is read by the timer thread on a
+timeout, so making it plain needs a real atomic. The Lean side has none today: every `atomically` is a
+`Std.Mutex` section and the only real atomic is `g_conn_gen` in the shim. The one-shot removals therefore wait
+for the atomic primitive, not for a proof that the mutex is unnecessary.
+
+**Stages.** (1) The safe structural removals (the unreachable spares, the `Carriers` arrays, the `driveOnce`
+loop-state fusion, the counters) with the existing contracts. (2) The owner-only pinned lane: the two verbs, the
+worker in the `Ctx`, the route selection by caller identity. (3) The `Pinned`-by-default / `Shared`-explicit
+surface: `PinnedConn → Pinned α`, `serve` pinned, `serveShared`, `Pinned.awaitShared`/`detach`, cancellation as
+an owner item, and a closed-world check (a foreign await fails loudly or does not compile). (4) A real atomic
+primitive for the one-shot cells and, later, a lock-free MPSC inject for the shared surface.
+
+**Limits.** The service spike armed no timers or cancellations, used a read-only registry, ran on a shared host
+(load 1.3–6.9), and left `p=2` unclaimed; a saturation arm showed CPU/message improving while saturated p50 got
+worse, which is unresolved. The ~9.4 µs per-message floor at `p=1` is the leaf and scheduler machinery, not these
+locks: the pinned default is a 7–24% win here, not an order of magnitude.
+
+______________________________________________________________________
+
 ## Open
 
-No decision is open: D19's residual is closed by D22, and D27 is this register's last entry. The limits those
-records leave open — the uncarried cumulative head deadline, the trickling peer, `withTimeout`'s inert wheel
+No decision is open: D19's residual is closed by D22, D27's by D28, and D28 is this register's last entry. The
+limits those records leave open — the uncarried cumulative head deadline, the trickling peer, `withTimeout`'s inert wheel
 entry when its computation wins and the skipped step it leaves queued when its deadline wins, the second
 measurement condition as D21 reads it, the harness clock's single-advancer convention as D22 reads it, D23's
 request scope limited to peer I/O on the streaming path, and the `onFailure` sites D24 leaves to the driver — are
