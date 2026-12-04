@@ -49,7 +49,13 @@ process down for an event a server meets every day.
 operation on this path registers no leaf — it parks on a cell the libuv loop resolves — so `Runtime.pending`
 does not count a parked read or write any more. The `hooks` parameter below is carried because the accept loops
 and `Http.lean` pass it and their signatures are theirs; no socket operation here reads it.
--/
+
+**The pinned and shared surfaces.** `Pinned α` is a computation that belongs to the carrier that spawned it:
+`PinnedConn` gives its operations, `PinnedTask` is its handle, and `Pinned.await` refuses a handle owned by
+another carrier. `Shared α`/`SharedTask` are the explicit other side: `Pinned.detach` starts shared work, and
+`Pinned.awaitShared` is the one verb that waits for it. The ordinary serving routes below still take
+`Conn → Task.EAsync`; a route adopts the surface when it installs the accepting worker's delivery route and
+marks the connection pinned before the body's first step. -/
 
 namespace LeanIn.Runtime
 
@@ -298,6 +304,252 @@ def serveBounded (hooks : Hooks) (l : Listener) (bound : Nat) (n : Nat)
 /-- **The loopback address a scenario binds**: `127.0.0.1` and a port. -/
 def loopback (port : UInt16 := 0) : Std.Net.SocketAddress :=
   .v4 ⟨⟨#v[127, 0, 0, 1]⟩, port⟩
+
+/-! ### The pinned and shared surfaces
+
+The types here state D28's boundary without changing a serving route yet. A pinned computation runs on the
+carrier that owns it: `Pinned.spawn` records the spawning carrier on the handle, `Pinned.await` refuses a handle
+whose owner is not the step's carrier, and `PinnedConn` refuses an operation on another carrier. Crossing off
+that carrier is explicit: `Shared` is a computation that may run anywhere, `Pinned.detach` starts one on the
+shared route, and `Pinned.awaitShared` waits for its handle and enqueues the continuation back on the owner's
+pinned lane. The generic `Task.Async.await` does not see either handle, so an ordinary await cannot cross the
+boundary by accident. -/
+
+/-- **The carrier a pinned computation belongs to, and the verb that hands work back to it.** `postOwner`
+is the foreign-safe owner push: it may be called from any thread, takes the owner's pinned lane and its
+readiness bit, and wakes the owning loop. A serving route builds it from the executor's pinned foreign verb, or
+from the pinned connection's installed route (`PinnedConn.env`). -/
+structure PinnedEnv where
+  /-- The carrier that owns the computation. -/
+  owner : Nat
+  /-- Enqueue an item on `owner`'s pinned lane from any thread. -/
+  postOwner : Task.Item → IO Unit
+
+/-- **A computation that belongs to one carrier.** Its steps are ordinary `Task.EAsync`, but the handles it
+spawns record their owner and the operations refuse to cross carriers. The computation is not publicly
+eliminable: a serving route in this module runs it, and a handler composes it through this surface. -/
+structure Pinned (α : Type) where
+  private mk ::
+  /-- The computation at the failure-as-value layer, under the carrier environment a route supplied. Private:
+  an external caller cannot take the raw computation out of the boundary. -/
+  private run : PinnedEnv → Task.EAsync IO.Error α
+
+/-- **A computation that may run on any carrier.** The explicit other side of the boundary: `Pinned.detach`
+starts one on the shared route and gives back a `SharedTask`. -/
+structure Shared (α : Type) where
+  /-- The computation. Unlike `Pinned`, nothing about it is tied to the spawning carrier's queue. -/
+  run : Task.Async α
+
+/-- Wrap a computation as explicitly shared. -/
+def Shared.ofAsync (a : Task.Async α) : Shared α := ⟨a⟩
+
+/-- **A handle to a pinned computation.** Its owner is the carrier that spawned it. The underlying task is
+private, so generic `Task.Async.await` cannot reach it: only `Pinned.await`, on the owner, may wait for it. -/
+structure PinnedTask (α : Type) where
+  private mk ::
+  private task : Task.Task (Except IO.Error α)
+  private ownerWorker : Nat
+
+/-- The carrier that owns this pinned handle. -/
+def PinnedTask.owner (t : PinnedTask α) : Nat := t.ownerWorker
+
+/-- **A handle to explicitly shared work.** Awaiting one from pinned code is the explicit crossing
+`Pinned.awaitShared`; the handle is not a `Task.Task`, so no ordinary await can take it. -/
+structure SharedTask (α : Type) where
+  private mk ::
+  private task : Task.Task α
+
+namespace Pinned
+
+/-- The internal constructor from the failure-as-value layer. The public surface composes through the instances
+below and the operations in this namespace. -/
+private def ofEAsync (a : Task.EAsync IO.Error α) : Pinned α := ⟨fun _ => a⟩
+
+/-- The internal constructor for a step that needs the carrier environment. -/
+private def ofStep (step : PinnedEnv → (Except IO.Error α → Task.Ctx → IO Unit) → Task.Ctx → IO Unit) :
+    Pinned α := ⟨fun env => ⟨step env⟩⟩
+
+instance : Monad Pinned where
+  pure v := ofEAsync (pure v)
+  bind a f := ⟨fun env => do
+    let v ← a.run env
+    (f v).run env⟩
+
+instance : MonadExcept IO.Error Pinned where
+  throw e := ofEAsync (throw e)
+  tryCatch a h := ⟨fun env => try a.run env catch e => (h e).run env⟩
+
+instance : MonadLift IO Pinned where
+  monadLift act := ofEAsync (monadLift act)
+
+instance : MonadLift BaseIO Pinned where
+  monadLift act := ofEAsync (monadLift act)
+
+/-- **The owner check every pinned operation states.** A step has a carrier identity only when the runtime
+built its context with `Ctx.at`/`Ctx.rebind`; a synthetic context reads as unbound and is refused rather than
+trusted. The `String` names the operation in the failure, so a refused crossing says which verb refused it. -/
+private def ownerError (ctx : Task.Ctx) (owner : Nat) (what : String) : Option IO.Error :=
+  match ctx.worker? with
+  | some w =>
+      if w == owner then none
+      else some (.userError s!"{what}: this step runs on carrier {w}, and the pinned work belongs to carrier {owner}")
+  | none =>
+      some (.userError s!"{what}: the pinned work belongs to carrier {owner}, and this step has no carrier identity")
+
+/-- The same check for a connection operation: the step must run under the computation's owner, and the
+connection must belong to that same owner. A connection captured from another carrier's body and used here is
+refused rather than allowed to route its completions elsewhere. -/
+private def connectionOwnerError (ctx : Task.Ctx) (env : PinnedEnv) (connectionOwner : Nat)
+    (what : String) : Option IO.Error :=
+  match ownerError ctx env.owner what with
+  | some e => some e
+  | none =>
+      if connectionOwner == env.owner then none
+      else some (.userError s!"{what}: the connection belongs to carrier {connectionOwner}, and this computation belongs to carrier {env.owner}")
+
+/-- **Await a pinned handle on its owner.** The owner check is a `Nat` compare against the context the runtime
+built; a foreign step gets a loud failure rather than a shared wait that would resume the rest of the computation
+off its carrier. A handle owned by this carrier awaits exactly as `Task.Async.await` does. -/
+def await (t : PinnedTask α) : Pinned α := ofStep fun env k ctx => do
+  match ownerError ctx env.owner "Pinned.await" with
+  | some e => k (.error e) ctx
+  | none =>
+      if t.ownerWorker == env.owner then
+        (Task.Async.await t.task).step k ctx
+      else
+        k (.error (.userError s!"Pinned.await: the handle belongs to carrier {t.ownerWorker}, and this computation belongs to carrier {env.owner}")) ctx
+
+/-- **Start a pinned child on the current carrier.** The child's first step is enqueued on the owner's pinned
+lane through the environment's foreign-safe verb, so it starts on the owning carrier even though the push may be
+made from a context that does not own that queue; the handle records the carrier, and later awaits of it are
+owner-checked. -/
+def spawn (a : Pinned α) : Pinned (PinnedTask α) := ofStep fun env k ctx => do
+  match ownerError ctx env.owner "Pinned.spawn" with
+  | some e => k (.error e) ctx
+  | none =>
+      let cell ← Task.Join.new
+      let cancel ← Task.Cancel.new
+      env.postOwner (Task.Item.ofIndexed (some cancel) (fun i =>
+        (a.run env).step (fun r ctx' => Task.settleCompleted ⟨cell, cancel⟩ ctx'.resume r)
+                         { (ctx.rebind i) with cancel := cancel }))
+      k (.ok ⟨⟨cell, cancel⟩, env.owner⟩) ctx
+
+/-- **Cancel a pinned handle as an owner item.** The cancellation is enqueued on the owner's pinned lane rather
+than run in the cancelling step, so the step that requests it never writes the handle's cell; the owner runs
+the token check, the runtime's pre-settlement phase and the cell write. Only a step on the handle's carrier may
+request it — a foreign request is refused with the same loud failure as `Pinned.await`. -/
+def cancel (t : PinnedTask α) (e : IO.Error) : Pinned Unit := ofStep fun env k ctx => do
+  match ownerError ctx env.owner "Pinned.cancel" with
+  | some err => k (.error err) ctx
+  | none =>
+      if t.ownerWorker != env.owner then
+        k (.error (.userError s!"Pinned.cancel: the handle belongs to carrier {t.ownerWorker}, and this computation belongs to carrier {env.owner}")) ctx
+      else do
+        env.postOwner (Task.Item.ofAction
+          (Task.cancel t.task (ctx.routeAt env.owner) (.error e)))
+        k (.ok ()) ctx
+
+/-- **Detach work onto the shared surface.** The child's first step is enqueued on the shared inject, so any
+carrier may take it, and the handle is a `SharedTask` rather than a `PinnedTask`: crossing back requires
+`Pinned.awaitShared`. -/
+def detach (a : Shared α) : Pinned (SharedTask α) := ofStep fun env k ctx => do
+  match ownerError ctx env.owner "Pinned.detach" with
+  | some e => k (.error e) ctx
+  | none =>
+      let cell ← Task.Join.new
+      let cancel ← Task.Cancel.new
+      ctx.resumeShared (Task.Item.ofIndexed (some cancel) (fun i =>
+        a.run.step (fun v ctx' => Task.settleCompleted ⟨cell, cancel⟩ ctx'.resume v)
+                   { (ctx.rebind i) with cancel := cancel }))
+      k (.ok ⟨⟨cell, cancel⟩⟩) ctx
+
+/-- **Wait for explicitly shared work from pinned code.** The shared completion arrives on whichever carrier
+resolved it; its continuation is then enqueued on the owner's pinned lane through the environment's foreign-safe
+verb, so the pinned computation resumes on its carrier rather than where the shared work happened to finish. A
+step with no carrier identity is refused: there is no owner to return to. -/
+def awaitShared (t : SharedTask α) : Pinned α := ofStep fun env k ctx => do
+  match ownerError ctx env.owner "Pinned.awaitShared" with
+  | some e => k (.error e) ctx
+  | none =>
+      match ← Task.Join.value? t.task.cell with
+      | some v => k (.ok v) ctx
+      | none =>
+          Task.Join.onReady t.task.cell ctx fun v _ =>
+            env.postOwner (Task.Item.ofDeferred ctx (fun ctx' => k (.ok v) ctx'))
+
+instance : MonadAwait Pinned where
+  Handle := PinnedTask
+  await  := await
+
+instance : MonadAsync Pinned where
+  spawn := spawn
+
+end Pinned
+
+/-- **A connection a pinned serving route handed to its body.** The constructor is private and `adopt` requires
+a connection whose completions already belong to its accepting loop's owner, so holding one is evidence that
+its operations take the owner route rather than the shared one. -/
+structure PinnedConn where
+  private mk ::
+  private conn : Conn
+  private ownerWorker : Nat
+
+/-- The carrier that owns this pinned connection. -/
+def PinnedConn.owner (c : PinnedConn) : Nat := c.ownerWorker
+
+namespace PinnedConn
+
+/-- **Adopt an accepted connection into the pinned surface.** The connection's installed route records its
+owner, and this step's carrier must be that owner: a mismatch is refused loudly rather than letting the body
+run under a carrier that would have to take the foreign path for every completion. The connection must also be
+marked pinned (`Conn.markPinned`) with a route installed; an ordinary connection is refused. -/
+def adopt (c : Conn) : Pinned PinnedConn := Pinned.ofStep fun env k ctx => do
+  match Pinned.ownerError ctx env.owner "PinnedConn.adopt" with
+  | some e => k (.error e) ctx
+  | none =>
+      match ← Conn.pinnedOwner? c with
+      | some owner =>
+          if owner == env.owner then
+            k (.ok ⟨c, owner⟩) ctx
+          else
+            k (.error (.userError s!"PinnedConn.adopt: the connection belongs to carrier {owner}, and this computation belongs to carrier {env.owner}")) ctx
+      | none =>
+          k (.error (.userError "PinnedConn.adopt: the connection is not pinned to a carrier")) ctx
+
+/-- **The environment a serving route runs this connection's body under.** `postOwner` is the connection's
+installed foreign verb, so it is safe to call from the shared completion that `Pinned.awaitShared` returns on. -/
+def env (c : PinnedConn) : PinnedEnv :=
+  { owner := c.ownerWorker, postOwner := fun it => Conn.postOwner c.conn it }
+
+/-- Receive up to `size` bytes, owned by the connection's carrier. `none` is end of stream. -/
+def recv (c : PinnedConn) (hooks : Hooks) (size : UInt64 := 65536) :
+    Pinned (Option ByteArray) := Pinned.ofStep fun env k ctx => do
+  match Pinned.connectionOwnerError ctx env c.ownerWorker "PinnedConn.recv" with
+  | some e => k (.error e) ctx
+  | none   => (Conn.recv c.conn hooks size).step k ctx
+
+/-- Send one buffer, owned by the connection's carrier. -/
+def send (c : PinnedConn) (hooks : Hooks) (data : ByteArray) :
+    Pinned Unit := Pinned.ofStep fun env k ctx => do
+  match Pinned.connectionOwnerError ctx env c.ownerWorker "PinnedConn.send" with
+  | some e => k (.error e) ctx
+  | none   => (Conn.send c.conn hooks data).step k ctx
+
+/-- Send several buffers as one write, owned by the connection's carrier. -/
+def sendAll (c : PinnedConn) (hooks : Hooks) (data : Array ByteArray) :
+    Pinned Unit := Pinned.ofStep fun env k ctx => do
+  match Pinned.connectionOwnerError ctx env c.ownerWorker "PinnedConn.sendAll" with
+  | some e => k (.error e) ctx
+  | none   => (Conn.sendAll c.conn hooks data).step k ctx
+
+/-- Shut down the write side, owned by the connection's carrier. -/
+def shutdown (c : PinnedConn) (hooks : Hooks) :
+    Pinned Unit := Pinned.ofStep fun env k ctx => do
+  match Pinned.connectionOwnerError ctx env c.ownerWorker "PinnedConn.shutdown" with
+  | some e => k (.error e) ctx
+  | none   => (Conn.shutdown c.conn hooks).step k ctx
+
+end PinnedConn
 
 end LeanIn.Runtime
 
