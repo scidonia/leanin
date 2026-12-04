@@ -35,6 +35,51 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#steering",
+      "reason": "The per-loop-listener contract's executable scenarios are PL1-PL3 and C4; PL4 does not exist (P1 report).",
+      "changes": [
+        {
+          "item": "P2",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "tests/pinned-lane-contract.sh PL1-PL2: an owner-made push takes no readiness bit and wakes nobody; a timer-delivered foreign push wakes the owner",
+            "tests/per-carrier-loop-contract.sh SC28-SC35",
+            "tests/per-loop-listener-contract.sh PL1-PL4",
+            "tests/executor-contract.sh SC24",
+            "tests/transport-acceptance.sh"
+          ],
+          "to": [
+            "tests/pinned-lane-contract.sh PL1-PL2: an owner-made push takes no readiness bit and wakes nobody; a timer-delivered foreign push wakes the owner",
+            "tests/per-carrier-loop-contract.sh SC28-SC35",
+            "tests/per-loop-listener-contract.sh PL1-PL3 and C4",
+            "tests/executor-contract.sh SC24",
+            "tests/transport-acceptance.sh"
+          ]
+        },
+        {
+          "item": "P4",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the raw-registry check with NETUV_RAW_CHECK=1",
+            "a timer-delivered completion in the pinned-lane contract",
+            "tests/per-loop-listener-contract.sh PL1-PL4",
+            "tests/transport-acceptance.sh"
+          ],
+          "to": [
+            "the raw-registry check with NETUV_RAW_CHECK=1",
+            "a timer-delivered completion in the pinned-lane contract",
+            "tests/per-loop-listener-contract.sh PL1-PL3 and C4",
+            "tests/transport-acceptance.sh"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "feat/pinned-local",
   "base": "origin/main",
   "merge": "merge",
@@ -46,7 +91,10 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       "id": "PINNED",
       "name": "the owner-only pinned lane, the two push verbs, and the worker index in the step context",
       "owner": "P2",
-      "surface": ["LeanIn/Sched/Executor.lean", "LeanIn/Runtime/Io.lean"]
+      "surface": [
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Runtime/Io.lean"
+      ]
     }
   ],
   "settlements": [],
@@ -56,7 +104,11 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       "title": "Remove the unused executor and carrier state",
       "outcome": "The executor and carrier bookkeeping carries no unreachable spare lanes and no per-drive duplicate reads, and the existing scenarios and the queue-scaling check pass unchanged.",
       "dependsOn": [],
-      "ownedPaths": ["LeanIn/Sched/Executor.lean", "LeanIn/Runtime/Basic.lean", "LeanIn/Runtime/Io.lean"],
+      "ownedPaths": [
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Io.lean"
+      ],
       "overlap": "serialize",
       "order": 1,
       "overlapNote": "Executor and loop bookkeeping shared with P2 and P4",
@@ -95,7 +147,7 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       "evidence": [
         "tests/pinned-lane-contract.sh PL1-PL2: an owner-made push takes no readiness bit and wakes nobody; a timer-delivered foreign push wakes the owner",
         "tests/per-carrier-loop-contract.sh SC28-SC35",
-        "tests/per-loop-listener-contract.sh PL1-PL4",
+        "tests/per-loop-listener-contract.sh PL1-PL3 and C4",
         "tests/executor-contract.sh SC24",
         "tests/transport-acceptance.sh"
       ],
@@ -105,8 +157,12 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       "id": "P3",
       "title": "Pinned-by-default and shared-explicit surfaces",
       "outcome": "The default server handler receives a pinned connection whose awaits, spawns and cancellation stay on its carrier, and crossing requires the explicit shared type and verb; a foreign await fails loudly.",
-      "dependsOn": ["P2"],
-      "consumes": ["PINNED"],
+      "dependsOn": [
+        "P2"
+      ],
+      "consumes": [
+        "PINNED"
+      ],
       "ownedPaths": [
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Runtime/Multi.lean",
@@ -135,9 +191,16 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       "id": "P4",
       "title": "One-shot cells behind a real atomic",
       "outcome": "The connection's delivery route and the carrier's owner record are written once before the body's first step and read without a mutex, with a real atomic primitive carrying the publication; a timer-delivered completion sees the route.",
-      "dependsOn": ["P2"],
-      "consumes": ["PINNED"],
-      "ownedPaths": ["c/netuv.c", "LeanIn/Runtime/Io.lean"],
+      "dependsOn": [
+        "P2"
+      ],
+      "consumes": [
+        "PINNED"
+      ],
+      "ownedPaths": [
+        "c/netuv.c",
+        "LeanIn/Runtime/Io.lean"
+      ],
       "overlap": "serialize",
       "order": 4,
       "overlapNote": "Runtime loop state shared with P1-P3",
@@ -148,7 +211,7 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       "evidence": [
         "the raw-registry check with NETUV_RAW_CHECK=1",
         "a timer-delivered completion in the pinned-lane contract",
-        "tests/per-loop-listener-contract.sh PL1-PL4",
+        "tests/per-loop-listener-contract.sh PL1-PL3 and C4",
         "tests/transport-acceptance.sh"
       ],
       "commit": "runtime: publish the one-shot connection state atomically"
