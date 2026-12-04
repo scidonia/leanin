@@ -1123,6 +1123,42 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 26,
+      "source": "#proposal",
+      "reason": "Scoping pinning to the group-listener route makes the carrier-bound Conn delivery comments inaccurate.",
+      "changes": [
+        {
+          "item": "D12",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Sched/Pool.lean",
+            "LeanIn/Model/Multi.lean",
+            "LeanIn/Http/Server.lean",
+            "tests/raw-vm-multi-carrier-contract.md",
+            "tests/raw-vm-multi-carrier-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Sched/Pool.lean",
+            "LeanIn/Model/Multi.lean",
+            "LeanIn/Http/Server.lean",
+            "LeanIn/Exe/Server.lean",
+            "tests/raw-vm-multi-carrier-contract.md",
+            "tests/raw-vm-multi-carrier-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1635,10 +1671,13 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "ownedPaths": [
         "LeanIn/Runtime/VM.lean",
         "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Multi.lean",
         "LeanIn/Sched/Executor.lean",
         "LeanIn/Sched/Pool.lean",
         "LeanIn/Model/Multi.lean",
         "LeanIn/Http/Server.lean",
+        "LeanIn/Exe/Server.lean",
         "tests/raw-vm-multi-carrier-contract.md",
         "tests/raw-vm-multi-carrier-contract.sh"
       ],
