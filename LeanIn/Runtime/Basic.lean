@@ -371,7 +371,13 @@ def blockOnWith (e : Executor cap) (now : IO Nat) (idle : IO Bool) (finished : I
         -- completion arrives through a route, which enqueues and notifies, so the wait wakes with work to
         -- take or with the value the caller is waiting for. The bound on a drain that cannot finish is a
         -- deadline, which is the caller's to impose and W7's to make cheap.
-        e.waitForWork
+        --
+        -- **Poll the program's own completion, not the initiator of a wait.** A program can finish on another
+        -- carrier while this driver is the one waiting; the one completion token `noteFinished` records is
+        -- consumed by whichever wait releases first, and a worker's park can take it, leaving this driver parked
+        -- after its program is done. `finished` is level-triggered and the caller's cell, so a short poll is the
+        -- wake that cannot be stolen.
+        unless (← finished) do IO.sleep 1
 
 /-- **Drive worker `0`'s loop on the caller's thread, and the I/O loop with it** — the single-carrier entry, and
 the one the server runs through. When the queues are empty the driver does not park on the executor's condvar:
