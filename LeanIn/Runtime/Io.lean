@@ -371,7 +371,7 @@ private initialize pumpRef : IO.Ref (Option (_root_.Task (Except IO.Error Unit))
 
 /-- The running pump thread's OS thread id, and `none` when no pump is running — before the task's body has
 begun, and again once it has exited. The pump task writes it and a carrier reads it through `Io.pumpTid?`, so it
-is cross-thread state like the driver flags: a plain `IO.Ref` would be a data race, with the reading thread not
+is cross-thread state like the driver lease: a plain `IO.Ref` would be a data race, with the reading thread not
 guaranteed to see the write. -/
 private initialize pumpTidRef : Std.Mutex (Option Nat) ← Std.Mutex.new none
 
@@ -419,24 +419,95 @@ the route the waiter was registered on. One watch at a time for now — the one 
 private initialize signalWaiterRef : Std.Mutex (Option (Nat × Task.Join Int × (Task.Item → BaseIO Unit))) ←
   Std.Mutex.new none
 
-/-- Set while a single-carrier driver is driving the default context itself — the `Runtime.run` fallback that
-keeps a pre-bound listener's loop: `liveSchedule` and `startListener` must not start a pump thread, because the
-driver is the pump. Cleared when the driver finishes. A caller-owned carrier loop needs no pump and does not set
-this. -/
-private initialize driverActiveRef : Std.Mutex Bool ← Std.Mutex.new false
+/-- **The default context's driver lease.** The default context's loop state — its `uv_run` iteration, its
+event queue, its final flush — is not synchronized for two drivers. Two callers that both reach this path
+therefore must never be inside a native drive at the same time, and a pump thread must not drive while a
+single-carrier driver or a one-off iteration is driving. This lease is that exclusion; it is held from
+`takeover` to `releaseDriver` for a driver session, and only around one native operation for a pump iteration
+or a one-off (`withDefaultLease`).
 
-/-- Set to ask a running pump thread to yield to a taking-over driver — it exits without stopping the loop,
-which the driver then drives. Reset once the pump has yielded. -/
-private initialize pumpQuitRef : Std.Mutex Bool ← Std.Mutex.new false
+The lease is re-entrant for the thread that owns it: a driver's own nested operations — the finish flush, an
+explicit `driveOnce` — are the same session, not a second one, so they join it instead of waiting on
+themselves. `pumpQuit` asks a pump to stop taking iterations; it is set under this same lock before a session
+is acquired, so a pump either sees the request or is already waiting on the lock when it arrives (a condition
+variable's wake cannot fall between a predicate check and its wait when both are under this lock). -/
+private structure DriverLease where
+  /-- The thread that holds the lease, if any. -/
+  ownerTid : Option Nat := none
+  /-- Acquisition depth for that thread. Nested acquisitions by the owner do not block. -/
+  depth    : Nat := 0
+  /-- A single-carrier driver session owns the loop (`takeover` to `releaseDriver`). -/
+  session  : Bool := false
+  /-- No pump may take another iteration. -/
+  pumpQuit : Bool := false
+deriving Inhabited
 
-/-- Read a cross-thread flag under its lock. These flags are set by the driver's thread and read by the pump
-thread and by carriers (`liveSchedule`, `ensurePump`), so a plain `IO.Ref` is a data race and the pump can miss
-the quit request — which leaves the driver waiting in `takeover` forever, the pump owning the loop, and the
-handler running on a carrier instead of the driver's thread. -/
-private def flagGet (r : Std.Mutex Bool) : IO Bool := r.atomically do pure (← get)
+private initialize driverLease : Std.Mutex DriverLease ← Std.Mutex.new {}
+private initialize driverLeaseCv : Std.Condvar ← Std.Condvar.new
 
-/-- Set a cross-thread flag under its lock, so the release is visible to the thread that polls it. -/
-private def flagSet (r : Std.Mutex Bool) (b : Bool) : IO Unit := r.atomically do set b
+/-- Serializes the pump's registry: its start, its exit handoff and its own exit, and a takeover's wait, so two
+carriers cannot start two pumps, a takeover cannot clear a pump entry that another thread has just recorded, and
+a pump cannot commit to leaving behind work a producer has already recorded. -/
+private initialize pumpStartRef : Std.Mutex Unit ← Std.Mutex.new ()
+
+/-- Whether `tid` may take the lease: it is free, or the calling thread already holds it (re-entry). -/
+private def DriverLease.freeFor (st : DriverLease) (tid : Nat) : Bool :=
+  st.ownerTid.isNone || st.ownerTid == some tid
+
+/-- Take the default loop's lease for one native drive operation. Re-enters when the calling thread already
+holds it; blocks while another thread is driving the default context. -/
+private def acquireDefaultLease : IO Unit := do
+  let rawTid ← IO.getTID
+  let tid := rawTid.toNat
+  driverLease.atomicallyOnce driverLeaseCv
+    (pred := do return (← get).freeFor tid)
+    (k := do
+      let st ← get
+      match st.ownerTid with
+      | none   => set { st with ownerTid := some tid, depth := 1 }
+      | some _ => set { st with depth := st.depth + 1 })
+
+/-- Drop one lease acquisition. The last one notifies every waiter on this lease: a pump waiting for its next
+iteration and the next driver session both wait here. -/
+private def releaseDefaultLease : IO Unit := do
+  let rawTid ← IO.getTID
+  let tid := rawTid.toNat
+  driverLease.atomically do
+    let st ← get
+    if st.ownerTid == some tid then
+      if st.depth ≤ 1 then
+        set { st with ownerTid := none, depth := 0 }
+        driverLeaseCv.notifyAll
+      else
+        set { st with depth := st.depth - 1 }
+
+/-- Run one operation on the default context under its driver lease, re-entering when the calling thread
+already holds it. -/
+private def withDefaultLease {α : Type} (act : IO α) : IO α := do
+  acquireDefaultLease
+  try act finally releaseDefaultLease
+
+/-- Is a single-carrier driver session driving the default context? `liveSchedule`, `startListener`,
+`clientLoop` and `Io.stop` read this to decide whether starting a pump or draining the loop is theirs to do. -/
+private def driverActive? : IO Bool := driverLease.atomically do return (← get).session
+
+/-- Wait for a running pump task to leave, and raise the failure that ended it. Called while the caller already
+owns the lease (the pump's next iteration cannot start, because `pumpQuit` is set) or with no driver session
+active.
+
+The wait runs outside `pumpStartRef`: the pump's last act under that lock is the exit handoff that decides
+whether it keeps driving, so a reaper holding the lock while waiting would wait for a task that is itself
+waiting for the lock. A pump that ends normally has already dropped its own entry, so a recorded task here is
+either a pump that is still leaving, or one that ended on a failure — and the failure is raised rather than
+read as a finished pump, because a driver that takes the loop over must not treat a loop whose last driver died
+inside a native operation as a loop it knows the state of. -/
+private def reapPump : IO Unit := do
+  match ← pumpStartRef.atomically do pure (← pumpRef.get) with
+  | some t =>
+      match ← IO.wait t with
+      | .ok () => pure ()
+      | .error e => throw e
+  | none => pure ()
 
 /-- The peer's IPv4 address, packed into the low 32 bits; 0 when unavailable. -/
 @[extern "np_uv_peer_ipv4"] opaque npUvPeerIpv4 (idx : UInt32) : IO UInt32
@@ -1028,7 +1099,7 @@ private def withdrawRawCtx (ctx : UInt64) (conn : UInt32) (op : Op) : IO Unit :=
 /-- Executable checks of the raw registry's ownership protocol: take-once, no take-twice, replace keeps one
 entry, withdraw leaves none, and the live count returns to zero. Fails loudly on the first violation. -/
 def rawRegistrySelfTest : IO Unit := do
-  let _ ← npUvRunOnceTimeout 0   -- create the loop, which initialises the registry's lock
+  let _ ← withDefaultLease (npUvRunOnceTimeout 0)   -- create the loop, which initialises the registry's lock
   let k : Except IO.Error Result → IO Unit := fun _ => pure ()
   registerRaw 4000 .read k
   unless (← npRawTake 4000 (opIdx .read)).isSome do
@@ -1346,6 +1417,15 @@ private def sweepDue : IO Bool := do
     rawResume 0 c .read (.ok .timedOut)
   pure (!due.isEmpty)
 
+/-- How one drive of the default context's loop ended. `drove` means it did something for the loop and may be
+driven again; `idle` means there was nothing to drive, which is a decision a pump takes only after rechecking
+for work a producer recorded behind its last drain; `stopped` means the shim reported its loop stopped, so no
+later iteration can find anything to drive. -/
+private inductive DefaultDriveOutcome where
+  | drove
+  | idle
+  | stopped
+
 /-- **One pump of the default context**, its only driver. Drain the timers carriers scheduled into the default
 wheel, fire every one that has come due, run one shim iteration parked on the earliest remaining deadline, and
 dispatch what it records to the bound listener's table if there is one. The single-carrier fallback driver
@@ -1355,13 +1435,16 @@ loops on it — never both at once. `Io.driveOnce` is the public entry that send
 
 `ownedWorkOnly` selects the nothing-to-drive test (see below): `blockOnIo`, which has taken the loop over,
 passes `true` so it parks unless its *own* executor has loop work; the pump passes `false` so it keeps serving a
-bound listener. Returns `false` when the loop was stopped (the shim's `2`) or when there is nothing to drive, so
-a driver with its own park can fall back to it; `true` after a real pump. -/
-private def driveOnceDefault (ownedWorkOnly : Bool) : IO Bool := do
+bound listener.
+
+The outcome keeps a loop the shim has stopped apart from one with nothing to drive. Both end a driver's turn,
+but the pump's exit handoff must recheck for work behind an idle loop and must not recheck behind a stopped one,
+which no later iteration could drive. -/
+private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutcome := do
   let now ← IO.monoNanosNow
   -- A slot whose deadline has passed is closed here, on the driver: its resume enqueues work (or ends the
   -- connection), so the driver returns rather than parking with that work pending.
-  if ← sweepDue then return true
+  if ← sweepDue then return .drove
   -- Same critical section and lock order as the carrier hand-off: the move into the wheel and a retirement
   -- scan cannot observe a timer that sits in neither half.
   timerPending.atomically do
@@ -1389,7 +1472,7 @@ private def driveOnceDefault (ownedWorkOnly : Bool) : IO Bool := do
     match ← loopRef.get with
     | some table => dispatch 0 table signalWaiterRef none (← npUvEvents)
     | none => pure ()
-    return active != 2
+    return (if active == 2 then .stopped else .drove)
   let wheelDue ← wheelRef.atomically do return (← get).minKey?
   let stallDue ← stallNext?
   let nextDue := match wheelDue, stallDue with
@@ -1416,7 +1499,7 @@ private def driveOnceDefault (ownedWorkOnly : Bool) : IO Bool := do
   let resolveLive ← npUvResolveLive
   let nothing := nothingOne && !(← rawLive) && resolveLive == 0
   if nothing && nextDue.isNone then
-    return false
+    return .idle
   -- A single-carrier driver must return to its executor: its program can finish on another carrier,
   -- and a stop arrives from another thread, neither of which a poll blocked until a far timer would
   -- observe. Bound its park; socket events and the wheel wake still cut it short.
@@ -1432,7 +1515,15 @@ private def driveOnceDefault (ownedWorkOnly : Bool) : IO Bool := do
   match ← loopRef.get with
   | some table => dispatch 0 table signalWaiterRef none (← npUvEvents)
   | none => pure ()
-  return active != 2
+  return (if active == 2 then .stopped else .drove)
+
+/-- `driveOnceDefaultOutcome` as the `Bool` `Io.driveOnce` returns: `true` after a drive that did something,
+`false` when there was nothing to drive or the shim reported the loop stopped, so a driver with its own park
+falls back to it in either case. -/
+private def driveOnceDefault (ownedWorkOnly : Bool) : IO Bool := do
+  match ← driveOnceDefaultOutcome ownedWorkOnly with
+  | .drove => pure true
+  | .idle | .stopped => pure false
 
 /-- Close the expired stalled-read slots of `l`, resuming each on this loop's own raw registry. `now` is the
 reading the driver already took — the loop's own when a harness clock drives it — so the whole owner step
@@ -1527,11 +1618,13 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
 /-- **Pump the calling thread's I/O loop once.** A thread that owns a carrier loop — the caller of a
 single-carrier `Runtime.run` — drives that loop, so an explicit driver inside the program and the sockets it
 uses share one context. A thread with no loop drives the default context, the pump thread's and the legacy
-shape. The signature and the default fallback are unchanged. -/
+shape; that path takes the default context's driver lease for the call, re-entering when the calling thread
+already holds it (a `blockOnIo` driver does, from `takeover` to `releaseDriver`). The signature and the default
+fallback are unchanged. -/
 def driveOnce (ownedWorkOnly : Bool) : IO Bool := do
   match ← currentCarrierLoop? with
   | some l => l.driveOnce ownedWorkOnly
-  | none   => driveOnceDefault ownedWorkOnly
+  | none   => withDefaultLease (driveOnceDefault ownedWorkOnly)
 
 /-- **Bring the loop's native context up before any work can use it.** A fresh shim context has no uv loop until
 something drives it, and a signal watch submitted before then is refused. The owner runs one non-blocking
@@ -1563,29 +1656,141 @@ def CarrierLoop.shutdownAndFree (l : CarrierLoop) : IO Unit := do
       throw (.userError "Io.CarrierLoop.shutdownAndFree: the shim refused to release the loop context"))
   throwTeardownFailures "Io.CarrierLoop.shutdownAndFree: teardown" failures
 
-/-- The pump thread's loop: drive until the loop is stopped or there is nothing left to drive, or until a
-single-carrier driver takes it over (`pumpQuitRef`). -/
+/-- How one pump iteration ended. -/
+private inductive PumpStep where
+  /-- The iteration drove the loop; the pump may drive it again. -/
+  | drove
+  /-- There was nothing to drive, so the pump must hand its exit off before it stops being the loop's driver. -/
+  | idle
+  /-- The shim reported the loop stopped: no later iteration can find anything to drive. -/
+  | stopped
+  /-- A driver session or a takeover request holds the lease, so the pump is no longer the loop's driver. -/
+  | relinquished
+
+/-- **One pump iteration under the lease.** The iteration is the lease's unit of exclusion: a pump can never be
+inside a native drive while a driver session or another pump iteration is. Reports `relinquished` when the pump
+must stop taking iterations — a session owns the loop or `pumpQuit` is set — and otherwise what the drive found:
+work done, nothing to drive, or the shim's stopped loop. -/
+private def pumpStepOnce : IO PumpStep := do
+  let rawTid ← IO.getTID
+  let tid := rawTid.toNat
+  let acquired ← driverLease.atomicallyOnce driverLeaseCv
+    (pred := do
+      let st ← get
+      return st.pumpQuit || st.session || st.freeFor tid)
+    (k := do
+      let st ← get
+      if st.pumpQuit || st.session then return false
+      else
+        set { st with ownerTid := some tid, depth := st.depth + 1 }
+        return true)
+  if !acquired then return .relinquished
+  let out ← try driveOnceDefaultOutcome false
+             finally releaseDefaultLease
+  return match out with
+    | .drove => .drove
+    | .idle => .idle
+    | .stopped => .stopped
+
+/-- Whether anything is outstanding for the default context's loop: the driver's hand-off queue, the wheel, the
+stall slots, a raw completion, a native resolution, and a bound listener. These are the sources
+`driveOnceDefaultOutcome` tests before it parks, read here by the pump's exit handoff. -/
+private def defaultPendingWork : IO Bool := do
+  let queued ← timerPending.atomically do pure !(← get).isEmpty
+  if queued then return true
+  let wheeled ← wheelRef.atomically do pure !(← get).isEmpty
+  if wheeled then return true
+  let stalled ← stallRef.atomically do pure !(← get).isEmpty
+  if stalled then return true
+  if ← rawLive then return true
+  if (← npUvResolveLive) != 0 then return true
+  return ← hasListener
+
+/-- **The pump's exit handoff.** Run under the registry lock a producer that starts a pump takes, after an
+iteration found nothing to drive: recheck the work such a producer records before it asks for a pump. If any of
+it is there the pump keeps the loop; otherwise it drops its entry in the same critical section.
+
+The order is what makes the recheck exhaustive. A producer records its work — a timer in the hand-off queue, a
+bound listener — *before* it calls `ensurePump`, and both this recheck and that call hold `pumpStartRef`, so
+either the producer's `ensurePump` came first (its record precedes this recheck, which then finds it) or this
+section came first (its `ensurePump` finds no entry and starts a pump). A pump therefore never commits to
+leaving behind work that is already recorded, and a recorded timer is never left without a driver. -/
+private def pumpHandoffIdle : IO Bool := pumpStartRef.atomically do
+  if ← defaultPendingWork then return true
+  pumpRef.set none
+  return false
+
+/-- Drop the pump's registry entry as it leaves. Every normal exit runs this before the task ends, so a producer
+finds no entry rather than a finished one. A pump that ends on a failure does not reach it, and its entry is what
+keeps that failure visible to the next producer instead of replacing it with a fresh pump over a loop whose
+native state is unknown. -/
+private def pumpDropEntry : IO Unit := pumpStartRef.atomically do pumpRef.set none
+
+/-- The pump thread's loop: one iteration at a time, each under the default context's driver lease, until the
+loop is stopped, there is nothing left to drive, or a single-carrier driver takes the loop over.
+
+An iteration that finds nothing to drive does not stop the pump on its own: work a producer records behind that
+iteration's drain would be left with a pump that has already stopped. The exit is `pumpHandoffIdle`, which
+rechecks as part of the same critical section a producer's `ensurePump` takes. -/
 private partial def pumpLoop : IO Unit := do
-  if ← flagGet pumpQuitRef then pure ()
-  else if ← driveOnce false then pumpLoop else pure ()
+  match ← pumpStepOnce with
+  | .drove => pumpLoop
+  | .idle => if ← pumpHandoffIdle then pumpLoop else pure ()
+  | .stopped | .relinquished => pumpDropEntry
 
-/-- **Take the loop over for a single-carrier driver.** A pump thread started before the driver began — by the
-listener bind or a scheduled timer — is asked to yield (it exits without stopping the loop), and the driver flag
-is set so nothing starts another pump while this driver runs. -/
+/-- **Release the loop** when a single-carrier driver finishes: the session ends, so a later listener or timer
+can start a pump again, and a session waiting for the lease is woken. A nested session only drops one level. -/
+def releaseDriver : IO Unit := do
+  let rawTid ← IO.getTID
+  let tid := rawTid.toNat
+  driverLease.atomically do
+    let st ← get
+    if st.ownerTid == some tid && st.session then
+      if st.depth ≤ 1 then
+        set { st with ownerTid := none, depth := 0, session := false, pumpQuit := false }
+        driverLeaseCv.notifyAll
+      else
+        set { st with depth := st.depth - 1 }
+
+/-- **Take the loop over for a single-carrier driver.** The lease is acquired exclusively, so a second caller
+that reaches this path waits — its work is still on the shared executor, and the current driver runs it — rather
+than driving the same context. A pump thread started before the driver began — by the listener bind or a
+scheduled timer — is asked to yield and is reaped. The request is made under the lease's own lock, so a pump
+either observes it before waiting or is already waiting there, and the wheel wake ends a pump iteration parked
+in a poll. -/
 def takeover : IO Unit := do
-  flagSet driverActiveRef true
-  flagSet pumpQuitRef true
+  let rawTid ← IO.getTID
+  let tid := rawTid.toNat
   npUvWheelWake
-  match ← pumpRef.get with
-  | some t =>
-      let _ ← IO.wait t
-      pumpRef.set none
-  | none => pure ()
-  flagSet pumpQuitRef false
-
-/-- **Release the loop** when a single-carrier driver finishes: the flag is cleared so a later listener or timer
-can start a pump again. -/
-def releaseDriver : IO Unit := flagSet driverActiveRef false
+  driverLease.atomicallyOnce driverLeaseCv
+    (pred := do
+      let st ← get
+      -- A nested `takeover` on the thread that already owns the session joins it.
+      if st.ownerTid == some tid && st.session then
+        return true
+      -- Ask a pump to leave, then decide on the state that request leaves behind. A session released
+      -- before this point leaves the lease free with no pump left to send a wake, so a free lease is
+      -- taken in this same locked evaluation rather than after another wait; only a lease another
+      -- thread still owns waits for that owner's release notification.
+      if !st.pumpQuit then
+        set { st with pumpQuit := true }
+        driverLeaseCv.notifyAll
+      let st' ← get
+      return st'.freeFor tid)
+    (k := do
+      let st ← get
+      -- A nested `takeover` on the thread that already owns the session joins it; a fresh one presses it.
+      if st.ownerTid == some tid && st.session then
+        set { st with depth := st.depth + 1 }
+      else
+        set { st with ownerTid := some tid, depth := 1, session := true })
+  -- A pump that ended on a failure is raised here, and the session is given back first: the caller has not
+  -- reached its own `releaseDriver`, so leaving the lease held would wedge every later driver behind this one.
+  try
+    reapPump
+  catch e =>
+    releaseDriver
+    throw e
 
 /-- Record the pump thread's id under the lock that makes it safe to read from a carrier. -/
 private def pumpTidSet (v : Option Nat) : IO Unit := pumpTidRef.atomically do set v
@@ -1601,22 +1806,38 @@ def pumpTid? : IO (Option Nat) := do
   | some (_, tid) => return some tid
   | none => pumpTidRef.atomically do pure (← get)
 
+/-- Start the default pump task and record it. Called while `pumpStartRef` is held and with no live pump
+recorded: a pump drops its own entry when it leaves normally, and one that ended on a failure keeps its entry so
+its failure is not replaced by a fresh pump. -/
+private def startDefaultPump : IO Unit := do
+  let t ← IO.asTask (do
+    pumpTidSet (some (← IO.getTID).toNat)
+    try
+      pumpLoop
+    finally
+      pumpTidSet none) _root_.Task.Priority.dedicated
+  pumpRef.set (some t)
+
 /-- **Start a pump thread for the default-context loop** when no driver owns it. A listener bound inside a carrier
 program uses its owning carrier's loop instead. No-op while a single-carrier driver is active or a pump is already
-running. -/
+running. A pump that has finished is inspected first: one that ended normally has already dropped its own entry,
+so a recorded finished task is a pump that ended on a failure, and that failure is raised and its entry left in
+place — a fresh pump over a loop whose native state is unknown would hide what the previous one reported. The
+check, the outcome, and the start are serialized so two carriers cannot start two pumps. -/
 def ensurePump : IO Unit := do
-  if ← flagGet driverActiveRef then pure ()
+  if ← driverActive? then pure ()
   else
-    match ← pumpRef.get with
-    | some _ => pure ()
-    | none   =>
-        let t ← IO.asTask (do
-          pumpTidSet (some (← IO.getTID).toNat)
-          try
-            pumpLoop
-          finally
-            pumpTidSet none) _root_.Task.Priority.dedicated
-        pumpRef.set (some t)
+    pumpStartRef.atomically do
+      match ← pumpRef.get with
+      | some t =>
+          if ← IO.hasFinished t then
+            -- `hasFinished` just said the task is done, so this wait returns at once and the lock covers only
+            -- the decision. Only a normal finish may be replaced; a failure ends the loop's known state.
+            match ← IO.wait t with
+            | .ok () => startDefaultPump
+            | .error e => throw e
+          else pure ()
+      | none   => startDefaultPump
 
 /-- **Retire one timer by identity.** If it is still queued or wheeled it is removed and its cancellation
 continuation runs; if the driver has already taken it as due, the caller has set the token, so the driver runs
@@ -1647,7 +1868,7 @@ private def liveScheduleCancelDefault (deadline : Nat) (cancel : Task.Cancel) (f
     IO (IO Unit) := do
   let id ← timerNextId.modifyGet fun n => (n, n + 1)
   timerPending.atomically (modify ({ id, deadline, cancel, fire, onCancel } :: ·))
-  unless ← flagGet driverActiveRef do ensurePump
+  unless ← driverActive? do ensurePump
   npUvWheelWake
   return (liveCancelTimerDefault id : IO Unit)
 
@@ -1789,15 +2010,12 @@ def stop : IO Unit := do
       npUvWheelWake
       -- An active single-carrier driver owns the loop and will drain it; the stopper must not
       -- drive a second pass on the same loop.
-      if ← flagGet driverActiveRef then return
-      match ← pumpRef.get with
-      | some t =>
-          let _ ← IO.wait t
-          pumpRef.set none
-      | none =>
-          let mut active ← npUvRunOnceTimeout 0
-          while active == 1 do
-            active ← npUvRunOnceTimeout 0
+      if ← driverActive? then return
+      reapPump
+      withDefaultLease do
+        let mut active ← npUvRunOnceTimeout 0
+        while active == 1 do
+          active ← npUvRunOnceTimeout 0
       loopRef.set none
 
 /-- **Bind a listener.** The port must be an IPv4 loopback one: the shim binds `127.0.0.1` itself, so a different
@@ -1840,7 +2058,7 @@ def startListener (addr : Std.Net.SocketAddress) (_backlog : UInt32) : IO Listen
       let table ← Std.Mutex.new ({} : Table)
       loopRef.set (some table)
       listenerLoopRef.atomically do set (none : Option (UInt64 × Nat))
-      unless ← flagGet driverActiveRef do ensurePump
+      unless ← driverActive? do ensurePump
       return ⟨.v4 ⟨⟨#v[127, 0, 0, 1]⟩, bound.toUInt16⟩, table, 0⟩
 
 /-- **A loop with no listener**, for a client-only program outside a carrier loop. The shim creates its loop
@@ -1850,10 +2068,10 @@ private def clientLoop : IO (Std.Mutex Table) := do
   match ← loopRef.get with
   | some table => return table
   | none =>
-    let _ ← npUvRunOnceTimeout 0
+    let _ ← withDefaultLease (npUvRunOnceTimeout 0)
     let table ← Std.Mutex.new ({} : Table)
     loopRef.set (some table)
-    unless ← flagGet driverActiveRef do ensurePump
+    unless ← driverActive? do ensurePump
     return table
 
 /-- **The loop an outbound client operation runs on.** A calling carrier thread supplies its own loop: its
@@ -2630,11 +2848,12 @@ def close (c : Conn) : IO Unit := do
 /-- **Apply the calling thread's loop's queued submissions and run one non-blocking iteration.** A single-carrier
 `Runtime.run` makes the caller the owner of a carrier loop, so an explicit driver inside its program must reach
 the same context that program's sockets do. A thread with no loop keeps the default context, which is the pump
-thread's shape and the unchanged legacy path. -/
+thread's shape and the unchanged legacy path; that path takes the default context's driver lease, re-entering
+when the calling thread already holds it (a `blockOnIo` driver does). -/
 def npUvRunNowait : IO UInt32 := do
   match ← currentCarrierLoop? with
   | some l => npUvCtxRunNowait l.nativeHandle
-  | none   => npUvRunNowaitDefault
+  | none   => withDefaultLease npUvRunNowaitDefault
 
 /-- **Submit an outbound IPv4 connect on the calling thread's own loop** when it has one, and on the default
 context otherwise. A carrier's connections live in its own shim context, so a submission made from the carrier

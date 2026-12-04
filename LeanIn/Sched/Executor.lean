@@ -47,6 +47,49 @@ through the same operations, which is why no existing scenario's driver changed.
 operations: the calling thread stands in for worker `0`, so a single-carrier path takes the same critical
 sections a carrier does.
 
+## Overlapping runs, and the one default-context session
+
+Overlapping public `Runtime.run` calls on one executor are supported **only when a listener is bound and both
+calls take that listener-bound default-context route**. What supports them there is one *serialized*
+default-context driver rather than one driver per executor. A run's driver takes the default loop over for the
+whole run (`Runtime.Io.takeover`), pumps it whenever the executor has nothing to take
+(`Runtime.Io.driveOnce`), and gives it back when the run ends (`Runtime.Io.releaseDriver`). The lease behind
+those calls is exclusive: the first caller to reach `takeover` drives, and a second caller on the same
+executor waits there until that session is released. The waiting caller's root is already on the shared list,
+so it needs no second loop — the active driver takes as worker `0` does (worker `0`'s pool, one steal when
+the executor has several workers, then the shared list) and fires the waiting run's items as well. Executor
+work and native submissions from both runs therefore interleave inside the one session, and the shim keeps
+the submission queue's own arrival order under its own lock.
+
+On this route completion is per run; the shared cell carries only the waits. Each `Runtime.run` keeps its own
+`done` cell, so a completion ends the run that recorded it and no other. A run whose completion was recorded
+while another session was driving finds its own completion as soon as it acquires the lease, and releases it
+at once. The cell's `wakes` counts completion tokens for a driver parked in `waitForWork`: a token recorded
+before the park is seen by it, and the wait it releases consumes one, so under the lease one run's completion
+cannot erase an unfinished driver's latest wake or make it spin. `finished` remains the level-triggered
+condition a `waitFinished` poll reads. Neither is a stop condition for another run's driver.
+
+**Overlapping `Runtime.run` calls with no listener bound are not supported on one executor.** Such a call
+creates a loop context of the caller's own and drives it on the caller's thread (`Runtime.Io.CarrierLoop`),
+so two of them are two drivers on one executor with no lease between their parks. The shared cell's wake
+tokens are a single pool for every driver on the executor, not one pool per run: with both drivers parked, one
+run's return can consume the token that was the other run's wake, and the other then waits for a completion it
+was never told arrived. That is a possible lost wake, which is why the listener-bound route above is the only
+supported overlapping `Runtime.run` shape on one shared executor.
+
+`runCarriersWait` is a different rule, not a variant of this one. It starts its own carriers, each drives the
+loop context it owns (`Runtime.Io.CarrierLoop`), and the calling thread only polls the completion cell without
+driving anything. Those loops are independent and stay owner-bound, driven only by the thread that owns them;
+they are a distinct mechanism from the listener-bound route, which does not replace them. That route uses one
+default context with one active driver, and its exclusive session is not a claim that any loop may be driven
+from two threads.
+
+**What is not supported:** two threads driving one loop at once — a `uv_run` iteration or its event drain — is
+not made safe by any of this. The lease is the exclusion that keeps it from happening on the default context:
+a second driver of the same default context waits for the session instead of running beside it. The supported
+shape for overlapping listener-bound runs is this serialized driver with interleaved work, not concurrent
+`uv_run` of the same context.
+
 ## The local route, and why a local push owes no wake
 
 A push a step makes on its own worker is the owner's, and the owner is running the step that makes it, so it
@@ -132,15 +175,20 @@ structure InjectState (α : Type) where
   stopping : Bool := false
   /-- Items this cell has served. -/
   served   : Nat := 0
-  /-- **The driver's own stop condition, in the cell it waits on.**
+  /-- **The completion condition a `waitFinished` poll reads.**
 
-A wait whose predicate omits the condition it waits *for* is the same defect class as a missing wake: the
-driver parks on this cell, and the program's last step may run on a carrier, so nothing else can make the top
-of the driver's loop reachable again. The completion records itself here and notifies in one section, and the
-driver's predicate reads it in the same section as the shared list — one cell, S1's discipline, no second lock
-and so no second order. A *further refusal* on a park cannot lose a wakeup (`Live` is monotone in refusals),
-so the model's `park` premise is untouched. One driver per executor, so one flag. -/
+Set by `noteFinished`, cleared by `clearFinished` at a run's start. It is level-triggered, which is what a
+polling caller needs: a completion that arrived before the poll is still read. It is deliberately *not* the
+driver's park predicate any more — one flag cleared by another run's start erases an in-flight driver's last
+wake, and one flag left set makes an unfinished driver return from its park and spin. The driver's park waits
+on `wakes`. -/
   finished : Bool := false
+  /-- **Completion wake tokens for the driver's shared-cell wait.** One per `noteFinished`, consumed by the
+wait the notification releases. A token recorded before a driver parks is still seen by that park, so a
+completion cannot fall between the driver's own completion check and its wait; and a driver that wakes for a
+completion that is not its own consumes at most one token and parks again, so no unfinished driver spins on a
+stale completion. Overlapping runs therefore neither erase each other's wake nor inherit one without bound. -/
+  wakes    : Nat := 0
 deriving Inhabited
 
 /-- The composition's own accounting, as one reading: every worker's pool, the shared list, and the two
@@ -285,15 +333,22 @@ def Executor.popInject (e : Executor α cap) : IO (Option α) :=
     | none   => set st; return none
 
 /-- **Record that the driver's program has produced its value**, and wake every waiter, in the shared cell's
-own section. Called by a driver's completion, which may be running on a carrier. -/
+own section. Called by a driver's completion, which may be running on a carrier.
+
+It sets the polling condition `finished` and adds one wake token for the driver's park; both are written in
+the one section the park predicate reads them in, so a driver either sees the token before it parks or is
+woken after it. -/
 def Executor.noteFinished (e : Executor α cap) : IO Unit :=
   e.inject.atomically do
     let st ← get
-    set { st with finished := true }
+    set { st with finished := true, wakes := st.wakes + 1 }
     e.cv.notifyAll
 
-/-- Clear the driver's stop condition before a run starts. One driver per executor, so one flag, and a second
-run on the same executor must not inherit the first one's. -/
+/-- Clear the polling completion condition before a run starts, so a sequential run does not inherit the
+previous one's. The wake tokens (`wakes`) are not cleared: another run may still be in flight and waiting for
+its own completion, and clearing them here is what let one run's start erase another run's last wake. A token a
+finished run left behind is consumed by the next wait without parking, so a stale one costs one re-check at
+most. -/
 def Executor.clearFinished (e : Executor α cap) : IO Unit :=
   e.inject.atomically do
     let st ← get
@@ -439,14 +494,15 @@ truth for who waits is exactly what the protocol's one-cell design exists to avo
 
 It does *not* treat `stopping` as a reason to proceed, because a stop is a drain and the driver is the thread
 that keeps draining it: a continuation registered on a leaf is not in any queue, and abandoning the wait
-abandons it. It does read `finished`, because the program's last step may run on a carrier while the driver
-waits here. -/
+abandons it. It does read `wakes`, because the program's last step may run on a carrier while the driver waits
+here: a token recorded before this park is still seen, and the one this park consumes is dropped so an
+unfinished driver cannot spin on a completion that was not its own. -/
 def Executor.waitForWork (e : Executor α cap) : IO Unit := do
   let recorded ← IO.mkRef false
   e.inject.atomicallyOnce e.cv
     (pred := do
       let st ← get
-      if st.items.size ≠ 0 ∨ st.finished then
+      if st.items.size ≠ 0 ∨ st.wakes ≠ 0 then
         return true
       else
         -- Every waiter records itself, once per wait, the driver included: a wait that did not record itself
@@ -458,9 +514,13 @@ def Executor.waitForWork (e : Executor α cap) : IO Unit := do
         return false)
     (k := do
       let st ← get
-      if ← recorded.get then
-        set { st with parked := if 0 < st.parked then st.parked - 1 else 0 }
-        recorded.set false)
+      let st := if ← recorded.get then
+          { st with parked := if 0 < st.parked then st.parked - 1 else 0 }
+        else st
+      recorded.set false
+      -- Consume the completion token this park was released for, if any. Leaving it set would make the next
+      -- park of an unfinished driver return at once on a completion that was not its own.
+      set (if st.wakes ≠ 0 then { st with wakes := st.wakes - 1 } else st))
 
 /-- **The parallel entry's wait**: block the calling thread until the program records its completion.
 
