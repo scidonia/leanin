@@ -1240,6 +1240,52 @@ library build; a build alone is compilation evidence, not runtime evidence.
           ]
         }
       ]
+    },
+    {
+      "revision": 29,
+      "source": "#proposal",
+      "reason": "The pinned lane's take semantics need Control.lean and the ready docs corrected.",
+      "changes": [
+        {
+          "item": "D12",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Sched/Pool.lean",
+            "LeanIn/Model/Multi.lean",
+            "LeanIn/Http/Server.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Send.lean",
+            "tests/raw-vm-multi-carrier-contract.md",
+            "tests/raw-vm-multi-carrier-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Sched/Pool.lean",
+            "LeanIn/Model/Multi.lean",
+            "LeanIn/Http/Server.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Send.lean",
+            "LeanIn/Test/Control.lean",
+            "docs/interface.md",
+            "tests/raw-vm-multi-carrier-contract.md",
+            "tests/raw-vm-multi-carrier-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -1754,6 +1800,7 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Runtime/Net.lean",
         "LeanIn/Runtime/Multi.lean",
+        "LeanIn/Runtime/Basic.lean",
         "LeanIn/Sched/Executor.lean",
         "LeanIn/Sched/Pool.lean",
         "LeanIn/Model/Multi.lean",
@@ -1761,6 +1808,8 @@ library build; a build alone is compilation evidence, not runtime evidence.
         "LeanIn/Exe/Server.lean",
         "LeanIn/Task/Basic.lean",
         "LeanIn/Task/Send.lean",
+        "LeanIn/Test/Control.lean",
+        "docs/interface.md",
         "tests/raw-vm-multi-carrier-contract.md",
         "tests/raw-vm-multi-carrier-contract.sh"
       ],
