@@ -1394,6 +1394,33 @@ library build; a build alone is compilation evidence, not runtime evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 34,
+      "source": "#proposal",
+      "reason": "The stale Windows-portability claims must be marked where the next reader meets them.",
+      "changes": [
+        {
+          "item": "D15",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "c/netuv.c",
+            "flake.nix",
+            "docs/transport.md"
+          ],
+          "to": [
+            "c/netuv.c",
+            "flake.nix",
+            "docs/transport.md",
+            "docs/decisions.md",
+            "docs/tokio-workplan.md",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Io.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/net-release",
@@ -2012,7 +2039,11 @@ library build; a build alone is compilation evidence, not runtime evidence.
       "ownedPaths": [
         "c/netuv.c",
         "flake.nix",
-        "docs/transport.md"
+        "docs/transport.md",
+        "docs/decisions.md",
+        "docs/tokio-workplan.md",
+        "LeanIn/Runtime/Multi.lean",
+        "LeanIn/Runtime/Io.lean"
       ],
       "overlap": "serialize",
       "order": 11,
