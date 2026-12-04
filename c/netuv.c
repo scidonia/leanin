@@ -1,7 +1,10 @@
 /* The portable I/O path: our own libuv loop, driven from Lean, with no callback entering Lean.
  *
  * Portability is the reason this exists rather than the epoll shim beside it: libuv is epoll on Linux, kqueue on
- * the BSDs and macOS, and IOCP on Windows, while epoll is Linux alone.
+ * the BSDs and macOS, and IOCP on Windows, while epoll is Linux alone. LeanIn builds only the two Linux systems
+ * the flake names, and this file is POSIX C: the headers below, `clock_gettime`, `dprintf`, and the POSIX
+ * descriptor handoff in the accept-group route have no Windows form here. libuv's IOCP backend is therefore not
+ * wired by this shim; Windows is unsupported (scidonia/leanin#60), not another backend choice.
  *
  * Shape. Each loop belongs to us and runs on a *Lean* thread, one iteration at a time, driven by
  * `np_uv_run_once_timeout`. So every libuv callback below fires on a thread Lean already knows about, and
@@ -1698,7 +1701,7 @@ static void discard_server(loop_ctx *ctx) {
     active = uv_run(ctx->loop, UV_RUN_NOWAIT);
 }
 
-/* **Bind one loop's listener for a group**, optionally only as the portable fallback's single bind.
+/* **Bind one loop's listener for a group**, optionally only as the single-acceptor fallback's single bind.
 
    The group route is the only caller of this export; ordinary `np_uv_ctx_start` keeps an exclusive
    bind. `force_handoff` skips the reuseport attempt so a caller can exercise the fallback path on a
@@ -1707,8 +1710,11 @@ static void discard_server(loop_ctx *ctx) {
    acceptor never sees a client before its dispatch set exists.
 
    The platform matrix is libuv's documented one: Linux 3.9+, FreeBSD 12.0+, DragonFlyBSD 3.6+,
-   Solaris 11.4 and AIX 7.2.5+ load-balance TCP SO_REUSEPORT; Darwin, OpenBSD, NetBSD and Windows use
-   the fallback path. The descriptor is created here so the option is set explicitly before `bind(2)`.
+   Solaris 11.4 and AIX 7.2.5+ load-balance TCP SO_REUSEPORT, while Darwin, OpenBSD, NetBSD and Windows
+   do not. That matrix is libuv's, not LeanIn's: the flake builds only Linux, and Windows is unsupported
+   (scidonia/leanin#60). The fallback route below is not a Windows path either -- it duplicates a POSIX
+   descriptor with `dup` and adopts it with `uv_tcp_open`. The descriptor is created here so the option is
+   set explicitly before `bind(2)`.
 
    The server statically links the Lean toolchain's libuv 1.48.0, whose `uv_tcp_bind` masks the
    flags argument down to `UV_TCP_IPV6ONLY`, so `UV_TCP_REUSEPORT` is silently ignored there even

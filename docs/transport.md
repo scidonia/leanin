@@ -160,6 +160,36 @@ through the generic channel as a typed I/O truncation (W8). The pure codec vecto
 [`tests/tls-fixture.sh`](../tests/tls-fixture.sh). Its peer checks the same payload the client compares, so both
 sides' records bind the exchange. The exact commands are in that directory's README; the peers bind loopback only.
 
+## Platform support
+
+**Windows is unavailable.** LeanIn's socket path is built and supported on Linux only for now. The flake
+exposes exactly two systems, `x86_64-linux` and `aarch64-linux`, and no Windows system; the CI jobs in
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) run on `ubuntu-latest`. Nothing selects a Windows build
+or a Windows accept mode.
+
+**The shim is POSIX C.** [`lakefile.lean`](../lakefile.lean) compiles [`c/netuv.c`](../c/netuv.c) into the
+`netuv` `extern_lib`, and that file includes `<netinet/in.h>`, `<arpa/inet.h>`, `<sys/socket.h>`, and
+`<unistd.h>`, reads its monotonic clock with `clock_gettime(CLOCK_MONOTONIC)`, writes its opt-in counters with
+`dprintf`, and closes descriptors with `close`. There is no Windows branch in it and no portability layer
+supplying those calls on Windows.
+
+**libuv's IOCP backend is not LeanIn support.** The comment at the top of `c/netuv.c` names libuv's epoll,
+kqueue, and IOCP backends when it explains why that shim exists instead of the raw epoll one. IOCP names a libuv
+backend, not a LeanIn one: no path in this package is built or tested against it, so libuv supporting Windows
+does not make LeanIn support Windows.
+
+**The accept-group handoff is non-Windows.** A listener group has two routes. Independent `SO_REUSEPORT`
+listeners are one per loop; the fallback acceptor is a single loop that owns the bound socket and queues each
+accepted socket's duplicated descriptor to a target loop round-robin, where `uv_tcp_open` adopts it. The second
+route exists because libuv documents platforms whose `SO_REUSEPORT` does not load-balance TCP connections, but it
+is a load-balancing route, not a Windows compatibility mode. It is non-Windows because it hands over a POSIX
+descriptor through `dup` and `uv_tcp_open`; it is not a Windows fallback and does not make a Windows build work.
+On the current host, `nix develop -c bash tests/per-loop-listener-contract.sh PL2` is the control for that
+handoff; it says nothing about Windows.
+
+**The follow-up is [`scidonia/leanin#60`](https://github.com/scidonia/leanin/issues/60).** There is no Windows
+selector in the flake and no Windows fallback in the shim.
+
 ## Non-goals
 
 Requirements §6 is unchanged, and none of these are acceptance criteria for the carriers: Unix-domain sockets;

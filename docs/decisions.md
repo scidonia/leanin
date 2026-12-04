@@ -232,9 +232,12 @@ and shared with the kernel, and the ring's head and tail are **atomics shared wi
 man page's own submission snippet ends
 `atomic_store_explicit(sqring->tail, tail, memory_order_release)`. So adopting it presupposes exactly
 the atomics extern and the weak-memory reasoning that D4 and D6 deliberately left out. It is also
-Linux-only (libuv buys us macOS and Windows for free), it is *completion*-based rather than
-*readiness*-based so it replaces the reactor rather than extending it, and it is disabled by default in
-some environments via the `io_uring_disabled` sysctl (kernel 6.6+) and container seccomp profiles.
+Linux-only, it is *completion*-based rather than *readiness*-based so it replaces the reactor rather than
+extending it, and it is disabled by default in some environments via the `io_uring_disabled` sysctl
+(kernel 6.6+) and container seccomp profiles. libuv also serves macOS and Windows through its kqueue and
+IOCP backends, but those are libuv's backends, not LeanIn support: the flake builds only its two Linux
+systems, the shim is POSIX C, and Windows is tracked at
+[`scidonia/leanin#60`](https://github.com/scidonia/leanin/issues/60).
 
 **The architecture is already agnostic, though.** Whichever way completions are produced, they arrive
 at the same place: the inject queue from D3's seam. So io_uring would change *how* an external event

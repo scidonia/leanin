@@ -27,8 +27,10 @@ carrier that ends before the program finishes ends the wait, and its failure is 
 **The explicit group route.** `serveGroupCarriers` gives each carrier a listener of its own. Worker `0` performs
 one group-compatible bind on its own loop. Where the platform supports TCP SO_REUSEPORT, every other worker
 binds the same port independently on its own loop. Where it does not, worker `0` alone owns the listening
-socket and dispatches each accepted client to a registered worker loop, whose owner opens it as a connection;
-the other workers park accepts with no native listener. The bootstrap is queued in each worker's own LIFO slot
+socket and dispatches each accepted client to a registered worker loop by duplicating its POSIX descriptor,
+which that loop's owner adopts as a connection; the other workers park accepts with no native listener. The
+handoff is a POSIX-descriptor route, not a Windows fallback, and Windows is unsupported
+(`scidonia/leanin#60`). The bootstrap is queued in each worker's own LIFO slot
 before the carriers start, so the owner that binds a loop is fixed by placement, not by a wake the executor
 cannot target. A
 connection is accepted on, and submits to, the loop that owns its listener; `Conn.acceptedLoopId?` reports that
@@ -469,10 +471,11 @@ def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carri
 its own loop and publishes the address; every other worker joins on its own loop after that single bind, so
 fanout happens here rather than in `Listener.bind`. With `count? = some n` the acceptors share one counter and
 the zero hit aborts every sibling's parked accept before each loop closes its own listener and drains its
-accepted bodies. `forceHandoff` selects the portable fallback for a test or for a platform without TCP
+accepted bodies. `forceHandoff` selects the single-acceptor fallback for a test or for a platform without TCP
 SO_REUSEPORT; otherwise the first bind attempts an owned SO_REUSEPORT listener, and when the platform or
 kernel refuses reuseport worker `0` owns the only listener and dispatches accepted sockets to the other
-workers' loops.
+workers' loops. That fallback duplicates a POSIX descriptor per accepted socket, so it is not a Windows
+route; Windows is unsupported (`scidonia/leanin#60`).
 
 A connection belongs to the loop that accepted it. The accept loop's own continuation and every body's first
 step are enqueued on that loop's owner-only pinned lane, named by the bootstrap's explicit worker index, and the

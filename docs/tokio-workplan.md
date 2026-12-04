@@ -34,8 +34,11 @@ scheduling (P1).
 **No, and D11 already says why.** The short form, with the two additions this workplan makes.
 
 D11's reasoning, which stands: io_uring is *not another extern* — its whole shape is two ring buffers mapped
-into user space, so it **replaces the reactor rather than extending it**; it is **Linux-only**, where libuv buys
-macOS and Windows for free; it is **disabled by default in some environments** (`io_uring_disabled`, kernel
+into user space, so it **replaces the reactor rather than extending it**; it is **Linux-only**, where libuv also
+serves macOS and Windows through its kqueue and IOCP backends, though those backends are not LeanIn support —
+this flake builds only Linux, the shim is POSIX C, and Windows is tracked at
+[`scidonia/leanin#60`](https://github.com/scidonia/leanin/issues/60); it is **disabled by default in some
+environments** (`io_uring_disabled`, kernel
 6.6+, and container seccomp profiles); and it is **unstable even in Rust** (`--cfg tokio_unstable`, the
 `io-uring` feature, `runtime/io/driver/uring.rs`). Every `lean_uv_*` call goes through the runtime's single
 `global_ev`, so a ring would need new externs that bypass the leaf layer D3 reuses.

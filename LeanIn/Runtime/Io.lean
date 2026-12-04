@@ -202,8 +202,9 @@ empty array on failure. -/
 /-- Bind one loop's listener for the explicit group route. `forceHandoff = 0` first attempts an owned
 SO_REUSEPORT listener; when the platform or kernel refuses reuseport it binds a plain socket for the
 single-acceptor fallback. `1` skips the reuseport attempt so that fallback can be exercised on a platform
-that supports reuseport. The fallback's listening callback is installed later by `npUvCtxArmAccept`.
-Returns the bound port, or 0. -/
+that supports reuseport. The fallback duplicates the accepted POSIX descriptor, so it is a load-balancing
+route rather than a Windows fallback; Windows is unsupported (`scidonia/leanin#60`). The fallback's
+listening callback is installed later by `npUvCtxArmAccept`. Returns the bound port, or 0. -/
 @[extern "np_uv_ctx_start_group"] opaque npUvCtxStartGroup (ctx : UInt64) (port : UInt32)
   (forceHandoff : UInt32) : IO UInt32
 
@@ -376,14 +377,16 @@ private def Table.takeWhere (t : Table) (p : Parked → Bool) : Option Parked ×
   (found, { t with parked := rest })
 
 /-- How a listener obtained its port: the ordinary exclusive bind, an independent SO_REUSEPORT bind, or
-the portable fallback in which one loop accepts and dispatches each socket to a sibling loop. -/
+the single-acceptor fallback in which one loop accepts and dispatches each socket to a sibling loop. -/
 inductive ListenerRoute where
   /-- The ordinary `Listener.bind`: one listener, no port sharing. -/
   | exclusive
   /-- A group member that bound the port itself with SO_REUSEPORT. -/
   | reuseport
   /-- A group member on a platform without TCP SO_REUSEPORT: one loop owns the plain listening socket and
-  dispatches each accepted socket to a sibling loop, whose owner opens it as its own connection. -/
+  dispatches each accepted socket to a sibling loop by duplicating its POSIX descriptor, and that loop's
+  owner opens it as its own connection. This is not a Windows fallback, since that descriptor handoff has
+  no Windows form; Windows is unsupported (`scidonia/leanin#60`). -/
   | handoff
   deriving DecidableEq, Repr
 
@@ -2778,7 +2781,9 @@ private def listenerAddress (port : UInt16) : Std.Net.SocketAddress :=
 /-- **The explicit group-compatible single bind** used by the multi-carrier server. It must run on a carrier
 loop; the address must be IPv4 loopback. The bind attempts an owned SO_REUSEPORT listener and, when the
 platform or kernel refuses reuseport, binds one plain socket whose single acceptor dispatches each accepted
-client to a registered sibling loop. Ordinary `Listener.bind` is unchanged and never takes this path.
+client to a registered sibling loop. That fallback hands over a duplicated POSIX descriptor, not a Windows
+socket, and Windows is unsupported (`scidonia/leanin#60`). Ordinary `Listener.bind` is unchanged and never
+takes this path.
 
 The scoped consequence of the reuseport route: on platforms that support TCP reuseport, a socket or process
 of the same user may join this port while the group is listening. Only this explicit route opts into that;
