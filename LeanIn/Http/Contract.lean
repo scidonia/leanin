@@ -19,8 +19,8 @@ namespace LeanIn.Http
 /-- A request handler over `Std.Http`'s request and response metadata.
 
 `m` runs the request; `n` runs the two hooks. Keeping `n` separate is what lets the stock adapter use
-`ContextAsync` for `onRequest` and `Async` for `onContinue`/`onFailure`, while the LeanIn adapter uses `VM` for
-both. -/
+`ContextAsync` for `onRequest` and `Async` for `onContinue`/`onFailure`, while the LeanIn adapter uses the
+pinned producer's `HttpM` for both. -/
 structure HandlerM (m : Type → Type) [Monad m] (n : Type → Type) [Monad n]
     (ReqBody ResBody : Type) where
   /-- Answer one request. -/

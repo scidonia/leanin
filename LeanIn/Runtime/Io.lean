@@ -12,9 +12,9 @@ public section
 # The I/O path on our own libuv loop
 
 This is the server-side socket layer: a listener and Conn use our own libuv loop. In the default context, raw socket
-completions resume inline on the loop thread. Carrier-bound Conn bodies on the ordinary exclusive route capture
-shared delivery in their first step, so raw socket completions enqueue their continuation through the runtime's
-inject; a connection a group listener accepted has the accepting worker's two pinned verbs installed as its
+completions resume inline on the loop thread. Carrier-bound Conn bodies on the shared routes capture shared
+delivery in their first step, so raw socket completions enqueue their continuation through the runtime's inject; a
+connection accepted through a pinned serving route has the accepting worker's two pinned verbs installed as its
 route, so its raw and awaited completions are enqueued for that carrier and resume there, whichever thread
 delivered them — the owner's lane alone on the owning loop, the woken foreign path from a timer or another
 carrier. This replaces the leaf seam on
@@ -35,18 +35,18 @@ callers outside a carrier loop.
 default loop would stall the executor it belongs to. The thread is `IO.asTask … .dedicated`, and it runs
 `npUvRunOnce` until the shim reports the loop drained. A carrier's own loop uses bounded polls in its idle step
 instead, so it never blocks the executor it belongs to.
-Carrier-owned loop completions are delivered as shared executor work on the ordinary route: resolving a cell calls
+Carrier-owned loop completions are delivered as shared executor work on the shared routes: resolving a cell calls
 the registering step's `ctx.resumeShared`, and a carrier-bound connection body captures its shared route through
 `Conn.serveBody` in its first step, so asynchronous socket completions enqueue the body's continuation instead of
-running it on the loop's callback thread. A group listener's connection is the scoped exception: its route
-records the accepting worker and its two pinned verbs, installed before the body starts. A raw completion the
-owning loop drains is owner-made and takes the lane alone; an awaited completion picks its verb from the
-registering step's `Ctx.worker?`; and a timeout that fires on another thread is delivered foreign, taking the
-lane, the readiness bit and the broadcast so the owning loop is woken. That installation belongs to the group
-wrapper (`Runtime.serveGroupCarriers`), not to the listener: `Io.accept`, `Io.acceptRaw` and `Io.tryAccept` do
-not perform it, so calling them directly on a group listener does not give a connection's body the owner
-placement described here. In the default context, `Conn` has no shared route and a raw completion runs inline on
-the loop thread.
+running it on the loop's callback thread. A connection admitted by a pinned serving route is the owner-placed
+case: its route records the accepting worker and its two pinned verbs, installed before the body starts. A raw
+completion the owning loop drains is owner-made and takes the lane alone; an awaited completion picks its verb
+from the registering step's `Ctx.worker?`; and a timeout that fires on another thread is delivered foreign,
+taking the lane, the readiness bit and the broadcast so the owning loop is woken. That installation belongs to
+the pinned serving routes (`Runtime.serveGroupCarriers` and the pinned per-listener defaults), not to the
+listener: `Io.accept`, `Io.acceptRaw` and `Io.tryAccept` do not perform it, so calling them directly on a group
+listener does not give a connection's body the owner placement described here. In the default context, `Conn` has
+no shared route and a raw completion runs inline on the loop thread.
 
 **Where the executor comes from, and why it is not a parameter.** A step's `Ctx` carries `resumeShared`, and
 `Runtime.Ctx.at` builds it as `sharedPush e` — the same function for every worker of a given executor. So the
@@ -2806,6 +2806,32 @@ listener at accept time, so it names the connection's own accept loop rather tha
 reading. `none` for a connection produced by `connect`. -/
 def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := return (c.toImpl).acceptedLoop
 
+/-- **The executor worker that owns this connection's installed delivery route**, or `none` when no route is
+installed. The owner is the worker index the accepting carrier recorded with `Conn.setDelivery`, read from the
+delivery under its lock; it is an identity for the owner comparison, never an OS thread id. A connection served
+through a pinned serving route has one installed before its body starts; a shared-route connection and one a
+pinned route has not admitted yet have none. -/
+def Conn.pinnedOwner? (c : Conn) : IO (Option Nat) :=
+  (c.toImpl).route.atomically do return (← get).map (fun d => d.ownerWorker)
+
+/-- **Deliver a continuation on the connection's owner.** The value is handed to `k` by the connection's
+installed delivery route — the foreign verb, which enqueues on the owner's lane, sets its readiness and wakes
+the owning loop — so a completion that arrives on a timer thread or another carrier resumes its step on the
+carrier that owns the connection. The continuation and its value are the whole interface: no task item, context,
+queue or route is exposed.
+
+The route is required. A connection with none is a caller's error, reported rather than served inline: running
+the continuation where it arrived would put an owner-pinned step on a carrier that does not own it, which is
+exactly the placement this wrapper exists to keep. -/
+def Conn.deliverOnOwner {α : Type} (c : Conn) (k : α → IO Unit) (v : α) : IO Unit := do
+  let ci := c.toImpl
+  match ← ci.route.atomically do pure (← get) with
+  | some d =>
+      d.foreignPush (Task.Item.ofAction (k v))
+      if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
+  | none =>
+      throw (.userError "Io.Conn.deliverOnOwner: the connection has no installed delivery route")
+
 /-- **The loop this listener's accepts belong to.** A group listener is bound on a carrier's own loop, so this
 is the owner every connection it accepts records; a caller that assigns work by carrier can compare it with
 `Conn.acceptedLoopId?` instead of trusting the assignment implicitly. -/
@@ -2981,10 +3007,11 @@ any carrier; a group route that needs the continuation on the accepting loop's o
 owner's pinned lane as its `push` instead.
 
 A direct call on a group listener does not install the connection's delivery route: none of `accept`, `acceptRaw`
-or `tryAccept` does. Owner placement for the accepted body is supported only through the group wrapper
-`Runtime.serveGroupCarriers`, which installs the accepting worker and both pinned verbs with `Conn.setDelivery`
-before the body's first step. Serving a group listener directly through these APIs is unsupported when the body's
-continuations must stay on that loop's owner; an ordinary `.exclusive` listener keeps the shared route. -/
+or `tryAccept` does. Owner placement for the accepted body is supported only through the pinned serving routes
+(`Runtime.serveGroupCarriers` and the pinned per-listener defaults), which install the accepting worker and both
+pinned verbs with `Conn.setDelivery` before the body's first step. Serving a group listener directly through these
+APIs is unsupported when the body's continuations must stay on that loop's owner; an ordinary `.exclusive`
+listener keeps the shared route. -/
 def accept (l : Listener) : Task.EAsync IO.Error Conn :=
   ⟨fun k ctx => do
     let li := l.toImpl
@@ -3018,9 +3045,10 @@ untouched.
 
 Passing the owner's pinned verb here routes this accept's own continuation only; it does not install the
 accepted connection's delivery route. Owner placement for the connection and its body is supported only through
-`Runtime.serveGroupCarriers`, whose wrapper installs that route with `Conn.setDelivery` before the body's first
-step, so a direct call on a group listener is unsupported when the body's continuations must stay on the
-accepting loop's owner. An ordinary `.exclusive` listener keeps the shared route. -/
+the pinned serving routes (`Runtime.serveGroupCarriers` and the pinned per-listener defaults), which install that
+route with `Conn.setDelivery` before the body's first step, so a direct call on a group listener is unsupported
+when the body's continuations must stay on the accepting loop's owner. An ordinary `.exclusive` listener keeps
+the shared route. -/
 def acceptRaw (l : Listener) (push : Task.Item → BaseIO Unit)
     (resume : Except IO.Error Conn → IO Unit) : IO Unit := do
   let li := l.toImpl
@@ -3050,10 +3078,10 @@ a scheduling round; a connection still in the kernel's backlog is `none` until t
 same interval the polling driver already lives with.
 
 The connection this returns carries whatever delivery route its accept left on it; this call installs none.
-Owner placement for the body is supported only through `Runtime.serveGroupCarriers`, whose wrapper installs that
-route with `Conn.setDelivery` before the body's first step, so polling a group listener with `tryAccept`
-directly is unsupported when the body's continuations must stay on the accepting loop's owner. An ordinary
-`.exclusive` listener keeps the shared route. -/
+Owner placement for the body is supported only through the pinned serving routes (`Runtime.serveGroupCarriers`
+and the pinned per-listener defaults), which install that route with `Conn.setDelivery` before the body's first
+step, so polling a group listener with `tryAccept` directly is unsupported when the body's continuations must
+stay on the accepting loop's owner. An ordinary `.exclusive` listener keeps the shared route. -/
 def tryAccept (l : Listener) : IO (Option Conn) :=
   let li := l.toImpl
   li.loop.atomically do
@@ -3453,6 +3481,10 @@ def Listener.ownerWorker (l : Listener) : Nat := Io.Listener.ownerWorker l
 /-- The loop that accepted this connection, copied from its accepting listener. -/
 def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := Io.Conn.acceptedLoopId? c
 
+/-- The executor worker that owns this connection's installed delivery route, or `none` when none is installed
+(see `Io.Conn.pinnedOwner?`). -/
+def Conn.pinnedOwner? (c : Conn) : IO (Option Nat) := Io.Conn.pinnedOwner? c
+
 /-- The loop a group listener's accepted connections belong to. -/
 def Listener.acceptedLoopId? (l : Listener) : IO (Option Nat) := Io.Listener.acceptedLoopId? l
 
@@ -3484,9 +3516,11 @@ private def Conn.serve (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : 
 The body's own first step records its shared route on the connection, so an asynchronous socket completion the
 loop delivers enqueues the body's continuation for a carrier instead of running it inline on the loop thread. A
 connection on the default context records no route and keeps that inline delivery. A connection a group
-listener accepted (`pinned`) already has the accepting worker's two pinned verbs installed by `Conn.setDelivery`
-before its first step, so this wrapper leaves that route alone: an owner-made completion takes the lane alone,
-a foreign one wakes the owner, and `joinPush` picks between them by the step's recorded worker.
+listener accepted (`pinned`) is left alone: a pinned serving route installed the accepting worker's two pinned
+verbs with `Conn.setDelivery` before its first step, so an owner-made completion takes the lane alone, a foreign
+one wakes the owner, and `joinPush` picks between them by the step's recorded worker. The shared counterpart of
+the group route installs no route at all, so such a connection keeps the shared route and `joinPush` falls
+through to `ctx.resumeShared`.
 
 A handler reports failure through its `Task.EAsync IO.Error Unit` error rather than by throwing: a raw `IO`
 exception escaping the body is unsupported until lifecycle hardening under `scidonia/leanin#65`. -/

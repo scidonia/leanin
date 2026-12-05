@@ -36,7 +36,7 @@ def sample : HandlerM Id Id Unit Unit :=
 #guard (sample.onRequest default).line.headers.contains (Std.Http.Header.Name.ofString! "x-contract")
 
 /-- One body helper, read through the LeanIn reader. -/
-def leaninBody (request : Std.Http.Request Server.BodyReader) : VM ByteArray :=
+def leaninBody (request : Std.Http.Request Server.BodyReader) : Server.HttpM ByteArray :=
   readAllBody request.body
 
 /-- The same body helper, read through the stock stream. -/

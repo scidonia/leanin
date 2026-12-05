@@ -251,6 +251,12 @@ def claimCancel (s : Scope) : IO Bool := do
     set { st with cancelDelivered := true }
     return true
 
+/-- Whether this scope's cancellation has been requested. A read-only observation: it answers the one question a
+step asks before it delivers work — has the scope been cancelled — and reveals neither the token behind the
+scope nor any of its registered state. -/
+def cancelled? (s : Scope) : IO Bool :=
+  Task.Cancel.isSet (Scope.toImpl s).cancel
+
 /-- Run the cleanup list once. A second call, whether from another terminal path or an explicit call, does
 nothing. -/
 def exit (s : Scope) : IO Unit := do

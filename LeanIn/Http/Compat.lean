@@ -9,13 +9,13 @@ public section
 /-!
 # Stock `Std.Http.Server.Handler` compatibility
 
-Run a stock handler as a LeanIn buffered handler. The request body is already buffered by LeanIn's driver, so the
-stock `Body.Stream` is built from those bytes (`Std.Http.Body.stream` + `Stream.send`), and the stock response body
-is drained through the `Std.Http.Body` interface.
+Run a stock handler as a LeanIn buffered producer. The request body is already buffered by LeanIn's driver, so
+the stock `Body.Stream` is built from those bytes (`Std.Http.Body.stream` + `Stream.send`), and the stock response
+body is drained through the `Std.Http.Body` interface.
 
 This is a **compatibility** path, not the streaming path: the stock handler is run to completion with
-`Std.Async.Async.block` on the calling carrier, so it cannot interleave with other work while suspended. Use
-LeanIn's `StreamHandler` for serving code.
+`Std.Async.Async.block` inside one owner-routed leaf step, so it cannot interleave with other work while
+suspended. Use LeanIn's `StreamHandler` for serving code.
 
 The stock handler's `onContinue` and `onFailure` are **not** consulted. The buffered driver has sent any
 `100 Continue` and read the body before the handler runs, so a refusal could not be honoured here; code that
@@ -25,6 +25,7 @@ needs `Std`'s continue and failure contract uses `StdHandler` and `Server.serveC
 namespace LeanIn.Http.Compat
 
 open LeanIn.Http
+open LeanIn.Runtime
 
 /- The head conversion is shared with the `Std`-shaped handler layer, which owns it. -/
 export LeanIn.Http.StdHandler (methodToStock versionToStock headToStock)
@@ -50,18 +51,33 @@ def responseToLeanIn {α : Type} (inst : Std.Http.Body α) (r : Std.Http.Respons
   let headers := (r.line.headers.toList.map (fun (n, v) => (n.value, v.value))).toArray
   return ({ status := r.line.status.toCode.toNat, reason := r.line.status.reasonPhrase, headers }, body)
 
-/-- Run a stock handler as a LeanIn buffered handler. The stock handler's suspensions are run on the stock
-async runtime, which blocks the calling carrier until it completes. -/
+/-- Run one `IO` action in a single owner-routed leaf step on the connection. The continuation resumes through
+the connection's installed owner route; the stock work itself runs outside the pinned step. -/
+private def leafIO (pc : PinnedConn) {α : Type} (act : IO α) : Server.HttpM α :=
+  Server.HttpM.liftPinned (do
+    match ← PinnedConn.awaitLeaf pc (fun resume => do
+        let r ← try pure (.ok (← act)) catch e => pure (.error e)
+        resume (match r with
+          | .ok v => .value v
+          | .error e => .error e)) with
+    | .value v => pure v
+    | .error e => throw e
+    | .abort e => throw e)
+
+/-- Run a stock handler as a LeanIn buffered producer. The stock handler's suspensions are run on the stock
+async runtime inside one leaf step, and its response is written through the connection's writer. -/
 def ofStock {σ : Type} (h : Std.Http.Server.Handler σ) (state : σ) : Server.Handler :=
-  fun head body => do
+  fun pc head body w => do
     let stockHead ← match headToStock head with
-      | .ok h => pure h
+      | .ok head => pure head
       | .error e => throw e
-    let stream ← monadLift (bodyStream body)
-    let ctx ← monadLift Std.CancellationContext.new
-    let request : Std.Http.Request Std.Http.Body.Stream := { line := stockHead, body := stream }
-    let response ← monadLift (Std.Async.Async.block (ReaderT.run (h.onRequest state request) ctx))
-    monadLift (Std.Async.Async.block (responseToLeanIn h.responseBodyInstance response))
+    let (rh, bytes) ← leafIO pc (do
+      let stream ← bodyStream body
+      let ctx ← Std.CancellationContext.new
+      let request : Std.Http.Request Std.Http.Body.Stream := { line := stockHead, body := stream }
+      let response ← Std.Async.Async.block (ReaderT.run (h.onRequest state request) ctx)
+      Std.Async.Async.block (responseToLeanIn h.responseBodyInstance response))
+    Server.Stream.respond w rh bytes
 
 end LeanIn.Http.Compat
 end

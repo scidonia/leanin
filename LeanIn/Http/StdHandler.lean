@@ -11,11 +11,13 @@ public section
 
 A `StdHandler` takes a `Std.Http.Request` and returns a `Std.Http.Response`, so code written against
 `Std.Http.Server`'s request and response types runs on LeanIn with only its monad and body types changed. The
-request body is LeanIn's `BodyReader` and the response body a `ResponseBody`; the monad is `VM`.
+request body is LeanIn's `BodyReader` and the response body a `ResponseBody`; the monad is the pinned producer's
+`HttpM`.
 
-This is a **conversion at dispatch**, not a second driver: `StdHandler.toStream` builds a `StreamHandler`, and
-`serveConnStd` serves it through `serveConnStream`. The H1 machine and the native path are unchanged; the stock
-header map and the parsed target are built only for a handler that asks for them by being a `StdHandler`.
+This is a **conversion at dispatch**, not a second driver: `StdHandler.toProcess` produces the request processor
+the pinned connection loop runs, and `serveConnStd` serves it. The H1 machine and the native path are unchanged;
+the stock header map and the parsed target are built only for a handler that asks for them by being a
+`StdHandler`.
 -/
 
 namespace LeanIn.Http
@@ -27,7 +29,7 @@ runs once the head is sent. A streamed body with a known length declares it; oth
 HTTP/1.1 and close-delimited on HTTP/1.0. -/
 inductive ResponseBody where
   | bytes (data : ByteArray)
-  | stream (length? : Option Nat) (write : (ByteArray → VM Unit) → VM Unit)
+  | stream (length? : Option Nat) (write : (ByteArray → Server.HttpM Unit) → Server.HttpM Unit)
 
 instance : Inhabited ResponseBody := ⟨.bytes .empty⟩
 
@@ -35,16 +37,16 @@ instance : Inhabited ResponseBody := ⟨.bytes .empty⟩
 
 `onFailure` is a **notification**, as in `Std`: it is told of an error the handler raises, of a request head
 `Std` rejects, and of a transport failure (an abort), and the failure then takes its usual course — a raise
-becomes the driver's `500` when no response has started, an abort closes the connection. An error `onFailure`
+becomes the driver's `500` when no response has started, an abort ends the connection. An error `onFailure`
 raises itself is discarded.
 
 `onContinue` is asked when an HTTP/1.1 request carries `Expect: 100-continue`. `true` sends `100 Continue` and
 runs the handler; `false` (or a raise) answers `417 Expectation Failed` without running it, and the connection
 closes unless the request had no body to wait for. -/
-abbrev StdHandler := HandlerM VM VM Server.BodyReader ResponseBody
+abbrev StdHandler := HandlerM Server.HttpM Server.HttpM Server.BodyReader ResponseBody
 
 /-- The native request body's `readAll`, as the shared body capability. -/
-instance : BodyInput VM Server.BodyReader where
+instance : BodyInput Server.HttpM Server.BodyReader where
   readAll := Server.BodyReader.readAll
 
 namespace StdHandler
@@ -97,57 +99,19 @@ def responseHead (line : Std.Http.Response.Head) : H1.ResponseHead :=
     headers := line.headers.toArray.map (fun (n, v) => (n.value, v.value)) }
 
 /-- Whether a response head already carries `name` (ASCII case-insensitive). -/
-def hasHeader (rh : H1.ResponseHead) (name : String) : Bool :=
+private def hasHeader (rh : H1.ResponseHead) (name : String) : Bool :=
   rh.headers.any (fun (n, _) => n.toLower == name)
 
-private def pad2 (n : Nat) : String := if n < 10 then s!"0{n}" else toString n
+/-- Seconds since the Unix epoch as an IMF-fixdate. Kept here as the name the standard-handler checks use;
+the formatter and its cache are the server's. -/
+def imfFixdate (secs : Int) : String := Server.imfFixdate secs
 
-/-- Seconds since the Unix epoch as an IMF-fixdate (RFC 9110 §5.6.7), `Sun, 06 Nov 1994 08:49:37 GMT`. The
-civil date is Hinnant's `civil_from_days`, so no time zone database is read. -/
-def imfFixdate (secs : Int) : String :=
-  let days := secs / 86400
-  let rem := (secs % 86400).toNat
-  let weekday := ((days + 4) % 7).toNat                     -- 1970-01-01 was a Thursday
-  let z := days + 719468
-  let era := (if z ≥ 0 then z else z - 146096) / 146097
-  let doe := (z - era * 146097).toNat
-  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
-  let mp := (5 * doy + 2) / 153
-  let day := doy - (153 * mp + 2) / 5 + 1
-  let month := if mp < 10 then mp + 3 else mp - 9
-  let year := yoe + era * 400 + (if month ≤ 2 then 1 else 0)
-  let wd := #["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][weekday]!
-  let mon := #["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][month - 1]!
-  s!"{wd}, {pad2 day} {mon} {year} {pad2 (rem / 3600)}:{pad2 (rem % 3600 / 60)}:{pad2 (rem % 60)} GMT"
-
-/-- The last `Date` value formatted, keyed by its second, so a busy server formats once a second. Carriers share
-it; two that miss in the same second each format and store the same value. -/
-initialize dateCache : IO.Ref (Int × String) ← IO.mkRef (-1, "")
-
-/-- The current `Date` header value. -/
-def currentDate : IO String := do
-  let secs := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
-  let (at_, s) ← dateCache.get
-  if at_ == secs then return s
-  let s := imfFixdate secs
-  dateCache.set (secs, s)
-  return s
-
-/-- Add a `Date` when `date` is set and the head has none. -/
-def withDate (date : Bool) (rh : H1.ResponseHead) : VM H1.ResponseHead := do
-  if date && !hasHeader rh "date" then
-    let d ← (monadLift currentDate : VM String)
-    return { rh with headers := rh.headers.push ("Date", d) }
-  return rh
-
-/-- Write a stock response through LeanIn's writer, adding a `Date` when `date` is set and the handler gave
-none. A `HEAD` response or a status that forbids a body skips the producer and lets the writer suppress the
-bytes; a known stream length is still declared. -/
+/-- Write a stock response through the connection's writer. A `HEAD` response or a status that forbids a body
+skips the producer; a known stream length is declared, and the writer enforces it. -/
 def writeResponse (w : Server.ResponseWriter) (r : Std.Http.Response ResponseBody)
-    (date : Bool := true) (headOnly : Bool := false) : VM Unit := do
-  let rh ← withDate date (responseHead r.line)
-  let forbidden := LeanIn.Http.Server.bodyForbidden r.line.status.toCode.toNat
+    (headOnly : Bool := false) : Server.HttpM Unit := do
+  let rh := responseHead r.line
+  let forbidden := Server.bodyForbidden r.line.status.toCode.toNat
   let withoutLength (rh : H1.ResponseHead) : H1.ResponseHead :=
     { rh with headers := rh.headers.filter (fun (n, _) => n.toLower != "content-length") }
   match r.body with
@@ -166,33 +130,17 @@ def writeResponse (w : Server.ResponseWriter) (r : Std.Http.Response ResponseBod
     w.start rh
     if headOnly || forbidden then
       w.finish
-    else
-      match length? with
-      | none =>
-        write w.write
-        w.finish
-      | some n =>
-        let sent ← (monadLift (IO.mkRef 0) : VM (IO.Ref Nat))
-        let checked (bs : ByteArray) : VM Unit := do
-          let already ← (monadLift (sent.get : IO Nat) : VM Nat)
-          if already + bs.size > n then
-            throw (.userError s!"Http.StdHandler: streamed body exceeds Content-Length {n}")
-          w.write bs
-          monadLift (sent.set (already + bs.size) : IO Unit)
-        write checked
-        let total ← (monadLift (sent.get : IO Nat) : VM Nat)
-        unless total == n do
-          throw (.userError s!"Http.StdHandler: streamed body ended after {total} of {n} bytes")
-        w.finish
+    else do
+      write w.write
+      w.finish
 
 /-- A response the layer answers itself, without the handler. The connection is closed (`Connection: close`, and
 the unread body keeps the driver from reusing it) unless the body has already been read in full. -/
-def refuse (reader : Server.BodyReader) (w : Server.ResponseWriter) (status : Nat) (reason : String)
-    (date : Bool) : VM Unit := do
+def refuse (reader : Server.BodyReader) (w : Server.ResponseWriter) (status : Nat) (reason : String) :
+    Server.HttpM Unit := do
   let drained ← reader.drained
   let rh : H1.ResponseHead := { status, reason }
   let rh := if drained then rh else { rh with headers := rh.headers.push ("Connection", "close") }
-  let rh ← withDate date rh
   Server.Stream.respond w rh .empty
 
 /-- The `Extensions` a request starts with: the peer's address as `Std.Http.Server.RemoteAddr`, where
@@ -203,44 +151,50 @@ def extensionsOf (reader : Server.BodyReader) : Std.Http.Extensions :=
   | none => Std.Http.Extensions.empty
 
 /-- Tell `onFailure` of a failure, discarding any error it raises itself. -/
-def notify (h : StdHandler) (e : IO.Error) : VM Unit := do
-  let _ ← VM.attempt (h.onFailure e)
+def notify (h : StdHandler) (e : IO.Error) : Server.HttpM Unit := do
+  try h.onFailure e catch _ => pure ()
 
-/-- The `StreamHandler` that serves `h`. It needs the driver's `continuePolicy` to be `application`, which
-`serveConnStd` sets, so that the `100 Continue` is this layer's to send or withhold. -/
-def toStream (h : StdHandler) (date : Bool := true) : Server.StreamHandler := fun head reader w =>
-  VM.tryAbort
-    (try
+/-- The request processor that serves `h`: it converts the head, runs the continue decision, dispatches the
+request, and writes the response. A failure is notified on `onFailure` and then takes its usual course — an
+ordinary raise reaches the driver's `500`, a transport abort is re-emitted and ends the connection. -/
+def toProcess (h : StdHandler) :
+    H1.Head → Server.BodyReader → Server.ResponseWriter → Server.HttpM Unit :=
+  fun head reader w => do
+    let body : Server.HttpM Unit := do
       match headToStock head with
       | .error e =>
-        h.notify e
-        refuse reader w 400 "Bad Request" date
+        notify h e
+        refuse reader w 400 "Bad Request"
       | .ok line =>
         let proceed ← if head.version == .v11 && H1.expectsContinue head then do
-            match ← VM.attempt (h.onContinue line) with
-            | .ok true => w.sendContinue; pure true
+            let answer? ← try pure (some (← h.onContinue line)) catch _ => pure none
+            match answer? with
+            | some true => w.sendContinue; pure true
             | _ => pure false
           else pure true
         if proceed then
           let response ← h.onRequest { line, body := reader, extensions := extensionsOf reader }
-          writeResponse w response date (line.method == .head)
+          writeResponse w response (line.method == .head)
         else
-          refuse reader w 417 "Expectation Failed" date
-    catch e => do
-      h.notify e
-      throw e)
-    (fun r => do
-      h.notify r
-      VM.abort r)
+          refuse reader w 417 "Expectation Failed"
+    match ← Server.HttpM.liftPinned (Server.HttpM.result body) with
+    | .ok () => pure ()
+    | .aborted a => do
+      notify h a.reason
+      Server.HttpM.raiseAbort a
+    | .failed e => do
+      notify h e
+      throw e
 
 end StdHandler
 
-/-- Serve a `StdHandler` on one connection, through the streaming driver. The continue decision is the
-handler's `onContinue`, so `cfg.continuePolicy` is overridden with `application`. -/
-def Server.serveConnStd (cfg : Server.Config) (c : Conn) (h : StdHandler) : Task.EAsync IO.Error Unit := do
+/-- Serve a `StdHandler` on one connection, pinned. The continue decision is the handler's `onContinue`, so
+`cfg.continuePolicy` is overridden with `application`, and a missing `Date` is added when `cfg.generateDate`
+is set. -/
+def Server.serveConnStd (cfg : Server.Config) (pc : PinnedConn) (h : StdHandler) : Server.HttpM Unit := do
   unless cfg.continuePolicy == .application do
     throw (.userError "Server.serveConnStd: Config.continuePolicy must be .application")
-  Server.serveConnStream cfg c (h.toStream cfg.generateDate)
+  Server.serveRequests cfg pc cfg.generateDate (StdHandler.toProcess h)
 
 end LeanIn.Http
 end
