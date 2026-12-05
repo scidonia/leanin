@@ -15,7 +15,7 @@ The collector is `feat/pinned-local`; every item lands on it and the whole is on
   selects the verb by caller identity.
 - **P3 — the pinned-by-default and shared-explicit surfaces.** `PinnedConn → Pinned α` as the ordinary handler;
   crossing by `Shared`/`SharedTask`; a foreign await fails loudly.
-  The shared request-scope implementation may live in `LeanIn/Runtime/Scope.lean` to break the `Net`/`VM` import cycle; preserve the opaque `Scope` API and do not expose its cancellation token.
+  P3 places the shared request scope in `LeanIn/Runtime/Scope.lean` to break the `Net`/`VM` import cycle. Scope remains opaque: its scheduling operation reuses the private cancellation token to preserve the base sleep-specific abort reason during timer-dequeue cancellation; no token accessor is exposed.
 - **P4 — the one-shot cells behind a real atomic.** The connection route and the carrier owner record published
   once and read without a mutex, with a real atomic carrying the publication.
 
@@ -350,6 +350,38 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#user",
+      "reason": "The user chose exact preservation of the base sleep-cancellation reason and authorized one opaque Scope scheduling operation without exposing its token; SCR1 will prove the observable race behavior.",
+      "changes": [
+        {
+          "item": "P3",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "a compile-time pinned/shared boundary witness",
+            "tests/pinned-api-contract.sh: a foreign await is refused and a pinned handler's awaits stay on the carrier",
+            "the handler, per-carrier and transport scenarios",
+            "red-before-green for the refusal"
+          ],
+          "to": [
+            "a compile-time pinned/shared boundary witness",
+            "tests/pinned-api-contract.sh: a foreign await is refused and a pinned handler await stays on the carrier",
+            "the handler, per-carrier and transport scenarios",
+            "red-before-green for the refusal",
+            "tests/pinned-api-contract.sh SCR1: a scoped sleep retains the base sleep-specific abort reason when scope cancellation races timer dequeue, with same-run affirmative controls and observed pre-fix red"
+          ]
+        },
+        {
+          "item": "P3",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The default server handler receives a pinned connection whose awaits, spawns and cancellation stay on its carrier, and crossing requires the explicit shared type and verb; a foreign await fails loudly.",
+          "to": "The default server handler receives a pinned connection whose awaits, spawns and cancellation stay on its carrier, and crossing requires the explicit shared type and verb; a foreign await fails loudly, and a scoped sleep cancelled during timer dequeue retains the base sleep-specific abort reason."
+        }
+      ]
     }
   ],
   "collector": "feat/pinned-local",
@@ -428,7 +460,7 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
     {
       "id": "P3",
       "title": "Pinned-by-default and shared-explicit surfaces",
-      "outcome": "The default server handler receives a pinned connection whose awaits, spawns and cancellation stay on its carrier, and crossing requires the explicit shared type and verb; a foreign await fails loudly.",
+      "outcome": "The default server handler receives a pinned connection whose awaits, spawns and cancellation stay on its carrier, and crossing requires the explicit shared type and verb; a foreign await fails loudly, and a scoped sleep cancelled during timer dequeue retains the base sleep-specific abort reason.",
       "dependsOn": [
         "P2"
       ],
@@ -472,9 +504,10 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       "branch": "wi/pinned-api",
       "evidence": [
         "a compile-time pinned/shared boundary witness",
-        "tests/pinned-api-contract.sh: a foreign await is refused and a pinned handler's awaits stay on the carrier",
+        "tests/pinned-api-contract.sh: a foreign await is refused and a pinned handler await stays on the carrier",
         "the handler, per-carrier and transport scenarios",
-        "red-before-green for the refusal"
+        "red-before-green for the refusal",
+        "tests/pinned-api-contract.sh SCR1: a scoped sleep retains the base sleep-specific abort reason when scope cancellation races timer dequeue, with same-run affirmative controls and observed pre-fix red"
       ],
       "commit": "runtime: add the pinned-by-default and shared task surfaces"
     },
