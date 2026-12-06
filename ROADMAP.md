@@ -1,8 +1,8 @@
 # Roadmap: the pinned executor-local path
 
-This roadmap covers the work after the 0.7.0 release: making the carrier-local (pinned) path the default for
-server and service handlers, with cross-carrier work the explicit surface. The decision and its evidence are in
-`docs/decisions.md` (D28) and issue #62.
+This roadmap covers work after the 0.7.0 release: making carrier-local runtime primitives reusable by network
+and service consumers, with cross-carrier work the explicit surface. HTTP behavior remains unchanged here;
+future server support is intended for sc-http-lean.
 
 The collector is `feat/pinned-local`; every item lands on it and the whole is one pull request to `main`.
 
@@ -13,26 +13,30 @@ The collector is `feat/pinned-local`; every item lands on it and the whole is on
 - **P2 — the owner-only pinned lane.** The push split into an owner verb (lane only, no readiness bit, no wake)
   and a foreign verb (lane, bit, broadcast); the worker index travels in the step context and the delivery route
   selects the verb by caller identity.
-- **P3 — the pinned-by-default and shared-explicit surfaces.** `PinnedConn → Pinned α` as the ordinary handler;
-  crossing by `Shared`/`SharedTask`; a foreign await fails loudly.
-  P3 places the shared request scope in `LeanIn/Runtime/Scope.lean` to break the `Net`/`VM` import cycle. Scope remains opaque: its scheduling operation reuses the private cancellation token to preserve the base sleep-specific abort reason during timer-dequeue cancellation; no token accessor is exposed.
-  The stock-handler compatibility adapter uses this pinned stream route and preserves its existing response behavior.
+- **N1 — native context identity and raw registration tickets.** Nonzero handles are opaque, monotone IDs; stale IDs cannot affect later contexts, and a completion can only claim the registration it belongs to. Same-key replacement, owner retry after an off-owner free refusal, and context-zero restart remain supported.
+
+- **P3 — carrier-pinned runtime primitives.** Opaque `PinnedConn`, `Pinned`, `Shared`, and `PinnedTask` expose
+  owner-affine task operations and leaf completion, explicit cross-carrier cancellation, foreign-await refusal,
+  and opaque Scope cancellation. Existing LeanIn HTTP APIs, routes, callers, help, and behavior remain unchanged;
+  this roadmap advertises no new pinned HTTP route.
 - **P4 — the one-shot cells behind a real atomic.** The connection route and the carrier owner record published
   once and read without a mutex, with a real atomic carrying the publication.
 
 ## Shared paths
 
-The runtime loop files are shared by every item; the whole DAG is one serialize component, landed in order
-P1 → P2 → P3 → P4. This is intentional: the same connection and executor surfaces are edited by each stage, and
-concurrent edits to them would be resolved at every merge instead of once.
+The overlapping executor and loop paths are one serialize component, landed in order
+P1 → P2 → N1 → P3 → P4. `LeanIn/Runtime/Io.lean` is shared across the component; `c/netuv.c`
+is shared by N1 and P4. This places native identity and registration safety before the carrier-pinned
+runtime primitives, while the one-shot cell update stays later.
 
 ## Interfaces
 
 | id | name | owner | surface |
 |---|---|---|---|
 | `PINNED` | the owner-only pinned lane, the two push verbs, and the worker index in the step context | P2 | `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/Io.lean` |
+| `NATIVE1` | opaque native context handles and ticketed raw-operation registrations | N1 | `c/netuv.c`, `LeanIn/Runtime/Io.lean` |
 
-P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
+N1, P3, and P4 consume `PINNED`; P3 and P4 also consume `NATIVE1`. Each interface is settled when its owner lands.
 
 ```json
 {
@@ -453,6 +457,89 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 10,
+      "source": "#user",
+      "reason": "Defer new LeanIn HTTP APIs and caller migration until sc-http-lean has server support; retain only reusable runtime outcomes.",
+      "changes": [
+        {
+          "item": "P3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Pinned.lean",
+            "LeanIn/Http/Server.lean",
+            "LeanIn/Http/StdHandler.lean",
+            "LeanIn/Http/Compat.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Server.lean",
+            "LeanIn/Exe/StreamEcho.lean",
+            "LeanIn/Exe/StdEcho.lean",
+            "LeanIn/Exe/StdBench.lean",
+            "LeanIn/Exe/DrainDeadline.lean",
+            "LeanIn/Exe/CompatProbe.lean",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh",
+            "tests/executor-contract.md",
+            "tests/handler-thread-contract.md",
+            "tests/handler-thread-contract.sh",
+            "tests/per-loop-listener-contract.md",
+            "tests/per-loop-listener-contract.sh",
+            "tests/per-carrier-loop-contract.md",
+            "tests/per-carrier-loop-contract.sh",
+            "tests/raw-vm-multi-carrier-contract.md",
+            "tests/raw-vm-multi-carrier-contract.sh",
+            "docs/decisions.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Multi.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Pinned.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "P3",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "a compile-time pinned/shared boundary witness",
+            "tests/pinned-api-contract.sh: a foreign await is refused and a pinned handler await stays on the carrier",
+            "the handler, per-carrier and transport scenarios",
+            "red-before-green for the refusal",
+            "tests/pinned-api-contract.sh SCR1: a scoped sleep retains the base sleep-specific abort reason when scope cancellation races timer dequeue, with same-run affirmative controls and observed pre-fix red"
+          ],
+          "to": [
+            "public-consumer compile-time witness for PinnedConn, Pinned, Shared, PinnedTask, LeafResult, and awaitLeaf",
+            "runtime owner/completion/cancellation controls at the public runtime boundary",
+            "Scope timer-dequeue cancellation preserves the exact base sleep-specific abort reason, with same-run affirmative controls and a new own-Then red on the current base",
+            "tests/pinned-api-contract.md/.sh: runtime-only C1-C4 outcomes; no HTTP or BodyReader PA9 selectors",
+            "N1 accepted NATIVE1 interface and its native safety controls as a prerequisite",
+            "nix develop -c lake build LeanIn.Exe.Controls",
+            "nix develop -c bash tests/compat-handler.sh as an unchanged compatibility regression",
+            "nix develop -c bash tests/http-stream.sh as an unchanged streaming regression"
+          ]
+        },
+        {
+          "item": "P3",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The default server handler receives a pinned connection whose awaits, spawns and cancellation stay on its carrier, and crossing requires the explicit shared type and verb; a foreign await fails loudly, and a scoped sleep cancelled during timer dequeue retains the base sleep-specific abort reason.",
+          "to": "After N1, LeanIn exposes the opaque carrier-pinned runtime/task and Scope-cancellation primitives for a future sc-http-lean server, while every existing LeanIn HTTP API, route, caller, help surface, and behavior remains unchanged; P3 advertises no new pinned HTTP route."
+        }
+      ]
     }
   ],
   "collector": "feat/pinned-local",
@@ -468,6 +555,15 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       "owner": "P2",
       "surface": [
         "LeanIn/Sched/Executor.lean",
+        "LeanIn/Runtime/Io.lean"
+      ]
+    },
+    {
+      "id": "NATIVE1",
+      "name": "opaque native context handles and ticketed raw-operation registrations",
+      "owner": "N1",
+      "surface": [
+        "c/netuv.c",
         "LeanIn/Runtime/Io.lean"
       ]
     }
@@ -486,7 +582,7 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       ],
       "overlap": "serialize",
       "order": 1,
-      "overlapNote": "Executor and loop bookkeeping shared with P2 and P4",
+      "overlapNote": "Executor and loop bookkeeping shared with P2, N1, P3 and P4",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
@@ -514,7 +610,7 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       ],
       "overlap": "serialize",
       "order": 2,
-      "overlapNote": "Executor and loop bookkeeping shared with P1 and P4",
+      "overlapNote": "Executor and loop bookkeeping shared with P1, N1, P3 and P4",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
@@ -529,65 +625,9 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       "commit": "runtime: make owner-made pinned pushes wake-free"
     },
     {
-      "id": "P3",
-      "title": "Pinned-by-default and shared-explicit surfaces",
-      "outcome": "The default server handler receives a pinned connection whose awaits, spawns and cancellation stay on its carrier, and crossing requires the explicit shared type and verb; a foreign await fails loudly, and a scoped sleep cancelled during timer dequeue retains the base sleep-specific abort reason.",
-      "dependsOn": [
-        "P2"
-      ],
-      "consumes": [
-        "PINNED"
-      ],
-      "ownedPaths": [
-        "LeanIn/Runtime/Io.lean",
-        "LeanIn/Runtime/Multi.lean",
-        "LeanIn/Runtime/Net.lean",
-        "LeanIn/Runtime/VM.lean",
-        "LeanIn/Runtime/Scope.lean",
-        "LeanIn/Pinned.lean",
-        "LeanIn/Http/Server.lean",
-        "LeanIn/Http/StdHandler.lean",
-        "LeanIn/Http/Compat.lean",
-        "LeanIn/Test/Control.lean",
-        "LeanIn/Exe/Server.lean",
-        "LeanIn/Exe/StreamEcho.lean",
-        "LeanIn/Exe/StdEcho.lean",
-        "LeanIn/Exe/StdBench.lean",
-        "LeanIn/Exe/DrainDeadline.lean",
-        "LeanIn/Exe/CompatProbe.lean",
-        "tests/pinned-api-contract.md",
-        "tests/pinned-api-contract.sh",
-        "tests/executor-contract.md",
-        "tests/handler-thread-contract.md",
-        "tests/handler-thread-contract.sh",
-        "tests/per-loop-listener-contract.md",
-        "tests/per-loop-listener-contract.sh",
-        "tests/per-carrier-loop-contract.md",
-        "tests/per-carrier-loop-contract.sh",
-        "tests/raw-vm-multi-carrier-contract.md",
-        "tests/raw-vm-multi-carrier-contract.sh",
-        "docs/decisions.md"
-      ],
-      "overlap": "serialize",
-      "order": 3,
-      "overlapNote": "Runtime loop and server surfaces shared with P2 and P4",
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/pinned-api",
-      "evidence": [
-        "a compile-time pinned/shared boundary witness",
-        "tests/pinned-api-contract.sh: a foreign await is refused and a pinned handler await stays on the carrier",
-        "the handler, per-carrier and transport scenarios",
-        "red-before-green for the refusal",
-        "tests/pinned-api-contract.sh SCR1: a scoped sleep retains the base sleep-specific abort reason when scope cancellation races timer dequeue, with same-run affirmative controls and observed pre-fix red"
-      ],
-      "commit": "runtime: add the pinned-by-default and shared task surfaces"
-    },
-    {
-      "id": "P4",
-      "title": "One-shot cells behind a real atomic",
-      "outcome": "The connection's delivery route and the carrier's owner record are written once before the body's first step and read without a mutex, with a real atomic primitive carrying the publication; a timer-delivered completion sees the route.",
+      "id": "N1",
+      "title": "Lifetime-safe native contexts and ticketed raw registrations",
+      "outcome": "Nonzero UInt64 context handles are opaque, monotone IDs and are never reused; every handle-taking export resolves and holds a live reference before touching context memory, so a stale ID cannot wake or mutate a later context. Off-owner free returns 0 before sealing and leaves owner retry possible; owner teardown excludes new users and waits for active uses to retire before releasing storage. Context 0 remains restartable, with an epoch fence preventing old work from reaching a restarted loop. Raw keys are injective; a unique ticket follows each registration through submission, pending reads/writes, queued results, timeout, cancellation and rollback. Only the matching ticket may claim or withdraw a registration; stale A cannot claim, erase, or consume B's replacement, and a successful read claim captures its payload in the same owner-side operation.",
       "dependsOn": [
         "P2"
       ],
@@ -596,11 +636,92 @@ P3 and P4 consume `PINNED`; the lane's shape is settled when P2 lands.
       ],
       "ownedPaths": [
         "c/netuv.c",
-        "LeanIn/Runtime/Io.lean"
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/stale-wake-free-contract.md",
+        "tests/stale-wake-free-contract.sh",
+        "tests/stale-wake-free-driver.c",
+        "tests/native-registration-contract.md",
+        "tests/native-registration-contract.sh",
+        "tests/native-registration-driver.c"
+      ],
+      "overlap": "serialize",
+      "order": 3,
+      "overlapNote": "Lean raw-registration state is shared with P2 and P3; c/netuv.c and the registry are shared with P4",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/native-safety",
+      "evidence": [
+        "tests/stale-wake-free-contract.sh SW1: stale A after completed free cannot wake same-slot successor B; same-run fresh-token control",
+        "tests/native-registration-contract.sh NR1: stale completion A cannot claim or consume same-key replacement B; B receives its own payload once",
+        "NETUV_RAW_CHECK=1 nix develop -c lake exe controls --raw-registry",
+        "nix develop -c lake build LeanIn.Exe.Controls"
+      ],
+      "commit": "runtime: make native contexts and raw registrations lifetime-safe"
+    },
+    {
+      "id": "P3",
+      "title": "Carrier-pinned runtime primitives",
+      "outcome": "After N1, LeanIn exposes the opaque carrier-pinned runtime/task and Scope-cancellation primitives for a future sc-http-lean server, while every existing LeanIn HTTP API, route, caller, help surface, and behavior remains unchanged; P3 advertises no new pinned HTTP route.",
+      "dependsOn": [
+        "P2",
+        "N1"
+      ],
+      "consumes": [
+        "PINNED",
+        "NATIVE1"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Multi.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/VM.lean",
+        "LeanIn/Runtime/Scope.lean",
+        "LeanIn/Pinned.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/pinned-api-contract.md",
+        "tests/pinned-api-contract.sh"
       ],
       "overlap": "serialize",
       "order": 4,
-      "overlapNote": "Runtime loop state shared with P1-P3",
+      "overlapNote": "Runtime owner/connection and Scope state are shared with N1/P4; N1 precedes P3 and P4 follows P3. HTTP API and caller migration are deferred.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/pinned-api",
+      "evidence": [
+        "public-consumer compile-time witness for PinnedConn, Pinned, Shared, PinnedTask, LeafResult, and awaitLeaf",
+        "runtime owner/completion/cancellation controls at the public runtime boundary",
+        "Scope timer-dequeue cancellation preserves the exact base sleep-specific abort reason, with same-run affirmative controls and a new own-Then red on the current base",
+        "tests/pinned-api-contract.md/.sh: runtime-only C1-C4 outcomes; no HTTP or BodyReader PA9 selectors",
+        "N1 accepted NATIVE1 interface and its native safety controls as a prerequisite",
+        "nix develop -c lake build LeanIn.Exe.Controls",
+        "nix develop -c bash tests/compat-handler.sh as an unchanged compatibility regression",
+        "nix develop -c bash tests/http-stream.sh as an unchanged streaming regression"
+      ],
+      "commit": "runtime: add carrier-pinned runtime primitives"
+    },
+    {
+      "id": "P4",
+      "title": "One-shot cells behind a real atomic",
+      "outcome": "The connection's delivery route and the carrier's owner record are written once before the body's first step and read without a mutex, with a real atomic primitive carrying the publication; a timer-delivered completion sees the route.",
+      "dependsOn": [
+        "P2",
+        "N1",
+        "P3"
+      ],
+      "consumes": [
+        "PINNED",
+        "NATIVE1"
+      ],
+      "ownedPaths": [
+        "c/netuv.c",
+        "LeanIn/Runtime/Io.lean"
+      ],
+      "overlap": "serialize",
+      "order": 5,
+      "overlapNote": "C shim and runtime state shared with N1 and P3; serialized after them",
       "profile": "Assurance",
       "workflow": "build-first",
       "delivery": "branch",
