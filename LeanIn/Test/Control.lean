@@ -1767,8 +1767,8 @@ def executorPinnedTake : IO UInt32 := do
   -- bounds such a call to no accepted connections rather than a wait for clients.
   let groupAddr := Runtime.loopback 0
   let hooks ← Runtime.Hooks.new
-  let groupBody : Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit := fun _ =>
-    LeanIn.Task.EAsync.fail (IO.userError "carrier range control: a refused group call reached its body")
+  let groupBody : Runtime.PinnedConn → Runtime.Pinned Unit := fun _ =>
+    Runtime.Pinned.fail (IO.userError "carrier range control: a refused group call reached its body")
   let expectedGroup := s!"Runtime.serveGroupCarriers: 3 carriers exceed the executor's {ce.workerCount} workers"
   let before ← ce.observe
   let mut groupStarted : Option (Runtime.Carriers 256) := none
@@ -5759,7 +5759,7 @@ def controlVMAbort : IO Unit := do
           (fiveHundreds.set (n + 1) : IO Unit)) : LeanIn.Runtime.VM Unit)
       else pure ()
   -- The writer whose `write` is the writer's own wrapper around a scripted completion: no socket, one sentinel.
-  let failingWriter : LeanIn.Http.Server.ResponseWriter :=
+  let failingWriter : LeanIn.Http.Server.ResponseWriter LeanIn.Runtime.VM :=
     { sendContinue := pure ()
       interim := fun _ => pure ()
       start := detectStart
@@ -5767,7 +5767,7 @@ def controlVMAbort : IO Unit := do
       finish := pure ()
       status := pure (true, true, false)
       code := pure (some 500) }
-  let okWriter : LeanIn.Http.Server.ResponseWriter :=
+  let okWriter : LeanIn.Http.Server.ResponseWriter LeanIn.Runtime.VM :=
     { sendContinue := pure ()
       interim := fun _ => pure ()
       start := detectStart
@@ -5775,16 +5775,16 @@ def controlVMAbort : IO Unit := do
       finish := pure ()
       status := pure (true, true, false)
       code := pure (some 500) }
-  let emptyReader : LeanIn.Http.Server.BodyReader :=
+  let emptyReader : LeanIn.Http.Server.BodyReader LeanIn.Runtime.VM :=
     { recv := fun _ => pure none, drained := pure true, leftover := pure .empty }
-  let catchErrorsStream (h : LeanIn.Http.Server.StreamHandler) :
-      LeanIn.Http.Server.StreamHandler := fun _ _ w => do
+  let catchErrorsStream (h : LeanIn.Http.Server.VmStreamHandler) :
+      LeanIn.Http.Server.VmStreamHandler := fun _ _ w => do
     match ← LeanIn.Runtime.VM.attempt (h head emptyReader w) with
     | .ok _ => pure ()
     | .error e =>
       LeanIn.Http.Server.Stream.respond w
         { status := 500, reason := "Internal Server Error" } (toString e).toUTF8
-  let tripWireRoute : LeanIn.Http.Server.StreamHandler := fun _ _ w => do
+  let tripWireRoute : LeanIn.Http.Server.VmStreamHandler := fun _ _ w => do
     w.write "body".toUTF8
     throw (IO.userError "vm abort control tripwire: a step after the failed write ran")
   let aborted := outcomeText (← settleOutcome
@@ -5797,7 +5797,7 @@ def controlVMAbort : IO Unit := do
   -- affirmative clause: with a normal writer the fallback is the 500 the detector sees. The load-bearing clause:
   -- with a writer whose head send fails the transport's way, that failure is an abort at the scope (what lets the
   -- driver close and report it), not a raise that escapes to the runner.
-  let fallbackWriter (failStart : Bool) : LeanIn.Http.Server.ResponseWriter :=
+  let fallbackWriter (failStart : Bool) : LeanIn.Http.Server.ResponseWriter LeanIn.Runtime.VM :=
     { sendContinue := pure ()
       interim := fun _ => pure ()
       start := fun rh =>
@@ -5824,7 +5824,7 @@ def controlVMAbort : IO Unit := do
     throw (IO.userError s!"vm abort control: a failed fallback head send: expected {abortedWant}, got {fallbackAbort}")
   -- The detector's affirmative control: an ordinary, `Http:`-prefixed route error does reach that 500.
   fiveHundreds.set 0
-  let ordinaryRoute : LeanIn.Http.Server.StreamHandler :=
+  let ordinaryRoute : LeanIn.Http.Server.VmStreamHandler :=
     fun _ _ _ => throw (IO.userError "Http: vm abort control ordinary sentinel")
   let ordinary := outcomeText (← settleOutcome
     (catchErrorsStream ordinaryRoute head emptyReader okWriter))
