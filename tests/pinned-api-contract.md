@@ -19,6 +19,18 @@ does not hold; `2` a setup error before the assertion (a module did not build, a
 a positive control did not resolve, a fixture did not produce its complete record, or a control was not
 staged). A build, fixture or setup failure is never the red.
 
+**Scope of this file.** `PA2`–`PA7` and `SCR1` are LeanIn's: they pin the pinned runtime primitives, the
+pinned serving lane and Scope cancellation, and they hold on this tree. The rest are delegated, and are
+kept here as the written shape of the boundary they will be checked against:
+
+- `PA1` and `PA10` need `Pinned.cancelShared`, which does not exist yet. Cross-carrier cancellation is
+  tracked in scidonia/leanin#68; PA10's decision record names the exact crossing signature.
+- `PA8`, `PA9` and `PA9-state` are HTTP-shaped — a pinned handler's route and the `BodyReader` capability
+  across `HttpM`. LeanIn's routes run in `Runtime.VM` over the restored buffered path, so
+  these belong to the HTTP server work in `sc-http-lean`; LeanIn advertises no pinned HTTP route.
+
+A scenario outside that first group is not a LeanIn promise, and its failure is not a P3 red.
+
 ## PA1 — the public pinned surface is usable and the runner is private
 
 **Actor.** A downstream Lean module that serves a connection with a pinned handler.
