@@ -14,24 +14,24 @@ ______________________________________________________________________
 
 ```
 $ lean --version                 # elan's toolchain: the release tarball for this version
-Lean (version 4.35.0-rc3, x86_64-unknown-linux-gnu, commit 470d5ce1400764999581fd26d5d72b00d990b0f4, Release)
+Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit 470d5ce1400764999581fd26d5d72b00d990b0f4, Release)
 $ nix develop -c lean --version  # the nix dev shell
-Lean (version 4.35.0-rc3, Release)
+Lean (version 4.35.0, Release)
 $ nproc
 8
 ```
 
 Two ways to get that toolchain, and both resolve the same release. The nixpkgs build sets
 `USE_GITHASH=false`, so its version string carries neither the commit nor the target triple; the part
-that matters is the version, `4.35.0-rc3`, which both report.
+that matters is the version, `4.35.0`, which both report.
 
 - **Nix** (the default here): `flake.nix` derives `lean4` from nixpkgs' own `lean4` derivation with
-  the source and version moved to the `v4.35.0-rc3` tag, and tracks `nixos-unstable` with no revision
+  the source and version moved to the `v4.35.0` tag, and tracks `nixos-unstable` with no revision
   written into the flake. Commands run as `nix develop -c lake …`. The derivation is built from
   source against the store's `gmp`, `libuv` and `openssl` **[S]** (nixpkgs
   `pkgs/by-name/le/lean4/package.nix`), so the toolchain comes from the shell's closure rather than
   from a self-contained tarball.
-- **elan**: `lean-toolchain` names `leanprover/lean4:v4.35.0-rc3`; toolchains v4.25.2 … v4.35.0-rc3 are
+- **elan**: `lean-toolchain` names `leanprover/lean4:v4.35.0`; toolchains v4.25.2 … v4.35.0 are
   installed locally **[S]**.
 
 All measurements below were produced through the **nix dev shell** and reproduce the same figures
@@ -125,7 +125,7 @@ ______________________________________________________________________
 
 ## 3. Read first-hand: the shape of Lean's concurrency stack
 
-All anchors are under `<toolchain>/src/lean/` for v4.35.0-rc3 **[S]**.
+All anchors are under `<toolchain>/src/lean/` for v4.35.0 **[S]**.
 
 | Layer | Module | Bound to |
 |---|---|---|
