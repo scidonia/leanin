@@ -709,6 +709,33 @@ interface is settled when its owner lands.
           "to": "A typed client can be opened pinned to the carrier that opens it: connectPinned returns a handle that records its owning carrier, and recv, send, sendAll and close are Pinned operations over owner-only client state, suffix and slot, so the same-carrier path takes no client-level cross-thread lock. An operation from another carrier is refused rather than migrated; foreign cancellation, close and timeout cross explicitly through Shared; moving a handle is an explicit conversion. A driver entry names the worker it runs for, so a program can service any carrier, not only worker 0. The connection records its owning loop, so an operation resolves it directly instead of scanning the carrier registry. The shared typed client keeps its current API and behaviour."
         }
       ]
+    },
+    {
+      "revision": 14,
+      "source": "#user",
+      "reason": "User chose B for cleanup-failure reporting: the cancelled handle exposes an awaitable cleanup handle, so a cleanup failure is observable without a global sink and without replacing the cancellation. One new CF scenario pins it.",
+      "changes": [
+        {
+          "item": "C1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "tests/cancel-finalizer-contract.sh CF1-CF5: a cancelled body's finalizer runs exactly once as its own cleanup task; the handle settles after cleanup; a late cancellation preserves a completed value; a cleanup failure does not replace the cancellation; a cleanup that parks completes through the owner route",
+            "tests/pinned-api-contract.sh PA7: finalizer counts moved to the delivered-cancellation semantics, with the same-run positive control kept",
+            "tests/executor-contract.sh SC16 and the race contract: a loser is cancelled immediately and settles after its cleanup, and the docs state that sentence",
+            "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work settles once, closes, and runs its cleanup",
+            "a drain scenario: Registry.drain waits for cleanup through the handle cell without blocking the carrier"
+          ],
+          "to": [
+            "tests/cancel-finalizer-contract.sh CF1-CF5: a cancelled body's finalizer runs exactly once as its own cleanup task; the handle settles after cleanup; a late cancellation preserves a completed value; a cleanup that parks completes through the owner route; the cancelled handle settles with the cancellation error even when cleanup fails",
+            "tests/cancel-finalizer-contract.sh CF6: a failing cleanup is observable on the cleanup handle, while the cancelled handle reports the cancellation error unchanged, and a race loser's cleanup handle is dropped with that documented",
+            "tests/pinned-api-contract.sh PA7: finalizer counts moved to the delivered-cancellation semantics, with the same-run positive control kept",
+            "tests/executor-contract.sh SC16 and the race contract: a loser is cancelled immediately and settles after its cleanup, and the docs state that sentence",
+            "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work settles once, closes, and runs its cleanup",
+            "a drain scenario: Registry.drain waits for cleanup through the handle cell without blocking the carrier"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-remaining",
@@ -978,7 +1005,8 @@ interface is settled when its owner lands.
       "delivery": "branch",
       "branch": "wi/cancel-finalizers",
       "evidence": [
-        "tests/cancel-finalizer-contract.sh CF1-CF5: a cancelled body's finalizer runs exactly once as its own cleanup task; the handle settles after cleanup; a late cancellation preserves a completed value; a cleanup failure does not replace the cancellation; a cleanup that parks completes through the owner route",
+        "tests/cancel-finalizer-contract.sh CF1-CF5: a cancelled body's finalizer runs exactly once as its own cleanup task; the handle settles after cleanup; a late cancellation preserves a completed value; a cleanup that parks completes through the owner route; the cancelled handle settles with the cancellation error even when cleanup fails",
+        "tests/cancel-finalizer-contract.sh CF6: a failing cleanup is observable on the cleanup handle, while the cancelled handle reports the cancellation error unchanged, and a race loser's cleanup handle is dropped with that documented",
         "tests/pinned-api-contract.sh PA7: finalizer counts moved to the delivered-cancellation semantics, with the same-run positive control kept",
         "tests/executor-contract.sh SC16 and the race contract: a loser is cancelled immediately and settles after its cleanup, and the docs state that sentence",
         "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work settles once, closes, and runs its cleanup",
