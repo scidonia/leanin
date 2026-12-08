@@ -41,13 +41,21 @@ proceeds, and no pull request is opened unless the user asks for one.
   nothing. PA1 and PA10, deferred from P3, are its evidence.
 - **C3 — the carrier's owner records behind a real atomic.** The publication carries the context reference count
   rather than a bare pointer, so a reader cannot see a half-published owner or free the context under itself.
+- **X1 — the WebSocket client leaves.** The client, its two executables, its scripted-transport harness, its
+  contract and its documentation move to sc-http-lean, which already provides a WebSocket layer. LeanIn keeps the
+  TCP transport underneath it and stops exporting a WebSocket module.
 
 ## Shared paths
 
 The overlapping executor and loop paths are one serialize component, landed in order
-P1 → P2 → N1 → P3 → P4 → C1 → C2 → P5 → C3. `LeanIn/Runtime/Io.lean` is shared across the component; `c/netuv.c`
-is shared by N1, P4 and C3. Cancellation is ordered before the primitives that consume it: the semantics C1 fixes
-are what C2 delivers across carriers and what P5 crosses for a foreign cancel or close.
+P1 → P2 → N1 → P3 → P4 → C3 → C1 → C2 → P5. `LeanIn/Runtime/Io.lean` is shared across the component; `c/netuv.c`
+is shared by N1, P4 and C3. C3 moved ahead of the cancellation chain because it consumes only P4 and was waiting
+behind a decision that had not been made. X1 owns no path in that component; it runs alongside and lands on its own
+evidence, but `transport-acceptance.sh` is cited by C1, C3 and P5, so those items are re-gated on the merged script.
+
+One advisory finding is recorded rather than repaired: `LeanIn/Exe/WsClient.lean` imports `LeanIn/Net/Tcp.lean`,
+which P5 owns, but X1 deletes that importer, so an edge into P5 would serialise X1 behind the whole cancellation
+chain for a dependency that disappears with the file. If X1 ever has to *modify* `Tcp.lean`, it takes the edge.
 
 P5 also needs the run-spanning loop entry points (`Runtime.withCarrierLoop` / `Runtime.runOn`, issue #69): a
 pinned client is only meaningful when the loop that owns it outlives a single operation.
@@ -565,6 +573,141 @@ interface is settled when its owner lands.
           "to": "After N1, LeanIn exposes the opaque carrier-pinned runtime/task and Scope-cancellation primitives for a future sc-http-lean server, while every existing LeanIn HTTP API, route, caller, help surface, and behavior remains unchanged; P3 advertises no new pinned HTTP route."
         }
       ]
+    },
+    {
+      "revision": 11,
+      "source": "#user",
+      "reason": "User chose the delivered-cancellation model: cleanup runs as its own owner-route task and the handle settles after it. Scope grows by Leaf.lean (the shared Runtime.cancel/race route), the two docs that state the old guarantee, and PA7.",
+      "changes": [
+        {
+          "item": "C1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "C1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "tests/cancel-finalizer-contract.sh CF1-CF4: a cancelled body's finalizer runs exactly once; a task cancelled after completion keeps its value; a failing finalizer does not mask the cancellation; the Pinned.finally hook is observed on the cancellation path",
+            "tests/pinned-api-contract.sh PA7: the finalizer counts move to the new semantics with the same-run positive control",
+            "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work still settles once, closes, and now runs its cleanup"
+          ],
+          "to": [
+            "tests/cancel-finalizer-contract.sh CF1-CF5: a cancelled body's finalizer runs exactly once as its own cleanup task; the handle settles after cleanup; a late cancellation preserves a completed value; a cleanup failure does not replace the cancellation; a cleanup that parks completes through the owner route",
+            "tests/pinned-api-contract.sh PA7: finalizer counts moved to the delivered-cancellation semantics, with the same-run positive control kept",
+            "tests/executor-contract.sh SC16 and the race contract: a loser is cancelled immediately and settles after its cleanup, and the docs state that sentence",
+            "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work settles once, closes, and runs its cleanup",
+            "a drain scenario: Registry.drain waits for cleanup through the handle cell without blocking the carrier"
+          ]
+        },
+        {
+          "item": "C1",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "Cancelling a task delivers the cancellation into the task body, so the body unwinds and runs its finalizer exactly once, while the task still settles exactly once with the typed cancellation error. A task cancelled after it completed keeps its value; a finalizer that fails does not replace or mask the cancellation. The abort-style behaviour is replaced, not offered alongside.",
+          "to": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation."
+        }
+      ]
+    },
+    {
+      "revision": 12,
+      "source": "#user",
+      "reason": "User authorised correcting C3 to the native owner record only: the timer-route clause belonged to P4 and PL1/PL2 are its regression, and the new C3 contract files are added to the item's evidence.",
+      "changes": [
+        {
+          "item": "C3",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "c/netuv.c",
+            "LeanIn/Runtime/Io.lean"
+          ],
+          "to": [
+            "c/netuv.c",
+            "LeanIn/Runtime/Io.lean",
+            "tests/native-owner-publication-contract.md",
+            "tests/native-owner-publication-contract.sh"
+          ]
+        },
+        {
+          "item": "C3",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the raw-registry check with NETUV_RAW_CHECK=1",
+            "tests/pinned-lane-contract.sh PL1-PL2 and tests/per-loop-listener-contract.sh PL1-PL3 and C4",
+            "tests/transport-acceptance.sh"
+          ],
+          "to": [
+            "tests/native-owner-publication-contract.sh NO1-NO3: the publication property at its observable boundary, or the documented source-review record where no public boundary reaches it",
+            "the raw-registry check with NETUV_RAW_CHECK=1",
+            "tests/pinned-lane-contract.sh PL1-PL2: P4's route regression, not a C3 outcome",
+            "tests/per-loop-listener-contract.sh PL1-PL3 and C4",
+            "tests/transport-acceptance.sh"
+          ]
+        },
+        {
+          "item": "C3",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "A carrier's owner record is published once before the body's first step and read without a mutex, through a publication that carries the context reference count rather than a bare pointer, so a reader cannot observe a half-published owner and cannot free the context under itself; a timer-delivered completion still sees the route.",
+          "to": "A carrier's native per-carrier owner record is published once before the body's first step and read without a mutex, through a publication that carries the context reference count, so a reader cannot observe a half-published owner and cannot free the context under itself."
+        }
+      ]
+    },
+    {
+      "revision": 13,
+      "source": "#user",
+      "reason": "User chose the handle-records-its-carrier model: same-carrier stays lock-free, a foreign operation is refused rather than migrated, crossing is explicit, and the driver entry names the worker it services.",
+      "changes": [
+        {
+          "item": "P5",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "tests/pinned-client-contract.sh PC1-PC4: a client opened pinned to the opening carrier performs recv, send, sendAll and close on that carrier, with the carrier identity observed at each operation",
+            "tests/pinned-client-contract.sh PC5: a foreign cancel and a foreign close cross through Shared and are each observed exactly once",
+            "tests/tcp-client-contract.sh TC1-TC9: the shared client's behaviour is unchanged",
+            "tests/transport-acceptance.sh"
+          ],
+          "to": [
+            "tests/pinned-client-contract.sh PC1-PC4: a client opened pinned to the opening carrier performs recv, send, sendAll and close on that carrier, with the carrier identity observed at each operation",
+            "tests/pinned-client-contract.sh PC5: a foreign cancel and a foreign close cross through Shared and are each observed exactly once",
+            "tests/pinned-client-contract.sh PC6: a foreign data operation is refused rather than migrated",
+            "tests/pinned-client-contract.sh PC7: a driver entry services a client owned by a non-zero worker",
+            "tests/tcp-client-contract.sh TC1-TC9: the shared client's behaviour is unchanged",
+            "tests/transport-acceptance.sh"
+          ]
+        },
+        {
+          "item": "P5",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "A typed client can be opened pinned to the carrier that opens it: connectPinned returns a handle owned by that carrier, recv, send, sendAll and close are Pinned operations over owner-only client state, suffix and slot, the hot path takes no client-level cross-thread lock, foreign cancellation, close and timeout cross explicitly through Shared, and the connection records its owning loop so an operation resolves the loop directly instead of scanning the process-global carrier registry. The shared typed client keeps its current API and behaviour.",
+          "to": "A typed client can be opened pinned to the carrier that opens it: connectPinned returns a handle that records its owning carrier, and recv, send, sendAll and close are Pinned operations over owner-only client state, suffix and slot, so the same-carrier path takes no client-level cross-thread lock. An operation from another carrier is refused rather than migrated; foreign cancellation, close and timeout cross explicitly through Shared; moving a handle is an explicit conversion. A driver entry names the worker it runs for, so a program can service any carrier, not only worker 0. The connection records its owning loop, so an operation resolves it directly instead of scanning the carrier registry. The shared typed client keeps its current API and behaviour."
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-remaining",
@@ -771,7 +914,7 @@ interface is settled when its owner lands.
     {
       "id": "P5",
       "title": "Pinned typed client",
-      "outcome": "A typed client can be opened pinned to the carrier that opens it: connectPinned returns a handle owned by that carrier, recv, send, sendAll and close are Pinned operations over owner-only client state, suffix and slot, the hot path takes no client-level cross-thread lock, foreign cancellation, close and timeout cross explicitly through Shared, and the connection records its owning loop so an operation resolves the loop directly instead of scanning the process-global carrier registry. The shared typed client keeps its current API and behaviour.",
+      "outcome": "A typed client can be opened pinned to the carrier that opens it: connectPinned returns a handle that records its owning carrier, and recv, send, sendAll and close are Pinned operations over owner-only client state, suffix and slot, so the same-carrier path takes no client-level cross-thread lock. An operation from another carrier is refused rather than migrated; foreign cancellation, close and timeout cross explicitly through Shared; moving a handle is an explicit conversion. A driver entry names the worker it runs for, so a program can service any carrier, not only worker 0. The connection records its owning loop, so an operation resolves it directly instead of scanning the carrier registry. The shared typed client keeps its current API and behaviour.",
       "dependsOn": [
         "P2",
         "N1",
@@ -791,7 +934,7 @@ interface is settled when its owner lands.
         "tests/pinned-client-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 9,
+      "order": 10,
       "overlapNote": "Consumes the pinned lane, P4's one-shot route cell and the loop recorded on the connection; serialized after them and after the run-spanning loop entry points (issue #69). The shared client path stays unchanged, so the two never share a value.",
       "profile": "Assurance",
       "workflow": "build-first",
@@ -800,6 +943,8 @@ interface is settled when its owner lands.
       "evidence": [
         "tests/pinned-client-contract.sh PC1-PC4: a client opened pinned to the opening carrier performs recv, send, sendAll and close on that carrier, with the carrier identity observed at each operation",
         "tests/pinned-client-contract.sh PC5: a foreign cancel and a foreign close cross through Shared and are each observed exactly once",
+        "tests/pinned-client-contract.sh PC6: a foreign data operation is refused rather than migrated",
+        "tests/pinned-client-contract.sh PC7: a driver entry services a client owned by a non-zero worker",
         "tests/tcp-client-contract.sh TC1-TC9: the shared client's behaviour is unchanged",
         "tests/transport-acceptance.sh"
       ],
@@ -808,7 +953,7 @@ interface is settled when its owner lands.
     {
       "id": "C1",
       "title": "Cancellation runs the cancelled task's finalizers",
-      "outcome": "Cancelling a task delivers the cancellation into the task body, so the body unwinds and runs its finalizer exactly once, while the task still settles exactly once with the typed cancellation error. A task cancelled after it completed keeps its value; a finalizer that fails does not replace or mask the cancellation. The abort-style behaviour is replaced, not offered alongside.",
+      "outcome": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation.",
       "dependsOn": [
         "P3"
       ],
@@ -816,20 +961,27 @@ interface is settled when its owner lands.
         "LeanIn/Task/Basic.lean",
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Leaf.lean",
+        "docs/interface.md",
+        "docs/decisions.md",
         "tests/cancel-finalizer-contract.md",
-        "tests/cancel-finalizer-contract.sh"
+        "tests/cancel-finalizer-contract.sh",
+        "tests/pinned-api-contract.md",
+        "tests/pinned-api-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 7,
+      "order": 8,
       "overlapNote": "Settlement and delivery live in Task/Basic and Runtime/Io, shared with C2, P5 and C3; serialized before them because they read the same settlement path",
       "profile": "Assurance",
       "workflow": "build-first",
       "delivery": "branch",
       "branch": "wi/cancel-finalizers",
       "evidence": [
-        "tests/cancel-finalizer-contract.sh CF1-CF4: a cancelled body's finalizer runs exactly once; a task cancelled after completion keeps its value; a failing finalizer does not mask the cancellation; the Pinned.finally hook is observed on the cancellation path",
-        "tests/pinned-api-contract.sh PA7: the finalizer counts move to the new semantics with the same-run positive control",
-        "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work still settles once, closes, and now runs its cleanup"
+        "tests/cancel-finalizer-contract.sh CF1-CF5: a cancelled body's finalizer runs exactly once as its own cleanup task; the handle settles after cleanup; a late cancellation preserves a completed value; a cleanup failure does not replace the cancellation; a cleanup that parks completes through the owner route",
+        "tests/pinned-api-contract.sh PA7: finalizer counts moved to the delivered-cancellation semantics, with the same-run positive control kept",
+        "tests/executor-contract.sh SC16 and the race contract: a loser is cancelled immediately and settles after its cleanup, and the docs state that sentence",
+        "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work settles once, closes, and runs its cleanup",
+        "a drain scenario: Registry.drain waits for cleanup through the handle cell without blocking the carrier"
       ],
       "commit": "runtime: run finalizers when a task is cancelled"
     },
@@ -851,7 +1003,7 @@ interface is settled when its owner lands.
         "tests/pinned-api-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 8,
+      "order": 9,
       "overlapNote": "Runtime/Net and Runtime/Io are shared with P5 and C3; the cancellation contract it consumes is fixed by C1",
       "profile": "Assurance",
       "workflow": "build-first",
@@ -867,27 +1019,67 @@ interface is settled when its owner lands.
     {
       "id": "C3",
       "title": "Carrier owner records behind a real atomic",
-      "outcome": "A carrier's owner record is published once before the body's first step and read without a mutex, through a publication that carries the context reference count rather than a bare pointer, so a reader cannot observe a half-published owner and cannot free the context under itself; a timer-delivered completion still sees the route.",
+      "outcome": "A carrier's native per-carrier owner record is published once before the body's first step and read without a mutex, through a publication that carries the context reference count, so a reader cannot observe a half-published owner and cannot free the context under itself.",
       "dependsOn": [
         "P4"
       ],
       "ownedPaths": [
         "c/netuv.c",
-        "LeanIn/Runtime/Io.lean"
+        "LeanIn/Runtime/Io.lean",
+        "tests/native-owner-publication-contract.md",
+        "tests/native-owner-publication-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 10,
+      "order": 7,
       "overlapNote": "c/netuv.c and Runtime/Io are shared with C2 and P5; serialized after them",
       "profile": "Assurance",
       "workflow": "build-first",
       "delivery": "branch",
       "branch": "wi/owner-atomic",
       "evidence": [
+        "tests/native-owner-publication-contract.sh NO1-NO3: the publication property at its observable boundary, or the documented source-review record where no public boundary reaches it",
         "the raw-registry check with NETUV_RAW_CHECK=1",
-        "tests/pinned-lane-contract.sh PL1-PL2 and tests/per-loop-listener-contract.sh PL1-PL3 and C4",
+        "tests/pinned-lane-contract.sh PL1-PL2: P4's route regression, not a C3 outcome",
+        "tests/per-loop-listener-contract.sh PL1-PL3 and C4",
         "tests/transport-acceptance.sh"
       ],
       "commit": "runtime: publish the carrier owner record once"
+    },
+    {
+      "id": "X1",
+      "title": "Extract the WebSocket client to sc-http-lean",
+      "outcome": "The WebSocket client, its two executables, its scripted-transport harness, its contract and its documentation leave LeanIn. LeanIn.Net no longer exports a WebSocket module, Test.Control no longer depends on the scripted WebSocket transport, and transport-acceptance no longer builds wsClient or wsCheck. A consumer that needs WebSocket uses sc-http-lean's layer, which already provides one; LeanIn keeps the TCP transport it sits on.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Net/WebSocket.lean",
+        "LeanIn/Net/WebSocket",
+        "LeanIn/Exe/WsCheck.lean",
+        "LeanIn/Exe/WsClient.lean",
+        "LeanIn/Test/WebSocketScripted.lean",
+        "LeanIn/Net.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/websocket-client-contract.md",
+        "tests/websocket-client-contract.sh",
+        "tests/transport-acceptance.md",
+        "tests/transport-acceptance.sh",
+        "docs/transport.md",
+        "docs/nats-client-transport-requirements.md",
+        "docs/nats-transport-plan.md"
+      ],
+      "overlap": "advisory",
+      "order": 11,
+      "overlapNote": "No owned path is shared; the overlap is evidence-only - transport-acceptance.sh is cited by C1, C3 and P5, so the conductor re-gates those items on the merged script after X1 lands",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/websocket-extract",
+      "evidence": [
+        "lake build and lake build LeanIn.Http after the removal, with no WebSocket module in the import graph",
+        "LeanIn.Exe.Controls builds and the signal contracts run without the scripted WebSocket transport",
+        "tests/transport-acceptance.sh with wsClient and wsCheck removed, all remaining executables green",
+        "a repository census: no tracked file imports LeanIn.Net.WebSocket, and no executable builds it"
+      ],
+      "commit": "net: move the WebSocket client out of LeanIn"
     }
   ]
 }
