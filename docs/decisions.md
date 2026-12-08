@@ -1503,13 +1503,31 @@ primitive for the one-shot cells and, later, a lock-free MPSC inject for the sha
 worse, which is unresolved. The ~9.4 µs per-message floor at `p=1` is the leaf and scheduler machinery, not these
 locks: the pinned default is a 7–24% win here, not an order of magnitude.
 
+### D29 — Cancellation is abort-style: a cancelled task's finalizer does not run.
+
+**What it decides.** `Pinned.cancel` settles the child's handle with the caller's error and sets its token;
+it does not raise into the child's body, so the body never unwinds and a `Pinned.finally` hook inside it does
+not run. Cleanup on cancellation belongs to the canceller or to the enclosing scope (`Scope.onExit`), not to
+the cancelled computation.
+
+**Why.** Delivering cancellation as an ordinary failure would make `finally` trustworthy, but it changes what
+cancellation does to the scheduler's step loop for every task, and the pinned lane's guarantees rest on a
+cancellation being a terminal settlement rather than a re-entrant step. The narrower semantic ships first and
+is pinned by PA7: the cancelled child's hook count is zero and, in the same run, a normally-completing child's
+hook count is one.
+
+**Open.** Exception-style cancellation — a cancelled body observes a cancellation error and runs its
+finalizers — is a follow-up with its own contract, because it redefines cancellation for every task rather
+than only pinned children.
+
 ______________________________________________________________________
 
 ## Open
 
-No decision is open: D19's residual is closed by D22, D27's by D28, and D28 is this register's last entry. The
+No decision is open: D19's residual is closed by D22, D27's by D28, and D29 is this register's last entry. The
 limits those records leave open — the uncarried cumulative head deadline, the trickling peer, `withTimeout`'s inert wheel
 entry when its computation wins and the skipped step it leaves queued when its deadline wins, the second
 measurement condition as D21 reads it, the harness clock's single-advancer convention as D22 reads it, D23's
-request scope limited to peer I/O on the streaming path, and the `onFailure` sites D24 leaves to the driver — are
+request scope limited to peer I/O on the streaming path, the `onFailure` sites D24 leaves to the driver and
+D29's exception-style cancellation — are
 stated in their own entries rather than here.

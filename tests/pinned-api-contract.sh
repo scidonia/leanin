@@ -397,6 +397,7 @@ private def runCase (scenario : String) : IO UInt32 := do
   let readWorker ← Std.Mutex.new (none : Option Nat)
   let cancelWorker ← Std.Mutex.new (none : Option Nat)
   let pa7Settlements ← Std.Mutex.new (0 : Nat)
+  let pa7NormalSettlements ← Std.Mutex.new (0 : Nat)
   let leafCb ← Std.Mutex.new (none : Option (Runtime.PinnedConn.LeafResult Nat → IO Unit))
   let handlerDoneEv ← Event.new
   let chainStop ← IO.mkRef (false : Bool)
@@ -523,6 +524,12 @@ private def runCase (scenario : String) : IO UInt32 := do
           ownerIO pc (setOptNat childStartWorker (workerOf ctids ctid))
           pure (42 : Nat))
         let va ← Runtime.Pinned.await ca
+        -- Affirmative control for the cancellation clause below: a `finally` child that completes
+        -- normally must run its hook exactly once, in the same run.
+        let cn ← Runtime.Pinned.spawn (Runtime.Pinned.finally
+          (Runtime.Pinned.ret ())
+          (ownerIO pc (pa7NormalSettlements.atomically do modify (fun n => n + 1))))
+        let _ ← Runtime.Pinned.await cn
         let cb ← Runtime.Pinned.spawn (Runtime.Pinned.finally
           (Runtime.Pinned.sleep fakeClock 1000)
           (ownerIO pc (pa7Settlements.atomically do modify (fun n => n + 1))))
@@ -544,8 +551,9 @@ private def runCase (scenario : String) : IO UInt32 := do
         let startW ← ownerIO pc (readOptNat childStartWorker)
         let cancelW ← ownerIO pc (readOptNat cancelWorker)
         let settlements ← ownerIO pc (pa7Settlements.atomically do pure (← get))
+        let normalSettlements ← ownerIO pc (pa7NormalSettlements.atomically do pure (← get))
         ownerIO pc (do
-          say s!"pa|scenario=PA7|ownerWorker={natText ownerWorker}|readWorker={natText readW}|read={readTag}|childStartWorker={natText startW}|childValue={va}|cancelWorker={natText cancelW}|childOutcome={vbKind}|settlements={settlements}"
+          say s!"pa|scenario=PA7|ownerWorker={natText ownerWorker}|readWorker={natText readW}|read={readTag}|childStartWorker={natText startW}|childValue={va}|cancelWorker={natText cancelW}|childOutcome={vbKind}|settlements={settlements}|normalSettlements={normalSettlements}"
           Event.signal handlerDoneEv)
     | _ =>
         ownerIO pc (say s!"pa|scenario={scenario}|unknown=1")
@@ -826,12 +834,12 @@ check_pa4() {
 
 check_pa5() {
   local out="$1" rec n
-  n="$(grep -c '^pa|scenario=PA5|' "$out" || true)"
+  n="$(grep -c '^pa|scenario=PA5|crossWorker=' "$out" || true)"
   if [ "$n" -ne 1 ]; then
     printf 'PA5 Then failed — observed %s terminal PA5 records, not exactly one\n' "$n" >&2
     return 1
   fi
-  rec="$(grep '^pa|scenario=PA5|' "$out" | head -n 1)"
+  rec="$(grep '^pa|scenario=PA5|crossWorker=' "$out" | head -n 1)"
   if [ -z "$rec" ]; then
     printf 'PA5 Then failed — no leaf record\n' >&2
     return 1
@@ -895,12 +903,12 @@ check_pa6() {
 
 check_pa7() {
   local out="$1" rec n settlements
-  n="$(grep -c '^pa|scenario=PA7|' "$out" || true)"
+  n="$(grep -c '^pa|scenario=PA7|ownerWorker=' "$out" || true)"
   if [ "$n" -ne 1 ]; then
     printf 'PA7 Then failed — observed %s PA7 records, not exactly one\n' "$n" >&2
     return 1
   fi
-  rec="$(grep '^pa|scenario=PA7|' "$out" | head -n 1)"
+  rec="$(grep '^pa|scenario=PA7|ownerWorker=' "$out" | head -n 1)"
   if [ -z "$rec" ]; then
     printf 'PA7 Then failed — no owner record\n' >&2
     return 1
@@ -926,10 +934,18 @@ check_pa7() {
       "$(field "$rec" childOutcome)" >&2
     return 1
   fi
+  # Cancellation is abort-style: the cancelled task's handle is settled, its body never unwinds,
+  # so its `finally` hook does not run. The same run's normally-completing `finally` child is the
+  # affirmative control that the hook does run when the body completes.
   settlements="$(field "$rec" settlements)"
-  if [ "$settlements" != "1" ]; then
-    printf 'PA7 Then failed — observed %s cancellation settlements, not exactly one\n' \
+  if [ "$settlements" != "0" ]; then
+    printf 'PA7 Then failed — a cancelled task ran its finalizer %s time(s); cancellation is abort-style\n' \
       "$settlements" >&2
+    return 1
+  fi
+  if [ "$(field "$rec" normalSettlements)" != "1" ]; then
+    printf 'PA7 Then failed — the normally-completing finalizer ran %s time(s), expected exactly one\n' \
+      "$(field "$rec" normalSettlements)" >&2
     return 1
   fi
   return 0

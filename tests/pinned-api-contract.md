@@ -190,8 +190,11 @@ cancellable and never completes on its own.
 `childStartWorker`, and `cancelWorker` from probes taken at the exact receive-resume, child-start, and
 cancel points, plus the first child's value and the second child's outcome. Every owner-bound identity
 equals the connection owner `0`; the first child delivers its fixed value; the second child's outcome
-is the observed `IO.Error.userError` cancellation constructor; and `settlements` is exactly `1`. A
-duplicate record, a different constructor, or any other settlement count fails.
+is the observed `IO.Error.userError` cancellation constructor; and cancellation is **abort-style**:
+the cancelled child's handle is settled without its body unwinding, so its `finally` hook does not run
+(`settlements` is exactly `0`), while the same run's normally-completing `finally` child runs its hook
+exactly once (`normalSettlements` is exactly `1`) as the affirmative control. A duplicate record, a
+different constructor, a non-zero cancelled count, or a control count other than one fails.
 
 **Expected own-Then failure.** In an isolated cut that removes only adoption-owner equality, bypasses
 same-owner child spawn/await routing, or bypasses owner-delivered cancellation, PA7's own owner/outcome
