@@ -70,20 +70,57 @@ structure Clock where
   swept : Bool
 
 /-- **The production clock**: the live reading, and a `sleep` that parks the waiter and schedules its fire on
-the runtime's own timing wheel (`Io.liveSchedule`). The wheel is driven by the loop thread that also services
-socket completions, so a deadline ends the same park a socket does and no second thread services timers — the
-stdlib's `Std.Async.sleep` keeps a loop thread of its own, and that thread is what a per-request deadline was
-paying two context switches for. The step schedules the fire and returns without calling `k`, so the waiter
-parks on its own cell; the fire, run by the loop thread, is inert if its token is set (a winning read cancels
-the loser) and otherwise enqueues the waiter's continuation on the shared route, where a carrier runs it. -/
+the runtime's own timing wheel (`Io.liveScheduleCancel`). The wheel is driven by the loop thread that also
+services socket completions, so a deadline ends the same park a socket does and no second thread services
+timers — the stdlib's `Std.Async.sleep` keeps a loop thread of its own, and that thread is what a per-request
+deadline was paying two context switches for. The step schedules the fire and returns without calling `k`, so
+the waiter parks on its own cell; the fire, run by the loop thread, is inert if its token is set (a winning
+read cancels the loser) and otherwise enqueues the waiter's continuation on the shared route, where a carrier
+runs it.
+
+**A cancelled sleep retires its timer.** The fire alone cannot do that: a cancelled step's fire is inert, so
+the wheel entry would stay on the loop until its deadline and a harness clock's first arm on that loop would
+be refused for a live timer that can no longer do anything. The step therefore registers its timer's
+retirement as a cancellation observer of its own token, and removes that registration both when the timer
+fires and when the loop retires the timer without firing it (a teardown). An observer that runs before the
+arm returns — a cancellation that outpaced it — reads a no-op from the retirement slot; the arming thread's
+token check after it writes the slot retires the timer itself. Retirement is idempotent, so the overlap
+between those two routes, and the case where the wheel's driver had already taken the timer as due, all end
+with the same single fire-or-retire outcome the timer's own token already decides. -/
 def Clock.live (_hooks : Hooks) : Clock :=
   { now   := IO.monoNanosNow
   , sleep := fun d => ⟨fun k ctx => do
-      let fire : IO Unit := do
-        unless ← Task.Cancel.isSet ctx.cancel do
-          ctx.resumeShared (Task.Item.ofDeferred ctx (k ()))
-      let now0 ← IO.monoNanosNow
-      Io.liveSchedule (now0 + d.toInt.toNat * 1000000) ctx.cancel fire⟩
+      -- The timer's retirement, written once the arm returns. A cancellation observer that reads it earlier
+      -- gets the no-op, and the token check after the write retires the timer on this thread instead.
+      let retireRef ← Std.Mutex.new ((Pure.pure () : IO Unit))
+      let retireNow : IO Unit := do
+        let retire ← retireRef.atomically do get
+        retire
+      match ← watchCancel ctx.cancel retireNow with
+      | none =>
+          -- The cancellation claimed the sleep before its timer existed, so there is nothing to retire: as
+          -- before, nothing resumes the waiter, because the cancelled computation's own handle carries the
+          -- outcome.
+          pure ()
+      | some registration =>
+          let unwatch : IO Unit := unwatchCancel ctx.cancel registration
+          let fire : IO Unit := do
+            unwatch
+            unless ← Task.Cancel.isSet ctx.cancel do
+              ctx.resumeShared (Task.Item.ofDeferred ctx (k ()))
+          let now0 ← IO.monoNanosNow
+          let retire ←
+            try
+              Io.liveScheduleCancel (now0 + d.toInt.toNat * 1000000) ctx.cancel fire unwatch
+            catch e =>
+              -- The arm refused before it queued anything (a loop a harness clock drives), so the observer
+              -- has no timer to retire and must not outlive the failed arm.
+              unwatch
+              throw e
+          retireRef.atomically do set retire
+          -- A cancellation that drained the observer before the slot was written retired nothing, so it is
+          -- applied here, on the thread that armed the timer.
+          if ← Task.Cancel.isSet ctx.cancel then retire⟩
   , schedule := fun d cancel fire => do
       let now0 ← IO.monoNanosNow
       Io.liveSchedule (now0 + d.toInt.toNat * 1000000) cancel fire

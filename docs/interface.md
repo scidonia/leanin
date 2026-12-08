@@ -395,6 +395,24 @@ exercised by SC17-O3, at a stated instant rather than by waiting; the serving lo
 locally, so a harness-driven drain is not offered. *This is D18's design, and it is built:
 `LeanIn/Runtime/Clock.lean`, `LeanIn/Runtime/Time.lean`, and SC17-O3 drives it at the public executable.*
 
+**The fresh-loop route is explicit, and plain `run` keeps the listener-bound driver.** `Runtime.runFresh
+(e : Executor cap) (a : Task.Async α) : IO α` names `run`'s fresh branch explicitly: a listener bound on the
+default context can stay there while the program runs on a loop this call creates and releases. The supported
+route is **one standalone caller on the calling thread, with no other active carrier that could take the
+program's root**; a started carrier taking that root is unsupported, and on that shape the entry carries no
+ownership guarantee, including for a loop the calling thread already had. With a listener pre-bound, the
+listener's own loop is neither taken over nor driven by the entry, and the program has no listener unless it
+binds one on this loop itself. The observable this route pins for the client is the **post-return send
+refusal**: a `Tcp.Client` connected inside the program records the loop the call created, and that client's next
+send after the entry returns is refused. That refusal is the promise — not an unconditional calling-thread loop,
+and not loop identity read from the connections separate exchanges used. Plain `Runtime.run` keeps the
+listener-bound selection: with a listener bound it drives the default context (`blockOnIo`), the server path
+unchanged, and a client created inside such a run is reused across later calls; with no listener bound `run`
+takes the fresh route itself. A program that serves a listener bound before it belongs on `run`; one that needs
+its own loop while a listener stays on the default context names `runFresh`. Overlapping entries on one executor
+are not a supported shape for this route. *It is built in `LeanIn/Runtime/Basic.lean`, and RF1 drives both
+routes through the public API from a compiled caller.*
+
 ______________________________________________________________________
 
 ## 5. Deliberately absent
