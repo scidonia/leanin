@@ -196,6 +196,11 @@ private def failureText (host : String) : _root_.Tls.Error → String
   | .allocation => "cannot allocate the TLS connection's state"
   | .setup => "the TLS session could not be configured"
   | .handshake => "the TLS handshake failed"
+  | .clientCertificate => "the TLS session could not load the configured client certificate"
+  | .clientKey => "the TLS session could not load the configured client private key"
+  | .clientKeyCheck => "the TLS client private key does not match the client certificate"
+  | .clientIdentityRequired =>
+      "the TLS peer required a client certificate the session did not present"
 
 /-- Every ciphertext array the session has queued, in order. The package contract is to call this until it
 reports an empty array after every call that can produce output. -/
