@@ -244,9 +244,15 @@ def bodyTooLarge : IO.Error := .userError "Http: request body exceeds maxBody"
 /-- Whether a handler's failure is the body-limit error. -/
 def isBodyTooLarge (e : IO.Error) : Bool := e.toString == bodyTooLarge.toString
 
-/-- The operations a body reader's private state cell needs in the reader's own effect. Private so the public
-reader has no generic IO lift and no eliminator reaches the cell. -/
-private structure BodyReaderStateImpl (m : Type → Type) where
+/-- The public name of a reader's private state token. The token carries nothing: the operations over a state
+quantify over the state's type, so they live at `Type 1`, while a `BodyReader` is a `Std.Http` request body and
+has to stay at `Type`. The operations are `BodyReaderStateOps`, which `mapState` takes explicitly. -/
+structure BodyReaderState (m : Type → Type) where
+
+/-- The operations a reader's private state cells need in the reader's own effect: a fresh cell, a read and a
+write at whatever state type the caller transforms with. A value of this is what `mapState` is given, because a
+reader cannot carry one without leaving `Type`. -/
+structure BodyReaderStateOps (m : Type → Type) where
   /-- A fresh cell for a transformed reader's running state. -/
   newRef : {σ : Type} → σ → m (IO.Ref σ)
   /-- Read the running state. -/
@@ -254,24 +260,33 @@ private structure BodyReaderStateImpl (m : Type → Type) where
   /-- Write the running state. -/
   setRef : {σ : Type} → IO.Ref σ → σ → m Unit
 
-/-- The public name of a reader's private state operations. The underlying structure is private, so no
-consumer can construct or eliminate one. -/
-def BodyReaderState (m : Type → Type) : Type := BodyReaderStateImpl m
+/-- Lift one `IO` action on the connection into the pinned HTTP effect. Private: the reader's state operations
+and the writer's state cell need `IO.Ref`, and this is the only bridge, built from the public `awaitLeaf`
+escape. -/
+private def httpLiftIO {α : Type} (c : PinnedConn) (act : IO α) : HttpM α :=
+  Pinned.bind
+    (PinnedConn.awaitLeaf c fun resume => do
+      let r ← EIO.catchExceptions (Except.ok <$> act)
+        (fun (e : IO.Error) => (pure (Except.error e) : BaseIO (Except IO.Error α)))
+      resume (match r with
+        | .ok v => .value v
+        | .error e => .error e))
+    fun
+      | .value v => Pinned.ret (.ok v)
+      | .error e => Pinned.fail e
+      | .abort e => Pinned.ret (.error (.aborted e))
 
-/-- A fresh cell in the reader's effect. Private: the public reader carries the capability, not this operation. -/
-private def BodyReaderState.newRef {m : Type → Type} (s : BodyReaderState m) {σ : Type} (v : σ) :
-    m (IO.Ref σ) :=
-  (show BodyReaderStateImpl m from s).newRef v
+/-- The pinned reader's state operations, for a handler that transforms a pinned reader with `mapState`. -/
+def BodyReaderStateOps.httpM (c : PinnedConn) : BodyReaderStateOps HttpM :=
+  { newRef := fun {σ : Type} (v : σ) => httpLiftIO c (IO.mkRef v)
+    getRef := fun {σ : Type} (r : IO.Ref σ) => httpLiftIO c (BaseIO.toIO r.get)
+    setRef := fun {σ : Type} (r : IO.Ref σ) (v : σ) => httpLiftIO c (BaseIO.toIO (r.set v)) }
 
-/-- Read the reader's running state. -/
-private def BodyReaderState.getRef {m : Type → Type} (s : BodyReaderState m) {σ : Type} (r : IO.Ref σ) :
-    m σ :=
-  (show BodyReaderStateImpl m from s).getRef r
-
-/-- Write the reader's running state. -/
-private def BodyReaderState.setRef {m : Type → Type} (s : BodyReaderState m) {σ : Type}
-    (r : IO.Ref σ) (v : σ) : m Unit :=
-  (show BodyReaderStateImpl m from s).setRef r v
+/-- The shared reader's state operations, for a handler that transforms a shared reader with `mapState`. -/
+def BodyReaderStateOps.sharedHttp : BodyReaderStateOps SharedHttp :=
+  { newRef := fun {σ : Type} (v : σ) => sharedRefNew v
+    getRef := fun {σ : Type} (r : IO.Ref σ) => sharedRefGet r
+    setRef := fun {σ : Type} (r : IO.Ref σ) (v : σ) => sharedRefSet r v }
 
 /-- A request body as the handler sees it: `recv n` returns at most `n` bytes, then `none` at the end. The
 reader enforces `Config.h1.maxBody` itself, so `readAll` cannot grow past the configured ceiling. A
@@ -282,8 +297,9 @@ an EOF or an application error the handler could answer.
 The effect is a parameter, so a pinned producer reads through `HttpM` and a shared producer through
 `SharedHttp`; every operation stays in that same `m`. -/
 structure BodyReader (m : Type → Type) [Monad m] where
-  /-- The private state operations a transform needs in this reader's effect. -/
-  state : BodyReaderState m
+  /-- The reader's private state token. It carries nothing: the operations a transform needs live at `Type 1`
+  and `mapState` is given them explicitly. -/
+  state : BodyReaderState m := {}
   recv : Nat → m (Option ByteArray)
   /-- Whether the whole body has been consumed. An unread body closes the connection instead of being parsed as
   the next request. -/
@@ -306,12 +322,14 @@ def readAll {m : Type → Type} [Monad m] (r : BodyReader m) : m ByteArray := re
 
 /-- A stateful chunk transform over a body: the native counterpart of `BodyExt.Transform`, without the stock
 `Async`/`StateT` machinery. Each `recv` applies `f` to the chunk with the running state, and the callback and
-its result share the reader's effect. -/
+its result share the reader's effect. The state cell's operations come from `ops`, the caller's own
+`BodyReaderStateOps` for the reader's effect, because those operations cannot live in the reader itself. -/
 def mapState {m : Type → Type} [Monad m] {σ : Type} (r : BodyReader m)
-    (f : σ → ByteArray → m (σ × ByteArray)) (init : σ) : m (BodyReader m) := do
-  let st ← BodyReaderState.newRef r.state init
-  let readState : m σ := BodyReaderState.getRef r.state st
-  let writeState (s : σ) : m Unit := BodyReaderState.setRef r.state st s
+    (ops : BodyReaderStateOps m) (f : σ → ByteArray → m (σ × ByteArray)) (init : σ) :
+    m (BodyReader m) := do
+  let st ← ops.newRef init
+  let readState : m σ := ops.getRef st
+  let writeState (s : σ) : m Unit := ops.setRef st s
   return {
     r with
     recv := fun n => do
@@ -326,7 +344,13 @@ def mapState {m : Type → Type} [Monad m] {σ : Type} (r : BodyReader m)
 
 /-- A stateless chunk transform. -/
 def map {m : Type → Type} [Monad m] (r : BodyReader m) (f : ByteArray → ByteArray) : m (BodyReader m) :=
-  r.mapState (fun _ chunk => pure ((), f chunk)) ()
+  return {
+    r with
+    recv := fun n => do
+      match ← r.recv n with
+      | none => pure none
+      | some chunk => pure (some (f chunk))
+  }
 
 end BodyReader
 
@@ -462,35 +486,6 @@ private partial def recvSomeWith {m : Type → Type} [Monad m]
     return none
   | none => fail (.userError "Http: body framing lost")
 
-/-- Lift one `IO` action on the connection into the pinned HTTP effect. Private: the reader and writer state
-cells need `IO.Ref`, and this is the only bridge, built from the public `awaitLeaf` escape. -/
-private def httpLiftIO {α : Type} (c : PinnedConn) (act : IO α) : HttpM α :=
-  Pinned.bind
-    (PinnedConn.awaitLeaf c fun resume => do
-      let r ← EIO.catchExceptions (Except.ok <$> act)
-        (fun (e : IO.Error) => (pure (Except.error e) : BaseIO (Except IO.Error α)))
-      resume (match r with
-        | .ok v => .value v
-        | .error e => .error e))
-    fun
-      | .value v => Pinned.ret (.ok v)
-      | .error e => Pinned.fail e
-      | .abort e => Pinned.ret (.error (.aborted e))
-
-/-- The pinned reader's private state operations. -/
-private def httpReaderState (c : PinnedConn) : BodyReaderState HttpM :=
-  (show BodyReaderStateImpl HttpM from
-    { newRef := fun v => httpLiftIO c (IO.mkRef v)
-      getRef := fun r => httpLiftIO c (BaseIO.toIO r.get)
-      setRef := fun r v => httpLiftIO c (BaseIO.toIO (r.set v)) })
-
-/-- The Shared reader's private state operations: two specialized `IO.Ref` helpers, not a general IO lift. -/
-private def sharedReaderState : BodyReaderState SharedHttp :=
-  (show BodyReaderStateImpl SharedHttp from
-    { newRef := fun v => sharedRefNew v
-      getRef := fun r => sharedRefGet r
-      setRef := fun r v => sharedRefSet r v })
-
 /-- One raw read for the pinned decoder, aborting on a stall, a close or a transport error. -/
 private def readChunkHttp (c : PinnedConn) (clock : Clock) (stall : Std.Time.Millisecond.Offset)
     (phase : String) : HttpM ByteArray :=
@@ -507,26 +502,25 @@ private def httpBodyReader (c : PinnedConn) (head : H1.Head) (initial : ByteArra
     (cfg : Config) : HttpM (BodyReader HttpM) := do
   let chunked := H1.chunked? head
   let cl := if chunked then 0 else (H1.contentLength? head.buf head.headers).getD 0
-  let state := httpReaderState c
-  let st ← BodyReaderState.newRef state ({ buf := initial
-                                          remaining := if chunked then none else some cl
-                                          chunk := if chunked then some .sizeLine else none
-                                          done := !chunked && cl == 0
-                                          limit := cfg.h1.maxBody
-                                          tooLarge := !chunked && cl > cfg.h1.maxBody } : BodyState)
+  let ops := BodyReaderStateOps.httpM c
+  let init : BodyState := { buf := initial
+                            remaining := if chunked then none else some cl
+                            chunk := if chunked then some .sizeLine else none
+                            done := !chunked && cl == 0
+                            limit := cfg.h1.maxBody
+                            tooLarge := !chunked && cl > cfg.h1.maxBody }
+  let st ← ops.newRef init
   let peer ← HttpM.ofPinned (PinnedConn.peerAddr c)
   return {
-    state
     peer
-    recv := fun n => recvSomeWith (BodyReaderState.getRef state st)
-      (fun s => BodyReaderState.setRef state st s)
+    recv := fun n => recvSomeWith (ops.getRef st) (fun s => ops.setRef st s)
       (fun phase => readChunkHttp c cfg.clock cfg.stallTimeout phase)
       (fun {β : Type} (e : IO.Error) => (throw e : HttpM β)) n
     drained := (do
-      let s ← BodyReaderState.getRef state st
+      let s ← ops.getRef st
       return s.done)
     leftover := (do
-      let s ← BodyReaderState.getRef state st
+      let s ← ops.getRef st
       return s.leftover)
   }
 
@@ -666,7 +660,6 @@ private def sharedBodyReader (c : Conn) (head : H1.Head) (initial : ByteArray)
                            tooLarge := !chunked && cl > cfg.h1.maxBody } : BodyState)
   let peer ← sharedTransport (easyncOfIO (LeanIn.Runtime.peerAddr c))
   return {
-    state := sharedReaderState
     peer
     recv := fun n => recvSomeWith (sharedRefGet st) (fun s => sharedRefSet st s)
       (fun phase => readChunkShared c cfg.clock cfg.stallTimeout phase)
