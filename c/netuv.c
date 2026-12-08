@@ -275,6 +275,101 @@ typedef struct {
 typedef struct { lean_object *k; uint64_t ticket; uint32_t id; } raw_entry_t;
 typedef struct { lean_object *k; uint64_t ticket; uint32_t id; uint32_t idx; uint32_t op; } raw_extra_t;
 
+/* **A connection's delivery route, published once.** The runtime installs a connection's route before the
+   body's first step and only reads it afterwards, from whichever thread delivers a completion. This cell is
+   that one-shot slot: `np_route_cell_publish` fills it and `np_route_cell_acquire` reads it, with an empty
+   slot as the unset state every caller already handles. One atomic pointer replaces the lock the route took
+   on every delivery.
+
+   The cell is a Lean external object: its data is the pointer below, its value is the Lean `Delivery`
+   descriptor, and its finalizer drops the cell's own reference to that descriptor. The reference outlives
+   the socket on purpose, because a retained `Conn` or work already parked against one can read the route
+   after the connection's native slot is closed and reused. It is dropped exactly once, when the last value
+   naming the cell is gone.
+
+   Order. Publication is a compare-exchange against the empty slot with release semantics; a read is an
+   acquire load. A reader that observes the pointer therefore observes the whole descriptor it names, and the
+   descriptor is fully initialized and immutable before its single publication, so acquire/release is
+   sufficient (N1570 7.17.3, 5.1.2.4 paragraph 11) and no sequential consistency is needed. */
+typedef struct { lean_object *published; } route_cell_t;
+
+static void route_cell_finalize(void *data);
+static void route_cell_foreach(void *data, b_lean_obj_arg fn);
+
+static lean_external_class *g_route_cell_class;
+static uv_once_t g_route_cell_once = UV_ONCE_INIT;
+
+static void init_route_cell_class(void) {
+  g_route_cell_class = lean_register_external_class(route_cell_finalize, route_cell_foreach);
+}
+
+/* Drop the cell's one reference to the descriptor it published, if it published one, then release the cell.
+   The descriptor was marked multi-threaded before publication, so this release may run on any thread. */
+static void route_cell_finalize(void *data) {
+  route_cell_t *cell = (route_cell_t *)data;
+  lean_object *d = __atomic_load_n(&cell->published, __ATOMIC_ACQUIRE);
+  if (d != NULL) lean_dec(d);
+  free(cell);
+}
+
+/* Report the descriptor as a Lean object the cell keeps alive, so a traversal that marks the cell's graph
+   multi-threaded reaches it too. The callback consumes the reference it is handed and the runtime keeps its
+   own reference to the callback, so both are incremented here and the cell's own reference is not moved. */
+static void route_cell_foreach(void *data, b_lean_obj_arg fn) {
+  route_cell_t *cell = (route_cell_t *)data;
+  lean_object *d = __atomic_load_n(&cell->published, __ATOMIC_ACQUIRE);
+  if (d == NULL) return;
+  lean_inc(d);
+  lean_inc(fn);
+  lean_apply_1(fn, d);
+}
+
+/* A cell with nothing published. It is marked multi-threaded at creation because a `Conn` naming it is
+   handed to other carriers, so its count is adjusted on more than one thread. */
+LEAN_EXPORT lean_object *np_route_cell_new(void) {
+  uv_once(&g_route_cell_once, init_route_cell_class);
+  route_cell_t *cell = (route_cell_t *)malloc(sizeof(route_cell_t));
+  if (cell == NULL)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(
+      "Io.Conn: the delivery-route cell could not be allocated")));
+  cell->published = NULL;
+  lean_object *o = lean_alloc_external(g_route_cell_class, cell);
+  lean_mark_mt(o);
+  return lean_io_result_mk_ok(o);
+}
+
+/* Fill an empty cell. The argument is an owned reference, which the cell keeps; a cell that already holds a
+   route refuses the second publication instead of replacing it, releasing the reference it was given. */
+LEAN_EXPORT lean_object *np_route_cell_publish(b_lean_obj_arg cell_arg, lean_object *d) {
+  route_cell_t *cell = (route_cell_t *)lean_get_external_data(cell_arg);
+  /* The descriptor is about to become reachable from other threads, so it and the closures it names are
+     marked shared before the release store; every later increment and decrement is atomic. */
+  lean_mark_mt(d);
+  lean_object *expected = NULL;
+  if (__atomic_compare_exchange_n(&cell->published, &expected, d, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    return lean_io_result_mk_ok(lean_box(0));
+  lean_dec(d);
+  return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(
+    "Io.Conn: the connection's delivery route was published twice")));
+}
+
+/* The published route with the caller's own reference, or `none` while the cell is empty. The caller holds
+   the cell for the duration of the call, so the reference the cell keeps cannot be dropped between the load
+   and the increment. */
+LEAN_EXPORT lean_object *np_route_cell_acquire(b_lean_obj_arg cell_arg) {
+  route_cell_t *cell = (route_cell_t *)lean_get_external_data(cell_arg);
+  lean_object *d = __atomic_load_n(&cell->published, __ATOMIC_ACQUIRE);
+  lean_object *r;
+  if (d == NULL) {
+    r = lean_box(0);
+  } else {
+    lean_inc(d);
+    r = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(r, 0, d);
+  }
+  return lean_io_result_mk_ok(r);
+}
+
 /* **One loop context.** Every mutable part of the shim lives here: the libuv loop and its handles, the
    connection slot table, the submission queue, the event queue, the raw completion registry, the resolve
    slots and request table, the signal watcher, and the timing wheel timer. The default context below is what

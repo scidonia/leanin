@@ -552,6 +552,30 @@ private structure Delivery where
   /-- The foreign verb: the lane, the readiness bit and the broadcast. -/
   foreignPush : Task.Item → BaseIO Unit
 
+/-- **The cell a connection's delivery route is published into.** It holds at most one `Delivery`: empty
+until the writer that installs the route fills it, and that value never changes afterwards. A reader takes its
+own reference to what it finds, and an empty cell is the unset state `Conn.deliverOn`,
+`ConnImpl.joinPush` and `Conn.deliverOnOwner` already handle.
+
+The cell is a private native value holding one atomic pointer, so a delivery reads the route without taking a
+lock. It keeps its own reference to the published descriptor, released once when the last value naming the
+cell is gone: a retained `Conn`, or work already parked against one, can read the route after the
+connection's socket is closed, so the cell cannot be tied to the socket's lifetime. -/
+private opaque RouteCell : Type
+
+/-- A cell with nothing published yet. -/
+@[extern "np_route_cell_new"] private opaque routeCellNew : IO RouteCell
+
+/-- Publish `d` into an empty cell. The cell keeps the reference it is given and drops it only when the cell
+itself is gone. A cell that already holds a route refuses the second publication as an invariant failure
+rather than replacing what is there: a connection installs its route exactly once. -/
+@[extern "np_route_cell_publish"] private opaque routeCellPublish (cell : @& RouteCell) (d : Delivery) :
+  IO Unit
+
+/-- The published route, with the caller's own reference to it, or `none` while the cell is empty. -/
+@[extern "np_route_cell_acquire"] private opaque routeCellAcquire (cell : @& RouteCell) :
+  IO (Option Delivery)
+
 /-- A connection from this file's listener. Private: the public `Conn` below is the only type a caller
 sees. -/
 private structure ConnImpl where
@@ -566,13 +590,13 @@ private structure ConnImpl where
   /-- The native shim context that owns the connection's slot. Every socket submission names it, so an
   operation submitted from a handler on another worker still reaches the loop that accepted the connection. -/
   ctx : UInt64
-  /-- The route an asynchronous completion resumes its suspended body through. `Conn.serveBody` records the
-  shared route from the body's first step on the ordinary exclusive path, so a completion the loop delivers is
-  enqueued for a carrier instead of running the body's continuation on the loop thread. A group listener's
-  connection has the accepting worker's two pinned verbs installed here before its body starts, so an owner-made
-  delivery takes the lane alone and a foreign one wakes the owner; `none` keeps the inline delivery for a
-  connection served outside that wrapper and for every default-context connection. -/
-  route : Std.Mutex (Option Delivery)
+  /-- The route an asynchronous completion resumes its suspended body through, published once. `Conn.serveBody`
+  publishes the shared route from the body's first step on the ordinary exclusive path, so a completion the
+  loop delivers is enqueued for a carrier instead of running the body's continuation on the loop thread. A
+  group listener's connection has the accepting worker's two pinned verbs published here before its body
+  starts, so an owner-made delivery takes the lane alone and a foreign one wakes the owner; an empty cell keeps
+  the inline delivery for a connection served outside that wrapper and for every default-context connection. -/
+  route : RouteCell
   /-- The carrier thread owning the loop that accepted this connection. It is copied from the accepting
   listener, so it is the loop the connection's submissions reach rather than a process-global reading; a
   connection produced by `connect` has none. -/
@@ -646,7 +670,7 @@ private def Conn.toImpl (c : Conn) : ConnImpl := (Conn.spec).toImpl c
 accepted it, and `pinned` whether its raw completions stay on that loop's own thread (a group listener). -/
 private def connOf (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0)
     (acceptedLoop : Option Nat := none) (pinned : Bool := false) : IO Conn := do
-  let route ← Std.Mutex.new (none : Option Delivery)
+  let route ← routeCellNew
   return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, route, acceptedLoop, pinned⟩
 
 /-- **Deliver an asynchronous completion to the connection.** When a route is installed, the continuation is
@@ -664,7 +688,7 @@ An ordinary route is the shared push, which already wakes every carrier loop. `c
 submission and does not use this. -/
 private def Conn.deliverOn (c : Conn) (foreign : Bool) (act : IO Unit) : IO Unit := do
   let ci := c.toImpl
-  match ← ci.route.atomically do pure (← get) with
+  match ← routeCellAcquire ci.route with
   | some d =>
       (if foreign then d.foreignPush else d.ownerPush) (Task.Item.ofAction act)
       if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
@@ -679,12 +703,15 @@ private def Conn.deliverForeign (c : Conn) (act : IO Unit) : IO Unit := c.delive
 /-- **Install the route a connection's raw and awaited completions are delivered through.** The accepting
 carrier's owner passes the two pinned verbs and the worker index that owns them before the body's first step
 starts, so every later completion — including one the timer delivers from another thread — is enqueued for that
-carrier instead of running where it arrived. `Conn.deliverOn` wakes the owning loop after the enqueue. -/
+carrier instead of running where it arrived. `Conn.deliverOn` wakes the owning loop after the enqueue.
+
+A connection installs its route exactly once: a second call is an invariant failure reported as an I/O error
+rather than a replacement, because a route that changed under a parked delivery would deliver it to the wrong
+carrier. -/
 def Conn.setDelivery (c : Conn) (ownerWorker : Nat)
     (ownerPush foreignPush : Task.Item → BaseIO Unit) : IO Unit :=
-  (c.toImpl).route.atomically do
-    set (some ({ ownerWorker := ownerWorker, ownerPush := ownerPush,
-                 foreignPush := foreignPush } : Delivery))
+  routeCellPublish (c.toImpl).route
+    { ownerWorker := ownerWorker, ownerPush := ownerPush, foreignPush := foreignPush }
 
 /-- **The push an awaited completion of a connection delivers through.** A pinned connection uses the owner
 route installed on the connection (`Conn.setDelivery`), wrapped so the native owning loop is woken after the
@@ -695,7 +722,7 @@ route. This is what keeps a multi-step handler on its carrier across awaited rea
 not only across the raw callbacks. -/
 private def ConnImpl.joinPush (c : ConnImpl) (ctx : Task.Ctx) : IO (Task.Item → BaseIO Unit) := do
   if !c.pinned || c.ctx == 0 then return ctx.resumeShared
-  match ← c.route.atomically do pure (← get) with
+  match ← routeCellAcquire c.route with
   | some d =>
       return fun it => do
         match ctx.worker? with
@@ -3159,7 +3186,7 @@ the continuation where it arrived would put an owner-pinned step on a carrier th
 exactly the placement this wrapper exists to keep. -/
 def Conn.deliverOnOwner {α : Type} (c : Conn) (k : α → IO Unit) (v : α) : IO Unit := do
   let ci := c.toImpl
-  match ← ci.route.atomically do pure (← get) with
+  match ← routeCellAcquire ci.route with
   | some d =>
       d.foreignPush (Task.Item.ofAction (k v))
       if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
@@ -3917,9 +3944,9 @@ private def Conn.serve (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : 
 
 /-- Public wrapper for a connection body with the close-on-exit lifetime rule.
 
-The body's own first step records its shared route on the connection, so an asynchronous socket completion the
+The body's own first step publishes its shared route on the connection, so an asynchronous socket completion the
 loop delivers enqueues the body's continuation for a carrier instead of running it inline on the loop thread. A
-connection on the default context records no route and keeps that inline delivery. A connection a group
+connection on the default context publishes no route and keeps that inline delivery. A connection a group
 listener accepted (`pinned`) already has the accepting worker's two pinned verbs installed by `Conn.setDelivery`
 before its first step, so this wrapper leaves that route alone: an owner-made completion takes the lane alone,
 a foreign one wakes the owner, and `joinPush` picks between them by the step's recorded worker.
@@ -3930,9 +3957,8 @@ def Conn.serveBody (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : Task
   ⟨fun k ctx => do
     let ci := c.toImpl
     if ci.ctx != 0 && !ci.pinned then
-      ci.route.atomically do
-        set (some { ownerWorker := 0, ownerPush := ctx.resumeShared,
-                    foreignPush := ctx.resumeShared } : Option Delivery)
+      routeCellPublish ci.route
+        { ownerWorker := 0, ownerPush := ctx.resumeShared, foreignPush := ctx.resumeShared }
     (Conn.serve body c).step k ctx⟩
 
 /-- The non-blocking loop pass, routed to the calling thread's own carrier loop when it has one and to the
