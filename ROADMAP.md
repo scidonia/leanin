@@ -4,7 +4,8 @@ This roadmap covers work after the 0.7.0 release: making carrier-local runtime p
 and service consumers, with cross-carrier work the explicit surface. HTTP behavior remains unchanged here;
 future server support is intended for sc-http-lean.
 
-The collector is `feat/pinned-local`; every item lands on it and the whole is one pull request to `main`.
+The collector is `dag/leanin-remaining`; every item lands on it. The collector is pushed as the work
+proceeds, and no pull request is opened unless the user asks for one.
 
 ## How to read this
 
@@ -563,7 +564,7 @@ interface is settled when its owner lands.
       ]
     }
   ],
-  "collector": "feat/pinned-local",
+  "collector": "dag/leanin-remaining",
   "base": "origin/main",
   "merge": "merge",
   "delivery": "branch",
