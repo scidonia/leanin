@@ -45,9 +45,9 @@ the `libuv` it wraps, which stays a system dependency -- `uv.h` and `-luv` are n
 def netuvLinkArgs : Array String := #["-L", ".lake/build/lib", "-lnetuv", "-luv"]
 
 /-- The shared TLS session: `scidonia/sc-tls-lean` carries one OpenSSL session bridge and the runtime-free
-`Tls.Session` this package pumps. Pinned to its `v0.2.0` release tag; Lake records the exact resolved commit in
+`Tls.Session` this package pumps. Pinned to its `v0.3.0` release tag; Lake records the exact resolved commit in
 `lake-manifest.json`. -/
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.2.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.3.0"
 
 /-- Link arguments for a TLS consumer: the OpenSSL the shared session's bridge wraps. The bridge archive is a
 dependency's `extern_lib`, which Lake links into an executable, and it does not export these system libraries, so
