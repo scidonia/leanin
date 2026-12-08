@@ -33,6 +33,9 @@ proceeds, and no pull request is opened unless the user asks for one.
 - **C1 — cancellation runs the cancelled task's finalizers.** Cancellation is delivered into the body instead of
   settling the handle behind its back, so the body unwinds and its cleanup runs exactly once. The task still
   settles once, with the typed cancellation error; a task cancelled after completion keeps its value.
+  PA7 pins the finalizer count this inverts, so C1 is the designated sole writer of
+  `tests/pinned-api-contract.md` and `.sh` for that correction; its owned paths gain both files when the wave
+  lands, because leaving PA7 asserting abort-style would turn the collector red the moment C1 merges.
 - **C2 — cross-carrier cancellation.** A public `Pinned.cancelShared` cancels a task that left its carrier. The
   request travels to the owner's route, settles once, and a request that loses to an already-settled task changes
   nothing. PA1 and PA10, deferred from P3, are its evidence.
