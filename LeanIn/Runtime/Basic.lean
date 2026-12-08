@@ -18,8 +18,11 @@ is empty (a bounded poll, then a recheck for work before parking), and frees it 
 (`run`/`runWith`/`blockOn`) runs worker `0`'s executor loop **on the calling thread**, through the same
 executor operations. `run` gives that driver a loop context of its own — a single-carrier run is worker `0`
 driving the caller's loop — unless a default-context loop is already bound for a listener, where the existing
-default driver is kept; that loop dies with the call. `withCarrierLoop` creates a loop whose lifetime spans its
-continuation, and `runOn` drives it, so a handle created in one call stays usable in the next.
+default driver is kept: that loop persists, so a client created through it remains usable across later calls,
+while only the fresh, call-owned loop dies with the call. `runFresh` selects the fresh-loop branch even then, so
+a caller can ask for its own loop while a listener stays on the default context. `withCarrierLoop` creates a
+loop whose lifetime spans its continuation, and `runOn` drives it, so a handle created in one call stays usable
+in the next.
 
 **Routes.** A computation's re-enqueue route is never captured at a spawn site: the *worker that fires a step*
 supplies it. `fired` builds a root's `Ctx` with that worker's own route as the local one and the runtime's route
@@ -484,31 +487,55 @@ with a default. -/
 def runWith (e : Executor cap) (now : IO Nat) (idle : IO Bool) (a : Task.Async α) : IO α :=
   runDriving e a (fun finished => blockOnWith e now idle finished)
 
+/-- **Run one computation on a loop this call creates for the calling thread.** This names `run`'s fresh branch
+explicitly: a listener bound on the default context can stay there while the program runs on a fresh loop
+instead of the listener's default driver.
+
+**The supported route is one standalone caller on the calling thread, with no other active carrier that could
+take the program's root.** The root goes to the shared list, so a started carrier could take it; an active
+carrier taking that root is unsupported, and on that shape the entry carries no ownership guarantee, including
+for a loop the calling thread already had. One call at a time on one executor.
+
+With a listener pre-bound, the listener's default-context loop is neither taken over nor driven here, and the
+program has no listener unless it binds one on this loop itself. A program that serves a listener bound on the
+default context belongs on `run`, which keeps that listener's driver.
+
+**The pinned observable is the client's post-return send refusal.** A `Tcp.Client` connected inside the program
+records the loop this call created; the loop is gone once the entry returns, and that client's next send is
+refused. The entry promises that refusal about the client's lifetime — not an unconditional calling-thread loop,
+and not loop identity inferred from the connections separate exchanges used. -/
+def runFresh (e : Executor cap) (a : Task.Async α) : IO α := do
+  let lp ← Io.CarrierLoop.new
+  try
+    lp.bootstrap
+    Io.registerCarrierLoop lp
+    runDriving e a (fun finished => blockOnCarrierLoop e lp IO.monoNanosNow finished)
+  finally
+    lp.shutdownAndFree
+
 /-- Run one computation to completion on the caller's thread and return its value.
 
 The caller-thread API is unchanged: the program and its continuations run on this thread, through worker `0`'s
 executor loop. What the client operations reach depends on the loop the thread has. A default-context loop that
 was already bound for a listener keeps the existing driver (`blockOnIo`), so a listener bound before this entry
-is served exactly as before. Otherwise `run` creates a loop context of the caller's own, records it for this
-thread's carrier identity, and drives it on this thread — the single-carrier shape with the caller as the
-carrier — releasing it on the way out. Client submits made during the program therefore name that context and
-park in its table, instead of the default one.
+is served exactly as before. Otherwise `run` runs through `runFresh`, which creates a loop context of the
+caller's own, records it for this thread's carrier identity, and drives it on this thread — the single-carrier
+shape with the caller as the carrier — releasing it on the way out. Client submits made during the program
+therefore name that context and park in its table, instead of the default one. A caller that wants its own loop
+even with a listener bound names `runFresh` directly.
 
-**The loop's lifetime is this call's.** `shutdownAndFree` runs in a `finally`, so the context is freed when `run`
-returns. A `Tcp.Client` connected inside the program records that context, and an operation issued after this
-call returns has no loop to submit on: the loop is gone and the connection is dead. A handle that must outlive
-one operation is opened under `withCarrierLoop` and used through `runOn`. -/
+**The two branches have different loop lifetimes.** On the fresh branch — `runFresh`, taken here when no
+listener is bound — the context is this call's: `shutdownAndFree` runs in a `finally`, so a `Tcp.Client`
+connected inside the program records that context, and an operation issued after this call returns has no loop
+to submit on, because the loop is gone. A handle that must outlive one operation is opened under
+`withCarrierLoop` and used through `runOn`. On the listener-bound branch the driver uses the default-context
+loop already bound for the listener, not a loop of this call's own, and that loop is not released when `run`
+returns: a client created inside such a run remains usable across later calls. -/
 def run (e : Executor cap) (a : Task.Async α) : IO α := do
   if ← Io.hasListener then
     runDriving e a (fun finished => blockOnIo e IO.monoNanosNow finished)
   else
-    let lp ← Io.CarrierLoop.new
-    try
-      lp.bootstrap
-      Io.registerCarrierLoop lp
-      runDriving e a (fun finished => blockOnCarrierLoop e lp IO.monoNanosNow finished)
-    finally
-      lp.shutdownAndFree
+    runFresh e a
 
 /-- **Run one computation against a loop the caller already has.** The driver is the one `run` uses for its own
 loop: the computation's root goes to the shared list, and worker `0`'s executor loop is driven on the calling
