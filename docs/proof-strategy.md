@@ -123,8 +123,10 @@ compositions of shipped transactions, so their whole mechanism is `Std.Mutex`/`S
 over pure list and natural-number code, and `Cancel.new`'s allocator becomes one such critical section rather
 than an unguarded `IO.Ref`. `Clock.live` composes `IO.monoNanosNow` (**A7**) with the timer leaf behind W1's
 seam, and `HarnessClock` calls no clock at all. The one new import edge into `Std.Async` is `Std.Async.Signal`
-in `LeanIn/Runtime/Leaf.lean`, whose externs (`lean_uv_signal_mk`/`_next`/`_stop` → `runtime/uv/signal.cpp`)
-are the leaf layer's wholesale reuse D3 names rather than a new substrate; `IO.asTask … Task.Priority.dedicated`
+in `LeanIn/Runtime/Leaf.lean`, and it supplies only the signum enumeration: the watcher is the shim's own
+(`np_uv_signal_watch`/`np_uv_ctx_signal_watch` → `uv_signal_start`, `c/netuv.c`), through `Runtime.awaitSignal`
+→ `Io.signalWatch`, delivered as an `EV_SIGNAL` event — the leaf layer's wholesale reuse D3 names rather than a
+new substrate; `IO.asTask … Task.Priority.dedicated`
 is called by the test mode, not by library code, and is already controlled. No `IO.Promise` construction is
 added in the library, so `Blocking.lean`'s direct promise reach stays the only one. `#print axioms` is unchanged
 because W13 adds no theorem.

@@ -4674,16 +4674,31 @@ def handleOk (rec : String) : Bool :=
         pb == 1 && rb == 0 && ra == 0 && pa == 0
   | _, _, _, _, _, _, _ => false
 
-/-- SC17-O2 as a detector: the delivered signal drove the shutdown (`signal = 15`, `signalSeen = yes`);
+/-- How an awaited signal result prints. The untyped source resolves `Int` as `legacy:<signum>`;
+the typed source resolves `Except IO.Error Int` as `ok:<signum>` or `error:<message>`. The same
+viewer serves every public `Runtime.awaitSignal` consumer, so a legacy integer is never spelled as
+a typed success. -/
+private class SignalResultText (α : Type) where
+  signalText : α → String
+
+private instance : SignalResultText Int where
+  signalText n := s!"legacy:{n}"
+
+private instance : SignalResultText (Except IO.Error Int) where
+  signalText
+    | .ok n => s!"ok:{n}"
+    | .error e => s!"error:{toString e}"
+
+/-- SC17-O2 as a detector: the delivered signal drove the shutdown (`signal = ok:15`, `signalSeen = yes`);
 the stop was observed before the second offer; the loop stopped accepting (`acceptedFinal = 1` while
 `offered = 2`, no `accept:2`); it had accepted the one offered before the stop (`acceptedAtStop = 1`,
 the affirmative control); the connection in flight completed (`bodyDone = yes`, `drain-returned` last);
 the drain returned with nothing held or outstanding (`inFlightAfter = 0`, `pendingHooks = 0`); the
 handler step ran on a carrier (`handlerCarrier = yes`); and the socket outlived its last use
-(`listener` nonempty). -/
+(`listener` nonempty). The untyped signal result has the legacy representation `legacy:15`; the required typed representation is `ok:15`. -/
 def signalOk (rec : String) : Bool :=
   registryShaped rec signalFields &&
-  match serviceNat rec "signal", serviceField rec "signalSeen", serviceField rec "stopSeen",
+  match serviceField rec "signal", serviceField rec "signalSeen", serviceField rec "stopSeen",
         serviceField rec "handlerCarrier", serviceNat rec "acceptedAtStop",
         serviceNat rec "acceptedFinal", serviceNat rec "offered", serviceField rec "bodyDone",
         serviceNat rec "inFlightAfter", serviceNat rec "pendingHooks", serviceField rec "listener",
@@ -4691,7 +4706,7 @@ def signalOk (rec : String) : Bool :=
   | some signal, some signalSeen, some stopSeen, some handlerCarrier, some acceptedAtStop,
     some acceptedFinal, some offered, some bodyDone, some inFlightAfter, some pendingHooks,
     some listener, some log =>
-      signal == 15 && signalSeen == "yes" && stopSeen == "yes" && handlerCarrier == "yes" &&
+      signal == "ok:15" && signalSeen == "yes" && stopSeen == "yes" && handlerCarrier == "yes" &&
         acceptedAtStop == 1 && acceptedFinal == 1 && offered == 2 && bodyDone == "yes" &&
         inFlightAfter == 0 && pendingHooks == 0 && listener != "" && signalLogOk log
   | _, _, _, _, _, _, _, _, _, _, _, _ => false
@@ -4740,7 +4755,7 @@ def clockNearElapsed : String := clockGoodRec.replace "longElapsed=30000000" "lo
 
 /-- A well-formed `signal|` record, likewise. -/
 def signalGoodRec : String :=
-  "signal=15|signalSeen=yes|stopSeen=yes|handlerCarrier=yes|acceptedAtStop=1|acceptedFinal=1|offered=2|bodyDone=yes|inFlightAfter=0|pendingHooks=0|listener=127.0.0.1:1|log=[accept:1,stop-observed,body-echoed,drain-returned,offer:2]|runUs=1"
+  "signal=ok:15|signalSeen=yes|stopSeen=yes|handlerCarrier=yes|acceptedAtStop=1|acceptedFinal=1|offered=2|bodyDone=yes|inFlightAfter=0|pendingHooks=0|listener=127.0.0.1:1|log=[accept:1,stop-observed,body-echoed,drain-returned,offer:2]|runUs=1"
 
 /-- A connection offered after the stop was accepted. -/
 def signalNearAccepted : String := signalGoodRec.replace "acceptedFinal=1" "acceptedFinal=2"
@@ -4873,7 +4888,7 @@ def runtimeHandle (readyFile : String) : IO UInt32 := do
   let bodyDoneMu ← Std.Mutex.new false
   let acceptedAtStopRef ← IO.mkRef (0 : Nat)
   let stopSeenRef ← IO.mkRef false
-  let signalValRef ← IO.mkRef (0 : Int)
+  let signalValRef ← IO.mkRef ("" : String)
   let carrierTid2Ref ← IO.mkRef (0 : Nat)
   let handlerTidRef ← IO.mkRef (0 : Nat)
   let stopAtRef ← IO.mkRef (0 : Nat)
@@ -4903,7 +4918,7 @@ def runtimeHandle (readyFile : String) : IO UInt32 := do
     let sig ← LeanIn.Task.EAsync.ofAsync (Runtime.awaitSignal hooks2 .sigterm false)
     let hTid ← monadLift currentTid
     monadLift (handlerTidRef.set hTid : IO Unit)
-    monadLift (signalValRef.set sig : IO Unit)
+    monadLift (signalValRef.set (SignalResultText.signalText sig) : IO Unit)
     monadLift (logMod (fun s => s ++ ["stop-observed"]) : IO Unit)
     monadLift (stopSeenRef.set true : IO Unit)
     monadLift (h2.stop : IO Unit)
@@ -4973,7 +4988,7 @@ def runtimeHandle (readyFile : String) : IO UInt32 := do
   let sUs := (← IO.monoNanosNow) - sStart
   let stopToDrain := (← drainAtRef.get) - (← stopAtRef.get)
   let _keep := (← socks.get)
-  let signalSeen := if signalVal == (15 : Int) then "yes" else "no"
+  let signalSeen := if signalVal == "ok:15" then "yes" else "no"
   let stopSeenStr := if stopSeen then "yes" else "no"
   let handlerCarrier := if handlerTid == carrierTid2 then "yes" else "no"
   let bodyDoneStr := if bodyDone then "yes" else "no"
@@ -6555,6 +6570,232 @@ def serviceWaitContract : IO UInt32 := do
   IO.println s!"serviceWait|zeroWait={zeroWait}|waitBlockedWhileOutstanding={blocked}|waitReturned={returned}|allFinished={finishedN}|failureCounted={failedN}|pendingAfter={pendingAfter}|pendingAtReturn={pendingAtReturn}|drained={br drained}|drainedMatch={drainedOk}|overdone={overdone}|normalDone={normalDone}"
   return 0
 
+/-! **Test-only native owner-safety harness.** The five `--native-owner-safety` selectors exercise only
+public `CarrierLoop`/`npUvRunNowait`/native-free entry points; the local peer and the connect/drive
+helper are provided by the contract's link-time fixture (`tests/native-registration-driver.c`). They
+print one parsed record and leave the verdict to the contract script. -/
+
+private def ownerAffinityPrefix : String :=
+  "Io.CarrierLoop: a loop is driven only by its owning carrier thread"
+
+private def errorText (e : IO.Error) : String :=
+  match e with
+  | .userError m => m
+  | _ => e.toString
+
+private def nr5Lease : IO UInt32 := do
+  -- The first dedicated task completes and releases its lease before the second is spawned.
+  let first ← IO.asTask (do
+    let tid ← IO.getTID
+    let r ← Runtime.Io.npUvRunNowait
+    return (tid, r)) _root_.Task.Priority.dedicated
+  match ← IO.wait first with
+  | .error _ => return 2
+  | .ok (tid1, r1) =>
+      let second ← IO.asTask (do
+        let tid ← IO.getTID
+        let r ← Runtime.Io.npUvRunNowait
+        return (tid, r)) _root_.Task.Priority.dedicated
+      match ← IO.wait second with
+      | .error _ => return 2
+      | .ok (tid2, r2) =>
+          IO.println s!"nr5lease|tid1={tid1}|tid2={tid2}|ctx1=0|ctx2=0|result1={r1}|result2={r2}"
+          return 0
+
+private def nr11InlinePush : LeanIn.Task.Item → BaseIO Unit :=
+  fun it => EIO.catchExceptions it.fire (fun _ => pure ())
+
+private partial def nr11DriveConnect (fuel : Nat)
+    (done : IO.Ref (Option (Except IO.Error Runtime.Conn))) :
+    IO (Option (Except IO.Error Runtime.Conn)) := do
+  match ← done.get with
+  | some r => return some r
+  | none =>
+    if fuel == 0 then return none
+    else
+      let _ ← Runtime.Io.driveOnce false
+      nr11DriveConnect (fuel - 1) done
+
+private partial def nr11DriveAccept (fuel : Nat) (lsn : Runtime.Listener) :
+    IO (Option Runtime.Conn) := do
+  match ← Runtime.Listener.tryAccept lsn with
+  | some c => return some c
+  | none =>
+    if fuel == 0 then return none
+    else
+      let _ ← Runtime.Io.driveOnce false
+      nr11DriveAccept (fuel - 1) lsn
+
+private partial def nr11DriveRead (fuel : Nat)
+    (got : IO.Ref (Option (Except IO.Error (Option ByteArray)))) : IO Unit := do
+  match ← got.get with
+  | some _ => pure ()
+  | none =>
+    if fuel == 0 then pure ()
+    else
+      let _ ← Runtime.Io.driveOnce false
+      nr11DriveRead (fuel - 1) got
+
+private def nr11 : IO UInt32 := do
+  let l ← Runtime.Io.CarrierLoop.new
+  l.bootstrap
+  Runtime.Io.registerCarrierLoop l
+  let lsn ← Runtime.Listener.bind (Runtime.loopback 0)
+  let addr ← Runtime.Listener.sockName lsn
+  let port : UInt16 := match addr with
+    | .v4 a => a.port
+    | _ => 0
+  if port == 0 then
+    IO.println "nr11|setup|peer"
+    return 2
+  -- A real public connect through the carrier loop's own context.
+  let done ← IO.mkRef (none : Option (Except IO.Error Runtime.Conn))
+  let cancel ← LeanIn.Task.Cancel.new
+  let ctx := LeanIn.Task.Ctx.unbound cancel nr11InlinePush
+  (Runtime.Io.connect (Runtime.loopback port) 5000).step (fun r _ => done.set (some r)) ctx
+  let client ← match ← nr11DriveConnect 128 done with
+    | some (.ok c) => pure c
+    | _ =>
+        IO.println "nr11|setup|connect"
+        l.shutdownAndFree
+        throw (IO.userError "nr11: no public connect completed")
+  let peer ← match ← nr11DriveAccept 128 lsn with
+    | some c => pure c
+    | none =>
+        IO.println "nr11|setup|accept"
+        l.shutdownAndFree
+        throw (IO.userError "nr11: no accepted peer connection")
+  -- A real public pending recvRaw on the carrier loop's own connection.
+  let got ← IO.mkRef (none : Option (Except IO.Error (Option ByteArray)))
+  Runtime.Io.recvRaw client 64 (fun r => got.set (some r))
+  -- The owner identity is read on the owner thread itself; no private runtime field is inspected.
+  let ownerTid ← IO.getTID
+  -- The sole When: an off-owner task calls the public shutdownAndFree. The worker confirms it is not
+  -- the owner thread before the call; the same thread would make the scenario setup invalid.
+  let res ← IO.asTask (do
+    let tid ← IO.getTID
+    if tid == ownerTid then
+      return (tid, false, (none : Option String))
+    let outcome ← try
+      l.shutdownAndFree
+      pure (none : Option String)
+    catch e => pure (some (errorText e))
+    return (tid, true, outcome)) _root_.Task.Priority.dedicated
+  match ← IO.wait res with
+  | .error e => throw e
+  | .ok (tid, proceeded, outcome) =>
+    if !proceeded then
+      IO.println s!"nr11|setup|worker-tid-equals-owner|tid-off={tid}|tid-owner={ownerTid}"
+      return 2
+    let message := outcome.getD "none"
+    let isRefusal := outcome.isSome && message.startsWith ownerAffinityPrefix
+    let prefixText := if isRefusal then ownerAffinityPrefix else message
+    if !isRefusal then
+      -- Base behavior or any other error: stop without touching the loop or connection again.
+      IO.println s!"nr11|refused=0|prefix={prefixText}|message={message}|tid-off={tid}|tid-owner={ownerTid}|read-ok=0|payload="
+      return 0
+    -- Only on the exact refusal: release the held peer payload and complete the owner's read.
+    let payload := "PAYLOAD".toUTF8
+    (try Runtime.Io.sendRaw peer payload (fun _ => pure ()) catch _ => pure ())
+    nr11DriveRead 128 got
+    let ok := match ← got.get with
+      | some (.ok (some b)) => b == payload
+      | _ => false
+    IO.println s!"nr11|refused=1|prefix={prefixText}|message={message}|tid-off={tid}|tid-owner={ownerTid}|read-ok={if ok then 1 else 0}|payload=PAYLOAD"
+    l.shutdownAndFree
+    return 0
+
+private def nr18 : IO UInt32 := do
+  let l ← Runtime.Io.CarrierLoop.newUnbound
+  let h := l.nativeHandle
+  let res ← IO.asTask (do
+    let r ← LeanIn.Runtime.npUvCtxFree h
+    return r) _root_.Task.Priority.dedicated
+  let waited ← IO.wait res
+  let free := match waited with
+    | .ok v => v
+    | .error _ => 2
+  let bindError ← try
+      l.bindOwner
+      pure (0 : UInt32)
+    catch _ => pure 1
+  IO.println s!"nr18|free={free}|bind-error={bindError}|handle={h}"
+  return 0
+
+private def nr19 : IO UInt32 := do
+  let l ← Runtime.Io.CarrierLoop.newUnbound
+  l.bindOwner
+  let owner := (← IO.getTID).toNat
+  let res ← IO.asTask (do
+    let tid := (← IO.getTID).toNat
+    if tid == owner then
+      return (tid, 2, (none : Option UInt32))
+    let r ← LeanIn.Runtime.npUvCtxFree l.nativeHandle
+    return (tid, 1, some r)) _root_.Task.Priority.dedicated
+  match ← IO.wait res with
+  | .error e => throw e
+  | .ok (tid, status, rOpt) =>
+    if status == 2 then
+      IO.println s!"nr19|setup|worker-tid-equals-owner|tid-owner={owner}|tid-free={tid}"
+      return 2
+    let r := rOpt.getD 2
+    if r != 0 then
+      -- Base behavior (or any other non-refusal): stop without touching the handle again.
+      IO.println s!"nr19|tid-owner={owner}|tid-free={tid}|phase=pre-drive|free={r}"
+      return 0
+    let run ← LeanIn.Runtime.npUvCtxRunNowait l.nativeHandle
+    let ownerFree ← try
+        l.shutdownAndFree
+        pure (1 : UInt32)
+      catch _ => pure (0 : UInt32)
+    IO.println s!"nr19|tid-owner={owner}|tid-free={tid}|phase=pre-drive|free={r}|owner-run={run}|owner-free={ownerFree}"
+    return 0
+
+private def nr20 : IO UInt32 := do
+  let l ← Runtime.Io.CarrierLoop.newUnbound
+  l.bindOwner
+  let _ ← LeanIn.Runtime.npUvCtxRunNowait l.nativeHandle
+  let owner := (← IO.getTID).toNat
+  let res ← IO.asTask (do
+    let tid := (← IO.getTID).toNat
+    if tid == owner then
+      return (tid, (2 : UInt32), "setup")
+    let outcome ←
+      try
+        let r ← LeanIn.Runtime.npUvCtxRunNowait l.nativeHandle
+        pure ((0 : UInt32), s!"ok:{r}")
+      catch e => pure ((1 : UInt32), s!"error:{errorText e}")
+    return (tid, outcome.1, outcome.2)) _root_.Task.Priority.dedicated
+  match ← IO.wait res with
+  | .error e => throw e
+  | .ok (tid, err, text) =>
+    if err == 2 then
+      IO.println s!"nr20|setup|worker-tid-equals-owner|tid-owner={owner}|tid-off={tid}"
+      return 2
+    if err == 0 then
+      -- Base behavior: the off-owner call returned success; stop without touching the handle.
+      IO.println s!"nr20|tid-owner={owner}|tid-off={tid}|owner-error=0|message={text}"
+      return 0
+    let run ← LeanIn.Runtime.npUvCtxRunNowait l.nativeHandle
+    let ownerFree ← try
+        l.shutdownAndFree
+        pure (1 : UInt32)
+      catch _ => pure (0 : UInt32)
+    IO.println s!"nr20|tid-owner={owner}|tid-off={tid}|owner-error=1|message={text}|owner-run={run}|owner-free={ownerFree}"
+    return 0
+
+/-- The test-only native owner-safety selectors. -/
+def nativeOwnerSafety (args : List String) : IO UInt32 := do
+  match args with
+  | ["NR5-lease"] => nr5Lease
+  | ["NR11"] => nr11
+  | ["NR18"] => nr18
+  | ["NR19"] => nr19
+  | ["NR20"] => nr20
+  | _ =>
+    IO.eprintln "controls --native-owner-safety takes NR5-lease, NR11, NR18, NR19 or NR20"
+    return 2
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -6660,6 +6901,9 @@ def main (args : List String) : IO UInt32 := do
     h1MethodTokenSelfTest
     IO.println "h1 method token: unknown kept as a token, known classified -- ok"
     return 0
+  if args.contains "--native-owner-safety" then
+    return ← nativeOwnerSafety
+      (args.dropWhile (fun a => a != "--native-owner-safety") |>.drop 1)
   if args.contains "--raw-registry" then
     LeanIn.Runtime.Io.rawRegistrySelfTest
     IO.println "raw registry: register/take/no-double-take/replace/withdraw, live count 0 -- ok"

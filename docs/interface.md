@@ -263,7 +263,9 @@ new primitive, no new extern, no new direct promise call (D17).
 parks each operation on one of our `Join` cells and resolves it through the runtime's inject, so no promise
 bridge stands between a completion and the carrier. TCP sockets and DNS use it directly, and the current client
 is `LeanIn.Net.Tcp`; `Clock.live` schedules timers with `Io.liveSchedule`, and `Runtime.awaitSignal` watches
-signals with `Io.signalWatch`. Our task bodies are never `Task`s.
+signals with `Io.signalWatch` and resolves with `Except IO.Error Int`: `.ok signum` when the watcher fires, an
+accepted `uv_signal_init`/`uv_signal_start` failure as `.error` carrying the failing operation and its signed
+libuv status, and `.ok 0` when teardown settles a waiter still armed at stop. Our task bodies are never `Task`s.
 
 **The `Std.Async` bridge remains for stock computations and promises.** `Runtime/Leaf.lean` is the whole of it:
 `awaitAsync`/`awaitAsyncE` run a `Std.Async` computation and attach a continuation that pushes into `inject` and

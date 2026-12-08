@@ -142,9 +142,10 @@ and the fixture asserts, from parsed fields:
 - **SC28-O3 — the two carriers own distinct native loop contexts.** The two rows' `handle` values
   differ; a shared context would report one handle twice.
 - **SC28-O4 — the owners have driven their loops.** Each row's `polls` is positive, and each
-  awaited result's `signal` is `15` — SIGTERM on this platform — so a watch that resolved without
-  its loop ever running a bounded poll after the submission, or a row read before any loop work,
-  does not satisfy the clause.
+  awaited result's `signal` is `ok:15` — SIGTERM on this platform carried as the typed successful
+  waiter result — so a watch that resolved without its loop ever running a bounded poll after the
+  submission, or a row read before any loop work, does not satisfy the clause. The untyped source
+  normalizes the same waits to `legacy:15` rather than the typed `ok:15`.
 
 No clause asserts that the handles are nonzero, that the poll counts have a particular size, or
 that the signal values appear together in the record text: each operand is bound to its own field
@@ -807,7 +808,7 @@ watch is the only external stimulus, and it is a local process signal the fixtur
 An invocation that does not build or run, prints no baseline header, exits non-zero, or is bounded by the
 watchdog is a setup error, never the `Then`. Once the caller exits 0, a missing or repeated worker-0
 observation row, or a row whose generic representation does not carry the required signal-waiter record in
-the stated relation, is the `Then` failing.
+the stated relation, does not produce the required observation.
 
 **Given.** One `Sched.Executor LeanIn.Task.Item 256 1`, one `Runtime.Hooks.new`, a pair of one-shot local
 `Std.Mutex`/`Std.Condvar` readiness events with their own thread-id cells, and one `Std.Mutex Nat` normal
@@ -815,8 +816,12 @@ completion counter. One task is queued in worker 0's LIFO slot before the carrie
 two `Runtime.awaitSignal hooks .sigterm false` calls it queues a readiness successor back into that same
 LIFO slot and then suspends; the slot is owner-local and is never stolen, so the same worker takes the
 successor only after the watch was submitted and the waiter parked. The successor records the thread it ran
-on and signals its event. The awaited `Int` is opaque: no value, range or sentinel is asserted. No second
-signal is sent.
+on and signals its event. The second `Runtime.awaitSignal` is the parked target; its task continues after
+the public teardown settles it and records the normalized public waiter result, which the caller prints as
+`sc35Result|signal=<result>`. The typed result is `.ok 0`; the untyped source records the base value
+`legacy:0` rather than `.ok 0`. No second signal is sent. After the public join the caller drains the stopped
+executor through its public `Executor.work` step, so the teardown's queued continuation records that
+result before the observation row is read.
 
 **When.** `Runtime.startCarriers e 1` starts the carrier. The caller waits for the first readiness event,
 publishing the marker the fixture answers with exactly one local SIGTERM once that watch is parked. That
@@ -826,18 +831,25 @@ which proves the second watch was submitted and its waiter parked, and sends no 
 `Carriers.stop`, `Runtime.Io.wakeCarrierLoops` and `Carriers.join`, and only after the join reads the
 `Carriers.loopObservations` row.
 
-**Then.** The caller prints one same-run control record and one generic record for the returned row:
+**Then.** The caller prints one same-run control record, one public teardown-result record, and one
+generic record for the returned row:
 
 ```
 sc35Control|completions=<n>
+sc35Result|signal=<normalized waiter result>
 sc35Row|<generic representation of the row>
 ```
 
 where `completions` is the counter the normal SIGTERM continuation incremented, and the row is `reprStr` of
-the returned `CarrierLoopObservation` with its line breaks folded to spaces, so the caller names no field the
-pre-fix type does not have. The fixture parses the representation into records and scalar atoms rather than
+the returned `CarrierLoopObservation` with its line breaks folded to spaces, so the records are parsed from
+the returned observation's actual generic representation. The result record is the normalized public value of the second
+`Runtime.awaitSignal` task. The fixture parses the representation into records and scalar atoms rather than
 matching tokens, and asserts:
 
+- **SC35-O4 — the public teardown waiter result is the typed `.ok 0`.** Exactly one `sc35Result` record is
+  printed and its `signal` field is `ok:0`. The required signal result is `.ok 0`; the untyped source
+  resolves the same teardown with bare integer `0`, normalized to `legacy:0` rather than `.ok 0`. A
+  success, another integer, an error, a missing record or a duplicate record does not satisfy the required observation.
 - **SC35-O1 — the run reports one worker-0 row.** Exactly one `sc35Row` record is printed, and its parsed
   top-level record's `workerIndex` is `0`. A missing row means the one-carrier run reported no observation;
   an extra row means it reported more than one loop.
@@ -845,37 +857,38 @@ matching tokens, and asserts:
   exactly one signal-waiter record — a record carrying `signum`, `disposition` and `resolutionCount` — and
   that record binds `signum` `15`, a `disposition` whose terminal name is `refused`, and `resolutionCount`
   `1`. The count is the one terminal `Task.Join` resolution/refusal attempt teardown records for the second,
-  unsignalled waiter. It is not an execution count for the queued user continuation. Fields the pre-fix type
-  does not have are missing data: O2 fails at the `Then`, not at compile or setup, and not as a default zero.
+  unsignalled waiter. It is not an execution count for the queued user continuation. A row missing those
+  fields lacks the required refusal record and is not a default zero.
 - **SC35-O3 — the same-run normal SIGTERM continuation completed once.** `completions` is exactly `1`. The
   control is the one signal the fixture sent after the first registration barrier, so it shows the second
   wait parked on a signal that was never delivered.
 
-A malformed generic representation is the `Then` failing with the parser's diagnosis; a run whose parser
-never reached its assertion is not classified as a red.
+A malformed generic representation produces the parser's diagnosis.
 
 **Controls, in the same invocation.** The row parser is exercised before the invocation on a well-formed
-generic row and on near misses it must reject: the pre-fix shape with no signal-waiter record, worker index
+generic row and on near misses it must reject: the row with no signal-waiter record, worker index
 `1`, `signum` other than `15`, a terminal disposition other than `refused`, `resolutionCount` `0` and `2`, a
 waiter record missing one of its three fields, two waiter records, and fields split across two records. A
 control that does not hold is a fixture defect, reported as a setup error separately from the `Then`. The
 same-run SIGTERM continuation is the real positive control; since the target waiter is the parked one, that
-control is required to hold before O2 is evaluated.
+control is required to hold before O4 and O2 are evaluated.
 
 **Why.** A carrier's teardown must terminalize the waiter its loop still holds: leaving the `Task.Join`
 unresolved strands the caller's task, and resolving it without recording the refusal leaves the observation
 unable to distinguish a terminal refusal from a waiter that was merely dropped. One public signal waiter is
 parked with no delivery following it, so teardown must record exactly one refusal for it, bound to the loop
 that owns the waiter, while the same run's normal SIGTERM proves the signal path and the continuation
-counter still work. The exact C4 `abortAll` drains timers and the parked-operation table only, so the row
-carries no refusal record and O2 fails at its own assertion.
+counter still work. `abortAll` drains timers and the parked-operation table; the returned row already
+carries the refused waiter record, an existing observation the returned row must retain.
 
 **Limits, stated.** (i) "Exactly once" means one terminal `Task.Join` resolution/refusal attempt recorded by
-the teardown disposition/count, not execution of the queued user continuation after all carriers stop;
-post-stop continuation execution is not claimed and no broader stop or drain behaviour is added. (ii) The
-awaited `Int` is opaque; no numeric sentinel is asserted. (iii) Raw callback cleanup and native OS read
-cancellation are not asserted here: on this snapshot's observer a raw close outcome is not deterministically
-exposed, so both remain a source-review limit and no native-cancellation claim is made. (iv) No assertion
+the teardown disposition/count, not an execution count of the queued user continuation. The fixture drains
+the stopped executor once to run that continuation and read its public result; that drain is the fixture's
+observation, not a broader stop or drain behaviour. (ii) The teardown result is the typed `.ok 0`;
+stop/cancel is not converted into a typed error, and no other numeric sentinel is asserted. (iii) Raw
+callback cleanup and native OS read
+cancellation are not asserted here: the carrier observation does not expose raw close outcomes, and this
+contract makes no native-cancellation claim. (iv) No assertion
 consumes elapsed time: the two readiness events are the synchronization, and the `timeout` wrapper is a
 watchdog whose expiry is a setup error, never the `Then`. (v) The observation is read only after the public
 join, so the count is the teardown's final record; the row's owner, handle and poll count are not asserted.

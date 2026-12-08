@@ -600,10 +600,11 @@ contendedDistinct`. The clauses are read from their own named fields:
   `readyBefore == 0`: the carrier was parked when the foreign spawn arrived, so the wake protocol was
   exercised rather than a spawn into an idle pool; and `readyAfter == 0`, `parkedAfter == 0`, so the run
   returned with nothing held and nobody parked.
-- **SC17-O2 — a registered signal stops accepting, then drains.** `signal == 15` (SIGTERM on this
-  platform) and `signalSeen == yes`; the stop was observed before the second offer and no later
-  connection was accepted (`acceptedFinal == 1` while `offered == 2`, and no `accept:2` in the log). The
-  affirmative control, in the same run, is `acceptedAtStop == 1` — the counter did move for the
+- **SC17-O2 — a registered signal stops accepting, then drains.** `signal == ok:15` (SIGTERM on this
+  platform carried as the typed successful waiter result) and `signalSeen == yes`; the stop was observed
+  before the second offer and no later connection was accepted (`acceptedFinal == 1` while `offered == 2`,
+  and no `accept:2` in the log). The untyped source normalizes the same wait to `legacy:15` rather than the
+  typed `ok:15`, so `signalSeen` is `no`. The affirmative control, in the same run, is `acceptedAtStop == 1` — the counter did move for the
   connection offered before the stop, so `acceptedFinal == 1` is a reading about a loop that can count,
   not a counter stuck at zero, and `offered == 2` makes it non-vacuous. The connection in flight
   completed (`bodyDone == yes`, `drain-returned` after `body-echoed`); the drain returned with nothing held

@@ -39,8 +39,10 @@
  * Event kinds: 1 = accepted (the connection index), 2 = read completed (arg = the byte count, 0 for end of
  * stream, negative for a failure -- the negated libuv error code), 3 = write completed (arg = the status),
  * 4 = shutdown completed (arg = the status), 5 = the event queue could not be grown (an allocation failure, the
- * only way an event is ever dropped), 6 = no free connection slot, 7 = a watched signal fired, 8 = a connect
- * completed, 9 = a connect failed (arg = the negated libuv status), 10 = a native close was acknowledged,
+ * only way an event is ever dropped), 6 = no free connection slot, 7 = a signal watch's result (arg = 0 when the
+ * signal fired, with the signum in conn; 1 when `uv_signal_init` failed; 2 when `uv_signal_start` failed; a
+ * failure carries its negative status in conn), 8 = a connect completed, 9 = a connect failed (arg = the negated
+ * libuv status), 10 = a native close was acknowledged,
  * 11 = a name resolution completed (arg = address count, token in conn), 12 = a name resolution failed
  * (arg = the negated libuv status, token in conn). Read
  * end-of-stream arrives from libuv as `UV_EOF` (-4095) rather than as a zero length, and the shim normalizes it
@@ -130,6 +132,7 @@
 #define MAX_RESOLVE_REQ 32
 
 typedef struct loop_ctx loop_ctx;
+typedef struct ctx_entry ctx_entry;
 
 typedef struct {
   uv_tcp_t handle;
@@ -146,13 +149,27 @@ typedef struct {
   int writes;        /* writes in flight through the queue; a loop-thread write goes direct only at 0 */
   int eof;
   int rerr;      /* SUB_SHUTDOWN was applied: the write side is going away, so a close must drain first */
+  /* The private ticket of the read submission whose completion is pending or whose delivered bytes are
+     waiting for `np_uv_ctx_take`, and of the accepted close whose callback acknowledges it. They are cleared
+     when the slot is released, so a stale ticket can never match a successor's state. */
+  uint64_t read_ticket;
+  uint64_t close_ticket;
+  /* The completion a data delivery emitted but no take has consumed yet. It names exactly the bytes that
+     delivery contributed, so reticketing the native read to a different registration discards only that
+     prefix, and a matching take consumes only its own record. */
+  int delivered_valid;
+  size_t delivered_n;
+  uint64_t delivered_ticket;
   uint32_t id;   /* slot index plus a generation, the identity every event carries */
   loop_ctx *owner; /* the context whose loop, slot table and event queue own this handle */
 } conn_t;
 
 typedef struct {
   int kind;
-  uint32_t conn;
+  uint32_t conn;     /* connection slot index; 0 for operations with no connection */
+  uint32_t id;       /* connection ops: the full generation-bearing public identity */
+  uint64_t ticket;   /* the private per-registration ticket the submission belongs to */
+  uint64_t epoch;    /* the loop epoch current when this record was enqueued */
   char *p;
   char *buf;         /* SUB_WRITEV: the one block the buffers were copied into */
   size_t n;
@@ -164,13 +181,14 @@ typedef struct {
   int fd;            /* SUB_ACCEPT_FD: the accepted descriptor the target opens, or -1 */
 } submit_t;
 
-typedef struct { uv_write_t req; conn_t *c; char *p; } write_req_t;
-typedef struct { uv_shutdown_t req; conn_t *c; } shutdown_req_t;
+typedef struct { uv_write_t req; conn_t *c; char *p; uint64_t ticket; uint32_t id; } write_req_t;
+typedef struct { uv_shutdown_t req; conn_t *c; uint64_t ticket; uint32_t id; } shutdown_req_t;
 typedef struct {
   uv_connect_t req;
   uv_timer_t timer;
   conn_t *c;
   uint32_t token;
+  uint64_t ticket;
   int done;
   int refs;
   int timed;
@@ -183,6 +201,39 @@ typedef struct { uv_tcp_t handle; } reject_t;
 /* One accepted socket, held only long enough to duplicate its descriptor for the target loop. The handle is
    closed on the acceptor's loop after the duplicate exists, so the target owns the only remaining reference. */
 typedef struct { uv_tcp_t handle; } accept_tmp_t;
+
+/* A connection's peer address, captured once on the loop thread when the connection is established. The
+   record is published, cleared and copied under `sub_lock`, so a foreign reader never touches the live
+   `uv_tcp_t` or a slot's mutable state. `packed` uses `pack_sockaddr_bytes`' encoding. */
+typedef struct {
+  int valid;
+  uint32_t full_id;
+  unsigned char packed[19];
+} peer_snap_t;
+
+/* Encode a socket address as `[family][address bytes][port, big endian]`: family 4 with four address bytes, or
+   family 6 with sixteen, and an unsupported address as zero length. */
+static size_t pack_sockaddr_bytes(const struct sockaddr *sa, unsigned char out[19]) {
+  if (sa->sa_family == AF_INET) {
+    const struct sockaddr_in *a = (const struct sockaddr_in *)sa;
+    uint16_t port = ntohs(a->sin_port);
+    out[0] = 4;
+    memcpy(out + 1, &a->sin_addr, 4);
+    out[5] = (unsigned char)(port >> 8);
+    out[6] = (unsigned char)(port & 0xFF);
+    return 7;
+  }
+  if (sa->sa_family == AF_INET6) {
+    const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)sa;
+    uint16_t port = ntohs(a->sin6_port);
+    out[0] = 6;
+    memcpy(out + 1, &a->sin6_addr, 16);
+    out[17] = (unsigned char)(port >> 8);
+    out[18] = (unsigned char)(port & 0xFF);
+    return 19;
+  }
+  return 0;
+}
 
 /* Resolved-name slots. `uv_getaddrinfo` completes on the loop thread, and `np_uv_resolved` is called by the
    driver while dispatching that completion, which is the same thread; a slot table therefore needs no lock. A
@@ -205,12 +256,24 @@ typedef struct {
 typedef struct {
   uv_getaddrinfo_t req;
   uint32_t token;
+  uint64_t ticket;
   char *host;
   loop_ctx *ctx;
 } resolve_req_t;
 
 #define MAX_RES_CANCEL (MAX_RESOLVE_REQ + 1)
-#define MAX_RAW (4 * MAX_CONN)
+/* The raw registry keys a registration by slot and operation. Every supported operation gets its own stride,
+   so the mapping `(slot, op) -> slot * RAW_OPS + op` is injective over the whole supported range: no pair can
+   alias another, and no value can overflow the table index. Operations outside the six are refused. */
+#define RAW_OPS 6
+#define MAX_RAW (RAW_OPS * MAX_CONN)
+/* The primary table holds at most one live registration per `(slot, operation)`. Overlapping operations on the
+   same key — concurrent raw writes are the standing case — occupy the overflow pool instead, so a registration
+   never overwrites or releases another still-pending continuation. The total bound is the sum of the two, and a
+   full registry refuses a new registration loudly instead of dropping one. */
+#define MAX_RAW_EXTRA MAX_CONN
+typedef struct { lean_object *k; uint64_t ticket; uint32_t id; } raw_entry_t;
+typedef struct { lean_object *k; uint64_t ticket; uint32_t id; uint32_t idx; uint32_t op; } raw_extra_t;
 
 /* **One loop context.** Every mutable part of the shim lives here: the libuv loop and its handles, the
    connection slot table, the submission queue, the event queue, the raw completion registry, the resolve
@@ -219,23 +282,44 @@ typedef struct {
    the `np_uv_ctx_*` exports. The two share only one thing -- the process-wide connection-generation source,
    because a connection identity must be unequal across contexts as well as across slot reuse. */
 struct loop_ctx {
+  /* This context's opaque-identity registry entry, or NULL for the static default context. It is valid for as
+     long as the storage is: the entry is released only after every admitted call and callback has retired. */
+  ctx_entry *reg;
   uv_loop_t *loop;
   uv_tcp_t server;
+  int server_ref; /* one live-use reference while the embedded listening handle exists */
   uv_async_t async;
   uv_timer_t wheel_timer;
   int wheel_timer_up;
   uv_signal_t signal;
   int signal_up;
+  int signal_ref; /* one live-use reference while the signal watcher exists */
   int signal_repeating;
   conn_t conns[MAX_CONN];
-  lean_object *raw[MAX_RAW];
+  /* Per-slot peer snapshot, indexed like `conns`. Its publish, clear and copy all take `sub_lock`, so a
+     foreign reader copies a coherent record without touching connection state. */
+  peer_snap_t peers[MAX_CONN];
+  /* The original key-only raw registry (NR2): one replaceable entry per `(slot, operation)`, unchanged. */
+  lean_object *raw_legacy[MAX_RAW];
+  size_t raw_legacy_count;
+  /* The ticketed registry: fixed key-indexed primary entries plus an overflow pool for overlapping
+     registrations on the same key, all taken only by their exact identity and ticket. */
+  raw_entry_t raw[MAX_RAW];
+  raw_extra_t raw_extra[MAX_RAW_EXTRA];
   size_t raw_live_count;
   uv_mutex_t raw_lock;
   int raw_up;
-  uint64_t (*ev)[3];
+  /* Each event records its kind, connection, argument, the private registration ticket it belongs to, and the
+     loop epoch current when it was queued. The public drain still yields the established (kind, conn, arg)
+     prefix; the private ticketed drain appends the ticket words, and both drop records from an earlier epoch. */
+  uint64_t (*ev)[5];
   size_t ev_cap;
   int ev_n;
   int ev_dropped;
+  /* The default context is stopped and restarted (a listener bind retires the previous loop), while a created
+     context is released instead. This counter, advanced once per new loop and never wrapped, is the fence that
+     keeps a previous loop's queued events and results out of the restarted one. */
+  uint64_t epoch;
   /* Set while this context's loop thread is inside a *non-blocking* iteration. */
   int loop_running;
   submit_t sub[MAX_SUBMIT];
@@ -252,9 +336,10 @@ struct loop_ctx {
   int listener_mode;
   /* The fallback group route. One context owns the sole listening handle and its `on_conn` callback; each
      accepted socket's descriptor is duplicated and queued to a target context round-robin, whose owner opens
-     it as a normal connection slot. `accept_targets` is filled before the callback is installed and stays
-     immutable while `accept_armed` is set. */
-  loop_ctx *accept_targets[MAX_ACCEPT_TARGETS];
+     it as a normal connection slot. `accept_target_ids` holds only opaque target identities, filled before the
+     callback is installed and immutable while `accept_armed` is set, so a stale target cannot route through a
+     reused allocator address. */
+  uint64_t accept_target_ids[MAX_ACCEPT_TARGETS];
   int accept_target_count;
   int accept_target_rr;
   int accept_dispatch;
@@ -285,19 +370,227 @@ struct loop_ctx {
    is created in. */
 static loop_ctx g_default_ctx = { .ops_report = -1 };
 
-/* A context handle is the context pointer, or 0 for the default context. 0 is therefore the legacy context's
-   handle and never a valid pointer, which is what keeps a default-context export from allocating. */
-static loop_ctx *ctx_of(uint64_t handle) {
-  return handle == 0 ? &g_default_ctx : (loop_ctx *)(uintptr_t)handle;
+/* **Opaque context identities.** A handle `np_uv_ctx_new` returns is an identity, never a storage address: a
+   process-wide registry maps each identity to its context, so a caller can hold and compare a handle without
+   learning anything about the storage behind it. One shared, monotonically increasing counter issues them, so
+   a successful creation always names a greater identity than every successful creation before it; an identity
+   is dropped when its context is released and is never issued again, so a later context cannot inherit it even
+   when the allocator hands it the same storage. When no further nonzero identity can be issued, creation
+   refuses with the existing failure value 0 and stays refused instead of wrapping. Handle 0 keeps naming the
+   static default context, which the registry does not hold. */
+typedef struct ctx_entry {
+  uint64_t id;
+  loop_ctx *ctx;
+  /* Admitted export calls and live asynchronous operations that may still touch `ctx`. Both are changed only
+     under `g_ctx_lock`. The free path seals the entry so no new admission enters, waits for the admitted calls
+     to retire, retires the loop, then requires the callbacks to have retired before releasing the storage. */
+  size_t uses;
+  size_t callbacks;
+  int sealed; /* no new use may be admitted; one free owns the teardown */
+  /* The non-default context's immutable owner. It is set exactly once, under `g_ctx_lock`, by the private Lean
+     binding's native `np_uv_ctx_bind_owner`; no loop-affine call claims it implicitly. `owner_valid` is the
+     publication gate: the fields below are meaningless while it is clear. Handle 0 is never registered and never
+     bound. */
+  uv_thread_t owner;
+  int owner_valid;
+} ctx_entry;
+
+/* Stable heap entries, because `loop_ctx` keeps a back-pointer to its own entry while the pointer array may be
+   reallocated. An entry is freed only after the context storage it names has been released. */
+static ctx_entry **g_ctx_entries;
+static size_t g_ctx_entries_cap;
+static size_t g_ctx_entries_n;
+static uint64_t g_ctx_next_id = 1;
+static int g_ctx_ids_exhausted;
+static uv_mutex_t g_ctx_lock;
+static uv_cond_t g_ctx_cond;
+static int g_ctx_lock_up;
+static int g_ctx_cond_up;
+static uv_once_t g_ctx_lock_once = UV_ONCE_INIT;
+
+static void init_ctx_registry(void) {
+  g_ctx_lock_up = (uv_mutex_init(&g_ctx_lock) == 0);
+  g_ctx_cond_up = g_ctx_lock_up && (uv_cond_init(&g_ctx_cond) == 0);
 }
 
-/* A generation is advanced for every slot allocation. The public id uses 20 generation bits and 12 slot bits,
-   so a queued event from a previous occupant can never name a new occupant of the same slot. The counter is
-   process-wide rather than per context: two contexts allocating the same slot must carry different
-   generations, or the contract that makes a stale event name nothing would not hold across them. */
+/* The entry for `id`, or NULL. The caller holds `g_ctx_lock`. */
+static ctx_entry *ctx_entry_find(uint64_t id) {
+  for (size_t i = 0; i < g_ctx_entries_n; i++)
+    if (g_ctx_entries[i]->id == id) return g_ctx_entries[i];
+  return NULL;
+}
+
+/* Admit one handle-taking call. Handle 0 names the static default context, which keeps its existing behavior
+   and is never registered, sealed or reference counted. For a nonzero handle the identity is resolved and its
+   live-use reference taken in one critical section, so the returned storage cannot be released before the
+   caller drops the reference. Returns 0 for a stale, already-released or sealed handle; the caller must not
+   touch context storage then. */
+static int ctx_acquire(uint64_t handle, loop_ctx **out, ctx_entry **ref) {
+  if (handle == 0) { *out = &g_default_ctx; *ref = NULL; return 1; }
+  uv_once(&g_ctx_lock_once, init_ctx_registry);
+  if (!g_ctx_lock_up) return 0;
+  uv_mutex_lock(&g_ctx_lock);
+  ctx_entry *e = ctx_entry_find(handle);
+  if (e == NULL || e->sealed) { uv_mutex_unlock(&g_ctx_lock); return 0; }
+  e->uses++;
+  *out = e->ctx;
+  *ref = e;
+  uv_mutex_unlock(&g_ctx_lock);
+  return 1;
+}
+
+/* Admit one loop-affine call on a nonzero handle without ever claiming ownership. The same critical section
+   resolves the identity, requires the context to be already bound to the calling thread, and takes the
+   live-use reference. Native `np_uv_ctx_bind_owner` is the only linearization point that publishes an owner, so
+   an accidental first call cannot bind a context that its Lean loop has not bound yet. A wrong owner and an
+   unbound context are both reported as an owner refusal, separately from a stale/sealed handle, so the export
+   can raise the owner-affinity `IO.Error` without touching loop state. Handle 0 is the static default context
+   and is exempt: it is never bound and never refused for owner affinity. */
+static int ctx_admit_affine(uint64_t handle, loop_ctx **out, ctx_entry **ref, int *owner_refused) {
+  *owner_refused = 0;
+  if (handle == 0) { *out = &g_default_ctx; *ref = NULL; return 1; }
+  uv_once(&g_ctx_lock_once, init_ctx_registry);
+  if (!g_ctx_lock_up) return 0;
+  uv_thread_t self = uv_thread_self();
+  uv_mutex_lock(&g_ctx_lock);
+  ctx_entry *e = ctx_entry_find(handle);
+  int ok = 0;
+  if (e != NULL && !e->sealed) {
+    if (e->owner_valid && uv_thread_equal(&e->owner, &self)) {
+      e->uses++;
+      *out = e->ctx;
+      *ref = e;
+      ok = 1;
+    } else {
+      *owner_refused = 1;
+    }
+  }
+  uv_mutex_unlock(&g_ctx_lock);
+  return ok;
+}
+
+/* Drop an admitted call's reference. A NULL entry is the default context, which holds none. */
+static void ctx_release(ctx_entry *ref) {
+  if (ref == NULL) return;
+  uv_mutex_lock(&g_ctx_lock);
+  if (ref->uses > 0) ref->uses--;
+  if (ref->uses == 0 && ref->sealed) uv_cond_broadcast(&g_ctx_cond);
+  uv_mutex_unlock(&g_ctx_lock);
+}
+
+/* Protect one asynchronous operation that can call back into `ctx` after the export that started it returned.
+   The free path retires the loop and requires these to fall to zero before releasing storage, so a callback
+   never observes freed memory. The static default context keeps its old behavior: no reference. */
+static void ctx_cb_acquire(loop_ctx *ctx) {
+  if (ctx == NULL || ctx->reg == NULL) return;
+  uv_once(&g_ctx_lock_once, init_ctx_registry);
+  if (!g_ctx_lock_up) return;
+  uv_mutex_lock(&g_ctx_lock);
+  ctx->reg->callbacks++;
+  uv_mutex_unlock(&g_ctx_lock);
+}
+
+static void ctx_cb_release(loop_ctx *ctx) {
+  if (ctx == NULL || ctx->reg == NULL) return;
+  uv_mutex_lock(&g_ctx_lock);
+  if (ctx->reg->callbacks > 0) ctx->reg->callbacks--;
+  if (ctx->reg->callbacks == 0 && ctx->reg->sealed) uv_cond_broadcast(&g_ctx_cond);
+  uv_mutex_unlock(&g_ctx_lock);
+}
+
+/* Issue the next identity for `ctx`, or 0 when the identity space is exhausted or the registry cannot grow.
+   The caller releases `ctx` on 0. UINT64_MAX is issued and then exhaustion is recorded, so the counter never
+   wraps to 0 or to an identity already issued. */
+static uint64_t ctx_id_assign(loop_ctx *ctx) {
+  uv_once(&g_ctx_lock_once, init_ctx_registry);
+  /* Without the drain condition the context could never be released, so refuse creation instead. */
+  if (!g_ctx_lock_up || !g_ctx_cond_up) return 0;
+  uint64_t id = 0;
+  uv_mutex_lock(&g_ctx_lock);
+  if (!g_ctx_ids_exhausted) {
+    if (g_ctx_entries_n == g_ctx_entries_cap) {
+      size_t cap = g_ctx_entries_cap == 0 ? 4 : g_ctx_entries_cap * 2;
+      ctx_entry **grown = realloc(g_ctx_entries, cap * sizeof(*grown));
+      if (grown != NULL) {
+        g_ctx_entries = grown;
+        g_ctx_entries_cap = cap;
+      }
+    }
+    ctx_entry *e = (g_ctx_entries_n < g_ctx_entries_cap) ? malloc(sizeof(*e)) : NULL;
+    if (e != NULL) {
+      e->id = g_ctx_next_id;
+      e->ctx = ctx;
+      e->uses = 0;
+      e->callbacks = 0;
+      e->sealed = 0;
+      e->owner_valid = 0;
+      memset(&e->owner, 0, sizeof(e->owner));
+      id = e->id;
+      g_ctx_entries[g_ctx_entries_n++] = e;
+      ctx->reg = e;
+      if (id == UINT64_MAX) g_ctx_ids_exhausted = 1;
+      else g_ctx_next_id = id + 1;
+    }
+  }
+  uv_mutex_unlock(&g_ctx_lock);
+  return id;
+}
+
+/* Remove the entry for `id`/`ctx` from the registry and return it for release. The caller holds g_ctx_lock. */
+static ctx_entry *ctx_entry_remove(uint64_t id, loop_ctx *ctx) {
+  for (size_t i = 0; i < g_ctx_entries_n; i++) {
+    ctx_entry *e = g_ctx_entries[i];
+    if (e->id == id && e->ctx == ctx) {
+      g_ctx_entries[i] = g_ctx_entries[g_ctx_entries_n - 1];
+      g_ctx_entries_n--;
+      return e;
+    }
+  }
+  return NULL;
+}
+
+/* Admit a handle-taking export. `ctx` is the context storage and `ctx_ref` the registry reference to release;
+   handle 0 yields the static default context with no reference. A refused admission goes straight to the
+   export's failure value, which must not touch context storage. */
+#define CTX_ADMIT(handle) \
+  loop_ctx *ctx = NULL; \
+  ctx_entry *ctx_ref = NULL; \
+  if (!ctx_acquire((handle), &ctx, &ctx_ref))
+
+/* The same admission for an export that touches loop state (a driver, a bind, or a listener install). A
+   non-default context must already have been bound by native `np_uv_ctx_bind_owner`; an unbound context or a
+   wrong owner is refused with the owner-affinity `IO.Error` rather than the export's ordinary failure value. */
+#define CTX_ADMIT_AFFINE(handle, failure_value) \
+  loop_ctx *ctx = NULL; \
+  ctx_entry *ctx_ref = NULL; \
+  int ctx_owner_refused = 0; \
+  if (!ctx_admit_affine((handle), &ctx, &ctx_ref, &ctx_owner_refused)) { \
+    if (ctx_owner_refused) return ctx_owner_error(); \
+    return (failure_value); \
+  }
+
+/* Evaluate the result exactly once while `ctx_ref` is still held, then drop the reference and return only the
+   saved result. Evaluating after the release would let the free path tear the context down under the
+   expression (a listener-mode read, a queued submission, `destroy_loop`) and use freed storage. */
+#define CTX_RETURN(value) do { \
+  lean_object *ctx_result = (value); \
+  ctx_release(ctx_ref); \
+  return ctx_result; \
+} while (0)
+
+/* The owner-affinity failure a wrong-owner loop-affine export returns. It is a genuine `IO.Error`, so the Lean
+   call surface keeps `IO UInt32` and the drained-success `0` stays unambiguous. */
+static lean_object *ctx_owner_error(void) {
+  return lean_io_result_mk_error(lean_mk_io_user_error(
+    lean_mk_string("Io.CarrierLoop: a loop is driven only by its owning carrier thread")));
+}
+
+/* A generation is advanced for every slot allocation. The public ID uses 20 generation bits and 12 slot bits,
+   so a queued event from a previous occupant cannot name a new occupant of the same slot before the 20-bit
+   generation counter wraps. The counter is process-wide rather than per context, so allocations of the same
+   slot in different contexts receive distinct generations until wrap. */
 static uint32_t g_conn_gen = 1;
 #define CONN_IDX_MASK 0xFFFu
-static uint32_t public_id(loop_ctx *ctx, uint32_t idx) { return idx < MAX_CONN ? ctx->conns[idx].id : 0; }
 
 static uint32_t next_generation(void) {
   for (;;) {
@@ -325,33 +618,219 @@ static void ensure_ctx_locks(loop_ctx *ctx) {
   if (ctx == &g_default_ctx) uv_once(&g_default_locks_once, init_default_locks);
 }
 
+/* Capture a newly established connection's peer address on the loop thread and publish it for the foreign
+   getters. A refused `getpeername` publishes no valid record: the capture is one-time and is not retried. */
+static void peer_snapshot_capture(loop_ctx *ctx, conn_t *c) {
+  if (c->idx < 0 || c->idx >= MAX_CONN || !ctx->mutex_up) return;
+  struct sockaddr_storage ss;
+  socklen_t len = sizeof(ss);
+  unsigned char packed[19];
+  size_t n = 0;
+  if (uv_tcp_getpeername(&c->handle, (struct sockaddr *)&ss, &len) == 0)
+    n = pack_sockaddr_bytes((const struct sockaddr *)&ss, packed);
+  uv_mutex_lock(&ctx->sub_lock);
+  peer_snap_t *p = &ctx->peers[c->idx];
+  p->valid = (n != 0);
+  p->full_id = c->id;
+  memset(p->packed, 0, sizeof(p->packed));
+  if (n != 0) memcpy(p->packed, packed, n);
+  uv_mutex_unlock(&ctx->sub_lock);
+}
+
+/* Clear a slot's peer record before the slot is released or reused, so a retained identity for the previous
+   occupant cannot read the next occupant's address. */
+static void peer_snapshot_clear(loop_ctx *ctx, uint32_t idx) {
+  if (idx >= MAX_CONN || !ctx->mutex_up) return;
+  uv_mutex_lock(&ctx->sub_lock);
+  peer_snap_t *p = &ctx->peers[idx];
+  p->valid = 0;
+  p->full_id = 0;
+  memset(p->packed, 0, sizeof(p->packed));
+  uv_mutex_unlock(&ctx->sub_lock);
+}
+
+/* Copy one slot's peer record under its lock. Returns 1 when the copied record is valid. */
+static int peer_snapshot_copy(loop_ctx *ctx, uint32_t idx, peer_snap_t *out) {
+  if (idx >= MAX_CONN || !ctx->mutex_up) return 0;
+  uv_mutex_lock(&ctx->sub_lock);
+  *out = ctx->peers[idx];
+  uv_mutex_unlock(&ctx->sub_lock);
+  return out->valid;
+}
+
+/* Non-claiming admission for an export that reads owner-owned state. Handle 0 is the static default context
+   and keeps its legacy path; a nonzero context must already be bound to the calling thread, and an unbound or
+   wrong-thread caller is refused without claiming ownership. The caller holds `ref`'s live use. */
+static int ctx_owner_check(ctx_entry *ref) {
+  if (ref == NULL) return 1;
+  uv_thread_t self = uv_thread_self();
+  uv_mutex_lock(&g_ctx_lock);
+  int ok = ref->owner_valid && uv_thread_equal(&ref->owner, &self);
+  uv_mutex_unlock(&g_ctx_lock);
+  return ok;
+}
+
+/* The one key mapping the raw registry uses: `(slot, operation)` to `slot * RAW_OPS + operation`. It is
+   injective over every supported pair (slot < MAX_CONN, operation < RAW_OPS), cannot overflow the table, and
+   refuses anything outside that range, so two different operations or connections can never share an entry. */
+static int raw_index(uint32_t idx, uint32_t op, size_t *out) {
+  if (idx >= MAX_CONN || op >= RAW_OPS) return 0;
+  *out = (size_t)idx * RAW_OPS + (size_t)op;
+  return 1;
+}
+
 /* Contract: `k` is an owned Lean reference (extern arguments are owned; the compiler inserts an increment when a
    value is used again), so this function either stores it or decrements it -- never both, never neither. A
-   refusal is reported as 0 so the Lean caller fails loudly rather than leaving the operation stranded. */
-LEAN_EXPORT lean_object *np_ctx_raw_register(uint64_t handle, uint32_t idx, uint32_t op, lean_object *k) {
-  loop_ctx *ctx = ctx_of(handle);
-  size_t i = (size_t)idx * 4 + op;
-  if (i >= MAX_RAW || !ctx->raw_up) {
-    if (getenv("NETUV_RAW_CHECK")) fprintf(stderr, "raw_register refused: idx=%u op=%u i=%zu up=%d max=%d\n", idx, op, i, ctx->raw_up, MAX_RAW);
-    lean_dec(k); return lean_io_result_mk_ok(lean_box_uint32(0));
+   refusal is reported as 0 so the Lean caller fails loudly rather than leaving the operation stranded.
+
+   The entry carries the registration's private ticket. Registrations never replace one another: the primary
+   table holds one live entry per `(slot, operation)` and the overflow pool holds every additional live one for
+   that key, so overlapping operations on one connection retain their own continuations until each is taken by
+   its exact ticket. A full registry refuses the new registration (0) without discarding any existing entry.
+   Ticket 0 names no registration and is refused here, because it could never be matched exactly by a
+   completion. */
+LEAN_EXPORT lean_object *np_ctx_raw_register_t(uint64_t handle, uint32_t conn, uint32_t op,
+                                               uint64_t ticket, lean_object *k) {
+  CTX_ADMIT(handle) { lean_dec(k); return lean_io_result_mk_ok(lean_box_uint32(0)); }
+  uint32_t idx = conn & CONN_IDX_MASK;
+  size_t i = 0;
+  /* A listener's accept-side keepalive registration has no connection identity; every completion-bearing
+     operation must name a nonzero one. Ticket 0 never names a registration. */
+  if ((conn == 0 && op != 0) || ticket == 0 || !raw_index(idx, op, &i) || !ctx->raw_up) {
+    if (getenv("NETUV_RAW_CHECK")) fprintf(stderr, "raw_register refused: conn=%u op=%u ticket=%llu up=%d max=%d\n",
+                                            conn, op, (unsigned long long)ticket, ctx->raw_up, MAX_RAW);
+    lean_dec(k);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
   if (getenv("NETUV_RAW_CHECK")) {
-    if (lean_is_scalar(k)) { lean_dec(k); return lean_io_result_mk_ok(lean_box_uint32(0)); }
+    if (lean_is_scalar(k)) { lean_dec(k); CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0))); }
+  }
+  /* A ticketed registration belongs to one loop incarnation. Admission holds the lifecycle lock across the
+     stop check and the registry insert, so the stop either publishes first (this registration is refused) or
+     finds the registration when its teardown drains the registry. A continuation is therefore never admitted
+     after the drain that would have settled it. */
+  int sub_held = 0;
+  if (ctx->mutex_up) {
+    uv_mutex_lock(&ctx->sub_lock);
+    sub_held = 1;
+    if (ctx->stopping) {
+      uv_mutex_unlock(&ctx->sub_lock);
+      lean_dec(k);
+      CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+    }
+  }
+  int placed = 0;
+  uv_mutex_lock(&ctx->raw_lock);
+  raw_entry_t *entry = &ctx->raw[i];
+  if (entry->k == NULL) {
+    entry->k = k;
+    entry->ticket = ticket;
+    entry->id = conn;
+    placed = 1;
+  } else if (entry->ticket != ticket || entry->id != conn) {
+    for (size_t j = 0; j < MAX_RAW_EXTRA; j++) {
+      raw_extra_t *extra = &ctx->raw_extra[j];
+      if (extra->k == NULL) {
+        extra->k = k;
+        extra->ticket = ticket;
+        extra->id = conn;
+        extra->idx = idx;
+        extra->op = op;
+        placed = 1;
+        break;
+      }
+    }
+  }
+  if (placed) ctx->raw_live_count++;
+  uv_mutex_unlock(&ctx->raw_lock);
+  if (sub_held) uv_mutex_unlock(&ctx->sub_lock);
+  if (!placed) {
+    /* A duplicate key/ticket or a full registry is a loud refusal; no live continuation is dropped. */
+    lean_dec(k);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
+}
+
+LEAN_EXPORT lean_object *np_ctx_raw_count_t(uint64_t handle) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  size_t n = 0;
+  if (ctx->raw_up) { uv_mutex_lock(&ctx->raw_lock); n = ctx->raw_live_count; uv_mutex_unlock(&ctx->raw_lock); }
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)n)));
+}
+
+/* The original key-only raw registry. Its slot-index key, replace-on-register and key-only take semantics are
+   unchanged; the ticketed registry above is the separate, private one the runtime uses. */
+LEAN_EXPORT lean_object *np_ctx_raw_register(uint64_t handle, uint32_t idx, uint32_t op, lean_object *k) {
+  CTX_ADMIT(handle) { lean_dec(k); return lean_io_result_mk_ok(lean_box_uint32(0)); }
+  size_t i = 0;
+  if (!raw_index(idx, op, &i) || !ctx->raw_up) {
+    lean_dec(k);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
   uv_mutex_lock(&ctx->raw_lock);
-  lean_object *old = ctx->raw[i];
-  if (old == NULL) ctx->raw_live_count++;
-  ctx->raw[i] = k;
+  lean_object *old = ctx->raw_legacy[i];
+  if (old == NULL) ctx->raw_legacy_count++;
+  ctx->raw_legacy[i] = k;
   uv_mutex_unlock(&ctx->raw_lock);
-  if (old) lean_dec(old);   /* `old == k` is legal: the second use of one closure carries its own increment */
-  return lean_io_result_mk_ok(lean_box_uint32(1));
+  if (old) lean_dec(old);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
+}
+
+LEAN_EXPORT lean_object *np_ctx_raw_take(uint64_t handle, uint32_t idx, uint32_t op) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_alloc_ctor(0, 0, 0));
+  size_t i = 0;
+  lean_object *k = NULL;
+  if (raw_index(idx, op, &i) && ctx->raw_up) {
+    uv_mutex_lock(&ctx->raw_lock);
+    k = ctx->raw_legacy[i];
+    if (k != NULL) {
+      ctx->raw_legacy[i] = NULL;
+      ctx->raw_legacy_count--;
+    }
+    uv_mutex_unlock(&ctx->raw_lock);
+  }
+  lean_object *r;
+  if (k != NULL) { r = lean_alloc_ctor(1, 1, 0); lean_ctor_set(r, 0, k); }
+  else           { r = lean_alloc_ctor(0, 0, 0); }
+  CTX_RETURN(lean_io_result_mk_ok(r));
+}
+
+/* The private ticket-0 event take: the key-only entry may be consulted only while the event's full
+   generation-bearing identity still names the live slot, so a stale legacy event cannot consume a successor's
+   registration. `np_ctx_raw_take` keeps its unchanged slot-keyed behavior for the public API. */
+LEAN_EXPORT lean_object *np_ctx_raw_take0(uint64_t handle, uint32_t full_id, uint32_t op) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_alloc_ctor(0, 0, 0));
+  ensure_ctx_locks(ctx);
+  uint32_t idx = full_id & CONN_IDX_MASK;
+  int current = 0;
+  if (ctx->mutex_up) {
+    uv_mutex_lock(&ctx->sub_lock);
+    current = full_id != 0 && idx < MAX_CONN && ctx->conns[idx].used && ctx->conns[idx].id == full_id;
+    uv_mutex_unlock(&ctx->sub_lock);
+  }
+  size_t i = 0;
+  lean_object *k = NULL;
+  if (current && raw_index(idx, op, &i) && ctx->raw_up) {
+    uv_mutex_lock(&ctx->raw_lock);
+    k = ctx->raw_legacy[i];
+    if (k != NULL) {
+      ctx->raw_legacy[i] = NULL;
+      ctx->raw_legacy_count--;
+    }
+    uv_mutex_unlock(&ctx->raw_lock);
+  }
+  lean_object *r;
+  if (k != NULL) { r = lean_alloc_ctor(1, 1, 0); lean_ctor_set(r, 0, k); }
+  else           { r = lean_alloc_ctor(0, 0, 0); }
+  CTX_RETURN(lean_io_result_mk_ok(r));
 }
 
 LEAN_EXPORT lean_object *np_ctx_raw_count(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   size_t n = 0;
-  if (ctx->raw_up) { uv_mutex_lock(&ctx->raw_lock); n = ctx->raw_live_count; uv_mutex_unlock(&ctx->raw_lock); }
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)n));
+  if (ctx->raw_up) { uv_mutex_lock(&ctx->raw_lock); n = ctx->raw_legacy_count; uv_mutex_unlock(&ctx->raw_lock); }
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)n)));
 }
 
 /* Release every registration still held at loop teardown: those continuations can never run, and dropping
@@ -360,37 +839,139 @@ static void raw_drain(loop_ctx *ctx) {
   if (!ctx->raw_up) return;
   uv_mutex_lock(&ctx->raw_lock);
   for (size_t i = 0; i < MAX_RAW; i++) {
-    if (ctx->raw[i] != NULL) { lean_dec(ctx->raw[i]); ctx->raw[i] = NULL; }
+    if (ctx->raw_legacy[i] != NULL) {
+      lean_dec(ctx->raw_legacy[i]);
+      ctx->raw_legacy[i] = NULL;
+    }
+  }
+  ctx->raw_legacy_count = 0;
+  for (size_t i = 0; i < MAX_RAW; i++) {
+    if (ctx->raw[i].k != NULL) {
+      lean_dec(ctx->raw[i].k);
+      ctx->raw[i].k = NULL;
+      ctx->raw[i].ticket = 0;
+      ctx->raw[i].id = 0;
+    }
+  }
+  for (size_t i = 0; i < MAX_RAW_EXTRA; i++) {
+    if (ctx->raw_extra[i].k != NULL) {
+      lean_dec(ctx->raw_extra[i].k);
+      ctx->raw_extra[i].k = NULL;
+      ctx->raw_extra[i].ticket = 0;
+      ctx->raw_extra[i].id = 0;
+      ctx->raw_extra[i].idx = 0;
+      ctx->raw_extra[i].op = 0;
+    }
   }
   ctx->raw_live_count = 0;
   uv_mutex_unlock(&ctx->raw_lock);
 }
 
-LEAN_EXPORT lean_object *np_ctx_raw_take(uint64_t handle, uint32_t idx, uint32_t op) {
-  loop_ctx *ctx = ctx_of(handle);
-  size_t i = (size_t)idx * 4 + op;
+/* Take one registration only when its stored ticket is exactly the caller's: a completion or withdrawal from a
+   retired registration therefore finds nothing instead of consuming a successor's same-key entry. */
+LEAN_EXPORT lean_object *np_ctx_raw_take_t(uint64_t handle, uint32_t conn, uint32_t op, uint64_t ticket) {
+  CTX_ADMIT(handle) {
+    lean_object *none = lean_alloc_ctor(0, 0, 0);
+    return lean_io_result_mk_ok(none);
+  }
+  uint32_t idx = conn & CONN_IDX_MASK;
+  size_t i = 0;
   lean_object *k = NULL;
-  if (i < MAX_RAW && ctx->raw_up) {
+  if (conn != 0 && ticket != 0 && raw_index(idx, op, &i) && ctx->raw_up) {
     uv_mutex_lock(&ctx->raw_lock);
-    k = ctx->raw[i];
-    if (k != NULL) { ctx->raw[i] = NULL; ctx->raw_live_count--; }
+    raw_entry_t *entry = &ctx->raw[i];
+    if (entry->k != NULL && entry->ticket == ticket && entry->id == conn) {
+      k = entry->k;
+      entry->k = NULL;
+      entry->ticket = 0;
+      entry->id = 0;
+      ctx->raw_live_count--;
+    } else {
+      for (size_t j = 0; j < MAX_RAW_EXTRA; j++) {
+        raw_extra_t *extra = &ctx->raw_extra[j];
+        if (extra->k != NULL && extra->ticket == ticket && extra->id == conn &&
+            extra->idx == idx && extra->op == op) {
+          k = extra->k;
+          extra->k = NULL;
+          extra->ticket = 0;
+          extra->id = 0;
+          extra->idx = 0;
+          extra->op = 0;
+          ctx->raw_live_count--;
+          break;
+        }
+      }
+    }
     uv_mutex_unlock(&ctx->raw_lock);
   }
   lean_object *r;
   if (k != NULL) { r = lean_alloc_ctor(1, 1, 0); lean_ctor_set(r, 0, k); }
   else           { r = lean_alloc_ctor(0, 0, 0); }
-  return lean_io_result_mk_ok(r);
+  CTX_RETURN(lean_io_result_mk_ok(r));
 }
 
-LEAN_EXPORT lean_object *np_ctx_raw_live(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
+/* Take every ticketed raw registration still held, so teardown can settle the operations behind them instead of
+   simply dropping their continuations. The legacy key-only registry is separate and keeps its original
+   teardown behavior. The array holds the closures; no key or ticket is exposed. */
+LEAN_EXPORT lean_object *np_ctx_raw_take_all(uint64_t handle) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  /* The snapshot buffer is sized for the whole table, independent of the live count, so a concurrent
+     registration can neither make it too small nor race its capacity. On allocation failure the registry is
+     left untouched and the failure is loud; nothing is discarded without a buffer to carry it. */
+  lean_object **taken = malloc((size_t)(MAX_RAW + MAX_RAW_EXTRA) * sizeof(*taken));
+  if (taken == NULL && ctx->raw_up)
+    CTX_RETURN(lean_io_result_mk_error(lean_mk_io_user_error(
+      lean_mk_string("Io: the raw registry could not be drained at teardown"))));
+  size_t n = 0;
+  if (ctx->raw_up && taken != NULL) {
+    uv_mutex_lock(&ctx->raw_lock);
+    for (size_t i = 0; i < MAX_RAW; i++) {
+      if (ctx->raw[i].k != NULL) {
+        taken[n++] = ctx->raw[i].k;
+        ctx->raw[i].k = NULL;
+        ctx->raw[i].ticket = 0;
+        ctx->raw[i].id = 0;
+      }
+    }
+    for (size_t i = 0; i < MAX_RAW_EXTRA; i++) {
+      if (ctx->raw_extra[i].k != NULL) {
+        taken[n++] = ctx->raw_extra[i].k;
+        ctx->raw_extra[i].k = NULL;
+        ctx->raw_extra[i].ticket = 0;
+        ctx->raw_extra[i].id = 0;
+        ctx->raw_extra[i].idx = 0;
+        ctx->raw_extra[i].op = 0;
+      }
+    }
+    ctx->raw_live_count = 0;
+    uv_mutex_unlock(&ctx->raw_lock);
+  }
+  lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(n));
+  for (size_t i = 0; i < n; i++) arr = lean_array_push(arr, taken[i]);
+  free(taken);
+  CTX_RETURN(lean_io_result_mk_ok(arr));
+}
+
+LEAN_EXPORT lean_object *np_ctx_raw_live_t(uint64_t handle) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box(0));
   int live = 0;
   if (ctx->raw_up) {
     uv_mutex_lock(&ctx->raw_lock);
     live = ctx->raw_live_count != 0;
     uv_mutex_unlock(&ctx->raw_lock);
   }
-  return lean_io_result_mk_ok(lean_box(live));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box(live)));
+}
+
+LEAN_EXPORT lean_object *np_ctx_raw_live(uint64_t handle) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box(0));
+  int live = 0;
+  if (ctx->raw_up) {
+    uv_mutex_lock(&ctx->raw_lock);
+    live = ctx->raw_legacy_count != 0;
+    uv_mutex_unlock(&ctx->raw_lock);
+  }
+  CTX_RETURN(lean_io_result_mk_ok(lean_box(live)));
 }
 
 /* Per-kind operation counters, and the loop's own progress. Held unconditionally -- an increment is three
@@ -476,10 +1057,10 @@ static void res_token_remove(uint32_t *tab, int *n, uint32_t token) {
   tab[i] = tab[--(*n)];
 }
 
-static void push_ev(loop_ctx *ctx, uint64_t kind, uint64_t conn, uint64_t arg) {
+static void push_ev(loop_ctx *ctx, uint64_t kind, uint64_t conn, uint64_t arg, uint64_t ticket) {
   if ((size_t)ctx->ev_n == ctx->ev_cap) {
     size_t cap = ctx->ev_cap ? ctx->ev_cap * 2 : 4096;
-    uint64_t (*grown)[3] = realloc(ctx->ev, cap * sizeof(uint64_t[3]));
+    uint64_t (*grown)[5] = realloc(ctx->ev, cap * sizeof(uint64_t[5]));
     if (grown == NULL) {
       /* Out of memory, which is the one failure this queue cannot absorb: reported once, as kind 5, when there is
          room to report it. Nothing else drops an event. */
@@ -488,7 +1069,9 @@ static void push_ev(loop_ctx *ctx, uint64_t kind, uint64_t conn, uint64_t arg) {
     }
     ctx->ev = grown; ctx->ev_cap = cap;
   }
-  ctx->ev[ctx->ev_n][0] = kind; ctx->ev[ctx->ev_n][1] = conn; ctx->ev[ctx->ev_n][2] = arg; ctx->ev_n++;
+  ctx->ev[ctx->ev_n][0] = kind; ctx->ev[ctx->ev_n][1] = conn; ctx->ev[ctx->ev_n][2] = arg;
+  ctx->ev[ctx->ev_n][3] = ticket; ctx->ev[ctx->ev_n][4] = ctx->epoch;
+  ctx->ev_n++;
 }
 
 static void alloc_cb(uv_handle_t *h, size_t suggested, uv_buf_t *out);
@@ -519,12 +1102,21 @@ static int destroy_loop(loop_ctx *ctx);
 static conn_t *slot_alloc(loop_ctx *ctx) {
   for (int i = 0; i < MAX_CONN; i++)
     if (!ctx->conns[i].used) {
+      uint32_t gen = next_generation();
+      uint32_t id = (gen << 12) | (uint32_t)i;
+      /* Publication of `used` and the generation-bearing identity is guarded by `sub_lock`, the same lock a
+         legacy wrapper takes to snapshot them and the clear paths take to retire a slot, for every context
+         including 0. The surrounding peer-snapshot and lifecycle work stays outside it. */
+      peer_snapshot_clear(ctx, (uint32_t)i);
+      if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
       memset(&ctx->conns[i], 0, sizeof(conn_t));
       ctx->conns[i].used = 1;
       ctx->conns[i].idx = i;
       ctx->conns[i].owner = ctx;
-      uint32_t gen = next_generation();
-      ctx->conns[i].id = (gen << 12) | (uint32_t)i;
+      ctx->conns[i].id = id;
+      if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+      /* The slot's read/close callbacks may run long after the export that created it returned. */
+      ctx_cb_acquire(ctx);
       return &ctx->conns[i];
     }
   return NULL;
@@ -534,11 +1126,20 @@ static void on_close(uv_handle_t *h) {
   conn_t *c = (conn_t *)h->data;
   loop_ctx *ctx = c->owner;
   uint32_t id = c->id;
+  uint64_t close_ticket = c->close_ticket;
   free(c->buf);
-  c->buf = NULL; c->len = 0; c->cap = 0; c->want = 0; c->used = 0;
+  c->buf = NULL; c->len = 0; c->cap = 0; c->want = 0;
+  peer_snapshot_clear(ctx, (uint32_t)c->idx);
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  c->used = 0;
   c->reading = 0; c->pending = 0; c->eof = 0; c->rerr = 0;
+  c->read_ticket = 0; c->close_ticket = 0; c->writes = 0; c->shutting = 0;
+  c->delivered_valid = 0; c->delivered_n = 0; c->delivered_ticket = 0;
   c->id = 0;
-  push_ev(ctx, EV_CLOSE, id, 0);
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  push_ev(ctx, EV_CLOSE, id, 0, close_ticket);
+  /* The slot is fully retired now; this is the last callback that touches the context for it. */
+  ctx_cb_release(ctx);
 }
 
 static void on_reject_close(uv_handle_t *h) {
@@ -549,9 +1150,29 @@ static void on_reject_close(uv_handle_t *h) {
    so `slot_alloc` cannot hand the same handle out with a close still pending. */
 static void on_open_fail_close(uv_handle_t *h) {
   conn_t *c = (conn_t *)h->data;
+  loop_ctx *ctx = c->owner;
+  peer_snapshot_clear(ctx, (uint32_t)c->idx);
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
   c->used = 0;
+  c->delivered_valid = 0; c->delivered_n = 0; c->delivered_ticket = 0;
   c->id = 0;
   c->owner = NULL;
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  ctx_cb_release(ctx);
+}
+
+static void on_server_close(uv_handle_t *h) {
+  loop_ctx *ctx = (loop_ctx *)h->data;
+  /* Clear the flag before dropping the reference: the free path may be waiting on it and release the storage
+     as soon as the count reaches zero. */
+  ctx->server_ref = 0;
+  ctx_cb_release(ctx);
+}
+
+static void on_signal_close(uv_handle_t *h) {
+  loop_ctx *ctx = (loop_ctx *)h->data;
+  ctx->signal_ref = 0;
+  ctx_cb_release(ctx);
 }
 
 static void on_async(uv_async_t *h) {
@@ -581,6 +1202,10 @@ static int ensure_loop(loop_ctx *ctx) {
   if (!ctx->mutex_up || !ctx->raw_up || !ctx->res_lock_up || !ctx->resint_up) return 0;
   uv_mutex_lock(&ctx->sub_lock);
   if (ctx->loop != NULL) { uv_mutex_unlock(&ctx->sub_lock); return 1; }
+  /* A restart advances the epoch so the previous loop's queued events and submissions can never be read as
+     the new loop's. The counter is never wrapped: at its limit loop creation is refused and the context stays
+     stopped rather than reusing an epoch. */
+  if (ctx->epoch == UINT64_MAX) { uv_mutex_unlock(&ctx->sub_lock); return 0; }
   uv_loop_t *loop = malloc(sizeof(uv_loop_t));
   if (loop == NULL) { uv_mutex_unlock(&ctx->sub_lock); return 0; }
   if (uv_loop_init(loop) != 0) { free(loop); uv_mutex_unlock(&ctx->sub_lock); return 0; }
@@ -599,6 +1224,11 @@ static int ensure_loop(loop_ctx *ctx) {
     while (uv_run(loop, UV_RUN_NOWAIT) != 0) { }
     uv_loop_close(loop); free(loop); uv_mutex_unlock(&ctx->sub_lock); return 0;
   }
+  ctx->epoch++;
+  /* A drop recorded against the previous loop says nothing about the new one, and a resolved slot from it is
+     not a result the new loop may hand to a registration. */
+  ctx->ev_dropped = 0;
+  for (int i = 0; i < MAX_RESOLVE; i++) ctx->resolved[i].used = 0;
   ctx->loop = loop;
   ctx->async_up = 1;
   ctx->wheel_timer_up = 1;
@@ -613,15 +1243,26 @@ static void on_accept_tmp_close(uv_handle_t *h) {
 /* Queue an accepted descriptor to a target context's owner. Returns 1 when the record is queued, 0 when the
    target's loop or queue cannot take it; the caller closes the descriptor on 0. */
 static int push_accept_fd(loop_ctx *target, int fd) {
-  if (target == NULL || target->loop == NULL || !target->mutex_up) return 0;
+  if (target == NULL || !target->mutex_up) return 0;
+  /* The liveness decision, the stopping check, the enqueue, the readiness check and the wake all share
+     `sub_lock` with the target's `close_all`: a descriptor is either queued before the async handle closes, or
+     refused rather than queued into a loop whose teardown has started. A nonzero target that has already
+     published its stop is refused here, before the descriptor becomes queued work; the static default context
+     keeps its legacy acceptance-and-restart behavior. A wake while the loop is already running is harmless, so
+     the unsynchronized running flag is not read here. */
   uv_mutex_lock(&target->sub_lock);
-  if (target->sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&target->sub_lock); return 0; }
+  if (target->loop == NULL || target->sub_n >= MAX_SUBMIT ||
+      (target != &g_default_ctx && target->stopping)) {
+    uv_mutex_unlock(&target->sub_lock);
+    return 0;
+  }
   submit_t *s = &target->sub[target->sub_n++];
   memset(s, 0, sizeof(*s));
   s->kind = SUB_ACCEPT_FD;
   s->fd = fd;
+  s->epoch = target->epoch;
+  if (!target->stopping && target->async_up) uv_async_send(&target->async);
   uv_mutex_unlock(&target->sub_lock);
-  if (!target->stopping && target->async_up && !target->loop_running) uv_async_send(&target->async);
   return 1;
 }
 
@@ -632,7 +1273,7 @@ static int push_accept_fd(loop_ctx *target, int fd) {
 static void on_conn_dispatch(loop_ctx *ctx, uv_stream_t *server, int status) {
   if (status < 0) return;
   accept_tmp_t *t = malloc(sizeof(accept_tmp_t));
-  if (t == NULL) { push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_ENOMEM); return; }
+  if (t == NULL) { push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_ENOMEM, 0); return; }
   uv_tcp_init(ctx->loop, &t->handle);
   t->handle.data = NULL;
   if (uv_accept(server, (uv_stream_t *)&t->handle) != 0) {
@@ -655,15 +1296,27 @@ static void on_conn_dispatch(loop_ctx *ctx, uv_stream_t *server, int status) {
   }
   if (dupfd < 0 || n <= 0) {
     if (dupfd >= 0) close(dupfd);
-    push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)(dupfd < 0 ? UV_EIO : UV_ECANCELED));
+    push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)(dupfd < 0 ? UV_EIO : UV_ECANCELED), 0);
     return;
   }
   int slot = ctx->accept_target_rr;
   ctx->accept_target_rr = (slot + 1) % n;
-  if (!push_accept_fd(ctx->accept_targets[slot], dupfd)) {
+  /* The stored value is only an opaque identity, never a storage address: resolve it and hold a live
+     reference for exactly this dispatch. A stale or sealed target fails closed rather than routing to a
+     successor that happens to reuse its allocator slot. */
+  loop_ctx *target = NULL;
+  ctx_entry *target_ref = NULL;
+  if (!ctx_acquire(ctx->accept_target_ids[slot], &target, &target_ref)) {
+    close(dupfd);
+    push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_ECANCELED, 0);
+    return;
+  }
+  int queued = push_accept_fd(target, dupfd);
+  ctx_release(target_ref);
+  if (!queued) {
     /* The target could not take the record: close the descriptor and surface the failure on this loop. */
     close(dupfd);
-    push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_ENOMEM);
+    push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_ENOMEM, 0);
   }
 }
 
@@ -682,7 +1335,7 @@ static void on_conn(uv_stream_t *server, int status) {
       uv_accept(server, (uv_stream_t *)&r->handle);
       uv_close((uv_handle_t *)&r->handle, on_reject_close);
     }
-    push_ev(ctx, EV_NO_SLOT, 0, 0);
+    push_ev(ctx, EV_NO_SLOT, 0, 0, 0);
     return;
   }
   uv_tcp_init(ctx->loop, &c->handle);
@@ -696,7 +1349,8 @@ static void on_conn(uv_stream_t *server, int status) {
      than one segment otherwise waits on the peer's delayed ACK, which is tens of milliseconds on loopback. */
   uv_tcp_nodelay(&c->handle, 1);
   ctx->cnt[CNT_ACCEPT]++;
-  push_ev(ctx, EV_ACCEPT, (uint64_t)c->id, 0);
+  peer_snapshot_capture(ctx, c);
+  push_ev(ctx, EV_ACCEPT, (uint64_t)c->id, 0, 0);
 }
 
 static void alloc_cb(uv_handle_t *h, size_t suggested, uv_buf_t *out) {
@@ -732,21 +1386,28 @@ static void deliver_read(conn_t *c) {
   if (c->len > 0) {
     /* The submitted size caps what one read returns, including bytes already buffered from an earlier read. The
        rest stays in the connection's buffer for the next submission; handing back all of it would make a read
-       size advisory and let a caller that asked for seven bytes receive ten. */
+       size advisory and let a caller that asked for seven bytes receive ten. The ticket stays on the slot until
+       `np_uv_ctx_take` consumes exactly the bytes this event names. */
     size_t n = c->len;
     if (c->want != 0 && n > c->want) n = c->want;
     c->pending = 0; c->want = 0;
-    push_ev(ctx, EV_READ, (uint64_t)c->id, (uint64_t)n);
+    c->delivered_valid = 1;
+    c->delivered_n = n;
+    c->delivered_ticket = c->read_ticket;
+    push_ev(ctx, EV_READ, (uint64_t)c->id, (uint64_t)n, c->read_ticket);
     return;
   }
   if (c->eof) {
-    c->pending = 0; c->want = 0;
-    push_ev(ctx, EV_READ, (uint64_t)c->id, 0);
+    uint64_t ticket = c->read_ticket;
+    c->pending = 0; c->want = 0; c->read_ticket = 0;
+    push_ev(ctx, EV_READ, (uint64_t)c->id, 0, ticket);
     return;
   }
   if (c->rerr) {
     int e = c->rerr; c->rerr = 0; c->pending = 0; c->want = 0;
-    push_ev(ctx, EV_READ, (uint64_t)c->id, (uint64_t)(int64_t)e);
+    uint64_t ticket = c->read_ticket;
+    c->read_ticket = 0;
+    push_ev(ctx, EV_READ, (uint64_t)c->id, (uint64_t)(int64_t)e, ticket);
     return;
   }
 }
@@ -779,14 +1440,21 @@ static void on_write(uv_write_t *req, int status) {
   write_req_t *w = (write_req_t *)req;
   conn_t *c = w->c;
   loop_ctx *ctx = c->owner;
-  if (c->writes > 0) c->writes--;
+  /* The slot may already name a successor. Only the connection that queued this write may have its in-flight
+     counter adjusted; the completion itself always reports the write's own identity and ticket. */
+  if (c->used && c->id == w->id && c->writes > 0) c->writes--;
   free(w->p);
+  push_ev(ctx, EV_WRITE, (uint64_t)w->id, (uint64_t)(int64_t)status, w->ticket);
   free(w);
-  push_ev(ctx, EV_WRITE, (uint64_t)c->id, (uint64_t)(int64_t)status);
+  ctx_cb_release(ctx);
 }
 
 static void cr_release(connect_req_t *cr) {
-  if (cr != NULL && --cr->refs == 0) free(cr);
+  if (cr == NULL || --cr->refs != 0) return;
+  loop_ctx *ctx = cr->c != NULL ? cr->c->owner : NULL;
+  free(cr);
+  /* Released only once both the connect callback and the timeout timer are done with the request. */
+  ctx_cb_release(ctx);
 }
 
 static void on_connect_timer_close(uv_handle_t *h) {
@@ -809,12 +1477,13 @@ static void on_connect(uv_connect_t *req, int status) {
        failure event is queued before the close callback runs, so Lean sees the cause before reuse. */
     if (!uv_is_closing((uv_handle_t *)&c->handle))
       uv_close((uv_handle_t *)&c->handle, on_close);
-    push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)status, token);
+    push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)status, token, cr->ticket);
     cr_release(cr);
     return;
   }
   uv_tcp_nodelay(&c->handle, 1);
-  push_ev(ctx, EV_CONNECT, (uint64_t)c->id, token);
+  peer_snapshot_capture(ctx, c);
+  push_ev(ctx, EV_CONNECT, (uint64_t)c->id, token, cr->ticket);
   cr_release(cr);
 }
 
@@ -828,70 +1497,104 @@ static void on_connect_timeout(uv_timer_t *h) {
   conn_t *c = cr->c;
   if (c != NULL && !uv_is_closing((uv_handle_t *)&c->handle))
     uv_close((uv_handle_t *)&c->handle, on_close);
-  push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ETIMEDOUT, cr->token);
+  push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ETIMEDOUT, cr->token, cr->ticket);
 }
 
 static void on_shutdown(uv_shutdown_t *req, int status) {
   shutdown_req_t *sh = (shutdown_req_t *)req;
   conn_t *c = sh->c;
   loop_ctx *ctx = c->owner;
+  /* The completion names the connection that submitted it, even if the slot already names a successor. */
+  push_ev(ctx, EV_SHUTDOWN, (uint64_t)sh->id, (uint64_t)(int64_t)status, sh->ticket);
   free(sh);
-  /* The write side is done, so the peer can read the FIN. The handle is **not** closed here: closing it while the
-     peer still has bytes in flight is what turns this clean end of stream into a reset. The close comes from
-     `SUB_CLOSE`, which drains first (see `on_drain`). */
-  push_ev(ctx, EV_SHUTDOWN, (uint64_t)c->id, (uint64_t)(int64_t)status);
+  ctx_cb_release(ctx);
 }
 
-/* Append one submission. Returns 1 when it was queued, 0 when the queue is full or the loop is gone -- a caller
-   that sees 0 must fail its operation rather than wait for a completion that was never asked for. */
-static int push_submit(loop_ctx *ctx, int kind, uint32_t conn, char *p, size_t n, size_t want) {
-  if (ctx->loop == NULL || !ctx->mutex_up) { free(p); return 0; }
+/* Append one submission. `full_id` is a connection's full public identity for a connection operation and 0
+   otherwise; the record keeps both its slot and that identity so a stale submission can never be applied to a
+   slot's successor. `ticket` is the private registration ticket the operation belongs to, and `epoch` names the
+   loop generation it was queued for. Returns 1 when it was queued, 0 when the queue is full or the loop is gone
+   -- a caller that sees 0 must fail its operation rather than wait for a completion that was never asked for. */
+static int push_submit(loop_ctx *ctx, int kind, uint32_t full_id, uint64_t ticket,
+                       char *p, size_t n, size_t want) {
+  int conn_op = kind == SUB_READ || kind == SUB_WRITE || kind == SUB_WRITEV ||
+                kind == SUB_SHUTDOWN || kind == SUB_CLOSE;
+  uint32_t idx = full_id & CONN_IDX_MASK;
+  if (!ctx->mutex_up) { free(p); return 0; }
+  if (conn_op && (full_id == 0 || idx >= MAX_CONN)) { free(p); return 0; }
+  /* The loop's liveness, the enqueue, the stop/readiness checks and the wake are one critical section under
+     the lock `close_all` takes to close the async handle. The owner's teardown therefore cannot free the loop
+     between this record's readiness decision and its `uv_async_send`, and a record is never queued into a
+     loop that is already gone or, for a nonzero context, into a loop whose stop has already been published.
+     An extra wake while the loop is running is harmless; the running flag is written outside this lock and is
+     not the authority here. The default context is the static `g_default_ctx`: it keeps its legacy acceptance
+     after a stop so it can be restarted, and only a registered context rejects a post-stop submission. */
   uv_mutex_lock(&ctx->sub_lock);
-  if (ctx->sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&ctx->sub_lock); free(p); return 0; }
-  ctx->sub[ctx->sub_n].kind = kind; ctx->sub[ctx->sub_n].conn = conn; ctx->sub[ctx->sub_n].p = p;
-  ctx->sub[ctx->sub_n].n = n; ctx->sub[ctx->sub_n].want = want; ctx->sub[ctx->sub_n].token = 0; ctx->sub[ctx->sub_n].timeout = 0;
-  ctx->sub[ctx->sub_n].family = 4; memset(ctx->sub[ctx->sub_n].a6, 0, 16);
-  ctx->sub[ctx->sub_n].buf = NULL; ctx->sub[ctx->sub_n].fd = -1; ctx->sub_n++;
+  if (ctx->loop == NULL || ctx->sub_n >= MAX_SUBMIT ||
+      (ctx != &g_default_ctx && ctx->stopping)) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    free(p);
+    return 0;
+  }
+  submit_t *s = &ctx->sub[ctx->sub_n++];
+  memset(s, 0, sizeof(*s));
+  s->kind = kind;
+  s->conn = conn_op ? idx : 0;
+  s->id = conn_op ? full_id : 0;
+  s->ticket = ticket;
+  s->epoch = ctx->epoch;
+  s->p = p; s->n = n; s->want = want;
+  s->family = 4; s->fd = -1;
+  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
   uv_mutex_unlock(&ctx->sub_lock);
-  if (!ctx->stopping && ctx->async_up && !ctx->loop_running) uv_async_send(&ctx->async);
   return 1;
 }
 
 /* Submit an outbound IPv4 connect. The address and port are host order. The token identifies the Lean
-   waiter; the loop allocates the slot, so a carrier never touches ctx->conns. Returns 1 when queued, 0 when the
-   loop is gone or the submission queue is full. */
-LEAN_EXPORT lean_object *np_uv_ctx_connect(uint64_t handle, uint32_t addr, uint32_t port, uint32_t token, uint32_t timeout_ms) {
-  loop_ctx *ctx = ctx_of(handle);
-  if (ctx->loop == NULL || !ctx->mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
+   waiter and the ticket identifies its registration; the loop allocates the slot, so a carrier never touches
+   ctx->conns. Returns 1 when queued, 0 when the loop is gone, the submission queue is full, or a nonzero
+   context has already been stopped. */
+LEAN_EXPORT lean_object *np_uv_ctx_connect_t(uint64_t handle, uint32_t addr, uint32_t port, uint32_t token,
+                                             uint32_t timeout_ms, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!ctx->mutex_up) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   uv_mutex_lock(&ctx->sub_lock);
-  if (ctx->sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&ctx->sub_lock); return lean_io_result_mk_ok(lean_box_uint32(0)); }
-  ctx->sub[ctx->sub_n].kind = SUB_CONNECT; ctx->sub[ctx->sub_n].conn = 0; ctx->sub[ctx->sub_n].p = NULL;
-  ctx->sub[ctx->sub_n].buf = NULL; ctx->sub[ctx->sub_n].n = addr; ctx->sub[ctx->sub_n].want = port;
-  ctx->sub[ctx->sub_n].token = token; ctx->sub[ctx->sub_n].timeout = timeout_ms;
-  ctx->sub[ctx->sub_n].family = 4; memset(ctx->sub[ctx->sub_n].a6, 0, 16);
-  ctx->sub[ctx->sub_n].fd = -1; ctx->sub_n++;
+  if (ctx->loop == NULL || ctx->sub_n >= MAX_SUBMIT || (handle != 0 && ctx->stopping)) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  submit_t *s = &ctx->sub[ctx->sub_n++];
+  memset(s, 0, sizeof(*s));
+  s->kind = SUB_CONNECT; s->n = addr; s->want = port;
+  s->token = token; s->timeout = timeout_ms; s->ticket = ticket; s->epoch = ctx->epoch;
+  s->family = 4; s->fd = -1;
+  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
   uv_mutex_unlock(&ctx->sub_lock);
-  if (!ctx->stopping && ctx->async_up && !ctx->loop_running) uv_async_send(&ctx->async);
-  return lean_io_result_mk_ok(lean_box_uint32(1));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
 
 /* Submit an outbound IPv6 connect. `addr` is the 16 address bytes in network order; the port is host order. The
-   token identifies the Lean waiter exactly as the IPv4 export's does. Returns 1 when queued, 0 when the loop is
-   gone, the submission queue is full, or the byte array is not 16 bytes. */
-LEAN_EXPORT lean_object *np_uv_ctx_connect6(uint64_t handle, lean_object *addr, uint32_t port, uint32_t token, uint32_t timeout_ms) {
-  loop_ctx *ctx = ctx_of(handle);
-  if (ctx->loop == NULL || !ctx->mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
-  if (lean_sarray_size(addr) < 16) return lean_io_result_mk_ok(lean_box_uint32(0));
+   token identifies the Lean waiter exactly as the IPv4 export's does, and the ticket its registration. Returns 1
+   when queued, 0 when the loop is gone, the submission queue is full, a nonzero context has already been
+   stopped, or the byte array is not 16 bytes. */
+LEAN_EXPORT lean_object *np_uv_ctx_connect6_t(uint64_t handle, lean_object *addr, uint32_t port,
+                                              uint32_t token, uint32_t timeout_ms, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!ctx->mutex_up) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  if (lean_sarray_size(addr) < 16) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   uv_mutex_lock(&ctx->sub_lock);
-  if (ctx->sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&ctx->sub_lock); return lean_io_result_mk_ok(lean_box_uint32(0)); }
-  ctx->sub[ctx->sub_n].kind = SUB_CONNECT; ctx->sub[ctx->sub_n].conn = 0; ctx->sub[ctx->sub_n].p = NULL;
-  ctx->sub[ctx->sub_n].buf = NULL; ctx->sub[ctx->sub_n].n = 0; ctx->sub[ctx->sub_n].want = port;
-  ctx->sub[ctx->sub_n].token = token; ctx->sub[ctx->sub_n].timeout = timeout_ms;
-  ctx->sub[ctx->sub_n].family = 6; memcpy(ctx->sub[ctx->sub_n].a6, lean_sarray_cptr(addr), 16);
-  ctx->sub[ctx->sub_n].fd = -1; ctx->sub_n++;
+  if (ctx->loop == NULL || ctx->sub_n >= MAX_SUBMIT || (handle != 0 && ctx->stopping)) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  submit_t *s = &ctx->sub[ctx->sub_n++];
+  memset(s, 0, sizeof(*s));
+  s->kind = SUB_CONNECT; s->want = port;
+  s->token = token; s->timeout = timeout_ms; s->ticket = ticket; s->epoch = ctx->epoch;
+  s->family = 6; memcpy(s->a6, lean_sarray_cptr(addr), 16); s->fd = -1;
+  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
   uv_mutex_unlock(&ctx->sub_lock);
-  if (!ctx->stopping && ctx->async_up && !ctx->loop_running) uv_async_send(&ctx->async);
-  return lean_io_result_mk_ok(lean_box_uint32(1));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
 
 #define EV_SIGNAL 7
@@ -951,13 +1654,13 @@ static void on_resolve(uv_getaddrinfo_t *req, int status, struct addrinfo *res) 
   for (int i = 0; i < MAX_RESOLVE_REQ; i++)
     if (ctx->res_requests[i] == rr) ctx->res_requests[i] = NULL;
   if (status < 0) {
-    push_ev(ctx, EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)status);
+    push_ev(ctx, EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)status, rr->ticket);
   } else {
     resolve_slot_t *slot = NULL;
     for (int i = 0; i < MAX_RESOLVE; i++)
       if (!ctx->resolved[i].used) { slot = &ctx->resolved[i]; break; }
     if (slot == NULL) {
-      push_ev(ctx, EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)UV_ENOMEM);
+      push_ev(ctx, EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)UV_ENOMEM, rr->ticket);
     } else {
       slot->used = 1; slot->token = token; slot->count = 0;
       struct addrinfo *ai = res;
@@ -975,29 +1678,31 @@ static void on_resolve(uv_getaddrinfo_t *req, int status, struct addrinfo *res) 
       }
       if (slot->count == 0) {
         slot->used = 0;
-        push_ev(ctx, EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)UV_ENOENT);
+        push_ev(ctx, EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)UV_ENOENT, rr->ticket);
       } else if (ai != NULL) {
         /* More records than the slot holds: report the refusal rather than quietly trying a prefix. */
         slot->used = 0;
-        push_ev(ctx, EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)UV_ENOBUFS);
+        push_ev(ctx, EV_RESOLVE_FAIL, token, (uint64_t)(int64_t)UV_ENOBUFS, rr->ticket);
       } else {
-        push_ev(ctx, EV_RESOLVE, token, slot->count);
+        push_ev(ctx, EV_RESOLVE, token, slot->count, rr->ticket);
       }
     }
   }
   if (res != NULL) uv_freeaddrinfo(res);
   free(rr->host);
   free(rr);
+  ctx_cb_release(ctx);
 }
 
 /* Submit a name resolution. The host is copied before returning, because a Lean string may move. Returns 1 when
    queued, 0 when the loop is gone, the submission queue is full, or the request table is full. */
-LEAN_EXPORT lean_object *np_uv_ctx_resolve(uint64_t handle, lean_object *host, uint32_t token) {
-  loop_ctx *ctx = ctx_of(handle);
+LEAN_EXPORT lean_object *np_uv_ctx_resolve_t(uint64_t handle, lean_object *host, uint32_t token,
+                                             uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   ensure_ctx_locks(ctx);
-  if (!ctx->mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!ctx->mutex_up) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   char *h = strdup(lean_string_cstr(host));
-  if (h == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (h == NULL) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   /* Liveness, enqueue and wake are all decided under the lock that publishes `ctx->loop` and the async handle's
      readiness and that serializes the handle's close: a submission either sees the loop live and enqueues
      before teardown can publish it gone, or refuses rather than queueing into a dead loop; and its wake cannot
@@ -1005,19 +1710,19 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve(uint64_t handle, lean_object *host, u
   uv_mutex_lock(&ctx->sub_lock);
   if (ctx->loop == NULL || ctx->stopping) {
     uv_mutex_unlock(&ctx->sub_lock); free(h);
-    return lean_io_result_mk_ok(lean_box_uint32(0));
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
-  if (ctx->sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&ctx->sub_lock); free(h); return lean_io_result_mk_ok(lean_box_uint32(0)); }
-  ctx->sub[ctx->sub_n].kind = SUB_RESOLVE; ctx->sub[ctx->sub_n].conn = 0; ctx->sub[ctx->sub_n].p = h;
-  ctx->sub[ctx->sub_n].buf = NULL; ctx->sub[ctx->sub_n].n = 0; ctx->sub[ctx->sub_n].want = 0;
-  ctx->sub[ctx->sub_n].token = token; ctx->sub[ctx->sub_n].timeout = 0;
-  ctx->sub[ctx->sub_n].family = 4; memset(ctx->sub[ctx->sub_n].a6, 0, 16);
-  ctx->sub[ctx->sub_n].fd = -1; ctx->sub_n++;
+  if (ctx->sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&ctx->sub_lock); free(h); CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0))); }
+  submit_t *s = &ctx->sub[ctx->sub_n++];
+  memset(s, 0, sizeof(*s));
+  s->kind = SUB_RESOLVE; s->p = h;
+  s->token = token; s->ticket = ticket; s->epoch = ctx->epoch;
+  s->family = 4; s->fd = -1;
   /* Readiness is lock-published; an extra wake while the loop is running is harmless and avoids touching the
      unsynchronized running flag. */
   if (ctx->async_up) uv_async_send(&ctx->async);
   uv_mutex_unlock(&ctx->sub_lock);
-  return lean_io_result_mk_ok(lean_box_uint32(1));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
 
 /* Withdraw one resolution. A submission still in the queue is removed under the queue's lock and its copied
@@ -1034,13 +1739,13 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve(uint64_t handle, lean_object *host, u
    been queued. The removal and the claim cannot both happen for one record: `apply_submits` copies the record
    and marks it claimed under the same queue lock this removal takes. */
 LEAN_EXPORT lean_object *np_uv_ctx_resolve_cancel(uint64_t handle, uint32_t token) {
-  loop_ctx *ctx = ctx_of(handle);
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(RES_CANCEL_NOTHING));
   uint32_t status = RES_CANCEL_NOTHING;
   int wake = 0;
   /* The queue mutex's first initialization is serialized by `uv_once`; without it nothing was ever
      initialized, so no submission and no request state can exist. */
   ensure_ctx_locks(ctx);
-  if (!ctx->mutex_up) return lean_io_result_mk_ok(lean_box_uint32(RES_CANCEL_NOTHING));
+  if (!ctx->mutex_up) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(RES_CANCEL_NOTHING)));
   /* The loop's teardown clears the loop and, on a clean close, the reserved state — but it leaves the
      submission queue as it was. A cancellation that arrives after teardown can still find its queued
      submission, and that is removed first; `ctx->sub` is inspected under its own lock whether or not a loop is
@@ -1104,13 +1809,14 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve_cancel(uint64_t handle, uint32_t toke
      unsynchronized running flag here. */
   if (wake && live && ctx->async_up) uv_async_send(&ctx->async);
   uv_mutex_unlock(&ctx->sub_lock);
-  return lean_io_result_mk_ok(lean_box_uint32(status));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(status)));
 }
 
 /* The addresses of one completed resolution, as `count` records of 17 bytes. The slot is released here; a token
    with no slot reports an empty array, which the Lean side treats as a mismatched completion. */
 LEAN_EXPORT lean_object *np_uv_ctx_resolved(uint64_t handle, uint32_t token) {
-  loop_ctx *ctx = ctx_of(handle);
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  if (!ctx_owner_check(ctx_ref)) CTX_RETURN(ctx_owner_error());
   for (int i = 0; i < MAX_RESOLVE; i++) {
     resolve_slot_t *slot = &ctx->resolved[i];
     if (slot->used && slot->token == token) {
@@ -1118,11 +1824,11 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolved(uint64_t handle, uint32_t token) {
       lean_object *arr = lean_alloc_sarray(1, n, n);
       memcpy(lean_sarray_cptr(arr), slot->addr, n);
       slot->used = 0;
-      return lean_io_result_mk_ok(arr);
+      CTX_RETURN(lean_io_result_mk_ok(arr));
     }
   }
   lean_object *arr = lean_alloc_sarray(1, 0, 0);
-  return lean_io_result_mk_ok(arr);
+  CTX_RETURN(lean_io_result_mk_ok(arr));
 }
 
 /* A signal the Lean side asked to watch: the callback only records it, and the loop thread that drains the
@@ -1131,7 +1837,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolved(uint64_t handle, uint32_t token) {
    at the top of this file. A one-shot watch stops after the first fire; a repeating one stays armed. */
 static void on_signal(uv_signal_t *h, int signum) {
   loop_ctx *ctx = (loop_ctx *)h->data;
-  push_ev(ctx, EV_SIGNAL, (uint64_t)signum, 0);
+  push_ev(ctx, EV_SIGNAL, (uint64_t)signum, 0, 0);
   if (!ctx->signal_repeating) uv_signal_stop(h);
 }
 
@@ -1145,7 +1851,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     conn_t *c = slot_alloc(ctx);
     if (c == NULL) {
       close(fd);
-      push_ev(ctx, EV_NO_SLOT, 0, 0);
+      push_ev(ctx, EV_NO_SLOT, 0, 0, 0);
       return;
     }
     uv_tcp_init(ctx->loop, &c->handle);
@@ -1155,20 +1861,44 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
          the failure so the parked accept learns about it instead of waiting forever. */
       close(fd);
       uv_close((uv_handle_t *)&c->handle, on_open_fail_close);
-      push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_EIO);
+      push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_EIO, 0);
       return;
     }
     uv_tcp_nodelay(&c->handle, 1);
     ctx->cnt[CNT_ACCEPT]++;
-    push_ev(ctx, EV_ACCEPT, (uint64_t)c->id, 0);
+    peer_snapshot_capture(ctx, c);
+    push_ev(ctx, EV_ACCEPT, (uint64_t)c->id, 0, 0);
     return;
   }
   if (s->kind == SUB_SIGNAL) {
     /* A signal watch: registered here, on the loop's own thread, which is the only thread that may touch a
-       libuv handle. `s->want` is the signal number, `s->n` the one-shot (0) or repeating (1) flag. */
-    if (!ctx->signal_up) { uv_signal_init(ctx->loop, &ctx->signal); ctx->signal.data = ctx; ctx->signal_up = 1; }
+       libuv handle. `s->want` is the signal number, `s->n` the one-shot (0) or repeating (1) flag. Both setup
+       calls report acceptance: an init failure publishes no initialized state and closes nothing, while a start
+       failure retires the initialized watcher exactly once and releases the reference its initialization took.
+       The queued record keeps the established `(kind, conn, arg)` prefix — arg 0 is a fired signum in conn,
+       arg 1 an init failure and arg 2 a start failure, with the signed status in conn and ticket 0. */
+    if (!ctx->signal_up) {
+      int init = uv_signal_init(ctx->loop, &ctx->signal);
+      if (init < 0) {
+        push_ev(ctx, EV_SIGNAL, (uint64_t)(int64_t)init, 1, 0);
+        free(s->p);
+        return;
+      }
+      ctx->signal.data = ctx;
+      ctx->signal_up = 1;
+      if (!ctx->signal_ref) { ctx->signal_ref = 1; ctx_cb_acquire(ctx); }
+    }
     ctx->signal_repeating = (int)s->n;
-    uv_signal_start(&ctx->signal, on_signal, (int)s->want);
+    int start = uv_signal_start(&ctx->signal, on_signal, (int)s->want);
+    if (start < 0) {
+      /* The handle is valid but holds no watcher: retire it once; `on_signal_close` clears `signal_ref` and
+         balances the reference above. */
+      uv_close((uv_handle_t *)&ctx->signal, on_signal_close);
+      ctx->signal_up = 0;
+      push_ev(ctx, EV_SIGNAL, (uint64_t)(int64_t)start, 2, 0);
+      free(s->p);
+      return;
+    }
     free(s->p);
     return;
   }
@@ -1193,12 +1923,13 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
         uv_mutex_unlock(&ctx->resint_lock);
       }
       uv_mutex_unlock(&ctx->sub_lock);
-      push_ev(ctx, EV_RESOLVE_FAIL, s->token, (uint64_t)(int64_t)UV_ENOMEM);
+      push_ev(ctx, EV_RESOLVE_FAIL, s->token, (uint64_t)(int64_t)UV_ENOMEM, s->ticket);
       return;
     }
     memset(rr, 0, sizeof(resolve_req_t));
     rr->ctx = ctx;
     rr->token = s->token;
+    rr->ticket = s->ticket;
     rr->host = s->p;
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -1222,7 +1953,9 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       return;
     }
     /* The started count is monotone and is taken here, immediately before the call, so an immediate error is
-       counted as a start too. The live count covers requests libuv holds until their callback. */
+       counted as a start too. The live count covers requests libuv holds until their callback. The callback
+       reference keeps the context storage live until `on_resolve` retires. */
+    ctx_cb_acquire(ctx);
     res_started_inc(ctx);
     res_live_inc(ctx);
     int r = uv_getaddrinfo(ctx->loop, &rr->req, on_resolve, rr->host, NULL, &hints);
@@ -1238,7 +1971,9 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       uv_mutex_unlock(&ctx->sub_lock);
       free(rr->host);
       free(rr);
-      push_ev(ctx, EV_RESOLVE_FAIL, s->token, (uint64_t)(int64_t)r);
+      push_ev(ctx, EV_RESOLVE_FAIL, s->token, (uint64_t)(int64_t)r, s->ticket);
+      /* No callback will come, so this request retires here. */
+      ctx_cb_release(ctx);
       return;
     }
     /* The transition from claimed to active is one critical section under the same lifecycle lock, so a
@@ -1256,7 +1991,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
   if (s->kind == SUB_CONNECT) {
     conn_t *nc = slot_alloc(ctx);
     if (nc == NULL) {
-      push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ENOMEM, s->token);
+      push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ENOMEM, s->token, s->ticket);
       return;
     }
     uv_tcp_init(ctx->loop, &nc->handle);
@@ -1264,15 +1999,16 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     connect_req_t *cr = malloc(sizeof(connect_req_t));
     if (cr == NULL) {
       uv_close((uv_handle_t *)&nc->handle, on_close);
-      push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ENOMEM, s->token);
+      push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ENOMEM, s->token, s->ticket);
       return;
     }
-    cr->c = nc; cr->token = s->token; cr->done = 0; cr->refs = 2; cr->timed = s->timeout > 0;
+    cr->c = nc; cr->token = s->token; cr->ticket = s->ticket;
+    cr->done = 0; cr->refs = 2; cr->timed = s->timeout > 0;
     if (s->timeout > 0) {
       if (uv_timer_init(ctx->loop, &cr->timer) != 0) {
         free(cr);
         uv_close((uv_handle_t *)&nc->handle, on_close);
-        push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_EINVAL, s->token);
+        push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_EINVAL, s->token, s->ticket);
         return;
       }
       cr->timer.data = cr;
@@ -1280,6 +2016,9 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     } else {
       cr->refs = 1;
     }
+    /* The connect callback, or its timeout timer's close, is the last user of this context; both retire
+       through `cr_release`. */
+    ctx_cb_acquire(ctx);
     int r;
     if (s->family == 6) {
       struct sockaddr_in6 addr6;
@@ -1304,7 +2043,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       }
       if (!uv_is_closing((uv_handle_t *)&nc->handle))
         uv_close((uv_handle_t *)&nc->handle, on_close);
-      push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)r, s->token);
+      push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)r, s->token, s->ticket);
       cr_release(cr);
     }
     return;
@@ -1320,28 +2059,56 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     uv_mutex_unlock(&ctx->sub_lock);
     if (ctx->listening) {
       if (!uv_is_closing((uv_handle_t *)&ctx->server))
-        uv_close((uv_handle_t *)&ctx->server, NULL);
+        uv_close((uv_handle_t *)&ctx->server, on_server_close);
       ctx->listening = 0;
       ctx->listener_mode = 0;
     }
     free(s->p);
     return;
   }
-  if (s->conn >= MAX_CONN) { free(s->p); return; }
+  if (s->conn >= MAX_CONN || s->id == 0) {
+    /* No connection identity can be resolved for this record; report the cancellation to the registration that
+       submitted it rather than touching whatever now occupies the slot. */
+    switch (s->kind) {
+      case SUB_READ:    push_ev(ctx, EV_READ, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break;
+      case SUB_WRITE:
+      case SUB_WRITEV:  free(s->buf); free(s->p); push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break;
+      case SUB_SHUTDOWN: push_ev(ctx, EV_SHUTDOWN, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break;
+      case SUB_CLOSE:   push_ev(ctx, EV_CLOSE, (uint64_t)s->id, 0, s->ticket); break;
+      default:          free(s->buf); free(s->p); break;
+    }
+    return;
+  }
   conn_t *c = &ctx->conns[s->conn];
-  int dead = !c->used || uv_is_closing((uv_handle_t *)&c->handle);
+  /* Identity is the generation-bearing public id, not the slot: a submission still queued when its connection
+     closed and the slot was reused is refused here instead of being applied to the successor. */
+  int dead = !c->used || c->id != s->id;
+  int closing = !dead && uv_is_closing((uv_handle_t *)&c->handle);
+  int gone = dead || closing;
   switch (s->kind) {
     case SUB_READ:
       ctx->cnt[CNT_READ]++;
-      if (dead) { push_ev(ctx, EV_READ, c->id, (uint64_t)(int64_t)UV_ECANCELED); break; }
+      if (gone) { push_ev(ctx, EV_READ, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break; }
+      /* A delivery still unconsumed belongs to the read it named. Reticketing the native read to a different
+         registration must discard exactly that delivered prefix and nothing more: read-ahead survives, and the
+         earlier delivery cannot be inherited by the successor. The same ticket keeps the record, which is the
+         duplicate ticket-zero legacy shape. */
+      if (c->delivered_valid && c->delivered_ticket != s->ticket) {
+        size_t drop = c->delivered_n;
+        if (drop > c->len) drop = c->len;
+        if (drop > 0) memmove(c->buf, c->buf + drop, c->len - drop);
+        c->len -= drop;
+        c->delivered_valid = 0; c->delivered_n = 0; c->delivered_ticket = 0;
+      }
       c->want = s->want ? s->want : READ_CHUNK;
       c->pending = 1;
+      c->read_ticket = s->ticket;
       if (c->len > 0 || c->eof || c->rerr) {
         deliver_read(c);
       } else if (!c->reading) {
         if (uv_read_start((uv_stream_t *)&c->handle, alloc_cb, on_read) != 0) {
-          c->want = 0; c->pending = 0;
-          push_ev(ctx, EV_READ, c->id, (uint64_t)(int64_t)UV_EIO);
+          c->want = 0; c->pending = 0; c->read_ticket = 0;
+          push_ev(ctx, EV_READ, (uint64_t)s->id, (uint64_t)(int64_t)UV_EIO, s->ticket);
         } else {
           c->reading = 1;
         }
@@ -1351,42 +2118,98 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       ctx->cnt[CNT_WRITEV]++;
       /* one write for several buffers: copied into one block here, so the peer reads one segment rather than one
          per buffer. Two segments would be two writes back to back, which is exactly what Nagle holds back. */
-      if (s->buf == NULL || s->n == 0) { free(s->buf); push_ev(ctx, EV_WRITE, c->id, 0); break; }
-      if (dead) { free(s->buf); push_ev(ctx, EV_WRITE, c->id, (uint64_t)(int64_t)UV_ECANCELED); break; }
+      if (s->buf == NULL || s->n == 0) { free(s->buf); push_ev(ctx, EV_WRITE, (uint64_t)s->id, 0, s->ticket); break; }
+      if (gone) { free(s->buf); push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break; }
+      if (ctx == &g_default_ctx) {
+        /* Queue the whole block on the loop; the request owns the copied bytes and the completion reports the
+           actual status. */
+        write_req_t *wv = malloc(sizeof(write_req_t));
+        if (wv == NULL) { free(s->buf); push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, s->ticket); break; }
+        wv->c = c; wv->p = s->buf; wv->id = s->id; wv->ticket = s->ticket;
+        ctx_cb_acquire(ctx);
+        uv_buf_t bv = uv_buf_init(s->buf, (unsigned int)s->n);
+        int r = uv_write(&wv->req, (uv_stream_t *)&c->handle, &bv, 1, on_write);
+        if (r != 0) {
+          free(wv->p); free(wv);
+          push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)r, s->ticket);
+          ctx_cb_release(ctx);
+        }
+        break;
+      }
+      /* A nonzero context dispatches every writev on its owner loop. The request that will carry any remainder
+         is allocated before a byte is sent, so a partial write cannot leave an allocation failure to be reported
+         after a prefix. With no write already queued or in flight, try the block now; a full write completes
+         here, while a partial prefix or EAGAIN is queued before this dispatch returns, so a later submission
+         cannot overtake it. */
       write_req_t *wv = malloc(sizeof(write_req_t));
-      if (wv == NULL) { free(s->buf); push_ev(ctx, EV_WRITE, c->id, (uint64_t)(int64_t)UV_ENOMEM); break; }
-      wv->c = c; wv->p = s->buf;
-      uv_buf_t bv = uv_buf_init(s->buf, (unsigned int)s->n);
-      if (uv_write(&wv->req, (uv_stream_t *)&c->handle, &bv, 1, on_write) != 0) {
+      if (wv == NULL) { free(s->buf); push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, s->ticket); break; }
+      wv->c = c; wv->p = s->buf; wv->id = s->id; wv->ticket = s->ticket;
+      size_t sent = 0;
+      if (c->writes == 0) {
+        uv_buf_t bv;
+        bv.base = s->buf;
+        bv.len = s->n;
+        int r = uv_try_write((uv_stream_t *)&c->handle, &bv, 1);
+        if (r >= 0 && (size_t)r == s->n) {
+          free(wv); free(s->buf);
+          push_ev(ctx, EV_WRITE, (uint64_t)s->id, 0, s->ticket);
+          break;
+        }
+        if (r >= 0) {
+          sent = (size_t)r;
+        } else if (r != UV_EAGAIN) {
+          free(wv); free(s->buf);
+          push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)r, s->ticket);
+          break;
+        }
+      }
+      ctx_cb_acquire(ctx);
+      c->writes++;
+      uv_buf_t rem;
+      rem.base = s->buf + sent;
+      rem.len = s->n - sent;
+      int q = uv_write(&wv->req, (uv_stream_t *)&c->handle, &rem, 1, on_write);
+      if (q != 0) {
+        c->writes--;
         free(wv->p); free(wv);
-        push_ev(ctx, EV_WRITE, c->id, (uint64_t)(int64_t)UV_EIO);
+        ctx_cb_release(ctx);
+        push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)q, s->ticket);
       }
       break;
     }
     case SUB_WRITE: {
       ctx->cnt[CNT_WRITE]++;
-      if (s->n == 0) { free(s->p); push_ev(ctx, EV_WRITE, c->id, 0); break; }   /* nothing to write is written */
-      if (dead) { free(s->p); push_ev(ctx, EV_WRITE, c->id, (uint64_t)(int64_t)UV_ECANCELED); break; }
+      if (s->n == 0) { free(s->p); push_ev(ctx, EV_WRITE, (uint64_t)s->id, 0, s->ticket); break; }   /* nothing to write is written */
+      if (gone) { free(s->p); push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break; }
       write_req_t *w = malloc(sizeof(write_req_t));
-      if (w == NULL) { free(s->p); push_ev(ctx, EV_WRITE, c->id, (uint64_t)(int64_t)UV_ENOMEM); break; }
-      w->c = c; w->p = s->p;
+      if (w == NULL) { free(s->p); push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, s->ticket); break; }
+      w->c = c; w->p = s->p; w->id = s->id; w->ticket = s->ticket;
+      ctx_cb_acquire(ctx);
+      /* A nonzero context's writev dispatch avoids `uv_try_write` while any write is queued, so this plain
+         write must count as queued: otherwise a later writev in the same dispatch pass could overtake it. */
+      int tracked = ctx != &g_default_ctx;
+      if (tracked) c->writes++;
       uv_buf_t b = uv_buf_init(s->p, (unsigned int)s->n);
       if (uv_write(&w->req, (uv_stream_t *)&c->handle, &b, 1, on_write) != 0) {
+        if (tracked) c->writes--;
         free(w->p); free(w);
-        push_ev(ctx, EV_WRITE, c->id, (uint64_t)(int64_t)UV_EIO);
+        push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_EIO, s->ticket);
+        ctx_cb_release(ctx);
       }
       break;
     }
     case SUB_SHUTDOWN: {
       ctx->cnt[CNT_SHUTDOWN]++;
-      if (dead) { push_ev(ctx, EV_SHUTDOWN, c->id, (uint64_t)(int64_t)UV_ECANCELED); break; }
+      if (gone) { push_ev(ctx, EV_SHUTDOWN, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break; }
       c->shutting = 1;
       shutdown_req_t *sh = malloc(sizeof(shutdown_req_t));
-      if (sh == NULL) { push_ev(ctx, EV_SHUTDOWN, c->id, (uint64_t)(int64_t)UV_ENOMEM); break; }
-      sh->c = c;
+      if (sh == NULL) { push_ev(ctx, EV_SHUTDOWN, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, s->ticket); break; }
+      sh->c = c; sh->id = s->id; sh->ticket = s->ticket;
+      ctx_cb_acquire(ctx);
       if (uv_shutdown(&sh->req, (uv_stream_t *)&c->handle, on_shutdown) != 0) {
         free(sh);
-        push_ev(ctx, EV_SHUTDOWN, c->id, (uint64_t)(int64_t)UV_EIO);
+        push_ev(ctx, EV_SHUTDOWN, (uint64_t)s->id, (uint64_t)(int64_t)UV_EIO, s->ticket);
+        ctx_cb_release(ctx);
       }
       break;
     }
@@ -1399,17 +2222,21 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
 
          A parked read is woken before the handle closes: libuv's `uv__stream_close` stops reading without
          invoking the read callback, so without this event a close would leave the read's owner parked forever.
-         The event carries ECANCELED because a close is terminal for the read, and the queued data (if any) is
-         dropped with the socket. */
-      if (c->used && !uv_is_closing((uv_handle_t *)&c->handle)) {
+         The event carries ECANCELED because a close is terminal for the read, the same read ticket it belonged
+         to, and the queued data (if any) is dropped with the socket. */
+      if (dead) {
+        push_ev(ctx, EV_CLOSE, (uint64_t)s->id, 0, s->ticket);
+      } else if (!closing) {
         if (c->pending) {
-          c->pending = 0; c->want = 0;
-          push_ev(ctx, EV_READ, c->id, (uint64_t)(int64_t)UV_ECANCELED);
+          uint64_t read_ticket = c->read_ticket;
+          c->pending = 0; c->want = 0; c->read_ticket = 0;
+          push_ev(ctx, EV_READ, (uint64_t)c->id, (uint64_t)(int64_t)UV_ECANCELED, read_ticket);
         }
+        c->close_ticket = s->ticket;
         if (c->shutting) { c->want = 0; uv_read_start((uv_stream_t *)&c->handle, alloc_cb, on_drain); }
         else uv_close((uv_handle_t *)&c->handle, on_close);
-      } else if (c->used) {
-        push_ev(ctx, EV_CLOSE, c->id, 0);
+      } else {
+        push_ev(ctx, EV_CLOSE, (uint64_t)s->id, 0, s->ticket);
       }
       break;
     default:
@@ -1466,13 +2293,29 @@ static void drain_submissions(loop_ctx *ctx) {
   uv_mutex_unlock(&ctx->sub_lock);
 }
 
+/* Release the payload a submission owns without applying it. Used for a record left over from a previous loop
+   epoch: its Lean registration belonged to the table that the stop aborted, so it must neither reach the new
+   loop nor be reported as a new-epoch completion. */
+static void drop_submit_payload(submit_t *s) {
+  free(s->p);
+  free(s->buf);
+  if (s->kind == SUB_ACCEPT_FD && s->fd >= 0) close(s->fd);
+}
+
 /* The loop thread's half of the queue. Submissions are applied in arrival order, and one arriving while this
-   runs is picked up in the same pass: the lock is held only for the take, never across a libuv call. */
+   runs is picked up in the same pass: the lock is held only for the take, never across a libuv call. A record
+   enqueued for an earlier loop epoch is dropped here: the default context restarts with a new epoch, and no
+   prior-epoch work may be applied to the restarted loop or its registrations. */
 static void apply_submits(loop_ctx *ctx) {
   for (;;) {
     uv_mutex_lock(&ctx->sub_lock);
     if (ctx->sub_head >= ctx->sub_n) { ctx->sub_n = 0; ctx->sub_head = 0; uv_mutex_unlock(&ctx->sub_lock); return; }
     submit_t s = ctx->sub[ctx->sub_head++];
+    if (s.epoch != ctx->epoch) {
+      uv_mutex_unlock(&ctx->sub_lock);
+      drop_submit_payload(&s);
+      continue;
+    }
     /* The claim is published while the queue lock is still held, so a cancellation either finds the record in
        the queue and removes it, or finds it claimed. The two states cannot both be missed. */
     if (s.kind == SUB_RESOLVE && ctx->resint_up) {
@@ -1521,10 +2364,10 @@ static void close_all(loop_ctx *ctx) {
     uv_close((uv_handle_t *)&ctx->async, NULL); ctx->async_up = 0;
   }
   if (ctx->wheel_timer_up) { uv_close((uv_handle_t *)&ctx->wheel_timer, NULL); ctx->wheel_timer_up = 0; }
-  if (ctx->signal_up) { uv_close((uv_handle_t *)&ctx->signal, NULL); ctx->signal_up = 0; }
+  if (ctx->signal_up) { uv_close((uv_handle_t *)&ctx->signal, on_signal_close); ctx->signal_up = 0; }
   if (ctx->listening) {
     if (!uv_is_closing((uv_handle_t *)&ctx->server))
-      uv_close((uv_handle_t *)&ctx->server, NULL);
+      uv_close((uv_handle_t *)&ctx->server, on_server_close);
     ctx->listening = 0;
     ctx->listener_mode = 0;
   }
@@ -1575,29 +2418,11 @@ static int destroy_loop(loop_ctx *ctx) {
    family 6 with sixteen, and an unsupported address as the empty array. `pack_sockaddr` is the one encoding the
    listener bind result and the peer lookup share, so Lean reads both through the same decoder. */
 static lean_object *pack_sockaddr(const struct sockaddr *sa) {
-  if (sa->sa_family == AF_INET) {
-    const struct sockaddr_in *a = (const struct sockaddr_in *)sa;
-    lean_object *arr = lean_alloc_sarray(1, 7, 7);
-    unsigned char *p = lean_sarray_cptr(arr);
-    uint16_t port = ntohs(a->sin_port);
-    p[0] = 4;
-    memcpy(p + 1, &a->sin_addr, 4);
-    p[5] = (unsigned char)(port >> 8);
-    p[6] = (unsigned char)(port & 0xFF);
-    return arr;
-  }
-  if (sa->sa_family == AF_INET6) {
-    const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)sa;
-    lean_object *arr = lean_alloc_sarray(1, 19, 19);
-    unsigned char *p = lean_sarray_cptr(arr);
-    uint16_t port = ntohs(a->sin6_port);
-    p[0] = 6;
-    memcpy(p + 1, &a->sin6_addr, 16);
-    p[17] = (unsigned char)(port >> 8);
-    p[18] = (unsigned char)(port & 0xFF);
-    return arr;
-  }
-  return lean_alloc_sarray(1, 0, 0);
+  unsigned char p[19];
+  size_t n = pack_sockaddr_bytes(sa, p);
+  lean_object *arr = lean_alloc_sarray(1, n, n);
+  if (n != 0) memcpy(lean_sarray_cptr(arr), p, n);
+  return arr;
 }
 
 /* Bind `sa` and install the accept callback. `flags` is passed to `uv_tcp_bind`; the address-form caller uses
@@ -1612,6 +2437,7 @@ static int start_listener(loop_ctx *ctx, const struct sockaddr *sa, int flags) {
   if (!ensure_loop(ctx)) return 0;
   uv_tcp_init(ctx->loop, &ctx->server);
   ctx->server.data = ctx;
+  if (!ctx->server_ref) { ctx->server_ref = 1; ctx_cb_acquire(ctx); }
   if (uv_tcp_bind(&ctx->server, sa, flags) != 0 ||
       uv_listen((uv_stream_t *)&ctx->server, 511, on_conn) != 0) {
     ctx->listening = 1;
@@ -1631,16 +2457,16 @@ static int start_listener(loop_ctx *ctx, const struct sockaddr *sa, int flags) {
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_start(uint64_t handle, uint32_t port) {
-  loop_ctx *ctx = ctx_of(handle);
+  CTX_ADMIT_AFFINE(handle, lean_io_result_mk_ok(lean_box_uint32(0)));
   struct sockaddr_in addr;
   uv_ip4_addr("127.0.0.1", (int)port, &addr);
   if (!start_listener(ctx, (const struct sockaddr *)&addr, 0))
-    return lean_io_result_mk_ok(lean_box_uint32(0));
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   struct sockaddr_in bound;
   socklen_t len = sizeof(bound);
   if (uv_tcp_getsockname(&ctx->server, (struct sockaddr *)&bound, &len) != 0)
-    return lean_io_result_mk_ok(lean_box_uint32(port));
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ntohs(bound.sin_port)));
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(port)));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)ntohs(bound.sin_port))));
 }
 
 /* **Bind an explicit address.** `family` is 4 or 6, and `addr` holds that many address bytes in network order.
@@ -1650,28 +2476,28 @@ LEAN_EXPORT lean_object *np_uv_ctx_start(uint64_t handle, uint32_t port) {
    listener. */
 LEAN_EXPORT lean_object *np_uv_ctx_start_addr(uint64_t handle, uint32_t family, lean_object *addr,
                                               uint32_t port, uint32_t clear_ipv6_only) {
-  loop_ctx *ctx = ctx_of(handle);
+  CTX_ADMIT_AFFINE(handle, lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
   struct sockaddr_storage ss;
   memset(&ss, 0, sizeof(ss));
   int flags = 0;
   if (family == 4) {
-    if (lean_sarray_size(addr) < 4) return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+    if (lean_sarray_size(addr) < 4) CTX_RETURN(lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
     struct sockaddr_in *a = (struct sockaddr_in *)&ss;
     a->sin_family = AF_INET;
     a->sin_port = htons((uint16_t)port);
     memcpy(&a->sin_addr, lean_sarray_cptr(addr), 4);
   } else if (family == 6) {
-    if (lean_sarray_size(addr) < 16) return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+    if (lean_sarray_size(addr) < 16) CTX_RETURN(lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
     struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
     a->sin6_family = AF_INET6;
     a->sin6_port = htons((uint16_t)port);
     memcpy(&a->sin6_addr, lean_sarray_cptr(addr), 16);
     flags = clear_ipv6_only ? 0 : UV_TCP_IPV6ONLY;
   } else {
-    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+    CTX_RETURN(lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
   }
   if (!start_listener(ctx, (const struct sockaddr *)&ss, flags))
-    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+    CTX_RETURN(lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
   struct sockaddr_storage bound;
   socklen_t len = sizeof(bound);
   int status = uv_tcp_getsockname(&ctx->server, (struct sockaddr *)&bound, &len);
@@ -1683,9 +2509,9 @@ LEAN_EXPORT lean_object *np_uv_ctx_start_addr(uint64_t handle, uint32_t family, 
     discard_server(ctx);
     ctx->listening = 0;
     ctx->listener_mode = 0;
-    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+    CTX_RETURN(lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
   }
-  return lean_io_result_mk_ok(pack_sockaddr((const struct sockaddr *)&bound));
+  CTX_RETURN(lean_io_result_mk_ok(pack_sockaddr((const struct sockaddr *)&bound)));
 }
 
 /* Close a listening handle whose bind/listen attempt failed or whose bound address cannot be read, without
@@ -1695,7 +2521,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_start_addr(uint64_t handle, uint32_t family, 
    other thread is driving it. */
 static void discard_server(loop_ctx *ctx) {
   if (!uv_is_closing((uv_handle_t *)&ctx->server))
-    uv_close((uv_handle_t *)&ctx->server, NULL);
+    uv_close((uv_handle_t *)&ctx->server, on_server_close);
   int active = 1;
   for (int i = 0; i < 8 && active != 0; i++)
     active = uv_run(ctx->loop, UV_RUN_NOWAIT);
@@ -1762,6 +2588,7 @@ static int start_reuseport(loop_ctx *ctx, uint32_t port) {
   }
   uv_tcp_init(ctx->loop, &ctx->server);
   ctx->server.data = ctx;
+  if (!ctx->server_ref) { ctx->server_ref = 1; ctx_cb_acquire(ctx); }
   if (uv_tcp_open(&ctx->server, (uv_os_sock_t)fd) != 0) {
     close(fd);
     discard_server(ctx);
@@ -1778,25 +2605,26 @@ static int start_reuseport(loop_ctx *ctx, uint32_t port) {
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_start_group(uint64_t handle, uint32_t port, uint32_t force_handoff) {
-  loop_ctx *ctx = ctx_of(handle);
-  if (ctx->listening) return lean_io_result_mk_ok(lean_box_uint32(0));
-  if (!ensure_loop(ctx)) return lean_io_result_mk_ok(lean_box_uint32(0));
+  CTX_ADMIT_AFFINE(handle, lean_io_result_mk_ok(lean_box_uint32(0)));
+  if (ctx->listening) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  if (!ensure_loop(ctx)) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   int reuse = force_handoff ? 0 : start_reuseport(ctx, port);
   if (reuse == 1) {
     struct sockaddr_in bound_addr;
     int len = sizeof(bound_addr);
     uv_tcp_getsockname(&ctx->server, (struct sockaddr *)&bound_addr, &len);
-    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ntohs(bound_addr.sin_port)));
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)ntohs(bound_addr.sin_port))));
   }
-  if (reuse < 0) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (reuse < 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   uv_tcp_init(ctx->loop, &ctx->server);
   ctx->server.data = ctx;
+  if (!ctx->server_ref) { ctx->server_ref = 1; ctx_cb_acquire(ctx); }
   struct sockaddr_in addr;
   uv_ip4_addr("127.0.0.1", (int)port, &addr);
   int bound = uv_tcp_bind(&ctx->server, (const struct sockaddr *)&addr, 0);
   if (bound != 0) {
     discard_server(ctx);
-    return lean_io_result_mk_ok(lean_box_uint32(0));
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
   /* The listening callback is installed by `np_uv_ctx_arm_accept` after every target has registered, so no
      accepted socket can arrive before the dispatch set exists. `listening` is set here so the handle is
@@ -1806,12 +2634,14 @@ LEAN_EXPORT lean_object *np_uv_ctx_start_group(uint64_t handle, uint32_t port, u
   ctx->accept_dispatch = 1;
   int len = sizeof(addr);
   uv_tcp_getsockname(&ctx->server, (struct sockaddr *)&addr, &len);
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ntohs(addr.sin_port)));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)ntohs(addr.sin_port))));
 }
 
 /* **The listener-route reading** for a bound context: 0 none, 1 SO_REUSEPORT, 2 the fallback acceptor. */
 LEAN_EXPORT lean_object *np_uv_ctx_listener_mode(uint64_t handle) {
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ctx_of(handle)->listener_mode));
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!ctx_owner_check(ctx_ref)) CTX_RETURN(ctx_owner_error());
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)ctx->listener_mode)));
 }
 
 /* **Register a target for the fallback acceptor.** Each accepted socket's descriptor is queued to one of
@@ -1819,17 +2649,46 @@ LEAN_EXPORT lean_object *np_uv_ctx_listener_mode(uint64_t handle) {
    while the listening callback runs. Returns 1 on registration, 0 when the acceptor is already armed, its
    loop is gone, or the set is full. */
 LEAN_EXPORT lean_object *np_uv_ctx_add_accept_target(uint64_t acceptor, uint64_t target) {
-  loop_ctx *a = ctx_of(acceptor);
-  loop_ctx *t = ctx_of(target);
+  loop_ctx *a = NULL;
+  loop_ctx *t = NULL;
+  ctx_entry *a_ref = NULL;
+  ctx_entry *t_ref = NULL;
+  int target_owner_refused = 0;
+  /* Both operands are admitted for the duration of registration, so neither is torn down mid-call. The target
+     side is loop-affine and non-claiming: its loop may be created only by the target's already-bound owner, and
+     an unbound or wrong-thread target is a distinct owner-affinity failure, not the ordinary "refused" value. */
+  if (!ctx_acquire(acceptor, &a, &a_ref)) return lean_io_result_mk_ok(lean_box_uint32(0));
+  /* The acceptor's dispatch fields are read and changed only under its `sub_lock`, the same lock its owner's
+     arm and teardown take; registration neither claims nor drives the acceptor loop. */
+  if (!ctx_admit_affine(target, &t, &t_ref, &target_owner_refused)) {
+    ctx_release(a_ref);
+    if (target_owner_refused) return ctx_owner_error();
+    return lean_io_result_mk_ok(lean_box_uint32(0));
+  }
   ensure_ctx_locks(a);
-  if (!a->mutex_up || a->loop == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
-  /* The caller registers on the target's own owner thread, so its loop may be created here: a descriptor
-     queued after the acceptor is armed needs that loop to apply it. */
-  if (!ensure_loop(t)) return lean_io_result_mk_ok(lean_box_uint32(0));
-  uv_mutex_lock(&a->sub_lock);
-  int ok = !a->accept_armed && a->accept_target_count < MAX_ACCEPT_TARGETS;
-  if (ok) a->accept_targets[a->accept_target_count++] = t;
-  uv_mutex_unlock(&a->sub_lock);
+  int acceptor_live = 0;
+  if (a->mutex_up) {
+    /* The liveness read shares the acceptor's lifecycle lock with `destroy_loop`/`close_all`, so it is a
+       synchronized publication rather than a race with the acceptor owner's teardown; the use reference held
+       above already keeps the storage itself alive. */
+    uv_mutex_lock(&a->sub_lock);
+    acceptor_live = a->loop != NULL;
+    uv_mutex_unlock(&a->sub_lock);
+  }
+  int ok = 0;
+  if (acceptor_live) {
+    /* The caller registers on the target's own owner thread, so its loop may be created here: a descriptor
+       queued after the acceptor is armed needs that loop to apply it. */
+    if (ensure_loop(t)) {
+      uv_mutex_lock(&a->sub_lock);
+      ok = !a->accept_armed && a->accept_target_count < MAX_ACCEPT_TARGETS;
+      /* Only the opaque identity is kept; no target pointer or durable target lease outlives this call. */
+      if (ok) a->accept_target_ids[a->accept_target_count++] = target;
+      uv_mutex_unlock(&a->sub_lock);
+    }
+  }
+  ctx_release(t_ref);
+  ctx_release(a_ref);
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ok));
 }
 
@@ -1837,36 +2696,36 @@ LEAN_EXPORT lean_object *np_uv_ctx_add_accept_target(uint64_t acceptor, uint64_t
    `np_uv_ctx_start_group`; this call is made on the acceptor's owner thread after every target registered.
    Returns 1 armed, 0 refused (not a dispatch listener, no targets, already armed, or `uv_listen` failed). */
 LEAN_EXPORT lean_object *np_uv_ctx_arm_accept(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
+  CTX_ADMIT_AFFINE(handle, lean_io_result_mk_ok(lean_box_uint32(0)));
   ensure_ctx_locks(ctx);
-  if (!ctx->mutex_up || ctx->loop == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!ctx->mutex_up || ctx->loop == NULL) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   uv_mutex_lock(&ctx->sub_lock);
   int ok = ctx->accept_dispatch && !ctx->accept_armed && !ctx->accepts_stopped && ctx->listening &&
            ctx->accept_target_count > 0;
   if (ok) ctx->accept_armed = 1;
   uv_mutex_unlock(&ctx->sub_lock);
-  if (!ok) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!ok) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   if (uv_listen((uv_stream_t *)&ctx->server, 511, on_conn) != 0) {
     uv_mutex_lock(&ctx->sub_lock);
     ctx->accept_armed = 0;
     uv_mutex_unlock(&ctx->sub_lock);
-    return lean_io_result_mk_ok(lean_box_uint32(0));
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
-  return lean_io_result_mk_ok(lean_box_uint32(1));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
 
 /* **Stop a target from adopting queued descriptors.** A descriptor already queued is closed when its owner
    applies it, and no further one is turned into a connection. Returns 1 whether or not the loop remains. */
 LEAN_EXPORT lean_object *np_uv_ctx_stop_accepts(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   ensure_ctx_locks(ctx);
-  if (!ctx->mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!ctx->mutex_up) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   uv_mutex_lock(&ctx->sub_lock);
   ctx->accepts_stopped = 1;
-  int wake = ctx->loop != NULL && !ctx->stopping && ctx->async_up;
+  /* The wake shares the close lock: `close_all` closes the async handle and clears readiness under it. */
+  if (ctx->loop != NULL && !ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
   uv_mutex_unlock(&ctx->sub_lock);
-  if (wake) uv_async_send(&ctx->async);
-  return lean_io_result_mk_ok(lean_box_uint32(1));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
 
 /* **Queue the close of this loop's listening handle.** The close is applied by the loop's owner in
@@ -1874,10 +2733,11 @@ LEAN_EXPORT lean_object *np_uv_ctx_stop_accepts(uint64_t handle) {
    independent socket and a fallback target holds no listening handle, so this retires only the caller's
    own accept side. Returns 1 when the request was queued and 0 when the loop is gone. */
 LEAN_EXPORT lean_object *np_uv_ctx_stop_listener(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
-  if (ctx->loop == NULL || !ctx->mutex_up) return lean_io_result_mk_ok(lean_box_uint32(0));
-  return lean_io_result_mk_ok(lean_box_uint32(
-    (uint32_t)push_submit(ctx, SUB_LISTENER_STOP, 0, NULL, 0, 0)));
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  /* `push_submit` owns the liveness decision under `sub_lock`; an unsynchronized loop check here would be a
+     second, racing authority. */
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(
+    (uint32_t)push_submit(ctx, SUB_LISTENER_STOP, 0, 0, NULL, 0, 0))));
 }
 
 /* One loop iteration with a park timeout, in milliseconds: the wheel timer is armed to fire after `timeout_ms`
@@ -1886,8 +2746,8 @@ LEAN_EXPORT lean_object *np_uv_ctx_stop_listener(uint64_t handle) {
    submissions, which is the listener's shape. The loop is created on demand (`ensure_loop`) so a timer-only
    program has one without binding a listener. */
 LEAN_EXPORT lean_object *np_uv_ctx_run_once_timeout(uint64_t handle, uint32_t timeout_ms) {
-  loop_ctx *ctx = ctx_of(handle);
-  if (!ensure_loop(ctx)) return lean_io_result_mk_ok(lean_box_uint32(0));
+  CTX_ADMIT_AFFINE(handle, lean_io_result_mk_ok(lean_box_uint32(0)));
+  if (!ensure_loop(ctx)) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   ctx->cnt[CNT_ITER]++;
   report_counts(ctx);
   apply_submits(ctx);
@@ -1905,8 +2765,8 @@ LEAN_EXPORT lean_object *np_uv_ctx_run_once_timeout(uint64_t handle, uint32_t ti
     for (int i = 0; i < 8 && active != 0; i++) active = uv_run(ctx->loop, UV_RUN_NOWAIT);
     /* 2 means "the loop is gone for good"; report it only once the close actually succeeded. A refused close
        leaves the loop and the stop request live, so report an active iteration and let a later call retry. */
-    if (active == 0) return lean_io_result_mk_ok(lean_box_uint32(destroy_loop(ctx) ? 2 : 1));
-    return lean_io_result_mk_ok(lean_box_uint32(1));
+    if (active == 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(destroy_loop(ctx) ? 2 : 1)));
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
   }
   /* Non-blocking iterations while submissions are queued: a submission landing during one is found by the next
      `apply_submits` in this same call, which is what makes skipping its wake safe. The blocking poll below runs
@@ -1926,7 +2786,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_run_once_timeout(uint64_t handle, uint32_t ti
   if (timeout_ms > 0) uv_timer_start(&ctx->wheel_timer, on_wheel_timer, timeout_ms, 0);
   int active = uv_run(ctx->loop, UV_RUN_ONCE);
   if (timeout_ms > 0) uv_timer_stop(&ctx->wheel_timer);
-  return lean_io_result_mk_ok(lean_box_uint32(active ? 1 : 0));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(active ? 1 : 0)));
 }
 
 /* Non-blocking drain and poll: apply the queued submissions, run non-blocking iterations until they are all
@@ -1934,8 +2794,8 @@ LEAN_EXPORT lean_object *np_uv_ctx_run_once_timeout(uint64_t handle, uint32_t ti
    itself (a fired timer's continuation is now in the executor's inject) and must harvest socket events without
    sleeping, because the executor's queue is the thing it has to get back to, not the kernel's. */
 LEAN_EXPORT lean_object *np_uv_ctx_run_nowait(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
-  if (!ensure_loop(ctx)) return lean_io_result_mk_ok(lean_box_uint32(0));
+  CTX_ADMIT_AFFINE(handle, lean_io_result_mk_ok(lean_box_uint32(0)));
+  if (!ensure_loop(ctx)) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   apply_submits(ctx);
   drain_resolve_cancels(ctx);
   if (stopping_requested(ctx)) {
@@ -1944,8 +2804,8 @@ LEAN_EXPORT lean_object *np_uv_ctx_run_nowait(uint64_t handle) {
     for (int i = 0; i < 8 && active != 0; i++) active = uv_run(ctx->loop, UV_RUN_NOWAIT);
     /* 2 means "the loop is gone for good"; report it only once the close actually succeeded. A refused close
        leaves the loop and the stop request live, so report an active iteration and let a later call retry. */
-    if (active == 0) return lean_io_result_mk_ok(lean_box_uint32(destroy_loop(ctx) ? 2 : 1));
-    return lean_io_result_mk_ok(lean_box_uint32(1));
+    if (active == 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(destroy_loop(ctx) ? 2 : 1)));
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
   }
   for (;;) {
     int queued;
@@ -1960,7 +2820,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_run_nowait(uint64_t handle) {
     drain_resolve_cancels(ctx);
   }
   int active = uv_run(ctx->loop, UV_RUN_NOWAIT);
-  return lean_io_result_mk_ok(lean_box_uint32(active ? 1 : 0));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(active ? 1 : 0)));
 }
 
 /* End the poll the loop is parked in so it re-reads the wheel, and so a cross-thread push — a stock-task
@@ -1969,7 +2829,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_run_nowait(uint64_t handle) {
    on a parked flag, so a wake raised between the loop's timeout selection and its poll cannot be lost. The async
    send is level-triggered and coalesced, so an extra wake costs nothing of consequence. */
 LEAN_EXPORT lean_object *np_uv_ctx_wheel_wake(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box(0));
   /* The loop, stop and readiness checks, and the send, share the lifecycle lock with stop/close/teardown, so a
      wake neither targets a torn-down loop nor races the async handle's close. */
   ensure_ctx_locks(ctx);
@@ -1978,116 +2838,147 @@ LEAN_EXPORT lean_object *np_uv_ctx_wheel_wake(uint64_t handle) {
     if (ctx->loop != NULL && !ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
     uv_mutex_unlock(&ctx->sub_lock);
   }
-  return lean_io_result_mk_ok(lean_box(0));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box(0)));
 }
 
 /* Watch a signal, as a submission the loop applies on its own thread (the only place a libuv handle may be
    touched): `uv_signal_start` for `signum`, recorded by `on_signal` and delivered by the loop exactly as a
    socket or timer event. `repeating` 0 for one-shot, 1 to stay armed. The signal ends the loop's park itself. */
 LEAN_EXPORT lean_object *np_uv_ctx_signal_watch(uint64_t handle, uint32_t signum, uint32_t repeating) {
-  loop_ctx *ctx = ctx_of(handle);
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_SIGNAL, 0, NULL, repeating, signum)));
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_SIGNAL, 0, 0, NULL, repeating, signum))));
 }
 
-LEAN_EXPORT lean_object *np_uv_ctx_events(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
-  if (ctx->ev_dropped && ctx->ev_n == 0) { push_ev(ctx, EV_OVERFLOW, 0, 0); ctx->ev_dropped = 0; }
-  lean_object *arr = lean_mk_empty_array_with_capacity(lean_box((size_t)(3 * ctx->ev_n)));
+/* Drain the event queue. The public form keeps the established `(kind, conn, arg)` record; the private form
+   appends the ticket as two words, low then high, so a completion can be matched against the exact registration
+   it belongs to without correlating by key alone. Both drop a record whose epoch is not the current loop's:
+   after the default context restarts, a previous loop's results can no longer reach the restarted loop. */
+static lean_object *drain_events(loop_ctx *ctx, int ticketed) {
+  if (ctx->ev_dropped && ctx->ev_n == 0) { push_ev(ctx, EV_OVERFLOW, 0, 0, 0); ctx->ev_dropped = 0; }
+  size_t live = 0;
+  for (int i = 0; i < ctx->ev_n; i++)
+    if (ctx->ev[i][4] == ctx->epoch) live++;
+  size_t stride = ticketed ? 5 : 3;
+  lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(live * stride));
   for (int i = 0; i < ctx->ev_n; i++) {
+    if (ctx->ev[i][4] != ctx->epoch) continue;
     arr = lean_array_push(arr, lean_box_uint32((uint32_t)ctx->ev[i][0]));
     arr = lean_array_push(arr, lean_box_uint32((uint32_t)ctx->ev[i][1]));
     arr = lean_array_push(arr, lean_box_uint32((uint32_t)ctx->ev[i][2]));
-  }
-  ctx->cnt[CNT_EVENTS] += (uint64_t)ctx->ev_n;
-  ctx->ev_n = 0;
-  return lean_io_result_mk_ok(arr);
-}
-
-LEAN_EXPORT lean_object *np_uv_ctx_take(uint64_t handle, uint32_t idx, uint64_t count) {
-  loop_ctx *ctx = ctx_of(handle);
-  conn_t *c = (idx < MAX_CONN) ? &ctx->conns[idx] : NULL;
-  size_t n = (c != NULL && c->used) ? c->len : 0;
-  if (count < n) n = (size_t)count;
-  lean_object *arr = lean_alloc_sarray(1, n, n);
-  if (n > 0) memcpy(lean_sarray_cptr(arr), c->buf, n);
-  if (c != NULL) {
-    /* The completion names one read's bytes; anything after them was read with no consumer waiting and stays
-       queued for the next submission. */
-    if (n > 0 && n < c->len) memmove(c->buf, c->buf + n, c->len - n);
-    c->len -= n;
-    c->want = 0;
-    if (c->used && !c->reading && !c->eof && !c->rerr) {
-      if (uv_read_start((uv_stream_t *)&c->handle, alloc_cb, on_read) == 0) c->reading = 1;
+    if (ticketed) {
+      arr = lean_array_push(arr, lean_box_uint32((uint32_t)ctx->ev[i][3]));
+      arr = lean_array_push(arr, lean_box_uint32((uint32_t)(ctx->ev[i][3] >> 32)));
     }
   }
-  return lean_io_result_mk_ok(arr);
+  ctx->cnt[CNT_EVENTS] += (uint64_t)live;
+  ctx->ev_n = 0;
+  return arr;
 }
 
-LEAN_EXPORT lean_object *np_uv_ctx_read(uint64_t handle, uint32_t idx, uint64_t size) {
-  loop_ctx *ctx = ctx_of(handle);
+LEAN_EXPORT lean_object *np_uv_ctx_events(uint64_t handle) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  if (!ctx_owner_check(ctx_ref)) CTX_RETURN(ctx_owner_error());
+  CTX_RETURN(lean_io_result_mk_ok(drain_events(ctx, 0)));
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_events_ticketed(uint64_t handle) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  if (!ctx_owner_check(ctx_ref)) CTX_RETURN(ctx_owner_error());
+  CTX_RETURN(lean_io_result_mk_ok(drain_events(ctx, 1)));
+}
+
+/* Consume the bytes the named read completion delivered. A nonzero ticket is honoured only when the full
+   identity, the current read ticket and the delivered record all agree; a partial take retains the read ticket
+   until that record is exhausted, and a mismatch consumes nothing and mutates nothing. Ticket 0 is the legacy
+   route: it is open only while no ticketed read owns the slot, consumes a ticket-0 delivered record when one is
+   present, and otherwise drains the buffered bytes up to `count` as the base read-ahead behavior did. */
+LEAN_EXPORT lean_object *np_uv_ctx_take_t(uint64_t handle, uint32_t full_id, uint64_t count, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  if (!ctx_owner_check(ctx_ref)) CTX_RETURN(ctx_owner_error());
+  uint32_t idx = full_id & CONN_IDX_MASK;
+  conn_t *c = (idx < MAX_CONN) ? &ctx->conns[idx] : NULL;
+  if (c == NULL || !c->used || c->id != full_id)
+    CTX_RETURN(lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
+  /* The caller must name the registration the native read currently belongs to. Ticket 0 is the legacy route
+     and is open only while no ticketed read owns the slot. */
+  if (c->read_ticket != ticket)
+    CTX_RETURN(lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
+  size_t n;
+  int from_record = (c->delivered_valid && c->delivered_ticket == ticket);
+  if (from_record) {
+    /* The delivery this record names is the only thing this take may consume. */
+    n = c->delivered_n;
+    if (n > c->len) n = c->len;
+    if (count < n) n = (size_t)count;
+  } else if (ticket == 0 && !c->delivered_valid) {
+    /* No delivered record: the legacy take drains the buffered bytes, the base read-ahead behavior. */
+    n = c->len;
+    if (count < n) n = (size_t)count;
+  } else {
+    /* A delivered record of another ticket, or a ticketed take with no record, has nothing of its own to
+       consume. */
+    CTX_RETURN(lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
+  }
+  lean_object *arr = lean_alloc_sarray(1, n, n);
+  if (n > 0) memcpy(lean_sarray_cptr(arr), c->buf, n);
+  if (n > 0 && n < c->len) memmove(c->buf, c->buf + n, c->len - n);
+  c->len -= n;
+  if (from_record) {
+    c->delivered_n -= n;
+    if (c->delivered_n == 0) {
+      c->delivered_valid = 0;
+      c->delivered_ticket = 0;
+      if (ticket != 0) c->read_ticket = 0;
+    }
+  }
+  c->want = 0;
+  if (!c->reading && !c->eof && !c->rerr) {
+    if (uv_read_start((uv_stream_t *)&c->handle, alloc_cb, on_read) == 0) c->reading = 1;
+  }
+  CTX_RETURN(lean_io_result_mk_ok(arr));
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_read_t(uint64_t handle, uint32_t full_id, uint64_t size, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   /* The cap one read may return, as the caller asked for it: the read is held to `size` bytes at the alloc site,
      which is where holding it costs nothing. A cap of zero or beyond the shim's own limit becomes the limit. */
   size_t want = (size_t)size;
   if (want == 0 || want > MAX_READ) want = MAX_READ;
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_READ, idx, NULL, 0, want)));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_READ, full_id, ticket, NULL, 0, want))));
 }
 
-LEAN_EXPORT lean_object *np_uv_ctx_write(uint64_t handle, uint32_t idx, lean_object *bytes) {
-  loop_ctx *ctx = ctx_of(handle);
+LEAN_EXPORT lean_object *np_uv_ctx_write_t(uint64_t handle, uint32_t full_id, lean_object *bytes,
+                                           uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   size_t n = lean_sarray_size(bytes);
   char *p = NULL;
   if (n > 0) {
     p = malloc(n);
-    if (p == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
+    if (p == NULL) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
     memcpy(p, lean_sarray_cptr(bytes), n);
   }
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_WRITE, idx, p, n, 0)));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_WRITE, full_id, ticket, p, n, 0))));
 }
 
 /* One write carrying every buffer of `chunks`, in order. The buffers are copied into one block, so the request
    owns one segment and the caller's array can go away immediately. */
-LEAN_EXPORT lean_object *np_uv_ctx_writev(uint64_t handle, uint32_t idx, lean_object *chunks) {
-  loop_ctx *ctx = ctx_of(handle);
+LEAN_EXPORT lean_object *np_uv_ctx_writev_t(uint64_t handle, uint32_t full_id, lean_object *chunks,
+                                            uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  uint32_t idx = full_id & CONN_IDX_MASK;
   size_t total = 0;
   size_t k = lean_array_size(chunks);
-  conn_t *c = (idx < MAX_CONN) ? &ctx->conns[idx] : NULL;
-  /* A write the loop thread submits itself, with nothing queued and none in flight, goes straight out: the
-     completion is pushed in this same iteration, so the driver does not park on it and the queue/wake is not
-     touched. Partial writes and EAGAIN fall back to the ordinary submission, preserving order. */
-  if (c != NULL && c->used && ctx->loop_running && ctx->sub_n == 0 && c->writes == 0 && k > 0 && k <= 8) {
-    uv_buf_t bufs[8];
-    size_t sum = 0;
-    for (size_t i = 0; i < k; i++) {
-      lean_object *ch = lean_array_get_core(chunks, i);
-      bufs[i].base = lean_sarray_cptr(ch);
-      bufs[i].len = lean_sarray_size(ch);
-      sum += bufs[i].len;
-    }
-    if (sum == 0) { push_ev(ctx, EV_WRITE, public_id(ctx, idx), 0); return lean_io_result_mk_ok(lean_box_uint32(1)); }
-    int r = uv_try_write((uv_stream_t *)&c->handle, bufs, (unsigned)k);
-    if (r == (int)sum) { push_ev(ctx, EV_WRITE, public_id(ctx, idx), 0); return lean_io_result_mk_ok(lean_box_uint32(1)); }
-    if (r >= 0) {
-      size_t rem = sum - (size_t)r, off = (size_t)r, done = 0;
-      char *q = malloc(rem);
-      if (q == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
-      for (size_t i = 0; i < k && done < rem; i++) {
-        size_t len = bufs[i].len;
-        if (off >= len) { off -= len; continue; }
-        size_t take = len - off;
-        if (take > rem - done) take = rem - done;
-        memcpy(q + done, (const char *)bufs[i].base + off, take);
-        done += take; off = 0;
-      }
-      c->writes++;
-      return lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_WRITE, idx, q, rem, 0)));
-    }
-    if (r != UV_EAGAIN) { push_ev(ctx, EV_WRITE, public_id(ctx, idx), (uint64_t)(int64_t)r); return lean_io_result_mk_ok(lean_box_uint32(1)); }
+  for (size_t i = 0; i < k; i++) {
+    size_t n = lean_sarray_size(lean_array_get_core(chunks, i));
+    /* The aggregate is the size of the one block the buffers are copied into: refuse the write rather than let
+       the sum wrap and allocate or copy a short block. A refusal is the API's existing 0, so no bytes are sent. */
+    if (n > SIZE_MAX - total) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+    total += n;
   }
-  for (size_t i = 0; i < k; i++) total += lean_sarray_size(lean_array_get_core(chunks, i));
   char *p = NULL;
   if (total > 0) {
     p = malloc(total);
-    if (p == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
+    if (p == NULL) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
     size_t off = 0;
     for (size_t i = 0; i < k; i++) {
       lean_object *b = lean_array_get_core(chunks, i);
@@ -2095,30 +2986,121 @@ LEAN_EXPORT lean_object *np_uv_ctx_writev(uint64_t handle, uint32_t idx, lean_ob
       if (n > 0) { memcpy(p + off, lean_sarray_cptr(b), n); off += n; }
     }
   }
-  if (ctx->loop == NULL || !ctx->mutex_up) { free(p); return lean_io_result_mk_ok(lean_box_uint32(0)); }
+  if (!ctx->mutex_up) { free(p); CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0))); }
   uv_mutex_lock(&ctx->sub_lock);
-  if (ctx->sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&ctx->sub_lock); free(p);
-                               return lean_io_result_mk_ok(lean_box_uint32(0)); }
-  ctx->sub[ctx->sub_n].kind = SUB_WRITEV; ctx->sub[ctx->sub_n].conn = idx;
-  ctx->sub[ctx->sub_n].p = NULL; ctx->sub[ctx->sub_n].buf = p; ctx->sub[ctx->sub_n].n = total;
-  ctx->sub[ctx->sub_n].want = 0; ctx->sub[ctx->sub_n].fd = -1; ctx->sub_n++;
+  if (ctx->loop == NULL || ctx->sub_n >= MAX_SUBMIT || (handle != 0 && ctx->stopping)) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    free(p);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  submit_t *sv = &ctx->sub[ctx->sub_n++];
+  memset(sv, 0, sizeof(*sv));
+  sv->kind = SUB_WRITEV; sv->conn = idx; sv->id = full_id;
+  sv->ticket = ticket; sv->epoch = ctx->epoch;
+  sv->buf = p; sv->n = total; sv->fd = -1;
+  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
   uv_mutex_unlock(&ctx->sub_lock);
-  if (!ctx->stopping && ctx->async_up && !ctx->loop_running) uv_async_send(&ctx->async);
-  return lean_io_result_mk_ok(lean_box_uint32(1));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_shutdown_t(uint64_t handle, uint32_t full_id, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_SHUTDOWN, full_id, ticket, NULL, 0, 0))));
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_close_t(uint64_t handle, uint32_t full_id, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_CLOSE, full_id, ticket, NULL, 0, 0))));
+}
+
+/* Read a slot's current generation-bearing identity under `sub_lock`, the lock that guards its publication
+   and clearing for every context including 0. 0 means the slot is unpublished, or the locks never
+   initialised. The caller has already admitted the context. */
+static uint32_t legacy_slot_id(loop_ctx *ctx, uint32_t idx) {
+  uint32_t id = 0;
+  ensure_ctx_locks(ctx);
+  if (ctx->mutex_up) {
+    uv_mutex_lock(&ctx->sub_lock);
+    if (idx < MAX_CONN && ctx->conns[idx].used) id = ctx->conns[idx].id;
+    uv_mutex_unlock(&ctx->sub_lock);
+  }
+  return id;
+}
+
+/* A queue-based legacy export names a connection by its slot index. It is admitted by lifetime only — base
+   submissions are callable from any thread — and the slot is snapshotted as above. That identity is what the
+   ticketed core validates when the queued submission is applied, so work for a retired slot is refused rather
+   than applied to its successor. */
+static uint32_t legacy_conn_id(uint64_t handle, uint32_t idx) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ref)) return 0;
+  uint32_t id = legacy_slot_id(ctx, idx);
+  ctx_release(ref);
+  return id;
+}
+
+/* The direct-state legacy take reads the connection, so a nonzero context additionally requires the caller to
+   be its bound owner before any slot access; the default context keeps its loop-thread-only precondition. */
+static uint32_t legacy_conn_id_affine(uint64_t handle, uint32_t idx, int *owner_refused) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ref = NULL;
+  *owner_refused = 0;
+  if (!ctx_admit_affine(handle, &ctx, &ref, owner_refused)) return 0;
+  uint32_t id = legacy_slot_id(ctx, idx);
+  ctx_release(ref);
+  return id;
+}
+
+/* **The legacy per-context exports.** Each keeps the exact signature and meaning it had before the private
+   ticketed path existed. Queue submissions are lifetime-admitted and remain callable from any thread; the
+   direct-state take additionally requires the bound owner on a nonzero context, while the default take keeps
+   its loop-thread-only precondition. Each resolves the slot to its checked identity first, then hands that
+   identity to the ticketed core with ticket 0. Connect and resolve name no slot. */
+
+LEAN_EXPORT lean_object *np_uv_ctx_connect(uint64_t handle, uint32_t addr, uint32_t port, uint32_t token,
+                                           uint32_t timeout_ms) {
+  return np_uv_ctx_connect_t(handle, addr, port, token, timeout_ms, 0);
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_connect6(uint64_t handle, lean_object *addr, uint32_t port, uint32_t token,
+                                            uint32_t timeout_ms) {
+  return np_uv_ctx_connect6_t(handle, addr, port, token, timeout_ms, 0);
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_resolve(uint64_t handle, lean_object *host, uint32_t token) {
+  return np_uv_ctx_resolve_t(handle, host, token, 0);
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_take(uint64_t handle, uint32_t idx, uint64_t n) {
+  int refused = 0;
+  uint32_t full_id = legacy_conn_id_affine(handle, idx, &refused);
+  if (refused) return ctx_owner_error();
+  return np_uv_ctx_take_t(handle, full_id, n, 0);
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_read(uint64_t handle, uint32_t idx, uint64_t size) {
+  return np_uv_ctx_read_t(handle, legacy_conn_id(handle, idx), size, 0);
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_write(uint64_t handle, uint32_t idx, lean_object *bytes) {
+  return np_uv_ctx_write_t(handle, legacy_conn_id(handle, idx), bytes, 0);
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_writev(uint64_t handle, uint32_t idx, lean_object *chunks) {
+  return np_uv_ctx_writev_t(handle, legacy_conn_id(handle, idx), chunks, 0);
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_shutdown(uint64_t handle, uint32_t idx) {
-  loop_ctx *ctx = ctx_of(handle);
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_SHUTDOWN, idx, NULL, 0, 0)));
+  return np_uv_ctx_shutdown_t(handle, legacy_conn_id(handle, idx), 0);
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_close(uint64_t handle, uint32_t idx) {
-  loop_ctx *ctx = ctx_of(handle);
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_CLOSE, idx, NULL, 0, 0)));
+  return np_uv_ctx_close_t(handle, legacy_conn_id(handle, idx), 0);
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_stop(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box(0));
   /* The stop flag is published under the same lock a resolve submission checks it under, so once a stop is
      requested no further resolve can be queued for a loop that is about to be torn down. The wake is sent
      under the lock too, serialized with the async handle's close. */
@@ -2131,58 +3113,73 @@ LEAN_EXPORT lean_object *np_uv_ctx_stop(uint64_t handle) {
     }
     uv_mutex_unlock(&ctx->sub_lock);
   }
-  return lean_io_result_mk_ok(lean_box(0));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box(0)));
 }
 
 /* The peer's address, for the request's RemoteAddr. Family 4 returns its four octets packed in the low 32 bits
  * (network order) so Lean builds the SocketAddress without parsing; family 6 returns the sixteen address bytes.
  * The port is read separately, and a refused lookup is family 0 and port 0, which Lean reports as unavailable.
- * An IPv4 client accepted on a dual-stack socket is AF_INET6 here with its v4-mapped address, not normalized. */
-static int peer_addr(loop_ctx *ctx, uint32_t idx, struct sockaddr_storage *ss, socklen_t *len) {
-  if (idx >= MAX_CONN || !ctx->conns[idx].used) return 0;
-  *len = sizeof(*ss);
-  return uv_tcp_getpeername(&ctx->conns[idx].handle, (struct sockaddr *)ss, len) == 0;
-}
+ * An IPv4 client accepted on a dual-stack socket is AF_INET6 here with its v4-mapped address, not normalized.
+ * These four getters read the slot's synchronized peer snapshot: they never touch the live `uv_tcp_t`, the
+ * slot's `used` flag or a generation field. They are indexed by slot only, so they do not by themselves
+ * validate a retained connection's full identity. */
 
-/* The peer's address family as 4 or 6, or 0 when the lookup is refused or the family is neither. */
+/* The peer's address family from the cached snapshot: 4 or 6, or 0 when it is unavailable. */
 LEAN_EXPORT lean_object *np_uv_ctx_peer_family(uint64_t handle, uint32_t idx) {
-  loop_ctx *ctx = ctx_of(handle);
-  struct sockaddr_storage ss; socklen_t len;
-  if (!peer_addr(ctx, idx, &ss, &len)) return lean_io_result_mk_ok(lean_box_uint32(0));
-  if (ss.ss_family == AF_INET) return lean_io_result_mk_ok(lean_box_uint32(4));
-  if (ss.ss_family == AF_INET6) return lean_io_result_mk_ok(lean_box_uint32(6));
-  return lean_io_result_mk_ok(lean_box_uint32(0));
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  peer_snap_t snap;
+  if (!peer_snapshot_copy(ctx, idx, &snap)) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  if (snap.packed[0] == 4 || snap.packed[0] == 6)
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(snap.packed[0])));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_peer_ipv4(uint64_t handle, uint32_t idx) {
-  loop_ctx *ctx = ctx_of(handle);
-  struct sockaddr_storage ss; socklen_t len;
-  if (!peer_addr(ctx, idx, &ss, &len) || ss.ss_family != AF_INET)
-    return lean_io_result_mk_ok(lean_box(0));
-  uint32_t ip = ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr);
-  return lean_io_result_mk_ok(lean_box_uint32(ip));
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box(0));
+  peer_snap_t snap;
+  if (!peer_snapshot_copy(ctx, idx, &snap) || snap.packed[0] != 4)
+    CTX_RETURN(lean_io_result_mk_ok(lean_box(0)));
+  uint32_t ip = ((uint32_t)snap.packed[1] << 24) | ((uint32_t)snap.packed[2] << 16) |
+                ((uint32_t)snap.packed[3] << 8) | (uint32_t)snap.packed[4];
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(ip)));
 }
 
 /* The peer's sixteen IPv6 address bytes, or the empty array when the peer is not AF_INET6. */
 LEAN_EXPORT lean_object *np_uv_ctx_peer_ipv6(uint64_t handle, uint32_t idx) {
-  loop_ctx *ctx = ctx_of(handle);
-  struct sockaddr_storage ss; socklen_t len;
-  if (!peer_addr(ctx, idx, &ss, &len) || ss.ss_family != AF_INET6)
-    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  peer_snap_t snap;
+  if (!peer_snapshot_copy(ctx, idx, &snap) || snap.packed[0] != 6)
+    CTX_RETURN(lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
   lean_object *arr = lean_alloc_sarray(1, 16, 16);
-  memcpy(lean_sarray_cptr(arr), &((struct sockaddr_in6 *)&ss)->sin6_addr, 16);
-  return lean_io_result_mk_ok(arr);
+  memcpy(lean_sarray_cptr(arr), snap.packed + 1, 16);
+  CTX_RETURN(lean_io_result_mk_ok(arr));
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_peer_port(uint64_t handle, uint32_t idx) {
-  loop_ctx *ctx = ctx_of(handle);
-  struct sockaddr_storage ss; socklen_t len;
-  if (!peer_addr(ctx, idx, &ss, &len)) return lean_io_result_mk_ok(lean_box(0));
-  if (ss.ss_family == AF_INET)
-    return lean_io_result_mk_ok(lean_box_uint32(ntohs(((struct sockaddr_in *)&ss)->sin_port)));
-  if (ss.ss_family == AF_INET6)
-    return lean_io_result_mk_ok(lean_box_uint32(ntohs(((struct sockaddr_in6 *)&ss)->sin6_port)));
-  return lean_io_result_mk_ok(lean_box(0));
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box(0));
+  peer_snap_t snap;
+  if (!peer_snapshot_copy(ctx, idx, &snap)) CTX_RETURN(lean_io_result_mk_ok(lean_box(0)));
+  if (snap.packed[0] == 4)
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(((uint32_t)snap.packed[5] << 8) | snap.packed[6])));
+  if (snap.packed[0] == 6)
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(((uint32_t)snap.packed[17] << 8) | snap.packed[18])));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box(0)));
+}
+
+/* The peer's packed socket address for the connection whose full public identity is `full_id`, or the empty
+ * array when the cached record does not name that identity. The lookup decodes only the requested identity and
+ * copies the slot's record under its lock: it reads no live `uv_tcp_t`, slot `used` flag or generation field,
+ * so a retained connection whose slot was reused cannot disclose the successor's address. */
+LEAN_EXPORT lean_object *np_uv_ctx_peer_snapshot(uint64_t handle, uint32_t full_id) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  uint32_t idx = full_id & CONN_IDX_MASK;
+  peer_snap_t snap;
+  if (!peer_snapshot_copy(ctx, idx, &snap) || snap.full_id != full_id)
+    CTX_RETURN(lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
+  size_t n = snap.packed[0] == 4 ? 7 : (snap.packed[0] == 6 ? 19 : 0);
+  lean_object *arr = lean_alloc_sarray(1, n, n);
+  if (n != 0) memcpy(lean_sarray_cptr(arr), snap.packed, n);
+  CTX_RETURN(lean_io_result_mk_ok(arr));
 }
 
 LEAN_EXPORT lean_object *np_uv_err_name(uint32_t code) {
@@ -2193,24 +3190,24 @@ LEAN_EXPORT lean_object *np_uv_err_name(uint32_t code) {
    every `uv_getaddrinfo` invocation (immediate errors included), `np_uv_resolve_live` counts requests libuv
    still holds, and `np_uv_resolve_late` counts callbacks that ran after a cancellation was requested. */
 LEAN_EXPORT lean_object *np_uv_ctx_resolve_started(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   uint64_t started, live, late;
   res_counts_read(ctx, &started, &live, &late);
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)started));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)started)));
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_resolve_live(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   uint64_t started, live, late;
   res_counts_read(ctx, &started, &live, &late);
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)live));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)live)));
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_resolve_late(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   uint64_t started, live, late;
   res_counts_read(ctx, &started, &live, &late);
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)late));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)late)));
 }
 
 /* **The legacy single-loop exports.** Each one drives the default context with exactly the signature and
@@ -2221,17 +3218,39 @@ LEAN_EXPORT lean_object *np_raw_register(uint32_t idx, uint32_t op, lean_object 
   return np_ctx_raw_register(0, idx, op, k);
 }
 LEAN_EXPORT lean_object *np_raw_count(void) { return np_ctx_raw_count(0); }
-LEAN_EXPORT lean_object *np_raw_take(uint32_t idx, uint32_t op) { return np_ctx_raw_take(0, idx, op); }
+LEAN_EXPORT lean_object *np_raw_take(uint32_t idx, uint32_t op) {
+  return np_ctx_raw_take(0, idx, op);
+}
 LEAN_EXPORT lean_object *np_raw_live(void) { return np_ctx_raw_live(0); }
+
+LEAN_EXPORT lean_object *np_raw_register_t(uint32_t conn, uint32_t op, uint64_t ticket, lean_object *k) {
+  return np_ctx_raw_register_t(0, conn, op, ticket, k);
+}
+LEAN_EXPORT lean_object *np_raw_take_t(uint32_t conn, uint32_t op, uint64_t ticket) {
+  return np_ctx_raw_take_t(0, conn, op, ticket);
+}
+LEAN_EXPORT lean_object *np_raw_count_t(void) { return np_ctx_raw_count_t(0); }
+LEAN_EXPORT lean_object *np_raw_live_t(void) { return np_ctx_raw_live_t(0); }
 
 LEAN_EXPORT lean_object *np_uv_connect(uint32_t addr, uint32_t port, uint32_t token, uint32_t timeout_ms) {
   return np_uv_ctx_connect(0, addr, port, token, timeout_ms);
 }
+LEAN_EXPORT lean_object *np_uv_connect_t(uint32_t addr, uint32_t port, uint32_t token, uint32_t timeout_ms,
+                                         uint64_t ticket) {
+  return np_uv_ctx_connect_t(0, addr, port, token, timeout_ms, ticket);
+}
 LEAN_EXPORT lean_object *np_uv_connect6(lean_object *addr, uint32_t port, uint32_t token, uint32_t timeout_ms) {
   return np_uv_ctx_connect6(0, addr, port, token, timeout_ms);
 }
+LEAN_EXPORT lean_object *np_uv_connect6_t(lean_object *addr, uint32_t port, uint32_t token,
+                                          uint32_t timeout_ms, uint64_t ticket) {
+  return np_uv_ctx_connect6_t(0, addr, port, token, timeout_ms, ticket);
+}
 LEAN_EXPORT lean_object *np_uv_resolve(lean_object *host, uint32_t token) {
   return np_uv_ctx_resolve(0, host, token);
+}
+LEAN_EXPORT lean_object *np_uv_resolve_t(lean_object *host, uint32_t token, uint64_t ticket) {
+  return np_uv_ctx_resolve_t(0, host, token, ticket);
 }
 LEAN_EXPORT lean_object *np_uv_resolve_cancel(uint32_t token) {
   return np_uv_ctx_resolve_cancel(0, token);
@@ -2247,20 +3266,35 @@ LEAN_EXPORT lean_object *np_uv_signal_watch(uint32_t signum, uint32_t repeating)
   return np_uv_ctx_signal_watch(0, signum, repeating);
 }
 LEAN_EXPORT lean_object *np_uv_events(void) { return np_uv_ctx_events(0); }
-LEAN_EXPORT lean_object *np_uv_take(uint32_t idx, uint64_t count) {
-  return np_uv_ctx_take(0, idx, count);
+LEAN_EXPORT lean_object *np_uv_take(uint32_t idx, uint32_t n) {
+  return np_uv_ctx_take(0, idx, (uint64_t)n);
 }
 LEAN_EXPORT lean_object *np_uv_read(uint32_t idx, uint64_t size) {
   return np_uv_ctx_read(0, idx, size);
 }
+LEAN_EXPORT lean_object *np_uv_read_t(uint32_t idx, uint64_t size, uint64_t ticket) {
+  return np_uv_ctx_read_t(0, idx, size, ticket);
+}
 LEAN_EXPORT lean_object *np_uv_write(uint32_t idx, lean_object *bytes) {
   return np_uv_ctx_write(0, idx, bytes);
+}
+LEAN_EXPORT lean_object *np_uv_write_t(uint32_t idx, lean_object *bytes, uint64_t ticket) {
+  return np_uv_ctx_write_t(0, idx, bytes, ticket);
 }
 LEAN_EXPORT lean_object *np_uv_writev(uint32_t idx, lean_object *chunks) {
   return np_uv_ctx_writev(0, idx, chunks);
 }
+LEAN_EXPORT lean_object *np_uv_writev_t(uint32_t idx, lean_object *chunks, uint64_t ticket) {
+  return np_uv_ctx_writev_t(0, idx, chunks, ticket);
+}
 LEAN_EXPORT lean_object *np_uv_shutdown(uint32_t idx) { return np_uv_ctx_shutdown(0, idx); }
+LEAN_EXPORT lean_object *np_uv_shutdown_t(uint32_t idx, uint64_t ticket) {
+  return np_uv_ctx_shutdown_t(0, idx, ticket);
+}
 LEAN_EXPORT lean_object *np_uv_close(uint32_t idx) { return np_uv_ctx_close(0, idx); }
+LEAN_EXPORT lean_object *np_uv_close_t(uint32_t idx, uint64_t ticket) {
+  return np_uv_ctx_close_t(0, idx, ticket);
+}
 LEAN_EXPORT lean_object *np_uv_stop(void) { return np_uv_ctx_stop(0); }
 LEAN_EXPORT lean_object *np_uv_peer_family(uint32_t idx) { return np_uv_ctx_peer_family(0, idx); }
 LEAN_EXPORT lean_object *np_uv_peer_ipv4(uint32_t idx) { return np_uv_ctx_peer_ipv4(0, idx); }
@@ -2270,11 +3304,14 @@ LEAN_EXPORT lean_object *np_uv_resolve_started(void) { return np_uv_ctx_resolve_
 LEAN_EXPORT lean_object *np_uv_resolve_live(void) { return np_uv_ctx_resolve_live(0); }
 LEAN_EXPORT lean_object *np_uv_resolve_late(void) { return np_uv_ctx_resolve_late(0); }
 
-/* **A context of its own.** `np_uv_ctx_new` returns an opaque handle (never 0, which names the default context)
-   and `np_uv_ctx_free` releases exactly that context: its handles, requests, event buffer, raw registrations
-   and locks. The caller drives the context's loop with `np_uv_ctx_run_*` on one thread, as the default context
-   has always been driven. Teardown runs the context's own close callbacks before `uv_loop_close`, and refuses
-   (0) rather than discarding a loop that close still owns, so a partial teardown can be retried. */
+/* **A context of its own.** `np_uv_ctx_new` returns an opaque identity (never 0, which names the default
+   context) and `np_uv_ctx_free` releases exactly that context: its handles, requests, event buffer, raw
+   registrations and locks. A nonzero context is bound to one immutable owner thread by the private Lean
+   binding's native `np_uv_ctx_bind_owner`; no loop-affine call claims it, and only that owner may drive it or
+   release it. The static default context keeps its old multi-thread `DriverLease` behavior. Teardown runs the
+   context's own close
+   callbacks before `uv_loop_close`, and refuses (0) rather than discarding a loop that close still owns, so a
+   partial teardown can be retried. */
 LEAN_EXPORT lean_object *np_uv_ctx_new(void) {
   loop_ctx *ctx = malloc(sizeof(loop_ctx));
   if (ctx == NULL) return lean_io_result_mk_ok(lean_box_uint64(0));
@@ -2289,13 +3326,73 @@ LEAN_EXPORT lean_object *np_uv_ctx_new(void) {
     free(ctx);
     return lean_io_result_mk_ok(lean_box_uint64(0));
   }
-  return lean_io_result_mk_ok(lean_box_uint64((uint64_t)(uintptr_t)ctx));
+  uint64_t id = ctx_id_assign(ctx);
+  if (id != 0) return lean_io_result_mk_ok(lean_box_uint64(id));
+  if (ctx->mutex_up) uv_mutex_destroy(&ctx->sub_lock);
+  if (ctx->raw_up) uv_mutex_destroy(&ctx->raw_lock);
+  if (ctx->res_lock_up) uv_mutex_destroy(&ctx->res_lock);
+  if (ctx->resint_up) uv_mutex_destroy(&ctx->resint_lock);
+  free(ctx);
+  return lean_io_result_mk_ok(lean_box_uint64(0));
+}
+
+/* Bind a nonzero context's immutable owner to the calling thread. The registry lock is the linearization
+   point with `np_uv_ctx_free`: a bind that wins makes every off-owner free and loop-affine call refuse; a free
+   that wins while the context is unbound removes it, so a later bind fails and publishes no Lean ownership.
+   Same-thread rebinding succeeds; any other thread is refused. Handle 0 is never bound and reports 0. */
+LEAN_EXPORT lean_object *np_uv_ctx_bind_owner(uint64_t handle) {
+  if (handle == 0) return lean_io_result_mk_ok(lean_box_uint32(0));
+  uv_once(&g_ctx_lock_once, init_ctx_registry);
+  if (!g_ctx_lock_up) return lean_io_result_mk_ok(lean_box_uint32(0));
+  uv_thread_t self = uv_thread_self();
+  int ok = 0;
+  uv_mutex_lock(&g_ctx_lock);
+  ctx_entry *e = ctx_entry_find(handle);
+  if (e != NULL && !e->sealed) {
+    if (!e->owner_valid) {
+      e->owner = self;
+      e->owner_valid = 1;
+      ok = 1;
+    } else if (uv_thread_equal(&e->owner, &self)) {
+      ok = 1;
+    }
+  }
+  uv_mutex_unlock(&g_ctx_lock);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ok));
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
-  loop_ctx *ctx = ctx_of(handle);
-  if (ctx == &g_default_ctx) return lean_io_result_mk_ok(lean_box_uint32(0));
+  /* Handle 0 names the static default context, which is never released. */
+  if (handle == 0) return lean_io_result_mk_ok(lean_box_uint32(0));
+  uv_once(&g_ctx_lock_once, init_ctx_registry);
+  if (!g_ctx_lock_up || !g_ctx_cond_up) return lean_io_result_mk_ok(lean_box_uint32(0));
+
+  /* Check the owner and seal in one critical section. A bound context may only be freed by its owner, and that
+     refusal happens before the seal, the stop/wake, the use drain or any other mutation, so the owner can still
+     retry. A truly unbound context may be freed by any thread; the same critical section then decides whether
+     that free or a racing bind wins. A concurrent free finds the entry sealed and reports 0 without touching
+     the storage. */
+  uv_thread_t self = uv_thread_self();
+  uv_mutex_lock(&g_ctx_lock);
+  ctx_entry *e = ctx_entry_find(handle);
+  if (e == NULL || e->sealed) {
+    uv_mutex_unlock(&g_ctx_lock);
+    return lean_io_result_mk_ok(lean_box_uint32(0));
+  }
+  if (e->owner_valid && !uv_thread_equal(&e->owner, &self)) {
+    uv_mutex_unlock(&g_ctx_lock);
+    return lean_io_result_mk_ok(lean_box_uint32(0));
+  }
+  e->sealed = 1;
+  /* Drain the calls admitted before the seal. The condition releases the registry lock while it waits, so a
+     finishing caller can drop its reference; no storage is released here yet. */
+  while (e->uses > 0) uv_cond_wait(&g_ctx_cond, &g_ctx_lock);
+  loop_ctx *ctx = e->ctx;
+  uv_mutex_unlock(&g_ctx_lock);
+
   if (ctx->loop != NULL) {
+    /* With no admitted call running, this thread is the loop's only driver. Retire the loop; every asynchronous
+       operation referenced it and its callback runs before the loop can close. */
     ensure_ctx_locks(ctx);
     if (ctx->mutex_up) {
       uv_mutex_lock(&ctx->sub_lock);
@@ -2306,12 +3403,33 @@ LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
     close_all(ctx);
     int active = 1;
     for (int i = 0; i < 64 && active != 0; i++) active = uv_run(ctx->loop, UV_RUN_NOWAIT);
-    if (active != 0) return lean_io_result_mk_ok(lean_box_uint32(0));
-    if (!destroy_loop(ctx)) return lean_io_result_mk_ok(lean_box_uint32(0));
+    if (active != 0 || !destroy_loop(ctx)) {
+      /* A partial teardown keeps the loop, the stop request and the storage reachable so the owner can retry.
+         The seal is withdrawn because this attempt released nothing. */
+      uv_mutex_lock(&g_ctx_lock);
+      e->sealed = 0;
+      uv_mutex_unlock(&g_ctx_lock);
+      return lean_io_result_mk_ok(lean_box_uint32(0));
+    }
   } else {
     raw_drain(ctx);
     drain_submissions(ctx);
   }
+
+  /* A successful loop close has run every close callback. Under the owner discipline this free is the only
+     driver, so a surviving callback reference cannot be produced by the paired acquire/release sites; if one is
+     observed anyway it is a permanent fail-closed retention, not a retryable teardown. The loop is already gone,
+     nothing can retire the missing reference, and unsealing would admit new users into storage that must not be
+     reused. Keep the entry sealed and report 0; a later free likewise refuses without freeing storage. */
+  uv_mutex_lock(&g_ctx_lock);
+  if (e->uses != 0 || e->callbacks != 0) {
+    uv_mutex_unlock(&g_ctx_lock);
+    return lean_io_result_mk_ok(lean_box_uint32(0));
+  }
+  ctx_entry *removed = ctx_entry_remove(handle, ctx);
+  uv_mutex_unlock(&g_ctx_lock);
+  if (removed == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
+
   free(ctx->ev);
   ctx->ev = NULL; ctx->ev_n = 0; ctx->ev_cap = 0;
   if (ctx->mutex_up) uv_mutex_destroy(&ctx->sub_lock);
@@ -2319,5 +3437,6 @@ LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
   if (ctx->res_lock_up) uv_mutex_destroy(&ctx->res_lock);
   if (ctx->resint_up) uv_mutex_destroy(&ctx->resint_lock);
   free(ctx);
+  free(removed);
   return lean_io_result_mk_ok(lean_box_uint32(1));
 }

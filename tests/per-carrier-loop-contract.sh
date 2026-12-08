@@ -123,8 +123,8 @@
 # waiter parked, sends no second signal, and calls the public stop, `Io.wakeCarrierLoops` and join. After the join
 # it prints the normal-continuation count and a generic `reprStr` of each `Carriers.loopObservations` row, folded
 # onto one line. The fixture parses the unique worker-0 row structurally: it must carry one signal-waiter record
-# binding signum 15 to a `refused` disposition and `resolutionCount` 1. The pre-fix row has no such fields, so that
-# assertion fails at the Then rather than at build or setup; the same-run SIGTERM continuation count of one is the
+# binding signum 15 to a `refused` disposition and `resolutionCount` 1. The returned row already carries that
+# refused waiter record on base; the parser checks the required record shape and the contract must preserve it. The same-run SIGTERM continuation count of one is the
 # positive control. A build, run, registration, exit-status or watchdog failure is a setup error with exit 2.
 #
 # Usage, from the repository root:
@@ -148,7 +148,7 @@ cd "$repo_root" || {
 readonly scenario="${1:-}"
 case "$scenario" in
 SC28)
-  readonly then_text='SC28 Then: for each carrier, the signal task'"'"'s registration thread is that carrier row'"'"'s owner, the two carriers'"'"' native loop handles are distinct, both poll counts are positive, and both awaited results are SIGTERM (15)'
+  readonly then_text='SC28 Then: for each carrier, the signal task'"'"'s registration thread is that carrier row'"'"'s owner, the two carriers'"'"' native loop handles are distinct, both poll counts are positive, and both awaited results are the typed successful SIGTERM result (ok:15)'
   ;;
 SC29)
   readonly then_text='SC29 Then: the observation list has exactly one row for each of workers 0 and 1; each row'"'"'s owner is the thread id the readiness task queued on that row'"'"'s worker recorded, its poll count is positive, and the two rows'"'"' native handles differ'
@@ -169,7 +169,7 @@ SC34)
   readonly then_text='SC34 Then: the single server run prints one placement record naming GET /sc34 whose numeric handler thread equals its numeric pump thread and one returned carrier-loop row whose owner is that same pump thread, and the client receives HTTP/1.1 200 OK whose Content-Length delimits exactly the hello-from-leanin body for that request'
   ;;
 SC35)
-  readonly then_text='SC35 Then: the unique worker-0 carrier-loop observation carries one signal-waiter record binding signum 15 to a refused disposition and resolutionCount 1 for the second wait the caller armed and left unsignalled, while the same-run normal SIGTERM continuation completed exactly once'
+  readonly then_text='SC35 Then: the public teardown waiter result is the typed ok:0, the unique worker-0 carrier-loop observation carries one signal-waiter record binding signum 15 to a refused disposition and resolutionCount 1 for the second wait the caller armed and left unsignalled, while the same-run normal SIGTERM continuation completed exactly once'
   ;;
 *)
   printf 'setup error: usage: %s SC28|SC29|SC30|SC31|SC32|SC33|SC34|SC35\n' "$0" >&2
@@ -326,7 +326,7 @@ PY
 # reports (`worker`); the two must agree, and the two rows must cover workers 0 and 1. For each row
 # the signal task's registration thread is bound to the row's own `owner=some:<tid>`; the native
 # loop handles must differ; each poll count must be positive; and each awaited result must be the
-# SIGTERM number. Every operand is read from its own field, so a row that repeats a field, omits
+# typed successful `ok:15`. Every operand is read from its own field, so a row that repeats a field, omits
 # one, or carries the expected tokens in the wrong relation is rejected.
 rows_ok() {
   local raw0 raw1 rec0 rec1
@@ -380,9 +380,9 @@ rows_ok() {
   [ "$o1" = "some:$rt1" ] || return 1
   # Two carriers cannot own one native loop context.
   [ "$h0" != "$h1" ] || return 1
-  # A one-shot `.sigterm` resolved with SIGTERM's number.
-  [ "$s0" = "15" ] || return 1
-  [ "$s1" = "15" ] || return 1
+  # A one-shot `.sigterm` resolved with the typed successful result for SIGTERM.
+  [ "$s0" = "ok:15" ] || return 1
+  [ "$s1" = "ok:15" ] || return 1
   return 0
 }
 
@@ -712,9 +712,9 @@ sc33_ok() {
 # spaces. The detector parses the representation into records, lists, constructors and scalar atoms rather
 # than matching tokens: it requires the top-level record's `workerIndex` to be 0, and exactly one
 # signal-waiter record — a record carrying `signum`, `disposition` and `resolutionCount` — binding `signum`
-# 15, a disposition whose terminal name is `refused`, and `resolutionCount` 1. A pre-fix row has no such
-# record: the detector reports the missing fields and exits 1, which is the Then failing rather than a
-# parse or setup failure. A malformed representation also exits 1 with its diagnosis on stdout.
+# 15, a disposition whose terminal name is `refused`, and `resolutionCount` 1. The returned row already
+# carries that refused waiter record on base, and the detector checks the required record shape; the
+# contract must preserve it. A malformed representation also exits 1 with its diagnosis on stdout.
 sc35_row_ok() {
   python3 - "$1" <<'PY'
 import sys
@@ -925,9 +925,22 @@ private def someNatText : Option Nat → String
   | some n => toString n
   | none   => "none"
 
-private def someIntText : Option Int → String
-  | some n => toString n
-  | none   => "none"
+/-- How an awaited signal result prints. The untyped source resolves `Int` as `legacy:<signum>`;
+the typed source resolves `Except IO.Error Int` as `ok:<signum>` or `error:<message>`. -/
+private class SignalResultText (α : Type) where
+  signalText : α → String
+
+private instance : SignalResultText Int where
+  signalText n := s!"legacy:{n}"
+
+private instance : SignalResultText (Except IO.Error Int) where
+  signalText
+    | .ok n => s!"ok:{n}"
+    | .error e => s!"error:{toString e}"
+
+private def someSignalText : Option String → String
+  | some s => s
+  | none   => "none/pending"
 
 /-- The observation row for one worker, if the capability reports it. -/
 private def rowFor (rows : List Runtime.CarrierLoopObservation) (worker : Nat) :
@@ -1020,7 +1033,7 @@ LEAN
 
 /-- Wait, by the result event, for the awaited signal value. The cell is written before the event is
 signalled. -/
-private def awaitSignalResult (ev : Event) (cell : Std.Mutex (Option Int)) : IO Int := do
+private def awaitSignalResult (ev : Event) (cell : Std.Mutex (Option String)) : IO String := do
   Event.wait ev
   match ← cell.atomically do pure (← get) with
   | some value => return value
@@ -1036,9 +1049,9 @@ public def main (args : List String) : IO UInt32 := do
   -- context's pump, so a signal routed through the default context still has a driver.
   let _ ← Runtime.Listener.bind (Runtime.loopback 0)
   let reg0 ← Std.Mutex.new (none : Option Nat)
-  let res0 ← Std.Mutex.new (none : Option Int)
+  let res0 ← Std.Mutex.new (none : Option String)
   let reg1 ← Std.Mutex.new (none : Option Nat)
-  let res1 ← Std.Mutex.new (none : Option Int)
+  let res1 ← Std.Mutex.new (none : Option String)
   let regEv0 ← Event.new
   let resEv0 ← Event.new
   let regEv1 ← Event.new
@@ -1055,7 +1068,7 @@ public def main (args : List String) : IO UInt32 := do
   -- successor records the thread the submission ran on and signals the registration event. Worker 1 first
   -- takes and releases the caller's gate, so it registers only after worker 0's wait resolved.
   let body (worker : Nat) (gate : Option Std.BaseMutex) (registered : Std.Mutex (Option Nat))
-      (registration : Event) (result : Std.Mutex (Option Int)) (resolved : Event) :
+      (registration : Event) (result : Std.Mutex (Option String)) (resolved : Event) :
       LeanIn.Task.Async Unit := do
     match gate with
     | some g =>
@@ -1078,7 +1091,7 @@ public def main (args : List String) : IO UInt32 := do
           (Runtime.fired readinessCancel e readiness (fun _ _ => pure ())))
     let value ← Runtime.awaitSignal hooks .sigterm false
     let _ ← LeanIn.Task.Async.ofIO
-      (result.atomically do set (some value) : IO Unit)
+      (result.atomically do set (some (SignalResultText.signalText value)) : IO Unit)
     let _ ← LeanIn.Task.Async.ofIO (Event.signal resolved)
     pure ()
 
@@ -1087,7 +1100,7 @@ public def main (args : List String) : IO UInt32 := do
   -- and could leave the waiter parked.
   let queueOn (worker : Nat) (gate : Option Std.BaseMutex)
       (registered : Std.Mutex (Option Nat)) (registration : Event)
-      (result : Std.Mutex (Option Int)) (resolved : Event) : IO Unit := do
+      (result : Std.Mutex (Option String)) (resolved : Event) : IO Unit := do
     let cancel ← LeanIn.Task.Cancel.new
     let item := LeanIn.Task.Item.ofIndexed (some cancel)
       (Runtime.fired cancel e (body worker gate registered registration result resolved)
@@ -1108,7 +1121,7 @@ public def main (args : List String) : IO UInt32 := do
   -- row's completed poll count to advance twice (so a poll began after the watch submission and applied it),
   -- publish the marker the shell answers with SIGTERM, and wait for the result event.
   let awaitOne (worker : Nat) (registered : Std.Mutex (Option Nat))
-      (registration : Event) (result : Std.Mutex (Option Int)) (resolved : Event)
+      (registration : Event) (result : Std.Mutex (Option String)) (resolved : Event)
       (marker : Nat) : IO Unit := do
     let _ ← awaitRegistration registration registered
     let before ← sc28PollProgress c worker
@@ -1117,13 +1130,13 @@ public def main (args : List String) : IO UInt32 := do
     let _ ← awaitSignalResult resolved result
 
   let emit (rows : List Runtime.CarrierLoopObservation) (worker : Nat)
-      (registered : Std.Mutex (Option Nat)) (result : Std.Mutex (Option Int)) : IO Unit := do
+      (registered : Std.Mutex (Option Nat)) (result : Std.Mutex (Option String)) : IO Unit := do
     match rowFor rows worker with
     | none => IO.println s!"carrierLoopMissing|worker={worker}"
     | some row =>
         let tid ← registered.atomically do pure (← get)
         let sig ← result.atomically do pure (← get)
-        IO.println s!"carrierLoop|taskWorker={worker}|worker={row.workerIndex}|registerTid={someNatText tid}|owner={ownerText row.ownerTid}|handle={row.nativeHandle}|polls={row.pollCount}|signal={someIntText sig}"
+        IO.println s!"carrierLoop|taskWorker={worker}|worker={row.workerIndex}|registerTid={someNatText tid}|owner={ownerText row.ownerTid}|handle={row.nativeHandle}|polls={row.pollCount}|signal={someSignalText sig}"
 
   try
     awaitOne 0 reg0 regEv0 res0 resEv0 0
@@ -1839,6 +1852,23 @@ private def bump (cell : Std.Mutex Nat) : IO Unit := do
 private def countOf (cell : Std.Mutex Nat) : IO Nat :=
   cell.atomically do return (← get)
 
+/-- How an awaited signal result prints. The untyped source resolves `Int` as `legacy:<signum>`;
+the typed source resolves `Except IO.Error Int` as `ok:<signum>` or `error:<message>`. -/
+private class SignalResultText (α : Type) where
+  signalText : α → String
+
+private instance : SignalResultText Int where
+  signalText n := s!"legacy:{n}"
+
+private instance : SignalResultText (Except IO.Error Int) where
+  signalText
+    | .ok n => s!"ok:{n}"
+    | .error e => s!"error:{toString e}"
+
+private def someSignalText : Option String → String
+  | some s => s
+  | none   => "none/pending"
+
 /-- Wait, by the registration event, for a readiness successor to record the thread the watch was submitted
 from. The event is signalled after the cell is written, so the read cannot see a missing value. -/
 private def awaitRegistration (ev : Event) (cell : Std.Mutex (Option Nat)) : IO Nat := do
@@ -1858,6 +1888,7 @@ public def main (args : List String) : IO UInt32 := do
   let regEv1 ← Event.new
   let regEv2 ← Event.new
   let completions ← Std.Mutex.new (0 : Nat)
+  let result2 ← Std.Mutex.new (none : Option String)
 
   -- Queue a readiness successor in worker 0's LIFO slot. The slot is owner-local and is never stolen, so
   -- the same worker takes this successor only after `awaitSignal` has submitted the watch and suspended.
@@ -1883,7 +1914,9 @@ public def main (args : List String) : IO UInt32 := do
     let _ ← Runtime.awaitSignal hooks .sigterm false
     let _ ← LeanIn.Task.Async.ofIO (bump completions)
     let _ ← queueSuccessor reg2 regEv2
-    let _ ← Runtime.awaitSignal hooks .sigterm false
+    let value2 ← Runtime.awaitSignal hooks .sigterm false
+    let _ ← LeanIn.Task.Async.ofIO
+      (result2.atomically do set (some (SignalResultText.signalText value2)) : IO Unit)
     pure ()
 
   let cancel ← LeanIn.Task.Cancel.new
@@ -1904,6 +1937,18 @@ public def main (args : List String) : IO UInt32 := do
   c.join
   let completed ← countOf completions
   IO.println s!"sc35Control|completions={completed}"
+  -- The carrier's teardown resolves the parked waiter and enqueues its continuation. Drain the stopped
+  -- executor through its public driver step so that continuation records the normalized public result
+  -- before the row is read.
+  let mut more := true
+  while more do
+    match ← e.work with
+    | some it => it.fire
+    | none => do
+        more := false
+        pure ()
+  let signal2 ← result2.atomically do pure (← get)
+  IO.println s!"sc35Result|signal={someSignalText signal2}"
   let rows ← c.loopObservations
   for row in rows do
     IO.println s!"sc35Row|{((reprStr row).replace "\n" " ")}"
@@ -1988,26 +2033,26 @@ wait_marker() {
 # near misses it must reject. A control that does not hold is a fixture defect, reported as a setup
 # error separately from the scenario's Then.
 if [ "$scenario" = "SC28" ]; then
-row_ok0="carrierLoop|taskWorker=0|worker=0|registerTid=101|owner=some:101|handle=9001|polls=4|signal=15"
-row_ok1="carrierLoop|taskWorker=1|worker=1|registerTid=202|owner=some:202|handle=9002|polls=5|signal=15"
+row_ok0="carrierLoop|taskWorker=0|worker=0|registerTid=101|owner=some:101|handle=9001|polls=4|signal=ok:15"
+row_ok1="carrierLoop|taskWorker=1|worker=1|registerTid=202|owner=some:202|handle=9002|polls=5|signal=ok:15"
 rows_ok "$row_ok0" "$row_ok1" ||
   setup_error "SC28: the row detector rejected a well-formed pair" \
     "row A: [$row_ok0]" "row B: [$row_ok1]"
 rows_ok "$row_ok1" "$row_ok0" ||
   setup_error "SC28: the row detector rejected the well-formed pair in the other order"
-! rows_ok "carrierLoop|taskWorker=0|worker=0|registerTid=101|owner=some:999|handle=9001|polls=4|signal=15" "$row_ok1" ||
+! rows_ok "carrierLoop|taskWorker=0|worker=0|registerTid=101|owner=some:999|handle=9001|polls=4|signal=ok:15" "$row_ok1" ||
   setup_error "SC28: the row detector accepted an owner that is not the registration thread"
-! rows_ok "$row_ok0" "carrierLoop|taskWorker=1|worker=1|registerTid=202|owner=some:202|handle=9001|polls=5|signal=15" ||
+! rows_ok "$row_ok0" "carrierLoop|taskWorker=1|worker=1|registerTid=202|owner=some:202|handle=9001|polls=5|signal=ok:15" ||
   setup_error "SC28: the row detector accepted one native handle for both carriers"
-! rows_ok "carrierLoop|taskWorker=0|worker=0|registerTid=101|owner=some:101|handle=9001|polls=0|signal=15" "$row_ok1" ||
+! rows_ok "carrierLoop|taskWorker=0|worker=0|registerTid=101|owner=some:101|handle=9001|polls=0|signal=ok:15" "$row_ok1" ||
   setup_error "SC28: the row detector accepted a poll count of zero"
 ! rows_ok "$row_ok0" "carrierLoop|taskWorker=1|worker=1|registerTid=202|owner=some:202|handle=9002|polls=5|signal=none" ||
-  setup_error "SC28: the row detector accepted an awaited result that is not SIGTERM"
-! rows_ok "carrierLoop|taskWorker=1|worker=0|registerTid=101|owner=some:101|handle=9001|polls=4|signal=15" "$row_ok1" ||
+  setup_error "SC28: the row detector accepted an unresolved result"
+! rows_ok "carrierLoop|taskWorker=1|worker=0|registerTid=101|owner=some:101|handle=9001|polls=4|signal=ok:15" "$row_ok1" ||
   setup_error "SC28: the row detector accepted a row that does not belong to its queued worker"
 ! rows_ok "$row_ok0" ||
   setup_error "SC28: the row detector accepted a single row"
-printf 'SC28 control: rejected an owner mismatch, one shared handle, a zero poll count, a non-SIGTERM result, and a mislabelled worker\n'
+printf 'SC28 control: rejected an owner mismatch, one shared handle, a zero poll count, an unresolved result, and a mislabelled worker\n'
 elif [ "$scenario" = "SC29" ]; then
 run_ok0="carrierRun|worker=0|taskTid=101|owner=some:101|handle=9001|polls=4"
 run_ok1="carrierRun|worker=1|taskTid=202|owner=some:202|handle=9002|polls=5"
@@ -2903,6 +2948,28 @@ is_nat "$completed" && [ "$completed" -eq 1 ] ||
     "record: [$control_line]" \
     "the positive control did not hold, so the parked-waiter record was not evaluated"
 
+# The public teardown waiter result is the same caller's second `Runtime.awaitSignal` task. The
+# untyped source normalizes the bare zero as `legacy:0`, which is the expected own-Then red.
+result_total="$(printf '%s\n' "$out" | grep -c '^sc35Result|' || true)"
+[ "$result_total" -eq 1 ] ||
+  fail "$then_text" \
+    "expected exactly one public teardown waiter result, saw $result_total" \
+    "a missing result means the parked waiter produced no public task value"
+result_line="$(printf '%s\n' "$out" | grep '^sc35Result|' | head -1)"
+result_body="${result_line#sc35Result|}"
+record_is "$result_body" signal ||
+  fail "$then_text" \
+    "the public teardown result is not shaped as a single signal field" \
+    "record: [$result_line]"
+result_signal="$(field signal "$result_body")" ||
+  fail "$then_text" \
+    "the public teardown result has no signal value" \
+    "record: [$result_line]"
+[ "$result_signal" = "ok:0" ] ||
+  fail "$then_text" \
+    "the public teardown waiter result was [$result_signal], not the typed ok:0" \
+    "record: [$result_line]"
+
 total="$(printf '%s\n' "$out" | grep -c '^sc35Row|' || true)"
 [ "$total" -eq 1 ] ||
   fail "$then_text" \
@@ -2913,12 +2980,13 @@ row_line="$(printf '%s\n' "$out" | grep '^sc35Row|' | head -1)"
 row_repr="${row_line#sc35Row|}"
 if ! row_detail="$(sc35_row_ok "$row_repr")"; then
   fail "$then_text" \
-    "the worker-0 observation must carry one signal-waiter record binding signum 15 to a refused disposition and resolutionCount 1; the pre-fix row carries no such record, and a missing field is the Then failing, not a default zero" \
+    "the worker-0 observation must carry one signal-waiter record binding signum 15 to a refused disposition and resolutionCount 1; the returned observation already contains that refused waiter record on base, the parser checks the required record shape, and the contract must preserve it" \
     "row: [$row_repr]" \
     "parser: ${row_detail:-<no diagnosis>}"
 fi
 
 printf '%s\n' "$control_line"
+printf '%s\n' "$result_line"
 printf '%s\n' "$row_line"
 printf '%s\n' "$then_text"
 fi

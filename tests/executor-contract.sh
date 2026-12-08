@@ -3233,7 +3233,7 @@ handle_ok() {
   [ "$parkedAfter" -eq 0 ] || return 1
 }
 
-# signal_ok <record> — SC17-O2 as a detector: the delivered signal drove the shutdown (`signal = 15`,
+# signal_ok <record> — SC17-O2 as a detector: the delivered signal drove the shutdown (`signal = ok:15`,
 # `signalSeen = yes`); the stop was observed before the second offer and no later connection was
 # accepted (`acceptedFinal = 1` while `offered = 2`, no `accept:2`); it had accepted the one offered
 # before the stop (`acceptedAtStop = 1`, the affirmative control); the connection in flight completed
@@ -3256,9 +3256,8 @@ signal_ok() {
   pendingHooks="$(field pendingHooks "$rec")" || return 1
   listener="$(field listener "$rec")" || return 1
   log="$(field log "$rec")" || return 1
-  case "$signal" in '' | *[!0-9]*) return 1 ;; esac
   case "$acceptedAtStop$acceptedFinal$offered$inFlightAfter$pendingHooks" in '' | *[!0-9]*) return 1 ;; esac
-  [ "$signal" -eq 15 ] || return 1
+  [ "$signal" = "ok:15" ] || return 1
   [ "$signalSeen" = yes ] || return 1
   [ "$stopSeen" = yes ] || return 1
   [ "$handlerCarrier" = yes ] || return 1
@@ -3339,7 +3338,7 @@ check_sc17() {
   handle_ok 'spawnTid=100|ranTid=200|carrierTid=200|readyBefore=0|parkedBefore=1|readyAfter=0|parkedAfter=0|runUs=1' ||
     setup_error "SC17: the handle detector rejected a well-formed record" \
       "the detectors' own control, not the SC17 Then"
-  signal_ok 'signal=15|signalSeen=yes|stopSeen=yes|handlerCarrier=yes|acceptedAtStop=1|acceptedFinal=1|offered=2|bodyDone=yes|inFlightAfter=0|pendingHooks=0|listener=127.0.0.1:1|log=[accept:1,stop-observed,body-echoed,drain-returned,offer:2]|runUs=1' ||
+  signal_ok 'signal=ok:15|signalSeen=yes|stopSeen=yes|handlerCarrier=yes|acceptedAtStop=1|acceptedFinal=1|offered=2|bodyDone=yes|inFlightAfter=0|pendingHooks=0|listener=127.0.0.1:1|log=[accept:1,stop-observed,body-echoed,drain-returned,offer:2]|runUs=1' ||
     setup_error "SC17: the signal detector rejected a well-formed record" \
       "the detectors' own control, not the SC17 Then"
   clock_ok 'completesAt=30000000|longDeadline=100000000|longOutcome=some:7|longElapsed=30000000|shortDeadline=20000000|shortOutcome=none|shortElapsed=20000000|pendingAfter=1|deadlineAt=30000000|deadlineWinner=timer|runUs=1' ||
@@ -3353,7 +3352,7 @@ check_sc17() {
       "record: [the work ran on the calling thread]" \
       "the detectors' own control, not the SC17 Then"
   fi
-  if signal_ok 'signal=15|signalSeen=yes|stopSeen=yes|handlerCarrier=yes|acceptedAtStop=1|acceptedFinal=2|offered=2|bodyDone=yes|inFlightAfter=0|pendingHooks=0|listener=127.0.0.1:1|log=[accept:1,stop-observed,body-echoed,drain-returned,offer:2]|runUs=1'; then
+  if signal_ok 'signal=ok:15|signalSeen=yes|stopSeen=yes|handlerCarrier=yes|acceptedAtStop=1|acceptedFinal=2|offered=2|bodyDone=yes|inFlightAfter=0|pendingHooks=0|listener=127.0.0.1:1|log=[accept:1,stop-observed,body-echoed,drain-returned,offer:2]|runUs=1'; then
     setup_error "SC17: the signal detector accepted a near miss" \
       "record: [a connection accepted after the stop]" \
       "the detectors' own control, not the SC17 Then"
@@ -3373,6 +3372,27 @@ check_sc17() {
   # Three invocations, each of which must satisfy the Then. Each is a background executable, signalled
   # by the fixture after it publishes its ready marker, so the clause's one external event is delivered
   # from outside the process rather than simulated inside it.
+  # Build before starting the readiness clock so compilation does not consume its 30-second bound.
+  local build_outfile build_status build_tail build_tail_status build_tail_detail
+  build_outfile="$(mktemp)"
+  if timeout "$watchdog_seconds" lake build controls >"$build_outfile" 2>&1; then
+    :
+  else
+    build_status=$?
+    if build_tail="$(tail -c 4096 "$build_outfile" 2>/dev/null)"; then
+      build_tail_detail="combined stdout/stderr tail (last 4096 bytes): [${build_tail}]"
+    else
+      build_tail_status=$?
+      build_tail_detail="combined stdout/stderr tail unavailable; tail read failed with status $build_tail_status"
+    fi
+    rm -f "$build_outfile"
+    setup_error "SC17: controls build failed before runtime readiness" \
+      "invocation: timeout $watchdog_seconds lake build controls" \
+      "status: $build_status" \
+      "$build_tail_detail"
+  fi
+  rm -f "$build_outfile"
+
   for round in 1 2 3; do
     outfile="$(mktemp)"
     readyfile="$(mktemp)"
@@ -3382,11 +3402,17 @@ check_sc17() {
     waited=0
     while [ ! -f "$readyfile" ] && [ "$waited" -lt 600 ]; do sleep 0.05; waited=$((waited + 1)); done
     if [ ! -f "$readyfile" ]; then
+      local inv_wait inv_tail
       kill "$bgpid" 2>/dev/null || true
-      wait "$bgpid" 2>/dev/null || true
+      inv_wait=0
+      wait "$bgpid" 2>/dev/null || inv_wait=$?
+      inv_tail="$(tail -c 4096 "$outfile" 2>/dev/null || true)"
       rm -f "$outfile" "$readyfile"
       setup_error "SC17: the executable did not publish its ready marker" \
-        "invocation: lake exe controls --runtime-handle --ready-file (round $round)"
+        "invocation: lake exe controls --runtime-handle --ready-file (round $round)" \
+        "marker state: the ready file was absent after 600 polls of 0.05 s (the 30 s bound)" \
+        "background invocation/timeout wrapper wait status: $inv_wait" \
+        "combined stdout/stderr tail (last 4096 bytes): [${inv_tail}]"
     fi
     markerpid="$(cat "$readyfile")"
     # The signal's delivery is asserted by the scenario, not by the fixture: a pid that has already
@@ -3485,26 +3511,37 @@ check_sc17() {
     bound_field contended contended "$tokens" "SC17 Then"
     bound_field contendedDistinct contendedDistinct "$tokens" "SC17 Then"
 
-    # The three clauses are evaluated first, in order O1, O2, O3, and the token control after them, so
-    # the first assertion a run reports is never the one whose failure is interleaving-dependent. All are
-    # evaluated so the ones that hold are observed to hold.
-    o1bad=0 o2bad=0 o3bad=0 tokenbad=0
+    # O1, O3 and the token control are evaluated and reported before the signal clause, so a failure in
+    # one of them terminates as that clause's own named outcome rather than as the signal clause's
+    # assertion: the signal clause is evaluated only once the run has reached it with the other clauses
+    # intact. Each condition is the one it was; the order and the report they get are what changes.
+    o1bad=0 o3bad=0 tokenbad=0
     handle_ok "${handle#handle|}" || o1bad=1
-    signal_ok "${signal#signal|}" || o2bad=1
     clock_ok "${clock#clock|}" || o3bad=1
     tokens_ok "${tokens#tokens|}" || tokenbad=1
     [ "$o1bad" -eq 0 ] ||
-      fail "SC17 Then: the spawned work did not run on a carrier" \
-        "observed: spawnTid=$spawnTid ranTid=$ranTid carrierTid=$carrierTid parkedBefore=$parkedBefore"
-    [ "$o2bad" -eq 0 ] ||
-      fail "SC17 Then: the loop did not stop accepting" \
-        "observed: acceptedAtStop=$acceptedAtStop acceptedFinal=$acceptedFinal offered=$offered signalSeen=$signalSeen stopSeen=$stopSeen bodyDone=$bodyDone log=[$log]"
+      fail "SC17: the handle clause failed — the spawned work did not run on a carrier" \
+        "observed: spawnTid=$spawnTid ranTid=$ranTid carrierTid=$carrierTid parkedBefore=$parkedBefore" \
+        "reported before the signal clause is evaluated, so this is the handle clause's outcome and not the signal assertion"
     [ "$o3bad" -eq 0 ] ||
-      fail "SC17 Then: the elapsed time read from the harness clock is not the stated instant" \
-        "observed: longElapsed=$longElapsed completesAt=$completesAt longOutcome=$longOutcome"
+      fail "SC17: the clock clause failed — the elapsed time read from the harness clock is not the stated instant" \
+        "observed: longElapsed=$longElapsed completesAt=$completesAt longOutcome=$longOutcome" \
+        "reported before the signal clause is evaluated, so this is the clock clause's outcome and not the signal assertion"
     [ "$tokenbad" -eq 0 ] ||
-      fail "SC17 Then: the token allocator handed out a duplicate id" \
-        "observed: sequential=$sequential sequentialDistinct=$sequentialDistinct contended=$contended contendedDistinct=$contendedDistinct"
+      fail "SC17: the token control failed — the token allocator handed out a duplicate id" \
+        "observed: sequential=$sequential sequentialDistinct=$sequentialDistinct contended=$contended contendedDistinct=$contendedDistinct" \
+        "reported before the signal clause is evaluated, so this is the token control's outcome and not the signal assertion"
+
+    # The signal clause's predicate is unchanged. It is evaluated last, after O1, O3 and the token control
+    # have passed, and its failure names those passes so a red here is the signal assertion rather than an
+    # earlier clause masked into it.
+    o2bad=0
+    signal_ok "${signal#signal|}" || o2bad=1
+    [ "$o2bad" -eq 0 ] ||
+      fail "SC17 Then: the signal/shutdown observation did not match" \
+        "expected: signal=ok:15 signalSeen=yes" \
+        "O1 handle, O3 clock and the token control passed before this clause was evaluated" \
+        "observed: signal=$signalVal signalSeen=$signalSeen acceptedAtStop=$acceptedAtStop acceptedFinal=$acceptedFinal offered=$offered stopSeen=$stopSeen bodyDone=$bodyDone log=[$log]"
 
     printf 'SC17 ok (invocation %s): ranTid=%s carrierTid=%s parkedBefore=%s | acceptedAtStop=%s acceptedFinal=%s offered=%s bodyDone=%s | longElapsed=%s shortElapsed=%s pendingAfter=%s deadlineAt=%s\n' \
       "$round" "$ranTid" "$carrierTid" "$parkedBefore" "$acceptedAtStop" "$acceptedFinal" "$offered" \

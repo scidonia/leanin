@@ -230,14 +230,26 @@ private def signalNumber : Std.Async.Signal → Nat
 
 The watcher is a `uv_signal_t` on *our* loop (`Io.signalWatch`), whose callback records a shim event the loop
 thread dispatches — not a promise on a second libuv instance's loop, which is where a signal waited through the
-standard library's own reactor comes from. The awaited cell is resolved with the signum by the loop's dispatch,
-exactly as a socket completion resolves its parked operation, so the delivery travels the same path as every
-other completion on the loop. `repeating` is the watcher's one-shot-or-continue choice. -/
-def awaitSignal (_hooks : Hooks) (signum : Std.Async.Signal) (repeating : Bool) : Task.Async Int :=
+standard library's own reactor comes from. The awaited cell is resolved with the typed result by the loop's
+dispatch, exactly as a socket completion resolves its parked operation, so the delivery travels the same path
+as every other completion on the loop.
+
+A fired watcher resolves `.ok signum`; an accepted setup failure resolves `.error` carrying the exact failing
+operation and signed status (`uv_signal_init` or `uv_signal_start`). `repeating` is the native watcher's
+one-shot-or-continue choice: false stops the watcher after the first delivery, true leaves it armed, but each
+call registers one waiter for one delivery, so a caller that wants another wait submits it after the previous
+one has resolved. One watcher per loop is supported and the caller serializes them; overlapping submissions are
+not supported and carry no concurrency or reclamation claim. A failed `uv_signal_init` leaves no initialized
+watcher and closes nothing, while a failed `uv_signal_start` closes the initialized handle once and balances its
+reference; after a start failure the same loop must not be asked to watch again, and is torn down for a fresh
+loop instead, because the failed handle is closing rather than reusable. -/
+def awaitSignal (_hooks : Hooks) (signum : Std.Async.Signal) (repeating : Bool) :
+    Task.Async (Except IO.Error Int) :=
   ⟨fun k ctx => do
     let cell ← LeanIn.Task.Join.new
     Io.signalWatch (signalNumber signum) repeating cell ctx.resumeShared
-    (LeanIn.Task.Async.await (show LeanIn.Task.Task Int from ⟨cell, ← LeanIn.Task.Cancel.new⟩)).step k ctx⟩
+    (LeanIn.Task.Async.await
+      (show LeanIn.Task.Task (Except IO.Error Int) from ⟨cell, ← LeanIn.Task.Cancel.new⟩)).step k ctx⟩
 
 /-- One cancellation registration. The identity is what lets `unwatchCancel` remove only its own registration
 when several observers share a token. -/

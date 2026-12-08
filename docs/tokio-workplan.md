@@ -550,10 +550,11 @@ has `Clock`, `Clock.live` (production's exact composition), `HarnessClock` and t
 `nix develop -c bash tests/executor-contract.sh SC17`, which backgrounds `lake exe controls --runtime-handle --ready-file PATH`, sends `SIGTERM` to the pid it publishes, and asserts three clauses. One invocation's records
 read `handle|spawnTid=…|ranTid=…|carrierTid=…|readyBefore=0|parkedBefore=1|readyAfter=0|parkedAfter=0` with
 `ranTid = carrierTid ≠ spawnTid` (the work a non-carrier thread spawned ran on the carrier, with the carrier
-parked when the spawn arrived); `signal|signal=15|signalSeen=yes|stopSeen=yes|handlerCarrier=yes|acceptedAtStop=1| acceptedFinal=1|offered=2|bodyDone=yes|inFlightAfter=0|pendingHooks=0` with
-`log=[accept:1,stop-observed,body-echoed,drain-returned,offer:2]` (the registered signal stopped accepting —
-`acceptedFinal = 1` against `offered = 2`, controlled by `acceptedAtStop = 1` — and then drained the connection
-in flight); and `clock|completesAt=30|longDeadline=100|longOutcome=some:7|longElapsed=30|shortDeadline=20| shortOutcome=none|shortElapsed=20|pendingAfter=1|deadlineAt=30|deadlineWinner=timer` (both elapsed readings are
+parked when the spawn arrived); `signal|signal=ok:15|signalSeen=yes|stopSeen=yes|handlerCarrier=yes|acceptedAtStop=1| acceptedFinal=1|offered=2|bodyDone=yes|inFlightAfter=0|pendingHooks=0` with
+`log=[accept:1,stop-observed,body-echoed,drain-returned,offer:2]` (`signal` is the typed `Runtime.awaitSignal`
+result, `.ok 15` printed as `ok:<signum>` where the pre-typing builds printed the bare signum; the registered
+signal stopped accepting — `acceptedFinal = 1` against `offered = 2`, controlled by `acceptedAtStop = 1` — and
+then drained the connection in flight); and `clock|completesAt=30|longDeadline=100|longOutcome=some:7|longElapsed=30|shortDeadline=20| shortOutcome=none|shortElapsed=20|pendingAfter=1|deadlineAt=30|deadlineWinner=timer` (both elapsed readings are
 the stated instants, read from the harness clock, with `shortDeadline < completesAt` making the pair a relation
 rather than two numbers). The milestone's measurement rows are `--runtime-handle`'s `handlebench|`/`metricscost|`/
 `signaldrain|` lines, recorded with their command in `docs/PERFORMANCE.md` §3.4; the design, the `Cancel.new`

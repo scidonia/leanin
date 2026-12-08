@@ -844,8 +844,13 @@ still leaves its timer pending, unchanged.
 **The signal path is the shim's own, seen from the signal side.** `awaitSignal (hooks) (signum) (repeating)`
 watches through `Io.signalWatch`: a `uv_signal_t` on our loop (`uv_signal_start`, `c/netuv.c`), whose callback
 records a shim event the loop thread dispatches and which resolves the awaited cell, exactly as a socket
-completion resolves its parked operation. (D18 first built this on `Std.Async.Signal.Waiter`.) The continuation
-only *enqueues*, so the handler's step runs on the carrier, which SC17 reads as tids (`handlerCarrier`). The
+completion resolves its parked operation. (D18 first built this on `Std.Async.Signal.Waiter`.) The resolved value
+is typed: `Runtime.awaitSignal` returns `Task.Async (Except IO.Error Int)`, a fired watcher resolving `.ok signum`,
+a `uv_signal_init` or `uv_signal_start` failure after the watch was accepted resolving `.error` with the failing
+operation and its signed libuv status, and a waiter still armed at teardown resolving `.ok 0`. One watcher per
+loop is supported and the caller serializes them; after a failed `uv_signal_start` the loop is torn down for a
+fresh one rather than asked to watch again, because the failed handle is closing rather than reusable. The
+continuation only *enqueues*, so the handler's step runs on the carrier, which SC17 reads as tids (`handlerCarrier`). The
 boundary is the process: the fixture sends `kill -TERM` to the pid the executable publishes
 in its ready marker, which is the one externally-delivered event in SC17 and the thing a fake cannot produce. The
 observation is a log relation (`accept:1 < stop-observed < body-echoed < drain-returned`, `stop-observed <
