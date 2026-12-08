@@ -736,6 +736,30 @@ interface is settled when its owner lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 15,
+      "source": "#proposal",
+      "reason": "C3 creates only tests/native-owner-publication-contract.md; the unused .sh path is removed from its scope. The evidence line still permits the source-review record, so no criterion changes.",
+      "changes": [
+        {
+          "item": "C3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "c/netuv.c",
+            "LeanIn/Runtime/Io.lean",
+            "tests/native-owner-publication-contract.md",
+            "tests/native-owner-publication-contract.sh"
+          ],
+          "to": [
+            "c/netuv.c",
+            "LeanIn/Runtime/Io.lean",
+            "tests/native-owner-publication-contract.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-remaining",
