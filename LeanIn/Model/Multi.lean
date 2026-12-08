@@ -1624,6 +1624,27 @@ theorem parkHoldingOwnWork_breaks_ZeroParked (x : α) (hcap : 0 < cap) :
   have hq := inFlight_oneRing (α := α) (cap := cap) x hcap
   omega
 
+/-- **A park that does not test the stopping flag** — `Multi.park`'s guard with the stopping test
+dropped and spelled out rather than derived from `Multi.park`, so the control's transition does not
+change when the guard does. -/
+def Multi.parkIgnoringStopping (m : Multi α cap) (i : Nat) : Option (Multi α cap) :=
+  match m.workers[i]? with
+  | none => none
+  | some p =>
+    if p.inFlight = 0 ∧ (m.pinned[i]?).getD [] = [] ∧ m.inject.items = [] ∧ m.parkedAt i = false then
+      some { m with parked := setAt m.parked i true }
+    else none
+
+/-- **The stopping test is load-bearing.** A stopped composition still has an unparked carrier, and the
+same park without the stopping test parks it — the transition `park_none_of_stopping` refuses is
+reachable, so that guard is not vacuous. -/
+theorem parkIgnoringStopping_breaks_stopping :
+    ∃ m m' : Multi α cap,
+      m.Reachable ∧ m.stopping = true ∧ m.parkedAt 0 = false ∧
+      m.parkIgnoringStopping 0 = some m' ∧ m'.parkedAt 0 = true := by
+  refine ⟨(Multi.initial α cap 1).stop, { (Multi.initial α cap 1).stop with parked := [true] },
+    Multi.Reachable.stop (Multi.Reachable.init 1 (by omega)), rfl, rfl, rfl, rfl⟩
+
 /-- **The steal counts what it removes.** From a reachable state holding one item in a victim's ring, a
 steal that removes the element without counting the take leaves less held and taken than submitted. -/
 theorem stealDropping_breaks_consistent (x : α) (hcap : 0 < cap) :
