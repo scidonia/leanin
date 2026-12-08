@@ -3148,6 +3148,24 @@ listener at accept time, so it names the connection's own accept loop rather tha
 reading. `none` for a connection produced by `connect`. -/
 def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := return (c.toImpl).acceptedLoop
 
+/-- **Deliver a continuation on the connection's owner.** The value is handed to `k` by the connection's
+installed delivery route — the foreign verb, which enqueues on the owner's lane, sets its readiness and wakes
+the owning loop — so a completion that arrives on a timer thread or another carrier resumes its step on the
+carrier that owns the connection. The continuation and its value are the whole interface: no task item, context,
+queue or route is exposed.
+
+The route is required. A connection with none is a caller's error, reported rather than served inline: running
+the continuation where it arrived would put an owner-pinned step on a carrier that does not own it, which is
+exactly the placement this wrapper exists to keep. -/
+def Conn.deliverOnOwner {α : Type} (c : Conn) (k : α → IO Unit) (v : α) : IO Unit := do
+  let ci := c.toImpl
+  match ← ci.route.atomically do pure (← get) with
+  | some d =>
+      d.foreignPush (Task.Item.ofAction (k v))
+      if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
+  | none =>
+      throw (.userError "Io.Conn.deliverOnOwner: the connection has no installed delivery route")
+
 /-- **The loop this listener's accepts belong to.** A group listener is bound on a carrier's own loop, so this
 is the owner every connection it accepts records; a caller that assigns work by carrier can compare it with
 `Conn.acceptedLoopId?` instead of trusting the assignment implicitly. -/
@@ -3860,6 +3878,11 @@ def Listener.ownerWorker (l : Listener) : Nat := Io.Listener.ownerWorker l
 
 /-- The loop that accepted this connection, copied from its accepting listener. -/
 def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := Io.Conn.acceptedLoopId? c
+
+/-- Deliver a continuation on the connection's owner through its installed route (see
+`Io.Conn.deliverOnOwner`). -/
+def Conn.deliverOnOwner {α : Type} (c : Conn) (k : α → IO Unit) (v : α) : IO Unit :=
+  Io.Conn.deliverOnOwner c k v
 
 /-- The loop a group listener's accepted connections belong to. -/
 def Listener.acceptedLoopId? (l : Listener) : IO (Option Nat) := Io.Listener.acceptedLoopId? l
