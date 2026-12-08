@@ -45,11 +45,19 @@ proceeds, and no pull request is opened unless the user asks for one.
 - **X1 — the WebSocket client leaves.** The client, its two executables, its scripted-transport harness, its
   contract and its documentation move to sc-http-lean, which already provides a WebSocket layer. LeanIn keeps the
   TCP transport underneath it and stops exporting a WebSocket module.
-- **M1 — the lifetime protocol, checked.** The P4 delivery cell and the C3 owner record are modelled with proved
-  invariants: a permanent first publication, no descriptor from an early read, a reader reference that outlives
-  close and finalization, bind/free serialization, a drain that excludes only the record's own credit, and a
-  foreign wake that is queued-and-ready or already resolved. The record states, transition by transition, which
-  refinement leap to the C/Lean code is still reviewed rather than proved.
+- **M1 - the lifetime protocol, checked.** The P4 delivery cell and the C3 owner record are modelled with proved
+ invariants: a permanent first publication, no descriptor from an early read, a reader reference that outlives
+ close and finalization, bind/free serialization, a drain that excludes only the record's own credit, and a
+ foreign wake that is queued-and-ready or already resolved. The record states, transition by transition, which
+ refinement leap to the C/Lean code is still reviewed rather than proved.
+- **R1 - independent callers on one loop.** Two callers can submit an operation to one carrier loop and await it
+ from outside without blocking the loop; deadline and cancellation are typed and cancel only their own operation,
+ a released loop reports `.closed`, and one caller's failure leaves the loop and the other caller intact. A spike
+ chooses the explicit submit entry or the service-primitive shape before implementation.
+- **M2 - the Multi park rule.** The model stops admitting a park while the carrier is stopping, with a reachable
+ violation witness against the old rule and the Scheduler projection re-checked under the same axiom ceiling.
+- **F1 - the native-registration fixture.** NR10/NR12 stop being setup-blocked because the fixture binds the
+ nonzero context it drives; the owner-binding refusal and its negative control stay, and no runtime code changes.
 
 ## Shared paths
 
@@ -1528,6 +1536,84 @@ interface is settled when its owner lands.
         "tests/lifetime-model-contract.sh LM1-LM4: model-computed transitions compared against the runtime records the existing fixtures can project (raw-registry exact-ticket ownership, PL1/PL2 lane and CV wake, C4 default/exclusive control), with the stated limits that publication, reference credits and reads-from are not directly observed, and a same-run mismatch control"
       ],
       "commit": "model: check the delivery cell and owner-record lifetime"
+    },
+    {
+      "id": "R1",
+      "title": "Off-carrier submit-and-await for independent callers on one loop",
+      "outcome": "Two independent IO callers can submit an operation to one carrier loop and await it from outside the carrier without blocking the loop: the owner thread keeps driving, the two callers do not serialize behind each other beyond the operation, deadline and cancellation propagate as typed causes, a dead loop reports .closed, and one caller's failure does not kill the loop or the other caller. The plan chooses, with a spike before implementation, between an explicit submit-and-await entry and the service-primitive shape, and states the handle lifetime and the owner-affinity rule.",
+      "dependsOn": [
+        "P5"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/off-carrier-contract.md",
+        "tests/off-carrier-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 21,
+      "overlapNote": "Runtime Basic/Io and the controls harness are shared with P5 and C1; serialized after P5 and starts from the collector's post-C1 state",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/off-carrier",
+      "evidence": [
+        "tests/off-carrier-contract.md and .sh OC1-OC4: two independent callers each submit and await on one loop without blocking the carrier, deadline and cancellation are typed and cancel only their own operation, a released loop reports .closed, and one caller's failure leaves the loop and the other caller intact",
+        "the spike's recorded choice of entry shape with its rejected alternative, and the stated handle lifetime and owner-affinity rule",
+        "the existing transport regression set on the same tree, with the off-carrier path exercised alongside it"
+      ],
+      "commit": "runtime: submit and await independent callers on one loop"
+    },
+    {
+      "id": "M2",
+      "title": "Fix the Multi model's park rule under stopping",
+      "outcome": "The Multi model admits a park only while the carrier is not stopping and proves that a stopping carrier cannot gain a new park; the corrected transitions carry a reachable violation witness against the old rule, the Scheduler projection still type-checks, and every theorem is audited at the propext/Quot.sound ceiling with no Classical.choice, sorryAx or private helper names.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Model/Multi.lean",
+        "tests/model-multi-contract.md",
+        "tests/model-multi-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 22,
+      "overlapNote": "A single model file, independent of the runtime items; serialized after M1 to keep one writer on the model oracle",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/model-multi-park",
+      "evidence": [
+        "LeanIn/Model/Multi.lean: the corrected park transition and the theorem that stopping forbids a new park, with the reachable violation witness against the old rule and every theorem audited at the propext/Quot.sound ceiling",
+        "tests/model-multi-contract.sh MM1-MM2: the old rule is rejected on the witness trace and the corrected model passes the same trace, with a same-run control"
+      ],
+      "commit": "model: forbid a new park while stopping"
+    },
+    {
+      "id": "F1",
+      "title": "Bind the owner context in the native-registration fixture",
+      "outcome": "The native-registration fixture binds the nonzero context it drives before any driver use, so NR10/NR12 run and pass instead of being setup-blocked; the owner-binding refusal stays in the runtime, its existing negative controls still pass, and no runtime behaviour changes.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "tests/native-registration-contract.sh",
+        "tests/native-registration-contract.md",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean"
+      ],
+      "overlap": "serialize",
+      "order": 23,
+      "overlapNote": "Fixture and controls harness shared with C1's CF modes; serialized after C1 and R1 to keep one writer on Control.lean",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/nr-fixture",
+      "evidence": [
+        "NR10 and NR12 pass after the fixture binds the context, with the same command their setup-blocked report cites",
+        "the owner-binding refusal negative control still fails a driver use on an unbound nonzero context, in the same run",
+        "no runtime source diff: the item touches only the fixture and its controls mode"
+      ],
+      "commit": "tests: bind the context the native-registration fixture drives"
     }
   ]
 }
