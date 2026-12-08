@@ -22,12 +22,21 @@ The collector is `feat/pinned-local`; every item lands on it and the whole is on
 - **P4 — the one-shot cells behind a real atomic.** The connection route and the carrier owner record published
   once and read without a mutex, with a real atomic carrying the publication.
 
+- **P5 — the pinned typed client.** `connectPinned` returns a client handle owned by the carrier that opened it;
+  `recv`, `send`, `sendAll` and `close` are `Pinned` operations over owner-only client state, suffix and slot, so
+  the hot path takes no client-level cross-thread lock. Foreign cancellation, close and timeout cross explicitly
+  through `Shared`, and the connection records its owning loop, so an operation resolves the loop directly instead
+  of scanning the carrier registry. The shared typed client stays exactly as it is.
+
 ## Shared paths
 
 The overlapping executor and loop paths are one serialize component, landed in order
-P1 → P2 → N1 → P3 → P4. `LeanIn/Runtime/Io.lean` is shared across the component; `c/netuv.c`
+P1 → P2 → N1 → P3 → P4 → P5. `LeanIn/Runtime/Io.lean` is shared across the component; `c/netuv.c`
 is shared by N1 and P4. This places native identity and registration safety before the carrier-pinned
-runtime primitives, while the one-shot cell update stays later.
+runtime primitives, the one-shot cell update after them, and the typed client last, where it consumes the
+pinned lane, the one-shot cell and the loop recorded on the connection. P5 also needs the run-spanning loop
+entry points (`Runtime.withCarrierLoop` / `Runtime.runOn`, issue #69): a pinned client is only meaningful when
+the loop that owns it outlives a single operation.
 
 ## Interfaces
 
@@ -36,7 +45,7 @@ runtime primitives, while the one-shot cell update stays later.
 | `PINNED` | the owner-only pinned lane, the two push verbs, and the worker index in the step context | P2 | `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/Io.lean` |
 | `NATIVE1` | opaque native context handles and ticketed raw-operation registrations | N1 | `c/netuv.c`, `LeanIn/Runtime/Io.lean` |
 
-N1, P3, and P4 consume `PINNED`; P3 and P4 also consume `NATIVE1`. Each interface is settled when its owner lands.
+N1, P3, P4 and P5 consume `PINNED`; P3 and P4 also consume `NATIVE1`. Each interface is settled when its owner lands.
 
 ```json
 {
@@ -733,6 +742,41 @@ N1, P3, and P4 consume `PINNED`; P3 and P4 also consume `NATIVE1`. Each interfac
         "tests/transport-acceptance.sh"
       ],
       "commit": "runtime: publish the one-shot connection state atomically"
+    },
+    {
+      "id": "P5",
+      "title": "Pinned typed client",
+      "outcome": "A typed client can be opened pinned to the carrier that opens it: connectPinned returns a handle owned by that carrier, recv, send, sendAll and close are Pinned operations over owner-only client state, suffix and slot, the hot path takes no client-level cross-thread lock, foreign cancellation, close and timeout cross explicitly through Shared, and the connection records its owning loop so an operation resolves the loop directly instead of scanning the process-global carrier registry. The shared typed client keeps its current API and behaviour.",
+      "dependsOn": [
+        "P2",
+        "N1",
+        "P3"
+      ],
+      "consumes": [
+        "PINNED"
+      ],
+      "ownedPaths": [
+        "LeanIn/Net/Tcp.lean",
+        "LeanIn/Net/Transport.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Io.lean",
+        "tests/pinned-client-contract.md",
+        "tests/pinned-client-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 6,
+      "overlapNote": "Consumes the pinned lane, P4's one-shot route cell and the loop recorded on the connection; serialized after them and after the run-spanning loop entry points (issue #69). The shared client path stays unchanged, so the two never share a value.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/pinned-client",
+      "evidence": [
+        "tests/pinned-client-contract.sh PC1-PC4: a client opened pinned to the opening carrier performs recv, send, sendAll and close on that carrier, with the carrier identity observed at each operation",
+        "tests/pinned-client-contract.sh PC5: a foreign cancel and a foreign close cross through Shared and are each observed exactly once",
+        "tests/tcp-client-contract.sh TC1-TC9: the shared client's behaviour is unchanged",
+        "tests/transport-acceptance.sh"
+      ],
+      "commit": "client: add the pinned typed client"
     }
   ]
 }
