@@ -212,7 +212,8 @@ and `InjectWatched`; **P1/steal safety** and the accounting are `reachable_consi
 moving one element, `held` −1 and `taken` +1; and the allowance is `reachable_bound`, with
 `tick_other_untouched`. Each has a breaking control with its load-bearing half named
 (`pushSharedWithoutWaking_breaks_live`, `parkHoldingOwnWork_breaks_ZeroParked`,
-`stealDropping_breaks_consistent`, `fourthPoll_breaks_bound`), and the single-carrier statement is a
+`stealDropping_breaks_consistent`, `fourthPoll_breaks_bound`,
+`parkIgnoringStopping_breaks_stopping`), and the single-carrier statement is a
 corollary through the projection `Multi.toSched`. `Model.Scheduler`'s own proof is untouched. Their
 `#print axioms` lines name nothing beyond `propext`/`Quot.sound`. **P2 (completion) and P9 (fairness) stay
 conditional on A6's fairness hypothesis and are not discharged**, exactly as before — `Multi.Live` is a

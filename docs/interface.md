@@ -124,7 +124,7 @@ Protocol, stated as the obligations it must meet rather than the calls it makes:
 | `stealInto i j` | `i ≠ j` and `j`'s ring holds something; the thief takes **one** element, so `held` −1 and `taken` +1 |
 | `takeLocal i` | slot while the allowance lasts, else the ring; the inject fallback belongs to the inject-owning layer |
 | `takeShared` | the inject holds something; it holds one fewer |
-| `park i` | only from `i`'s own empty queue *and* an empty inject, and only when `stopping` is false |
+| `park i` | only from `i`'s own empty queue, an empty pinned lane *and* an empty inject, with `stopping` false and `i` not already parked |
 | `stop` | set `stopping`, notify all, drain |
 
 **The chain rule, and who may take the local route.** `pushLocal`'s premise is met by the implementation
