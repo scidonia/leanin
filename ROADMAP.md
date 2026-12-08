@@ -21,9 +21,9 @@ proceeds, and no pull request is opened unless the user asks for one.
   and opaque Scope cancellation. Existing LeanIn HTTP APIs, routes, callers, help, and behavior remain unchanged;
   this roadmap advertises no new pinned HTTP route.
 - **P4 — the connection route behind a real atomic.** The delivery route published once and read
-  without a mutex, with a real atomic carrying the publication. The carrier's owner records stay behind their
-  existing mutex: their publication is coupled to a cross-context reference count that one atomic word does not
-  carry, so that half is deferred rather than claimed.
+  without a mutex, with a real atomic carrying the publication. The carrier's owner-record half was deferred here
+  and is delivered by **C3**: the native record is published once with a release store, read by acquire loads, and
+  carries its context reference; the Lean-level `CarrierLoop.owner` lock remains a separate record.
 
 - **P5 — the pinned typed client.** `connectPinned` returns a client handle owned by the carrier that opened it;
   `recv`, `send`, `sendAll` and `close` are `Pinned` operations over owner-only client state, suffix and slot, so
@@ -1055,8 +1055,7 @@ interface is settled when its owner lands.
       "ownedPaths": [
         "c/netuv.c",
         "LeanIn/Runtime/Io.lean",
-        "tests/native-owner-publication-contract.md",
-        "tests/native-owner-publication-contract.sh"
+        "tests/native-owner-publication-contract.md"
       ],
       "overlap": "serialize",
       "order": 7,

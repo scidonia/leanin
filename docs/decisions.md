@@ -1496,8 +1496,9 @@ proof that the mutex is unnecessary.
 atomic pointer: `setDelivery` and `serveBody` publish once with a release compare-and-swap, the four readers
 acquire-load and take their own reference, the descriptor is marked thread-shared before the release store, and
 the cell's finalizer drops the one reference it published, independently of socket close and native slot reuse. The
-carrier's owner records stay mutex-guarded: their publication is coupled to the context reference count, which one
-atomic word does not carry.
+carrier's native owner record is now published the same way: a `ctx_owner` record is written completely, published
+once with a release store, read by acquire loads, and holds its own context reference counted in `ctx_entry.uses`,
+which the free drain excludes. The Lean-level `CarrierLoop.owner` lock is a separate record and remains.
 
 **Stages.** (1) The safe structural removals (the unreachable spares, the `Carriers` arrays, the `driveOnce`
 loop-state fusion, the counters) with the existing contracts. (2) The owner-only pinned lane: the two verbs, the
@@ -1505,8 +1506,8 @@ worker in the `Ctx`, the route selection by caller identity. (3) The `Pinned`-by
 surface: `PinnedConn → Pinned α`, `serve` pinned, `serveShared`, `Pinned.awaitShared`/`detach`, cancellation as
 an owner item, and a closed-world check (a foreign await fails loudly or does not compile). (4) A real atomic
 primitive for the one-shot cells and, later, a lock-free MPSC inject for the shared surface. The connection
-route's cell is delivered; the carrier's owner records still need a publication that can carry the reference
-count.
+route's cell is delivered; the carrier's native owner record is delivered with it, carrying its context reference,
+while the Lean-level `CarrierLoop.owner` lock remains a separate record.
 
 **Limits.** The service spike armed no timers or cancellations, used a read-only registry, ran on a shared host
 (load 1.3–6.9), and left `p=2` unclaimed; a saturation arm showed CPU/message improving while saturated p50 got
