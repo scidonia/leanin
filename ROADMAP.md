@@ -1036,6 +1036,86 @@ interface is settled when its owner lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 22,
+      "source": "#user",
+      "reason": "The user's axiom ceiling applies to the item's proofs: propext and Quot.sound only, no Classical.choice or sorryAx, over-ceiling blocks. M1's evidence must state and meet it.",
+      "changes": [
+        {
+          "item": "M1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "LeanIn/Model/Cell.lean, OwnerLifetime.lean and Ordering.lean: the modelled transitions with machine-checked invariants, each theorem's #print axioms recorded, no sorryAx, and every invariant reached by a transition-built non-vacuity witness including the checked witness that still holds one reader at cell finalization and the free-without-publication case",
+            "tests/lifetime-model-contract.md: the refinement-leaps table - per transition, implementation anchors in c/netuv.c and LeanIn/Runtime/Io.lean, assumed primitive semantics, current support, and what a mechanical refinement would still need; it states the model proves the protocol, not the shipped implementation",
+            "tests/lifetime-model-contract.sh LM1-LM4: model-computed transitions compared against the runtime records the existing fixtures can project (raw-registry exact-ticket ownership, PL1/PL2 lane and CV wake, C4 default/exclusive control), with the stated limits that publication, reference credits and reads-from are not directly observed, and a same-run mismatch control"
+          ],
+          "to": [
+            "LeanIn/Model/Cell.lean, OwnerLifetime.lean and Ordering.lean: the modelled transitions with machine-checked invariants, each theorem audited against the propext/Quot.sound ceiling with no Classical.choice or sorryAx, and every invariant reached by a transition-built non-vacuity witness including the checked witness that still holds one reader at cell finalization and the free-without-publication case",
+            "tests/lifetime-model-contract.md: the refinement-leaps table - per transition, implementation anchors in c/netuv.c and LeanIn/Runtime/Io.lean, assumed primitive semantics, current support, and what a mechanical refinement would still need; it states the model proves the protocol, not the shipped implementation",
+            "tests/lifetime-model-contract.sh LM1-LM4: model-computed transitions compared against the runtime records the existing fixtures can project (raw-registry exact-ticket ownership, PL1/PL2 lane and CV wake, C4 default/exclusive control), with the stated limits that publication, reference credits and reads-from are not directly observed, and a same-run mismatch control"
+          ]
+        },
+        {
+          "item": "M1",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The P4 delivery cell and C3 owner-record lifetime are modelled in Lean with machine-checked invariants: the first publication is permanent and a losing compare-exchange never replaces the winner; an early read yields none and never a descriptor; an acquired descriptor reference may outlive socket close and cell finalization while a live cell borrow prevents finalization between load and retain; bind and free serialize so a winning bind rules out off-owner sealing and a winning seal rules out publication; an admitted call blocks the drain until it releases its use; the drain excludes exactly the record's own credit, callbacks gate removal after loop retirement, and the record credit is released once after removal; a successful foreign enqueue leaves the ticket queued and ready with any parked target notified, or resolved, and an enqueue by a losing completion claimant is rejected; a matching release/acquire edge orders each field write before its read, and removing the edge admits a mixed observation; no reference decrement underflows. The record states the two refuted blanket claims (all readers released at cell finalization; unconditional exact-one publication) as scope limits, and every abstract transition carries a refinement-leaps entry (Lean runtime reference counting and FFI borrow rules, concrete mutex and atomic behaviour, stable live uv_thread_t, libuv callback and wake semantics).",
+          "to": "The P4 delivery cell and C3 owner-record lifetime are modelled in Lean with machine-checked invariants: the first publication is permanent and a losing compare-exchange never replaces the winner; an early read yields none and never a descriptor; an acquired descriptor reference may outlive socket close and cell finalization while a live cell borrow prevents finalization between load and retain; bind and free serialize so a winning bind rules out off-owner sealing and a winning seal rules out publication; an admitted call blocks the drain until it releases its use; the drain excludes exactly the record's own credit, callbacks gate removal after loop retirement, and the record credit is released once after removal; a successful foreign enqueue leaves the ticket queued and ready with any parked target notified, or resolved, and an enqueue by a losing completion claimant is rejected; a matching release/acquire edge orders each field write before its read, and removing the edge admits a mixed observation; no reference decrement underflows. The record states the two refuted blanket claims (all readers released at cell finalization; unconditional exact-one publication) as scope limits, and every abstract transition carries a refinement-leaps entry (Lean runtime reference counting and FFI borrow rules, concrete mutex and atomic behaviour, stable live uv_thread_t, libuv callback and wake semantics). The proofs are audited against the axiom ceiling propext and Quot.sound only: Classical.choice and sorryAx are forbidden, and an over-ceiling theorem blocks rather than being waived."
+        }
+      ]
+    },
+    {
+      "revision": 23,
+      "source": "#proposal",
+      "reason": "C1's CF scenarios drive the controls executable and need their record modes there; the harness paths are owned by no current item (M1 is instructed not to touch Control.lean), so C1 takes them for the cancellation scenarios.",
+      "changes": [
+        {
+          "item": "C1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Task/Registry.lean",
+            "LeanIn/Model/Cancel.lean",
+            "LeanIn/Test/CancelModel.lean",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "tests/executor-contract.md",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/cancel-model-contract.md",
+            "tests/cancel-model-contract.sh",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Task/Registry.lean",
+            "LeanIn/Model/Cancel.lean",
+            "LeanIn/Test/CancelModel.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "tests/executor-contract.md",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/cancel-model-contract.md",
+            "tests/cancel-model-contract.sh",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-remaining",
@@ -1293,6 +1373,8 @@ interface is settled when its owner lands.
         "LeanIn/Task/Registry.lean",
         "LeanIn/Model/Cancel.lean",
         "LeanIn/Test/CancelModel.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
         "docs/interface.md",
         "docs/decisions.md",
         "tests/executor-contract.md",
@@ -1420,7 +1502,7 @@ interface is settled when its owner lands.
     {
       "id": "M1",
       "title": "Model the delivery cell and owner-record lifetime",
-      "outcome": "The P4 delivery cell and C3 owner-record lifetime are modelled in Lean with machine-checked invariants: the first publication is permanent and a losing compare-exchange never replaces the winner; an early read yields none and never a descriptor; an acquired descriptor reference may outlive socket close and cell finalization while a live cell borrow prevents finalization between load and retain; bind and free serialize so a winning bind rules out off-owner sealing and a winning seal rules out publication; an admitted call blocks the drain until it releases its use; the drain excludes exactly the record's own credit, callbacks gate removal after loop retirement, and the record credit is released once after removal; a successful foreign enqueue leaves the ticket queued and ready with any parked target notified, or resolved, and an enqueue by a losing completion claimant is rejected; a matching release/acquire edge orders each field write before its read, and removing the edge admits a mixed observation; no reference decrement underflows. The record states the two refuted blanket claims (all readers released at cell finalization; unconditional exact-one publication) as scope limits, and every abstract transition carries a refinement-leaps entry (Lean runtime reference counting and FFI borrow rules, concrete mutex and atomic behaviour, stable live uv_thread_t, libuv callback and wake semantics).",
+      "outcome": "The P4 delivery cell and C3 owner-record lifetime are modelled in Lean with machine-checked invariants: the first publication is permanent and a losing compare-exchange never replaces the winner; an early read yields none and never a descriptor; an acquired descriptor reference may outlive socket close and cell finalization while a live cell borrow prevents finalization between load and retain; bind and free serialize so a winning bind rules out off-owner sealing and a winning seal rules out publication; an admitted call blocks the drain until it releases its use; the drain excludes exactly the record's own credit, callbacks gate removal after loop retirement, and the record credit is released once after removal; a successful foreign enqueue leaves the ticket queued and ready with any parked target notified, or resolved, and an enqueue by a losing completion claimant is rejected; a matching release/acquire edge orders each field write before its read, and removing the edge admits a mixed observation; no reference decrement underflows. The record states the two refuted blanket claims (all readers released at cell finalization; unconditional exact-one publication) as scope limits, and every abstract transition carries a refinement-leaps entry (Lean runtime reference counting and FFI borrow rules, concrete mutex and atomic behaviour, stable live uv_thread_t, libuv callback and wake semantics). The proofs are audited against the axiom ceiling propext and Quot.sound only: Classical.choice and sorryAx are forbidden, and an over-ceiling theorem blocks rather than being waived.",
       "dependsOn": [
         "P4",
         "C3"
@@ -1441,7 +1523,7 @@ interface is settled when its owner lands.
       "delivery": "branch",
       "branch": "wi/lifetime-model",
       "evidence": [
-        "LeanIn/Model/Cell.lean, OwnerLifetime.lean and Ordering.lean: the modelled transitions with machine-checked invariants, each theorem's #print axioms recorded, no sorryAx, and every invariant reached by a transition-built non-vacuity witness including the checked witness that still holds one reader at cell finalization and the free-without-publication case",
+        "LeanIn/Model/Cell.lean, OwnerLifetime.lean and Ordering.lean: the modelled transitions with machine-checked invariants, each theorem audited against the propext/Quot.sound ceiling with no Classical.choice or sorryAx, and every invariant reached by a transition-built non-vacuity witness including the checked witness that still holds one reader at cell finalization and the free-without-publication case",
         "tests/lifetime-model-contract.md: the refinement-leaps table - per transition, implementation anchors in c/netuv.c and LeanIn/Runtime/Io.lean, assumed primitive semantics, current support, and what a mechanical refinement would still need; it states the model proves the protocol, not the shipped implementation",
         "tests/lifetime-model-contract.sh LM1-LM4: model-computed transitions compared against the runtime records the existing fixtures can project (raw-registry exact-ticket ownership, PL1/PL2 lane and CV wake, C4 default/exclusive control), with the stated limits that publication, reference credits and reads-from are not directly observed, and a same-run mismatch control"
       ],
