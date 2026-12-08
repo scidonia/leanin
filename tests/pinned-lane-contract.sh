@@ -15,14 +15,14 @@
 # for the foreign pinned delivery, which is unchanged between the two trees this contract compares. PL1 is
 # the owner delivery's contract and the only assertion this check expects to red on the old route.
 #
-# PL1: one public group connection on worker 0 registers an awaited raw receive; a worker-0 chain keeps the
+# PL1: one public group connection on worker 0 registers an awaited pinned receive; a worker-0 chain keeps the
 # carrier inside a step that has just polled the loop and delivered the completion into the lane; the test
 # client sends only after the baseline reading. A lane-2 `park` waiter (worker 2 has no carrier) is recorded
 # before that delivery, so the old always-foreign owner push broadcasts to it. The record carries
 # `pinnedBroadcastsBeforeOwner` and `pinnedBroadcastsAfterOwner`, and the scenario's own Then is
 # `pinnedBroadcastsAfterOwner - pinnedBroadcastsBeforeOwner == 0`.
 #
-# PL2: the same public group route registers `recvTimeoutRaw` with a fake schedule that only stores the fire;
+# PL2: the same public group route registers a pinned receive with a deadline whose clock only stores the fire;
 # worker 1 invokes that fire after the registration barrier and with a lane-0 waiter parked, and the record
 # names the fire's worker (1), the connection owner's worker (0) and the resuming worker (0), with the foreign
 # delivery's broadcast counted while that waiter is parked.
@@ -190,6 +190,24 @@ private def getNat (cell : Std.Mutex (Option Nat)) : IO Nat := do
 private def getString (cell : Std.Mutex (Option String)) : IO String := do
   return (← cell.atomically do pure (← get)).getD "none"
 
+/-- The public owner escape: run one arbitrary IO action on the connection's owner through
+`PinnedConn.awaitLeaf`, the only caller-facing way to do IO inside a pinned step. Its completion re-enters the
+step through the connection's installed owner route. -/
+private def ownerIO (pc : Runtime.PinnedConn) (act : IO α) : Runtime.Pinned α := do
+  match ← Runtime.PinnedConn.awaitLeaf pc (fun resume => do
+      let r ←
+        try
+          let v ← act
+          pure (Except.ok v)
+        catch e =>
+          pure (Except.error e)
+      resume (match r with
+        | .ok v => .value v
+        | .error e => .error e)) with
+  | .value v => pure v
+  | .error e => throw e
+  | .abort e => throw e
+
 private partial def waitParkedExactly (e : Sched.Executor LeanIn.Task.Item 256) (want : Nat) (fuel : Nat) :
     IO (Option (Sched.Snapshot LeanIn.Task.Item 256)) := do
   let s ← e.snapshot
@@ -224,20 +242,30 @@ private partial def waitWorkerIdle (e : Sched.Executor LeanIn.Task.Item 256) (i 
   IO.sleep 5
   waitWorkerIdle e i (fuel - 1)
 
+/-- Wait until worker `i`'s pinned lane has served at least `want` entries and is empty. -/
+private partial def waitLaneTaken (e : Sched.Executor LeanIn.Task.Item 256) (i : Nat) (want : Nat)
+    (fuel : Nat) : IO (Option (Sched.Snapshot LeanIn.Task.Item 256)) := do
+  let s ← e.snapshot
+  if want ≤ takenAt s i && laneLen s i == 0 then return some s
+  if fuel == 0 then return none
+  IO.sleep 5
+  waitLaneTaken e i want (fuel - 1)
+
 /-- **The owner-0 chain.** Each step drives worker 0's own loop once, refreshes the LIFO allowance and puts
-a successor in the same LIFO slot, so the carrier never falls through to its idle path. Once the awaited
-receive has registered, a step whose poll delivered the completion leaves the continuation in the worker's
-pinned lane; that step records the delivering thread, signals the delivery and holds the carrier until the
-caller releases it. The continuation is then in the lane while the carrier is inside this step, before any
-next take. -/
+a successor in the same LIFO slot, so the carrier never falls through to its idle path. Once the caller has
+armed the chain — the awaited receive has been taken from the lane, so the only push the lane can receive is
+that receive's completion — a step whose poll delivered the completion leaves the continuation in the
+worker's pinned lane; that step records the delivering thread, signals the delivery and holds the carrier
+until the caller releases it. The continuation is then in the lane while the carrier is inside this step,
+before any next take. -/
 private partial def pl1Chain (e : Sched.Executor LeanIn.Task.Item 256) (cancel : LeanIn.Task.Cancel)
-    (stop : IO.Ref Bool) (registered : IO.Ref Bool)
+    (stop : IO.Ref Bool) (armed : IO.Ref Bool)
     (callbackCell : Std.Mutex (Option Nat)) (deliveredEv releaseEv : Event) :
     LeanIn.Task.Async Unit := do
   let _ ← LeanIn.Task.Async.ofIO (Runtime.Io.driveOnce true)
   let _ ← LeanIn.Task.Async.ofIO (e.tickFor 0)
-  let isRegistered ← LeanIn.Task.Async.ofIO (registered.get)
-  if isRegistered then
+  let isArmed ← LeanIn.Task.Async.ofIO (armed.get)
+  if isArmed then
     let snap ← LeanIn.Task.Async.ofIO e.snapshot
     if 0 < laneLen snap 0 then
       let tid ← LeanIn.Task.Async.ofIO IO.getTID
@@ -248,7 +276,7 @@ private partial def pl1Chain (e : Sched.Executor LeanIn.Task.Item 256) (cancel :
   unless done do
     let item := LeanIn.Task.Item.ofIndexed (some cancel)
       (Runtime.fired cancel e
-        (pl1Chain e cancel stop registered callbackCell deliveredEv releaseEv)
+        (pl1Chain e cancel stop armed callbackCell deliveredEv releaseEv)
         (fun _ _ => pure ()))
     let _ ← LeanIn.Task.Async.ofIO (e.spawnInto 0 item)
   pure ()
@@ -271,7 +299,7 @@ private partial def pl2Chain (e : Sched.Executor LeanIn.Task.Item 256) (cancel :
   pure ()
 
 /-- **PL1: the owner's re-enqueue is not a broadcast.** A group connection owned by worker 0 registers an
-awaited raw receive; the client sends only after the baseline reading, so the delivery is the one push in
+awaited pinned receive; the client sends only after the baseline reading, so the delivery is the one push in
 the measured window. A lane-2 `park` waiter (worker 2 has no carrier, so this is only a lane-2 waiter in the
 aggregate parked count) is recorded before that push, so the old always-foreign push broadcasts and the
 owner-only push does not. The record carries both readings, the worker identities read by tid equality
@@ -281,11 +309,12 @@ private def runPinnedLane (gate : String) : IO UInt32 := do
   let hooks ← Runtime.Hooks.new
   let addrCell ← Std.Mutex.new (none : Option String)
   let addrEv ← Event.new
-  let registeredEv ← Event.new
+  let markerEv ← Event.new
   let deliveredEv ← Event.new
   let releaseEv ← Event.new
   let resumeEv ← Event.new
-  let registered ← IO.mkRef (false : Bool)
+  let takenCell ← Std.Mutex.new (none : Option Nat)
+  let armed ← IO.mkRef (false : Bool)
   let acceptedCell ← Std.Mutex.new (none : Option Nat)
   let firstCell ← Std.Mutex.new (none : Option Nat)
   let callbackCell ← Std.Mutex.new (none : Option Nat)
@@ -298,24 +327,33 @@ private def runPinnedLane (gate : String) : IO UInt32 := do
       | .v6 _ => "127.0.0.1:0"
     addrCell.atomically do set (some text)
     Event.signal addrEv
-  let body : Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit := fun c => ⟨fun k ctx => do
-    let accepted? ← Runtime.Conn.acceptedLoopId? c
-    acceptedCell.atomically do set accepted?
-    let firstTid ← IO.getTID
-    firstCell.atomically do set (some firstTid.toNat)
-    (Runtime.Io.recvOnRegistered c 64 (do
-        registered.set true
-        Event.signal registeredEv)).step (fun rr ctxRecv => do
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let accepted? ← Runtime.PinnedConn.acceptedLoopId? pc
+    -- Registration marker: this step records the lane's take count and the owner's first-step readings, and
+    -- ends by enqueueing its continuation on the owner's lane. The awaited receive is that continuation's
+    -- first operation, so the caller can wait for that entry to be served before arming its watcher.
+    ownerIO pc (do
+      let snap ← e.snapshot
+      takenCell.atomically do set (some (takenAt snap 0))
+      acceptedCell.atomically do set accepted?
+      let firstTid ← IO.getTID
+      firstCell.atomically do set (some firstTid.toNat)
+      Event.signal markerEv)
+    let read ← Runtime.Pinned.handle
+      (do
+        let data ← Runtime.PinnedConn.recv pc 64
+        pure (Except.ok data))
+      (fun err => pure (Except.error err))
+    ownerIO pc (do
       let resumeTid ← IO.getTID
       resumeCell.atomically do set (some resumeTid.toNat)
-      match rr with
+      match read with
       | .ok (some data) =>
           receivedCell.atomically do set (some data)
           outcomeCell.atomically do set (some "read")
       | .ok none        => outcomeCell.atomically do set (some "eof")
       | .error _        => outcomeCell.atomically do set (some "error")
-      Event.signal resumeEv
-      k (.ok ()) ctxRecv) ctx⟩
+      Event.signal resumeEv)
   let server ← IO.asTask (do
       let (_, outcome) ← Runtime.serveGroupCarriers e hooks 2 (Runtime.loopback 0) (some 1) true
         announce body
@@ -333,14 +371,23 @@ private def runPinnedLane (gate : String) : IO UInt32 := do
   let cancel ← LeanIn.Task.Cancel.new
   let chainItem := LeanIn.Task.Item.ofIndexed (some cancel)
     (Runtime.fired cancel e
-      (pl1Chain e cancel stop registered callbackCell deliveredEv releaseEv)
+      (pl1Chain e cancel stop armed callbackCell deliveredEv releaseEv)
       (fun _ _ => pure ()))
   e.spawnInto 0 chainItem
   -- `spawnInto` is owner-local and carries no wake. Wake worker 0 through its own lane with an item that does
   -- nothing; the owner takes it before the chain, and the readiness bit it sets is cleared by that take.
   e.pushPinnedRaw 0 (LeanIn.Task.Item.ofAction (pure ()))
   say s!"pl|ready={addr}"
-  Event.wait registeredEv
+  Event.wait markerEv
+  -- The marker step ends by enqueueing the awaited receive on worker 0's lane; wait until the lane has served
+  -- that entry, so from the arming below the lane's only push is the receive's own completion.
+  let some takenAtMarker ← takenCell.atomically do pure (← get)
+    | throw (IO.userError "pinned-lane-contract: PL1's registration marker recorded no lane take count")
+  match ← waitLaneTaken e 0 (takenAtMarker + 1) 6000 with
+  | some _ => pure ()
+  | none =>
+      throw (IO.userError "pinned-lane-contract: PL1's awaited receive was not taken from worker 0's lane")
+  armed.set true
   -- The old owner path is an always-foreign push: its broadcast is decided by the aggregate parked count.
   -- Worker 2 has no carrier, so a `park 2` probe is only a lane-2 waiter; it is staged and observed parked
   -- before the owner's delivery and stays parked through it, which is the baseline the foreign broadcast
@@ -463,20 +510,19 @@ private def runPinnedLane (gate : String) : IO UInt32 := do
   return 0
 
 /-- **PL2: a foreign timer delivery wakes the owner's lane.** The group connection owned by worker 0
-registers `recvTimeoutRaw` with a schedule that only stores the fire, and a worker-0 chain drives the loop
-until that registration. The read is then live on worker 0's loop, so that carrier returns to its loop poll
-rather than to `Executor.park`; a lane-0 park probe is the waiter recorded in the executor and released by
-the broadcast. Worker 1 is given a task through the foreign pinned push, states its own thread and waits at a
-gate, so the baseline is read with the probe as the only parked waiter. The fire delivers the timeout
+registers a pinned receive with a deadline whose clock only stores the fire, and a worker-0 chain drives the
+loop until that registration. The read is then live on worker 0's loop, so that carrier returns to its loop
+poll rather than to `Executor.park`; a lane-0 park probe is the waiter recorded in the executor and released
+by the broadcast. Worker 1 is given a task through the foreign pinned push, states its own thread and waits at
+a gate, so the baseline is read with the probe as the only parked waiter. The fire delivers the timeout
 continuation through the foreign verb: the broadcast count rises once, worker 0's lane take count rises, the
-owner's poll is woken and the continuation resumes on worker 0. No live clock and no elapsed time: the fire
-is invoked by hand on worker 1's thread. -/
+owner's poll is woken and the continuation resumes on worker 0. No live clock and no elapsed time: the fire is
+invoked by hand on worker 1's thread. -/
 private def runForeignTimer : IO UInt32 := do
   let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 3
   let hooks ← Runtime.Hooks.new
   let addrCell ← Std.Mutex.new (none : Option String)
   let addrEv ← Event.new
-  let registeredEv ← Event.new
   let armedEv ← Event.new
   let resumeEv ← Event.new
   let acceptedCell ← Std.Mutex.new (none : Option Nat)
@@ -484,33 +530,48 @@ private def runForeignTimer : IO UInt32 := do
   let resumeCell ← Std.Mutex.new (none : Option Nat)
   let outcomeCell ← Std.Mutex.new (none : Option String)
   let fireCell ← Std.Mutex.new (none : Option (IO Unit))
+  let afterFireCell ← Std.Mutex.new (none : Option Nat)
+  let takenAfterCell ← Std.Mutex.new (none : Option Nat)
+  -- The fake schedule only stores the fire: no timer is armed anywhere, so the deadline is a fixed value and
+  -- the caller invokes the stored fire by hand on worker 1's thread.
+  let clock : Runtime.Clock :=
+    { now   := pure 0
+    , sleep := fun _ => (default : LeanIn.Task.Async Unit)
+    , schedule := fun _ _ fire => do
+        fireCell.atomically do set (some fire)
+        Event.signal armedEv
+    , scheduleCancel := fun _ _ _ _ => pure (pure ())
+    , swept := false }
   let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
     let text : String := match addr with
       | .v4 a => s!"127.0.0.1:{a.port}"
       | .v6 _ => "127.0.0.1:0"
     addrCell.atomically do set (some text)
     Event.signal addrEv
-  let body : Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit := fun c => ⟨fun k ctx => do
-    let accepted? ← Runtime.Conn.acceptedLoopId? c
-    acceptedCell.atomically do set accepted?
-    let firstTid ← IO.getTID
-    firstCell.atomically do set (some firstTid.toNat)
-    let schedule (_d : Std.Time.Millisecond.Offset) (_cancel : LeanIn.Task.Cancel)
-        (fire : IO Unit) : IO Unit := do
-      fireCell.atomically do set (some fire)
-      Event.signal armedEv
-    Runtime.Io.recvTimeoutRaw c schedule (Std.Time.Millisecond.Offset.ofNat 1000) 64
-      (fun r => do
-        let resumeTid ← IO.getTID
-        resumeCell.atomically do set (some resumeTid.toNat)
-        let outcome := match r with
-          | none            => "timeout"
-          | some (.ok _)    => "read"
-          | some (.error _) => "error"
-        outcomeCell.atomically do set (some outcome)
-        Event.signal resumeEv
-        k (.ok ()) ctx)
-    Event.signal registeredEv⟩
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let accepted? ← Runtime.PinnedConn.acceptedLoopId? pc
+    let read ← Runtime.Pinned.handle
+      (do
+        let r ← Runtime.PinnedConn.recvTimeout pc clock
+          (Std.Time.Millisecond.Offset.ofNat 1000) 64
+        pure (Except.ok r))
+      (fun err => pure (Except.error err))
+    ownerIO pc (do
+      let resumeTid ← IO.getTID
+      resumeCell.atomically do set (some resumeTid.toNat)
+      acceptedCell.atomically do set accepted?
+      firstCell.atomically do set (some resumeTid.toNat)
+      -- The delivery's effect is read here, in the step the delivery resumed and before this step's own
+      -- continuation is enqueued, so the readings cover the fire's push and not the step's re-enqueue.
+      let snap ← e.snapshot
+      afterFireCell.atomically do set (some snap.pinnedBroadcasts)
+      takenAfterCell.atomically do set (some (takenAt snap 0))
+      let outcome := match read with
+        | .ok none     => "timeout"
+        | .ok (some _) => "read"
+        | .error _     => "error"
+      outcomeCell.atomically do set (some outcome)
+      Event.signal resumeEv)
   let server ← IO.asTask (do
       let (_, outcome) ← Runtime.serveGroupCarriers e hooks 2 (Runtime.loopback 0) (some 1) true
         announce body
@@ -529,7 +590,8 @@ private def runForeignTimer : IO UInt32 := do
   e.spawnInto 0 chainItem
   e.pushPinnedRaw 0 (LeanIn.Task.Item.ofAction (pure ()))
   say s!"pl|ready={addr}"
-  Event.wait registeredEv
+  -- The stored fire is the registration step's own marker: the fake schedule runs inside that step, before the
+  -- read's submission, and the step returns once the read is live on worker 0's loop.
   Event.wait armedEv
   -- The registration is the chain's last job: stop it so worker 0's slot drains. The read is live on the
   -- loop, so the carrier returns to its loop poll rather than to `Executor.park`; the parked waiter the
@@ -575,9 +637,16 @@ private def runForeignTimer : IO UInt32 := do
   let parkedBeforeFire := sBefore.parked
   Event.signal fireGo
   Event.wait resumeEv
-  let sAfter ← e.snapshot
-  let afterFire := sAfter.pinnedBroadcasts
-  let takenAfter := takenAt sAfter 0
+  let afterFire ← match ← afterFireCell.atomically do pure (← get) with
+    | some v => pure v
+    | none =>
+        throw (IO.userError
+          "pinned-lane-contract: PL2's continuation recorded no post-delivery broadcast count")
+  let takenAfter ← match ← takenAfterCell.atomically do pure (← get) with
+    | some v => pure v
+    | none =>
+        throw (IO.userError
+          "pinned-lane-contract: PL2's continuation recorded no post-delivery lane take count")
   match ← IO.wait probeTask with
   | .ok () => pure ()
   | .error err => throw err

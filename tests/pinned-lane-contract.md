@@ -12,19 +12,15 @@ The boundary is a temporary native caller compiled against this tree's library, 
 `tests/raw-vm-multi-carrier-contract.sh` already uses. The caller starts the public group entry on two carriers
 (`Runtime.serveGroupCarriers`, `forceHandoff = true` so the first accepted socket is dispatched to worker 0's own
 loop), a loopback client is the peer, and the caller prints one record per scenario. It uses only public
-operations: `Runtime.serveGroupCarriers`, `Runtime.Conn.acceptedLoopId?`, `Runtime.Io.recvOnRegistered`,
-`Runtime.Io.recvTimeoutRaw`, `Runtime.Io.driveOnce`, `Sched.Executor.newMetered`, `Sched.Executor.park`,
+operations: `Runtime.serveGroupCarriers`, `Runtime.PinnedConn.acceptedLoopId?`, `Runtime.PinnedConn.recv`,
+`Runtime.PinnedConn.recvTimeout`, `Runtime.PinnedConn.awaitLeaf`, `Runtime.Io.driveOnce`, `Sched.Executor.newMetered`, `Sched.Executor.park`,
 `Sched.Executor.pushPinnedRaw`, `Sched.Executor.takeFor`, `Sched.Executor.snapshot`, `Sched.Executor.metrics`,
 `Sched.Executor.spawnInto`, `Sched.Executor.tickFor`, `LeanIn.Task.Item` and `LeanIn.Task.Cancel`. No
 production behavior is changed to make a record appear, and the local loopback client is the only peer: no
 remote service and no live clock.
 
-**Status.** These scenarios predate the pinned serving signature: they build a body of type
-`Runtime.Conn → Task.EAsync IO.Error Unit`, while the public group entry has taken
-`PinnedConn → Pinned Unit` since P3. The caller therefore does not compile on this tree, and nothing here
-is a release gate until it is rewritten as P4's timer-delivered evidence.
-
-**Limits.** Handlers are `Task.EAsync IO.Error Unit`, and a handler failure is carried on that channel. A raw
+**Limits.** Handlers are `PinnedConn → Pinned Unit`, and a handler failure travels as that computation's
+`Except IO.Error` outcome. A raw
 `IO` exception escaping a handler, and calling `Runtime.serveGroupCarriers` on an executor that already has
 carriers, are unsupported until `scidonia/leanin#65`; this contract does not establish either case.
 
@@ -66,7 +62,7 @@ parked waiter recorded.
 
 ## PL1 — an owner re-enqueue of its own step is not a broadcast
 
-A group connection owned by worker 0 registers an awaited raw receive (`Runtime.Io.recvOnRegistered`). A chain
+A group connection owned by worker 0 registers an awaited pinned receive (`Runtime.PinnedConn.recv`). A chain
 of items in worker 0's own LIFO slot keeps that carrier inside its step: each link drives worker 0's loop once
 with `Runtime.Io.driveOnce`, refreshes the LIFO allowance, and re-enqueues its successor. The completion's
 delivery therefore happens inside a chain step's poll; the link that delivered it records its own thread as
@@ -99,7 +95,7 @@ delivered continuation carried the client's exact bytes. The chain is released, 
 
 ## PL2 — a foreign timer delivery still wakes the owner
 
-A second group connection owns worker 0 and registers `Runtime.Io.recvTimeoutRaw` with a schedule that only
+A second group connection owns worker 0 and registers `Runtime.PinnedConn.recvTimeout` with a clock whose schedule only
 stores the fire action. A chain drives worker 0's loop until the read and its deadline are registered, then
 stops; the live read keeps that loop busy, so the parked waiter is again a dedicated `Sched.Executor.park 0`
 probe on worker 0's own lane. Worker 1 is handed a task through `Sched.Executor.pushPinnedRaw`; the task states
