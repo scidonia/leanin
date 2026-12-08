@@ -58,6 +58,10 @@ proceeds, and no pull request is opened unless the user asks for one.
  violation witness against the old rule and the Scheduler projection re-checked under the same axiom ceiling.
 - **F1 - the native-registration fixture.** NR10/NR12 stop being setup-blocked because the fixture binds the
  nonzero context it drives; the owner-binding refusal and its negative control stay, and no runtime code changes.
+- **S1 - a service handler stays on its carrier.** The handler machine gets the firing step's local resume route
+ (or an explicit handler-push parameter), while the shell's shared push remains for cross-thread acceptance,
+ publication and cancellation. A carrier-bound handler resource survives an await, and the contract observes the
+ continuation carrier on two carriers.
 
 ## Shared paths
 
@@ -1614,6 +1618,34 @@ interface is settled when its owner lands.
         "no runtime source diff: the item touches only the fixture and its controls mode"
       ],
       "commit": "tests: bind the context the native-registration fixture drives"
+    },
+    {
+      "id": "S1",
+      "title": "Keep service handler continuations on their carrier",
+      "outcome": "A service handler's own continuations stay on its carrier after an await: the handler machine receives the firing step's local resume route (or an explicit handler-push parameter), while the service shell's shared push remains for cross-thread acceptance, publication and cancellation. A carrier-bound handler resource (an HTTP pool, a pinned client) remains usable across the await; cross-thread acceptance still works; drain and cancellation are unchanged; the contract observes the handler's continuation carrier on two carriers and that no carrier blocks on a global mutex.",
+      "dependsOn": [
+        "P5"
+      ],
+      "ownedPaths": [
+        "LeanIn/Async/Service.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/service-affinity-contract.md",
+        "tests/service-affinity-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 24,
+      "overlapNote": "Service.lean is new here; the controls harness is shared with C1 and F1, so the item is serialized after F1",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/service-affinity",
+      "evidence": [
+        "tests/service-affinity-contract.md and .sh SA1-SA3: a handler awaiting on its carrier resumes there, a carrier-bound resource stays usable across the await, cross-thread acceptance/publication still reaches the handler, and drain/cancellation behave; run on two carriers",
+        "the plan's recorded choice between the firing step's local resume route and an explicit handler-push parameter, with the shell's shared push confined to cross-thread acceptance/publication/cancellation",
+        "source review of the service shell's push selection, with no global mutex and no carrier-blocking wait"
+      ],
+      "commit": "runtime: keep service handler continuations on their carrier"
     }
   ]
 }
