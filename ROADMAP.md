@@ -760,6 +760,75 @@ interface is settled when its owner lands.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 16,
+      "source": "#user",
+      "reason": "User requires modelling and machine-checked proofs for cancellation interleavings: an extremely reliable executor is the goal. C1 gains a Lean cancellation model with proved invariants, an axiom audit, reachable non-vacuity witnesses, and a differential oracle comparing runtime scenario records to model-computed transitions.",
+      "changes": [
+        {
+          "item": "C1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Model/Cancel.lean",
+            "LeanIn/Test/CancelModel.lean",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/cancel-model-contract.md",
+            "tests/cancel-model-contract.sh",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh"
+          ]
+        },
+        {
+          "item": "C1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "tests/cancel-finalizer-contract.sh CF1-CF5: a cancelled body's finalizer runs exactly once as its own cleanup task; the handle settles after cleanup; a late cancellation preserves a completed value; a cleanup that parks completes through the owner route; the cancelled handle settles with the cancellation error even when cleanup fails",
+            "tests/cancel-finalizer-contract.sh CF6: a failing cleanup is observable on the cleanup handle, while the cancelled handle reports the cancellation error unchanged, and a race loser's cleanup handle is dropped with that documented",
+            "tests/pinned-api-contract.sh PA7: finalizer counts moved to the delivered-cancellation semantics, with the same-run positive control kept",
+            "tests/executor-contract.sh SC16 and the race contract: a loser is cancelled immediately and settles after its cleanup, and the docs state that sentence",
+            "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work settles once, closes, and runs its cleanup",
+            "a drain scenario: Registry.drain waits for cleanup through the handle cell without blocking the carrier"
+          ],
+          "to": [
+            "LeanIn/Model/Cancel.lean: the cancellation state machine with machine-checked invariants (exactly-once cleanup, settle-after-pending, no early .ok (), observers after cleanup, cleanup failure not replacing cancellation, no double completion), each theorem's #print axioms recorded and each invariant reached by a transition-built non-vacuity witness",
+            "tests/cancel-model-contract.sh CM1-CM4: runtime scenario records are compared against independently computed model transitions and fail on the first mismatch, with a same-run mismatch control",
+            "tests/cancel-finalizer-contract.sh CF1-CF9: cancelled body finalizer exactly once on the owner route; settle after cleanup; late cancellation preserves a completed value; cleanup failure observable on the cleanup handle while the cell keeps the cancellation error; registration-loss and ordinary-path races; the ordinary-path finalizer failure and first-wins cases",
+            "tests/pinned-api-contract.sh PA7: finalizer counts moved to the delivered-cancellation semantics, with the same-run positive control kept",
+            "tests/executor-contract.sh SC16 and the race contract: a loser is cancelled immediately and settles after its cleanup, and the docs state that sentence",
+            "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work settles once, closes, and runs its cleanup",
+            "a drain scenario: Registry.drain waits for cleanup through the handle cell without blocking the carrier"
+          ]
+        },
+        {
+          "item": "C1",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation.",
+          "to": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation. The cancellation state machine is modelled in Lean with machine-checked invariants: cleanup runs exactly once per registered finalizer; the cell never settles before counted cleanup completes; .ok () is never published while cleanup is pending; settlement observers fire only after cleanup; a cleanup failure never replaces the cancellation error; and no completion is accounted twice. Runtime scenario records are compared against model-computed transitions."
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-remaining",
@@ -1005,7 +1074,7 @@ interface is settled when its owner lands.
     {
       "id": "C1",
       "title": "Cancellation runs the cancelled task's finalizers",
-      "outcome": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation.",
+      "outcome": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation. The cancellation state machine is modelled in Lean with machine-checked invariants: cleanup runs exactly once per registered finalizer; the cell never settles before counted cleanup completes; .ok () is never published while cleanup is pending; settlement observers fire only after cleanup; a cleanup failure never replaces the cancellation error; and no completion is accounted twice. Runtime scenario records are compared against model-computed transitions.",
       "dependsOn": [
         "P3"
       ],
@@ -1014,10 +1083,14 @@ interface is settled when its owner lands.
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Runtime/Net.lean",
         "LeanIn/Runtime/Leaf.lean",
+        "LeanIn/Model/Cancel.lean",
+        "LeanIn/Test/CancelModel.lean",
         "docs/interface.md",
         "docs/decisions.md",
         "tests/cancel-finalizer-contract.md",
         "tests/cancel-finalizer-contract.sh",
+        "tests/cancel-model-contract.md",
+        "tests/cancel-model-contract.sh",
         "tests/pinned-api-contract.md",
         "tests/pinned-api-contract.sh"
       ],
@@ -1029,8 +1102,9 @@ interface is settled when its owner lands.
       "delivery": "branch",
       "branch": "wi/cancel-finalizers",
       "evidence": [
-        "tests/cancel-finalizer-contract.sh CF1-CF5: a cancelled body's finalizer runs exactly once as its own cleanup task; the handle settles after cleanup; a late cancellation preserves a completed value; a cleanup that parks completes through the owner route; the cancelled handle settles with the cancellation error even when cleanup fails",
-        "tests/cancel-finalizer-contract.sh CF6: a failing cleanup is observable on the cleanup handle, while the cancelled handle reports the cancellation error unchanged, and a race loser's cleanup handle is dropped with that documented",
+        "LeanIn/Model/Cancel.lean: the cancellation state machine with machine-checked invariants (exactly-once cleanup, settle-after-pending, no early .ok (), observers after cleanup, cleanup failure not replacing cancellation, no double completion), each theorem's #print axioms recorded and each invariant reached by a transition-built non-vacuity witness",
+        "tests/cancel-model-contract.sh CM1-CM4: runtime scenario records are compared against independently computed model transitions and fail on the first mismatch, with a same-run mismatch control",
+        "tests/cancel-finalizer-contract.sh CF1-CF9: cancelled body finalizer exactly once on the owner route; settle after cleanup; late cancellation preserves a completed value; cleanup failure observable on the cleanup handle while the cell keeps the cancellation error; registration-loss and ordinary-path races; the ordinary-path finalizer failure and first-wins cases",
         "tests/pinned-api-contract.sh PA7: finalizer counts moved to the delivered-cancellation semantics, with the same-run positive control kept",
         "tests/executor-contract.sh SC16 and the race contract: a loser is cancelled immediately and settles after its cleanup, and the docs state that sentence",
         "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work settles once, closes, and runs its cleanup",
