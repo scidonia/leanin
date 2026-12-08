@@ -829,6 +829,44 @@ interface is settled when its owner lands.
           "to": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation. The cancellation state machine is modelled in Lean with machine-checked invariants: cleanup runs exactly once per registered finalizer; the cell never settles before counted cleanup completes; .ok () is never published while cleanup is pending; settlement observers fire only after cleanup; a cleanup failure never replaces the cancellation error; and no completion is accounted twice. Runtime scenario records are compared against model-computed transitions."
         }
       ]
+    },
+    {
+      "revision": 17,
+      "source": "#user",
+      "reason": "The model is the primary underpinning and its limits must be part of the proof obligation: a refinement-leaps record for every abstract transition, with implementation anchors, assumed primitive semantics (Lean runtime, libuv, C memory model), and what a future mechanical refinement would still have to establish. The record states that the model proves the protocol, not the FFI implementation.",
+      "changes": [
+        {
+          "item": "C1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "LeanIn/Model/Cancel.lean: the cancellation state machine with machine-checked invariants (exactly-once cleanup, settle-after-pending, no early .ok (), observers after cleanup, cleanup failure not replacing cancellation, no double completion), each theorem's #print axioms recorded and each invariant reached by a transition-built non-vacuity witness",
+            "tests/cancel-model-contract.sh CM1-CM4: runtime scenario records are compared against independently computed model transitions and fail on the first mismatch, with a same-run mismatch control",
+            "tests/cancel-finalizer-contract.sh CF1-CF9: cancelled body finalizer exactly once on the owner route; settle after cleanup; late cancellation preserves a completed value; cleanup failure observable on the cleanup handle while the cell keeps the cancellation error; registration-loss and ordinary-path races; the ordinary-path finalizer failure and first-wins cases",
+            "tests/pinned-api-contract.sh PA7: finalizer counts moved to the delivered-cancellation semantics, with the same-run positive control kept",
+            "tests/executor-contract.sh SC16 and the race contract: a loser is cancelled immediately and settles after its cleanup, and the docs state that sentence",
+            "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work settles once, closes, and runs its cleanup",
+            "a drain scenario: Registry.drain waits for cleanup through the handle cell without blocking the carrier"
+          ],
+          "to": [
+            "LeanIn/Model/Cancel.lean: the cancellation state machine with machine-checked invariants (exactly-once cleanup, settle-after-pending, no early .ok (), observers after cleanup, cleanup failure not replacing cancellation, no double completion), each theorem's #print axioms recorded and each invariant reached by a transition-built non-vacuity witness",
+            "tests/cancel-model-contract.md: a refinement-leaps section naming, per abstract transition, the implementation anchors in Task/Basic, Runtime/Leaf, Runtime/Net and Runtime/Io, the primitive semantics assumed (Lean runtime scheduling, libuv callbacks, C atomics/memory ordering), the observation or source review that currently supports the leap, and what a mechanical refinement proof would still need; it states what the model does not establish",
+            "tests/cancel-model-contract.sh CM1-CM4: runtime scenario records are compared against independently computed model transitions and fail on the first mismatch, with a same-run mismatch control",
+            "tests/cancel-finalizer-contract.sh CF1-CF9: cancelled body finalizer exactly once on the owner route; settle after cleanup; late cancellation preserves a completed value; cleanup failure observable on the cleanup handle while the cell keeps the cancellation error; registration-loss and ordinary-path races; the ordinary-path finalizer failure and first-wins cases",
+            "tests/pinned-api-contract.sh PA7: finalizer counts moved to the delivered-cancellation semantics, with the same-run positive control kept",
+            "tests/executor-contract.sh SC16 and the race contract: a loser is cancelled immediately and settles after its cleanup, and the docs state that sentence",
+            "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work settles once, closes, and runs its cleanup",
+            "a drain scenario: Registry.drain waits for cleanup through the handle cell without blocking the carrier"
+          ]
+        },
+        {
+          "item": "C1",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation. The cancellation state machine is modelled in Lean with machine-checked invariants: cleanup runs exactly once per registered finalizer; the cell never settles before counted cleanup completes; .ok () is never published while cleanup is pending; settlement observers fire only after cleanup; a cleanup failure never replaces the cancellation error; and no completion is accounted twice. Runtime scenario records are compared against model-computed transitions.",
+          "to": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation. The cancellation state machine is modelled in Lean with machine-checked invariants: cleanup runs exactly once per registered finalizer; the cell never settles before counted cleanup completes; .ok () is never published while cleanup is pending; settlement observers fire only after cleanup; a cleanup failure never replaces the cancellation error; and no completion is accounted twice. Runtime scenario records are compared against model-computed transitions. The model-to-implementation gaps are part of the obligation: every abstract transition records the implementation anchors it stands for, the primitive semantics it assumes (Lean runtime scheduling, libuv, C memory ordering), and what a future mechanical refinement would still have to establish; the record states that the model proves the protocol, not the FFI implementation."
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-remaining",
@@ -1074,7 +1112,7 @@ interface is settled when its owner lands.
     {
       "id": "C1",
       "title": "Cancellation runs the cancelled task's finalizers",
-      "outcome": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation. The cancellation state machine is modelled in Lean with machine-checked invariants: cleanup runs exactly once per registered finalizer; the cell never settles before counted cleanup completes; .ok () is never published while cleanup is pending; settlement observers fire only after cleanup; a cleanup failure never replaces the cancellation error; and no completion is accounted twice. Runtime scenario records are compared against model-computed transitions.",
+      "outcome": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation. The cancellation state machine is modelled in Lean with machine-checked invariants: cleanup runs exactly once per registered finalizer; the cell never settles before counted cleanup completes; .ok () is never published while cleanup is pending; settlement observers fire only after cleanup; a cleanup failure never replaces the cancellation error; and no completion is accounted twice. Runtime scenario records are compared against model-computed transitions. The model-to-implementation gaps are part of the obligation: every abstract transition records the implementation anchors it stands for, the primitive semantics it assumes (Lean runtime scheduling, libuv, C memory ordering), and what a future mechanical refinement would still have to establish; the record states that the model proves the protocol, not the FFI implementation.",
       "dependsOn": [
         "P3"
       ],
@@ -1103,6 +1141,7 @@ interface is settled when its owner lands.
       "branch": "wi/cancel-finalizers",
       "evidence": [
         "LeanIn/Model/Cancel.lean: the cancellation state machine with machine-checked invariants (exactly-once cleanup, settle-after-pending, no early .ok (), observers after cleanup, cleanup failure not replacing cancellation, no double completion), each theorem's #print axioms recorded and each invariant reached by a transition-built non-vacuity witness",
+        "tests/cancel-model-contract.md: a refinement-leaps section naming, per abstract transition, the implementation anchors in Task/Basic, Runtime/Leaf, Runtime/Net and Runtime/Io, the primitive semantics assumed (Lean runtime scheduling, libuv callbacks, C atomics/memory ordering), the observation or source review that currently supports the leap, and what a mechanical refinement proof would still need; it states what the model does not establish",
         "tests/cancel-model-contract.sh CM1-CM4: runtime scenario records are compared against independently computed model transitions and fail on the first mismatch, with a same-run mismatch control",
         "tests/cancel-finalizer-contract.sh CF1-CF9: cancelled body finalizer exactly once on the owner route; settle after cleanup; late cancellation preserves a completed value; cleanup failure observable on the cleanup handle while the cell keeps the cancellation error; registration-loss and ordinary-path races; the ordinary-path finalizer failure and first-wins cases",
         "tests/pinned-api-contract.sh PA7: finalizer counts moved to the delivered-cancellation semantics, with the same-run positive control kept",
