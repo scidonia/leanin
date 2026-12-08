@@ -62,6 +62,9 @@ proceeds, and no pull request is opened unless the user asks for one.
  (or an explicit handler-push parameter), while the shell's shared push remains for cross-thread acceptance,
  publication and cancellation. A carrier-bound handler resource survives an await, and the contract observes the
  continuation carrier on two carriers.
+- **S2 - serving with a caller-owned loop.** A public serve/serveShared entry accepts a caller-owned
+ `CarrierLoop` and drives it (or returns the loop it owns), so a handler context and its per-loop clients share
+ the serving loop; simple serving keeps its internal-loop route. It lands after the handler-affinity work.
 
 ## Shared paths
 
@@ -1646,6 +1649,33 @@ interface is settled when its owner lands.
         "source review of the service shell's push selection, with no global mutex and no carrier-blocking wait"
       ],
       "commit": "runtime: keep service handler continuations on their carrier"
+    },
+    {
+      "id": "S2",
+      "title": "Compose serving with a caller-owned loop",
+      "outcome": "A public serve/serveShared entry accepts a caller-owned CarrierLoop and drives it (or returns the loop it owns), so a handler context and its per-loop clients share the serving loop instead of creating a second one; simple serving keeps its internal-loop route; the contract observes the caller-owned loop being driven, the handler and client exchanging on that loop, the internal serve path unchanged, and no loop leakage.",
+      "dependsOn": [
+        "S1"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Net.lean",
+        "tests/serve-loop-contract.md",
+        "tests/serve-loop-contract.sh",
+        "tests/serve-loop-contract.lean"
+      ],
+      "overlap": "serialize",
+      "order": 25,
+      "overlapNote": "Runtime/Net.lean is shared with the cancellation chain; lands after S1 to keep one serving/close writer",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/serve-loop",
+      "evidence": [
+        "tests/serve-loop-contract.md/.lean/.sh: the caller-owned loop is driven by the serve entry, a handler and per-loop client exchange on that same loop, the internal serve route is unchanged, and no second/leaked loop remains",
+        "source review of Net.lean's serve/serveShared entry and loop ownership/return",
+        "the plan's recorded choice between accepting the loop and returning the owned loop, with the simple internal-loop route preserved"
+      ],
+      "commit": "runtime: compose serving with a caller-owned loop"
     }
   ]
 }
