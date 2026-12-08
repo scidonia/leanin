@@ -872,6 +872,51 @@ interface is settled when its owner lands.
           "to": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation. The cancellation state machine is modelled in Lean with machine-checked invariants: cleanup runs exactly once per registered finalizer; the cell never settles before counted cleanup completes; .ok () is never published while cleanup is pending; settlement observers fire only after cleanup; a cleanup failure never replaces the cancellation error; and no completion is accounted twice. Runtime scenario records are compared against model-computed transitions. The model-to-implementation gaps are part of the obligation: every abstract transition records the implementation anchors it stands for, the primitive semantics it assumes (Lean runtime scheduling, libuv, C memory ordering), and what a future mechanical refinement would still have to establish; the record states that the model proves the protocol, not the FFI implementation."
         }
       ]
+    },
+    {
+      "revision": 18,
+      "source": "#proposal",
+      "reason": "C1 now changes the Registry.drain doc comment (98-103) because delivered cancellation makes its already-ready/no-parking claim false. Comment-only; the path is added at the wave boundary for that correction.",
+      "changes": [
+        {
+          "item": "C1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Model/Cancel.lean",
+            "LeanIn/Test/CancelModel.lean",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/cancel-model-contract.md",
+            "tests/cancel-model-contract.sh",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Task/Registry.lean",
+            "LeanIn/Model/Cancel.lean",
+            "LeanIn/Test/CancelModel.lean",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/cancel-model-contract.md",
+            "tests/cancel-model-contract.sh",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-remaining",
@@ -1126,6 +1171,7 @@ interface is settled when its owner lands.
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Runtime/Net.lean",
         "LeanIn/Runtime/Leaf.lean",
+        "LeanIn/Task/Registry.lean",
         "LeanIn/Model/Cancel.lean",
         "LeanIn/Test/CancelModel.lean",
         "docs/interface.md",
