@@ -18,7 +18,8 @@ is empty (a bounded poll, then a recheck for work before parking), and frees it 
 (`run`/`runWith`/`blockOn`) runs worker `0`'s executor loop **on the calling thread**, through the same
 executor operations. `run` gives that driver a loop context of its own — a single-carrier run is worker `0`
 driving the caller's loop — unless a default-context loop is already bound for a listener, where the existing
-default driver is kept.
+default driver is kept; that loop dies with the call. `withCarrierLoop` creates a loop whose lifetime spans its
+continuation, and `runOn` drives it, so a handle created in one call stays usable in the next.
 
 **Routes.** A computation's re-enqueue route is never captured at a spawn site: the *worker that fires a step*
 supplies it. `fired` builds a root's `Ctx` with that worker's own route as the local one and the runtime's route
@@ -443,16 +444,10 @@ scenario runs through. -/
 def blockOn (e : Executor cap) (finished : IO Bool) : IO Unit :=
   blockOnIo e IO.monoNanosNow finished
 
-/-- Run one computation to completion on the caller's thread and return its value, driving it with `now` and
-`idle`: `idle` is the driver's own step when nothing in the queues can run, which is where a virtual clock
-advances.
-
-The computation's first step goes to the **shared list**, because no worker owns the root of a chain; the
-worker that takes it supplies the route its children follow. The completion is a cell the computation's own
-last step writes, so the driver's stop condition is the value arriving rather than a clock or a count. If the
-driver stops for another reason — the executor stopping — the missing value is reported rather than filled in
-with a default. -/
-def runWith (e : Executor cap) (now : IO Nat) (idle : IO Bool) (a : Task.Async α) : IO α := do
+/-- **The driver body the entries share**: push the computation's root onto the shared list, then drive worker
+`0` on this thread until the completion cell holds the value. `drive` is the entry's own idle and stop step — a
+virtual clock for `runWith`, the caller's carrier loop for `run` and `runOn`. -/
+private def runDriving (e : Executor cap) (a : Task.Async α) (drive : (IO Bool) → IO Unit) : IO α := do
   -- **The completion cell is lock-guarded, and the completion records itself in the cell the driver waits on.**
   -- The program's last step may run on a carrier while the driver is parked on the calling thread, so the value
   -- cell is cross-thread state (D8) and a plain `IO.Ref` would be a violation; and a driver parked on the
@@ -472,10 +467,22 @@ def runWith (e : Executor cap) (now : IO Nat) (idle : IO Bool) (a : Task.Async �
     if let some e := failure then throw e
   let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
   e.pushInject (Task.Item.sendable it)
-  blockOnWith e now idle (do return (← done.atomically do return (← get)).isSome)
+  drive (do return (← done.atomically do return (← get)).isSome)
   match ← done.atomically do return (← get) with
   | some v => return v
   | none   => throw (IO.userError "Runtime.run: the driver stopped before the computation finished")
+
+/-- Run one computation to completion on the caller's thread and return its value, driving it with `now` and
+`idle`: `idle` is the driver's own step when nothing in the queues can run, which is where a virtual clock
+advances.
+
+The computation's first step goes to the **shared list**, because no worker owns the root of a chain; the
+worker that takes it supplies the route its children follow. The completion is a cell the computation's own
+last step writes, so the driver's stop condition is the value arriving rather than a clock or a count. If the
+driver stops for another reason — the executor stopping — the missing value is reported rather than filled in
+with a default. -/
+def runWith (e : Executor cap) (now : IO Nat) (idle : IO Bool) (a : Task.Async α) : IO α :=
+  runDriving e a (fun finished => blockOnWith e now idle finished)
 
 /-- Run one computation to completion on the caller's thread and return its value.
 
@@ -485,33 +492,63 @@ was already bound for a listener keeps the existing driver (`blockOnIo`), so a l
 is served exactly as before. Otherwise `run` creates a loop context of the caller's own, records it for this
 thread's carrier identity, and drives it on this thread — the single-carrier shape with the caller as the
 carrier — releasing it on the way out. Client submits made during the program therefore name that context and
-park in its table, instead of the default one. -/
+park in its table, instead of the default one.
+
+**The loop's lifetime is this call's.** `shutdownAndFree` runs in a `finally`, so the context is freed when `run`
+returns. A `Tcp.Client` connected inside the program records that context, and an operation issued after this
+call returns has no loop to submit on: the loop is gone and the connection is dead. A handle that must outlive
+one operation is opened under `withCarrierLoop` and used through `runOn`. -/
 def run (e : Executor cap) (a : Task.Async α) : IO α := do
-  let body (drive : (IO Bool) → IO Unit) : IO α := do
-    let done ← Std.Mutex.new (none : Option α)
-    e.clearFinished
-    let cancel ← Task.Cancel.new
-    let finish : α → Task.Ctx → IO Unit := fun v _ => do
-      let (_, failure) ← Task.Cancel.settle cancel .completed
-      done.atomically do set (some v)
-      e.noteFinished
-      if let some e := failure then throw e
-    let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
-    e.pushInject (Task.Item.sendable it)
-    drive (do return (← done.atomically do return (← get)).isSome)
-    match ← done.atomically do return (← get) with
-    | some v => return v
-    | none   => throw (IO.userError "Runtime.run: the driver stopped before the computation finished")
   if ← Io.hasListener then
-    body (fun finished => blockOnIo e IO.monoNanosNow finished)
+    runDriving e a (fun finished => blockOnIo e IO.monoNanosNow finished)
   else
     let lp ← Io.CarrierLoop.new
     try
       lp.bootstrap
       Io.registerCarrierLoop lp
-      body (fun finished => blockOnCarrierLoop e lp IO.monoNanosNow finished)
+      runDriving e a (fun finished => blockOnCarrierLoop e lp IO.monoNanosNow finished)
     finally
       lp.shutdownAndFree
+
+/-- **Run one computation against a loop the caller already has.** The driver is the one `run` uses for its own
+loop: the computation's root goes to the shared list, and worker `0`'s executor loop is driven on the calling
+thread while `lp` supplies the idle step. Because the loop is neither created nor released here, the handles a
+computation leaves behind — a connected `Tcp.Client`, its reader task, a listener's accepted connection — keep the
+loop their operations submit on, and a later `runOn` call against the same `lp` can issue more of them.
+
+`lp` must be the calling thread's own registered loop; `withCarrierLoop` establishes that for the continuation it
+runs. The executor is the one whose worker `0` the computation's continuations resume through, so every `runOn`
+call in a chain passes the same executor and the same loop. The loop is not driven between calls: an operation
+left parked when a call returns is serviced when the next call drives the loop. -/
+def runOn (lp : Io.CarrierLoop) (e : Executor cap) (a : Task.Async α) : IO α :=
+  runDriving e a (fun finished => blockOnCarrierLoop e lp IO.monoNanosNow finished)
+
+/-- **Give a carrier loop a lifetime that spans several operations.** Creates a fresh loop of the calling
+thread's own, binds it to this thread, bootstraps it, records it for this thread's carrier identity, and runs `k`
+with it; `shutdownAndFree` runs in a `finally`, so the loop — and every handle whose operations submit on it —
+lives exactly as long as the continuation. Operations are issued through `runOn` against the same loop and
+executor, which is how one connected `Tcp.Client` is used across separate calls:
+
+```
+Runtime.withCarrierLoop fun lp => do
+  let c ← Runtime.runOn lp e (connectAndSend …)
+  Runtime.runOn lp e (receive c)
+```
+
+Call it with no loop already registered for the calling thread: a nested call would replace the outer thread's
+registration, so it is refused instead. A listener bound before this entry keeps its own default-context loop, and
+that loop is untouched here. -/
+def withCarrierLoop (k : Io.CarrierLoop → IO α) : IO α := do
+  if ← Io.ownsCarrierLoop then
+    throw (IO.userError
+      "Runtime.withCarrierLoop: the calling thread already owns a carrier loop; nest operations on one loop through runOn")
+  let lp ← Io.CarrierLoop.new
+  try
+    lp.bootstrap
+    Io.registerCarrierLoop lp
+    k lp
+  finally
+    lp.shutdownAndFree
 
 /-- **The parallel entry**: run a computation on `p` dedicated carriers, stop and join them, then return them
 with the program's value.

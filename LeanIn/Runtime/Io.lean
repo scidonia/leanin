@@ -1276,6 +1276,24 @@ private def carrierLoopForCtx? (ctx : UInt64) : IO (Option CarrierLoop) := do
   let loops ← carrierLoops.atomically do pure (← get)
   return (loops.find? (fun p => (p.2).nativeHandle == ctx)).map (fun p => p.2)
 
+/-- **The failure a connection operation reports when the loop that owns it has been released.** A connection
+records the native context that accepted it; the registry is what maps that handle to the loop's Lean state. Once
+`CarrierLoop.shutdownAndFree` has forgotten the entry and freed the context, a later operation has no loop to
+submit on. The runtime's `IO.Error` channel has no closed constructor, so this is one fixed `userError` message:
+`isLoopGone` recognises it, and a transport maps it to its own closed outcome, because a handle whose loop is gone
+behaves as a closed handle. -/
+def loopGoneMessage : String := "Io: the connection's carrier loop is no longer registered"
+
+/-- The `IO.Error` form of `loopGoneMessage`, so every refusal site reports the same failure. -/
+def loopGoneError : IO.Error := .userError loopGoneMessage
+
+/-- Whether `e` is the dead-loop refusal. The runtime has no closed constructor on `IO.Error`, so the fixed
+message above is the identity a transport classifies on. -/
+def isLoopGone (e : IO.Error) : Bool :=
+  match e with
+  | .userError m => m == loopGoneMessage
+  | _ => false
+
 /-- **End a native park on every carrier's loop.** An executor push from a thread that owns no carrier loop
 notifies the executor's own park but cannot reach a carrier that is parked in its loop's bounded poll, and that
 carrier may be the one that will run the pushed item one loop-iteration earlier. The registry's lock is held
@@ -3454,7 +3472,7 @@ private def recvCore (c : ConnImpl) (size : UInt64) (onRegistered : IO Unit) :
         (do
           match ← carrierLoopForCtx? c.ctx with
           | none =>
-              pure (.error (.userError "Io.Conn.recv: the connection's carrier loop is no longer registered"))
+              pure (.error loopGoneError)
           | some l =>
               l.admitRead (register c.loop c.id .read ticket cell push)
                 (npUvCtxReadT c.ctx c.id size ticket) (withdraw c.loop c.id .read ticket))
@@ -3504,7 +3522,7 @@ private def recvRawTicket (c : Conn) (size : UInt64) (ticket : UInt64)
   else
     match ← carrierLoopForCtx? ci.ctx with
     | none =>
-        c.deliverForeign (resume (.error (.userError "Io.recvRaw: the connection's carrier loop is no longer registered")))
+        c.deliverForeign (resume (.error loopGoneError))
     | some l =>
         match ← l.admitRead (tryRegisterRawCtx ci.ctx ci.id .read ticket complete)
             (npUvCtxReadT ci.ctx ci.id size ticket)
@@ -3590,8 +3608,7 @@ def recvStallRaw (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
       else
         -- The owning loop has retired or was never registered; no wheel remains to sweep a live slot and the
         -- context is not admitting reads, so report the refusal without a native submission.
-        c.deliverForeign (resume (some (Except.error
-          (.userError "Io.recvStallRaw: the connection's carrier loop is no longer registered"))))
+        c.deliverForeign (resume (some (Except.error loopGoneError)))
 
 /-- **Receive with a stall deadline**, awaited as one of ours. `none` means the deadline expired; `some none`
 is end of stream. The deadline uses the driver's own stall sweep, so no live clock is read in the client. -/
