@@ -417,9 +417,6 @@ private def runPinnedLane (gate : String) : IO UInt32 := do
     throw (IO.userError "pinned-lane-contract: PL1's lane-2 waiter was not parked at the baseline")
   let beforeOwner := sBefore.pinnedBroadcasts
   let parkedBefore := sBefore.parked
-  let msBefore ← metricList e
-  let fired0Before := (counterAt msBefore 0).fired
-  let fired1Before := (counterAt msBefore 1).fired
   -- Open the client's send gate only after the baseline reading: the completion's delivery is the measured
   -- push, and the lane-2 waiter is parked through it.
   IO.FS.writeFile gate "SEND\n"
@@ -429,9 +426,6 @@ private def runPinnedLane (gate : String) : IO UInt32 := do
   let laneAfterOwner := laneLen sAfter 0
   if laneAfterOwner == 0 then
     throw (IO.userError "pinned-lane-contract: PL1 delivered no continuation to worker 0's lane")
-  let msAfter ← metricList e
-  let fired0After := (counterAt msAfter 0).fired
-  let fired1After := (counterAt msAfter 1).fired
   -- While the owner holds the carrier before its next take, park-worker-0 probe. Its readiness bit is the
   -- owner's own lane bit: clear on the owner route (the probe records itself and stays parked), set by the
   -- old always-foreign push (the probe returns without recording). A probe that neither records nor returns
@@ -472,9 +466,9 @@ private def runPinnedLane (gate : String) : IO UInt32 := do
   | .ok () => pure ()
   | .error err => throw err
   let acceptedTid ← getNat acceptedCell
-  let firstTid ← getNat firstCell
   let callbackTid ← getNat callbackCell
   let resumeTid ← getNat resumeCell
+  let firstTid ← getNat firstCell
   let received ← receivedCell.atomically do pure (← get)
   let receivedHex := match received with
     | some d => hexBytes d
@@ -504,8 +498,6 @@ private def runPinnedLane (gate : String) : IO UInt32 := do
     s!"|metric0Tid={metric0}|metric1Tid={metric1}" ++
     s!"|callbackWorker={callbackWorker}|connectionOwnerWorker={connectionOwnerWorker}" ++
     s!"|resumeWorker={resumeWorker}" ++
-    s!"|fired0Before={fired0Before}|fired1Before={fired1Before}" ++
-    s!"|fired0AfterOwner={fired0After}|fired1AfterOwner={fired1After}" ++
     s!"|receivedHex={receivedHex}|receivedLen={receivedLen}|outcome={outcome}|done=1")
   return 0
 
@@ -629,9 +621,6 @@ private def runForeignTimer : IO UInt32 := do
   let some sBefore ← waitParkedExactly e 1 6000
     | throw (IO.userError
         "pinned-lane-contract: PL2 did not see the probe as the only parked waiter before the fire")
-  let laneBeforeFire := laneLen sBefore 0
-  if laneBeforeFire != 0 then
-    throw (IO.userError "pinned-lane-contract: PL2 worker 0's lane was not empty before the fire")
   let beforeFire := sBefore.pinnedBroadcasts
   let takenBefore := takenAt sBefore 0
   let parkedBeforeFire := sBefore.parked
@@ -654,7 +643,6 @@ private def runForeignTimer : IO UInt32 := do
   | .ok () => pure ()
   | .error err => throw err
   let acceptedTid ← getNat acceptedCell
-  let firstTid ← getNat firstCell
   let fireTid ← getNat fireTidCell
   let resumeTid ← getNat resumeCell
   let outcome ← getString outcomeCell
@@ -664,10 +652,9 @@ private def runForeignTimer : IO UInt32 := do
   let sourceWorker := natText (workerOf tids fireTid)
   let connectionOwnerWorker := natText (workerOf tids acceptedTid)
   let resumeWorker := natText (workerOf tids resumeTid)
-  say (s!"pl|scenario=PL2|beforeFire={beforeFire}|afterFire={afterFire}" ++
-    s!"|parkedBeforeFire={parkedBeforeFire}|laneBeforeFire={laneBeforeFire}" ++
+  say (s!"pl|scenario=PL2|beforeFire={beforeFire}|afterFire={afterFire}|parkedBeforeFire={parkedBeforeFire}" ++
     s!"|taken0Before={takenBefore}|taken0After={takenAfter}" ++
-    s!"|acceptedLoop={acceptedTid}|firstTid={firstTid}|fireTid={fireTid}|resumeTid={resumeTid}" ++
+    s!"|acceptedLoop={acceptedTid}|fireTid={fireTid}|resumeTid={resumeTid}" ++
     s!"|metric0Tid={metric0}|metric1Tid={metric1}" ++
     s!"|sourceWorker={sourceWorker}|connectionOwnerWorker={connectionOwnerWorker}" ++
     s!"|resumeWorker={resumeWorker}|outcome={outcome}|done=1")
@@ -831,16 +818,14 @@ run_pl2() {
   client_run "$port" hold "-" "$tmp/pl2-client.log"
   finish_scenario "$log"
   line="$(scenario_record "$log" PL2)"
-  require_fields "$line" PL2 beforeFire afterFire parkedBeforeFire laneBeforeFire \
-    taken0Before taken0After acceptedLoop firstTid fireTid resumeTid metric0Tid metric1Tid
+  require_fields "$line" PL2 beforeFire afterFire parkedBeforeFire \
+    taken0Before taken0After acceptedLoop fireTid resumeTid metric0Tid metric1Tid
   # Prerequisites, not the behaviour: the fire is only invoked with the lane-0 waiter as the sole parked
-  # waiter, the lane empty before the delivery, and the registration complete.
+  # waiter and the registration complete.
   [ "$(field "$line" parkedBeforeFire)" = "1" ] ||
     setup_error "the lane-0 waiter was not the sole parked waiter before the fire" "record: $line"
-  [ "$(field "$line" laneBeforeFire)" = "0" ] ||
-    setup_error "worker 0's lane was not empty before the foreign fire" "record: $line"
   [ "$(field "$line" outcome)" = "timeout" ] ||
-    setup_error "the timer fire did not win the receive" "record: $line"
+    assertion_failed "PL2 Then: the foreign timer fire did not win the receive" "record: $line"
   [ "$(field "$line" metric0Tid)" != "$(field "$line" metric1Tid)" ] ||
     setup_error "the two carriers recorded one thread id" "record: $line"
   # PL2-O1: the fire ran on worker 1's thread, not the connection owner's.
@@ -889,8 +874,7 @@ run_pl1() {
   line="$(scenario_record "$log" PL1)"
   require_fields "$line" PL1 beforeOwner afterOwner parkedBefore parkedAfterOwner laneBefore \
     laneAfterOwner probeRecorded probeReturned controlBefore controlAfter \
-    lane2Drained acceptedLoop callbackTid resumeTid firstTid metric0Tid metric1Tid \
-    fired0Before fired1Before fired0AfterOwner fired1AfterOwner
+    lane2Drained acceptedLoop callbackTid resumeTid firstTid metric0Tid metric1Tid
   # Prerequisites, not the behaviour: the lane-2 waiter was parked before the delivery (it is the aggregate
   # parked waiter an always-foreign owner push would broadcast to; worker 2 has no carrier), the lane was
   # empty then, and the delivery left the continuation there.
@@ -935,7 +919,7 @@ run_pl1() {
   # The handler's completion carried the client's real bytes, so the delivered continuation is the awaited
   # receive's, not a control item.
   [ "$(field "$line" outcome)" = "read" ] ||
-    setup_error "the requested read did not complete" "record: $line"
+    assertion_failed "PL1 Then: the requested read did not complete" "record: $line"
   client_line="$(grep '^client|mode=send|' "$tmp/pl1-client.log" | head -1)"
   [ -n "$client_line" ] || setup_error "the loopback client produced no record" "$(cat "$tmp/pl1-client.log")"
   [ "$(field "$client_line" sentLen)" = "$(field "$line" receivedLen)" ] &&

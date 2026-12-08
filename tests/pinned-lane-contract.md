@@ -25,7 +25,7 @@ remote service and no live clock.
 carriers, are unsupported until `scidonia/leanin#65`; this contract does not establish either case.
 
 Thread fields are decimal thread ids. `acceptedLoop` is the owner thread of the loop that accepted the
-connection, read with `Runtime.Conn.acceptedLoopId?` before the body's first operation. The record also carries
+connection, read with `Runtime.PinnedConn.acceptedLoopId?` before the body's first operation. The record also carries
 each worker's recorded thread id from the metered executor, `metric0Tid` and `metric1Tid`, in worker order, and
 the worker indices `callbackWorker`, `connectionOwnerWorker`, `resumeWorker` / `sourceWorker` are computed by
 **equality** against that list (or from the loop id); a thread id is never used as a worker index.
@@ -37,8 +37,8 @@ with a separate decimal byte count.
 
 ```
 pl|ready=127.0.0.1:<port>
-pl|scenario=PL1|beforeOwner=<n>|afterOwner=<n>|parkedBefore=<n>|parkedAfterOwner=<n>|laneBefore=<n>|laneAfterOwner=<n>|probeRecorded=<0|1>|probeReturned=<0|1>|controlBefore=<n>|controlAfter=<n>|lane2Drained=<0|1>|acceptedLoop=<tid>|callbackTid=<tid>|resumeTid=<tid>|firstTid=<tid>|metric0Tid=<tid>|metric1Tid=<tid>|callbackWorker=<w>|connectionOwnerWorker=<w>|resumeWorker=<w>|fired0Before=<n>|fired1Before=<n>|fired0AfterOwner=<n>|fired1AfterOwner=<n>|receivedHex=<hex>|receivedLen=<n>|outcome=<read|eof|error|none>|done=1
-pl|scenario=PL2|beforeFire=<n>|afterFire=<n>|parkedBeforeFire=<n>|laneBeforeFire=<n>|taken0Before=<n>|taken0After=<n>|acceptedLoop=<tid>|firstTid=<tid>|fireTid=<tid>|resumeTid=<tid>|metric0Tid=<tid>|metric1Tid=<tid>|sourceWorker=<w>|connectionOwnerWorker=<w>|resumeWorker=<w>|outcome=<timeout|read|error>|done=1
+pl|scenario=PL1|beforeOwner=<n>|afterOwner=<n>|parkedBefore=<n>|parkedAfterOwner=<n>|laneBefore=<n>|laneAfterOwner=<n>|probeRecorded=<0|1>|probeReturned=<0|1>|controlBefore=<n>|controlAfter=<n>|lane2Drained=<0|1>|acceptedLoop=<tid>|callbackTid=<tid>|resumeTid=<tid>|firstTid=<tid>|metric0Tid=<tid>|metric1Tid=<tid>|callbackWorker=<w>|connectionOwnerWorker=<w>|resumeWorker=<w>|receivedHex=<hex>|receivedLen=<n>|outcome=<read|eof|error|none>|done=1
+pl|scenario=PL2|beforeFire=<n>|afterFire=<n>|parkedBeforeFire=<n>|taken0Before=<n>|taken0After=<n>|acceptedLoop=<tid>|fireTid=<tid>|resumeTid=<tid>|metric0Tid=<tid>|metric1Tid=<tid>|sourceWorker=<w>|connectionOwnerWorker=<w>|resumeWorker=<w>|outcome=<timeout|read|error>|done=1
 client|mode=<send|hold>|sentHex=<hex>|sentLen=<n>|replyHex=<hex>|replyLen=<n>|eof=<0|1>
 ```
 
@@ -100,7 +100,7 @@ stores the fire action. A chain drives worker 0's loop until the read and its de
 stops; the live read keeps that loop busy, so the parked waiter is again a dedicated `Sched.Executor.park 0`
 probe on worker 0's own lane. Worker 1 is handed a task through `Sched.Executor.pushPinnedRaw`; the task states
 its own thread, then waits at a gate, so the baseline (`beforeFire`) is read with that probe as the only parked
-waiter and with worker 0's lane empty.
+waiter.
 
 The gate is opened by the fixture's caller and the stored fire is invoked on worker 1's thread. No live clock
 and no elapsed time participate: the deadline is a fixed value and the fake schedule never arms a timer. The

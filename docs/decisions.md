@@ -1485,18 +1485,28 @@ idle carriers, not the lane lock (68 vs 11 ns per push). A read under the shared
 `p=4`; the cross-carrier reply hand-off showed no measurable CPU. The HTTP server's raw path showed no request
 change: it does not use `Join`/`ReadSlot`, and route/`won` locks are ~0.6–1.2% of its request.
 
-**What is not sound yet.** A plain one-shot cell (the connection route, the carrier's owner record) is only safe
-where the writer and every reader are the owner. The pinned connection's route is read by the timer thread on a
-timeout, so making it plain needs a real atomic. The Lean side has none today: every `atomically` is a
-`Std.Mutex` section and the only real atomic is `g_conn_gen` in the shim. The one-shot removals therefore wait
-for the atomic primitive, not for a proof that the mutex is unnecessary.
+**What is not sound yet.** Historical analysis, superseded for the connection route by the update below. A plain
+one-shot cell (the connection route, the carrier's owner record) is only safe where the writer and every reader are
+the owner. The pinned connection's route is read by the timer thread on a timeout, so making it plain needs a real
+atomic. At the time of this analysis LeanIn had none: every `atomically` was a `Std.Mutex` section and the only real
+atomic was `g_conn_gen` in the shim. The one-shot removals therefore waited for the atomic primitive, not for a
+proof that the mutex is unnecessary.
+
+**Update.** The connection route is now one such cell. `ConnImpl.route` is an external object holding a single
+atomic pointer: `setDelivery` and `serveBody` publish once with a release compare-and-swap, the four readers
+acquire-load and take their own reference, the descriptor is marked thread-shared before the release store, and
+the cell's finalizer drops the one reference it published, independently of socket close and native slot reuse. The
+carrier's owner records stay mutex-guarded: their publication is coupled to the context reference count, which one
+atomic word does not carry.
 
 **Stages.** (1) The safe structural removals (the unreachable spares, the `Carriers` arrays, the `driveOnce`
 loop-state fusion, the counters) with the existing contracts. (2) The owner-only pinned lane: the two verbs, the
 worker in the `Ctx`, the route selection by caller identity. (3) The `Pinned`-by-default / `Shared`-explicit
 surface: `PinnedConn → Pinned α`, `serve` pinned, `serveShared`, `Pinned.awaitShared`/`detach`, cancellation as
 an owner item, and a closed-world check (a foreign await fails loudly or does not compile). (4) A real atomic
-primitive for the one-shot cells and, later, a lock-free MPSC inject for the shared surface.
+primitive for the one-shot cells and, later, a lock-free MPSC inject for the shared surface. The connection
+route's cell is delivered; the carrier's owner records still need a publication that can carry the reference
+count.
 
 **Limits.** The service spike armed no timers or cancellations, used a read-only registry, ran on a shared host
 (load 1.3–6.9), and left `p=2` unclaimed; a saturation arm showed CPU/message improving while saturated p50 got

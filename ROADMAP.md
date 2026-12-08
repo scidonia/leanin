@@ -19,7 +19,7 @@ The collector is `feat/pinned-local`; every item lands on it and the whole is on
   owner-affine task operations and leaf completion, explicit cross-carrier cancellation, foreign-await refusal,
   and opaque Scope cancellation. Existing LeanIn HTTP APIs, routes, callers, help, and behavior remain unchanged;
   this roadmap advertises no new pinned HTTP route.
-- **P4 — the one-shot cells behind a real atomic.** The connection's delivery route published once and read
+- **P4 — the connection route behind a real atomic.** The delivery route published once and read
   without a mutex, with a real atomic carrying the publication. The carrier's owner records stay behind their
   existing mutex: their publication is coupled to a cross-context reference count that one atomic word does not
   carry, so that half is deferred rather than claimed.
@@ -715,7 +715,7 @@ N1, P3, P4 and P5 consume `PINNED`; P3 and P4 also consume `NATIVE1`. Each inter
     },
     {
       "id": "P4",
-      "title": "One-shot cells behind a real atomic",
+      "title": "The connection route behind a real atomic",
       "outcome": "The connection's delivery route is published once before the body's first step and read without a mutex, with a real atomic carrying the publication; a timer-delivered completion sees the route. The carrier's owner records keep their existing mutex: their publication is coupled to the cross-context reference count that frees the context, which a single atomic word does not carry.",
       "dependsOn": [
         "P2",
