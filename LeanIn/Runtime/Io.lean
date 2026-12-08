@@ -1314,6 +1314,11 @@ def loopGoneMessage : String := "Io: the connection's carrier loop is no longer 
 /-- The `IO.Error` form of `loopGoneMessage`, so every refusal site reports the same failure. -/
 def loopGoneError : IO.Error := .userError loopGoneMessage
 
+/-- The `IO.Error` a loop stopped before the operation could be parked has always reported. A released carrier
+loop reports `loopGoneError` instead; a close attempt records that canonical refusal and each caller maps it to
+its own contract, while an ordinary close keeps reporting this legacy failure. -/
+def stoppedLoopError : IO.Error := .userError "Io: the libuv loop has been stopped"
+
 /-- Whether `e` is the dead-loop refusal. The runtime has no closed constructor on `IO.Error`, so the fixed
 message above is the identity a transport classifies on. -/
 def isLoopGone (e : IO.Error) : Bool :=
@@ -1504,17 +1509,41 @@ private def CarrierLoop.admitRead (l : CarrierLoop) (admit : IO (Except IO.Error
     else
       return .error (.userError "Io: the carrier loop is stopping; a read cannot be admitted")
 
-/-- **Park an operation for the loop to complete**, or refuse it because the loop has been stopped. The refusal
-is what keeps a retired listener's operation from parking until the process ends. -/
-private def register (loop : Std.Mutex Table) (conn : UInt32) (op : Op) (ticket : UInt64)
-    (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit) :
+/-- **Park an operation for the loop to complete**, or refuse it with `refusal` when the loop has been stopped.
+The refusal is what keeps a retired listener's operation from parking until the process ends. -/
+private def parkUnlessStopped (refusal : IO.Error) (loop : Std.Mutex Table) (conn : UInt32) (op : Op)
+    (ticket : UInt64) (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit) :
     IO (Except IO.Error Unit) :=
   loop.atomically do
     let t : Table ← get
-    if t.stopped then return .error (.userError "Io: the libuv loop has been stopped")
+    if t.stopped then return .error refusal
     let entry : Parked := { conn := conn, op := op, ticket := ticket, cell := cell, push := push }
     set { t with parked := t.parked ++ [entry] }
     return .ok ()
+
+/-- **Park an operation for the loop to complete**, or refuse it because the loop has been stopped. -/
+private def register (loop : Std.Mutex Table) (conn : UInt32) (op : Op) (ticket : UInt64)
+    (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit) :
+    IO (Except IO.Error Unit) :=
+  parkUnlessStopped (.userError "Io: the libuv loop has been stopped") loop conn op ticket cell push
+
+/-- **Park a connection operation on the loop the handle names, or refuse it with `refusal`.** A connection with
+no owning context parks on the default loop's table exactly as before and keeps that table's established
+refusal; the default context is never released, so there is nothing for `refusal` to name. A connection that
+records a context is usable only while the loop that accepted it is registered: once that loop has been released
+the handle behaves as a closed one, so an operation that finds no registered loop, or that the loop's table
+refuses because that loop has stopped, reports `refusal`. A refusal of the native submission itself is the
+caller's to report; this decides only whether the operation can be parked at all. -/
+private def registerOwned (refusal : IO.Error) (ci : ConnImpl) (op : Op) (ticket : UInt64)
+    (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit) :
+    IO (Except IO.Error Unit) := do
+  if ci.ctx == 0 then
+    register ci.loop ci.id op ticket cell push
+  else
+    let registered? ← carrierLoopForCtx? ci.ctx
+    match registered? with
+    | none => pure (.error refusal)
+    | some _ => parkUnlessStopped refusal ci.loop ci.id op ticket cell push
 
 /-- Drop the entry a refused submission left behind, so a later event cannot resolve a cell nothing owns.
 Only the exact ticket may be withdrawn. -/
@@ -3778,8 +3807,12 @@ def send (c : Conn) (data : ByteArray) : Task.EAsync IO.Error Unit :=
 /-- **Send several buffers as one write.** One submission carrying every buffer, in order, so the peer reads one
 segment: the buffers are written back to back inside one `uv_write`, which is both what the operation means and
 what keeps Nagle out of it — two separate writes on a connection with unacknowledged data are two segments, and
-the second waits on the peer's delayed ACK. -/
-def sendAll (c : Conn) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit :=
+the second waits on the peer's delayed ACK.
+
+`refusal` is the failure reported when this connection's owning loop has been released — the transport's typed
+write route uses it to report its own closed identity. -/
+def sendAllWithRefusal (c : Conn) (chunks : Array ByteArray) (refusal : IO.Error) :
+    Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
     let ticket ← match ← freshTicket with
@@ -3789,7 +3822,7 @@ def sendAll (c : Conn) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit :=
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     let push ← ci.joinPush ctx
-    match ← register ci.loop ci.id .write ticket cell push with
+    match ← registerOwned refusal ci .write ticket cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
       if (← npUvCtxWritevT ci.ctx ci.id chunks ticket) == 0 then
@@ -3801,6 +3834,14 @@ def sendAll (c : Conn) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit :=
             | .ok .done => .ok ()
             | .ok _     => .error (.userError "Io.Conn.sendAll: the loop delivered a mismatched completion")
             | .error e  => .error e) ctx') ctx⟩
+
+/-- **Send several buffers as one write.** One submission carrying every buffer, in order, so the peer reads one
+segment: the buffers are written back to back inside one `uv_write`, which is both what the operation means and
+what keeps Nagle out of it — two separate writes on a connection with unacknowledged data are two segments, and
+the second waits on the peer's delayed ACK. A released loop keeps this operation's legacy stopped-loop refusal;
+a caller that reports its own closed identity uses `sendAllWithRefusal`. -/
+def sendAll (c : Conn) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit :=
+  sendAllWithRefusal c chunks stoppedLoopError
 
 /-- **Shut the write side down.** The shim closes the connection's handle on that completion, so the peer reads
 the end of stream before the socket goes, and this returns once the shutdown did. -/
@@ -3828,8 +3869,12 @@ def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
             | .error e  => .error e) ctx') ctx⟩
 
 /-- **Close and await the native close acknowledgement.** The shim's close callback is the point at which the
-slot is released, so this distinction matters for a caller that reuses a slot or reports a clean close. -/
-def closeWait (c : Conn) : Task.EAsync IO.Error Unit :=
+slot is released, so this distinction matters for a caller that reuses a slot or reports a clean close.
+
+`refusal` is the failure reported when this connection's owning loop has been released — the transport's close
+attempt uses it to record the runtime's canonical loop-gone outcome. -/
+def closeWaitWithRefusal (c : Conn) (refusal : IO.Error) :
+    Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
     let ticket ← match ← freshTicket with
@@ -3839,7 +3884,7 @@ def closeWait (c : Conn) : Task.EAsync IO.Error Unit :=
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     let push ← ci.joinPush ctx
-    match ← register ci.loop ci.id .close ticket cell push with
+    match ← registerOwned refusal ci .close ticket cell push with
     | .error e => k (.error e) ctx
     | .ok () =>
       if (← npUvCtxCloseT ci.ctx ci.id ticket) == 0 then
@@ -3851,6 +3896,13 @@ def closeWait (c : Conn) : Task.EAsync IO.Error Unit :=
             | .ok .done => .ok ()
             | .ok _     => .error (.userError "Io.Conn.closeWait: the loop delivered a mismatched completion")
             | .error e  => .error e) ctx') ctx⟩
+
+/-- **Close and await the native close acknowledgement.** The shim's close callback is the point at which the
+slot is released, so this distinction matters for a caller that reuses a slot or reports a clean close. A
+released loop keeps this operation's legacy stopped-loop refusal; a caller that needs its own closed identity
+uses `closeWaitWithRefusal`. -/
+def closeWait (c : Conn) : Task.EAsync IO.Error Unit :=
+  closeWaitWithRefusal c stoppedLoopError
 
 /-- **Close the connection's handle**: submit the close so the socket's native close can run. This is a
 submission rather than an awaited operation: it returns once the loop has accepted the close, without waiting

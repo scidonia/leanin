@@ -190,7 +190,7 @@ structure Client where
   private conn : LeanIn.Runtime.Conn
   private state : Std.Mutex State
   /-- Serializes the ordinary close's native submission step with the direct root's cleanup submission, so
-  exactly one of them calls `Runtime.Io.closeWait`/`Runtime.Io.close` for the connection. -/
+  exactly one of them calls `Runtime.Io.closeWaitWithRefusal`/`Runtime.Io.close` for the connection. -/
   private closeGate : Std.BaseMutex
   private slot : ReadSlot
   /-- The hooks used by this client's own non-cancelable `recv` (`recv?` takes the caller's). -/
@@ -307,6 +307,13 @@ private def mapIO {α : Type} (a : Task.EAsync IO.Error α) : Task.EAsync LeanIn
   ⟨fun k ctx => a.step (fun r ctx' => k (match r with
     | .ok v => .ok v
     | .error e => .error (LeanIn.Net.Error.ofIO e)) ctx') ctx⟩
+
+/-- Convert an `IO.Error` channel action to the transport channel through `ofCarrierIO`: a carrier failure that
+identifies a released owning loop is `.closed`, and every other failure keeps its `.io` description. -/
+private def mapCarrierIO {α : Type} (a : Task.EAsync IO.Error α) : Task.EAsync LeanIn.Net.Error α :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v => .ok v
+    | .error e => .error (ofCarrierIO e)) ctx') ctx⟩
 
 /-- Convert the transport channel back to the established `IO.Error` surface, preserving the deadline message
 `TC3` asserts. -/
@@ -788,7 +795,8 @@ def send (c : Client) (bytes : ByteArray) : Task.EAsync IO.Error Unit := do
       throw e)
   monadLift (release c false)
 
-/-- The write on the transport channel: admission failures are `.busy`/`.closed`, and a write failure is `.io`. -/
+/-- The write on the transport channel: admission failures are `.busy`/`.closed`, a write failure whose owning
+loop is gone is `.closed`, and every other write failure is `.io`. -/
 private def sendAllChecked (c : Client) (chunks : Array ByteArray) :
     Task.EAsync LeanIn.Net.Error Unit := do
   unless (← liftIO (acquire c false)) do
@@ -796,12 +804,12 @@ private def sendAllChecked (c : Client) (chunks : Array ByteArray) :
     if s.closed then throw .closed
     else if s.shutting then throw (.io "Tcp.Client: the write side is shut down")
     else throw .busy
-  match ← captureIO (Runtime.Io.sendAll c.conn chunks) with
+  match ← captureIO (Runtime.Io.sendAllWithRefusal c.conn chunks Runtime.Io.loopGoneError) with
   | .ok () =>
       liftIO (release c false)
   | .error e =>
       liftIO (release c false)
-      throw (.ofIO e)
+      throw (ofCarrierIO e)
 
 /-- Send several buffers as one write. -/
 def sendAll (c : Client) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit := do
@@ -873,20 +881,24 @@ private structure CloseSubmitGate where
   inline   : Option (Task.Ctx × Except IO.Error Unit) := none
 
 /-- **Make the ordinary close's native submission, exactly once.** The attempt holds `Client.closeGate` across
-`closeWait`'s first step: that step registers and calls the native submission synchronously, then either reports
-a refusal inline or parks on the acknowledgement. Because the gate is held until that step returns, a direct
-root's cleanup — which takes the same gate — cannot interleave its own submission. The `submitted`/`refused`
-outcome is recorded before the gate is released, so no other path can observe `starting`, and an acceptance
-(`.ok true`) is reported only for a submission this attempt itself awaited. A `false` result means the outcome
-belongs to another path's submission, which is reported rather than repeated.
+`closeWaitWithRefusal`'s first step: that step registers and calls the native submission synchronously, then
+either reports a refusal inline or parks on the acknowledgement. Because the gate is held until that step
+returns, a direct root's cleanup — which takes the same gate — cannot interleave its own submission. The
+`submitted`/`refused` outcome is recorded before the gate is released, so no other path can observe `starting`,
+and an acceptance (`.ok true`) is reported only for a submission this attempt itself awaited. A `false` result
+means the outcome belongs to another path's submission, which is reported rather than repeated.
 
-The gate is released by this thread alone: `closeWait`'s continuation can be delivered on another carrier, and a
-native mutex must be released by the thread that locked it. A continuation that arrives while the gate is held
-therefore does not report to the caller itself — a public continuation can re-enter `close`, which takes the
-same non-reentrant gate, so reporting it there would deadlock. It leaves its result and context in the
+The gate is released by this thread alone: `closeWaitWithRefusal`'s continuation can be delivered on another
+carrier, and a native mutex must be released by the thread that locked it. A continuation that arrives while the
+gate is held therefore does not report to the caller itself — a public continuation can re-enter `close`, which
+takes the same non-reentrant gate, so reporting it there would deadlock. It leaves its result and context in the
 handshake instead, and this thread reports them after `finally` has recorded the outcome and released the gate.
 A continuation that arrives after the release reports its result directly and cannot change the recorded
-submission. -/
+submission.
+
+The native close reports `Runtime.Io.loopGoneError` when the connection's owning loop has been released. That
+canonical refusal is what the attempt records and shares, so a joiner cannot inherit the leader's caller-specific
+shape; `closeWith` maps it to each caller's own contract after the attempt settles. -/
 private def submitClose (c : Client) : Task.EAsync IO.Error Bool :=
   ⟨fun k ctx => do
     Std.BaseMutex.lock c.closeGate
@@ -949,14 +961,18 @@ private def submitClose (c : Client) : Task.EAsync IO.Error Bool :=
           match rest with
           | some (ctx', result) => report result ctx'
           | none => pure ()
+        -- The attempt records the runtime's canonical loop-gone refusal; `closeWith` maps it per caller.
+        let wait : Task.EAsync IO.Error Unit :=
+          Runtime.Io.closeWaitWithRefusal c.conn Runtime.Io.loopGoneError
         try
-          (Runtime.Io.closeWait c.conn).step finish ctx
+          wait.step finish ctx
         finally
           settle⟩
 
 /-- One close attempt: mark the client closed, close the slot, wait for the reader's setup, submit the native
 close — or observe the direct root's cleanup submission — abort a still-parked read if it was refused, join the
-reader, and report the native result. A later call retries after a failure. -/
+reader, and report the native result. A later call retries after a failure. The attempt's close refuses with the
+runtime's canonical `loopGoneError`; the caller that observes the result maps it to its own contract. -/
 private def closeOnce (c : Client) (wake : Option (Task.Join Unit × (Task.Item → BaseIO Unit))) :
     Task.EAsync IO.Error Unit := do
   Task.EAsync.ofAsync (Task.Async.ofIO
@@ -999,13 +1015,12 @@ private def closeOnce (c : Client) (wake : Option (Task.Join Unit × (Task.Item 
       pure ()
   | .error e => throw e
 
-/-- Close the connection. Callers racing one close share a single attempt and its result; after the native close
-is acknowledged later calls are no-ops, and after a failed attempt a later call retries and reports the failure
-rather than returning success for a socket still open. A direct root's cancellation cleanup may take the native
-submission over while an attempt is still waiting for the reader's setup; that attempt then reports the
-cleanup's submission outcome instead of submitting a second close, and later calls are no-ops because the
-submission is recorded even though its acknowledgement is not awaited on the cleanup path. This takeover occurs only while the client is staged by a direct-root `connectHostRoot` before handoff; a client already delivered to an ordinary or nested caller remains that caller's close responsibility. -/
-def close (c : Client) : Task.EAsync IO.Error Unit := do
+/-- Close the connection. Callers racing one close share a single attempt and its canonical result. The attempt
+reports `Runtime.Io.loopGoneError` when the owning loop has been released, and each caller maps that outcome to
+its own contract: an ordinary close reports `Runtime.Io.stoppedLoopError`, while the transport's typed close
+keeps `loopGoneError` so `ofCarrierIO` reads a handle whose loop is gone as closed. Every other close failure
+passes through unchanged, whoever led the attempt. -/
+private def closeWith (c : Client) (loopGone : IO.Error) : Task.EAsync IO.Error Unit := do
   let cell ← Task.EAsync.ofAsync
     (Task.Async.ofIO (Task.Join.new : IO (Task.Join (Except IO.Error Unit))))
   let token ← Task.EAsync.ofAsync (Task.Async.ofIO Task.Cancel.new)
@@ -1017,7 +1032,7 @@ def close (c : Client) : Task.EAsync IO.Error Unit := do
           (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, token⟩))
         match r with
         | .ok ()   => pure ()
-        | .error e => throw e
+        | .error e => throw (if Runtime.Io.isLoopGone e then loopGone else e)
     | .leader => do
         let result ← captureClose (closeOnce c wake)
         let ws ← Task.EAsync.ofAsync (Task.Async.ofIO
@@ -1029,7 +1044,7 @@ def close (c : Client) : Task.EAsync IO.Error Unit := do
           Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolveFirst cell push result))
         match result with
         | .ok ()   => pure ()
-        | .error e => throw e)
+        | .error e => throw (if Runtime.Io.isLoopGone e then loopGone else e))
   -- A staggered winner owns the Retire group, and every close call — including one whose own native close is
   -- already done — awaits the admitted attempts and retries the loser closes that failed.
   let cleanup : Except IO.Error Unit ← capture (retireBarrier c)
@@ -1039,6 +1054,14 @@ def close (c : Client) : Task.EAsync IO.Error Unit := do
       match cleanup with
       | .ok ()   => pure ()
       | .error e => throw e
+
+/-- Close the connection. Callers racing one close share a single attempt and its result; after the native close
+is acknowledged later calls are no-ops, and after a failed attempt a later call retries and reports the failure
+rather than returning success for a socket still open. A direct root's cancellation cleanup may take the native
+submission over while an attempt is still waiting for the reader's setup; that attempt then reports the
+cleanup's submission outcome instead of submitting a second close, and later calls are no-ops because the
+submission is recorded even though its acknowledgement is not awaited on the cleanup path. This takeover occurs only while the client is staged by a direct-root `connectHostRoot` before handoff; a client already delivered to an ordinary or nested caller remains that caller's close responsibility. -/
+def close (c : Client) : Task.EAsync IO.Error Unit := closeWith c Runtime.Io.stoppedLoopError
 
 /-- **How many close calls joined another attempt.** Diagnostic for the concurrent-close scenario, not carrier
 surface. -/
@@ -2177,13 +2200,14 @@ def claim (c : Client) : Task.EAsync LeanIn.Net.Error LeanIn.Runtime.Conn := do
   | .ok conn => return conn
   | .error e => throw e
 
-/-- **The `Transport` dictionary for a TCP client.** A failed carrier operation maps through
-`LeanIn.Net.Error.ofIO`; `recv?` is the slot-backed cancelable read and `close` is the idempotent teardown. -/
+/-- **The `Transport` dictionary for a TCP client.** A write or close whose owning carrier loop is gone fails
+with `.closed` and every other carrier failure keeps its `.io` description; `recv?` is the slot-backed cancelable
+read and `close` is the idempotent teardown. -/
 def transport : Transport Client where
   recv := fun c size => recvChecked c size none
   sendAll := fun c chunks => sendAllChecked c chunks
   recv? := fun hooks clock c stop deadline => recv? c hooks clock stop deadline
-  close := fun c => mapIO (close c)
+  close := fun c => mapCarrierIO (closeWith c Runtime.Io.loopGoneError)
   recvSized? := some (fun hooks clock c size stop deadline => recvSized? c size hooks clock stop deadline)
 
 /-- **Whether the last close's recovery aborted a still-parked native read.** Diagnostic for the
