@@ -72,61 +72,36 @@ theorem sound_retain {c : Credit} {id : Nat} (h : c.Sound)
     · exact freshSpent
     · exact h.2 x hx
 
-/-- A list element is not a member of the list after its own removal. The
-standard library lemma carries a classical choice dependency, so this proof
-reasons by cases on the head comparison instead. -/
-private theorem not_mem_erase_self (l : List Nat) (h : l.Nodup) (a : Nat) :
-    a ∉ l.erase a := by
-  induction l with
-  | nil => simp
-  | cons b tail ih =>
-    by_cases hba : (b == a) = true
-    · have hb : b = a := LawfulBEq.eq_of_beq hba
-      subst hb
-      rw [List.erase_cons_head]
-      intro hmem
-      exact (List.nodup_cons.mp h).1 hmem
-    · rw [List.erase_cons_tail hba]
-      have hb_ne : b ≠ a := by
-        intro h_eq
-        exact hba (beq_iff_eq.mpr h_eq)
-      intro hmem
-      rcases List.mem_cons.mp hmem with h' | h'
-      · exact hb_ne h'.symm
-      · exact ih (List.nodup_cons.mp h).2 h'
-
-/-- Removing a member shortens the list by exactly one. The standard library
-lemma carries a classical choice dependency, so this proof reasons by cases on
-the head comparison instead. -/
-private theorem length_erase_add_one (l : List Nat) {a : Nat} (h : a ∈ l) :
-    (l.erase a).length + 1 = l.length := by
-  induction l with
-  | nil => cases h
-  | cons b tail ih =>
-    by_cases hba : (b == a) = true
-    · have hb : b = a := LawfulBEq.eq_of_beq hba
-      subst hb
-      rw [List.erase_cons_head]
-      rfl
-    · rw [List.erase_cons_tail hba]
-      have hb_ne : b ≠ a := by
-        intro h_eq
-        exact hba (beq_iff_eq.mpr h_eq)
-      have hmem : a ∈ tail := by
-        rcases List.mem_cons.mp h with h' | h'
-        · exact absurd h'.symm hb_ne
-        · exact h'
-      rw [List.length_cons, List.length_cons]
-      rw [ih hmem]
-
 theorem sound_drop {c : Credit} {id : Nat} (h : c.Sound) : (c.drop id).Sound := by
+  have notMem : ∀ (l : List Nat) (a : Nat), l.Nodup → a ∉ l.erase a := by
+    intro l
+    induction l with
+    | nil =>
+      intro a _
+      simp
+    | cons b tail ih =>
+      intro a hnodup
+      by_cases hba : (b == a) = true
+      · have hb : b = a := LawfulBEq.eq_of_beq hba
+        subst hb
+        rw [List.erase_cons_head]
+        intro hmem
+        exact (List.nodup_cons.mp hnodup).1 hmem
+      · rw [List.erase_cons_tail hba]
+        have hb_ne : b ≠ a := by
+          intro h_eq
+          exact hba (beq_iff_eq.mpr h_eq)
+        intro hmem
+        rcases List.mem_cons.mp hmem with h' | h'
+        · exact hb_ne h'.symm
+        · exact ih a (List.nodup_cons.mp hnodup).2 h'
   refine ⟨?_, ?_⟩
   · exact List.Nodup.erase id h.1
   · intro x hx
     have hx' := List.mem_of_mem_erase hx
     have hne : x ≠ id := by
       intro hxid
-      exact not_mem_erase_self c.live h.1 id (hxid ▸ hx)
+      exact notMem c.live id h.1 (hxid ▸ hx)
     intro hs
     rcases List.mem_cons.mp hs with rfl | hs
     · exact hne rfl
@@ -137,8 +112,31 @@ theorem count_pos {c : Credit} {id : Nat} (held : id ∈ c.live) : 0 < c.count :
 
 theorem count_drop_add_one {c : Credit} {id : Nat} (held : id ∈ c.live) :
     (c.drop id).count + 1 = c.count := by
+  have lengthErase : ∀ (l : List Nat) (a : Nat), a ∈ l → (l.erase a).length + 1 = l.length := by
+    intro l
+    induction l with
+    | nil =>
+      intro a hmem
+      cases hmem
+    | cons b tail ih =>
+      intro a hmem
+      by_cases hba : (b == a) = true
+      · have hb : b = a := LawfulBEq.eq_of_beq hba
+        subst hb
+        rw [List.erase_cons_head]
+        rfl
+      · rw [List.erase_cons_tail hba]
+        have hb_ne : b ≠ a := by
+          intro h_eq
+          exact hba (beq_iff_eq.mpr h_eq)
+        have hmem' : a ∈ tail := by
+          rcases List.mem_cons.mp hmem with h' | h'
+          · exact absurd h'.symm hb_ne
+          · exact h'
+        rw [List.length_cons, List.length_cons]
+        rw [ih a hmem']
   show (c.live.erase id).length + 1 = c.live.length
-  exact length_erase_add_one c.live held
+  exact lengthErase c.live id held
 
 end Credit
 
@@ -308,30 +306,26 @@ theorem reachable_invariant {ops : List Op} {s : State}
     (tr : Trace Step init ops s) : Inv s :=
   trace_invariant tr init_inv
 
-/-- A step that starts with an occupied publication slot keeps the same
-descriptor there: only a winning compare-exchange writes the slot, and it
-requires an empty one. -/
-private theorem step_preserves_published {op : Op} {s t : State} {descriptor : Nat}
-    (st : Step op s t) (published : s.published = some descriptor) :
-    t.published = some descriptor := by
-  cases st with
-  | borrow _ _ _ => exact published
-  | endBorrow _ => exact published
-  | prepare => exact published
-  | publishWon _ empty => exact absurd (empty.symm.trans published) (by intro h; cases h)
-  | publishLost _ _ => exact published
-  | readNone _ _ => exact published
-  | readSome _ _ _ _ => exact published
-  | close => exact published
-  | finalize _ _ => exact published
-  | release _ => exact published
-
 theorem publication_permanent {ops : List Op} {s t : State} {descriptor : Nat}
     (tr : Trace Step s ops t) (published : s.published = some descriptor) :
     t.published = some descriptor := by
+  have stepPreserves : ∀ {op : Op} {s t : State} {descriptor : Nat},
+      Step op s t → s.published = some descriptor → t.published = some descriptor := by
+    intro op s t descriptor st hp
+    cases st with
+    | borrow _ _ _ => exact hp
+    | endBorrow _ => exact hp
+    | prepare => exact hp
+    | publishWon _ empty => exact absurd (empty.symm.trans hp) (by intro h; cases h)
+    | publishLost _ _ => exact hp
+    | readNone _ _ => exact hp
+    | readSome _ _ _ _ => exact hp
+    | close => exact hp
+    | finalize _ _ => exact hp
+    | release _ => exact hp
   induction tr with
   | nil => exact published
-  | cons hstep _ ih => exact ih (step_preserves_published hstep published)
+  | cons hstep _ ih => exact ih (stepPreserves hstep published)
 
 theorem refused_compare_exchange_keeps_winner {s t : State} {borrow candidate : Nat}
     (st : Step (.publish borrow candidate false) s t) :
