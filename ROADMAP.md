@@ -45,6 +45,11 @@ proceeds, and no pull request is opened unless the user asks for one.
 - **X1 — the WebSocket client leaves.** The client, its two executables, its scripted-transport harness, its
   contract and its documentation move to sc-http-lean, which already provides a WebSocket layer. LeanIn keeps the
   TCP transport underneath it and stops exporting a WebSocket module.
+- **M1 — the lifetime protocol, checked.** The P4 delivery cell and the C3 owner record are modelled with proved
+  invariants: a permanent first publication, no descriptor from an early read, a reader reference that outlives
+  close and finalization, bind/free serialization, a drain that excludes only the record's own credit, and a
+  foreign wake that is queued-and-ready or already resolved. The record states, transition by transition, which
+  refinement leap to the C/Lean code is still reviewed rather than proved.
 
 ## Shared paths
 
@@ -1245,6 +1250,36 @@ interface is settled when its owner lands.
         "a repository census: no tracked file imports LeanIn.Net.WebSocket, and no executable builds it"
       ],
       "commit": "net: move the WebSocket client out of LeanIn"
+    },
+    {
+      "id": "M1",
+      "title": "Model the delivery cell and owner-record lifetime",
+      "outcome": "The P4 delivery cell and C3 owner-record lifetime are modelled in Lean with machine-checked invariants: the first publication is permanent and a losing compare-exchange never replaces the winner; an early read yields none and never a descriptor; an acquired descriptor reference may outlive socket close and cell finalization while a live cell borrow prevents finalization between load and retain; bind and free serialize so a winning bind rules out off-owner sealing and a winning seal rules out publication; an admitted call blocks the drain until it releases its use; the drain excludes exactly the record's own credit, callbacks gate removal after loop retirement, and the record credit is released once after removal; a successful foreign enqueue leaves the ticket queued and ready with any parked target notified, or resolved, and an enqueue by a losing completion claimant is rejected; a matching release/acquire edge orders each field write before its read, and removing the edge admits a mixed observation; no reference decrement underflows. The record states the two refuted blanket claims (all readers released at cell finalization; unconditional exact-one publication) as scope limits, and every abstract transition carries a refinement-leaps entry (Lean runtime reference counting and FFI borrow rules, concrete mutex and atomic behaviour, stable live uv_thread_t, libuv callback and wake semantics).",
+      "dependsOn": [
+        "P4",
+        "C3"
+      ],
+      "ownedPaths": [
+        "LeanIn/Model/Cell.lean",
+        "LeanIn/Model/OwnerLifetime.lean",
+        "LeanIn/Model/Ordering.lean",
+        "LeanIn/Test/LifetimeModel.lean",
+        "tests/lifetime-model-contract.md",
+        "tests/lifetime-model-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 20,
+      "overlapNote": "New model and oracle files; if the oracle records touch LeanIn/Test/Control.lean it shares that file with C1's scenarios, so it is serialized after C1",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/lifetime-model",
+      "evidence": [
+        "LeanIn/Model/Cell.lean, OwnerLifetime.lean and Ordering.lean: the modelled transitions with machine-checked invariants, each theorem's #print axioms recorded, no sorryAx, and every invariant reached by a transition-built non-vacuity witness including the checked witness that still holds one reader at cell finalization and the free-without-publication case",
+        "tests/lifetime-model-contract.md: the refinement-leaps table - per transition, implementation anchors in c/netuv.c and LeanIn/Runtime/Io.lean, assumed primitive semantics, current support, and what a mechanical refinement would still need; it states the model proves the protocol, not the shipped implementation",
+        "tests/lifetime-model-contract.sh LM1-LM4: model-computed transitions compared against the runtime records the existing fixtures can project (raw-registry exact-ticket ownership, PL1/PL2 lane and CV wake, C4 default/exclusive control), with the stated limits that publication, reference credits and reads-from are not directly observed, and a same-run mismatch control"
+      ],
+      "commit": "model: check the delivery cell and owner-record lifetime"
     }
   ]
 }
