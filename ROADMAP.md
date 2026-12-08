@@ -2,7 +2,7 @@
 
 This roadmap covers work after the 0.7.0 release: making carrier-local runtime primitives reusable by network
 and service consumers, with cross-carrier work the explicit surface. HTTP behavior remains unchanged here;
-future server support is intended for sc-http-lean.
+server support stays in LeanIn's optional `LeanIn.Http` target, with the client in `sc-http-lean` (D27).
 
 The collector is `dag/leanin-remaining`; every item lands on it. The collector is pushed as the work
 proceeds, and no pull request is opened unless the user asks for one.
