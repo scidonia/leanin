@@ -4,6 +4,7 @@ public import Std
 public import LeanIn.Runtime.Io
 public import LeanIn.Runtime.Leaf
 public import LeanIn.Runtime.Time
+public import LeanIn.Runtime.Scope
 public import LeanIn.Task.Error
 public import LeanIn.Task.Registry
 public import LeanIn.Task.Sync
