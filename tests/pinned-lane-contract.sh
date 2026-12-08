@@ -518,7 +518,6 @@ private def runForeignTimer : IO UInt32 := do
   let armedEv ← Event.new
   let resumeEv ← Event.new
   let acceptedCell ← Std.Mutex.new (none : Option Nat)
-  let firstCell ← Std.Mutex.new (none : Option Nat)
   let resumeCell ← Std.Mutex.new (none : Option Nat)
   let outcomeCell ← Std.Mutex.new (none : Option String)
   let fireCell ← Std.Mutex.new (none : Option (IO Unit))
@@ -552,7 +551,6 @@ private def runForeignTimer : IO UInt32 := do
       let resumeTid ← IO.getTID
       resumeCell.atomically do set (some resumeTid.toNat)
       acceptedCell.atomically do set accepted?
-      firstCell.atomically do set (some resumeTid.toNat)
       -- The delivery's effect is read here, in the step the delivery resumed and before this step's own
       -- continuation is enqueued, so the readings cover the fire's push and not the step's re-enqueue.
       let snap ← e.snapshot
