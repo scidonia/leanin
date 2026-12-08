@@ -13,24 +13,27 @@ public import LeanIn.Task.Error
 public section
 
 /-!
-# The HTTP/1.1 service driver, pinned
+# The HTTP/1.1 service driver
 
-The per-connection loop below (`serveConnStream`) is a **pinned producer**: its whole body is a `Pinned Unit`
-computation over the `PinnedConn` the serving route handed it, and every read, write and bookkeeping step stays
-in that effect. The protocol is `LeanIn.Http.H1` — our own parser and machine, in `LeanIn/Http/H1.lean` — so
-nothing here scans bytes and there is no framer.
+The connection loops below are three drivers over one protocol. `serveConn` is the **buffered** one: the machine
+buffers the whole request body and the handler hands back the whole response, in `VM`. `serveConnStream` is the
+**pinned producer**: its whole body is a `Pinned Unit` computation over the `PinnedConn` the serving route handed
+it, and every read, write and bookkeeping step stays in that effect. `serveConnStreamVm` is the **`VM` streaming**
+driver: the handler and its reader and writer run as a `VM` machine under the request's own cancellation scope,
+which is the route that consults `Config.onScope`. The protocol is `LeanIn.Http.H1` — our own parser and machine,
+in `LeanIn/Http/H1.lean` — so nothing here scans bytes and there is no framer.
 
-**A handler that raises** moves on Pinned's ordinary `IO.Error` channel; the driver answers it with `500` when
-no response has started and then reports the failure.
+**A handler that raises** moves on the driver's ordinary `IO.Error` channel; the streaming drivers answer it with
+`500` when no response has started and then report the failure, and the buffered driver answers it with `500` and
+closes.
 
-**A transport failure is not a raise.** The body reader and the response writer treat the socket's own failures —
-a peer that half-closes mid-body, a stall, a send that cannot reach the peer — as the `HttpAbort` value in
-`HttpM`. It passes every `try` and every middleware untouched: the driver closes the connection and reports the
-transport error, attempting **no further response** — no 500, no keep-alive. What was already written cannot be
-retracted: a response head or body bytes sent before the failure, or the surviving prefix of a failed send, are
-on the wire.
+**A transport failure is not a raise.** The pinned and `VM` body readers and response writers treat the socket's
+own failures — a peer that half-closes mid-body, a stall, a send that cannot reach the peer — as a value that
+passes every `try` and every middleware untouched: the driver closes the connection and reports the transport
+error, attempting **no further response** — no 500, no keep-alive. What was already written cannot be retracted: a
+response head or body bytes sent before the failure, or the surviving prefix of a failed send, are on the wire.
 
-**What the deadline bounds.** `Config.stallTimeout` is passed to `PinnedConn.recvTimeout`, so the interval
+**What the deadline bounds.** `Config.stallTimeout` is passed to the connection's timed read, so the interval
 between asking the socket for bytes and bytes-or-EOF arriving is bounded. On expiry the connection ends with
 **nothing written**: the peer sent no byte within the bound, so a status line would be a claim about a request
 that may never have arrived. What it does not bound is a handler that never returns, `Listener.accept`, or the
@@ -41,6 +44,18 @@ namespace LeanIn.Http.Server
 
 open LeanIn.Runtime
 open LeanIn.Http
+
+/-- A buffered request handler of ours: the parsed request head to the response head and its fully buffered
+body, in the `VM`. It may suspend, and its suspension is a suspension of the connection's machine. This is the
+pre-merge buffered entry point's handler: it sees no reader and no writer, so neither the request body nor the
+response body is streamed. -/
+abbrev Handler := H1.Head → ByteArray → VM (H1.ResponseHead × ByteArray)
+
+namespace Handler
+/-- Lift a pure handler to an async one: its computation is just `pure`, which the buffered pump answers
+inline. -/
+def ofPure (h : H1.Head → H1.ResponseHead × ByteArray) : Handler := fun head _ => pure (h head)
+end Handler
 
 /-- The transport-abort channel of a native HTTP producer. It is a value on the producer's result channel,
 distinct from a caught `IO.Error`: an ordinary error handler does not see it, and the serving adapter consumes it
@@ -162,7 +177,9 @@ structure Config where
   continuePolicy : ContinuePolicy := .automatic
   /-- Called once per streamed request with its head and a fresh cancellation scope. A server may retain the
   scope and cancel the request (for a shutdown deadline or an application decision); the request's timers are
-  retired and its cleanup runs exactly once. -/
+  retired and its cleanup runs exactly once. Consulted by the `VM` streaming route (`serveConnStreamVm`); the
+  pinned streaming route does not consult it, and the buffered route exposes no reader or writer for a scope to
+  cancel. -/
   onScope      : H1.Head → Runtime.Scope → IO Unit := fun _ _ => pure ()
   /-- Whether `serveConnStd` adds a `Date` header to a response that has none, as `Std.Http.Server` does by
   default. The native handlers write their own heads and are not affected. -/
@@ -200,9 +217,136 @@ structure Pump where
   stop    : Stop := .done
   machine : H1.Machine := {}
   out     : Array ByteArray := #[]
-  /-- A head that parsed: the head and the bytes already buffered behind it. -/
+  /-- The dispatch the pump stopped at: the head and the bytes already read behind it. -/
   req?    : Option (H1.Head × ByteArray) := none
 deriving Inhabited
+
+/-! ## The buffered session
+
+The buffered driver dispatches a request only once its framing is complete, so the handler receives the whole
+body and hands back the whole response. It is the entry point `serveConn` provides on an ordinary connection,
+and the one route that does not expose a reader or a writer to the handler. -/
+
+/-- The buffered connection pump, pure: step the machine, accumulate the bytes it wants written, and stop at
+the first thing that needs the socket or a handler that suspends. -/
+private partial def pumpBufferedGo (handler : Handler) (m : H1.Machine) (acc : Array ByteArray) : Pump :=
+  if m.halted then { stop := .done, machine := m, out := acc }
+  else
+    let (m', step) := H1.Machine.step m
+    let acc := acc ++ step.output.data
+    -- A rejected head (bad syntax, too many headers, a body past the limit) is answered and the connection
+    -- closed: the machine cannot return to a parseable state.
+    match step.events.find? (fun e => match e with | .failed _ => true | _ => false) with
+    | some (.failed e) =>
+      let (status, reason) : Nat × String := match e with
+        | .bodyTooLarge    => (413, "Payload Too Large")
+        | .headersTooLarge => (431, "Request Header Fields Too Large")
+        | .badRequest      => (400, "Bad Request")
+      -- The failed step halted the machine; clearing that here lets the error response be flushed (the
+      -- closing flag halts it again once the bytes are out).
+      pumpBufferedGo handler ({ m'.closeWithError status reason with halted := false }) acc
+    | _ =>
+      -- A request is dispatched only when its framing is complete: no body (`Content-Length: 0` at
+      -- `endHeaders`) or the whole body accumulated. Dispatch before the next head is parsed, or the
+      -- following request's bytes would be consumed as this one's body by a later `step`.
+      if m'.head?.isSome && m'.bodyDone then
+        let (head, body, m'') := m'.takeRequest
+        match handler head body with
+        | .pure (respHead, respBody) =>
+          pumpBufferedGo handler (m''.send respHead |>.sendData #[respBody] |>.userClosedBody) acc
+        | _ => { stop := .needHandler, machine := m'', out := acc, req? := some (head, body) }
+      else if m'.halted then { stop := .done, machine := m', out := acc }
+      else if madeProgress m m' step.output.size step.events then pumpBufferedGo handler m' acc
+      else { stop := .needRead, machine := m', out := acc }
+
+/-- The buffered pump from a fresh accumulator. -/
+private def pumpBuffered (handler : Handler) (m : H1.Machine) : Pump := pumpBufferedGo handler m #[]
+
+-- **The buffered connection loop**, as a compiled machine.
+--
+-- `pumpBuffered` runs the pure part; the output goes out verbatim; an `endHeaders` whose handler suspends is the
+-- one place the handler runs, and the loop then branches on what it answered. The loop ends when the machine
+-- halts, and otherwise **reads**, so the read is the default branch and the deadline covers it.
+--
+-- A docstring here would not parse: `async` is a command syntax registered by `elab`, and that form does
+-- not take one.
+async def driveWithOps (c : LeanIn.Runtime.Conn) (ops : LeanIn.Async.Op.Interface) (cfg : Config)
+    (handler : Handler) (m : LeanIn.Http.H1.Machine) : Unit := do
+  let r : Pump := pumpBuffered handler m
+  let machine : H1.Machine := r.machine
+  let out : Array ByteArray := r.out
+  match r.stop with
+  | .needHandler =>
+    if out.size > 0 then
+      let sw := await (LeanIn.Async.Op.sendAll ops out)
+      match sw with
+      | .error e =>
+        let closed := await (LeanIn.Async.Op.close ops)
+        throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
+      | .ok _ => pure ()
+    let req : H1.Head × ByteArray := r.req?.getD (default, .empty)
+    let head : H1.Head := req.1
+    let body : ByteArray := req.2
+    let answered := await (LeanIn.Runtime.VM.runAsync (VM.attempt (handler head body)))
+    match answered with
+    | .ok (respHead, respBody) =>
+      let m := H1.Machine.send machine respHead |>.sendData #[respBody] |>.userClosedBody
+      recurse
+    | .error _ =>
+      let m := H1.Machine.closeWithError machine 500
+      recurse
+  | .needRead =>
+    if out.size > 0 then
+      let sw := await (LeanIn.Async.Op.sendAll ops out)
+      match sw with
+      | .error e =>
+        let closed := await (LeanIn.Async.Op.close ops)
+        throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
+      | .ok _ => pure ()
+    -- The interface's read is the one timed read: the adapter chooses the clock's swept stall bound or its
+    -- armed deadline, so the loop does not branch on the clock.
+    let rt := await (LeanIn.Async.Op.read ops cfg.stallTimeout 65536)
+    match rt with
+    | none =>
+      let closed := await (LeanIn.Async.Op.close ops)
+      if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
+    | some (.error e) =>
+      let closed := await (LeanIn.Async.Op.close ops)
+      throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
+    | some (.ok none) =>
+      let m := H1.Machine.noMoreInput machine
+      recurse
+    | some (.ok (some bs)) =>
+      let m := H1.Machine.feed machine bs
+      recurse
+  | .done =>
+    if out.size > 0 then
+      let sw := await (LeanIn.Async.Op.sendAll ops out)
+      match sw with
+      | .error e =>
+        let closed := await (LeanIn.Async.Op.close ops)
+        throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
+      | .ok _ => pure ()
+    let closed := await (LeanIn.Async.Op.close ops)
+    if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
+
+async def drive (c : LeanIn.Runtime.Conn) (cfg : Config) (handler : Handler)
+    (m : LeanIn.Http.H1.Machine) : Unit := do
+  await (driveWithOps.run c (LeanIn.Async.Op.leanIn c cfg.clock) cfg handler m)
+  return ()
+
+/-- **Serve one connection, buffered**: run the compiled loop from a fresh machine built from `cfg.h1` alone.
+The connection outlives a single exchange -- it ends when the machine halts, or when the peer closes or stalls
+past `cfg.stallTimeout`. The returned computation completes only when the machine's terminal close fires
+`onClose`: `Conn.serve` owns the socket by the body's lifetime, so the body must span the connection, not its
+first suspension. One `Join` cell per connection -- never one per request. The cell carries the connection's
+**outcome**: a clean close is `.ok`, a transport failure is the error, so a reset is never reported as a
+success -- the shape the accept loops' registries and drains already account by.
+
+The machine buffers the body, so `Config.h1.maxBody` bounds what the handler is handed; `Config.onScope` is not
+consulted, because no reader or writer is exposed for a scope to cancel. -/
+def serveConn (cfg : Config) (c : Conn) (handler : Handler) : Task.EAsync IO.Error Unit :=
+  drive c cfg handler ({ limits := cfg.limits } : H1.Machine)
 
 /-! ## Streaming session
 
@@ -374,10 +518,6 @@ structure ResponseWriter (m : Type → Type) [Monad m] where
   /-- The status code of the head sent by `start`, if any. -/
   code : m (Option Nat)
 
-/-- A buffered request handler of ours: the parsed head, its fully buffered body, and the connection's response
-writer, in the pinned HTTP effect over the route's `PinnedConn`. -/
-abbrev Handler := PinnedConn → H1.Head → ByteArray → ResponseWriter HttpM → HttpM Unit
-
 /-- A streaming request handler of ours: the parsed head, the body reader, and the response writer, all in the
 pinned HTTP effect over the route's `PinnedConn`. -/
 abbrev StreamHandler := PinnedConn → H1.Head → BodyReader HttpM → ResponseWriter HttpM → HttpM Unit
@@ -385,6 +525,11 @@ abbrev StreamHandler := PinnedConn → H1.Head → BodyReader HttpM → Response
 /-- A shared streaming handler: the head, a `SharedHttp` body reader, and a `SharedHttp` response writer. It
 stays in `SharedHttp` end to end; only the driver boundary maps a transport abort to the route's `IO.Error`. -/
 abbrev SharedStreamHandler := H1.Head → BodyReader SharedHttp → ResponseWriter SharedHttp → SharedHttp Unit
+
+/-- A streaming request handler in the pre-merge effect: the head, a `VM` body reader and a `VM` response
+writer. The driver runs it as a machine under the request's own cancellation scope, which is the only streaming
+route that consults `Config.onScope`. -/
+abbrev VmStreamHandler := H1.Head → BodyReader VM → ResponseWriter VM → VM Unit
 
 /-- A status whose response cannot carry a body (RFC 9110 §6.4.1). -/
 def bodyForbidden (status : Nat) : Bool :=
@@ -612,6 +757,78 @@ private def httpResponseWriter (c : PinnedConn) (version : H1.Version)
   responseWriterCore (httpLiftIO c (BaseIO.toIO st.get)) (fun s => httpLiftIO c (BaseIO.toIO (st.set s)))
     (sendHttpOne c) (sendHttpAll c) httpFail version bodyAllowed
 
+/-! ### The `VM` streaming reader and writer
+
+The pre-merge streaming route keeps its effect: the driver runs the handler as a `VM` machine, and the reader
+and writer are `VM` leaves over the connection's `LeanIn.Async.Op.Interface`. The decoder and the framing
+decisions are the ones above — `recvSomeWith` and `responseWriterCore` — instantiated at `VM`, so both streaming
+routes share one implementation of the protocol. -/
+
+/-- Read a state cell as a `VM` effect. -/
+private def vmGet {σ : Type} (r : IO.Ref σ) : VM σ := monadLift (BaseIO.toIO r.get)
+
+/-- Write a state cell as a `VM` effect. -/
+private def vmSet {σ : Type} (r : IO.Ref σ) (v : σ) : VM Unit := monadLift (BaseIO.toIO (r.set v))
+
+/-- One raw read through the connection's interface, aborting on a stall or a close. -/
+private def readChunkVm (ops : LeanIn.Async.Op.Interface) (stall : Std.Time.Millisecond.Offset)
+    (phase : String) : VM ByteArray :=
+  VM.abortOnFailure fun kok fail =>
+    LeanIn.Async.Op.read ops stall 65536 (fun
+      | none => fail (.userError s!"Http: the peer stalled {phase}")
+      | some (.ok none) => fail (.userError s!"Http: the peer closed {phase}")
+      | some (.ok (some bs)) => kok bs
+      | some (.error e) => fail e)
+
+/-- Send one buffer through the connection's interface; a transport failure aborts. -/
+private def sendVm (ops : LeanIn.Async.Op.Interface) (bs : ByteArray) : VM Unit :=
+  VM.abortOnFailure fun kok fail =>
+    LeanIn.Async.Op.send ops bs (fun
+      | .ok _ => kok ()
+      | .error e => fail e)
+
+/-- Send several buffers through the connection's interface; a transport failure aborts. -/
+private def sendAllVm (ops : LeanIn.Async.Op.Interface) (chunks : Array ByteArray) : VM Unit :=
+  VM.abortOnFailure fun kok fail =>
+    LeanIn.Async.Op.sendAll ops chunks (fun
+      | .ok _ => kok ()
+      | .error e => fail e)
+
+/-- The `VM` reader for a head and the bytes already buffered behind it. A transport failure aborts, so the
+handler's `attempt` cannot answer it; a body-limit or framing error is an ordinary raise. -/
+private def vmBodyReader (head : H1.Head) (initial : ByteArray) (c : Conn)
+    (ops : LeanIn.Async.Op.Interface) (stall : Std.Time.Millisecond.Offset) (limit : Nat) :
+    VM (BodyReader VM) := do
+  let chunked := H1.chunked? head
+  let cl := if chunked then 0 else (H1.contentLength? head.buf head.headers).getD 0
+  let st ← (monadLift (IO.mkRef ({ buf := initial
+                                   remaining := if chunked then none else some cl
+                                   chunk := if chunked then some .sizeLine else none
+                                   done := !chunked && cl == 0
+                                   limit
+                                   tooLarge := !chunked && cl > limit } : BodyState))
+    : VM (IO.Ref BodyState))
+  let peer ← (monadLift (LeanIn.Runtime.peerAddr c) : VM (Option Std.Net.SocketAddress))
+  return {
+    peer
+    recv := fun n => recvSomeWith (vmGet st) (vmSet st)
+      (fun phase => readChunkVm ops stall phase)
+      (fun {β : Type} (e : IO.Error) => (throw e : VM β)) n
+    drained := (do
+      let s ← vmGet st
+      return s.done)
+    leftover := (do
+      let s ← vmGet st
+      return s.leftover)
+  }
+
+/-- The `VM` writer for one response. -/
+private def vmResponseWriter (ops : LeanIn.Async.Op.Interface) (version : H1.Version)
+    (bodyAllowed : Bool) : VM (ResponseWriter VM) := do
+  let st ← (monadLift (IO.mkRef ({} : WriterState)) : VM (IO.Ref WriterState))
+  responseWriterCore (vmGet st) (vmSet st) (sendVm ops) (sendAllVm ops)
+    (fun {β : Type} (e : IO.Error) => (throw e : VM β)) version bodyAllowed
+
 /-- One buffered response through the writer, for handlers that already hold the whole body. -/
 def respond {m : Type → Type} [Monad m] (w : ResponseWriter m) (rh : H1.ResponseHead)
     (body : ByteArray) : m Unit := do
@@ -771,6 +988,51 @@ private def closeThenThrow {α : Type} (c : PinnedConn) (e : IO.Error) : Pinned 
     catch _ => pure false)
   throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
 
+/-- The pinned buffered loop: the buffered pump and the machine's own `send` framing, with the handler run as one
+leaf registration on the connection. The response bytes and the keep-alive decision are the buffered machine's —
+the same ones `serveConn` produces — so a route that only has a `PinnedConn` still serves a buffered handler
+unchanged. The route closes the connection when the loop returns. -/
+private partial def serveConnPinnedGo (cfg : Config) (c : PinnedConn) (handler : Handler)
+    (m : H1.Machine) : Pinned Unit := do
+  let r : Pump := pumpBuffered handler m
+  if r.out.size > 0 then
+    try
+      PinnedConn.sendAll c r.out
+    catch e =>
+      (closeThenThrow c e : Pinned Unit)
+  let machine : H1.Machine := r.machine
+  match r.stop with
+  | .needHandler =>
+    let req : H1.Head × ByteArray := r.req?.getD (default, .empty)
+    let answered ← PinnedConn.awaitLeaf c fun resume =>
+      VM.runAsync (VM.attempt (handler req.1 req.2))
+        (fun x => resume (match x with
+          | .ok v => .value v
+          | .error e => .error e))
+    match answered with
+    | .value (respHead, respBody) =>
+      let m' := H1.Machine.send machine respHead |>.sendData #[respBody] |>.userClosedBody
+      serveConnPinnedGo cfg c handler m'
+    | .error _ =>
+      serveConnPinnedGo cfg c handler (H1.Machine.closeWithError machine 500)
+    | .abort e => closeThenThrow c e
+  | .needRead =>
+    let rt ← try
+        PinnedConn.recvTimeout c cfg.clock cfg.stallTimeout 65536
+      catch e =>
+        (closeThenThrow c e : Pinned (Option (Option ByteArray)))
+    match rt with
+    | none => pure ()
+    | some none => serveConnPinnedGo cfg c handler (H1.Machine.noMoreInput machine)
+    | some (some bs) => serveConnPinnedGo cfg c handler (H1.Machine.feed machine bs)
+  | .done => pure ()
+
+/-- Serve a buffered handler on one connection a pinned route admitted. The driver body is the buffered machine's
+loop; a handler suspension runs as a `VM` machine under a leaf registration on the connection, so it neither
+blocks the carrier nor leaves it. -/
+def serveConnPinned (cfg : Config) (c : PinnedConn) (handler : Handler) : Pinned Unit :=
+  serveConnPinnedGo cfg c handler ({ limits := cfg.limits } : H1.Machine)
+
 /-- The pinned streaming loop. The head is dispatched as soon as it parses; the body and the response are the
 handler's to read and write, so neither is buffered. The connection is reused only when the body was fully read,
 the response was started and finished, and the machine's disposition keeps it alive. -/
@@ -819,6 +1081,125 @@ delivery route and supplies the `PinnedConn`; the driver returns when the connec
 route closes it. -/
 def serveConnStream (cfg : Config) (c : PinnedConn) (handler : StreamHandler) : Pinned Unit :=
   serveConnStreamGo cfg c handler ({ limits := cfg.limits, buffered := false } : H1.Machine)
+
+/-- The `VM` streaming connection loop: the same pump and framing as the pinned loop, with the handler and its
+reader and writer in `VM`. Each request that suspends runs as a machine under its own cancellation scope, which
+is what `Config.onScope` hands out and what a cancelled request retires. -/
+async def driveStreamWithOpsVm (c : LeanIn.Runtime.Conn) (ops : LeanIn.Async.Op.Interface)
+    (cfg : Config) (handler : VmStreamHandler) (m : LeanIn.Http.H1.Machine) : Unit := do
+  let r : Pump := pumpStreamGo m #[]
+  let machine : H1.Machine := r.machine
+  let out : Array ByteArray := r.out
+  match r.stop with
+  | .needHandler =>
+    if out.size > 0 then
+      let sw := await (LeanIn.Async.Op.sendAll ops out)
+      match sw with
+      | .error e =>
+        let closed := await (LeanIn.Async.Op.close ops)
+        throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
+      | .ok _ => pure ()
+    let req : H1.Head × ByteArray := r.req?.getD (default, .empty)
+    let head : H1.Head := req.1
+    let initial : ByteArray := req.2
+    let answered : Outcome (Bool × ByteArray × (Bool × Bool × Bool)) :=
+      await (LeanIn.Runtime.VM.runAsync (LeanIn.Runtime.VM.withScope (cfg.onScope head) (VM.requestScope (do
+      let reader ← Stream.vmBodyReader head initial c ops cfg.stallTimeout cfg.h1.maxBody
+      let writer ← Stream.vmResponseWriter ops head.version (head.method != .head)
+      let chunked := H1.chunked? head
+      let declared := if chunked then 0 else (H1.contentLength? head.buf head.headers).getD 0
+      if !chunked && declared > cfg.h1.maxBody then
+        -- The head is the only place the driver learns the size before the handler writes; rejecting here
+        -- means the 413 is not sent after a handler has already begun its response.
+        Stream.respond writer { status := 413, reason := "Payload Too Large" } "".toUTF8
+        let st ← writer.status
+        return (false, ByteArray.empty, st)
+      try
+        handler head reader writer
+      catch e =>
+        let st ← writer.status
+        if !st.1 then
+          if isBodyTooLarge e then
+            Stream.respond writer { status := 413, reason := "Payload Too Large" } "".toUTF8
+          else
+            Stream.respond writer { status := 500, reason := "Internal Server Error" } "".toUTF8
+        throw e
+      let drained ← reader.drained
+      let left ← reader.leftover
+      let st ← writer.status
+      if !st.1 then
+        -- The handler answered nothing: the driver's own 500 is sent **inside this request's scope**, so a
+        -- transport failure sending it takes the abort channel and still reaches the driver's `aborted` branch,
+        -- which closes the connection and reports the transport error. Sending it outside the scope would let an
+        -- abort escape `VM.attempt`, leaving the connection unclosed.
+        Stream.respond writer { status := 500, reason := "Internal Server Error" } "".toUTF8
+      let st' ← writer.status
+      return (drained, left, st')))))
+    match answered with
+    | .ok res =>
+      let drained : Bool := res.1
+      let left : ByteArray := res.2.1
+      let st : Bool × Bool × Bool := res.2.2
+      let finished : Bool := st.2.1
+      if drained && finished && machine.keepAlive then
+        let m := H1.Machine.feed { machine with buf := .empty, pos := 0 } left
+        recurse
+      else
+        let closed := await (LeanIn.Async.Op.close ops)
+        if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
+    | .error e =>
+      let closed := await (LeanIn.Async.Op.close ops)
+      throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
+    | .aborted reason =>
+      -- The request's own cancellation: the transport cannot carry this request's completion, so no further
+      -- response — no 500, no keep-alive — is attempted, and the connection's outcome is the transport failure.
+      -- Bytes already sent stand and are not retracted; the peer may still be able to read them.
+      let closed := await (LeanIn.Async.Op.close ops)
+      throw (if closed then reason else .userError s!"{reason}; and the shim refused the cleanup close")
+  | .needRead =>
+    if out.size > 0 then
+      let sw := await (LeanIn.Async.Op.sendAll ops out)
+      match sw with
+      | .error e =>
+        let closed := await (LeanIn.Async.Op.close ops)
+        throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
+      | .ok _ => pure ()
+    let rt := await (LeanIn.Async.Op.read ops cfg.stallTimeout 65536)
+    match rt with
+    | none =>
+      let closed := await (LeanIn.Async.Op.close ops)
+      if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
+    | some (.error e) =>
+      let closed := await (LeanIn.Async.Op.close ops)
+      throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
+    | some (.ok none) =>
+      let m := H1.Machine.noMoreInput machine
+      recurse
+    | some (.ok (some bs)) =>
+      let m := H1.Machine.feed machine bs
+      recurse
+  | .done =>
+    if out.size > 0 then
+      let sw := await (LeanIn.Async.Op.sendAll ops out)
+      match sw with
+      | .error e =>
+        let closed := await (LeanIn.Async.Op.close ops)
+        throw (if closed then e else .userError s!"{e}; and the shim refused the cleanup close")
+      | .ok _ => pure ()
+    let closed := await (LeanIn.Async.Op.close ops)
+    if closed then return () else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
+
+async def driveStreamVm (c : LeanIn.Runtime.Conn) (cfg : Config) (handler : VmStreamHandler)
+    (m : LeanIn.Http.H1.Machine) : Unit := do
+  await (driveStreamWithOpsVm.run c (LeanIn.Async.Op.leanIn c cfg.clock) cfg handler m)
+  return ()
+
+/-- Serve a streaming handler in the pre-merge `VM` effect on one connection. The handler's reads and writes go
+through the connection's interface, and a request that suspends runs under its own cancellation scope, so
+`Config.onScope` can cancel it. -/
+def serveConnStreamVm (cfg : Config) (c : Conn) (handler : VmStreamHandler) :
+    Task.EAsync IO.Error Unit :=
+  driveStreamVm c cfg handler ({ limits := cfg.limits, buffered := false } : H1.Machine)
 
 /-- The shared streaming loop. The head is dispatched as soon as it parses; the reader and writer stay in
 `SharedHttp`, and a transport abort short-circuits to the outer boundary, which closes the connection. -/

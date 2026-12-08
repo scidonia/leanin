@@ -182,14 +182,14 @@ public def main (args : List String) : IO UInt32 := do
     (a.dropPrefix? "count=").bind (fun n => n.toNat?))
   let defaultHandler := handlerFor none
   let body : Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit :=
-    fun c =>
-      if perLoop then do
-        -- The accepted loop is read from this connection, not from the handler thread or a process-global
-        -- pump reading; a handoff or reuseport group can have a connection accepted by any member loop.
-        let acceptedLoop? ← monadLift (Runtime.Conn.acceptedLoopId? c)
-        LeanIn.Http.Server.serveConn cfg c (handlerFor acceptedLoop?)
-      else
-        LeanIn.Http.Server.serveConn cfg c defaultHandler
+    fun c => LeanIn.Http.Server.serveConn cfg c defaultHandler
+  -- The group route hands each connection to a body over the pinned `PinnedConn`; the loop that accepted it is
+  -- read from that connection, not from the handler thread or a process-global reading, so a handoff or
+  -- reuseport group can have a connection accepted by any member loop. The buffered handler runs on the pinned
+  -- route's buffered loop, which keeps the machine's own response framing and the accepting loop's carrier.
+  let pinnedBody : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let acceptedLoop? ← Runtime.PinnedConn.acceptedLoopId? pc
+    LeanIn.Http.Server.serveConnPinned cfg pc (handlerFor acceptedLoop?)
   let routeText : Runtime.ListenerRoute → String
     | .exclusive => "exclusive"
     | .reuseport => "reuseport"
@@ -208,7 +208,7 @@ public def main (args : List String) : IO UInt32 := do
   -- completions on the accepting loop's owner (the route is installed before the body starts).
   let (carriers, outcome) ←
     if perLoop then
-      Runtime.serveGroupCarriers e hooks workers (Runtime.loopback port) count? forceHandoff announce body
+      Runtime.serveGroupCarriers e hooks workers (Runtime.loopback port) count? forceHandoff announce pinnedBody
     else
       let prog : LeanIn.Task.EAsync IO.Error Unit := do
         let l ← monadLift (Runtime.Listener.bind (Runtime.loopback port))

@@ -20,7 +20,8 @@ open LeanIn.Http
 namespace LeanIn.Exe.StreamEcho
 
 /-- Echo the request body chunk by chunk, then terminate the chunked response. -/
-partial def echoBody (body : Server.BodyReader) (w : Server.ResponseWriter) : Runtime.VM Unit := do
+partial def echoBody (body : Server.BodyReader Runtime.VM)
+    (w : Server.ResponseWriter Runtime.VM) : Runtime.VM Unit := do
   match ← body.recv 65536 with
   | some chunk =>
     w.write chunk
@@ -29,7 +30,7 @@ partial def echoBody (body : Server.BodyReader) (w : Server.ResponseWriter) : Ru
 
 /-- `POST` streams; everything else answers one chunk. `/slow` parks in a sleep that the configured
 scope cancellation aborts after 50 ms, so the connection ends with no response. -/
-def handler (clock : Runtime.Clock) : Server.StreamHandler := fun head body w => do
+def handler (clock : Runtime.Clock) : Server.VmStreamHandler := fun head body w => do
   if H1.expectsContinue head then
     w.sendContinue
     w.start { status := 200, reason := "OK" }
@@ -80,7 +81,7 @@ public def main (args : List String) : IO UInt32 := do
           pure () }
   IO.println s!"leanin stream server listening on {addr}"
   let prog : LeanIn.Task.EAsync IO.Error Unit :=
-    Runtime.serveForever hooks l (fun c => Server.serveConnStream cfg c (handler clock))
+    Runtime.serveForever hooks l (fun c => Server.serveConnStreamVm cfg c (handler clock))
   let outcome : Except IO.Error Unit ← Runtime.run e prog
   Runtime.Io.stop
   match outcome with

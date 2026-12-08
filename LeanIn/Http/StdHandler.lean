@@ -18,6 +18,11 @@ This is a **conversion at dispatch**, not a second driver: `StdHandler.toStream`
 `serveConnStd` serves it through `serveConnStream` on the route's `PinnedConn`. The H1 machine and the native
 path are unchanged; the stock header map and the parsed target are built only for a handler that asks for them
 by being a `StdHandler`.
+
+`VmStdHandler` is the same handler in the pre-merge `VM` effect: its request body is a `BodyReader VM`, its
+response body a `VmResponseBody`, and both hooks run in `VM`, so a handler may suspend and may print through
+`monadLift`. `StdHandler.toStreamVm` converts it to a `VmStreamHandler` and `serveConnStdVm` serves it through
+`serveConnStreamVm`; the stock conversions and the framing are shared with the pinned layer.
 -/
 
 namespace LeanIn.Http
@@ -48,6 +53,22 @@ abbrev StdHandler :=
 
 /-- The native request body's `readAll`, as the shared body capability. -/
 instance : BodyInput Server.HttpM (Server.BodyReader Server.HttpM) where
+  readAll := Server.BodyReader.readAll
+
+/-- A response body in the pre-merge `VM` effect: the whole body, or a writer that is handed a chunk sink and
+runs once the head is sent. -/
+inductive VmResponseBody where
+  | bytes (data : ByteArray)
+  | stream (length? : Option Nat) (write : (ByteArray → VM Unit) → VM Unit)
+
+instance : Inhabited VmResponseBody := ⟨.bytes .empty⟩
+
+/-- The `Std.Http`-shaped handler in the pre-merge `VM` effect: a `VM` request body, a `VM` response body, and
+`VM` for both hooks. Served by `Server.serveConnStdVm` through the `VM` streaming driver. -/
+abbrev VmStdHandler := HandlerM VM VM (Server.BodyReader VM) VmResponseBody
+
+/-- The `VM` request body's `readAll`, as the shared body capability. -/
+instance : BodyInput VM (Server.BodyReader VM) where
   readAll := Server.BodyReader.readAll
 
 namespace StdHandler
@@ -304,6 +325,104 @@ def toStream (h : StdHandler) (date : Bool := true) : Server.StreamHandler := fu
           | .ok _ => Pinned.ret (.error ab)
           | .error _ => Pinned.ret (.error ab)
 
+/-! ### The `VM` layer
+
+The pre-merge `StdHandler` and its driver: the handler runs as a `VM` machine, so its hooks and its body
+producer may suspend and may use `IO` through `monadLift`. `Server.serveConnStdVm` serves it through the `VM`
+streaming driver, which gives each request its own cancellation scope. -/
+
+/-- Add a `Date` when `date` is set and the head has none. -/
+def vmWithDate (date : Bool) (rh : H1.ResponseHead) : VM H1.ResponseHead := do
+  if date && !hasHeader rh "date" then
+    let d ← (monadLift currentDate : VM String)
+    return { rh with headers := rh.headers.push ("Date", d) }
+  return rh
+
+/-- Write a stock response through a `VM` writer, adding a `Date` when `date` is set and the handler gave none.
+A `HEAD` response or a status that forbids a body skips the producer and lets the writer suppress the bytes; a
+known stream length is still declared. -/
+def vmWriteResponse (w : Server.ResponseWriter VM) (r : Std.Http.Response VmResponseBody)
+    (date : Bool := true) (headOnly : Bool := false) : VM Unit := do
+  let rh ← vmWithDate date (responseHead r.line)
+  let forbidden := LeanIn.Http.Server.bodyForbidden r.line.status.toCode.toNat
+  let withoutLength (rh : H1.ResponseHead) : H1.ResponseHead :=
+    { rh with headers := rh.headers.filter (fun (n, _) => n.toLower != "content-length") }
+  match r.body with
+  | .bytes data =>
+    if forbidden then
+      w.start (withoutLength rh)
+      w.finish
+    else
+      Server.Stream.respond w rh data
+  | .stream length? write =>
+    let rh := match length? with
+      | some n => if hasHeader rh "content-length" then rh
+                  else { rh with headers := rh.headers.push ("Content-Length", toString n) }
+      | none => rh
+    let rh := if forbidden then withoutLength rh else rh
+    w.start rh
+    if headOnly || forbidden then
+      w.finish
+    else
+      match length? with
+      | none =>
+        write w.write
+        w.finish
+      | some n =>
+        let sent ← (monadLift (IO.mkRef 0) : VM (IO.Ref Nat))
+        let checked (bs : ByteArray) : VM Unit := do
+          let already ← (monadLift (sent.get : IO Nat) : VM Nat)
+          if already + bs.size > n then
+            throw (.userError s!"Http.StdHandler: streamed body exceeds Content-Length {n}")
+          w.write bs
+          monadLift (sent.set (already + bs.size) : IO Unit)
+        write checked
+        let total ← (monadLift (sent.get : IO Nat) : VM Nat)
+        unless total == n do
+          throw (.userError s!"Http.StdHandler: streamed body ended after {total} of {n} bytes")
+        w.finish
+
+/-- A response the layer answers itself, without the handler. The connection is closed (`Connection: close`, and
+the unread body keeps the driver from reusing it) unless the body has already been read in full. -/
+def vmRefuse (reader : Server.BodyReader VM) (w : Server.ResponseWriter VM) (status : Nat) (reason : String)
+    (date : Bool) : VM Unit := do
+  let drained ← reader.drained
+  let rh : H1.ResponseHead := { status, reason }
+  let rh := if drained then rh else { rh with headers := rh.headers.push ("Connection", "close") }
+  let rh ← vmWithDate date rh
+  Server.Stream.respond w rh .empty
+
+/-- Tell `onFailure` of a failure, discarding any error it raises itself. -/
+def vmNotify (h : VmStdHandler) (e : IO.Error) : VM Unit := do
+  let _ ← VM.attempt (h.onFailure e)
+
+/-- The `VM` streaming handler that serves `h`. It needs the driver's `continuePolicy` to be `application`,
+which `serveConnStdVm` sets, so that the `100 Continue` is this layer's to send or withhold. -/
+def toStreamVm (h : VmStdHandler) (date : Bool := true) : Server.VmStreamHandler := fun head reader w =>
+  VM.tryAbort
+    (try
+      match headToStock head with
+      | .error e =>
+        vmNotify h e
+        vmRefuse reader w 400 "Bad Request" date
+      | .ok line =>
+        let proceed ← if head.version == .v11 && H1.expectsContinue head then do
+            match ← VM.attempt (h.onContinue line) with
+            | .ok true => w.sendContinue; pure true
+            | _ => pure false
+          else pure true
+        if proceed then
+          let response ← h.onRequest { line, body := reader, extensions := extensionsOf reader }
+          vmWriteResponse w response date (line.method == .head)
+        else
+          vmRefuse reader w 417 "Expectation Failed" date
+    catch e => do
+      vmNotify h e
+      throw e)
+    (fun r => do
+      vmNotify h r
+      VM.abort r)
+
 end StdHandler
 
 /-- Serve a `StdHandler` on one connection, through the streaming driver. The continue decision is the
@@ -312,6 +431,15 @@ def Server.serveConnStd (cfg : Server.Config) (c : PinnedConn) (h : StdHandler) 
   unless cfg.continuePolicy == .application do
     throw (.userError "Server.serveConnStd: Config.continuePolicy must be .application")
   Server.serveConnStream cfg c (h.toStream cfg.generateDate)
+
+/-- Serve a `StdHandler` in the pre-merge `VM` effect on one connection, through the `VM` streaming driver.
+The continue decision is the handler's `onContinue`, so `cfg.continuePolicy` is overridden with
+`application`. -/
+def Server.serveConnStdVm (cfg : Server.Config) (c : Conn) (h : VmStdHandler) :
+    Task.EAsync IO.Error Unit := do
+  unless cfg.continuePolicy == .application do
+    throw (.userError "Server.serveConnStdVm: Config.continuePolicy must be .application")
+  Server.serveConnStreamVm cfg c (StdHandler.toStreamVm h cfg.generateDate)
 
 end LeanIn.Http
 end

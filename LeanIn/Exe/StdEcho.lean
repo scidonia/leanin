@@ -36,8 +36,8 @@ def record (s : String) : IO Unit := do
 def multiName : Std.Http.Header.Name :=
   (Std.Http.Header.Name.ofString? "x-multi").getD Std.Http.Header.Name.host
 
-def onRequest (req : Std.Http.Request Server.BodyReader) :
-    Runtime.VM (Std.Http.Response ResponseBody) := do
+def onRequest (req : Std.Http.Request (Server.BodyReader Runtime.VM)) :
+    Runtime.VM (Std.Http.Response VmResponseBody) := do
   let target := toString req.line.uri
   monadLift (record s!"ran|method={req.line.method}|target={target}")
   if target == "/throw" then
@@ -72,7 +72,7 @@ def onRequest (req : Std.Http.Request Server.BodyReader) :
     let body ← req.body.readAll
     return { line := { status := .ok }, body := .bytes body }
 
-def handler : StdHandler where
+def handler : VmStdHandler where
   onRequest := onRequest
   onFailure := fun e => monadLift (record s!"failure|err={e}")
   onContinue := fun head => do
@@ -114,7 +114,7 @@ public def main (args : List String) : IO UInt32 := do
   let cfg : Server.Config := { clock := Runtime.Clock.live hooks, continuePolicy := .application }
   record s!"listening|addr={addr}"
   let prog : LeanIn.Task.EAsync IO.Error Unit :=
-    Runtime.serveForever hooks l (fun c => Server.serveConnStd cfg c handler)
+    Runtime.serveForever hooks l (fun c => Server.serveConnStdVm cfg c handler)
   let outcome : Except IO.Error Unit ← Runtime.run e prog
   Runtime.Io.stop
   match outcome with
