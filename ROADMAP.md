@@ -30,12 +30,13 @@ proceeds, and no pull request is opened unless the user asks for one.
   the hot path takes no client-level cross-thread lock. Foreign cancellation, close and timeout cross explicitly
   through `Shared`, and the connection records its owning loop, so an operation resolves the loop directly instead
   of scanning the carrier registry. The shared typed client stays exactly as it is.
-- **C1 — cancellation runs the cancelled task's finalizers.** Cancellation is delivered into the body instead of
-  settling the handle behind its back, so the body unwinds and its cleanup runs exactly once. The task still
-  settles once, with the typed cancellation error; a task cancelled after completion keeps its value.
-  PA7 pins the finalizer count this inverts, so C1 is the designated sole writer of
-  `tests/pinned-api-contract.md` and `.sh` for that correction; its owned paths gain both files when the wave
-  lands, because leaving PA7 asserting abort-style would turn the collector red the moment C1 merges.
+- **C1 — cancellation runs the cancelled task's finalizers.** The computation's own body steps stop as documented;
+  its registered finalizers run exactly once as a cleanup task on the owner's route, carrying its own token, and
+  the handle settles with the typed cancellation error after that cleanup completes. A task cancelled after
+  completion keeps its value, and a cleanup failure is reported without replacing the cancellation. `race`'s
+  immediate-settlement sentence, `docs/interface.md` and D29 move to the same semantics, and C1 is the designated
+  sole writer of `tests/pinned-api-contract.md` and `.sh` — leaving PA7 asserting abort-style would turn the
+  collector red the moment C1 merges.
 - **C2 — cross-carrier cancellation.** A public `Pinned.cancelShared` cancels a task that left its carrier. The
   request travels to the owner's route, settles once, and a request that loses to an already-settled task changes
   nothing. PA1 and PA10, deferred from P3, are its evidence.
