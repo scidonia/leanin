@@ -215,8 +215,12 @@ completion's bytes are still that connection's, before the next read on it can s
 /-! **Per-context exports.** Each binding below drives the loop context named by `ctx`; a handle of `0` names the
 default context and is therefore what each legacy binding above calls. A context made by `npUvCtxNew` carries its
 own loop, handles, submission and event queues, connection slots and resolver and signal state
-(`c/netuv.c:26-34`). A nonzero context becomes bound to its first loop-affine caller (or `npUvCtxBindOwner`);
-once bound, only that owner may drive or release it, and a wrong-owner loop-affine call or free is refused.
+(`c/netuv.c:26-34`). A nonzero context is bound to one owner thread by `npUvCtxBindOwner` alone: no loop-affine
+call claims it, and once bound only that owner may drive or release it, so a wrong-owner loop-affine call or free
+is refused. The native owner record is immutable, is published once, and carries a context reference, so once a
+call has resolved the identity and taken its use reference, the owner check and affine admission acquire-load it
+without `g_ctx_lock` while its storage stays alive under the reader. Identity and use admission still take that
+lock, as do bind, free and retirement, so the registry and lifecycle are serialized rather than lock-free.
 Handle `0` keeps the default context's multi-thread `DriverLease` path. -/
 
 /-- Create a loop context of its own. Never returns the default context's `0` handle. -/
@@ -227,9 +231,13 @@ Returns 1 on a complete teardown and 0 when the loop still owns a close or the c
 owner, so the owner can retry. -/
 @[extern "np_uv_ctx_free"] opaque npUvCtxFree (ctx : UInt64) : IO UInt32
 
-/-- Bind `ctx`'s immutable loop ownership to the calling thread. Called only by `CarrierLoop.bindOwner` while
-it holds the loop's Lean owner lock. Returns 1 when this thread now owns the context and 0 when the context is
-stale or sealed, or already owned by another thread; a failed bind publishes no Lean ownership. -/
+/-- Bind `ctx`'s immutable loop ownership to the calling thread, publishing the native owner record exactly
+once. Called only by `CarrierLoop.bindOwner` while it holds the loop's Lean owner lock. Returns 1 when this
+thread now owns the context and 0 when the context is stale or sealed, already owned by another thread, or the
+record could not be allocated; a failed bind publishes no Lean ownership. The published record is immutable and
+carries a native context reference, so a reader that finds it cannot observe a half-published owner or free the
+context under itself. After identity resolution and use admission, the owner check acquire-loads the record
+without a lock; binding, freeing and retirement stay serialized under `g_ctx_lock`. -/
 @[extern "np_uv_ctx_bind_owner"] private opaque npUvCtxBindOwner (ctx : UInt64) : IO UInt32
 
 /-- Bind `127.0.0.1:port` on `ctx` and listen; the port actually bound, or 0. This is the ordinary
@@ -1197,8 +1205,9 @@ def CarrierLoop.newUnbound : IO CarrierLoop := do
   return (← CarrierLoop.create handle none)
 
 /-- Record the calling carrier as `l`'s owner. A loop has one owner; a second carrier claiming it is an error
-rather than a quiet takeover. The Lean owner is published only after the native bind succeeds, and a failed
-bind (a freed or sealed context, or one already bound to another thread) leaves it unpublished. -/
+rather than a quiet takeover. The native owner record is published by the bind, and the Lean owner only after
+that succeeds; a failed bind (a freed or sealed context, one already bound to another thread, or a record that
+could not be allocated) leaves both unpublished. -/
 def CarrierLoop.bindOwner (l : CarrierLoop) : IO Unit := do
   let tid := (← IO.getTID).toNat
   l.owner.atomically do
