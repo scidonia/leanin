@@ -21,16 +21,11 @@ $ nproc
 8
 ```
 
-Two ways to get that toolchain, and both resolve the same release. The nixpkgs build sets
-`USE_GITHASH=false`, so its version string carries neither the commit nor the target triple; the part
-that matters is the version, `4.35.0`, which both report.
+Two ways to get that toolchain, both resolving the same release.
 
-- **Nix** (the default here): `flake.nix` derives `lean4` from nixpkgs' own `lean4` derivation with
-  the source and version moved to the `v4.35.0` tag, and tracks `nixos-unstable` with no revision
-  written into the flake. Commands run as `nix develop -c lake …`. The derivation is built from
-  source against the store's `gmp`, `libuv` and `openssl` **[S]** (nixpkgs
-  `pkgs/by-name/le/lean4/package.nix`), so the toolchain comes from the shell's closure rather than
-  from a self-contained tarball.
+- **Nix** (the default here): the flake's `lean4` is the official binary release for the version
+  `lean-toolchain` names (`v4.35.0`), fetched from `releases.lean-lang.org` and patched into the
+  store; a store that lacks it downloads the tarball. Commands run as `nix develop -c lake …`.
 - **elan**: `lean-toolchain` names `leanprover/lean4:v4.35.0`; toolchains v4.25.2 … v4.35.0 are
   installed locally **[S]**.
 
@@ -39,9 +34,8 @@ through elan; the two runs agree to the millisecond on the headline numbers.
 
 Rationale for the pin: `Std.WP` exists **only** in the 4.35 line and not in v4.34.1 or v4.31.0 **[S]**
 (`ls <toolchain>/src/lean/Std/` on each; `Std/WP/` present only in 4.35). `Std.Async` is present from
-v4.31.0 onward **[S]**. The 4.35 line is still pre-release — `v4.35.0-rc4` is the newest upstream tag
-**[S]** — so the pin names an RC deliberately, and bumping it means re-checking that `Std.WP` and
-`Std.Async` still have the shape this plan assumes.
+v4.31.0 onward **[S]**. The 4.35 line is released; the pin names `v4.35.0`, and bumping it means
+re-checking that `Std.WP` and `Std.Async` still have the shape this plan assumes.
 
 ______________________________________________________________________
 
