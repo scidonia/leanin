@@ -4,8 +4,9 @@ The public executable is `tcpClient`. These checks use local Python fixtures; no
 involved. The executable is built separately with `nix develop -c lake build tcpClient`.
 
 Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8`
-for T2–T6. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed
-connect result names the path that completed.
+for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. The fixture never reads a
+live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that
+completed.
 
 ## TC1 — T1: a client exchange crosses the native connect path
 
@@ -178,11 +179,41 @@ with `EPOLLRDHUP` rather than for a fixed interval. The shell bounds the whole r
 executable, not libuv's internal callback accounting beyond `close` returning after the native
 acknowledgement.
 
+## TC9 — a client outlives one operation when its loop does
+
+**Actor:** a temporary native driver compiled and linked against the built tree, driven against a local echo
+fixture of the same shape as `TC1`'s — one connection per two-step use, echoing what it receives. The entry
+points are runtime APIs rather than an existing `tcpClient` mode, and `lean --run` cannot invoke the socket
+shim's native externs, so the driver is compiled to C and linked like
+`tests/happy-eyeballs-contract.sh` does.
+
+**When:** under one `Runtime.withCarrierLoop`, the driver connects and sends `hello` in a first
+`Runtime.runOn` call, then receives the echo in a second, separate `Runtime.runOn` call. It then performs the
+same two steps through the scoped entry: the first `Runtime.run` connects and sends, and a second `Runtime.run`
+receives.
+
+**Then:** the driver prints exactly
+
+```
+tcpClient|loop-lifetime|keptFirst=ok|keptSecond=hello|scopedFirst=ok|scopedSecond=closed
+```
+
+and exits 0. `keptSecond=hello` binds the second call's payload to the bytes the fixture echoed from the first
+call's send, so the client kept the loop it was connected on. The scoped pair is the negative control: both
+first steps succeed, and the second scoped receive is refused with the typed `.closed` — the runtime's dead-loop
+refusal mapped to the transport channel — so the loop's lifetime, not the first operation, decides the second
+outcome. A runtime whose `runOn` accepts a loop without submitting on it would fail `keptSecond`, which is why
+the payload, not a bare exit status, is asserted.
+
+**Limits:** the shell observes the driver's stdout and exit status; it does not read the loop registry or the
+loop context directly. The fixture answers on the connection each first call opened, so a second call's bytes can
+only arrive through that connection's recorded context.
+
 ## Running
 
 ```
 nix develop -c lake build tcpClient
-nix develop -c bash tests/tcp-client-contract.sh TC1 TC2 TC3 TC4 TC5 TC6 TC7 TC8
+nix develop -c bash tests/tcp-client-contract.sh TC1 TC2 TC3 TC4 TC5 TC6 TC7 TC8 TC9
 ```
 
 The checks run on Linux loopback. They observe the public executable's stdout and exit status; they do not

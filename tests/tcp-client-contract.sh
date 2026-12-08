@@ -9,12 +9,15 @@
 #   nix develop -c bash tests/tcp-client-contract.sh TC6   # T4, refused + deadline
 #   nix develop -c bash tests/tcp-client-contract.sh TC7   # T5, stop path
 #   nix develop -c bash tests/tcp-client-contract.sh TC8   # T6, close wakes
+#   nix develop -c bash tests/tcp-client-contract.sh TC9   # loop lifetime across runOn
 #
 # The fixture is local only. A watchdog bounds a hang; it does not establish timing or causality.
 set -u -o pipefail
 
 readonly WATCHDOG="${LEANIN_WATCHDOG:-60}"
+readonly BUILD_WATCHDOG="${LEANIN_BUILD_WATCHDOG:-300}"
 readonly EXE=".lake/build/bin/tcpClient"
+readonly RSP=".lake/build/bin/tcpClient.rsp"
 failures=0
 
 setup_error() {
@@ -24,6 +27,7 @@ setup_error() {
 }
 note() { printf '%s\n' "$*"; }
 bounded() { timeout "$WATCHDOG" "$@"; }
+bounded_build() { timeout "$BUILD_WATCHDOG" "$@"; }
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build tcpClient"
 
@@ -387,6 +391,147 @@ s.close()
   note "TC8|close-serial|ok|$output"
 }
 
+# The TC9 driver: a temporary native client whose two-step uses separate the loop's lifetime from the operation
+# that created the connection. Compiled to C and linked against the built tree, because the entry points are
+# runtime APIs and `lean --run` cannot invoke the shim's native externs.
+driver_source() {
+  cat >"$1" <<'LEAN'
+import LeanIn
+import LeanIn.Net.Tcp
+
+open LeanIn
+
+private def errorName : LeanIn.Net.Error → String
+  | .connect _ => "connect"
+  | .dns _     => "dns"
+  | .deadline  => "deadline"
+  | .cancelled => "cancelled"
+  | .busy      => "busy"
+  | .closed    => "closed"
+  | .io _      => "io"
+
+private def liftIO {α : Type} (act : IO α) : LeanIn.Task.EAsync LeanIn.Net.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
+
+private def toNet {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
+    LeanIn.Task.EAsync LeanIn.Net.Error α :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v    => .ok v
+    | .error e => .error (.io (toString e))) ctx') ctx⟩
+
+/-- The first operation of each two-step use: connect on the loop the calling carrier owns, then write the
+message. The returned client records that loop's context. -/
+private def firstOp (port : UInt16) (message : String) :
+    LeanIn.Task.EAsync LeanIn.Net.Error LeanIn.Net.Tcp.Client := do
+  let c ← LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port)
+  toNet (LeanIn.Net.Tcp.send c message.toUTF8)
+  return c
+
+private def neverStop : IO (LeanIn.Task.Task Unit) := do
+  let cell ← LeanIn.Task.Join.new
+  let token ← LeanIn.Task.Cancel.new
+  return ⟨cell, token⟩
+
+/-- The second operation of each two-step use: one cancelable read through the client's typed path, reporting the
+payload, `eof`, `stopped`, or the typed refusal. -/
+private def secondOp (c : LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync LeanIn.Net.Error String := do
+  let hooks ← liftIO LeanIn.Runtime.Hooks.new
+  let clock := LeanIn.Runtime.Clock.live hooks
+  let stop ← liftIO neverStop
+  match ← LeanIn.Net.Tcp.recv? c hooks clock stop none with
+  | some (some bytes) => return String.fromUTF8! bytes
+  | some none         => return "eof"
+  | none              => return "stopped"
+
+private def outcome : Except LeanIn.Net.Error String → String
+  | .ok s    => s
+  | .error e => errorName e
+
+/-- The kept-lifetime pair: one loop for both calls, created and released by `withCarrierLoop`. -/
+private def twoStepKept (e : LeanIn.Runtime.Executor 256) (port : UInt16) (message : String) :
+    IO String :=
+  LeanIn.Runtime.withCarrierLoop fun lp => do
+    match ← LeanIn.Runtime.runOn lp e (firstOp port message) with
+    | .error err => return s!"keptFirst={errorName err}|keptSecond=none"
+    | .ok c =>
+        let second ← LeanIn.Runtime.runOn lp e (secondOp c)
+        return s!"keptFirst=ok|keptSecond={outcome second}"
+
+/-- The negative control: the same pair through the scoped entry, whose loop is freed when each call returns. -/
+private def twoStepScoped (e : LeanIn.Runtime.Executor 256) (port : UInt16) (message : String) :
+    IO String := do
+  match ← LeanIn.Runtime.run e (firstOp port message) with
+  | .error err => return s!"scopedFirst={errorName err}|scopedSecond=none"
+  | .ok c =>
+      let second ← LeanIn.Runtime.run e (secondOp c)
+      return s!"scopedFirst=ok|scopedSecond={outcome second}"
+
+public def main (args : List String) : IO UInt32 := do
+  let port : UInt16 := match args with
+    | p :: _ => (p.toNat?.getD 0).toUInt16
+    | _      => 0
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let kept ← twoStepKept e port "hello"
+  let scopedPair ← twoStepScoped e port "hello"
+  LeanIn.Runtime.Io.stop
+  IO.println s!"tcpClient|loop-lifetime|{kept}|{scopedPair}"
+  return 0
+LEAN
+}
+
+tc9() {
+  local port output rc link="$tmp/tc9-link.rsp" driver="$tmp/loopLifetime"
+  bounded_build lake build tcpClient >"$tmp/tc9-build.log" 2>&1 ||
+    setup_error "lake build tcpClient failed for the loop-lifetime driver" "$(tail -n 20 "$tmp/tc9-build.log")"
+  [ -f "$RSP" ] || setup_error "missing link response file: $RSP" "run: nix develop -c lake build tcpClient"
+  grep -v 'LeanIn/Exe/TcpClient\.c\.o\.export' "$RSP" >"$link" ||
+    setup_error "could not read the link response file: $RSP"
+
+  driver_source "$tmp/LoopLifetime.lean"
+  bounded_build lake env lean --stdin -c "$tmp/LoopLifetime.c" <"$tmp/LoopLifetime.lean" \
+    >"$tmp/tc9-lean.log" 2>&1 ||
+    setup_error "the loop-lifetime driver did not compile" "$(tail -n 20 "$tmp/tc9-lean.log")"
+  [ -s "$tmp/LoopLifetime.c" ] || setup_error "the loop-lifetime driver produced no C output"
+
+  bounded_build lake env leanc -o "$driver" "$tmp/LoopLifetime.c" "@$link" >"$tmp/tc9-link.log" 2>&1 ||
+    setup_error "the loop-lifetime driver did not link" "$(tail -n 20 "$tmp/tc9-link.log")"
+  [ -x "$driver" ] || setup_error "the loop-lifetime driver was not produced"
+
+  python3 -u -c '
+import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(2)
+print(s.getsockname()[1], flush=True)
+# One connection per two-step use: the kept pair first, then the scoped pair. The scoped pair first call
+# frees its loop after the send, so the echo may meet a closed peer; that is the state under test.
+for _ in range(2):
+    c, _ = s.accept()
+    data = c.recv(4096)
+    try:
+        c.sendall(data)
+    except OSError:
+        pass
+    c.close()
+s.close()
+' >"$tmp/tc9.port" 2>"$tmp/tc9.err" &
+  server_pid=$!
+  port="$(echo_port "$tmp/tc9.port")" || setup_error "the loop-lifetime fixture did not report its port"
+  output="$(bounded "$driver" "$port" 2>&1)"
+  rc=$?
+  kill "$server_pid" 2>/dev/null || true
+  wait "$server_pid" 2>/dev/null || true
+  server_pid=""
+  [ "$rc" -eq 0 ] || { note "TC9 exit=$rc output=$output"; return 1; }
+  [ "$output" = "tcpClient|loop-lifetime|keptFirst=ok|keptSecond=hello|scopedFirst=ok|scopedSecond=closed" ] || {
+    note "TC9 unexpected output: [$output]"
+    return 1
+  }
+  note "TC9|ok|$output"
+}
+
 for id in "$@"; do
   case "$id" in
     TC1) tc1 || failures=$((failures + 1)) ;;
@@ -397,11 +542,12 @@ for id in "$@"; do
     TC6) tc6 || failures=$((failures + 1)) ;;
     TC7) tc7 || failures=$((failures + 1)) ;;
     TC8) tc8 || failures=$((failures + 1)) ;;
-    *) setup_error "unknown scenario: $id" "expected TC1-TC8" ;;
+    TC9) tc9 || failures=$((failures + 1)) ;;
+    *) setup_error "unknown scenario: $id" "expected TC1-TC9" ;;
   esac
 done
 
 if [ "$#" -eq 0 ]; then
-  setup_error "no scenario named" "expected TC1-TC8"
+  setup_error "no scenario named" "expected TC1-TC9"
 fi
 exit "$failures"

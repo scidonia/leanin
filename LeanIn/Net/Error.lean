@@ -37,7 +37,9 @@ inductive Error where
   | cancelled
   /-- A second reader or writer was refused, or the connection was already claimed. -/
   | busy
-  /-- The connection, or the read slot behind `recv?`, is closed. -/
+  /-- The connection, the read slot behind `recv?`, or the carrier loop that owns the connection is closed. A
+  connection whose loop has been released reports here: every operation on that handle is refused, which is what
+  a closed handle means, and the existing constructor keeps consumers' exhaustive matches unchanged. -/
   | closed
   /-- The carrier's I/O layer failed; the message is that layer's description. -/
   | io (message : String)

@@ -221,6 +221,12 @@ private def ioErrorOf (e : LeanIn.Net.Error) : IO.Error :=
   | .busy      => busy "a receive"
   | .connect m | .dns m | .io m => .userError m
 
+/-- The transport channel's reading of a carrier failure: the runtime's "owning loop is gone" refusal is
+`.closed`, because the connection's loop no longer exists and every operation on that handle will be refused; a
+handle whose loop is gone is a closed handle. Every other carrier failure keeps its `.io` description. -/
+private def ofCarrierIO (e : IO.Error) : LeanIn.Net.Error :=
+  if LeanIn.Runtime.Io.isLoopGone e then .closed else .ofIO e
+
 /-- An `IO.Error` channel's result as a value on the transport channel, so `recv?` can clear its buffered bit
 before it releases admission and then report the failure. -/
 private def captureError {α : Type} (a : Task.EAsync LeanIn.Net.Error α) :
@@ -549,7 +555,7 @@ private partial def readerLoop (c : Client) : Task.EAsync LeanIn.Net.Error Unit 
   let outcome : Except LeanIn.Net.Error (Option ByteArray) :=
     match r with
     | .ok v    => .ok v
-    | .error e => .error (.ofIO e)
+    | .error e => .error (ofCarrierIO e)
   let (live, setups) ← liftIO (c.state.atomically do
     let s ← get
     set { s with inflight := false, buffered := true, setupWaiters := [] }
@@ -576,6 +582,7 @@ private def consume (c : Client) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
   let took := match r with
     | .ok (some _) => true
     | .error (.io _) => true   -- the reader's published read failure; the slot's invariant error is the same
+    | .error .closed => true   -- a closed slot, or the reader's published dead-loop refusal, is terminal too
     | _ => false
   if took then
     liftIO (c.state.atomically (modify fun s => { s with buffered := false }))
