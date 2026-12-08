@@ -243,20 +243,25 @@ private def withWire {α : Type} (i : Impl) (action : Task.EAsync NetError α) :
   | .ok v => return v
   | .error e => throw e
 
-/-- Hand received ciphertext to the session and send whatever it queued, in one wire-protected turn. The
-failure is a value so a handshake refusal and a pump refusal can word it for their own channel. -/
+/-- Hand one ciphertext chunk to the session and send whatever it queued, with the wire lock already held.
+The failure is a value so a handshake refusal, a pump refusal, and the close's own drive can word it for
+their own channel. -/
+private def feedLocked (i : Impl) (bytes : ByteArray) : Task.EAsync NetError (Except String Unit) := do
+  match ← liftIO (sessionTurn i (fun session => _root_.Tls.Session.feed session bytes)) with
+  | none => return .ok ()
+  | some (result, output) =>
+      if !output.isEmpty then
+        match ← capture (liftNet (Runtime.Io.sendAll i.conn output)) with
+        | .error e => return .error s!"the TLS pump could not send the session's ciphertext: {netName e}"
+        | .ok () => pure ()
+      match result with
+      | .error e => return .error (failureText i.host e)
+      | .ok () => return .ok ()
+
+/-- Hand received ciphertext to the session and send whatever it queued, in one wire-protected turn. -/
 private def feedTurn (i : Impl) (bytes : ByteArray) : Task.EAsync NetError (Except String Unit) :=
   withWire i do
-    match ← liftIO (sessionTurn i (fun session => _root_.Tls.Session.feed session bytes)) with
-    | none => return .ok ()
-    | some (result, output) =>
-        if !output.isEmpty then
-          match ← capture (liftNet (Runtime.Io.sendAll i.conn output)) with
-          | .error e => return .error s!"the TLS pump could not send the session's ciphertext: {netName e}"
-          | .ok () => pure ()
-        match result with
-        | .error e => return .error (failureText i.host e)
-        | .ok () => return .ok ()
+    feedLocked i bytes
 
 private def feed (i : Impl) (bytes : ByteArray) : Task.EAsync NetError Unit := do
   match ← feedTurn i bytes with
@@ -601,14 +606,76 @@ private def finishCloseResult (i : Impl) (failure : Option String) : Task.EAsync
   | some message => throw (.io message)
   | none => pure ()
 
+/-- One shutdown turn and everything it queued, in one state-lock turn. `none` means the session was already
+released, so there is nothing to close. The pump and every admitted writer are quiet before this runs, so the
+close is the session's only user; the state's `closed` bit stays clear until `takeDown` precisely so a drive
+that must feed input or report the transport's end can still reach the session, while `closing` already refuses
+new writers and no reader remains. -/
+private def shutdownTurn (i : Impl) :
+    IO (Option (_root_.Tls.ShutdownOutcome × Array ByteArray)) :=
+  i.state.atomically do
+    let s ← get
+    if s.freed then
+      return none
+    else
+      let outcome ← _root_.Tls.Session.shutdown i.session
+      let output ← drainOutput i.session
+      return some (outcome, output)
+
+/-- Start this side's close and drive the session's wants to a definitive outcome. `queued` is the ordinary
+case: the `close_notify` is in the session's output and is sent. `wantWrite` is driven by sending what the call
+queued and retrying; `wantRead` is driven by feeding the inbound direction — which this close now owns, the
+pump being quiet — and retrying. A want that finds nothing to move fails loudly after a bounded number of turns
+rather than spinning, because it has queued no `close_notify` that could make the close clean. `refused`
+produced no `close_notify` at all and is reported with the record-layer failure the session's refusal has
+always raised.
+
+The whole drive runs under the caller's wire lock, so every ciphertext it takes stays ordered with the rest of
+the session's output. -/
+private partial def shutdownDrive (i : Impl) (fuel : Nat) : Task.EAsync NetError Unit := do
+  match (← liftIO (shutdownTurn i) : Option (_root_.Tls.ShutdownOutcome × Array ByteArray)) with
+  | none => pure ()
+  | some (.queued, output) =>
+      if !output.isEmpty then liftNet (Runtime.Io.sendAll i.conn output) else pure ()
+  | some (.refused, _) =>
+      throw (.io (failureText i.host .record))
+  | some (.wantWrite, output) =>
+      if output.isEmpty then
+        throw (.io "the TLS session asked to write while starting the close but queued no bytes")
+      else
+        liftNet (Runtime.Io.sendAll i.conn output)
+        if fuel = 0 then
+          throw (.io "the TLS session kept asking to write without queueing a close_notify")
+        else shutdownDrive i (fuel - 1)
+  | some (.wantRead, output) =>
+      if !output.isEmpty then liftNet (Runtime.Io.sendAll i.conn output) else pure ()
+      if fuel = 0 then
+        throw (.io "the TLS session kept asking to read without queueing a close_notify")
+      else
+        match (← capture (liftNet (Runtime.Io.recvStall i.conn stallMs chunkBytes)) :
+            Except NetError (Option (Option ByteArray))) with
+        | Except.error e => throw e
+        | Except.ok none =>
+            throw (.io "the TLS session asked for input while starting the close but none arrived")
+        | Except.ok (some none) =>
+            liftIO (inputEof i)
+            shutdownDrive i (fuel - 1)
+        | Except.ok (some (some bytes)) =>
+            match ← feedLocked i bytes with
+            | .error message => throw (.io message)
+            | .ok () => shutdownDrive i (fuel - 1)
+
 /-- **Close the stream.** Idempotent, and bounded.
 
 The pump and any admitted application writer are stopped first, so this side is the only user of the session: the
 `close_notify` is then produced and sent under the write lock, and the TCP client is closed. If either does not
 become quiet within the teardown bound, the TCP socket is closed to unblock it, the bound is waited once more,
 and the session is freed only if the connection is then quiet — otherwise it is left allocated (a leak, never a
-use-after-free) and the failure is reported. A concurrent or repeated `close` observes the first attempt's
-terminal outcome rather than reporting a success it has not reached.
+use-after-free) and the failure is reported. A shutdown that reports a want is driven to a definitive outcome
+under that same lock — queued output is sent and the call retried, and a want-read is served by the bounded read
+the quiet pump no longer performs — while a want that cannot move fails loudly rather than being reported as a
+clean close. A concurrent or repeated `close` observes the first attempt's terminal outcome rather than
+reporting a success it has not reached.
 
 The alert write itself is bounded at 1000 ms. It is a ~30-byte record, so parking it requires the socket's send
 buffer to be full to within that record's size at the moment of the close; a public caller cannot stage that
@@ -631,19 +698,7 @@ def close (t : Stream) : Task.EAsync NetError Unit := do
       liftIO (ReadSlot.close i.slot)
       if ← awaitQuiet i 500 then
         let notify : Task.EAsync NetError Unit := withWire i do
-          match (← liftIO (i.state.atomically do
-              let s ← get
-              if s.closed || s.freed then
-                return none
-              else
-                let result ← _root_.Tls.Session.shutdown i.session
-                let output ← drainOutput i.session
-                set { s with closed := true }
-                return some (result, output))) with
-          | none => pure ()
-          | some (.error e, _) => throw (.io (failureText i.host e))
-          | some (.ok (), output) =>
-              if !output.isEmpty then liftNet (Runtime.Io.sendAll i.conn output) else pure ()
+          shutdownDrive i 64
         -- The alert write is bounded like every other teardown step: a backpressured peer must not keep the
         -- first close parked. A timed-out write is cancelled; the socket close below cancels its native request,
         -- and nothing touches the session after that.
