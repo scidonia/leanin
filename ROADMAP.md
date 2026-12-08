@@ -917,6 +917,53 @@ interface is settled when its owner lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 19,
+      "source": "#proposal",
+      "reason": "C1 is the conductor-designated writer of the prose-only race-loser correction at tests/executor-contract.md:527-529; the path is added for that span only.",
+      "changes": [
+        {
+          "item": "C1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Task/Registry.lean",
+            "LeanIn/Model/Cancel.lean",
+            "LeanIn/Test/CancelModel.lean",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/cancel-model-contract.md",
+            "tests/cancel-model-contract.sh",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Leaf.lean",
+            "LeanIn/Task/Registry.lean",
+            "LeanIn/Model/Cancel.lean",
+            "LeanIn/Test/CancelModel.lean",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "tests/executor-contract.md",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/cancel-model-contract.md",
+            "tests/cancel-model-contract.sh",
+            "tests/pinned-api-contract.md",
+            "tests/pinned-api-contract.sh"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-remaining",
@@ -1176,6 +1223,7 @@ interface is settled when its owner lands.
         "LeanIn/Test/CancelModel.lean",
         "docs/interface.md",
         "docs/decisions.md",
+        "tests/executor-contract.md",
         "tests/cancel-finalizer-contract.md",
         "tests/cancel-finalizer-contract.sh",
         "tests/cancel-model-contract.md",
