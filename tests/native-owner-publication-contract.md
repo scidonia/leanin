@@ -119,3 +119,5 @@ predates this publication, and none of the four is a passing regression or an as
 every native operation or every shim lock becomes lock-free, that the Lean `CarrierLoop.owner` mutex is
 removed (it is a separate record), or that the connection delivery route changes: that route is published
 separately into its own atomic cell and remains the subject of its own contract.
+
+The ordering argument assumes a live owner thread's `uv_thread_t` is stable. Reuse of a thread identity after that owner exits is a pre-existing affinity hazard, outside this record's lifetime argument, and no live path in this tree exercises it.
