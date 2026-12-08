@@ -24,9 +24,11 @@ The guards are part of the model, not restated as separate promises. An admitted
 unsealed, bound record; a callback token can be acquired only before sealing and released until loop
 retirement; the drain predicate is exactly `uses.count + recordCredit = recordCredit`, so only
 admitted uses other than the record's own credit hold it back. A retryable partial teardown reopens
-the record without debiting anything, while a record that reaches loop retirement with a residual
-callback token is retained fail-closed: no removal transition exists for it, and it is not a
-liveness promise.
+the record and withdraws the seal of an attempt that released nothing, without debiting any credit,
+so the reopened record admits a new use; this is the native partial-teardown path, which keeps the
+loop and storage for a retry. It is distinct from the post-loop path: a record that reaches loop
+retirement with a residual callback token stays sealed and is retained fail-closed, with no removal
+transition and no retry, and that is not a liveness promise.
 
 ## A modelling rule that is not a C guard
 
@@ -223,8 +225,10 @@ deriving DecidableEq, Repr
 /-- The owner-record transitions. A bind publishes the owner and takes the
 record's own credit; admission needs an open, unsealed, bound record; sealing
 needs the owner to be absent or the requesting actor's; the drain predicate
-excludes exactly the record's credit; retry reopens a drained record without
-debiting; removal needs loop retirement, a drained record and no live callback;
+excludes exactly the record's credit; retry reopens a drained record, withdraws
+the seal of an attempt that released nothing and debits nothing, so the record
+admits new uses again; removal needs loop retirement, a drained record and no
+live callback;
 the record credit is released only after removal and free only after release.
 A callback release has no transition once the loop is retired. -/
 inductive Step : Op → State → State → Prop where
@@ -256,7 +260,7 @@ inductive Step : Op → State → State → Prop where
       (phase : s.phase = .open_) (sealed : s.sealed = true) (ready : s.drainReady) :
       Step .drain s { s with phase := .drained }
   | retry {s : State} (drained : s.phase = .drained) :
-      Step .retry s { s with phase := .open_ }
+      Step .retry s { s with phase := .open_, sealed := false }
   | loopGone {s : State} (drained : s.phase = .drained) :
       Step .loopGone s { s with phase := .loopGone }
   | remove {s : State}
@@ -388,12 +392,46 @@ theorem drain_excludes_exact_record_credit (s : State) :
     s.drainReady ↔ s.uses.count + s.recordCredit = s.recordCredit :=
   Iff.rfl
 
+/-- A retryable partial teardown reopens the record and withdraws its seal,
+preserving the record's own credit and its admitted uses. -/
 theorem retryable_partial_teardown_reopens_without_debit {s t : State}
     (retry : Step .retry s t) :
     s.phase = .drained ∧ t.phase = .open_ ∧
       t.recordCredit = s.recordCredit ∧ t.uses = s.uses := by
   cases retry with
   | retry drained => exact ⟨drained, rfl, rfl, rfl⟩
+
+/-- The seal a partial teardown withdraws: retry clears `sealed` and preserves
+the record credit, admitted uses, callback tokens and released-credit count. -/
+theorem retry_clears_seal_and_preserves_credits {s t : State}
+    (retry : Step .retry s t) :
+    s.phase = .drained ∧ t.phase = .open_ ∧ t.sealed = false ∧
+      t.recordCredit = s.recordCredit ∧ t.uses = s.uses ∧
+      t.callbacks = s.callbacks ∧ t.recordDrops = s.recordDrops := by
+  cases retry with
+  | retry drained => exact ⟨drained, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- A transition-built partial teardown: register, bind, seal, drain, retry,
+then a new admitted use from the reopened record, which shows the retry
+withdrew the seal rather than retaining the record fail-closed. -/
+theorem retry_reopens_admission_witness :
+    ∃ s : State,
+      Trace Step init
+        [.register, .bind 7 true true, .seal 7, .drain, .retry, .acquire 41] s ∧
+      41 ∈ s.uses.live ∧ s.sealed = false := by
+  let r1 : State := { init with phase := .open_ }
+  let b2 : State := { r1 with owner := some 7, recordCredit := 1 }
+  let s3 : State := { b2 with sealed := true }
+  let d4 : State := { s3 with phase := .drained }
+  let o5 : State := { d4 with phase := .open_, sealed := false }
+  let a6 : State := { o5 with uses := o5.uses.retain 41 }
+  refine ⟨a6, ?_, by decide, by decide⟩
+  exact Trace.cons (Step.register rfl)
+    (Trace.cons (Step.bind rfl rfl rfl rfl rfl)
+    (Trace.cons (Step.seal rfl rfl (Or.inr rfl))
+    (Trace.cons (Step.drain rfl rfl (by decide))
+    (Trace.cons (Step.retry rfl)
+    (Trace.cons (Step.acquire rfl rfl ⟨7, rfl⟩ (by decide) (by decide)) (Trace.nil a6))))))
 
 theorem removal_requires_loop_retirement_and_quiescence {s t : State}
     (remove : Step .remove s t) :

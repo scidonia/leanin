@@ -458,4 +458,36 @@ theorem release_acquire_field_witness (field : Nat) :
     Order.FieldOutcome ⟨true, true, true, false⟩ field true :=
   ⟨rfl, fun _ => rfl⟩
 
+/-- One composite transition-built witness: a route reader survives socket close
+and cell finalization as the exactly one live descriptor credit, and a concrete
+foreign push on a claimed, parked wake keeps that credit positive while queueing
+the exact ticket and marking the wake ready. -/
+theorem routed_foreign_push_live_reader_witness :
+    ∃ (route : LeanIn.Model.Cell.State) (wake next : Wake.State),
+      LeanIn.Model.Cell.Trace LeanIn.Model.Cell.Step LeanIn.Model.Cell.init
+        [.borrow 10, .prepare 20, .publish 10 20 true, .read 10 40 (some 20),
+         .close, .endBorrow 10, .finalize] route ∧
+      route.readers.count = 1 ∧ 40 ∈ route.readers.live ∧
+      Wake.Trace Wake.Step Wake.init [.miss, .claim 7, .park] wake ∧
+      Wake.Step (.foreignPush 7 17) wake next ∧
+      0 < route.readers.count ∧ next.queuedTicket = some 17 ∧ next.ready = true := by
+  obtain ⟨route, cellTrace, _closed, _cellLive, live, countOne⟩ :=
+    LeanIn.Model.Cell.reader_outlives_socket_close_and_finalization
+  let wake : Wake.State :=
+    { Wake.init with phase := .claimed, claimedBy := some 7, parked := true, notified := false }
+  let next : Wake.State :=
+    { wake with phase := .queued, queuedTicket := some 17, ready := true, notified := wake.parked }
+  have wakeTrace : Wake.Trace Wake.Step Wake.init [.miss, .claim 7, .park] wake := by
+    refine Wake.Trace.cons (Wake.Step.miss rfl) ?_
+    refine Wake.Trace.cons (Wake.Step.claim rfl) ?_
+    exact Wake.Trace.cons (Wake.Step.park rfl rfl) (Wake.Trace.nil wake)
+  have push : Wake.Step (.foreignPush 7 17) wake next :=
+    Wake.Step.foreignPush rfl rfl (by decide)
+  have routeInv : LeanIn.Model.Cell.Inv route :=
+    LeanIn.Model.Cell.reachable_invariant cellTrace
+  have routed : 0 < route.readers.count ∧ next.queuedTicket = some 17 ∧ next.ready = true :=
+    routed_foreign_push_keeps_descriptor_credit (ops := []) routeInv live push
+  exact ⟨route, wake, next, cellTrace, countOne, live, wakeTrace, push,
+    routed.1, routed.2.1, routed.2.2⟩
+
 end LeanIn.Model.Ordering
