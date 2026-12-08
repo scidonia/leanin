@@ -6,7 +6,7 @@ run generates a temporary certificate authority and one server certificate whose
 listeners bind loopback and exist only for the run.
 
 The checks are **manual**: they are socket fixtures against local loopback peers, under the policy comment in
-`.github/workflows/ci.yml`, which keeps the TCP and WebSocket client fixtures out of CI for the same reason. CI's
+`.github/workflows/ci.yml`, which keeps the TCP client fixtures out of CI for the same reason. CI's
 gate job builds the library only, and the library's default build links neither `libuv` nor OpenSSL; the
 executables are built on demand.
 

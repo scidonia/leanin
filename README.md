@@ -190,7 +190,6 @@ and §4 carries the settled re-run beside it.
 | [`docs/tokio-workplan.md`](docs/tokio-workplan.md) | The eighteen deliverables of the current milestone, with the evidence each requires |
 | [`docs/nats-transport-plan.md`](docs/nats-transport-plan.md) | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next |
 | [`docs/transport.md`](docs/transport.md) | The carriers' trust, cancellation and close semantics, with the limits and non-goals |
-| [`examples/ws-echo/`](examples/ws-echo/README.md) | Runnable `ws://` and `wss://` binary-echo examples against local loopback peers |
 | [`docs/proof-strategy.md`](docs/proof-strategy.md) | Property ladder, three-layer architecture, trusted base, the hard parts |
 | [`docs/primitive-theory.md`](docs/primitive-theory.md) | What the externs guarantee: axioms, discharge, control tests |
 | [`docs/tokio-map.md`](docs/tokio-map.md) | What we are taking from Tokio, component by component, with line anchors |

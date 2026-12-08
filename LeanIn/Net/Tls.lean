@@ -741,7 +741,7 @@ def close (t : Stream) : Task.EAsync NetError Unit := do
           s!"Tls.Stream.close: the connection did not become quiet within the teardown bound; \
 no close_notify was sent ({detail})")
 
-/-- The stream as a `Transport`, the record the WebSocket and NATS layers consume. -/
+/-- The stream as a `Transport`, the record the NATS layer consumes. -/
 def Stream.transport : Stream → Transport Stream := fun _ => {
   recv := fun s size => recv s size
   sendAll := fun s chunks => sendAll s chunks

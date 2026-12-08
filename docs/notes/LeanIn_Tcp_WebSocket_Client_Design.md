@@ -1,5 +1,10 @@
 # LeanIn TCP and WebSocket clients
 
+**Historical design record.** This document describes the TCP and WebSocket client work as it was designed and
+implemented in an earlier revision. The WebSocket module, its `wsClient`/`wsCheck` executables, and its client
+contract tests were removed, not ported; `sc-http-lean` independently provides its own WebSocket layer, while LeanIn
+provides the TCP client and the verified TLS stream only. The design and status text below is kept as history.
+
 **Status** — Revised implementation proposal for `scidonia/leanin`. The declarations below sketch interfaces. Repository names and the description of the existing bridge come from the supplied design and should be checked against the target revision before editing.
 
 ## 1. Scope and module boundaries
@@ -165,10 +170,10 @@ Implemented in this revision:
   bootstrap.
 - `LeanIn.Net.Tcp`: native connect, one-reader/serialized-writer admission, `send`, `sendAll`, `shutdown`,
   idempotent `close` that awaits the native close acknowledgement, receive deadline, and `withClient`.
-- `LeanIn.Net.WebSocket`: SHA-1/base64, RFC 6455 handshake validation, a masked client encoder, an unmasked server
-  decoder, fragmentation assembly, control events, and close handling.
-- `tcpClient`, `wsClient`, and `wsCheck` executables; `tests/tcp-client-contract.*` and
-  `tests/websocket-client-contract.*`.
+- `LeanIn.Net.WebSocket` (former module, removed and not ported): SHA-1/base64, RFC 6455 handshake validation, a
+  masked client encoder, an unmasked server decoder, fragmentation assembly, control events, and close handling.
+- `tcpClient` executable and `tests/tcp-client-contract.*`; `wsClient`, `wsCheck`, and
+  `tests/websocket-client-contract.*` were removed with the WebSocket module, not ported.
 
 Deliberate non-goals of this client design, not claimed as implemented: TLS/`wss`, DNS resolution, IPv6,
 WebSocket extensions and subprotocol negotiation, reconnect/pooling, and a WebSocket server. A future change that

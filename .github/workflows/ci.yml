@@ -48,11 +48,11 @@ jobs:
             echo "== $s =="
             bash tests/bridge-contract.sh "$s"
           done
-      # The socket-backed client fixtures remain manual: TCP, WebSocket, TLS and the claim contract run by
+      # The socket-backed client fixtures remain manual: TCP, TLS and the claim contract run by
       # hand against local loopback peers. The harness-driven contracts run below, and the socket executables
       # are still built so a compile or link failure cannot hide behind the manual policy.
       - name: the socket client executables build
-        run: lake build tcpClient wsClient wsCheck tlsClient tcpClaim
+        run: lake build tcpClient tlsClient tcpClaim
       - name: the read-deadline contract
         run: bash tests/read-deadline-contract.sh T7
       - name: the transport slot contract
