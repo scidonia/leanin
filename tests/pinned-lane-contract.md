@@ -19,6 +19,11 @@ operations: `Runtime.serveGroupCarriers`, `Runtime.Conn.acceptedLoopId?`, `Runti
 production behavior is changed to make a record appear, and the local loopback client is the only peer: no
 remote service and no live clock.
 
+**Status.** These scenarios predate the pinned serving signature: they build a body of type
+`Runtime.Conn → Task.EAsync IO.Error Unit`, while the public group entry has taken
+`PinnedConn → Pinned Unit` since P3. The caller therefore does not compile on this tree, and nothing here
+is a release gate until it is rewritten as P4's timer-delivered evidence.
+
 **Limits.** Handlers are `Task.EAsync IO.Error Unit`, and a handler failure is carried on that channel. A raw
 `IO` exception escaping a handler, and calling `Runtime.serveGroupCarriers` on an executor that already has
 carriers, are unsupported until `scidonia/leanin#65`; this contract does not establish either case.
