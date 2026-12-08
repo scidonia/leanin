@@ -1003,6 +1003,39 @@ interface is settled when its owner lands.
           "to": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation. The cancellation state machine is modelled in Lean with machine-checked invariants: cleanup runs exactly once per registered finalizer; the cell never settles before counted cleanup completes; .ok () is never published while cleanup is pending; settlement observers fire only after cleanup; a cleanup failure never replaces the cancellation error; and no completion is accounted twice. Runtime scenario records are compared against model-computed transitions. The model-to-implementation gaps are part of the obligation: every abstract transition records the implementation anchors it stands for, the primitive semantics it assumes (Lean runtime scheduling, libuv, C memory ordering), and what a future mechanical refinement would still have to establish; the record states that the model proves the protocol, not the FFI implementation. The model's axiom ceiling is propext and Quot.sound: Classical.choice and sorryAx are forbidden, and a theorem whose audit exceeds the ceiling blocks rather than being waived."
         }
       ]
+    },
+    {
+      "revision": 21,
+      "source": "#user",
+      "reason": "The user confirmed the two wording decisions are already settled by the landed work: P4's owner-record half was delivered by C3 (prose and D28 already say so), and C3's evidence is the Markdown source-review record (the shell path was dropped). Align the two criterion fields with those facts.",
+      "changes": [
+        {
+          "item": "P4",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The connection's delivery route is published once before the body's first step and read without a mutex, with a real atomic carrying the publication; a timer-delivered completion sees the route. The carrier's owner records keep their existing mutex: their publication is coupled to the cross-context reference count that frees the context, which a single atomic word does not carry.",
+          "to": "The connection's delivery route is published once before the body's first step and read without a mutex, with a real atomic carrying the publication; a timer-delivered completion sees the route. The carrier's owner-record half was deferred here and is delivered by C3: the native record is published once with a release store, read by acquire loads, and carries its context reference; the Lean-level CarrierLoop.owner lock remains a separate record."
+        },
+        {
+          "item": "C3",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "tests/native-owner-publication-contract.sh NO1-NO3: the publication property at its observable boundary, or the documented source-review record where no public boundary reaches it",
+            "the raw-registry check with NETUV_RAW_CHECK=1",
+            "tests/pinned-lane-contract.sh PL1-PL2: P4's route regression, not a C3 outcome",
+            "tests/per-loop-listener-contract.sh PL1-PL3 and C4",
+            "tests/transport-acceptance.sh"
+          ],
+          "to": [
+            "tests/native-owner-publication-contract.md: the source-review record with the five propositions, the per-proposition boundary argument, the explicit weaker-than-assertion-red limit, and the NR10/NR12/NR14d/NR24 exclusions under scidonia/leanin#72",
+            "the raw-registry check with NETUV_RAW_CHECK=1",
+            "tests/pinned-lane-contract.sh PL1-PL2: P4's route regression, not a C3 outcome",
+            "tests/per-loop-listener-contract.sh PL1-PL3 and C4",
+            "tests/transport-acceptance.sh"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-remaining",
@@ -1177,7 +1210,7 @@ interface is settled when its owner lands.
     {
       "id": "P4",
       "title": "The connection route behind a real atomic",
-      "outcome": "The connection's delivery route is published once before the body's first step and read without a mutex, with a real atomic carrying the publication; a timer-delivered completion sees the route. The carrier's owner records keep their existing mutex: their publication is coupled to the cross-context reference count that frees the context, which a single atomic word does not carry.",
+      "outcome": "The connection's delivery route is published once before the body's first step and read without a mutex, with a real atomic carrying the publication; a timer-delivered completion sees the route. The carrier's owner-record half was deferred here and is delivered by C3: the native record is published once with a release store, read by acquire loads, and carries its context reference; the Lean-level CarrierLoop.owner lock remains a separate record.",
       "dependsOn": [
         "P2",
         "N1",
@@ -1340,7 +1373,7 @@ interface is settled when its owner lands.
       "delivery": "branch",
       "branch": "wi/owner-atomic",
       "evidence": [
-        "tests/native-owner-publication-contract.sh NO1-NO3: the publication property at its observable boundary, or the documented source-review record where no public boundary reaches it",
+        "tests/native-owner-publication-contract.md: the source-review record with the five propositions, the per-proposition boundary argument, the explicit weaker-than-assertion-red limit, and the NR10/NR12/NR14d/NR24 exclusions under scidonia/leanin#72",
         "the raw-registry check with NETUV_RAW_CHECK=1",
         "tests/pinned-lane-contract.sh PL1-PL2: P4's route regression, not a C3 outcome",
         "tests/per-loop-listener-contract.sh PL1-PL3 and C4",
