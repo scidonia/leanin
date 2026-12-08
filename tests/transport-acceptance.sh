@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Aggregate acceptance for the four carriers: see tests/transport-acceptance.md.
+# Aggregate acceptance for the remaining carriers and the runtime contract: see tests/transport-acceptance.md.
 #
 #   nix develop -c bash tests/transport-acceptance.sh
 #
@@ -38,7 +38,7 @@ trap cleanup EXIT
 
 # Build the public boundary before any fixture can mistake a missing executable for a failed assertion.
 build_log="$tmp/build.log"
-timeout "$BUILD_WATCHDOG" lake build tcpClient wsClient wsCheck tlsClient tcpClaim controls \
+timeout "$BUILD_WATCHDOG" lake build tcpClient tlsClient tcpClaim controls \
   >"$build_log" 2>&1
 build_rc=$?
 if [ "$build_rc" -ne 0 ]; then
@@ -95,13 +95,11 @@ run_group claim tests/tcp-claim-contract.sh 5 C1a C1b C1c C1d C1e
 record $?
 run_group tls tests/tls-client-contract.sh 12 S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12
 record $?
-run_group websocket tests/websocket-client-contract.sh 11 WS1 WS2 WS3 W1 W2 W3 W4 W5 W6 W7 W8
-record $?
 run_group runtime tests/service-runtime-contract.sh 3 R1 R2 R3
 record $?
 
 case "$status" in
-  0) note "transport-acceptance|result|ok|groups=5" ;;
+  0) note "transport-acceptance|result|ok|groups=4" ;;
   1) note "transport-acceptance|result|assertion-failed" ;;
   2) note "transport-acceptance|result|setup-error" ;;
 esac

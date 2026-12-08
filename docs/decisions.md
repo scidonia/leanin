@@ -1423,6 +1423,12 @@ truncate a message. No source/IO refinement theorem is claimed.
 failure, unchanged close), `tests/tls-client-contract.sh --read-size`, and the live `ws://`/`wss://` scenarios
 with small internal chunks.
 
+**Later history.** The `LeanIn.Net.WebSocket` client and its `wsClient`/`wsCheck` executables were removed from LeanIn, not ported;
+`sc-http-lean` independently provides a WebSocket layer. The WebSocket-specific parts of this entry — `WebSocket.connectOver`'s `readSize`, the retained
+pong and suspended read lease, and the `controls --websocket-pong-stop` evidence — describe that client's design
+history; the `recvSized?`/`normalizeReadSize` capability and its TCP and TLS portions remain LeanIn behavior. This
+entry is kept as design history, not as a description of a current LeanIn surface.
+
 ### D27 — The HTTP server lives in `leanin`'s optional `LeanIn.Http` target, not in `sc-http-lean`'s client package.
 
 **What it is.** The per-connection HTTP/1.1 driver and the handler adapters under `LeanIn/Http/` belong to the

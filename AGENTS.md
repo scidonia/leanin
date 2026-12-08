@@ -219,14 +219,6 @@
   `nix develop -c lake build tcpClient`. It drives the executable against a
   local Python echo fixture and the refused-connect path; no external
   network is used.
-- The WebSocket pure codec has `nix develop -c lake build wsCheck` followed by
-  `.lake/build/bin/wsCheck`; its RFC vectors and frame checks are a focused
-  check, not a network scenario. The client contract is
-  `tests/websocket-client-contract.md` with
-  `tests/websocket-client-contract.sh`: run
-  `nix develop -c bash tests/websocket-client-contract.sh WS1` (also WS2,
-  WS3) after `nix develop -c lake build wsClient wsCheck`. WS2 is a local
-  fragmented-message exchange; WS3 is the bad-accept refusal.
 
 ## Performance records
 
