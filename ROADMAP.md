@@ -29,16 +29,24 @@ The collector is `feat/pinned-local`; every item lands on it and the whole is on
   the hot path takes no client-level cross-thread lock. Foreign cancellation, close and timeout cross explicitly
   through `Shared`, and the connection records its owning loop, so an operation resolves the loop directly instead
   of scanning the carrier registry. The shared typed client stays exactly as it is.
+- **C1 — cancellation runs the cancelled task's finalizers.** Cancellation is delivered into the body instead of
+  settling the handle behind its back, so the body unwinds and its cleanup runs exactly once. The task still
+  settles once, with the typed cancellation error; a task cancelled after completion keeps its value.
+- **C2 — cross-carrier cancellation.** A public `Pinned.cancelShared` cancels a task that left its carrier. The
+  request travels to the owner's route, settles once, and a request that loses to an already-settled task changes
+  nothing. PA1 and PA10, deferred from P3, are its evidence.
+- **C3 — the carrier's owner records behind a real atomic.** The publication carries the context reference count
+  rather than a bare pointer, so a reader cannot see a half-published owner or free the context under itself.
 
 ## Shared paths
 
 The overlapping executor and loop paths are one serialize component, landed in order
-P1 → P2 → N1 → P3 → P4 → P5. `LeanIn/Runtime/Io.lean` is shared across the component; `c/netuv.c`
-is shared by N1 and P4. This places native identity and registration safety before the carrier-pinned
-runtime primitives, the one-shot cell update after them, and the typed client last, where it consumes the
-pinned lane, the one-shot cell and the loop recorded on the connection. P5 also needs the run-spanning loop
-entry points (`Runtime.withCarrierLoop` / `Runtime.runOn`, issue #69): a pinned client is only meaningful when
-the loop that owns it outlives a single operation.
+P1 → P2 → N1 → P3 → P4 → C1 → C2 → P5 → C3. `LeanIn/Runtime/Io.lean` is shared across the component; `c/netuv.c`
+is shared by N1, P4 and C3. Cancellation is ordered before the primitives that consume it: the semantics C1 fixes
+are what C2 delivers across carriers and what P5 crosses for a foreign cancel or close.
+
+P5 also needs the run-spanning loop entry points (`Runtime.withCarrierLoop` / `Runtime.runOn`, issue #69): a
+pinned client is only meaningful when the loop that owns it outlives a single operation.
 
 ## Interfaces
 
@@ -46,8 +54,10 @@ the loop that owns it outlives a single operation.
 |---|---|---|---|
 | `PINNED` | the owner-only pinned lane, the two push verbs, and the worker index in the step context | P2 | `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/Io.lean` |
 | `NATIVE1` | opaque native context handles and ticketed raw-operation registrations | N1 | `c/netuv.c`, `LeanIn/Runtime/Io.lean` |
+| `CANCELLATION` | typed cancellation: exactly-once settlement, the delivered error, and whether a cancelled body runs its finalizers | C1 | `LeanIn/Task/Basic.lean`, `LeanIn/Runtime/Net.lean` |
 
-N1, P3, P4 and P5 consume `PINNED`; P3 and P4 also consume `NATIVE1`. Each interface is settled when its owner lands.
+N1, P3, P4 and P5 consume `PINNED`; P3 and P4 also consume `NATIVE1`; C2 and P5 consume `CANCELLATION`. Each
+interface is settled when its owner lands.
 
 ```json
 {
@@ -577,6 +587,15 @@ N1, P3, P4 and P5 consume `PINNED`; P3 and P4 also consume `NATIVE1`. Each inter
         "c/netuv.c",
         "LeanIn/Runtime/Io.lean"
       ]
+    },
+    {
+      "id": "CANCELLATION",
+      "name": "typed cancellation: exactly-once settlement, the delivered error, and whether a cancelled body runs its finalizers",
+      "owner": "C1",
+      "surface": [
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Runtime/Net.lean"
+      ]
     }
   ],
   "settlements": [],
@@ -752,10 +771,12 @@ N1, P3, P4 and P5 consume `PINNED`; P3 and P4 also consume `NATIVE1`. Each inter
       "dependsOn": [
         "P2",
         "N1",
-        "P3"
+        "P3",
+        "C2"
       ],
       "consumes": [
-        "PINNED"
+        "PINNED",
+        "CANCELLATION"
       ],
       "ownedPaths": [
         "LeanIn/Net/Tcp.lean",
@@ -766,7 +787,7 @@ N1, P3, P4 and P5 consume `PINNED`; P3 and P4 also consume `NATIVE1`. Each inter
         "tests/pinned-client-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 6,
+      "order": 9,
       "overlapNote": "Consumes the pinned lane, P4's one-shot route cell and the loop recorded on the connection; serialized after them and after the run-spanning loop entry points (issue #69). The shared client path stays unchanged, so the two never share a value.",
       "profile": "Assurance",
       "workflow": "build-first",
@@ -779,6 +800,90 @@ N1, P3, P4 and P5 consume `PINNED`; P3 and P4 also consume `NATIVE1`. Each inter
         "tests/transport-acceptance.sh"
       ],
       "commit": "client: add the pinned typed client"
+    },
+    {
+      "id": "C1",
+      "title": "Cancellation runs the cancelled task's finalizers",
+      "outcome": "Cancelling a task delivers the cancellation into the task body, so the body unwinds and runs its finalizer exactly once, while the task still settles exactly once with the typed cancellation error. A task cancelled after it completed keeps its value; a finalizer that fails does not replace or mask the cancellation. The abort-style behaviour is replaced, not offered alongside.",
+      "dependsOn": [
+        "P3"
+      ],
+      "ownedPaths": [
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Net.lean",
+        "tests/cancel-finalizer-contract.md",
+        "tests/cancel-finalizer-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 7,
+      "overlapNote": "Settlement and delivery live in Task/Basic and Runtime/Io, shared with C2, P5 and C3; serialized before them because they read the same settlement path",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/cancel-finalizers",
+      "evidence": [
+        "tests/cancel-finalizer-contract.sh CF1-CF4: a cancelled body's finalizer runs exactly once; a task cancelled after completion keeps its value; a failing finalizer does not mask the cancellation; the Pinned.finally hook is observed on the cancellation path",
+        "tests/pinned-api-contract.sh PA7: the finalizer counts move to the new semantics with the same-run positive control",
+        "tests/tcp-client-contract.sh TC1-TC9 and tests/transport-acceptance.sh: cancelling socket work still settles once, closes, and now runs its cleanup"
+      ],
+      "commit": "runtime: run finalizers when a task is cancelled"
+    },
+    {
+      "id": "C2",
+      "title": "Cross-carrier cancellation",
+      "outcome": "A public Pinned.cancelShared cancels a task that left its carrier from any carrier: the request is delivered to the owner's route, the task settles exactly once with the given error, a request that loses to an already-settled task leaves its value unchanged, and no canceller writes the owner's cell.",
+      "dependsOn": [
+        "C1"
+      ],
+      "consumes": [
+        "CANCELLATION",
+        "PINNED"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Io.lean",
+        "tests/pinned-api-contract.md",
+        "tests/pinned-api-contract.sh"
+      ],
+      "overlap": "serialize",
+      "order": 8,
+      "overlapNote": "Runtime/Net and Runtime/Io are shared with P5 and C3; the cancellation contract it consumes is fixed by C1",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/cancel-shared",
+      "evidence": [
+        "tests/pinned-api-contract.sh PA10: the crossing is served and exactly-one settlement is observed",
+        "tests/pinned-api-contract.sh PA1: a generated consumer compiles and runs against the public surface",
+        "a losing-request scenario: a cancel after settlement leaves the value unchanged and reports the loss"
+      ],
+      "commit": "runtime: cancel a detached task from another carrier"
+    },
+    {
+      "id": "C3",
+      "title": "Carrier owner records behind a real atomic",
+      "outcome": "A carrier's owner record is published once before the body's first step and read without a mutex, through a publication that carries the context reference count rather than a bare pointer, so a reader cannot observe a half-published owner and cannot free the context under itself; a timer-delivered completion still sees the route.",
+      "dependsOn": [
+        "P4"
+      ],
+      "ownedPaths": [
+        "c/netuv.c",
+        "LeanIn/Runtime/Io.lean"
+      ],
+      "overlap": "serialize",
+      "order": 10,
+      "overlapNote": "c/netuv.c and Runtime/Io are shared with C2 and P5; serialized after them",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/owner-atomic",
+      "evidence": [
+        "the raw-registry check with NETUV_RAW_CHECK=1",
+        "tests/pinned-lane-contract.sh PL1-PL2 and tests/per-loop-listener-contract.sh PL1-PL3 and C4",
+        "tests/transport-acceptance.sh"
+      ],
+      "commit": "runtime: publish the carrier owner record once"
     }
   ]
 }
