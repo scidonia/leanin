@@ -139,8 +139,9 @@ private structure CleanupState where
   preTakeRecorded : List (Nat × Except IO.Error Unit) := []
   adoptObservedAbsent : List Nat := []
   phaseDone : Bool := false
-  /-- The stable terminal cleanup result. It is stored only once the terminal observers have run, so it
-  includes their first failure; an accessor that arrives before then parks and is delivered at that point. -/
+  /-- The stable terminal cleanup result. It is stored after terminal observers and task-cell settlement run: the
+  first failure from either overrides the provisional cleanup aggregate. Waiter-delivery failures occur afterward
+  and do not alter this stored result; an accessor that arrives before the store parks until publication. -/
   published : Option (Except IO.Error Unit) := none
   /-- The task-cell settlement, built by the winning cancellation. -/
   settle : Option (IO Unit) := none
@@ -154,8 +155,8 @@ private instance : Inhabited CleanupState := ⟨{
   waiters := [] }⟩
 
 /-- What a terminal publication still has to do outside the token lock. `provisional` is the cleanup aggregate
-computed before the terminal observers ran; the stable result an accessor reads is the first terminal observer
-failure when there is one, and this aggregate otherwise. -/
+computed before the terminal observers run; the stable accessor result is the first observer or task-cell
+settlement failure, when one occurs, and this aggregate otherwise. -/
 private structure CleanupPublish where
   observers : List (Nat × (Settlement → IO Unit)) := []
   settle : Option (IO Unit) := none
@@ -274,7 +275,8 @@ private initialize preSettlementHook : IO.Ref (Option (Cancel → IO (Option IO.
 /-- **Install the runtime's pre-settlement cancellation phase.** `Runtime.cancel` runs the same phase directly;
 this is what makes a task owner's `Task.cancel` reach the same observer drain, loop withdrawal and reading. Only
 the cancellation that reserved the token's settlement runs it, and the phase reports the first IO failure it
-observed, which the cancellation reports after the handle is settled. -/
+observed. The cancellation reports that failure after starting counted cleanup; a parked finalizer can leave the
+handle unsettled when the failure returns. -/
 def installPreSettlement (phase : Cancel → IO (Option IO.Error)) : IO Unit :=
   preSettlementHook.set (some phase)
 
@@ -354,10 +356,10 @@ private def claimedCancellation (s : CancelSettlement) : Bool :=
   | _               => false
 
 /-- Take a terminal publication out of the state, if the cancellation's cleanup has reached terminal: the
-claim won, the batch is closed and taken, the pre-settlement phase finished, every accepted slot is
-accounted, and nothing was published yet. The observers, the cell settlement and the parked waiters leave the
-shared state with it; the stable result is written by `runPublication` once the observers have run, so no
-accessor can read a result that is missing a terminal observer's failure. -/
+claim won, the batch is closed and taken, the pre-settlement phase finished, every accepted slot is accounted,
+and nothing was published yet. The observers, cell-settlement thunk and parked waiters leave shared state with it.
+`runPublication` stores the stable result after observers and cell settlement run; waiter delivery follows that
+store and cannot change the result an accessor reads. -/
 private def publishLocked (s : CancelSettlement) : Option (CleanupPublish × CancelSettlement) :=
   if s.settled.isNone && claimedCancellation s && !s.cleanup.batchOpen
       && s.cleanup.takeCount > 0 && s.cleanup.phaseDone
@@ -372,12 +374,11 @@ private def publishLocked (s : CancelSettlement) : Option (CleanupPublish × Can
   else
     none
 
-/-- Run a terminal publication's outside-lock work: the terminal settlement observers, then the task cell's
-settlement, then the parked cleanup-result waiters. The first terminal observer or settlement failure becomes
-the stable cleanup result, taking precedence over the provisional aggregate, and it is stored before any
-accessor is handed the result: a waiter that parked during publication is delivered below, and one that
-arrives after the store reads the same value. A failure neither undoes the publication nor skips the remaining
-work; the first failure is returned so the cancellation that ran it can surface it. -/
+/-- Run terminal publication outside the lock: terminal settlement observers, then the task cell's settlement,
+then store the stable cleanup result, then deliver parked cleanup-result waiters. The first observer or settlement
+failure overrides the provisional aggregate in the stored result. Waiter-delivery failures happen after that
+store and do not change it, but the first observer, settlement, or waiter-delivery failure is returned to the
+cancellation caller. A failure neither undoes publication nor skips the remaining work. -/
 private def runPublication (c : Cancel) (p : CleanupPublish) : IO (Option IO.Error) := do
   let mut failure : Option IO.Error := none
   for (_, f) in p.observers do
@@ -531,13 +532,13 @@ private def claimCancellation (c : Cancel) (settle : IO Unit) : IO Bool :=
     return true
 
 /-- **Settle a token first-wins** — the finalizer for an outcome its writer owns. `.completed` wins only while no
-reservation is held and no counted cleanup is pending, so a reserved cancellation cannot be overtaken by a
-completion and a completion never decides the cell while its own cleanup is outstanding. A winning completion
-takes every unowned receipt into ordinary ownership. The first call to win records the outcome and runs every
-observer registered for it; a later call, or one whose outcome another writer reserved, is a loser and runs
-nothing, and the cell `Join.resolveFirst?` writes is therefore written by exactly one writer. Returns whether
-this call won, together with the first observer failure — a failing observer neither undoes the settlement nor
-skips the remaining observers, so the caller can rethrow it once the settlement it observed is complete.
+outcome reservation or prior settlement exists and no counted cleanup slot remains outstanding, so completion
+cannot overtake a reserved cancellation or pending cleanup. A winning completion takes every unowned receipt
+into ordinary ownership. The first call to win records the outcome and runs every observer
+registered for it; a later call, or one whose outcome another writer reserved, is a loser and runs nothing, and the
+cell `Join.resolveFirst?` writes is therefore written by exactly one writer. Returns whether this call won,
+together with the first observer failure — a failing observer neither undoes the settlement nor skips the
+remaining observers, so the caller can rethrow it once the settlement it observed is complete.
 
 The cancellation outcome is finalized by the cleanup publication (`publishIfTerminal`), not here: it is
 withheld until the pre-settlement phase is done and every counted slot is accounted. -/
@@ -988,8 +989,10 @@ structure Task (α : Type) where
 /-- internal: **The one cancellation path both `Task.cancel` and `Runtime.cancel` run.** The token is set, the settlement
 is claimed and unowned receipts are adopted; the winning claim runs the pre-settlement phase, marks it done, takes
 the counted cleanup batch and starts it. The cell settles with `v` only when the protocol reaches terminal, so a
-parked finalizer delays it; `after` runs exactly once once the cell is settled (or immediately when the claim
-lost, because the cell was already written by its winner). -/
+parked finalizer delays it; when this call's claim wins, `after` runs exactly once, once the cell is settled. A
+losing claim runs no phase and does not wait for the winner's publication: it can lose while another
+cancellation holds the claim with its cleanup still pending, or while a completion has yet to write the cell, so
+`after` runs immediately there and the cell is not necessarily settled yet. -/
 def Task.cancelCore (t : Task α) (push : Item → BaseIO Unit) (v : α) (after : IO Unit) : IO Unit := do
   t.token.set
   let settle : IO Unit := do
@@ -1011,12 +1014,13 @@ def Task.cancelCore (t : Task α) (push : Item → BaseIO Unit) (v : α) (after 
 def Task.cancel (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit :=
   Task.cancelCore t push v (pure ())
 
-/-- **Complete a task handle first-wins.** A completion wins the token's settlement only while no cancellation
-has reserved or settled it; a winning completion runs the root's registered observers — a `Tcp.connectHost`'s
-`.connectWon`, for the one direct-root route — *before* the cell is written, and then sets the cell through
-`Join.resolveFirst?`. A token a cancellation reserved or already settled does not write, so a losing completion
-neither replaces the cancellation's value nor delays it. The error of a failing observer is rethrown after the
-cell is settled, because the settlement it observed is complete either way. -/
+/-- **Complete a task handle first-wins.** A completion wins the token's settlement only while no outcome has
+reserved or settled it and no counted cleanup slot remains outstanding; a reserved cancellation or pending cleanup
+therefore cannot be overtaken by completion. A winning completion runs the root's registered observers — a
+`Tcp.connectHost`'s `.connectWon`, for the one direct-root route — *before* the cell is written, and then sets the
+cell through `Join.resolveFirst?`. An existing reservation or settlement makes this completion lose; it neither
+replaces the winner's value nor delays it. The error of a failing observer is rethrown after the cell is settled,
+because the settlement it observed is complete either way. -/
 def settleCompleted (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
   let (won, failure) ← Cancel.settle t.token .completed
   if won then
@@ -1092,8 +1096,9 @@ def Async.await (t : Task α) : Async α := ⟨fun k ctx => do
 namespace Cancel
 
 /-- internal: **Claim the ordinary path for one registered finalizer.** Returns the handle whose cell the finalizer's
-completion resolves, so the ordinary path awaits it cooperatively; `none` means the cancellation owns the slot
-and the ordinary path must not run it. -/
+completion resolves, so the ordinary path awaits it cooperatively; `none` means this call did not acquire the slot
+and the finalizer must not be run here. The entry may be absent, already owned or accounted, or the task may already
+be claimed or settled. -/
 def beginOrdinaryCleanup (c : Cancel) (id : Nat) (push : Item → BaseIO Unit) :
     IO (Option (Task (Except IO.Error Unit))) := do
   let cell ← (Join.new : IO (Join (Except IO.Error Unit)))

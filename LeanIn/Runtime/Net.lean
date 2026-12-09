@@ -388,6 +388,9 @@ private def ofHandle {α : Type} (h : Task.Task (Except IO.Error α)) (owner : N
 private def toImpl {α : Type} (t : PinnedTask α) : PinnedTaskImpl α :=
   (PinnedTask.spec α).toImpl t
 
+/-- Await this pinned child's stable terminal cleanup result, separately from the child task's outcome. It returns
+`.ok ()` when no cancellation cleanup is claimed; after a cancellation claim it waits for terminal publication
+and returns the cleanup result. -/
 def awaitCleanup {α : Type} (t : PinnedTask α) : Task.Async (Except IO.Error Unit) :=
   Task.Task.awaitCleanup (PinnedTask.toImpl t).handle
 
@@ -501,9 +504,12 @@ def await {α : Type} (t : PinnedTask α) : Pinned α :=
           throw (.userError
             s!"Pinned.await: worker {w} is not the owner {env.owner} of the connection and its child {impl.owner}")
 
-/-- **Cancel a child on its owner.** The cancellation is delivered as an item on the owner's own route rather
-than written to owner-local state from the cancelling step; the item's action is what sets the token and settles
-the handle, so it runs on the carrier the child belongs to. The same-owner guard as `Pinned.await` runs first. -/
+/-- **Cancel a child on its owner.** The cancellation is enqueued as an item on the owner's own route rather
+than written to owner-local state from the cancelling step; the item's action runs on the carrier the child
+belongs to and begins the cancellation. Enqueuing is not settlement: if this request wins, the handle's cell
+is resolved with `e` only after the cancellation's registered cleanup reaches terminal; a losing request does
+not replace the winner's result. The step that enqueues the item returns first. The same-owner guard as
+`Pinned.await` runs first. -/
 def cancel {α : Type} (t : PinnedTask α) (e : IO.Error) : Pinned Unit :=
   Pinned.ofRun fun env => do
     let impl := PinnedTask.toImpl t
