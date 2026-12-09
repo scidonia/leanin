@@ -417,7 +417,7 @@ release runs the full suite and the model checks.
     {
       "id": "S0",
       "title": "Accepted PinnedConn server contract",
-      "outcome": "The accepted-connection side is documented and tested at the public boundary for downstream server engines: owner loop, read/write/close, peer close, typed errors, cleanup/finalizer, and owner-only refusal. No HTTP/TLS/protocol code enters LeanIn.",
+      "outcome": "Accepted PinnedConn server contract for downstream server engines: server-side parse, owner-only methods, handler context, keep-alive, finalizers, and the public contract tests. After R2, SC6 asserts the owner-route lift; the foreign-step refusal is internal/private, not a public promise.",
       "dependsOn": [
         "P3"
       ],
@@ -437,8 +437,9 @@ release runs the full suite and the model checks.
       "delivery": "branch",
       "branch": "wi/pinned-conn-contract",
       "evidence": [
-        "tests/pinned-conn-contract.sh SC1-SC6: owner-loop read/write/close, peer close, typed error, cleanup, foreign refusal",
-        "the accepted PinnedConn contract is driven at a public boundary, not through private queue internals"
+        "tests/pinned-conn-contract.md/.sh SC1-SC5: accepted-connection server path, owner-only operations, and cleanup",
+        "SC6: owner-route lift after R2; foreign-step refusal internal/private, not a public contract",
+        "docs/pinned-conn.md: the accepted contract"
       ],
       "commit": "runtime: document and test the accepted PinnedConn contract"
     },
