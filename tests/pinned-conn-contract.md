@@ -97,9 +97,9 @@ length across the handler's and the peer's own records; `closed = 1` records tha
 close; and the peer's read ends with `eof = 1` in the completed run — the route reported `group = ok` and the
 handler had returned before the record is asserted. The contract attributes that EOF to neither the handler's
 explicit `PinnedConn.close` nor the route's completion, uses it only as evidence that the peer read its side
-to the end, and claims no ordering between the peer's EOF and either of them; it asserts only the two byte relations,
-`closed = 1`, and `eof = 1`. The explicit close's own observable effect is SC4's typed error on an operation
-after it.
+to the end, and claims no ordering between the peer's EOF and either of them; it asserts the two byte relations
+and `eof = 1`, and treats `closed = 1` as the staging precondition that the handler ran the explicit close.
+The explicit close's own observable effect is SC4's typed error on an operation after it.
 
 **Why.** A server engine's byte-level transports must not alter the payloads they carry. The peer's end of
 stream is observed so that a completed run is pinned to a peer that read its side to the end, without
@@ -214,6 +214,6 @@ appends the runtime, task and executor objects a caller may need, compiles the t
 with the socket shim. A missing `.lake/packages`, a tree without `lakefile.lean` or `lake-manifest.json`, a
 failed build, compile or link, a caller or client that does not run, a watchdog expiry, an absent, repeated or
 malformed record, a route that did not complete cleanly where the scenario expects a result, and a control the
-fixture could not stage are setup errors and exit 2. A record whose named relation does not hold is the
+fixture could not stage are setup errors and exit 2. A record whose asserted relation does not hold is the
 scenario's own assertion and exits 1. Exit 0 means the selected scenario's record holds. The selected scenario
 runs against the tree it sits in.

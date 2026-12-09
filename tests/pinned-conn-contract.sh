@@ -18,8 +18,9 @@
 # SC2: a local loopback peer sends a fixed byte sequence; the accepted handler reads it, sends a fixed reply,
 # closes explicitly, and returns. The record binds both byte relations to the peer's own report; the peer's
 # read ends with `eof=1` in the run whose handler returned and whose route completed, and the contract
-# attributes that EOF to neither the explicit close nor the route's close. It asserts the two byte
-# relations, `closed=1` and `eof=1`, and nothing about which close ended the peer's read.
+# attributes that EOF to neither the explicit close nor the route's close. `closed=1` is the staging
+# condition that the handler ran the explicit close; the two byte relations and `eof=1` are asserted,
+# and nothing about which close ended the peer's read.
 #
 # SC3: the peer sends a fixed payload and half-closes its write side; the handler records that payload and
 # then calls `recv` again. The first read is the affirmative control; the second must be `none`, distinct

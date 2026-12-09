@@ -11,7 +11,7 @@ operation called from a non-owner is refused.
 The claims are each observed by one scenario in [`tests/pinned-conn-contract.md`](../tests/pinned-conn-contract.md),
 driven by [`tests/pinned-conn-contract.sh`](../tests/pinned-conn-contract.sh) against the public route. That page
 also records the scenario records and the fixture shape; this page states the contract a consumer reads, with the
-scenario that supports each claim. The declarations discussed here are in
+scenario that supports each claim. The `PinnedConn` and `Pinned` declarations discussed here are in
 [`LeanIn/Runtime/Net.lean`](../LeanIn/Runtime/Net.lean).
 
 ## The handler and its token
@@ -72,10 +72,11 @@ exactly those bytes. Each relation binds the handler's record to the peer's own 
 its decimal length on both sides — rather than comparing a value either side chose.
 
 After the reply, the handler calls the public `PinnedConn.close`, records that the close step ran, and returns;
-the route completes. In that run the peer's read ends with `eof=1`; SC2 asserts the two byte relations,
-`closed=1` and `eof=1`. This contract attributes the peer's EOF to neither the handler's explicit
-`PinnedConn.close` nor the route's close, and claims no ordering between the peer's EOF and the earlier close.
-The explicit close's observable evidence in this contract is SC4's typed `send` refusal.
+the route completes. In that run the peer's read ends with `eof=1`; SC2 asserts the two byte relations
+and `eof=1`, and treats `closed=1` as the staging condition that the handler ran the explicit close. This
+contract attributes the peer's EOF to neither the handler's explicit `PinnedConn.close` nor the route's
+close, and claims no ordering between the peer's EOF and the earlier close. The explicit close's observable
+evidence in this contract is SC4's typed `send` refusal.
 
 The byte claims are about the fixed payloads SC2 sends and receives. They do not assert a framing rule, a
 message boundary, or that one `recv` returns a whole stream.
@@ -150,6 +151,6 @@ nix develop -c bash tests/pinned-conn-contract.sh SC1
 Substitute `SC2`, `SC3`, `SC4`, `SC5` or `SC6` for `SC1`. The fixture builds `controls`, compiles a temporary
 caller against the tree, and links it with the socket shim; a missing `.lake/packages`, an absent manifest, a
 failed build, compile or link, a caller or client that does not run, a watchdog expiry, or an absent, repeated
-or malformed record is a setup error and exits 2. A record whose named relation does not hold is the scenario's
+or malformed record is a setup error and exits 2. A record whose asserted relation does not hold is the scenario's
 own assertion and exits 1. Exit 0 means the selected scenario's record holds, against the tree the scenario sits
 in.
