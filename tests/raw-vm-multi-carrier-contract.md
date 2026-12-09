@@ -178,13 +178,15 @@ second resolve with `22` takes no waiters and delivers nothing, and the later `a
 a resolution that races a registration; it claims first-wins, one delivery, and no loss of a waiter that
 was registered. (ii) The fake clock arms no live timer and no clock is read; the firing instant is an
 action the scenario invokes, not elapsed time, and no assertion consumes elapsed time. (iii) This is the
-C2 normal-path contract. The unsynchronized raw-cell state, sleep unregister slot and `Task.Cancel.flag`
-race has no deterministic public interleaving, so it is not claimed as an assertion red here; its green
-result on the exact base is a control, not C2 race evidence; the synchronization invariant, the sleep
-registration/unregistration, and the callback-outside-lock boundary
-are checked by focused source and proof review, and a timeout in this scenario is a setup failure, never
-evidence about that race. (iv) The two tasks are placed by `spawnInto` before startup, so their carriers
-are fixed by placement, not by a scheduling race.
+C2 normal-path contract. The phases are ordered by barriers, so the scenario claims the cross-carrier
+relations rather than the outcome of two threads racing on shared state: the raw cell's slot is one
+`Std.Mutex` section (`LeanIn/Runtime/VM.lean`), the harness clock keeps its instant and pending timers under
+one mutex (a carrier-armed deadline in that loop's own wheel), and `Task.Cancel`'s flag is a
+`Std.Mutex Bool` read and written under that lock. Its green result on the exact base is a control, not C2
+race evidence; the synchronization invariant, the sleep registration/unregistration, and the
+callback-outside-lock boundary are checked by focused source and proof review, and a timeout in this
+scenario is a setup failure, never evidence about a race. (iv) The two tasks are placed by `spawnInto`
+before startup, so their carriers are fixed by placement, not by a scheduling race.
 
 ## RV2 — every handler step and raw read completion runs on the loop that accepted its connection
 
