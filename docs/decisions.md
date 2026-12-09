@@ -447,9 +447,10 @@ unchanged; items are built with `Item.ofAction` as everywhere else, and the only
 stamped by the same `Ctx.resume`. There is **no** `MutexGuard`/RAII release (Lean has no drop hook that could
 release, so a guard would silently never release, and guarding a value stays the caller's business), **no** owner
 or reentrancy check (a mutex is one permit; an `unlock` by a computation that did not `lock` is undetected),
-**no** `close`/`Broadcast`/`select`/`Notify` or cancellation-token surface, and **no** fairness or FIFO promise
-for waiters — the queue is FIFO, the waiter order is not (§5 of [`interface.md`](interface.md)). A capacity of
-zero is refused rather than silently serving nothing.
+**no** `Broadcast`/`select`/`Notify` or cancellation-token surface on the mutex and the semaphore (a channel has
+`close`, and a `WaitGroup` counts outstanding work), and **no** fairness or FIFO promise for waiters — the queue
+is FIFO, the waiter order is not (§5 of [`interface.md`](interface.md)). A capacity of zero is refused rather
+than silently serving nothing.
 
 **The model obligation, stated and deferred.** A semaphore does admit a real invariant — over
 `{ permits : Nat, holders : Nat, waiters : List Id }`, `permits + holders = capacity` under the discipline that
@@ -470,12 +471,12 @@ row) and pure list and natural-number code; it reaches no `IO.Promise`, so it ad
 control of its own, and `Blocking.lean`'s direct promise reach stays the only one. A direct `IO.Promise` call
 would have owed D7's second row a cited primitive and a control; the waiter-queue mechanism does not, and neither
 does the staged adapter revision that preceded it (it went through `Std.Sync` and
-`Std.Async.AsyncTask.ofPromise`). `Cancel.isSet` is `IO.Ref`-backed and is read *inside* these critical
-sections — the sync layer's only read is the private `live`, called under `st.state.atomically` — while the
-token's *write* (`Cancel.set`, from `Task.cancel`) is the unsynchronized half, taken under no state lock. That
-asymmetry is a pre-existing fact of `Task.Cancel` (`LeanIn/Task/Basic.lean:42-`), whose doc already states that a
-second carrier is where it becomes a race — so the new code inherits that comment rather than adding a new
-instance. Until W8, no sync primitive may be read as cross-carrier-safe.
+`Std.Async.AsyncTask.ofPromise`). `Cancel` is opaque behind its private spec: its flag is a `Std.Mutex Bool`, read by
+`Cancel.isSet` and written by `Cancel.set` under that same lock, while the sync primitives' own state sits under
+their own mutexes (the private `live` is called under `st.state.atomically`). The token read and the token write
+are therefore one lock, not an unsynchronized half. W8's multi-carrier scheduler is delivered (D19), so a
+second carrier is the supported runtime rather than a future one; the cancelled-waiter law the mechanism
+satisfies is unchanged.
 
 The request cancellation the HTTP driver now has (D23) is **not** `Task.Cancel`: it is a typed abort raised by
 the operation that observed the peer's failure, in the step that observed it, and it neither reads nor writes
@@ -647,8 +648,8 @@ probe in `LeanIn/Test/Dynamics.lean`'s idiom. The executable half taken instead 
 a handler neither finishes nor is cancelled — a liveness property not derivable from A1–A7
 ([`primitive-theory.md`](primitive-theory.md) §6). A handler that never returns makes the drain unbounded, exactly
 as `shutdownAndWait`'s unbounded wait is stated in `Blocking.lean`. And the local-context law is structural and
-argued, not proved: it is tested by inheritance and non-inheritance on one carrier (SC15-O1), and the other-carrier
-case is W8's.
+argued, not proved: SC15-O1 is the one-carrier inheritance/non-inheritance control; the cross-carrier law is
+stated at P carriers (D16/D19), not deferred to W8.
 
 **The register and the TCB are unchanged.** The library code this milestone adds reaches no new direct external
 operation, checked by inspecting calls and import edges rather than by text search: `Local`/`Ctx` are pure
@@ -697,9 +698,10 @@ caller exercises.
 so a handle passed to `select` is still awaitable elsewhere: `select` transfers no ownership and leaves every
 loser running, and a caller that wants "wait for the first of several, then continue with the rest" keeps the
 handles. `race` is `select` followed by `cancel hooks t v` for every non-winner, so **every observable claim
-about a cancelled loser is W5's law's consequence and not a new law about selection**: the loser's cell resolves
-with `v` exactly once and immediately (`Join.resolveFirst`), no step of it runs afterwards (`Item.fire`,
-`Basic.lean:99`), and its registrations are retired (`hooks.retire`, `Leaf.lean:77`). A loser that finished
+about a cancelled loser is W5's law's consequence and not a new law about selection**: the loser's cell settles
+with `v` exactly once after its counted cleanup completes (C1/D29); no step of the loser's body runs afterwards
+(`Item.fire`, `Basic.lean:99`); its registrations are retired (`hooks.retire`, `Leaf.lean:77`); and `race`
+itself returns the winner without waiting for the loser's cleanup (CF5). A loser that finished
 before the race returned keeps its own value, because `resolveFirst` ignores a second resolution and a
 cancellation never replaces a value that exists. `race` lives in the runtime because cancelling needs `Hooks` to
 retire a loser's registrations and the task layer has none. **Rejected: `race` in the task layer** — it would
@@ -1251,10 +1253,11 @@ HC1's zero **post-close** bytes are the pre-response body-read case, where no re
 `catchErrors` no longer classifies by message text; it answers ordinary errors, including one whose `toString`
 begins `Http:`, with a 500 whose body is that `toString`.
 
-**Why not `Task.Cancel`.** Its gate is `Item.fire`, which skips a cancelled computation's step (D14, W5), and
-its token is `IO.Ref`-backed with an explicit cross-carrier caveat (D14). Request cancellation here is raised by
-the operation that observed the failure, in the step that observed it, and travels as a machine value: no token,
-no second carrier, no cross-thread flag.
+**Why not `Task.Cancel`.** A `Task.Cancel` sets a mutex-backed opaque token, skips later body steps
+(`Item.fire`), and runs registered finalizers as counted cleanup before the handle settles (D29). A request abort
+is not that protocol: it is raised by the operation that observed the failure in that step, travels as a machine
+value, and runs no cleanup batch, no settlement observer, no token write — no second carrier, no cross-thread
+flag.
 
 **What it does not claim.** (i) Only the **peer's own I/O** cancels a request. There is no user-triggered
 cancellation of an arbitrary parked handler, no child-request or blocking-job cancellation, and no
@@ -1412,10 +1415,13 @@ safe over an outcome a larger one already fetched.
 existing active-reader branch is the one it takes: it marks the client closed, closes the transport, and returns
 `bounded` without writing a competing close frame.
 
-**What it does not claim.** Explicit `Task.cancel` of an outer EAsync task still has no cancellation-to-settlement
-observer or atomic ownership transfer, so releasing a read admission after the carrier settles on cancellation
-remains prerequisite-blocked: no finalizer, detached consuming child, or early release was added, and awaiting a
-cancelled task still does not wait for cleanup. The WebSocket `readSize` caps internal chunks only; it does not
+**What it does not claim.** Explicit `Task.cancel` of an outer EAsync task still has no
+cancellation-to-settlement observer or atomic ownership transfer — the settlement observers `Cancel.onSettled`
+accepts belong to a direct root token only — so releasing a read admission after the carrier settles on
+cancellation remains prerequisite-blocked: no finalizer, detached consuming child, or early release was added for
+it. Awaiting a cancelled task does wait for its counted cleanup now (D29), so such a release would have
+to be registered as that cleanup work, and this decision adds no such registration; caller-facing plain-handle
+finalizer registration is still absent (#86). The WebSocket `readSize` caps internal chunks only; it does not
 truncate a message. No source/IO refinement theorem is claimed.
 
 **Evidence.** `controls --transport-read-size` (in-flight 65,536-byte seed read, size-2 suffix, normalization),
@@ -1483,6 +1489,10 @@ Three rules follow.
   `SharedTask` cells are the mutexed, explicit surface; a cancellation is delivered as an item to the owner, so
   the canceller never writes the owner's cell.
 
+**The service shell's two routes.** The ordinary `Handler.machine`/`Service.new` path stays on the
+shared-inject resume, while `Handler.machineLocal`/`Service.newLocal` use the entry's recorded owner
+lane and an opaque `Local` capability, so only that path is affine (S1, SA1).
+
 **Evidence.** A service-shape spike (pinned connections, 16-byte request/reply, a shared subject registry,
 `p=1` and `p=4`, paired rounds) measured server CPU per exchange: base 10.1 µs (`p=1`) and 14–15 µs (`p=4`); an
 owner-only pinned push cut 4–5% (`p=1`) and 14–16% (`p=4`); owner-only awaits and route cut ~3% and ~10%; the
@@ -1520,22 +1530,36 @@ while the Lean-level `CarrierLoop.owner` lock remains a separate record.
 worse, which is unresolved. The ~9.4 µs per-message floor at `p=1` is the leaf and scheduler machinery, not these
 locks: the pinned default is a 7–24% win here, not an order of magnitude.
 
-### D29 — Cancellation is abort-style: a cancelled task's finalizer does not run.
+### D29 — Cancellation settles through counted cleanup: finalizers run exactly once before the handle settles.
 
-**What it decides.** `Pinned.cancel` settles the child's handle with the caller's error and sets its token;
-it does not raise into the child's body, so the body never unwinds and a `Pinned.finally` hook inside it does
-not run. Cleanup on cancellation belongs to the canceller or to the enclosing scope (`Scope.onExit`), not to
-the cancelled computation.
+**What it decides.** `Task.cancel`/`Runtime.cancel` (and `Pinned.cancel` on the pinned route) set the opaque
+token and claim settlement first-wins. The winning claim runs the pre-settlement phase, takes the counted cleanup
+batch, and starts each accepted finalizer exactly once as cleanup work on the recorded owner route under a fresh
+cleanup token; later body steps are skipped by `Item.fire`, and cleanup is not a body step, so the cancelled
+body's token does not skip it.
 
-**Why.** Delivering cancellation as an ordinary failure would make `finally` trustworthy, but it changes what
-cancellation does to the scheduler's step loop for every task, and the pinned lane's guarantees rest on a
-cancellation being a terminal settlement rather than a re-entrant step. The narrower semantic ships first and
-is pinned by PA7: the cancelled child's hook count is zero and, in the same run, a normally-completing child's
-hook count is one.
+**Settlement.** The cell settles with the caller's typed cancellation error only after every counted cleanup
+slot is accounted, the pre-settlement phase is done, and the terminal publication's settlement observers have
+run; that publication then makes its one first-wins cell write. A completion that wins first keeps its value, and
+a later cancellation opens no batch. `.ok ()` is never published while cleanup is pending; settlement observers
+fire after cleanup; a cleanup failure is published on the separate
+`Task.awaitCleanup`/`PinnedTask.awaitCleanup` channel and never replaces the cancellation error; `Runtime.race`
+returns the winner without waiting for loser cleanup (CF5).
 
-**Open.** Exception-style cancellation — a cancelled body observes a cancellation error and runs its
-finalizers — is a follow-up with its own contract, because it redefines cancellation for every task rather
-than only pinned children.
+**Registration edge cases.** A registration that arrives after the batch closed but before settlement becomes
+cancellation-owned and counted; one after settlement is refused. `Pinned.finally` is the public inline
+registration. Plain non-pinned caller-facing finalizer registration and some foreign-cancellation control paths
+are absent (#86, #88, #89); the pinned route is the supported public registration.
+
+**Why.** The prior abort-only settlement left hooks unrun and settled before cleanup; counted cleanup makes
+exactly-once hook execution and settle-after-cleanup true, and the separate cleanup channel reports a failing
+close without making it the task result.
+
+**Limits.** The model (`LeanIn/Model/Cancel.lean`, CM1-CM4) proves the protocol invariants — exactly-once
+accounting, settle-after-cleanup, no provisional `.ok ()`, publication after observers, a cleanup failure that
+does not replace the cell, and no double completion; the runtime correspondence (locks, routes, libuv, worker
+identity) is argued, not proved. The cleanup accessor is cooperative and exactly once and promises no
+caller/resumed-worker equality. This is not a proved end-to-end theorem.
 
 ______________________________________________________________________
 
@@ -1545,6 +1569,6 @@ No decision is open: D19's residual is closed by D22, D27's by D28, and D29 is t
 limits those records leave open — the uncarried cumulative head deadline, the trickling peer, `withTimeout`'s inert wheel
 entry when its computation wins and the skipped step it leaves queued when its deadline wins, the second
 measurement condition as D21 reads it, the harness clock's single-advancer convention as D22 reads it, D23's
-request scope limited to peer I/O on the streaming path, the `onFailure` sites D24 leaves to the driver and
-D29's exception-style cancellation — are
-stated in their own entries rather than here.
+request scope limited to peer I/O on the streaming path, the `onFailure` sites D24 leaves to the driver, and
+D29's absent plain-handle finalizer registration, foreign-cancellation control path, and argued-not-proved
+runtime correspondence — are stated in their own entries rather than here.
