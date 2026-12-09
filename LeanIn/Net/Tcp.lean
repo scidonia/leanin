@@ -46,6 +46,13 @@ blocks. That lookup follows the platform's `/etc/hosts` and search domains; thos
 semantics, and a custom resolver promises only its own implementation's behaviour. The default keeps the
 resolver's A/AAAA order, and the total-deadline race cancels it with the resolution task when the deadline wins.
 
+**The runtime-managed deadlines come from one clock.** A host connect's total budget, its stagger timers and the
+returned client's stored clock — the clock `recv`'s idle deadline is measured on — are one `Runtime.Clock`. The
+production entries `connect`, `connectAddr`, `connectHost` and `connectHostRoot` build `Clock.live`, and their
+`WithClock` variants take the caller's clock instead; a `WithClock` path never selects a live one. The
+per-attempt connect timer is outside that seam: it belongs to the native libuv connect behind
+`Runtime.Io.connect`/`connectChecked` and keeps its own timer on every route.
+
 **Staggered attempts are not cancelled.** A native connect attempt has no cancellation in the runtime, so
 `connectHost` never cancels an attempt it has started. If the caller's own computation is cancelled while a
 staggered connect is in flight, the attempt tasks continue. A connect entered through `connectHostRoot` publishes
@@ -195,7 +202,8 @@ structure Client where
   private slot : ReadSlot
   /-- The hooks used by this client's own non-cancelable `recv` (`recv?` takes the caller's). -/
   private hooks : Runtime.Hooks
-  /-- The live clock used by `recv`'s idle deadline. -/
+  /-- The clock `recv`'s idle deadline is measured on: the production live clock on `connect`/`connectAddr`, the
+  caller's clock on `connectWithClock`/`connectAddrWithClock`. -/
   private clock : Runtime.Clock
   /-- The reader task, published once it starts. -/
   private reader : IO.Ref (Option (Task.Task Unit))
@@ -635,18 +643,19 @@ private def timeoutMs (timeout : Std.Time.Millisecond.Offset) : UInt32 :=
   let ms := timeout.toInt
   if ms <= 0 then 0 else ms.toNat.min 0xFFFFFFFF |>.toUInt32
 
-/-- Build a client around an already connected socket and start its reader. -/
-private def makeClient (conn : Runtime.Conn) : Task.EAsync IO.Error Client := do
+/-- Build a client around an already connected socket and start its reader. `hooks` are the client's own
+registrations for `recv`, and `clock` is what that receive's idle deadline is measured on. -/
+private def makeClient (hooks : Runtime.Hooks) (clock : Runtime.Clock) (conn : Runtime.Conn) :
+    Task.EAsync IO.Error Client := do
   let state ← (monadLift (Std.Mutex.new ({} : State) : IO (Std.Mutex State)))
   let closeGate ← (monadLift (Std.BaseMutex.new : IO Std.BaseMutex))
   let slot ← (monadLift (ReadSlot.new : IO ReadSlot))
-  let hooks ← (monadLift Runtime.Hooks.new)
   let reader ← (monadLift (IO.mkRef (none : Option (Task.Task Unit))))
   let retire ← (monadLift (IO.mkRef (none : Option (Task.EAsync IO.Error Unit))))
   let suffix ← (monadLift (Std.Mutex.new ByteArray.empty))
   let c : Client :=
     { conn := conn, state := state, closeGate := closeGate, slot := slot, hooks := hooks,
-      clock := Runtime.Clock.live hooks, reader := reader, retire := retire, suffix := suffix }
+      clock := clock, reader := reader, retire := retire, suffix := suffix }
   let h ← Task.EAsync.ofAsync (Task.Async.spawn (discardNet (readerLoop c)))
   Task.EAsync.ofAsync (Task.Async.ofIO (reader.set (some h)))
   return c
@@ -656,7 +665,17 @@ socket that never connected. The reader is started before the client is returned
 def connect (addr : Std.Net.SocketAddress)
     (timeout : Std.Time.Millisecond.Offset := 10000) : Task.EAsync IO.Error Client := do
   let conn ← Runtime.Io.connect addr (timeoutMs timeout)
-  makeClient conn
+  let hooks ← monadLift Runtime.Hooks.new
+  makeClient hooks (Runtime.Clock.live hooks) conn
+
+/-- **Connect** to a caller-resolved address on the caller's clock. The native attempt and the reader are
+`connect`'s; the supplied clock is what the returned client's `recv` measures its idle deadline on, and nothing
+here selects a live clock. The per-attempt connect timer is still the native one behind `Runtime.Io.connect`. -/
+def connectWithClock (addr : Std.Net.SocketAddress) (clock : Runtime.Clock)
+    (timeout : Std.Time.Millisecond.Offset := 10000) : Task.EAsync IO.Error Client := do
+  let conn ← Runtime.Io.connect addr (timeoutMs timeout)
+  let hooks ← monadLift Runtime.Hooks.new
+  makeClient hooks clock conn
 
 /-- Map the runtime's typed connect failure onto the transport channel: an expired connect deadline is
 `.deadline`, and every other cause is `.connect` with libuv's description. -/
@@ -674,18 +693,30 @@ private def mapDNS {α : Type} (a : Task.EAsync IO.Error α) : Task.EAsync LeanI
     | .ok v    => .ok v
     | .error e => .error (.dns (toString e))) ctx') ctx⟩
 
-/-- Connect to one resolved address on the transport channel, with a typed connect deadline. -/
-private def connectOne (addr : Std.Net.SocketAddress) (ms : UInt32) :
+/-- Connect to one resolved address on the transport channel, with a typed connect deadline. The client is built
+with `hooks` as its own registrations and `clock` as its stored clock. -/
+private def connectOne (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (addr : Std.Net.SocketAddress) (ms : UInt32) :
     Task.EAsync LeanIn.Net.Error Client := do
   let conn ← mapConnect (Runtime.Io.connectChecked addr ms)
-  mapIO (makeClient conn)
+  mapIO (makeClient hooks clock conn)
 
 /-- **Connect to a caller-resolved address** on the transport channel: a refused connect is `.connect`, an
 expired connect deadline `.deadline`, and a local loop/socket failure `.io`. -/
 def connectAddr (addr : Std.Net.SocketAddress)
     (timeout : Std.Time.Millisecond.Offset := 10000) :
-    Task.EAsync LeanIn.Net.Error Client :=
-  connectOne addr (timeoutMs timeout)
+    Task.EAsync LeanIn.Net.Error Client := do
+  let hooks ← liftIO Runtime.Hooks.new
+  connectOne hooks (Runtime.Clock.live hooks) addr (timeoutMs timeout)
+
+/-- **Connect to a caller-resolved address on the caller's clock.** The result channels and the native attempt
+timer are `connectAddr`'s; the supplied clock is the returned client's stored clock, and nothing here selects a
+live clock. -/
+def connectAddrWithClock (addr : Std.Net.SocketAddress) (clock : Runtime.Clock)
+    (timeout : Std.Time.Millisecond.Offset := 10000) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let hooks ← liftIO Runtime.Hooks.new
+  connectOne hooks clock addr (timeoutMs timeout)
 
 /-- The read on the transport channel: admission failures are `.busy`/`.closed`, the slot's outcome is data, an
 end of stream is `none`, and a deadline or read failure keeps its typed cause. -/
@@ -1233,13 +1264,14 @@ read. A first success on the ordinary route moves its client to the winner. Any 
 client and retains it there when that close fails. -/
 private def staggeredAttempt (group : RetireGroup)
     (winnerCell : Task.Join (Client × Std.Net.SocketAddress))
-    (root? : Option RootStage)
+    (root? : Option RootStage) (clock : Runtime.Clock)
     (gate : Task.Task StartGate) (addr : Std.Net.SocketAddress) (ms : UInt32) :
     Task.EAsync LeanIn.Net.Error Unit := do
   match ← Task.EAsync.ofAsync (Task.Async.await gate) with
   | .abort => pure ()
   | .go =>
-      match ← captureError (connectOne addr ms) with
+      let clientHooks ← liftIO Runtime.Hooks.new
+      match ← captureError (connectOne clientHooks clock addr ms) with
       | .error e => throw e
       | .ok c =>
           if ← liftIO (retireClaimWinner group) then
@@ -1270,14 +1302,14 @@ private def staggeredAttempt (group : RetireGroup)
 The gate is resolved only after admission, so a refused start never submits a native connect. -/
 private def startStaggeredAttempt (group : RetireGroup)
     (winnerCell : Task.Join (Client × Std.Net.SocketAddress))
-    (root? : Option RootStage)
+    (root? : Option RootStage) (clock : Runtime.Clock)
     (index : Nat) (addr : Std.Net.SocketAddress) (ms : UInt32) :
     Task.EAsync LeanIn.Net.Error (Option (Task.Task StaggerEvent)) := do
   let gateCell ← liftIO (Task.Join.new : IO (Task.Join StartGate))
   let gateToken ← liftIO Task.Cancel.new
   let gate : Task.Task StartGate := ⟨gateCell, gateToken⟩
   let handle ← Task.EAsync.ofAsync
-    (Task.Async.spawn (attemptEvent index (staggeredAttempt group winnerCell root? gate addr ms)))
+    (Task.Async.spawn (attemptEvent index (staggeredAttempt group winnerCell root? clock gate addr ms)))
   let admitted ← liftIO (retireAdmit group handle)
   let push ← Task.EAsync.ofAsync Task.Async.push
   liftIO (Task.Join.resolveFirst gateCell push
@@ -1317,7 +1349,7 @@ private def startAttemptNow (group : RetireGroup)
       match addrs[index]? with
       | none => return none
       | some addr =>
-        match ← startStaggeredAttempt group winnerCell root? index addr ms with
+        match ← startStaggeredAttempt group winnerCell root? clock index addr ms with
         | none => return none
         | some handle =>
           let next := index + 1
@@ -1875,9 +1907,11 @@ private def rootCompleted (resolver : Resolver) (run? : Option (Std.Mutex TraceR
 /-- The connect body shared by both paths. `start` is the connect's monotonic start, `gauge?` this resolver's
 traced in-flight gauge (absent without a sink), `run?` the per-call trace state (absent without a sink),
 `timeoutValue` the budget's own value, and `hooks` the runtime hooks every child registration is attributed to.
-`root?` is present only when the caller entered through `connectHostRoot`: a winning client is staged there
-instead of being handed over, so the root token's settlement decides whether it is delivered or disposed. Whether
-the resolver has a trace sink changes only the events, not the staging. -/
+`clock` is the clock the budget's own sleep and every attempt's client are measured on: the production live clock
+for `connectHost`/`connectHostRoot`, the caller's for their `WithClock` variants. `root?` is present only when the
+caller entered through `connectHostRoot`: a winning client is staged there instead of being handed over, so the
+root token's settlement decides whether it is delivered or disposed. Whether the resolver has a trace sink changes
+only the events, not the staging. -/
 private def connectHostBody (host : String) (port : UInt16)
     (timeout : Std.Time.Millisecond.Offset) (resolver : Resolver)
     (happyEyeballsDelay : Option Std.Time.Millisecond.Offset)
@@ -1965,7 +1999,8 @@ private def connectHostBody (host : String) (port : UInt16)
                   abandonConnect
               let remaining := total - spent
               let ms : UInt32 := ((remaining / 1000000).max 1).min 0xFFFFFFFF |>.toUInt32
-              match ← captureError (connectOne addr ms) with
+              let attemptHooks ← liftIO Runtime.Hooks.new
+              match ← captureError (connectOne attemptHooks clock addr ms) with
               | .ok c =>
                   match root? with
                   | some stage =>
@@ -2043,15 +2078,19 @@ root only) before handing the client over; a winning cancellation cuts the stage
 its native close, reporting `.connectCancelled` when the root is traced. This applies with or without a sink.
 Plain `connectHost` never enables it — neither as an ordinary `Task.Async.spawn` nor as a nested call inside a
 composition that runs as a direct root — so its client transfers ownership at the `connectHost` handoff, and a
-later cancellation of an enclosing task is the caller's exposure. -/
+later cancellation of an enclosing task is the caller's exposure.
+
+`hooks` is the connect's own registration set, and `clock` is the one clock its runtime-managed deadlines use:
+the total budget and each stagger timer, plus the clock every attempt stores on the client it builds. The
+production entries pass `Clock.live`, and the `WithClock` entries pass the caller's clock; the native
+per-attempt timer behind `Runtime.Io.connectChecked` is the same on both. -/
 private def connectHostCore (host : String) (port : UInt16)
     (timeout : Std.Time.Millisecond.Offset) (resolver : Resolver)
-    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset) (stageRoot : Bool) :
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stageRoot : Bool) :
     Task.EAsync LeanIn.Net.Error (Client × Std.Net.SocketAddress) :=
   ⟨fun k ctx => do
     let start ← IO.monoNanosNow
-    let hooks ← Runtime.Hooks.new
-    let clock := Runtime.Clock.live hooks
     let requested := timeoutMs timeout
     let timeoutValue : TracedResult :=
       .error ((.failed "the connect deadline expired during resolution"), resolver.source)
@@ -2157,7 +2196,22 @@ def connectHost (host : String) (port : UInt16)
     (resolver : Resolver := Resolver.default)
     (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
     Task.EAsync LeanIn.Net.Error Client := do
-  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay false
+  let hooks ← liftIO Runtime.Hooks.new
+  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay hooks
+    (Runtime.Clock.live hooks) false
+  return client
+
+/-- **`connectHost` on the caller's clock.** Resolution, attempts, typed errors, trace events and the ownership
+handoff are `connectHost`'s; the supplied clock drives the total connect budget, every stagger timer and the
+returned client's stored clock, and nothing here selects a live clock. The native per-attempt connect timer is
+unchanged, so a deterministic caller decides the host budget rather than the C shim's timeout. -/
+def connectHostWithClock (host : String) (port : UInt16) (clock : Runtime.Clock)
+    (timeout : Std.Time.Millisecond.Offset := 10000)
+    (resolver : Resolver := Resolver.default)
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let hooks ← liftIO Runtime.Hooks.new
+  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay hooks clock false
   return client
 
 /-- **Connect by host and port, taking the direct root's ownership.** This is the entry for a computation run as
@@ -2171,7 +2225,22 @@ def connectHostRoot (host : String) (port : UInt16)
     (resolver : Resolver := Resolver.default)
     (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
     Task.EAsync LeanIn.Net.Error Client := do
-  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay true
+  let hooks ← liftIO Runtime.Hooks.new
+  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay hooks
+    (Runtime.Clock.live hooks) true
+  return client
+
+/-- **`connectHostRoot` on the caller's clock.** The direct root's staging, settlement callbacks, typed errors and
+trace events are `connectHostRoot`'s; the supplied clock drives the total connect budget, every stagger timer and
+the returned client's stored clock, and nothing here selects a live clock. The native per-attempt connect timer is
+unchanged. -/
+def connectHostRootWithClock (host : String) (port : UInt16) (clock : Runtime.Clock)
+    (timeout : Std.Time.Millisecond.Offset := 10000)
+    (resolver : Resolver := Resolver.default)
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let hooks ← liftIO Runtime.Hooks.new
+  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay hooks clock true
   return client
 
 /-- **Take exclusive read-and-write ownership of the socket.** The claim is atomic over the shared lifecycle

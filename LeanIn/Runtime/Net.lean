@@ -681,9 +681,11 @@ def serveNJoin (hooks : Hooks) (l : Listener) (n : Nat) (body : Conn → Task.EA
     monadLift (Task.Registry.add reg h)
   Task.EAsync.ofAsync (Task.Registry.joinAll reg)
 
-/-- The accept-until-stop loop of `serveUntilStopped`: one attempt per iteration, with the accepted connection's
-handle registered in a `Registry`, until `Executor.isStopping` — then `Registry.drain` awaits everything still
-registered, so the stop is a drain *operation* rather than a `List.forM` in the loop. -/
+/-- The accept-until-stop loop of `serveUntilStopped` and `serveUntilStoppedWithClock`: one attempt per
+iteration, with the accepted connection's handle registered in a `Registry`, until `Executor.isStopping` — then
+`Registry.drain` awaits everything still registered, so the stop is a drain *operation* rather than a `List.forM`
+in the loop. Every interval sleep is awaited on the caller's `clock`: the live one from `serveUntilStopped`, the
+supplied one from the `WithClock` entries. -/
 private partial def serveUntilStoppedLoop (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener)
     (clock : Clock) (interval : Std.Time.Millisecond.Offset) (body : Conn → Task.EAsync IO.Error Unit)
     (beginStop : Task.Registry (Except IO.Error Unit) → IO (IO Unit))
@@ -703,6 +705,17 @@ private partial def serveUntilStoppedLoop (hooks : Hooks) (e : Sched.Executor Ta
       Task.EAsync.ofAsync (do
         sleep clock interval)
       serveUntilStoppedLoop hooks e l clock interval body beginStop reg
+
+/-- **`serveUntilStopped` on the caller's clock.** The same accept loop and drain, with the poll interval
+awaited on `clock`; nothing on this path selects the live clock, so a driver holding a harness clock decides the
+instant the next attempt runs. The production entry `serveUntilStopped` passes `Clock.live hooks` instead. -/
+def serveUntilStoppedWithClock (hooks : Hooks) (clock : Clock) (e : Sched.Executor Task.Item cap)
+    (l : Listener) (interval : Std.Time.Millisecond.Offset) (body : Conn → Task.EAsync IO.Error Unit)
+    (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit := do
+  let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
+  monadLift (hs.forM (fun h => Task.Registry.add reg h))
+  let noDeadline : Task.Registry (Except IO.Error Unit) → IO (IO Unit) := fun _ => pure (pure ())
+  serveUntilStoppedLoop hooks e l clock interval body noDeadline reg
 
 /-- **Accept until the executor is stopping, then finish what is in flight and return.**
 
@@ -725,40 +738,53 @@ inFlightAfter=0 pendingHooks=0`.
 of the loop's already-accepted connections, not a parked accept — so the loop sleeps `interval` between attempts
 instead of parking on a selector. The accept-versus-shutdown choice is exactly a `select`, the interface has none
 yet, and the price of not having it is a drain whose latency is one poll interval rather than immediate. That
-interval is awaited on `Clock.live hooks`, built once here, so the loop's timing stays the production clock's:
-this signature offers no harness-driven drain. -/
+interval is awaited on this entry point's clock: `serveUntilStopped` builds `Clock.live hooks`, and
+`serveUntilStoppedWithClock` awaits the caller's clock instead, so a harness-driven driver can decide the instant
+the next attempt runs. -/
 def serveUntilStopped (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener)
     (interval : Std.Time.Millisecond.Offset) (body : Conn → Task.EAsync IO.Error Unit)
-    (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit := do
-  let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
-  monadLift (hs.forM (fun h => Task.Registry.add reg h))
-  let clock := Clock.live hooks
-  let noDeadline : Task.Registry (Except IO.Error Unit) → IO (IO Unit) := fun _ => pure (pure ())
-  serveUntilStoppedLoop hooks e l clock interval body noDeadline reg
+    (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit :=
+  serveUntilStoppedWithClock hooks (Clock.live hooks) e l interval body hs
 
-/-- **`serveUntilStopped` with a grace deadline.** Once the executor is stopping, the loop arms a
-one-shot timer for `grace`: if the drain of in-flight connections has not returned by then, `Io.stop`
-retires the loop, which fails parked operations and aborts parked timers, so a handler that would sleep
-forever cannot hold shutdown. The timer is disarmed when the drain returns first, so a completed drain
-is not followed by an unrelated loop stop. -/
-def serveUntilStoppedWithDeadline (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener)
+/-- **`serveUntilStoppedWithDeadline` on the caller's clock.** Both runtime-managed instants are `clock`: each
+poll interval is awaited on it, and the grace timer is armed with `clock.schedule`. Nothing on this path selects
+the live clock, so a driver holding a harness clock decides when the next attempt runs and when the drain
+deadline expires. The production entry passes `Clock.live hooks` instead. -/
+def serveUntilStoppedWithDeadlineWithClock (hooks : Hooks) (clock : Clock)
+    (e : Sched.Executor Task.Item cap) (l : Listener)
     (interval : Std.Time.Millisecond.Offset) (grace : Std.Time.Millisecond.Offset)
     (body : Conn → Task.EAsync IO.Error Unit)
     (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit := do
   let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
   monadLift (hs.forM (fun h => Task.Registry.add reg h))
-  let clock := Clock.live hooks
   let beginStop (reg : Task.Registry (Except IO.Error Unit)) : IO (IO Unit) := do
+    -- Capture the membership here, before the caller's `Registry.drain` takes and clears it: the grace
+    -- callback runs after the drain has started, so re-reading `reg.state` at that point would cancel
+    -- nothing. The snapshot is what the deadline cancels.
+    let inFlight ← reg.state.atomically (do return (← get))
     let cancel ← Task.Cancel.new
     let atDeadline : IO Unit := do
-      let hs ← reg.state.atomically (do return (← get))
-      for h in hs do
+      for h in inFlight do
         LeanIn.Task.Task.cancel h (fun it => e.pushInjectRaw it)
           (.error (.userError "the drain deadline expired"))
       Io.abortAll
     clock.schedule grace cancel atDeadline
     return (Task.Cancel.set cancel : IO Unit)
   serveUntilStoppedLoop hooks e l clock interval body beginStop reg
+
+/-- **`serveUntilStopped` with a grace deadline.** Once the executor is stopping, the loop arms a
+one-shot timer for `grace`: if the drain of in-flight connections has not returned by then, `Io.stop`
+retires the loop, which fails parked operations and aborts parked timers, so a handler that would sleep
+forever cannot hold shutdown. The timer is disarmed when the drain returns first, so a completed drain
+is not followed by an unrelated loop stop.
+
+Both instants this entry manages are one clock: `serveUntilStoppedWithDeadline` uses `Clock.live hooks` for the
+poll interval and the grace timer, and `serveUntilStoppedWithDeadlineWithClock` uses the caller's clock for both. -/
+def serveUntilStoppedWithDeadline (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener)
+    (interval : Std.Time.Millisecond.Offset) (grace : Std.Time.Millisecond.Offset)
+    (body : Conn → Task.EAsync IO.Error Unit)
+    (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit :=
+  serveUntilStoppedWithDeadlineWithClock hooks (Clock.live hooks) e l interval grace body hs
 
 /-- **An accept loop that waits on the listener instead of polling it.** `Listener.accept` parks until a
 connection arrives, so this loop neither sleeps between attempts nor delays an accept by a poll interval: where

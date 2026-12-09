@@ -144,6 +144,19 @@ through an AAAA-only listener in turn (TC5). One reader and one writer are admit
 `.busy` (TC7), and the exclusive `Tcp.claim` is refused while a read, write, or earlier claim is active and after
 close or shutdown (C1a–C1d), while a claimed client refuses further socket work and stays closeable (C1e).
 
+**The clock seam is additive, and the live clock is still the default.** The connect entries have `*WithClock`
+variants — `Tcp.connectWithClock`, `Tcp.connectAddrWithClock`, `Tcp.connectHostWithClock`,
+`Tcp.connectHostRootWithClock` — that take the caller's `Runtime.Clock` for the runtime-managed deadlines on
+their route: a host connect's total budget and stagger timers, and the returned client's stored clock that
+`recv`'s idle deadline is measured on; the native per-attempt connect timer behind `Runtime.Io.connect` stays
+outside the seam and keeps its own timer. The serve-accept loops have `Runtime.serveUntilStoppedWithClock` and
+`Runtime.serveUntilStoppedWithDeadlineWithClock`, which take the caller's clock for the poll interval and, in the
+deadline variant, the grace timer. The live-clock entries are unchanged: `Tcp.connect`, `Tcp.connectAddr`,
+`Tcp.connectHost`, `Tcp.connectHostRoot`, `Runtime.serveUntilStopped` and `Runtime.serveUntilStoppedWithDeadline` keep
+their signatures and build `Clock.live hooks` themselves, and no `WithClock` path selects a live clock (CS1,
+[`tests/clock-seam-contract.md`](../tests/clock-seam-contract.md), run
+`nix develop -c bash tests/clock-seam-contract.sh CS1`).
+
 **Direct TLS.** NATS direct TLS is not TLS-first: the caller connects TCP, reads the plaintext `INFO` line with
 `Tls.readPreface`, and then calls `Tls.start` on the same client. The TLS-first convenience `connect host port
 config` from requirements §3.3 is not implemented. The `tls://` carrier connects TCP itself and calls
