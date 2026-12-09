@@ -499,34 +499,38 @@ release runs the full suite and the model checks.
     },
     {
       "id": "M0a",
-      "title": "Opaque Channel and owner-routed mailbox boundary",
-      "outcome": "Task.Sync.Channel becomes an opaque public type; send-triggered and close-triggered retries route to the recorded owner before dequeue; the existing queue and one-shot cells are reused; no global push-route swap; the live single-carrier warning is removed.",
+      "title": "Opaque Channel and warning removal",
+      "outcome": "Task.Sync.Channel becomes an opaque public type backed by a private implementation, exposing only the stated operations; the live single-carrier warning is removed. No exact-worker owner-route claim is made here.",
       "dependsOn": [],
       "consumes": [],
       "ownedPaths": [
         "LeanIn/Task/Sync.lean",
-        "tests/channel-owner-route-contract.md",
-        "tests/channel-owner-route-contract.sh"
+        "tests/channel-opacity-contract.md",
+        "tests/channel-opacity-contract.sh",
+        "LeanIn/Test/Control.lean",
+        "docs/PERFORMANCE.md"
       ],
-      "overlap": "advisory",
-      "overlapNote": "M0b depends on this API; no other production path overlaps.",
-      "order": 1,
+      "overlap": "serialize",
+      "overlapNote": "Shares Sync and Test/Control with R2/S1/D0/R0H; PERFORMANCE with docs; serialized before them.",
+      "order": 8.5,
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
       "branch": "wi/channel-opaque",
       "evidence": [
-        "tests/channel-owner-route-contract: two-carrier fixture proves the exact worker, delivery, and cancel-before-retry with a live receiver control",
-        "the public Channel is abstract; no Std.Mutex/ChanState/cap exposed"
+        "tests/channel-opacity-contract: public Channel is abstract; no Std.Mutex/ChanState/cap exposed",
+        "the live single-carrier warning is gone",
+        "Control benchmark migrated off the private state; PERFORMANCE.md:635-659 numbers marked withdrawn/superseded"
       ],
-      "commit": "channels: make the mailbox opaque and owner-routed"
+      "commit": "channels: make the public Channel opaque"
     },
     {
       "id": "M0b",
       "title": "Document and test the mailbox fan-out pattern",
       "outcome": "The bounded opaque Channel and one-shot Join/Promise are documented and tested for one owner receiver and many worker senders: full/empty/close, backpressure, cancellation, cross-carrier wake, select, and one-shot request/reply; docs state only observed behavior.",
       "dependsOn": [
-        "M0a"
+        "M0a",
+        "R2"
       ],
       "consumes": [],
       "ownedPaths": [
@@ -654,6 +658,36 @@ release runs the full suite and the model checks.
         "the surviving TCP/pinned transport and model checks pass"
       ],
       "commit": "net: remove TLS from the runtime"
+    },
+    {
+      "id": "R2",
+      "title": "Owner-targeted task route for the mailbox and pinned lift",
+      "outcome": "The runtime exposes a safe owner-targeted wake route (not routeAt, not resumeShared, not resume) that wakes the recorded owner before dequeue; the mailbox and pinned lift use it with exact-worker evidence and cancel-before-retry.",
+      "dependsOn": [
+        "M0a"
+      ],
+      "consumes": [],
+      "ownedPaths": [
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Task/Sync.lean",
+        "tests/channel-owner-route-contract.md",
+        "tests/channel-owner-route-contract.sh"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "Shares runtime/Task/Sync/Net with C0/P5a/D0/S1/R0H; serialized as the route owner.",
+      "order": 8.6,
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/owner-route",
+      "evidence": [
+        "tests/channel-owner-route-contract: two-carrier exact-worker delivery and cancel-before-retry, with a live receiver control",
+        "the owner-targeted route is the only wake used; no global push-route swap"
+      ],
+      "commit": "runtime: add the owner-targeted task route"
     }
   ]
 }
