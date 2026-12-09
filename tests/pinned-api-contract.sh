@@ -366,16 +366,37 @@ private def fakeClock : Runtime.Clock :=
   , swept := false }
 
 /-- The PL1 owner-lane work chain: each step drives worker 0's own loop once, refreshes its LIFO
-allowance, and re-enqueues its successor in the same slot until the caller stops it. The handler's
-pinned receive, child and cancel steps are therefore taken from worker 0's own lane. -/
+allowance, and re-enqueues its successor in the same slot. It keeps feeding the lane after the
+executor starts stopping, up to a fixed teardown ceiling, so a body continuation delivered behind the
+stop still runs: the `body-completed` latch ends the chain normally, and the ceiling's stop control
+ends it if the body stays parked. The handler's pinned receive, child and cancel steps are therefore
+taken from worker 0's own lane. -/
 private partial def pa7Chain (e : Sched.Executor LeanIn.Task.Item 256)
-    (cancel : LeanIn.Task.Cancel) (stop : IO.Ref Bool) : LeanIn.Task.Async Unit := do
+    (cancel : LeanIn.Task.Cancel) (bodyCompleted : Std.Mutex Bool)
+    (stop : IO.Ref Bool) (postStop : IO.Ref Nat) : LeanIn.Task.Async Unit := do
   let _ ← LeanIn.Task.Async.ofIO (Runtime.Io.driveOnce true)
   let _ ← LeanIn.Task.Async.ofIO (e.tickFor 0)
-  let done ← LeanIn.Task.Async.ofIO (stop.get)
-  unless done do
+  let stopNow ← LeanIn.Task.Async.ofIO (stop.get)
+  let done ← LeanIn.Task.Async.ofIO (bodyCompleted.atomically do return (← get))
+  let stopping ← LeanIn.Task.Async.ofIO (e.isStopping)
+  let keepGoing ←
+    if stopNow then pure false
+    else if done then
+      let _ ← LeanIn.Task.Async.ofIO (stop.set true)
+      pure false
+    else if stopping then
+      let n ← LeanIn.Task.Async.ofIO (postStop.modifyGet fun n =>
+        let next := n + 1
+        (next, next))
+      if n < 1024 then pure true
+      else
+        let _ ← LeanIn.Task.Async.ofIO (stop.set true)
+        pure false
+    else pure true
+  if keepGoing then
     let item := LeanIn.Task.Item.ofIndexed (some cancel)
-      (Runtime.fired cancel e (pa7Chain e cancel stop) (fun _ _ => pure ()))
+      (Runtime.fired cancel e (pa7Chain e cancel bodyCompleted stop postStop)
+        (fun _ _ => pure ()))
     let _ ← LeanIn.Task.Async.ofIO (e.spawnInto 0 item)
   pure ()
 
@@ -399,13 +420,24 @@ private def runCase (scenario : String) : IO UInt32 := do
   let pa7Settlements ← Std.Mutex.new (0 : Nat)
   let pa7NormalSettlements ← Std.Mutex.new (0 : Nat)
   let leafCb ← Std.Mutex.new (none : Option (Runtime.PinnedConn.LeafResult Nat → IO Unit))
-  let handlerDoneEv ← Event.new
-  let chainStop ← IO.mkRef (false : Bool)
+  let pa7Stage ← Std.Mutex.new "body-not-entered"
+  let setPa7Stage (stage : String) : IO Unit := do
+    pa7Stage.atomically do set stage
+    say s!"pa|pa7-stage|stage={stage}"
+  let pa7BodyCompleted ← Std.Mutex.new false
+  let pa7ChainStop ← IO.mkRef (false : Bool)
+  let pa7PostStop ← IO.mkRef (0 : Nat)
   let chainCancel ← LeanIn.Task.Cancel.new
+  if scenario == "PA7" then
+    setPa7Stage "body-not-entered"
   let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
     addrCell.atomically do set (some (addrText addr))
     Event.signal addrEv
   let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    if scenario == "PA7" then
+      ownerIO pc (setPa7Stage "body-entered")
+    else
+      pure ()
     let otid ← ownerIO pc tidNow
     let tids ← ownerIO pc (metricTids e)
     ownerIO pc (setOptNat ownerWorkerCell (workerOf tids otid))
@@ -511,7 +543,9 @@ private def runCase (scenario : String) : IO UInt32 := do
           let stepWorker ← crossCtxCell.atomically do pure (← get)
           return s!"pa|scenario=PA6|ownerWorker={natText ownerWorker}|childOwner={natText childWorker}|crossWorker={natText crossWorker}|stepWorker={natText stepWorker}|result={resultKind}|ownerAwait=value:{controlValue}"))
     | "PA7" =>
+        ownerIO pc (setPa7Stage "recv-entered")
         let read ← Runtime.PinnedConn.recv pc 1
+        ownerIO pc (setPa7Stage "recv-returned")
         let readTag := match read with
           | some b => s!"some:{b.size}"
           | none => "none"
@@ -524,6 +558,12 @@ private def runCase (scenario : String) : IO UInt32 := do
           ownerIO pc (setOptNat childStartWorker (workerOf ctids ctid))
           pure (42 : Nat))
         let va ← Runtime.Pinned.await ca
+        -- Same-detector affirmative control: the identical public owner-only probe, taken
+        -- immediately after the normal child's await, must succeed so the post-cancel probe below
+        -- reports the cancellation's effect rather than a broken detector.
+        let normalAwaitOwnerProbe ← Runtime.Pinned.handle
+          (ownerIO pc (pure "ok"))
+          (fun e => pure s!"error:{toString e}")
         -- Affirmative control for the cancellation clause below: a `finally` child that completes
         -- normally must run its hook exactly once, in the same run.
         let cn ← Runtime.Pinned.spawn (Runtime.Pinned.finally
@@ -537,24 +577,40 @@ private def runCase (scenario : String) : IO UInt32 := do
         let ctids2 ← ownerIO pc (metricTids e)
         ownerIO pc (setOptNat cancelWorker (workerOf ctids2 cw))
         Runtime.Pinned.cancel cb (IO.userError "pinned-api: PA7 child cancelled")
+        -- Post-cancel body segment: the cancelled child's public `Pinned.await` is observed locally
+        -- so the segment continues, and the first public owner-only probe follows it with no
+        -- intervening shared crossing. That probe is wrapped so a refused off-owner continuation is
+        -- caught and reported rather than propagated to the route; either branch emits one complete
+        -- record, and only after the probe.
+        let pa7Record (vbKind postProbe : String) : IO String := do
+          let ownerWorker ← readOptNat ownerWorkerCell
+          let readW ← readOptNat readWorker
+          let startW ← readOptNat childStartWorker
+          let cancelW ← readOptNat cancelWorker
+          let settlements ← pa7Settlements.atomically do pure (← get)
+          let normalSettlements ← pa7NormalSettlements.atomically do pure (← get)
+          setPa7Stage "record-emitted"
+          pa7BodyCompleted.atomically do set true
+          return s!"pa|scenario=PA7|ownerWorker={natText ownerWorker}|readWorker={natText readW}|read={readTag}|childStartWorker={natText startW}|childValue={va}|cancelWorker={natText cancelW}|childOutcome={vbKind}|settlements={settlements}|normalSettlements={normalSettlements}|normalAwaitOwnerProbe={normalAwaitOwnerProbe}|postCancelOwnerProbe={postProbe}"
         let vb ← Runtime.Pinned.handle
           (do
             let u ← Runtime.Pinned.await cb
-            pure (Except.ok u))
-          (fun e => pure (Except.error e))
+            pure (Except.ok u : Except IO.Error Unit))
+          (fun e => pure (Except.error e : Except IO.Error Unit))
         let vbKind := match vb with
           | .ok () => "ok"
           | .error (.userError _) => "userError"
           | .error _ => "otherError"
-        let ownerWorker ← ownerIO pc (readOptNat ownerWorkerCell)
-        let readW ← ownerIO pc (readOptNat readWorker)
-        let startW ← ownerIO pc (readOptNat childStartWorker)
-        let cancelW ← ownerIO pc (readOptNat cancelWorker)
-        let settlements ← ownerIO pc (pa7Settlements.atomically do pure (← get))
-        let normalSettlements ← ownerIO pc (pa7NormalSettlements.atomically do pure (← get))
-        ownerIO pc (do
-          say s!"pa|scenario=PA7|ownerWorker={natText ownerWorker}|readWorker={natText readW}|read={readTag}|childStartWorker={natText startW}|childValue={va}|cancelWorker={natText cancelW}|childOutcome={vbKind}|settlements={settlements}|normalSettlements={normalSettlements}"
-          Event.signal handlerDoneEv)
+        let _ ← Runtime.Pinned.handle
+          (do
+            let probe ← ownerIO pc (pure "ok")
+            let _ ← Runtime.Pinned.awaitShared (reportSharedIO (pa7Record vbKind probe))
+            pure ())
+          (fun e => do
+            let _ ← Runtime.Pinned.awaitShared
+              (reportSharedIO (pa7Record vbKind s!"error:{toString e}"))
+            pure ())
+        pure ()
     | _ =>
         ownerIO pc (say s!"pa|scenario={scenario}|unknown=1")
   let server ← IO.asTask (do
@@ -568,16 +624,26 @@ private def runCase (scenario : String) : IO UInt32 := do
   let addr ← addrCell.atomically do pure (← get)
   if scenario == "PA7" then
     let chainItem := LeanIn.Task.Item.ofIndexed (some chainCancel)
-      (Runtime.fired chainCancel e (pa7Chain e chainCancel chainStop) (fun _ _ => pure ()))
+      (Runtime.fired chainCancel e
+        (pa7Chain e chainCancel pa7BodyCompleted pa7ChainStop pa7PostStop)
+        (fun _ _ => pure ()))
     e.spawnInto 0 chainItem
     e.pushPinnedRaw 0 (LeanIn.Task.Item.ofAction (pure ()))
   say s!"pa|scenario={scenario}|ready={addr.getD "127.0.0.1:0"}"
-  if scenario == "PA7" then
-    Event.wait handlerDoneEv
-    chainStop.set true
   match ← IO.wait server with
-  | .ok () => pure ()
-  | .error err => say s!"pa|scenario={scenario}|serverTaskError|message={toString err}"
+  | .ok () =>
+      if scenario == "PA7" then
+        say "pa|scenario=PA7|serverTask=ok"
+      else
+        pure ()
+  | .error err =>
+      if scenario == "PA7" then
+        say s!"pa|scenario=PA7|serverTask=error|message={toString err}"
+      else
+        say s!"pa|scenario={scenario}|serverTaskError|message={toString err}"
+  if scenario == "PA7" then
+    let stage ← pa7Stage.atomically do pure (← get)
+    say s!"pa|pa7-stage-final|stage={stage}"
   return 0
 
 public def main (args : List String) : IO UInt32 := do
@@ -902,16 +968,32 @@ check_pa6() {
 }
 
 check_pa7() {
-  local out="$1" rec n settlements
+  local out="$1" rec n settlements key missing
   n="$(grep -c '^pa|scenario=PA7|ownerWorker=' "$out" || true)"
+  if [ "$n" -eq 0 ]; then
+    setup_error "the PA7 fixture produced no complete record; the run never reached its assertion" \
+      "$(grep '^pa|pa7-stage' "$out" || true)" \
+      "$(tail -n 20 "$out")"
+  fi
   if [ "$n" -ne 1 ]; then
     printf 'PA7 Then failed — observed %s PA7 records, not exactly one\n' "$n" >&2
     return 1
   fi
   rec="$(grep '^pa|scenario=PA7|ownerWorker=' "$out" | head -n 1)"
   if [ -z "$rec" ]; then
-    printf 'PA7 Then failed — no owner record\n' >&2
-    return 1
+    setup_error "the PA7 fixture produced no owner record; the run never reached its assertion" \
+      "$(tail -n 20 "$out")"
+  fi
+  missing=""
+  for key in ownerWorker readWorker read childStartWorker childValue cancelWorker childOutcome \
+             settlements normalSettlements normalAwaitOwnerProbe postCancelOwnerProbe; do
+    if [ -z "$(field "$rec" "$key")" ]; then
+      missing="${missing:+$missing,}$key"
+    fi
+  done
+  if [ -n "$missing" ]; then
+    setup_error "the PA7 fixture record is incomplete; the run never reached its assertion" \
+      "missing field(s): $missing" "record: $rec"
   fi
   local owner
   owner="$(field "$rec" ownerWorker)"
@@ -934,18 +1016,34 @@ check_pa7() {
       "$(field "$rec" childOutcome)" >&2
     return 1
   fi
-  # Cancellation is abort-style: the cancelled task's handle is settled, its body never unwinds,
-  # so its `finally` hook does not run. The same run's normally-completing `finally` child is the
-  # affirmative control that the hook does run when the body completes.
-  settlements="$(field "$rec" settlements)"
-  if [ "$settlements" != "0" ]; then
-    printf 'PA7 Then failed — a cancelled task ran its finalizer %s time(s); cancellation is abort-style\n' \
-      "$settlements" >&2
-    return 1
-  fi
+  # Cancellation stops the cancelled child's body and settles its handle through the registered
+  # finalizer exactly once. The same run's normally-completing `finally` child is the affirmative
+  # control that the hook runs when the body completes; it is asserted first, so the cancelled count
+  # is reached only after the finalizer path is shown to work in this invocation.
   if [ "$(field "$rec" normalSettlements)" != "1" ]; then
     printf 'PA7 Then failed — the normally-completing finalizer ran %s time(s), expected exactly one\n' \
       "$(field "$rec" normalSettlements)" >&2
+    return 1
+  fi
+  settlements="$(field "$rec" settlements)"
+  if [ "$settlements" != "1" ]; then
+    printf 'PA7 Then failed — a cancelled task ran its finalizer %s time(s), expected exactly one\n' \
+      "$settlements" >&2
+    return 1
+  fi
+  # Same-detector control: the identical public owner-only probe succeeds immediately after the
+  # normal child's `Pinned.await`, so the post-cancel probe below reports the cancellation's effect
+  # rather than a broken detector. It is checked first, before the case's own Then.
+  if [ "$(field "$rec" normalAwaitOwnerProbe)" != "ok" ]; then
+    printf 'PA7 Then failed — normalAwaitOwnerProbe=%s, expected ok\n' \
+      "$(field "$rec" normalAwaitOwnerProbe)" >&2
+    return 1
+  fi
+  # The first public owner-only probe after the cancelled child's `Pinned.await` runs the connection's
+  # owner check before it registers, so `ok` is the intended owner-aligned result.
+  if [ "$(field "$rec" postCancelOwnerProbe)" != "ok" ]; then
+    printf 'PA7 Then failed — postCancelOwnerProbe=%s, expected ok\n' \
+      "$(field "$rec" postCancelOwnerProbe)" >&2
     return 1
   fi
   return 0
@@ -1003,7 +1101,8 @@ pa_route_run() {
 # --- PA8: the failing success finalizer on the public route ---------------------------------------
 # One HTTP GET through the public pinned group route and Server.serveConnStd. The StdHandler's streamed
 # body wraps one pinned sink write in Pinned.finally; the finalizer increments a test-owned IO.Ref and
-# then raises. The counter is read after the one-request route completes.
+# then raises. The public route records exactly one `pa|scenario=PA8|server=ok` outcome; the shell
+# requires that control before it evaluates the counter, which is read after the route completes.
 
 pa8_source() {
   local dir="$1"
@@ -1077,7 +1176,7 @@ private def runCase : IO UInt32 := do
     addrCell.atomically do set (some (addrText addr))
     Event.signal addrEv
   let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc =>
-    LeanIn.Http.Server.HttpM.toRoute (LeanIn.Http.Server.serveConnStd cfg pc (handlerFor pc))
+    LeanIn.Http.Server.serveConnStd cfg pc (handlerFor pc)
   let server ← IO.asTask (do
     let (_, outcome) ← Runtime.serveGroupCarriers e hooks 2 (Runtime.loopback 0) (some 1) true
       announce body
@@ -1180,7 +1279,6 @@ build_http_probe() {
     setup_error "the PA8 caller produced no C output"
   lake env leanc -o "$probe_http" "$tmp/probe-http.c" \
     "$repo_root/.lake/build/ir/LeanIn/Http/Server.c" \
-    "$repo_root/.lake/build/ir/LeanIn/Runtime/VM.c" \
     "$repo_root/.lake/build/ir/LeanIn/Http/StdHandler.c" \
     "$repo_root/.lake/build/ir/LeanIn/Http/Contract.c" \
     "@$tmp/link.http" >"$tmp/probe-http.link.log" 2>&1 ||
@@ -1242,7 +1340,12 @@ PY
 }
 
 check_pa8() {
-  local out="$1" rec count
+  local out="$1" rec count server_count
+  server_count="$(grep -c '^pa|scenario=PA8|server=ok$' "$out")"
+  if [ "$server_count" -ne 1 ]; then
+    setup_error "the PA8 run recorded $server_count server=ok outcomes, expected exactly 1" \
+      "$(tail -n 20 "$out")"
+  fi
   rec="$(grep '^pa|scenario=PA8|finalizerCount=' "$out" | tail -n 1)"
   if [ -z "$rec" ]; then
     setup_error "the PA8 run produced no finalizerCount record" "$(tail -n 20 "$out")"

@@ -2,9 +2,12 @@
 
 `LeanIn.Net.Tcp.connectHost` can report what resolution observed through an optional `Resolver.trace?` sink.
 `Resolver.withTrace` attaches the sink and that resolver's own in-flight gauge; `TraceEvent` carries the lookup
-start, completion, failure, cancellation, the winning address, and the source of the path that ran. These checks
-drive that at the public `connectHost` boundary and read the typed events the sink received. Nothing below asserts
-an internal call, a log string, a delay or an elapsed time.
+start, completion, failure, cancellation, the winning address, and the source of the path that ran. RT1–RT13
+drive the public `connectHost` boundary (or `connectHostRoot` where a scenario names that direct-root entry) and
+read the typed `TraceEvent` rows the sink received; RT14 uses the public `connectHostRoot` root entry for its
+root-cell and `Task.awaitCleanup` outcome, with no `TraceEvent` claim; RT15 uses the public
+`Runtime.serveGroupCarriers` loopback route and reads the pinned handler's record. Nothing below asserts an
+internal call, a log string, a delay or an elapsed time.
 
 ```sh
 nix develop -c lake build tcpClient
@@ -21,6 +24,8 @@ nix develop -c bash tests/resolve-telemetry-contract.sh RT10
 nix develop -c bash tests/resolve-telemetry-contract.sh RT11
 nix develop -c bash tests/resolve-telemetry-contract.sh RT12
 nix develop -c bash tests/resolve-telemetry-contract.sh RT13
+nix develop -c bash tests/resolve-telemetry-contract.sh RT14
+nix develop -c bash tests/resolve-telemetry-contract.sh RT15
 ```
 
 The fixture is `tests/resolve-telemetry-contract.sh`. It compiles a temporary downstream Lean client that imports
@@ -54,6 +59,13 @@ scenario's own Then that does not hold exits 1 and prints the assertion that fai
   directly to `connectHostRoot` under the single-carrier `Runtime.run`, enqueues the root cancellation as an item
   on the shared inject after the handle exists, and sends the fixture release only after the root has settled
   cancelled.
+- **Pinned route.** RT15 starts the public `Runtime.serveGroupCarriers` loopback route from the same generated
+  client, with one carrier and a fixed connection count. Worker `0` binds the listener and announces its address;
+  the route's handler receives a `PinnedConn`, spawns a child through `Pinned.finally`, cancels it, and reads the
+  child's cell and the public `PinnedTask.awaitCleanup` channel before the handler returns. A plain loopback
+  client from the driver connects to the announced address, and the route's own result is printed on a separate
+  `resolveTelemetry|RT15-route|` line rather than mixed into the scenario record. Nothing leaves loopback, and no
+  private seam is used.
 - **Listener.** RT1–RT3 and RT12 use local Python TCP echo listeners bound to ephemeral `127.0.0.1` ports; RT12
   uses one per case. Each records the accepted payload, echoes the same bytes, and accepts a fixed number of
   connections. No external network is reached.
@@ -63,6 +75,14 @@ scenario's own Then that does not hold exits 1 and prints the assertion that fai
   for the zero-budget case; the same `Runtime.Io.resolveStats.started` reading is the detector for both the
   affirmative control and the queued cancellation. RT11 uses that same detector and registration gate through
   `Task.cancel` instead of `Runtime.cancel`.
+- **Queue refusal.** RT14 fills the carrier's native submission queue from one step with the same
+  `Runtime.npUvConnect` submissions the close-recovery fixture uses, before the loop can apply them, until one
+  submission is refused. The refusal is a same-run observation, not an inferred queue state, and a run that never
+  observes it is a setup error. RT14's fixed resolver answers only the loopback echo listener's address; the
+  listener accepts the staged connection and asserts no bytes. RT15 fills the same queue from the finalizer's
+  owner step on the pinned route through the fixture `Clock`'s `scheduleCancel` route, records the refusal as
+  `queueRefused` and the attempt count as `fillAttempts`, and then calls `PinnedConn.close`; a run that never
+  observes the refusal is a setup error.
 - **Cache clock.** RT3–RT5 construct `ResolverCache` with a fixed `HarnessClock`-backed `now` and fixed positive
   and negative TTLs, so no expiry is near and no live clock is read.
 - **Nested caches.** RT8/RT9 use two fixed-clock caches: an inner cache over the fake origin, prewarmed with one
@@ -150,6 +170,19 @@ clients the result-ready continuation handed over (zero for a cancelled root), t
 cancellation phase failure the injected cancellation item caught after the settlement, and the fixture's
 observation that the late IPv6 attempt was accepted and that the accepted connection reached EOF. `lateAccepted`
 and `lateEof` are `0`/`1` readings; a missing observation makes the driver print `-`, which is a setup error.
+
+RT14's record is its own shape rather than the general record: `queueRefused` and `fillAttempts` are the
+same-run native-queue refusal control, `staged` says whether the direct root produced a client, `rootCell` and
+`rootMessage` are the parsed root-handle value, `cleanupClass` and `cleanupMessage` are the parsed
+`Task.awaitCleanup` result read after the root reaches terminal cancellation, and `cancelClass`/`cancelMessage`
+record what `Task.cancel` returned or threw without being asserted. The record makes no waiter-parking, delivery,
+token, context or worker claim.
+
+RT15's record is its own shape: `queueRefused` and `fillAttempts` are the finalizer's same-run native-queue
+refusal control, and `cell` and `cleanup` are the complete tagged payloads (`ok`, or `userError:<full message>`)
+of the child's cell and of the public `PinnedTask.awaitCleanup` result. Its separate
+`resolveTelemetry|RT15-route|` line carries the route's own result and is never parsed as part of the record. The
+record makes no worker-identity, waiter-parking, caller/resumed-worker, token or context-preservation claim.
 
 On every event with a `startNanos`/`endNanos` pair the record asserts `endNanos >= startNanos` and exactly
 `event.durationNanos? = some (endNanos - startNanos)`. `durationNanos?` is a computed accessor over the event's
@@ -560,3 +593,119 @@ parks, before the local pool empties. No submission event is asserted. If no IPv
 release within the fixture's guard, the case reports a setup/contract mismatch at `lateAccepted` rather than the
 leak this check names. The `fillerHeld` precondition and the late acceptance are reported as setup mismatches, not
 as the leak; only `lateEof=0` after `lateAccepted=1` is the behavior red.
+
+## RT14 — a direct-root cancellation publishes its close refusal through the cleanup accessor
+
+**Given.** A local loopback echo listener and a fixed resolver that answers only its address. The driver applies
+`Task.Async.spawnRoot` directly to the public `connectHostRoot` over that resolver. The result-ready continuation
+records that the direct root produced a client, fills the calling carrier's native submission queue with
+`Runtime.npUvConnect` submissions from that same step until one is refused — the control the close-recovery
+fixture uses — and then blocks synchronously on an `IO.Promise` gate, so the root item is still firing and its
+token is undecided when the cancellation begins. That gate holds the staged-client handoff, not cleanup
+publication, and no separate cleanup waiter is started before publication.
+
+**When.** A dedicated controller thread waits for the fill control, then calls the public
+`Task.cancel root (Runtime.sharedPush e) (.error .cancelled)`. The root's registered cancellation settlement runs
+`closePending` on the staged client; its native close submission lands on the connection's own full submission
+queue and is refused, so the settlement observer reports exactly
+`IO.Error.userError "Io.close: the shim refused to close the connection"`. The controller records what
+`Task.cancel` returned or threw and then releases the gate. Once the root cell has reached its terminal result,
+the client calls `Task.awaitCleanup` on the same handle and reads the already-published cleanup result.
+
+**Then.**
+
+- **Root cell.** The awaited root is exactly `.error .cancelled` (`rootCell=cancelled`, with no message). The
+  root-cell value is parsed independently of the cleanup result.
+- **Cleanup accessor.** The parsed cleanup result is exactly
+  `.error (.userError "Io.close: the shim refused to close the connection")` — `cleanupClass=userError` and that
+  exact `cleanupMessage`.
+- **Affirmative control.** The same run's queue fill observed at least one refused connect submission
+  (`queueRefused=1`), and the direct root produced a client (`staged=1`). A missing refusal or a missing staged
+  client is a setup error, so the close refusal is never inferred from a queue state the run did not observe.
+- **No parked-waiter claim.** The public run does not assert that a waiter parked before publication, that a
+  parked delivery occurred exactly once, or that caller and resumed worker identities match. The stable result,
+  exactly-once settlement and parked delivery, and a parked waiter's captured cancellation token and route-table
+  context are source-review obligations, stated below, not assertions of this run.
+
+`Task.cancel` may return or throw; the record carries `cancelClass` and `cancelMessage`, and no assertion depends
+on an asynchronous observer failure escaping that call.
+
+**Why.** A direct root's cancellation owns the staged client's terminal close. When that close is refused, the
+caller must be able to obtain the failure: the root cell still carries the caller's exact cancellation value, and
+the separate cleanup channel must publish the first observer/accessor failure rather than reporting a clean
+shutdown. A cleanup result of `.ok ()` would tell a caller that nothing failed while the connection it handed over
+was never closed, leaving the refusal observable only inside the cancelling call — or nowhere at all.
+
+### Limit: the later accessor is observed; the parked path is source-review-only
+
+The accessor call happens after the root cell has reached terminal cancellation, so this run reads the
+already-published stable result and neither exercises nor claims the pre-publication parked-waiter path. That path
+cannot be driven at the approved `connectHostRoot` boundary: `Task.awaitCleanup` returns `.ok ()` before a claim
+and registers only when a claim exists with no published result, the producer of a pending cleanup slot
+(`Pinned.finally`) is private, and `connectHostRoot` exposes no gate that holds publication open. The parked path
+is therefore reviewed in source rather than evidenced here: the terminal result exposed to a waiter parked after
+the claim and before publication, and to a later accessor, is the same stable result; the first observer/accessor
+failure takes precedence over a generic cleanup result; the provisional aggregate is not published while observer
+outcome is unresolved; exactly-once settlement and parked delivery are preserved; and a parked waiter is delivered
+with its captured cancellation token and route-table context. No worker identity is claimed.
+
+The check reaches the refusal through the shim's own submission queue rather than a test hook: the fill and the
+close contend for one queue on the connection's loop context, and the first refused connect submission is the
+affirmative control. The queue is filled from the carrier step that runs the result-ready continuation and is not
+applied while that item is parked, so the close submission is refused without a timing threshold. `Task.cancel`
+returning or throwing the close refusal is recorded, not required: the contract is that `Task.awaitCleanup`
+publishes it. No elapsed time, sleep or scheduler order is asserted.
+
+## RT15 — a pinned finalizer's refused close is published through the cleanup accessor
+
+**Given.** The generated client runs the public `Runtime.serveGroupCarriers` loopback route with one carrier and
+a fixed connection count. Worker `0` binds the listener and announces its address, and a plain loopback client
+from the driver connects to it. The route's handler receives the `PinnedConn` and spawns a child through
+`Pinned.spawn (Pinned.finally child fin)`. The child body first announces on the public `PinnedConn.awaitLeaf`
+seam that its finalizer is registered, and the handler waits for that announcement before it cancels, so the
+cancellation always runs the registered finalizer; the body then parks on the same seam without registering
+anything, so only that cancellation settles it. The finalizer runs on the connection's owner and uses the public
+`Clock` route: it sleeps on a fixture `Clock` whose `scheduleCancel` fills the connection's native submission
+queue with the `Runtime.npUvConnect` submissions the close-recovery fixture uses until one is refused, records
+`queueRefused` and `fillAttempts`, and only then fires, so the `PinnedConn.close` it calls next is refused by the
+same full queue.
+
+**When.** The handler cancels the child with exactly `IO.Error.userError "RT15 supplied cancellation"`, then
+awaits the child through `Pinned.await` wrapped in `Pinned.handle` to read the child's cell, and reads the public
+`PinnedTask.awaitCleanup` channel through `Pinned.awaitShared`/`Shared.ofEAsync`, wrapped the same way. The
+cancellation's cell settlement and the parked accessor delivery are both finalized by the cleanup publication, so
+both readings are taken from the published result. The handler prints the RT15 record before it returns, then
+makes exactly one public `Runtime.npUvRunNowait` call on the owner through `PinnedConn.awaitLeaf`, and returns;
+the server thread prints a separate `resolveTelemetry|RT15-route|` line for the route's own result.
+
+**Then.**
+
+- **Setup controls.** The finalizer's fill observed at least one refused connect submission (`queueRefused=1`) and
+  made at least one attempt (`fillAttempts>=1`); either missing is a setup error. The child cell is exactly
+  `userError:RT15 supplied cancellation` — the caller's supplied cancellation, bound as the complete tagged
+  payload rather than a bare category. That binding is the precondition that the cancellation reached the child
+  and the finalizer path ran for it; a different value is a setup error, not this scenario's red.
+- **Cleanup accessor.** The parsed cleanup result is exactly
+  `userError:Io.close: the shim refused to close the connection`. This is RT15's own `Then`: it asserts the published
+  cleanup outcome through the public accessor, including the complete message rather than only a category.
+
+The RT15 record is its own shape (`queueRefused`, `fillAttempts`, `cell`, `cleanup`), and its
+`resolveTelemetry|RT15-route|` line is evaluated only after the own `Then` holds: a missing, repeated or non-`ok`
+route result is then a setup error, never a replacement for or mask of the cleanup assertion. The scenario makes
+no worker-identity, parked-waiter, caller/resumed-worker, token or context-preservation promise.
+
+**Why.** A caller that cancels a child on the public pinned route is told the child was cancelled, but the
+finalizer that hands the connection its terminal close is a separate channel. When that close is refused, a
+cleanup accessor reporting `ok` tells the caller that nothing failed while the connection it was responsible for
+was never closed; the refusal would then be observable only inside the cancelling call, or nowhere at all.
+
+### Limit: the accessor's published result, and the teardown pass
+
+The accessor is read after the cancellation's publication, so this run observes the stable published result and
+does not drive the parked-waiter path. The fill runs through the fixture `Clock`'s `scheduleCancel` on the
+finalizer's owner step: the clock is in-memory, reads no live clock, and its fire is synchronous, so the fill and
+the close are one step rather than a timer wait. The one `Runtime.npUvRunNowait` call after the observations
+applies the connects the finalizer queued, so the route's own close submission is not refused by a queue this
+scenario filled; it is a teardown drain, not a timing bound, retry or polling loop. The fill and the close contend
+for one submission queue on the connection's own loop context; no elapsed time, sleep or scheduler order is
+asserted, and the scenario makes no native-close-acknowledgement, reader-retirement or `Retire` claim.

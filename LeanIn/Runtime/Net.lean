@@ -122,6 +122,14 @@ private structure PinnedEnv where
   /-- The worker that owns this connection, as the executor indexes carriers. An index rather than an OS thread
   id: it is the identity an owner check compares, never a thread diagnostic. -/
   owner : Nat
+  /-- The owner-lane enqueue that may be called from another thread. It takes the lane, the readiness bit and
+  the broadcast: a registered finalizer's *initial* cleanup item, dispatched by a canceller that may be another
+  carrier, and an awaited child's continuation whose settlement was delivered off the owner. -/
+  cleanupPush : Task.Item → BaseIO Unit := fun _ => pure ()
+  /-- The owner-only enqueue a step already on the owning carrier makes: a cleanup computation's continuations
+  re-enqueue on after they park, and an awaited child's continuation whose settlement was delivered on the
+  owner. -/
+  ownerPush : Task.Item → BaseIO Unit := fun _ => pure ()
 
 namespace Pinned
 
@@ -361,8 +369,9 @@ namespace PinnedConn
 
 /-- Build a pinned connection from the socket and the worker that owns it. Private: a route in this file
 constructs one only after installing that worker's delivery route on the connection. -/
-private def ofConn (c : Conn) (owner : Nat) : PinnedConn :=
-  (PinnedConn.spec).ofImpl ⟨c, ⟨owner⟩⟩
+private def ofConn (c : Conn) (owner : Nat) (cleanupPush ownerPush : Task.Item → BaseIO Unit) :
+    PinnedConn :=
+  (PinnedConn.spec).ofImpl ⟨c, ⟨owner, cleanupPush, ownerPush⟩⟩
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -379,22 +388,59 @@ private def ofHandle {α : Type} (h : Task.Task (Except IO.Error α)) (owner : N
 private def toImpl {α : Type} (t : PinnedTask α) : PinnedTaskImpl α :=
   (PinnedTask.spec α).toImpl t
 
+def awaitCleanup {α : Type} (t : PinnedTask α) : Task.Async (Except IO.Error Unit) :=
+  Task.Task.awaitCleanup (PinnedTask.toImpl t).handle
+
 end PinnedTask
 
 namespace Pinned
 
-/-- **A finalizer bound to the value and the ordinary-failure channel.** The hook runs on the way out of the
-body: after a successful value, and before a failure travels. A hook that fails on the success path takes the
-failure path too, so it runs again before that failure travels. -/
 def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :=
-  Pinned.ofRun fun env => do
-    try
-      let v ← Pinned.run body env
-      Pinned.run fin env
-      pure v
-    catch e =>
-      Pinned.run fin env
-      throw e
+  Pinned.ofRun fun env =>
+    ⟨fun k ctx => do
+      let finAsync := Pinned.run fin env
+      let start : (Except IO.Error Unit → IO Unit) → IO Unit := fun complete => do
+        let fresh ← Task.Cancel.new
+        let cleanupCtx : Task.Ctx :=
+          { cancel := fresh
+            resume := env.ownerPush
+            routeAt := fun _ => env.ownerPush
+            resumeShared := ctx.resumeShared
+            worker := env.owner
+            workerKnown := true
+            «local» := ctx.«local» }
+        let item := Task.Item.ofDeferred cleanupCtx (fun c' => do
+          -- The finalizer's completion accounts the slot before it can throw the terminal publication's
+          -- first failure. Once the finalizer's own outcome has been handed to it, that throw is the
+          -- publication failure and must travel; only a throw from the finalizer's own step, before it
+          -- produced an outcome, is accounted as that step's failure.
+          let handedOff ← IO.mkRef false
+          try
+            finAsync.step (fun r _ => do
+              handedOff.set true
+              complete r) c'
+          catch e =>
+            if ← handedOff.get then throw e
+            else complete (.error e))
+        env.cleanupPush item
+      let combine (r : Except IO.Error α) (cleanup : Except IO.Error Unit) : Except IO.Error α :=
+        match cleanup with
+        | .error e => .error e
+        | .ok () =>
+            match r with
+            | .ok v    => .ok v
+            | .error e => .error e
+      match ← Task.Cancel.registerCleanup ctx.cancel start with
+      | none =>
+          start (fun _ => pure ())
+          (Pinned.run body env).step k ctx
+      | some id =>
+          (Pinned.run body env).step (fun r ctx' => do
+            match ← Task.Cancel.beginOrdinaryCleanup ctx'.cancel id ctx'.resume with
+            | some h =>
+                (Task.Async.await h).step
+                  (fun cleanup ctx'' => k (combine r cleanup) ctx'') ctx'
+            | none => k r ctx') ctx⟩
 
 /-- **Sleep on the caller's clock.** The timer is armed on the caller's clock and the step parks on its own
 cell; a fire resumes it with unit and a retirement without firing resumes it with `Pinned.cancelledError`. No
@@ -440,7 +486,16 @@ def await {α : Type} (t : PinnedTask α) : Pinned α :=
         throw (.userError "Pinned.await: the step has no known worker, so same-owner awaits cannot be checked")
     | some w =>
         if w == env.owner && w == impl.owner then
-          Task.Async.await impl.handle
+          ⟨fun k ctx => do
+            match ← impl.handle.cell.value? with
+            | some v => k v ctx
+            | none =>
+                Task.Join.onReady impl.handle.cell ctx fun r ctx' => do
+                  let push : Task.Item → BaseIO Unit :=
+                    match ctx'.worker? with
+                    | some w' => if w' == env.owner then env.ownerPush else env.cleanupPush
+                    | none    => env.cleanupPush
+                  push (Task.Item.ofDeferred ctx fun ctx'' => k r ctx'')⟩
         else
           throw (.userError
             s!"Pinned.await: worker {w} is not the owner {env.owner} of the connection and its child {impl.owner}")
@@ -458,8 +513,9 @@ def cancel {α : Type} (t : PinnedTask α) (e : IO.Error) : Pinned Unit :=
     | some w =>
         if w == env.owner && w == impl.owner then
           let push ← Task.EAsync.ofAsync Task.Async.push
+          let settle ← Task.EAsync.ofAsync Task.Async.resumeShared
           monadLift (push (Task.Item.ofAction
-            (Task.Task.cancel impl.handle push (Except.error e))))
+            (Task.Task.cancel impl.handle settle (Except.error e))))
         else
           throw (.userError
             s!"Pinned.cancel: worker {w} is not the owner {env.owner} of the connection and its child {impl.owner}")
@@ -1239,7 +1295,12 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
     (worker : Nat) (c : Conn) : Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
   monadLift (Conn.setDelivery c worker (pinnedOwnerPush e worker) (pinnedForeignPush e worker))
   Task.EAsync.ofAsync (spawnPinned e worker
-    (Pinned.run (PinnedConn.serve body (PinnedConn.ofConn c worker)) ⟨worker⟩))
+    (Pinned.run
+      (PinnedConn.serve body
+        (PinnedConn.ofConn c worker (pinnedForeignPush e worker) (pinnedOwnerPush e worker)))
+      { owner := worker
+        cleanupPush := pinnedForeignPush e worker
+        ownerPush := pinnedOwnerPush e worker }))
 
 /-- The shared body launch for the group route: spawn the handler on the shared inject and install no delivery
 route, so the connection keeps no pinned owner and an awaited completion falls through to the shared route. -/

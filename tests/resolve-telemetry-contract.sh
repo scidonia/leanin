@@ -15,6 +15,8 @@
 #   nix develop -c bash tests/resolve-telemetry-contract.sh RT11
 #   nix develop -c bash tests/resolve-telemetry-contract.sh RT12
 #   nix develop -c bash tests/resolve-telemetry-contract.sh RT13
+#   nix develop -c bash tests/resolve-telemetry-contract.sh RT14
+#   nix develop -c bash tests/resolve-telemetry-contract.sh RT15
 #
 # Each check drives a temporary downstream native client through the public `LeanIn.Net.Tcp.connectHost` /
 # `connectHostRoot` API and reads the records it prints. The fixture builds the modules the client links, compiles
@@ -182,6 +184,16 @@ readonly -a RT13_CANCEL_FIELDS=(
   handoff cancelClass cancelMessage lateAccepted lateEof
 )
 
+# RT14's record: the same-run queue-refusal control and whether a client was staged, the parsed root cell, the
+# parsed cleanup result from the public `Task.awaitCleanup` accessor, and the recorded `Task.cancel` outcome
+# (not asserted).
+readonly -a RT14_FIELDS=(
+  queueRefused fillAttempts staged
+  rootCell rootMessage
+  cleanupClass cleanupMessage
+  cancelClass cancelMessage
+)
+
 # check_general_shape <record> <what>
 check_general_shape() {
   record_is "$1" "${GENERAL_FIELDS[@]}" ||
@@ -199,6 +211,7 @@ import LeanIn.Runtime.Multi
 import LeanIn.Sched.Executor
 import LeanIn.Net.Tcp
 import LeanIn.Net.ResolverCache
+import Std.Async.TCP
 
 namespace ResolveTelemetryContract
 
@@ -1326,6 +1339,272 @@ private def runRT13 (e : Ex) (successPort v6Port v4Port ctlPort : UInt16) :
     s!"|handoff={handoff}|cancelClass={failureClass}|cancelMessage={failureMessage}" ++
     s!"|lateAccepted={lateAccepted}|lateEof={lateEof}"))
 
+private def ioErrorClass : IO.Error → String
+  | .userError _ => "userError"
+  | _            => "other"
+
+private def ioErrorMessage : IO.Error → String
+  | .userError message => message
+  | e                  => toString e
+
+private def cleanupClassText : Except IO.Error Unit → String
+  | .ok ()   => "ok"
+  | .error e => ioErrorClass e
+
+private def cleanupMessageText : Except IO.Error Unit → String
+  | .ok ()   => "-"
+  | .error e => ioErrorMessage e
+
+/-- The complete tagged payload of an `IO.Error`: the `userError` constructor keeps its whole message, and a
+constructor this scenario never supplies is reported as `other` rather than through `toString`, so a category is
+never mistaken for the payload. -/
+private def ioErrorTag : IO.Error → String
+  | .userError message => s!"userError:{message}"
+  | _                  => "other"
+
+/-- The complete tagged payload of a pinned outcome: `ok` for a completed unit, otherwise the error's tag. -/
+private def outcomeTag : Except IO.Error Unit → String
+  | .ok ()   => "ok"
+  | .error e => ioErrorTag e
+
+/-- Fill the calling carrier's native submission queue with connect submissions from one step, before the loop
+can apply them, as the close-recovery fixture does. Returns whether one submission was refused and how many were
+attempted; the refusal is the same-run affirmative control, not an inferred queue state. -/
+private def saturateSubmissionQueue : IO (Bool × Nat) := do
+  let mut refused := false
+  let mut attempts := 0
+  for _ in [:9000] do
+    if !refused then
+      attempts := attempts + 1
+      let r ← LeanIn.Runtime.npUvConnect (0x7F000001 : UInt32) 9 (0xFFFFFFF0 : UInt32) 0
+      if r == 0 then refused := true
+  return (refused, attempts)
+
+/-- The direct root's cleanup channel. `connectHostRoot` stages a winning client on the root token; cancelling
+the root while the result-ready continuation holds that handoff runs the close on the staged client, and a full
+native submission queue makes that close refuse. The root cell keeps the caller's exact cancellation value while
+`Task.awaitCleanup` is the separate channel that must publish the first observer/accessor failure. -/
+private def runRT14 (e : Ex) (port : UInt16) :
+    LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
+  let host := "finalizerroot.resolve-telemetry"
+  let resolver : LeanIn.Net.Resolver :=
+    { resolve := fun _ _ =>
+        pure (#[LeanIn.Net.Resolved.ofAddress (LeanIn.Runtime.loopback port)] :
+          Array LeanIn.Net.Resolved) }
+  let staged ← netIO (IO.mkRef (0 : Nat))
+  let fillControl ← netIO (IO.mkRef ((false, 0) : Bool × Nat))
+  let fillDone ← netIO (IO.Promise.new : IO (IO.Promise Unit))
+  let allowReturn ← netIO (IO.Promise.new : IO (IO.Promise Unit))
+  let cancelFailure ← netIO (IO.mkRef (none : Option (String × String)))
+  let controllerDone ← netIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+
+  -- The direct root. The result-ready continuation records that a client was staged, fills the carrier's
+  -- native submission queue from this same step, and holds the handoff behind a gate so the root item is still
+  -- firing — and the token is undecided — when the owner cancels.
+  let root ← LeanIn.Task.EAsync.ofAsync (spawnRootNet
+    (LeanIn.Net.Tcp.connectHostRoot host port (resolver := resolver))
+    (fun result => do
+      LeanIn.Task.Async.ofIO (match result with
+        | .ok _    => staged.set 1
+        | .error _ => staged.set 0)
+      LeanIn.Task.Async.ofIO (do
+        fillControl.set (← saturateSubmissionQueue)
+        IO.Promise.resolve () fillDone)
+      LeanIn.Task.Async.ofIO (do
+        let _ ← IO.wait (IO.Promise.result? allowReturn)
+        pure ())))
+
+  -- The owner's cancellation runs off the carrier once the queue refusal is observed. The close the root's own
+  -- settlement submits lands on the connection's loop context, so it contends with the same full queue.
+  let _ ← netIO (IO.asTask (do
+    let _ ← IO.wait (IO.Promise.result? fillDone)
+    try
+      LeanIn.Task.Task.cancel root (LeanIn.Runtime.sharedPush e) (.error .cancelled)
+    catch err =>
+      match err with
+      | .userError message => cancelFailure.set (some ("userError", message))
+      | _ => cancelFailure.set (some ("other", toString err))
+    IO.Promise.resolve () allowReturn
+    LeanIn.Task.Join.resolveFirst controllerDone (LeanIn.Runtime.sharedPush e) ()
+    pure ()) _root_.Task.Priority.dedicated)
+  let _ ← awaitJoin controllerDone
+  let rootResult ← captureTask root
+
+  -- The cleanup channel is read only after the root cell has reached its terminal result, so the accessor
+  -- observes the already-published stable result. No waiter is registered before publication.
+  let cleanupResult ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Task.awaitCleanup root)
+
+  let (queueRefused, fillAttempts) ← netIO fillControl.get
+  let stagedCount ← netIO staged.get
+  let (cancelClass, cancelMessage) ←
+    match ← netIO cancelFailure.get with
+    | some (kind, message) => pure (kind, if message.isEmpty then "-" else message)
+    | none => pure ("ok", "-")
+  let rootMessageText :=
+    if (rootMessage rootResult).isEmpty then "-" else rootMessage rootResult
+  netIO (IO.println (s!"resolveTelemetry|RT14|queueRefused={if queueRefused then "1" else "0"}" ++
+    s!"|fillAttempts={fillAttempts}|staged={stagedCount}" ++
+    s!"|rootCell={rootText rootResult}|rootMessage={rootMessageText}" ++
+    s!"|cleanupClass={cleanupClassText cleanupResult}" ++
+    s!"|cleanupMessage={cleanupMessageText cleanupResult}" ++
+    s!"|cancelClass={cancelClass}|cancelMessage={cancelMessage}"))
+
+/-- Run one raw IO action on the connection's owner through the public `PinnedConn.awaitLeaf` seam. -/
+private def pinnedOwnerIO {α : Type} (pc : LeanIn.Runtime.PinnedConn) (act : IO α) :
+    LeanIn.Runtime.Pinned α := do
+  match ← LeanIn.Runtime.PinnedConn.awaitLeaf (α := α) pc (fun resume => do
+      let r ←
+        try
+          let v ← act
+          pure (Except.ok v)
+        catch e =>
+          pure (Except.error e)
+      resume (match r with
+        | .ok v    => .value v
+        | .error e => .error e)) with
+  | .value v => pure v
+  | .error e => throw e
+  | .abort e => throw e
+
+/-- The child's first step: announce that its finalizer is now registered, and hand control back if the parent is
+already parked on the start leaf. -/
+private def rt15SignalStart (pc : LeanIn.Runtime.PinnedConn) (started : IO.Ref Bool)
+    (startResume : IO.Ref (Option (LeanIn.Runtime.PinnedConn.LeafResult Unit → IO Unit))) :
+    LeanIn.Runtime.Pinned Unit := do
+  let _ ← pinnedOwnerIO pc (do
+    started.set true
+    match ← startResume.get with
+    | some resume => resume (.value ())
+    | none => pure ())
+  pure ()
+
+/-- The parent's wait for the child's start, parked on the public leaf seam. -/
+private def rt15AwaitStart (pc : LeanIn.Runtime.PinnedConn) (started : IO.Ref Bool)
+    (startResume : IO.Ref (Option (LeanIn.Runtime.PinnedConn.LeafResult Unit → IO Unit))) :
+    LeanIn.Runtime.Pinned Unit := do
+  let _ ← LeanIn.Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+    if ← started.get then
+      resume (.value ())
+    else
+      startResume.set (some resume))
+  pure ()
+
+/-- The child's body: announce the registered finalizer, then park on the public leaf seam without registering
+anything, so only the cancellation settles it. -/
+private def rt15ChildBody (pc : LeanIn.Runtime.PinnedConn) (started : IO.Ref Bool)
+    (startResume : IO.Ref (Option (LeanIn.Runtime.PinnedConn.LeafResult Unit → IO Unit))) :
+    LeanIn.Runtime.Pinned Unit := do
+  rt15SignalStart pc started startResume
+  let _ ← LeanIn.Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun _ => pure ())
+  pure ()
+
+/-- The finalizer's fill clock: an in-memory `Clock` whose `scheduleCancel` fills the calling owner's native
+submission queue from `saturateSubmissionQueue`, records the refusal control, and only then runs the fire it was
+given. It reads no clock and arms no live timer, and the fire is synchronous, so the finalizer's `Pinned.sleep` on
+it completes on the same owner step the route was entered: the fill and the following `PinnedConn.close` then
+contend for one submission queue. -/
+private def rt15FillClock (fillRef : IO.Ref (Bool × Nat)) : LeanIn.Runtime.Clock :=
+  { now := pure 0
+  , sleep := fun _ => (default : LeanIn.Task.Async Unit)
+  , schedule := fun _ _ _ => pure ()
+  , scheduleCancel := fun _ _ fire _ => do
+      let fill ← saturateSubmissionQueue
+      fillRef.set fill
+      fire
+      pure (pure ())
+  , swept := false }
+
+/-- The public pinned route's handler. It spawns a child through `Pinned.finally` whose finalizer uses the public
+`Clock` route to fill the connection's native submission queue on its owner step and then calls
+`PinnedConn.close`; once the child has announced that its finalizer is registered, the handler cancels it with the
+supplied value, runs that finalizer, and reads the child's cell and the public `PinnedTask.awaitCleanup` channel.
+The fill's refusal control is published through `fillRef`. -/
+private def rt15Handler (pc : LeanIn.Runtime.PinnedConn) (fillRef : IO.Ref (Bool × Nat))
+    (started : IO.Ref Bool)
+    (startResume : IO.Ref (Option (LeanIn.Runtime.PinnedConn.LeafResult Unit → IO Unit))) :
+    LeanIn.Runtime.Pinned Unit := do
+  let fin : LeanIn.Runtime.Pinned Unit := do
+    LeanIn.Runtime.Pinned.sleep (rt15FillClock fillRef) 0
+    LeanIn.Runtime.PinnedConn.close pc
+  let child ← LeanIn.Runtime.Pinned.spawn
+    (LeanIn.Runtime.Pinned.finally (rt15ChildBody pc started startResume) fin)
+  rt15AwaitStart pc started startResume
+  LeanIn.Runtime.Pinned.cancel child (.userError "RT15 supplied cancellation")
+  let cell ← LeanIn.Runtime.Pinned.handle
+    (show LeanIn.Runtime.Pinned (Except IO.Error Unit) from do
+      let _ ← LeanIn.Runtime.Pinned.await child
+      pure (Except.ok ()))
+    (fun e => pure (Except.error e))
+  let cleanup ← LeanIn.Runtime.Pinned.handle
+    (show LeanIn.Runtime.Pinned (Except IO.Error Unit) from do
+      let _ ← LeanIn.Runtime.Pinned.awaitShared
+        (LeanIn.Runtime.Shared.ofEAsync (LeanIn.Runtime.PinnedTask.awaitCleanup child))
+      pure (Except.ok ()))
+    (fun e => pure (Except.error e))
+  let (queueRefused, fillAttempts) ← pinnedOwnerIO pc fillRef.get
+  pinnedOwnerIO pc (IO.println
+    (s!"resolveTelemetry|RT15|queueRefused={if queueRefused then "1" else "0"}" ++
+     s!"|fillAttempts={fillAttempts}|cell={outcomeTag cell}|cleanup={outcomeTag cleanup}"))
+  -- Exactly one non-blocking pass on the owner applies the connects the finalizer queued, so the route's own
+  -- close submission is not refused by the queue this scenario filled. One call, no retry or polling loop.
+  let _ ← LeanIn.Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+    let _ ← LeanIn.Runtime.npUvRunNowait
+    resume (.value ()))
+  pure ()
+
+/-- RT15: the public `Runtime.serveGroupCarriers` loopback route receives one `PinnedConn`; its handler cancels a
+`Pinned.finally` child whose finalizer fills the connection's native submission queue and closes the connection,
+then reads the child's cell and the cleanup accessor. The route's own result is a separate line, classified only
+after the scenario's own `Then` has been read. -/
+private def runRT15 : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let fillRef ← IO.mkRef ((false, 0) : Bool × Nat)
+  let started ← IO.mkRef false
+  let startResume ←
+    IO.mkRef (none :
+      Option (LeanIn.Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let addrCell ← IO.mkRef (none : Option Std.Net.SocketAddress)
+  let announced ← IO.mkRef false
+  let announceM ← Std.BaseMutex.new
+  let announceCv ← Std.Condvar.new
+  let announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit := fun addr _ => do
+    Std.BaseMutex.lock announceM
+    addrCell.set (some addr)
+    announced.set true
+    Std.Condvar.notifyAll announceCv
+    Std.BaseMutex.unlock announceM
+  let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
+    fun pc => rt15Handler pc fillRef started startResume
+  let server ← IO.asTask (do
+    try
+      let (_, outcome) ← LeanIn.Runtime.serveGroupCarriers e hooks 1 (LeanIn.Runtime.loopback 0)
+        (some 1) true announce body
+      match outcome with
+      | .ok () => IO.println "resolveTelemetry|RT15-route|ok"
+      | .error err => IO.println s!"resolveTelemetry|RT15-route|error={ioErrorTag err}"
+    catch err =>
+      IO.println s!"resolveTelemetry|RT15-route|error={ioErrorTag err}")
+    _root_.Task.Priority.dedicated
+  Std.BaseMutex.lock announceM
+  Std.Condvar.waitUntil announceCv announceM (do return (← announced.get))
+  Std.BaseMutex.unlock announceM
+  match ← addrCell.get with
+  | none =>
+      IO.println "resolveTelemetry|RT15-setup|no-address"
+      return 2
+  | some addr =>
+      let client ← IO.asTask (do
+        try
+          Std.Async.Async.block do
+            let c ← Std.Async.TCP.Socket.Client.mk
+            c.connect addr
+            c.shutdown
+        catch _ => pure ()) _root_.Task.Priority.dedicated
+      let _ ← IO.wait server
+      let _ ← IO.wait client
+      return 0
+
 private def runScenario (prog : Ex → LeanIn.Task.EAsync LeanIn.Net.Error Unit) : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let outcome : Except LeanIn.Net.Error Unit ← LeanIn.Runtime.run e (prog e)
@@ -1351,6 +1630,8 @@ public def main (args : List String) : IO UInt32 := do
       | "RT8" => runScenario (fun e => runNested "RT8" e 9 10 false)
       | "RT9" => runScenario (fun e => runNested "RT9" e 9 10 true)
       | "RT11" => runScenario (fun e => runRT11 e)
+      | "RT14" => runScenario (fun e => runRT14 e port)
+      | "RT15" => runRT15
       | _ =>
           IO.eprintln s!"resolve-telemetry driver: unknown scenario {scenario}"
           return 2
@@ -2727,6 +3008,112 @@ check_rt13() {
   note "RT13|ok|cancel=cancelled|connectWon=0|connectCancelled=1|handoff=0|controlWon=1|controlEcho=exact|fillerHeld=$fillerHeld|lateAccepted=1|lateEof=1"
 }
 
+# --- RT14 — a direct-root cancellation publishes its close refusal through the cleanup accessor ——————————————
+
+check_rt14() {
+  local port body queueRefused fillAttempts staged rootCell rootMessage cleanupClass cleanupMessage
+  local cancelClass cancelMessage bad=0
+
+  port="$(echo_port "$tmp/rt14.port")" || setup_error "the RT14 loopback listener did not report its port"
+  run_scenario RT14 "$port"
+  record_for "resolveTelemetry|RT14|"
+  body="${RECORD_LINE#resolveTelemetry|RT14|}"
+  record_is "$body" "${RT14_FIELDS[@]}" ||
+    setup_error "RT14 is not the fixture's record shape" "record: [$RECORD_LINE]"
+  bound_nat_field queueRefused queueRefused "$body" "RT14"
+  bound_nat_field fillAttempts fillAttempts "$body" "RT14"
+  bound_nat_field staged staged "$body" "RT14"
+  bound_field rootCell rootCell "$body" "RT14"
+  bound_field rootMessage rootMessage "$body" "RT14"
+  bound_field cleanupClass cleanupClass "$body" "RT14"
+  bound_field cleanupMessage cleanupMessage "$body" "RT14"
+  bound_field cancelClass cancelClass "$body" "RT14"
+  bound_field cancelMessage cancelMessage "$body" "RT14"
+
+  # The same-run affirmative control: a connect submission was refused by the full native queue. Without it the
+  # close refusal below could be inferred rather than observed, so its absence is a setup error, not this check's
+  # red. A connect that did not stage a client is likewise setup, because no close submission would exist.
+  [ "$queueRefused" -eq 1 ] ||
+    setup_error "RT14: the native submission queue refusal control was not observed" \
+      "the queue fill attempted $fillAttempts submissions and none was refused" \
+      "record: [$RECORD_LINE]"
+  [ "$fillAttempts" -ge 1 ] ||
+    setup_error "RT14: the queue fill made no submission attempt" "record: [$RECORD_LINE]"
+  [ "$staged" -eq 1 ] ||
+    setup_error "RT14: the direct root did not produce a staged client" \
+      "the connect result carried no client, so no close submission exists to refuse" \
+      "record: [$RECORD_LINE]"
+
+  [ "$rootCell" = "cancelled" ] ||
+    { note "RT14: the root cell is [$rootCell], expected exactly cancelled"; bad=1; }
+  [ "$rootMessage" = "-" ] ||
+    { note "RT14: the root cell message is [$rootMessage], expected a cancellation with no message"; bad=1; }
+  [ "$cleanupClass" = "userError" ] ||
+    { note "RT14: the cleanup result class is [$cleanupClass], expected the published close refusal"; bad=1; }
+  [ "$cleanupMessage" = "Io.close: the shim refused to close the connection" ] ||
+    { note "RT14: the cleanup result message is [$cleanupMessage], expected exactly [Io.close: the shim refused to close the connection]"; bad=1; }
+  # `Task.cancel` may return or throw; the record carries what it did, and no assertion depends on an asynchronous
+  # observer failure escaping it.
+  note "RT14|cancel=$cancelClass:$cancelMessage"
+
+  [ "$bad" -eq 0 ] || return 1
+  note "RT14|ok|root=cancelled|cleanup=exact|queueRefused=1|staged=1"
+}
+
+# --- RT15 — a finalizer's refused close is published through the cleanup accessor on the pinned route ————————
+
+check_rt15() {
+  local body queueRefused fillAttempts cell cleanup route routeCount bad=0
+
+  run_scenario RT15
+  record_for "resolveTelemetry|RT15|"
+  body="${RECORD_LINE#resolveTelemetry|RT15|}"
+  record_is "$body" queueRefused fillAttempts cell cleanup ||
+    setup_error "RT15 is not the fixture's record shape" "record: [$RECORD_LINE]"
+  bound_nat_field queueRefused queueRefused "$body" "RT15"
+  bound_nat_field fillAttempts fillAttempts "$body" "RT15"
+  bound_field cell cell "$body" "RT15"
+  bound_field cleanup cleanup "$body" "RT15"
+
+  # The same-run affirmative control: the finalizer's fill was refused by the full native queue, and it made at
+  # least one submission. Without the refusal the close could not be refused for the reason this check names.
+  [ "$queueRefused" -eq 1 ] ||
+    setup_error "RT15: the native submission queue refusal control was not observed" \
+      "the finalizer's queue fill attempted $fillAttempts submissions and none was refused" \
+      "record: [$RECORD_LINE]"
+  [ "$fillAttempts" -ge 1 ] ||
+    setup_error "RT15: the finalizer's queue fill made no submission attempt" "record: [$RECORD_LINE]"
+
+  # The child cell is the cancellation the caller supplied. That binds the observation to this cancellation; a
+  # different value means the finalizer path was not reached for this child and is a setup error, not this
+  # scenario's red.
+  [ "$cell" = "userError:RT15 supplied cancellation" ] ||
+    setup_error "RT15: the child cell is [$cell], expected the supplied cancellation payload" \
+      "expected: [userError:RT15 supplied cancellation]" \
+      "record: [$RECORD_LINE]"
+
+  # The scenario's own Then: the public cleanup accessor publishes the finalizer's close refusal rather than a
+  # clean result.
+  [ "$cleanup" = "userError:Io.close: the shim refused to close the connection" ] ||
+    { note "RT15: the cleanup result is [$cleanup], expected the published close refusal [userError:Io.close: the shim refused to close the connection]"; bad=1; }
+  [ "$bad" -eq 0 ] || return 1
+
+  # Evaluated only after the own Then holds: the route's own result is a setup control, never a substitute for or
+  # mask of the assertion above.
+  routeCount="$(grep -c '^resolveTelemetry|RT15-route|' <<<"$SCENARIO_OUTPUT" || true)"
+  [ "$routeCount" -eq 1 ] ||
+    setup_error "RT15: the driver's route result is missing or repeated" \
+      "expected exactly one resolveTelemetry|RT15-route| line, saw ${routeCount:-0}" \
+      "output: [$SCENARIO_OUTPUT]"
+  route="$(grep '^resolveTelemetry|RT15-route|' <<<"$SCENARIO_OUTPUT")"
+  route="${route#resolveTelemetry|RT15-route|}"
+  [ "$route" = "ok" ] ||
+    setup_error "RT15: the pinned route returned [$route] after the own Then held" \
+      "record: [$RECORD_LINE]" "output: [$SCENARIO_OUTPUT]"
+
+  note "RT15|ok|cell=supplied-cancellation|cleanup=exact|queueRefused=1"
+}
+
 case "${1:-}" in
 RT1)
   start_echo_server "$tmp/echo.log" "$tmp/echo.port" 1
@@ -2795,8 +3182,17 @@ RT13)
   server_pid2="$successPid"
   check_rt13
   ;;
+RT14)
+  build_driver
+  start_echo_server "$tmp/rt14.log" "$tmp/rt14.port" 1
+  check_rt14
+  ;;
+RT15)
+  build_driver
+  check_rt15
+  ;;
 *)
-  printf 'usage: %s RT1|RT2|RT3|RT4|RT5|RT6|RT7|RT8|RT9|RT10|RT11|RT12|RT13\n' "$0" >&2
+  printf 'usage: %s RT1|RT2|RT3|RT4|RT5|RT6|RT7|RT8|RT9|RT10|RT11|RT12|RT13|RT14|RT15\n' "$0" >&2
   exit 2
   ;;
 esac

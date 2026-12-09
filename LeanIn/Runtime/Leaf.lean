@@ -385,100 +385,17 @@ private def cancelPreSettlement (c : Task.Cancel) : IO (Option IO.Error) := do
 
 initialize Task.Cancel.installPreSettlement cancelPreSettlement
 
-/-- **Cancel a computation**: its steps stop being run, the cancellation reserves the token's settlement, the
-runtime's pre-settlement phase runs if it won that reservation, its registrations are retired, and an awaiter of
-its handle is woken with `v`.
-
-A cancellation observer registered for the token runs after the token is set and before the handle is settled, so
-an observer that withdraws a child computation's queued work is visible in the cancellation's own readings. A
-failing observer does not replace the cancellation's state: the handle is still resolved and the registry is
-still retired, and the first observer failure is reported after them rather than instead of them.
-
-The phases are here in a fixed order: the token stops further steps, the cancellation reserves the settlement
-(`Task.Cancel.reserveCancellation`), the runtime phase (`cancelPreSettlement`, which `Task.cancel` runs through
-the same installation) runs only if the reservation was won — running the observers and withdrawing the loop
-registrations and native submissions — the settlement is finalized `.cancelled`, the handle is resolved with `v`,
-and the registry is retired. The reservation holds every `.completed` settlement off, so a cancellation that
-reserved first runs its direct-root cleanup — the staged client's admission cut and native close submission —
-before the cell is resolved, and the completion's later `settleCompleted` loses and writes nothing. A completion
-that settled `.completed` before the reservation is the winner instead: the reservation fails, this call runs no
-phase and emits no root freeze, and it writes no cell value while still retiring its registrations. A second
-cancellation that loses the reservation likewise runs no phase and writes nothing, so the phase runs exactly
-once. Resolving the handle last is what keeps a step that is still running — one that saw the token clear just
-before it was set — from completing the same handle itself: by the time it could, the settlement has decided and
-the step has stopped.
-
-An entry belongs to the computation that left it, so a cancelled computation's entries are work that will never
-run: retiring them makes `pending` drop at the cancellation rather than at whatever the next await happens to be,
-which is what lets a drain read "nothing outstanding" as soon as the work it cancelled is gone.
-
-A registration on the I/O loop is not in this registry: it is parked in the loop's table under the same token,
-and `Io.cancelResolves` withdraws it. The withdrawal happens before the handle is resolved and before the
-registry is retired, so a cancelled resolution's registration and native submission are gone at the
-cancellation rather than at a completion that may never arrive. A genuine refusal from the loop — not the
-ordinary "nothing outstanding" answer — is surfaced after both the handle and the registry are settled.
-
-`v` is the caller's: a connection's cancellation is `.error (.userError "…")` at a server's call site.
-
-`push` is the **cancelling step's own route** — `Task.Async.push` — because the cancellation resolves the
-cancelled handle's cell, and a resolution delivers the cell's waiters as items on the resolving step's queue. A
-caller that is not running a step — a thread that holds no queue — passes the runtime's shared route instead
-(`Runtime.sharedPush`), which unparks a waiter under its own lock.
-
-The observer table is a process-wide mutex and a cancellation drains its own token's entries under it, so
-concurrent cancellations do not race the registry. `cancelObserverGate` is only a hint: when it reads false the
-ordinary path skips the lock, and a registration that races that read rechecks its token itself and runs or
-leaves its entry for the cancellation. A registration carries its own identity, so `unwatchCancel` removes only
-that observer and never another one sharing the token. -/
 def cancel {α : Type} (hooks : Hooks) (t : Task.Task α) (push : Task.Item → BaseIO Unit) (v : α) : IO Unit := do
-  -- The order is the cancellation's contract. The token is set first, so a step that is still running cannot
-  -- publish a new loop registration or native submission past the withdrawal in the phase below. The
-  -- reservation is taken next, and it decides the winning writer before the phase runs: while it is held every
-  -- `.completed` settlement loses, so a completion cannot settle `.completed` after the phase has frozen a direct
-  -- root's tracing, and the cancellation that reserved finalizes `.cancelled`, runs its root cleanup before the
-  -- cell is visible, and resolves the handle. A completion that already settled `.completed` is the winner
-  -- instead, and then the reservation below fails, this call runs no phase, and it writes no value. The phase
-  -- runs the observers, so a child they withdraw is already gone from the parked table at its reading, and then
-  -- withdraws the loop registration, which is what keeps a queued lookup from starting. The registry is retired
-  -- last, so the reading drops after the work that will never run is gone. `Task.cancel` runs the same phase
-  -- through the installation above, so the two cancellation routes share it rather than maintaining two orders.
-  t.token.set
-  let failure ←
-    if ← Task.Cancel.reserveCancellation t.token then
-      -- An unexpected phase exception is captured rather than propagated from here: the settlement and the
-      -- handle write below must complete first, or the awaiter would be stranded, and it is rethrown once the
-      -- registry is retired.
-      let phaseFailure ←
-        try
-          Task.Cancel.preSettlement t.token
-        catch e =>
-          pure (some e)
-      let (_, cleanupFailure) ← Task.Cancel.settle t.token .cancelled
-      let _ ← Task.Join.resolveFirst? t.cell push v
-      pure (match phaseFailure with
-        | some e => some e
-        | none   => cleanupFailure)
-    else
-      -- A completion settled first, or another cancellation reserved this token: no phase, no cell write.
-      pure none
-  hooks.retire
-  -- A genuine refusal is propagated only after the handle and the registry are settled: the cancellation
-  -- itself is complete, and the caller still learns that a native submission could not be withdrawn. A
-  -- cancellation observer or root-cleanup failure is reported the same way, after the cancellation it observed
-  -- is complete.
-  if let some e := failure then throw e
+  try
+    Task.Task.cancelCore t push v hooks.retire
+  catch e =>
+    hooks.retire
+    throw e
 
-/-- **Race a handle against others**: the first of them to become ready wins, and every non-winner is cancelled
-with `v`.
-
-`select` decides which handle won and leaves the rest running; this applies `cancel` to each loser, so a loser
-resolves with `v` exactly once and immediately, no step of it runs afterwards, and its registrations are retired.
-A loser that finished before the race returned keeps its own value: a cancellation never replaces a value that
-exists. Each cancellation delivers its loser's waiters on the racing step's own route, which is this step's. -/
 def race {α : Type} (hooks : Hooks) (v : α) (h : Task.Task α) (hs : List (Task.Task α)) :
     Task.Async (Nat × α) := do
   let r ← Task.select h hs
-  let push ← Task.Async.push
+  let push ← Task.Async.resumeShared
   let rec go : List (Task.Task α) → Nat → Task.Async Unit
     | [], _ => pure ()
     | t :: ts, i => do
