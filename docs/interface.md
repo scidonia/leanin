@@ -391,9 +391,15 @@ is read on a harness run. `Runtime.runVirtual (hc) (e) (a)` is `Runtime.runWith 
 advance per idle round — so it parks exactly as `blockOn` does when nothing can be advanced to, which keeps
 it composable with a live leaf or another thread's delivery. No production primitive is added: `Clock.live`
 composes two things already on the register, and `HarnessClock` calls no clock at all. The harness clock is
-exercised by SC17-O3, at a stated instant rather than by waiting; the serving loops build `Clock.live hooks`
-locally, so a harness-driven drain is not offered. *This is D18's design, and it is built:
-`LeanIn/Runtime/Clock.lean`, `LeanIn/Runtime/Time.lean`, and SC17-O3 drives it at the public executable.*
+exercised by SC17-O3, at a stated instant rather than by waiting; the public connect and serve entries take a
+clock as well: the production entries still build `Clock.live hooks`, and the additive `WithClock` entries —
+`Tcp.connectWithClock`, `Tcp.connectAddrWithClock`, `Tcp.connectHostWithClock`, `Tcp.connectHostRootWithClock`,
+`Runtime.serveUntilStoppedWithClock` and `Runtime.serveUntilStoppedWithDeadlineWithClock` — take the caller's
+`Runtime.Clock` for the runtime-managed deadlines, so a harness-driven drain is offered through
+`serveUntilStoppedWithClock`/`serveUntilStoppedWithDeadlineWithClock`, while the live-clock entries keep their
+signatures and their `Clock.live` selection (CS1, `tests/clock-seam-contract.md`). *This is D18's design, and
+it is built: `LeanIn/Runtime/Clock.lean`, `LeanIn/Runtime/Time.lean`, and SC17-O3 drives it at the public
+executable.*
 
 **The fresh-loop route is explicit, and plain `run` keeps the listener-bound driver.** `Runtime.runFresh
 (e : Executor cap) (a : Task.Async α) : IO α` names `run`'s fresh branch explicitly: a listener bound on the
