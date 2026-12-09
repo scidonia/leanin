@@ -312,7 +312,7 @@ release runs the full suite and the model checks.
         "docs/nats-transport-plan.md"
       ],
       "overlap": "advisory",
-      "order": 13,
+      "order": 14,
       "overlapNote": "No owned path is shared; the overlap is evidence-only - transport-acceptance.sh is cited by C1, C3 and P5, so the conductor re-gates those items on the merged script after X1 lands",
       "profile": "Standard",
       "workflow": "build-first",
@@ -401,7 +401,7 @@ release runs the full suite and the model checks.
         "tests/executor-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 11,
+      "order": 12,
       "overlapNote": "Shares LeanIn/Test/Control.lean with S1 and docs with S1/R0H/R0T; serialized after S1 and before P5a/R0H/R0T.",
       "profile": "Focused",
       "workflow": "build-first",
@@ -474,7 +474,8 @@ release runs the full suite and the model checks.
       "title": "Keep service handler continuations on their carrier",
       "outcome": "A service handler's await/resume stays on the handler's carrier; a serving-shared push cannot move the continuation, and local await/capability is explicit for nats-lean's handler path.",
       "dependsOn": [
-        "P3"
+        "P3",
+        "R2"
       ],
       "consumes": [],
       "ownedPaths": [
@@ -486,7 +487,7 @@ release runs the full suite and the model checks.
       ],
       "overlap": "serialize",
       "overlapNote": "Shares LeanIn/Test/Control.lean with D0 and R0H; serialized before them.",
-      "order": 6,
+      "order": 11,
       "profile": "Assurance",
       "workflow": "build-first",
       "delivery": "branch",
@@ -576,7 +577,7 @@ release runs the full suite and the model checks.
       ],
       "overlap": "serialize",
       "overlapNote": "Shares Runtime/Net/Io with C0 and D0; serialized after C0 and D0. Lock-elision is P5b, not this item.",
-      "order": 12,
+      "order": 13,
       "profile": "Assurance",
       "workflow": "build-first",
       "delivery": "branch",
@@ -614,7 +615,7 @@ release runs the full suite and the model checks.
       ],
       "overlap": "serialize",
       "overlapNote": "Shares docs/interface/decisions/transport and Test/Control/executor with D0; serialized after D0. Gated downstream by sc-http-lean#77's server package.",
-      "order": 14,
+      "order": 15,
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
@@ -648,7 +649,7 @@ release runs the full suite and the model checks.
       ],
       "overlap": "serialize",
       "overlapNote": "Shares docs/Net with R0H and D0; serialized after them. Gated downstream by nats-lean's TLS seam and the 0.9.x #95 patch.",
-      "order": 15,
+      "order": 16,
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
