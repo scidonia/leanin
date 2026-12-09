@@ -3356,18 +3356,15 @@ is a flake with a schedule):
 * `nsStd` — the same `n` messages through the stock channel in this same run, so the pair stays intact.
 * `nsLoopAsync` — the same program shape with `pure ()` in place of every send and receive: the CPS closure
   chain and the `forIn`/`bind` skeleton of the `Async` path, with no channel in it, per message.
-* `nsLoopIo` — the `IO` loop skeleton alone, per message, the baseline the two transaction rows are read
+* `nsLoopIo` — the `IO` loop skeleton alone, per message, the baseline the served transaction row is read
   against.
 * `nsServedTx` — the served transaction through the public `trySend`/`tryRecv`, which run the *same* critical
   section a served `send`/`recv` step runs (prune, the room check, enqueue/dequeue, the wake and the store),
   with `nsLoopIo` subtracted; the figure to compare against `--runtime-unit`'s bare-plumbing rows.
-* `nsBareTx` — a bare `Std.Mutex.atomically` (read the state, write it back) over the *same* `ChanState`, with
-  `nsLoopIo` subtracted; the delta to `nsServedTx` is what prune and the enqueue/dequeue and the wake add.
-* `nsPruneWalk` / `nsEnqueue` — that delta split in two, per message (`nsOpPrune`/`nsOpEnqueue`, per
-  operation, and the raw per-operation `nsOpBare`/`nsOpServed` beside them). A full capacity-1 channel's
-  `trySend` runs the served branch's `else` — the `live`/`prune` walk over the two waiter lists, the room
-  check and the state write, enqueuing nothing; a roomy channel's `trySend`/`tryRecv` run the `then` and add
-  the enqueue or the dequeue and the wake. The walk and the enqueue sum to `nsPruneEnqueue`.
+* `nsEnqueue` — the enqueue or dequeue and the wake, per message (`nsOpEnqueue` per operation): the public
+  difference between a roomy channel's `trySend`/`tryRecv`, which run the `then` and add the enqueue or the
+  dequeue, and a full capacity-1 channel's `trySend`, which runs the served branch's `else` — the `live`/`prune`
+  walk over the two waiter lists, the room check and the state write, enqueuing nothing.
 * `nsJoinPark` — `Join.new` then `Join.onReady`, the cell a **parked** waiter registers and parks on. The
   served path never reaches it (the capacity-`n` channel never fills), so its contribution to `nsWhole` is
   zero; the row prices the park path the served row does not take.
@@ -3378,8 +3375,10 @@ is a flake with a schedule):
 * `nsNative` — a native `Task` spawn+join, this window's calibration (§1).
 
 The channel's waiter lists are empty throughout the served path, so `live`'s `liftM`/`filterM` runs over `[]`
-and cannot be priced apart from prune without a non-empty list — which needs the park path. That is stated
-rather than approximated. -/
+and cannot be priced apart from prune without a non-empty list — which needs the park path. The private
+same-state baseline that isolated the walk — `nsOpBare`, with the `nsBareTx`, `nsOpPrune`, `nsPruneWalk` and
+`nsPruneEnqueue` readings derived from it — is withdrawn: pricing it took a bare `Std.Mutex.atomically` over
+the channel's state, which the opaque `Channel` no longer exposes. That is stated rather than approximated. -/
 def chanDecomp : IO String := do
   let n := 2000
   let k := 20000
@@ -3420,16 +3419,11 @@ def chanDecomp : IO String := do
   -- The `IO` loop skeleton alone, per message.
   let nsLoopIo ← bestNs n do
     for _ in List.range (2 * n) do pure ()
-  -- The served transaction split, **per operation**. A full capacity-1 channel's `trySend` runs the served
-  -- branch's `else`: `prune` the two waiter lists, check the room, write the state back, enqueue nothing. A
-  -- roomy channel's `trySend`/`tryRecv` run the `then`: the same prune and check, then the enqueue or the
-  -- dequeue and the wake. The per-message `nsServedTx`/`nsBareTx` and the halves `nsPruneWalk`/`nsEnqueue`
-  -- are all derived from these three, so the halves sum to `nsPruneEnqueue` by construction rather than to
-  -- within two independent best-of-two samples' noise.
-  let nsOpBare ← bestNs (2 * n) do
-    let c ← LeanIn.Task.Sync.Channel.new Nat 1
-    for _ in List.range (2 * n) do
-      c.state.atomically do let st ← get; set st
+  -- The served transaction and the enqueue half, **per operation**. A full capacity-1 channel's `trySend` runs
+  -- the served branch's `else`: `prune` the two waiter lists, check the room, write the state back, enqueue
+  -- nothing. A roomy channel's `trySend`/`tryRecv` run the `then`: the same prune and check, then the enqueue or
+  -- the dequeue and the wake. `nsOpEnqueue` is the public difference between the two, and `nsEnqueue` is that
+  -- difference per message.
   let nsOpFull ← bestNs (2 * n) do
     let c ← LeanIn.Task.Sync.Channel.new Nat 1
     let _ ← LeanIn.Task.Sync.Channel.trySend c 0 noWaiterPush
@@ -3475,13 +3469,10 @@ def chanDecomp : IO String := do
       let t ← IO.asTask (pure ()) _root_.Task.Priority.default
       let _ ← IO.wait t
   let nsServedTx := 2 * nsOpServed - nsLoopIo
-  let nsBareTx := 2 * nsOpBare - nsLoopIo
-  let nsOpPrune := nsOpFull - nsOpBare
   let nsOpEnqueue := nsOpServed - nsOpFull
-  let nsPruneWalk := 2 * nsOpPrune
   let nsEnqueue := 2 * nsOpEnqueue
   let ours := max 1 nsWhole
-  return s!"n={n}|nsWhole={ours}|nsStd={nsStd}|chanRatioPct={nsStd * 100 / ours}|nsServedTx={nsServedTx}|nsBareTx={nsBareTx}|nsPruneEnqueue={nsServedTx - nsBareTx}|nsPruneWalk={nsPruneWalk}|nsEnqueue={nsEnqueue}|nsOpBare={nsOpBare}|nsOpPrune={nsOpPrune}|nsOpEnqueue={nsOpEnqueue}|nsOpServed={nsOpServed}|nsLoopAsync={nsLoopAsync}|nsLoopIo={nsLoopIo}|nsChanWork={nsWhole - nsLoopAsync}|nsJoinPark={nsJoinPark}|nsStep={nsStep}|nsCtx={nsCtx}|nsNative={nsNative}|load={← chanLoadAvg}"
+  return s!"n={n}|nsWhole={ours}|nsStd={nsStd}|chanRatioPct={nsStd * 100 / ours}|nsServedTx={nsServedTx}|nsEnqueue={nsEnqueue}|nsOpEnqueue={nsOpEnqueue}|nsOpServed={nsOpServed}|nsLoopAsync={nsLoopAsync}|nsLoopIo={nsLoopIo}|nsChanWork={nsWhole - nsLoopAsync}|nsJoinPark={nsJoinPark}|nsStep={nsStep}|nsCtx={nsCtx}|nsNative={nsNative}|load={← chanLoadAvg}"
 
 /-- Print the served channel operation's decomposition alone: the whole served send/receive, its parts, and
 the stock channel beside it, all in one run. Diagnostic, printed and never asserted — `lake exe controls

@@ -634,8 +634,9 @@ comparison with another implementation, and one we lose.
 
 What remains of the gap was previously written as the **per-operation step machinery** — "every send and
 receive is a step carrying its item and its context bookkeeping and taking a full mutex transaction". The
-decomposition `--runtime-chan` prints in the same construction (`chanunit|`, n = 2 000, in the same run as the
-pair above, on this box at load average 3.95–4.35) prices that sentence and does not support it. The step
+decomposition `--runtime-chan` prints in the same construction (`chanunit|`, n = 2 000, measured on `1962845`
+in the same run as the pair above, on this box at load average 3.95–4.35) prices that sentence and does not
+support it. The step
 construction is nearly free: `nsStep` — `Item.ofAction` plus the stamp that fills its token — reads **19–25 ns**
 and `nsCtx` — the `Ctx`'s two `BaseIO` closure fields — **1–2 ns**, and both are per *construction*, not per
 message: the served run builds a single root `Item.ofIndexed` and one `Ctx` for the whole `2n`-operation
@@ -648,15 +649,22 @@ channel's **460–589 ns** in the same run — the 1.06–1.35× (`chanRatioPct`
 band. Of that whole, in
 nanoseconds per message:
 
-- **78–92 ns** is the mutual exclusion itself — two bare `Std.Mutex.atomically` transactions (`nsBareTx`),
-  consistent with `--runtime-unit`'s plumbing row (61–68 ns) and `--runtime-ops`' mutex section (29–49 ns);
-- **200–256 ns** is the served transaction's own state work (`nsServedTx` minus `nsBareTx`), split — by a full
-  capacity-1 channel's `trySend`, which runs the served branch's `else`, against a roomy channel's
-  `trySend`/`tryRecv` — into the `live`/`prune` walk plus the room check, **92–110 ns** (`nsPruneWalk`), and
-  the enqueue or dequeue and the wake, **108–150 ns** (`nsEnqueue`). On this path the two halves are
-  comparable, and neither is a few nanoseconds: the enqueue is a cons but each send also copies the
-  `ChanState` record twice, and the `sweep` that decides whether a walk is due is paid over two *empty* lists
-  even when it walks nothing — which is why this figure is largely fixed cost rather than a walk's cost, and
+- **108–150 ns** is the half that remains measurable through the public operations — the enqueue or dequeue
+  and the wake (`nsEnqueue`), a full capacity-1 channel's `trySend`, which runs the served branch's `else`,
+  against a roomy channel's `trySend`/`tryRecv`, which run the `then` and add it;
+- *withdrawn*, measured on `1962845` and superseded by the opaque public `Channel` change: **78–92 ns** is
+  the mutual exclusion itself — two bare `Std.Mutex.atomically` transactions (`nsBareTx`), consistent with
+  `--runtime-unit`'s plumbing row (61–68 ns) and `--runtime-ops`' mutex section (29–49 ns); **200–256 ns** is
+  the served transaction's own state work (`nsServedTx` minus `nsBareTx`), split — by a full capacity-1
+  channel's `trySend`, which runs the served branch's `else`, against a roomy channel's `trySend`/`tryRecv` —
+  into the `live`/`prune` walk plus the room check, **92–110 ns** (`nsPruneWalk`), and the enqueue or dequeue
+  and the wake; `nsOpBare`, `nsOpPrune` and `nsPruneEnqueue` are the other readings of that baseline. All of
+  these rest on a bare `Std.Mutex.atomically` over the channel's own state, which a public caller can no
+  longer reach; they are recorded here as history only and are no longer printed. On this path the two
+  halves were comparable, and neither was a few nanoseconds: the enqueue is a cons but each send also copies
+  the `ChanState` record twice, and the `sweep` that decides whether a walk is due is paid over two *empty*
+  lists even when it walks nothing — which is why this figure was largely fixed cost rather than a walk's
+  cost, and
   why amortizing the walk (see below) left the served row within noise;
 - **~120–180 ns** is the CPS closure chain the operation is written in (`nsLoopAsync`, the same program with
   `pure ()` in place of every send and receive), with the served operation's own closure and its call into
@@ -1367,7 +1375,7 @@ record is not updated for it.
 | `nix develop -c lake exe controls --runtime-drain` | a stop with a connection in flight: whether the connection completes after the stop, whether the pool is empty and whether a leaf registration is outstanding when the run returns, and how long the drain takes |
 | `nix develop -c lake exe controls --runtime-cancel` | a disconnect cancelling the work: the counter as it stood in the cancelling step and after the run returns, the work's own registrations before and after, the cancelled handle's outcome, and a second cancellation; plus the `cancelbench\|` row — the cost of the new operation: spawn-and-await against cancelling a parked task, the first-writer flag and resolve, retiring the registration, and the registry's size before and after cancelling 200 parked awaits |
 | `nix develop -c lake exe controls --runtime-sync` | the sync primitives' cost (§3.1): lock/unlock uncontended, and contended with the permit held across a yield — the row printing `heldAcrossYield=yes\|no` from the yielding chains' own `tryLock` probe — a release that wakes 16 parked waiters, the semaphore's acquire and release, and a message through the bounded channel beside the same message count through `Std.Sync.Channel` in one run; plus SC13's `sync\|` record and its checker's `syncctl\|` readings, the `waiterbench\|` rows for parking waiters, and the `chanunit\|` decomposition of the served channel operation |
-| `nix develop -c lake exe controls --runtime-chan` | the served channel operation decomposed (§4.8): the whole served send/receive, the stock channel beside it in the same run, the bare mutex transaction, the served transaction's `prune`/enqueue split, the `Async` loop skeleton, the parked waiter's `Join`, one step and its `Ctx`, and a native `Task` calibration |
+| `nix develop -c lake exe controls --runtime-chan` | the served channel operation decomposed (§4.8): the whole served send/receive, the stock channel beside it in the same run, the served transaction through the public `trySend`/`tryRecv` and the enqueue or dequeue and the wake as that transaction's public difference from a full capacity-1 channel's `trySend` (`nsServedTx`, `nsEnqueue`, `nsOpEnqueue`, `nsOpServed`), the `Async` loop skeleton, the parked waiter's `Join`, one step and its `Ctx`, and a native `Task` calibration |
 | `LEAN_NUM_THREADS=1 nix develop -c lake exe controls --runtime-sync` | the same `syncbench\|` rows, and the invocation §3.1's `LEAN_NUM_THREADS=1` channel figures come from — the stock channel beside ours at one pool thread |
 | `nix develop -c lake exe controls --runtime-registry` | the handle registry's cost (§3.2): 10 000 handles registered and drained, the same count awaited from a bare `List` as the control, and a drain over 4 outstanding handlers released after it begins; plus SC15's `context\|` and `registry\|` records and its checker's `registryctl\|` readings |
 | `LEAN_NUM_THREADS=1 nix develop -c lake exe controls --runtime-registry` | the same `registrybench\|`/`registryhand\|`/`registryheld\|` rows at one pool thread — the invocation §3.2's one-thread figures come from, since the registry is single-carrier code and the figure is not a scaling claim |

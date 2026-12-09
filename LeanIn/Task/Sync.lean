@@ -69,13 +69,11 @@ inject, per `docs/interface.md` §3's off-owner push rule — while a wake issue
 * **Capacity zero is refused, loudly.** A channel that can hold no value serves no sender, and a rendezvous
   between one sender and one receiver needs a different shape than a buffer; `Channel.new` throws and names the
   capacity rather than hand back a channel that can never be used.
-* **Single-carrier, for now.** Every operation here is a step on one carrier, and the mechanism is a critical
-  section over a `Std.Mutex` plus a registry-free waiter list. `Cancel.isSet` is read *inside* these critical
-  sections — the only read is the private `live`, called under `st.state.atomically` — while the token's *write*
-  (`Cancel.set`, from `Task.cancel`) is the unsynchronized half, taken under no state lock. That asymmetry is a
-  pre-existing fact of the task layer and a race the moment a second carrier exists. A
-  critical section is list and natural-number code only: an `await` inside one would wedge the carrier, and
-  nothing `Async` is called under `atomically`.
+* **A critical section is code, not a wait.** The mechanism is a critical section over a `Std.Mutex` plus a
+  registry-free waiter list. A critical section here is list and natural-number code only: an `await` inside one
+  would wedge the carrier, and nothing `Async` is called under `atomically`. The one synchronisation such a
+  section takes is the private `live`'s `Cancel.isSet`, which reads the token flag under that flag's own lock —
+  the lock `Cancel.set` takes to write it — and calls nothing that parks.
 
 **The bound is the caller's.** `Channel.new` takes its capacity as an argument, like `BlockingPool.new`'s width,
 because the runtime has no configuration surface and a default bound would be an unstated policy. `send` parks
@@ -164,7 +162,7 @@ the state and re-acquires in whatever order the carrier serves its step, so noth
 length is tracked explicitly, `sendersLen` and `receiversLen`, for the same reason as `size`: `sweep` compares
 the length against its last walked value on every operation, and recomputing `List.length` there would walk the
 list anyway and put the quadratic back. -/
-structure ChanState (α : Type) where
+private structure ChanState (α : Type) where
   /-- The queue's read side: buffered values, oldest at the head. -/
   front : List α
   /-- The queue's write side: buffered values, newest at the head, reversed into `front` when it empties. -/
@@ -186,10 +184,38 @@ structure ChanState (α : Type) where
   /-- The `receivers` length at the previous `sweep`; the next walk is due when the list exceeds twice it. -/
   receiversScanned : Nat
 
-/-- **A bounded channel.** The bound is the caller's argument; `cap = 0` is refused at `new`. -/
-structure Channel (α : Type) where
+/-- The representation behind a `Channel`: the queue and its waiter lists under one lock, and the bound the
+caller chose. Private: the public `Channel` below is the only type a caller sees. -/
+private structure ChannelImpl (α : Type) where
+  /-- The queue, the closed bit and the waiter lists, under one lock. -/
   state : Std.Mutex (ChanState α)
+  /-- The bound the caller chose at `new`. -/
   cap : Nat
+
+/-- The operations behind a channel, kept in a private spec so the public type has no public eliminator: no
+`cases` can reach the state cell or the bound behind a channel. -/
+private structure ChannelSpec where
+  /-- The value's own type, at the channel's value argument. -/
+  ty : Type → Type
+  /-- Wrap the implementation value a constructor produced. -/
+  ofImpl : (α : Type) → ChannelImpl α → ty α
+  /-- Unwrap a value for an operation inside this module. -/
+  toImpl : (α : Type) → ty α → ChannelImpl α
+
+private def channelSpecImpl : ChannelSpec where
+  ty := ChannelImpl
+  ofImpl := fun _ c => c
+  toImpl := fun _ c => c
+
+private opaque channelSpec : ChannelSpec := channelSpecImpl
+
+/-- **A bounded channel.** The bound is the caller's argument; `cap = 0` is refused at `new`. A channel is held
+and handed to the operations below: its representation is the private spec above, so a caller cannot construct a
+channel, read its queue or its bound, or pattern-match it. -/
+def Channel (α : Type) : Type := channelSpec.ty α
+
+private def Channel.ofImpl {α : Type} (c : ChannelImpl α) : Channel α := channelSpec.ofImpl α c
+private def Channel.toImpl {α : Type} (c : Channel α) : ChannelImpl α := channelSpec.toImpl α c
 
 /-- The waiters whose tokens are not yet set. Polymorphic in the monad so it can run inside a critical
 section without a lift at the call site. A dying waiter is discovered the next time the primitive touches its
@@ -351,7 +377,8 @@ def new (α : Type) (cap : Nat) : IO (Channel α) := do
   if cap == 0 then
     throw (IO.userError s!"Sync.Channel.new: capacity {cap} leaves no room for a value, so a sender could \
       never be served; a rendezvous needs a different shape than a buffer")
-  return { state := ← Std.Mutex.new { front := ([] : List α), back := [], size := 0, closed := false, senders := [], receivers := [], sendersLen := 0, receiversLen := 0, sendersScanned := 0, receiversScanned := 0 }, cap := cap }
+  let state ← Std.Mutex.new ({ front := ([] : List α), back := [], size := 0, closed := false, senders := [], receivers := [], sendersLen := 0, receiversLen := 0, sendersScanned := 0, receiversScanned := 0 } : ChanState α)
+  return Channel.ofImpl (α := α) { state := state, cap := cap }
 
 /-- The channel state with a `sweep` over each waiter list, so a cancelled waiter is dropped only when its list
 has grown enough to earn the walk. Polymorphic in the monad so it can run inside a critical section without a
@@ -388,12 +415,12 @@ closed bit. A cancelled sender's retry is skipped, so it enqueues nothing and co
 by a close finds the channel closed and reports `.closed` rather than waiting again, so no sender blocks
 forever on a closed channel. -/
 private partial def sendStep (c : Channel α) (v : α) (k : SendResult → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
-  let ready ← c.state.atomically do
+  let ready ← (Channel.toImpl c).state.atomically do
     let st ← prune (← get)
     if st.closed then
       set st
       return some (.closed, ([] : List Waiter))
-    else if st.size < c.cap then
+    else if st.size < (Channel.toImpl c).cap then
       set { (enqueue st v) with receivers := [], receiversLen := 0, receiversScanned := 0 }
       return some (.sent, st.receivers)
     else
@@ -403,12 +430,12 @@ private partial def sendStep (c : Channel α) (v : α) (k : SendResult → Ctx �
   | some (r, ws) => wakeAll ctx.resume ws; k r ctx
   | none    =>
     let j : Join Unit ← Join.new
-    let parked ← c.state.atomically do
+    let parked ← (Channel.toImpl c).state.atomically do
       let st ← get
       if st.closed then
         set st
         return some (.closed, ([] : List Waiter))
-      else if st.size < c.cap then
+      else if st.size < (Channel.toImpl c).cap then
         set { (enqueue st v) with receivers := [], receiversLen := 0, receiversScanned := 0 }
         return some (.sent, st.receivers)
       else
@@ -429,12 +456,12 @@ a hint; one that finds none returns `.full` and wakes no one; a closed channel r
 nothing. `push` is the sending step's own route — the caller's `Async.push` — so the receivers it wakes are
 delivered on the queue that step is running on. -/
 def trySend (c : Channel α) (v : α) (push : Item → BaseIO Unit) : IO SendResult := do
-  let r ← c.state.atomically do
+  let r ← (Channel.toImpl c).state.atomically do
     let st ← prune (← get)
     if st.closed then
       set st
       return (.closed, ([] : List Waiter))
-    else if st.size < c.cap then
+    else if st.size < (Channel.toImpl c).cap then
       set { (enqueue st v) with receivers := [], receiversLen := 0, receiversScanned := 0 }
       return (.sent, st.receivers)
     else
@@ -447,7 +474,7 @@ def trySend (c : Channel α) (v : α) (push : Item → BaseIO Unit) : IO SendRes
 cancelled receiver's retry is skipped and the message stays in the queue or goes to another receiver. A closed
 and drained channel reports `.closed`; a closed channel with buffered values still delivers them first. -/
 private partial def recvStep (c : Channel α) (k : RecvResult α → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
-  let ready ← c.state.atomically do
+  let ready ← (Channel.toImpl c).state.atomically do
     let st ← prune (← get)
     match dequeue st with
     | some (v, st') =>
@@ -464,7 +491,7 @@ private partial def recvStep (c : Channel α) (k : RecvResult α → Ctx → IO 
   | some (r, ws) => wakeAll ctx.resume ws; k r ctx
   | none         =>
     let j : Join Unit ← Join.new
-    let parked ← c.state.atomically do
+    let parked ← (Channel.toImpl c).state.atomically do
       let st ← get
       match dequeue st with
       | some (v, st') =>
@@ -510,7 +537,7 @@ def drain (c : Channel α) : Task.Async (List α) :=
 on `push`, the receiving step's own route (the caller's `Async.push`). A closed channel still reports buffered
 values; once drained it reports `.closed`, and an open empty channel reports `.empty`. -/
 def tryRecv (c : Channel α) (push : Item → BaseIO Unit) : IO (RecvResult α) := do
-  let r ← c.state.atomically do
+  let r ← (Channel.toImpl c).state.atomically do
     let st ← prune (← get)
     match dequeue st with
     | some (v, st') =>
@@ -532,7 +559,7 @@ context: a close may be issued from a handler step, a completion callback, or th
 The closed bit is set and both waiter lists are cleared in one critical section, so a sender that registers
 after the bit is set cannot miss it — its own second critical section re-checks the bit. -/
 def close (c : Channel α) : IO Unit := do
-  let (senders, receivers) ← c.state.atomically do
+  let (senders, receivers) ← (Channel.toImpl c).state.atomically do
     let st ← get
     if st.closed then return (([] : List Waiter), ([] : List Waiter))
     else
