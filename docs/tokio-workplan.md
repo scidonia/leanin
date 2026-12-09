@@ -518,12 +518,16 @@ measurement rows are `--runtime-registry`'s `registrybench|`/`registryhand|`/`re
 their command in `docs/PERFORMANCE.md` §3.2; the design, the deferred deadline arm and the argued model
 obligation are in `docs/decisions.md` D16 and the module prose.
 
-**Two limits, recorded rather than hidden.** The clause's second half — "and not from a task on another carrier"
-— is not observable, because the runtime is single-carrier (D2) and W8 has not landed; it is rendered as the
-inheritance/non-inheritance pair on one carrier, `carrierCount=1` names the deferral, and the cross-carrier half
-is **W8's**. And "cancel what outlives the deadline" is not tested: it needs W13's harness clock, since a
-wall-clock test of it is a sleep. The registry is **unbounded by decision** — a `JoinSet` holds handles and does
-not meter admissions — so it is *not* D13's blocking-pool answer, and D13's row carries that correction.
+**Two limits, recorded rather than hidden.** At this milestone the clause's second half — "and not from a task on
+another carrier" — was not observable: the runtime was single-carrier (D2) and W8 had not landed, so it was
+rendered as the inheritance/non-inheritance pair on one carrier, with `carrierCount=1` naming the deferral. W8's
+multi-carrier scheduler has since landed (D19, met by SC18): the runtime supports P carriers
+(`Runtime.runCarriers`), the cross-carrier half is the stated P-carrier law (D16), and SC15-O1 remains the
+one-carrier inheritance/non-inheritance control. And "cancel what outlives the deadline" was not tested here: it
+needs a clock it can advance, which the harness clock of W13 later provided; the cancel arm itself is still
+absent, so it remains D18's open item (`docs/interface.md` §5) rather than a missing instrument. The registry is
+**unbounded by decision** — a `JoinSet` holds handles and does not meter admissions — so it is *not* D13's
+blocking-pool answer, and D13's row carries that correction.
 
 ### W13 — Runtime handle, metrics, and deterministic time
 

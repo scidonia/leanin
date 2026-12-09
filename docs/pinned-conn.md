@@ -131,8 +131,9 @@ finalizer's error propagates to the route.
   is SC4's typed `send` refusal.
 - The route's outer group result is reported only as observed in SC4 and SC5. This page does not state that a
   handler error, a finalizer error, or a caught operation failure propagates to it.
-- Finalizer behavior for a cancelled child is not part of this page; SC5 covers a finalizer after a successful
-  body.
+- Finalizer behavior for a cancelled child is not part of this page; it is pinned by
+  [`tests/cancel-finalizer-contract.md`](../tests/cancel-finalizer-contract.md) CF1/CF2 — the finalizer runs
+  exactly once on the connection's owner, and the handle settles only after that counted cleanup.
 - `acceptedLoopId?` is a thread identity, not a worker index. The worker identity SC6 records is computed by
   equality against the executor's worker-ordered recorded thread ids; it is not the thread id used as an index.
 - This page says nothing about HTTP, TLS, or any other protocol layer.
