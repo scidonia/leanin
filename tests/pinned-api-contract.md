@@ -189,8 +189,12 @@ would resume the connection's work off that carrier.
 **Actor.** A downstream Lean module consumer supplying a pinned handler.
 
 **Boundary.** The same public pinned route, driven by the approved PL1 owner-lane work chain. The
-handler performs a socket receive on its `PinnedConn`, spawns and awaits a pinned child, and cancels a
-second gated child.
+handler performs a socket receive on its `PinnedConn`, spawns and awaits a pinned child, immediately
+runs the public owner-only `PinnedConn.awaitLeaf` probe after that await, and cancels a second gated
+child. After the cancellation it awaits the cancelled child and again runs the same public owner-only
+probe as the first action of the post-cancel continuation, with no intervening shared crossing, and
+wraps that probe in the public `Pinned.handle` so a refused continuation is caught and reported
+instead of propagated to the route.
 
 **Given.** A deterministic two-carrier route, the PL1 owner-lane chain keeping worker 0 inside its own
 step, a local loopback client that sends one byte, and in-memory child gates. The second child is
@@ -200,31 +204,46 @@ cancellable and never completes on its own.
 
 **Then.** Exactly one PA7 record is parsed. It binds `ownerWorker`, `readWorker`,
 `childStartWorker`, and `cancelWorker` from probes taken at the exact receive-resume, child-start, and
-cancel points, plus the first child's value and the second child's outcome. Every owner-bound identity
-equals the connection owner `0`; the first child delivers its fixed value; the second child's outcome
-is the observed `IO.Error.userError` cancellation constructor; and cancellation is **abort-style**:
-the cancelled child's handle is settled without its body unwinding, so its `finally` hook does not run
-(`settlements` is exactly `0`), while the same run's normally-completing `finally` child runs its hook
-exactly once (`normalSettlements` is exactly `1`) as the affirmative control. A duplicate record, a
-different constructor, a non-zero cancelled count, or a control count other than one fails.
+cancel points, plus the first child's value, the second child's outcome, the normal-child probe result
+(`normalAwaitOwnerProbe`), and the post-cancel probe result (`postCancelOwnerProbe`). Every owner-bound
+identity equals the connection owner `0`; the first child delivers its fixed value; the second child's
+outcome is the observed `IO.Error.userError` cancellation constructor; and cancellation stops the
+cancelled child's body while settling its handle through the registered finalizer exactly once, so its
+`finally` hook runs (`settlements` is exactly `1`). The same run's normally-completing `finally` child
+runs its hook exactly once (`normalSettlements` is exactly `1`) as the affirmative control, asserted
+before the cancelled count so that count is reached only after the finalizer path is shown to run in
+that invocation. `normalAwaitOwnerProbe` is asserted next, as the same-detector control: the identical
+public owner-only probe succeeds immediately after the normal child's `Pinned.await`. The case's own
+`Then` follows: `postCancelOwnerProbe`, the first public owner-only probe after the cancelled child's
+`Pinned.await`, is `ok`, so the connection-owner check `PinnedConn.awaitLeaf` runs before its
+registration still holds for the first owner-only action after cancellation. A duplicate record, a
+different constructor, a cancelled or control count other than exactly one, or a non-`ok` probe fails.
 
-**Expected own-Then failure.** In an isolated cut that removes only adoption-owner equality, bypasses
-same-owner child spawn/await routing, or bypasses owner-delivered cancellation, PA7's own owner/outcome
-assertion fails on the corresponding parsed relation.
+**Expected own-Then failure.** Against the unfixed pre-fix cancellation shape, the same run reaches the
+complete record with `normalAwaitOwnerProbe=ok` and every earlier assertion satisfied, but the first
+owner-only probe after the cancelled child's await is refused off-owner, so `postCancelOwnerProbe`
+carries the observed off-owner error and the `postCancelOwnerProbe=ok` assertion fails. The
+normal-child probe is the same detector on a path that was not cancelled, so its success shows the
+post-cancel refusal is the cancellation's effect rather than a broken probe.
+In an isolated cut that removes only adoption-owner equality, bypasses same-owner child spawn/await
+routing, or bypasses owner-delivered cancellation, PA7's own owner/outcome assertion fails on the
+corresponding parsed relation.
 
 **Why.** A pinned handler's guarantee is that its socket, child and cancellation work stays on the
 carrier that owns the connection; a single off-carrier step breaks that guarantee for every later
-owner-only operation.
+owner-only operation. Cancellation must also settle the cancelled body's registered cleanup exactly
+once, so the finalizer's effect is neither lost nor duplicated.
 
 ## PA8 — a failing success finalizer runs exactly once on the public route
 
 **Actor.** A downstream HTTP application author returning a streamed response.
 
-**Boundary.** The public pinned `Runtime.serveGroupCarriers` route dispatches the connection's
-`StdHandler`. The handler returns a `Std.Http.Response` whose `ResponseBody.stream` runs the
-`Pinned.finally` response-sink producer; `HttpM.toRoute` supplies that producer to
-`Server.serveConnStd`, which the public pinned route dispatches. A local loopback HTTP client performs
-one GET, and the scenario never calls an internal driver or finalizer helper.
+**Boundary.** The public pinned `Runtime.serveGroupCarriers` route is given the public body
+`fun pc => LeanIn.Http.Server.serveConnStd cfg pc (handlerFor pc)`, which serves the connection's
+`StdHandler` on the route's `PinnedConn`. The handler returns a `Std.Http.Response` whose
+`ResponseBody.stream` runs the `Pinned.finally` response-sink producer, which `serveConnStd` invokes
+with the route's chunk sink. A local loopback HTTP client performs one GET, and the scenario never
+calls an internal driver or finalizer helper.
 
 **Given.** The handler supplies a producer over `PinnedConn` and the response sink returning
 `HttpM Unit`. It sends one chunk through the provided sink and installs the Pinned-level
@@ -235,9 +254,12 @@ is GET, so the stream is not skipped by HEAD or by a status that forbids a body.
 **When.** The local client sends one GET through the public pinned route and the one-request fixture
 observes route completion.
 
-**Then.** The same run's parsed `finalizerCount` is exactly `1` despite the finalizer raising. The
-counter is the effect of the application's own finalizer, not an implementation log; zero or two
-executions fails the assertion.
+**Then.** The same one-request invocation records exactly one
+`pa|scenario=PA8|server=ok` public-route outcome, and its parsed `finalizerCount` is exactly `1`
+despite the finalizer raising. The server outcome is a fidelity control that must hold on both the
+unfixed and fixed shapes before the counter is evaluated; a missing or duplicated outcome is a
+control failure, not this scenario's own Then. The counter is the effect of the application's own
+finalizer, not an implementation log; zero or two executions fails the assertion.
 
 **Expected own-Then failure.** Against the minimal unfixed pre-fix shape, the `Pinned.finally` success
 path runs `fin` and then runs `fin` again when that finalizer raises; the scenario's own
@@ -403,8 +425,9 @@ The route caller prints `|`-separated records. PA2 and PA4 print one `entry=` re
 continuation; PA3 prints `case=<value|error|abort>|tag=<observed>`; PA5 prints `crossWorker=`,
 `registerCount=` and `result=`; PA6 prints numeric `crossWorker=`, `stepWorker=`, `childOwner=`, `ownerWorker=`, `result=` and
 `ownerAwait=`; PA7 prints the connection-owner and worker identities and
-the child outcomes; PA8 prints
-`scenario=PA8|finalizerCount=<n>` after the one-request route completes; PA9 emits
+the child outcomes; PA8 records `scenario=PA8|server=ok` when the public pinned route returns and
+`scenario=PA8|finalizerCount=<n>` after the same one-request route completes, and the shell requires
+exactly one `server=ok` outcome before it evaluates the counter; PA9 emits
 `PA9|<kind>|<declaration>|<present>` records parsed from the consumer's `Environment.find?` results,
 where `<kind>` is `control` or `forbidden`;
 PA9-state's local client emits `PA9-state|<pinned|shared>|body=<complete response body>` for each

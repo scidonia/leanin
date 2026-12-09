@@ -6541,6 +6541,841 @@ def nativeOwnerSafety (args : List String) : IO UInt32 := do
     IO.eprintln "controls --native-owner-safety takes NR5-lease, NR11, NR18, NR19 or NR20"
     return 2
 
+/-! ## Cancellation-finalizer records
+
+These modes drive the public pinned route (`Runtime.serveGroupCarriers`) and its public task operations
+(`Pinned.spawn`, `Pinned.finally`, `Pinned.cancel`, `Pinned.await`). They record what a cancellation did
+to the child's registered finalizer and to the child's cell. They add no test-only seam: the finalizer is
+the caller's own hook, and every observation is a record the caller's step writes.
+
+`Pinned.finally` is the only caller-facing registration operation the base has; a finalizer that parks
+does so through `PinnedConn.awaitLeaf`, the same public seam an application uses for arbitrary owner-side
+I/O. The gate in the CF2 record is released by a dedicated thread, so no carrier blocks and no clock is
+read; the `cfFakeClock` body never fires, so the child can only be settled by the cancellation. -/
+
+/-- A clock whose timers never fire: a pinned body that sleeps on it parks until its token is set. -/
+private def cfFakeClock : Runtime.Clock :=
+  { now := pure 0
+  , sleep := fun _ => (default : LeanIn.Task.Async Unit)
+  , schedule := fun _ _ _ => pure ()
+  , scheduleCancel := fun _ _ _ _ => pure (pure ())
+  , swept := false }
+
+/-- Run one IO action on the connection's owner through the public pinned leaf seam. -/
+private def cfOwnerIO {α : Type} (pc : Runtime.PinnedConn) (act : IO α) : Runtime.Pinned α := do
+  match ← Runtime.PinnedConn.awaitLeaf pc (fun resume => do
+      let r ←
+        try
+          let v ← act
+          pure (Except.ok v)
+        catch e =>
+          pure (Except.error e)
+      resume (match r with
+        | .ok v => .value v
+        | .error e => .error e)) with
+  | .value v => pure v
+  | .error e => throw e
+  | .abort e => throw e
+
+/-- The classification a record uses for a pinned outcome. -/
+private def cfKind : Except IO.Error Unit → String
+  | .ok () => "ok"
+  | .error (.userError _) => "userError"
+  | .error _ => "otherError"
+
+/-- Render an error-valued field. `.ok ()` does not apply and is `-`; a `.userError` carries its
+constructor tag and complete payload; any other constructor has no lossless exact payload and is the
+same `-` omission marker. -/
+private def cfErrorText : Except IO.Error Unit → String
+  | .ok () => "-"
+  | .error (.userError msg) => s!"userError:{msg}"
+  | .error _ => "-"
+
+/-- The child's first step: announce that it has started, then park. The announcement resumes a parked
+parent through the connection's owner route; the parent therefore cancels a child whose body has run. -/
+private def cfSignalStart (pc : Runtime.PinnedConn) (started : IO.Ref Bool)
+    (resumeCell : IO.Ref (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))) :
+    Runtime.Pinned Unit :=
+  cfOwnerIO pc do
+    started.set true
+    match ← resumeCell.get with
+    | some resume => resume (.value ())
+    | none => pure ()
+
+/-- The parent's wait for the child's start: park until the child announces, or read the announcement the
+child made before this step ran. -/
+private def cfAwaitStart (pc : Runtime.PinnedConn) (started : IO.Ref Bool)
+    (resumeCell : IO.Ref (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))) :
+    Runtime.Pinned Unit := do
+  let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+    if ← started.get then
+      resume (.value ())
+    else
+      resumeCell.set (some resume))
+  pure ()
+
+/-- Publish a parked finalizer's resume callback and mark the cleanup entered, under the gate lock. -/
+private def cfGateEnter (m : Std.BaseMutex) (cv : Std.Condvar) (entered : IO.Ref Bool)
+    (resumeCell : IO.Ref (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit)))
+    (resume : Runtime.PinnedConn.LeafResult Unit → IO Unit) : IO Unit := do
+  Std.BaseMutex.lock m
+  resumeCell.set (some resume)
+  entered.set true
+  Std.Condvar.notifyAll cv
+  Std.BaseMutex.unlock m
+
+/-- Mark the child's cell observed and release any gate waiter. -/
+private def cfGateSettle (m : Std.BaseMutex) (cv : Std.Condvar) (settled : IO.Ref Bool) : IO Unit := do
+  Std.BaseMutex.lock m
+  settled.set true
+  Std.Condvar.notifyAll cv
+  Std.BaseMutex.unlock m
+
+/-- Release a parked finalizer exactly once, or return when the child settled without one. The predicate
+uses the two events in the order the contract distinguishes: an entered finalizer is released; a child
+that settled with no finalizer is not. -/
+private def cfGateRelease (m : Std.BaseMutex) (cv : Std.Condvar) (entered settled : IO.Ref Bool)
+    (resumeCell : IO.Ref (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))) : IO Unit := do
+  Std.BaseMutex.lock m
+  Std.Condvar.waitUntil cv m (do return (← entered.get) || (← settled.get))
+  let e ← entered.get
+  let s ← settled.get
+  let r? ← resumeCell.get
+  Std.BaseMutex.unlock m
+  if e && !s then
+    match r? with
+    | some resume => resume (.value ())
+    | none => pure ()
+
+/-- Run one cancellation-finalizer record on one pinned connection. -/
+private def cancelFinalizer (args : List String) : IO UInt32 := do
+  let scenario := args.head?.getD "CF1"
+  let addrCell ← IO.mkRef (none : Option Std.Net.SocketAddress)
+  let announced ← IO.mkRef false
+  let announceM ← Std.BaseMutex.new
+  let announceCv ← Std.Condvar.new
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+    Std.BaseMutex.lock announceM
+    addrCell.set (some addr)
+    announced.set true
+    Std.Condvar.notifyAll announceCv
+    Std.BaseMutex.unlock announceM
+  let gateM ← Std.BaseMutex.new
+  let gateCv ← Std.Condvar.new
+  let gateEntered ← IO.mkRef false
+  let gateSettled ← IO.mkRef false
+  let gateResume ← IO.mkRef (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let gateWaiter? ←
+    if scenario == "CF2" then
+      some <$> IO.asTask (cfGateRelease gateM gateCv gateEntered gateSettled gateResume)
+        _root_.Task.Priority.dedicated
+    else pure none
+  let startedRef ← IO.mkRef false
+  let startResumeRef ← IO.mkRef (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let stepsRef ← IO.mkRef (0 : Nat)
+  let finalsRef ← IO.mkRef (0 : Nat)
+  let bodyTidRef ← IO.mkRef (0 : Nat)
+  let finalTidRef ← IO.mkRef (0 : Nat)
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc =>
+    match scenario with
+    | "CF1" => do
+        let childBody : Runtime.Pinned Unit := do
+          cfSignalStart pc startedRef startResumeRef
+          cfOwnerIO pc do
+            stepsRef.modify (· + 1)
+            bodyTidRef.set (← IO.getTID).toNat
+          Runtime.Pinned.sleep cfFakeClock 1000
+          cfOwnerIO pc (stepsRef.modify (· + 1))
+        let fin : Runtime.Pinned Unit := cfOwnerIO pc do
+          finalTidRef.set (← IO.getTID).toNat
+          finalsRef.modify (· + 1)
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally childBody fin)
+        cfAwaitStart pc startedRef startResumeRef
+        Runtime.Pinned.cancel child (IO.userError "cf: CF1 child cancelled")
+        let kind ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.await child
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        cfOwnerIO pc do
+          let c ← finalsRef.get
+          let s ← stepsRef.get
+          let b ← bodyTidRef.get
+          let f ← finalTidRef.get
+          let same := if b != 0 && b == f then "yes" else "no"
+          IO.println
+            s!"cf|case=CF1|finalizerCount={c}|bodySteps={s}|outcome={cfKind kind}|outcomeError={cfErrorText kind}|bodyTid={b}|finalizerTid={f}|sameThread={same}"
+    | "CF2" => do
+        let childBody : Runtime.Pinned Unit := do
+          cfSignalStart pc startedRef startResumeRef
+          cfOwnerIO pc (stepsRef.modify (· + 1))
+          Runtime.Pinned.sleep cfFakeClock 1000
+          cfOwnerIO pc (stepsRef.modify (· + 1))
+        let fin : Runtime.Pinned Unit := do
+          let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume =>
+            cfGateEnter gateM gateCv gateEntered gateResume resume)
+          cfOwnerIO pc (finalsRef.modify (· + 1))
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally childBody fin)
+        cfAwaitStart pc startedRef startResumeRef
+        Runtime.Pinned.cancel child (IO.userError "cf: CF2 child cancelled")
+        let kind ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.await child
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        cfOwnerIO pc do
+          cfGateSettle gateM gateCv gateSettled
+          let c ← finalsRef.get
+          let observed := if c > 0 then "yes" else "no"
+          IO.println
+            s!"cf|case=CF2|finalizerCount={c}|cleanupBeforeSettle={observed}|outcome={cfKind kind}|outcomeError={cfErrorText kind}"
+    | "CF3" => do
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.ret (7 : Nat))
+        let before ← Runtime.Pinned.await child
+        Runtime.Pinned.cancel child (IO.userError "cf: CF3 late cancellation")
+        let gate ← Runtime.Pinned.spawn (Runtime.Pinned.ret ())
+        let _ ← Runtime.Pinned.await gate
+        let after ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Nat) from do
+            let v ← Runtime.Pinned.await child
+            pure (Except.ok v))
+          (fun e => pure (Except.error e))
+        let afterText := match after with
+          | .ok v => s!"value:{v}"
+          | .error (.userError _) => "userError"
+          | .error _ => "otherError"
+        cfOwnerIO pc (IO.println s!"cf|case=CF3|before={before}|afterCancel={afterText}")
+    | "CF9a" => do
+        let fin : Runtime.Pinned Unit := cfOwnerIO pc (finalsRef.modify (· + 1))
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally (Runtime.Pinned.ret (5 : Nat)) fin)
+        let before ← Runtime.Pinned.await child
+        Runtime.Pinned.cancel child (IO.userError "cf: CF9a late cancellation")
+        let gate ← Runtime.Pinned.spawn (Runtime.Pinned.ret ())
+        let _ ← Runtime.Pinned.await gate
+        let after ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Nat) from do
+            let v ← Runtime.Pinned.await child
+            pure (Except.ok v))
+          (fun e => pure (Except.error e))
+        let afterText := match after with
+          | .ok v => s!"value:{v}"
+          | .error (.userError _) => "userError"
+          | .error _ => "otherError"
+        cfOwnerIO pc do
+          let c ← finalsRef.get
+          IO.println
+            s!"cf|case=CF9a|before={before}|afterCancel={afterText}|finalizerCount={c}"
+    | "CF9f" => do
+        let fin : Runtime.Pinned Unit := do
+          cfOwnerIO pc (finalsRef.modify (· + 1))
+          throw (.userError "cf: CF9f finalizer failed")
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally (Runtime.Pinned.ret ()) fin)
+        let first ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.await child
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        Runtime.Pinned.cancel child (IO.userError "cf: CF9f late cancellation")
+        let gate ← Runtime.Pinned.spawn (Runtime.Pinned.ret ())
+        let _ ← Runtime.Pinned.await gate
+        let second ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.await child
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        let cleanup ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.awaitShared
+              (Runtime.Shared.ofEAsync (Runtime.PinnedTask.awaitCleanup child))
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        cfOwnerIO pc do
+          let c ← finalsRef.get
+          IO.println
+            s!"cf|case=CF9f|finalizerCount={c}|outcome={cfKind first}|outcomeError={cfErrorText first}|afterCancel={cfKind second}|afterCancelError={cfErrorText second}|cleanupOutcome={cfKind cleanup}"
+    | _ =>
+        cfOwnerIO pc (IO.println s!"cf|case={scenario}|unknown=1")
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hooks ← Runtime.Hooks.new
+  let server ← IO.asTask (do
+    let (_, outcome) ← Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0) (some 1) true
+      announce body
+    match outcome with
+    | .ok () => pure ()
+    | .error err => IO.println s!"cf|case={scenario}|server=failed|message={toString err}")
+    _root_.Task.Priority.dedicated
+  Std.BaseMutex.lock announceM
+  Std.Condvar.waitUntil announceCv announceM (do return (← announced.get))
+  Std.BaseMutex.unlock announceM
+  match ← addrCell.get with
+  | none =>
+    IO.println s!"cf|case={scenario}|setup=no-address"
+    return 2
+  | some addr =>
+    let client ← IO.asTask (do
+      Std.Async.Async.block do
+        let c ← Std.Async.TCP.Socket.Client.mk
+        c.connect addr
+        c.shutdown) _root_.Task.Priority.dedicated
+    let _ ← IO.wait server
+    let _ ← IO.wait client
+    match gateWaiter? with
+    | some w =>
+        cfGateSettle gateM gateCv gateSettled
+        let _ ← IO.wait w
+        pure ()
+    | none => pure ()
+    return 0
+
+/-! ## Cancellation-model records (CM1–CM4)
+
+Each mode runs one deterministic public-runtime script on the pinned route and prints one `cm|` row per
+script step. A runtime row is event-scoped: it carries the trace metadata (`token`, `step`, `event`,
+`finalizer`) and only the measured values its event produces, in the frozen order. A key the event does
+not measure is absent, not `-`; `-` is a field that does not apply to the step. The pure model driver
+replays the same steps through `LeanIn.Model.Cancel` and prints the projection; model-only state stays on
+the model rows and is not a runtime field.
+
+CM1–CM3 record the counters and results the base publicly observes. CM4 records the real accessor's
+no-claim return, the claimed child's cancellation-token identity, the target waiter's delivery, the
+context it parked under and the actual cleanup result its continuation received. The CM4 target waiter is
+registered from the caller's own `Pinned.finally` cleanup context — captured through the public
+`Pinned.awaitShared` / `Shared.ofEAsync` pair — with only its `cancel` token replaced by the already
+cancelled child token; the captured `resume` and `resumeShared` are wrapped only to count and delegate.
+The `take/publish` row is written by a public `Runtime.spawnShared` sentinel enqueued from the child-cell
+continuation, after the target waiter and before that sentinel resumes under the one-worker FIFO. -/
+
+/-- A field that does not apply to the step. -/
+private def cmNa : String := "-"
+
+/-- The resume callback a parked pinned step publishes. -/
+private abbrev CMResume := Runtime.PinnedConn.LeafResult Unit → IO Unit
+
+/-- One `cm|` record: the trace metadata in the frozen order, then the event's own additions. `finalizer`
+is the constant this trace's records name. -/
+private def cmRecord (scenario token : String) (step : Nat) (event : String)
+    (additions : List (String × String)) : String :=
+  let common := s!"cm|case={scenario}|token={token}|step={step}|event={event}|finalizer=1"
+  additions.foldl (fun acc (k, v) => acc ++ s!"|{k}={v}") common
+
+/-- The preserved scalar slice of a `Task.Ctx`: the fields `Ctx.rebind` keeps. The route fields are
+functions and are not comparable, so the parked-context observation is this projection of the captured
+context, taken again from the context the delivery runs under. -/
+private def cm4CtxLabel (ctx : Task.Ctx) : String :=
+  let deadline := match ctx.«local».deadline with
+    | some n => toString n
+    | none   => "none"
+  s!"known={ctx.workerKnown}/request={ctx.«local».requestId}/deadline={deadline}"
+
+/-- **CM1.** The same-run ordinary control, then a cancelled pinned child.
+
+The ordinary child's `finally` hook completes normally, so `normalSettlements` reads one and the
+cancelled-child comparison is reached only after the finalizer path has run. The cancelled child
+announces its start, parks on a clock that never fires, and is cancelled and observed. `awaitResult` is
+emitted only on the two rows that read the cancelled handle's terminal await; `awaitError` is emitted
+only on `cancel-await`, the row that reads that await's exact payload. -/
+private def cm1Body (pc : Runtime.PinnedConn) (normal cancelled : IO.Ref Nat)
+    (started : IO.Ref Bool) (startResume : IO.Ref (Option CMResume)) : Runtime.Pinned Unit := do
+  let row (token : String) (step : Nat) (event : String) (awaitResult : Option String)
+      (awaitError : Option String) : Runtime.Pinned Unit :=
+    cfOwnerIO pc do
+      let n ← normal.get
+      let c ← cancelled.get
+      let additions :=
+        [("settlements", toString c), ("normalSettlements", toString n)] ++
+          (match awaitResult with
+           | some kind => [("awaitResult", kind)]
+           | none      => []) ++
+          (match awaitError with
+           | some text => [("awaitError", text)]
+           | none      => [])
+      IO.println (cmRecord "CM1" token step event additions)
+  let cn ← Runtime.Pinned.spawn (Runtime.Pinned.finally (Runtime.Pinned.ret ())
+    (cfOwnerIO pc (normal.modify (· + 1))))
+  row "1" 1 "ordinary-spawn" none none
+  let _ ← Runtime.Pinned.await cn
+  row "1" 2 "ordinary-await" none none
+  let childBody : Runtime.Pinned Unit := do
+    cfSignalStart pc started startResume
+    Runtime.Pinned.sleep cfFakeClock 1000
+  let cb ← Runtime.Pinned.spawn (Runtime.Pinned.finally childBody
+    (cfOwnerIO pc (cancelled.modify (· + 1))))
+  row "2" 3 "cancel-spawn" none none
+  cfAwaitStart pc started startResume
+  row "2" 4 "start" none none
+  Runtime.Pinned.cancel cb (IO.userError "cm: CM1 child cancelled")
+  row "2" 5 "cancel" none none
+  let kind ← Runtime.Pinned.handle
+    (show Runtime.Pinned (Except IO.Error Unit) from do
+      let _ ← Runtime.Pinned.await cb
+      pure (Except.ok ()))
+    (fun e => pure (Except.error e))
+  row "2" 6 "cancel-await" (some (cfKind kind)) (some (cfErrorText kind))
+  row "2" 7 "observe" (some (cfKind kind)) none
+
+/-- **CM2.** A successful child whose `finally` hook increments a counter and throws, the awaited error, a
+refused late cancellation, and an owner-lane sentinel that makes the post-cancellation read causal.
+
+`cleanup` is the `hookKind` the fixture derives from its own `hookError`, not a retyped literal. The
+result kinds appear only where the post-cancellation result is actually read: `await-error` records the
+first result, `re-read` the post-cancel second result, and the late-cancel and sentinel rows carry
+neither. `awaitError` accompanies each of those two reads with that result's exact payload. The `re-read`
+row's `ordinaryCell` is the original first result and `lateCancelNoOp` the post-cancel one; the
+contract's direct equality on them is what proves the refused late cancellation changed nothing. -/
+private def cm2Body (pc : Runtime.PinnedConn) (fails : IO.Ref Nat) : Runtime.Pinned Unit := do
+  let emit (step : Nat) (event : String) (adds : List (String × String)) : Runtime.Pinned Unit :=
+    cfOwnerIO pc do
+      let f ← fails.get
+      IO.println (cmRecord "CM2" "1" step event (("failedFinalizerCount", toString f) :: adds))
+  let hookError : IO.Error := .userError "cm: CM2 finalizer failed"
+  let hookKind : String := match hookError with
+    | .userError _ => "userError"
+    | _ => "otherError"
+  let fin : Runtime.Pinned Unit := do
+    cfOwnerIO pc (fails.modify (· + 1))
+    throw hookError
+  let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally (Runtime.Pinned.ret ()) fin)
+  emit 1 "spawn" []
+  let first ← Runtime.Pinned.handle
+    (show Runtime.Pinned (Except IO.Error Unit) from do
+      let _ ← Runtime.Pinned.await child
+      pure (Except.ok ()))
+    (fun e => pure (Except.error e))
+  let firstKind := cfKind first
+  emit 2 "await-error"
+    [("cleanup", hookKind), ("cause", firstKind), ("awaitError", cfErrorText first),
+     ("ordinaryCell", firstKind)]
+  Runtime.Pinned.cancel child (IO.userError "cm: CM2 late cancellation")
+  emit 3 "late-cancel" [("cleanup", hookKind)]
+  let sentinel ← Runtime.Pinned.spawn (Runtime.Pinned.ret ())
+  emit 4 "sentinel-spawn" [("cleanup", hookKind), ("sentinelProgress", "before")]
+  let _ ← Runtime.Pinned.await sentinel
+  emit 5 "sentinel-await" [("cleanup", hookKind), ("sentinelProgress", "after")]
+  let second ← Runtime.Pinned.handle
+    (show Runtime.Pinned (Except IO.Error Unit) from do
+      let _ ← Runtime.Pinned.await child
+      pure (Except.ok ()))
+    (fun e => pure (Except.error e))
+  let secondKind := cfKind second
+  emit 6 "re-read"
+    [("cleanup", hookKind), ("cause", secondKind), ("awaitError", cfErrorText second),
+     ("ordinaryCell", firstKind), ("lateCancelNoOp", secondKind), ("sentinelProgress", "after")]
+
+/-- **CM3.** A pinned parent waits for the child's start signal, cancels the parked child through the
+public route and observes its result. `cleanupCount` is the cancellation callback's own counter;
+`awaitResult` and `awaitError` are emitted only on the terminal observation, from that await's actual
+result kind and exact error payload. -/
+private def cm3Body (pc : Runtime.PinnedConn) (cleanup : IO.Ref Nat)
+    (started : IO.Ref Bool) (startResume : IO.Ref (Option CMResume)) : Runtime.Pinned Unit := do
+  let emit (step : Nat) (event : String) (awaitResult : Option String)
+      (awaitError : Option String) : Runtime.Pinned Unit :=
+    cfOwnerIO pc do
+      let c ← cleanup.get
+      let additions :=
+        [("cleanupCount", toString c)] ++
+          (match awaitResult with
+           | some kind => [("awaitResult", kind)]
+           | none      => []) ++
+          (match awaitError with
+           | some text => [("awaitError", text)]
+           | none      => [])
+      IO.println (cmRecord "CM3" "1" step event additions)
+  let childBody : Runtime.Pinned Unit := do
+    cfSignalStart pc started startResume
+    Runtime.Pinned.sleep cfFakeClock 1000
+  let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally childBody
+    (cfOwnerIO pc (cleanup.modify (· + 1))))
+  emit 1 "spawn" none none
+  cfAwaitStart pc started startResume
+  emit 2 "start" none none
+  Runtime.Pinned.cancel child (IO.userError "cm: CM3 child cancelled")
+  emit 3 "cancel" none none
+  let kind ← Runtime.Pinned.handle
+    (show Runtime.Pinned (Except IO.Error Unit) from do
+      let _ ← Runtime.Pinned.await child
+      pure (Except.ok ()))
+    (fun e => pure (Except.error e))
+  emit 4 "observe" (some (cfKind kind)) (some (cfErrorText kind))
+
+/-- **The CM4 state**: the two in-memory gates, the claimed child's published token and start signal,
+the captured pinned cleanup context, and the measured delivery, route and step counters. -/
+private structure CM4Base where
+  /-- The mutex the gate handshakes share. -/
+  gateM : Std.BaseMutex
+  /-- The condition variable the cleanup gate's releasing thread waits on. -/
+  gateCv : Std.Condvar
+  /-- The no-claim control's parked-finalizer resume. -/
+  noClaimResume : IO.Ref (Option CMResume)
+  /-- The no-claim control's waiter resume. -/
+  waitResume : IO.Ref (Option CMResume)
+  /-- The no-claim control's finalizer entered. -/
+  noClaimEntered : IO.Ref Bool
+  /-- The claimed child's cleanup finalizer entered. -/
+  cleanupEntered : IO.Ref Bool
+  /-- The claimed child's cell settled. -/
+  cleanupSettled : IO.Ref Bool
+  /-- The claimed child's parked cleanup-finalizer resume. -/
+  cleanupResume : IO.Ref (Option CMResume)
+  /-- The claimed child's published cancellation token. -/
+  tokenRef : IO.Ref (Option Task.Cancel)
+  /-- The claimed child announced its start. -/
+  started : IO.Ref Bool
+  /-- The claimed child's start announcement resume. -/
+  startResume : IO.Ref (Option CMResume)
+  /-- The claimed child's finalizer runs. -/
+  fired : IO.Ref Nat
+  /-- The caller's captured `Pinned.finally` cleanup context. -/
+  targetCtx : IO.Ref (Option Task.Ctx)
+  /-- The control child's parked finalizer context. -/
+  ctlCtx : IO.Ref (Option Task.Ctx)
+  /-- The control child's parked finalizer announced its start. -/
+  ctlStarted : IO.Ref Bool
+  /-- The control child's start announcement resume. -/
+  ctlStartResume : IO.Ref (Option CMResume)
+  /-- The cell the control finalizer parks on, resolved through the captured real resume. -/
+  ctlCell : Task.Join Unit
+  /-- The control cell's token. -/
+  ctlTok : Task.Cancel
+  /-- The target waiter's deliveries. -/
+  deliveries : IO.Ref Nat
+  /-- The cleanup result the target step stored. -/
+  cleanupResult : IO.Ref (Option String)
+  /-- The token the delivered continuation was resumed under. -/
+  waiterToken : IO.Ref (Option String)
+  /-- The context the delivered continuation ran under. -/
+  waiterRoute : IO.Ref (Option String)
+  /-- Calls to the target context's captured `resumeShared`. -/
+  sharedResumeCalls : IO.Ref Nat
+  /-- Calls to the target context's captured `resume`. -/
+  ownerResumeCalls : IO.Ref Nat
+  /-- Calls to the captured real `resume` that resumed the parked control finalizer body. -/
+  ownerBodyResumeCalls : IO.Ref Nat
+  /-- The ordinary-step detector's runs. -/
+  stepRuns : IO.Ref Nat
+  /-- Whether the uncancelled same-kind step ran. -/
+  ordinaryStep : IO.Ref String
+  /-- Whether the cancelled child's same-kind step ran. -/
+  cancelledStep : IO.Ref String
+
+/-- **The CM4 ordinary step**: one detector step, used by the uncancelled control and by the cancelled
+control. It is the same callback and the same counter in both runs. -/
+private def cm4StepDetector (b : CM4Base) : Task.Async Unit :=
+  ⟨fun k ctx => do
+    b.stepRuns.modify (· + 1)
+    k () ctx⟩
+
+/-- **CM4.** The no-claim return, then the claimed waiter's park and its single delivery.
+
+The caller first invokes the real accessor on a live task with an ordinary finalizer parked at a gate and
+no cancellation claim, and records `.ok ()` with zero deliveries before releasing that gate. It then
+spawns a child whose cancellation claim is adopted, registers the target waiter from the genuine cleanup
+context of its own `Pinned.finally` body with only `cancel` replaced by the child's already-cancelled
+token, and waits for the child cell. Publication settles the cell through the shared inject before it
+iterates the cleanup waiters, so the cell continuation is queued first; when it resumes it enqueues a
+public `Runtime.spawnShared` sentinel behind the target waiter. The one-worker FIFO fires (or skips) the
+target item before the sentinel resumes, and the sentinel writes the `take/publish` row from the counter
+and result the target step stored. The control child's parked finalizer is resumed through the captured
+real `resume`, and the ordinary-step detector runs uncancelled first and is then skipped for the cancelled
+child; the same invocation emits the route and step control record. -/
+private def cm4Body (pc : Runtime.PinnedConn) (e : Runtime.Executor 256) (b : CM4Base) :
+    Runtime.Pinned Unit := do
+  -- 1. The no-claim control: a live task whose ordinary finalizer is parked, with no cancellation claim.
+  let controlFin : Runtime.Pinned Unit := do
+    let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+      Std.BaseMutex.lock b.gateM
+      b.noClaimResume.set (some resume)
+      b.noClaimEntered.set true
+      let w? ← b.waitResume.get
+      b.waitResume.set none
+      Std.BaseMutex.unlock b.gateM
+      match w? with
+      | some w => w (.value ())
+      | none => pure ())
+    pure ()
+  let control ← Runtime.Pinned.spawn (Runtime.Pinned.finally (Runtime.Pinned.ret ()) controlFin)
+  let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+    Std.BaseMutex.lock b.gateM
+    if ← b.noClaimEntered.get then
+      Std.BaseMutex.unlock b.gateM
+      resume (.value ())
+    else
+      b.waitResume.set (some resume)
+      Std.BaseMutex.unlock b.gateM)
+  let noClaim ← Runtime.Pinned.handle
+    (show Runtime.Pinned (Except IO.Error Unit) from do
+      let _ ← Runtime.Pinned.awaitShared
+        (Runtime.Shared.ofEAsync (Runtime.PinnedTask.awaitCleanup control))
+      pure (.ok ()))
+    (fun err => pure (.error err))
+  let noClaimText := match noClaim with
+    | .ok () => ".ok ()"
+    | .error _ => ".error"
+  cfOwnerIO pc do
+    let d ← b.deliveries.get
+    IO.println (cmRecord "CM4" cmNa 1 "no-claim-return"
+      [("noCancelAwaitCleanup", noClaimText), ("waiterDeliveries", toString d)])
+  cfOwnerIO pc do
+    Std.BaseMutex.lock b.gateM
+    let hook? ← b.noClaimResume.get
+    b.noClaimResume.set none
+    Std.BaseMutex.unlock b.gateM
+    match hook? with
+    | some resume => resume (.value ())
+    | none => pure ()
+  let _ ← Runtime.Pinned.await control
+
+  -- 2. Capture the caller's own `Pinned.finally` cleanup context.
+  let grabCtx : Task.EAsync IO.Error Task.Ctx := ⟨fun k ctx => k (.ok ctx) ctx⟩
+  let captureTarget : Runtime.Pinned Unit := do
+    let ctx ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync grabCtx)
+    cfOwnerIO pc (b.targetCtx.set (some ctx))
+  let _ ← Runtime.Pinned.finally (Runtime.Pinned.ret ()) captureTarget
+
+  -- 3. The owner-route control: the same captured real `resume` resumes a parked finalizer-body
+  --    continuation in this run, so the target waiter's zero owner-resume count is not a dead counter.
+  let ctlAwait : Task.EAsync IO.Error Unit :=
+    ⟨fun k ctx =>
+      (Task.Async.await (show Task.Task Unit from ⟨b.ctlCell, b.ctlTok⟩)).step
+        (fun v ctx' => k (.ok v) ctx') ctx⟩
+  let ctlFin : Runtime.Pinned Unit := do
+    let ctx ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync grabCtx)
+    cfOwnerIO pc (b.ctlCtx.set (some ctx))
+    cfSignalStart pc b.ctlStarted b.ctlStartResume
+    let _ ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync ctlAwait)
+    pure ()
+  let ctl ← Runtime.Pinned.spawn (Runtime.Pinned.finally (Runtime.Pinned.ret ()) ctlFin)
+  cfAwaitStart pc b.ctlStarted b.ctlStartResume
+  let ctlCtx? ← cfOwnerIO pc (b.ctlCtx.get)
+  match ctlCtx? with
+  | none => throw (.userError "cm: CM4 the control finalizer body did not publish its context")
+  | some ctlCtx =>
+    let resumeThroughOwner : Task.Item → BaseIO Unit := fun it => do
+      b.ownerBodyResumeCalls.modify (· + 1)
+      ctlCtx.resume it
+    let resolveAsync : Task.Async Unit :=
+      ⟨fun k ctx => do
+        Task.Join.resolveFirst b.ctlCell ctx.resume ()
+        k () ctx⟩
+    let _ ← cfOwnerIO pc (resolveAsync.step (fun _ _ => pure ())
+      { ctlCtx with resume := resumeThroughOwner })
+    let _ ← Runtime.Pinned.await ctl
+
+  -- 4. The ordinary-step control: one uncancelled same-kind item runs, then the cancelled child's item
+  --    is skipped. Both use the same detector and counter.
+  let beforeStep ← cfOwnerIO pc (b.stepRuns.get)
+  let stepControl ← cfOwnerIO pc (Runtime.spawnShared e (cm4StepDetector b))
+  let stepAwait : Task.EAsync IO.Error Unit :=
+    ⟨fun k ctx => (Task.Async.await stepControl).step (fun v ctx' => k (.ok v) ctx') ctx⟩
+  let _ ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync stepAwait)
+  let afterStep ← cfOwnerIO pc (b.stepRuns.get)
+  cfOwnerIO pc (b.ordinaryStep.set (if afterStep == beforeStep + 1 then "ran" else "notRun"))
+  let cancelledControl ← cfOwnerIO pc (Runtime.spawnShared e (cm4StepDetector b))
+  let stepBeforeCancel ← cfOwnerIO pc (b.stepRuns.get)
+  cfOwnerIO pc (Task.Task.cancel cancelledControl (Runtime.sharedPush e) ())
+
+  -- 5. The claimed child: it publishes its own token, then parks on a clock that never fires.
+  let claimedBody : Runtime.Pinned Unit := do
+    let tok ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync
+      (show Task.EAsync IO.Error Task.Cancel from ⟨fun k ctx => k (.ok ctx.cancel) ctx⟩))
+    cfOwnerIO pc (b.tokenRef.set (some tok))
+    cfSignalStart pc b.started b.startResume
+    Runtime.Pinned.sleep cfFakeClock 1000
+  let cleanupFin : Runtime.Pinned Unit := do
+    cfOwnerIO pc (b.fired.modify (· + 1))
+    let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume =>
+      cfGateEnter b.gateM b.gateCv b.cleanupEntered b.cleanupResume resume)
+    pure ()
+  let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally claimedBody cleanupFin)
+  cfAwaitStart pc b.started b.startResume
+  let tok? ← cfOwnerIO pc (b.tokenRef.get)
+  match tok? with
+  | none => throw (.userError "cm: CM4 the child did not publish its cancellation token")
+  | some tok =>
+    let tokenText := toString (Task.Cancel.id tok)
+    let targetCtx? ← cfOwnerIO pc (b.targetCtx.get)
+    match targetCtx? with
+    | none => throw (.userError "cm: CM4 the pinned cleanup context was not captured")
+    | some captured =>
+      let targetCtx : Task.Ctx :=
+        { captured with
+          cancel := tok
+          resume := fun it => do
+            b.ownerResumeCalls.modify (· + 1)
+            captured.resume it
+          resumeShared := fun it => do
+            b.sharedResumeCalls.modify (· + 1)
+            captured.resumeShared it }
+      let observer : IO Unit := do
+        IO.println (cmRecord "CM4" tokenText 2 "claim"
+          [("waiterDeliveries", toString (← b.deliveries.get))])
+        (Runtime.PinnedTask.awaitCleanup child).step (fun r ctx' => do
+            b.deliveries.modify (· + 1)
+            b.cleanupResult.set (some (match r with
+              | .ok () => "ok"
+              | .error (.userError _) => "userError"
+              | .error _ => "otherError"))
+            b.waiterToken.set (some (toString (Task.Cancel.id ctx'.cancel)))
+            b.waiterRoute.set (some (cm4CtxLabel ctx')))
+          targetCtx
+        IO.println (cmRecord "CM4" cmNa 3 "waiter-park"
+          [("routeTableContext", cm4CtxLabel targetCtx),
+           ("waiterDeliveries", toString (← b.deliveries.get))])
+      let gateWaiter ← cfOwnerIO pc (IO.asTask
+        (cfGateRelease b.gateM b.gateCv b.cleanupEntered b.cleanupSettled b.cleanupResume)
+        _root_.Task.Priority.dedicated)
+      let _ ← cfOwnerIO pc (Runtime.watchCancel tok observer)
+      Runtime.Pinned.cancel child (IO.userError "cm: CM4 child cancelled")
+      let _ ← Runtime.Pinned.handle (show Runtime.Pinned Unit from Runtime.Pinned.await child)
+        (fun _ => pure ())
+      cfOwnerIO pc (cfGateSettle b.gateM b.gateCv b.cleanupSettled)
+      let _ ← cfOwnerIO pc (IO.wait gateWaiter)
+
+      -- 6. The sentinel: queued from the child-cell continuation behind the target waiter. The
+      --    one-worker FIFO fires or skips the target before the sentinel resumes, so this row's
+      --    readings are the post-drain observations.
+      let sentinel : Task.Async Unit :=
+        ⟨fun k ctx => do
+          let d ← b.deliveries.get
+          let cleanupText ← match ← b.cleanupResult.get with
+            | some s => pure s
+            | none => pure cmNa
+          let waiterTokenText ← match ← b.waiterToken.get with
+            | some s => pure s
+            | none => pure cmNa
+          let routeText ← match ← b.waiterRoute.get with
+            | some s => pure s
+            | none => pure cmNa
+          IO.println (cmRecord "CM4" cmNa 4 "take/publish"
+            [("waiterDeliveries", toString d), ("waiterToken", waiterTokenText),
+             ("routeTableContext", routeText), ("cleanup", cleanupText)])
+          k () ctx⟩
+      let sentinelTask ← cfOwnerIO pc (Runtime.spawnShared e sentinel)
+      let sentinelAwait : Task.EAsync IO.Error Unit :=
+        ⟨fun k ctx => (Task.Async.await sentinelTask).step (fun v ctx' => k (.ok v) ctx') ctx⟩
+      let _ ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync sentinelAwait)
+      -- The cancelled ordinary-step item was enqueued ahead of the sentinel on the same FIFO, so a
+      -- resumed sentinel means the one-worker executor already reached its skip.
+      let stepNow ← cfOwnerIO pc (b.stepRuns.get)
+      cfOwnerIO pc (b.cancelledStep.set (if stepNow == stepBeforeCancel then "skipped" else "ran"))
+      let shared ← cfOwnerIO pc (b.sharedResumeCalls.get)
+      let owner ← cfOwnerIO pc (b.ownerResumeCalls.get)
+      let body ← cfOwnerIO pc (b.ownerBodyResumeCalls.get)
+      let ordinary ← cfOwnerIO pc (b.ordinaryStep.get)
+      let skipped ← cfOwnerIO pc (b.cancelledStep.get)
+      cfOwnerIO pc (IO.println
+        (s!"cm-control|case=CM4|sharedResumeCalls={shared}|ownerResumeCalls={owner}" ++
+         s!"|ownerBodyResumeCalls={body}|ordinaryStepControl={ordinary}|cancelledStep={skipped}"))
+
+/-- Run one cancellation-model record on one pinned connection. -/
+private def cancelModel (args : List String) : IO UInt32 := do
+  let scenario := args.head?.getD "CM1"
+  if scenario != "CM1" && scenario != "CM2" && scenario != "CM3" && scenario != "CM4" then
+    IO.eprintln "controls --cancel-model takes CM1, CM2, CM3 or CM4"
+    return 2
+  let addrCell ← IO.mkRef (none : Option Std.Net.SocketAddress)
+  let announced ← IO.mkRef false
+  let announceM ← Std.BaseMutex.new
+  let announceCv ← Std.Condvar.new
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+    Std.BaseMutex.lock announceM
+    addrCell.set (some addr)
+    announced.set true
+    Std.Condvar.notifyAll announceCv
+    Std.BaseMutex.unlock announceM
+  let normal ← IO.mkRef (0 : Nat)
+  let cancelled ← IO.mkRef (0 : Nat)
+  let fails ← IO.mkRef (0 : Nat)
+  let cleanup ← IO.mkRef (0 : Nat)
+  let started ← IO.mkRef false
+  let startResume ← IO.mkRef (none : Option CMResume)
+  let c4gateM ← Std.BaseMutex.new
+  let c4gateCv ← Std.Condvar.new
+  let c4noClaimResume ← IO.mkRef (none : Option CMResume)
+  let c4waitResume ← IO.mkRef (none : Option CMResume)
+  let c4noClaimEntered ← IO.mkRef false
+  let c4cleanupEntered ← IO.mkRef false
+  let c4cleanupSettled ← IO.mkRef false
+  let c4cleanupResume ← IO.mkRef (none : Option CMResume)
+  let c4token ← IO.mkRef (none : Option Task.Cancel)
+  let c4started ← IO.mkRef false
+  let c4startResume ← IO.mkRef (none : Option CMResume)
+  let c4fired ← IO.mkRef (0 : Nat)
+  let c4targetCtx ← IO.mkRef (none : Option Task.Ctx)
+  let c4ctlCtx ← IO.mkRef (none : Option Task.Ctx)
+  let c4ctlStarted ← IO.mkRef false
+  let c4ctlStartResume ← IO.mkRef (none : Option CMResume)
+  let c4ctlCell ← (Task.Join.new : IO (Task.Join Unit))
+  let c4ctlTok ← Task.Cancel.new
+  let c4deliveries ← IO.mkRef (0 : Nat)
+  let c4cleanupResult ← IO.mkRef (none : Option String)
+  let c4waiterToken ← IO.mkRef (none : Option String)
+  let c4waiterRoute ← IO.mkRef (none : Option String)
+  let c4shared ← IO.mkRef (0 : Nat)
+  let c4owner ← IO.mkRef (0 : Nat)
+  let c4ownerBody ← IO.mkRef (0 : Nat)
+  let c4stepRuns ← IO.mkRef (0 : Nat)
+  let c4ordinaryStep ← IO.mkRef ""
+  let c4cancelledStep ← IO.mkRef ""
+  let c4 : CM4Base :=
+    { gateM := c4gateM
+      gateCv := c4gateCv
+      noClaimResume := c4noClaimResume
+      waitResume := c4waitResume
+      noClaimEntered := c4noClaimEntered
+      cleanupEntered := c4cleanupEntered
+      cleanupSettled := c4cleanupSettled
+      cleanupResume := c4cleanupResume
+      tokenRef := c4token
+      started := c4started
+      startResume := c4startResume
+      fired := c4fired
+      targetCtx := c4targetCtx
+      ctlCtx := c4ctlCtx
+      ctlStarted := c4ctlStarted
+      ctlStartResume := c4ctlStartResume
+      ctlCell := c4ctlCell
+      ctlTok := c4ctlTok
+      deliveries := c4deliveries
+      cleanupResult := c4cleanupResult
+      waiterToken := c4waiterToken
+      waiterRoute := c4waiterRoute
+      sharedResumeCalls := c4shared
+      ownerResumeCalls := c4owner
+      ownerBodyResumeCalls := c4ownerBody
+      stepRuns := c4stepRuns
+      ordinaryStep := c4ordinaryStep
+      cancelledStep := c4cancelledStep }
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc =>
+    if scenario == "CM1" then cm1Body pc normal cancelled started startResume
+    else if scenario == "CM2" then cm2Body pc fails
+    else if scenario == "CM3" then cm3Body pc cleanup started startResume
+    else cm4Body pc e c4
+  let hooks ← Runtime.Hooks.new
+  let server ← IO.asTask (do
+    let (_, outcome) ← Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0) (some 1) true
+      announce body
+    match outcome with
+    | .ok () => pure ()
+    | .error err => IO.println s!"cm|case={scenario}|server=failed|message={toString err}")
+    _root_.Task.Priority.dedicated
+  Std.BaseMutex.lock announceM
+  Std.Condvar.waitUntil announceCv announceM (do return (← announced.get))
+  Std.BaseMutex.unlock announceM
+  match ← addrCell.get with
+  | none =>
+    IO.println s!"cm|case={scenario}|setup=no-address"
+    return 2
+  | some addr =>
+    let client ← IO.asTask (do
+      Std.Async.Async.block do
+        let c ← Std.Async.TCP.Socket.Client.mk
+        c.connect addr
+        c.shutdown) _root_.Task.Priority.dedicated
+    let _ ← IO.wait server
+    let _ ← IO.wait client
+    return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -6584,6 +7419,8 @@ def runMode (args : List String) : IO UInt32 := do
   | "--per-loop-context" :: _ => return ← perLoopContext
   | "--runtime-drain" :: _ => return ← runtimeDrain
   | "--runtime-cancel" :: _ => return ← runtimeCancel
+  | "--cancel-finalizer" :: rest => return ← cancelFinalizer rest
+  | "--cancel-model" :: rest => return ← cancelModel rest
   | "--runtime-resolve-cancel" :: _ => return ← runtimeResolveCancel
   | "--runtime-blocking" :: _ => return ← runtimeBlocking
   | "--runtime-sync" :: _ => return ← runtimeSync
