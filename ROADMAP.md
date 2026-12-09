@@ -12,11 +12,6 @@ the old HTTP/TLS surfaces for existing users.
 
 | Item | Outcome | Depends on | Branch |
 |---|---|---|---|
-| P5 | Owner-only pinned TCP client: connectPinned, owner-only recv/send/sendAll/close, loop lifetime, multiple connections per loop; no TLS, no shared cancel, no foreign handle | P2, N1, P3, C1 | `wi/pinned-client` |
-| D0 | Correct cancellation/cleanup/publication prose; no behavior change | C1 | `wi/c1-docs` |
-| M0 | Document/test the bounded channel and one-shot mailbox pattern for one receiver/many senders | - | `wi/mailbox` |
-| S0 | Accepted PinnedConn server contract for downstream server engines | P3 | `wi/pinned-conn-contract` |
-| R0 | Remove the LeanIn HTTP server and TLS surfaces; no compatibility shims | P5, M0 | `wi/http-tls-removal` |
 
 The merged items P1, P2, N1, P3, P4, C1, X1, M1 and M2 are history on the collector. P3's original
 "HTTP API unchanged" clause is superseded by the 0.10 removal; R0 removes that surface. The P3 item remains
@@ -250,45 +245,6 @@ release runs the full suite and the model checks.
       "commit": "runtime: publish the one-shot connection state atomically"
     },
     {
-      "id": "P5",
-      "title": "Owner-only pinned typed client",
-      "outcome": "A typed TCP client can be opened pinned to the carrier that opens it: connectPinned returns a handle that records its owning carrier, and recv, send, sendAll and close are Pinned operations over owner-only client state, suffix and slot, so the same-carrier path takes no client-level cross-thread lock. An operation from another carrier is refused rather than migrated; the client handle is not Shared and foreign cancel/close/timeout are not part of 0.10. Multiple connections may be owned by one loop, and the connection records its owning loop so an operation resolves it directly. A conservative implementation lands first; the fast path follows without an API change.",
-      "dependsOn": [
-        "P2",
-        "N1",
-        "P3",
-        "C1"
-      ],
-      "consumes": [
-        "PINNED",
-        "CANCELLATION"
-      ],
-      "ownedPaths": [
-        "LeanIn/Net/Tcp.lean",
-        "LeanIn/Net/Transport.lean",
-        "LeanIn/Runtime/Net.lean",
-        "LeanIn/Runtime/Io.lean",
-        "tests/pinned-client-contract.md",
-        "tests/pinned-client-contract.sh"
-      ],
-      "overlap": "serialize",
-      "order": 10,
-      "overlapNote": "Consumes the pinned lane, P4's one-shot route, and the loop recorded on the connection; serialized after D0 because both touch Runtime/Net docs, and after the run-spanning loop entry points (issue #69). No foreign cancel or shared client handle in 0.10.",
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/pinned-client",
-      "evidence": [
-        "tests/pinned-client-contract.sh PC1-PC4: a client opened pinned to the opening carrier performs recv, send, sendAll and close on that carrier, with the carrier identity observed at each operation",
-        "tests/pinned-client-contract.sh PC6: a foreign data operation is refused rather than migrated",
-        "tests/pinned-client-contract.sh PC7: a driver entry services a client owned by a non-zero worker",
-        "a loop-lifetime check: an operation on a stopped owner loop reports .closed rather than hanging",
-        "tests/tcp-client-contract.sh TC1-TC9: the shared client's behaviour is unchanged",
-        "tests/transport-acceptance.sh"
-      ],
-      "commit": "client: add the pinned typed client"
-    },
-    {
       "id": "C1",
       "title": "Cancellation runs the cancelled task's finalizers",
       "outcome": "Cancelling a task stops its body's steps and runs the computation's registered finalizers exactly once as a cleanup task on the owner's route, carrying its own token; the handle settles with the typed cancellation error after that cleanup completes. A request that loses to an already-completed task changes no value, and a cleanup failure is reported without replacing the cancellation. The cancellation state machine is modelled in Lean with machine-checked invariants: cleanup runs exactly once per registered finalizer; the cell never settles before counted cleanup completes; .ok () is never published while cleanup is pending; settlement observers fire only after cleanup; a cleanup failure never replaces the cancellation error; and no completion is accounted twice. Runtime scenario records are compared against model-computed transitions. The model-to-implementation gaps are part of the obligation: every abstract transition records the implementation anchors it stands for, the primitive semantics it assumes (Lean runtime scheduling, libuv, C memory ordering), and what a future mechanical refinement would still have to establish; the record states that the model proves the protocol, not the FFI implementation. The model's axiom ceiling is propext and Quot.sound: Classical.choice and sorryAx are forbidden, and a theorem whose audit exceeds the ceiling blocks rather than being waived.",
@@ -446,7 +402,7 @@ release runs the full suite and the model checks.
       ],
       "overlap": "serialize",
       "order": 9,
-      "overlapNote": "Touches Runtime/Net and the shared docs/scenario files also reached by P5 and R0; serialized before both.",
+      "overlapNote": "Shares LeanIn/Test/Control.lean with S1 and docs with S1/R0H/R0T; serialized after S1 and before P5a/R0H/R0T.",
       "profile": "Focused",
       "workflow": "build-first",
       "delivery": "branch",
@@ -457,31 +413,6 @@ release runs the full suite and the model checks.
         "no production logic or test assertion changed"
       ],
       "commit": "docs: correct cancellation and cleanup semantics"
-    },
-    {
-      "id": "M0",
-      "title": "Document and test the mailbox fan-out pattern",
-      "outcome": "The bounded Task.Sync.Channel and one-shot Join/Promise are documented and tested for one owner receiver and many worker senders: full/empty/close, backpressure, cancellation, cross-carrier wake, select, and one-shot request/reply. Only the ergonomics the HTTP/NATS consumers need are added; no second MPMC or work-stealing queue.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "LeanIn/Task/Sync.lean",
-        "tests/channel-mailbox-contract.md",
-        "tests/channel-mailbox-contract.sh",
-        "docs/channels.md"
-      ],
-      "overlap": "advisory",
-      "order": 1,
-      "overlapNote": "Owns the channel primitive and its documentation; no shared path with the transport items.",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/mailbox",
-      "evidence": [
-        "tests/channel-mailbox-contract.sh MB1-MB6: FIFO, full/empty/close, cross-carrier wake, cancellation sweep, one-shot delivery",
-        "the queue-scaling check stays independent of queue depth",
-        "a same-run control for the closed-send and canceled-receive cases"
-      ],
-      "commit": "channels: document and test the mailbox pattern"
     },
     {
       "id": "S0",
@@ -512,20 +443,157 @@ release runs the full suite and the model checks.
       "commit": "runtime: document and test the accepted PinnedConn contract"
     },
     {
-      "id": "R0",
-      "title": "Remove the HTTP server and TLS surfaces",
-      "outcome": "LeanIn no longer provides an HTTP server or TLS. The optional HTTP target, handler layer, TLS files, executables, tests, examples and docs are removed, with no remaining imports or build targets and no compatibility shims.",
+      "id": "C0",
+      "title": "Public deterministic clock seam for connect and serve accept",
+      "outcome": "The public client connect and serve-accept paths accept the same deterministic clock a test supplies, so the sc-http-lean same-loop handler client no longer needs an internal clock workaround; production keeps the live clock.",
       "dependsOn": [
-        "P5",
-        "M0"
+        "P4"
       ],
+      "consumes": [],
       "ownedPaths": [
-        "LeanIn/Http/",
-        "LeanIn/Net/Tls.lean",
-        "LeanIn/Exe/TlsClient.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Net/Tcp.lean",
+        "tests/clock-seam-contract.md",
+        "tests/clock-seam-contract.sh"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "Shares Net/Tcp and Runtime/Io with P5a; serialized before the client.",
+      "order": 7,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/clock-seam",
+      "evidence": [
+        "tests/clock-seam-contract: a supplied clock drives connect and serve-accept deadlines deterministically; a same-run live-clock control remains",
+        "no internal clock workaround remains in the public adapter path"
+      ],
+      "commit": "runtime: add the deterministic connect and serve clock seam"
+    },
+    {
+      "id": "S1",
+      "title": "Keep service handler continuations on their carrier",
+      "outcome": "A service handler's await/resume stays on the handler's carrier; a serving-shared push cannot move the continuation, and local await/capability is explicit for nats-lean's handler path.",
+      "dependsOn": [
+        "P3"
+      ],
+      "consumes": [],
+      "ownedPaths": [
+        "LeanIn/Async/Service.lean",
         "LeanIn/Test/Control.lean",
         "LeanIn/Exe/Controls.lean",
+        "tests/service-affinity-contract.md",
+        "tests/service-affinity-contract.sh"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "Shares LeanIn/Test/Control.lean with D0 and R0H; serialized before them.",
+      "order": 6,
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/service-affinity",
+      "evidence": [
+        "tests/service-affinity-contract: the handler continuation stays on its carrier across a shared service push; a same-run foreign-delivery control is rejected",
+        "LeanIn/Async/Service.lean: the handler local await/capability path is the only resume route"
+      ],
+      "commit": "async: keep service handler continuations on their carrier"
+    },
+    {
+      "id": "M0a",
+      "title": "Opaque Channel and owner-routed mailbox boundary",
+      "outcome": "Task.Sync.Channel becomes an opaque public type; send-triggered and close-triggered retries route to the recorded owner before dequeue; the existing queue and one-shot cells are reused; no global push-route swap; the live single-carrier warning is removed.",
+      "dependsOn": [],
+      "consumes": [],
+      "ownedPaths": [
+        "LeanIn/Task/Sync.lean",
+        "tests/channel-owner-route-contract.md",
+        "tests/channel-owner-route-contract.sh"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "M0b depends on this API; no other production path overlaps.",
+      "order": 1,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/channel-opaque",
+      "evidence": [
+        "tests/channel-owner-route-contract: two-carrier fixture proves the exact worker, delivery, and cancel-before-retry with a live receiver control",
+        "the public Channel is abstract; no Std.Mutex/ChanState/cap exposed"
+      ],
+      "commit": "channels: make the mailbox opaque and owner-routed"
+    },
+    {
+      "id": "M0b",
+      "title": "Document and test the mailbox fan-out pattern",
+      "outcome": "The bounded opaque Channel and one-shot Join/Promise are documented and tested for one owner receiver and many worker senders: full/empty/close, backpressure, cancellation, cross-carrier wake, select, and one-shot request/reply; docs state only observed behavior.",
+      "dependsOn": [
+        "M0a"
+      ],
+      "consumes": [],
+      "ownedPaths": [
+        "tests/channel-mailbox-contract.md",
+        "tests/channel-mailbox-contract.sh",
+        "docs/channels.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Tests/docs only; reads the M0a opaque API.",
+      "order": 4,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/mailbox-contract",
+      "evidence": [
+        "tests/channel-mailbox-contract: full/empty/close/backpressure/cancellation and one-shot paths; queue scaling",
+        "docs/channels.md: the fan-out pattern, stated against M0a's opaque Channel"
+      ],
+      "commit": "docs: document and test the mailbox fan-out pattern"
+    },
+    {
+      "id": "P5a",
+      "title": "Owner-only pinned client (lock-retaining)",
+      "outcome": "A typed TCP client can be opened pinned to its carrier; owner-only recv/send/sendAll/close with typed refusal on foreign access; multiple independent clients per owner loop; the connection records its owner loop and resolves .closed when stopped; conservative lock-retaining implementation; no TLS and no cross-carrier client handle.",
+      "dependsOn": [
+        "P2",
+        "N1",
+        "P3",
+        "C1",
+        "C0"
+      ],
+      "consumes": [
+        "PINNED",
+        "CANCELLATION"
+      ],
+      "ownedPaths": [
+        "LeanIn/Net/Tcp.lean",
+        "LeanIn/Net/Transport.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Io.lean",
+        "tests/pinned-client-contract.md",
+        "tests/pinned-client-contract.sh"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "Shares Runtime/Net/Io with C0 and D0; serialized after C0 and D0. Lock-elision is P5b, not this item.",
+      "order": 10,
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/pinned-client",
+      "evidence": [
+        "tests/pinned-client-contract: owner-only connect/recv/send/sendAll/close, multiple clients per loop, foreign refusal, loop-lifetime .closed",
+        "tests/tcp-client-contract.sh TC1-TC9 unchanged shared client behaviour"
+      ],
+      "commit": "runtime: add the owner-only pinned TCP client"
+    },
+    {
+      "id": "R0H",
+      "title": "Remove the HTTP server surface",
+      "outcome": "LeanIn no longer provides an HTTP server or handler layer; the optional HTTP target, its handler/serve layer, HTTP tests/examples/docs, and the LeanIn HTTP entry points are removed; no surviving import or build target refers to them.",
+      "dependsOn": [],
+      "consumes": [],
+      "ownedPaths": [
+        "LeanIn/Http/",
         "LeanIn/Net.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
         "lakefile.lean",
         "README.md",
         "docs/interface.md",
@@ -537,26 +605,56 @@ release runs the full suite and the model checks.
         "tests/std-handler-contract.sh",
         "tests/std-date.sh",
         "tests/http-stream.sh",
-        "tests/tls-client-contract.md",
-        "tests/tls-client-contract.sh",
         "tests/executor-contract.md",
         "tests/executor-contract.sh"
       ],
       "overlap": "serialize",
+      "overlapNote": "Shares docs/interface/decisions/transport and Test/Control/executor with D0; serialized after D0. Gated downstream by sc-http-lean#77's server package.",
       "order": 12,
-      "overlapNote": "Shares docs and Control/executor test prose with D0; serialized after D0 and P5. The 0.9.x line keeps the old surfaces for existing users.",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/http-tls-removal",
+      "branch": "wi/http-removal",
       "evidence": [
-        "nix develop -c lake build succeeds with no LeanIn.Http or TLS target",
-        "a repository census finds no tracked import of the removed HTTP/TLS modules and no remaining executable target",
-        "the surviving TCP/pinned transport tests and the model checks still pass"
+        "no tracked import or lake target reaches LeanIn.Http after removal",
+        "the surviving transport/pinned tests and model checks pass"
       ],
-      "commit": "http: remove the server and TLS surfaces"
+      "commit": "http: remove the server surface"
+    },
+    {
+      "id": "R0T",
+      "title": "Remove TLS from the runtime",
+      "outcome": "LeanIn no longer provides TLS; Net/Tls, TlsClient, TLS tests/docs and TLS-specific read-size paths are removed; downstream protocol packages own TLS and certificate policy.",
+      "dependsOn": [
+        "C0",
+        "M0a",
+        "P5a"
+      ],
+      "consumes": [],
+      "ownedPaths": [
+        "LeanIn/Net/Tls.lean",
+        "LeanIn/Exe/TlsClient.lean",
+        "LeanIn/Net.lean",
+        "tests/tls-client-contract.md",
+        "tests/tls-client-contract.sh",
+        "docs/interface.md",
+        "docs/decisions.md",
+        "docs/transport.md",
+        "README.md"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "Shares docs/Net with R0H and D0; serialized after them. Gated downstream by nats-lean's TLS seam and the 0.9.x #95 patch.",
+      "order": 13,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/tls-removal",
+      "evidence": [
+        "no tracked import or lake target reaches LeanIn.Net.Tls after removal",
+        "the surviving TCP/pinned transport and model checks pass"
+      ],
+      "commit": "net: remove TLS from the runtime"
     }
   ]
 }
-
 ```
