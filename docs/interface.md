@@ -118,8 +118,8 @@ Protocol, stated as the obligations it must meet rather than the calls it makes:
 | Operation | Obligation |
 |---|---|
 | `pushLocal i x` | worker `i` is not parked; the item joins `i`'s own queue (slot, ring, or overflow to the inject) |
-| `pushShared x` | the inject gains one **and** one parked worker is unparked, in one step; every off-owner push takes this route |
-| `Channel.close` | a step-less `IO` wake: every parked sender and receiver is woken through that waiter's captured **shared** route (`pushShared`), and the wake transfers nothing |
+| `pushShared x` | the inject gains one **and** one parked worker is unparked, in one step; every off-owner push with no recorded-owner route takes this route, and a delivery with one — the `Channel` waiter route and `Pinned.awaitShared`, stated below and in §4 — takes that route instead |
+| `Channel.close` | a step-less `IO` wake: a parked sender or receiver that a runtime step registered is woken on its recorded owner's foreign-safe wake route, and one that recorded no owner through that waiter's captured **shared** route (`pushShared`); the wake transfers nothing |
 | `flushLocal i` | worker `i` is not parked; the spent allowance's slot item moves into the inject — a re-queue, so `held`, `pushed` and `taken` do not move |
 | `stealInto i j` | `i ≠ j` and `j`'s ring holds something; the thief takes **one** element, so `held` −1 and `taken` +1 |
 | `takeLocal i` | slot while the allowance lasts, else the ring; the inject fallback belongs to the inject-owning layer |
@@ -134,7 +134,11 @@ the core its parent ran on* — the parent *ran* there, which is what makes the 
 re-scheduled by a worker follows that worker, not the site that created the computation. Every resume that is
 not a step's own — a leaf completion, a blocking completion, a clock's fire, or a resolution made by a thread
 that owns no queue — takes `pushShared` instead, which is why those sites need no repair on the local route and
-why no thread other than a worker's own step writes that worker's queue.
+why no thread other than a worker's own step writes that worker's queue. Two deliveries are the owner-route
+exceptions to that second half, each stated with its operation: a `Channel` waiter registered by a runtime step
+wakes on its recorded owner's foreign-safe lane route, and `Pinned.awaitShared` hands its continuation to the
+connection owner's pinned lane. A resume whose source records no owner takes `pushShared`, which remains the
+global route for every such delivery.
 
 Three obligations, each traceable to an axiom, and each re-discharged over this shape:
 
@@ -177,11 +181,12 @@ signatures that state this are the task layer's and the runtime's:
 
 ```lean
 structure Ctx where                   -- a step's token, the firing worker's local route (`resume`), the runtime's
-  ...                                  -- route table (`routeAt`), the shared route (`resumeShared`), its `local`
+  ...                                  -- route table (`routeAt`), the shared route (`resumeShared`), the
+                                       -- owner-wake table (`ownerWake`), its `local`
 structure Async (α : Type) where
   step : (α → Ctx → IO Unit) → Ctx → IO Unit   -- the continuation takes the context it will run under
 
-def Ctx.at (cancel : Cancel) (table : Nat → Item → BaseIO Unit) (shared : Item → BaseIO Unit)
+def Ctx.at (cancel : Cancel) (table : Nat → Item → BaseIO Unit) (shared : Item → BaseIO Unit) (ownerWake : Nat → Item → BaseIO Unit)
     (l : Local) (i : Nat) : Ctx      -- the context for a step fired by worker `i`
 def Ctx.rebind (c : Ctx) (i : Nat) : Ctx               -- the same context, route read for worker `i`
 def Item.ofDeferred (c : Ctx) (act : Ctx → IO Unit) : Item   -- a continuation delivered to whichever worker fires it
@@ -199,7 +204,10 @@ def Runtime.sharedPush (e : Executor cap) : Task.Item → BaseIO Unit   -- the s
 Each operation that *delivers* a waiter takes the route it delivers on — `Async.push`, read in the step that
 makes the call — and each registration carries the context of the computation that registers. That is the rule
 in two halves: a step's own re-enqueue takes the route of the worker firing it (§3), and every resume that is
-not a step's own takes the shared route. `Join.onReady`'s "already resolved" case still runs the continuation
+not a step's own takes the shared route. That rule has two recorded-owner exceptions, each stated with its
+operation: a `Channel` waiter registered by a runtime step is woken on its recorded owner's foreign-safe lane,
+and `Pinned.awaitShared` delivers its continuation on the connection owner's pinned lane; neither narrows
+`pushShared` for a resume that records no owner. `Join.onReady`'s "already resolved" case still runs the continuation
 inline, under its own context, because that is the same worker's step.
 
 with instances so that generic code works over either implementation:
@@ -292,10 +300,13 @@ the *computation*, not the carrier, and `Channel.send`/`recv` are the same: an a
 `Task.Async`, and one that cannot park (`Mutex.tryLock`, `Semaphore.tryAcquire`, `Channel.trySend`,
 `Channel.tryRecv`) is an `IO` — the same split as `Join.resolve` against `Async.await`. The operations that
 *deliver* a waiter take the delivering step's route: `Semaphore.release (s) (push)`, `Mutex.unlock (m) (push)`,
-`Channel.trySend (c) (v) (push)` and `Channel.tryRecv (c) (push)`, where `push` is `Async.push` read **in the
-step that makes the call** — a release hands its wake to the waiters it took, and the item it enqueues belongs
-on the delivering worker's own queue, so the route is the call's rather than the waiter's and a route fetched
-across an await would be the wrong worker's. None of them guards a
+and the `push` argument of `Channel.trySend (c) (v) (push)` and `Channel.tryRecv (c) (push)`, where `push` is
+`Async.push` read **in the step that makes the call** — a release hands its wake to the waiters it took, and the
+item it enqueues belongs on the delivering worker's own queue, so for those waiters the route is the call's
+rather than the waiter's and a route fetched across an await would be the wrong worker's. A `Channel` waiter is
+the exception: it records its owner when it registers, so `send`, `recv`, `trySend`, `tryRecv` and `close` wake
+such a waiter on its recorded owner's foreign-safe lane, and `push` is only the fallback for a waiter that
+registered under a context recording no owner. None of them guards a
 value or promises an order. The mutex is one permit and no guard (Lean has no drop hook that could release, so
 `unlock` is explicit), it is not reentrant and carries no owner check, and the order in which waiters are
 admitted is unspecified — §5's "no fairness or priority guarantee" governs here too. `Channel.new` refuses a

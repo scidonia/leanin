@@ -5,8 +5,8 @@ and the route runs that handler once for each connection its accepting loop admi
 what such a handler may rely on at the accepted side: that the connection stays on the carrier that accepted it,
 that the peer's bytes and the handler's bytes cross unchanged, that a clean peer half-close reads as end of
 stream rather than as an error, that a connection the handler has explicitly closed refuses a send with a typed
-error, that a finalizer registered with `Pinned.finally` runs exactly once, and that a connection-bound
-operation called from a non-owner is refused.
+error, that a finalizer registered with `Pinned.finally` runs exactly once, and that a shared crossing awaited
+with `Pinned.awaitShared` resumes the pinned continuation on the connection's recorded owner.
 
 The claims are each observed by one scenario in [`tests/pinned-conn-contract.md`](../tests/pinned-conn-contract.md),
 driven by [`tests/pinned-conn-contract.sh`](../tests/pinned-conn-contract.sh) against the public route. That page
@@ -54,15 +54,18 @@ recorded address is the loopback peer's `127.0.0.1:<port>`.
 
 SC6 then crosses the pinned step to worker 1 by constructing it as a public `Runtime.Shared.ofEAsync` over a
 `LeanIn.Task.EAsync.ofAsync`, placing it on worker 1's pinned lane with the public `Sched.Executor.pushPinnedRaw`,
-and marking its resumption with a gate; the handler joins it with the public `Runtime.Pinned.awaitShared` and
-calls `PinnedConn.peerAddr` from the resumed step. The foreign call is
-the public `IO.Error.userError` refusal, and no address is returned: the result is the typed error, not `some`
-and not `none`. The staged identities are owner worker 0, crossing worker 1, and step worker 1, so the refusal
-is observed on a genuinely different carrier rather than inferred from a routing label.
+and marking its resumption with a gate; the handler joins it with the public `Runtime.Pinned.awaitShared`. The
+shared value resolves on worker 1, and `Pinned.awaitShared` hands the pinned continuation to the connection
+owner's pinned lane — the connection's foreign-safe enqueue, carrying the waiting step's token and ambient
+context, so a cancelled waiter's continuation is skipped before it runs. The staged identities are owner worker 0,
+crossing worker 1 and continuation worker 0, so the continuation's resumption on the owner is observed on a
+genuinely different carrier rather than inferred from a routing label. That continuation then calls
+`PinnedConn.peerAddr` and receives the loopback peer's address, the same address the owner-side control returned.
 
-The source gives every connection-bound operation the same owner check before it touches the socket; SC6
-observes the refusal at `peerAddr`, which is the read-only operation it exercises. The contract establishes that
-a foreign step cannot obtain the peer's address through this operation.
+The source still gives every connection-bound operation the same owner check before it touches the socket. That
+guard stays private to the pinned route: it is an invariant the route maintains, not a public refusal operation,
+and SC6 makes no such claim. The scenario's record carries no separate refusal field; what the contract
+establishes at the public boundary is the owner-route lift above.
 
 ## Bytes cross unchanged, and the peer's read ends with EOF in the completed run
 
