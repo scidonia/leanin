@@ -64,8 +64,10 @@ structure Completion (α : Type) where
   fail : IO.Error → IO Unit
 
 /-- **Suspend a compiled machine on a pending computation.** `push` is the executor's inject (the shared
-route): the computation starts under a fresh token and every continuation it leaves is delivered through that
-inject. `op` is any `Task.Async α`, including a `Task.EAsync ε α` (which is `Task.Async (Except ε α)`), and
+route): the computation starts under a fresh token and the continuation it leaves is delivered through that
+inject — unless `op` is wrapped by `LeanIn.Async.Service.Local.onOwner`, which leaves the wrapped computation's
+registration and wake path unchanged but delivers its continuation to the service entry's carrier instead.
+`op` is any `Task.Async α`, including a `Task.EAsync ε α` (which is `Task.Async (Except ε α)`), and
 `resume` receives its result unchanged.
 
 The generated machine lowers `await (LeanIn.Async.awaitOp push op)` to
