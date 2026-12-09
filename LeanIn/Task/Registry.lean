@@ -97,9 +97,10 @@ the list and leaves the registry empty; the take is what makes a drain a registr
 The await is what makes the drain's return mean the handlers finished: a drain that took the handles and dropped
 them would report a return the handlers had not earned. Awaiting costs nothing extra for a handle already
 resolved — `Async.await`'s "already there" path runs the continuation in this step without a scheduling round —
-and a handle whose computation was cancelled has its cell resolved by `Task.cancel` through `Join.resolveFirst`,
-so awaiting it takes that same "already there" path rather than parking. A handler that neither finishes nor is
-cancelled makes the drain unbounded; that liveness gap is stated in `docs/decisions.md` D16, as
+but a cancelled handle is resolved by `Task.cancel` through `Join.resolveFirst` only once the cancellation's
+registered cleanup reaches terminal, so awaiting it may cooperatively park until that completes rather than take
+the already-there path; registered cleanup can therefore prolong the drain. A handler that neither finishes nor
+is cancelled makes the drain unbounded; that liveness gap is stated in `docs/decisions.md` D16, as
 `shutdownAndWait`'s unbounded wait is stated in `Blocking.lean`. -/
 def Registry.drain (r : Registry α) : Async Unit := do
   let hs ← monadLift (r.state.atomically (do

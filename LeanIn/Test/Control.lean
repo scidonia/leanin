@@ -2754,8 +2754,9 @@ the operation parks.
   submission is still queued. It then runs an explicit loop pass, and only after that reads the counts: the
   started delta must stay 0, the parked registration must be gone, the native count must be 0, the shim's one
   late counter must not move, and the withdrawal's own counts must show the submission removed from the queue.
-  `parkedAtOuterResolve`, sampled in `Runtime.cancel` immediately before the outer handle is resolved, must also
-  be 0, while `parkedAtRegister=1` in the same record affirms the detector.
+  `parkedAtOuterResolve` is sampled in `Runtime.cancel`'s pre-settlement phase, after the loop withdrawal;
+  finalizer cleanup and terminal publication may still delay cell resolution. This mode registers no finalizers,
+  so that sample must be 0, while `parkedAtRegister=1` in the same record affirms the detector.
 
 The **executing-lookup** case is not asserted. Once the loop has applied the submission, the lookup has been
 handed to libuv's threadpool and can complete inside the same loop iteration; `native = 1` is therefore not

@@ -988,8 +988,10 @@ structure Task (α : Type) where
 /-- internal: **The one cancellation path both `Task.cancel` and `Runtime.cancel` run.** The token is set, the settlement
 is claimed and unowned receipts are adopted; the winning claim runs the pre-settlement phase, marks it done, takes
 the counted cleanup batch and starts it. The cell settles with `v` only when the protocol reaches terminal, so a
-parked finalizer delays it; `after` runs exactly once once the cell is settled (or immediately when the claim
-lost, because the cell was already written by its winner). -/
+parked finalizer delays it; when this call's claim wins, `after` runs exactly once, once the cell is settled. A
+losing claim runs no phase and does not wait for the winner's publication: it can lose while another
+cancellation holds the claim with its cleanup still pending, or while a completion has yet to write the cell, so
+`after` runs immediately there and the cell is not necessarily settled yet. -/
 def Task.cancelCore (t : Task α) (push : Item → BaseIO Unit) (v : α) (after : IO Unit) : IO Unit := do
   t.token.set
   let settle : IO Unit := do

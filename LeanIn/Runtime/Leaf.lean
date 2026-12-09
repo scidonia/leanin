@@ -33,10 +33,13 @@ awaited here rather than becoming the runtime's I/O owner. Everything else stays
 * **A continuation runs whether or not we keep it.** `IO.bindTask`'s own documentation is explicit: "Unlike pure
   tasks created by `Task.spawn`, tasks created by this function will run even if the last reference to the task is
   dropped" (`Init/System/IO.lean:266-269`). So a registration does not have to be retained for its continuation to
-  fire: dropping one sets that task's cancellation flag and leaves it running, which stops nothing here, because
-  the continuation it holds never checks the flag. The registry is kept for two reasons, and a dropped entry losing
-  work is neither of them: `pending` reads it, because registrations still outstanding are the part of "in flight"
-  the pool's counters cannot show, and each entry carries the token of the computation that left it, which is what
+  fire: dropping one sets that task's cancellation flag and leaves it running, and a stock continuation does not
+  check that flag, so the callback itself may still run. The computation's own cancellation is a different token:
+  the callback resumes the awaiting computation as an `Item.ofDeferred` carrying that token, and
+  `Task.Item.fireWith` checks the token before running a step, so a cancellation skips the computation step even
+  though the callback that enqueued it ran. The registry is kept for two reasons, and a dropped entry losing work
+  is neither of them: `pending` reads it, because registrations still outstanding are the part of "in flight" the
+  pool's counters cannot show, and each entry carries the token of the computation that left it, which is what
   lets a cancellation retire its own work's entries rather than only stop new steps from being scheduled. The
   conversions take it from the caller, which is also why there is no `MonadLift` instance: it is runtime-scoped
   state, not something an instance can carry.
