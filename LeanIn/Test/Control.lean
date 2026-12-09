@@ -3442,6 +3442,7 @@ def chanDecomp : IO String := do
     , resume := noWaiterPush
     , routeAt := fun _ => noWaiterPush
     , resumeShared := noWaiterPush
+    , ownerWake := none
     , «local» := {} }
   let nsJoinPark ← bestNs k do
     for _ in List.range k do
@@ -3453,7 +3454,8 @@ def chanDecomp : IO String := do
     for _ in List.range k do
       let it := LeanIn.Task.Item.stamp (LeanIn.Task.Item.ofAction (pure ())) cancel
       if it.cancel.isNone then IO.println "chanunit: the stamp left the token empty"
-  -- The `Ctx` record's three `BaseIO` closure fields, per construction.
+  -- The `Ctx` record's three `BaseIO` closure fields, per construction; the owner-wake field is `none` here,
+  -- so it builds no fourth closure.
   let nsCtx ← bestNs k do
     for _ in List.range k do
       let ctx : LeanIn.Task.Ctx :=
@@ -3461,6 +3463,7 @@ def chanDecomp : IO String := do
         , resume := fun (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit)
         , routeAt := fun (_ : Nat) (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit)
         , resumeShared := fun (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit)
+        , ownerWake := none
         , «local» := {} }
       if ctx.cancel.id == 0 then IO.println "chanunit: the ctx has no token"
   -- This window's native calibration: a native `Task` spawned and joined.

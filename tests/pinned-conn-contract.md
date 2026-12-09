@@ -5,8 +5,8 @@ page pins what that handler may rely on at the accepted connection: the acceptin
 loop, bytes cross the connection exactly as the peer sent and received them, a connection the handler has
 explicitly closed refuses a send with a typed error, a clean peer half-close reads as `none` rather than as an
 error, an operation on the closed connection is refused with a typed error, an accepted-route finalizer's marker
-runs exactly once and its failure reaches the handler as a typed error, and a connection-bound operation on a
-foreign step is refused.
+runs exactly once and its failure reaches the handler as a typed error, and a shared crossing resumes the pinned
+continuation on the connection's owner.
 
 The actor in every scenario is a downstream Lean server-engine consumer supplying the handler. The boundary is
 the public `Runtime.serveGroupCarriers` route with a `PinnedConn → Pinned Unit` body and, where the scenario
@@ -42,7 +42,7 @@ pc|scenario=SC2|receivedHex=<hex>|receivedLen=<n>|sentHex=<hex>|sentLen=<n>|clos
 pc|scenario=SC3|firstHex=<hex>|firstLen=<n>|second=<eof|read|error>|secondHex=<hex>|secondLen=<n>|done=1
 pc|scenario=SC4|handlerRan=<0|1>|closed=<0|1>|sendAfterClose=<value|userError|other>|sendMessage=<text>|done=1
 pc|scenario=SC5|handlerRan=<0|1>|finalizerCount=<n>|finalizeResult=<value|userError|other>|finalizeMessage=<text>|done=1
-pc|scenario=SC6|ownerResult=<some|none>|ownerAddr=<host:port|none>|foreignResult=<value|value-none|userError|otherError>|ownerWorker=<w>|crossWorker=<w>|stepWorker=<w>|done=1
+pc|scenario=SC6|ownerResult=<some|none>|ownerAddr=<host:port|none>|resumedAddr=<host:port|none>|ownerWorker=<w>|crossWorker=<w>|stepWorker=<w>|continuationWorker=<w|none>|done=1
 pc|group=<ok|error>[|errorKind=<userError|other>|errorText=<payload>]
 client|mode=<send|hold|halfclose>|sentHex=<hex>|sentLen=<n>|replyHex=<hex>|replyLen=<n>|eof=<0|1>
 ```
@@ -170,29 +170,35 @@ completion is recorded as observed only and is not part of this scenario's asser
 at all leaks. Its failure belongs to the handler as far as the handler's own code is concerned, so the handler
 must receive it as the typed error it raised rather than as a swallowed value.
 
-## SC6 — a connection-bound operation on a foreign step is refused
+## SC6 — the shared crossing rejoins the connection's owner
 
 **Actor.** A downstream Lean server-engine consumer supplying a pinned handler.
 
 **Boundary.** The public two-carrier `Runtime.serveGroupCarriers` route. The handler crosses to worker 1 by
 building a public `Runtime.Shared.ofEAsync` over `LeanIn.Task.EAsync.ofAsync`, placing it on worker 1's pinned
 lane with the public `Sched.Executor.pushPinnedRaw` and awaiting it with `Pinned.awaitShared`, behind an
-in-memory gate that an owner-lane child signals; it then calls `Runtime.PinnedConn.peerAddr`.
+in-memory gate that an owner-lane child signals. After the crossing it samples the continuation's worker with a
+public `PinnedConn.awaitLeaf` probe wrapped in `Pinned.handle`, then calls `Runtime.PinnedConn.peerAddr` from
+the resumed step under the same typed-error capture.
 
-**Given.** The connection is owned by worker 0; the cross deliberately resumes the pinned step on worker 1,
-and the record names both workers.
+**Given.** The connection is owned by worker 0; the cross's resolver runs on worker 1, and the record names
+both workers and the continuation's own worker.
 
 **When.** The handler first calls `Runtime.PinnedConn.peerAddr` on the owner (the affirmative control), then
-makes the gated cross and calls the same public operation on the foreign step.
+makes the gated cross, samples the continuation, and calls the same public operation on the resumed step.
 
 **Then.** The owner call returns `some` peer address (`ownerAddr` is the loopback peer's address; the control
-shows the operation succeeds in this run), the staged identities are `ownerWorker = 0`, `crossWorker = 1` and
-`stepWorker = 1`, and the foreign call is the public `IO.Error.userError` refusal, with no address returned
-(`foreignResult = userError`, not `value` or `value-none`).
+shows the operation succeeds in this run), and the staged identities are `ownerWorker = 0`, `crossWorker = 1`
+and `stepWorker = 1`. The continuation after the crossing runs on the connection's owner —
+`continuationWorker = ownerWorker = 0` — and its own `peerAddr` returns that same loopback peer address
+(`resumedAddr = ownerAddr`). `continuationWorker = none` is the complete observation of an unfixed run in
+which the foreign step is refused before the probe registers, and it fails the owner relation rather than
+preventing the row.
 
-**Why.** Every connection-bound operation checks ownership before it touches the socket; a stray continuation
-that could still read the peer's address would establish that the guard is bypassable for at least one
-read-only operation, and the next one it guards could start socket work on the wrong carrier.
+**Why.** A shared crossing is a crossing, not a change of owner: the rest of the pinned computation must
+resume on the carrier that owns the connection, so its own connection-bound calls succeed there instead of
+being refused as foreign work. A continuation left on the resolver's worker would make every later owner-only
+socket operation refuse work the owner could have done.
 
 ## Command
 

@@ -406,6 +406,7 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
             resume := env.ownerPush
             routeAt := fun _ => env.ownerPush
             resumeShared := ctx.resumeShared
+            ownerWake := some fun _ => env.cleanupPush
             worker := env.owner
             workerKnown := true
             «local» := ctx.«local» }
@@ -526,10 +527,16 @@ def detach {α : Type} (t : PinnedTask α) : Shared (Except IO.Error α) :=
   Shared.ofAsync (Task.Async.await (PinnedTask.toImpl t).handle)
 
 /-- **Rejoin a shared computation as pinned work.** The `Except` is preserved: a shared failure becomes the
-pinned step's failure. No owner check is imposed here — this is a crossing — so the continuation may be
-delivered on the shared resolver's route rather than the connection's lane. -/
+pinned step's failure, and the shared computation itself still runs wherever it runs. No owner check is imposed
+here — this is a crossing — but the continuation is handed to the connection owner's pinned lane through the
+connection's foreign-safe enqueue, carrying this step's token and ambient context, so the rest of the pinned
+computation resumes on the connection's carrier and a cancelled waiter's continuation is skipped before it
+runs. -/
 def awaitShared {α : Type} (s : Shared (Except IO.Error α)) : Pinned α :=
-  Pinned.ofRun fun _ => Shared.toAsync s
+  Pinned.ofRun fun env =>
+    ⟨fun k ctx =>
+      (Shared.toAsync s).step
+        (fun r _ => env.cleanupPush (Task.Item.ofDeferred ctx fun ctx'' => k r ctx'')) ctx⟩
 
 end Pinned
 

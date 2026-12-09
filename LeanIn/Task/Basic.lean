@@ -47,8 +47,8 @@ re-read one by one:
 | `Async.await` (`Task/Basic.lean`) | the awaiter's route, called on the resolver's thread | an item on the resolver's own queue |
 | `select`'s final continuation (`Task/Basic.lean`) | the awaiter's route, called on the resolver's thread | an item on the resolver's own queue |
 | `Semaphore.acquireStep` (`Task/Sync.lean`) | the waiter's route, from the releasing step | the resolvers' own queue |
-| `Channel.sendStep` (`Task/Sync.lean`) | the sender's route, from the receiving step | the resolvers' own queue |
-| `Channel.recvStep` (`Task/Sync.lean`) | the receiver's route, from the sending step | the resolvers' own queue |
+| `Channel.sendStep` (`Task/Sync.lean`) | the sender's route, from the receiving step | the recorded owner's lane, else the delivering step's queue |
+| `Channel.recvStep` (`Task/Sync.lean`) | the receiver's route, from the sending step | the recorded owner's lane, else the delivering step's queue |
 | `HarnessClock.clock`'s scheduled fire (`Runtime/Clock.lean`) | the sleeper's route, from the advancing thread | the **shared** route: an expiry is an event, not a step's own re-enqueue |
 
 The rule those sites are the reason for has **two halves**. A *step's own re-enqueue* takes the route of the
@@ -61,6 +61,14 @@ shared-by-design set is the two seam completions (`Runtime/Leaf.lean`'s leaf con
 `Runtime.Handle.spawn`, and the root pushes of `Runtime.run`/`runWith`/`runCarriers`. `Runtime.spawn` and the
 child a step starts (`Async.spawn`) push on the *spawning* worker's own route, which that worker is running when
 it makes the push.
+
+**The recorded-owner target.** A sync waiter is the one delivery that needs a *target* rather than a route read
+at fire time, and `Ctx.ownerWake` supplies it: the executor's foreign-safe pinned-lane push for each worker,
+indexed by the worker the registering step runs on. A `Channel` waiter records that entry, so a serving
+`send`/`recv`, a `trySend`/`tryRecv`, or an `IO` `close` on another carrier delivers the retry to the owner's
+lane, where the owner's take runs it and its step dequeues. It is a target, not a placement: the push is the
+foreign verb, so the waking thread need not own the carrier, and neither the shared route nor `routeAt` changes.
+A context built outside the runtime records no owner, so its waiters keep the caller/shared fallback.
 
 **The group-connection exception.** A connection accepted through `Runtime.serveGroupCarriers` takes neither of
 those routes. Before the body's first step its wrapper installs the accepting worker and the connection's two
@@ -712,6 +720,15 @@ continuation another worker resolves is delivered as an item whose action reads 
 *fired* with (`Item.ofDeferred`, `Ctx.rebind`), so a step's re-enqueue takes the route of the worker that fires
 it and no continuation holds a route that was resolved before it ran.
 
+`ownerWake` is the **recorded-owner route**: the runtime's foreign-safe push into a worker's pinned lane, held
+as a table indexed by the target so a delivery may wake the recorded owner from a thread that does not own it.
+`Ctx.rebind` keeps the table and moves the identity, and the firing index selects the lane, exactly as it
+selects `routeAt`'s route; a Channel waiter captures `Ctx.ownerWake?` when it registers and a wake then
+delivers its retry to that owner. It is not `routeAt` (placement, and no wake is owed), not `resumeShared` (the
+global inject), and never the owner-only pinned verb: a foreign push must be able to land on a parked carrier.
+A context built outside the runtime records no owner, so it holds `none` and a waiter registered under it keeps
+the caller/shared fallback.
+
 `resumeShared` is the **shared** route — the inject, whose push unparks a waiter — for a delivery made from a
 thread that is not the owning carrier: the two seam completions (`Runtime/Leaf.lean`'s leaf continuations and
 `Runtime/Blocking.lean`'s blocking completion), each of which runs on whichever thread completed the leaf or
@@ -744,6 +761,11 @@ structure Ctx where
   `Runtime.serveGroupCarriers` is the runtime exception: its installed route records the accepting worker and
   the connection's pinned owner and foreign verbs, so its deliveries take that worker's pinned lane instead. -/
   resumeShared : Item → BaseIO Unit
+  /-- The **recorded-owner route table**: `ownerWake i` is worker `i`'s foreign-safe pinned-lane push, the
+  route a delivery takes when it must wake the recorded owner from a thread that may not own it. Indexed by
+  the target so `Ctx.rebind` keeps the table and the firing index selects the lane. `none` for a context built
+  outside the runtime, which records no owner; **foreign-safe**, never the owner-only verb. -/
+  ownerWake : Option (Nat → Item → BaseIO Unit)
   /-- The worker index this context claims, read as a carrier index only when `workerKnown` is true. A pinned
   step's owner check is a `Nat` compare against this value: `Ctx.at` sets it at the firing index and
   `Ctx.rebind` moves it to the worker that fires the step, so a computation's identity follows the worker
@@ -764,27 +786,40 @@ identity, which no delivery may treat as an owner; a `some` answer is the field'
 of the caller. -/
 def Ctx.worker? (c : Ctx) : Option Nat := if c.workerKnown then some c.worker else none
 
+/-- **The foreign-safe wake route for the owner this context records**, or `none` when it records none: an
+unknown identity and a context built outside the runtime both answer `none`, and a waiter registered under
+such a context keeps its operation's caller/shared fallback. The target is the recorded worker, so a rebound
+context asks for the lane of the worker that will run the retry. -/
+def Ctx.ownerWake? (c : Ctx) : Option (Item → BaseIO Unit) :=
+  match c.worker? with
+  | some i => c.ownerWake.map (fun route => route i)
+  | none   => none
+
 /-- **The context a step runs under when worker `i` fires it**: that worker's own route as the local route, the
-runtime's route table beside it, and the computation's token and ambient context. The one place the invariant
-`resume = routeAt i` is stated for a runtime-built context; it also names worker `i` as this step's identity,
-which is what an owner-only delivery compares against. -/
+runtime's route table beside it, the runtime's foreign-safe owner-wake table, and the computation's token and
+ambient context. The one place the invariant `resume = routeAt i` is stated for a runtime-built context; it
+also names worker `i` as this step's identity, which is what an owner-only delivery compares against, and as
+the owner a waiter asks for its lane when it registers. -/
 def Ctx.at (cancel : Cancel) (table : Nat → Item → BaseIO Unit) (shared : Item → BaseIO Unit)
-    (l : Local) (i : Nat) : Ctx :=
-  { cancel := cancel, resume := table i, routeAt := table, resumeShared := shared, «local» := l,
-    worker := i, workerKnown := true }
+    (ownerWake : Nat → Item → BaseIO Unit) (l : Local) (i : Nat) : Ctx :=
+  { cancel := cancel, resume := table i, routeAt := table, resumeShared := shared,
+    ownerWake := some ownerWake, «local» := l, worker := i, workerKnown := true }
 
 /-- **The same context, with the local route read for the worker that fires the step about to run.** This is
-what makes a route fire-time: the context travels — its token, its ambient context and the route table travel
-with it — and the route is read here, at the index the item is fired with. The identity travels the same way:
-the firing worker becomes the context's `worker`, and a context a runtime built stays known, so a step
-delivered to another carrier is the owner there rather than where it was created. -/
+what makes a route fire-time: the context travels — its token, its ambient context, the route table and the
+owner-wake table travel with it — and the route is read here, at the index the item is fired with. The
+owner-wake table travels unresolved for the same reason: its index is the firing worker, so a step delivered
+to another carrier wakes the owner there. The identity travels the same way: the firing worker becomes the
+context's `worker`, and a context a runtime built stays known, so a step delivered to another carrier is the
+owner there rather than where it was created. -/
 def Ctx.rebind (c : Ctx) (i : Nat) : Ctx := { c with resume := c.routeAt i, worker := i }
 
-/-- **A context for a thread that owns no worker**: one push for every route, and no identity. A callback
-that registers a continuation on behalf of no carrier step uses this, so a delivery path that reads
-`Ctx.worker?` gets `none` and takes the foreign verb rather than trusting a worker index no thread supplied. -/
+/-- **A context for a thread that owns no worker**: the same push for every route, no owner-wake route, and no
+identity. A callback that registers a continuation on behalf of no carrier step uses this, so a delivery path
+that reads `Ctx.worker?` gets `none` and takes the foreign verb, and a waiter that reads `Ctx.ownerWake?` gets
+`none` and keeps its caller/shared fallback, rather than trusting a worker index no thread supplied. -/
 def Ctx.unbound (cancel : Cancel) (push : Item → BaseIO Unit) : Ctx :=
-  { cancel := cancel, resume := push, routeAt := fun _ => push, resumeShared := push,
+  { cancel := cancel, resume := push, routeAt := fun _ => push, resumeShared := push, ownerWake := none,
     «local» := {}, workerKnown := false }
 
 /-- **A continuation delivered to whichever worker fires it**: the waiting computation's token, and an action

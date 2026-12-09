@@ -357,6 +357,76 @@ private def crossToWorker (e : Sched.Executor LeanIn.Task.Item 256) (worker : Na
         Event.wait gate
         k () ctx'))⟩)
 
+/-- The same-run global-route control: a public `Task.Join` waiter is registered on worker 0, and the
+non-carrier caller thread resolves it with the ordinary shared push a worker-1 step read with
+`Task.Async.resumeShared`; the waiter continuation must then run on the only free carrier, worker 1.
+This is the ordinary shared route, not the pinned crossing `crossToWorker` performs. -/
+private def runGlobalRouteControl : IO Unit := do
+  let ce ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let carriers ← Runtime.startCarriers ce 2
+  let join ← LeanIn.Task.Join.new (α := Nat)
+  let registeredEv ← Event.new
+  let routeEv ← Event.new
+  let holdEv ← Event.new
+  let heldEv ← Event.new
+  let resultEv ← Event.new
+  let waiterWorkerCell ← Std.Mutex.new (none : Option Nat)
+  let routeWorkerCell ← Std.Mutex.new (none : Option Nat)
+  let resumeWorkerCell ← Std.Mutex.new (none : Option Nat)
+  let valueCell ← Std.Mutex.new (none : Option Nat)
+  let pushCell ← Std.Mutex.new (none : Option (LeanIn.Task.Item → BaseIO Unit))
+  let waiterAsync : LeanIn.Task.Async Nat := ⟨fun k ctx => do
+      let tid ← tidNow
+      let tids ← metricTids ce
+      waiterWorkerCell.atomically do set (workerOf tids tid)
+      LeanIn.Task.Join.onReady join ctx (fun v ctx' => k v ctx')
+      Event.signal registeredEv
+      Event.wait holdEv
+      Event.signal heldEv⟩
+  let routeAsync : LeanIn.Task.Async (LeanIn.Task.Item → BaseIO Unit) :=
+    LeanIn.Task.Async.resumeShared
+  let waiterDone : Nat → LeanIn.Task.Ctx → IO Unit := fun v _ => do
+      let tid ← tidNow
+      let tids ← metricTids ce
+      resumeWorkerCell.atomically do set (workerOf tids tid)
+      valueCell.atomically do set (some v)
+      Event.signal resultEv
+  let routeDone : (LeanIn.Task.Item → BaseIO Unit) → LeanIn.Task.Ctx → IO Unit := fun push _ => do
+      pushCell.atomically do set (some push)
+      let tid ← tidNow
+      let tids ← metricTids ce
+      routeWorkerCell.atomically do set (workerOf tids tid)
+      Event.signal routeEv
+  let waiterCancel ← LeanIn.Task.Cancel.new
+  ce.pushPinnedRaw 0 (LeanIn.Task.Item.ofIndexed (some waiterCancel)
+    (Runtime.fired waiterCancel ce waiterAsync waiterDone))
+  Event.wait registeredEv
+  let routeCancel ← LeanIn.Task.Cancel.new
+  ce.pushPinnedRaw 1 (LeanIn.Task.Item.ofIndexed (some routeCancel)
+    (Runtime.fired routeCancel ce routeAsync routeDone))
+  Event.wait routeEv
+  let some push ← pushCell.atomically do pure (← get)
+    | throw (IO.userError "global-route control: the worker-1 step recorded no shared push")
+  let resolveTid ← tidNow
+  LeanIn.Task.Join.resolve join push 73
+  Event.wait resultEv
+  let waiterWorker ← readOptNat waiterWorkerCell
+  let routeWorker ← readOptNat routeWorkerCell
+  let resumeWorker ← readOptNat resumeWorkerCell
+  let value ← valueCell.atomically do pure (← get)
+  let tids ← metricTids ce
+  let worker0Tid := match tids with
+    | t :: _ => toString t
+    | [] => "none"
+  let worker1Tid := match tids with
+    | _ :: t :: _ => toString t
+    | _ => "none"
+  Event.signal holdEv
+  Event.wait heldEv
+  Runtime.Carriers.stop carriers
+  Runtime.Carriers.join carriers
+  say s!"pa|control=global-route|waiterWorker={natText waiterWorker}|routeWorker={natText routeWorker}|resolveTid={resolveTid}|worker0Tid={worker0Tid}|worker1Tid={worker1Tid}|sharedResumeWorker={natText resumeWorker}|result=value:{value.getD 0}"
+
 /-- A cancellation clock whose timer never fires; the child is settled only by `Pinned.cancel`. -/
 private def fakeClock : Runtime.Clock :=
   { now := pure 0
@@ -401,6 +471,8 @@ private partial def pa7Chain (e : Sched.Executor LeanIn.Task.Item 256)
   pure ()
 
 private def runCase (scenario : String) : IO UInt32 := do
+  if scenario == "PA5" || scenario == "PA6" then
+    runGlobalRouteControl
   let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
   let hooks ← Runtime.Hooks.new
   let addrCell ← Std.Mutex.new (none : Option String)
@@ -412,6 +484,7 @@ private def runCase (scenario : String) : IO UInt32 := do
   let crossWorkerCell ← Std.Mutex.new (none : Option Nat)
   let crossTidCell ← Std.Mutex.new (none : Option Nat)
   let crossCtxCell ← Std.Mutex.new (none : Option Nat)
+  let continuationWorkerCell ← Std.Mutex.new (none : Option Nat)
   let registerCount ← Std.Mutex.new (0 : Nat)
   let childStartWorker ← Std.Mutex.new (none : Option Nat)
   let childWorkerCell ← Std.Mutex.new (none : Option Nat)
@@ -498,6 +571,9 @@ private def runCase (scenario : String) : IO UInt32 := do
         let gate ← ownerIO pc Event.new
         let _ ← Runtime.Pinned.spawn (ownerIO pc (Event.signal gate))
         let register : (Runtime.PinnedConn.LeafResult Nat → IO Unit) → IO Unit := fun cb => do
+          let tid ← tidNow
+          let tids ← metricTids e
+          continuationWorkerCell.atomically do set (workerOf tids tid)
           registerCount.atomically do modify (fun n => n + 1)
           cb (.value 99)
         let shared := crossToWorker e 1 gate crossTidCell crossWorkerCell crossCtxCell
@@ -512,9 +588,11 @@ private def runCase (scenario : String) : IO UInt32 := do
           | .error (.userError _) => "userError"
           | .error _ => "otherError"
         let _ ← Runtime.Pinned.awaitShared (reportSharedIO (do
-          let regCount ← registerCount.atomically do pure (← get)
+          let ownerWorker ← ownerWorkerCell.atomically do pure (← get)
           let crossWorker ← crossWorkerCell.atomically do pure (← get)
-          return s!"pa|scenario=PA5|crossWorker={natText crossWorker}|registerCount={regCount}|result={resultKind}"))
+          let continuationWorker ← continuationWorkerCell.atomically do pure (← get)
+          let regCount ← registerCount.atomically do pure (← get)
+          return s!"pa|scenario=PA5|ownerWorker={natText ownerWorker}|crossWorker={natText crossWorker}|continuationWorker={natText continuationWorker}|registerCount={regCount}|result={resultKind}"))
     | "PA6" =>
         let controlChild ← Runtime.Pinned.spawn (Runtime.Pinned.ret (41 : Nat))
         let controlValue ← Runtime.Pinned.await controlChild
@@ -527,13 +605,25 @@ private def runCase (scenario : String) : IO UInt32 := do
           pure (43 : Nat))
         let shared := crossToWorker e 1 gate crossTidCell crossWorkerCell crossCtxCell
         let _ ← Runtime.Pinned.awaitShared shared
+        -- The continuation worker is sampled by a separate public owner-only probe, wrapped so the
+        -- unfixed step's owner-guard refusal is a reported `none` rather than a failed row.
+        let probeRegister : (Runtime.PinnedConn.LeafResult Unit → IO Unit) → IO Unit := fun resume => do
+          let tid ← tidNow
+          let tids ← metricTids e
+          continuationWorkerCell.atomically do set (workerOf tids tid)
+          resume (.value ())
+        let probe : Runtime.Pinned (Except IO.Error Unit) := do
+          let _ ← Runtime.PinnedConn.awaitLeaf pc probeRegister
+          pure (.ok ())
+        let _ ← Runtime.Pinned.handle probe
+          (fun _ => pure (Except.error (IO.userError "owner probe refused") : Except IO.Error Unit))
         let attempt : Runtime.Pinned (Except IO.Error Nat) := do
           let v ← Runtime.Pinned.await child
           pure (.ok v)
         let res ← Runtime.Pinned.handle attempt (fun e => pure (.error e))
         let resultKind : String :=
           match res with
-          | .ok _ => "ok"
+          | .ok v => s!"ok:value:{v}"
           | .error (.userError _) => "userError"
           | .error _ => "otherError"
         let _ ← Runtime.Pinned.awaitShared (reportSharedIO (do
@@ -541,7 +631,8 @@ private def runCase (scenario : String) : IO UInt32 := do
           let childWorker ← childWorkerCell.atomically do pure (← get)
           let crossWorker ← crossWorkerCell.atomically do pure (← get)
           let stepWorker ← crossCtxCell.atomically do pure (← get)
-          return s!"pa|scenario=PA6|ownerWorker={natText ownerWorker}|childOwner={natText childWorker}|crossWorker={natText crossWorker}|stepWorker={natText stepWorker}|result={resultKind}|ownerAwait=value:{controlValue}"))
+          let continuationWorker ← continuationWorkerCell.atomically do pure (← get)
+          return s!"pa|scenario=PA6|ownerWorker={natText ownerWorker}|childOwner={natText childWorker}|crossWorker={natText crossWorker}|stepWorker={natText stepWorker}|continuationWorker={natText continuationWorker}|result={resultKind}|ownerAwait=value:{controlValue}"))
     | "PA7" =>
         ownerIO pc (setPa7Stage "recv-entered")
         let read ← Runtime.PinnedConn.recv pc 1
@@ -898,28 +989,78 @@ check_pa4() {
   return 0
 }
 
+# The same-run positive control both PA5 and PA6 carry: an ordinary public `Task.Join` resolved from a
+# non-carrier thread with the shared push a worker-1 step read must still reach the shared route. A
+# control that did not resolve is a setup error, never the scenario's own red.
+require_global_route() {
+  local out="$1" n rec rt w0 w1 key
+  n="$(grep -c '^pa|control=global-route|' "$out" || true)"
+  if [ "$n" -ne 1 ]; then
+    setup_error "the same-run global-route control emitted $n records, not exactly one" \
+      "$(grep '^pa|control=' "$out" || true)"
+  fi
+  rec="$(grep '^pa|control=global-route|' "$out" | head -n 1)"
+  for key in waiterWorker routeWorker resolveTid worker0Tid worker1Tid sharedResumeWorker result; do
+    if [ -z "$(field "$rec" "$key")" ]; then
+      setup_error "the same-run global-route control record is incomplete" \
+        "missing field: $key" "record: $rec"
+    fi
+  done
+  [ "$(field "$rec" result)" = "value:73" ] ||
+    setup_error "the same-run global-route control's Join result is $(field "$rec" result), not value:73" "$rec"
+  [ "$(field "$rec" waiterWorker)" = "0" ] ||
+    setup_error "the same-run global-route control registered its waiter on worker $(field "$rec" waiterWorker), not 0" "$rec"
+  [ "$(field "$rec" routeWorker)" = "1" ] ||
+    setup_error "the same-run global-route control read the shared push on worker $(field "$rec" routeWorker), not 1" "$rec"
+  [ "$(field "$rec" sharedResumeWorker)" = "1" ] ||
+    setup_error "the same-run global-route control resumed its waiter on worker $(field "$rec" sharedResumeWorker), not the free carrier 1" "$rec"
+  rt="$(field "$rec" resolveTid)"
+  w0="$(field "$rec" worker0Tid)"
+  w1="$(field "$rec" worker1Tid)"
+  for pair in "resolveTid:$rt" "worker0Tid:$w0" "worker1Tid:$w1"; do
+    is_nat "${pair#*:}" ||
+      setup_error "the same-run global-route control's ${pair%%:*} is not a thread id" "$rec"
+  done
+  [ "$w0" != "$w1" ] ||
+    setup_error "the same-run global-route control recorded one carrier thread id for both workers" "$rec"
+  if [ "$rt" = "$w0" ] || [ "$rt" = "$w1" ]; then
+    setup_error "the same-run global-route control resolved on a carrier thread, not the non-carrier caller" "$rec"
+  fi
+  printf 'global-route control holds — %s\n' "$rec"
+}
+
 check_pa5() {
   local out="$1" rec n
-  n="$(grep -c '^pa|scenario=PA5|crossWorker=' "$out" || true)"
+  require_global_route "$out"
+  n="$(grep '^pa|scenario=PA5|' "$out" | grep -c '|result=' || true)"
   if [ "$n" -ne 1 ]; then
     printf 'PA5 Then failed — observed %s terminal PA5 records, not exactly one\n' "$n" >&2
     return 1
   fi
-  rec="$(grep '^pa|scenario=PA5|crossWorker=' "$out" | head -n 1)"
+  rec="$(grep '^pa|scenario=PA5|' "$out" | grep '|result=' | head -n 1)"
   if [ -z "$rec" ]; then
     printf 'PA5 Then failed — no leaf record\n' >&2
     return 1
   fi
-  if [ "$(field "$rec" crossWorker)" != "1" ]; then
-    setup_error "PA5 did not stage the foreign worker 1" "$rec"
+  if [ "$(field "$rec" ownerWorker)" != "0" ] || [ "$(field "$rec" crossWorker)" != "1" ]; then
+    setup_error "PA5 did not stage owner worker 0 and the foreign worker 1" "$rec"
   fi
-  if [ "$(field "$rec" registerCount)" != "0" ]; then
+  # The new then: the post-await leaf registration runs on the connection's owner, not on the
+  # resolver's worker. `none` is a complete observation — the unfixed step was refused before it
+  # could register — and fails this relation.
+  if [ "$(field "$rec" continuationWorker)" != "$(field "$rec" ownerWorker)" ]; then
+    printf 'PA5 Then failed — continuationWorker=%s, not the connection owner ownerWorker=%s\n' \
+      "$(field "$rec" continuationWorker)" "$(field "$rec" ownerWorker)" >&2
+    printf '  record: %s\n' "$rec" >&2
+    return 1
+  fi
+  if [ "$(field "$rec" registerCount)" != "1" ]; then
     printf 'PA5 Then failed — the fake register ran %s time(s)\n' \
       "$(field "$rec" registerCount)" >&2
     return 1
   fi
-  if [ "$(field "$rec" result)" != "userError" ]; then
-    printf 'PA5 Then failed — result=%s, not an observed IO.Error.userError\n' \
+  if [ "$(field "$rec" result)" != "ok:value:99" ]; then
+    printf 'PA5 Then failed — result=%s, not the leaf registration value:99\n' \
       "$(field "$rec" result)" >&2
     return 1
   fi
@@ -928,6 +1069,7 @@ check_pa5() {
 
 check_pa6() {
   local out="$1" rec
+  require_global_route "$out"
   rec="$(grep '^pa|scenario=PA6|' "$out" | grep '|result=' | head -n 1)"
   if [ -z "$rec" ]; then
     printf 'PA6 Then failed — no await record\n' >&2
@@ -946,22 +1088,29 @@ check_pa6() {
         return 1 ;;
     esac
   done
-  case "$(field "$rec" result)" in
-    userError) ;;
-    *)
-      printf 'PA6 Then failed — result=%s, not an observed IO.Error.userError\n' \
-        "$(field "$rec" result)" >&2
-      return 1 ;;
-  esac
-  if [ "$(field "$rec" ownerAwait)" != "value:41" ]; then
-    printf 'PA6 Then failed — the owner-side Pinned.await control reported %s, not value:41\n' \
-      "$(field "$rec" ownerAwait)" >&2
-    return 1
-  fi
   if [ "$cross" != "1" ] || [ "$step" != "1" ] ||
      [ "$child" != "0" ] || [ "$owner" != "0" ]; then
     printf 'PA6 Then failed — crossWorker=%s stepWorker=%s childOwner=%s ownerWorker=%s; expected 1,1,0,0\n' \
       "$cross" "$step" "$child" "$owner" >&2
+    return 1
+  fi
+  # The new then: the continuation after the shared crossing must be back on the connection's owner.
+  # `none` is a complete observation — the unfixed post-cross step was refused before it could run the
+  # public owner-only probe — and fails this relation.
+  if [ "$(field "$rec" continuationWorker)" != "$owner" ]; then
+    printf 'PA6 Then failed — continuationWorker=%s, not the connection owner ownerWorker=%s\n' \
+      "$(field "$rec" continuationWorker)" "$owner" >&2
+    printf '  record: %s\n' "$rec" >&2
+    return 1
+  fi
+  if [ "$(field "$rec" result)" != "ok:value:43" ]; then
+    printf 'PA6 Then failed — result=%s, not the owner child await value:43\n' \
+      "$(field "$rec" result)" >&2
+    return 1
+  fi
+  if [ "$(field "$rec" ownerAwait)" != "value:41" ]; then
+    printf 'PA6 Then failed — the owner-side Pinned.await control reported %s, not value:41\n' \
+      "$(field "$rec" ownerAwait)" >&2
     return 1
   fi
   return 0
@@ -1092,6 +1241,9 @@ pa_route_run() {
   esac
   if [ "$scenario" = "PA3" ]; then
     printf 'PA3 Then holds — value, error and abort stay distinct\n'
+  elif [ "$scenario" = "PA5" ] || [ "$scenario" = "PA6" ]; then
+    printf '%s Then holds — %s\n' "$scenario" \
+      "$(grep '^pa|scenario=' "$tmp/green-$scenario.out" | grep '|result=' | tail -n 1)"
   else
     printf '%s Then holds — %s\n' "$scenario" "$(grep '^pa|scenario=' "$tmp/green-$scenario.out" 2>/dev/null | grep -v '|ready=' | tail -n 1)"
   fi

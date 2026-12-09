@@ -36,12 +36,13 @@
 # `handlerRan=1`, `finalizerCount=1` and the `userError` constructor; the message is diagnostic only. The
 # route's outer completion is recorded as observed, not asserted.
 #
-# SC6: the handler reads its peer's address on the owner (the affirmative control), crosses to worker 1 by
-# building a public `Runtime.Shared.ofEAsync` over `LeanIn.Task.EAsync.ofAsync`, placing it on worker 1's
+# SC6: the handler reads its peer's address on the owner (the affirmative control), then crosses to worker 1
+# by building a public `Runtime.Shared.ofEAsync` over `LeanIn.Task.EAsync.ofAsync`, placing it on worker 1's
 # pinned lane with the public `Sched.Executor.pushPinnedRaw` and awaiting it with the public
-# `Runtime.Pinned.awaitShared` behind a gate, and calls `PinnedConn.peerAddr` there. The owner call must
-# report a peer address; the foreign call must be the public `IO.Error.userError` refusal, before any
-# address is returned.
+# `Runtime.Pinned.awaitShared` behind a gate. After the crossing, a public `PinnedConn.awaitLeaf` probe
+# wrapped in `Pinned.handle` samples the continuation's worker, and the resumed step itself calls the public
+# `PinnedConn.peerAddr` under the same typed-error capture. The continuation must run on the connection's
+# owner and its own call must report the same loopback peer address the owner control read.
 #
 # Exit: 0 when the selected scenario's record holds; 1 when the scenario's own Then fails; 2 on a setup
 # error (build, run, watchdog, connection, or an absent/repeated/malformed record).
@@ -441,8 +442,10 @@ private def runSC5 : IO UInt32 := do
     s!"|finalizeMessage={message.getD "none"}|done=1")
   return 0
 
-/-- SC6: the owner's `peerAddr` succeeds; the same public call on a foreign step is refused with
-`IO.Error.userError` before an address is returned. -/
+/-- SC6: the shared crossing rejoins the connection's owner. After the gated worker-1 crossing, the
+pinned continuation is sampled with the public owner-only probe and then runs the public owner-only
+`peerAddr`; on the unfixed route both calls are refused on the foreign step, so the sampled worker and
+the peer address are reported as `none` rather than preventing the row. -/
 private def runSC6 : IO UInt32 := do
   let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
   let ownerWorkerCell ← Std.Mutex.new (none : Option Nat)
@@ -451,7 +454,7 @@ private def runSC6 : IO UInt32 := do
   let crossCtxCell ← Std.Mutex.new (none : Option Nat)
   let ownerResultCell ← Std.Mutex.new (none : Option String)
   let ownerAddrCell ← Std.Mutex.new (none : Option String)
-  let foreignResultCell ← Std.Mutex.new (none : Option String)
+  let continuationWorkerCell ← Std.Mutex.new (none : Option Nat)
   let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
     let otid ← ownerIO pc tidNow
     let tids ← ownerIO pc (metricTids e)
@@ -467,28 +470,39 @@ private def runSC6 : IO UInt32 := do
     let _ ← Runtime.Pinned.spawn (ownerIO pc (Event.signal gate))
     let shared := crossToWorker e 1 gate crossTidCell crossWorkerCell crossCtxCell
     let _ ← Runtime.Pinned.awaitShared shared
-    let attempt : Runtime.Pinned (Except IO.Error (Option Std.Net.SocketAddress)) := do
+    -- Sample the continuation worker with the public owner-only probe, wrapped so a refused
+    -- continuation is reported as `none` instead of failing the row.
+    let probeRegister : (Runtime.PinnedConn.LeafResult Unit → IO Unit) → IO Unit := fun resume => do
+      let tid ← tidNow
+      let tids ← metricTids e
+      continuationWorkerCell.atomically do set (workerOf tids tid)
+      resume (.value ())
+    let probe : Runtime.Pinned (Except IO.Error Unit) := do
+      let _ ← Runtime.PinnedConn.awaitLeaf pc probeRegister
+      pure (.ok ())
+    let _ ← Runtime.Pinned.handle probe
+      (fun _ => pure (Except.error (IO.userError "owner probe refused") : Except IO.Error Unit))
+    -- The resumed step's own public owner-only call, under the same typed-error capture.
+    let addrAttempt : Runtime.Pinned (Except IO.Error (Option Std.Net.SocketAddress)) := do
       let a ← Runtime.PinnedConn.peerAddr pc
       pure (.ok a)
-    let res ← Runtime.Pinned.handle attempt (fun err => pure (.error err))
-    let kind : String :=
-      match res with
-      | .ok (some _)          => "value"
-      | .ok none              => "value-none"
-      | .error (.userError _) => "userError"
-      | .error _              => "otherError"
+    let addrRes ← Runtime.Pinned.handle addrAttempt (fun err => pure (.error err))
+    let resumedAddr : String :=
+      match addrRes with
+      | .ok (some a) => addrText a
+      | .ok none     => "none"
+      | .error _     => "none"
     let _ ← Runtime.Pinned.awaitShared (reportSharedIO (do
-      foreignResultCell.atomically do set (some kind)
       let ownerWorker ← readOptNat ownerWorkerCell
       let crossWorker ← readOptNat crossWorkerCell
       let stepWorker ← readOptNat crossCtxCell
+      let continuationWorker ← readOptNat continuationWorkerCell
       let ownerResult ← ownerResultCell.atomically do pure (← get)
       let ownerAddr ← ownerAddrCell.atomically do pure (← get)
-      let foreignResult ← foreignResultCell.atomically do pure (← get)
       return s!"pc|scenario=SC6|ownerResult={ownerResult.getD "none"}" ++
-        s!"|ownerAddr={ownerAddr.getD "none"}|foreignResult={foreignResult.getD "none"}" ++
+        s!"|ownerAddr={ownerAddr.getD "none"}|resumedAddr={resumedAddr}" ++
         s!"|ownerWorker={natText ownerWorker}|crossWorker={natText crossWorker}" ++
-        s!"|stepWorker={natText stepWorker}|done=1"))
+        s!"|stepWorker={natText stepWorker}|continuationWorker={natText continuationWorker}|done=1"))
   let server ← startRoute 2 e body
   let _ ← IO.wait server
   return 0
@@ -771,9 +785,9 @@ check_sc5() {
 check_sc6() {
   local log="$1" line
   line="$(scenario_record "$log" SC6)"
-  require_fields "$line" SC6 ownerWorker crossWorker stepWorker
-  # The affirmative control: the owner-side call reports the loopback peer's address, so a refusal on
-  # the foreign step is the owner guard's effect rather than a call that cannot succeed in this run.
+  require_fields "$line" SC6 ownerWorker crossWorker stepWorker done
+  # The affirmative control: the owner-side call reports the loopback peer's address, so the resumed
+  # step's own call below is meaningful only because the same operation succeeded on this connection.
   [ "$(field "$line" ownerResult)" = "some" ] ||
     assertion_failed "the owner-side peerAddr control returned '$(field "$line" ownerResult)', not an address" \
       "record: $line"
@@ -787,14 +801,21 @@ check_sc6() {
   [ "$(field "$line" ownerWorker)" = "0" ] &&
     [ "$(field "$line" crossWorker)" = "1" ] &&
     [ "$(field "$line" stepWorker)" = "1" ] ||
-    setup_error "the cross did not run the call on foreign worker 1 with owner worker 0" "record: $line"
-  # The foreign call is refused with the public IO.Error.userError before an address is returned.
-  [ "$(field "$line" foreignResult)" = "userError" ] ||
-    assertion_failed "the foreign peerAddr call returned '$(field "$line" foreignResult)', not the userError refusal" \
+    setup_error "the cross did not stage owner worker 0 and a worker-1 resolver step" "record: $line"
+  # The contract: the continuation after the shared crossing is back on the connection's owner, and
+  # its own owner-only call therefore succeeds. On the unfixed route the foreign step is refused before
+  # the probe registers, so `continuationWorker` is the complete observation `none` and fails here.
+  [ "$(field "$line" continuationWorker)" = "$(field "$line" ownerWorker)" ] ||
+    assertion_failed "the resumed pinned step ran on worker '$(field "$line" continuationWorker)', not the connection owner '$(field "$line" ownerWorker)'" \
       "record: $line"
-  printf 'pinned-conn-contract|SC6|ownerResult=%s|ownerAddr=%s|foreignResult=%s|ownerWorker=%s|crossWorker=%s|stepWorker=%s\n' \
-    "$(field "$line" ownerResult)" "$(field "$line" ownerAddr)" "$(field "$line" foreignResult)" \
-    "$(field "$line" ownerWorker)" "$(field "$line" crossWorker)" "$(field "$line" stepWorker)"
+  # The resumed step's own owner-only call reports the same loopback peer address as the owner control.
+  [ "$(field "$line" resumedAddr)" = "$(field "$line" ownerAddr)" ] ||
+    assertion_failed "the resumed pinned step's peerAddr returned '$(field "$line" resumedAddr)', not the owner's address '$(field "$line" ownerAddr)'" \
+      "record: $line"
+  printf 'pinned-conn-contract|SC6|ownerResult=%s|ownerAddr=%s|resumedAddr=%s|ownerWorker=%s|crossWorker=%s|stepWorker=%s|continuationWorker=%s\n' \
+    "$(field "$line" ownerResult)" "$(field "$line" ownerAddr)" "$(field "$line" resumedAddr)" \
+    "$(field "$line" ownerWorker)" "$(field "$line" crossWorker)" "$(field "$line" stepWorker)" \
+    "$(field "$line" continuationWorker)"
 }
 
 run_sc1() {

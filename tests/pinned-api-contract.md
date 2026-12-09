@@ -130,59 +130,91 @@ own equality assertion fails.
 **Why.** A timer or another carrier may complete a leaf; the continuation must still run on the carrier
 that owns the connection, or every later owner-only socket or task operation is on the wrong carrier.
 
-## PA5 — a non-owner cannot register a leaf
+## PA5 — `Pinned.awaitShared` returns the leaf registration to the owner
 
 **Actor.** A downstream Lean module consumer supplying a pinned handler.
 
-**Boundary.** The same public pinned route and handler. The consumer crosses with the public
-`Pinned.detach`/`Pinned.awaitShared` route, and a gated shared step resumes the pinned computation on
-worker 1 behind a gate that an owner-lane child opens only after the handler has suspended. The handler
-then invokes `PinnedConn.awaitLeaf` on worker 1.
+**Boundary.** The same public pinned route and handler. The consumer crosses with
+`Pinned.awaitShared` over a shared computation the fixture places on worker 1's pinned lane, behind a
+gate that an owner-lane child opens only after the handler has suspended. After the crossing the
+handler invokes the public `PinnedConn.awaitLeaf` with a fake register, and that register alone
+records the worker it runs on.
 
-**Given.** The connection is owned by worker 0; the cross deliberately resumes the pinned step on
-worker 1; the fake register increments a counter and completes immediately with `.value 99` if it runs.
+**Given.** The connection is owned by worker 0; the shared step necessarily resolves on worker 1; the
+fake register increments a counter, records the registration action's own worker, and completes
+immediately with `.value 99`.
 
 **When.** The route admits the connection and runs the handler.
 
-**Then.** Exactly one terminal PA5 result record is parsed. `awaitLeaf` refuses with `.userError`
-before the fake register has any side effect: the record's `crossWorker` is 1, `registerCount` is 0,
-and `result` is the observed `IO.Error.userError` constructor, not a value. A second terminal record,
-a nonzero registration count, or a successful value fails.
+**Then.** Exactly one terminal PA5 record is parsed, shaped
+`pa|scenario=PA5|ownerWorker=<w>|crossWorker=<w>|continuationWorker=<w|none>|registerCount=<n>|result=<outcome>`,
+and it binds `ownerWorker = 0`, `crossWorker = 1`, `continuationWorker = ownerWorker = 0`,
+`registerCount = 1`, and `result = ok:value:99`. `continuationWorker` is the registration action's own
+worker observation, not the resolver's `crossWorker`; `none` is a complete observation of a step that
+was refused before it could register, not a setup failure.
 
-**Expected own-Then failure.** In an isolated cut that removes only the entry owner guard before
-`register`, the fake register runs on worker 1 (`registerCount = 1`) and its immediate completion
-delivers `ok:value:99`; PA5's own exact `.userError` and zero-registration assertions fail.
+**Expected own-Then failure.** On the pre-fix source the post-await step still runs on worker 1, so
+`awaitLeaf`'s owner guard refuses before the register runs: the row carries `continuationWorker=none`
+with the old refusal result, and PA5's own `continuationWorker == ownerWorker` assertion fails there,
+before the registration-count and result assertions.
 
-**Why.** Registration starts state on the connection's carrier; a foreign worker that registers would
-start leaf work where no owner route or owner-local state is installed, so it must be refused before
-the callback is handed out.
+**Why.** A shared crossing is a crossing, not a change of owner; the rest of the pinned computation
+must resume on the connection's carrier, or every later owner-only operation is on the wrong one.
 
-## PA6 — a foreign `Pinned.await` refuses before the raw await
+## PA6 — the child await follows the owner continuation
 
 **Actor.** A downstream Lean module consumer supplying a pinned handler.
 
 **Boundary.** The same public pinned route and handler. The handler spawns a child on the owner,
-crosses with the explicit shared route, gates a foreign resolver, and then attempts a pinned await of
-that child.
+crosses with the explicit shared route, and gates a foreign resolver. Immediately after
+`Pinned.awaitShared` it runs a public `PinnedConn.awaitLeaf` probe wrapped in `Pinned.handle`; only
+then does it attempt a pinned await of that child.
 
 **Given.** Two carriers and an in-memory barrier force the resolver onto the non-owner worker; the
-child returns a fixed value if the raw await is reached.
+child returns 43 once its gate is opened, and an owner-side `Pinned.await` of a value-41 task is the
+same-run control.
 
 **When.** The route admits the connection and runs the handler.
 
-**Then.** The parsed record requires `ownerWorker`, `crossWorker`, `stepWorker`, and `childOwner`
-to be numeric and binds `crossWorker = stepWorker = 1` and `childOwner = ownerWorker = 0`, with the
-target pinned-await failure matched as `IO.Error.userError` before the raw await; no diagnostic text
-is parsed. The same run also shows the owner-side `Pinned.await` control returning `value:41`, the
-target child's own `ownerIO` probe recording `childOwner`, and the deferred worker-1 `Task.Ctx`
-recording `stepWorker`. A missing or empty field is a failed assertion, never refusal evidence.
+**Then.** The record is shaped
+`pa|scenario=PA6|ownerWorker=<w>|childOwner=<w>|crossWorker=<w>|stepWorker=<w>|continuationWorker=<w|none>|result=<outcome>|ownerAwait=<outcome>`.
+The parsed record requires `ownerWorker`, `crossWorker`, `stepWorker` and `childOwner` to be numeric
+and binds `ownerWorker = childOwner = 0`, `crossWorker = stepWorker = 1`, and
+`continuationWorker = ownerWorker = 0`; the owner-side control reports `ownerAwait = value:41` and the
+child await reports `result = ok:value:43`. `stepWorker` remains the deferred worker-1 `Task.Ctx`
+observation on the resolver side and is not the post-await observation; `continuationWorker` is the
+public probe's own worker, and `none` is a complete observation of a step that was refused before the
+probe ran. A missing or empty field is a failed assertion, never refusal evidence.
 
-**Expected own-Then failure.** In the isolated C3 cut that removes only the foreign-await guard, the
-raw await is reached and PA6's own `.userError` assertion fails; the parsed worker fields no longer
-hold the foreign-refusal relation.
+**Expected own-Then failure.** On the pre-fix source the post-cross continuation is foreign: the probe
+is refused by the owner guard and the row records `continuationWorker=none`, so PA6's own
+`continuationWorker == ownerWorker` assertion fails; the child await also reports its guarded error.
+On the fixed source the probe runs on worker 0, the child await returns 43, and the owner control
+still returns 41.
 
-**Why.** A pinned child belongs to the connection's carrier; a foreign step that awaited it directly
-would resume the connection's work off that carrier.
+**Why.** The child belongs to the connection's carrier, and the continuation that awaits it must
+itself be back on that carrier; a crossing that leaves the continuation foreign makes the await
+refuse work the owner could have done.
+
+## Same-run positive control — PA5 and PA6
+
+`crossToWorker` is a pinned-lane crossing and is not this control. Each PA5 and PA6 command also
+drives an independent public `Task.Join` waiter: the fixture launches an `ofIndexed` root with
+`Runtime.fired` on worker 0's pinned lane, the waiter registers on the public Join cell from there
+(recording `waiterWorker`) and stays held in a one-shot gate; a second root on worker 1 reads the
+ordinary shared push with the public `Task.Async.resumeShared` (recording `routeWorker`) and exits.
+Only after both acknowledgements does the non-carrier caller thread resolve the cell with the public
+`Task.Join.resolve` and that push. Worker 1 is the only free carrier, so the waiter continuation must
+run there. The control constructs no `Task.Ctx` and uses only the public runtime idiom.
+
+The run emits exactly one separate record:
+
+`pa|control=global-route|waiterWorker=<w>|routeWorker=<w>|resolveTid=<tid>|worker0Tid=<tid>|worker1Tid=<tid>|sharedResumeWorker=<w>|result=value:73`
+
+The control requires `waiterWorker = 0`, `routeWorker = 1`, `resolveTid` distinct from both carrier
+thread ids, `sharedResumeWorker = 1`, and the Join result `value:73`. It must pass on both the pre-fix
+and fixed trees before the scenario's own owner-lift assertion is evaluated; a control that does not
+resolve is a setup error, not a red.
 
 ## PA7 — pinned handler, socket and task work stays on its carrier
 
@@ -374,8 +406,9 @@ then blocks at a gate, which is released, both saved/child continuations are obs
 `Snapshot.pinned[0].length` is read at baseline `0`. No `Pinned.spawn` scheduling order is assumed.
 
 **When.** `ownerWorker` is sampled by `ownerIO` and executor TID metrics in the handler that spawns the
-target. The handler crosses to worker 1 and issues exactly one `Pinned.cancelShared`; its
-`pinnedBroadcasts` delta is captured while the owner is parked. A separate public `awaitLeaf`
+target. The handler crosses to worker 1 and issues exactly one `Pinned.cancelShared`; worker 1 performs
+that shared-side action, and the surrounding `Pinned.awaitShared` resumes the pinned continuation on
+owner 0. The request's `pinnedBroadcasts` delta is captured while the owner is parked. A separate public `awaitLeaf`
 completion is the cleanup wake; its own broadcast delta is captured. After the first child settles and
 before route closure, owner 0 is held inside a separate public `awaitLeaf` callback/gate. While held,
 `Snapshot.pinned[0].length` is captured, worker 1 issues the terminal duplicate `cancelShared`, its
@@ -422,9 +455,12 @@ broadcast counter, so the owner queue itself must provide the positive detector 
 ## Records (PA1–PA10, PA9-state)
 
 The route caller prints `|`-separated records. PA2 and PA4 print one `entry=` record per handler
-continuation; PA3 prints `case=<value|error|abort>|tag=<observed>`; PA5 prints `crossWorker=`,
-`registerCount=` and `result=`; PA6 prints numeric `crossWorker=`, `stepWorker=`, `childOwner=`, `ownerWorker=`, `result=` and
-`ownerAwait=`; PA7 prints the connection-owner and worker identities and
+continuation; PA3 prints `case=<value|error|abort>|tag=<observed>`; PA5 prints `ownerWorker=`,
+`crossWorker=`, `continuationWorker=`, `registerCount=` and `result=`; PA6 prints numeric
+`ownerWorker=`, `childOwner=`, `crossWorker=`, `stepWorker=`, `continuationWorker=`, `result=` and
+`ownerAwait=`; each PA5 and PA6 run also prints one
+`pa|control=global-route|waiterWorker=…|routeWorker=…|resolveTid=…|worker0Tid=…|worker1Tid=…|sharedResumeWorker=…|result=value:73`
+positive-control record, evaluated before the scenario's own assertion; PA7 prints the connection-owner and worker identities and
 the child outcomes; PA8 records `scenario=PA8|server=ok` when the public pinned route returns and
 `scenario=PA8|finalizerCount=<n>` after the same one-request route completes, and the shell requires
 exactly one `server=ok` outcome before it evaluates the counter; PA9 emits

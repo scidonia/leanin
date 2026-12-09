@@ -25,12 +25,14 @@ loop whose lifetime spans its continuation, and `runOn` drives it, so a handle c
 in the next.
 
 **Routes.** A computation's re-enqueue route is never captured at a spawn site: the *worker that fires a step*
-supplies it. `fired` builds a root's `Ctx` with that worker's own route as the local one and the runtime's route
-*table* beside it, so a step's re-enqueue takes the route of the worker that fires it — `docs/interface.md` §3's
+supplies it. `fired` builds a root's `Ctx` with that worker's own route as the local one, the runtime's route
+*table* beside it, and the executor's foreign-safe owner-wake table, which a sync waiter records as its target,
+so a step's re-enqueue takes the route of the worker that fires it — `docs/interface.md` §3's
 rule ("a chain stays on the core its parent ran on") stated at P carriers — and a continuation another worker
 delivers (`Task.Item.ofDeferred`) reads the table at the index it is fired with rather than holding a route that
 was resolved before it ran. The root of a chain is submitted to the **shared list** (`Executor.pushInject`),
-because no worker owns it.
+because no worker owns it, and the owner-wake table does not narrow that route: a delivery made from a thread
+that owns no queue still takes the inject.
 
 **What crosses a carrier boundary.** Every push into a carrier's queue goes through `Task.Send.lean`'s marker
 (`Executor.pushInject`/`spawnLocal`/`submitLocal`, all of which take a `Sendable`), so the values that cross
@@ -76,12 +78,15 @@ worker's own route and the runtime's route *table* on the `Ctx`.
 The local route is the *firing* worker's (`Executor.route e i`), so a child a step spawns follows the worker
 that ran the parent — `docs/interface.md` §3's rule at P carriers — and the table is that same route for every
 worker, which is what lets a continuation another worker delivers read *its* route at the index it is fired with
-(`Task.Item.ofDeferred`). The shared route is the inject, for the deliveries made from a thread that is not the
-owning carrier. `done` is the computation's finish, and it takes the context of the step that finished, so a
-completion delivers its awaiter on that worker's own queue. -/
+(`Task.Item.ofDeferred`). The owner-wake table beside it is the executor's **foreign-safe** pinned-lane push for
+each worker: a waiter that records its owner (`Ctx.ownerWake?`, e.g. a `Channel` waiter) takes that lane, so a
+step on another carrier can wake it before its retry dequeues. The shared route is the inject, for the
+deliveries made from a thread that is not the owning carrier. `done` is the computation's finish, and it takes
+the context of the step that finished, so a completion delivers its awaiter on that worker's own queue. -/
 def fired (cancel : Task.Cancel) (e : Executor cap) (a : Task.Async α) (done : α → Task.Ctx → IO Unit)
     (i : Nat) : IO Unit :=
-  a.step done (Task.Ctx.at cancel (fun n it => (e.route n).enqueue it) (sharedPush e) {} i)
+  a.step done (Task.Ctx.at cancel (fun n it => (e.route n).enqueue it) (sharedPush e)
+    (fun n it => Sched.Executor.pushPinnedRaw e n (Task.Item.sendable it).val) {} i)
 
 /-- **Spawn from the calling thread**: the placement `prio` asks for, on worker `0` — `.high` puts the step in
 the LIFO slot and `.normal` in the ring — so the lane keeps the mechanism `SC16` asserts. A `.high` task is
