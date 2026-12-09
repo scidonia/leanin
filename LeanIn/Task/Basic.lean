@@ -532,9 +532,9 @@ private def claimCancellation (c : Cancel) (settle : IO Unit) : IO Bool :=
     return true
 
 /-- **Settle a token first-wins** — the finalizer for an outcome its writer owns. `.completed` wins only while no
-cancellation reservation or prior settlement exists and no counted cleanup slot remains outstanding, so a
-reserved cancellation or pending cleanup cannot be overtaken by completion. A winning completion takes every
-unowned receipt into ordinary ownership. The first call to win records the outcome and runs every observer
+outcome reservation or prior settlement exists and no counted cleanup slot remains outstanding, so completion
+cannot overtake a reserved cancellation or pending cleanup. A winning completion takes every unowned receipt
+into ordinary ownership. The first call to win records the outcome and runs every observer
 registered for it; a later call, or one whose outcome another writer reserved, is a loser and runs nothing, and the
 cell `Join.resolveFirst?` writes is therefore written by exactly one writer. Returns whether this call won,
 together with the first observer failure — a failing observer neither undoes the settlement nor skips the
@@ -1014,13 +1014,13 @@ def Task.cancelCore (t : Task α) (push : Item → BaseIO Unit) (v : α) (after 
 def Task.cancel (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit :=
   Task.cancelCore t push v (pure ())
 
-/-- **Complete a task handle first-wins.** A completion wins the token's settlement only while no cancellation
-has reserved or settled it and no counted cleanup slot remains outstanding; a reserved cancellation or pending
-cleanup therefore cannot be overtaken by completion. A winning completion runs the root's registered observers —
-a `Tcp.connectHost`'s `.connectWon`, for the one direct-root route — *before* the cell is written, and then sets
-the cell through `Join.resolveFirst?`. A token a cancellation reserved or already settled does not write, so a
-losing completion neither replaces the cancellation's value nor delays it. The error of a failing observer is
-rethrown after the cell is settled, because the settlement it observed is complete either way. -/
+/-- **Complete a task handle first-wins.** A completion wins the token's settlement only while no outcome has
+reserved or settled it and no counted cleanup slot remains outstanding; a reserved cancellation or pending cleanup
+therefore cannot be overtaken by completion. A winning completion runs the root's registered observers — a
+`Tcp.connectHost`'s `.connectWon`, for the one direct-root route — *before* the cell is written, and then sets the
+cell through `Join.resolveFirst?`. An existing reservation or settlement makes this completion lose; it neither
+replaces the winner's value nor delays it. The error of a failing observer is rethrown after the cell is settled,
+because the settlement it observed is complete either way. -/
 def settleCompleted (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
   let (won, failure) ← Cancel.settle t.token .completed
   if won then
