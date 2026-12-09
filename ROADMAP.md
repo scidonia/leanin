@@ -473,7 +473,7 @@ release runs the full suite and the model checks.
     {
       "id": "S1",
       "title": "Keep service handler continuations on their carrier",
-      "outcome": "A service handler's await/resume stays on the handler's carrier; a serving-shared push cannot move the continuation, and local await/capability is explicit for nats-lean's handler path.",
+      "outcome": "The opt-in local handler path (Handler.machineLocal / LocalService) keeps the handler continuation on its carrier; the legacy Handler.machine and Service.new remain shared/non-affine. Local await/capability is explicit for the nats-lean handler path.",
       "dependsOn": [
         "P3",
         "R2"
@@ -483,6 +483,8 @@ release runs the full suite and the model checks.
         "LeanIn/Async/Service.lean",
         "LeanIn/Test/Control.lean",
         "LeanIn/Exe/Controls.lean",
+        "LeanIn/Async.lean",
+        "docs/async-guide.md",
         "tests/service-affinity-contract.md",
         "tests/service-affinity-contract.sh"
       ],
@@ -494,8 +496,8 @@ release runs the full suite and the model checks.
       "delivery": "branch",
       "branch": "wi/service-affinity",
       "evidence": [
-        "tests/service-affinity-contract: the handler continuation stays on its carrier across a shared service push; a same-run foreign-delivery control is rejected",
-        "LeanIn/Async/Service.lean: the handler local await/capability path is the only resume route"
+        "tests/service-affinity-contract: the local handler continuation stays on its carrier across a shared service push; a same-run foreign-delivery control is rejected; the legacy shared path is distinguished",
+        "LeanIn/Async/Service.lean: the public Local/LocalService capability is opaque and the local handler path is the affine resume route; the legacy path remains shared"
       ],
       "commit": "async: keep service handler continuations on their carrier"
     },
