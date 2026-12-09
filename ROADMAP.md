@@ -535,10 +535,16 @@ release runs the full suite and the model checks.
         "CANCELLATION"
       ],
       "ownedPaths": [
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Async.lean",
+        "LeanIn/Test/Control.lean",
         "LeanIn/Net/Tcp.lean",
         "LeanIn/Net/Transport.lean",
         "LeanIn/Runtime/Net.lean",
         "LeanIn/Runtime/Io.lean",
+        "docs/interface.md",
         "tests/pinned-client-contract.md",
         "tests/pinned-client-contract.sh"
       ],
