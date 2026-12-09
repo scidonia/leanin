@@ -52,9 +52,12 @@ nothing to retire, and `Runtime.pending` does not count a parked lock waiter.
 (never an inference from a value's absence), and every parked sender or receiver is woken so none stays parked.
 `close` is idempotent. A `WaitGroup` counts outstanding work with `add`/`done` and parks a `wait` computation
 until the count reaches zero, built from the same waiter list rather than a new scheduler mechanism. `close` and
-`done` are plain `IO` with no step context, so their wakes take each waiter's captured **shared** route — the
-inject, per `docs/interface.md` §3's off-owner push rule — while a wake issued by a served `send`, `recv` or
-`release` keeps using that step's own route.
+`done` are plain `IO` with no step context, so their wakes take each waiter's captured route: a channel waiter
+that recorded an owner goes to that owner's foreign-safe pinned lane, and a waiter that recorded none uses its
+captured **shared** route — the inject, per `docs/interface.md` §3's off-owner push rule. A wake issued by a
+served `send` or `recv`, or by `trySend`/`tryRecv`, likewise targets a waiter's recorded owner first and
+otherwise uses the caller's own route; `release` has no recorded-owner waiters and keeps the delivering step's
+route.
 
 **What the interface promises, and what it deliberately does not.**
 
@@ -87,33 +90,46 @@ waiter's own fresh `Join`; a wake resolves it, and the continuation registered o
 step. The token is the waiting computation's, so a step enqueued after a cancellation is skipped by
 `Item.fire`.
 
-`resumeShared` is the waiting computation's **shared** route. The operations that wake a waiter from a step
-(`release`, a served `send` or `recv`) use that step's own route; `Channel.close` and `WaitGroup.done` are
-plain `IO` with no step context, so they wake through this captured route instead — the inject, whose push
-unparks a parked waiter under its own lock. A wake transfers nothing either way. -/
+`ownerWake` is the **recorded-owner route** the registering runtime step captured (`Ctx.ownerWake?`): the
+foreign-safe push into the recorded owner's pinned lane, which a waker that does not own that carrier may use.
+A channel waiter records it, so a served `send`/`recv`, a `trySend`/`tryRecv` or `close` delivers its retry to
+its owner; the semaphore's and the wait group's waiters leave it `none`.
+
+`resumeShared` is the waiting computation's **shared** route, the fallback for a waiter that recorded no owner.
+The operations that wake a waiter from a step (`release`, a served `send` or `recv`) use that step's own route;
+`Channel.close` and `WaitGroup.done` are plain `IO` with no step context, so they wake through this captured
+route instead — the inject, whose push unparks a parked waiter under its own lock. A wake transfers nothing
+either way. -/
 structure Waiter where
   /-- The cell this waiter parks on. A wake resolves it; resolving it transfers nothing. -/
   wake : Join Unit
+  /-- The recorded owner's foreign-safe wake route, when the registering step had one; `none` keeps this
+  operation's caller/shared fallback. -/
+  ownerWake : Option (Item → BaseIO Unit)
   /-- The waiting computation's shared route, for a wake issued by an `IO` operation with no step context. -/
   resumeShared : Item → BaseIO Unit
   /-- The waiting computation's cancellation token, read when the entry is pruned. -/
   token : Cancel
 
-/-- **Resolve every taken waiter, outside the state lock.** The list has already been cleared from the
-primitive's state, so a resolution here only *delivers* — running a continuation while holding the state lock
-would nest locks. `resolveFirst` because a wake is a hint and a second one for the same cell is not a defect.
+/-- **Resolve every taken waiter, outside the state lock**, on its own recorded-owner route when it has one and
+on `push` otherwise. The list has already been cleared from the primitive's state, so a resolution here only
+*delivers* — running a continuation while holding the state lock would nest locks. `resolveFirst` because a
+wake is a hint and a second one for the same cell is not a defect.
 
-`push` is the **delivering step's own route**, and it is why the operations that call this take one: a delivery
-is an item on the route of the worker that runs the step that delivers it, so the push is owner-made and a
-parked waiter is not written to from another thread. -/
+`push` is the **delivering step's own route**, and it is why the operations that call this take one: for a
+waiter registered outside the runtime, a delivery is an item on the route of the worker that runs the step that
+delivers it, so the push is owner-made and a parked waiter is not written to from another thread. A waiter that
+recorded its owner takes the foreign-safe lane for that owner instead, because the delivering step may run on
+another carrier. -/
 private def wakeAll (push : Item → BaseIO Unit) (ws : List Waiter) : IO Unit :=
-  for w in ws do Join.resolveFirst w.wake push ()
+  for w in ws do Join.resolveFirst w.wake (w.ownerWake.getD push) ()
 
-/-- **Wake every taken waiter on its own captured shared route.** For an operation with no step context —
-`Channel.close` and `WaitGroup.done` — each waiter's `resumeShared` is the route that may be pushed from a
-thread that owns no queue (`docs/interface.md` §3). -/
+/-- **Wake every taken waiter on its own captured route.** For an operation with no step context —
+`Channel.close` and `WaitGroup.done` — a waiter that recorded its owner is delivered to that owner's
+foreign-safe pinned lane; one that recorded none wakes on its captured `resumeShared`, the route that may be
+pushed from a thread that owns no queue (`docs/interface.md` §3). -/
 private def wakeAllShared (ws : List Waiter) : IO Unit :=
-  for w in ws do Join.resolveFirst w.wake w.resumeShared ()
+  for w in ws do Join.resolveFirst w.wake (w.ownerWake.getD w.resumeShared) ()
 
 /-- **The semaphore's state**: the permits available, and the computations parked for one.
 
@@ -282,7 +298,7 @@ private partial def acquireStep (s : Semaphore) (k : Unit → Ctx → IO Unit) (
         set { st with permits := st.permits - 1 }
         return false
       else
-        set { st with waiters := Waiter.mk j ctx.resumeShared ctx.cancel :: st.waiters, waitersLen := st.waitersLen + 1 }
+        set { st with waiters := Waiter.mk j none ctx.resumeShared ctx.cancel :: st.waiters, waitersLen := st.waitersLen + 1 }
         return true
     if parked then
       Join.onReady j ctx (fun () ctx' => acquireStep s k ctx')
@@ -413,8 +429,11 @@ private def dequeue (st : ChanState α) : Option (α × ChanState α) :=
 served case it never parks; in the parked case a wake re-enters the step, which re-checks the room and the
 closed bit. A cancelled sender's retry is skipped, so it enqueues nothing and consumes no slot; a sender woken
 by a close finds the channel closed and reports `.closed` rather than waiting again, so no sender blocks
-forever on a closed channel. -/
+forever on a closed channel. A value entering the queue wakes the receiver list through `wakeAll`: a receiver
+that recorded its owner is delivered to that owner's foreign-safe lane, and one registered outside the runtime
+keeps the delivering step's own route. -/
 private partial def sendStep (c : Channel α) (v : α) (k : SendResult → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
+  let ownerWake := ctx.ownerWake?
   let ready ← (Channel.toImpl c).state.atomically do
     let st ← prune (← get)
     if st.closed then
@@ -439,7 +458,7 @@ private partial def sendStep (c : Channel α) (v : α) (k : SendResult → Ctx �
         set { (enqueue st v) with receivers := [], receiversLen := 0, receiversScanned := 0 }
         return some (.sent, st.receivers)
       else
-        set { st with senders := Waiter.mk j ctx.resumeShared ctx.cancel :: st.senders, sendersLen := st.sendersLen + 1 }
+        set { st with senders := Waiter.mk j ownerWake ctx.resumeShared ctx.cancel :: st.senders, sendersLen := st.sendersLen + 1 }
         return none
     match parked with
     | some (r, ws) => wakeAll ctx.resume ws; k r ctx
@@ -453,8 +472,8 @@ def send (c : Channel α) (v : α) : Task.Async SendResult :=
 
 /-- Send a value if there is room, without parking. A send that finds room enqueues and wakes the receivers as
 a hint; one that finds none returns `.full` and wakes no one; a closed channel returns `.closed` and enqueues
-nothing. `push` is the sending step's own route — the caller's `Async.push` — so the receivers it wakes are
-delivered on the queue that step is running on. -/
+nothing. `push` is the sending step's own route — the caller's `Async.push` — the fallback for a receiver that
+recorded no owner; a receiver that recorded its owner is woken on that owner's foreign-safe lane instead. -/
 def trySend (c : Channel α) (v : α) (push : Item → BaseIO Unit) : IO SendResult := do
   let r ← (Channel.toImpl c).state.atomically do
     let st ← prune (← get)
@@ -472,8 +491,11 @@ def trySend (c : Channel α) (v : α) (push : Item → BaseIO Unit) : IO SendRes
 
 /-- **The receive step**, and the retry a wake schedules. The dequeue happens only inside this step, so a
 cancelled receiver's retry is skipped and the message stays in the queue or goes to another receiver. A closed
-and drained channel reports `.closed`; a closed channel with buffered values still delivers them first. -/
+and drained channel reports `.closed`; a closed channel with buffered values still delivers them first. A
+dequeue frees room and wakes the sender list through `wakeAll`, with the same owner-first routing as
+`sendStep`. -/
 private partial def recvStep (c : Channel α) (k : RecvResult α → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
+  let ownerWake := ctx.ownerWake?
   let ready ← (Channel.toImpl c).state.atomically do
     let st ← prune (← get)
     match dequeue st with
@@ -502,7 +524,7 @@ private partial def recvStep (c : Channel α) (k : RecvResult α → Ctx → IO 
           set st
           return some (.closed, ([] : List Waiter))
         else
-          set { st with receivers := Waiter.mk j ctx.resumeShared ctx.cancel :: st.receivers, receiversLen := st.receiversLen + 1 }
+          set { st with receivers := Waiter.mk j ownerWake ctx.resumeShared ctx.cancel :: st.receivers, receiversLen := st.receiversLen + 1 }
           return none
     match parked with
     | some (r, ws) => wakeAll ctx.resume ws; k r ctx
@@ -533,8 +555,9 @@ the channel is closed and empty. -/
 def drain (c : Channel α) : Task.Async (List α) :=
   ⟨fun k ctx => drainStep c [] k ctx⟩
 
-/-- Take a value if one is waiting, without parking. A dequeue frees room, so the senders are woken as a hint
-on `push`, the receiving step's own route (the caller's `Async.push`). A closed channel still reports buffered
+/-- Take a value if one is waiting, without parking. A dequeue frees room, so the senders are woken as a hint:
+a sender that recorded its owner is woken on that owner's foreign-safe lane, and one that recorded none on
+`push`, the receiving step's own route (the caller's `Async.push`). A closed channel still reports buffered
 values; once drained it reports `.closed`, and an open empty channel reports `.empty`. -/
 def tryRecv (c : Channel α) (push : Item → BaseIO Unit) : IO (RecvResult α) := do
   let r ← (Channel.toImpl c).state.atomically do
@@ -554,10 +577,12 @@ enqueue nothing; buffered values stay readable; every parked sender and receiver
 retry finds the channel closed and reports `.closed`, and a parked receiver's retry takes a buffered value or
 reports `.closed`, so nothing stays parked.
 
-The wake takes each waiter's captured **shared** route, because this operation is plain `IO` and has no step
-context: a close may be issued from a handler step, a completion callback, or the thread that owns no queue.
-The closed bit is set and both waiter lists are cleared in one critical section, so a sender that registers
-after the bit is set cannot miss it — its own second critical section re-checks the bit. -/
+The wake takes each waiter's captured route, because this operation is plain `IO` and has no step context: a
+waiter that recorded its owner is delivered to that owner's foreign-safe pinned lane, and one that recorded none
+uses its captured **shared** route — the inject. A close may be issued from a handler step, a completion
+callback, or the thread that owns no queue. The closed bit is set and both waiter lists are cleared in one
+critical section, so a sender that registers after the bit is set cannot miss it — its own second critical
+section re-checks the bit. -/
 def close (c : Channel α) : IO Unit := do
   let (senders, receivers) ← (Channel.toImpl c).state.atomically do
     let st ← get
@@ -590,8 +615,9 @@ every unit to finish. The service shell's shape: handlers are admitted, counted,
 `add` and `done` are `IO` and never park a carrier; `wait` parks the *computation* until the count reaches
 zero. Built from this file's own waiter idiom — a count and a waiter list under one `Std.Mutex`, a fresh `Join`
 cell per parked waiter, and a wake that transfers nothing — so nothing new is added to the scheduler. `done`
-has no step context and wakes through each waiter's captured shared route, exactly as `Channel.close` does; the
-woken waiter re-reads the count and parks again if it is still non-zero.
+has no step context and wakes through each waiter's captured shared route — a wait group's waiter records no
+owner — while `Channel.close` prefers the owner a channel waiter recorded; the woken waiter re-reads the count
+and parks again if it is still non-zero.
 
 `add` after `wait` has returned is allowed (a later batch), and `done` when nothing is outstanding is a defect
 this layer refuses loudly rather than underflowing a natural number. -/
@@ -613,7 +639,7 @@ def add (wg : WaitGroup) (n : Nat := 1) : IO Unit :=
 
 /-- **Finish one unit.** When the count reaches zero every parked waiter is woken; when nothing was outstanding
 the call is refused loudly, because it means a `done` with no matching `add`. The wake uses each waiter's
-captured shared route, because this operation has no step context. -/
+captured shared route, because this operation has no step context and a wait group's waiter records no owner. -/
 def done (wg : WaitGroup) : IO Unit := do
   let ws? ← wg.state.atomically do
     let st ← get
@@ -649,7 +675,7 @@ private partial def waitStep (wg : WaitGroup) (k : Unit → Ctx → IO Unit) (ct
       let st ← get
       if st.pending == 0 then return false
       else
-        set { st with waiters := Waiter.mk j ctx.resumeShared ctx.cancel :: st.waiters,
+        set { st with waiters := Waiter.mk j none ctx.resumeShared ctx.cancel :: st.waiters,
                        waitersLen := st.waitersLen + 1 }
         return true
     if parked then

@@ -406,6 +406,7 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
             resume := env.ownerPush
             routeAt := fun _ => env.ownerPush
             resumeShared := ctx.resumeShared
+            ownerWake := some fun _ => env.cleanupPush
             worker := env.owner
             workerKnown := true
             «local» := ctx.«local» }

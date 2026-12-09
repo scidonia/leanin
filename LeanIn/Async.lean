@@ -94,12 +94,14 @@ def awaitOp {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
   let cancel ← LeanIn.Task.Cancel.new
   -- The machine body has no firing worker, so no route can be local: the inject is the one queue that accepts
   -- a push from whatever thread delivers a continuation. `routeAt` answers the same function for the same
-  -- reason — nothing here reads a worker index.
+  -- reason — nothing here reads a worker index — and there is no owner to wake: `ownerWake` is `none`, so a
+  -- waiter registered here keeps the caller/shared fallback.
   let ctx : LeanIn.Task.Ctx :=
     { cancel := cancel
       resume := push
       routeAt := fun _ => push
       resumeShared := push
+      ownerWake := none
       «local» := {} }
   op.step (fun v _ => resume v) ctx
 
