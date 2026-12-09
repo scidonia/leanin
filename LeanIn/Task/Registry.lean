@@ -46,9 +46,10 @@ refinement theorem links the code to a model (`docs/primitive-theory.md` §4), s
 what is claimed here, and SC15 is its executable half.
 
 **The liveness half of `Registry.Sound` is named and not claimed.** That a `drain` *terminates* is not derivable
-from the available axioms: a handler that neither finishes nor is cancelled leaves its `await` parked forever, so
-the drain is unbounded — exactly as `shutdownAndWait`'s wait is unbounded (`Blocking.lean`). This is the part of
-the proposition no argument on these axioms closes, stated rather than omitted. -/
+from the available axioms: a handler that neither finishes nor is cancelled, or a cancelled handler whose
+registered cleanup never finishes, leaves its `await` parked forever, so the drain is unbounded — exactly as
+`shutdownAndWait`'s wait is unbounded (`Blocking.lean`). This is the part of the proposition no argument on these
+axioms closes, stated rather than omitted. -/
 
 namespace LeanIn.Task
 
@@ -100,8 +101,8 @@ resolved — `Async.await`'s "already there" path runs the continuation in this 
 but a cancelled handle is resolved by `Task.cancel` through `Join.resolveFirst` only once the cancellation's
 registered cleanup reaches terminal, so awaiting it may cooperatively park until that completes rather than take
 the already-there path; registered cleanup can therefore prolong the drain. A handler that neither finishes nor
-is cancelled makes the drain unbounded; that liveness gap is stated in `docs/decisions.md` D16, as
-`shutdownAndWait`'s unbounded wait is stated in `Blocking.lean`. -/
+is cancelled, or whose cancellation's registered cleanup never finishes, makes the drain unbounded; that liveness
+gap is stated in `docs/decisions.md` D16, as `shutdownAndWait`'s unbounded wait is stated in `Blocking.lean`. -/
 def Registry.drain (r : Registry α) : Async Unit := do
   let hs ← monadLift (r.state.atomically (do
     let hs ← get

@@ -388,6 +388,9 @@ private def ofHandle {α : Type} (h : Task.Task (Except IO.Error α)) (owner : N
 private def toImpl {α : Type} (t : PinnedTask α) : PinnedTaskImpl α :=
   (PinnedTask.spec α).toImpl t
 
+/-- Await this pinned child's stable terminal cleanup result, separately from the child task's outcome. It returns
+`.ok ()` when no cancellation cleanup is claimed; after a cancellation claim it waits for terminal publication
+and returns the cleanup result. -/
 def awaitCleanup {α : Type} (t : PinnedTask α) : Task.Async (Except IO.Error Unit) :=
   Task.Task.awaitCleanup (PinnedTask.toImpl t).handle
 

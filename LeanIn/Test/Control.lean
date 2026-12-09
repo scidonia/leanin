@@ -2628,8 +2628,10 @@ def runtimeCancel : IO UInt32 := do
     let awaits ← monadLift (Runtime.pending benchHooks : IO Nat)
     let size ← monadLift (Runtime.Hooks.size benchHooks : IO Nat)
     let ranN ← monadLift (ran.get : IO Nat)
-    -- The parts of a cancellation, each alone. The retire runs over the registry as it stands — the N parkers'
-    -- entries — which is the shape a cancellation meets: one scan of the list it is about to shorten.
+    -- These loops time isolated operations, not a full cancellation decomposition: one token is set repeatedly
+    -- (only its first set changes it), and one cell is resolved repeatedly (only its first resolution wins).
+    -- The parkers' tokens remain unset, so each retire scan retains the N registry entries rather than modelling
+    -- cancellation-shaped removal.
     let one ← LeanIn.Task.MonadAsync.spawn (pure ())
     let t3 ← monadLift clock
     for _ in List.range benchN do monadLift (one.token.set : BaseIO Unit)
@@ -6810,8 +6812,9 @@ def nativeOwnerSafety (args : List String) : IO UInt32 := do
 
 These modes drive the public pinned route (`Runtime.serveGroupCarriers`) and its public task operations
 (`Pinned.spawn`, `Pinned.finally`, `Pinned.cancel`, `Pinned.await`). They record what a cancellation did
-to the child's registered finalizer and to the child's cell. They add no test-only seam: the finalizer is
-the caller's own hook, and every observation is a record the caller's step writes.
+to the child's registered finalizer and cell. `PinnedTask.awaitCleanup` exposes the separate terminal cleanup
+result; it does not replace the child outcome returned by `Pinned.await`. They add no test-only seam: the
+finalizer is the caller's own hook, and every observation is a record the caller's step writes.
 
 `Pinned.finally` is the only caller-facing registration operation the base has; a finalizer that parks
 does so through `PinnedConn.awaitLeaf`, the same public seam an application uses for arbitrary owner-side
