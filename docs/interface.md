@@ -217,15 +217,19 @@ instance : MonadAsync Task Async
 instance : MonadAwait Task Async
 ```
 
-**Cancellation is part of the layer.** A handle carries a token, and cancelling it states and delivers two things:
-**no step of a cancelled computation runs after the cancellation is requested**, and **an awaiter of a cancelled
-handle is woken with the cancellation exactly once, immediately**. The first is enforced where a step is run — the
-executor's item — rather than polled by the computation, because a leaf cannot be cancelled (the runtime runs a
-`bindTask`-created task even when its last reference is dropped) and a computation that never checks must stop
-anyway. The second is `resolveFirst`: a computation that has already produced its value keeps it, so a cancellation
-never replaces a value that exists, and one that arrives first is delivered once. Registration entries carry the
-token of the computation that left them, so a cancellation retires its own work's entries rather than only stopping
-new steps from being scheduled.
+**Cancellation is part of the layer.** A handle carries a token, and cancelling it sets that token and claims
+settlement first-wins. The winning claim runs the pre-settlement withdrawal phase and the counted cleanup batch:
+each finalizer registered on the handle starts exactly once as cleanup work on the owner route recorded for it,
+under a fresh cleanup token. No later body step runs — the gate is `Item.fire`, enforced where a step is run
+rather than polled by the computation, because a leaf cannot be cancelled (the runtime runs a `bindTask`-created
+task even when its last reference is dropped) and a computation that never checks must stop anyway — but cleanup
+is not a body step and the cancelled body's token does not skip it. The handle's awaiter observes the typed
+cancellation exactly once, after every counted cleanup slot is accounted and the terminal publication's
+settlement observers have run; the cell is settled by that publication's one first-wins write. A completion that
+wins first keeps its value; a later cancellation opens no batch and replaces nothing. A cleanup failure is
+published on the separate `Task.awaitCleanup`/`PinnedTask.awaitCleanup` channel and never replaces the
+cancellation error. Registration entries carry the token of the computation that left them, so a
+cancellation retires its own work's entries rather than only stopping new steps from being scheduled.
 
 **A cancellation does not reach a child.** Each spawned computation has its own token, and an item a child schedules
 carries the child's token, so cancelling a parent leaves it running — `abort` rather than structured cancellation. A
@@ -251,8 +255,9 @@ all-of companion (`hs.mapM Async.await`, `join [] = pure []`); the pair case sta
 **`race` cancels its losers, and it is a runtime combinator.** `Runtime.race (hooks : Hooks) (v : α) (h : Task α)
 (hs : List (Task α)) : Task.Async (Nat × α)` is `select` followed by `cancel hooks t v` for every non-winner. It
 lives in the runtime because cancelling needs `Hooks` to retire a loser's leaf registrations and the task layer
-has none. Of a cancelled loser a caller observes exactly W5's laws: its cell resolves with `v` exactly once and
-immediately, no step of it runs afterwards, and its registrations are retired; a loser that finished *before*
+has none. Of a cancelled loser a caller observes exactly W5's laws: its cell settles with `v` exactly once after
+its counted cleanup completes, no step of its body runs afterwards, and its registrations are retired; `race`
+itself returns the winner without waiting for the loser's cleanup (CF5). A loser that finished *before*
 the race returned keeps its own value, because a cancellation never replaces a value that exists. There is no
 second abandonment mechanism — `race` is `select` composed with the existing `Runtime.cancel`.
 
@@ -312,6 +317,11 @@ value or promises an order. The mutex is one permit and no guard (Lean has no dr
 admitted is unspecified — §5's "no fairness or priority guarantee" governs here too. `Channel.new` refuses a
 capacity of zero rather than handing back a channel that can serve no sender.
 
+`Channel α` is a public opaque type behind a private opaque spec: callers cannot name `ChanState`, read
+`state`/`cap`, construct a channel, or pattern-match one. The seven operations and their result constructors are
+the public surface. The former single-carrier warning is gone, and the critical section reads the cancellation
+flag under that flag's own lock (M0a, OC1).
+
 The mechanism is the task layer's own, on `Join` and `ctx.resume` — **not** an adapter over `Std.Sync`, and the
 reason is the cancellation law stated above. An adapter hands a waiter what it asked for *irrevocably*:
 `Std.Sync.Semaphore.release` resolves the waiter's promise (`Std/Sync/Semaphore.lean:76-87`) and
@@ -322,18 +332,29 @@ exactly that: a cancelled waiter is granted nothing and consumes nothing. Our me
 wake is only a hint — the waiter acquires in its own step, and a skipped wake transfers nothing. *This is D14's
 design, and it is built: `LeanIn/Task/Sync.lean`, and SC13 drives it at the public executable.*
 
-**A task-local context is carried, not threaded.** `LeanIn/Task/Basic.lean` gives the layer a `Local` record —
-a `requestId`, a `deadline` and a tracing `trace` — carried as a field of `Ctx` (`Ctx.local`), with two
-operations: `Async.local`, a field read of the immutable `Ctx` a step already holds, and `Async.withLocal`,
-which runs a computation under a value. An `Async.spawn` inside a `withLocal` builds the child's `Ctx` from the
-parent's, so the child inherits the innermost enclosing value at its spawn site, and no signature between a
-reader and its caller gains a parameter. The record is typed rather than a name-keyed store: a reader and a
-writer agree by type rather than by convention, and the child takes one immutable copy at its spawn site rather
-than a map behind a second lock. Nothing in the runtime reads these fields — the runtime schedules, and a
-caller's log line or deadline check reads them. *This is D16's design, and it is built: `LeanIn/Task/Basic.lean`,
-and SC15-O1 drives it at the public executable.* Its scoping is read as a one-carrier pair — inheritance by a
-spawned child and non-inheritance by an unrelated computation — because the clause's second half ("and not from
-a task on another carrier") needs a second carrier that does not exist yet: W8, and O2 below.
+**The service shell has an affine route and a legacy shared route.** `LeanIn.Async.Service`'s
+`Handler.machine`/`Service.new` are the legacy shared-resume path: a continuation resumes on whichever carrier
+completes the pending computation. `Handler.machineLocal`/`Service.newLocal` are the affine path: the shell mints
+an opaque `LeanIn.Async.Service.Local` capability from the entry's first firing step, and the handler resumes
+through `Local.onOwner`, so its continuations return to that carrier. A `LocalHandler` is not a `Handler`, and
+`LocalService` is a separate opaque type sharing the ordinary lifecycle; only the local route is affine. SA1
+checks it with the ordinary service and a deliberate foreign delivery as same-run controls. `Entry.cancel` is the
+service shell's stop-handle settlement — it settles the entry and cancels its stop handle — and not the
+counted-cleanup contract §4 states for a computation (D29).
+
+**A task-local context is carried, not threaded.** `LeanIn/Task/Basic.lean` gives the layer a
+`LeanIn.Task.Local` record — a `requestId`, a `deadline` and a tracing `trace` — carried as a field of `Ctx`
+(`Ctx.local`), with two operations: `Async.local`, a field read of the immutable `Ctx` a step already holds, and
+`Async.withLocal`, which runs a computation under a value. An `Async.spawn` inside a `withLocal` builds the
+child's `Ctx` from the parent's, so the child inherits the innermost enclosing value at its spawn site, and no
+signature between a reader and its caller gains a parameter. The record is typed rather than a name-keyed
+store: a reader and a writer agree by type rather than by convention, and the child takes one immutable copy at
+its spawn site rather than a map behind a second lock. Nothing in the runtime reads these fields — the runtime
+schedules, and a caller's log line or deadline check reads them. *This is D16's design, and it is built:
+`LeanIn/Task/Basic.lean`, and SC15-O1 drives it at the public executable.* SC15-O1 is the one-carrier control:
+a spawned child inherits the innermost enclosing value at its spawn site, and an unrelated computation does not.
+The cross-carrier half is the stated P-carrier law (D16/D19): the runtime supports P carriers, so the
+inheritance relation is stated at that generality rather than deferred to W8.
 
 **A `JoinSet`-shaped set of handles is the task layer's own, and drains by awaiting.** `LeanIn/Task/Registry.lean`
 is one `Std.Mutex` over a membership `List`, with `new`, `add`, `spawn`, `size`, `joinAll` and `drain`. Every
@@ -493,7 +514,7 @@ Each of these is a decision, not an oversight:
   can advance, which the harness clock of §4 now provides (W13); the cancel arm itself is still absent, so
   this is D18's open item rather than a missing instrument.
 - **No `LocalSet`, `block_in_place`, `block_on`-variants, or runtime-flavour enum** in v1. One flavour
-  (single-carrier, D2), shaped on `LocalRuntime`.
+  (D2), shaped on `LocalRuntime`; the P-carrier entry is `runCarriers` (D19), not a second flavour.
 
 ______________________________________________________________________
 
