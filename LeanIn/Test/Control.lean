@@ -17,6 +17,7 @@ public import LeanIn.Task.Sync
 public import LeanIn.Task.Registry
 public import LeanIn.Net.Transport
 public import LeanIn.Net.Tcp
+public import LeanIn.Async.Service
 
 public section
 
@@ -6309,6 +6310,275 @@ def serviceWaitContract : IO UInt32 := do
   IO.println s!"serviceWait|zeroWait={zeroWait}|waitBlockedWhileOutstanding={blocked}|waitReturned={returned}|allFinished={finishedN}|failureCounted={failedN}|pendingAfter={pendingAfter}|pendingAtReturn={pendingAtReturn}|drained={br drained}|drainedMatch={drainedOk}|overdone={overdone}|normalDone={normalDone}"
   return 0
 
+/-! **S1 service affinity.** One compiled handler body runs three times on one executor with two carriers:
+through the affine service's per-entry capability, through the ordinary shared-resume service with no local hop,
+and through the affine service with the body resuming through the shared inject instead of the capability it was
+handed. The caller holds the carrier the handler's first step fired on, resolves the awaited handle from another
+carrier, and reads which carrier ran the post-await continuation. The control prints one record per arm and
+leaves the verdict to the scenario's fixture.
+
+The crossing is deterministic and event-driven throughout, with no clock read and no elapsed-time assertion:
+each carrier reports its own startup through a no-op item on its own pinned lane, the held carrier takes a gate
+item on that lane (a lane only its owner drains), the free carrier takes the waiter from the shared inject, and a
+fence queued behind the waiter on the same route reports when the waiter has been processed. For an arm whose
+continuation is delivered through the shared route, the driver also waits for the continuation's own entry
+acknowledgement before it releases the held carrier: the fence proves the waiter was processed, but the
+continuation's delivery is a later item, and releasing first would let either carrier take it. The affine arm's
+continuation is queued on the held carrier's own lane, so that arm releases first and then waits for the
+continuation — waiting for it under the hold would be the deadlock. The held gate item signals its own completion
+on the held lane once its release returns, and the driver waits for that acknowledgement before it waits on the
+continuation, so no next submission begins while the held item is still in flight. The assertion is the relation
+between the carrier that ran the first step and the carrier that ran the continuation; token presence is never
+read. -/
+
+namespace ServiceAffinity
+
+/-- A one-shot event: a flag under a lock and a condition variable to park on, signalled under the same lock
+the waiter re-checks it under. -/
+structure Event where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def Event.new : IO Event := do
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def Event.signal (ev : Event) : IO Unit := do
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def Event.wait (ev : Event) : IO Unit := do
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+/-- The thread this step is running on, read where it runs. -/
+private def threadNat : IO Nat := do return (← IO.getTID).toNat
+
+/-- One arm's observation points: the carrier of the first step, the carrier of the post-await continuation,
+and the published answers and faults. -/
+structure Arm where
+  before      : IO.Ref (Option Nat)
+  after       : IO.Ref (Option Nat)
+  published   : IO.Ref (List Nat)
+  faults      : IO.Ref Nat
+  beforeReady : Event
+  afterDone   : Event
+  /-- Signalled by the post-await continuation itself, as soon as it has recorded its carrier: the driver's
+  acknowledgement that the continuation's item ran. A fence behind the waiter reports only that the waiter was
+  processed; a shared-route arm's continuation is a later item again. -/
+  afterEntered : Event
+  /-- Signalled by the pinned hold action once `blockerRelease` has returned to it, as the last thing it does
+  before returning: the driver's acknowledgement that the hold item is done rather than merely released. -/
+  blockerDone : Event
+
+private def Arm.new : IO Arm := do
+  return { before := ← IO.mkRef (none : Option Nat)
+           after := ← IO.mkRef (none : Option Nat)
+           published := ← IO.mkRef ([] : List Nat)
+           faults := ← IO.mkRef (0 : Nat)
+           beforeReady := ← Event.new
+           afterDone := ← Event.new
+           afterEntered := ← Event.new
+           blockerDone := ← Event.new }
+
+/-- The common compiled handler body every arm runs: record the carrier its first step fired on, await one
+request/reply-shaped handle through `LeanIn.Async.awaitOp`, record the carrier its post-await continuation
+runs on, and return an answer. `wrap` is the arm's resume route — the shared path's identity, the entry's
+local capability, or a deliberate foreign delivery — so the body and the assertion are one for every arm. -/
+async def affinityHandler (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (wrap : LeanIn.Task.Async Unit → LeanIn.Task.Async Unit)
+    (gate : LeanIn.Task.Task Unit) (arm : Arm) : Nat := do
+  (do arm.before.set (some (← threadNat)); Event.signal arm.beforeReady)
+  let _gate : Unit := await (LeanIn.Async.awaitOp push (wrap (LeanIn.Task.Async.await gate)))
+  (do arm.after.set (some (← threadNat)); Event.signal arm.afterEntered; Event.signal arm.afterDone)
+  return 7
+
+/-- A continuation delivered through the shared inject instead of the entry's capability: the affine service's
+negative control. A body handed a `Local` that resumes through the shared route must be rejected by the same
+detector that accepts the capability route, exactly as the ordinary service's no-hop path is. -/
+private def foreignResume (push : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async Unit → LeanIn.Task.Async Unit :=
+  fun op => ⟨fun resume ctx =>
+    op.step (fun v ctx' =>
+      push (LeanIn.Task.Item.ofDeferred ctx' (fun ctx'' => resume v ctx''))) ctx⟩
+
+private abbrev Ex := LeanIn.Sched.Executor LeanIn.Task.Item 256
+
+/-- The carrier that recorded this thread: each carrier adopts its own loop and records itself as that loop's
+owner before it takes any work, so a step's thread id maps back to the worker that ran it. -/
+private def workerOf (carriers : LeanIn.Runtime.Carriers 256) (tid : Nat) : IO Nat := do
+  let observations ← carriers.loopObservations
+  match observations.find? (fun o => o.ownerTid == some tid) with
+  | some o => return o.workerIndex
+  | none => throw (IO.userError "service-affinity: an observed step ran off the started carriers")
+
+/-- **Every carrier's own startup report.** A no-op item on worker `i`'s own pinned lane is taken only by that
+carrier, so the event it signals is that carrier's own word that its shift has begun; every lane is written
+before the first wait, so no wait can look at a lane nothing was pushed to. It waits on events rather than
+reading a counter, so it states no order between the carriers and needs no clock. -/
+private def awaitCarriers (e : Ex) (n : Nat) : IO Unit := do
+  let events ← (List.range n).mapM (fun _ => Event.new)
+  let mut worker := 0
+  for ev in events do
+    e.pushPinnedRaw worker
+      (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction (Event.signal ev))).val
+    worker := worker + 1
+  for ev in events do
+    Event.wait ev
+
+/-- One arm's service, reduced to the operations the driver calls. The arm fixes the body and the route by
+building its own service — `Service.newLocal` for the affine arms, `Service.new` for the ordinary one — so the
+driver is the same for every arm and the service shapes stay distinct types. -/
+private structure Shell where
+  /-- One accept of the arm's single request. -/
+  accept : LeanIn.Task.Async LeanIn.Async.Service.AcceptResult
+  /-- One drain. -/
+  drain : LeanIn.Task.Async Unit
+  /-- The outstanding accepted units, read after the drain. -/
+  outstanding : IO Nat
+
+private def publishInto (arm : Arm) (res : Nat) : LeanIn.Task.EAsync Unit Unit :=
+  LeanIn.Task.EAsync.ofAsync (ε := Unit)
+    (LeanIn.Task.Async.ofIO (arm.published.modify (fun xs => xs ++ [res])))
+
+private def faultInto (arm : Arm) (_fault : LeanIn.Async.Service.Fault Unit) : IO Unit :=
+  arm.faults.modify (· + 1)
+
+/-- Run one arm on the started carriers and print its record. `build` constructs the arm's own service on the
+shared inject, so the ordinary service and the affine one are driven by the same code. The caller waits for the
+handler's first step, holds the carrier it fired on behind a gate item on that carrier's pinned lane, and resolves
+the awaited handle from the driver's thread through the shared route, fenced behind the waiter.
+`sharedContinuation` says where that arm's continuation is delivered: through the shared route, where the driver
+waits for the continuation's entry acknowledgement before releasing the held carrier, or onto the held carrier
+itself, where it releases first and lets the continuation follow. Either way it waits for the hold item's own
+completion acknowledgement before it awaits the continuation. Each submission is observed to completion before the
+next is made. -/
+private def runArm (e : Ex) (carriers : LeanIn.Runtime.Carriers 256) (label : String)
+    (sharedContinuation : Bool)
+    (build : Arm → LeanIn.Task.Task Unit → IO Shell) : IO Unit := do
+  let arm ← Arm.new
+  let gateCell ← LeanIn.Task.Join.new (α := Unit)
+  let gate : LeanIn.Task.Task Unit := ⟨gateCell, ← LeanIn.Task.Cancel.new⟩
+  let shell ← build arm gate
+  -- Accept one request through the public entry point, and wait for the accepting computation to report.
+  let accepted ← IO.mkRef (none : Option String)
+  let acceptedEvent ← Event.new
+  let acceptCancel ← LeanIn.Task.Cancel.new
+  let acceptComp : LeanIn.Task.Async Unit := do
+    let r ← shell.accept
+    let text ← LeanIn.Task.Async.ofIO do
+      match r with
+      | .accepted _ => pure "accepted"
+      | .full => pure "full"
+      | .closed => pure "closed"
+    LeanIn.Task.Async.ofIO do
+      accepted.set (some text)
+      Event.signal acceptedEvent
+  e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofIndexed (some acceptCancel)
+    (fun i => LeanIn.Runtime.fired acceptCancel e acceptComp (fun _ _ => pure ()) i)))
+  Event.wait acceptedEvent
+  match ← accepted.get with
+  | some "accepted" => pure ()
+  | other =>
+    throw (IO.userError s!"service-affinity: the service refused the request ({other})")
+  -- Hold the carrier the handler's first step fired on.
+  Event.wait arm.beforeReady
+  let some beforeTid ← arm.before.get
+    | throw (IO.userError "service-affinity: the handler's first step recorded no carrier")
+  let carrierA ← workerOf carriers beforeTid
+  let blockerReady ← Event.new
+  let blockerRelease ← Event.new
+  e.pushPinnedRaw carrierA (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction
+    (do Event.signal blockerReady; Event.wait blockerRelease; Event.signal arm.blockerDone))).val
+  Event.wait blockerReady
+  -- Resolve the awaited handle from the driver's thread through the shared route — the delivery the ordinary
+  -- service has always had — then fence that route behind the waiter, so the waiter has been processed before
+  -- the held carrier is released.
+  LeanIn.Task.Join.resolve gateCell (LeanIn.Runtime.sharedPush e) ()
+  let fenceDone ← Event.new
+  e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction (Event.signal fenceDone)))
+  Event.wait fenceDone
+  -- The fence proves the waiter was processed; the continuation is a later item. In a shared-route arm the free
+  -- carrier takes that item, so acknowledging it before the release settles which carrier runs the continuation
+  -- instead of leaving the choice to whoever wins after the held carrier is freed. In the affine arm the
+  -- continuation is queued on the held carrier's own lane, so the release has to come first.
+  if sharedContinuation then
+    Event.wait arm.afterEntered
+  Event.signal blockerRelease
+  -- The hold item signals `blockerDone` from `A` once the release has returned to it, so the next submission
+  -- cannot begin while that item is still in flight on `A`.
+  Event.wait arm.blockerDone
+  Event.wait arm.afterDone
+  -- Drain the entry, then record the relation the assertion binds.
+  let drainDone ← Event.new
+  let drainCancel ← LeanIn.Task.Cancel.new
+  let drainComp : LeanIn.Task.Async Unit := do
+    shell.drain
+    LeanIn.Task.Async.ofIO (Event.signal drainDone)
+  e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofIndexed (some drainCancel)
+    (fun i => LeanIn.Runtime.fired drainCancel e drainComp (fun _ _ => pure ()) i)))
+  Event.wait drainDone
+  let some afterTid ← arm.after.get
+    | throw (IO.userError "service-affinity: the post-await continuation recorded no carrier")
+  let carrierAfter ← workerOf carriers afterTid
+  let published ← arm.published.get
+  let faults ← arm.faults.get
+  let outstanding ← shell.outstanding
+  IO.println s!"serviceAffinity|arm={label}|beforeTid={beforeTid}|afterTid={afterTid}|beforeWorker={carrierA}|afterWorker={carrierAfter}|continuationOnHandlerCarrier={carrierAfter == carrierA}|published={published}|faults={faults}|outstanding={outstanding}"
+
+/-- **S1 — a service handler's post-await continuation stays on its carrier.** Actor: the `controls`
+executable on two runtime carriers. Boundary: `lake exe controls --service-affinity-contract SA1`. The three arms
+run in one process on one executor: the affine service's `LocalHandler` resuming through the capability it was
+handed, the ordinary service's `Handler.machine` with no local hop, and the affine service's handler resuming
+through the shared inject instead. The shell fixture asserts the relation between `beforeWorker` and
+`afterWorker` per arm and that every arm published the handler's answer, reported no fault, and drained with
+nothing outstanding. -/
+def serviceAffinityContract : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← LeanIn.Runtime.startCarriers e 2
+  try
+    awaitCarriers e 2
+    let observations ← carriers.loopObservations
+    let started := observations.filterMap fun o => o.ownerTid.map (fun t => (o.workerIndex, t))
+    match started with
+    | (w0, t0) :: (w1, t1) :: _ =>
+      if t0 == t1 then
+        throw (IO.userError "service-affinity: the two carriers recorded one thread id")
+      let caller ← threadNat
+      IO.println s!"serviceAffinityActors|worker0Index={w0}|worker0Tid={t0}|worker1Index={w1}|worker1Tid={t1}|callerTid={caller}"
+      runArm e carriers "candidate" false (fun arm gate => do
+        let svc ← LeanIn.Async.Service.newLocal
+          (LeanIn.Async.Service.Handler.machineLocal fun cap push _acc done =>
+            affinityHandler.run () push (LeanIn.Async.Service.Local.onOwner cap) gate arm done)
+          (publishInto arm) (faultInto arm) (LeanIn.Runtime.sharedPush e) 4
+        return { accept := LeanIn.Async.Service.LocalService.accept svc ()
+                 drain := LeanIn.Async.Service.LocalService.drain svc
+                 outstanding := LeanIn.Async.Service.LocalService.outstanding svc })
+      runArm e carriers "baseline" true (fun arm gate => do
+        let svc ← LeanIn.Async.Service.new
+          (LeanIn.Async.Service.Handler.machine fun push _acc done =>
+            affinityHandler.run () push id gate arm done)
+          (publishInto arm) (faultInto arm) (LeanIn.Runtime.sharedPush e) 4
+        return { accept := LeanIn.Async.Service.accept svc ()
+                 drain := LeanIn.Async.Service.drain svc
+                 outstanding := LeanIn.Async.Service.outstanding svc })
+      runArm e carriers "foreign" true (fun arm gate => do
+        -- The affine service, with a body that delivers its continuation through the shared inject instead of
+        -- the capability it was handed: the same detector has to reject it.
+        let svc ← LeanIn.Async.Service.newLocal
+          (LeanIn.Async.Service.Handler.machineLocal fun _cap push _acc done =>
+            affinityHandler.run () push (foreignResume push) gate arm done)
+          (publishInto arm) (faultInto arm) (LeanIn.Runtime.sharedPush e) 4
+        return { accept := LeanIn.Async.Service.LocalService.accept svc ()
+                 drain := LeanIn.Async.Service.LocalService.drain svc
+                 outstanding := LeanIn.Async.Service.LocalService.outstanding svc })
+      return 0
+    | _ => throw (IO.userError "service-affinity: fewer than two carriers started")
+  finally
+    carriers.stop
+    carriers.join
+
+end ServiceAffinity
+
 /-! **Test-only native owner-safety harness.** The five `--native-owner-safety` selectors exercise only
 public `CarrierLoop`/`npUvRunNowait`/native-free entry points; the local peer and the connect/drive
 helper are provided by the contract's link-time fixture (`tests/native-registration-driver.c`). They
@@ -7408,6 +7678,12 @@ def runMode (args : List String) : IO UInt32 := do
     | "R3" :: _ => return ← serviceWaitContract
     | _ =>
       IO.eprintln "controls --service-runtime-contract takes R1, R2 or R3"
+      return 2
+  | "--service-affinity-contract" :: rest =>
+    match rest with
+    | [] | "SA1" :: _ => return ← ServiceAffinity.serviceAffinityContract
+    | _ =>
+      IO.eprintln "controls --service-affinity-contract takes SA1"
       return 2
   | "--runtime-connect" :: _ => return ← runtimeConnect
   | "--per-loop-context" :: _ => return ← perLoopContext

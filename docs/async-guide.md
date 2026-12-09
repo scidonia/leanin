@@ -122,8 +122,12 @@ types are internal and are not preserved against the previous layout.
 
 The operation runs as one step on whichever carrier fires the item. It is not wrapped in an `IO` action and
 nothing blocks: if it suspends, its continuation is delivered through the same inject. A synchronous
-completion resumes in-step. It runs with an empty ambient `Local` — a machine body carries no firing context —
-so an operation that needs a request id, deadline or stop handle takes it as a parameter.
+completion resumes in-step. In a service `LocalHandler` body (below), wrapping `op` with
+`LeanIn.Async.Service.Local.onOwner` keeps that outer composition — `await (LeanIn.Async.awaitOp push
+(Local.onOwner l op))` — and delivers the wrapped continuation to the entry's carrier instead of the inject,
+while the wrapped computation's own registration and wake path is unchanged. The operation runs with an empty
+ambient `Local` — a machine body carries no firing context — so an operation that needs a request id, deadline
+or stop handle takes it as a parameter.
 
 The decision, recorded before the implementation:
 
@@ -195,6 +199,15 @@ publication are both waited for.
 `Handler.machine` adapts a compiled machine's generated `run` (the shell supplies the inject and the completion).
 `Handler.io` is the compatibility bridge: the action runs as one executor step, blocking the dispatcher's
 carrier until it returns, not interrupted by cancellation, and counted and waited for like a machine.
+
+`Handler.machineLocal` instead builds a `LocalHandler` whose body receives the entry's `Local` capability;
+awaiting through `LeanIn.Async.awaitOp push (Local.onOwner l op)` resumes the generated post-await continuation
+on the carrier that fired the handler's first step, even when the pending computation is completed from another
+carrier. `Service.newLocal` builds that handler into a separate `LocalService` (`accept`, `start`, `drain`,
+`outstanding`, `cancel`), which runs every entry on that route. Only that route is affine: `Handler.machine` and
+`Service.new` stay on the shared-inject route, where a continuation resumes on whichever carrier completes its
+pending computation, and a `LocalHandler` is not a `Handler`. `tests/service-affinity-contract.md` states the
+same-run SA1 check, with the ordinary service and a deliberate foreign delivery as controls.
 
 `Entry.cancel` succeeds while the handler is running: it settles the unit immediately (so drain no longer waits
 for it), marks the entry cancelled, and resolves the stop handle, which is what a stop-aware operation returns
