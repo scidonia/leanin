@@ -379,42 +379,6 @@ release runs the full suite and the model checks.
       "commit": "model: forbid a new park while stopping"
     },
     {
-      "id": "D0",
-      "title": "Correct the cancellation and cleanup prose",
-      "outcome": "The cancellation, cleanup, publication and owner-lane prose in the source docstrings, interface docs, and scenario prose matches the landed C1 behavior exactly. No behavior, test logic, or API changes.",
-      "dependsOn": [
-        "C1"
-      ],
-      "consumes": [
-        "CANCELLATION"
-      ],
-      "ownedPaths": [
-        "LeanIn/Runtime/Leaf.lean",
-        "LeanIn/Runtime/Net.lean",
-        "LeanIn/Task/Basic.lean",
-        "LeanIn/Task/Registry.lean",
-        "LeanIn/Test/Control.lean",
-        "docs/decisions.md",
-        "docs/interface.md",
-        "tests/cancel-finalizer-contract.md",
-        "tests/executor-contract.md",
-        "tests/executor-contract.sh"
-      ],
-      "overlap": "serialize",
-      "order": 12,
-      "overlapNote": "Shares LeanIn/Test/Control.lean with S1 and docs with S1/R0H/R0T; serialized after S1 and before P5a/R0H/R0T.",
-      "profile": "Focused",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/c1-docs",
-      "evidence": [
-        "docs review confirms the queued-versus-in-flight wording, owner-lane route, observer/cell-settlement failures, and cleanup-result precedence",
-        "git diff --check on the prose paths",
-        "no production logic or test assertion changed"
-      ],
-      "commit": "docs: correct cancellation and cleanup semantics"
-    },
-    {
       "id": "S0",
       "title": "Accepted PinnedConn server contract",
       "outcome": "Accepted PinnedConn server contract for downstream server engines: server-side parse, owner-only methods, handler context, keep-alive, finalizers, and the public contract tests. After R2, SC6 asserts the owner-route lift; the foreign-step refusal is internal/private, not a public promise.",
@@ -558,7 +522,7 @@ release runs the full suite and the model checks.
     {
       "id": "P5a",
       "title": "Owner-only pinned client (lock-retaining)",
-      "outcome": "A typed TCP client can be opened pinned to its carrier; owner-only recv/send/sendAll/close with typed refusal on foreign access; multiple independent clients per owner loop; the connection records its owner loop and resolves .closed when stopped; conservative lock-retaining implementation; no TLS and no cross-carrier client handle.",
+      "outcome": "A typed owner-only TCP client can be opened pinned to its carrier; owner-only recv/send/sendAll/close with typed refusal on foreign access; multiple independent clients per owner loop; a Transport PinnedClient dictionary with lossless selectable recv? honoring stop and clock deadline; the narrow post-stop .closed claim; no TLS, no shared cancel, no per-write cancellation.",
       "dependsOn": [
         "P2",
         "N1",
@@ -586,8 +550,8 @@ release runs the full suite and the model checks.
       "delivery": "branch",
       "branch": "wi/pinned-client",
       "evidence": [
-        "tests/pinned-client-contract: owner-only connect/recv/send/sendAll/close, multiple clients per loop, foreign refusal, loop-lifetime .closed",
-        "tests/tcp-client-contract.sh TC1-TC9 unchanged shared client behaviour"
+        "tests/pinned-client-contract: owner-only connect/recv/send/sendAll/close, multiple clients per loop, foreign refusal, narrow .closed on a released loop, Transport recv? stop/deadline",
+        "tests/tcp-client-contract.sh TC1-TC9 unchanged shared client behavior"
       ],
       "commit": "runtime: add the owner-only pinned TCP client"
     },
@@ -692,6 +656,64 @@ release runs the full suite and the model checks.
         "the owner-targeted route is the only wake used; no global push-route swap"
       ],
       "commit": "runtime: add the owner-targeted task route"
+    },
+    {
+      "id": "D0a",
+      "title": "Correct the cancellation and cleanup prose",
+      "outcome": "The C1 cancellation, cleanup and publication prose is corrected in docs/decisions.md, docs/interface.md and the executor contract pages; source comments are out of this slice.",
+      "dependsOn": [
+        "C1",
+        "S1"
+      ],
+      "consumes": [],
+      "ownedPaths": [
+        "docs/decisions.md",
+        "docs/interface.md",
+        "tests/executor-contract.md",
+        "tests/executor-contract.sh"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "Docs-only; shares docs/interface with R0H/R0T and C1. Serialized before P5a/R0H.",
+      "order": 12,
+      "profile": "Focused",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/c1-docs",
+      "evidence": [
+        "docs/decisions.md and docs/interface.md state the current cancellation/cleanup/publication behavior",
+        "tests/executor-contract.md/.sh remain the executor documentation"
+      ],
+      "commit": "docs: correct the cancellation and cleanup prose"
+    },
+    {
+      "id": "D0b",
+      "title": "Correct the cancellation and cleanup source comments",
+      "outcome": "The C1 cancellation, cleanup and publication source comments are corrected in Runtime/Leaf, Runtime/Net, Task/Basic, Task/Registry and Test/Control; no behavior change.",
+      "dependsOn": [
+        "C1",
+        "S1",
+        "P5a"
+      ],
+      "consumes": [],
+      "ownedPaths": [
+        "LeanIn/Runtime/Leaf.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Task/Registry.lean",
+        "LeanIn/Test/Control.lean"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "Source comments only; shares Runtime/Net with P5a and Test/Control with S1/R0H. Serialized after P5a/S1, before R0H.",
+      "order": 14,
+      "profile": "Focused",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/c1-source-docs",
+      "evidence": [
+        "no behavior change; lake build passes",
+        "the comments match the current cancellation/cleanup/publication behavior"
+      ],
+      "commit": "docs: correct the cancellation and cleanup source comments"
     }
   ]
 }
