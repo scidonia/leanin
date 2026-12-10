@@ -122,9 +122,11 @@ finalizer's error propagates to the route.
 - The evidence is public-boundary and same-host: one accepted connection at a time, a real loopback TCP peer,
   and no remote peer, live clock, timing assertion, or ordering between threads. A scenario waits for the record
   it parses.
-- A handler failure travels as the pinned computation's `Except IO.Error` outcome. A raw `IO` exception escaping
-  a handler, and calling `Runtime.serveGroupCarriers` on an executor that already has carriers, are unsupported
-  until `scidonia/leanin#65`; this contract establishes neither case.
+- A handler failure travels as the pinned computation's `Except IO.Error` outcome. A raw handler exception
+  exiting a carrier in either group route returns in that route's existing inner `.error` after the group
+  listeners are aborted and closed before carrier-loop shutdown; other raw `IO` exceptions remain unsupported.
+  Calling `Runtime.serveGroupCarriers` on an executor that already has carriers remains unsupported; this page
+  does not establish that case.
 - SC2 observes the peer's read ending with `eof=1` in the run where the handler returned and the route
   completed. This page attributes that EOF to neither the handler's explicit `PinnedConn.close` nor the route's
   close and claims no ordering between that close and the peer's EOF; the explicit close's observable evidence

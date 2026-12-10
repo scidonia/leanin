@@ -4121,8 +4121,10 @@ listener accepted (`pinned`) already has the accepting worker's two pinned verbs
 before its first step, so this wrapper leaves that route alone: an owner-made completion takes the lane alone,
 a foreign one wakes the owner, and `joinPush` picks between them by the step's recorded worker.
 
-A handler reports failure through its `Task.EAsync IO.Error Unit` error rather than by throwing: a raw `IO`
-exception escaping the body is unsupported until lifecycle hardening under `scidonia/leanin#65`. -/
+A handler reports failure through its `Task.EAsync IO.Error Unit` error rather than by throwing from that
+body. The group-serving routes resolve a carrier's raw-exit failure as the existing inner `.error` after
+aborting and closing the group's listeners before carrier-loop shutdown; other raw `IO` exceptions remain
+unsupported. -/
 def Conn.serveBody (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl

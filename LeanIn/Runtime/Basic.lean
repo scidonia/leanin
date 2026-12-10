@@ -232,6 +232,42 @@ private def carrierShift (e : Executor cap) (fire : Nat → Task.Item → IO Uni
               let _ ← e.park i
               pure ()
 
+/-- **Launch one carrier's thread.** The thread records its id, adopts and registers the loop context started
+for it, and runs the runtime's carrier shift on the worker index it was given. `onExit` then runs on that same
+thread, after the shift ends and before `shutdownAndFree` releases the loop, so a raw exception that ended the
+shift still passes through it. A failing callback is reported as the thread's failure in place of the shift's
+own. -/
+private def launchCarrier (e : Executor cap) (worker : Nat) (onExit : Nat → IO Unit)
+    (lp : Io.CarrierLoop) (ids : Std.Mutex (List UInt64)) :
+    IO (_root_.Task (Except IO.Error Unit)) :=
+  IO.asTask (do
+      ids.atomically do set ((← get) ++ [← IO.getTID])
+      try
+        lp.bindOwner
+        lp.bootstrap
+        Io.registerCarrierLoop lp
+        carrierShift e (fun idx it => it.fireWith idx) worker lp
+      finally
+        try onExit worker
+        finally lp.shutdownAndFree) _root_.Task.Priority.dedicated
+
+-- Internal Basic→Net bridge: starts `p` carriers and runs the group cleanup on the carrier after its shift ends,
+-- before the loop is shut down and freed. Not part of the runtime's public per-carrier callback surface.
+def startCarriersFromOnExit (e : Executor cap) (first p : Nat) (onExit : Nat → IO Unit) :
+    IO (Carriers cap) := do
+  if p > 0 && (first > e.workerCount || p > e.workerCount - first) then
+    throw (IO.userError s!"Runtime.startCarriersFrom: carriers {first}..{first + p - 1} exceed the executor's {e.workerCount} workers")
+  let tids ← Std.Mutex.new ([] : List UInt64)
+  let mut ts : Array (_root_.Task (Except IO.Error Unit)) := #[]
+  let mut loops : Array (Nat × Io.CarrierLoop) := #[]
+  for i in List.range p do
+    let worker := first + i
+    let lp ← Io.CarrierLoop.newUnbound
+    loops := loops.push (worker, lp)
+    let t ← launchCarrier e worker onExit lp tids
+    ts := ts.push t
+  return ⟨e, ts, tids, loops⟩
+
 /-- **Start `p` carriers for worker indices beginning at `first`** — `first`, `first + 1`, …, `first + p - 1`.
 Each is a dedicated thread that adopts the shim loop context started for it — it records itself as the loop's
 owner before doing anything else — and runs the runtime's carrier shift on the index it was given: the step runs
@@ -244,27 +280,8 @@ A nonempty range outside `[0, e.workerCount)` is refused before any carrier is a
 worker index the executor has no lane for would alias another carrier's readiness state. The bound is checked as
 `first <= e.workerCount` and then `p <= e.workerCount - first`, so the test never forms the `first + p` sum; a
 zero-carrier range starts nothing and remains valid. -/
-def startCarriersFrom (e : Executor cap) (first p : Nat) : IO (Carriers cap) := do
-  if p > 0 && (first > e.workerCount || p > e.workerCount - first) then
-    throw (IO.userError s!"Runtime.startCarriersFrom: carriers {first}..{first + p - 1} exceed the executor's {e.workerCount} workers")
-  let tids ← Std.Mutex.new ([] : List UInt64)
-  let mut ts : Array (_root_.Task (Except IO.Error Unit)) := #[]
-  let mut loops : Array (Nat × Io.CarrierLoop) := #[]
-  for i in List.range p do
-    let worker := first + i
-    let lp ← Io.CarrierLoop.newUnbound
-    loops := loops.push (worker, lp)
-    let t ← IO.asTask (do
-        tids.atomically do set ((← get) ++ [← IO.getTID])
-        try
-          lp.bindOwner
-          lp.bootstrap
-          Io.registerCarrierLoop lp
-          carrierShift e (fun idx it => it.fireWith idx) worker lp
-        finally
-          lp.shutdownAndFree) _root_.Task.Priority.dedicated
-    ts := ts.push t
-  return ⟨e, ts, tids, loops⟩
+def startCarriersFrom (e : Executor cap) (first p : Nat) : IO (Carriers cap) :=
+  startCarriersFromOnExit e first p (fun _ => pure ())
 
 /-- **Start `p` carriers**, one for each of worker indices `0 … p - 1`. -/
 def startCarriers (e : Executor cap) (p : Nat) : IO (Carriers cap) :=

@@ -19,10 +19,11 @@ or reaches HTTP, TLS, H1, another protocol layer, a remote service or a live clo
 native program linked against this tree's build output, the shape `tests/pinned-lane-contract.sh` already
 uses.
 
-**Limits.** A handler failure travels as the pinned computation's `Except IO.Error` outcome; a raw `IO`
-exception escaping a handler, and calling `Runtime.serveGroupCarriers` on an executor that already has
-carriers, are unsupported until `scidonia/leanin#65`. This contract does not establish either case. Thread
-fields are decimal thread ids. `acceptedLoop` is the accepting loop's own identity read with
+**Limits.** A handler failure travels as the pinned computation's `Except IO.Error` outcome. A raw handler
+exception exiting a carrier in either group route returns in its existing inner `.error` after group listeners
+are aborted and closed before carrier-loop shutdown; other raw `IO` exceptions remain unsupported. Calling
+`Runtime.serveGroupCarriers` on an executor that already has carriers remains unsupported; this contract does
+not establish that case. Thread
 `Runtime.PinnedConn.acceptedLoopId?` before the body's first operation; it is a thread identity, not a worker
 index. A worker index is computed only by **equality** against the metered executor's worker-ordered recorded
 thread ids (`metric0Tid` is worker 0's). The peer is a real local loopback TCP client, so no timing, ordering
