@@ -472,11 +472,18 @@ fire runs on whichever thread drives the clock's timer, not as a step of this co
 delivered through the environment's foreign-safe push (`env.cleanupPush`) onto the connection owner's pinned
 lane — the lane, the readiness bit and the broadcast — rather than through the shared inject, and the fire then
 ends every carrier loop's native park (`Io.wakeCarrierLoops`), the wake a carrier parked in its loop's poll needs
-to see the lane item. -/
+to see the lane item.
+
+A cancelled sleep retires its timer. The step registers the timer's retirement as a cancellation observer of its
+own token before it arms, so a cancellation that wins while the deadline is still queued or wheeled takes the
+timer off the wheel instead of leaving it to hold its loop until the deadline. That registration is removed both
+when the timer fires and when the timer is retired without firing, and an observer that runs before the arm
+returns takes a no-op from the retirement slot, because the token check after the write retires the timer on the
+arming thread. The timer's cancellation token is the sleep's own, so a deadline the wheel's driver has already
+taken as due is decided by the same token the step observes: the cell takes one of fire and onCancel. -/
 def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
   Pinned.ofRun fun env => ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Unit)))
-    let cancel ← Task.Cancel.new
     -- The fire and the retirement run on whichever thread armed or retired the timer, not necessarily the
     -- connection's carrier. A winning settlement is delivered through the connection's foreign-safe pinned
     -- lane, which sets the owning worker's readiness bit and broadcasts, and then ends its native park; a
@@ -486,9 +493,40 @@ def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
         Io.wakeCarrierLoops
     let fire : IO Unit := settle (.ok ())
     let onCancel : IO Unit := settle (.error cancelledError)
-    let _retire ← clock.scheduleCancel d cancel fire onCancel
-    (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, ctx.cancel⟩)).step
-      (fun r ctx' => k r ctx') ctx⟩
+    -- The timer's retirement, written once the arm returns and taken by whichever route applies it, so the
+    -- clock's action runs at most once even though the observer and the arming thread can both reach it. A
+    -- cancellation observer that takes it before the write gets the no-op, and the token check after the write
+    -- retires the timer on this thread instead.
+    let retireRef ← Std.Mutex.new ((Pure.pure () : IO Unit))
+    let retireNow : IO Unit := do
+      let retire ← retireRef.atomically do
+        let retire ← get
+        set ((Pure.pure () : IO Unit))
+        return retire
+      retire
+    match ← watchCancel ctx.cancel retireNow with
+    | none =>
+        -- The cancellation claimed the sleep before its timer existed, so there is nothing to retire: this
+        -- step stops here and the cancelled computation's own handle carries the outcome.
+        pure ()
+    | some registration =>
+        let unwatch : IO Unit := unwatchCancel ctx.cancel registration
+        let retire ←
+          try
+            -- Whichever continuation the wheel selects for this timer, the registration must not outlive it.
+            clock.scheduleCancel d ctx.cancel (do unwatch; fire) (do unwatch; onCancel)
+          catch e =>
+            -- The arm refused before it queued anything (a loop a harness clock drives), so the observer has
+            -- no timer to retire and must not outlive the failed arm.
+            unwatch
+            throw e
+        retireRef.atomically do set retire
+        -- A cancellation that drained the observer before the slot was written retired nothing, so it is
+        -- applied here, on the thread that armed the timer; a retirement the observer already took is the
+        -- no-op by then, so this cannot retire the same timer twice.
+        if ← Task.Cancel.isSet ctx.cancel then retireNow
+        (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, ctx.cancel⟩)).step
+          (fun r ctx' => k r ctx') ctx⟩
 
 /-- **Start a pinned computation as a child of the connection's carrier.** The child's first step is enqueued
 through the spawning step's own route, which is the owner's own queue, so the child starts on that carrier; its
