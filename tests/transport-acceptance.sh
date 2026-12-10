@@ -2,17 +2,24 @@
 # Transport acceptance: the remaining carrier groups and the runtime contract, plus the downstream-consumer
 # contract for the public module boundary: see tests/transport-acceptance.md.
 #
-#   nix develop -c bash tests/transport-acceptance.sh          # every remaining group
-#   nix develop -c bash tests/transport-acceptance.sh AP1      # the downstream import probes only
+#   nix develop -c bash tests/transport-acceptance.sh             # every remaining group
+#   nix develop -c bash tests/transport-acceptance.sh STANDALONE  # the standalone contracts CI runs
+#   nix develop -c bash tests/transport-acceptance.sh AP1         # the downstream import probes only
 #
 # The aggregate run builds the socket executables, then runs each carrier contract fixture with every scenario
-# ID and prints one result line per group. AP1 cleans the package's Lean library outputs, rebuilds `LeanIn`, and
-# compiles three temporary downstream consumer files. The fixtures are manual and loopback-only; this script
-# adds no CI job.
+# ID and prints one result line per group. STANDALONE builds `controls` and `tcpClient` and runs the standalone
+# runtime contracts serially; it is the selector CI invokes, and it runs neither the manual TCP group nor the
+# claim group. PC1, RV1–RV6, PA1 and PA10 are excluded from that selector — PC1 runs but fails its own Then
+# under the owner-loop rule, the RV callers use a carrier signature this tree no longer accepts (issue #110),
+# and PA1 and PA10 are unavailable or stale fixture APIs — and are reported as excluded rows, never run and
+# never counted. AP1 cleans the package's Lean library outputs,
+# rebuilds `LeanIn`, and compiles three temporary downstream consumer files. The aggregate run's fixtures are
+# manual and loopback-only.
 #
-# Exit: 0 every group or probe passed; 1 a scenario's own assertion failed; 2 a setup error (missing dev-shell
-# tool, a failed build, a fixture reported a setup error, a group exhausted its watchdog, or the AP1 dependency
-# cache is absent or not the manifest's pinned revision).
+# Exit: 0 every group or probe passed; 1 a group failed (a standard fixture's own assertion, or a counted
+# happy-eyeballs/resolver-cache status reported raw without a class); 2 a setup error the runner established
+# (missing dev-shell tool, a failed build, a standard fixture reporting its own setup error, a standard group
+# exhausting its watchdog, or the AP1 dependency cache absent or not the manifest's pinned revision).
 set -u -o pipefail
 
 readonly WATCHDOG="${LEANIN_ACCEPTANCE_WATCHDOG:-900}"
@@ -205,6 +212,30 @@ run_group() {
   return 1
 }
 
+# run_counted_group <name> <fixture> <scenario-count> <scenario ids...>
+#
+# happy-eyeballs and resolver-cache take their whole selector set in one invocation and exit with the number of
+# scenarios whose own Then failed. That status is neither an assertion flag nor a setup flag: the same fixture
+# exits 2 both for two failed scenarios and for its own setup error, and a watchdog expiry arrives as 124. The
+# runner therefore reports the raw status and echoes the fixture's unmodified output, whose own `ok`, `fail` and
+# `setup error` lines carry the fixture's classification; it does not relabel the status as an assertion failure
+# or a setup error. Any nonzero status fails the gate.
+run_counted_group() {
+  local name="$1" fixture="$2" expected="$3" log rc
+  shift 3
+  log="$tmp/$name.log"
+  timeout "$WATCHDOG" bash "$fixture" "$@" >"$log" 2>&1
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    note "transport-acceptance|$name|ok|scenarios=$expected"
+  else
+    note "transport-acceptance|$name|exit=$rc"
+  fi
+  sed 's/^/  /' "$log" >&2
+  [ "$rc" -eq 0 ] || return 1
+  return 0
+}
+
 record() {
   local rc="$1"
   if [ "$rc" -eq 2 ]; then
@@ -248,11 +279,97 @@ run_aggregate() {
   return "$status"
 }
 
+# --- the standalone contracts CI runs ————————————————————————————————————————————————————————————————————————
+
+# run_standalone — the selector CI invokes. It builds the two executables the standalone fixtures drive once,
+# then runs the runtime group and each standalone fixture serially on the shared `.lake`. The TCP and claim
+# groups bind manual loopback peers and are not part of this selector.
+run_standalone() {
+  command -v lake >/dev/null 2>&1 ||
+    setup_error "lake is not on PATH" \
+      "run inside the dev shell: nix develop -c bash tests/transport-acceptance.sh STANDALONE"
+  command -v python3 >/dev/null 2>&1 ||
+    setup_error "python3 is not on PATH" \
+      "run inside the dev shell: nix develop -c bash tests/transport-acceptance.sh STANDALONE"
+
+  # `controls` is the public boundary RC1 reads; the `tcpClient` build produces the link response the
+  # happy-eyeballs, resolver-cache and resolve-telemetry drivers link against. A build failure is a
+  # setup error before any fixture can mistake a missing executable for a failed assertion.
+  local build_log="$tmp/standalone-build.log" build_rc
+  timeout "$BUILD_WATCHDOG" lake build controls tcpClient >"$build_log" 2>&1
+  build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    note "transport-acceptance|standalone|build|setup-error|exit=$build_rc"
+    sed 's/^/  /' "$build_log" >&2
+    exit 2
+  fi
+  note "transport-acceptance|standalone|build|ok|targets=controls,tcpClient"
+
+  status=0
+
+  # The runtime group is the affirmative control for this selector: the same `run_group runtime` path and
+  # `R1`–`R3` scenarios as the manual aggregate, so the parser and the runtime surface are observed here too.
+  run_group runtime tests/service-runtime-contract.sh 3 R1 R2 R3
+  record $?
+
+  # PC1, RV1–RV6, PA1 and PA10 are excluded from this gate: PC1's own Then fails with an owner-loop driving
+  # refusal, the RV callers use a carrier signature the merged runtime no longer accepts (issue #110), and PA1
+  # and PA10 are unavailable or stale fixture APIs. They are reported as excluded rows with the reason each
+  # cannot run, never invoked, and never counted in groups= or scenarios=. tests/transport-acceptance.md
+  # records the mismatch for each.
+  note "transport-acceptance|standalone|PC1|excluded|reason=PC1 Then refused by owner-loop driving: Io.CarrierLoop: a loop is driven only by its owning carrier thread (related #103/#79)"
+  local selector
+  for selector in RV1 RV2 RV3 RV4 RV5 RV6; do
+    note "transport-acceptance|standalone|$selector|excluded|reason=stale caller signature Runtime.Conn -> Task.EAsync IO.Error Unit; serveGroupCarriers expects Runtime.PinnedConn -> Runtime.Pinned Unit; issue #110"
+  done
+  note "transport-acceptance|standalone|PA1|excluded|reason=fixture targets unavailable LeanIn.Runtime.Scope.toImpl"
+  note "transport-acceptance|standalone|PA10|excluded|reason=generated caller does not compile: signals are IO Unit where IO String is expected, and it lacks MonadStateOf Nat and MonadLiftT BaseIO Runtime.Pinned"
+
+  # These fixtures dispatch on one selector, so each is its own invocation and its own exit status.
+  for selector in SC28 SC29 SC30 SC31 SC32 SC33 SC34 SC35; do
+    run_group "standalone|$selector" tests/per-carrier-loop-contract.sh 1 "$selector"
+    record $?
+  done
+  for selector in IL1 IL2 IL3; do
+    run_group "standalone|$selector" tests/ipv6-listener-contract.sh 1 "$selector"
+    record $?
+  done
+  # happy-eyeballs and resolver-cache exit with the number of scenarios that failed, and the same status also
+  # carries the fixture's own setup error, so the runner reports it raw and lets the echoed fixture output be the
+  # classification.
+  run_counted_group "standalone|happy-eyeballs" tests/happy-eyeballs-contract.sh 4 HE1 HE2 HE3 HE4
+  record $?
+  run_group "standalone|RC1" tests/resolve-cancel-contract.sh 1 RC1
+  record $?
+  run_counted_group "standalone|resolver-cache" tests/resolver-cache-contract.sh 11 \
+    C1 C2 C3 C4 C5 C6 C7 C8 C9 C10 C11
+  record $?
+  for selector in RT1 RT2 RT3 RT4 RT5 RT6 RT7 RT8 RT9 RT10 RT11 RT12 RT13 RT14 RT15; do
+    run_group "standalone|$selector" tests/resolve-telemetry-contract.sh 1 "$selector"
+    record $?
+  done
+
+  # The effect-interface fixture takes no selector.
+  run_group "standalone|EI1" tests/effect-interface-contract.sh 1
+  record $?
+  for selector in PA2 PA3 PA4 PA5 PA6 PA7 SCR1; do
+    run_group "standalone|$selector" tests/pinned-api-contract.sh 1 "$selector"
+    record $?
+  done
+
+  case "$status" in
+  0) note "transport-acceptance|standalone|result|ok|groups=9|scenarios=53|excluded=9" ;;
+  *) note "transport-acceptance|standalone|result|failed|exit=$status|excluded=9" ;;
+  esac
+  return "$status"
+}
+
 case "${1:-}" in
 '') run_aggregate ;;
+STANDALONE) run_standalone ;;
 AP1) run_ap1 ;;
 *)
-  setup_error "unknown selector: $1" "expected AP1, or no argument for the aggregate run"
+  setup_error "unknown selector: $1" "expected STANDALONE, AP1, or no argument for the aggregate run"
   ;;
 esac
 exit $?

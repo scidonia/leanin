@@ -56,6 +56,8 @@ jobs:
         run: bash tests/transport-slot-contract.sh
       - name: the service-runtime contract
         run: bash tests/service-runtime-contract.sh R1 R2 R3
+      - name: the standalone transport contracts
+        run: bash tests/transport-acceptance.sh STANDALONE
       - name: the handler-service contract
         run: bash tests/handler-service-contract.sh all
       - name: the external handler package

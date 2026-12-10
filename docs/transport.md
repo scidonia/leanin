@@ -9,10 +9,11 @@ each carrier, then the non-goals and the limits of the evidence. The workplan an
 [`docs/nats-transport-plan.md`](nats-transport-plan.md); the consumer-side requirements are in
 [`docs/nats-client-transport-requirements.md`](nats-client-transport-requirements.md).
 
-The evidence is manual, loopback-only, and public-boundary: the fixtures drive public executables
+The evidence is loopback-only and public-boundary: the fixtures drive public executables
 (`tcpClient`, `tcpClaim`, `controls`) and local Python peers, and assert on
-their stdout, exit status, and the fixture's record of what crossed the socket. None of it reaches a non-loopback
-address, and none of it proves libuv internals.
+their stdout, exit status, and the fixture's record of what crossed the socket. The TCP and claim groups run
+manually from the dev shell; the standalone subset runs in CI through the runner's `STANDALONE` selector. None
+of it reaches a non-loopback address, and none of it proves libuv internals.
 
 ## Cancellation and the read shape
 
@@ -164,7 +165,8 @@ change to existing LeanIn serving behavior or its proofs. The contracts stay wit
 
 ## Evidence and limits
 
-The carrier contracts are manual and run on Linux loopback from the dev shell:
+The TCP and claim carrier contracts are manual and run on Linux loopback from the dev shell; the runnable
+standalone subset is CI-gated through the `STANDALONE` selector. The manual aggregate:
 
 ```sh
 nix develop -c lake build tcpClient tcpClaim controls
@@ -172,11 +174,18 @@ nix develop -c lake exe controls --transport-read-size
 nix develop -c bash tests/transport-acceptance.sh
 ```
 
-`tests/transport-acceptance.sh` builds those executables, then runs the existing fixtures with every carrier
-scenario: TCP `TC1`–`TC8`, claim `C1a`–`C1e`, and runtime `R1`–`R3`. It prints one line per group
-and distinguishes a setup error (exit 2) from a scenario's own failed assertion (exit 1); it stays manual because
-the fixtures bind loopback sockets and need the dev shell's `python3`. CI builds the socket
-executables but does not run these fixtures. `T7` lives in
+`tests/transport-acceptance.sh` with no argument builds those executables, then runs the existing fixtures with
+every manual carrier scenario: TCP `TC1`–`TC8`, claim `C1a`–`C1e`, and runtime `R1`–`R3`. It prints one line
+per group and distinguishes a setup error (exit 2) from a scenario's own failed assertion (exit 1). That
+no-argument aggregate stays manual because its TCP and claim groups are the socket-backed client fixtures
+`.github/workflows/ci.yml` keeps by hand. CI runs the `STANDALONE` selector instead,
+`nix develop -c bash tests/transport-acceptance.sh STANDALONE`, which drives the standalone runtime contracts
+enumerated in [`tests/transport-acceptance.md`](../tests/transport-acceptance.md) without the TCP and claim
+groups. The selector reports `PC1`, `RV1`–`RV6`, `PA1` and `PA10` as excluded instead of running them: `PC1`
+runs but fails its own `Then` under the owner-loop rule, the raw-VM callers use a carrier signature the merged
+runtime no longer accepts (issue #110), `PA1` targets an unavailable `Runtime.Scope.toImpl`, and `PA10`'s
+generated caller does not compile against the current API. `tests/transport-acceptance.md` records the
+mismatch for each. `T7` lives in
 [`tests/read-deadline-contract.md`](../tests/read-deadline-contract.md) and runs separately as
 `nix develop -c bash tests/read-deadline-contract.sh T7`; it drives the runtime's read registration under a
 scripted sweep rather than through a carrier.

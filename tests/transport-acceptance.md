@@ -1,12 +1,14 @@
 # Transport acceptance runner
 
 `tests/transport-acceptance.sh` runs the remaining carrier contracts and the runtime contract together on one
-tree, and carries the downstream-consumer contract for the public module boundary. It is a harness over the
-existing fixtures; apart from AP1 it adds no scenario of its own and does not change any contract.
+tree, carries the downstream-consumer contract for the public module boundary, and gates the standalone runtime
+contracts CI runs. It is a harness over the existing fixtures; apart from AP1 it adds no scenario of its own and
+does not change any contract.
 
 ```sh
-nix develop -c bash tests/transport-acceptance.sh        # the aggregate carrier run
-nix develop -c bash tests/transport-acceptance.sh AP1    # the downstream-import contract
+nix develop -c bash tests/transport-acceptance.sh              # the manual aggregate carrier run
+nix develop -c bash tests/transport-acceptance.sh STANDALONE   # the standalone contracts CI runs
+nix develop -c bash tests/transport-acceptance.sh AP1          # the downstream-import contract
 ```
 
 ## The aggregate run
@@ -39,6 +41,102 @@ transport-acceptance|result|ok|groups=3
 `TC1`–`TC8` cover the requirements' `T1`–`T6`; the fixture's own header carries the exact mapping (`TC4`–`TC8` are
 `T2`–`T6`, and `TC2`/`TC3` are the refused-connect and idle-receive-deadline cases). The runtime group drives
 `controls` and needs neither a socket nor a live clock.
+
+## STANDALONE — the standalone contracts CI runs
+
+From the repository root. The selector builds the two executables the standalone fixtures drive —
+
+```sh
+lake build controls tcpClient
+```
+
+— and aborts as a setup error before any fixture if the build fails. It then runs the runtime group and each
+standalone fixture serially on the shared `.lake`, one result line per invocation:
+
+```
+transport-acceptance|standalone|build|ok|targets=controls,tcpClient
+transport-acceptance|runtime|ok|scenarios=3
+transport-acceptance|standalone|PC1|excluded|reason=…
+transport-acceptance|standalone|RV1|excluded|reason=…
+transport-acceptance|standalone|RV2|excluded|reason=…
+transport-acceptance|standalone|RV3|excluded|reason=…
+transport-acceptance|standalone|RV4|excluded|reason=…
+transport-acceptance|standalone|RV5|excluded|reason=…
+transport-acceptance|standalone|RV6|excluded|reason=…
+transport-acceptance|standalone|PA1|excluded|reason=…
+transport-acceptance|standalone|PA10|excluded|reason=…
+# … one ok row per included selector, including the counted fixtures:
+transport-acceptance|standalone|happy-eyeballs|ok|scenarios=4
+transport-acceptance|standalone|resolver-cache|ok|scenarios=11
+transport-acceptance|standalone|result|ok|groups=9|scenarios=53|excluded=9
+```
+
+The two counted invocations echo their fixture output indented beneath their result line, so the fixture's own
+per-scenario `ok`/`fail` rows and any setup error it printed stay the record of what happened. A counted
+invocation that exits nonzero prints a raw `|exit=<status>` row instead of a class; any nonzero status makes the
+selector exit nonzero and the result row reads `|result|failed|exit=<status>` rather than naming an assertion or
+setup class inferred from mixed fixture statuses.
+
+The `runtime` row is the same `R1`–`R3` group the manual aggregate runs, and it is this selector's affirmative
+control: `transport-acceptance|runtime|ok` must be observed, not assumed, before the standalone rows are read
+against it. The selector runs neither the manual TCP `TC1`–`TC8` group nor the claim `C1a`–`C1e` group. The
+nine `excluded` rows follow the control row: each names a selector the gate does not run and the reason it is
+kept out. They are not outcomes and are never counted as passing.
+
+| fixture | included selectors | contract |
+|---|---|---|
+| `tests/service-runtime-contract.sh` | `R1`–`R3` | `tests/service-runtime-contract.md` |
+| `tests/per-carrier-loop-contract.sh` | `SC28`–`SC35` | `tests/per-carrier-loop-contract.md` |
+| `tests/ipv6-listener-contract.sh` | `IL1`–`IL3` | `tests/ipv6-listener-contract.md` |
+| `tests/happy-eyeballs-contract.sh` | `HE1`–`HE4` | `tests/happy-eyeballs-contract.md` |
+| `tests/resolve-cancel-contract.sh` | `RC1` | `tests/resolve-cancel-contract.md` |
+| `tests/resolver-cache-contract.sh` | `C1`–`C11` | `tests/resolver-cache-contract.md` |
+| `tests/resolve-telemetry-contract.sh` | `RT1`–`RT15` | `tests/resolve-telemetry-contract.md` |
+| `tests/effect-interface-contract.sh` | none | `tests/effect-interface-contract.md` |
+| `tests/pinned-api-contract.sh` | `PA2`–`PA7`, `SCR1` | `tests/pinned-api-contract.md` |
+
+`per-carrier-loop`, `ipv6-listener`, `resolve-cancel`, `resolve-telemetry` and `pinned-api` dispatch on one
+selector, so each of their selectors is its own invocation and its exit status is the single-scenario
+classification below. `happy-eyeballs` and `resolver-cache` take their
+whole selector set in one invocation and exit the number of scenarios whose own Then failed, but that same status
+also covers the fixture's own setup error (exit 2) and a watchdog expiry (124). The runner therefore reports each
+of those invocations' raw status — `|ok|scenarios=N` on 0, `|exit=<status>` otherwise — and echoes its unmodified
+output, whose own `ok`, `fail` and setup-error lines are the fixture's classification; the status is not
+relabelled as an assertion failure or a setup error. The `effect-interface` fixture takes no selector and runs its
+one check in a single invocation.
+
+Those nine groups — the runtime control and eight standalone families — run 53 scenario executions. Nine
+selectors listed by the issue are not run: they are reported as `excluded` rows instead, and they contribute to
+neither count.
+
+## Excluded selectors
+
+These nine selectors are excluded from this gate for the reasons in their rows. The selector prints one
+`excluded` row per selector with that reason, does not invoke the fixture, and does not count the selector in
+`groups=` or `scenarios=`:
+
+```
+transport-acceptance|standalone|PC1|excluded|reason=…
+transport-acceptance|standalone|RV1|excluded|reason=…
+transport-acceptance|standalone|RV2|excluded|reason=…
+transport-acceptance|standalone|RV3|excluded|reason=…
+transport-acceptance|standalone|RV4|excluded|reason=…
+transport-acceptance|standalone|RV5|excluded|reason=…
+transport-acceptance|standalone|RV6|excluded|reason=…
+transport-acceptance|standalone|PA1|excluded|reason=…
+transport-acceptance|standalone|PA10|excluded|reason=…
+```
+
+| selector | fixture | why it is excluded |
+|---|---|---|
+| `PC1` | `tests/per-loop-context-contract.sh` | its `PC1 Then` fails under the owner-loop rule: `Io.CarrierLoop: a loop is driven only by its owning carrier thread` (related #103/#79); the fixture's private-constructor `#check_failure` diagnostics are expected privacy controls, not the blocker |
+| `RV1`–`RV6` | `tests/raw-vm-multi-carrier-contract.sh` | their callers use `Runtime.Conn → Task.EAsync IO.Error Unit`, while the merged `serveGroupCarriers` expects `Runtime.PinnedConn → Runtime.Pinned Unit`; tracked in issue #110 |
+| `PA1` | `tests/pinned-api-contract.sh` | its setup references `LeanIn.Runtime.Scope.toImpl`, which is not available |
+| `PA10` | `tests/pinned-api-contract.sh` | its generated caller does not compile: its signals are `IO Unit` where `IO String` is expected, and it lacks the `MonadStateOf Nat` and `MonadLiftT BaseIO Runtime.Pinned` instances |
+
+These are pre-existing fixture/current-API and behavior mismatches, tracked separately from this gate; the
+runner neither repairs them nor treats them as passing. The RV callers' stale signature is tracked in issue
+#110. The rest of the pinned-api selectors (`PA2`–`PA7` and `SCR1`) and the other eight fixture families do run.
 
 ## AP1 — a downstream consumer cannot import the removed TLS module
 
@@ -77,7 +175,11 @@ dependency checkout are all setup errors (exit 2), not AP1's own outcome.
 
 ## Failure classification
 
-The fixture's own exit status is the classification, and the aggregate runner does not reinterpret it:
+The runner's standard classification reads a fixture's own exit status and does not reinterpret it; every
+invocation except the two counted ones follows it. The counted `STANDALONE` invocations are reported raw, as
+described above, and the `STANDALONE` result row is `|ok|groups=9|scenarios=53|excluded=9` or
+`|failed|exit=<status>|excluded=9` rather than an inferred class. An `excluded` row never makes the gate pass:
+it records a selector that was not run.
 
 - **0** — every scenario in the group reported its own outcome and passed. The runner prints `|ok`.
 - **1** — a scenario's own `Then` assertion failed. The runner prints `|assertion-failed` and echoes that
@@ -85,7 +187,8 @@ The fixture's own exit status is the classification, and the aggregate runner do
 - **2** — a setup error: a missing executable before the fixture's first assertion, a malformed or absent
   fixture record, or a missing dev-shell tool. The runner prints `|setup-error|exit=2` and exits 2.
 - **124** — the group exhausted `LEANIN_ACCEPTANCE_WATCHDOG` (default 900 seconds per group). The group never
-  reached its assertions, so it is reported as `|setup-error|timeout=…` and exits 2.
+  reached its assertions, so it is reported as `|setup-error|timeout=…` and exits 2; a counted invocation reports
+  the expiry raw as `|exit=124` and fails the selector.
 
 AP1 prints one line per probe and then its result line. Exit 1 is the target probe's own `Then`: the TLS import
 was accepted. Exit 2 is a failed clean build, a control probe that did not show the expected outcome, a compile
@@ -95,13 +198,14 @@ The build has its own `LEANIN_BUILD_WATCHDOG` (default 1800 seconds), because a 
 executables is longer than any group. Each fixture keeps its own `LEANIN_WATCHDOG` for the individual
 executable invocations.
 
-## Why it stays manual
+## Why the aggregate stays manual
 
-The fixtures bind loopback TCP listeners and run local Python peers. CI builds `tcpClient` and `tcpClaim` so a
-compile or link failure cannot hide, but the socket-backed client fixtures remain manual by the policy comment in
-`.github/workflows/ci.yml`. This script adds no CI job and no new dependency; it requires `lake` and `python3` from
-the dev shell, and it fails as a setup error before the first fixture if one is absent. AP1 additionally needs
-`git` to read the cached dependency revision.
+The no-argument aggregate includes the TCP and claim groups, which run by hand against local loopback peers, and
+`.github/workflows/ci.yml` keeps those socket-backed client fixtures manual. CI runs the `STANDALONE` selector
+instead: it builds `controls` and `tcpClient` first, then drives the standalone runtime contracts against them.
+The script adds no new dependency; it requires `lake` and `python3` from the dev shell, and it fails as a setup
+error before the first fixture if one is absent. AP1 additionally needs `git` to read the cached dependency
+revision.
 
 ## What it does not include
 
