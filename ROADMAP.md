@@ -594,7 +594,15 @@ release runs the full suite and the model checks.
         "docs/PLAN.md",
         "docs/TODO.md",
         "docs/async-workplan.md",
-        "docs/notes/LeanIn_Tcp_WebSocket_Client_Design.md"
+        "docs/notes/LeanIn_Tcp_WebSocket_Client_Design.md",
+        "tests/per-carrier-loop-contract.md",
+        "tests/per-carrier-loop-contract.sh",
+        "tests/per-loop-listener-contract.md",
+        "tests/per-loop-listener-contract.sh",
+        "tests/pinned-api-contract.md",
+        "tests/pinned-api-contract.sh",
+        "tests/effect-interface-contract.md",
+        "tests/effect-interface-contract.sh"
       ],
       "overlap": "serialize",
       "overlapNote": "Shares docs/interface/decisions/transport and Test/Control/executor with D0; serialized after D0. Downstream gate cleared: sc-http-lean v0.14.0 (HTTP/1.1 server) is released.",
@@ -743,6 +751,7 @@ release runs the full suite and the model checks.
   ]
 }
 ```
+
 
 
 
