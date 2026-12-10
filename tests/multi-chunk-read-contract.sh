@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Multi-chunk read contract checks: see tests/multi-chunk-read-contract.md.
 #
-#   nix develop -c bash tests/multi-chunk-read-contract.sh MC1 MC2 MC3 MC4
+#   nix develop -c bash tests/multi-chunk-read-contract.sh MC1 MC2
 #
 # Each case drives a temporary downstream native client against an inline loopback peer that sends the same
-# temporary payload file the runner compares the client's returned bytes with. MC1/MC2 use the public TCP
-# API; MC3/MC4 use the public TLS API over a loopback connection. Three supporting controls run once in the
-# same invocation: an 11-byte stream read at four bytes at a time over TCP and TLS, and a typed-read-error
-# detector control whose loopback peer accepts then closes abortively, so the same no-typed-error assertion
-# MC1–MC4 apply must reject the actual public read error.
+# temporary payload file the runner compares the client's returned bytes with. MC1/MC2 use the public TCP API
+# over a loopback connection. Two supporting controls run once in the same invocation: an 11-byte stream read
+# at four bytes at a time over TCP, and a typed-read-error detector control whose loopback peer accepts then
+# closes abortively, so the same no-typed-error assertion MC1/MC2 apply must reject the actual public read
+# error.
 #
 # A failure before a scenario's own Then — the build, the temporary driver's compile or link, an absent or
 # malformed record, a missing fixture, or a connect/handshake the fixture never answered — is a setup error
@@ -22,12 +22,11 @@ cd "$repo_root" || {
   exit 2
 }
 
-readonly TLS_RSP=".lake/build/bin/tlsClient.rsp"
+readonly TCP_RSP=".lake/build/bin/tcpClient.rsp"
 readonly WATCHDOG="${LEANIN_WATCHDOG:-120}"
 readonly BUILD_TIMEOUT="${LEANIN_BUILD_TIMEOUT:-1800}"
 readonly PAYLOAD_BYTES=174947
 DRIVER=""
-CA=""
 peer_pid=""
 failures=0
 
@@ -118,15 +117,14 @@ bound_nat_field() {
 
 # --- the temporary downstream client ————————————————————————————————————————————————————————————————————————
 
-# driver_source <path> — write the temporary Lean driver. It reads the public API only: `Tcp.recv` for the TCP
-# cases, `Tcp.connect` + `Tls.start` + `Tls.recv` for the TLS cases. It writes the bytes it received, in call
-# order, to the output file and prints one record; the runner owns every assertion.
+# driver_source <path> — write the temporary Lean driver. It reads the public API only: `Tcp.connect` and
+# `Tcp.recv`. It writes the bytes it received, in call order, to the output file and prints one record; the
+# runner owns every assertion.
 driver_source() {
   cat >"$1" <<'LEAN'
 import LeanIn
 import LeanIn.Net
 import LeanIn.Net.Tcp
-import LeanIn.Net.Tls
 
 open LeanIn
 
@@ -142,28 +140,6 @@ private def complain (line : String) : LeanIn.Task.EAsync IO.Error Unit :=
 private def captureIO {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
     LeanIn.Task.EAsync IO.Error (Except IO.Error α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
-
-private def captureNet {α : Type} (a : LeanIn.Task.EAsync LeanIn.Net.Error α) :
-    LeanIn.Task.EAsync IO.Error (Except LeanIn.Net.Error α) :=
-  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
-
-private def captureTls {α : Type} (a : LeanIn.Task.EAsync LeanIn.Net.Tls.Error α) :
-    LeanIn.Task.EAsync IO.Error (Except LeanIn.Net.Tls.Error α) :=
-  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
-
-private def netText : LeanIn.Net.Error → String
-  | .connect m => "connect: " ++ m
-  | .dns m     => "dns: " ++ m
-  | .deadline  => "deadline"
-  | .cancelled => "cancelled"
-  | .busy      => "busy"
-  | .closed    => "closed"
-  | .io m      => "io: " ++ m
-
-private def tlsText : LeanIn.Net.Tls.Error → String
-  | .connect m => "connect: " ++ m
-  | .timeout   => "timeout"
-  | .io m      => "io: " ++ m
 
 private def parseNat (s : String) : Nat := s.toNat?.getD 0
 
@@ -199,52 +175,13 @@ private def runTcp (id : String) (port limit : Nat) (out : String) :
       say s!"{id}|error={errorWord}|eof={eofWord}|count={count}|nonempty={nonempty}|max={maxSize}|got={received.size}"
       return 0
 
-private def runTls (id host ca : String) (port limit : Nat) (out : String) :
-    LeanIn.Task.EAsync IO.Error UInt32 := do
-  match ← captureIO (LeanIn.Net.Tcp.connect (LeanIn.Runtime.loopback port.toUInt16) 5000) with
-  | .error e =>
-      complain s!"{id}|setup-error=the TCP connect failed: {e}"
-      return 2
-  | .ok tcp =>
-      match ← captureTls (LeanIn.Net.Tls.start tcp host { caFile := some ca } 10000) with
-      | .error e =>
-          complain s!"{id}|setup-error=the TLS handshake failed: {tlsText e}"
-          return 2
-      | .ok stream =>
-          let mut received : ByteArray := .empty
-          let mut count : Nat := 0
-          let mut nonempty : Nat := 0
-          let mut maxSize : Nat := 0
-          let mut eof := false
-          let mut failure := false
-          let mut guard : Nat := 0
-          while !eof && !failure && guard < 4096 do
-            guard := guard + 1
-            match ← captureNet (LeanIn.Net.Tls.recv stream limit.toUInt64) with
-            | .error e =>
-                failure := true
-                complain s!"{id}|read-error={netText e}"
-            | .ok none => eof := true
-            | .ok (some bytes) =>
-                count := count + 1
-                nonempty := if bytes.size > 0 then nonempty + 1 else nonempty
-                maxSize := Nat.max maxSize bytes.size
-                received := received ++ bytes
-          ioAct (IO.FS.writeBinFile out received)
-          let errorWord := if failure then "typed" else "none"
-          let eofWord := if eof then "yes" else "no"
-          say s!"{id}|error={errorWord}|eof={eofWord}|count={count}|nonempty={nonempty}|max={maxSize}|got={received.size}"
-          return 0
-
 public def main (args : List String) : IO UInt32 := do
   let prog : LeanIn.Task.EAsync IO.Error UInt32 :=
     match args with
     | "tcp" :: id :: port :: limit :: out :: _ =>
         runTcp id (parseNat port) (parseNat limit) out
-    | "tls" :: id :: host :: ca :: port :: limit :: out :: _ =>
-        runTls id host ca (parseNat port) (parseNat limit) out
     | _ => do
-        complain "multi-chunk driver: expected tcp|tls and its positional fields"
+        complain "multi-chunk driver: expected tcp and its positional fields"
         pure (2 : UInt32)
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let outcome : Except IO.Error UInt32 ← LeanIn.Runtime.run e prog
@@ -257,15 +194,15 @@ public def main (args : List String) : IO UInt32 := do
 LEAN
 }
 
-# build_driver — build the two executables so their response files exist for this tree, then compile the
-# temporary driver to C and link it against the TLS response file with its executable main object removed.
+# build_driver — build tcpClient so its response file exists for this tree, then compile the temporary driver
+# to C and link it against that response file with the executable's own main object removed.
 build_driver() {
   local link="$tmp/link.rsp"
 
-  bounded_build lake build tcpClient tlsClient >"$tmp/build.log" 2>&1 ||
-    setup_error "lake build tcpClient tlsClient failed" "$(tail -n 20 "$tmp/build.log")"
-  [ -f "$TLS_RSP" ] ||
-    setup_error "missing link response file: $TLS_RSP" "run: nix develop -c lake build tlsClient"
+  bounded_build lake build tcpClient >"$tmp/build.log" 2>&1 ||
+    setup_error "lake build tcpClient failed" "$(tail -n 20 "$tmp/build.log")"
+  [ -f "$TCP_RSP" ] ||
+    setup_error "missing link response file: $TCP_RSP" "run: nix develop -c lake build tcpClient"
 
   driver_source "$tmp/MultiChunk.lean"
   bounded lake env lean --stdin -c "$tmp/MultiChunk.c" <"$tmp/MultiChunk.lean" \
@@ -273,8 +210,8 @@ build_driver() {
     setup_error "the temporary multi-chunk driver did not compile" "$(tail -n 30 "$tmp/lean.log")"
   [ -s "$tmp/MultiChunk.c" ] || setup_error "the temporary driver produced no C output"
 
-  grep -v 'LeanIn/Exe/TlsClient\.c\.o\.export' "$TLS_RSP" >"$link" ||
-    setup_error "could not read the link response file: $TLS_RSP"
+  grep -v 'LeanIn/Exe/TcpClient\.c\.o\.export' "$TCP_RSP" >"$link" ||
+    setup_error "could not read the link response file: $TCP_RSP"
   bounded lake env leanc -o "$tmp/multiChunkDriver" "$tmp/MultiChunk.c" "@$link" >"$tmp/link.log" 2>&1 ||
     setup_error "the temporary driver did not link" "$(tail -n 30 "$tmp/link.log")"
   [ -x "$tmp/multiChunkDriver" ] || setup_error "the temporary driver was not produced"
@@ -356,44 +293,6 @@ PY
   peer_pid=$!
 }
 
-# start_tls_peer <payload> <portfile> <cert> <key> — accept one connection, verify it as TLS, send the payload
-# as application data, then a real close_notify.
-start_tls_peer() {
-  local payload="$1" port_file="$2" cert="$3" key="$4"
-  rm -f "$port_file"
-  python3 -u - "$payload" "$port_file" "$cert" "$key" >"$tmp/peer.log" 2>"$tmp/peer.err" <<'PY' &
-import socket, ssl, sys
-
-payload_file, port_file, cert_file, key_file = sys.argv[1:5]
-data = open(payload_file, "rb").read()
-ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.load_cert_chain(cert_file, key_file)
-ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", 0))
-s.listen(1)
-with open(port_file, "w") as f:
-    f.write(str(s.getsockname()[1]) + "\n")
-conn, _ = s.accept()
-try:
-    ss = ctx.wrap_socket(conn, server_side=True)
-    ss.sendall(data)
-    ss.settimeout(5.0)
-    try:
-        ss.unwrap()          # sends the close_notify and waits for the peer's own
-    except Exception:
-        pass
-    try:
-        ss.close()
-    except OSError:
-        pass
-finally:
-    s.close()
-PY
-  peer_pid=$!
-}
-
 stop_peer() {
   if [ -n "$peer_pid" ]; then kill "$peer_pid" 2>/dev/null || true; peer_pid=""; fi
 }
@@ -451,25 +350,17 @@ assert_case() {
   return 0
 }
 
-# run_case <id> <tcp|tls> <limit> <payload> <min-nonempty> — one fresh peer and client connection.
+# run_case <id> <limit> <payload> <min-nonempty> — one fresh peer and client connection.
 run_case() {
-  local id="$1" kind="$2" limit="$3" payload="$4" min_nonempty="$5"
+  local id="$1" limit="$2" payload="$3" min_nonempty="$4"
   local out="$tmp/$id.out" port_file="$tmp/$id.port" port rec rc
 
   rm -f "$out"
-  case "$kind" in
-  tcp) start_tcp_peer "$payload" "$port_file" ;;
-  tls) start_tls_peer "$payload" "$port_file" "$tmp/certs/server.crt" "$tmp/certs/server.key" ;;
-  *) setup_error "unknown case kind: $kind" ;;
-  esac
+  start_tcp_peer "$payload" "$port_file"
   port="$(wait_port "$port_file")" ||
     setup_error "$id: the loopback fixture did not report its port" "$(cat "$tmp/peer.err")"
 
-  if [ "$kind" = tcp ]; then
-    rec="$(bounded "$DRIVER" tcp "$id" "$port" "$limit" "$out" 2>"$tmp/$id.err")"
-  else
-    rec="$(bounded "$DRIVER" tls "$id" "127.0.0.1" "$CA" "$port" "$limit" "$out" 2>"$tmp/$id.err")"
-  fi
+  rec="$(bounded "$DRIVER" tcp "$id" "$port" "$limit" "$out" 2>"$tmp/$id.err")"
   rc=$?
   stop_peer
 
@@ -484,7 +375,7 @@ run_case() {
 }
 
 # run_typed_error_control — C7. The loopback peer accepts and closes abortively, so the public read returns an
-# actual typed error. That exact record is then fed to the same assertion path MC1–MC4 use; the control passes
+# actual typed error. That exact record is then fed to the same assertion path MC1/MC2 use; the control passes
 # only when that path rejects it at the typed-error clause. No record is synthesized or injected.
 run_typed_error_control() {
   local id=C7 out="$tmp/C7.out" port_file="$tmp/C7.port" port rec rc body err detail det_out det_rc
@@ -536,12 +427,12 @@ run_typed_error_control() {
 # --- dispatch —————————————————————————————————————————————————————————————————————————————————————————————————
 
 if [ "$#" -eq 0 ]; then
-  setup_error "no scenario named" "expected MC1, MC2, MC3 and MC4"
+  setup_error "no scenario named" "expected MC1 and MC2"
 fi
 for id in "$@"; do
   case "$id" in
-  MC1 | MC2 | MC3 | MC4) : ;;
-  *) setup_error "unknown scenario: $id" "expected MC1, MC2, MC3 and MC4" ;;
+  MC1 | MC2) : ;;
+  *) setup_error "unknown scenario: $id" "expected MC1 and MC2" ;;
   esac
 done
 
@@ -549,33 +440,20 @@ make_payload "$tmp/payload.bin"
 [ "$(wc -c <"$tmp/payload.bin")" -eq "$PAYLOAD_BYTES" ] ||
   setup_error "the deterministic payload writer produced the wrong byte count"
 printf 'tcp-control' >"$tmp/tcp-control.bin"
-printf 'tls-control' >"$tmp/tls-control.bin"
 [ "$(wc -c <"$tmp/tcp-control.bin")" -eq 11 ] ||
   setup_error "the TCP control input is not eleven bytes"
-[ "$(wc -c <"$tmp/tls-control.bin")" -eq 11 ] ||
-  setup_error "the TLS control input is not eleven bytes"
-
-# shellcheck source=tests/tls-fixture.sh
-source "$repo_root/tests/tls-fixture.sh"
-tls_generate_certs "$tmp/certs" >"$tmp/openssl.log" 2>&1 ||
-  setup_error "the local TLS fixture could not generate its certificate" "$(tail -n 10 "$tmp/openssl.log")"
-readonly CA="$tmp/certs/ca.crt"
-[ -f "$CA" ] || setup_error "the local TLS fixture left no CA certificate: $CA"
 
 build_driver
 
 for id in "$@"; do
   case "$id" in
-  MC1) run_case MC1 tcp 65536 "$tmp/payload.bin" 1 || failures=$((failures + 1)) ;;
-  MC2) run_case MC2 tcp 32768 "$tmp/payload.bin" 1 || failures=$((failures + 1)) ;;
-  MC3) run_case MC3 tls 65536 "$tmp/payload.bin" 1 || failures=$((failures + 1)) ;;
-  MC4) run_case MC4 tls 32768 "$tmp/payload.bin" 1 || failures=$((failures + 1)) ;;
+  MC1) run_case MC1 65536 "$tmp/payload.bin" 1 || failures=$((failures + 1)) ;;
+  MC2) run_case MC2 32768 "$tmp/payload.bin" 1 || failures=$((failures + 1)) ;;
   esac
 done
 
 # The supporting controls run once in the same invocation and have no standalone selectors.
-run_case C5 tcp 4 "$tmp/tcp-control.bin" 3 || failures=$((failures + 1))
-run_case C6 tls 4 "$tmp/tls-control.bin" 3 || failures=$((failures + 1))
+run_case C5 4 "$tmp/tcp-control.bin" 3 || failures=$((failures + 1))
 run_typed_error_control || failures=$((failures + 1))
 
 if [ "$failures" -ne 0 ]; then

@@ -69,9 +69,9 @@ Four things, and deliberately no more:
 1. **A theory of the primitives** — the axioms that make the rest provable
    ([`primitive-theory.md`](primitive-theory.md)).
 
-If the project ever reads as "reimplement Tokio", scope has escaped. Lean already has the async
-surface, the sync primitives, libuv I/O and an HTTP server; what it lacks is exactly the four items
-above.
+If the project ever reads as "reimplement Tokio", scope has escaped. Lean's standard library already has the
+async surface, the sync primitives, libuv I/O and an HTTP server (`Std.Http.Server`); what LeanIn lacks is
+exactly the four items above.
 
 ______________________________________________________________________
 
@@ -194,8 +194,9 @@ ______________________________________________________________________
   (`notifyOne_no_waiters`, with affirmative controls), A4's `spurious_wakeup_permitted`, and no
   fairness (`both_orders_permitted`, `reacquisition_while_others_wait`). Plus vacuity checks showing
   every hypothesis is inhabited and every predicate distinguishes. **No sorries.**
-- `LeanIn/Theory/Bridge.lean` — the seven axioms, each with its citation, plus the `#print axioms`
-  audit, which reports that the model's theorems depend only on `propext` and `Quot.sound`.
+- `LeanIn/Theory/Bridge.lean` — the bridge axioms, one declaration per native operation, each with its citation, plus the `#print axioms`
+  audit, whose output names Lean built-ins: `propext`, `Quot.sound`, and `Classical.choice`
+  where a proof uses `by_cases`, `simp` or `split`; none is a bridge axiom.
 - `LeanIn/Test/Control.lean` — the runtime controls, one per testable axiom (A1, A2, A4, A5, A7), with
   their observations in [`evidence.md`](docs/evidence.md) §6. A3 and A4 are documented as *not*
   testable rather than skipped quietly.

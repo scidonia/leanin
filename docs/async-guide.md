@@ -86,55 +86,63 @@ These are the forms that compile. Anything else in `await` position is rejected 
 | `RawCell.new` / `RawCell.resolve cell v` | `RawCell α` / `Unit` |
 | `VM.selectRaw h0 h1` | `Nat × α` (the winning index and value) |
 | `VM.runAsync m` | the interpreted machine's result |
-| `LeanIn.Async.awaitOp push op` | the pending computation's own result type |
+| `LeanIn.Async.Machine.awaitOp` / `LeanIn.Async.awaitOp` | the selected `Awaitable` result type |
 
 A machine call compiles to the callee's `run` with the caller's continuation as its last argument — no cell,
 no carrier hop — so both machines' state layouts stay in that one call. `spawn` hands back a `RawCell`, and
 `RawCell.await` on it is the join.
 
-The machine handed to `VM.runAsync` may be a `VM.requestScope` of a handler: the await then yields that
-machine's `Outcome` — a value, an ordinary error, or a transport abort — and the driver matches on the three
-cases. The scope is inside the machine, so the compiled form is still the same syntactic `VM.runAsync m` and the
-compiler needs no new effect (D23).
+The machine handed to `VM.runAsync` may be a `VM.requestScope`: the await then yields that machine's `Outcome`
+— a value, an ordinary error, or a transport abort — and the caller matches on the three cases. The scope is
+inside the machine, so the compiled form is still the same syntactic `VM.runAsync m` and the compiler needs no
+new effect (D23). The scoped-service checks (`tests/scope-cancel.sh`, `tests/drain-deadline.sh`,
+`tests/stop-deadline.sh`) are what exercise it now that the HTTP driver that first put it to work is gone.
 
 ### Awaiting an operation from another package
 
-The effect set keeps one public entry for a pending computation that is not one of the forms above:
-`LeanIn.Async.awaitOp push op`.
+The neutral effect for awaiting a pending computation is `LeanIn.Async.Machine.awaitOp push op`. It
+delegates to `LeanIn.Async.Machine.Awaitable ρ op α`: the instance supplies route `ρ`, starts `op`, and
+delivers result `α` to the generated continuation. The preserved `LeanIn.Async.awaitOp push op` spelling
+selects the LeanIn `Task.Async` adapter; with `LeanIn.Task.EAsync ε α`, the continuation receives
+`Except ε α`. Both forms lower to the same machine effect.
 
-`LeanIn.Async.awaitOp` (`LeanIn/Async.lean`) takes the executor's inject (`push : Task.Item → BaseIO Unit`,
-normally `LeanIn.Runtime.sharedPush e`), an ordinary `Task.Async α`, and the continuation the generator fills.
-Its resume value is `α`; a `Task.EAsync ε α` is `Task.Async (Except ε α)`, so awaiting one yields
-`Except ε α` and the author matches the error channel. The bound value needs an ascription, because the
-compiler reads a field's type from the effect and this form carries only the author's declared parameter type.
+For the stock backend, a body writes `await (LeanIn.Async.Machine.awaitOp () pending)` with
+`pending : Std.Async.Async α`. Its `Awaitable Unit (Std.Async.Async α) (Except IO.Error α)` instance sends
+`Except IO.Error α` to the continuation. `LeanIn.Async.StdAsync.drive ops entry` returns
+`Std.Async.Async` for the machine's result; it does not start or poll a stock loop, so the caller runs the
+returned computation (for example, with `Std.Async.Async.block`).
 
-**Direct-import compatibility.** `LeanIn.Async.awaitOp` is declared in `LeanIn/Async.lean`;
-`LeanIn/Async/Op.lean` no longer declares it and now imports only `Std`. A module that imported
-`LeanIn.Async.Op` solely for `awaitOp` must import `LeanIn.Async` instead — the qualified name and signature
-are unchanged, and `LeanIn.lean` still re-exports `LeanIn.Async`. A module that relied on `LeanIn.Task.Basic`
-or `LeanIn.Sched.Executor` being exposed transitively by `LeanIn.Async.Op` must now import the module that
-declares the name it uses.
+**Direct-import compatibility.** `LeanIn.Async.Machine.awaitOp`, `Awaitable` and `MachineEntry` are
+declared in `LeanIn/Async/Machine.lean`; `LeanIn.Async.StdAsync` publicly imports that neutral API and
+provides the `Std.Async` instance and driver. This path does not import LeanIn runtime modules. `LeanIn.Async`
+still declares the compiler and the existing `LeanIn.Async.awaitOp` adapter over `LeanIn.Task.Async`, and
+retains its LeanIn runtime imports. `LeanIn.Async.Op` defines the operation interface and imports only
+`Std`; it does not declare that adapter. A module using the old spelling must import `LeanIn.Async` instead
+of `LeanIn.Async.Op`; a driver-only consumer can import `LeanIn.Async.StdAsync`, while an `async def`
+declaration still imports the compiler module `LeanIn.Async`. This adds a backend, not a compiler split.
 
-**Generated server surface.** `LeanIn.Http.Server.drive` and `driveStream` remain result-bearing `async`
-machines, so their generated `run`, `spawn` and `step` names keep their signatures and the public
-`drive.St`/`driveStream.St` type names remain available. The generated constructors and fields of those state
-types are internal and are not preserved against the previous layout.
+**Generated machine surface.** A compiled machine's generated `run`, `spawn` and `step` names are its public
+surface, and its state type name (`name.St`) is public while its constructors and fields are internal. Nothing
+promises that layout across cuts, and a surface that is removed takes its generated names with it: the
+`LeanIn.Http.Server.drive` and `driveStream` machines, whose generated names this paragraph once pinned for
+LeanIO, went with the HTTP layer in 0.11.0.
 
-The operation runs as one step on whichever carrier fires the item. It is not wrapped in an `IO` action and
-nothing blocks: if it suspends, its continuation is delivered through the same inject. A synchronous
-completion resumes in-step. In a service `LocalHandler` body (below), wrapping `op` with
-`LeanIn.Async.Service.Local.onOwner` keeps that outer composition — `await (LeanIn.Async.awaitOp push
-(Local.onOwner l op))` — and delivers the wrapped continuation to the entry's carrier instead of the inject,
-while the wrapped computation's own registration and wake path is unchanged. The operation runs with an empty
-ambient `Local` — a machine body carries no firing context — so an operation that needs a request id, deadline
-or stop handle takes it as a parameter.
+The compiled body's neutral `awaitOp` invokes the selected `Awaitable` instance with its route and the generated
+`resume`/`fail` callbacks; it captures no firing carrier or executor. Under the LeanIn instance, the existing
+`LeanIn.Async.awaitOp` starts a `Task.Async` under `push : LeanIn.Task.Item → BaseIO Unit`; an asynchronous
+completion is delivered through that inject, while a synchronous completion resumes in-step. In a service
+`LocalHandler` body, `LeanIn.Async.Service.Local.onOwner` keeps that LeanIn continuation on the entry's carrier
+without changing the wrapped operation's registration or wake path.
+The `Std.Async` instance uses route `Unit`; it resumes a `.pure` computation inline and chains an `.ofTask`
+continuation to the task. The driver returns `Std.Async.Async` and the caller runs it; the driver does not poll
+the stock loop.
 
 The decision, recorded before the implementation:
 
-- **Chosen: one fixed public combinator**, classified syntactically like the other effects. A machine body has
-  no firing `Ctx` of its own, so a free-form `await` on a `Task.Async` value cannot build the routes a pending
-  computation needs; the inject is the one route a caller can supply, and `awaitOp` takes it explicitly. That
-  keeps the closed effect set, adds no macro registry, and is checked by the ordinary classifier.
+- **Chosen: one fixed public machine form**, `LeanIn.Async.Machine.awaitOp`, classified syntactically like
+  the other effects. `Awaitable` supplies the route and computation behavior: LeanIn retains its inject-backed
+  `Task.Async` adapter, while the stock backend uses `Unit` for `Std.Async.Async`. The body still has no firing
+  `Ctx`; the selected instance provides the route without a global executor.
 - **Rejected: a public effect-classifier registry.** An attribute mapping a syntax pattern to a resume shape
   would expose the compiler's private effect descriptors and their lowering, and would make an external
   package's macro-time registration order part of the public contract.
@@ -144,12 +152,14 @@ The decision, recorded before the implementation:
   accepted, because the tag is written by the generator.
 - **Rejected: an `async def` wrapper that blocks on `IO`.** That occupies the carrier for the operation's whole
   duration and makes cancellation unreachable, which is exactly what the NATS consumer cannot have.
-- **Rejected: an implicit global or hidden executor.** The push is the runtime's inject; taking it as a
-  parameter is what lets the same machine run under any executor and keeps the effect non-blocking.
+- **Rejected: an implicit global or hidden executor.** The backend route stays explicit on
+  `LeanIn.Async.Machine.awaitOp`; the Std driver uses `Unit`, while LeanIn's adapter uses its inject. Neither
+  backend depends on a hidden executor.
 
-Cancellation is not part of this form: the operation's own stop handle (the `Task.Task Unit` argument the
-transport operations take) is how a caller cancels it. Cancelling the enclosing request is the service shell's
-job (`LeanIn.Async.Service` below): it settles the entry and resolves the stop handle the handler was given.
+Cancellation is not added by the neutral await form. For LeanIn transport operations, callers resolve the
+operation's own stop handle; `awaitOp` does not cancel a computation that ignores it. Cancelling an enclosing
+request remains the `LeanIn.Async.Service` shell's job: it settles the entry and resolves the stop handle given
+to the handler.
 
 ### Authoring machines from another package
 
@@ -246,23 +256,18 @@ A result-bearing call needs no push of its own: `name args` is a `Task.EAsync`, 
 `LeanIn.Runtime.run e (name args)` drives it to `Except IO.Error T`. `push` is the executor's inject for
 `spawn`, `acceptRaw`, and the internal runner when a long-lived machine is started without awaiting a terminal.
 
-## The complete server
+## A complete server, worked through
 
-`LeanIn/Exe/Hello.lean` is a bind/serve/handler server whose serving path is a set of machines: a connection
-machine, an accept loop that spawns one per connection, and two child machines used to build each answer. It
-covers the shapes a server actually uses: a read with a deadline, a spawn-and-select race, a timer, keep-alive
-recursion, and a close whose refusal is reported. Build and run it:
+The program this section was written around, `LeanIn/Exe/Hello.lean`, was removed in 0.11.0 with the rest of
+the HTTP layer: it was a bind/serve/handler server, and its handler answered an HTTP request. What remains in
+the tree is the same composition without a protocol — `LeanIn/Exe/DefuncEcho.lean`, whose hand-written accept
+loop over `Runtime.Listener.accept` runs a compiled machine on each accepted connection (its `cps` mode spawns
+the comparison instead). The machines below are `hello`'s as they were, kept because they are the shapes a
+server actually uses: a read with a deadline, a spawn-and-select race, a timer, keep-alive recursion, and a
+close whose refusal is reported.
 
-```bash
-nix develop -c lake build hello
-./.lake/build/bin/hello 8405 &
-sleep 0.5
-printf 'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' | timeout 5 nc 127.0.0.1 8405
-kill %1
-```
-
-The last command prints `HTTP/1.1 200 OK` with a five-byte body, `hello`. The scenario that checks it is
-`SC27`:
+The runnable witness is `SC27`, which drives the compiled raw-TCP echo machine `defuncEcho async` over two
+sequential loopback connections and compares the echoed bytes:
 
 ```bash
 nix develop -c bash tests/executor-contract.sh SC27
@@ -362,8 +367,10 @@ supervision unless the loop awaits it.
 ### What the example does not do
 
 It does not supervise the spawned connection handles, and it has no graceful-stop path: the accept loop ends
-only when `acceptRaw` can no longer complete. The shipped `Http.Server` adds request scopes, a drain deadline
-and multi-carrier serving; the compiled example stays small enough to read.
+only when `acceptRaw` can no longer complete. The runtime's own serving entries add the rest —
+`Runtime.Net.serveUntilStoppedWithDeadline` gives a drain a deadline, `VM.requestScope` gives a connection a
+request scope, and `Runtime.Net.runCarriersWait` starts carriers — so the compiled example stays small enough
+to read.
 
 ## Cleanup ownership
 
@@ -414,15 +421,15 @@ nix develop -c bash tests/async-diagnostics.sh
   `EAsync`; it is not a catchable local exception in this compiled subset.
 - A running handler is not cancelled by a scope of its own: closing a connection ends the I/O but not a
   suspended computation. A **peer-I/O failure** does end the request: a failed body read, a stall, a peer close
-  mid-body or a failed response send is a VM abort, which the streaming driver's `requestScope` turns into an
-  `aborted` outcome, so the connection closes as a transport error with no further response attempted — bytes
+  mid-body or a failed response send is a VM abort, which a `VM.requestScope` around the machine turns into an
+  `aborted` outcome, so the connection closes as a transport error with nothing further attempted — bytes
   already sent stand — instead of sitting parked on a read whose peer is gone (D23). That is not arbitrary
   cancellation — a handler parked on a leaf nothing falsifies still never returns, and no child computation is
   cancelled.
-- The `hello` example is single-carrier: the accept loop, the connection's effects and its resumes run on one
-  thread. The shipped `Http.Server` supports `workers=N` through the multi-carrier entry; the compiled example
-  deliberately stays single-carrier.
-- A spawned handler's outcome is not supervised by the example's loop (the handle is discarded): each
+- `defuncEcho` is single-carrier: the accept loop, the connection's effects and its resumes run on one
+  thread. The runtime's multi-carrier entries (`Runtime.Net.runCarriersWait`, `Runtime.Net.serveGroupCarriers`)
+  serve with `workers=N`; the compiled example deliberately stays single-carrier.
+- A spawned connection's outcome is not supervised by the example's loop (the handle is discarded): each
   connection's failure is handled at that connection's own boundary — an unbound send discards its failure result and does not
   end the path (the loop still closes the failed connection) — and reaches no other connection. A loop that must observe its children awaits their handles; a child that can
   end without resolving one (an end of stream before its continuation is reached) makes that wait unbounded,

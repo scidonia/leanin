@@ -118,7 +118,7 @@ Protocol, stated as the obligations it must meet rather than the calls it makes:
 | Operation | Obligation |
 |---|---|
 | `pushLocal i x` | worker `i` is not parked; the item joins `i`'s own queue (slot, ring, or overflow to the inject) |
-| `pushShared x` | the inject gains one **and** one parked worker is unparked, in one step; every off-owner push with no recorded-owner route takes this route, and a delivery with one — the `Channel` waiter route and `Pinned.awaitShared`, stated below and in §4 — takes that route instead |
+| `pushShared x` | the inject gains one **and** one parked worker is unparked, in one step; every off-owner push with no recorded-owner route takes this route, and a delivery with one — the `Channel` waiter route, `Pinned.awaitShared`, and a `Pinned.sleep` timer fire, stated below and in §4 — takes that route instead |
 | `Channel.close` | a step-less `IO` wake: a parked sender or receiver that a runtime step registered is woken on its recorded owner's foreign-safe wake route, and one that recorded no owner through that waiter's captured **shared** route (`pushShared`); the wake transfers nothing |
 | `flushLocal i` | worker `i` is not parked; the spent allowance's slot item moves into the inject — a re-queue, so `held`, `pushed` and `taken` do not move |
 | `stealInto i j` | `i ≠ j` and `j`'s ring holds something; the thief takes **one** element, so `held` −1 and `taken` +1 |
@@ -134,11 +134,15 @@ the core its parent ran on* — the parent *ran* there, which is what makes the 
 re-scheduled by a worker follows that worker, not the site that created the computation. Every resume that is
 not a step's own — a leaf completion, a blocking completion, a clock's fire, or a resolution made by a thread
 that owns no queue — takes `pushShared` instead, which is why those sites need no repair on the local route and
-why no thread other than a worker's own step writes that worker's queue. Two deliveries are the owner-route
+why no thread other than a worker's own step writes that worker's queue. Three deliveries are the owner-route
 exceptions to that second half, each stated with its operation: a `Channel` waiter registered by a runtime step
-wakes on its recorded owner's foreign-safe lane route, and `Pinned.awaitShared` hands its continuation to the
-connection owner's pinned lane. A resume whose source records no owner takes `pushShared`, which remains the
-global route for every such delivery.
+wakes on its recorded owner's foreign-safe lane route; `Pinned.awaitShared` hands its continuation to the
+connection owner's pinned lane; and a `Pinned.sleep` timer fire is delivered on that owner's lane too: the fire
+runs on whichever thread drives the clock's timer rather than on the owner's carrier, so a winning settlement
+goes through the foreign-safe pinned push — which sets that worker's readiness bit and, with a carrier parked,
+broadcasts — and the fire then ends every carrier loop's native park (`Io.wakeCarrierLoops`) so a carrier
+waiting in its loop's poll re-checks the lane. A resume whose source records no owner takes `pushShared`, which
+remains the global route for every such delivery.
 
 Three obligations, each traceable to an axiom, and each re-discharged over this shape:
 
@@ -214,10 +218,11 @@ derive one from a worker index.
 Each operation that *delivers* a waiter takes the route it delivers on — `Async.push`, read in the step that
 makes the call — and each registration carries the context of the computation that registers. That is the rule
 in two halves: a step's own re-enqueue takes the route of the worker firing it (§3), and every resume that is
-not a step's own takes the shared route. That rule has two recorded-owner exceptions, each stated with its
-operation: a `Channel` waiter registered by a runtime step is woken on its recorded owner's foreign-safe lane,
-and `Pinned.awaitShared` delivers its continuation on the connection owner's pinned lane; neither narrows
-`pushShared` for a resume that records no owner. `Join.onReady`'s "already resolved" case still runs the continuation
+not a step's own takes the shared route. That rule has three recorded-owner exceptions, each stated with its
+operation: a `Channel` waiter registered by a runtime step is woken on its recorded owner's foreign-safe lane;
+`Pinned.awaitShared` delivers its continuation on the connection owner's pinned lane; and a winning
+`Pinned.sleep` timer fire is delivered on that lane as well, followed by the carrier-loop wake §3 describes;
+none of them narrows `pushShared` for a resume that records no owner. `Join.onReady`'s "already resolved" case still runs the continuation
 inline, under its own context, because that is the same worker's step.
 
 with instances so that generic code works over either implementation:
@@ -228,17 +233,22 @@ instance : MonadAwait Task Async
 ```
 
 **Cancellation is part of the layer.** A handle carries a token, and cancelling it sets that token and claims
-settlement first-wins. The winning claim runs the pre-settlement withdrawal phase and the counted cleanup batch:
-each finalizer registered on the handle starts exactly once as cleanup work on the owner route recorded for it,
-under a fresh cleanup token. No later body step runs — the gate is `Item.fire`, enforced where a step is run
-rather than polled by the computation, because a leaf cannot be cancelled (the runtime runs a `bindTask`-created
-task even when its last reference is dropped) and a computation that never checks must stop anyway — but cleanup
-is not a body step and the cancelled body's token does not skip it. The handle's awaiter observes the typed
-cancellation exactly once, after every counted cleanup slot is accounted and the terminal publication's
-settlement observers have run; the cell is settled by that publication's one first-wins write. A completion that
-wins first keeps its value; a later cancellation opens no batch and replaces nothing. A cleanup failure is
-published on the separate `Task.awaitCleanup`/`PinnedTask.awaitCleanup` channel and never replaces the
-cancellation error. Registration entries carry the token of the computation that left them, so a
+settlement first-wins. The winning claim runs the pre-settlement withdrawal phase and the counted cleanup batch.
+`Pinned.finally` finalizers start exactly once on their recorded owner route under a fresh cleanup token. The
+public `Async.finally (body : Async α) (fin : Async Unit) : Async α` registers against the current task's
+cancellation in its first step, before `body` begins; a cancellation before that step is outside its guarantee.
+On ordinary completion it awaits `fin` before returning the body value. Cleanup uses the captured shared route
+and may run off the registering carrier. No later body step runs — the gate is `Item.fire`, enforced where a step
+is run rather than polled by the computation, because a leaf cannot be cancelled (the runtime runs a
+`bindTask`-created task even when its last reference is dropped) and a computation that never checks must stop
+anyway — but cleanup is not a body step and the cancelled body's token does not skip it. The handle's awaiter
+observes the typed cancellation exactly once, after every counted cleanup slot is accounted and the terminal
+publication's settlement observers have run; the cell is settled by that publication's one first-wins write. A
+completion that wins first keeps its value; a later cancellation opens no batch and replaces nothing. A cleanup
+failure is published on the separate `Task.awaitCleanup`/`PinnedTask.awaitCleanup` channel and never replaces
+the cancellation error. Resumed failures from `Async.finally` are reported for normal `Task.Async.await` and
+sync-channel wakes that preserve the cleanup token; a finalizer that resumes through `Task.awaitCleanup` and then
+throws is outside that guarantee. Registration entries carry the token of the computation that left them, so a
 cancellation retires its own work's entries rather than only stopping new steps from being scheduled.
 
 **A cancellation does not reach a child.** Each spawned computation has its own token, and an item a child schedules
@@ -319,6 +329,18 @@ notifies — Tokio's `wake()` → `inject.push` + `unpark` (`scheduler/current_t
 Its current `Std.Async`-leaf user is the throwaway `runtimeSleep` diagnostic
 (`lake exe controls --runtime-sleep`, in `LeanIn/Test/Control.lean`), not a public scenario; the scenario
 controls reach the bridge only to await the stock promises and tasks that stage their own work.
+
+**Compiled machines also have a runtime-neutral `Std.Async` backend.** `LeanIn.Async.MachineEntry` and
+`LeanIn.Async.Machine.awaitOp` use `Op.Interface`, `Completion` and `Awaitable` without LeanIn runtime types.
+`LeanIn.Async.StdAsync` defines the `Std.Async` `Ops` interface and `drive`; its
+`Awaitable Unit (Std.Async.Async α) (Except IO.Error α)` instance delivers the error-or-value result to the
+machine continuation. A downstream consumer can import only `LeanIn.Async.StdAsync` to name `MachineEntry`
+and `drive`; this driver path imports no `LeanIn.Runtime`, `LeanIn.Task` or scheduler. The existing
+`LeanIn.Async` declaration/compiler module retains its LeanIn runtime imports, and `LeanIn.Async.awaitOp`
+remains the `Task.Async` adapter — this adds a driver for the neutral representation, not a compiler split.
+STD1 drives one generated `async def` through `Machine.awaitOp` and `Op.read` with this backend. *The public
+path is implemented in `LeanIn/Async/Machine.lean` and `LeanIn/Async/StdAsync.lean`, and exercised by
+`tests/std-async-contract.md`.*
 
 **Blocking work gets off the carrier through a pool.** `Runtime.spawnBlocking (p : BlockingPool) (hooks : Hooks) (act : IO α) : Task.Async α`
 submits `act` to a `BlockingPool` — a bounded set of worker threads off the executor's queue, with its own
@@ -402,30 +424,46 @@ holding it. `drain` awaits rather than cancels: cancelling what outlives a deadl
 whoever holds the clock. *This is D16's design, and it is built: `LeanIn/Task/Registry.lean`, its `joinAll`/`drain`
 `drain` in `Net.lean`'s serving loops, and SC15 drives it at the public executable.*
 
-**A handle is a narrowed capability, and the narrowing is the design.** `Runtime.handle (e : Sched.Executor α cap) : Handle α cap`
-holds the executor and exposes exactly three operations: `Handle.spawn (h) (prio) (a) : IO (Task.Task α)`,
-which builds the child's item — `Join.new`, `Cancel.new`, `Task.Item.stamp` — and routes it through
-`Executor.spawnBase` (`.high`) or `Executor.submitBase` (`.normal`), the two placements D17 already fixed;
-`Handle.stop (h) : IO Unit`, which is `Executor.stop`; and `Handle.metrics (h) : IO Metrics`. The executor is
-a **private field with a private constructor**, so this is the type's surface rather than a convention: from
-outside the module a caller can neither project the executor out of a `Handle`, build one, nor pattern-match
-one apart, and so cannot reach a carrier-side operation through it. What it **withholds** is the point:
-`Executor.work`, `Executor.park`, `Executor.tryTake`, `Executor.snapshot` and
-every `Hooks` operation are carrier-side and are not reachable from a `Handle`, so a thread that is not a
-carrier can originate work and ask the runtime to stop without being handed the whole executor. The claim
-that makes its use off-carrier sound is `Handle.CriticalSections`: every shared cell those operations reach
-is read and written inside that cell's own lock — the executor's `state`, its `cv` only inside a `state`
-section, `Cancel`'s counter, `Join`'s own lock, and the counters — so their critical sections are
-serializable against a carrier's and the executor's `State.Aligned`/`Scheduler.Live` invariants survive a
-foreign-thread spawn. `Executor.submitBase`'s `cv.notifyOne` is issued inside the same `state` critical
-section that records the work, which is the same lock the parking predicate is re-checked under, so a spawn
-from a parked-against thread cannot be lost (P6 for this producer). This is an argument, not a theorem — it
-needs the serializability lemma [`primitive-theory.md`](primitive-theory.md) §4 states as unproved — and it
-is **not** a `Send` marker: it fixes one object by audit and checks nothing a caller shares with a thread.
-The audit's one finding is a real defect: `Cancel.new`'s id allocator read and wrote an `IO.Ref` under no
-lock, and a handle's spawn allocates a token off the carrier, so the allocator now does its read-modify-write
-in one `Std.Mutex` critical section — a correction of D8's rule, not a new primitive. *This is D18's design,
-and it is built: `LeanIn/Runtime/Basic.lean`, and SC17-O1 drives it at the public executable.*
+**A handle is the off-carrier entry point, and its executor is not sealed.** `Runtime.handle (e : Sched.Executor α cap) : Handle α cap`
+builds a handle and gives a thread that is not a carrier the runtime helpers it is meant to use:
+`Handle.spawn (h) (prio) (a) : IO (Task.Task α)`, which builds the child's item — `Join.new`, `Cancel.new`,
+`Task.Item.ofIndexed` over the fired action — and puts it on the shared list through `Runtime.sharedPush`: its
+inner `Executor.pushInject` → `pushInjectRaw` → `pushItems` appends to the shared list and notifies one parked
+carrier inside the shared cell's own section, and the route then ends the I/O loop's park (`npUvWheelWake`) and
+every carrier loop's poll (`Io.wakeCarrierLoops`); whichever carrier fires it supplies the routes, and `prio` is
+**ignored** on this route — the body binds it and never reads it, so a handle's spawn is placed like any other
+shared push; `Handle.submit (h : Handle Task.Item cap) (stop : Task.Task Unit)
+(a : Task.EAsync IO.Error α) : IO (Except IO.Error α)`, which routes a result-bearing computation the same
+way and blocks the calling thread until the child cell settles; `Handle.stop (h) : IO Unit`, which is
+`Executor.stop`; `Handle.metrics (h) : IO Metrics`; and
+`Handle.workerCount (h) : Nat`. That list is the intended surface, not a type-enforced capability boundary:
+`e` is a **public field**, the structure command generates a public `casesOn`, and `Runtime.handle` is a
+public constructor route, so a caller can project the executor out and call any executor operation through it.
+The private constructor withholds only an anonymous `⟨e⟩` outside the module. The off-carrier soundness
+argument is therefore scoped to the audited helpers: every shared cell they reach is read and written inside
+that cell's own lock — the executor's `state`, its `cv` only inside a `state` section, `Cancel`'s counter,
+`Join`'s own lock, and the counters — so their critical sections are serializable against a carrier's and
+the executor's `State.Aligned`/`Scheduler.Live` invariants survive a foreign-thread spawn.
+`Executor.pushItems`' `cv.notifyOne` is issued inside the shared cell's own section that appends the work,
+which is the same lock the parking predicate is re-checked under, so a spawn from a parked-against thread
+cannot be lost (P6 for this producer); the shared route's `npUvWheelWake` and `Io.wakeCarrierLoops` then end
+the native-loop park the notification does not reach, so the item is not left behind a parked driver or carrier
+loop. This is an argument, not a theorem — it needs the
+serializability lemma [`primitive-theory.md`](primitive-theory.md) §4 states as unproved — and it says nothing
+about executor operations a caller reaches directly through the public field. It is **not** a `Send` marker: it
+fixes one object by audit and checks nothing a caller shares with a thread. The audit's one finding is a real
+defect: `Cancel.new`'s id allocator read and wrote an `IO.Ref` under no lock, and a handle's spawn allocates a
+token off the carrier, so the allocator now does its read-modify-write in one `Std.Mutex` critical section — a
+correction of D8's rule, not a new primitive.
+
+`submit` takes one `Task.Task Unit` per submission as its stop input. The caller settles that task through the
+task protocol — `Task.Task.cancel stop (Runtime.sharedPush h.e) ()`, or `Runtime.cancel` where the runtime's
+cancellation phase belongs; a bare `Task.Cancel.set` only marks the token and wakes nothing. The call returns
+only after the child cell actually settles, even when the cancellation call returns or throws before it: a clean
+call reports the settled value, and a throwing call reports that failure after settlement in place of the value.
+A cancellation protocol that never reaches terminal settlement leaves `submit` waiting. *This is D18's design,
+and it is built: `LeanIn/Runtime/Basic.lean`; SC17-O1 drives the handle at the public executable, and OS1 drives
+`submit`.*
 
 **The counters are the composition's own held and parked numbers, so a counter cannot disagree with the model.**
 `Metrics` is `ready : Nat`, `parked : Nat` and `carriers : Option (List CarrierCounters)`, where
@@ -467,21 +505,57 @@ executable.*
 
 **The fresh-loop route is explicit, and plain `run` keeps the listener-bound driver.** `Runtime.runFresh
 (e : Executor cap) (a : Task.Async α) : IO α` names `run`'s fresh branch explicitly: a listener bound on the
-default context can stay there while the program runs on a loop this call creates and releases. The supported
-route is **one standalone caller on the calling thread, with no other active carrier that could take the
-program's root**; a started carrier taking that root is unsupported, and on that shape the entry carries no
-ownership guarantee, including for a loop the calling thread already had. With a listener pre-bound, the
-listener's own loop is neither taken over nor driven by the entry, and the program has no listener unless it
-binds one on this loop itself. The observable this route pins for the client is the **post-return send
-refusal**: a `Tcp.Client` connected inside the program records the loop the call created, and that client's next
-send after the entry returns is refused. That refusal is the promise — not an unconditional calling-thread loop,
-and not loop identity read from the connections separate exchanges used. Plain `Runtime.run` keeps the
-listener-bound selection: with a listener bound it drives the default context (`blockOnIo`), the server path
-unchanged, and a client created inside such a run is reused across later calls; with no listener bound `run`
-takes the fresh route itself. A program that serves a listener bound before it belongs on `run`; one that needs
-its own loop while a listener stays on the default context names `runFresh`. Overlapping entries on one executor
-are not a supported shape for this route. *It is built in `LeanIn/Runtime/Basic.lean`, and RF1 drives both
-routes through the public API from a compiled caller.*
+default context can stay there while the program runs on the loop this call creates and releases. The supported
+caller-owned shape reserves worker `0` to the calling thread: `runFresh` fires the root directly on that thread,
+and the caller drains its own lane. Live carriers may start on worker `1` or above, but a carrier must not consume
+worker `0`'s lane. A `Tcp.Client` created in the caller-rooted step, and that stored client's
+completion/submission chain, remain bound to this caller loop; client-completion delivery wakes worker `0`'s
+lane. With a listener pre-bound, its loop is neither taken over nor driven by the entry, and the program has no
+listener unless it binds one on this loop itself.
+
+The pinned public observables are the root TID, two correlated exchanges on that same client while a worker-`1`
+carrier is live, and a post-return send refusal while the carrier remains active. A client created later by a
+continuation that resumes on a carrier binds to that continuation's current loop. This route promises neither
+continuation OS-thread placement nor that every client is caller-bound; its caller-loop guarantee is for the
+caller-rooted client and its stored chain. It does not promise the peer connection survives the call.
+
+Plain `Runtime.run` keeps the listener-bound selection: with a listener bound it drives the default context
+(`blockOnIo`), the server path is unchanged, and a client created inside such a run is reused across later calls;
+with no listener bound `run` takes the fresh route itself. A program that serves a listener bound before it
+belongs on `run`; one that needs its own loop while a listener stays on the default context names `runFresh`.
+Overlapping entries on one executor are not a supported shape for this route. *It is built in
+`LeanIn/Runtime/Basic.lean`, and RF1 plus RFC1 drive the two routes through the public API from compiled callers.*
+
+**The caller-owned serve route serves one listener on a loop the caller already owns.** `Runtime.serveShared
+(lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks) (addr : Std.Net.SocketAddress) (count? : Option Nat)
+(announce : Std.Net.SocketAddress → ListenerRoute → IO Unit) (body : Conn → Shared (Except IO.Error Unit)) :
+IO (Except IO.Error Unit)` binds `addr` on the carrier loop `lp` the caller created and registered through
+`Runtime.withCarrierLoop`, announces the bound address and its route, and accepts on that loop while
+`Runtime.runOn lp e` drives the calling thread. The loop's lifetime, its registration and its driver are the
+caller's: the route creates, registers, stops and frees no loop and starts no carrier, so the loop outlives the
+call and an operation the caller issues after it returns still submits on a live loop. A call from a thread that
+owns no carrier loop is refused rather than bound on the default context. Each admitted body is the shared
+effect, spawned on the shared inject, and a handler's `IO` — an `sc-http-lean` pool client included — enters
+through the existing `monadLift` pattern and `Runtime.runOn lp e` against the same loop: a
+`TransportLeanin.Pool` constructed with this same `lp` and `e` composes with the route, on the supported shape of
+one standalone caller on the calling thread with no other active carrier that could take the shared work, so the
+bodies resume through the thread inside `runOn` and the route promises no thread affinity beyond that shape.
+
+`count? = some n` admits up to `n` connections and stops once it has admitted `n` or a failure stopped
+accepting; `count? = none` keeps accepting until a handler failure or an accept failure stops it. Both forms
+drain every admitted body and select the first failure in this order: a refused accept stop, then the first
+handler or accept failure, then a drained body's own error. That selection is the returned inner `Except`;
+startup — the bind, the address and route queries, and `announce` — and any failure after the bind, an exception
+`runOn`'s driver throws included, are outer `IO` errors the call raises instead of returning.
+
+The serving program attempts the listener's close once, after the drain, and a close failure never replaces a
+serving failure the call already observed: with both, the serving failure is the error and the close failure is
+appended as context, while with no serving failure the close failure is the inner result. A post-bind startup or
+driver failure rolls the bound listener back instead: the call attempts that same single close — in the serving
+program or in the rollback, at most once either way — and drives the caller's loop twice so the queued close work
+is applied, then raises the original exception unchanged or, when the rollback itself fails, an exception
+carrying the original failure first and the cleanup failure after it. *It is built in `LeanIn/Runtime/Net.lean`,
+and CL1 drives the composition and the startup-failure boundary through the public API from a compiled caller.*
 
 ______________________________________________________________________
 
@@ -513,13 +587,13 @@ Each of these is a decision, not an oversight:
 - **`Send`/`Sync`, narrowed to what the marker enforces.** There is no `Send`/`Sync` in Lean, so the
   boundary is a marker, and its enforcement splits in two. **Compiler-enforced**: `Task.Sendable`'s
   constructor is private to `LeanIn.Task`, so only this library mints one; the library's own marker-requiring
-  routes take one (`Executor.pushInject`/`spawnLocal`/`submitLocal`); and the capability boundary is narrowed
-  the way `Handle` is — `Sched.Executor`'s constructor and fields are private, verified cross-module by
-  `LeanIn/Test/ExecutorNarrowing.lean`. **Audit-enforced, and stated rather than implied**: the raw
-  transactions (`pushInjectRaw`/`submitLocalRaw`/`spawnLocalRaw`) are public, because `Sendable` sits above
-  `Sched.Executor` in the import DAG (`Executor` ← `Task.Basic` ← `Task.Send`) and no module the executor can
-  see can both mint a `Sendable` and consume it; "the runtime never calls a raw push" is therefore a fact about
-  this library's call sites, not a compiler one. What the
+  routes take one (`Executor.pushInject`/`spawnLocal`/`submitLocal`); and `Sched.Executor`'s constructor and
+  fields are private, verified cross-module by `LeanIn/Test/ExecutorNarrowing.lean` — a narrowing of the
+  executor itself, which the `Handle` of §4 does not extend because its `e` is public. **Audit-enforced, and
+  stated rather than implied**: the raw transactions (`pushInjectRaw`/`submitLocalRaw`/`spawnLocalRaw`) are
+  public, because `Sendable` sits above `Sched.Executor` in the import DAG (`Executor` ← `Task.Basic` ←
+  `Task.Send`) and no module the executor can see can both mint a `Sendable` and consume it; "the runtime never
+  calls a raw push" is therefore a fact about this library's call sites, not a compiler one. What the
   mechanism **cannot** reach, and what the interface therefore states as a **convention** rather than a
   promise, is a caller's captured environment: a private constructor narrows a *type*, and a closure's
   environment is not a type this library names. `Runtime.spawn`'s docstring states the obligation (share

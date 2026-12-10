@@ -7,6 +7,15 @@ This extends [`PLAN.md`](PLAN.md) rather than replacing it: **W4 is its M4** (th
 its M5** (multi-carrier and stealing). Everything else is new, and the milestone numbering here is deliberately
 separate so the two can be read side by side.
 
+**Update (0.11.0).** The HTTP surface this workplan built — W9's driver `LeanIn/Runtime/Http.lean`, the
+`LeanIn/Http/` modules it became, the `SC19`/`SC20` scenarios and the `bench/threeway.sh` arms — was removed
+with LeanIn's HTTP layer, so W9 is closed by that removal rather than by a further milestone. The text below
+is the record of what was built and measured; the scheduler, executor, service, transport and evidence items
+it also names are current, and the scenarios they cite (`SC1`–`SC18`, `SC21`–`SC27`, `SC14`, `SC7`) still run.
+`SC19` and `SC20` do not: the deadline clauses they carried are now `tests/timeout-cancel-contract.sh TC1` and
+`SC24`, so a current-tense reference to them further down is to a removed scenario just as much as W9's
+commands are to removed programs.
+
 Every deliverable states the artefact and the evidence that it is met. The evidence idiom is the repository's
 own: a **scenario** at an external boundary with its controls, a **proof** against the model, or a
 **measurement** from `--runtime-bench`, `--runtime-tail`, `--runtime-shared`, **measurement** from `--runtime-bench`, `--runtime-tail`, `--runtime-shared`, `--runtime-ops`, `--spike`,
@@ -546,11 +555,14 @@ a registered signal, observed to stop accepting and then drain; and a timeout te
 from the harness clock, with the control that the same test at a shorter deadline trips.
 
 **Met, and what its record reads.** All three deliverables are in. `LeanIn/Runtime/Basic.lean` has the
-`Handle` — `spawn` (routed through `Executor.spawnBase`/`submitBase` by `Priority`), `stop` and `metrics` — and
-`Metrics`/`CarrierCounters`, with `ready`/`parked` read through `Executor.observe`; `LeanIn/Runtime/Clock.lean`
-has `Clock`, `Clock.live` (production's exact composition), `HarnessClock` and the harness-driven entry
-`runVirtual`; `Time.lean`'s `sleep`/`withTimeout` take a clock; `Leaf.lean` has `awaitSignal`; and
-`Task/Basic.lean`'s `Cancel.new` allocates its id under a `Std.Mutex`. The scenario is SC17, green on every run —
+`Handle` — `spawn` (onto the shared list through `Runtime.sharedPush`: `Executor.pushInject` → `pushItems`
+appends and notifies one parked carrier, then `npUvWheelWake` and `Io.wakeCarrierLoops` end the loop park;
+`Priority` is ignored on this route), `submit` (the same route, then a wait on the child cell's settlement),
+`stop`, `metrics` and `workerCount` — and `Metrics`/`CarrierCounters`, with `ready`/`parked` read through
+`Executor.observe`; `LeanIn/Runtime/Clock.lean` has `Clock`, `Clock.live` (production's exact composition),
+`HarnessClock` and the harness-driven entry `runVirtual`; `Time.lean`'s `sleep`/`withTimeout` take a clock;
+`Leaf.lean` has `awaitSignal`; and `Task/Basic.lean`'s `Cancel.new` allocates its id under a `Std.Mutex`.
+The scenario is SC17, green on every run —
 `nix develop -c bash tests/executor-contract.sh SC17`, which backgrounds `lake exe controls --runtime-handle --ready-file PATH`, sends `SIGTERM` to the pid it publishes, and asserts three clauses. One invocation's records
 read `handle|spawnTid=…|ranTid=…|carrierTid=…|readyBefore=0|parkedBefore=1|readyAfter=0|parkedAfter=0` with
 `ranTid = carrierTid ≠ spawnTid` (the work a non-carrier thread spawned ran on the carrier, with the carrier
@@ -648,6 +660,11 @@ release is the same question. It gates nothing on the critical path, which is wh
 than at the end.
 
 ### W9 — The HTTP surface
+
+**Update (0.11.0): removed.** This item's landed artefacts — `LeanIn/Runtime/Http.lean`, its successor
+`LeanIn/Http/`, the `SC19`/`SC20` scenarios and the `bench/threeway.sh` measurements — went with the HTTP
+layer. What follows is the record of the deliverable and its milestones; nothing in it is a current LeanIn
+surface, and the command names it prints do not run from this tree.
 
 **Deliverable.** The protocol **reused, the driver ours**. `Std.Http.Protocol.H1`'s `Machine` is pure —
 `feed`, `step`, `send`, `pullBody` — with `Data/*` for the typed messages and `Config` for the limits and

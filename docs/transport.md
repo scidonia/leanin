@@ -1,49 +1,19 @@
-# Transport semantics: trust, cancellation, close
+# Transport semantics: cancellation and close
 
-This page states what LeanIn's transport layer — the TCP client and the verified TLS stream — provides to a
-consumer that composes the `nats://` and `tls://` NATS carriers from it. The NATS client's `ws://` and `wss://`
-carriers still need a WebSocket layer, but that layer is not part of LeanIn; it lives in `sc-http-lean`. The page
-covers trust, the cancelable read, close, and the entry point of each carrier, then the non-goals and the limits
-of the evidence. The workplan and its decisions are in
+This page states what LeanIn's transport layer — the TCP client and the owner-pinned client — provides to a
+consumer that composes the `nats://` NATS carrier from it. TLS and certificate policy belong to downstream
+protocol packages: LeanIn provides no TLS stream, TLS client, or `tls://` carrier, and this page describes no
+LeanIn TLS route. The NATS client's `ws://` and `wss://` carriers still need a WebSocket layer, but that layer is
+not part of LeanIn; it lives in `sc-http-lean`. The page covers the cancelable read, close, and the entry point of
+each carrier, then the non-goals and the limits of the evidence. The workplan and its decisions are in
 [`docs/nats-transport-plan.md`](nats-transport-plan.md); the consumer-side requirements are in
 [`docs/nats-client-transport-requirements.md`](nats-client-transport-requirements.md).
 
-The evidence is manual, loopback-only, and public-boundary: the fixtures drive public executables
-(`tcpClient`, `tcpClaim`, `tlsClient`, `controls`) and local Python peers, and assert on
-their stdout, exit status, and the fixture's record of what crossed the socket. None of it reaches a non-loopback
-address, and none of it proves OpenSSL or libuv internals; the pinned `sc-tls-lean` session is trusted native
-code.
-
-## Trust
-
-**The contracted anchors.** The shared `sc-tls-lean` session's loader accepts the caller's PEM file
-(`Tls.Config.caFile`), `SSL_CERT_FILE`, and `SSL_CERT_DIR`, together with the TLS 1.2 minimum. A generated CA
-verifies a connection through `caFile` (S1, S2's control, S3's control), through `SSL_CERT_FILE` (S11), and
-through a rehashed `SSL_CERT_DIR` (S12); a peer that offers only TLS 1.1 is refused while a TLS 1.2 control
-succeeds (S10). The loader also loads OpenSSL's default verify paths, with the two environment variables acting
-as OpenSSL's overrides and `caFile` added to the same store; the comparison between the variable-named anchors and
-the ambient store is what S11's and S12's refusal controls observe. The loader's fallback when the default paths
-cannot be loaded — a readable `caFile` as sole anchor, and failure without one — is the implementation's branch,
-and no scenario stages that failure; the scenarios establish `caFile` as an anchor (S1–S3).
-
-**Verification has no off switch.** `Tls.Config` carries only `caFile`; there is no flag, environment variable,
-or config field that disables verification. An untrusted chain is a typed `Tls.Error.connect` naming the chain
-failure and no application byte is written (S2), and a trusted chain that does not name the requested identity is
-a typed name refusal (S3). A stalled handshake is a
-typed `Tls.Error.timeout` inside its bound (S4), and the TLS 1.1 refusal is a typed `connect` naming the protocol
-alert (S10).
-
-**The identity is the caller's.** `Tls.start tcp host config` verifies `host`: an IP literal is matched as an
-address, and a host name is matched as a host name and also sent as SNI. The fixture records an empty SNI for the
-literal `127.0.0.1` and `localhost` for the name, on two connections whose bytes both cross (S1); naming
-`127.0.0.2` against the same certificate is an IP-address mismatch (S3).
-
-**What is not contracted.** The compiled default store — the OpenSSL build's `OPENSSLDIR` file and directory,
-`$OPENSSLDIR/cert.pem` and `$OPENSSLDIR/certs` — is implemented by the same loader but is explicitly
-**uncontracted**: exercising it needs a certificate installed in the host's store, which no offline fixture can
-stage reproducibly, so no scenario claims coverage of it. The TLS scenarios anchor a generated CA through `caFile`, `SSL_CERT_FILE`, or `SSL_CERT_DIR`, and never rely
-on the compiled default store (S1–S12). The trusted-base split is the same as for TLS itself: the scenarios
-observe the stream's reported routing and outcomes, not OpenSSL's internal verification.
+The evidence is loopback-only and public-boundary: the fixtures drive public executables
+(`tcpClient`, `tcpClaim`, `controls`) and local Python peers, and assert on
+their stdout, exit status, and the fixture's record of what crossed the socket. The TCP and claim groups run
+manually from the dev shell; the standalone subset runs in CI through the runner's `STANDALONE` selector. None
+of it reaches a non-loopback address, and none of it proves libuv internals.
 
 ## Cancellation and the read shape
 
@@ -89,7 +59,7 @@ recvSized? : Option (Hooks → Clock → α → UInt64 →
 
 `none` is a carrier that cannot honor an explicit size; the capability is the caller's signal that a sized read
 is available. `LeanIn.Net.normalizeReadSize` maps zero and values above 65,536 to the native cap and keeps
-smaller values. TCP and TLS provide the capability: a returned chunk is bounded by the normalized size, and
+smaller values. TCP provides the capability: a returned chunk is bounded by the normalized size, and
 plaintext the caller did not receive stays buffered for the next read, including when a larger read was already
 completed. `controls --transport-read-size` seeds that case with an in-flight 65,536-byte read, stops the seed,
 then reads five bytes at size two as 2+2+1 exactly once; the zero and above-cap rounds return the same five bytes
@@ -101,11 +71,6 @@ carrier settles on cancellation remains prerequisite-blocked. This page does not
 callback, waits for a cancelled task to finish its carrier read, or a detached consuming read; `recv?`'s stop and
 deadline remain the supported cancellation path, and no model of the trace substitutes for source behavior.
 
-For TLS, the pump is that reader: it owns the socket read and publishes decrypted plaintext into one `ReadSlot`,
-so a caller's stop or deadline races only the slot's readiness wait. No scenario stops a live TLS read; the
-socket-level stop evidence is TC7, and the slot's own stop, deadline, and reader ownership are asserted directly
-in R2.
-
 ## Close
 
 **TCP.** `Tcp.close` is idempotent and bounded. Three closes started before any can finish share one attempt and
@@ -115,34 +80,17 @@ parked write both complete after the close, and the client waits for the shim's 
 failure, with a second close reporting the failure rather than success (TC8, `close-failure`). After the claim
 handoff, `close` remains available and idempotent while socket operations are refused (C1d, C1e).
 
-**TLS.** A clean end of stream exists only for the peer's `close_notify`: the clean-close fixture's second read is
-`none` and the fixture records `notify=sent` (S6), while a socket that stops without one reads as a typed
-`Net.Error.io` naming the truncated stream, and a further read repeats that error instead of parking (S5). The
-stream's `close` produces and sends the `close_notify` and then closes the TCP client; the scenarios observe the
-peer's `close_notify` as a clean end (S6), its absence as truncation (S5), and a repeated close's success
-(`close2=ok` in S1–S3 and S11–S12), while the client's own alert write has no scenario (see the alert-write
-limit). A concurrent pair of TLS closes has no independently staged scenario either; the join is the
-implementation's lock and recorded terminal state, not a fixture observation.
-
 **Channel and runtime.** Closing the closeable channel drains queued values before the next receive reports
 closed; parked senders are refused rather than stranded; a send after close enqueues nothing; and a second close
 leaves the channel closed rather than reopening it (R1). Closing the carrier retires a parked reader at its next
 publication, and a consumer's stop or deadline consumes nothing (R2). Outstanding accepted handlers and their
 publish attempts are counted and waited for, and a failing handler is still counted out (R3).
 
-**The alert-write bound is untested.** The TLS close's `close_notify` write is bounded at 1000 ms as a defensive
-teardown step. A roughly 30-byte record parks only when the socket's send buffer is full to within its size at the
-moment of the close, which a public caller cannot stage deterministically; the test that would exercise it is a
-controlled write injected at the stream's alert path, which needs an interface change and is deliberately absent.
-The accepted limit in [`tests/tls-client-contract.md`](../tests/tls-client-contract.md) stands: the close's
-quiescence path is what the scenarios can exercise, not the alert write.
-
 ## Carrier entry points
 
 | carrier | entry points | evidence |
 |---|---|---|
 | `nats://` | `Tcp.connect` (untyped `IO.Error` channel), or `Tcp.connectAddr`/`Tcp.connectHost` (typed), then `Tcp.transport` | TC1–TC8; C1a–C1e |
-| `tls://` | `Tcp.connectAddr`/`connectHost`, `Tls.readPreface` for the plaintext greeting, `Tls.start tcp host config`, `Tls.Stream.transport`, `Tls.close` | S1–S12; S7, S8; C1 |
 | owner-pinned client | `Tcp.PinnedClient.connect`, then `Tcp.PinnedClient.transport` | PC1–PC7 |
 
 **The owner-pinned client is additive.** `Tcp.PinnedClient.connect` takes the same `Std.Net.SocketAddress` as
@@ -178,20 +126,6 @@ their signatures and build `Clock.live hooks` themselves, and no `WithClock` pat
 [`tests/clock-seam-contract.md`](../tests/clock-seam-contract.md), run
 `nix develop -c bash tests/clock-seam-contract.sh CS1`).
 
-**Direct TLS.** NATS direct TLS is not TLS-first: the caller connects TCP, reads the plaintext `INFO` line with
-`Tls.readPreface`, and then calls `Tls.start` on the same client. The TLS-first convenience `connect host port
-config` from requirements §3.3 is not implemented. The `tls://` carrier connects TCP itself and calls
-`Tls.start` because the greeting precedes the handshake, so the TCP step is the caller's. Every TLS scenario
-connects with `Tcp.connect` before `Tls.start` (S1–S12). The preface bytes are compared byte-for-byte through
-hex, the upgrade establishes on the same socket, and the listener receives the `CONNECT` line only after the
-handshake (S7). A plaintext suffix after the greeting is refused before any TLS byte is produced (S9).
-`Tls.start` takes the client through `Tcp.claim`, which refuses an active read, an active write, or an earlier
-claim with `.busy` (C1a–C1c) before any TLS byte is written; the TLS scenarios start from an idle client
-(S1–S12). A failed establishment reports the typed refusal and closes the TCP
-client without leaving a session behind; the scenarios observe the refusal and the absence of application bytes
-(S2, S3), not the socket's teardown. One writer reaches the peer in order; a second concurrent `sendAll` is
-`.busy` (S8).
-
 ## Platform support
 
 **Windows is unavailable.** LeanIn's socket path is built and supported on Linux only for now. The flake
@@ -226,33 +160,37 @@ selector in the flake and no Windows fallback in the shim.
 
 Requirements §6 is unchanged, and none of these are acceptance criteria for LeanIn's carriers: Unix-domain
 sockets; MQTT, leafnode, gateways, or HTTP; reconnect, subscription replay, or connection pooling inside LeanIn;
-client certificates or mTLS; HTTP/2, HTTP/3, QUIC, proxies, or TLS termination; browser integration; and any
-change to existing LeanIn server/HTTP behavior or its proofs. The contracts stay within loopback TCP and TLS.
+HTTP/2, HTTP/3, QUIC, or proxies; browser integration; and any
+change to existing LeanIn serving behavior or its proofs. The contracts stay within loopback TCP.
 
 ## Evidence and limits
 
-The carrier contracts are manual and run on Linux loopback from the dev shell:
+The TCP and claim carrier contracts are manual and run on Linux loopback from the dev shell; the runnable
+standalone subset is CI-gated through the `STANDALONE` selector. The manual aggregate:
 
 ```sh
-nix develop -c lake build tcpClient tlsClient tcpClaim controls
+nix develop -c lake build tcpClient tcpClaim controls
 nix develop -c lake exe controls --transport-read-size
-nix develop -c bash tests/tls-client-contract.sh --read-size
 nix develop -c bash tests/transport-acceptance.sh
 ```
 
-`tests/transport-acceptance.sh` builds those executables, then runs the existing fixtures with every carrier
-scenario: TCP `TC1`–`TC8`, claim `C1a`–`C1e`, TLS `S1`–`S12`, and runtime `R1`–`R3`. It prints one line per group
-and distinguishes a setup error (exit 2) from a scenario's own failed assertion (exit 1); it stays manual because
-the fixtures bind loopback sockets and the TLS paths need the dev shell's `openssl` and `python3`. CI builds the
-socket executables but does not run these fixtures. `T7` lives in
+`tests/transport-acceptance.sh` with no argument builds those executables, then runs the existing fixtures with
+every manual carrier scenario: TCP `TC1`–`TC8`, claim `C1a`–`C1e`, and runtime `R1`–`R3`. It prints one line
+per group and distinguishes a setup error (exit 2) from a scenario's own failed assertion (exit 1). That
+no-argument aggregate stays manual because its TCP and claim groups are the socket-backed client fixtures
+`.github/workflows/ci.yml` keeps by hand. CI runs the `STANDALONE` selector instead,
+`nix develop -c bash tests/transport-acceptance.sh STANDALONE`, which drives the standalone runtime contracts
+enumerated in [`tests/transport-acceptance.md`](../tests/transport-acceptance.md) without the TCP and claim
+groups. The selector reports `PC1`, `RV1`–`RV6`, `PA1` and `PA10` as excluded instead of running them: `PC1`
+runs but fails its own `Then` under the owner-loop rule, the raw-VM callers use a carrier signature the merged
+runtime no longer accepts (issue #110), `PA1` targets an unavailable `Runtime.Scope.toImpl`, and `PA10`'s
+generated caller does not compile against the current API. `tests/transport-acceptance.md` records the
+mismatch for each. `T7` lives in
 [`tests/read-deadline-contract.md`](../tests/read-deadline-contract.md) and runs separately as
 `nix develop -c bash tests/read-deadline-contract.sh T7`; it drives the runtime's read registration under a
 scripted sweep rather than through a carrier.
 
 What the evidence does establish is the public executables' routing of identity, deadlines, cancellation, close,
-and peer bytes. What it does not establish: OpenSSL internals, libuv internals, or the kernel's socket buffers;
-behavior under a real network partition or an OS-level connect timeout; a live-clock race for the sweep order
-(T7 scripts the order instead); a concurrent pair of TLS closes; the TLS alert write; or the compiled default
-trust store. The trusted base and the uncontracted default store are recorded in
-[`tests/tls-client-contract.md`](../tests/tls-client-contract.md), and the corresponding limit is restated where
-the code lives (`LeanIn/Net/Tls.lean`).
+and peer bytes. What it does not establish: libuv internals, or the kernel's socket buffers;
+behavior under a real network partition or an OS-level connect timeout; or a live-clock race for the sweep order
+(T7 scripts the order instead).

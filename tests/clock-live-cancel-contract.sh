@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
 # Behaviour check for live-clock cancellation: a cancelled `Clock.live.sleep` retires its timer, so the first
-# public `HarnessClock` arm on the same `withCarrierLoop` loop succeeds.
+# public `HarnessClock` arm on the same `withCarrierLoop` loop succeeds; a value-winning `Runtime.withTimeout`
+# leaves its cancelled deadline inert rather than blocking the first public arm on the loop, while a genuinely
+# live deadline on a fresh loop still refuses one.
 #
 # The boundary is this invocation: it builds the library target, builds and links the standalone caller in
 # `tests/clock-live-cancel-contract.lean`, runs that caller, and asserts on the single record it printed. Nothing
@@ -146,6 +148,17 @@ cl1_ok() {
   [ "$result" = "ok" ]
 }
 
+# cl2_ok <record> — the CL2 observations as a detector, so its own controls reuse it rather than a lookalike:
+# the record is exactly the two fields, the arm after the computation-winning timeout returned, and the arm
+# while the fresh live deadline stayed active was refused.
+cl2_ok() {
+  local rec="$1" winner control
+  record_is "$rec" cancelledWinnerArm liveTimerControl || return 1
+  winner="$(field cancelledWinnerArm "$rec")" || return 1
+  control="$(field liveTimerControl "$rec")" || return 1
+  [ "$winner" = "ok" ] && [ "$control" = "refused" ]
+}
+
 # prepare_caller — build the target the caller runs against, then compile and link the caller itself. Every step
 # here is a setup failure: a caller that did not build produced no record to assert on.
 prepare_caller() {
@@ -175,9 +188,9 @@ check_cl1() {
   local -a records=()
 
   caller="$(prepare_caller)" || exit 2
-  out="$(bounded "$caller" 2>&1)"
+  out="$(bounded "$caller" CL1 2>&1)"
   status=$?
-  check_status CL1 "$status" "$caller"
+  check_status CL1 "$status" "$caller" CL1
 
   mapfile -t records < <(grep '^CL1|' <<<"$out" || true)
   [ "${#records[@]}" -eq 1 ] ||
@@ -233,10 +246,68 @@ check_cl1() {
     "$arm" "$start" "$finish" "$attempt" "$result"
 }
 
+# --- CL2 — a value-winning withTimeout retires its cancelled deadline —————————————————————————————————————————
+check_cl2() {
+  local out status line caller winner control
+  local near
+  local -a records=()
+
+  caller="$(prepare_caller)" || exit 2
+  out="$(bounded "$caller" CL2 2>&1)"
+  status=$?
+  check_status CL2 "$status" "$caller" CL2
+
+  mapfile -t records < <(grep '^CL2|' <<<"$out" || true)
+  [ "${#records[@]}" -eq 1 ] ||
+    setup_error "CL2: the record is missing or repeated" \
+      "expected exactly one CL2| record, saw ${#records[@]}" \
+      "output: $(printf '%s' "$out" | head -c 400)"
+  line="${records[0]#CL2|}"
+
+  record_is "$line" cancelledWinnerArm liveTimerControl ||
+    setup_error "CL2: the record is not the fixture's shape" \
+      "expected exactly cancelledWinnerArm/liveTimerControl with nonempty values: [$line]"
+
+  # The detector's own controls, from the record syntax and the expectation alone: a well-formed record it must
+  # accept, and near misses built from the same syntax with one field changed.
+  cl2_ok "cancelledWinnerArm=ok|liveTimerControl=refused" ||
+    setup_error "CL2: the detector rejected a well-formed record" \
+      "the detector's own control, not the CL2 Then"
+  for near in \
+    'cancelledWinnerArm=refused|liveTimerControl=refused' \
+    'cancelledWinnerArm=ok|liveTimerControl=ok' \
+    'cancelledWinnerArm=ok' \
+    'liveTimerControl=refused' \
+    'cancelledWinnerArm=ok|cancelledWinnerArm=ok|liveTimerControl=refused' \
+    'liveTimerControl=refused|cancelledWinnerArm=ok' \
+    'cancelledWinnerArm=|liveTimerControl=refused'; do
+    if cl2_ok "$near"; then
+      setup_error "CL2: the detector accepted a near miss" \
+        "record: [$near]" \
+        "the detector's own control, not the CL2 Then"
+    fi
+  done
+  printf 'CL2 control: rejected a refused arm after the computation-winning timeout, a live-timer control that did not refuse, a missing field, a repeated field, a reordered field and an empty result\n'
+
+  bound_field winner cancelledWinnerArm "$line" "CL2 Then"
+  bound_field control liveTimerControl "$line" "CL2 Then"
+
+  # The detector is the Then: the arm after the computation-winning `withTimeout` returned on that loop, and the
+  # arm while the fresh live deadline stayed active was refused.
+  cl2_ok "$line" ||
+    fail "CL2 Then: the first public HarnessClock arm after a value-winning Runtime.withTimeout did not succeed, or the live-deadline control did not refuse" \
+      "cancelledWinnerArm=$winner (expected ok: a cancelled deadline left by a computation-winning timeout must not keep the loop's time base occupied)" \
+      "liveTimerControl=$control (expected refused: a deadline whose fresh token is still unset is live, so installing a harness clock over it must be refused)"
+
+  printf 'CL2 ok: cancelledWinnerArm=%s liveTimerControl=%s — the harness arm returned on the loop a computation-winning timeout had left a cancelled deadline on, and was refused over a live one\n' \
+    "$winner" "$control"
+}
+
 case "${1:-}" in
 CL1) check_cl1 ;;
+CL2) check_cl2 ;;
 *)
-  printf 'usage: bash tests/clock-live-cancel-contract.sh CL1\n' >&2
+  printf 'usage: bash tests/clock-live-cancel-contract.sh CL1|CL2\n' >&2
   exit 2
   ;;
 esac

@@ -2,12 +2,10 @@ module
 
 public import Std
 public import Std.Async.TCP
-public import Std.Http
 public import LeanIn.Sched.Basic
 public import LeanIn.Sched.Executor
 public import LeanIn.Runtime.Basic
 public import LeanIn.Runtime.Multi
-public import LeanIn.Http.Server
 public import LeanIn.Runtime.Leaf
 public import LeanIn.Runtime.Net
 public import LeanIn.Runtime.Time
@@ -1045,131 +1043,135 @@ def runtimeNet : IO UInt32 := do
     IO.println s!"netctl|threadsOnTwo={(distinctOf [0, 1]).length}|threadsOnRepeat={(distinctOf [7, 7]).length}|perturbed={perturbed}"
     return 0
 
+/-- The route a listener bound with, as the group contract's own token. -/
+private def routeText : Runtime.ListenerRoute → String
+  | .exclusive => "exclusive"
+  | .reuseport => "reuseport"
+  | .handoff   => "handoff"
 
+/-- Run one `IO` action on a pinned connection's carrier and return its result. -/
+private def ownerIO (pc : Runtime.PinnedConn) (act : IO α) : Runtime.Pinned α := do
+  match ← Runtime.PinnedConn.awaitLeaf pc (fun resume => do
+      let r ←
+        try
+          let v ← act
+          pure (Except.ok v)
+        catch e => pure (Except.error e)
+      resume (match r with
+        | .ok v => .value v
+        | .error e => .error e)) with
+  | .value v => pure v
+  | .error e => throw e
+  | .abort e => throw e
 
-/-- **W9's evidence: one HTTP request over a real loopback socket, byte-exactly, on our carrier.**
+/-- The per-connection record: the payload the peer sent, the thread that ran the handler step, the shim's
+pump thread, and (on the group route) the loop that accepted the connection. -/
+private def rawConnectionRecord (payload : ByteArray) (perLoop : Bool)
+    (acceptedLoop? : Option Nat) : IO Unit := do
+  let tid ← (IO.getTID : IO UInt64)
+  let pump := (← Runtime.Io.pumpTid?).map toString |>.getD "none"
+  let loopField :=
+    if perLoop then
+      match acceptedLoop? with
+      | some id => s!" acceptedLoop={id}"
+      | none    => " acceptedLoop=none"
+    else ""
+  IO.println s!"  {escBytes payload} -> echo, on carrier {tid}, pump {pump}{loopField}"
 
-The listener is bound by this run (`Runtime.loopback 0`) and the connection is real; the client that sends the
-one request line is `Std.Async`'s TCP client, driven by `Async.block` on this thread — a client that is not ours
-is what makes the thread identities mean anything. The response bytes the client reads back are the observable,
-printed escaped so the field stays one token (`\`→`\\`, CR→`\r`, LF→`\n`).
+/-- Read a shared connection to end of stream, keeping every byte. -/
+private partial def readConnAll (hooks : Runtime.Hooks) (c : Runtime.Conn) (acc : ByteArray) :
+    LeanIn.Task.EAsync IO.Error ByteArray := do
+  match ← Runtime.Conn.recv c hooks with
+  | none    => return acc
+  | some bs => readConnAll hooks c (acc ++ bs)
 
-The per-connection half is `LeanIn.Http.Server.serveConn`, driven by `Runtime.serveNJoin` — the accept loop of ours —
-so the socket bytes are carried through the `LeanIn.Http.H1` machine and the handler is dispatched
-inline on the carrier the connection runs on. `Std.Http.Server`'s loop would have spawned it with `.asTask`
-(`Std/Http/Server/Connection.lean:319`), putting it back on the stock pool — the observation SC19's carrier
-clause reports.
+/-- Answer one shared connection with the bytes it sent, then close it. -/
+private def rawEchoConn (hooks : Runtime.Hooks) (perLoop : Bool)
+    (c : Runtime.Conn) : LeanIn.Task.EAsync IO.Error Unit := do
+  let payload ← readConnAll hooks c ByteArray.empty
+  monadLift (rawConnectionRecord payload perLoop none)
+  Runtime.Conn.send c hooks payload
+  Runtime.Conn.shutdown c hooks
 
-One record line, in the shape the scenario fixture reads, plus the tid detector's own control, because an
-absence detector that cannot report a difference proves nothing: it is shown counting two on a two-distinct
-sample and collapsing a repeat. `heldBefore` is the same `e.observe` reader as `inFlightAfter`, read while
-three items are deliberately queued and nothing is draining.
+/-- Read a pinned connection to end of stream, keeping every byte. -/
+private partial def readPinnedAll (pc : Runtime.PinnedConn) (acc : ByteArray) :
+    Runtime.Pinned ByteArray := do
+  match ← Runtime.PinnedConn.recv pc 65536 with
+  | none    => return acc
+  | some bs => readPinnedAll pc (acc ++ bs)
 
-Diagnostic: `lake exe controls --runtime-http`. -/
-def runtimeHttp : IO UInt32 := do
+/-- Answer one pinned connection with the bytes it sent. -/
+private def rawEchoPinned (perLoop : Bool) (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
+  let acceptedLoop? ← Runtime.PinnedConn.acceptedLoopId? pc
+  let payload ← readPinnedAll pc ByteArray.empty
+  ownerIO pc (rawConnectionRecord payload perLoop acceptedLoop?)
+  Runtime.PinnedConn.sendAll pc #[payload]
+
+/-- **The raw-TCP serving control for the carrier-loop contracts.** It binds one listener — or the explicit
+per-loop group when `LEANIN_PER_LOOP_LISTENERS` is set or `--per-loop-listeners` is given — serves the
+requested connection count, and answers each accepted connection with the bytes it read, closing on the
+peer's end of stream. Nothing protocol-shaped sits between the socket and the record: the record names the
+payload the peer sent, the thread that ran the handler step, the shim's pump thread, and, on the group
+route, the loop that accepted the connection.
+
+Selectors, after `--carrier-server`: the first argument is the port (`0` chooses one), then `workers=<n>`,
+`count=<n>`, `test-clock`, and `--per-loop-listeners[=handoff]`. `LEANIN_PER_LOOP_LISTENERS=handoff` forces
+the single-acceptor fallback; any other value selects the automatic reuseport-or-fallback route.
+`test-clock` selects printing the returned carrier-loop rows. Diagnostic:
+`lake exe controls --carrier-server 0 workers=2 count=64 test-clock`. -/
+def carrierServer (args : List String) : IO UInt32 := do
+  let port : UInt16 :=
+    match args with
+    | p :: _ => (p.toNat?.getD 8080).toUInt16
+    | [] => 8080
+  let workers :=
+    args.findSome? (fun a => (a.dropPrefix? "workers=").bind (fun n => n.toNat?)) |>.getD 1
+  let count? := args.findSome? (fun a => (a.dropPrefix? "count=").bind (fun n => n.toNat?))
+  let testClock := args.contains "test-clock"
+  let groupSelector := args.contains "--per-loop-listeners"
+  let envGate ← IO.getEnv "LEANIN_PER_LOOP_LISTENERS"
+  let forceHandoff := args.contains "--per-loop-listeners=handoff" || envGate == some "handoff"
+  let perLoop := groupSelector || forceHandoff || envGate.isSome
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 workers
   let hooks ← Runtime.Hooks.new
-  let l ← Runtime.Listener.bind (Runtime.loopback 0)
-  let keep ← IO.mkRef l
-  let addr ← Runtime.Listener.sockName l
-  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
-  let srvTids ← IO.mkRef ([] : List UInt64)
-  let methodRef ← IO.mkRef ""
-  let uriRef ← IO.mkRef ""
-  let statusRef ← IO.mkRef (0 : Nat)
-  let request : ByteArray := "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".toUTF8
-  let pinnedBody : ByteArray := "hello".toUTF8
-  -- The driver's own configuration: the protocol's limits, the clock the read deadline is read from, and the
-  -- deadline. The machine still sees `h1` alone, so no `Server` agent and no clock value can enter the encoder,
-  -- and the response the client reads is a function of the request and the pinned head alone.
-  let cfg : LeanIn.Http.Server.Config := { h1 := {}, clock := Runtime.Clock.live hooks }
-  let respHead : LeanIn.Http.H1.ResponseHead :=
-    { status := 200, reason := "OK", headers := #[("Content-Length", "5")] }
-  statusRef.set respHead.status
-  -- Our handler: it records the thread it ran on and answers with the pinned head and body. `serveConn` awaits
-  -- it inline, so the thread it reads is the carrier the connection runs on.
-  let handler : LeanIn.Http.Server.Handler := fun head _body => do
-    let tid ← monadLift (IO.getTID : IO UInt64)
-    monadLift (srvTids.modify (· ++ [tid]) : IO Unit)
-    monadLift (methodRef.set (toString head.method) : IO Unit)
-    monadLift (uriRef.set head.targetString : IO Unit)
-    return (respHead, pinnedBody)
-  -- the control: the pool holds work only until a carrier takes it, so the reader is shown a queue nothing is
-  -- draining. These three no-op items are taken first when the driver starts, and they change nothing else.
-  for _ in List.range 3 do e.submit (LeanIn.Task.Item.ofAction (pure ()))
-  let (heldBefore, _) ← e.observe
-  let serverProg : LeanIn.Task.EAsync IO.Error Unit := do
-    srvTids.modify (· ++ [← monadLift (IO.getTID : IO UInt64)])
-    Runtime.serveNJoin hooks l 1 (LeanIn.Http.Server.serveConn cfg · handler)
-  let server ← IO.asTask (Runtime.run e serverProg) _root_.Task.Priority.dedicated
-  let clientTid ← IO.getTID
-  let got ← Std.Async.Async.block do
-    let c ← Std.Async.TCP.Socket.Client.mk
-    c.connect addr
-    c.send request
-    let mut acc : ByteArray := ByteArray.empty
-    let mut more := true
-    while more do
-      match ← c.recv? 65536 with
-      | none => more := false
-      | some bs => acc := acc ++ bs
-    c.shutdown
-    return acc
-  let outcome ← IO.wait server
-  -- a use after the run, so the listener outlives every operation on it (the rule `--runtime-connect` found).
-  let _ ← Runtime.Listener.sockName (← keep.get)
-  let tids ← srvTids.get
-  let distinct := distinctOf tids
-  let (inFlightAfter, _) ← e.observe
-  let pendingAfter ← Runtime.pending hooks
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr route => do
+    IO.println s!"leanin server listening on {addr}"
+    if perLoop then
+      IO.println s!"perLoop|route={routeText route}"
+  let body : Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit := rawEchoConn hooks perLoop
+  let (carriers, outcome) ←
+    if perLoop then
+      Runtime.serveGroupCarriers e hooks workers (Runtime.loopback port) count? forceHandoff announce
+        (rawEchoPinned perLoop)
+    else
+      let prog : LeanIn.Task.EAsync IO.Error Unit := do
+        let l ← monadLift (Runtime.Listener.bind (Runtime.loopback port))
+        let addr ← monadLift (Runtime.Listener.sockName l)
+        monadLift (IO.println s!"leanin server listening on {addr}")
+        match count? with
+        | some n => Runtime.serveNJoinShared hooks e l n body
+        | none   => Runtime.serveForeverShared hooks e l body
+      Runtime.runCarriersWait e workers prog
+  if testClock then
+    let rows ← carriers.loopObservations
+    for row in rows do
+      let owner :=
+        match row.ownerTid with
+        | some tid => s!"some:{tid}"
+        | none     => "none"
+      IO.println s!"loopObservation|worker={row.workerIndex}|owner={owner}|handle={row.nativeHandle}|polls={row.pollCount}"
   match outcome with
-  | .error err => IO.println s!"http|failed={err}"; return 1
-  | .ok (.error err) => IO.println s!"http|failed={err}"; return 1
-  | .ok (.ok ()) =>
-    IO.println s!"http|method={← methodRef.get}|uri={← uriRef.get}|status={← statusRef.get}|got={escBytes got}|carrierThreads={distinct.length}|clientAmongServer={distinct.contains clientTid}|heldBefore={heldBefore}|inFlightAfter={inFlightAfter}|pendingHooks={pendingAfter}"
-    IO.println s!"httpctl|threadsOnTwo={(distinctOf [0, 1]).length}|threadsOnRepeat={(distinctOf [7, 7]).length}"
-    return 0
-
-/-- The bytes a fresh `H1.Machine .receiving` produces for `request` and this response head and body, driven in
-memory: the scenario's pinned literal comes from this same drive, and the mode reads the result's length so its
-client stops at the end of a response rather than at a close. Nothing here is retyped from the fixture. -/
-private def encodedResponse (request : ByteArray) (head : Std.Http.Response.Head) (body : ByteArray) :
-    ByteArray :=
-  Id.run do
-    let mut m : Std.Http.Protocol.H1.Machine .receiving := { config := {} }
-    m := m.feed request
-    let mut out : ByteArray := ByteArray.empty
-    let mut answered := false
-    for _ in List.range 8 do
-      if m.halted then break
-      let (m', step) := m.step
-      m := m'
-      out := out ++ step.output.data.foldl (fun a x => a ++ x) ByteArray.empty
-      if !answered && step.events.any (fun e => match e with
-          | .endHeaders _ => true
-          | _ => false) then
-        answered := true
-        m := m.send head |>.sendData #[Std.Http.Chunk.ofByteArray body] |>.userClosedBody
-    return out
-
-/-- The status code the client parsed out of the peer's first response line, or `0` when no status line arrived
-at all. The client reads the bytes that came back over the socket rather than the head the mode handed the
-handler, so `status` is the wire's own reading. -/
-private def parsedStatus (bytes : ByteArray) : Nat :=
-  let s := (String.fromUTF8? bytes).getD ""
-  let line := (s.splitOn "\r\n").head?.getD ""
-  match (line.splitOn " ").drop 1 |>.head? with
-  | some code => code.toNat?.getD 0
-  | none => 0
+  | .ok _ => return 0
+  | .error err =>
+    IO.println s!"the accept loop ended: {err}"
+    return 1
 
 /-- **Read a clause's client socket until `want` bytes have arrived, the peer closes, or the bound fires.**
 
-`want = some n` stops as soon as `n` bytes have accumulated, which is how clause one reads one response at a
-time; `want = none` reads to end of stream, which is what clauses two and three need. The second component says
-whether the bound fired. The bound is the invocation's own live-time bound — an invocation bound, never a
-relation: it exists so a clause whose peer never answers cannot hang, and what it produced is recorded so a
-bound-caused reading cannot pass as a peer-caused one. The same helper reads clause one's two responses and
-clause three's silence, so clause three's empty reading is an absence read by the path that reported two
-nonempty responses in the same run. -/
+`want = some n` stops as soon as `n` bytes have accumulated; `want = none` reads to end of stream. The second
+component says whether the bound fired. The bound is the invocation's own live-time bound — an invocation
+bound, never a relation: it exists so a clause whose peer never answers cannot hang, and what it produced is
+recorded so a bound-caused reading cannot pass as a peer-caused one. -/
 private def clientRead (c : Std.Async.TCP.Socket.Client) (want : Option Nat)
     (bound : Std.Time.Millisecond.Offset) : Std.Async.Async (ByteArray × Bool) := do
   let readLoop : Std.Async.Async (ByteArray × Bool) := do
@@ -1186,203 +1188,6 @@ private def clientRead (c : Std.Async.TCP.Socket.Client) (want : Option Nat)
     return (acc, false)
   Std.Async.Async.race readLoop (do Std.Async.sleep bound; return (ByteArray.empty, true))
 
-/-- **W9's second milestone: the driver as a service — keep-alive, an answered failure, and a bounded peer.**
-
-Three clauses, each with a listener bound by this invocation and a run of its own, in one invocation: one client
-socket carries two request/response exchanges; a handler that suspends and only then returns `error` — the
-raise arriving from a resumed continuation — puts a failure response on the wire; and a peer that never sends a
-byte ends the connection at the mode's stated instant, read from the harness
-clock. The client is deliberately `Std.Async`'s, driven by `Async.block` on this thread — a client that is not
-ours is what makes the thread identities mean anything — and the server side is `LeanIn.Http.Server.serveConn` under
-`Runtime.serveNJoin`, the accept loop of ours.
-
-Records: `ka|` (clause one), `fa|` (clause two), `idle|` (clause three), plus the tid detector's own control in
-`connctl|`. Each clause reports the bytes its client actually read, escaped so the field stays one token
-(`\`→`\\`, CR→`\r`, LF→`\n`), the thread the server-side work ran on, and the executor's holdings before and
-after — `heldBefore` being the same `e.observe` reader as `inFlightAfter`, read while three items are
-deliberately queued.
-
-The client's reads are bounded in **live time**. That bound applies only to `clientRead`, and it is never the
-relation a clause asserts: clause three asserts the harness clock's own stated instant (`stall`), which is why it
-alone records `bounded=`. When the bound fires, the client closes its write side — which is what ends the peer's
-read — and this mode then awaits the peer's own run directly with `IO.wait server3T`. A server task that does not
-return from that wait is classified by the outer 300 s executor-contract watchdog as a setup failure rather than
-as this clause's reading, so the clause reports the peer's behaviour rather than inventing one.
-
-The drive path is ours: `Runtime.serveNJoin` is the accept loop and `LeanIn.Http.Server.serveConn` the per-connection
-body, driving a `LeanIn.Http.H1` machine built from its `Limits` alone. The records the mode prints are the ones the frozen
-fixture reads, so a red here is about the connection's behaviour rather than about a missing binding.
-
-Diagnostic: `lake exe controls --runtime-http-service`. -/
-def runtimeHttpService : IO UInt32 := do
-  let request : ByteArray := "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toUTF8
-  let pinnedBody : ByteArray := "hello".toUTF8
-  let wireHead : Std.Http.Response.Head :=
-    { status := .ok, version := .v11,
-      headers := Std.Http.Headers.empty.insert Std.Http.Header.Name.contentLength
-        (Std.Http.Header.Value.ofString! "5") }
-  let respHead : LeanIn.Http.H1.ResponseHead :=
-    { status := 200, reason := "OK", headers := #[("Content-Length", "5")] }
-  let expected := encodedResponse request wireHead pinnedBody
-  let clientBound : Std.Time.Millisecond.Offset := 5000
-  let clientTid ← IO.getTID
-
-  -- ================= clause one: keep-alive — one connection, two exchanges =================
-  let kaStart ← IO.monoNanosNow
-  let hooks1 ← Runtime.Hooks.new
-  let l1 ← Runtime.Listener.bind (Runtime.loopback 0)
-  let keep1 ← IO.mkRef l1
-  let addr1 ← Runtime.Listener.sockName l1
-  let e1 ← Sched.Executor.new LeanIn.Task.Item 256 1
-  let srvTids1 ← IO.mkRef ([] : List UInt64)
-  let handled1 ← IO.mkRef (0 : Nat)
-  let handler1 : LeanIn.Http.Server.Handler := fun _ _body => do
-    let tid ← monadLift (IO.getTID : IO UInt64)
-    monadLift (srvTids1.modify (· ++ [tid]) : IO Unit)
-    monadLift (handled1.modify (· + 1) : IO Unit)
-    return (respHead, pinnedBody)
-  for _ in List.range 3 do e1.submit (LeanIn.Task.Item.ofAction (pure ()))
-  let (heldBefore1, _) ← e1.observe
-  let cfg1 : LeanIn.Http.Server.Config := { h1 := {}, clock := Runtime.Clock.live hooks1 }
-  let server1 : LeanIn.Task.EAsync IO.Error Unit := do
-    srvTids1.modify (· ++ [← monadLift (IO.getTID : IO UInt64)])
-    Runtime.serveNJoin hooks1 l1 1 (LeanIn.Http.Server.serveConn cfg1 · handler1)
-  let server1T ← IO.asTask (Runtime.run e1 server1) _root_.Task.Priority.dedicated
-  -- The client: two exchanges on one socket. The second send is guarded because a peer that has already closed
-  -- is an ordinary case for this clause, and what the clause records is the bytes, which the guard cannot change.
-  let kaClient ←
-    try
-      Except.ok <$> Std.Async.Async.block (do
-        let c ← Std.Async.TCP.Socket.Client.mk
-        c.connect addr1
-        c.send request
-        let (first, _) ← clientRead c (some expected.size) clientBound
-        let _ ← try c.send request catch _ => pure ()
-        let (second, _) ← clientRead c (some expected.size) clientBound
-        c.shutdown
-        return (first, second))
-    catch e => pure (Except.error e)
-  let (first, second) := match kaClient with
-    | .ok fs => fs
-    | .error _ => (ByteArray.empty, ByteArray.empty)
-  let kaOutcome ← IO.wait server1T
-  let _ ← Runtime.Listener.sockName (← keep1.get)
-  let kaUs := ((← IO.monoNanosNow) - kaStart) / 1000
-  let tids1 ← srvTids1.get
-  let distinct1 := distinctOf tids1
-  let (inFlightAfter1, _) ← e1.observe
-  let pendingAfter1 ← Runtime.pending hooks1
-  match kaOutcome with
-  | .error err => IO.println s!"ka|failed={err}"; return 1
-  | .ok (.error err) => IO.println s!"ka|failed={err}"; return 1
-  | .ok (.ok ()) =>
-    IO.println s!"ka|handled={← handled1.get}|first={escBytes first}|second={escBytes second}|carrierThreads={distinct1.length}|clientAmongServer={distinct1.contains clientTid}|heldBefore={heldBefore1}|inFlightAfter={inFlightAfter1}|pendingHooks={pendingAfter1}|runUs={kaUs}"
-
-  -- ================= clause two: a failing handler — the failure is answered on the wire =================
-  let faStart ← IO.monoNanosNow
-  let hooks2 ← Runtime.Hooks.new
-  let l2 ← Runtime.Listener.bind (Runtime.loopback 0)
-  let keep2 ← IO.mkRef l2
-  let addr2 ← Runtime.Listener.sockName l2
-  let e2 ← Sched.Executor.new LeanIn.Task.Item 256 1
-  let srvTids2 ← IO.mkRef ([] : List UInt64)
-  let cfg2 : LeanIn.Http.Server.Config := { h1 := {}, clock := Runtime.Clock.live hooks2 }
-  let handler2 : LeanIn.Http.Server.Handler := fun _ _body => do
-    let tid ← monadLift (IO.getTID : IO UInt64)
-    monadLift (srvTids2.modify (· ++ [tid]) : IO Unit)
-    -- The suspension is the point: the raise reaches the driver from a *resumed* continuation, not from the
-    -- extent the handler was first called in, which is the path `VM.attempt` exists to cover.
-    Runtime.VM.sleep cfg2.clock 1
-    throw (IO.userError "sc20 clause two: this handler answers every request with a failure")
-  for _ in List.range 3 do e2.submit (LeanIn.Task.Item.ofAction (pure ()))
-  let (heldBefore2, _) ← e2.observe
-  let server2 : LeanIn.Task.EAsync IO.Error Unit := do
-    srvTids2.modify (· ++ [← monadLift (IO.getTID : IO UInt64)])
-    Runtime.serveNJoin hooks2 l2 1 (LeanIn.Http.Server.serveConn cfg2 · handler2)
-  let server2T ← IO.asTask (Runtime.run e2 server2) _root_.Task.Priority.dedicated
-  let faClient ←
-    try
-      Except.ok <$> Std.Async.Async.block (do
-        let c ← Std.Async.TCP.Socket.Client.mk
-        c.connect addr2
-        c.send request
-        let (got, _) ← clientRead c none clientBound
-        let _ ← try c.shutdown catch _ => pure ()
-        return got)
-    catch e => pure (Except.error e)
-  let got := match faClient with
-    | .ok bs => bs
-    | .error _ => ByteArray.empty
-  let faOutcome ← IO.wait server2T
-  let _ ← Runtime.Listener.sockName (← keep2.get)
-  let faUs := ((← IO.monoNanosNow) - faStart) / 1000
-  let tids2 ← srvTids2.get
-  let distinct2 := distinctOf tids2
-  let (inFlightAfter2, _) ← e2.observe
-  let pendingAfter2 ← Runtime.pending hooks2
-  -- Whatever the server side did — answered, ended on an error, or died with one — the clause reports what
-  -- the client observed, so the fixture's assertion reads a record rather than the invocation dying without
-  -- one. `parsedStatus` reads 0 on no status line. A server-side failure that costs the client its answer
-  -- fails the clause, loudly, instead of being classified away from the assertion.
-  IO.println s!"fa|status={parsedStatus got}|got={escBytes got}|carrierThreads={distinct2.length}|heldBefore={heldBefore2}|inFlightAfter={inFlightAfter2}|pendingHooks={pendingAfter2}|runUs={faUs}"
-
-  -- ================= clause three: a stalled peer — bounded at the mode's stated instant =================
-  let stall : Std.Time.Millisecond.Offset := 30
-  -- The configuration takes milliseconds; the record reads the harness clock's own nanoseconds, so the stated
-  -- instant is converted before it is printed and compared.
-  let stallNs : Nat := stall.val.toNat * 1000000
-  let idleStart ← IO.monoNanosNow
-  let hooks3 ← Runtime.Hooks.new
-  let l3 ← Runtime.Listener.bind (Runtime.loopback 0)
-  let keep3 ← IO.mkRef l3
-  let addr3 ← Runtime.Listener.sockName l3
-  let e3 ← Sched.Executor.new LeanIn.Task.Item 256 1
-  let srvTids3 ← IO.mkRef ([] : List UInt64)
-  let handler3 : LeanIn.Http.Server.Handler := fun _ _body => return (respHead, pinnedBody)
-  for _ in List.range 3 do e3.submit (LeanIn.Task.Item.ofAction (pure ()))
-  let (heldBefore3, _) ← e3.observe
-  let hc ← Runtime.HarnessClock.new
-  let cfg3 : LeanIn.Http.Server.Config :=
-    { h1 := {}, clock := Runtime.HarnessClock.clock hc, stallTimeout := stall }
-  let server3 : LeanIn.Task.EAsync IO.Error Unit := do
-    srvTids3.modify (· ++ [← monadLift (IO.getTID : IO UInt64)])
-    Runtime.serveNJoin hooks3 l3 1 (LeanIn.Http.Server.serveConn cfg3 · handler3)
-  let server3T ← IO.asTask (Runtime.runVirtual hc e3 server3) _root_.Task.Priority.dedicated
-  -- The client connects and sends nothing, which is what leaves the driver's read to the deadline. If the
-  -- invocation's bound fires first, the client closes its write side, which is what ends the peer's read.
-  let idleClient ←
-    try
-      Except.ok <$> Std.Async.Async.block (do
-        let c ← Std.Async.TCP.Socket.Client.mk
-        c.connect addr3
-        let (bytes, bounded) ← clientRead c none clientBound
-        if bounded then
-          let _ ← try c.shutdown catch _ => pure ()
-        return (bytes, bounded))
-    catch e => pure (Except.error e)
-  let (clientGot, bounded) := match idleClient with
-    | .ok rb => rb
-    | .error _ => (ByteArray.empty, false)
-  let idleOutcome ← IO.wait server3T
-  let (inFlightAfter3, _) ← e3.observe
-  let _ ← Runtime.Listener.sockName (← keep3.get)
-  let atNs ← Runtime.HarnessClock.now hc
-  let pendingAfter3 ← Runtime.HarnessClock.pending hc
-  let tids3 ← srvTids3.get
-  let distinct3 := distinctOf tids3
-  let pendingHooks3 ← Runtime.pending hooks3
-  let idleUs := ((← IO.monoNanosNow) - idleStart) / 1000
-  match idleOutcome with
-  | .error err => IO.println s!"idle|failed={err}"; return 1
-  | .ok (.error err) => IO.println s!"idle|failed={err}"; return 1
-  | .ok (.ok ()) =>
-    IO.println s!"idle|stall={stallNs}|at={atNs}|pendingAfter={pendingAfter3}|clientGot={escBytes clientGot}|bounded={if bounded then "yes" else "no"}|carrierThreads={distinct3.length}|clientAmongServer={distinct3.contains clientTid}|heldBefore={heldBefore3}|inFlightAfter={inFlightAfter3}|pendingHooks={pendingHooks3}|runUs={idleUs}"
-
-  IO.println s!"connctl|threadsOnTwo={(distinctOf [0, 1]).length}|threadsOnRepeat={(distinctOf [7, 7]).length}"
-  return 0
-
-
-
 /-- **M3's evidence: time as an effect in a compiled machine, at the harness clock's stated instants.**
 
 Two clauses in one invocation, each with its own listener, executor and `HarnessClock`, and each served by a
@@ -1391,8 +1196,9 @@ machine's terminal step, not its first suspension; the client's read to EOF obse
 clock, answer, close: the client must see nothing until the clock reaches `d`, and then the echo, so its
 readings are the affirmative control for clause two's empty one. Clause two is `amStall` — a `recvTimeoutRaw`
 race against the same stated instant: the client never sends, so the deadline wins, the connection ends with
-nothing written, and `at` is the harness clock's own reading when the run has returned, exactly SC20-O3's
-relation. The client is deliberately `Std.Async`'s, driven by `Async.block` on this thread.
+nothing written, and `at` is the harness clock's own reading when the run has returned — the relation is `at`
+equal to the stated instant, never a wall-clock measurement. The client is deliberately `Std.Async`'s, driven
+by `Async.block` on this thread.
 
 Records: `dl|` and `st|`, each with the stated instant, `at`, the bytes its client read (escaped as
 `escBytes` does), `pendingAfter` (the harness clock's own outstanding-timer count), the server-side threads,
@@ -5677,12 +5483,7 @@ def outcomeText {α : Type} : LeanIn.Runtime.Outcome α → String
 
 /-- **The VM abort controls.** An abort is not a raise: it passes `tryE` and `attempt` wherever it happens, only
 `tryAbort` handles it, and the transport wrapper classifies only the operation it wraps — a client's later
-`throwE` stays ordinary. These fail this executable if any clause does not hold.
-
-The last clause is the response writer's relation (`C3`): the writer's own transport wrapper, applied to a
-scripted leaf in place of a socket send, must reach the request scope as an abort with the middleware's 500 path
-never running — while the same detector, given an ordinary `Http:`-prefixed route error, must see that 500. The
-fake alone does not prove the production relation; the callsite audit of `Stream.responseWriter` accompanies it. -/
+`throwE` stays ordinary. These fail this executable if any clause does not hold. -/
 def controlVMAbort : IO Unit := do
   let sentinel := IO.userError "vm abort control: transport sentinel"
   let abortedWant := "aborted " ++ toString sentinel
@@ -5744,96 +5545,8 @@ def controlVMAbort : IO Unit := do
   | some got =>
     unless got == abortedWant do
       throw (IO.userError s!"vm abort control: a scoped VM.runToCell resolved {got}, expected {abortedWant}")
-  -- ==== C3: the streaming response writer's transport classification ====
-  let head ← (match LeanIn.Http.H1.parseHead
-      "GET /probe HTTP/1.1\r\nHost: x\r\n\r\n".toUTF8 0 {} with
-    | .ok h _ => pure h
-    | _ => throw (IO.userError "vm abort control: could not parse the probe request head"))
-  let fiveHundreds ← IO.mkRef (0 : Nat)
-  let detectStart : LeanIn.Http.H1.ResponseHead → LeanIn.Runtime.VM Unit :=
-    fun rh => do
-      if rh.status == 500 then
-        (monadLift (do
-          let n : Nat ← (fiveHundreds.get : IO Nat)
-          (fiveHundreds.set (n + 1) : IO Unit)) : LeanIn.Runtime.VM Unit)
-      else pure ()
-  -- The writer whose `write` is the writer's own wrapper around a scripted completion: no socket, one sentinel.
-  let failingWriter : LeanIn.Http.Server.ResponseWriter LeanIn.Runtime.VM :=
-    { sendContinue := pure ()
-      interim := fun _ => pure ()
-      start := detectStart
-      write := fun _ => LeanIn.Runtime.VM.abortOnFailure fun _ fail => fail sentinel
-      finish := pure ()
-      status := pure (true, true, false)
-      code := pure (some 500) }
-  let okWriter : LeanIn.Http.Server.ResponseWriter LeanIn.Runtime.VM :=
-    { sendContinue := pure ()
-      interim := fun _ => pure ()
-      start := detectStart
-      write := fun _ => pure ()
-      finish := pure ()
-      status := pure (true, true, false)
-      code := pure (some 500) }
-  let emptyReader : LeanIn.Http.Server.BodyReader LeanIn.Runtime.VM :=
-    { recv := fun _ => pure none, drained := pure true, leftover := pure .empty }
-  let catchErrorsStream (h : LeanIn.Http.Server.VmStreamHandler) :
-      LeanIn.Http.Server.VmStreamHandler := fun _ _ w => do
-    match ← LeanIn.Runtime.VM.attempt (h head emptyReader w) with
-    | .ok _ => pure ()
-    | .error e =>
-      LeanIn.Http.Server.Stream.respond w
-        { status := 500, reason := "Internal Server Error" } (toString e).toUTF8
-  let tripWireRoute : LeanIn.Http.Server.VmStreamHandler := fun _ _ w => do
-    w.write "body".toUTF8
-    throw (IO.userError "vm abort control tripwire: a step after the failed write ran")
-  let aborted := outcomeText (← settleOutcome
-    (catchErrorsStream tripWireRoute head emptyReader failingWriter))
-  unless aborted == abortedWant do
-    throw (IO.userError s!"vm abort control: a failed response write: expected {abortedWant}, got {aborted}")
-  unless (← fiveHundreds.get) == 0 do
-    throw (IO.userError "vm abort control: the middleware answered a transport failure with a 500")
-  -- The driver's fallback response — a handler that answers nothing — is sent inside the request scope. The
-  -- affirmative clause: with a normal writer the fallback is the 500 the detector sees. The load-bearing clause:
-  -- with a writer whose head send fails the transport's way, that failure is an abort at the scope (what lets the
-  -- driver close and report it), not a raise that escapes to the runner.
-  let fallbackWriter (failStart : Bool) : LeanIn.Http.Server.ResponseWriter LeanIn.Runtime.VM :=
-    { sendContinue := pure ()
-      interim := fun _ => pure ()
-      start := fun rh =>
-        if failStart then
-          (LeanIn.Runtime.VM.abortOnFailure
-            (fun (_ : Unit → IO Unit) (f : IO.Error → IO Unit) => f sentinel) : LeanIn.Runtime.VM Unit)
-        else detectStart rh
-      write := fun _ => pure ()
-      finish := pure ()
-      status := pure (true, true, false)
-      code := pure (some 500) }
-  fiveHundreds.set 0
-  let fallbackOk := outcomeText (← settleOutcome
-    (LeanIn.Http.Server.Stream.respond (fallbackWriter false)
-      { status := 500, reason := "Internal Server Error" } "".toUTF8))
-  unless fallbackOk == "ok" do
-    throw (IO.userError s!"vm abort control: the driver's fallback response: expected ok, got {fallbackOk}")
-  unless (← fiveHundreds.get) == 1 do
-    throw (IO.userError s!"vm abort control: the fallback response's 500 was counted {← fiveHundreds.get} times, expected 1")
-  let fallbackAbort := outcomeText (← settleOutcome
-    (LeanIn.Http.Server.Stream.respond (fallbackWriter true)
-      { status := 500, reason := "Internal Server Error" } "".toUTF8))
-  unless fallbackAbort == abortedWant do
-    throw (IO.userError s!"vm abort control: a failed fallback head send: expected {abortedWant}, got {fallbackAbort}")
-  -- The detector's affirmative control: an ordinary, `Http:`-prefixed route error does reach that 500.
-  fiveHundreds.set 0
-  let ordinaryRoute : LeanIn.Http.Server.VmStreamHandler :=
-    fun _ _ _ => throw (IO.userError "Http: vm abort control ordinary sentinel")
-  let ordinary := outcomeText (← settleOutcome
-    (catchErrorsStream ordinaryRoute head emptyReader okWriter))
-  unless ordinary == "ok" do
-    throw (IO.userError s!"vm abort control: the ordinary error route: expected ok, got {ordinary}")
-  unless (← fiveHundreds.get) == 1 do
-    throw (IO.userError s!"vm abort control: the detector counted {← fiveHundreds.get} 500s, expected exactly 1")
   IO.println ("vmabort|abort-bypasses-attempt=yes|abort-bypasses-tryE=yes|transport-aborts=yes"
-    ++ "|later-throw-ordinary=yes|unscoped-abort-loud=yes|scoped-runners-complete=yes|fallback-scoped=yes"
-    ++ "|writer-transport-aborts=yes|writer-500-detector=1")
+    ++ "|later-throw-ordinary=yes|unscoped-abort-loud=yes|scoped-runners-complete=yes")
 
 /-- **The transport slot's runtime contract.**
 
@@ -6818,7 +6531,7 @@ to the child's registered finalizer and cell. `PinnedTask.awaitCleanup` exposes 
 result; it does not replace the child outcome returned by `Pinned.await`. They add no test-only seam: the
 finalizer is the caller's own hook, and every observation is a record the caller's step writes.
 
-`Pinned.finally` is the only caller-facing registration operation the base has; a finalizer that parks
+For these pinned-route controls, `Pinned.finally` is the caller-facing registration operation; plain `Async.finally` is the general task-finalizer API. A finalizer that parks
 does so through `PinnedConn.awaitLeaf`, the same public seam an application uses for arbitrary owner-side
 I/O. The gate in the CF2 record is released by a dedicated thread, so no carrier blocks and no clock is
 read; the `cfFakeClock` body never fires, so the child can only be settled by the cancellation. -/
@@ -6847,19 +6560,297 @@ private def cfOwnerIO {α : Type} (pc : Runtime.PinnedConn) (act : IO α) : Runt
   | .error e => throw e
   | .abort e => throw e
 
-/-- The classification a record uses for a pinned outcome. -/
-private def cfKind : Except IO.Error Unit → String
-  | .ok () => "ok"
+/-- The classification a record uses for an outcome, whatever payload a success carries. -/
+private def cfKind {α : Type} : Except IO.Error α → String
+  | .ok _ => "ok"
   | .error (.userError _) => "userError"
   | .error _ => "otherError"
 
-/-- Render an error-valued field. `.ok ()` does not apply and is `-`; a `.userError` carries its
-constructor tag and complete payload; any other constructor has no lossless exact payload and is the
-same `-` omission marker. -/
-private def cfErrorText : Except IO.Error Unit → String
-  | .ok () => "-"
+/-- Render an error-valued field. A success is `-` because the field names an error; a `.userError`
+carries its constructor tag and complete payload; any other constructor has no lossless exact payload
+and is the same `-` omission marker. -/
+private def cfErrorText {α : Type} : Except IO.Error α → String
+  | .ok _ => "-"
   | .error (.userError msg) => s!"userError:{msg}"
   | .error _ => "-"
+
+/-- Signal on a one-slot control channel. The channel is never closed and the send never finds it full,
+so both refusals are a broken control rather than a record value. -/
+private def cfTaskSignal (c : LeanIn.Task.Sync.Channel Unit) : LeanIn.Task.Async Unit := do
+  match ← LeanIn.Task.Sync.Channel.send c () with
+  | .sent => pure ()
+  | .full =>
+      monadLift (throw (IO.userError "cf: a control channel was full on a parking send") : IO Unit)
+  | .closed =>
+      monadLift (throw (IO.userError "cf: a control channel was closed before its signal") : IO Unit)
+
+/-- Wait for a one-slot control channel's signal. The channel is never closed and the wait always parks
+on an empty channel, so a close or a non-parking empty report is a broken control. -/
+private def cfTaskWait (c : LeanIn.Task.Sync.Channel Unit) : LeanIn.Task.Async Unit := do
+  match ← LeanIn.Task.Sync.Channel.recv c with
+  | .value () => pure ()
+  | .closed =>
+      monadLift (throw (IO.userError "cf: a control channel was closed before its signal") : IO Unit)
+  | .empty =>
+      monadLift (throw (IO.userError "cf: a control channel reported empty on a parking wait") : IO Unit)
+
+/-- Run one `Task.Async` record script on a fresh one-carrier executor. The script's own steps print the
+record; no pinned connection, no listener and no other harness state are involved. -/
+private def cfRunTaskScript (prog : LeanIn.Task.Async Unit) : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let _ ← Runtime.run e prog
+  return 0
+
+/-- **CF5's record.** `Runtime.race` returns the ready `Nat` task while the losing wrapped task's gated
+finalizer has only entered. The loser is probed with the public `Task.select` against the finalizer's own
+entry observer, so a handle that settled before its cleanup completed would win that select instead of the
+entry; the loser's own result is read only after the gate is released. The race contributes the
+`(index, value)` pair it returns; the entry observer contributes a fixed sentinel and no cleanup outcome. -/
+private def cfRaceRecord : LeanIn.Task.Async Unit := do
+  let startC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let enteredC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let gateC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let entered ← monadLift (IO.mkRef false)
+  let finals ← monadLift (IO.mkRef (0 : Nat))
+  let hooks ← monadLift Runtime.Hooks.new
+  -- The ready first task: resolve it before the race so its own value, not a cancellation, is the winner.
+  let winner ← LeanIn.Task.Async.spawn (pure (17 : Nat))
+  let _ ← LeanIn.Task.Async.await winner
+  -- The loser's body announces that its step ran and then parks; the wrapper registers the finalizer in
+  -- its first step, so the announcement also establishes that registration.
+  let loser ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal startC
+      let _ ← (Runtime.never : LeanIn.Task.Async Unit)
+      pure (0 : Nat))
+    (do
+      monadLift (entered.set true : IO Unit)
+      cfTaskSignal enteredC
+      cfTaskWait gateC
+      monadLift (finals.modify (· + 1) : IO Unit)))
+  let enteredH ← LeanIn.Task.Async.spawn (do
+    cfTaskWait enteredC
+    pure (9 : Nat))
+  cfTaskWait startC
+  let v : Nat := 29
+  let (winnerIndex, winnerValue) ← Runtime.race hooks v winner [loser]
+  let (sel, _) ← LeanIn.Task.select loser [enteredH]
+  let entry ← monadLift (entered.get : IO Bool)
+  let entryText := if entry then "yes" else "no"
+  if sel == 1 then
+    cfTaskSignal gateC
+    let loserValue ← LeanIn.Task.Async.await loser
+    let count ← monadLift (finals.get : IO Nat)
+    monadLift (IO.println
+      (s!"cf|case=CF5|winnerIndex={winnerIndex}|winnerValue={winnerValue}|raceValue={v}" ++
+       s!"|selectIndex={sel}|finEntry={entryText}" ++
+       s!"|loserValueAfterGate={loserValue}|loserFinalizerCount={count}"))
+  else
+    -- The settled loser won the select, so no entry will come: nothing is released or awaited here.
+    let count ← monadLift (finals.get : IO Nat)
+    monadLift (IO.println
+      (s!"cf|case=CF5|winnerIndex={winnerIndex}|winnerValue={winnerValue}|raceValue={v}" ++
+       s!"|selectIndex={sel}|finEntry={entryText}" ++
+       s!"|loserValueAfterGate=-|loserFinalizerCount={count}"))
+
+/-- **CF-drain's record.** Public `Registry.drain` is still running while the cancelled wrapped handle's
+gated finalizer has only entered. The drain is spawned so its own step signals before it takes the
+registry, a same-executor heartbeat signals from its own step while the drain is pending, and the drain and
+the entry observer are selected between: a drain that returned before the entry would win that select
+instead. The heartbeat is the preservation control — it runs only if the drain did not block the carrier. -/
+private def cfDrainRecord : LeanIn.Task.Async Unit := do
+  let startC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let enteredC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let gateC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let drainStartedC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let heartbeatC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let entered ← monadLift (IO.mkRef false)
+  let finals ← monadLift (IO.mkRef (0 : Nat))
+  let reg ← monadLift
+    (LeanIn.Task.Registry.new : IO (LeanIn.Task.Registry (Except IO.Error Unit)))
+  let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal startC
+      let _ ← (Runtime.never : LeanIn.Task.Async Unit)
+      pure (Except.ok () : Except IO.Error Unit))
+    (do
+      monadLift (entered.set true : IO Unit)
+      cfTaskSignal enteredC
+      cfTaskWait gateC
+      monadLift (finals.modify (· + 1) : IO Unit)))
+  let enteredH ← LeanIn.Task.Async.spawn (do
+    cfTaskWait enteredC
+    pure ())
+  cfTaskWait startC
+  let push ← LeanIn.Task.Async.push
+  monadLift (LeanIn.Task.Registry.add reg h)
+  monadLift (LeanIn.Task.Task.cancel h push
+    (Except.error (IO.userError "cf: CF-drain child cancelled")))
+  let drainH ← LeanIn.Task.Async.spawn (do
+    cfTaskSignal drainStartedC
+    LeanIn.Task.Registry.drain reg)
+  cfTaskWait drainStartedC
+  let _ ← LeanIn.Task.Async.spawn (cfTaskSignal heartbeatC)
+  cfTaskWait heartbeatC
+  let (sel, _) ← LeanIn.Task.select drainH [enteredH]
+  let entry ← monadLift (entered.get : IO Bool)
+  let entryText := if entry then "yes" else "no"
+  if sel == 1 then
+    cfTaskSignal gateC
+    let settled ← LeanIn.Task.Async.await h
+    let _ ← LeanIn.Task.Async.await drainH
+    let count ← monadLift (finals.get : IO Nat)
+    monadLift (IO.println
+      (s!"cf|case=CF-drain|selectIndex={sel}|finEntry={entryText}" ++
+       s!"|finalizerCount={count}|carrierBlocked=no" ++
+       s!"|outcome={cfKind settled}|outcomeError={cfErrorText settled}"))
+  else
+    -- The drain returned and won the select: neither handle is released or awaited, and the fields the
+    -- cut cannot observe are omitted rather than synthesised. The heartbeat signalled here too, so the
+    -- preservation control reports the event it measured rather than an omission.
+    monadLift (IO.println
+      (s!"cf|case=CF-drain|selectIndex={sel}|finEntry={entryText}" ++
+       "|finalizerCount=-|carrierBlocked=no|outcome=-|outcomeError=-"))
+
+/-- **CF7b's record.** A wrapped handle whose body has completed while its gated finalizer is running: the
+fin-entry observer wins the public `Task.select` while the handle is still unsettled, the cancellation then
+arrives, the handle is probed for readiness with a second `Task.select` before the gate is released, and it
+is awaited once after the release. -/
+private def cfCancelWhileGatedRecord : LeanIn.Task.Async Unit := do
+  let startC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let enteredC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let gateC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let entered ← monadLift (IO.mkRef false)
+  let finals ← monadLift (IO.mkRef (0 : Nat))
+  let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal startC
+      pure (Except.ok (7 : Nat)))
+    (do
+      monadLift (entered.set true : IO Unit)
+      cfTaskSignal enteredC
+      cfTaskWait gateC
+      monadLift (finals.modify (· + 1) : IO Unit)))
+  let enteredH ← LeanIn.Task.Async.spawn (do
+    cfTaskWait enteredC
+    pure (Except.ok (9 : Nat)))
+  cfTaskWait startC
+  let (sel, _) ← LeanIn.Task.select h [enteredH]
+  let entry ← monadLift (entered.get : IO Bool)
+  let entryText := if entry then "yes" else "no"
+  if sel == 1 then
+    let push ← LeanIn.Task.Async.push
+    monadLift (LeanIn.Task.Task.cancel h push
+      (Except.error (IO.userError "cf: CF7b child cancelled")))
+    -- An already-resolved sentinel makes the second select a readiness probe: the handle wins only if it
+    -- has settled, and the sentinel wins while the parked finalizer still holds the settlement.
+    let readyH ← LeanIn.Task.Async.spawn (pure (Except.ok (0 : Nat)))
+    let _ ← LeanIn.Task.Async.await readyH
+    let (readySel, _) ← LeanIn.Task.select h [readyH]
+    let before := if readySel == 1 then "pending" else "ready"
+    cfTaskSignal gateC
+    let settled ← LeanIn.Task.Async.await h
+    let count ← monadLift (finals.get : IO Nat)
+    monadLift (IO.println
+      (s!"cf|case=CF7b|selectIndex={sel}|finEntry={entryText}|handleBeforeRelease={before}" ++
+       s!"|finalizerCount={count}" ++
+       s!"|outcome={cfKind settled}|outcomeError={cfErrorText settled}"))
+  else
+    -- The settled handle won the select, so no entry will come: no cancellation is issued and no cleanup
+    -- field is observed or synthesised.
+    monadLift (IO.println
+      (s!"cf|case=CF7b|selectIndex={sel}" ++
+       s!"|finEntry={entryText}" ++
+       "|handleBeforeRelease=-|finalizerCount=-|outcome=-|outcomeError=-"))
+
+/-- **CF11's record.** The finalizer's entry observer wins the public `Task.select` against the wrapped
+handle, which settles with the body's own value only after the gate is released. The observer waits on a
+sync channel, so the caller inspects no task cell and installs no registration hook. -/
+private def cfEntryObserverRecord : LeanIn.Task.Async Unit := do
+  let startC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let enteredC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let gateC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let finals ← monadLift (IO.mkRef (0 : Nat))
+  let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal startC
+      pure (7 : Nat))
+    (do
+      cfTaskSignal enteredC
+      cfTaskWait gateC
+      monadLift (finals.modify (· + 1) : IO Unit)))
+  let entered ← LeanIn.Task.Async.spawn (do
+    cfTaskWait enteredC
+    pure (9 : Nat))
+  cfTaskWait startC
+  let (sel, selValue) ← LeanIn.Task.select h [entered]
+  if sel == 1 then
+    cfTaskSignal gateC
+    let value ← LeanIn.Task.Async.await h
+    let count ← monadLift (finals.get : IO Nat)
+    monadLift (IO.println
+      (s!"cf|case=CF11|selectIndex={sel}|selectedValue={selValue}" ++
+       s!"|finalizerCount={count}|handleValue={value}"))
+  else
+    -- The settled handle won the select, so no entry will come and the handle is not awaited here.
+    monadLift (IO.println
+      (s!"cf|case=CF11|selectIndex={sel}|selectedValue={selValue}|finalizerCount=-|handleValue=-"))
+
+/-- **CF12's record.** A cancelled wrapped handle whose finalizer is resumed through an ordinary
+sync-channel wait and then throws. A spawned `enteredH` owns the finalizer's entry signal, so
+`Task.select drainH [enteredH]` returns the entry observer only if the drain is still unsettled when the
+finalizer has entered and parked; the caller itself reads no entry event. Then one separate observer awaits
+the handle, the caller-side cleanup accessor is read only after that observer returns, and the drain is
+awaited separately: the handle keeps the caller's cancellation while the cleanup channel carries the
+finalizer's own failure. -/
+private def cfCleanupDeliveryRecord : LeanIn.Task.Async Unit := do
+  let startC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let enteredC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let gateC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let drainStartedC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let reg ← monadLift
+    (LeanIn.Task.Registry.new : IO (LeanIn.Task.Registry (Except IO.Error Unit)))
+  let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal startC
+      let _ ← (Runtime.never : LeanIn.Task.Async Unit)
+      pure (Except.ok () : Except IO.Error Unit))
+    (do
+      cfTaskSignal enteredC
+      cfTaskWait gateC
+      monadLift (throw (IO.userError "cf: CF12 finalizer failed") : IO Unit)))
+  cfTaskWait startC
+  let push ← LeanIn.Task.Async.push
+  monadLift (LeanIn.Task.Registry.add reg h)
+  -- The entry observer is the signal's only reader, so its resolved cell is the select's second handle. It
+  -- is spawned before the cancellation, which is what starts the finalizer that signals the channel.
+  let enteredH ← LeanIn.Task.Async.spawn (do
+    cfTaskWait enteredC
+    pure ())
+  monadLift (LeanIn.Task.Task.cancel h push
+    (Except.error (IO.userError "cf: CF12 child cancelled")))
+  let drainH ← LeanIn.Task.Async.spawn (do
+    cfTaskSignal drainStartedC
+    LeanIn.Task.Registry.drain reg)
+  cfTaskWait drainStartedC
+  let (sel, _) ← LeanIn.Task.select drainH [enteredH]
+  if sel == 1 then
+    -- The entry observer won while the drain was unsettled and the gate was still closed, so the drain's
+    -- own await of `h` cannot have returned before the finalizer's cleanup.
+    let observer ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.await h)
+    cfTaskSignal gateC
+    let settled ← LeanIn.Task.Async.await observer
+    let cleanup ← LeanIn.Task.Task.awaitCleanup h
+    let _ ← LeanIn.Task.Async.await drainH
+    monadLift (IO.println
+      (s!"cf|case=CF12|drainSelectIndex={sel}|awaitOutcome={cfKind settled}" ++
+       s!"|awaitError={cfErrorText settled}|cleanupOutcome={cfKind cleanup}" ++
+       s!"|cleanupError={cfErrorText cleanup}"))
+  else
+    -- The drain settled before the finalizer entered: nothing further is released or awaited.
+    monadLift (IO.println
+      (s!"cf|case=CF12|drainSelectIndex={sel}" ++
+       "|awaitOutcome=-|awaitError=-|cleanupOutcome=-|cleanupError=-"))
 
 /-- The child's first step: announce that it has started, then park. The announcement resumes a parked
 parent through the connection's owner route; the parent therefore cancels a child whose body has run. -/
@@ -6917,9 +6908,8 @@ private def cfGateRelease (m : Std.BaseMutex) (cv : Std.Condvar) (entered settle
     | some resume => resume (.value ())
     | none => pure ()
 
-/-- Run one cancellation-finalizer record on one pinned connection. -/
-private def cancelFinalizer (args : List String) : IO UInt32 := do
-  let scenario := args.head?.getD "CF1"
+/-- Run one pinned cancellation-finalizer record on one pinned connection. -/
+private def cancelFinalizerPinned (scenario : String) : IO UInt32 := do
   let addrCell ← IO.mkRef (none : Option Std.Net.SocketAddress)
   let announced ← IO.mkRef false
   let announceM ← Std.BaseMutex.new
@@ -7096,6 +7086,261 @@ private def cancelFinalizer (args : List String) : IO UInt32 := do
         pure ()
     | none => pure ()
     return 0
+
+/-- Dispatch one cancellation-finalizer record. The `Task.Async` cases run their own script on a fresh
+executor; every other selector keeps the pinned owner-route harness above. -/
+private def cancelFinalizer (args : List String) : IO UInt32 := do
+  let scenario := args.head?.getD "CF1"
+  match scenario with
+  | "CF5" => cfRunTaskScript cfRaceRecord
+  | "CF-drain" => cfRunTaskScript cfDrainRecord
+  | "CF7b" => cfRunTaskScript cfCancelWhileGatedRecord
+  | "CF11" => cfRunTaskScript cfEntryObserverRecord
+  | "CF12" => cfRunTaskScript cfCleanupDeliveryRecord
+  | _ => cancelFinalizerPinned scenario
+
+/-! ## Cross-carrier cancellation record (CS1)
+
+One metered two-carrier executor serves one public group route. The connection accepted by worker `0` spawns a
+single pending `Pinned.sleep` child on a fake clock that never fires, publishes the child's handle, and parks in
+a public `awaitLeaf`; the connection accepted by worker `1` invokes the public `Pinned.cancelShared` on that
+handle and awaits the public `Pinned.detach` outcome. Both handlers are public `Runtime.serveGroupCarriers`
+bodies, and the request runs on the requester's own step: the record binds the cancellation to the owner's lane
+with `Snapshot.pinnedTaken`, read before and after the detached child outcome, and reports the observed worker
+indices from `Executor.metrics`. No finalizer and no other owner-lane work exist between the two readings. -/
+
+/-- One signal the record's control thread and the two handlers share. -/
+private structure CsEvent where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def CsEvent.new : IO CsEvent :=
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def CsEvent.signal (ev : CsEvent) : IO Unit := do
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def CsEvent.wait (ev : CsEvent) : IO Unit := do
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+/-- A clock whose timers never fire. `scheduleCancel` marks the child as parked: the sleep has registered its
+cancellation hook, so nothing else will enqueue work for the target before the request is made. -/
+private def csClock (scheduled : CsEvent) : Runtime.Clock :=
+  { now := pure 0
+  , sleep := fun _ => (default : LeanIn.Task.Async Unit)
+  , schedule := fun _ _ _ => pure ()
+  , scheduleCancel := fun _ _ _ _ => do
+      CsEvent.signal scheduled
+      pure (pure ())
+  , swept := false }
+
+/-- The worker index whose carrier thread this is, mapped through the executor's own per-carrier meters. -/
+private def csWorkerOf (e : Sched.Executor LeanIn.Task.Item 256) : IO (Option Nat) := do
+  let tid := (← IO.getTID).toNat
+  match ← e.metrics with
+  | some cs =>
+      let tids := cs.map (fun c => c.tid.toNat)
+      let rec go (i : Nat) : List Nat → Option Nat
+        | [] => none
+        | t :: rest => if t == tid then some i else go (i + 1) rest
+      pure (go 0 tids)
+  | none => pure none
+
+/-- Lift one observation into the shared computation. -/
+private def csIo {α : Type} (act : IO α) : Runtime.Shared (Except IO.Error α) :=
+  Runtime.Shared.ofEAsync (LeanIn.Task.EAsync.ofAsync ⟨fun k ctx => do k (← act) ctx⟩)
+
+private def csNatText : Option Nat → String
+  | some n => toString n
+  | none   => "none"
+
+private def csNatList (xs : List Nat) : String :=
+  String.intercalate "," (xs.map toString)
+
+/-- The shared state the public route's two handlers and the control thread read. -/
+private structure Cs1 where
+  executor      : Sched.Executor LeanIn.Task.Item 256
+  ownerWorker   : Std.Mutex (Option Nat)
+  requestWorker : Std.Mutex (Option Nat)
+  task          : Std.Mutex (Option (Runtime.PinnedTask Unit))
+  release       : Std.Mutex (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  published     : CsEvent
+  parked        : CsEvent
+  scheduled     : CsEvent
+  requestDone   : CsEvent
+  firstCancel   : Std.Mutex (Option String)
+  childOutcome  : Std.Mutex (Option String)
+  taken         : Std.Mutex (Option (List Nat × List Nat))
+  claimed       : IO.Ref (Bool × Bool)
+
+/-- Claim one of the two roles; a connection that is not the first on its worker leaves the route unused. -/
+private def csClaim (b : Cs1) (owner : Bool) : IO Bool :=
+  b.claimed.modifyGet fun (o, r) =>
+    if owner then
+      (if o then (false, (o, r)) else (true, (true, r)))
+    else
+      (if r then (false, (o, r)) else (true, (o, true)))
+
+/-- The owner handler: publish one pending child and park in a public leaf until the control releases it. -/
+private def csOwnerRole (b : Cs1) (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
+  let w ← cfOwnerIO pc (csWorkerOf b.executor)
+  cfOwnerIO pc (b.ownerWorker.atomically do set w)
+  let task ← Runtime.Pinned.spawn (Runtime.Pinned.sleep (csClock b.scheduled) 1000)
+  cfOwnerIO pc (b.task.atomically do set (some task))
+  cfOwnerIO pc (CsEvent.signal b.published)
+  let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+    b.release.atomically do set (some resume)
+    CsEvent.signal b.parked)
+  pure ()
+
+/-- The request itself, on the requester's step: one public `Pinned.cancelShared`, then the public detached
+child outcome, then the owner-lane reading that binds the action to the child's owner. -/
+private def csRequest (b : Cs1) (task : Runtime.PinnedTask Unit) :
+    Runtime.Shared (Except IO.Error Unit) := do
+  let beforeE ← csIo (b.executor.snapshot)
+  match beforeE with
+  | .error err => pure (.error err)
+  | .ok before =>
+      let res ← Runtime.Pinned.cancelShared task (IO.userError "cs1: cancel the target child")
+      let firstText := match res with
+        | .ok () => "ok"
+        | .error _ => "error"
+      match res with
+      | .error _ =>
+          let _ ← csIo (do
+            b.firstCancel.atomically do set (some firstText)
+            CsEvent.signal b.requestDone)
+          pure (.error (.userError "cs1: the target owner's route was not available"))
+      | .ok () =>
+          let outcome ← Runtime.Pinned.detach task
+          let outcomeText := match outcome with
+            | .ok () => "ok"
+            | .error _ => "error"
+          let afterE ← csIo (b.executor.snapshot)
+          match afterE with
+          | .error err => pure (.error err)
+          | .ok after =>
+              let _ ← csIo (do
+                b.firstCancel.atomically do set (some firstText)
+                b.childOutcome.atomically do set (some outcomeText)
+                b.taken.atomically do set (some (before.pinnedTaken, after.pinnedTaken))
+                CsEvent.signal b.requestDone)
+              pure (.ok ())
+
+/-- The requester handler: invoke the public crossing on the owner's published handle. -/
+private def csRequesterRole (b : Cs1) (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
+  let w ← cfOwnerIO pc (csWorkerOf b.executor)
+  cfOwnerIO pc (b.requestWorker.atomically do set w)
+  let task? ← cfOwnerIO pc (b.task.atomically do pure (← get))
+  match task? with
+  | none => pure ()
+  | some task =>
+      let _ ← Runtime.Pinned.awaitShared (csRequest b task)
+      pure ()
+
+/-- One public handler: the first connection on each worker claims its role, later ones leave at once. -/
+private def csBody (b : Cs1) (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
+  let w ← cfOwnerIO pc (csWorkerOf b.executor)
+  match w with
+  | some 0 =>
+      if ← cfOwnerIO pc (csClaim b true) then csOwnerRole b pc else pure ()
+  | some 1 =>
+      if ← cfOwnerIO pc (csClaim b false) then csRequesterRole b pc else pure ()
+  | _ => pure ()
+
+/-- Run the cross-carrier cancellation record. Exit `0` once the single record is printed; a setup failure is
+reported as its own record line so the contract shell can separate it from the scenario's assertion. -/
+private def cancelSharedControl (args : List String) : IO UInt32 := do
+  match args with
+  | [] | ["CS1"] =>
+    let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+    let hooks ← Runtime.Hooks.new
+    let b : Cs1 :=
+      { executor := e
+      , ownerWorker := ← Std.Mutex.new (none : Option Nat)
+      , requestWorker := ← Std.Mutex.new (none : Option Nat)
+      , task := ← Std.Mutex.new (none : Option (Runtime.PinnedTask Unit))
+      , release := ← Std.Mutex.new (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+      , published := ← CsEvent.new
+      , parked := ← CsEvent.new
+      , scheduled := ← CsEvent.new
+      , requestDone := ← CsEvent.new
+      , firstCancel := ← Std.Mutex.new (none : Option String)
+      , childOutcome := ← Std.Mutex.new (none : Option String)
+      , taken := ← Std.Mutex.new (none : Option (List Nat × List Nat))
+      , claimed := ← IO.mkRef (false, false) }
+    let addrCell ← IO.mkRef (none : Option Std.Net.SocketAddress)
+    let announced ← IO.mkRef false
+    let announceM ← Std.BaseMutex.new
+    let announceCv ← Std.Condvar.new
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      Std.BaseMutex.lock announceM
+      addrCell.set (some addr)
+      announced.set true
+      Std.Condvar.notifyAll announceCv
+      Std.BaseMutex.unlock announceM
+    let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => csBody b pc
+    let server ← IO.asTask (do
+      let (_, outcome) ← Runtime.serveGroupCarriers e hooks 2 (Runtime.loopback 0) (some 2) true
+        announce body
+      match outcome with
+      | .ok () => pure ()
+      | .error err => throw err) _root_.Task.Priority.dedicated
+    Std.BaseMutex.lock announceM
+    Std.Condvar.waitUntil announceCv announceM (do return (← announced.get))
+    let addr? ← addrCell.get
+    Std.BaseMutex.unlock announceM
+    match addr? with
+    | none =>
+      IO.println "cs|scenario=CS1|setup=no-address"
+      return 2
+    | some addr =>
+      -- The acceptor's round-robin places the first connection on worker 0 and the second on worker 1:
+      -- the first client waits until the owner's child has parked before the second is opened.
+      let connect := fun () =>
+        IO.asTask (do
+          Std.Async.Async.block do
+            let c ← Std.Async.TCP.Socket.Client.mk
+            c.connect addr
+            c.shutdown) _root_.Task.Priority.dedicated
+      let client1 ← connect ()
+      CsEvent.wait b.parked
+      CsEvent.wait b.scheduled
+      IO.println "cs|scenario=CS1|owner-ready=1"
+      (← IO.getStdout).flush
+      let client2 ← connect ()
+      CsEvent.wait b.requestDone
+      match ← IO.wait client2 with
+      | .ok _ => pure ()
+      | .error err => throw err
+      let resume? ← b.release.atomically do pure (← get)
+      match resume? with
+      | some resume => resume (.value ())
+      | none => pure ()
+      match ← IO.wait client1 with
+      | .ok _ => pure ()
+      | .error err => throw err
+      match ← IO.wait server with
+      | .ok _ => pure ()
+      | .error err => throw err
+      let ownerW ← b.ownerWorker.atomically do pure (← get)
+      let requestW ← b.requestWorker.atomically do pure (← get)
+      let firstCancel ← b.firstCancel.atomically do pure (← get)
+      let childOutcome ← b.childOutcome.atomically do pure (← get)
+      let taken ← b.taken.atomically do pure (← get)
+      match taken with
+      | none =>
+        IO.println s!"cs|scenario=CS1|ownerWorker={csNatText ownerW}|requestWorker={csNatText requestW}|firstCancelResult={firstCancel.getD "none"}|childOutcome={childOutcome.getD "none"}|setup=no-observation"
+        return 2
+      | some (beforeTaken, afterTaken) =>
+        IO.println
+          s!"cs|scenario=CS1|ownerWorker={csNatText ownerW}|requestWorker={csNatText requestW}|firstCancelResult={firstCancel.getD "none"}|childOutcome={childOutcome.getD "none"}|beforeTaken={csNatList beforeTaken}|afterTaken={csNatList afterTaken}"
+        return 0
+  | _ =>
+    IO.eprintln "controls --cancel-shared takes CS1"
+    return 2
 
 /-! ## Cancellation-model records (CM1–CM4)
 
@@ -7669,8 +7914,7 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-unit" :: _ => return ← runtimeUnit
   | "--runtime-chan" :: _ => return ← runtimeChan
   | "--runtime-net" :: _ => return ← runtimeNet
-  | "--runtime-http" :: _ => return ← runtimeHttp
-  | "--runtime-http-service" :: _ => return ← runtimeHttpService
+  | "--carrier-server" :: rest => return ← carrierServer rest
   | "--runtime-machine-time" :: _ => return ← runtimeMachineTime
   | "--runtime-time" :: _ => return ← runtimeTime
   | "--runtime-time-loser" :: _ => return ← runtimeTimeLoser
@@ -7696,6 +7940,7 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-drain" :: _ => return ← runtimeDrain
   | "--runtime-cancel" :: _ => return ← runtimeCancel
   | "--cancel-finalizer" :: rest => return ← cancelFinalizer rest
+  | "--cancel-shared" :: rest => return ← cancelSharedControl rest
   | "--cancel-model" :: rest => return ← cancelModel rest
   | "--runtime-resolve-cancel" :: _ => return ← runtimeResolveCancel
   | "--runtime-blocking" :: _ => return ← runtimeBlocking
@@ -7732,32 +7977,12 @@ def runMode (args : List String) : IO UInt32 := do
   IO.println "  done"
   return 0
 
-/-- The parser keeps the method token: an unknown method must not become a known one, and a known method
-still classifies as itself. -/
-def h1MethodTokenSelfTest : IO Unit := do
-  let parse (s : String) : IO LeanIn.Http.H1.Head := do
-    match LeanIn.Http.H1.parseHead s.toUTF8 0 {} with
-    | .ok h _ => return h
-    | _ => throw (IO.userError s!"h1 method token: could not parse {s}")
-  let pf ← parse "PROPFIND /x HTTP/1.1\r\nHost: x\r\n\r\n"
-  unless pf.method == .other do
-    throw (IO.userError "h1 method token: PROPFIND was classified as a known method")
-  unless pf.methodTokenString == "PROPFIND" do
-    throw (IO.userError s!"h1 method token: PROPFIND token read as {pf.methodTokenString}")
-  let g ← parse "GET /x HTTP/1.1\r\n\r\n"
-  unless g.method == .get && g.methodTokenString == "GET" do
-    throw (IO.userError s!"h1 method token: GET read as {g.method} / {g.methodTokenString}")
-
 /-- **Run the named mode, then stop the I/O loop this process started.**
 
 The stop is the process's own bookkeeping rather than a mode's: a mode that bound a listener leaves a loop thread
 parked in the shim's `uv_run`, and the Lean task manager waits for every dedicated task at shutdown, so without
 this the process would print its record and then never exit. It is a no-op in a mode that bound no listener. -/
 def main (args : List String) : IO UInt32 := do
-  if args.contains "--h1-method-token" then
-    h1MethodTokenSelfTest
-    IO.println "h1 method token: unknown kept as a token, known classified -- ok"
-    return 0
   if args.contains "--native-owner-safety" then
     return ← nativeOwnerSafety
       (args.dropWhile (fun a => a != "--native-owner-safety") |>.drop 1)

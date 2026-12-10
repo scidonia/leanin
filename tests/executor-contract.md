@@ -648,11 +648,13 @@ well-formed set, `rejected` for each of the four near misses, and `variants = 4`
 interleaving-dependent.
 
 **Why, and what it rests on.** Clause one is the reason the handle exists: a thread that is not a carrier
-originates work, the wake is delivered by `submitBase`'s check-and-notify under the same lock the
-parking predicate is re-checked under, and the counters are read through the model projection across the
-thread boundary. The handle is not a `Send` marker and the claim is argued, not proved — the
-serializability lemma `docs/primitive-theory.md` §4 states as unproved is what would close it — so the
-scenario asserts tids and counters, not sharing. Clause two's signal is real and delivered from outside:
+originates work, the item is queued by the shared push — `Executor.pushInject` → `pushItems` — whose
+check-and-notify is issued under the shared cell's own lock, the lock the parking predicate is re-checked
+under, and whose route then ends the native-loop park that notification does not reach (`npUvWheelWake`,
+`Io.wakeCarrierLoops`); and the counters are read through the model projection across the thread boundary.
+The handle is not a `Send` marker and the claim is argued, not proved — the serializability lemma
+`docs/primitive-theory.md` §4 states as unproved is what would close it — so the scenario asserts tids and
+counters, not sharing. Clause two's signal is real and delivered from outside:
 the waiter is a libuv watcher whose handler resolves the promise on the loop thread, and the awaiting
 continuation reaches our executor only through W1's seam, so the delivery thread only enqueues and the
 handler's step runs on a carrier, which the record reads as `handlerCarrier`. Every ordering is enforced
@@ -748,8 +750,8 @@ their own named fields:
   the thread that called the entry). The affirmative control, in the same run, is `carrierCount1 = 1`:
   the same detector on the `P = 1` arm reads exactly one distinct carrier tid, so `≥ 2` at `P = 4` is a
   reading about a detector that can also read one. `chainCarriers` is bound by its own named field — so a
-  record whose shape lost it is rejected — and its value is compared in no clause, the same treatment SC19's
-  `pendingHooks` received under D20: the route rebinding makes the count a consequence of the scheduler's
+  record whose shape lost it is rejected — and its value is compared in no clause, the same treatment D20 gave
+  the leftover-timer reading: the route rebinding makes the count a consequence of the scheduler's
   choice — a chain follows the worker that fires each link — so no fixed value is a property of this clause.
   The record's
   `carriers` field — how many carriers the entry actually started, `Carriers.count`, read before the
@@ -797,7 +799,7 @@ is the clause's own subject is both.
 | `distinctCarriers` (`p = 4`) | `1` — the caller alone | `4`, all from `carrierTids` |
 | `ranTids ⊆ carrierTids` | **no** — the caller's tid is in `ranTids` and `carrierTids` is empty | yes |
 | `carrierCount1` | `1` | `1` |
-| `chainCarriers` | not asserted — bound by its own named field and shape-checked, its value compared in no clause (the same treatment in substance that D20 gave SC19's and SC20's `pendingHooks`, and stricter in form: the field keeps a numeric shape gate where that binding has none); the rebinding makes a crossing legitimate, so no fixed value is a property of this clause | not asserted, for the same reason |
+| `chainCarriers` | not asserted — bound by its own named field and shape-checked, its value compared in no clause (the same treatment in substance that D20 gave the leftover-timer reading, and stricter in form: the field keeps a numeric shape gate where that binding has none); the rebinding makes a crossing legitimate, so no fixed value is a property of this clause | not asserted, for the same reason |
 | `parkedBefore` (O3) | `p` | `p` — **no cut here**, so clause three is green on both trees and its red is unavailable |
 | O2's fields | as recorded (the batch-two cut: `victimRingAfter + 2 = victimRingBefore`, `thiefSlotAfter = some`) | as recorded (batch one: `victimRingAfter + 1 = victimRingBefore`, `thiefSlotAfter = -`); `slotVictimSlotBefore = some` in both |
 
@@ -822,7 +824,7 @@ must hold too: `accepted` for the mode's accepted set — `[carriersOk carriersG
 carriersOk carriersNearChain]`, three records rather than a pair — `rejected` for each near miss the mode's
 own self-check exercises, and `variants = 3`; and its `sendctl|unmarkedPushes` must read `0`. The third
 record's chain field is read through `carriersOk`'s numeric shape gate before being compared in no clause: the
-same treatment in substance that D20 gave SC19's and SC20's `pendingHooks`, and stricter in form, since that
+same treatment in substance that D20 gave the leftover-timer reading, and stricter in form, since that
 binding keeps no numeric gate. **The authority for those
 readings is the shell fixture's own exercises, not the mode's line**: the mode prints `carriersctl|` and
 `sendctl|` as fixed strings describing the exercises it checks rather than
@@ -1367,190 +1369,6 @@ than by the `Then`.
 
 ______________________________________________________________________
 
-### SC19 — one HTTP request over a real loopback socket: a byte-exact response, on our carrier
-
-**Actor.** A client that connects to a loopback listener this invocation binds itself, and sends one request
-line `GET / HTTP/1.1` with `Host` and `Connection: close`. The client is deliberately **not** ours: `Std.Async`'s
-TCP client, driven by `Async.block` on the calling thread.
-
-**Boundary.** `nix develop -c bash tests/executor-contract.sh SC19`, which invokes
-`lake exe controls --runtime-http`. The listener is bound by the invocation itself (`Runtime.loopback 0`), so the
-socket is inside the boundary rather than an external network service; nothing in the check reaches into a queue,
-a slot, a thread table or a byte buffer of the executor.
-
-**Given.** A fresh executor, a listener bound to `127.0.0.1:0` — the OS chooses the port and the client is told
-what it chose — one accepted connection, and the request above, whose body is empty. The server answers with a
-pinned response: status `200`, `Content-Length: 5`, and the five-byte body `hello`.
-
-**When.** In one invocation the server accepts the connection and runs its per-connection loop, and the client
-connects, sends its one request and reads until the peer closes. The bytes the client read, the thread ids the
-server-side work ran on and the executor's holdings are reported in one `http|` record; the executor's observer is
-read twice: before the driver starts, with three no-op items deliberately queued, and again after the driver
-returns.
-
-**Then.** There is exactly one `http|` record, and its fields are exactly `method`, `uri`, `status`, `got`,
-`carrierThreads`, `clientAmongServer`, `heldBefore`, `inFlightAfter` and `pendingHooks` in that order with
-nonempty values.
-
-`got` is the bytes the client actually read, escaped so the field stays one token — `\`→`\\`, CR→`\r`, LF→`\n` —
-and it equals the fixture-owned literal `SC19_EXPECTED`, which was derived by driving a fresh
-`H1.Machine .receiving` with the same request and response and escaping the bytes it produced, rather than typed
-by hand. `method` is `GET`, `uri` is `/` and `status` is `200`, so the record's own parse of the exchange is
-pinned too.
-
-`carrierThreads` is `1`: the server-side work ran on one thread — the single-carrier claim, measured where the
-work happened rather than inferred from the configuration. `clientAmongServer` is `false`: that thread is not the
-client's, so what is asserted is where *our* work ran rather than that only one thread existed. `inFlightAfter`
-is `0`: nothing the connection owed is held once it has been served. `pendingHooks` is bound by its own named
-field — so a record whose shape lost it is rejected — and compared nowhere: the read that won this request's
-bytes leaves `withTimeout`'s loser timer registered until it fires with nobody waiting, one timer per read that
-won, so its value is the race's relic rather than this driver's behaviour; it reads `1` here, and the timer
-retires later on the live clock, after the record is taken. `heldBefore` is non-zero — the affirmative control
-for the held-work reading, since the observer is the same one on both sides and a reader that cannot see work
-would report zero either way.
-
-The detector reading those conditions is exercised inside the same invocation. It accepts a well-formed record
-and rejects five near misses — `got` with one byte appended, `got` with its `\r\n` rewritten to `\n`, `status=404`,
-`clientAmongServer=true`, and `inFlightAfter=1` — each built from the record syntax and the expectation, never
-from the executable's output, with a control that does not hold reported as a fixture defect rather than as this
-`Then`. The executable's own tid-detector control is read from its `httpctl|` record and required to hold: the
-distinct-thread detector counts two on a two-distinct sample and collapses a repeat, so it is not stuck at the
-value the `Then` wants.
-
-**Why.** A server that has to run on our carriers owns its loop, and that loop is the deliverable: a driver of
-ours over `LeanIn.Http.H1`'s machine, whose accept loop is reused from `Net.lean`. The two things checkable
-from outside are the bytes the peer read and *where* the work ran, and a thread identity is the only way to check
-the second. The byte comparison is what keeps the first honest — a runtime that answered from another protocol
-version, another framing or another body could still report a plausible status line. The limits are this
-milestone's: one request per connection, no request or response body beyond the `Content-Length`-framed literal,
-no TLS, no routing, and keep-alive only as `LeanIn.Http.H1.Limits` gives it (`maxMessages`, the keep-alive quota it shares with the parser it replaces). The driver bounds each wait for request bytes
-with `Config.stallTimeout` through `Runtime.withTimeout` (D20), so this scenario's single read is bounded like every
-other read, and the losing timer that bound leaves is the relic noted above.
-
-______________________________________________________________________
-
-### SC20 — a connection serves more than one request, a failing handler is answered, and a stalled peer ends at a stated instant
-
-**Actor.** A client that this invocation binds a listener for and connects to three times — deliberately **not**
-ours: `Std.Async`'s TCP client, driven by `Std.Async.Async.block` on the mode's own thread, as SC19's is. The
-server side is `Runtime.Http.serveConn` under `Runtime.serveNJoin`, the accept loop of ours.
-
-**Boundary.** `nix develop -c bash tests/executor-contract.sh SC20`, which invokes
-`lake exe controls --runtime-http-service`. The listener is bound by the invocation itself
-(`Runtime.loopback 0`), so the socket is inside the boundary rather than an external service. No fake transport,
-no faked clock reading and no network service is involved: the sockets are real, the accepted connections are
-real, the machine is `LeanIn.Http.H1`'s — the connection driver's own parser and machine, not a fake — and the only non-production device is `HarnessClock` in clause three,
-which SC17's clause three already uses.
-
-**When.** One invocation runs three clauses, each with its own listener and its own run.
-
-1. **Clause one — keep-alive (`ka|`).** One client socket: connect, send
-   `GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n` — **no** `Connection` header, so the machine's own `enableKeepAlive`
-   stands — read until the accumulated bytes equal the pinned keep-alive response, send the *same* request again on
-   the same socket, read until they equal it again, then shut the socket down. The record is
-   `ka|handled=<the requests the handler answered>|first=<escaped response 1>|second=<escaped response 2>|carrierThreads=<n>|clientAmongServer=<b>|heldBefore=<n>|inFlightAfter=<n>|pendingHooks=<n>|runUs=<n>`.
-2. **Clause two — a failing handler (`fa|`).** A second listener and run in the same invocation, whose handler
-   **suspends first** — one millisecond on the server clock — and only then returns `error` for every request, so
-   the failure is raised in a *resumed* continuation rather than in the extent the handler was first called in.
-   The client sends the same request and reads until end of stream. The record is
-   `fa|status=<the code the client parsed out of the status line>|got=<escaped bytes read>|carrierThreads=<n>|heldBefore=<n>|inFlightAfter=<n>|pendingHooks=<n>|runUs=<n>`.
-3. **Clause three — a stalled peer (`idle|`).** A third listener and run, driven by
-   `IO.asTask (Runtime.runVirtual hc e prog)` on its own thread, with `cfg.clock := HarnessClock.clock hc` and
-   `cfg.stallTimeout := 30` — the mode's stated instant as a millisecond API offset, while the record's `stall`
-   and `at` are the harness clock's own nanoseconds (`30000000`). The client connects and **never sends a byte**,
-   then reads under the invocation bound and closes if it fires. Once that run has returned the mode observes its
-   executor immediately. The record is
-   `idle|stall=<stallTimeout in ns>|at=<hc.now after the run>|pendingAfter=<hc.pending>|clientGot=<escaped bytes, empty>|bounded=<yes|no>|carrierThreads=<n>|clientAmongServer=<b>|heldBefore=<n>|inFlightAfter=<n>|pendingHooks=<n>|runUs=<n>`.
-
-**Then.** Each clause has its own record, its own detector and its own `Then`, evaluated in the order O1, O2, O3,
-and the tid control's `connctl|` reading after them, so the first assertion a run reports is never
-interleaving-dependent. A clause's record is bound by its own named fields; `first`, `second`, `got` and `clientGot`
-are bound by the same rule with the empty string allowed, because a clause that reads nothing is one of the
-outcomes this scenario must be able to observe.
-
-- **SC20-O1.** `handled == 2`; `first == SC20_RESPONSE` and `second == SC20_RESPONSE`, where `SC20_RESPONSE` is
-  the fixture-owned literal derived by driving a fresh `H1.Machine .receiving` with this request and the pinned
-  `200`/`Content-Length: 5`/`hello` head, escaped the way the executable escapes a client's bytes (`\`→`\\`,
-  CR→`\r`, LF→`\n`) — it carries **no** `Connection` header, unlike SC19's, because nothing asked for a close;
-  `carrierThreads == 1` and `clientAmongServer == false`; `inFlightAfter == 0` and `heldBefore != 0`. `pendingHooks`
-  is printed in the record and asserted in no clause — it counts `Runtime.withTimeout`'s leftover timers rather
-  than this driver's behaviour, and this clause's own reading of it is 3 (the two request reads and the end-of-stream
-  read that ends the clause, one registration each). The second exchange is the discriminator: a connection closed
-  after the first response cannot produce a second one.
-- **SC20-O2.** `status == 500` and `got == SC20_FAILURE`, the derived literal of the machine's own
-  `closeWithError .internalServerError` shape; `carrierThreads == 1`; `inFlightAfter == 0` and `heldBefore != 0`,
-  with `pendingHooks` printed and asserted in no clause (this clause's reading of it is 1 — the one request read
-  that won — and once in 60 runs of the mode it read 2, which is why the field is a reading and not an assertion).
-  The failure response is followed by the write side shutting down, which is what ends the client's read.
-- **SC20-O3.** `at == stall` with `stall != 0` — a relation between two stated harness-clock values, both in
-  nanoseconds (`30000000` here) and neither the 30 ms API offset, rather than a constant compared against a
-  literal — `clientGot` empty and `bounded == no`, so the end the client read came from the server's own
-  deadline and not from the client giving up; `pendingAfter == 0` (the timer fired, and no other is outstanding in
-  the timer list — the clause where the timer itself resolved the read); `carrierThreads == 1` and
-  `clientAmongServer == false`; `heldBefore != 0`; and `inFlightAfter == 0`, read **after** the run has returned,
-  from an observation the mode takes immediately: the deadline beat the read, and no further executor step is
-  awaited or taken before the holding is read. The leftover timer is set out below. This
-  clause is also the only evidence that the loop reached its read and
-  parked there: a loop that spun instead would schedule no timer, so the harness clock would never advance and `at`
-  would read `0`.
-
-**Why it is not vacuous.** Four affirmative controls are in the same run. The distinct-thread detector that reads
-every `carrierThreads` is shown, in `connctl|`, counting two on a two-distinct sample and collapsing a repeat, so a
-`1` is a reading rather than a stuck counter — and a control that does not hold is reported as a fixture defect,
-separately from the `Then`. Clause one's `first` and `second` are read by the same client helper and the same read
-path that clause three uses and finds empty, so clause three's emptiness is an absence with a positive control in
-the same run. Clause three's `stall`/`at` pair is a relation between two stated harness instants, with `at = 0` as
-the near miss the detector must reject. And each clause's `heldBefore != 0` shows that the observer reporting
-nothing held was itself holding three items when it was read. Each detector is exercised before its record is read:
-it accepts a record written from the record syntax and the expectation, and rejects the near misses its clause is
-built to tell apart — for O1 one served exchange, a second response that asked for a close (SC19's response), a
-response with one byte appended, a client on the server thread, a task left in flight; for O2 a `200`, a response
-with one byte appended, a response whose `\r\n` was rewritten to `\n`, a task left in flight; for O3 a run that never
-reached the stated instant, a client that read a byte, a client that gave up first, a timer left outstanding.
-
-**The leftover, and why no clause asserts its count.** A winning computation leaves the timer's own wheel entry
-registered until the deadline reaps it; removing it eagerly is a separate deferral over `Runtime/Time.lean`'s
-timer machinery, and asserting the count would make these clauses assert that rather than the driver. The record
-reads it:
-
-- **Where the read won, the timer stays registered.** A `withTimeout` whose read won leaves its sleep arm's timer
-  registered until it fires with nobody waiting, so `pendingHooks` reads one registration per read that won: clause
-  one 3 — the two request reads and the end-of-stream read that ends the clause, one registration each — clause two 1
-  (the one request read; the failure answer halts the machine, so there is no end-of-stream read), and clause three
-  0, because the timer that resolved *that* read is the harness clock's, whose sleep registers no hook at all. The
-  count is a reading of the instant it is taken rather than a quantity a clause can assert — clause two read 2 once
-  in 60 runs of the mode and 1 in the other 59, because the connection's own last await can still be in flight when
-  the record is read — so `pendingHooks` is printed in all three records and compared in none.
-
-Clause three's record is taken from an immediate observation after its run returns: the mode awaits that run
-directly and then reads its executor, with no further executor step awaited or taken for the record.
-
-**The bound, and what it does not bound.** One deadline, in one place: it wraps the read for request bytes, so a
-peer that sends nothing, one that stops mid-head and one that idles between requests are the same case — the socket
-gave no byte within the bound. On expiry the connection ends with **nothing written**: the peer may not have sent a
-request at all, so answering `408` would be a claim about a request we may not have received. The residual limit is
-stated rather than hidden: a peer that sends one byte before each deadline keeps a connection alive indefinitely,
-because the total time to a complete head is not bounded, and the shipped server's cumulative per-head deadline is
-deliberately **not** carried — under `runVirtual` the harness advances while our read leaf is parked, so a virtual
-timer always beats a real socket read, and a clause whose point was "the peer's bytes arrive, then it stalls" would
-be decided by scheduling rather than by the code. The bound is not a deadline for the handler or for the accept
-either: a handler that never returns is unbounded, and `Listener.accept` is the accept loop's leaf.
-
-**Two further limits, stated.** A handler's failure is **answered, not re-raised**: the accept loop discards each
-connection's result (`Task.Registry.joinAll` awaits with `let _ ← Async.await h`), so the observable is the bytes
-the peer gets, and a caller that needs the exception records it in its own handler. And pipelining — a request whose
-bytes are already buffered when the next read would have happened — is a **consequence** of the connection loop and
-not a claim of this scenario: SC20's client is sequential and asserts nothing about it. The client's own reads are
-bounded in live time; that bound is an invocation bound so that no clause can hang, and it is never the relation a
-clause asserts — which is exactly why clause three, and only clause three, records whether it fired. When it fires
-the client closes its write side, which is what ends the peer's read. The mode then awaits that run directly with
-`IO.wait server3T` before taking the clause's record, so the clause reports the peer's behaviour rather than
-hanging on it. Clause three's record is taken from an immediate observation after that run returns; no further
-executor step is awaited or taken for it, and a run that does not return is reported by the outer watchdog as a
-setup error rather than as this `Then`. The assertion is the holding that observation reads, not the mechanics of
-any later step.
-
-______________________________________________________________________
 
 ### SC7 — sockets on our carriers: one server thread, and a client that is not on it
 
@@ -2017,8 +1835,8 @@ server's `sc23|` tid records on its stdout.
 
 **When.** The client writes `AAAA` and, after a pause, `BBBB`. The served parent awaits the child for the
 first chunk, then for the second, then sends both answers back together. The read runs under the fixture's own
-5 s bound, whose firing is recorded as `bounded`, exactly SC20-O3's shape: the bound is an invocation bound
-and a conjunct of the relation, never the relation itself.
+5 s bound, whose firing is recorded as `bounded` in the idiom the invocation-bound readings share: the bound is
+an invocation bound and a conjunct of the relation, never the relation itself.
 
 **Then.** Four conjuncts, each its own detector, with the controls below read in the same invocation.
 
@@ -2172,34 +1990,45 @@ client under a 1 s bound against a silent `cps` connection, which must exit 124.
 scenario observes that no second resume reaches the machine, not the waiter's storage. The select's value type
 is the cells' own, and the tie rule is the registration order of the two awaits in `selectRaw`.
 
-### SC27 — the compiled server: bind, serve, a handler
+### SC27 — a compiled raw-TCP server answers each connection byte-exactly and serves the next one after a close
 
-**Actor.** `lake exe hello <port>` (`LeanIn/Exe/Hello.lean`): a compiled accept loop (`helloServe`) parks on
-`Io.acceptRaw`, spawns `helloConn` per accepted connection through the app's inject, and recurses; the
-connection machine reads the request, writes one fixed response, closes, and reports the close to the spawn
-handle. No `Std.Http.Server` and no stock `Task` is in the serving path.
+**Actor.** `lake exe defuncEcho <port> async` (`LeanIn/Exe/DefuncEcho.lean`): a compiled accept loop parks on
+`Io.acceptRaw`, runs `amEcho` on each accepted connection — a compiled `async` machine that reads with
+`Io.recvRaw`, writes the bytes back, and recurses — and the loop recurses after the connection closes on end of
+stream. The handler is a raw echo: no HTTP request or response byte is involved.
 
-**Boundary.** `nix develop -c bash tests/executor-contract.sh SC27`, on loopback. The exchanges use a client
-whose socket read carries **no bound**, so the request and the expected response travel as files and the
-comparison is `cmp` (byte-for-byte; no command substitution can strip or rewrite bytes). The invocation is
-watchdogged at 20 s, and a watchdog hit fails O3 — the completion proposition is asserted without a socket
-bound, under a watchdog whose firing is itself the observation that the stream never ended. The control uses
-the bounded `ec_client` against a silent connection.
+**Boundary.** `nix develop -c bash tests/executor-contract.sh SC27`, on loopback. The payload travels as a file
+and the comparison is `cmp` (byte-for-byte; no command substitution can strip or rewrite bytes). The client
+half-closes after sending, so the peer's own read sees end of stream and the server closes; the client's socket
+read carries no bound, so a returned exchange is the close observed from the peer's side. The 20 s outer
+watchdog only bounds the invocation: its expiry is a setup error — the bound produced no completion to assert
+on — never the `Then`. The silent-peer control uses the client's own 1 s local bound, which is the detector's
+affirmative case.
 
-**When.** Two sequential connections, each sending the four-line request
-`GET / HTTP/1.1` / `Host: 127.0.0.1` / `Connection: close` / an empty line, from a file.
+**When.** Two sequential connections, each sending the raw payload `sc27 raw payload` from a file and then
+half-closing its write side.
 
-**Then.** Each connection reads, byte-for-byte, `HTTP/1.1 200 OK`, `Connection: close`,
-`Content-Length: 5`, an empty line, then `hello`; both reads reached end of stream.
+**Then.** Each exchange returns normally after reading the exact payload bytes to end of stream.
 
-- **SC27-O1, the response.** Both exchanges are byte-exact against the pinned response, so the handler's
-  write and the close are both observed by the client.
+- **SC27-O1, the payload.** Both exchanges are byte-exact against the sent payload, so the handler's read,
+  write and close are all observed by the client.
 - **SC27-O2, the loop recurs.** The second connection is accepted and answered after the first: the accept
-  loop resumed and recursed, and its per-connection spawn ran as an executor item.
-- **SC27-O3, completion.** Both reads reached end of stream and the invocation watchdog did not fire; the
-  control is the bounded client under a 1 s bound against a connection that sends nothing, which must exit 124 — the handler waits for a request, so an
-  unanswered connection is the detector's affirmative case.
+  loop resumed and recursed, and the per-connection machine ran again.
+- **SC27-O3, close and completion.** Both client invocations returned normally, which is the reader reaching
+  end of stream at the server's close: the invoked client only returns when its unbounded read ends, so a
+  non-returning or failed invocation is a setup error rather than this clause. The control is the client's own
+  1 s local bound against a connection that sends nothing, which exits 124 with no bytes — the handler waits
+  for a request, so an unanswered connection is the detector's affirmative case, and a returned exchange is a
+  reading rather than the artifact of a bound.
 
-**Limits, stated.** The scenario reads the compiled path's own output on a real socket; it does not compare
-throughput (that is `bench/threeway.sh`'s separate instrument, run in CI). The response is fixed, so nothing
-here exercises the HTTP protocol machine — SC19/SC20 do.
+**Why.** A compiled accept loop must own the whole serving path: accept, run the connection machine, close on
+end of stream, and return to accept the next connection. The bytes the peer receives and the end of stream it
+reaches are the only externally observable evidence that the handler ran on that connection and that the loop
+came back for the next one; a server that answered other bytes, never closed, or stopped after one connection
+fails this promise even though its process is still alive.
+
+**Limits, stated.** The outer watchdog takes no part in a passing run and its expiry is a setup error, never
+an assertion; no clause asserts elapsed time. The silent-peer control's 124 is the client's own socket bound,
+not the outer bound, and is reported as the detector's affirmative case. The scenario reads the compiled
+path's own output on a real socket; it does not compare throughput. The payload is the peer's own bytes
+echoed, so nothing here exercises a protocol machine.

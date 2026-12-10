@@ -132,8 +132,9 @@ detector records a value when one is published.
 
 **Why.** Existing `IO` handlers keep a supported constructor. Its semantics are stated in
 `LeanIn/Async/Service.lean`: the action runs as one executor step, blocks the dispatcher's carrier until it
-returns, is not interrupted by cancellation, and is counted and waited for by drain. The HTTP driver's own
-scenario (`SC27`) remains unchanged and green; this scenario checks the bridge, not the HTTP server.
+returns, is not interrupted by cancellation, and is counted and waited for by drain. The compiled server's
+own scenario (`SC27`) runs the raw `defuncEcho async` witness in `tests/executor-contract.md`; this
+scenario checks the bridge, not a server protocol.
 
 ## HS7 — a full dispatch queue is a typed refusal and its unit is rolled back
 

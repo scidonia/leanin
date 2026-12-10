@@ -3,9 +3,9 @@
 `LeanIn.Runtime.run` keeps the default-context driver when a listener is bound (`LeanIn/Runtime/Basic.lean`), and
 otherwise gives the calling thread a loop of its own for the duration of the call. `LeanIn.Runtime.runFresh`
 names that fresh branch explicitly, so a caller can keep a listener on the default context and still run on a
-loop of its own. That shape is supported for one standalone caller on the calling thread with no other active
-carrier that could take the program's root: a started carrier taking the root is unsupported and is not
-guaranteed. This contract observes both routes from outside, and the one difference it pins is how long a
+loop of its own. That shape is supported for one standalone caller on the calling thread with no started
+carrier; the caller-owned shape, worker 0 reserved to the caller and live carriers from worker 1, is pinned by
+`RFC1`. This contract observes both routes from outside, and the one difference it pins is how long a
 client created inside the program stays usable — the fresh entry's client is refused after the call, and a
 plain-run client is reused over two calls.
 
@@ -101,12 +101,12 @@ that tree.
 ## Scope
 
 This contract bounds what the entry may be described as promising. Its supported route is one standalone
-compiled caller running on the calling thread with no other active carrier that could take the program's root,
-and on that route it pins two observables: the fresh entry's client has its post-return send refused, and a
-client a listener-bound plain `Runtime.run` created is reused over two calls. An active carrier that takes the
-program's root is unsupported and carries no ownership guarantee. The contract asserts nothing about another
-thread or carrier, and the plain client's reuse is observed through this caller's own later call, not as a
-promise that a driver or carrier outlives the calls for any client. It does not assert a nested-call refusal,
+compiled caller on the calling thread with no started carrier, pinning two observables: the fresh entry's
+client has its post-return send refused, and a client a listener-bound plain `Runtime.run` created is reused
+over two calls. The caller-owned shape with live carriers — worker 0 reserved to the caller, carriers from
+worker 1 — is pinned by `tests/run-fresh-carriers-contract.md` (RFC1); this contract asserts nothing about
+another thread or carrier, and the plain client's reuse is observed through this caller's own later call, not
+as a promise that a driver or carrier outlives the calls for any client. It does not assert a nested-call refusal,
 a diagnostic string for the post-return failure, or support for overlapping `Runtime.runFresh` calls on one
 executor.
 

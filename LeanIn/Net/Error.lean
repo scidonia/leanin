@@ -6,14 +6,12 @@ public section
 /-!
 # Transport errors
 
-The failure channel the network transports report on, and the TLS configuration and error shapes a consumer
-classifies on. This module declares types only: it connects nothing, resolves nothing, and holds no TLS state
-machine. The carriers and the TLS bridge are later work; the shapes are fixed here because every later transport
-compiles against them.
+The failure channel the network transports report on. This module declares the type only: it connects nothing, it
+resolves nothing, and it holds no protocol state. The shape is fixed here because every transport compiles
+against it.
 
-The general channel keeps the consumer's three-way TLS taxonomy beside it rather than folding the two together:
-a transport operation fails with `Error`, and the TLS layer's own failures are `Tls.Error`, which a caller maps
-to the channel it reports on.
+A transport operation fails with `Error`; a layer built on a transport maps its own failures to this channel
+where it reports them.
 -/
 
 namespace LeanIn.Net
@@ -48,31 +46,6 @@ inductive Error where
 `io`, because a carrier reports that it could not perform the operation rather than re-classifying the failure.
 Shared so every carrier maps the same way instead of writing its own fold. -/
 def Error.ofIO (e : IO.Error) : Error := .io (toString e)
-
-namespace Tls
-
-/-- **What a TLS connection needs from the caller.** `caFile` is the CA bundle the peer is verified against, or
-`none` for the platform default. Trust and chain decisions stay in the bridge; this records only the input the
-caller chooses. -/
-structure Config where
-  /-- The CA bundle to verify the peer against, or `none` for the platform default. -/
-  caFile : Option System.FilePath := none
-  deriving Inhabited
-
-/-- **What a TLS connection fails with**, copied in shape from the consumer's `Nats.Transport.TLS.Error`:
-`connect` names an establishment failure, `timeout` a deadline, and `io` the layer below. The finer classes a
-requirements list might name are folded into these three because the consumer classifies on three
-(`docs/nats-transport-plan.md` §6.3). -/
-inductive Error where
-  /-- Establishment failed; the message is the bridge's description. -/
-  | connect (message : String)
-  /-- The handshake or a deadline expired. -/
-  | timeout
-  /-- The stream below failed; the message is that stream's description. -/
-  | io (message : String)
-  deriving Repr, BEq, DecidableEq
-
-end Tls
 
 end LeanIn.Net
 

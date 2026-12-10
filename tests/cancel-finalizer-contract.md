@@ -11,7 +11,7 @@ The task handle's original cell and the cleanup-result channel are separate obse
 carries the task's own outcome; the cleanup channel carries only the terminal published result of the
 cancellation's counted cleanup batch. That channel's off-owner route is `Task.awaitCleanup`, with the
 forwarding `PinnedTask.awaitCleanup`; both are public operations on the fixed tree
-(`LeanIn/Task/Basic.lean:1094`, `LeanIn/Runtime/Net.lean:391`). Exact revision 43b (`43b1698`) does not yet
+(`LeanIn/Task/Basic.lean:1174`, `LeanIn/Runtime/Net.lean:413`). Exact revision 43b (`43b1698`) does not yet
 declare either, so a run at that revision that requires either accessor is prerequisite-blocked at setup
 (exit `2`), not a behavior red. Scenarios whose remaining prerequisite is a cleanup-batch or control-path
 capability the supported surface does not yet provide report a prerequisite (exit `2`) rather than passing
@@ -44,13 +44,18 @@ nix develop -c bash tests/cancel-finalizer-contract.sh CF9f
 nix develop -c bash tests/cancel-finalizer-contract.sh CF9g
 nix develop -c bash tests/cancel-finalizer-contract.sh CF10
 nix develop -c bash tests/cancel-finalizer-contract.sh CF-drain
+nix develop -c bash tests/cancel-finalizer-contract.sh CF11
+nix develop -c bash tests/cancel-finalizer-contract.sh CF12
 ```
 
 The sole selector argument names the scenario; no argument selects `CF1`. The shell drives the public
 `controls` executable in its `--cancel-finalizer` record mode, reads one structured `cf|` record, and asserts
-from its named fields. No scenario reaches a network service, a language model or a live clock: the pinned
-route is a local loopback connection, the child's clock never fires, and the finalizer gate is a mutex and
-condition variable released by a dedicated thread.
+from its named fields. No scenario reaches a network service, a language model or a live clock. The original
+pinned-route cases use a local loopback connection and a child clock that never fires, and their finalizer
+gate is a mutex and condition variable released by a dedicated thread. The newer `Task.Async` cases — `CF5`,
+`CF-drain`, `CF7b`, `CF11` and `CF12` — use no pinned route: their readiness and finalizer gates are
+`Task.Sync.Channel` signals and ordinary `Task.Async.await` delivery, none of them waits on a live clock, and
+none reaches a network service.
 
 Exit status: `0` the selected scenario and its own controls hold; `1` the selected scenario's own `Then` does
 not hold; `2` a setup condition before the assertion — a missing public operation, a control that did not
@@ -63,6 +68,23 @@ the named `.userError` values as `userError:<message>`. The marker `-` means no 
 the result category. `IO.Error` has no `Eq` instance, so these fields are compared by rendered text; this is
 lossless for the fixed `.userError` values this contract supplies. Category and exact-payload assertions are
 separate.
+
+### Supported selectors at this base
+
+Exactly five selectors run a behavioral case at this base: `CF1`, `CF2`, `CF3`, `CF9a` and `CF9f`. Every
+other defined selector exits `2` before any assertion on this base, and an undefined selector name is a
+setup error. With `c4` and the exact F1 overlay, ten behavioral selectors run: `CF1`, `CF2`, `CF3`, `CF5`,
+`CF-drain`, `CF7b`, `CF9a`, `CF9f`, `CF11` and `CF12`. The five newer finalizer modes — `CF5`, `CF-drain`,
+`CF7b`, `CF11` and `CF12` — require that overlay and exit `2` as setup on this base; on it, `CF5`,
+`CF-drain`, `CF7b` and `CF11` exercise their finalizer-inert cut expectation, and `CF12` is fixed-tree only
+with no pre-fix assertion red.
+
+The remaining blocked selectors are `CF4`, `CF6a`-`CF6c`, `CF7a`, `CF9b`-`CF9e` and `CF9g`, each for an
+absent receipt/batch, cleanup-error or registration/take control; `CF8`, whose control mode and
+foreign-route witness remain unsupported (#89) even though the same-executor non-owner `cancelShared`
+exists; and `CF10`, which lacks a public pre-enqueue refusal trigger. A blocked selector exits `2` before any
+assertion and is setup evidence, never behavioral evidence: it neither passes nor fails the case it names,
+and no blocked case is counted as covered.
 
 ### Exact-error check mode
 
@@ -128,7 +150,7 @@ the consumer that believes the resource is released.
 
 **Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF2`, which invokes
 `lake exe controls --cancel-finalizer CF2` and the same public pinned operations as CF1. The separate
-CF-drain scenario covers public `Registry.drain` waiting through a cancelled handle's cell; it is
+CF-drain scenario covers public `Registry.drain` waiting through a cancelled handle's settlement; it is
 prerequisite-blocked at base and is not replaced by this scenario.
 
 **Given.** The CF1 arrangement, with the registered finalizer gated: it parks through
@@ -217,25 +239,53 @@ distinct is what makes both true.
 **Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF5`, which invokes
 `lake exe controls --cancel-finalizer CF5`.
 
-**Given.** A race between one already-ready task and one losing task whose body is parked and whose
-registered finalizer is gated.
+**Given.** Two same-typed `Nat` tasks under `Runtime.race`: the first is already ready and yields the fixed
+value `17`; the second is produced by `Async.spawn (Async.finally body gatedFin)`, whose body signals a
+deterministic start channel and then parks, and whose finalizer `gatedFin` parks at a deterministic gate when
+it runs. On the fixed path the wrapper's first-step finalizer registration precedes the body, so the start
+signal also establishes that registration; on the finalizer-inert cut the wrapper's registration
+branch and fin start/enqueue are removed, so the finalizer never runs while the body still signals.
+`Runtime.race` is invoked with the explicit typed cancellation argument `v = 29`.
 
-**When.** The caller invokes `Runtime.race`, observes the winner's returned value, then releases the losing
-finalizer's gate and observes the loser's handle.
+**When.** The caller awaits the body's start signal, then invokes `Runtime.race` with `v = 29` over the two
+`Nat` tasks and records the returned index and value. After the race has returned and cancelled the loser,
+the caller probes the losing handle with the public same-typed `Task.select loser enteredH`, where `enteredH`
+is a same-typed `Task Nat` resolved by the finalizer's entry signal with a fixed sentinel value. On the fixed
+path the entry observer wins because `gatedFin` has entered and parked while the loser is still unsettled;
+on the cut no entry occurs and the settled loser wins the select first. The probe waits for no event the cut
+cannot produce: on the fixed path the select resolves at finalizer entry, and the caller then releases the
+gate and awaits the loser.
 
-**Then.** There is exactly one record with `winner`, `winnerReturned`, `loserBeforeGate`, `loserAfterGate`,
-`loserFinalizerCount` and `raceCleanupReported`. `winnerReturned = yes` before the gate release;
-`loserBeforeGate = pending`; `loserAfterGate = cancelled` with the race value after the finalizer ran once;
-`loserFinalizerCount = 1`; `raceCleanupReported = no`. The race neither waits for nor observes the loser's
-cleanup outcome.
+**Then.** There is exactly one `cf|case=CF5|` record with exactly the fields `case`, `winnerIndex`,
+`winnerValue`, `raceValue`, `selectIndex`, `finEntry`, `loserValueAfterGate` and
+`loserFinalizerCount`, in that order and nonempty. `Runtime.race`'s public result
+is the typed pair `(index, value)` only; the record adds no cleanup-result field and synthesises none.
+`selectIndex = 1` and `finEntry = yes` are the case's own ordering/entry `Then` and are asserted first: the
+fin-entry observer won while the losing handle was still unsettled under its gated finalizer, so the race had
+not forced the loser to settle before the finalizer was entered. `winnerIndex = 0` and
+`winnerValue = 17`: the race returned the ready first task — index `0` with its own value — before the gate
+release. `raceValue = 29`: the record carries the cancellation argument the scenario passed, so the loser's
+value is bound to it rather than to a retyped constant. After
+the release, the loser's await returns the scalar `loserValueAfterGate = 29`, exactly equal to
+`raceValue`. The parked loser body and `Runtime.race`'s own cancellation are why that value is the
+cancellation's: `Runtime.race` (`LeanIn/Runtime/Leaf.lean:397-407`) selects the winner, calls
+`cancel hooks t push v` for every other task, and returns only the `(index, value)` pair.
+`loserFinalizerCount = 1`: the loser's registered finalizer ran exactly once.
 
-**Prerequisite.** A caller-facing finalizer registration on a plain raced `Task` handle remains absent
-(tracked in #86); the only registration operation is pinned, and a `PinnedTask` exposes no `Task` handle to
-race. The published cleanup channel is observable through the public cleanup accessors. The shell therefore
-reports a setup error naming the absent operation rather than an assertion red.
+**Expected own-Then failure.** On the finalizer-inert cut the wrapper removes its registration
+branch and the fin start/enqueue, so the finalizer never runs and nothing holds the losing handle's
+settlement: the race cancels the loser with the race argument, and the settled loser wins the select
+first. The record reports `selectIndex = 0`, `finEntry = no` and `loserFinalizerCount = 0`, with
+`loserValueAfterGate = -` because the cut never awaits the loser; the winner-side fields
+(`winnerIndex = 0`, `winnerValue = 17`, `raceValue = 29`) hold on both trees, so they do not distinguish
+the cut. The contract's
+`selectIndex = 1` assertion is asserted first and fails immediately, before the gate is released and before
+the count is asserted. The cut must not await a fin entry that never occurs; a hang, a missing record, a
+setup error or a broken control is never this red.
 
 **Why.** A race must return a ready value promptly; delaying the winner behind a loser's cleanup would turn a
-selection into a wait. The loser's own consumer still learns when its cleanup finished.
+selection into a wait. The race's public result carries only `(index, value)` and no cleanup outcome; the
+loser's own handle reports its own result to its consumer.
 
 ## CF6a — the empty cancellation batch parks before its result exists
 
@@ -340,30 +390,49 @@ body rather than racing a take. The shell reports a setup error (exit `2`).
 context token is set leaks the resource; running it under the original token is worse, because the token is
 already cancelled.
 
-## CF7b — an ordinary unregister that parks keeps its counted slot
+## CF7b — a gated finalizer is entered while the wrapped handle is unsettled
 
-**Actor.** A caller racing ordinary finalizer unregistration against cancellation.
+**Actor.** A caller of public `Task.select` over a wrapped handle and a fin-entry observer.
 
 **Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF7b`, which invokes
 `lake exe controls --cancel-finalizer CF7b`.
 
-**Given.** An ordinary finalizer removed from the registry and started on the ordinary path, parked at a
-deterministic gate; a cancellation arrives while it is parked.
+**Given.** `h` is `Async.spawn (Async.finally body gatedFin)` over `Except IO.Error Nat`: the body announces
+its start and completes with `.ok 7`; `fin` signals `entered` and parks at a deterministic gate. `entered` is
+a same-typed `Task (Except IO.Error Nat)` resolved by that signal with the fixed sentinel `.ok 9`. On the
+fixed path the wrapper's first-step registration precedes the body, so the start announcement also
+establishes that registration; on the finalizer-inert cut the wrapper's registration branch and fin
+start/enqueue are removed, so the finalizer never runs while the body still announces its start. On the fixed
+path the wrapper awaits the gated finalizer before settling `h`; on the cut `h` settles un-gated with `.ok 7`
+and `entered` never resolves.
 
-**When.** The gate is released and the task handle and cleanup channel are observed.
+**When.** The caller evaluates `Task.select h entered` over the `Task (Except IO.Error Nat)` handles. On the
+fixed path the select resolves when `fin` enters; the caller then cancels `h` with
+`Except.error (IO.userError "cf: CF7b child cancelled")`, releases the finalizer gate, and awaits `h`.
 
-**Then.** One record with `winner`, `finalizerCount`, `pendingAtCancel`, `cellOutcome` and
-`cleanupOutcome`. `winner = ordinary`: exactly one path won ownership of the slot. `finalizerCount = 1`: the
-parked finalizer completed once. `pendingAtCancel = 1`: its slot was counted when the cancellation arrived.
-`cellOutcome = userError` with the cancellation text; `cleanupOutcome` carries the ordinary finalizer's own
-outcome when cancellation adopted an unowned receipt, and is `ok` when the ordinary path retained it. It is
-never a second copy of the cell result.
+**Then.** One record with `case`, `selectIndex`, `finEntry`, `handleBeforeRelease`, `finalizerCount`,
+`outcome` and `outcomeError`. Fixed path: `selectIndex = 1` and `finEntry = yes`: the
+select returned the fin-entry observer while `h` was not ready; `handleBeforeRelease = pending`;
+`finalizerCount = 1`; `outcome = userError` and
+`outcomeError = userError:cf: CF7b child cancelled`. The handle settles only after the counted cleanup
+completed. `selectIndex = 1` and `finEntry = yes` are the ordering/entry `Then`; the cancellation, once-only
+and settlement fields are asserted only after them.
 
-**Prerequisite.** The cleanup accessor is public. The registration/unregistration surface and the control
-path this scenario drives remain absent (tracked in #89); the shell reports a setup error (exit `2`).
+**Expected own-Then failure.** On the finalizer-inert cut `fin` is never started, entered or
+enqueued, so the finalizer never runs, `entered` never resolves and the settled `h` wins the same select:
+the record reports `selectIndex = 0` and `finEntry = no`, and the contract's `selectIndex = 1` assertion
+fails immediately without awaiting an entry that cannot come. The cut does not cancel `h` and records `-` for
+the cancellation and cleanup fields it did not observe; it is not evidence for in-flight cancellation,
+once-only cleanup or delayed settlement, and those assertions belong only to the fixed path. A hang, in
+particular any wait for fin entry, a missing record, a setup error or a broken control is never this red.
 
-**Why.** An ordinary finalizer that is already running is work in flight. A cancellation that ignores its
-counted slot settles too early; one that runs the same finalizer again duplicates an external side effect.
+**Why.** On the fixed path the wrapper enqueues its first-step registration before the user body runs, so
+once the body has announced its start a cancellation there can no longer miss a registered finalizer. On the
+finalizer-inert cut the body still announces its start but the wrapper removes its registration
+branch and fin start/enqueue, and the `h`-first select records the missing finalizer rather than a settlement
+held for cleanup. A select that returns the handle before the finalizer has even been entered shows that
+settlement was not held for cleanup; a select that returns the entry signal while the handle is unsettled is
+the public shape of that ordering.
 
 ## CF8 — foreign cancellation preserves the pinned owner route
 
@@ -386,9 +455,9 @@ parked finalizer's continuation both ran on the captured owner route, not on the
 no caller-worker equality is asserted. The record does not infer the route from token equality or worker
 coincidence.
 
-**Prerequisite.** The cleanup accessor is public. A public foreign cancellation route for a pinned child
-remains absent (tracked in #88); `Pinned.cancel` refuses a foreign step by design. The shell reports a setup
-error (exit `2`).
+**Prerequisite.** The cleanup accessor is public. The same-executor non-owner `Pinned.cancelShared` now
+exists, but the CF8 control mode and its foreign-route witness remain unsupported (tracked in #89), so the
+scenario cannot be driven through the supported control surface. The shell reports a setup error (exit `2`).
 
 **Why.** Cleanup touches owner-local state (sockets, close callbacks, connection delivery). Running it on the
 thread that happened to request the cancellation breaks owner affinity for every later operation.
@@ -583,30 +652,144 @@ If a public trigger is later supplied, the record must show: the refusal becomes
 the slot is accounted or released exactly once; accessors wake; a successfully delivered hook started at most
 once; and a callback that runs and whose dispatch then throws is counted once.
 
-## CF-drain — `Registry.drain` waits through the cancelled handle's cell
+## CF-drain — `Registry.drain` waits through the cancelled handle's settlement
 
 **Actor.** A caller of the public `Registry.drain` operation.
 
 **Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF-drain`, which invokes
 `lake exe controls --cancel-finalizer CF-drain`.
 
-**Given.** A handler handle added to a `Task.Registry`, whose computation carries one registered finalizer
-parked at a deterministic gate, and a cancellation of that handle.
+**Given.** `h : Task (Except IO.Error Unit)` is `Async.spawn (Async.finally body gatedFin)`, whose body
+signals a deterministic start channel and then parks; `fin` signals `entered` through a sync channel and
+parks at a deterministic gate. `enteredH` is a same-typed `Task Unit` resolved by that signal. The drain
+computation is `do signal drainStarted; Registry.drain reg`, so its signal travels before `Registry.drain`
+runs and the root resumes only after the drain has begun. A same-executor heartbeat task signals its own
+channel from its own step.
+On the fixed path the wrapper's first-step finalizer registration precedes the body, so the start signal
+also establishes that registration; on the finalizer-inert cut the wrapper's registration branch
+and fin start/enqueue are removed, so the finalizer never runs; the cancellation settles the parked body's
+handle un-gated, and `enteredH` never resolves.
 
-**When.** `Registry.drain` is invoked while the finalizer is parked; the gate is released; drain returns.
+**When.** After the body's start signal the caller adds `h` through the public `Registry.add`, cancels it
+with `Except.error (IO.userError "cf: CF-drain child cancelled")`, spawns the drain computation as
+`drainH`, and awaits `drainStarted`, so the drain has begun before the probe. Before the select, on both
+trees, the caller runs the heartbeat on the same executor and awaits its signal; its arrival records
+`carrierBlocked = no`, a setup event rather than an echo. The caller then evaluates the public same-typed
+`Task.select drainH enteredH`. On the fixed path the entry observer wins while `drainH` is still unsettled
+because the gated finalizer holds the handle's settlement; the caller then releases the gate, observes `h`
+once through the public `Async.await h`, and awaits `drainH` separately. On the cut the settled `drainH`
+wins the select and nothing further is awaited, released or observed.
 
-**Then.** One record with `drainReturned`, `finalizerCount`, `cellSettled` and `carrierBlocked`.
-`drainReturned = after`: drain returns only after the finalizer completed and the handle's cell settled with
-the typed cancellation error. `finalizerCount = 1`. `cellSettled = yes`. `carrierBlocked = no`: the owner
-route made progress while drain awaited the cell; drain awaited outside the registry lock and did not block
-the carrier.
+**Then.** One record with `case`, `selectIndex`, `finEntry`, `finalizerCount`, `carrierBlocked`,
+`outcome` and `outcomeError`. Fixed path: `selectIndex = 1` and
+`finEntry = yes`: the fin-entry observer won after the drain had started and while `drainH` was still
+unsettled, so `Registry.drain` was executing and had not returned before the finalizer was entered; its
+return is bounded by the handle's settlement, not by the entry. The control emits its record only after the
+public `Async.await drainH` returns, which happens after the gate release, the finalizer's completion and
+the handle's settlement; no field records that ordering.
+`finalizerCount = 1`: the registered finalizer ran exactly once. `carrierBlocked = no`: the same-executor
+heartbeat's own step signalled its channel before the select, on both trees. It is a setup control that can
+hold on both trees; it is not evidence that the cut exercised carrier progress or any drain or finalizer
+outcome.
+`outcome = userError` with `outcomeError = userError:cf: CF-drain child cancelled`: the handle
+settled with the caller's typed cancellation. `selectIndex = 1` is the ordering `Then`; `finEntry`,
+`finalizerCount` and the settled outcome follow it, and a
+`carrierBlocked` value other than `no` is a control failure (exit `2`).
 
-**Prerequisite.** The cleanup accessor is public. A public finalizer registration on a handle that can be
-added to a `Task.Registry` remains absent (tracked in #87), and the `CF-drain` Control dispatch/mode this
-scenario drives is unsupported (tracked in #89); a pinned child's handle is private and a plain task has no
-caller-facing registration. The shell reports a setup error
-(exit `2`). The scope-teardown `tests/drain-deadline.sh` and `SC15`'s no-finalizer case are not substitutes.
+**Expected own-Then failure.** On the finalizer-inert cut `fin` is never started or entered,
+`enteredH` never resolves, and the cancellation settles the handle so `Registry.drain` returns: after the
+`drainStarted` and heartbeat signals the same select returns `drainH` (`selectIndex = 0`,
+`finEntry = no`), and the contract's `selectIndex = 1` assertion fails first and immediately, without
+awaiting fin entry, without releasing the gate and without awaiting either handle. The cut records `-` for
+the fields it did not observe and is not evidence for handle settlement, the finalizer
+count, carrier progress or the settled outcome; those assertions belong only to the fixed path.
+`carrierBlocked` is a setup control that can hold on both trees; its value does not make the cut evidence
+for carrier progress or for any drain or finalizer outcome. A hang, in particular any wait for fin entry, a
+missing record, a setup error or a broken control is never this red.
 
 **Why.** Drain is the server's shutdown barrier. If it returns before a cancelled handler's cleanup completes,
 the loop closes resources the cleanup is still using; if it blocks the carrier waiting, the cleanup that must
-run on that carrier can never progress.
+run on that carrier can never progress. The scope-teardown `tests/drain-deadline.sh` and `SC15`'s
+no-finalizer case are not substitutes.
+
+## CF11 — a gated finalizer is observed before the handle settles
+
+**Actor.** A public caller of `Task.select` over a wrapped handle and a channel-waiting observer.
+
+**Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF11`, which invokes
+`lake exe controls --cancel-finalizer CF11`.
+
+**Given.** `h` is `Async.spawn (Async.finally body gatedFin)` over `Nat`: the body announces its start and
+completes with the fixed value `7`; `fin` signals an entry channel and parks at a deterministic gate.
+`entered` is a same-typed `Task Nat` that awaits that channel and returns the fixed sentinel `9`. On the
+fixed path the wrapper awaits the gated finalizer before settling `h`; on the finalizer-inert cut
+the wrapper's registration branch and fin start/enqueue are removed, so the finalizer never runs, `h`
+settles un-gated with `7` and the entry channel is never signalled.
+
+**When.** The caller evaluates `Task.select h entered`; on the fixed path the entry observer resolves only
+after `fin` has entered and parked, and the caller then releases the gate and awaits `h`.
+
+**Then.** One record with `case`, `selectIndex`, `selectedValue`, `finalizerCount` and `handleValue`. Fixed
+path: `selectIndex = 1` and `selectedValue = 9`: the entry observer won while `h` was not ready;
+`finalizerCount = 1`; `handleValue = 7`: after the release `h` returns the body value. The caller uses only
+public `Task.select`, public await operations and a sync channel; it inspects no task `cell`, installs no
+internal registration hook and uses no clock. `selectIndex = 1` is the ordering `Then`; the value and count
+assertions follow it.
+
+**Expected own-Then failure.** On the finalizer-inert cut `fin` is never started or enqueued, never
+signals the entry channel, and `h` settles un-gated with `7`, so the same select returns `h`: the record
+reports `selectIndex = 0`, and the contract's `selectIndex = 1` assertion fails without waiting for fin
+entry. The cut is not evidence for the count or handle-value claims, which belong to the fixed path. A hang,
+a missing record, a setup error or a broken control is never this red.
+
+**Why.** Selection between a handle and its cleanup signal must reflect which one is actually ready. A
+handle that wins before its finalizer has been entered is a handle whose settlement was not held for
+cleanup, and the caller would act on a release that has not happened.
+
+## CF12 — a finalizer resumed through ordinary async delivery reports its failure
+
+**Actor.** A public caller of `Async.await`, `Registry.drain` and `Task.awaitCleanup` around a cancelled
+wrapped handle.
+
+**Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF12`, which invokes
+`lake exe controls --cancel-finalizer CF12`.
+
+**Given.** `h : Task (Except IO.Error Unit)` is `Async.spawn (Async.finally body fin)`: the body announces its
+start and then parks, so it never returns; `fin` signals entry on the single-reader sync channel `enteredC`,
+parks through ordinary sync-channel/`Task.Async.await` delivery — which preserves the waiter's token — and
+throws the fixed `IO.Error.userError "cf: CF12 finalizer failed"` when the gate is released. `enteredH` is a
+same-typed `Task Unit` that waits on `enteredC`. The drain computation is `do signal drainStarted;
+Registry.drain`.
+`fin` neither calls nor is resumed through `Task.awaitCleanup`; a finalizer resumed through that primitive
+is outside this contract.
+
+**When.** After the body's start signal, the caller adds `h` through the public `Registry.add` and spawns
+`enteredH` waiting on the single-reader entry channel `enteredC` — the root never reads `enteredC` itself —
+then cancels `h` with `Except.error (IO.userError "cf: CF12 child cancelled")`, so the caller's cancellation
+value is the handle's result. The caller then spawns `drainH` from the drain computation
+(`signal drainStarted; Registry.drain`), awaits `drainStarted`, and evaluates the public same-typed
+`Task.select drainH enteredH` while the gate is closed. Index 1 at that select means the entry signal
+arrived and the drain remains pending. The caller then starts the separate observer task that runs exactly
+one public `Async.await h`, releases the finalizer gate so the resumed `fin` throws and its `.error` is
+captured, collects the observer's result, reads the caller-side `Task.awaitCleanup h` result only after
+cleanup completes, and awaits `drainH` separately; the drain's own internal await of `h` is the second
+handle observation, not a second explicit await.
+
+**Then.** One record with `case`, `drainSelectIndex`, `awaitOutcome`, `awaitError`, `cleanupOutcome` and
+`cleanupError`. `drainSelectIndex = 1` is the ordering `Then` and is asserted first: the fin-entry observer
+won while the drain was still unsettled and `fin` was gated, so the drain had not completed before the
+finalizer's cleanup. `awaitOutcome = userError` with `awaitError = userError:cf: CF12 child cancelled`: the
+one explicit public `Async.await h` observes the handle settle with the caller's cancellation value, not
+the finalizer's failure. `cleanupOutcome = userError` with
+`cleanupError = userError:cf: CF12 finalizer failed`: the separate caller-side `Task.awaitCleanup h` returns
+the finalizer's own failure, not the cancellation. No field records a count, and the record makes no
+once-only cell or publication claim. The caller-side `Task.awaitCleanup` only observes the completed cleanup
+result; it does not cover, and is not a substitute for, a finalizer resumed through that primitive.
+
+**Why.** A finalizer resumed through ordinary delivery must not lose its failure: the caller-side accessor
+is the public channel that reports it, while the handle's own result keeps the cancellation value. The
+ordinary sync-channel/`Task.Async.await` delivery preserves the waiter's token, so the resumed finalizer's
+throw is captured and reported; on the pre-fix tree that uncaptured throw cannot reach an assertion. A
+finalizer resumed through `Task.awaitCleanup` is a different resume path and is out of scope. A failure that
+propagates nowhere hangs the drain that is waiting for cleanup, and a failure that replaces the cancellation
+result would misreport the cancellation.

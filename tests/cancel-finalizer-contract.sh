@@ -26,7 +26,14 @@
 #
 # The scenarios that need a public registration surface the API does not yet expose, or a harness
 # control mode the control surface does not provide, report exit 2 with the missing operation. They
-# are not assertion reds. No scenario reaches a network service, a language model or a live clock.
+# are not assertion reds. Only CF1, CF2, CF3, CF9a and CF9f run a behavioral case at this base; every
+# other selector exits 2 before any assertion. With c4 and the exact F1 overlay, ten behavioral
+# selectors run: CF1, CF2, CF3, CF5, CF-drain, CF7b, CF9a, CF9f, CF11 and CF12; the five newer finalizer
+# modes require that overlay and exit 2 here as setup. The remaining blocked selectors are CF4,
+# CF6a-CF6c, CF7a, CF9b-CF9e and CF9g for absent receipt/cleanup/registration controls, CF8 for its
+# unsupported control mode and foreign-route witness (#89) despite same-executor cancelShared, and CF10
+# for the missing pre-enqueue refusal trigger; a blocked selector is never behavioral evidence.
+# No scenario reaches a network service, a language model or a live clock.
 
 set -uo pipefail
 
@@ -267,6 +274,208 @@ check_cf9f() {
     "$count" "$outcome" "$after" "$cleanup"
 }
 
+# A selector whose record mode is not in this tree's control prints a placeholder `unknown=1` record:
+# the mode is absent, which is setup, never the scenario's own assertion.
+require_mode() {
+  local scenario="$1" rec="$2"
+  if [ "$(field "$rec" unknown)" = "1" ]; then
+    setup_error "$scenario: the control has no ${scenario} record mode on this tree"
+  fi
+}
+
+check_cf5() {
+  local rec index value race sel entry afterValue count
+  rec="$(record_of CF5)" || return 1
+  require_mode CF5 "$rec"
+  require_fields CF5 "$rec" \
+    "case winnerIndex winnerValue raceValue selectIndex finEntry loserValueAfterGate loserFinalizerCount" || return 1
+  index="$(field "$rec" winnerIndex)"
+  value="$(field "$rec" winnerValue)"
+  race="$(field "$rec" raceValue)"
+  sel="$(field "$rec" selectIndex)"
+  entry="$(field "$rec" finEntry)"
+  afterValue="$(field "$rec" loserValueAfterGate)"
+  count="$(field "$rec" loserFinalizerCount)"
+  if [ "$sel" != "1" ]; then
+    fail "CF5 Then: Task.select returned index ${sel} before the finalizer was entered, expected the entry observer (1) while the loser was still unsettled" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$entry" != "yes" ]; then
+    fail "CF5 Then: the finalizer entry is ${entry}, expected yes while the loser is unsettled" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$index" != "0" ] || [ "$value" != "17" ]; then
+    fail "CF5 Then: the race returned index ${index} with value ${value}, expected the ready first task (0, 17) before the gate release" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$race" != "29" ]; then
+    fail "CF5 Then: the record carries raceValue=${race}, not the cancellation argument 29 the scenario passed" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$afterValue" != "$race" ]; then
+    fail "CF5 Then: the losing handle yielded ${afterValue}, not the race argument raceValue=${race}" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$count" != "1" ]; then
+    fail "CF5 Then: the losing task's finalizer ran ${count} time(s), expected exactly one" \
+      "record=[$rec]"
+    return 1
+  fi
+  printf 'CF5 Then holds — winnerIndex=%s winnerValue=%s raceValue=%s selectIndex=%s finEntry=%s loserValueAfterGate=%s loserFinalizerCount=%s\n' \
+    "$index" "$value" "$race" "$sel" "$entry" "$afterValue" "$count"
+}
+
+check_cfdrain() {
+  local rec index entry count blocked outcome oerr
+  rec="$(record_of CF-drain)" || return 1
+  require_mode CF-drain "$rec"
+  require_fields CF-drain "$rec" \
+    "case selectIndex finEntry finalizerCount carrierBlocked outcome outcomeError" || return 1
+  index="$(field "$rec" selectIndex)"
+  entry="$(field "$rec" finEntry)"
+  count="$(field "$rec" finalizerCount)"
+  blocked="$(field "$rec" carrierBlocked)"
+  outcome="$(field "$rec" outcome)"
+  oerr="$(field "$rec" outcomeError)"
+  # Carrier progress is a preservation control, validated before any behavioral assertion: a bad heartbeat
+  # can never be reported as the cut's expected red.
+  if [ "$blocked" != "no" ]; then
+    setup_error "CF-drain control: the same-executor heartbeat signal did not arrive before the probe (carrierBlocked=${blocked})" \
+      "record=[$rec]"
+  fi
+  if [ "$index" != "1" ]; then
+    fail "CF-drain Then: Task.select returned index ${index} before the finalizer was entered, expected the entry observer (1) after the drain started and while it was still unsettled" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$entry" != "yes" ]; then
+    fail "CF-drain Then: the finalizer entry is ${entry}, expected yes while the drain is unsettled" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$count" != "1" ]; then
+    fail "CF-drain Then: the finalizer ran ${count} time(s), expected exactly one" "record=[$rec]"
+    return 1
+  fi
+  if [ "$outcome" != "userError" ] || [ "$oerr" != "userError:cf: CF-drain child cancelled" ]; then
+    fail "CF-drain Then: the cancelled handle settled with ${outcome}/${oerr}, expected the caller's cancellation userError:cf: CF-drain child cancelled" \
+      "record=[$rec]"
+    return 1
+  fi
+  printf 'CF-drain Then holds — selectIndex=%s finEntry=%s finalizerCount=%s carrierBlocked=%s outcome=%s\n' \
+    "$index" "$entry" "$count" "$blocked" "$outcome"
+}
+
+check_cf7b() {
+  local rec index entry ready count outcome oerr
+  rec="$(record_of CF7b)" || return 1
+  require_mode CF7b "$rec"
+  require_fields CF7b "$rec" \
+    "case selectIndex finEntry handleBeforeRelease finalizerCount outcome outcomeError" || return 1
+  index="$(field "$rec" selectIndex)"
+  entry="$(field "$rec" finEntry)"
+  ready="$(field "$rec" handleBeforeRelease)"
+  count="$(field "$rec" finalizerCount)"
+  outcome="$(field "$rec" outcome)"
+  oerr="$(field "$rec" outcomeError)"
+  if [ "$index" != "1" ]; then
+    fail "CF7b Then: Task.select returned index ${index} before the finalizer was entered, expected the fin-entry observer (1)" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$entry" != "yes" ]; then
+    fail "CF7b Then: the finalizer entry is ${entry}, expected yes while the handle is unsettled" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$ready" != "pending" ]; then
+    fail "CF7b Then: the handle was ${ready} before the gate release, expected pending until cleanup completed" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$count" != "1" ]; then
+    fail "CF7b Then: the finalizer ran ${count} time(s), expected exactly one" "record=[$rec]"
+    return 1
+  fi
+  if [ "$outcome" != "userError" ]; then
+    fail "CF7b Then: the handle settled with ${outcome}, not the caller's userError" "record=[$rec]"
+    return 1
+  fi
+  if [ "$oerr" != "userError:cf: CF7b child cancelled" ]; then
+    fail "CF7b Then: the settled error payload is [${oerr}], not [userError:cf: CF7b child cancelled]" \
+      "record=[$rec]"
+    return 1
+  fi
+  printf 'CF7b Then holds — selectIndex=%s finEntry=%s finalizerCount=%s outcome=%s\n' \
+    "$index" "$entry" "$count" "$outcome"
+}
+
+check_cf11() {
+  local rec index selected count value
+  rec="$(record_of CF11)" || return 1
+  require_mode CF11 "$rec"
+  require_fields CF11 "$rec" "case selectIndex selectedValue finalizerCount handleValue" || return 1
+  index="$(field "$rec" selectIndex)"
+  selected="$(field "$rec" selectedValue)"
+  count="$(field "$rec" finalizerCount)"
+  value="$(field "$rec" handleValue)"
+  if [ "$index" != "1" ]; then
+    fail "CF11 Then: Task.select returned index ${index} while the handle was unsettled, expected the entry observer (1)" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$selected" != "9" ]; then
+    fail "CF11 Then: the selected entry value is ${selected}, expected the fixed sentinel 9" "record=[$rec]"
+    return 1
+  fi
+  if [ "$count" != "1" ]; then
+    fail "CF11 Then: the finalizer ran ${count} time(s), expected exactly one" "record=[$rec]"
+    return 1
+  fi
+  if [ "$value" != "7" ]; then
+    fail "CF11 Then: the handle returned ${value} after the gate release, expected the body value 7" \
+      "record=[$rec]"
+    return 1
+  fi
+  printf 'CF11 Then holds — selectIndex=%s selectedValue=%s finalizerCount=%s handleValue=%s\n' \
+    "$index" "$selected" "$count" "$value"
+}
+
+check_cf12() {
+  local rec sel aout aerr cout cout_err
+  rec="$(record_of CF12)" || return 1
+  require_mode CF12 "$rec"
+  require_fields CF12 "$rec" \
+    "case drainSelectIndex awaitOutcome awaitError cleanupOutcome cleanupError" || return 1
+  sel="$(field "$rec" drainSelectIndex)"
+  aout="$(field "$rec" awaitOutcome)"
+  aerr="$(field "$rec" awaitError)"
+  cout="$(field "$rec" cleanupOutcome)"
+  cout_err="$(field "$rec" cleanupError)"
+  if [ "$sel" != "1" ]; then
+    fail "CF12 Then: drainSelectIndex is ${sel}, expected the entry observer (1) while the drain was still unsettled" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$aout" != "userError" ] || [ "$aerr" != "userError:cf: CF12 child cancelled" ]; then
+    fail "CF12 Then: the explicit await observed ${aout}/${aerr}, expected the caller's cancellation userError:cf: CF12 child cancelled" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cout" != "userError" ] || [ "$cout_err" != "userError:cf: CF12 finalizer failed" ]; then
+    fail "CF12 Then: the caller-side cleanup observation is ${cout}/${cout_err}, expected the finalizer's userError:cf: CF12 finalizer failed" \
+      "record=[$rec]"
+    return 1
+  fi
+  printf 'CF12 Then holds — drainSelectIndex=%s awaitOutcome=%s cleanupOutcome=%s\n' \
+    "$sel" "$aout" "$cout"
+}
+
 blocked() {
   printf '%s: prerequisite-blocked — %s\n' "$1" "$2" >&2
   exit 2
@@ -291,7 +500,8 @@ case "$scenario" in
     blocked CF4 "the non-owner cleanup-error control mode this scenario drives is not yet reachable through the supported control surface (tracked in #89). Task.awaitCleanup and PinnedTask.awaitCleanup are public on the fixed/WIP tree and absent at exact revision 43b, so that absence is a setup prerequisite, not a behavior red"
     ;;
   CF5)
-    blocked CF5 "the scenario needs a caller-facing finalizer registration on a plain raced Task handle; only pinned registration exists (public-route gap #86). The cleanup accessors are public on the fixed tree and absent at revision 43b, which is a setup prerequisite, not a behavior red"
+    run_case CF5
+    check_cf5 || exit 1
     ;;
   CF6a)
     blocked CF6a "the scenario needs the terminal cleanup publication through its supported Control mode, which is not provided (unsupported harness mode #89). Task.awaitCleanup is public on the fixed tree and absent at revision 43b, which is a setup prerequisite, not a behavior red"
@@ -306,10 +516,11 @@ case "$scenario" in
     blocked CF7a "the scenario needs its registration/take control path through the supported Control mode, which is not provided (unsupported harness mode #89); Pinned.finally registers inline with its body. The cleanup accessor is public on the fixed tree and absent at revision 43b, a setup prerequisite only"
     ;;
   CF7b)
-    blocked CF7b "the scenario needs its registration/unregistration control path through the supported Control mode, which is not provided (unsupported harness mode #89). The cleanup accessor is public on the fixed tree and absent at revision 43b, a setup prerequisite only"
+    run_case CF7b
+    check_cf7b || exit 1
     ;;
   CF8)
-    blocked CF8 "the scenario needs a public foreign cancellation route for a pinned child (public-route gap #88; Pinned.cancel refuses a foreign step). The cleanup accessor is public on the fixed tree and absent at revision 43b, a setup prerequisite only"
+    blocked CF8 "the scenario needs its CF8 control mode and foreign-route witness, which remain unsupported (#89); the same-executor non-owner Pinned.cancelShared exists, but Pinned.cancel still refuses a foreign step. The cleanup accessor is public on the fixed tree and absent at revision 43b, a setup prerequisite only"
     ;;
   CF9a)
     run_case CF9a
@@ -326,10 +537,19 @@ case "$scenario" in
     blocked CF10 "no public pre-enqueue dispatch-refusal trigger exists; the shared accounted-dispatch helper and both callers are source-review evidence"
     ;;
   CF-drain)
-    blocked CF-drain "the scenario needs a public finalizer registration on a handle that can be added to a Registry (public-route gap #87) and the CF-drain Control mode, which is not provided (unsupported harness mode #89). The cleanup accessor is public on the fixed tree and absent at revision 43b, a setup prerequisite only"
+    run_case CF-drain
+    check_cfdrain || exit 1
+    ;;
+  CF11)
+    run_case CF11
+    check_cf11 || exit 1
+    ;;
+  CF12)
+    run_case CF12
+    check_cf12 || exit 1
     ;;
   *)
-    setup_error "unknown scenario '${scenario}'; select CF1, CF2, CF3, CF4, CF5, CF6a-CF6c, CF7a, CF7b, CF8, CF9a-CF9g, CF10 or CF-drain"
+    setup_error "unknown scenario '${scenario}'; select CF1, CF2, CF3, CF4, CF5, CF6a-CF6c, CF7a, CF7b, CF8, CF9a-CF9g, CF10, CF-drain, CF11 or CF12"
     ;;
 esac
 

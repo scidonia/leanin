@@ -521,8 +521,7 @@ no elapsed time.
 ## What this contract does not claim
 
 - **The ordinary exclusive route.** A plain `Listener.bind` listener keeps the shared delivery, so its
-  handler is a carrier step rather than a loop thread. That behavior is unchanged and is observed by
-  `tests/handler-thread-contract.sh HT1`, which this contract neither replaces nor edits. The group fields
+  handler is a carrier step rather than a loop thread. That behavior is unchanged. The group fields
   (`acceptedLoop`, the group route record) appear only when the explicit group route is selected.
 - **The model's pinned lanes.** The per-carrier lane state and the invariants over it in
   `LeanIn/Model/Multi.lean`, and the executor snapshot's projection of it, are statements about the model's

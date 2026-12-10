@@ -3,13 +3,13 @@
 **Historical design record.** This document describes the TCP and WebSocket client work as it was designed and
 implemented in an earlier revision. The WebSocket module, its `wsClient`/`wsCheck` executables, and its client
 contract tests were removed, not ported; `sc-http-lean` independently provides its own WebSocket layer, while LeanIn
-provides the TCP client and the verified TLS stream only. The design and status text below is kept as history.
+provides the TCP client only. The design and status text below is kept as history.
 
 **Status** — Revised implementation proposal for `scidonia/leanin`. The declarations below sketch interfaces. Repository names and the description of the existing bridge come from the supplied design and should be checked against the target revision before editing.
 
 ## 1. Scope and module boundaries
 
-Build an outbound IPv4 TCP client on LeanIn's existing executor, socket shim and I/O event queue. Build the RFC 6455 WebSocket client on top of that TCP client. A program that imports TCP should acquire neither WebSocket code nor the HTTP server or stock reactor.
+Build an outbound IPv4 TCP client on LeanIn's existing executor, socket shim and I/O event queue. Build the RFC 6455 WebSocket client on top of that TCP client. A program that imports TCP should acquire neither WebSocket code nor any HTTP code, nor the stock reactor.
 
 | Module | Responsibility |
 | --- | --- |
@@ -20,9 +20,9 @@ Build an outbound IPv4 TCP client on LeanIn's existing executor, socket shim and
 | `LeanIn.Net.WebSocket` | Own the upgraded TCP connection, assemble messages and drive control frames and close |
 | `LeanIn.Net` | Optional umbrella import for client applications |
 
-The original design identified `Runtime.Net.connect` as a compatibility bridge to `Std.Async`; that bridge has been removed. Current callers use `LeanIn.Net.Tcp`, which depends directly on `Runtime.Io` and LeanIn's task primitives. The H1 parser remains the server's request parser. Check the transitive imports of both public client modules for `Std.Async`, the stock reactor, `LeanIn.Async` and the HTTP server.
+The original design identified `Runtime.Net.connect` as a compatibility bridge to `Std.Async`; that bridge has been removed. Current callers use `LeanIn.Net.Tcp`, which depends directly on `Runtime.Io` and LeanIn's task primitives. The H1 parser the design checked against was the HTTP server's request parser, and both went with the HTTP layer in 0.11.0. Check the transitive imports of both public client modules for `Std.Async`, the stock reactor, `LeanIn.Async` and any HTTP module.
 
-The first release accepts a caller-resolved IPv4 socket address. The WebSocket authority may still be a hostname, including a non-default port. TLS, DNS lookup, IPv6 transport, server upgrades, extensions, subprotocol negotiation, automatic reconnect and pooling are outside this release. The client does not change the HTTP server or introduce a second reactor.
+The first release accepts a caller-resolved IPv4 socket address. The WebSocket authority may still be a hostname, including a non-default port. TLS, DNS lookup, IPv6 transport, server upgrades, extensions, subprotocol negotiation, automatic reconnect and pooling are outside this release. The client did not change the HTTP server, which was then still in the tree, and does not introduce a second reactor.
 
 ## 2. Native connect and socket identity
 

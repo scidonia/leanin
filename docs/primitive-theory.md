@@ -80,7 +80,7 @@ confirms it, so the claim is mechanical rather than a promise:
 ```
 
 Lean's built-in axioms only — no bridge axioms. What remains axiomatic is the connection between the
-model and the running program (`LeanIn/Theory/Bridge.lean`, seven axioms), each citing the C++ or the
+model and the running program (`LeanIn/Theory/Bridge.lean`, one bridge axiom per native operation), each citing the C++ or the
 standard clause it claims the runtime honours. **The TCB is therefore smaller than this document
 originally claimed**, and the audit is a build step rather than an intention.
 
@@ -194,11 +194,13 @@ ______________________________________________________________________
 - **The compiler and FFI.** Lean's code generator, the C++ compiler, and the ABI are trusted and
   unmodelled. They are part of the TCB and belong in the same table as the axioms, not in a footnote.
 
-The list used to carry `IO.Promise`. It no longer does: the blocking pool's liveness witness reaches
-`IO.Promise.new`, `Promise.resolve` and `Promise.result?` directly
-(`LeanIn/Runtime/Blocking.lean:163-176`), so they are D7's second row, controlled by `controlWitness` —
-what Mutex+Condvar covers is the *queue*, which is not what the witness needed. Anything not on D7's list
-is not used.
+The direct `IO.Promise` operations remain on D7's register. `LeanIn/Runtime/Blocking.lean:163-183` uses
+`IO.Promise.new`, `Promise.resolve` and `Promise.result?` for its liveness witness, controlled by
+`controlWitness`. `LeanIn/Async/StdAsync.lean:114-127` uses those same Promise operations and `Task.map`
+(`sync := true`) to bridge machine completion to `Std.Async.Async`; STD1 in
+`tests/std-async-contract.md` drives a task-backed awaiting machine through that result path. Both direct
+call sites use D7's existing operations and citations; no new primitive is added. `Mutex`+`Condvar` cover the
+queue, not either Promise result path. Anything outside D7's list is not used.
 
 **No change from the multi-carrier work (W8, D19).** The queue discipline at P carriers and its park
 protocol add no direct external operation: one `Std.Mutex` per worker's pool, one for the shared cell —
@@ -206,15 +208,18 @@ protocol add no direct external operation: one `Std.Mutex` per worker's pool, on
 (**A4/A5**), over pure list and `Array` code (the inject's growable deque is pure Lean over `Array`,
 already `Ring`'s container). `IO.asTask … Task.Priority.dedicated` (**A6**) is called by
 `Runtime.startCarriers` in library code and is already controlled by `controlDedicated`. No atomics (the
-absence above still holds), no new syscall, and no `IO.Promise` construction, so `Blocking.lean`'s direct
-promise reach stays the only one and D7's register is unchanged. `#print axioms` for the new model theorems
-names nothing beyond `propext`/`Quot.sound`, and the finding is again D13's.
+absence above still holds), no new syscall or `IO.Promise` construction in this multi-carrier change. At that
+revision, `Blocking.lean`'s direct Promise reach was the only one; the `Std.Async` driver is a later user of the
+same registered operations (current note above), so D7's operation set remains unchanged. `#print axioms` for the new model theorems
+names no bridge axioms: dependencies are the Lean built-ins `propext`, `Quot.sound` and
+`Classical.choice` where a proof uses `by_cases`, `simp` or `split`. The finding is again D13's.
 
 **No change from the sync primitives (W6, D14).** `LeanIn/Task/Sync.lean` adds no primitive above and no
 citation. Its whole mechanism is one `Std.Mutex` critical section per operation — `Std.Mutex.new` and
 `atomically`, which is **A1**, already on the list — over pure list and natural-number code: no atomics
-(the absence above still holds), no new syscall, and no `IO.Promise` reach, so `Blocking.lean`'s direct
-promise reach stays the only one and the register is unchanged. `#print axioms` is unchanged too, because
+(the absence above still holds), no new syscall or `IO.Promise` reach in this sync-primitives change. At that
+revision, `Blocking.lean`'s direct Promise reach was the only one; the `Std.Async` driver is a later user of the
+same registered operations (current note above), so D7's operation set remains unchanged. `#print axioms` is unchanged too, because
 W6 adds no theorem — the semaphore's invariant is stated and deferred in D14, not proved here. The finding
 is the same one D13 made of the blocking pool: a new mechanism over already-registered primitives adds a
 design, not a primitive.
@@ -223,8 +228,10 @@ design, not a primitive.
 direct external operation: its whole mechanism is `Task.Sync.Semaphore` — the W6 primitive, itself one `Std.Mutex`
 critical section over pure list and natural-number code, which is **A1**, already on the list — over
 `Listener.accept`, `Conn.recv` and `Conn.send`, which are W1's socket seam, and `Runtime.withTimeout`, which is
-W3's timer leaf (`Std.Async.sleep`). No atomics (the absence above still holds), no new syscall, and no
-`IO.Promise` reach, so `Blocking.lean`'s direct promise reach stays the only one and D7's register is unchanged.
+W3's timer leaf (`Std.Async.sleep`). No atomics (the absence above still holds), no new syscall or `IO.Promise`
+reach in this accept-loop change. At that revision, `Blocking.lean`'s direct Promise reach was the only one;
+the `Std.Async` driver is a later user of the same registered operations (current note above), so the register
+remains unchanged.
 `#print axioms` for the new theorems names nothing beyond `propext`, `Classical.choice` and `Quot.sound`, and the
 service model itself is pure (no `IO`). The finding is again D13's: a new mechanism over already-registered
 primitives adds a design, not a primitive.
@@ -233,7 +240,9 @@ primitives adds a design, not a primitive.
 `Ctx.local` and `LeanIn/Task/Registry.lean` add no direct external operation: the context is pure structure whose
 operations are a field read and a record update, and the registry's whole mechanism is `Std.Mutex.new`/`atomically`
 — **A1**, already on the list — over pure list code. No atomics (the absence above still holds), no new syscall, and
-no `IO.Promise` reach, so `Blocking.lean`'s direct promise reach stays the only one and D7's register is unchanged.
+no `IO.Promise` reach in this context/registry change. At that revision, `Blocking.lean`'s direct Promise reach
+was the only one; the `Std.Async` driver is a later user of the same registered operations (current note above),
+so D7's operation set remains unchanged.
 `#print axioms` is unchanged too, because W12 adds no theorem — the registry's and the local's invariants are stated
 and argued in D16, not proved here. The finding is again D13's: a new mechanism over already-registered primitives
 adds a design, not a primitive.
@@ -248,8 +257,9 @@ supplies only the signum enumeration: the watcher is the shim's own (`np_uv_sign
 `Io.signalWatch` and delivered to the loop as an `EV_SIGNAL` event. That is D3's wholesale leaf reuse — the
 sockets and timers already stand on the same shim seam — so it is a leaf the register already names ("external
 events"; timers, sockets, signals, processes) rather than a new primitive. No atomics (the absence above still
-holds), no new syscall, and no `IO.Promise` construction in the library, so `Blocking.lean`'s direct promise
-reach stays the only one and D7's register is unchanged. `#print axioms` is unchanged too, because W13 adds no
+holds), no new syscall or `IO.Promise` construction in this runtime change. At that revision, `Blocking.lean`'s
+direct Promise reach was the only one; the `Std.Async` driver is a later user of the same D7 operations, noted
+above, so D7's register is unchanged. `#print axioms` is unchanged too, because W13 adds no
 theorem — the
 handle's critical-section claim and the counters' consistency are stated and argued in D18, not proved here. The
 finding is again D13's: a new mechanism over already-registered primitives adds a design, not a primitive.

@@ -4,6 +4,7 @@ public meta import Lean
 public meta import Lean.Parser.Term
 public meta import LeanIn.Async.Attr
 public import LeanIn.Async.Op
+public import LeanIn.Async.Machine
 public import LeanIn.Task.Basic
 public import LeanIn.Runtime.Net
 public import LeanIn.Runtime.Io
@@ -45,7 +46,7 @@ unbound result discards it and the continuation still runs), `Io.closeRaw`, `VM.
 bind), and **machine calls**: any `*.run` application suspends on the callee, whose `run` must declare its
 completion last — a `Completion` the callee invokes with its result or failure; the generator fills that
 slot with the caller's continuation, so a machine awaiting a machine is a raw resume and **no cell**, exactly
-as `LeanIn.Http.Server.drive`'s `onClose` works. Field types are inferred without a general elaboration pass: a
+as any hand-written completion slot works. Field types are inferred without a general elaboration pass: a
 threaded parameter keeps its signature
 type, a `recvRaw`-bound variable is `ByteArray`, a `recvTimeoutRaw`-bound one is
 `Option (Except IO.Error (Option ByteArray))`, a `sendRaw`/`sendAllRaw`-bound one is `Except IO.Error Unit`,
@@ -57,12 +58,6 @@ arrow ⇒ its domain — and anything else is a **compile error naming the field
 
 namespace LeanIn.Async
 
-/-- The two terminal channels of a compiled machine: a successful result and an ordinary failure. The
-callback syntax exposes this continuation directly; `async def` hides it behind `Task.EAsync`. -/
-structure Completion (α : Type) where
-  done : α → IO Unit
-  fail : IO.Error → IO Unit
-
 /-- **Suspend a compiled machine on a pending computation.** `push` is the executor's inject (the shared
 route): the computation starts under a fresh token and the continuation it leaves is delivered through that
 inject — unless `op` is wrapped by `LeanIn.Async.Service.Local.onOwner`, which leaves the wrapped computation's
@@ -70,9 +65,13 @@ registration and wake path unchanged but delivers its continuation to the servic
 `op` is any `Task.Async α`, including a `Task.EAsync ε α` (which is `Task.Async (Except ε α)`), and
 `resume` receives its result unchanged.
 
-The generated machine lowers `await (LeanIn.Async.awaitOp push op)` to
-`LeanIn.Async.awaitOp push op cont`. The resume value is `op`'s result type, which the compiler does not know
-from the effect, so a binding that lives into the next state is ascribed:
+Both awaiting spellings — `LeanIn.Async.awaitOp push op` and the backend-neutral
+`LeanIn.Async.Machine.awaitOp push op` — lower to the neutral call with the machine's continuation and failure
+channel. Its `LeanIn.Async.Machine.Awaitable` instance for the route and computation chooses the backend: this
+function is LeanIn's instance (the executor inject and a `Task.Async`), and `LeanIn.Async.StdAsync` supplies the
+instance whose route is `Unit` and whose computation is a `Std.Async.Async`. The resume value is `op`'s
+result type, which the compiler does not know from the effect, so a binding that lives into the next state is
+ascribed:
 
 ```lean
 async def fetch (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
@@ -108,6 +107,14 @@ def awaitOp {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
       executorToken := none
       «local» := {} }
   op.step (fun v _ => resume v) ctx
+
+/-- The LeanIn backend of the neutral awaiting form: the route is the executor's inject and the pending
+computation a `Task.Async`, resumed through `LeanIn.Async.awaitOp` exactly as before. The continuation receives
+the computation's own result (a `Task.EAsync`'s `Except` stays in the value), and the failure channel is
+unused: a throw from the continuation keeps the LeanIn runtime's existing propagation. -/
+instance {α : Type} :
+    Machine.Awaitable (LeanIn.Task.Item → BaseIO Unit) (LeanIn.Task.Async α) α where
+  await := fun push op resume _ => LeanIn.Async.awaitOp push op resume
 
 open Lean Lean.Macro Lean.Parser.Term
 
@@ -310,7 +317,7 @@ private inductive Eff where
   | recvTimeout (conn : Term) (sched : Term) (deadline : Term) (size : Term)  -- `Io.recvTimeoutRaw c sched d sz` → `Option (Option ByteArray)`
   | sleep (sched : Term) (deadline : Term)  -- `Io.sleepRaw sched d` → `Unit`
   | runVM (m : Term)            -- `VM.runAsync m` → the machine's result (spawn + await a sub-computation)
-  | awaitOp (push : Term) (op : Term)  -- `LeanIn.Async.awaitOp push op` → the pending computation's result
+  | awaitOp (push : Term) (op : Term)  -- `Async.awaitOp push op` / `Async.Machine.awaitOp push op` → the pending computation's result
   | runMachine (fn : Term) (args : List Term)  -- `Foo.run a b …` → the callee's callback payload
   | runMachineResult (fn : Term) (args : List Term)  -- a result machine's `run` → its `Completion` payload
   | spawn (push : Term) (fn : Term) (args : List Term)  -- `Foo.spawn push a …` → the machine's completion cell
@@ -340,8 +347,12 @@ private meta def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
   | `(LeanIn.Async.Op.send $ops $d) => pure (.opSend ⟨ops⟩ ⟨d⟩)
   | `(LeanIn.Async.Op.sendAll $ops $d) => pure (.opSendAll ⟨ops⟩ ⟨d⟩)
   | `(LeanIn.Async.Op.close $ops) => pure (.opClose ⟨ops⟩)
-  -- The one public awaiting form for a pending computation owned by another package. Its resume value is the
-  -- computation's own result type, which the classifier does not read; a field it binds needs an ascription.
+  -- The awaiting forms for a pending computation owned by another package. Both spellings lower to the
+  -- backend-neutral `Machine.awaitOp`: the `Awaitable` instance for the route and computation chooses the
+  -- backend, so a body written with either name runs on the LeanIn executor or on `Std.Async`. The resume
+  -- value is the computation's own result type, which the classifier does not read; a field it binds needs an
+  -- ascription.
+  | `(LeanIn.Async.Machine.awaitOp $push $op) => pure (.awaitOp ⟨push⟩ ⟨op⟩)
   | `(LeanIn.Async.awaitOp $push $op) => pure (.awaitOp ⟨push⟩ ⟨op⟩)
   | `(LeanIn.Runtime.Io.recvStallRaw $c $d $z) => pure (.stallRead ⟨c⟩ ⟨d⟩ ⟨z⟩)
   | `(LeanIn.Runtime.Io.recvTimeoutRaw $c $s $d $z) => pure (.recvTimeout ⟨c⟩ ⟨s⟩ ⟨d⟩ ⟨z⟩)
@@ -627,11 +638,15 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     let k ← annot bv
     `(LeanIn.Runtime.VM.runAsync $m $k)
   | .awaitOp push op =>
-    -- No cell and no carrier hop of the generator's own: `awaitOp` starts the computation as one step and
-    -- resumes this machine's continuation with its result.
+    -- No cell and no carrier hop of the generator's own: the backend's `Awaitable` instance starts the
+    -- computation as one step and resumes this machine's continuation with its result, or the machine's
+    -- failure channel for a step that throws.
     let bv := bnd.getD `v
     let k ← annot bv
-    `(LeanIn.Async.awaitOp $push $op $k)
+    let fail ← match ctx.done with
+      | some c => `(fun e => ($(mkIdent c)).fail e)
+      | none => `(fun e => throw e)
+    `(LeanIn.Async.Machine.awaitOp $push $op $k $fail)
   | .runMachine fn args =>
     let bv := bnd.getD `v
     let argTs := args.toArray

@@ -58,9 +58,17 @@ completion, a harness-clock fire, a resolution made by a thread that owns no que
 (`Ctx.resumeShared`, the inject), whose push unparks a parked waiter under the shared cell's own lock. The
 shared-by-design set is the two seam completions (`Runtime/Leaf.lean`'s leaf continuations and
 `Runtime/Blocking.lean`'s blocking completion), the harness clock's fire (`Runtime/Clock.lean`),
-`Runtime.Handle.spawn`, and the root pushes of `Runtime.run`/`runWith`/`runCarriers`. `Runtime.spawn` and the
-child a step starts (`Async.spawn`) push on the *spawning* worker's own route, which that worker is running when
-it makes the push.
+`Runtime.Handle.spawn`, the root pushes of `Runtime.run`/`runWith`/`runCarriers`, and the start of a finalizer
+registered through `Async.«finally»`, which a cancellation dispatches from whichever thread runs the cancel.
+`Runtime.spawn` and the child a step starts (`Async.spawn`) push on the *spawning* worker's own route, which
+that worker is running when it makes the push.
+
+**The pinned-timer exception.** A `Pinned.sleep` timer fire is the foreign-timer delivery that does *not* take
+the shared route: the pinned environment carries the connection owner's foreign-safe pinned-lane push
+(`env.cleanupPush`), so a winning fire is delivered on that owner's lane — the lane, the readiness bit and the
+broadcast — and the fire then ends every carrier loop's native park (`Io.wakeCarrierLoops`), because it runs on
+whichever thread drives the clock's timer and that thread need not own the carrier it wakes. The harness clock's
+own fire above keeps the shared route: it records no connection owner.
 
 **The recorded-owner target.** A sync waiter is the one delivery that needs a *target* rather than a route read
 at fire time, and `Ctx.ownerWake` supplies it: the executor's foreign-safe pinned-lane push for each worker,
@@ -181,8 +189,8 @@ private structure CancelSettlement where
   deriving Inhabited, Nonempty
 
 /-- The representation behind a `Cancel`: one flag under the mutex its `set` and `isSet` share, the token's id,
-whether it is a direct root's, and the settlement cell. Private: the public `Cancel` below is the only type a
-caller sees. -/
+whether it is a direct root's, the settlement cell, and the step-failure handler a finalizer's own token carries.
+Private: the public `Cancel` below is the only type a caller sees. -/
 private structure CancelImpl where
   /-- The cancellation flag, under the same mutex its `set` and `isSet` share: a step reads it on one carrier
   while a cancellation may set it from another. -/
@@ -193,9 +201,17 @@ private structure CancelImpl where
   /-- The settlement state: the outcome once decided, a cancellation's reservation of it, and the root observers
   waiting for it. -/
   settlement : Std.Mutex CancelSettlement
+  /-- The step-failure handler a finalizer's own token carries, or `none` for every ordinary token. Determined
+  when the token is minted — `Async.«finally»` mints its cleanup token with the handler already in place and reads
+  it at `Item.fireWith`: a finalizer step that throws — on its first firing or on the firing that resumes it after
+  a suspension — reports that failure to the counted slot it was started for instead of escaping to whichever
+  carrier ran it. An ordinary token supplies `none`, so it allocates no handler state and a step's failure keeps
+  travelling to its carrier as before. -/
+  stepFailure : Option (IO.Error → IO Unit)
 
 /-- The operations behind a cancellation token, kept in a private spec so the public type has no public
-eliminator: no `cases` can reach the flag, id, root marker or settlement cell behind a token. -/
+eliminator: no `cases` can reach the flag, id, root marker, settlement cell or step-failure handler behind a
+token. -/
 private structure CancelSpec where
   /-- The value's own type. -/
   ty : Type
@@ -245,19 +261,26 @@ same `n` and hand out the same id. That matters because an id is how a question 
 make that answer wrong. An id only has to distinguish the tokens alive at one moment. -/
 initialize counter : Std.Mutex Nat ← Std.Mutex.new 0
 
-private def fresh (root : Bool) : IO Cancel := do
+private def mint (root : Bool) (stepFailure : Option (IO.Error → IO Unit)) : IO Cancel := do
   let n ← counter.atomically do
     let n ← get
     set (n + 1)
     return n
-  return Cancel.ofImpl ⟨← Std.Mutex.new false, n, root, ← Std.Mutex.new ({} : CancelSettlement)⟩
+  return Cancel.ofImpl ⟨← Std.Mutex.new false, n, root, ← Std.Mutex.new ({} : CancelSettlement),
+    stepFailure⟩
 
 /-- A token for an ordinary computation or a nested spawn: its cell is settled by whoever wins, but it is not a
-direct root and registers no outer-cell observer. -/
-def new : IO Cancel := fresh false
+direct root, registers no outer-cell observer, and carries no step-failure handler. -/
+def new : IO Cancel := mint false none
 
 /-- A token for a direct root: its settlement observers are the root's cleanup and terminal callbacks. -/
-def newRoot : IO Cancel := fresh true
+def newRoot : IO Cancel := mint true none
+
+/-- **A finalizer's own token**, carrying the step-failure handler that reports a failing finalizer step to the
+counted slot it was started for. Only `Async.«finally»` mints one, and it does so before scheduling the
+finalizer's first item: the handler is fixed at that point, so a token that carries none allocates no handler
+state and its steps rethrow to their carrier as before. -/
+private def freshCleanup (handler : IO.Error → IO Unit) : IO Cancel := mint false (some handler)
 
 /-- Whether this token is a direct root's. -/
 def isRoot (c : Cancel) : Bool := (Cancel.toImpl c).root
@@ -578,6 +601,10 @@ def set (c : Cancel) : BaseIO Unit := (Cancel.toImpl c).flag.atomically do modif
 
 def isSet (c : Cancel) : BaseIO Bool := (Cancel.toImpl c).flag.atomically do get
 
+/-- **The step-failure handler this token carries**, or `none` for every ordinary token. Fixed at minting, so
+this is a plain read with no lock and no allocation. -/
+private def stepFailure? (c : Cancel) : Option (IO.Error → IO Unit) := (Cancel.toImpl c).stepFailure
+
 /-- internal: **Register a finalizer on a task token.** `start` receives the completion to call with the finalizer's
 outcome; it owns the fresh cleanup token and the captured owner routes, so no route type crosses into this
 layer. Returns the entry's identity, or `none` when the task already settled and the registration is refused. A
@@ -690,7 +717,20 @@ cancellation or after it — the difference between this and a flag the computat
 Skipping is not running a no-op: nothing of the computation executes. The index is the firing worker's, and
 it is what an `ofIndexed` root reads its route from. -/
 def Item.fireWith (it : Item) (i : Nat) : IO Unit := do
-  unless ← it.cancelled do it.act i
+  unless ← it.cancelled do
+    -- The handler is a fixed field of the item's token, read only once a step has actually thrown and with no
+    -- lock: an ordinary token carries none, so its failure rethrows unchanged to the carrier that fired the
+    -- step. A finalizer's own token carries one, and then the token's flag mutex goes first — marking it
+    -- cancelled so the finalizer's steps still queued behind the failing one are skipped instead of running a
+    -- cleanup that already failed — and the handler runs after that lock is released.
+    try it.act i
+    catch e =>
+      match it.cancel with
+      | none => throw e
+      | some c =>
+          match Cancel.stepFailure? c with
+          | none          => throw e
+          | some handler  => Cancel.set c; handler e
 
 /-- **Run a step on the driver's worker.** The index is worker `0`'s, the calling thread the driver runs on. -/
 def Item.fire (it : Item) : IO Unit := it.fireWith 0
@@ -1169,6 +1209,85 @@ def Task.awaitCleanup (t : Task α) : Async (Except IO.Error Unit) :=
     match ← Cancel.pollCleanup t.token ctx k with
     | some r => k r ctx
     | none   => pure ()⟩
+
+/-- **Run a finalizer when the body finishes, on either settlement route, and hand the body's outcome on.**
+
+The registration is made in the wrapper's first step, on the wrapper's own token (`ctx.cancel`), before the
+body's first step runs. A cancellation that reaches the token before that step therefore runs no finalizer: the
+step is never fired (`Item.fire`) and nothing was registered. From that step on the token's counted-cleanup
+protocol owns the finalizer, and it runs exactly once.
+
+Both routes go through that protocol, so neither can skip the finalizer or settle past it:
+
+* **Cancellation** takes the registration into its counted batch and starts `fin` under a fresh cleanup token,
+  and the handle's cell settles with the typed cancellation only after the slot is accounted. A losing
+  participant of `Runtime.race` still returns the winner while its own cleanup runs on.
+* **Ordinary completion** claims the slot with `Cancel.beginOrdinaryCleanup` and awaits the finalizer's cell
+  cooperatively, so the wrapper's continuation — and with it a spawned task's settlement — runs only after the
+  slot is accounted. A finalizer that failed is rethrown from that continuation, after the await, rather than
+  replaced by the body's value: this result type carries no error, and a success that hides a failed finalizer
+  must not be observable.
+
+The dispatch is **not** owner-local. The finalizer's first item goes out on the shared route captured here
+(`ctx.resumeShared`), because a cancellation starts it from whichever thread runs the cancel, which need not be
+the carrier that registered it. The finalizer runs under a context that is the registering one with a fresh
+token, so its own steps read the captured route table at the worker that fires them (`Item.ofDeferred`) and
+keep the chain rule, and it inherits the ambient `Local` and the executor identity. That fresh token is minted
+with a private step-failure handler before the first item is scheduled: a finalizer step that throws — on
+its first firing, or on the firing that resumes it after a suspension, which is a later item with the same
+token — reports the failure to the counted slot through `Item.fireWith` instead of escaping the carrier and
+leaving the slot open. The slot's outcome is arbitrated once between that failure and the finalizer's handoff,
+so a throw after the handoff is the terminal publication's and rethrows rather than reclassifying the outcome.
+`Pinned.finally` is the owner-lane counterpart for a connection, whose finalizer must run on the connection's
+pinned lane instead.
+
+A registration refused because the token already settled starts the finalizer with no settlement to report to,
+and then runs the body — the `none` case of `Pinned.finally` as well. -/
+def Async.«finally» {α : Type} (body : Async α) (fin : Async Unit) : Async α :=
+  ⟨fun k ctx => do
+    -- Captured while the registering step runs: the finalizer may be started by a cancellation from a thread
+    -- that owns no queue, so its first item must not take this step's owner-only route.
+    let push := ctx.resumeShared
+    let start : (Except IO.Error Unit → IO Unit) → IO Unit := fun complete => do
+      -- The finalizer's steps share one terminal state: `none` is open, `some false` records a pre-handoff
+      -- failure, and `some true` records that the finalizer handed its outcome over. One critical section makes
+      -- the first state transition win, so a losing failure cannot account the slot twice; a throw after handoff
+      -- — the publication's, not the finalizer's — is rethrown unchanged. These closures are built first because
+      -- the token's step-failure handler captures them.
+      let terminal ← Std.Mutex.new (none : Option Bool)
+      let decided : IO (Option Bool) := terminal.atomically do return (← get)
+      -- `true` when this call moved the state, `false` when the handoff or an earlier failure already had.
+      let decide : Bool → IO Bool := fun outcome =>
+        terminal.atomically do
+          match ← get with
+          | none => set (some outcome); return true
+          | some _ => return false
+      -- A failure that loses to an earlier failure leaves the slot to that first one; a throw that loses to the
+      -- handoff is past it and rethrows.
+      let fresh ← Cancel.freshCleanup (fun e => do
+        if ← decide false then complete (.error e)
+        else if (← decided) == some true then throw e)
+      -- The finalizer's fresh token reaches the steps it enqueues and normal `Task.Async.await`/sync-channel
+      -- resumptions that preserve the waiting context. `Task.awaitCleanup` instead resumes through
+      -- `Cancel.pollCleanup` with no item token, so this handler does not catch a failure on that route.
+      let item := Item.ofDeferred { ctx with cancel := fresh } (fun c' =>
+        fin.step (fun r _ => do
+          if ← decide true then complete (.ok r)) c')
+      push item
+    match ← Cancel.registerCleanup ctx.cancel start with
+    | none =>
+        start (fun _ => pure ())
+        body.step k ctx
+    | some id =>
+        body.step (fun r ctx' => do
+          match ← Cancel.beginOrdinaryCleanup ctx'.cancel id push with
+          | some h =>
+              (Async.await h).step
+                (fun cleanup ctx'' =>
+                  match cleanup with
+                  | .ok ()   => k r ctx''
+                  | .error e => throw e) ctx'
+          | none => k r ctx') ctx⟩
 
 /-- **The first of several handles to become ready.**
 

@@ -3,32 +3,17 @@
 ## Lean controls and behavior checks
 
 - Use the pinned toolchain with `nix develop -c lake build` to
-  compile the library, the model and the proofs. The default `LeanIn`
-  library leaves the HTTP modules out: `LeanIn.Http` is a separate
-  optional Lake library target, built on demand with
-  `nix develop -c lake build LeanIn.Http`, so a plain `lake build` does
-  not compile the HTTP server. The executables are
+  compile the library, the model and the proofs. The executables are
   not default targets -- every one of them links the socket shim, so
   building one needs libuv -- and are built on demand:
-  `nix develop -c lake exe controls`, `nix develop -c lake exe server`.
-  A build is not
+  `nix develop -c lake exe controls`. A build is not
   evidence that runtime behavior or the Lean source-to-IO
   correspondence is proved.
-- The HTTP build-target contract is `tests/http-target-contract.md` with
-  its executable check in `tests/http-target-contract.sh`: run
-  `nix develop -c bash tests/http-target-contract.sh HT1`. It copies the
-  tree to a fresh temporary directory -- keeping the resolved dependency
-  checkouts, not the subject's `.lake/build` -- runs a plain `lake build`
-  and then `lake build LeanIn.Http`, and asserts that
-  `LeanIn/Http/Server.olean` is absent after the first and present after
-  the second. The optional build is also the detector's affirmative
-  control, so the absence is a property of the default target and not of
-  a detector that can never see the file. Exit 2 is setup -- a tree
-  lacking the manifest or a resolved `.lake/packages`, a failed copy, or a
-  build that fails before its artifact state can be read; exit 1 is the
-  scenario's own Then. The check reads the artifact after the builds
-  finish: it does not trace which job produced it, and it says nothing
-  about incremental builds in a tree that already holds artifacts.
+- LeanIn carries no HTTP surface: 0.11.0 removed `LeanIn.Http`, its
+  handler layer, its executables and its `tests/` fixtures, so no HTTP
+  target, scenario or command belongs in a current instruction here or
+  in a reader-facing page. The surviving serving evidence is the runtime
+  and transport checks named below.
 - The flake's `lean4` is the official binary release for the version
   `lean-toolchain` names (`v4.35.0`), fetched from `releases.lean-lang.org`
   and patched into the store; a store that lacks it downloads the tarball,
@@ -77,10 +62,7 @@
   immediately, a child scope is cancelled with its parent, and cleanup runs exactly once).
   All assert elapsed time or counts, so a hang or a double cleanup fails rather than passes.
 - Multi-carrier serving: `nix develop -c bash tests/multi-carrier.sh` (64 shared tasks land on at
-  least two of three carriers) and `nix develop -c bash tests/multi-server.sh` (`server workers=2
-  count=8` answers every connection and exits). The server check uses a unique port and a finite
-  batch; `waitFinished` must not park on the carriers' condition variable, or `notifyOne` can wake
-  the caller instead of a worker.
+  least two of three carriers).
 - Queue scaling: `nix develop -c bash tests/queue-scaling.sh` times the inject and the timer hand-off at
   two depths in one process and fails if ns/op rises with depth; a copying `Array` on a shared cell is its
   affirmative control, and exit 2 means that control was not flagged. It is a timing check, so it reads the
@@ -89,20 +71,9 @@
   while every operation copied the store. Anything unbounded held in a `Std.Mutex` or a global needs a case
   here, because a value stored in a shared cell is marked, a marked `Array` is never exclusive, and releasing the
   cell's own reference does not change that.
-- The stock-handler adapter has a pure check: `nix develop -c bash tests/compat-handler.sh`
-  (a stock handler reads the buffered body, adds a header, and the adapter maps its response).
-- The `Std.Http`-shaped handler layer (`LeanIn/Http/StdHandler.lean`, D24) has socket scenarios in
-  `tests/std-handler-contract.md`: `nix develop -c bash tests/std-handler-contract.sh SH1` (also
-  SH2–SH7), driven at the public `stdEcho` executable, with a unique port per run (`STD_PORT`). Its
-  date formatter has a pure check: `nix develop -c bash tests/std-date.sh`.
-- The generic handler contract is a compile-time witness for both hosts:
-  `nix develop -c lake build LeanIn.Test.HandlerContract` (one middleware and one body helper, stock and
-  LeanIn instantiations).
 - VM catch/finalizer semantics have a focused check:
   `nix develop -c bash tests/vm-scope.sh` (lexical catch scope; finalizer exactly once on
   success, ordinary error, abort, and finalizer failure).
-- The H1 target views have a pure check: `nix develop -c bash tests/h1-target.sh`
-  (`H1.Head.path?`/`query?` decode percent escapes and reject a malformed one).
 - Put externally observable executor scenarios in
   `tests/*contract.md` and their executable checks in the
   adjacent shell fixture. Run an individual check with
@@ -111,8 +82,8 @@
   invokes the public `controls` executable; `tests/ModelOracle.lean`
   independently computes the pure-model side. No new framework.
 - The HTTP cancellation contract moved with LeanIO to `scidonia/leanio`
-  (`tests/http-cancel-contract.*`, `leanioCancelContract`); LeanIn keeps
-  `tests/http-stream.sh` for the stream handler itself.
+  (`tests/http-cancel-contract.*`, `leanioCancelContract`); LeanIn has no
+  HTTP stream handler, driver or scenario to keep.
 
 - The timeout cancellation contract is `tests/timeout-cancel-contract.md`
   with `tests/timeout-cancel-contract.sh`: run
@@ -165,9 +136,33 @@
   broadcast is the standing mechanism for that third off-owner
   site, and the two seam completions take `Ctx.resumeShared`.
   Check `#print axioms` for each new
-  theorem, and know what it does not see: an assumption stated as
+  theorem. Three axioms are permitted: `propext`, `Quot.sound`
+  and `Classical.choice`. All three are Lean's own rather than
+  declarations in this repository, and the third reaches an audit
+  through `by_cases` -- or through `simp`/`split` -- so its
+  presence in an audit is not a defect to remove. Name any further
+  axiom explicitly in `AGENTS.md` before use. This list is the
+  permit; it must agree with the declarations in
+  `LeanIn/Theory/Bridge.lean` and the audits' printed output, which
+  are the evidence for it and not an independent list, and no count
+  repeated in prose outranks either.
+  The four model modules are enforced, not only printed:
+  `nix develop -c bash LeanIn/Test/axiom-audit.sh` resolves
+  every source-authored theorem in `Cancel`, `Cell`,
+  `OwnerLifetime` and `Ordering` under `LeanIn/Model/`, collects
+  each theorem's transitive axioms, and fails compilation on any
+  axiom outside the three above, naming the theorem and the
+  axiom. The check also compares its explicit manifest with each
+  module's `theorem`/`lemma` count and confirms, through a
+  temporary seeded forbidden dependency, that the failure is
+  real. Build the model modules first -- `nix develop -c lake
+  build LeanIn.Model.Cancel LeanIn.Model.Cell
+  LeanIn.Model.OwnerLifetime LeanIn.Model.Ordering` -- because
+  `LeanIn/Test` lies outside the default build.
+  Know what the check does not see: an assumption stated as
   an `opaque` predicate has a hidden value and is not an axiom, so
-  `#print axioms` never names it. The list it
+  `#print axioms` never names it; provide that assumption as a
+  proposition with content rather than as an `opaque` predicate. The list it
   prints is dependencies, not hypotheses: a lemma carrying a local assumption such as
   `Rep.NonAliasing` prints the same list either way, so an axiom-free line means
   "nothing was assumed as an axiom", never "nothing was assumed". Visibility
@@ -226,20 +221,26 @@
   commit it was measured on, in the text next to the number (for example
   "measured on `41943fa`"). A number without a commit is not a record.
 - Each run entry names, at minimum: the commit, the date, the command that
-  produced it (`bench/paired.sh`, `bench/threeway.sh`, `bench/screen.sh`, a
-  callgrind invocation with its request count), the levels and load shapes,
+  produced it (a `lake exe` mode, a `tests/` fixture, a callgrind invocation
+  with its request count; the request benchmarks recorded as
+  `bench/paired.sh`, `bench/threeway.sh` and `bench/screen.sh` were removed
+  with the HTTP server in 0.11.0 and are named as the record's instrument
+  rather than as a runnable command), the levels and load shapes,
   the host load average, the observed results, and the keep/reject/inconclusive
   decision for any change the run evaluates.
 - Corrections do not erase the old number: record it as withdrawn, with the
   commit that supersedes it and why (a counter, a control, a rerun).
 - A comparison that supports a claim is paired and interleaved in one
-  invocation, as `bench/paired.sh` does; a single reading may illustrate a
+  invocation; a single reading may illustrate a
   shape but not support a ratio.
 - The README carries the short table and cites the commit its numbers came
   from; method, ranges and rejected attempts stay in `docs/PERFORMANCE.md`.
+- A measurement of removed code stays a historical record: say which program
+  produced it and that the program is gone, rather than printing a command a
+  reader cannot run.
 LeanIO lives in its own fork, `scidonia/leanio`; its native suite and benchmark run there, not in this
-repository. LeanIn's own HTTP examples are checked by `tests/executor-contract.sh SC20` and the
-`http-cancel-contract` scenarios, which now drive LeanIn's stream handler directly.
+repository. LeanIn has no HTTP examples, scenarios or stream handler left to check: they went with the
+HTTP layer in 0.11.0.
 
 - After touching the shim's raw completion registry (`c/netuv.c`,
   `LeanIn/Runtime/Io.lean`), run `nix develop -c lake exe controls

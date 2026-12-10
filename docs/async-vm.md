@@ -1,43 +1,48 @@
 # The defunctionalization approach (`async!` / the `VM`)
 
-> **Status note (2026-10-20).** The HTTP modules named below moved to `LeanIn/Http/` and are the
-> `LeanIn` library; they are an application of the toolkit, not part of the library.
+> **Status note (0.11.0).** LeanIn's HTTP layer was removed: `LeanIn/Http/` and the `LeanIn.Http` target, the
+> `server`, `stdServer` and `hello` programs, and the `bench/` harness are gone. This page is the record of the
+> defunctionalization work as it was proved on that server. The engine it documents is current — raw delivery
+> (`LeanIn/Runtime/Io.lean`), the `VM` monad (`LeanIn/Runtime/VM.lean`) and the `async` compiler
+> (`LeanIn/Async.lean`) — and its live witnesses are the compiled machines in `LeanIn/Exe/DefuncEcho.lean`
+> (`tests/executor-contract.sh SC23`–`SC27`) and the scope/cancellation checks (`tests/scope-cancel.sh`,
+> `tests/drain-deadline.sh`, `tests/stop-deadline.sh`, `tests/timeout-cancel-contract.sh`).
 >
-> **Status note (2026-10-16).** The modules this page documents — `LeanIn/Http/Server.lean`,
-> `LeanIn/Runtime/VMHttp.lean`, `LeanIn/Runtime/SmEcho.lean` — are **deleted**, superseded by
-> `LeanIn/Http/Server.lean`'s `drive`: the same `async` engine, on the repo's own `LeanIn.Http.H1`
-> machine, as the production driver (`lake exe server`, SC19/SC20, `bench/threeway.sh`'s leanin arm). The
-> measurements below stand as taken when the modules lived; the current driver and its numbers are milestone 3
-> in `docs/tokio-workplan.md`.
+> Earlier status note (2026-10-20): the HTTP modules the page names had moved to `LeanIn/Http/` as a separate
+> target before the removal; the measurements below stand as taken while those modules lived.
 
-Status: **a working `Std.Http` replacement.** `LeanIn/Http/Server.lean` is an HTTP/1.1 server on the
-`async` engine — each connection's `serveConn` compiles the full H1 drive (the `vmDrive` shape: `pump`
-the machine, write, then `halted`? close : `recvTimeout` → EOF/stalled/feed) to a per-function state machine.
-`async` lowers `await`-suspensions, inlines pure code, and lowers `if`/`match` control flow to state
-transitions, threads the H1 machine across requests as a field, and routes constant parameters (the clock, the
-deadline, the handler) to **step parameters** like the connection. Validated end-to-end (GET, keep-alive, POST
-bodies, concurrent connections, **partial-read reassembly**, the **stall deadline**) and benchmarked: **~20×
-faster than the shipped `Std.Http.Server`** and **C=1 at/ahead of Node parity** (below). Pieces 1–2 (raw
-delivery, the `VM`) validated earlier. The handler is now a **`VM` computation** (`Head → VM (Response.Head ×
-ByteArray)`), so it may suspend — read a backend, wait — and its suspension joins the connection's machine
-through `VM.runAsync` (a fresh `RawCell` the sub-computation resolves); a handler that is pure is answered
-inside `pump` with no cell and no state hop, so the common case pays nothing for the async machinery being
-available. `async` also lowers **`while`**: the loop head is a state, the body's suspension chain ends in
-a back-edge to it, and the loop variables thread across iterations as that state's fields (a pure binding may
-carry a type ascription — `let i : Nat := 0` — to give a field its type when use alone can't). `for x in xs do …`
-desugars to a counted `while` (`xs[i]!` / `xs.size`, so it wants an `Array`/indexable collection), and `break` /
-`continue` jump to the loop's exit / head state. A bare `loop` (no condition) is the only remaining form.
+Status: **a working engine, first proved on a `Std.Http` replacement that has since been removed.**
+`LeanIn/Http/Server.lean` was an HTTP/1.1 server on the `async` engine — each connection's `serveConn` compiled
+the full H1 drive (the `vmDrive` shape: `pump` the machine, write, then `halted`? close : `recvTimeout` →
+EOF/stalled/feed) to a per-function state machine. `async` lowers `await`-suspensions, inlines pure code, and
+lowers `if`/`match` control flow to state transitions, threads a machine across requests as a field, and routes
+constant parameters (the clock, the deadline, the handler) to **step parameters** like the connection. That
+server was validated end-to-end (GET, keep-alive, POST bodies, concurrent connections, **partial-read
+reassembly**, the **stall deadline**) and benchmarked: **~20× faster than the shipped `Std.Http.Server`** and
+**C=1 at/ahead of Node parity** (below). It went with the HTTP layer in 0.11.0, so those rows are its record.
+Pieces 1–2 (raw delivery, the `VM`) were validated earlier. Its handler was a **`VM` computation**
+(`Head → VM (Response.Head × ByteArray)`), so it could suspend — read a backend, wait — and its suspension
+joined the connection's machine through `VM.runAsync` (a fresh `RawCell` the sub-computation resolves); a
+handler that was pure was answered inside `pump` with no cell and no state hop, so the common case paid nothing
+for the async machinery being available. `async` also lowers **`while`**: the loop head is a state, the body's
+suspension chain ends in a back-edge to it, and the loop variables thread across iterations as that state's
+fields (a pure binding may carry a type ascription — `let i : Nat := 0` — to give a field its type when use
+alone can't). `for x in xs do …` desugars to a counted `while` (`xs[i]!` / `xs.size`, so it wants an
+`Array`/indexable collection), and `break` / `continue` jump to the loop's exit / head state. A bare `loop` (no
+condition) is the only remaining form.
 
 ## Goal
 
 A Tokio-style concurrency engine for Lean whose steady-state performance is within ~1.5× of Node. The HTTP
-server is the vehicle, not the point: the point is the general engine a client writes async code against.
+server was the vehicle, not the point — it is gone in 0.11.0 — and the point is the general engine a client
+writes async code against.
 
 ## The problem, measured
 
 The merged single-carrier driver (the serving carrier pumps the I/O loop itself) removed the cross-thread
 handoff, so the I/O model and scheduler are no longer the gap. What remains is **per-request heap churn in the
-async machinery**, not the I/O. Profiling (`callgrind`) of `serveConn`:
+async machinery**, not the I/O. Profiling (`callgrind`) of `serveConn`, the driver the HTTP layer was removed
+with:
 
 - ~47% of instructions are memory management (alloc / free / refcount / GC mark), ~9% closure application.
 - The actual HTTP parse+write is **under 2%**.
@@ -92,9 +97,9 @@ is how the H1 machine is threaded across requests. A control-flow item mid-seque
 elaboration pass (a threaded parameter keeps its signature type, a `recvRaw` result is `ByteArray`, a
 `sendAllRaw` argument is `Array ByteArray`, an `if`-condition is `Bool`).
 
-Validated on the echo (keep-alive), then on **`serveConn`'s actual connection drive** — not the stateless
-benchmark shape. `serveConn` pumps the H1 machine (`pump`: the pure step + `endHeaders`-handler + progress
-loop, the part of `vmDrive` between the socket effects), writes any output, then branches on `halted` to close
+Validated at the time on the echo (keep-alive), then on **`serveConn`'s actual connection drive** — not the
+stateless benchmark shape. `serveConn` pumps the H1 machine (`pump`: the pure step + `endHeaders`-handler +
+progress loop, the part of `vmDrive` between the socket effects), writes any output, then branches on `halted` to close
 or `recvRaw` → `feed` → `recurse`. Two macro-level bugs were the real work: dot-notation like `m.feed` is a
 single compound identifier, so the liveness had to collect each identifier's **root** (`m`) or it dropped the
 machine from a state's fields; and a shadowing pure bind (`let m := m.feed bs`) had to keep the threaded

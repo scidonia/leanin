@@ -1,8 +1,8 @@
 # The pinned handler API — public boundary contracts
 
-This contract pins the public pinned serving boundary and the public `BodyReader` capability. Every
-scenario acts at a public boundary: a consumer module, a public serving route, or a public HTTP adapter.
-A scenario never inspects source or private state.
+This contract pins the public pinned serving boundary: the pinned runtime's leaf-completion, ownership,
+finalizer and cancellation shapes, plus Scope cancellation. Every scenario acts at a public boundary: a
+consumer module or a public serving route. A scenario never inspects source or private state.
 
 Run one scenario, from the repository root:
 
@@ -10,9 +10,8 @@ Run one scenario, from the repository root:
 nix develop -c bash tests/pinned-api-contract.sh PA1
 ```
 
-`PA1` through `PA10` select the individual scenarios; `PA9-state` selects the two-route state
-control; no argument runs `PA9`, the `SCR1` dispatcher's default. `SCR1` selects the
-scope-cancellation scenario below.
+`PA1` through `PA7` and `PA10` select the individual scenarios; `SCR1` selects the scope-cancellation
+scenario below.
 
 Exit status: `0` the selected scenario and its controls hold; `1` the selected scenario's own `Then`
 does not hold; `2` a setup error before the assertion (a module did not build, a consumer did not compile,
@@ -23,11 +22,10 @@ staged). A build, fixture or setup failure is never the red.
 pinned serving lane and Scope cancellation, and they hold on this tree. The rest are delegated, and are
 kept here as the written shape of the boundary they will be checked against:
 
-- `PA1` and `PA10` need `Pinned.cancelShared`, which does not exist yet. Cross-carrier cancellation is
-  tracked in scidonia/leanin#68; PA10's decision record names the exact crossing signature.
-- `PA8`, `PA9` and `PA9-state` are HTTP-shaped — a pinned handler's route and the `BodyReader` capability
-  across `HttpM`. LeanIn's routes run in `Runtime.VM` over the restored buffered path, so
-  these belong to the HTTP server work in `sc-http-lean`; LeanIn advertises no pinned HTTP route.
+- `PA1` and `PA10` need `Pinned.cancelShared`, now implemented. `CS1` verifies same-Executor
+  non-owner owner-lane request/enqueue. The PA10 foreign-wake-while-parked, stopped-route
+  `.error`, duplicate terminal no-op, and exact-once finalizer/settlement outcomes remain
+  unverified and are tracked in scidonia/leanin#111; PA10 does not verify these outcomes.
 
 A scenario outside that first group is not a LeanIn promise, and its failure is not a P3 red.
 
@@ -266,122 +264,6 @@ carrier that owns the connection; a single off-carrier step breaks that guarante
 owner-only operation. Cancellation must also settle the cancelled body's registered cleanup exactly
 once, so the finalizer's effect is neither lost nor duplicated.
 
-## PA8 — a failing success finalizer runs exactly once on the public route
-
-**Actor.** A downstream HTTP application author returning a streamed response.
-
-**Boundary.** The public pinned `Runtime.serveGroupCarriers` route is given the public body
-`fun pc => LeanIn.Http.Server.serveConnStd cfg pc (handlerFor pc)`, which serves the connection's
-`StdHandler` on the route's `PinnedConn`. The handler returns a `Std.Http.Response` whose
-`ResponseBody.stream` runs the `Pinned.finally` response-sink producer, which `serveConnStd` invokes
-with the route's chunk sink. A local loopback HTTP client performs one GET, and the scenario never
-calls an internal driver or finalizer helper.
-
-**Given.** The handler supplies a producer over `PinnedConn` and the response sink returning
-`HttpM Unit`. It sends one chunk through the provided sink and installs the Pinned-level
-`Pinned.finally` hook. The user finalizer increments a test-owned `IO.Ref Nat`, then raises a fixed
-`IO.Error`. The route's clock is a deterministic in-memory fake; no live clock is read. The request
-is GET, so the stream is not skipped by HEAD or by a status that forbids a body.
-
-**When.** The local client sends one GET through the public pinned route and the one-request fixture
-observes route completion.
-
-**Then.** The same one-request invocation records exactly one
-`pa|scenario=PA8|server=ok` public-route outcome, and its parsed `finalizerCount` is exactly `1`
-despite the finalizer raising. The server outcome is a fidelity control that must hold on both the
-unfixed and fixed shapes before the counter is evaluated; a missing or duplicated outcome is a
-control failure, not this scenario's own Then. The counter is the effect of the application's own
-finalizer, not an implementation log; zero or two executions fails the assertion.
-
-**Expected own-Then failure.** Against the minimal unfixed pre-fix shape, the `Pinned.finally` success
-path runs `fin` and then runs `fin` again when that finalizer raises; the scenario's own
-`finalizerCount == 1` assertion fails with parsed `finalizerCount=2`. A missing C-shape API or input is
-prerequisite-blocked.
-
-**Why.** Cleanup must execute once when cleanup after a successful body itself fails; duplicate
-execution repeats an externally visible cleanup effect.
-
-## PA9 — `BodyReader` is an opaque effect-indexed public capability
-
-**Actor.** A downstream Lean module consumer importing `LeanIn.Http.Server`.
-
-**Boundary.** A separate consumer module holding separate `rHttp : BodyReader HttpM` and
-`rShared : BodyReader SharedHttp` parameters; its evidence is public name, type and environment
-resolution, not source inspection. Each output record carries the exact fully qualified `Name`
-passed to `env.find?`; the shell parses complete structured records, never a label-only or token
-match. This phase invokes no `serveConnStreamShared`, no HTTP or socket route, `Conn.deliverOn` or
-native wake.
-
-**Given.** The consumer imports `LeanIn.Http.Server` and declares the separate same-effect parameters
-`rHttp : BodyReader HttpM` and `rShared : BodyReader SharedHttp`. Positive definitions consume each
-reader's `recv`, `drained`, `leftover`, `readAll`, `map`, `mapState` and `peer` operations in that
-reader's own effect. Each `mapState` call supplies the explicit corresponding capability
-`BodyReaderStateOps.httpM` or `BodyReaderStateOps.sharedHttp` after its reader; its callback and its
-result are in the same `m` as its reader, with a `Nat` state. Separate `ResponseWriter HttpM` and
-`ResponseWriter SharedHttp` values exercise `sendContinue`, `interim`, `start`, `write`, `status`,
-`code` and `finish` in their own `m`. The same file resolves `List.rec`. There is no runtime mock,
-external service, socket or clock.
-
-**When.** The command builds `LeanIn.Http.Server` and compiles the consumer module. Its `run_cmd`
-passes each exact declaration `Name` to `Environment.find?` and emits the fully qualified
-`Name.toString` of that same value together with the lookup result. The same invocation must first
-report exactly one complete `control|LeanIn.Http.Server.BodyReader.recv|true` record; only after that
-affirmative control does it evaluate the absence of the forbidden representation names.
-
-**Then.** In one run, exactly one complete record for each safe declaration is `true`: `recv`,
-`drained`, `leftover`, `readAll`, `map`, `mapState`, `peer` and `List.rec`, proving the detector sees
-exported declarations. Then exactly one well-formed `forbidden` record for each exact name
-`LeanIn.Http.Server.BodyReader.mk` and `LeanIn.Http.Server.BodyReader.rec` is `false`. A present
-forbidden name fails PA9's own explicit absence assertion and the command exits `1`; a failed consumer
-compilation, a missing type or import, a false or duplicated affirmative control, or a malformed,
-missing or duplicated record for an expected name is a setup error (exit `2`), not a rejection and not
-the red.
-
-**Expected own-Then failure.** The compile-only pre-fix prefix `P3-PA9-D127-API-SHAPE-PREFIX` carries
-the compileable D127 API with the selected Type0 state token, `BodyReaderStateOps` with
-`httpM`/`sharedHttp`, and the explicit-ops `mapState`, but deliberately retains `BodyReader` as a
-public structure, so its generated `mk` and `rec` are genuinely exported. On that prefix the consumer
-compiles and every positive control holds, including the same-run `recv` control, and PA9 reaches its
-own absence `Then`, which fails because those forbidden names are present; the command exits `1`. A
-setup or compiler failure, a missing or duplicated record, or a false `recv` control is not a red.
-
-**Fixed run.** The same detector first proves the exact `recv` control in the same invocation, then
-requires both complete forbidden names absent; the assertion holds and the command exits `0`.
-
-**Why.** A request body reader is a read-only capability. A handler may consume the body through the
-safe operations, but it must not construct the reader or eliminate its representation to extract
-implementation fields that bypass those operations.
-
-## PA9-state — `mapState` carries state across two reads on both routes
-
-**Actor.** A downstream Lean HTTP application author serving a pinned and a Shared streamed request
-over local loopback.
-
-**Boundary.** One invocation of `nix develop -c bash tests/pinned-api-contract.sh PA9-state` that runs
-two local-loopback driver phases: a pinned phase through `Server.serveConnStream`, and a Shared phase
-through the authorized `SharedStreamHandler`
-(`H1.Head → BodyReader SharedHttp → ResponseWriter SharedHttp → SharedHttp Unit`) and
-`serveConnStreamShared`. A local loopback client in each phase sends the request body `ab`. The
-scenario harness makes no direct private or native-wake call, though public route internals may invoke
-native wake; it calls no other route, socket helper, external service or clock.
-
-**Given.** The deterministic request body is exactly `ab`. Each phase's handler applies a same-effect
-`BodyReader.mapState` with a `Nat` callback that appends the previous state and increments it,
-starting from `0`, and then performs exactly two sequential public `recv r 1` reads. The pinned and
-Shared handlers are separate instantiations in `HttpM` and `SharedHttp`; the private driver boundary
-alone maps transport failure.
-
-**When.** The client sends one POST with body `ab` in each phase and reads the response to its end.
-
-**Then.** Both phases report the response body `a0b1`: the first read appends state `0` to `a`, the
-second appends state `1` to `b`. A body other than `a0b1` fails the scenario at its own assertion
-(exit `1`). A missing or duplicated phase record, a missing route announcement, and any route, build
-or client failure before the response are setup errors (exit `2`), not the red.
-
-
-**Why.** A stateful chunk transform must preserve its state across successive reads; if each read
-restarts from the initial state, a consumer's transform silently observes the wrong history.
-
 ## PA10 — one public Shared-to-Pinned cancellation request
 
 **Actor.** A downstream Lean module consumer supplying a pinned handler.
@@ -452,7 +334,7 @@ hashes and the snapshot path are frozen before any red.
 to and applied by the owner that owns the task. An owner-only enqueue can be invisible to the foreign
 broadcast counter, so the owner queue itself must provide the positive detector and the no-op check.
 
-## Records (PA1–PA10, PA9-state)
+## Records (PA1–PA7, PA10)
 
 The route caller prints `|`-separated records. PA2 and PA4 print one `entry=` record per handler
 continuation; PA3 prints `case=<value|error|abort>|tag=<observed>`; PA5 prints `ownerWorker=`,
@@ -461,24 +343,11 @@ continuation; PA3 prints `case=<value|error|abort>|tag=<observed>`; PA5 prints `
 `ownerAwait=`; each PA5 and PA6 run also prints one
 `pa|control=global-route|waiterWorker=…|routeWorker=…|resolveTid=…|worker0Tid=…|worker1Tid=…|sharedResumeWorker=…|result=value:73`
 positive-control record, evaluated before the scenario's own assertion; PA7 prints the connection-owner and worker identities and
-the child outcomes; PA8 records `scenario=PA8|server=ok` when the public pinned route returns and
-`scenario=PA8|finalizerCount=<n>` after the same one-request route completes, and the shell requires
-exactly one `server=ok` outcome before it evaluates the counter; PA9 emits
-`PA9|<kind>|<declaration>|<present>` records parsed from the consumer's `Environment.find?` results,
-where `<kind>` is `control` or `forbidden`;
-PA9-state's local client emits `PA9-state|<pinned|shared>|body=<complete response body>` for each
-route phase, and the caller reports `pa|scenario=PA9-state|effect=<pinned|shared>|done=1` when that
-route returns; PA10 prints `ownerWorker=`, `controlWorker=`, `controlTag=`, `controlDelta=`, `requestWorker=`,
+the child outcomes; PA10 prints `ownerWorker=`, `controlWorker=`, `controlTag=`, `controlDelta=`, `requestWorker=`,
 `ownerQueueControlDelta=`, `queueBaseline=`, `firstCancelResult=`, `lateCancelResult=`,
 `idempotentQueueDelta=`, `cleanupDelta=`, `cancelCallbacks=`, `finalizerCount=`,
 `settlementCount=`, `childOutcome=`, `unavailableRouteResult=`, `staleOwnerQueueDelta=`,
 `freshRouteControl=`, and `targetDelta=` from the same run.
-The PA9 safe-control declarations are `LeanIn.Http.Server.BodyReader.recv`, `.drained`, `.leftover`,
-`.readAll`, `.map`, `.mapState`, `.peer` and `List.rec`; the forbidden declarations are
-`LeanIn.Http.Server.BodyReader.mk` and `.rec`. Each record's `<declaration>` is the `Name.toString` of
-the exact `Name` passed to `Environment.find?`, so the emitted name cannot disagree with the lookup.
-The shell requires exactly one complete `control|LeanIn.Http.Server.BodyReader.recv|true` record
-before it evaluates either forbidden name.
 
 Worker identities are computed by equality against the metered executor's per-carrier thread ids; a
 thread id is never used as a worker index. `ownerWorker` is read at the handler's first step and

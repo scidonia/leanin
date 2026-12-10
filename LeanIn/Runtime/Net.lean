@@ -29,8 +29,8 @@ installation, so those routes are unsupported when the body's continuations must
 owner; an ordinary `.exclusive` listener keeps the shared route. This file keeps the operations' names,
 types and meanings; what changed is what they run on.
 
-**One connection name.** `Conn` is the connection: what an accept loop hands to a per-connection body, what
-`Http.serveConn` drives, and what `Runtime.Io.connect` returns.
+**One connection name.** `Conn` is the connection: what an accept loop hands to a per-connection body, and what
+`Runtime.Io.connect` returns.
 
 **A connection's lifetime is its body's.** The accept loops run every body through `Conn.serveBody`, which closes the
 connection when the body is done with it — on its return and on its failure. The socket has to go either way: the
@@ -38,8 +38,8 @@ peer's read ends at the FIN, and the shim's slot comes back, which is what the s
 admitted connection by. The shim holds the handle, so whoever handed the connection over says so.
 
 **The accept loop is still ours, and that is W10's finding, not W9's convenience.** `Std.Http.Server` cannot give
-us one: its own loop runs as a stock `Task` (`Server.lean:193`), which is the observation SC19's carrier clause
-reports. So the loop lives here, over a listener whose accepts come back as our computations.
+us one: its own loop runs as a stock `Task` (`Server.lean:193`), which puts the accept and every connection's
+placement on the stock pool. So the loop lives here, over a listener whose accepts come back as our computations.
 
 **Every operation returns a failure rather than raising it.** This is the first place `EAsync` is the right
 answer rather than a convenience: a client that closes a connection mid-request, or a socket that reports
@@ -49,7 +49,7 @@ process down for an event a server meets every day.
 **What the leaf registry no longer sees.** `Runtime.Hooks` counts registrations on `Std.Async` leaves. A server
 operation on this path registers no leaf — it parks on a cell the libuv loop resolves — so `Runtime.pending`
 does not count a parked read or write any more. The `hooks` parameter below is carried because the accept loops
-and `Http.lean` pass it and their signatures are theirs; no socket operation here reads it.
+pass it and their signatures are theirs; no socket operation here reads it.
 -/
 
 namespace LeanIn.Runtime
@@ -128,12 +128,18 @@ private structure PinnedEnv where
   executorToken : Sched.Executor.OwnerToken
   /-- The owner-lane enqueue that may be called from another thread. It takes the lane, the readiness bit and
   the broadcast: a registered finalizer's *initial* cleanup item, dispatched by a canceller that may be another
-  carrier, and an awaited child's continuation whose settlement was delivered off the owner. -/
+  carrier, an awaited child's continuation whose settlement was delivered off the owner, and a winning
+  `Pinned.sleep` timer fire delivered from whichever thread drives the clock's timer. -/
   cleanupPush : Task.Item → BaseIO Unit := fun _ => pure ()
   /-- The owner-only enqueue a step already on the owning carrier makes: a cleanup computation's continuations
   re-enqueue on after they park, and an awaited child's continuation whose settlement was delivered on the
   owner. -/
   ownerPush : Task.Item → BaseIO Unit := fun _ => pure ()
+  /-- Whether the recorded owner's route is still available, read before a request from another carrier is
+  enqueued. A stopped executor keeps its lane values, but no carrier will take an item from them, so a request
+  that would land there answers an error instead of leaving a request nothing can settle. No default: a route
+  is only live when the construction site says how that is read. -/
+  routeLive : IO Bool
 
 namespace Pinned
 
@@ -332,12 +338,19 @@ are the private spec's, so only this file constructs one, and a handler holds it
 this file's operations. -/
 def PinnedConn : Type := (PinnedConn.spec).ty
 
-/-- The representation of a pinned child task: the handle on it and the worker that owns it. -/
+/-- The representation of a pinned child task: the handle on it, the worker that owns it, and the captured
+owner route another carrier's cancellation request is delivered through. -/
 private structure PinnedTaskImpl (α : Type) where
   /-- The child computation's runtime handle. -/
   handle : Task.Task (Except IO.Error α)
   /-- The worker that owns the child computation. -/
   owner : Nat
+  /-- The captured owner's foreign-safe pinned-lane enqueue. A request from another carrier is delivered here
+  rather than through the requesting step's own route, whose worker index names a carrier of the requesting
+  executor rather than of the owner's. -/
+  foreignPush : Task.Item → BaseIO Unit
+  /-- Whether the captured owner's route is still available. -/
+  routeLive : IO Bool
 
 namespace PinnedTask
 
@@ -374,8 +387,8 @@ namespace PinnedConn
 /-- Build a pinned connection from the socket, the executor identity and the worker that owns it. Private: a route
 in this file constructs one only after installing that worker's delivery route on the connection. -/
 private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.OwnerToken)
-    (cleanupPush ownerPush : Task.Item → BaseIO Unit) : PinnedConn :=
-  (PinnedConn.spec).ofImpl ⟨c, ⟨owner, executorToken, cleanupPush, ownerPush⟩⟩
+    (cleanupPush ownerPush : Task.Item → BaseIO Unit) (routeLive : IO Bool) : PinnedConn :=
+  (PinnedConn.spec).ofImpl ⟨c, ⟨owner, executorToken, cleanupPush, ownerPush, routeLive⟩⟩
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -384,9 +397,11 @@ end PinnedConn
 
 namespace PinnedTask
 
-/-- Build a handle on a spawned child and the worker that owns it. Private: only `Pinned.spawn` does. -/
-private def ofHandle {α : Type} (h : Task.Task (Except IO.Error α)) (owner : Nat) : PinnedTask α :=
-  (PinnedTask.spec α).ofImpl ⟨h, owner⟩
+/-- Build a handle on a spawned child, the worker that owns it, and that owner's captured foreign route.
+Private: only `Pinned.spawn` does. -/
+private def ofHandle {α : Type} (h : Task.Task (Except IO.Error α)) (owner : Nat)
+    (foreignPush : Task.Item → BaseIO Unit) (routeLive : IO Bool) : PinnedTask α :=
+  (PinnedTask.spec α).ofImpl ⟨h, owner, foreignPush, routeLive⟩
 
 /-- The handle and owner behind a pinned child task, for this file's operations. -/
 private def toImpl {α : Type} (t : PinnedTask α) : PinnedTaskImpl α :=
@@ -452,19 +467,66 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
             | none => k r ctx') ctx⟩
 
 /-- **Sleep on the caller's clock.** The timer is armed on the caller's clock and the step parks on its own
-cell; a fire resumes it with unit and a retirement without firing resumes it with `Pinned.cancelledError`. No
-other carrier is occupied while it waits. -/
+cell, so no other carrier is occupied while it waits; a fire that wins resumes the parked step with `.ok ()`. The
+fire runs on whichever thread drives the clock's timer, not as a step of this computation, so its settlement is
+delivered through the environment's foreign-safe push (`env.cleanupPush`) onto the connection owner's pinned
+lane — the lane, the readiness bit and the broadcast — rather than through the shared inject, and the fire then
+ends every carrier loop's native park (`Io.wakeCarrierLoops`), the wake a carrier parked in its loop's poll needs
+to see the lane item.
+
+A cancelled sleep retires its timer. The step registers the timer's retirement as a cancellation observer of its
+own token before it arms, so a cancellation that wins while the deadline is still queued or wheeled takes the
+timer off the wheel instead of leaving it to hold its loop until the deadline. That registration is removed both
+when the timer fires and when the timer is retired without firing, and an observer that runs before the arm
+returns takes a no-op from the retirement slot, because the token check after the write retires the timer on the
+arming thread. The timer's cancellation token is the sleep's own, so a deadline the wheel's driver has already
+taken as due is decided by the same token the step observes: the cell takes one of fire and onCancel. -/
 def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
-  Pinned.ofRun fun _ => ⟨fun k ctx => do
+  Pinned.ofRun fun env => ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Unit)))
-    let cancel ← Task.Cancel.new
-    let fire : IO Unit := do
-      Task.Join.resolveFirst cell ctx.resume (.ok ())
-    let onCancel : IO Unit := do
-      Task.Join.resolveFirst cell ctx.resume (.error cancelledError)
-    let _retire ← clock.scheduleCancel d cancel fire onCancel
-    (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, ctx.cancel⟩)).step
-      (fun r ctx' => k r ctx') ctx⟩
+    -- The fire and the retirement run on whichever thread armed or retired the timer, not necessarily the
+    -- connection's carrier. A winning settlement is delivered through the connection's foreign-safe pinned
+    -- lane, which sets the owning worker's readiness bit and broadcasts, and then ends its native park; a
+    -- losing settlement wakes nothing.
+    let settle (o : Except IO.Error Unit) : IO Unit := do
+      if ← Task.Join.resolveFirst? cell env.cleanupPush o then
+        Io.wakeCarrierLoops
+    let fire : IO Unit := settle (.ok ())
+    let onCancel : IO Unit := settle (.error cancelledError)
+    -- The timer's retirement, written once the arm returns and taken by whichever route applies it, so the
+    -- clock's action runs at most once even though the observer and the arming thread can both reach it. A
+    -- cancellation observer that takes it before the write gets the no-op, and the token check after the write
+    -- retires the timer on this thread instead.
+    let retireRef ← Std.Mutex.new ((Pure.pure () : IO Unit))
+    let retireNow : IO Unit := do
+      let retire ← retireRef.atomically do
+        let retire ← get
+        set ((Pure.pure () : IO Unit))
+        return retire
+      retire
+    match ← watchCancel ctx.cancel retireNow with
+    | none =>
+        -- The cancellation claimed the sleep before its timer existed, so there is nothing to retire: this
+        -- step stops here and the cancelled computation's own handle carries the outcome.
+        pure ()
+    | some registration =>
+        let unwatch : IO Unit := unwatchCancel ctx.cancel registration
+        let retire ←
+          try
+            -- Whichever continuation the wheel selects for this timer, the registration must not outlive it.
+            clock.scheduleCancel d ctx.cancel (do unwatch; fire) (do unwatch; onCancel)
+          catch e =>
+            -- The arm refused before it queued anything (a loop a harness clock drives), so the observer has
+            -- no timer to retire and must not outlive the failed arm.
+            unwatch
+            throw e
+        retireRef.atomically do set retire
+        -- A cancellation that drained the observer before the slot was written retired nothing, so it is
+        -- applied here, on the thread that armed the timer; a retirement the observer already took is the
+        -- no-op by then, so this cannot retire the same timer twice.
+        if ← Task.Cancel.isSet ctx.cancel then retireNow
+        (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, ctx.cancel⟩)).step
+          (fun r ctx' => k r ctx') ctx⟩
 
 /-- **Start a pinned computation as a child of the connection's carrier.** The child's first step is enqueued
 through the spawning step's own route, which is the owner's own queue, so the child starts on that carrier; its
@@ -479,7 +541,7 @@ def spawn {α : Type} (a : Pinned α) : Pinned (PinnedTask α) :=
     | some w =>
         if w == env.owner then
           let h ← Task.MonadAsync.spawn (Pinned.run a env)
-          pure (PinnedTask.ofHandle h env.owner)
+          pure (PinnedTask.ofHandle h env.owner env.cleanupPush env.routeLive)
         else
           throw (.userError s!"Pinned.spawn: worker {w} is not the connection's owner {env.owner}")
 
@@ -531,6 +593,27 @@ def cancel {α : Type} (t : PinnedTask α) (e : IO.Error) : Pinned Unit :=
         else
           throw (.userError
             s!"Pinned.cancel: worker {w} is not the owner {env.owner} of the connection and its child {impl.owner}")
+
+/-- **Request cancellation of a pinned task from a non-owner carrier of the same executor.** For the supported
+case—a pending target and one request from a non-owner carrier on the same executor—cancellation is enqueued on
+the task owner's pinned lane; the caller does not write owner-local state. For that call, .ok () means the
+request was admitted/enqueued, not that the target has already settled. The target task terminates with the
+supplied cancellation error. Calls from a different executor are outside this API contract. -/
+def cancelShared {α : Type} (t : PinnedTask α) (e : IO.Error) : Shared (Except IO.Error Unit) :=
+  Shared.ofAsync ⟨fun k ctx => do
+    let impl := PinnedTask.toImpl t
+    if ← impl.routeLive then
+      if ← impl.handle.token.isSet then
+        k (.ok ()) ctx
+      else
+        match ← impl.handle.cell.value? with
+        | some _ => k (.ok ()) ctx
+        | none =>
+            impl.foreignPush
+              (Task.Item.ofAction (Task.Task.cancel impl.handle ctx.resumeShared (Except.error e)))
+            k (.ok ()) ctx
+    else
+      k (.error (.userError "Pinned.cancelShared: the target owner's route is no longer available")) ctx⟩
 
 /-- **Hand a child's completion to the shared side.** The returned computation may be run by any carrier; the
 child itself keeps running on its owner, and its `Except` outcome travels unchanged. -/
@@ -912,18 +995,16 @@ def spawnShared (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) := do
   e.pushInject (Task.Item.sendable it)
   return ⟨cell, cancel⟩
 
-/-- **Run `a` on `p` carriers and wait for it.** The caller does not park on the carriers' condition
-variable: it polls the program's completion cell, so a `notifyOne` meant for a worker cannot be taken by the
-caller. The poll also watches the carriers themselves (`Carriers.anyFinished`), so a carrier that ends before the
-program completes — an exception escaping its shift — ends the wait instead of leaving the caller polling for a
-completion that cannot arrive. The carriers are stopped and joined on every exit after they start, and a worker's
-own failure is raised by the join rather than reported as a clean run; a carrier that left without a result
-surfaces as the existing no-result error. -/
-def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carriers cap × α) := do
-  if p == 0 then throw (.userError "Runtime.runCarriersWait: at least one carrier is required")
-  let c ← startCarriersFrom e 0 p
+/-- **Wait for the program a route drives on carriers it already started, then release them.** The caller does
+not park on the carriers' condition variable: it polls the program's completion cell, so a `notifyOne` meant for
+a worker cannot be taken by the caller. The poll also watches the carriers themselves (`Carriers.anyFinished`),
+so a carrier that ends before the program completes — an exception escaping its shift — ends the wait instead of
+leaving the caller polling for a completion that cannot arrive. The carriers are stopped and joined on every
+exit, and a worker's own failure is raised by the join rather than reported as a clean run; a carrier that left
+without a result surfaces as the existing no-result error. -/
+private def waitCarriers (e : Executor cap) (c : Carriers cap) (a : Task.Async α) : IO α := do
   -- Everything after startup — allocating the completion cell, clearing the flag, building and pushing the root's
-  -- item, the wait, and reading the result — is under one cleanup: any failure stops the carriers it started and
+  -- item, the wait, and reading the result — is under one cleanup: any failure stops the carriers it was given and
   -- joins them before it is propagated. `Carriers.join` awaits every thread before raising, so a failure does not
   -- skip the carriers after the one that reported it.
   try
@@ -950,7 +1031,7 @@ def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carri
     -- Read the result after the wait only: a completion recorded while a carrier is leaving is still returned,
     -- and a carrier that left without one surfaces as the existing no-result error.
     match ← done.atomically do return (← get) with
-    | some v => return (c, v)
+    | some v => return v
     | none => throw (.userError "runCarriersWait: no result")
   finally
     -- A stop that throws must not skip the join: joining is what awaits every carrier and surfaces a worker's
@@ -959,6 +1040,19 @@ def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carri
       c.stop
     finally
       c.join
+
+/-- **Run `a` on `p` carriers and wait for it.** The caller does not park on the carriers' condition
+variable: it polls the program's completion cell, so a `notifyOne` meant for a worker cannot be taken by the
+caller. The poll also watches the carriers themselves (`Carriers.anyFinished`), so a carrier that ends before the
+program completes — an exception escaping its shift — ends the wait instead of leaving the caller polling for a
+completion that cannot arrive. The carriers are stopped and joined on every exit after they start, and a worker's
+own failure is raised by the join rather than reported as a clean run; a carrier that left without a result
+surfaces as the existing no-result error. -/
+def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carriers cap × α) := do
+  if p == 0 then throw (.userError "Runtime.runCarriersWait: at least one carrier is required")
+  let c ← startCarriersFrom e 0 p
+  let v ← waitCarriers e c a
+  return (c, v)
 
 /-- The owner-only pinned verb for a worker: the lane alone, no readiness bit and no wake, because the owner
 is the caller. -/
@@ -1081,9 +1175,11 @@ private def GroupListeners.abortAccepts (g : GroupListeners) (e : Executor cap)
     catch err =>
       g.recordAbortError err
 
-/-- Close every registered member's accept side, best effort. Used by a startup rollback: a failed arming must
-not leave a sibling listening on a group that will never accept, so each loop's close is queued even though
-the sibling also closes its own listener after the terminal result reaches it. -/
+/-- Close every registered member's accept side, best effort. Used by a startup rollback and by a carrier's own
+exit: a failed arming must not leave a sibling listening on a group that will never accept, and a carrier that
+leaves must not leave its siblings accepting on a group it can no longer serve. Each loop's close is queued even
+though the sibling also closes its own listener after the terminal result reaches it, or after its own accept is
+stopped. -/
 private def GroupListeners.closeAll (g : GroupListeners) : IO Unit := do
   let ls ← g.members.atomically do pure (← get)
   for l in ls do
@@ -1416,16 +1512,18 @@ private def groupReportShared (e : Executor cap) (group : GroupListeners)
 step, then enqueue that step on the same worker's lane. -/
 private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned Unit) (group : GroupListeners)
     (worker : Nat) (c : Conn) : Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
+  let routeLive : IO Bool := do return !(← e.isStopping)
   monadLift (Conn.setDelivery c worker (pinnedOwnerPush e worker) (pinnedForeignPush e worker))
   Task.EAsync.ofAsync (spawnPinned e worker
     (Pinned.run
       (PinnedConn.serve (groupReportPinned e group worker body)
         (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
-          (pinnedForeignPush e worker) (pinnedOwnerPush e worker)))
+          (pinnedForeignPush e worker) (pinnedOwnerPush e worker) routeLive))
       { owner := worker
         executorToken := Sched.Executor.ownerToken e
         cleanupPush := pinnedForeignPush e worker
-        ownerPush := pinnedOwnerPush e worker }))
+        ownerPush := pinnedOwnerPush e worker
+        routeLive := routeLive }))
 
 /-- The shared body launch for the group route: spawn the handler on the shared inject and install no delivery
 route, so the connection keeps no pinned owner and an awaited completion falls through to the shared route. -/
@@ -1479,20 +1577,27 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
   let program : Task.EAsync IO.Error Unit := do
     let cancel ← monadLift Task.Cancel.new
     Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨result, cancel⟩)
-  -- `runCarriersWait` stops and joins every carrier on both exits, so by the time it returns or raises the
-  -- serving wrappers have closed their connections and their listeners. A refused accept stop is therefore
-  -- raised here, as the call's outer failure, instead of from a body step where it would bypass that cleanup.
-  let pair ← try
-      runCarriersWait e p program
-    catch waitError => do
-      let abortError? ← group.abortError?
-      match abortError? with
-      | some abortError => throw abortError
-      | none => throw waitError
+  -- The carriers this route starts retire the whole listener group from their own threads as they leave, before
+  -- each loop context is released. A raw exception ends a carrier's shift before any group callback runs, so this
+  -- is what closes the source and every sibling listener on that path: the leaving carrier still owns its loop,
+  -- and `abortAccepts` reaches each member's parked accept through that member's own lane.
+  let c ← startCarriersFromOnExit e 0 p (fun worker => do
+    group.abortAccepts e worker
+    group.closeAll)
+  -- The wait raises what a carrier's own exit reported — a raw exception ends that carrier's thread and the
+  -- join raises it. The route reports that failure through the result shape it already returns, so the caller
+  -- reads the same `IO.Error` from the pair's `Except` instead of from a throw.
+  let outcome : Except IO.Error Unit ←
+    try
+      waitCarriers e c program
+    catch err =>
+      pure (.error err)
+  -- A refused accept stop is still the call's outer failure, where the serving wrappers have already closed
+  -- their connections and listeners; keep that precedence over the returned pair's outcome.
   let abortError? ← group.abortError?
   match abortError? with
   | some abortError => throw abortError
-  | none => return pair
+  | none => return (c, outcome)
 
 /-- **Serve one listener per carrier for the explicit group route, pinned by default.** Worker `0` binds the
 first listener on its own loop and publishes the address; every other worker joins on its own loop after that
@@ -1513,9 +1618,13 @@ step and every later completion stay on the accepting carrier, and `Conn.deliver
 after enqueueing. The bootstrap tasks are placed in each worker's own LIFO slot before the carriers start, so
 the owner that binds a loop is fixed by placement rather than by a wake that cannot target it.
 
-The handler is the route's `Pinned Unit` body over a `PinnedConn`, so a handler failure must travel as the
-pinned effect's error. A raw `IO` exception escaping a handler, and calling `serveGroupCarriers` on an executor
-with pre-existing carriers, are unsupported until lifecycle hardening under `scidonia/leanin#65`. -/
+The handler is the route's `Pinned Unit` body over a `PinnedConn`. A typed handler failure travels through the
+pinned effect's error. Any failure from `waitCarriers` is returned in the existing inner `.error` instead of
+being thrown by this route; this includes raw carrier exit, `c.stop` failure, and a carrier that leaves without a
+result. The returned error may come from cleanup or teardown rather than the original failure. On raw carrier
+exit, the route aborts accepts and closes the group's listeners before that carrier's loop is released. Direct
+`runCarriersWait`, `Carriers.join`, and `c.stop` calls remain throwing; startup/preflight failures remain outer
+IO exceptions. Calling `serveGroupCarriers` on an executor with pre-existing carriers remains unsupported. -/
 def serveGroupCarriers (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
@@ -1524,12 +1633,179 @@ def serveGroupCarriers (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std
 
 /-- **The shared counterpart of `serveGroupCarriers`.** The same carrier-local accept loops and startup
 protocol; each accepted connection's handler is spawned on the shared inject instead of being pinned to the
-accepting worker, and no delivery route is installed. -/
+accepting worker, and no delivery route is installed. Any failure from `waitCarriers` is returned in the
+existing inner `.error` instead of being thrown; this includes raw carrier exit, `c.stop` failure, and a carrier
+that leaves without a result. The returned error may come from cleanup or teardown rather than the original
+failure. On raw carrier exit, the group aborts accepts and closes its listeners before that carrier's loop is
+released. Direct `runCarriersWait`, `Carriers.join`, and `c.stop` calls remain throwing; startup/preflight
+failures remain outer IO exceptions. Serving with pre-existing carriers remains unsupported. -/
 def serveGroupCarriersShared (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
     (body : Conn → Shared (Except IO.Error Unit)) : IO (Carriers cap × Except IO.Error Unit) :=
   serveGroupWith e p addr count? forceHandoff announce (groupLaunchedShared e body)
+
+/-! ## The caller-owned serve route
+
+`serveShared` is the same shared serving shape as `serveGroupCarriersShared`, on a loop the caller already owns
+instead of loops the route creates. It binds on that loop, accepts on it and spawns the handler bodies on the
+shared inject; the loop's lifetime, its registration and its driver are the caller's, through
+`Runtime.withCarrierLoop` and `Runtime.runOn`.
+-/
+
+/-- The one close `serveShared` allows itself for the listener it bound: whether an attempt has been made. The
+serving program makes the normal attempt and the post-bind rollback makes it when startup or the driver failed
+before that. A close can queue part of its work and then report a failure, so the attempt is recorded before
+`Listener.close` is called and is never repeated. -/
+private def newServeCloseAttempt : IO (IO.Ref Bool) :=
+  IO.mkRef false
+
+/-- Attempt the listener's close unless the route already has. -/
+private def closeListenerOnce (attempted : IO.Ref Bool) (l : Listener) : IO Unit := do
+  let already ← attempted.modifyGet fun seen => (seen, true)
+  unless already do
+    Listener.close l
+
+/-- The accept loop `serveShared` drives on the caller's loop. `count? = some n` stops after `n` admissions; the
+unbounded form stops only when the accept side does, which a handler failure or an accept failure causes. A
+stopped accept is a deliberate end and is not the call's failure; any other accept failure is recorded on the
+group and stops accepting, so the caller learns it from the result instead of a thrown step. Each body is spawned
+on the shared inject through the group's shared failure report, so the first handler failure stops accepting before
+`Conn.serveBody` closes that connection. -/
+private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l : Listener)
+    (count? : Option Nat) (served : Nat) (group : GroupListeners)
+    (body : Conn → Shared (Except IO.Error Unit))
+    (reg : Task.Registry (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
+  let finished : Bool := match count? with
+    | none => false
+    | some n => served >= n
+  if finished then
+    pure ()
+  else
+    let accepted : Except IO.Error Conn ←
+      try
+        pure (.ok (← Listener.accept l hooks))
+      catch acceptError => pure (.error acceptError)
+    match accepted with
+    | .error acceptError =>
+        if ← monadLift (Io.Listener.acceptWasStopped l) then
+          pure ()
+        else
+          monadLift (group.recordTerminalError acceptError)
+          monadLift (group.abortAccepts e none)
+    | .ok c =>
+        let h ← monadLift (spawnShared e
+          (serveSharedBody (fun c' => groupReportShared e group (body c')) c))
+        monadLift (Task.Registry.add reg h)
+        serveSharedAcceptLoop e hooks l count? (served + 1) group body reg
+
+/-- `serveShared`'s program on the caller's loop: admit connections, drain every admitted body, and close the
+listener it was given through the route's single close attempt. The result carries the first failure the serving
+observed — a refused accept stop first, then the group's recorded handler or accept failure, then a drained body's
+own error. The close is attempted before that result is selected, so the driver's final loop pass applies it, and
+its failure is captured rather than thrown: a serving failure already observed stays the result, with the close
+failure appended to it, and the close failure is the result only when none was observed. -/
+private def serveSharedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
+    (closeAttempt : IO.Ref Bool)
+    (count? : Option Nat) (body : Conn → Shared (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
+  let group ← monadLift (GroupListeners.new : IO GroupListeners)
+  monadLift (group.add l)
+  let reg : Task.Registry (Except IO.Error Unit) ←
+    monadLift (Task.Registry.new (α := Except IO.Error Unit))
+  serveSharedAcceptLoop e hooks l count? 0 group body reg
+  let bodyError? ← Task.EAsync.ofAsync (Task.Registry.joinAllFirstError reg)
+  let abortError? : Option IO.Error ← monadLift group.abortError?
+  let terminalError? : Option IO.Error ← monadLift group.terminalError?
+  -- A close can queue part of its work and then fail; capturing the failure keeps it from ending the computation
+  -- before the serving result it must not replace has been selected.
+  let closeFailure? : Option IO.Error ←
+    monadLift (show IO (Option IO.Error) from
+      try
+        closeListenerOnce closeAttempt l
+        pure none
+      catch closeError => pure (some closeError))
+  let servingError? : Option IO.Error :=
+    match abortError? with
+    | some abortError => some abortError
+    | none =>
+        match terminalError? with
+        | some terminalError => some terminalError
+        | none => bodyError?
+  match servingError?, closeFailure? with
+  | some servingError, some closeError =>
+      throw (.userError s!"{servingError}; the listener close also failed: {closeError}")
+  | some servingError, none => throw servingError
+  | none, some closeError => throw closeError
+  | none, none => pure ()
+
+/-- **Serve one listener on the caller's own carrier loop.** The caller creates, registers and owns `lp` through
+`Runtime.withCarrierLoop`; this route binds `addr` on that same loop, announces the bound address and its route,
+and accepts on it while `Runtime.runOn` drives the calling thread. It creates, registers, stops and frees no loop
+and starts no carrier, so the loop outlives the call and a later operation on it stays the caller's to issue.
+
+Each admitted connection's body is the shared effect: it is spawned on the shared inject, the connection keeps the
+exclusive listener's shared delivery, and a handler's `IO` — a pool client included — enters through the existing
+`monadLift` pattern and `Runtime.runOn lp e` against the same loop. The connection is closed when the body is done
+with it, by `Conn.serveBody`'s lifetime rule.
+
+**Supported shape: one standalone caller on the calling thread, with no other active carrier that could take the
+shared work.** The bodies resume through the executor's shared route, which on this shape is the thread inside
+`runOn`; an active carrier could take them instead, and the route then makes no thread-affinity promise. `lp` must
+be the calling thread's registered loop, which `withCarrierLoop` establishes for its continuation, and a call from
+a thread that owns no loop is refused rather than bound on the default context.
+
+An `sc-http-lean` handler can construct its `TransportLeanin.Pool` with this same `lp` and `e`; its client
+operations enter that loop through `Runtime.runOn lp e`. This composition relies on the supported shape above,
+with no other active carrier that could take the shared work.
+
+`count? = some n` admits up to `n` connections and returns once it has admitted `n` or a failure stopped
+accepting. `count? = none` keeps accepting until a handler failure or an accept failure stops it. Both forms then
+drain every admitted body and report the first failure in this order: a refused accept stop, then the first
+handler or accept failure, then a drained body's own error. After that drain the serving program attempts the
+listener's close, and a close failure never replaces a serving failure the call already observed: with both, the
+serving failure is the error and the close failure is appended as context; with no serving failure, the close
+failure is the error. Startup — the bind, the address and route queries, and
+`announce` — is an IO exception, as it is for the group routes. Any failure after the bind — a query or `announce`
+exception, or an exception thrown by `runOn`'s driver — best-effort rolls the bound listener back: the call
+attempts the listener's close at most once, in the serving program or in this rollback, and pumps the caller's
+loop twice so the queued close work is applied. The call raises the original exception unchanged; when the
+rollback itself fails, the raised exception carries the original failure first and the cleanup failure after it. -/
+def serveShared (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks)
+    (addr : Std.Net.SocketAddress) (count? : Option Nat)
+    (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
+    (body : Conn → Shared (Except IO.Error Unit)) : IO (Except IO.Error Unit) := do
+  unless ← Io.ownsCarrierLoop do
+    throw (.userError
+      "Runtime.serveShared: the calling thread owns no carrier loop; serve on the loop Runtime.withCarrierLoop provides")
+  let l ← Listener.bind addr
+  let closeAttempt ← newServeCloseAttempt
+  try
+    let boundAddr ← Listener.sockName l
+    let route ← Listener.routeOf l
+    announce boundAddr route
+    runOn lp e (serveSharedProgram e hooks l closeAttempt count? body)
+  catch err =>
+    let closeFailure? : Option IO.Error ←
+      try
+        closeListenerOnce closeAttempt l
+        pure none
+      catch closeError => pure (some closeError)
+    -- A close can queue part of its work and then fail, and a program that already attempted the close can
+    -- still leave submissions behind when the driver fails. Apply the queue twice, as `runOn` does on finish.
+    let pumpOnce : IO (Option IO.Error) :=
+      try
+        let _ ← Io.npUvRunNowait
+        pure none
+      catch pumpError => pure (some pumpError)
+    let firstPump ← pumpOnce
+    let secondPump ← pumpOnce
+    let cleanupFailure? :=
+      (closeFailure?.orElse (fun _ => firstPump)).orElse (fun _ => secondPump)
+    match cleanupFailure? with
+    | none => throw err
+    | some cleanupError =>
+        throw (.userError
+          s!"{err}; the post-bind listener rollback also failed: {cleanupError}")
 
 /-- **The loopback address a scenario binds**: `127.0.0.1` and a port. -/
 def loopback (port : UInt16 := 0) : Std.Net.SocketAddress :=
