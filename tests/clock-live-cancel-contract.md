@@ -79,3 +79,50 @@ nonzero status is a setup error rather than a result.
 Nothing here asserts a fire, a timer count read from the loop, or an elapsed duration: the harness arm's return
 is the observation, and the sequence numbers are the client's own annotations at its own event sites. The
 watchdog only bounds the invocation; a bound expiry is a defect of the invocation, not a result.
+
+## CL2 — a value-winning timeout retires its cancelled deadline
+
+**Actor.** A standalone LeanIn application caller using the public runtime and clock APIs: it enters through
+`Runtime.withCarrierLoop`, runs each step through `Runtime.runOn`, races a computation against a deadline
+through `Runtime.withTimeout`, and arms through `Runtime.HarnessClock.clock`.
+
+**Boundary.** One invocation of `nix develop -c bash tests/clock-live-cancel-contract.sh CL2`, which builds the
+`LeanIn.Runtime.Clock` target, builds and links the same caller, runs it, and reads the single `CL2|` record it
+printed. The selected case extends the CL1 caller pattern without changing CL1's outcome; it never inspects a
+timer queue and never calls an `Io` timer operation.
+
+**Given.** The primary operation has one fresh single-worker executor, one `Runtime.Hooks.new` value for
+`Clock.live`, one fresh `Runtime.HarnessClock`, and one `withCarrierLoop` loop. On that loop,
+`Runtime.withTimeout (Runtime.Clock.live hooks)` races an immediate value-producing computation against a
+60,000 ms deadline, and the caller proceeds to the harness arm only after the public result is `some`, so the
+timer was cancelled by the computation-wins path. The first `Runtime.HarnessClock.clock hc` arm on this loop is
+`scheduleCancel` with a 10 ms offset, and the caller retires it on success. The control uses a separate fresh
+executor, a fresh `withCarrierLoop` loop, fresh hooks and harness clock, and a fresh unset cancellation token.
+
+**When.** Inside the primary `Runtime.runOn` computation the caller performs the computation-wins
+`Runtime.withTimeout` and then makes the first public harness arm from that same computation on that same
+loop. In the independent control loop it calls public `Clock.live.scheduleCancel` with a 60,000 ms offset, the
+fresh unset token, and no-op fire and cancellation actions, leaves the returned retirement uncalled, attempts
+the first public harness arm there with a 10 ms offset, and then retires the live deadline. A harness timer is
+retired only if the unexpected success path armed one.
+
+**Then.** The caller emits exactly one `CL2|` record with exactly the fields `cancelledWinnerArm` and
+`liveTimerControl`, each bound to its named public harness arm. The fixture rejects a missing, repeated, empty
+or extra field and requires `cancelledWinnerArm=ok` — the arm after the computation-winning `withTimeout` on
+the primary loop returned — and `liveTimerControl=refused` — the arm while the separately scheduled timer's
+fresh token remained unset on the control loop was refused. A refused primary arm is recorded as `refused` and
+fails this `Then`; the control's refusal is required.
+
+The detector is exercised inside the same invocation: it accepts a well-formed record and rejects seven near
+misses — a refused primary arm, a live-timer control that succeeded, either field alone, a repeated field, a
+reordered record, and an empty value. Every near miss is built from the record syntax and the expectation,
+never from the caller's output, and a control that does not hold is a fixture defect rather than this `Then`.
+
+**Why.** A deadline an early-returning `withTimeout` cancelled can only fire inert, so leaving it queued or
+wheeled blocks every later user of that loop's time base for no behavior; a deadline whose token is still
+unset is genuinely live, and installing a harness clock over it would order it against a reading it was never
+measured on.
+
+Nothing here asserts a timeout result beyond the setup precondition, a timer count, a fire, a cancellation
+callback count, private state, a clock reading, a wall-clock duration, or error text. The two public arm
+outcomes are the observation, and the watchdog only bounds the invocation.

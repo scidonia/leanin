@@ -1055,6 +1055,13 @@ test and poll timeout use instead of the live one. -/
 private structure WheelDomain where
   /-- The harness clock driving this loop, if any: its identity token and its reading. -/
   harness : Option (WheelClockId × IO Nat) := none
+  /-- Whether this loop is between detaching a nonempty batch of cancelled timers and finishing the last
+  continuation of that batch. Set under this domain's lock in the same critical section that detaches the batch
+  and cleared under it once every continuation has been attempted, while the continuations themselves run
+  outside every lock. A harness domain check that reaches this loop while it is set is refused, because the
+  callbacks are arbitrary code that may reenter and a decision taken over them would be made while their own
+  retirement is still in flight. -/
+  retiring : Bool := false
 
 /-- How one signal waiter's `Task.Join (Except IO.Error Int)` ended. `resolved` is the watcher delivering the
 waiter's terminal typed result — the signal it asked for, or the accepted setup error that ended the watch;
@@ -2605,28 +2612,156 @@ def liveSchedule (deadline : Nat) (cancel : Task.Cancel) (fire : IO Unit) : IO U
 /-- Whether the calling thread owns a carrier loop, so a caller can choose its route before it arms. -/
 def ownsCarrierLoop : IO Bool := return (← currentCarrierLoop?).isSome
 
+/-- Split wheel entries into the ones whose cancellation is already set — they can only fire inert or run
+their cancellation continuation — and the genuinely live ones. Retirement is idempotent, so an entry taken here
+and later reached by its own retirement scan ends in the same single outcome. -/
+private def retireCancelledTimers (ts : List WheelTimer) : IO (List WheelTimer × List WheelTimer) := do
+  let mut retired : List WheelTimer := []
+  let mut live : List WheelTimer := []
+  for t in ts do
+    if ← t.cancel.isSet then retired := retired ++ [t] else live := live ++ [t]
+  return (retired, live)
+
+/-- The cancelled timers one retirement pass detached, kept split by the collection they were taken from so a
+report can name them: a `timerPending` entry had not yet been handed to the wheel by the driver, a `wheel`
+entry had. -/
+private structure RetiredBatch where
+  pending : List WheelTimer
+  wheel   : List WheelTimer
+
+private def RetiredBatch.empty : RetiredBatch := { pending := [], wheel := [] }
+
+/-- The batch's entries in the order they are retired: the queued half first, then the wheeled one. -/
+private def RetiredBatch.entries (b : RetiredBatch) : List WheelTimer := b.pending ++ b.wheel
+
+/-- Whether the batch detached nothing. -/
+private def RetiredBatch.isEmpty (b : RetiredBatch) : Bool := b.pending.isEmpty && b.wheel.isEmpty
+
+/-- The numeric identities of a timer list, comma-separated: a `WheelTimer` carries no name, so the number it
+was armed under is its whole identity. -/
+private def timerIds (ts : List WheelTimer) : String :=
+  String.intercalate ", " (ts.map (fun t => toString t.id))
+
+/-- The batch's identities, labelled with the collection each timer was taken from. -/
+private def RetiredBatch.describeIds (b : RetiredBatch) : String :=
+  s!"timerPending ids [{timerIds b.pending}] and wheel ids [{timerIds b.wheel}]"
+
+/-- Detach every queued or wheeled timer whose token is already set, returning the detached entries — kept
+split by the collection each came from — and the number of still-live timers left in either half. The caller
+holds `wheelDomain`, so a live arm — which takes that lock before it queues — cannot slip in. The snapshot
+and both rewrites are one `timerPending` critical section with the wheel scan nested inside it, the same lock
+pair the driver's hand-off and a retirement scan take, so the driver cannot move a timer between the read and
+the write. Nothing runs here: the detached entries' cancellation continuations belong outside every lock. -/
+private def CarrierLoop.cullCancelledTimers (l : CarrierLoop) : IO (RetiredBatch × Nat) :=
+  l.timerPending.atomically do
+    let pending ← get
+    let wheeled ← l.wheel.atomically do pure (← get)
+    let (pendingRetired, pendingLive) ← retireCancelledTimers pending
+    let (wheelRetired, wheelLive) ← retireCancelledTimers (wheeled.toList.flatMap fun (_, ts) => ts.toList)
+    set pendingLive
+    l.wheel.atomically do
+      let fresh : Std.TreeMap Nat (Array WheelTimer) :=
+        wheelLive.foldl (fun acc t =>
+          match acc.get? t.deadline with
+          | some ts => acc.insert t.deadline (ts.push t)
+          | none    => acc.insert t.deadline #[t]) Std.TreeMap.empty
+      set fresh
+    return (({ pending := pendingRetired, wheel := wheelRetired } : RetiredBatch),
+      pendingLive.length + wheelLive.length)
+
+/-- Attempt every cancellation continuation of a detached batch outside every lock, raise the failures it
+recorded, and count the batch once it is done. The count is of batches actually detached, not of decision
+rounds — one round detaches at most two — so a clean pass that detaches nothing may still decide the state
+after the eighth batch, while a ninth batch is reported rather than letting the loop gain cancelled timers
+forever. The report names the completed count and that batch's numeric identities, split by the collection each
+timer was taken from.
+
+A nonempty batch clears the loop's in-flight retirement flag under `wheelDomain` once every continuation has
+been attempted, and before the failures it recorded are raised: the flag covers exactly the interval in which
+this batch's `onCancel` callbacks are running, so a failure in one of them still leaves the loop free for the
+next decision instead of refusing every later arm. -/
+private def retireDetachedBatch (l : CarrierLoop) (b : RetiredBatch)
+    (completed : IO.Ref Nat) : IO Unit := do
+  let failures ← IO.mkRef ([] : List IO.Error)
+  for t in b.entries do recordTeardownFailure failures t.onCancel
+  let mut count := 0
+  unless b.isEmpty do
+    count ← completed.modifyGet fun n => (n + 1, n + 1)
+    l.wheelDomain.atomically do modify (fun d => { d with retiring := false })
+  throwTeardownFailures "Io.armOnOwnCarrierLoop?: retiring a cancelled timer" failures
+  if count > 8 then
+    throw (.userError
+      s!"Io.armOnOwnCarrierLoop?: the loop kept gaining cancelled timers while the harness domain was being checked: {count} retirement batch(es) completed and the last detached batch came from {b.describeIds}")
+
 /-- **Put this loop's wheel on `clockId`'s time base**, recording `now` as its reading the first time. The
-decision is one locked step with the live arm's check (`CarrierLoop.liveScheduleCancel`), so either the install
-sees a live timer already queued and refuses, or the live arm sees the installed clock and refuses — never
-both. A repeat from the same clock leaves the reading already recorded in place; a different clock is refused.
-The loop's own `timerPending` and `wheel` are read under that same lock, so a live deadline cannot slip in
-between the check and the record. -/
-private def CarrierLoop.checkHarnessDomain (l : CarrierLoop) (clockId : WheelClockId) (now : IO Nat) : IO Unit :=
-  l.wheelDomain.atomically do
-    let d ← get
-    match d.harness with
-    | some (installed, _) =>
-        unless WheelClockId.eq installed clockId do
-          throw (.userError
-            "Io.armOnOwnCarrierLoop?: this carrier loop is driven by another harness clock; a deadline from a different clock cannot be armed on it")
-    | none =>
-        let pending ← l.timerPending.atomically do pure (← get).length
-        let wheeled ← l.wheel.atomically do pure (← get).toList.length
-        let stalled ← l.stallRef.atomically do pure (← get).size
-        unless pending == 0 && wheeled == 0 && stalled == 0 do
-          throw (.userError
-            s!"Io.armOnOwnCarrierLoop?: this carrier loop still has {pending + wheeled} live timer(s) and {stalled} live stall slot(s); installing a harness clock over them would compare them against the wrong reading")
-        set { d with harness := some (clockId, now) }
+install decision is one locked step with the live arm's check (`CarrierLoop.liveScheduleCancel`), so either the
+install sees a live timer already queued and refuses, or the live arm sees the installed clock and refuses —
+never both. A repeat from the same clock leaves the reading already recorded in place; a different clock is
+refused. The loop's own `timerPending` and `wheel` are read under that same lock, so a live deadline cannot
+slip in between the check and the record.
+
+**A cancelled deadline is retired rather than refused.** Its fire is inert, so it would sit on a wheel whose
+reading it was never measured on and would never limit this loop's park; a caller that wins a race and cancels
+its deadline leaves exactly that entry behind. Every entry whose token is set is therefore detached before the
+decision, whatever else the loop carries, and its cancellation continuation runs with every lock released. A
+timer cancelled while those continuations run is detached by the decision's own step, so the sequence repeats
+until a pass detaches nothing — bounded by the number of batches actually detached, because a loop that keeps
+gaining such timers is reported instead of spun on — and only then does a refusal or an install follow. A
+refusal therefore leaves only live entries behind and never a partial install. Every continuation of a detached
+batch is attempted, and a failure is raised once the batch is done, before the following decision: a broken
+cancellation path is never read as a clean arm. The non-convergence report names how many batches completed and
+the numeric identities in the last batch, split by the collection each timer was taken from, so a loop that
+keeps gaining cancelled timers is diagnosable from the refusal alone.
+
+Cancellation continuations are arbitrary user code and may reenter. A check that reaches this loop while a
+nonempty batch's continuations are still running is therefore refused with a dedicated error, before it culls
+anything or makes an install or live/stall decision: the loop's in-flight retirement flag is set under
+`wheelDomain` in the same critical section that detaches the batch, and cleared under it once every continuation
+of that batch has been attempted, with the continuations themselves running outside every lock. A nested arm
+thus fails loudly instead of deciding the loop's time base out from under the retirement that is running it,
+while an arm after the batch is done behaves exactly as it always did. -/
+private def CarrierLoop.checkHarnessDomain (l : CarrierLoop) (clockId : WheelClockId) (now : IO Nat) : IO Unit := do
+  let completed ← IO.mkRef 0
+  let mut done := false
+  while !done do
+    let retired ← l.wheelDomain.atomically do
+      let d ← get
+      if d.retiring then
+        throw (.userError
+          "Io.armOnOwnCarrierLoop?: this carrier loop is still running the cancellation continuations of a detached retirement batch; a nested harness domain check on it is refused while those callbacks are in flight")
+      match d.harness with
+      | some _ => return RetiredBatch.empty
+      | none =>
+          let (retired, _) ← l.cullCancelledTimers
+          unless retired.isEmpty do set { d with retiring := true }
+          return retired
+    retireDetachedBatch l retired completed
+    let (arrived, refusal) ← l.wheelDomain.atomically do
+      let d ← get
+      if d.retiring then
+        throw (.userError
+          "Io.armOnOwnCarrierLoop?: this carrier loop is still running the cancellation continuations of a detached retirement batch; a nested harness domain check on it is refused while those callbacks are in flight")
+      match d.harness with
+      | some (installed, _) =>
+          unless WheelClockId.eq installed clockId do
+            throw (.userError
+              "Io.armOnOwnCarrierLoop?: this carrier loop is driven by another harness clock; a deadline from a different clock cannot be armed on it")
+          return (RetiredBatch.empty, (none : Option String))
+      | none =>
+          let (arrived, liveTimers) ← l.cullCancelledTimers
+          unless arrived.isEmpty do
+            set { d with retiring := true }
+            return (arrived, none)
+          let stalled ← l.stallRef.atomically do pure (← get).size
+          if liveTimers == 0 && stalled == 0 then
+            set { d with harness := some (clockId, now) }
+            return (RetiredBatch.empty, none)
+          else
+            return (RetiredBatch.empty,
+              some s!"Io.armOnOwnCarrierLoop?: this carrier loop still has {liveTimers} live timer(s) and {stalled} live stall slot(s); installing a harness clock over them would compare them against the wrong reading")
+    retireDetachedBatch l arrived completed
+    if let some message := refusal then throw (.userError message)
+    if arrived.isEmpty then done := true
 
 /-- **Install a bounded read's stall slot on this loop**, under the same `wheelDomain` lock the first harness
 arm takes. The deadline is measured on the loop's own time base: the installed harness clock's virtual instant
