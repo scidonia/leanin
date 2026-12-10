@@ -12,7 +12,7 @@ public section
 
 These definitions are compile-time witnesses for the surface the network carriers build on: the `Transport`
 record (four operations plus the optional sized read), the one-slot `ReadSlot` behind `recv?`, the shared error
-and TLS shapes, and `Tcp.Client.claim`. Nothing here runs: each definition either names a value at the exact type
+channel, and `Tcp.Client.claim`. Nothing here runs: each definition either names a value at the exact type
 the surface declares, or builds a computation value without stepping it, so no socket, clock, or other external
 system is reached.
 
@@ -120,43 +120,6 @@ def closedError : LeanIn.Net.Error := .closed
 
 /-- The shared carrier-failure mapping, at its declared type. -/
 def errorOfIO (e : IO.Error) : LeanIn.Net.Error := LeanIn.Net.Error.ofIO e
-
-/-! ## The TLS config and error shapes -/
-
-def defaultConfig : LeanIn.Net.Tls.Config := default
-
-/- The default config verifies against the platform's CA bundle: `caFile` is `none`. A changed field default
-breaks this evaluation. -/
-#guard LeanIn.Test.TransportContract.defaultConfig.caFile.isNone
-
-def configWithoutCa : LeanIn.Net.Tls.Config := LeanIn.Net.Tls.Config.mk none
-
-def configWithCa (path : System.FilePath) : LeanIn.Net.Tls.Config :=
-  LeanIn.Net.Tls.Config.mk (some path)
-
-def caFileOf (config : LeanIn.Net.Tls.Config) : Option System.FilePath := config.caFile
-
-def tlsConnectError : LeanIn.Net.Tls.Error := .connect "x"
-
-def tlsTimeoutError : LeanIn.Net.Tls.Error := .timeout
-
-def tlsIoError : LeanIn.Net.Tls.Error := .io "x"
-
-/-- The three `Tls.Error` constructors and no others: this match is exhaustive with no wildcard, so a fourth
-constructor fails to elaborate. -/
-def tlsErrorCases : LeanIn.Net.Tls.Error → Bool
-  | .connect _ => true
-  | .timeout => true
-  | .io _ => true
-
-#check (inferInstance : Inhabited LeanIn.Net.Tls.Config)
-#check (inferInstance : Repr LeanIn.Net.Tls.Error)
-#check (inferInstance : BEq LeanIn.Net.Tls.Error)
-#check (inferInstance : DecidableEq LeanIn.Net.Tls.Error)
-
-#guard LeanIn.Net.Tls.Error.connect "x" == LeanIn.Net.Tls.Error.connect "x"
-#guard (LeanIn.Net.Tls.Error.timeout == LeanIn.Net.Tls.Error.io "x") = false
-#guard decide (LeanIn.Net.Tls.Error.io "x" = LeanIn.Net.Tls.Error.io "x")
 
 /-! ## The exclusive TCP claim -/
 

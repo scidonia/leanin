@@ -27,8 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: leanprover/lean-action@v1
-      - name: libuv and OpenSSL, for the socket shim and the TLS bridge
-        run: sudo apt-get update && sudo apt-get install -y libuv1-dev libssl-dev
+      - name: libuv, for the socket shim
+        run: sudo apt-get update && sudo apt-get install -y libuv1-dev
       - name: the executor scenarios
         run: |
           for s in SC1 SC2 SC3 SC4 SC5 SC6 SC7 SC8 SC9 SC10 SC11 \
@@ -45,11 +45,11 @@ jobs:
             echo "== $s =="
             bash tests/bridge-contract.sh "$s"
           done
-      # The socket-backed client fixtures remain manual: TCP, TLS and the claim contract run by
+      # The socket-backed client fixtures remain manual: TCP and the claim contract run by
       # hand against local loopback peers. The harness-driven contracts run below, and the socket executables
       # are still built so a compile or link failure cannot hide behind the manual policy.
       - name: the socket client executables build
-        run: lake build tcpClient tlsClient tcpClaim
+        run: lake build tcpClient tcpClaim
       - name: the read-deadline contract
         run: bash tests/read-deadline-contract.sh T7
       - name: the transport slot contract

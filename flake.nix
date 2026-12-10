@@ -107,10 +107,6 @@
               # listed so the headers (`dev`) and the shared object (`out`) reach the compiler and the linker.
               pkgs.libuv
               pkgs.libuv.dev
-              # The shared TLS session's native bridge: OpenSSL's headers and `-lssl -lcrypto` for the executables
-              # whose pinned session package is built and linked. The library's default build does not link it,
-              # and the pure `lake build` needs neither the headers nor the libraries.
-              pkgs.openssl
               # The profiler, for the one question it answers: `callgrind` counts instructions, so it says where a
               # request's CPU goes without the I/O waits a wall-clock run is dominated by. In the shell rather than
               # fetched ad hoc, so a profile in `docs/PERFORMANCE.md` is reproducible as printed.

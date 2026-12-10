@@ -3,7 +3,7 @@
 **Historical design record.** This document describes the TCP and WebSocket client work as it was designed and
 implemented in an earlier revision. The WebSocket module, its `wsClient`/`wsCheck` executables, and its client
 contract tests were removed, not ported; `sc-http-lean` independently provides its own WebSocket layer, while LeanIn
-provides the TCP client and the verified TLS stream only. The design and status text below is kept as history.
+provides the TCP client only. The design and status text below is kept as history.
 
 **Status** — Revised implementation proposal for `scidonia/leanin`. The declarations below sketch interfaces. Repository names and the description of the existing bridge come from the supplied design and should be checked against the target revision before editing.
 

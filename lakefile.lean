@@ -38,17 +38,6 @@ extern_lib netuv pkg := do
 the `libuv` it wraps, which stays a system dependency -- `uv.h` and `-luv` are needed to link it at all. -/
 def netuvLinkArgs : Array String := #["-L", ".lake/build/lib", "-lnetuv", "-luv"]
 
-/-- The shared TLS session: `scidonia/sc-tls-lean` carries one OpenSSL session bridge and the runtime-free
-`Tls.Session` this package pumps. Pinned to its `v0.3.0` release tag; Lake records the exact resolved commit in
-`lake-manifest.json`. -/
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.6.0"
-
-/-- Link arguments for a TLS consumer: the OpenSSL the shared session's bridge wraps. The bridge archive is a
-dependency's `extern_lib`, which Lake links into an executable, and it does not export these system libraries, so
-each consumer names them. Only the executables that need TLS take these, so the library build stays free of the
-native dependency. -/
-def tlsLinkArgs : Array String := #["-lssl", "-lcrypto"]
-
 /- The library is the only default target, and that is deliberate. Every executable of this package links the
 socket shim, so building **any** of them needs `libuv` -- a bare `lake build` is what a registry and a
 first-time user run, and it must not need anything outside the Lean toolchain. The executables, and the shim
@@ -113,6 +102,4 @@ lean_exe tcpClaim where
   root := `LeanIn.Exe.TcpClaim
   moreLinkArgs := netuvLinkArgs
 
-lean_exe tlsClient where
-  root := `LeanIn.Exe.TlsClient
-  moreLinkArgs := netuvLinkArgs ++ tlsLinkArgs
+
