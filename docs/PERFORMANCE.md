@@ -265,6 +265,11 @@ non-carrier→carrier wake with the carrier parked, the `wakeUs` half is the car
 the cross-thread against the same-thread route. The two are not equal by design — one crosses a thread and takes a
 lock the other does not — and neither is asserted.
 
+**The row predates the producer's current wake path.** `Handle.spawn` now reaches the shared list through
+`Runtime.sharedPush`, which also calls `npUvWheelWake` and `Io.wakeCarrierLoops`, so a re-run measures a different
+path than the figures above: they remain the reading of the route they were taken on, were not taken again for
+this change, and are ⚪ like the rest of the section.
+
 **`metricscost` has a stated direction, and it is the design's.** Metering *adds* work — two `now` reads and one
 critical section per item — and removes none, so the expected reading is `meteredUs ≥ plainUs`. Taking the row as a
 single non-interleaved pair of 53–70 ms totals on a box whose own §4.7 puts run-to-run drift at ±30% produced a

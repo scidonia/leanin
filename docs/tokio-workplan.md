@@ -555,11 +555,14 @@ a registered signal, observed to stop accepting and then drain; and a timeout te
 from the harness clock, with the control that the same test at a shorter deadline trips.
 
 **Met, and what its record reads.** All three deliverables are in. `LeanIn/Runtime/Basic.lean` has the
-`Handle` — `spawn` (routed through `Executor.spawnBase`/`submitBase` by `Priority`), `stop` and `metrics` — and
-`Metrics`/`CarrierCounters`, with `ready`/`parked` read through `Executor.observe`; `LeanIn/Runtime/Clock.lean`
-has `Clock`, `Clock.live` (production's exact composition), `HarnessClock` and the harness-driven entry
-`runVirtual`; `Time.lean`'s `sleep`/`withTimeout` take a clock; `Leaf.lean` has `awaitSignal`; and
-`Task/Basic.lean`'s `Cancel.new` allocates its id under a `Std.Mutex`. The scenario is SC17, green on every run —
+`Handle` — `spawn` (onto the shared list through `Runtime.sharedPush`: `Executor.pushInject` → `pushItems`
+appends and notifies one parked carrier, then `npUvWheelWake` and `Io.wakeCarrierLoops` end the loop park;
+`Priority` is ignored on this route), `submit` (the same route, then a wait on the child cell's settlement),
+`stop`, `metrics` and `workerCount` — and `Metrics`/`CarrierCounters`, with `ready`/`parked` read through
+`Executor.observe`; `LeanIn/Runtime/Clock.lean` has `Clock`, `Clock.live` (production's exact composition),
+`HarnessClock` and the harness-driven entry `runVirtual`; `Time.lean`'s `sleep`/`withTimeout` take a clock;
+`Leaf.lean` has `awaitSignal`; and `Task/Basic.lean`'s `Cancel.new` allocates its id under a `Std.Mutex`.
+The scenario is SC17, green on every run —
 `nix develop -c bash tests/executor-contract.sh SC17`, which backgrounds `lake exe controls --runtime-handle --ready-file PATH`, sends `SIGTERM` to the pid it publishes, and asserts three clauses. One invocation's records
 read `handle|spawnTid=…|ranTid=…|carrierTid=…|readyBefore=0|parkedBefore=1|readyAfter=0|parkedAfter=0` with
 `ranTid = carrierTid ≠ spawnTid` (the work a non-carrier thread spawned ran on the carrier, with the carrier

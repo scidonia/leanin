@@ -125,38 +125,171 @@ deriving Repr
 
 /-- **The capability handed to a thread that is not a carrier.**
 
-It holds the executor and exposes exactly three operations — `spawn`, `stop`, `metrics` — and the withheld half
-is the point: `Executor.workerLoop`, `Executor.park`, `Executor.takeFor`, `Executor.snapshot` and every
-`Hooks` operation are carrier-side and are not reachable from here.
+It holds the executor and offers the runtime helpers an off-carrier caller is meant to use — `spawn`, `submit`,
+`stop`, `metrics` and `workerCount`. That list is the intended surface, not a boundary the type enforces: `e` is
+a public field, the structure command generates a public `casesOn`, and `handle` builds a handle from any
+executor, so a caller can project the executor out and reach its operations through it. The private constructor
+withholds only an anonymous `⟨e⟩` outside this module; it does not make the executor inaccessible.
 
-What makes it usable off-carrier is that every shared cell those three operations reach is read and written
-inside that cell's own lock, so their critical sections are serializable against a carrier's; and a spawn from
-a parked-against thread cannot be lost, because the push's unpark is issued inside the same lock the parking
-predicate is re-checked under. That is an argument, not a theorem — it needs the serializability lemma
-`docs/primitive-theory.md` §4 states as unproved — and it is not a `Send` marker: it fixes one object by
-audit and checks nothing a caller shares with a thread. -/
+The off-carrier soundness argument is scoped to the audited helpers, not to arbitrary executor access: every
+shared cell those helpers reach is read and written inside that cell's own lock, so their critical sections are
+serializable against a carrier's, and a spawn from a parked-against thread cannot be lost because the push's
+unpark is issued inside the same lock the parking predicate is re-checked under. That is an argument, not a
+theorem — it needs the serializability lemma `docs/primitive-theory.md` §4 states as unproved — and it says
+nothing about operations a caller reaches directly through `e`. It is not a `Send` marker: it fixes one object
+by audit and checks nothing a caller shares with a thread. -/
 structure Handle (α : Type) (cap : Nat) where
   private mk ::
-    /-- The executor the handle holds. The constructor is **private**, so only this module makes a `Handle`;
-    the field is readable because the public operations below project it, but no caller can forge a handle
-    around an executor it built. -/
+    /-- The executor the handle holds. The constructor is **private**, so an anonymous `⟨e⟩` cannot forge a
+    `Handle` outside this module; `handle` is the public route that builds one, and this field is readable. -/
     e : Sched.Executor α cap
 
-/-- The handle for an executor. -/
+/-- **Build a handle around an executor.** This is the public constructor route; the constructor itself is
+private. -/
 def handle (e : Sched.Executor α cap) [Inhabited α] : Handle α cap := ⟨e⟩
 
 /-- **Spawn from a thread that is not a carrier.** The handle must be one over a task executor — the runtime's
 only executor, whose items are steps — because the child's first step is what it enqueues; the item it builds
 carries the child's completion cell and the child's token, and its route is supplied by whichever carrier fires
-it. The step goes to the **shared list**, which is the one queue an off-carrier thread can reach; `prio` is
-therefore a request the firing worker's own route honours, not a choice this call can make. -/
+it. The step goes to the **shared list**, which is the one queue an off-carrier thread can reach, through
+`sharedPush`: its inner `Executor.pushInject` → `pushInjectRaw` → `pushItems` appends to the shared list and,
+when a carrier is parked, notifies one, all in the shared cell's own section, and the route then ends the I/O
+loop's park (`npUvWheelWake`) and every carrier loop's poll (`Io.wakeCarrierLoops`), because a single-carrier
+driver parks on the loop rather than on the executor's condvar, which the notification does not reach. `prio`
+is **ignored** on this route: the signature binds it and the body never reads it, so a handle's spawn is placed
+like any other shared push and no route consults `prio`. `Runtime.spawn` is the route that selects a lane from a
+`Priority`. -/
 def Handle.spawn (h : Handle Task.Item cap) (_prio : Priority) (a : Task.Async α) : IO (Task.Task α) := do
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new
   let it := Task.Item.ofIndexed (some cancel)
     (fired cancel h.e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resume v))
-  h.e.pushInject (Task.Item.sendable it)
+  sharedPush h.e it
   return ⟨cell, cancel⟩
+
+/- **One blocking submit's wait cell.** The outcome once the submitted computation's join cell settles, and
+whether the caller's stop handle has asked for cancellation. Both fields are written and read under this cell's
+own lock, which is the lock the waiting thread's predicate is re-checked under, so no wake can be lost. -/
+private structure SubmitWait (α : Type) where
+  value   : Option (Except IO.Error α)
+  stopped : Bool
+
+/- **Publish a settled computation to a blocked submit and wake it.** Runs with the join cell's lock released,
+so it only takes the wait cell's lock. It does not throw: a continuation that raised here would escape
+`Join.onReady` on the registering thread or on the carrier that fired it, and the blocked caller would never be
+woken. -/
+private def publishSubmitted {α : Type} (w : Std.Mutex (SubmitWait α)) (cv : Std.Condvar)
+    (v : Except IO.Error α) : IO Unit :=
+  w.atomically do
+    let s ← get
+    set { s with value := some v }
+    cv.notifyAll
+
+/- **Record a stop request and wake a blocked submit.** The same thread-safety and no-throw rule as
+`publishSubmitted`. -/
+private def stopSubmitted {α : Type} (w : Std.Mutex (SubmitWait α)) (cv : Std.Condvar) : IO Unit :=
+  w.atomically do
+    let s ← get
+    set { s with stopped := true }
+    cv.notifyAll
+
+/- **Submit an error-carrying computation and await it on the calling thread.** The computation is built and
+routed exactly as `Handle.spawn` builds one — its first step goes to the shared list, so a carrier takes it — and
+this call blocks on a mutex/condition-variable cell of its own; the caller never drives the loop or the executor.
+
+**Two waiters, one live token.** The wait registers one continuation on the child's join cell and one on
+`stop`'s cell, both stamped with a fresh per-submit token that nothing sets, so `Item.fireWith` never skips a
+delivery. A continuation runs synchronously on the registering thread when the cell is already settled, and later
+on a carrier when it is not; each only takes the wait cell's lock, publishes and notifies, so both paths are safe
+and every outcome wakes the blocked caller.
+
+**Stopping is settling the stop handle through the task protocol.** The caller settles `stop` with
+`Task.Task.cancel stop (Runtime.sharedPush h.e) ()` or `Runtime.cancel`, the shared route being what queues the
+stop delivery where a carrier takes it and wakes a parked loop; a bare `Task.Cancel.set` sets the flag but settles
+no cell and therefore cannot wake this wait, so it is not the route. `stop` is per-submission: a waiter left on a
+stop cell that never settles lives as long as that cell, because a `Join` cell exposes no per-waiter removal.
+
+**Cancellation is the child's own protocol, and settlement is observed.** A stop observed before the computation
+settles calls `Task.Task.cancel child (sharedPush h.e) cancelled`. `Task.cancelCore` sets the child's token and
+claims its settlement; a winning claim finalizes the cell only once the pre-settlement phase is done and the
+counted cleanup has reached terminal, a losing claim writes nothing, and the return promises neither outcome. The
+wait therefore continues until the child cell's registered continuation observes the actual settlement. A clean
+return then reports that cell's value: the cancellation value when the stop won, and the computation's own
+outcome when the claim was lost to a completion. A failing return is reported only after that settlement as well,
+in place of the value: such a failure means this call's claim won and the cancellation protocol surfaced a
+pre-settlement or cleanup failure, so the caller learns the stop did not complete cleanly rather than receiving
+the cancellation value as if it had. -/
+private def submitAwait {cap : Nat} {α : Type} (h : Handle Task.Item cap) (stop : Task.Task Unit)
+    (a : Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
+  let child ← h.spawn .normal a
+  let w ← Std.Mutex.new (⟨none, false⟩ : SubmitWait α)
+  let cv ← Std.Condvar.new
+  -- The wait's own token, used by both waiter contexts. Nothing sets it, so a deferred delivery is never
+  -- skipped. It is fresh per submit, but its context can outlive this call: the per-submission stop cell
+  -- retains that waiter (and this token) until the cell settles, so an unsettled stop cell keeps it alive.
+  let waiterToken ← Task.Cancel.new
+  let push := sharedPush h.e
+  Task.Join.onReady child.cell (Task.Ctx.unbound waiterToken push)
+    (fun v _ => publishSubmitted w cv v)
+  Task.Join.onReady stop.cell (Task.Ctx.unbound waiterToken push)
+    (fun _ _ => stopSubmitted w cv)
+  let first ← w.atomicallyOnce cv
+    (pred := do
+      let s ← get
+      return s.value.isSome || s.stopped)
+    (k := do return (← get).value)
+  match first with
+  | some v => return v
+  | none   =>
+      let cancelled : Except IO.Error α :=
+        .error (IO.userError "Runtime.Handle.submit: the submission was cancelled")
+      let cancelFailure ←
+        try
+          Task.Task.cancel child push cancelled
+          pure (none : Option IO.Error)
+        catch e =>
+          pure (some e)
+      let settled ← w.atomicallyOnce cv
+        (pred := do return (← get).value.isSome)
+        (k := do return (← get).value)
+      match settled with
+      | some v =>
+          -- The child cell has settled. A failed cancellation call means this submit's claim won and the
+          -- cancellation protocol surfaced a pre-settlement or cleanup failure, so report that failure instead of
+          -- the cancellation value the settlement carries. A clean return reports the settled value: the
+          -- cancellation value when the stop won, the computation's own outcome when the claim was lost.
+          match cancelFailure with
+          | some e => throw e
+          | none   => return v
+      | none   =>
+          throw (IO.userError
+            "Runtime.Handle.submit: the child cell did not settle after cancellation")
+
+/-- **Submit a computation through the handle and await its result, watching a per-submission stop handle.**
+
+`submit h stop a` builds the computation's first step and routes it to the shared list exactly as `Handle.spawn`
+does, then blocks the calling thread until the child's join cell settles; it does not return while work is merely
+pending. The result is that cell's settled value, except that a cancellation call that throws is reported in its
+place after settlement.
+
+`stop` is one `Task.Task Unit` per submission, not a handle returned with pending work. The caller requests a
+stop by settling that task through the task protocol — `Task.Task.cancel stop (Runtime.sharedPush h.e) ()`, or
+`Runtime.cancel` where the runtime's cancellation phase belongs — and the shared route is what carries the
+delivery to a carrier. A bare `Task.Cancel.set` only marks the token, settles no cell and wakes nobody, so it
+does not stop a submission.
+
+A stop observed before the computation settles asks the child to cancel through the same protocol. `Task.cancel`
+returning, or throwing, promises neither outcome: a losing claim writes nothing, and a winning claim finalizes
+the cell only after the pre-settlement phase and counted cleanup reach terminal. `submit` therefore keeps
+waiting for the child cell's actual settlement even when the cancellation call returns or throws first. After
+settlement a clean cancellation call reports the settled value — the cancellation value when the stop won, the
+computation's own outcome when the claim was lost — while a throwing call reports that failure in place of the
+value, because it means this submission's claim won and the protocol surfaced a pre-settlement or cleanup
+failure. A cancellation protocol that never reaches terminal settlement can leave `submit` waiting, and an
+unsettled stop cell retains its registered waiter and token until it settles. -/
+def Handle.submit (h : Handle Task.Item cap) (stop : Task.Task Unit) (a : Task.EAsync IO.Error α) :
+    IO (Except IO.Error α) :=
+  submitAwait h stop a
 
 /-- Stop the executor: `Executor.stop`, so a later iteration of a serving loop sees the flag. -/
 @[expose] def Handle.stop (h : Handle α cap) [Inhabited α] : IO Unit := h.e.stop

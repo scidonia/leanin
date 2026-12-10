@@ -96,24 +96,28 @@ connection route, not this publication. `tests/per-loop-listener-contract.sh` ac
 invocation. `tests/transport-acceptance.sh` runs the aggregate transport contracts and adds no scenario of its
 own. NR18, NR19 and NR20 pin the owner-binding and refusal behaviour this publication preserves.
 
-**Excluded.** NR10, NR12, NR14d and NR24 are not evidence for this contract, green or red. All four are
-setup-blocked by the owner-binding requirement, recorded in `scidonia/leanin#72` — NR10 and NR12 in the issue's
-body, NR14d and NR24 in its latest comment:
+**Excluded.** NR10, NR12, NR14d and NR24 are not evidence for this contract, green or red. NR14d and NR24
+remain setup-blocked by the owner-binding requirement, recorded in the latest comment on
+`scidonia/leanin#72`:
 
-- **NR12** stops before its When, after `event=nr12-new|ctx=target`, `event=nr12-new|ctx=control`,
-  `event=nr12-release|who=control`, `event=nr12-free|who=control|result=1` and `event=nr12-given|...`, with no
-  `event=nr12-wait|` record; the base shim takes the watchdog (exit 124).
-- **NR10**'s never-bound context is released by any thread, so its off-owner free returns `1` instead of the
-  refusal its Then expects; the base shim records `free-result=1`.
 - **NR14d** exits 1 with `control signals: got [0], want [1]`: its control context is created with the driver's
   `new_plain` helper, which calls `np_uv_ctx_new` only.
 - **NR24** exits 2 with no control, stop or stale records: it also creates its context with `new_plain` and
   calls `np_uv_ctx_run_nowait` immediately, and the kept record carries `kind=error`, not a deletion or build
   error.
 
-Each fixture treats an unbound nonzero context as drivable, while `np_uv_ctx_bind_owner` is the only
-linearization point that publishes an owner and the loop-affine calls refuse an unbound context. The class
-predates this publication, and none of the four is a passing regression or an assertion red for it.
+NR10 and NR12 were formerly setup-blocked for the same reason: their fixtures treated an unbound nonzero
+context as drivable, while `np_uv_ctx_bind_owner` is the only linearization point that publishes an owner and
+the loop-affine calls refuse an unbound context. The NR10 and NR12 fixtures now bind the owner on their
+designated threads before the first drive, so neither selector stops before its When on that account. They
+remain excluded here because they exercise owner admission and teardown, not this publication's
+representation. Their earlier base observations remain historical: NR12 stopped before its When after
+`event=nr12-new|ctx=target`, `event=nr12-new|ctx=control`, `event=nr12-release|who=control`,
+`event=nr12-free|who=control|result=1` and `event=nr12-given|...`, with no `event=nr12-wait|` record, and the
+base shim took the watchdog (exit 124); NR10's never-bound context was released by any thread, so its
+off-owner free returned `1` instead of the refusal its Then expects, and the base shim recorded
+`free-result=1`. The class predates this publication, and none of the four is evidence for it, whether as a
+passing regression or an assertion red.
 
 **Limits.** The review covers the native owner record and its context accounting only. It does not claim that
 every native operation or every shim lock becomes lock-free, that the Lean `CarrierLoop.owner` mutex is

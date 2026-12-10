@@ -8,10 +8,12 @@ public section
 # The executor's narrowing, verified across modules
 
 `Sched.Executor`'s constructor and every field are private to `LeanIn.Sched`, so the carrier-side surface is
-reachable only through the operations this library declares — the same mechanism `Runtime.Handle` uses. Each
-route a caller could otherwise take is refused here, with an affirmative control beside it, so a build is a
-reading about checks that can fail. The control is enforced by the compiler: `#check_failure` reports an error
-if its term *elaborates*, so a field or constructor that became public turns this file into a build failure.
+reachable only through the operations this library declares. Each route a caller could otherwise take is refused
+here, with an affirmative control beside it, so a build is a reading about checks that can fail. These
+`#check_failure` controls establish that privacy for `Sched.Executor` alone; `Runtime.Handle` is not opaque,
+because its `e` field, the generated `Handle.casesOn`, and the `Runtime.handle` builder are public. The control is
+enforced by the compiler: `#check_failure` reports an error if its term *elaborates*, so a field or constructor
+that became public turns this file into a build failure.
 
 **What this does not reach, stated rather than implied**: the *admission* to a queue. The marker-requiring
 pushes (`Executor.pushInject`/`spawnLocal`/`submitLocal`, which take a `Sendable`) live in

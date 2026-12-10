@@ -648,11 +648,13 @@ well-formed set, `rejected` for each of the four near misses, and `variants = 4`
 interleaving-dependent.
 
 **Why, and what it rests on.** Clause one is the reason the handle exists: a thread that is not a carrier
-originates work, the wake is delivered by `submitBase`'s check-and-notify under the same lock the
-parking predicate is re-checked under, and the counters are read through the model projection across the
-thread boundary. The handle is not a `Send` marker and the claim is argued, not proved — the
-serializability lemma `docs/primitive-theory.md` §4 states as unproved is what would close it — so the
-scenario asserts tids and counters, not sharing. Clause two's signal is real and delivered from outside:
+originates work, the item is queued by the shared push — `Executor.pushInject` → `pushItems` — whose
+check-and-notify is issued under the shared cell's own lock, the lock the parking predicate is re-checked
+under, and whose route then ends the native-loop park that notification does not reach (`npUvWheelWake`,
+`Io.wakeCarrierLoops`); and the counters are read through the model projection across the thread boundary.
+The handle is not a `Send` marker and the claim is argued, not proved — the serializability lemma
+`docs/primitive-theory.md` §4 states as unproved is what would close it — so the scenario asserts tids and
+counters, not sharing. Clause two's signal is real and delivered from outside:
 the waiter is a libuv watcher whose handler resolves the promise on the loop thread, and the awaiting
 continuation reaches our executor only through W1's seam, so the delivery thread only enqueues and the
 handler's step runs on a carrier, which the record reads as `handlerCarrier`. Every ordering is enforced
