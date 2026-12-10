@@ -1567,6 +1567,10 @@ accounting, settle-after-cleanup, no provisional `.ok ()`, publication after obs
 does not replace the cell, and no double completion; the runtime correspondence (locks, routes, libuv, worker
 identity) is argued, not proved. The cleanup accessor is cooperative and exactly once and promises no
 caller/resumed-worker equality. This is not a proved end-to-end theorem.
+The parked `Task.awaitCleanup` delivery route, waiter's cancellation token and resumed context are not exposed by
+the public API. Those properties cannot be publicly tested and remain a source-level argument (tracked in
+[`scidonia/leanin#94`](https://github.com/scidonia/leanin/issues/94)).
+
 
 ______________________________________________________________________
 

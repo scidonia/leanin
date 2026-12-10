@@ -3467,7 +3467,10 @@ registered route is the owner's, so a caller off the owning carrier must pass th
 private def Listener.abortAcceptUsing (l : Listener)
     (push? : Option (Task.Item → BaseIO Unit)) : IO Unit := do
   let li := l.toImpl
-  let _ ← npUvCtxStopAccepts li.ctx
+  -- The native stop reports `1` when the accept side was stopped and `0` when the context refused it. A
+  -- refusal is an operational failure of this abort, not a completed stop: it is reported after the parked
+  -- accept is resolved, so the loop still ends while the caller learns the stop was not issued.
+  let status ← npUvCtxStopAccepts li.ctx
   let taken? ← li.loop.atomically do
     let t : Table ← get
     let (found, t') := t.takeWhere (fun p => p.op == .accept)
@@ -3483,6 +3486,9 @@ private def Listener.abortAcceptUsing (l : Listener)
       Task.Join.resolveFirst p.cell push
         (.error (.userError "Io: the listener's accept loop was stopped"))
   | none => pure ()
+  unless status == 1 do
+    throw (.userError
+      s!"Io.Listener.abortAccept: the listener's accept side was not stopped (native status {status.toNat})")
 
 /-- **Stop accepting from this listener without retiring its loop**, for a caller that *is* the owning
 carrier. It marks the table's accept side stopped and fails the accept parked there through the route that

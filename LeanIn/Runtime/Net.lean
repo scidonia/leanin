@@ -1021,14 +1021,23 @@ member. The listeners themselves stay owned by their carrier loops, so only Lean
 each loop closes its own native handle. -/
 private structure GroupListeners where
   members : Std.Mutex (List Listener)
+  /-- The first failure the group observed, and never a later one. An acceptor's operational failure and a
+  body's failure both land here, so the group reports that failure instead of whatever outcome a worker
+  finished with. -/
   terminalError : Std.Mutex (Option IO.Error)
+  /-- The first accept stop the native context refused, when one failed. Kept apart from the terminal error
+  because the body still has to complete — and its connection close has to run — before the shutdown failure
+  is raised. -/
+  abortError : Std.Mutex (Option IO.Error)
 
 private def GroupListeners.new : IO GroupListeners :=
-  return ⟨← Std.Mutex.new ([] : List Listener), ← Std.Mutex.new (none : Option IO.Error)⟩
+  return ⟨← Std.Mutex.new ([] : List Listener), ← Std.Mutex.new (none : Option IO.Error),
+    ← Std.Mutex.new (none : Option IO.Error)⟩
 
 private def GroupListeners.add (g : GroupListeners) (l : Listener) : IO Unit :=
   g.members.atomically do modify (l :: ·)
 
+/-- Remember a failure only when none was recorded yet: the group's first failure is its terminal result. -/
 private def GroupListeners.recordTerminalError (g : GroupListeners) (e : IO.Error) : IO Unit :=
   g.terminalError.atomically do
     let current ← get
@@ -1037,21 +1046,40 @@ private def GroupListeners.recordTerminalError (g : GroupListeners) (e : IO.Erro
 private def GroupListeners.terminalError? (g : GroupListeners) : IO (Option IO.Error) :=
   g.terminalError.atomically do return (← get)
 
-/-- Stop every member's accept side. Each listener's parked accept is delivered through the verb of the
-caller's identity: a listener this carrier owns takes its registered owner route, and a sibling's takes that
-sibling lane's foreign verb, which sets the readiness bit and broadcasts so the sibling's loop is woken. -/
+/-- Remember a refused accept stop only when none was recorded yet: the first failed stop is the one the group
+reports. -/
+private def GroupListeners.recordAbortError (g : GroupListeners) (e : IO.Error) : IO Unit :=
+  g.abortError.atomically do
+    let current ← get
+    if current.isNone then set (some e)
+
+private def GroupListeners.abortError? (g : GroupListeners) : IO (Option IO.Error) :=
+  g.abortError.atomically do return (← get)
+
+/-- Stop every member's accept side. `callerWorker?` names the carrier the stop is issued from, and each
+listener's parked accept is delivered through the verb of that identity: a listener this carrier owns takes its
+registered owner route, and a sibling's takes that sibling lane's foreign verb, which sets the readiness bit and
+broadcasts so the sibling's loop is woken. A caller that claims no carrier identity is `none`, and is treated as
+foreign for every listener: the owner-only verb is safe only on the listener's own carrier.
+
+Every member is attempted even when one stop fails, and the first such failure is recorded on the group so the
+public call can raise it after its carriers have stopped and joined; a later failure never replaces it, and one
+listener's failed stop never leaves its siblings accepting. -/
 private def GroupListeners.abortAccepts (g : GroupListeners) (e : Executor cap)
-    (callerWorker : Nat) : IO Unit := do
+    (callerWorker? : Option Nat) : IO Unit := do
   let ls ← g.members.atomically do pure (← get)
   for l in ls do
     try
-      if callerWorker == l.ownerWorker then
+      let owns := match callerWorker? with
+        | some w => w == l.ownerWorker
+        | none   => false
+      if owns then
         l.abortAccept
       else
         l.abortAcceptForeign (fun it =>
           Sched.Executor.pushPinnedRaw e l.ownerWorker (Task.Item.sendable it).val)
-    catch _ =>
-      pure ()
+    catch err =>
+      g.recordAbortError err
 
 /-- Close every registered member's accept side, best effort. Used by a startup rollback: a failed arming must
 not leave a sibling listening on a group that will never accept, so each loop's close is queued even though
@@ -1158,7 +1186,7 @@ private def groupAcquire (e : Executor cap) (worker p : Nat) (addr : Std.Net.Soc
       | some joinError =>
           -- A sibling could not join. Close every listener this group registered — the source included —
           -- so no partial group keeps the port, and release the others on the same result.
-          group.abortAccepts e worker
+          group.abortAccepts e (some worker)
           group.closeAll
           start.publishArmed (.error joinError)
           pure (.error joinError)
@@ -1181,7 +1209,7 @@ private def groupAcquire (e : Executor cap) (worker p : Nat) (addr : Std.Net.Soc
           | .error armError =>
               -- Arming failed: stop every sibling acceptor, close every registered listener (the source
               -- included), and publish one terminal result. The workers are joined by the carrier wait.
-              group.abortAccepts e worker
+              group.abortAccepts e (some worker)
               group.closeAll
               start.publishArmed (.error armError)
               pure (.error armError)
@@ -1192,7 +1220,7 @@ private def groupAcquire (e : Executor cap) (worker p : Nat) (addr : Std.Net.Soc
       unless published do
         start.publish (.error bindError)
       start.publishArmed (.error bindError)
-      group.abortAccepts e worker
+      group.abortAccepts e (some worker)
       group.closeAll
       match bound? with
       | some l => (try Listener.close l catch _ => pure ())
@@ -1251,22 +1279,23 @@ private partial def groupAcceptLoop (e : Executor cap) (worker : Nat) (l : Liste
         let n ← monadLift (remaining.get : IO Nat)
         pure (n == 0)
   if finished then
-    monadLift (group.abortAccepts e worker)
+    monadLift (group.abortAccepts e (some worker))
   else
     let accepted : Except IO.Error Conn ←
       try pure (.ok (← acceptPinned e worker l))
       catch acceptError => pure (.error acceptError)
     match accepted with
     | .error acceptError =>
-        -- A stopped accept is terminal for this worker, whether the stop came from finite completion or
-        -- another worker's failure. Only the worker that observes an operational error publishes it.
+        -- A stopped accept is terminal for this worker, whether the stop came from finite completion, a
+        -- sibling's operational failure, or a body failure that already recorded the group's terminal error.
+        -- Only the worker that observes an operational error publishes it.
         let stopped ← monadLift (Io.Listener.acceptWasStopped l)
         if stopped then
-          monadLift (group.abortAccepts e worker)
+          monadLift (group.abortAccepts e (some worker))
           return
         else
           monadLift (group.recordTerminalError acceptError)
-          monadLift (group.abortAccepts e worker)
+          monadLift (group.abortAccepts e (some worker))
           throw acceptError
     | .ok c =>
         -- The pinned lane is named by this worker's index. The connection must be the one that loop
@@ -1290,11 +1319,17 @@ private partial def groupAcceptLoop (e : Executor cap) (worker : Nat) (l : Liste
           | some _ =>
               let n ← monadLift (remaining.get : IO Nat)
               pure (n == 0)
-        if nowDone then monadLift (group.abortAccepts e worker)
+        if nowDone then monadLift (group.abortAccepts e (some worker))
         groupAcceptLoop e worker l count? remaining group launch reg
 
 /-- Serve one group listener on the carrier that bound it. The listener is closed after its acceptors stop and
-its accepted bodies drain, so a per-loop shutdown releases that loop's handle while its siblings keep the port. -/
+its accepted bodies drain, so a per-loop shutdown releases that loop's handle while its siblings keep the port.
+
+The drain is where the bodies this listener registered are accounted for, so it is also where a body failure is
+recovered as the listener's own failure: `joinAllFirstError` awaits every handle and keeps the `Except` values a
+plain `joinAll` would drop, so the failure reaches the group's result instead of a clean finish. Stopping the
+siblings on that failure happened earlier, where the body produced it — the accept loop above leaves only
+through a stop, and a `count? = none` loop would otherwise never reach this drain at all. -/
 private def serveGroupListener (e : Executor cap) (worker : Nat) (l : Listener)
     (count? : Option Nat) (remaining : IO.Ref Nat) (group : GroupListeners)
     (launch : Nat → Conn → Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)))
@@ -1302,8 +1337,9 @@ private def serveGroupListener (e : Executor cap) (worker : Nat) (l : Listener)
   let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
   let failure? ← try
       groupAcceptLoop e worker l count? remaining group launch reg
-      Task.EAsync.ofAsync (Task.Registry.joinAll reg)
-      pure (none : Option IO.Error)
+      match ← Task.EAsync.ofAsync (Task.Registry.joinAllFirstError reg) with
+      | some bodyError => pure (some bodyError)
+      | none => pure (none : Option IO.Error)
     catch e => pure (some e)
   try
     monadLift (Listener.close l)
@@ -1330,17 +1366,60 @@ private def groupBootstrap (e : Executor cap) (p worker : Nat)
         serveGroupListener e worker l count? remaining group launch
         pure ()
       catch serveError =>
-        monadLift (group.abortAccepts e worker)
+        monadLift (group.abortAccepts e (some worker))
         throw serveError
+
+/-- **Report a group body's failure where the body produces it.** The group's terminal error is recorded and the
+stop is issued to every sibling acceptor *before* the serving wrapper closes the failing connection, so a peer
+that observes the close cannot arrive at an acceptor this failure has not stopped. That ordering is what ends a
+`count? = none` group's accepting: a join after the accept loop can only report a failure the loop already left,
+and with no count to exhaust the loop never leaves on its own.
+
+A stop that the native context refuses is recorded on the group rather than raised here: the body's completion
+must still deliver so the serving wrapper closes the failing connection, and the public call reports that stop
+failure after its carriers have been stopped and joined. A successful stop leaves the handler's own typed error
+as the body's result.
+
+`caller?` is the carrier the stop is issued from: a listener that carrier owns takes its owner-only route, and
+every other one its foreign verb. A pinned body completes on its connection's owner, so the launch names it. A
+shared body may resume on any carrier, so the launch names no carrier at all and every stop takes the
+foreign-safe verb: that one both enqueues and wakes the listener's loop from a thread that may not own it, so it
+is correct without knowing the caller. -/
+private def groupReportFailure {α : Type} (e : Executor cap) (group : GroupListeners)
+    (caller? : Option Nat) (a : Task.EAsync IO.Error α) : Task.EAsync IO.Error α :=
+  ⟨fun k ctx => do
+    a.step (fun r ctx' => do
+      match r with
+      | .error err =>
+          group.recordTerminalError err
+          -- Every member is stopped; a refused stop is recorded for the public call, which reports it after its
+          -- carrier cleanup, while the handler's error still delivers through `k` so the wrapper closes the
+          -- connection.
+          group.abortAccepts e caller?
+      | .ok _ => pure ()
+      k r ctx') ctx⟩
+
+/-- The pinned body launch's failure report: the body is wrapped, so the report runs on the connection's owner
+before `PinnedConn.serve` closes the connection. -/
+private def groupReportPinned (e : Executor cap) (group : GroupListeners) (worker : Nat)
+    (body : PinnedConn → Pinned Unit) (pc : PinnedConn) : Pinned Unit :=
+  Pinned.ofRun fun env => groupReportFailure e group (some worker) (Pinned.run (body pc) env)
+
+/-- The shared body launch's failure report: the body is wrapped, so the report runs on the completing carrier
+before `Conn.serveBody` closes the connection. The completing carrier is not necessarily the accepting one, so
+the stop names no caller and takes the foreign-safe verb for every listener. -/
+private def groupReportShared (e : Executor cap) (group : GroupListeners)
+    (body : Shared (Except IO.Error Unit)) : Shared (Except IO.Error Unit) :=
+  Shared.ofAsync (groupReportFailure e group none (Shared.toAsync body))
 
 /-- The pinned body launch for the group route: install the accepting worker's delivery route before the first
 step, then enqueue that step on the same worker's lane. -/
-private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned Unit)
+private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned Unit) (group : GroupListeners)
     (worker : Nat) (c : Conn) : Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
   monadLift (Conn.setDelivery c worker (pinnedOwnerPush e worker) (pinnedForeignPush e worker))
   Task.EAsync.ofAsync (spawnPinned e worker
     (Pinned.run
-      (PinnedConn.serve body
+      (PinnedConn.serve (groupReportPinned e group worker body)
         (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
           (pinnedForeignPush e worker) (pinnedOwnerPush e worker)))
       { owner := worker
@@ -1351,30 +1430,47 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
 /-- The shared body launch for the group route: spawn the handler on the shared inject and install no delivery
 route, so the connection keeps no pinned owner and an awaited completion falls through to the shared route. -/
 private def groupLaunchedShared (e : Executor cap) (body : Conn → Shared (Except IO.Error Unit))
-    (_worker : Nat) (c : Conn) : Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
-  monadLift (spawnShared e (serveSharedBody body c))
+    (group : GroupListeners) (_worker : Nat) (c : Conn) :
+    Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
+  monadLift (spawnShared e
+    (serveSharedBody (fun c' => groupReportShared e group (body c')) c))
 
-/-- The group-route body common to the pinned default and its shared counterpart. -/
+/-- The group-route body common to the pinned default and its shared counterpart. The launch is built from the
+group, so a body's failure report has the group in hand at the point the body produces its outcome. -/
 private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
-    (launch : Nat → Conn → Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)))
+    (mkLaunch : GroupListeners → Nat → Conn →
+      Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)))
     : IO (Carriers cap × Except IO.Error Unit) := do
   if p == 0 then throw (.userError "Runtime.serveGroupCarriers: at least one carrier is required")
   if p > e.workerCount then
     throw (.userError s!"Runtime.serveGroupCarriers: {p} carriers exceed the executor's {e.workerCount} workers")
   let start ← GroupStart.new
   let group ← GroupListeners.new
+  let launch := mkLaunch group
   let remaining ← IO.mkRef (count?.getD 0)
-  let doneLeft ← IO.mkRef p
+  -- Each bootstrap's completion updates this counter on that bootstrap's own carrier, so it is a locked cell
+  -- rather than an `IO.Ref`: a lost decrement would leave no completion resolving the group's result, and the
+  -- caller would wait for a result that cannot arrive.
+  let doneLeft ← Std.Mutex.new p
   let result ← (Task.Join.new : IO (Task.Join (Except IO.Error Unit)))
   for worker in List.range p do
     let a : Task.EAsync IO.Error Unit :=
       groupBootstrap e p worker addr count? forceHandoff announce launch start group remaining
     let cancel ← Task.Cancel.new
     let done : Except IO.Error Unit → Task.Ctx → IO Unit := fun r _ => do
-      let last ← doneLeft.modifyGet fun n => if n <= 1 then (true, 0) else (false, n - 1)
+      -- The last decrement is decided under the same lock, so exactly one completion resolves the result.
+      let last ← doneLeft.atomically do
+        let n ← get
+        if n <= 1 then
+          set 0
+          return true
+        set (n - 1)
+        return false
       if last then
+        -- The first failure is terminal: a recorded acceptor or body failure outranks whichever outcome the
+        -- bootstraps finished with.
         let outcome ← match ← group.terminalError? with
           | some e => pure (.error e)
           | none   => pure r
@@ -1383,17 +1479,31 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
   let program : Task.EAsync IO.Error Unit := do
     let cancel ← monadLift Task.Cancel.new
     Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨result, cancel⟩)
-  let (c, outcome) ← runCarriersWait e p program
-  return (c, outcome)
+  -- `runCarriersWait` stops and joins every carrier on both exits, so by the time it returns or raises the
+  -- serving wrappers have closed their connections and their listeners. A refused accept stop is therefore
+  -- raised here, as the call's outer failure, instead of from a body step where it would bypass that cleanup.
+  let pair ← try
+      runCarriersWait e p program
+    catch waitError => do
+      let abortError? ← group.abortError?
+      match abortError? with
+      | some abortError => throw abortError
+      | none => throw waitError
+  let abortError? ← group.abortError?
+  match abortError? with
+  | some abortError => throw abortError
+  | none => return pair
 
 /-- **Serve one listener per carrier for the explicit group route, pinned by default.** Worker `0` binds the
 first listener on its own loop and publishes the address; every other worker joins on its own loop after that
 single bind, so fanout happens here rather than in `Listener.bind`. With `count? = some n` the acceptors share
-one counter and the zero hit aborts every sibling's parked accept before each loop closes its own listener and
-drains its accepted bodies. `forceHandoff` selects the single-acceptor fallback for a test or for a platform
-without TCP SO_REUSEPORT; otherwise the first bind attempts an owned SO_REUSEPORT listener, and when the
-platform or kernel refuses reuseport worker `0` owns the only listener and dispatches accepted sockets to the
-other workers' loops. That fallback duplicates a POSIX descriptor per accepted socket, so it is not a Windows
+one counter. When it reaches zero, every sibling's parked accept is aborted and each loop closes its own listener.
+Both group routes return the first handler's typed `IO.Error`, and the unbounded form stops accepting after that error.
+Active-sibling drain is not asserted at the public boundary; the public routes make no promise about when already
+accepted sibling bodies complete or are cancelled relative to route return. `forceHandoff` selects the single-acceptor
+fallback for a test or a platform without TCP SO_REUSEPORT; otherwise the first bind attempts an owned SO_REUSEPORT
+listener. If the platform or kernel refuses reuseport, worker 0 owns the only listener and dispatches accepted sockets
+to the other workers' loops. That fallback duplicates a POSIX descriptor per accepted socket, so it is not a Windows
 route; Windows is unsupported (`scidonia/leanin#60`).
 
 A connection belongs to the loop that accepted it. The accept loop's own continuation and every body's first
