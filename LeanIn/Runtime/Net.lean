@@ -134,6 +134,11 @@ private structure PinnedEnv where
   re-enqueue on after they park, and an awaited child's continuation whose settlement was delivered on the
   owner. -/
   ownerPush : Task.Item → BaseIO Unit := fun _ => pure ()
+  /-- Whether the recorded owner's route is still available, read before a request from another carrier is
+  enqueued. A stopped executor keeps its lane values, but no carrier will take an item from them, so a request
+  that would land there answers an error instead of leaving a request nothing can settle. No default: a route
+  is only live when the construction site says how that is read. -/
+  routeLive : IO Bool
 
 namespace Pinned
 
@@ -332,12 +337,19 @@ are the private spec's, so only this file constructs one, and a handler holds it
 this file's operations. -/
 def PinnedConn : Type := (PinnedConn.spec).ty
 
-/-- The representation of a pinned child task: the handle on it and the worker that owns it. -/
+/-- The representation of a pinned child task: the handle on it, the worker that owns it, and the captured
+owner route another carrier's cancellation request is delivered through. -/
 private structure PinnedTaskImpl (α : Type) where
   /-- The child computation's runtime handle. -/
   handle : Task.Task (Except IO.Error α)
   /-- The worker that owns the child computation. -/
   owner : Nat
+  /-- The captured owner's foreign-safe pinned-lane enqueue. A request from another carrier is delivered here
+  rather than through the requesting step's own route, whose worker index names a carrier of the requesting
+  executor rather than of the owner's. -/
+  foreignPush : Task.Item → BaseIO Unit
+  /-- Whether the captured owner's route is still available. -/
+  routeLive : IO Bool
 
 namespace PinnedTask
 
@@ -374,8 +386,8 @@ namespace PinnedConn
 /-- Build a pinned connection from the socket, the executor identity and the worker that owns it. Private: a route
 in this file constructs one only after installing that worker's delivery route on the connection. -/
 private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.OwnerToken)
-    (cleanupPush ownerPush : Task.Item → BaseIO Unit) : PinnedConn :=
-  (PinnedConn.spec).ofImpl ⟨c, ⟨owner, executorToken, cleanupPush, ownerPush⟩⟩
+    (cleanupPush ownerPush : Task.Item → BaseIO Unit) (routeLive : IO Bool) : PinnedConn :=
+  (PinnedConn.spec).ofImpl ⟨c, ⟨owner, executorToken, cleanupPush, ownerPush, routeLive⟩⟩
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -384,9 +396,11 @@ end PinnedConn
 
 namespace PinnedTask
 
-/-- Build a handle on a spawned child and the worker that owns it. Private: only `Pinned.spawn` does. -/
-private def ofHandle {α : Type} (h : Task.Task (Except IO.Error α)) (owner : Nat) : PinnedTask α :=
-  (PinnedTask.spec α).ofImpl ⟨h, owner⟩
+/-- Build a handle on a spawned child, the worker that owns it, and that owner's captured foreign route.
+Private: only `Pinned.spawn` does. -/
+private def ofHandle {α : Type} (h : Task.Task (Except IO.Error α)) (owner : Nat)
+    (foreignPush : Task.Item → BaseIO Unit) (routeLive : IO Bool) : PinnedTask α :=
+  (PinnedTask.spec α).ofImpl ⟨h, owner, foreignPush, routeLive⟩
 
 /-- The handle and owner behind a pinned child task, for this file's operations. -/
 private def toImpl {α : Type} (t : PinnedTask α) : PinnedTaskImpl α :=
@@ -479,7 +493,7 @@ def spawn {α : Type} (a : Pinned α) : Pinned (PinnedTask α) :=
     | some w =>
         if w == env.owner then
           let h ← Task.MonadAsync.spawn (Pinned.run a env)
-          pure (PinnedTask.ofHandle h env.owner)
+          pure (PinnedTask.ofHandle h env.owner env.cleanupPush env.routeLive)
         else
           throw (.userError s!"Pinned.spawn: worker {w} is not the connection's owner {env.owner}")
 
@@ -531,6 +545,27 @@ def cancel {α : Type} (t : PinnedTask α) (e : IO.Error) : Pinned Unit :=
         else
           throw (.userError
             s!"Pinned.cancel: worker {w} is not the owner {env.owner} of the connection and its child {impl.owner}")
+
+/-- **Request cancellation of a pinned task from a non-owner carrier of the same executor.** For the supported
+case—a pending target and one request from a non-owner carrier on the same executor—cancellation is enqueued on
+the task owner's pinned lane; the caller does not write owner-local state. For that call, .ok () means the
+request was admitted/enqueued, not that the target has already settled. The target task terminates with the
+supplied cancellation error. Calls from a different executor are outside this API contract. -/
+def cancelShared {α : Type} (t : PinnedTask α) (e : IO.Error) : Shared (Except IO.Error Unit) :=
+  Shared.ofAsync ⟨fun k ctx => do
+    let impl := PinnedTask.toImpl t
+    if ← impl.routeLive then
+      if ← impl.handle.token.isSet then
+        k (.ok ()) ctx
+      else
+        match ← impl.handle.cell.value? with
+        | some _ => k (.ok ()) ctx
+        | none =>
+            impl.foreignPush
+              (Task.Item.ofAction (Task.Task.cancel impl.handle ctx.resumeShared (Except.error e)))
+            k (.ok ()) ctx
+    else
+      k (.error (.userError "Pinned.cancelShared: the target owner's route is no longer available")) ctx⟩
 
 /-- **Hand a child's completion to the shared side.** The returned computation may be run by any carrier; the
 child itself keeps running on its owner, and its `Except` outcome travels unchanged. -/
@@ -1337,16 +1372,18 @@ private def groupBootstrap (e : Executor cap) (p worker : Nat)
 step, then enqueue that step on the same worker's lane. -/
 private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned Unit)
     (worker : Nat) (c : Conn) : Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
+  let routeLive : IO Bool := do return !(← e.isStopping)
   monadLift (Conn.setDelivery c worker (pinnedOwnerPush e worker) (pinnedForeignPush e worker))
   Task.EAsync.ofAsync (spawnPinned e worker
     (Pinned.run
       (PinnedConn.serve body
         (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
-          (pinnedForeignPush e worker) (pinnedOwnerPush e worker)))
+          (pinnedForeignPush e worker) (pinnedOwnerPush e worker) routeLive))
       { owner := worker
         executorToken := Sched.Executor.ownerToken e
         cleanupPush := pinnedForeignPush e worker
-        ownerPush := pinnedOwnerPush e worker }))
+        ownerPush := pinnedOwnerPush e worker
+        routeLive := routeLive }))
 
 /-- The shared body launch for the group route: spawn the handler on the shared inject and install no delivery
 route, so the connection keeps no pinned owner and an awaited completion falls through to the shared route. -/

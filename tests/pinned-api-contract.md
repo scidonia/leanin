@@ -23,8 +23,10 @@ staged). A build, fixture or setup failure is never the red.
 pinned serving lane and Scope cancellation, and they hold on this tree. The rest are delegated, and are
 kept here as the written shape of the boundary they will be checked against:
 
-- `PA1` and `PA10` need `Pinned.cancelShared`, which does not exist yet. Cross-carrier cancellation is
-  tracked in scidonia/leanin#68; PA10's decision record names the exact crossing signature.
+- `PA1` and `PA10` need `Pinned.cancelShared`, now implemented. `CS1` verifies same-Executor
+  non-owner owner-lane request/enqueue. The PA10 foreign-wake-while-parked, stopped-route
+  `.error`, duplicate terminal no-op, and exact-once finalizer/settlement outcomes remain
+  unverified and are tracked in scidonia/leanin#111; PA10 does not verify these outcomes.
 - `PA8`, `PA9` and `PA9-state` are HTTP-shaped — a pinned handler's route and the `BodyReader` capability
   across `HttpM`. LeanIn's routes run in `Runtime.VM` over the restored buffered path, so
   these belong to the HTTP server work in `sc-http-lean`; LeanIn advertises no pinned HTTP route.

@@ -1556,7 +1556,7 @@ returns the winner without waiting for loser cleanup (CF5).
 **Registration edge cases.** A registration that arrives after the batch closed but before settlement becomes
 cancellation-owned and counted; one after settlement is refused. `Pinned.finally` is the public inline
 registration. Plain non-pinned caller-facing finalizer registration and some foreign-cancellation control paths
-are absent (#86, #88, #89); the pinned route is the supported public registration.
+are absent (#86, #89); the pinned route is the supported public registration.
 
 **Why.** The prior abort-only settlement left hooks unrun and settled before cleanup; counted cleanup makes
 exactly-once hook execution and settle-after-cleanup true, and the separate cleanup channel reports a failing
