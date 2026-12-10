@@ -1,0 +1,341 @@
+import LeanIn
+import LeanIn.Net.Tcp
+
+/-!
+# Serving one request on the caller's own carrier loop
+
+A standalone LeanIn application caller, run from `tests/caller-loop-serve-contract.sh`. It creates one carrier
+loop with `Runtime.withCarrierLoop`, runs the same typed client exchange through `Runtime.runOn` on that loop
+once as a control, then serves one listener through `Runtime.serveShared` on the same loop. The handler reads
+its request from the accepted connection, enters its own client exchange through `Runtime.runOn` against the
+same loop, forwards the peer's reply, and stores the threads it and its client ran on in a caller-owned cell.
+After the route returns, the caller runs one more client exchange on the same loop. Still on that loop, it then
+calls `Runtime.serveShared` a second time with an announce callback that records the bound address and raises a
+fixed `IO.userError`; it reports the exception the call raised, and whether the recorded address can be bound
+again once one no-op `Runtime.runOn` has let the loop apply queued close work. It prints one record.
+
+The fixture reads the announced address and the printed record; nothing here reads a registry, a listener
+field, an accept loop or a private serving function. Every value the record reports is the value the public
+operation produced.
+-/
+
+namespace CallerLoopServeContract
+
+/-- A record field holds one `|`-free line, because the fixture splits records on `|` and lines. -/
+private def oneLine (text : String) : String :=
+  (text.replace "|" "/").replace "\n" " "
+
+/-- The constructor word of an `IO.Error`, so the fixture can name the failure's kind and not only its text. -/
+private def errorKind : IO.Error → String
+  | .userError _ => "userError"
+  | _ => "otherError"
+
+/-- The error's payload for a `userError`, and the rendering for any other constructor. -/
+private def errorText : IO.Error → String
+  | .userError message => oneLine message
+  | other => oneLine (toString other)
+
+/-- The transport channel's result as a word. -/
+private def netWord : LeanIn.Net.Error → String
+  | .connect _ => "connect"
+  | .dns _ => "dns"
+  | .deadline => "deadline"
+  | .cancelled => "cancelled"
+  | .busy => "busy"
+  | .closed => "closed"
+  | .io _ => "io"
+
+/-- Print one record line and flush, so a caller stopped at the fixture's bound still leaves what it reached. -/
+private def say (line : String) : IO Unit := do
+  IO.println line
+  (← IO.getStdout).flush
+
+/-- Lift a `BaseIO` action onto an error-carrying computation. `IO.getTID` is a `BaseIO` operation, and the
+typed client's channel is `LeanIn.Net.Error`, for which no `MonadLift` instance is declared. -/
+private def ioLift {ε α : Type} (act : BaseIO α) : LeanIn.Task.EAsync ε α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (liftM act))
+
+/-- Read until one line has arrived on a typed client. The peer writes one short reply and closes, so the first
+receive usually carries the newline; a partial read continues on the typed carrier's own read path. -/
+private partial def recvLine (c : LeanIn.Net.Tcp.Client) (acc : String) :
+    LeanIn.Task.EAsync LeanIn.Net.Error String := do
+  let lines := acc.splitOn "\n"
+  if lines.length > 1 then
+    return lines.headD acc
+  match ← (LeanIn.Net.Tcp.transport).recv c 4096 with
+  | some bytes => recvLine c (acc ++ String.fromUTF8! bytes)
+  | none => return (acc.splitOn "\n").headD acc
+
+/-- Read until one line has arrived on a connection the route accepted. -/
+private partial def recvSharedLine (hooks : LeanIn.Runtime.Hooks) (c : LeanIn.Runtime.Conn)
+    (acc : String) : LeanIn.Task.EAsync IO.Error String := do
+  let lines := acc.splitOn "\n"
+  if lines.length > 1 then
+    return lines.headD acc
+  match ← LeanIn.Runtime.Conn.recv c hooks 4096 with
+  | some bytes => recvSharedLine hooks c (acc ++ String.fromUTF8! bytes)
+  | none => return (acc.splitOn "\n").headD acc
+
+/-- The one client exchange the control, the handler and the post-return operation all use: connect to the
+peer, send the request line, read the reply line, close. It reports the thread its first step ran on and checks
+that the exchange did not move to another thread before it finished, so a resumed-on-another-carrier operation
+cannot pass as a same-thread one. -/
+private def clientExchange (peerPort : UInt16) (request : String) :
+    LeanIn.Task.EAsync LeanIn.Net.Error (Nat × String) := do
+  let started ← ioLift (show BaseIO UInt64 from IO.getTID)
+  let c ← LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback peerPort)
+  (LeanIn.Net.Tcp.transport).sendAll c #[(request ++ "\n").toUTF8]
+  let reply ← recvLine c ""
+  (LeanIn.Net.Tcp.transport).close c
+  let ended ← ioLift (show BaseIO UInt64 from IO.getTID)
+  if ended.toNat != started.toNat then
+    throw (.io s!"the client exchange moved from thread {started.toNat} to {ended.toNat}")
+  return (started.toNat, reply)
+
+/-- What the handler recorded before the route returned: the thread it ran on, the thread its client exchange
+ran on, the peer's reply when one arrived, and the failure when one did not. -/
+private structure HandlerObservation where
+  handlerTid : Nat
+  clientTid? : Option Nat
+  peerResponse? : Option String
+  clientError? : Option String
+
+/-- Run one computation on the caller's loop, reporting a `runOn` refusal as a value. `EAsync`'s `catch`
+recovers its channel's error values; a driver that refuses the loop raises a real `IO` exception from the
+step, so the caller wraps the `IO` action itself. -/
+private def runOnCaught {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (e : LeanIn.Runtime.Executor cap) (a : LeanIn.Task.Async α) : IO (Except IO.Error α) :=
+  try
+    pure (.ok (← LeanIn.Runtime.runOn lp e a))
+  catch err => pure (.error err)
+
+/-- The handler's own record of its work. It catches a client or `runOn` failure into the observation instead of
+letting it escape, so a failed exchange still reaches the scenario's `Then` rather than the route's result. -/
+private def handlerBody {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (e : LeanIn.Runtime.Executor cap) (hooks : LeanIn.Runtime.Hooks) (peerPort : UInt16)
+    (observed : Std.Mutex (Option HandlerObservation)) :
+    LeanIn.Runtime.Conn → LeanIn.Runtime.Shared (Except IO.Error Unit) := fun c =>
+  LeanIn.Runtime.Shared.ofEAsync (show LeanIn.Task.EAsync IO.Error Unit from do
+    let handlerTid ← monadLift (show BaseIO UInt64 from IO.getTID)
+    let request ← recvSharedLine hooks c ""
+    let stored : HandlerObservation ←
+      match ← monadLift (show IO (Except IO.Error (Except LeanIn.Net.Error (Nat × String))) from
+          runOnCaught lp e (clientExchange peerPort ("upstream:" ++ request))) with
+      | .error err =>
+          pure { handlerTid := handlerTid.toNat, clientTid? := none,
+                 peerResponse? := none,
+                 clientError? := some ("io:" ++ errorKind err ++ ":" ++ errorText err) }
+      | .ok (.error netErr) =>
+          pure { handlerTid := handlerTid.toNat, clientTid? := none,
+                 peerResponse? := none, clientError? := some ("net:" ++ netWord netErr) }
+      | .ok (.ok (clientTid, reply)) =>
+          if reply.isEmpty then
+            pure { handlerTid := handlerTid.toNat, clientTid? := some clientTid,
+                   peerResponse? := none, clientError? := some "net: the peer reply was empty" }
+          else
+            LeanIn.Runtime.Conn.sendAll c hooks #[(reply ++ "\n").toUTF8]
+            pure { handlerTid := handlerTid.toNat, clientTid? := some clientTid,
+                   peerResponse? := some reply, clientError? := none }
+    monadLift (show IO Unit from observed.atomically do set (some stored))
+    pure ())
+
+/-- Everything the caller observed, bound to the public operation each value came from. -/
+private structure ServeReport where
+  loopOwnerTid : Nat
+  controlClientTid : Nat
+  serve : Except (String × String) Unit
+  observed : Option HandlerObservation
+  post : Except String Unit
+  announceError : String
+  announcedAddress : String
+  rebindOutcome : String
+  reboundAddress : String
+
+private def handlerTidText : Option HandlerObservation → String
+  | some o => toString o.handlerTid
+  | none => "-"
+
+private def clientTidText : Option HandlerObservation → String
+  | some o =>
+      match o.clientTid? with
+      | some tid => toString tid
+      | none => "-"
+  | none => "-"
+
+private def clientErrorText : Option HandlerObservation → String
+  | some o => o.clientError?.getD "none"
+  | none => "none"
+
+private def peerResponseText : Option HandlerObservation → String
+  | some o =>
+      match o.peerResponse? with
+      | some text => oneLine text
+      | none => "-"
+  | none => "-"
+
+/-- CL1: the control exchange, the serving call and the handler's own exchange all run on the loop the caller
+created, and one more exchange on that loop succeeds after the call returns. -/
+private def runCase (peerPort : UInt16) (announcePath : String) : IO UInt32 := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let observed ← Std.Mutex.new (none : Option HandlerObservation)
+  let report : Except String ServeReport ←
+    LeanIn.Runtime.withCarrierLoop fun lp => do
+      let some loopOwner ← lp.ownerTid?
+        | return .error "the caller-owned loop reports no owning thread"
+      say s!"cl1|start|loopOwnerTid={loopOwner}"
+      -- The affirmative control: the same exchange on the same loop through the same public entry the handler
+      -- uses, so the detector that reads the handler's exchange has been shown accepting a same-loop one.
+      let control : Except String Nat ←
+        try
+          match ← LeanIn.Runtime.runOn lp e (clientExchange peerPort "cl1-control-request") with
+          | .ok (clientTid, _) => pure (.ok clientTid)
+          | .error netErr => pure (.error ("net:" ++ netWord netErr))
+        catch err => pure (.error ("io:" ++ errorKind err ++ ":" ++ errorText err))
+      let controlClientTid ← match control with
+        | .ok tid => pure tid
+        | .error detail => return .error s!"the caller-loop control client failed: {detail}"
+      let announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit := fun addr _ =>
+        IO.FS.writeFile ⟨announcePath⟩ (toString addr ++ "\n")
+      let body := handlerBody lp e hooks peerPort observed
+      let serve : Except (String × String) Unit ←
+        try
+          match ← LeanIn.Runtime.serveShared lp e hooks (LeanIn.Runtime.loopback 0) (some 1) announce body with
+          | .ok () => pure (.ok ())
+          | .error err => pure (.error (errorKind err, errorText err))
+        catch err => pure (.error (errorKind err, errorText err))
+      let seen ← observed.atomically do pure (← get)
+      let post : Except String Unit ←
+        try
+          match ← LeanIn.Runtime.runOn lp e (clientExchange peerPort "cl1-post-return-request") with
+          | .ok _ => pure (.ok ())
+          | .error netErr => pure (.error ("net:" ++ netWord netErr))
+        catch err => pure (.error ("io:" ++ errorKind err ++ ":" ++ errorText err))
+      -- The affirmative control for the rebind detector below: on another ephemeral address, bind, read the
+      -- address, close, let the loop apply the close, and bind that exact address again. A detector that cannot
+      -- accept a correct retire-and-rebind in this invocation would make the observation below meaningless, so a
+      -- control that does not hold is a setup error.
+      let rebindControl : Except String Unit ←
+        try
+          let first ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
+          let firstAddr ← LeanIn.Runtime.Listener.sockName first
+          LeanIn.Runtime.Listener.close first
+          let _ ← LeanIn.Runtime.runOn lp e (pure () : LeanIn.Task.Async Unit)
+          let second ← LeanIn.Runtime.Listener.bind firstAddr
+          let secondAddr ← LeanIn.Runtime.Listener.sockName second
+          LeanIn.Runtime.Listener.close second
+          let _ ← LeanIn.Runtime.runOn lp e (pure () : LeanIn.Task.Async Unit)
+          if toString secondAddr != toString firstAddr then
+            pure (.error s!"the rebind reported {secondAddr}, not the closed address {firstAddr}")
+          else pure (.ok ())
+        catch err => pure (.error (errorKind err ++ ":" ++ errorText err))
+      match rebindControl with
+      | .ok () => pure ()
+      | .error detail => return .error s!"the bind-close-rebind control failed: {detail}"
+      -- The second observation on the same loop: a serving call whose announce raises must report that exact
+      -- exception, and must retire the listener it bound, so the address it announced is bindable again once
+      -- the loop has applied the close.
+      let announceMarker := "cl1-announce-refused"
+      let announced ← Std.Mutex.new (none : Option Std.Net.SocketAddress)
+      let refusingAnnounce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+        fun addr _ => do
+          announced.atomically do set (some addr)
+          throw (IO.userError announceMarker)
+      let announceError : String ←
+        try
+          let _ ← LeanIn.Runtime.serveShared lp e hooks (LeanIn.Runtime.loopback 0) (some 1) refusingAnnounce
+            (fun _ => LeanIn.Runtime.Shared.ofEAsync (show LeanIn.Task.EAsync IO.Error Unit from pure ()))
+          pure "none"
+        catch err => pure (errorKind err ++ ":" ++ errorText err)
+      -- One no-op on the same loop: its owner applies whatever close work the failed startup queued.
+      let _ ← LeanIn.Runtime.runOn lp e (pure () : LeanIn.Task.Async Unit)
+      let announcedAddr? ← announced.atomically do pure (← get)
+      let announcedAddress : String := match announcedAddr? with
+        | some addr => toString addr
+        | none => "-"
+      let rebind : Except String String × Option LeanIn.Runtime.Listener ←
+        match announcedAddr? with
+        | none => pure (.error "no address was announced", none)
+        | some addr =>
+            try
+              let l' ← LeanIn.Runtime.Listener.bind addr
+              let name ← LeanIn.Runtime.Listener.sockName l'
+              pure (.ok (toString name), some l')
+            catch err => pure (.error (errorKind err ++ ":" ++ errorText err), none)
+      -- The close of the successful rebind is the fixture retiring the listener it bound: a failure there is this
+      -- harness failing, not the route's outcome, so it is reported as the caller's own error and never folded into
+      -- `rebindOutcome`.
+      let closeProblem : Option String ←
+        match rebind.2 with
+        | some l' =>
+            try
+              LeanIn.Runtime.Listener.close l'
+              pure none
+            catch err => pure (some (errorKind err ++ ":" ++ errorText err))
+        | none => pure none
+      match closeProblem with
+      | some detail => return .error s!"the rebound listener close failed: {detail}"
+      | none => pure ()
+      -- Apply the close of the rebound listener too, so a failed observation leaves no avoidable port open.
+      let _ ← LeanIn.Runtime.runOn lp e (pure () : LeanIn.Task.Async Unit)
+      let rebindOutcome : String := match rebind.1 with
+        | .ok _ => "ok"
+        | .error detail => "error:" ++ oneLine detail
+      let reboundAddress : String := match rebind.1 with
+        | .ok text => text
+        | .error _ => "-"
+      return .ok {
+        loopOwnerTid := loopOwner
+        controlClientTid := controlClientTid
+        serve := serve
+        observed := seen
+        post := post
+        announceError := announceError
+        announcedAddress := announcedAddress
+        rebindOutcome := rebindOutcome
+        reboundAddress := reboundAddress }
+  match report with
+  | .error message =>
+      IO.eprintln s!"caller-loop-serve-contract: {message}"
+      return 2
+  | .ok r =>
+      let serveOutcome : String := match r.serve with
+        | .ok () => "ok"
+        | .error _ => "error"
+      let serveKind : String := match r.serve with
+        | .ok () => "none"
+        | .error (kind, _) => kind
+      let serveText : String := match r.serve with
+        | .ok () => "-"
+        | .error (_, text) => oneLine text
+      let handlerRan : String := match r.observed with
+        | some _ => "1"
+        | none => "0"
+      let postReturn : String := match r.post with
+        | .ok () => "ok"
+        | .error detail => oneLine detail
+      say (s!"cl1|result|loopOwnerTid={r.loopOwnerTid}|controlClientTid={r.controlClientTid}"
+        ++ s!"|serveOutcome={serveOutcome}|serveKind={serveKind}|serveText={serveText}"
+        ++ s!"|handlerRan={handlerRan}|handlerTid={handlerTidText r.observed}"
+        ++ s!"|clientOperationTid={clientTidText r.observed}"
+        ++ s!"|clientError={clientErrorText r.observed}"
+        ++ s!"|peerResponse={peerResponseText r.observed}|postReturn={postReturn}"
+        ++ s!"|announceError={r.announceError}|announcedAddress={r.announcedAddress}"
+        ++ s!"|rebindOutcome={r.rebindOutcome}|reboundAddress={r.reboundAddress}")
+      LeanIn.Runtime.Io.stop
+      return 0
+
+end CallerLoopServeContract
+
+/-- `caller-loop-serve-contract <peer-port> <announce-file>`. -/
+def main (args : List String) : IO UInt32 :=
+  match args with
+  | peer :: announcePath :: _ =>
+      match peer.toNat? with
+      | some port => CallerLoopServeContract.runCase port.toUInt16 announcePath
+      | none => do
+          IO.eprintln "caller-loop-serve-contract: the peer port is not a number"
+          return 2
+  | _ => do
+      IO.eprintln "usage: caller-loop-serve-contract <peer-port> <announce-file>"
+      return 2
