@@ -766,7 +766,7 @@ milestone does not have. `interface.md` §5 records both as the residual absence
 
 ______________________________________________________________________
 
-### D18 — A handle is a narrowed capability, the counters are read through the model projection, and time is injected.
+### D18 — Runtime handle helpers, counters via model projection, and injected time.
 
 **What it is, and where it lives.** `LeanIn/Runtime/Basic.lean` gains `Handle` (`handle`, `spawn`, `submit`,
 `stop`, `metrics`, `workerCount`), `Metrics`/`CarrierCounters`, `Executor.newMetered`, `Executor.counters`/`accrue`,
