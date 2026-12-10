@@ -2257,7 +2257,7 @@ static int sel_nr24(void) {
   uint64_t h = new_plain("A");
   u32_result run, control, stop, stale;
   if (h == 0) return setup_fail("nr24 context", "np_uv_ctx_new returned 0");
-  run = read_u32(np_uv_ctx_run_nowait(h)); /* create and bind the loop on this owner TID */
+  run = read_u32(np_uv_ctx_run_nowait(h)); /* unbound: the owner check refuses; only np_uv_ctx_bind_owner publishes an owner, so nothing is created or bound */
   if (!run.ok || run.value != 0) {
     rec("event=given|phase=run|ctx=%llu|kind=%s|result=%u",
         (unsigned long long)h, run.ok ? "ok" : "error", run.value);
