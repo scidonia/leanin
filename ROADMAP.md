@@ -627,7 +627,8 @@ release runs the full suite and the model checks.
         "docs/async-vm.md",
         "docs/tokio-workplan.md",
         "docs/notes/LeanIO_to_LeanIn_Porting_Handoff.md",
-        "docs/notes/LeanIn_Std_Shaped_HTTP_Surface_Plan.md"
+        "docs/notes/LeanIn_Std_Shaped_HTTP_Surface_Plan.md",
+        "LeanIn/Runtime/Net.lean"
       ],
       "overlap": "serialize",
       "overlapNote": "Shares docs/interface/decisions/transport and Test/Control/executor with D0; serialized after D0. Downstream gate cleared: sc-http-lean v0.14.0 (HTTP/1.1 server) is released.",
@@ -776,6 +777,7 @@ release runs the full suite and the model checks.
   ]
 }
 ```
+
 
 
 
