@@ -233,17 +233,22 @@ instance : MonadAwait Task Async
 ```
 
 **Cancellation is part of the layer.** A handle carries a token, and cancelling it sets that token and claims
-settlement first-wins. The winning claim runs the pre-settlement withdrawal phase and the counted cleanup batch:
-each finalizer registered on the handle starts exactly once as cleanup work on the owner route recorded for it,
-under a fresh cleanup token. No later body step runs — the gate is `Item.fire`, enforced where a step is run
-rather than polled by the computation, because a leaf cannot be cancelled (the runtime runs a `bindTask`-created
-task even when its last reference is dropped) and a computation that never checks must stop anyway — but cleanup
-is not a body step and the cancelled body's token does not skip it. The handle's awaiter observes the typed
-cancellation exactly once, after every counted cleanup slot is accounted and the terminal publication's
-settlement observers have run; the cell is settled by that publication's one first-wins write. A completion that
-wins first keeps its value; a later cancellation opens no batch and replaces nothing. A cleanup failure is
-published on the separate `Task.awaitCleanup`/`PinnedTask.awaitCleanup` channel and never replaces the
-cancellation error. Registration entries carry the token of the computation that left them, so a
+settlement first-wins. The winning claim runs the pre-settlement withdrawal phase and the counted cleanup batch.
+`Pinned.finally` finalizers start exactly once on their recorded owner route under a fresh cleanup token. The
+public `Async.finally (body : Async α) (fin : Async Unit) : Async α` registers against the current task's
+cancellation in its first step, before `body` begins; a cancellation before that step is outside its guarantee.
+On ordinary completion it awaits `fin` before returning the body value. Cleanup uses the captured shared route
+and may run off the registering carrier. No later body step runs — the gate is `Item.fire`, enforced where a step
+is run rather than polled by the computation, because a leaf cannot be cancelled (the runtime runs a
+`bindTask`-created task even when its last reference is dropped) and a computation that never checks must stop
+anyway — but cleanup is not a body step and the cancelled body's token does not skip it. The handle's awaiter
+observes the typed cancellation exactly once, after every counted cleanup slot is accounted and the terminal
+publication's settlement observers have run; the cell is settled by that publication's one first-wins write. A
+completion that wins first keeps its value; a later cancellation opens no batch and replaces nothing. A cleanup
+failure is published on the separate `Task.awaitCleanup`/`PinnedTask.awaitCleanup` channel and never replaces
+the cancellation error. Resumed failures from `Async.finally` are reported for normal `Task.Async.await` and
+sync-channel wakes that preserve the cleanup token; a finalizer that resumes through `Task.awaitCleanup` and then
+throws is outside that guarantee. Registration entries carry the token of the computation that left them, so a
 cancellation retires its own work's entries rather than only stopping new steps from being scheduled.
 
 **A cancellation does not reach a child.** Each spawned computation has its own token, and an item a child schedules

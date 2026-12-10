@@ -1459,7 +1459,7 @@ accepts belong to a direct root token only — so releasing a read admission aft
 cancellation remains prerequisite-blocked: no finalizer, detached consuming child, or early release was added for
 it. Awaiting a cancelled task does wait for its counted cleanup now (D29), so such a release would have
 to be registered as that cleanup work, and this decision adds no such registration; caller-facing plain-handle
-finalizer registration is still absent (#86). The WebSocket `readSize` caps internal chunks only; it does not
+finalizer registration was absent when this decision was made (#86; D29 now provides `Async.finally`). The WebSocket `readSize` caps internal chunks only; it does not
 truncate a message. No source/IO refinement theorem is claimed.
 
 **Evidence.** `controls --transport-read-size` (in-flight 65,536-byte seed read, size-2 suffix, normalization),
@@ -1587,11 +1587,11 @@ locks: the pinned default is a 7–24% win here, not an order of magnitude.
 ### D29 — Cancellation settles through counted cleanup: finalizers run exactly once before the handle settles.
 
 **What it decides.** `Task.cancel`/`Runtime.cancel` (and `Pinned.cancel` on the pinned route) set the opaque
-token and claim settlement first-wins. The winning claim runs the pre-settlement phase, takes the counted cleanup
-batch, and starts each accepted finalizer exactly once as cleanup work on the recorded owner route under a fresh
-cleanup token; later body steps are skipped by `Item.fire`, and cleanup is not a body step, so the cancelled
-body's token does not skip it.
-
+token and claim settlement first-wins. The winning claim runs the pre-settlement phase and takes the counted
+cleanup batch. `Pinned.finally` finalizers start exactly once on their recorded owner route under a fresh cleanup
+token. Plain `Async.finally` registers before the body begins and starts cleanup on the task's captured shared
+route (`ctx.resumeShared`), which may run off the registering carrier. Later body steps are skipped by `Item.fire`,
+and cleanup is not a body step, so the cancelled body's token does not skip it.
 **Settlement.** The cell settles with the caller's typed cancellation error only after every counted cleanup
 slot is accounted, the pre-settlement phase is done, and the terminal publication's settlement observers have
 run; that publication then makes its one first-wins cell write. A completion that wins first keeps its value, and
@@ -1600,10 +1600,9 @@ fire after cleanup; a cleanup failure is published on the separate
 `Task.awaitCleanup`/`PinnedTask.awaitCleanup` channel and never replaces the cancellation error; `Runtime.race`
 returns the winner without waiting for loser cleanup (CF5).
 
-**Registration edge cases.** A registration that arrives after the batch closed but before settlement becomes
-cancellation-owned and counted; one after settlement is refused. `Pinned.finally` is the public inline
-registration. Plain non-pinned caller-facing finalizer registration and some foreign-cancellation control paths
-are absent (#86, #89); the pinned route is the supported public registration.
+**Registration edge cases.** `Pinned.finally` is the public pinned-route registration. `Async.finally` is the
+plain-Task entry point (#86); `Registry.add` and `Registry.drain` compose registered handles (#87). Other
+foreign-cancellation control paths remain absent (#89).
 
 **Why.** The prior abort-only settlement left hooks unrun and settled before cleanup; counted cleanup makes
 exactly-once hook execution and settle-after-cleanup true, and the separate cleanup channel reports a failing
@@ -1628,5 +1627,5 @@ limits those records leave open — the uncarried cumulative head deadline, the 
 entry when its computation wins and the skipped step it leaves queued when its deadline wins, the second
 measurement condition as D21 reads it, the harness clock's single-advancer convention as D22 reads it, D23's
 request scope limited to peer I/O on the streaming path, the `onFailure` sites D24 leaves to the driver, and
-D29's absent plain-handle finalizer registration, foreign-cancellation control path, and argued-not-proved
-runtime correspondence — are stated in their own entries rather than here.
+D29's remaining foreign-cancellation control path and argued-not-proved runtime
+correspondence — are stated in their own entries rather than here.

@@ -168,7 +168,7 @@ already closed and landed in 0.10.0; Windows is out of scope.
    "profile": "Focused",
    "workflow": "build-first",
    "evidence": [
-    "a read-through of AGENTS.md confirming it names the policy (nothing in the tree runs a check)"
+    "a read-through of AGENTS.md confirming it names the policy (no check existed when D1 landed; the audit check landed later at LeanIn/Test/axiom-audit.sh)"
    ],
    "commit": "docs: record the allowed-axiom policy"
   },

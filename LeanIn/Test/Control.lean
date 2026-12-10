@@ -6531,7 +6531,7 @@ to the child's registered finalizer and cell. `PinnedTask.awaitCleanup` exposes 
 result; it does not replace the child outcome returned by `Pinned.await`. They add no test-only seam: the
 finalizer is the caller's own hook, and every observation is a record the caller's step writes.
 
-`Pinned.finally` is the only caller-facing registration operation the base has; a finalizer that parks
+For these pinned-route controls, `Pinned.finally` is the caller-facing registration operation; plain `Async.finally` is the general task-finalizer API. A finalizer that parks
 does so through `PinnedConn.awaitLeaf`, the same public seam an application uses for arbitrary owner-side
 I/O. The gate in the CF2 record is released by a dedicated thread, so no carrier blocks and no clock is
 read; the `cfFakeClock` body never fires, so the child can only be settled by the cancellation. -/
