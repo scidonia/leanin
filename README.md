@@ -212,3 +212,10 @@ Apache License 2.0 — the full text is [`LICENSE`](LICENSE), and the attributio
 [`NOTICE`](NOTICE).
 
 Copyright 2026 Scidonia Limited.
+
+## Releases
+
+- **0.10.0** - the runtime and pinned-transport release: the owner-only `PinnedClient` with a stable executor
+  token and lossless `Transport.recv?` stop/deadline, owner-route cancellation and handler affinity, and the
+  mailbox pattern. Breaking: the WebSocket client is removed.
+- **0.11.0** (upcoming) - removes TLS and HTTP from this repository; downstream protocols own both.
