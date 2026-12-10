@@ -2066,7 +2066,8 @@ check_sc9() {
 
 # cancel_ok <record> — SC11's observations as a detector, so its own control can reuse it: a disconnect was
 # observed; a second connection was served after the cancellation; the work had started and was parked, so the run
-# is not vacuous; no step of it ran after the cancellation; its registration is no longer counted as in flight; the
+# is not vacuous; no body step of it ran after the cancellation, while its counted cleanup (an empty batch here) is
+# separate and its cell settles only after that cleanup; its registration is no longer counted as in flight; the
 # cancelled handle's awaiter woke with the cancellation; and a second cancellation was ignored rather than being a
 # defect. Every operand is read from its own named field, so a value is never bound from a neighbour.
 cancel_ok() {
@@ -2090,7 +2091,7 @@ cancel_ok() {
   [ "$dbl" = "ok" ] || return 1
 }
 
-# --- SC11 — a disconnect cancels the work, and no step of it runs afterwards ————————————————————————————————————
+# --- SC11 — a disconnect cancels the work, and no step of the cancelled body runs afterwards ——————————————————————
 check_sc11() {
   local out status line
   local near
@@ -2821,8 +2822,9 @@ registry_o2_ok() {
 }
 
 # registry_o3_ok <record> — SC15-O3 as a detector: a caller still awaiting a handle the drain took gets
-# the cancellation, no step of the cancelled handler ran afterwards, the cancelled handle was not left
-# behind, and the drain terminated. Every operand is read through `field` from this record.
+# the cancellation, no body step of the cancelled handler ran afterwards (the cancellation settles the
+# cell after its counted cleanup, an empty batch here), the cancelled handle was not left behind, and
+# the drain terminated. Every operand is read through `field` from this record.
 registry_o3_ok() {
   local rec="$1" dr co cb ha
   dr="$(field drainReturned "$rec")" || return 1
@@ -2875,8 +2877,9 @@ select_ok() {
 }
 
 # race_ok <record> — SC16-O2 as a detector: a caller awaiting the cancelled loser gets the race's
-# value (`loserOutcome=error`), no step of the loser ran afterwards (`loserRanOn=no`), the loser's
-# cell holds the cancellation (`loserFinal=error`), and its registration is already retired
+# value (`loserOutcome=error`), the loser's cell settles with the race value after its counted cleanup,
+# no body step of the loser ran afterwards (`loserRanOn=no`), the loser's cell holds the cancellation
+# (`loserFinal=error`), and its registration is already retired
 # (`pendingAfter=0`). The control, in the same record, is `winnerRan=yes` and `pendingBefore != 0`:
 # the loser was parked with a registration before the race, so a zero `pendingAfter` is a change of
 # state, not a reading of zero. Every operand is read through `field` from this record.

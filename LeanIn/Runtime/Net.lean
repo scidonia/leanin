@@ -115,13 +115,25 @@ typed crossing below, and the only way to run arbitrary IO on the owner is `Pinn
 the completion back through the connection's installed delivery route.
 -/
 
-/-- The environment a pinned computation runs with: the executor worker that owns the connection it serves.
-Private: ownership is a property of the connection's installed delivery route, so it is never a value a handler
-supplies for itself. -/
+/-- The environment a pinned computation runs with: the executor identity and the worker that own the connection
+it serves. Private: ownership is a property of the connection's installed delivery route, so it is never a value a
+handler supplies for itself. -/
 private structure PinnedEnv where
   /-- The worker that owns this connection, as the executor indexes carriers. An index rather than an OS thread
   id: it is the identity an owner check compares, never a thread diagnostic. -/
   owner : Nat
+  /-- The stable identity of the executor that owns this connection. Carried so the cleanup context this
+  environment builds names the same executor as the runtime context it was derived from, rather than only the
+  same worker index — another executor's worker `0` is a different owner. -/
+  executorToken : Sched.Executor.OwnerToken
+  /-- The owner-lane enqueue that may be called from another thread. It takes the lane, the readiness bit and
+  the broadcast: a registered finalizer's *initial* cleanup item, dispatched by a canceller that may be another
+  carrier, and an awaited child's continuation whose settlement was delivered off the owner. -/
+  cleanupPush : Task.Item → BaseIO Unit := fun _ => pure ()
+  /-- The owner-only enqueue a step already on the owning carrier makes: a cleanup computation's continuations
+  re-enqueue on after they park, and an awaited child's continuation whose settlement was delivered on the
+  owner. -/
+  ownerPush : Task.Item → BaseIO Unit := fun _ => pure ()
 
 namespace Pinned
 
@@ -359,10 +371,11 @@ private def stepWorker? : Task.Async (Option Nat) :=
 
 namespace PinnedConn
 
-/-- Build a pinned connection from the socket and the worker that owns it. Private: a route in this file
-constructs one only after installing that worker's delivery route on the connection. -/
-private def ofConn (c : Conn) (owner : Nat) : PinnedConn :=
-  (PinnedConn.spec).ofImpl ⟨c, ⟨owner⟩⟩
+/-- Build a pinned connection from the socket, the executor identity and the worker that owns it. Private: a route
+in this file constructs one only after installing that worker's delivery route on the connection. -/
+private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.OwnerToken)
+    (cleanupPush ownerPush : Task.Item → BaseIO Unit) : PinnedConn :=
+  (PinnedConn.spec).ofImpl ⟨c, ⟨owner, executorToken, cleanupPush, ownerPush⟩⟩
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -379,22 +392,64 @@ private def ofHandle {α : Type} (h : Task.Task (Except IO.Error α)) (owner : N
 private def toImpl {α : Type} (t : PinnedTask α) : PinnedTaskImpl α :=
   (PinnedTask.spec α).toImpl t
 
+/-- Await this pinned child's stable terminal cleanup result, separately from the child task's outcome. It returns
+`.ok ()` when no cancellation cleanup is claimed; after a cancellation claim it waits for terminal publication
+and returns the cleanup result. -/
+def awaitCleanup {α : Type} (t : PinnedTask α) : Task.Async (Except IO.Error Unit) :=
+  Task.Task.awaitCleanup (PinnedTask.toImpl t).handle
+
 end PinnedTask
 
 namespace Pinned
 
-/-- **A finalizer bound to the value and the ordinary-failure channel.** The hook runs on the way out of the
-body: after a successful value, and before a failure travels. A hook that fails on the success path takes the
-failure path too, so it runs again before that failure travels. -/
 def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :=
-  Pinned.ofRun fun env => do
-    try
-      let v ← Pinned.run body env
-      Pinned.run fin env
-      pure v
-    catch e =>
-      Pinned.run fin env
-      throw e
+  Pinned.ofRun fun env =>
+    ⟨fun k ctx => do
+      let finAsync := Pinned.run fin env
+      let start : (Except IO.Error Unit → IO Unit) → IO Unit := fun complete => do
+        let fresh ← Task.Cancel.new
+        let cleanupCtx : Task.Ctx :=
+          { cancel := fresh
+            resume := env.ownerPush
+            routeAt := fun _ => env.ownerPush
+            resumeShared := ctx.resumeShared
+            ownerWake := some fun _ => env.cleanupPush
+            executorToken := some env.executorToken
+            worker := env.owner
+            workerKnown := true
+            «local» := ctx.«local» }
+        let item := Task.Item.ofDeferred cleanupCtx (fun c' => do
+          -- The finalizer's completion accounts the slot before it can throw the terminal publication's
+          -- first failure. Once the finalizer's own outcome has been handed to it, that throw is the
+          -- publication failure and must travel; only a throw from the finalizer's own step, before it
+          -- produced an outcome, is accounted as that step's failure.
+          let handedOff ← IO.mkRef false
+          try
+            finAsync.step (fun r _ => do
+              handedOff.set true
+              complete r) c'
+          catch e =>
+            if ← handedOff.get then throw e
+            else complete (.error e))
+        env.cleanupPush item
+      let combine (r : Except IO.Error α) (cleanup : Except IO.Error Unit) : Except IO.Error α :=
+        match cleanup with
+        | .error e => .error e
+        | .ok () =>
+            match r with
+            | .ok v    => .ok v
+            | .error e => .error e
+      match ← Task.Cancel.registerCleanup ctx.cancel start with
+      | none =>
+          start (fun _ => pure ())
+          (Pinned.run body env).step k ctx
+      | some id =>
+          (Pinned.run body env).step (fun r ctx' => do
+            match ← Task.Cancel.beginOrdinaryCleanup ctx'.cancel id ctx'.resume with
+            | some h =>
+                (Task.Async.await h).step
+                  (fun cleanup ctx'' => k (combine r cleanup) ctx'') ctx'
+            | none => k r ctx') ctx⟩
 
 /-- **Sleep on the caller's clock.** The timer is armed on the caller's clock and the step parks on its own
 cell; a fire resumes it with unit and a retirement without firing resumes it with `Pinned.cancelledError`. No
@@ -440,14 +495,26 @@ def await {α : Type} (t : PinnedTask α) : Pinned α :=
         throw (.userError "Pinned.await: the step has no known worker, so same-owner awaits cannot be checked")
     | some w =>
         if w == env.owner && w == impl.owner then
-          Task.Async.await impl.handle
+          ⟨fun k ctx => do
+            match ← impl.handle.cell.value? with
+            | some v => k v ctx
+            | none =>
+                Task.Join.onReady impl.handle.cell ctx fun r ctx' => do
+                  let push : Task.Item → BaseIO Unit :=
+                    match ctx'.worker? with
+                    | some w' => if w' == env.owner then env.ownerPush else env.cleanupPush
+                    | none    => env.cleanupPush
+                  push (Task.Item.ofDeferred ctx fun ctx'' => k r ctx'')⟩
         else
           throw (.userError
             s!"Pinned.await: worker {w} is not the owner {env.owner} of the connection and its child {impl.owner}")
 
-/-- **Cancel a child on its owner.** The cancellation is delivered as an item on the owner's own route rather
-than written to owner-local state from the cancelling step; the item's action is what sets the token and settles
-the handle, so it runs on the carrier the child belongs to. The same-owner guard as `Pinned.await` runs first. -/
+/-- **Cancel a child on its owner.** The cancellation is enqueued as an item on the owner's own route rather
+than written to owner-local state from the cancelling step; the item's action runs on the carrier the child
+belongs to and begins the cancellation. Enqueuing is not settlement: if this request wins, the handle's cell
+is resolved with `e` only after the cancellation's registered cleanup reaches terminal; a losing request does
+not replace the winner's result. The step that enqueues the item returns first. The same-owner guard as
+`Pinned.await` runs first. -/
 def cancel {α : Type} (t : PinnedTask α) (e : IO.Error) : Pinned Unit :=
   Pinned.ofRun fun env => do
     let impl := PinnedTask.toImpl t
@@ -458,8 +525,9 @@ def cancel {α : Type} (t : PinnedTask α) (e : IO.Error) : Pinned Unit :=
     | some w =>
         if w == env.owner && w == impl.owner then
           let push ← Task.EAsync.ofAsync Task.Async.push
+          let settle ← Task.EAsync.ofAsync Task.Async.resumeShared
           monadLift (push (Task.Item.ofAction
-            (Task.Task.cancel impl.handle push (Except.error e))))
+            (Task.Task.cancel impl.handle settle (Except.error e))))
         else
           throw (.userError
             s!"Pinned.cancel: worker {w} is not the owner {env.owner} of the connection and its child {impl.owner}")
@@ -470,10 +538,16 @@ def detach {α : Type} (t : PinnedTask α) : Shared (Except IO.Error α) :=
   Shared.ofAsync (Task.Async.await (PinnedTask.toImpl t).handle)
 
 /-- **Rejoin a shared computation as pinned work.** The `Except` is preserved: a shared failure becomes the
-pinned step's failure. No owner check is imposed here — this is a crossing — so the continuation may be
-delivered on the shared resolver's route rather than the connection's lane. -/
+pinned step's failure, and the shared computation itself still runs wherever it runs. No owner check is imposed
+here — this is a crossing — but the continuation is handed to the connection owner's pinned lane through the
+connection's foreign-safe enqueue, carrying this step's token and ambient context, so the rest of the pinned
+computation resumes on the connection's carrier and a cancelled waiter's continuation is skipped before it
+runs. -/
 def awaitShared {α : Type} (s : Shared (Except IO.Error α)) : Pinned α :=
-  Pinned.ofRun fun _ => Shared.toAsync s
+  Pinned.ofRun fun env =>
+    ⟨fun k ctx =>
+      (Shared.toAsync s).step
+        (fun r _ => env.cleanupPush (Task.Item.ofDeferred ctx fun ctx'' => k r ctx'')) ctx⟩
 
 end Pinned
 
@@ -625,9 +699,11 @@ def serveNJoin (hooks : Hooks) (l : Listener) (n : Nat) (body : Conn → Task.EA
     monadLift (Task.Registry.add reg h)
   Task.EAsync.ofAsync (Task.Registry.joinAll reg)
 
-/-- The accept-until-stop loop of `serveUntilStopped`: one attempt per iteration, with the accepted connection's
-handle registered in a `Registry`, until `Executor.isStopping` — then `Registry.drain` awaits everything still
-registered, so the stop is a drain *operation* rather than a `List.forM` in the loop. -/
+/-- The accept-until-stop loop of `serveUntilStopped` and `serveUntilStoppedWithClock`: one attempt per
+iteration, with the accepted connection's handle registered in a `Registry`, until `Executor.isStopping` — then
+`Registry.drain` awaits everything still registered, so the stop is a drain *operation* rather than a `List.forM`
+in the loop. Every interval sleep is awaited on the caller's `clock`: the live one from `serveUntilStopped`, the
+supplied one from the `WithClock` entries. -/
 private partial def serveUntilStoppedLoop (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener)
     (clock : Clock) (interval : Std.Time.Millisecond.Offset) (body : Conn → Task.EAsync IO.Error Unit)
     (beginStop : Task.Registry (Except IO.Error Unit) → IO (IO Unit))
@@ -647,6 +723,17 @@ private partial def serveUntilStoppedLoop (hooks : Hooks) (e : Sched.Executor Ta
       Task.EAsync.ofAsync (do
         sleep clock interval)
       serveUntilStoppedLoop hooks e l clock interval body beginStop reg
+
+/-- **`serveUntilStopped` on the caller's clock.** The same accept loop and drain, with the poll interval
+awaited on `clock`; nothing on this path selects the live clock, so a driver holding a harness clock decides the
+instant the next attempt runs. The production entry `serveUntilStopped` passes `Clock.live hooks` instead. -/
+def serveUntilStoppedWithClock (hooks : Hooks) (clock : Clock) (e : Sched.Executor Task.Item cap)
+    (l : Listener) (interval : Std.Time.Millisecond.Offset) (body : Conn → Task.EAsync IO.Error Unit)
+    (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit := do
+  let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
+  monadLift (hs.forM (fun h => Task.Registry.add reg h))
+  let noDeadline : Task.Registry (Except IO.Error Unit) → IO (IO Unit) := fun _ => pure (pure ())
+  serveUntilStoppedLoop hooks e l clock interval body noDeadline reg
 
 /-- **Accept until the executor is stopping, then finish what is in flight and return.**
 
@@ -669,40 +756,53 @@ inFlightAfter=0 pendingHooks=0`.
 of the loop's already-accepted connections, not a parked accept — so the loop sleeps `interval` between attempts
 instead of parking on a selector. The accept-versus-shutdown choice is exactly a `select`, the interface has none
 yet, and the price of not having it is a drain whose latency is one poll interval rather than immediate. That
-interval is awaited on `Clock.live hooks`, built once here, so the loop's timing stays the production clock's:
-this signature offers no harness-driven drain. -/
+interval is awaited on this entry point's clock: `serveUntilStopped` builds `Clock.live hooks`, and
+`serveUntilStoppedWithClock` awaits the caller's clock instead, so a harness-driven driver can decide the instant
+the next attempt runs. -/
 def serveUntilStopped (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener)
     (interval : Std.Time.Millisecond.Offset) (body : Conn → Task.EAsync IO.Error Unit)
-    (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit := do
-  let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
-  monadLift (hs.forM (fun h => Task.Registry.add reg h))
-  let clock := Clock.live hooks
-  let noDeadline : Task.Registry (Except IO.Error Unit) → IO (IO Unit) := fun _ => pure (pure ())
-  serveUntilStoppedLoop hooks e l clock interval body noDeadline reg
+    (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit :=
+  serveUntilStoppedWithClock hooks (Clock.live hooks) e l interval body hs
 
-/-- **`serveUntilStopped` with a grace deadline.** Once the executor is stopping, the loop arms a
-one-shot timer for `grace`: if the drain of in-flight connections has not returned by then, `Io.stop`
-retires the loop, which fails parked operations and aborts parked timers, so a handler that would sleep
-forever cannot hold shutdown. The timer is disarmed when the drain returns first, so a completed drain
-is not followed by an unrelated loop stop. -/
-def serveUntilStoppedWithDeadline (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener)
+/-- **`serveUntilStoppedWithDeadline` on the caller's clock.** Both runtime-managed instants are `clock`: each
+poll interval is awaited on it, and the grace timer is armed with `clock.schedule`. Nothing on this path selects
+the live clock, so a driver holding a harness clock decides when the next attempt runs and when the drain
+deadline expires. The production entry passes `Clock.live hooks` instead. -/
+def serveUntilStoppedWithDeadlineWithClock (hooks : Hooks) (clock : Clock)
+    (e : Sched.Executor Task.Item cap) (l : Listener)
     (interval : Std.Time.Millisecond.Offset) (grace : Std.Time.Millisecond.Offset)
     (body : Conn → Task.EAsync IO.Error Unit)
     (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit := do
   let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
   monadLift (hs.forM (fun h => Task.Registry.add reg h))
-  let clock := Clock.live hooks
   let beginStop (reg : Task.Registry (Except IO.Error Unit)) : IO (IO Unit) := do
+    -- Capture the membership here, before the caller's `Registry.drain` takes and clears it: the grace
+    -- callback runs after the drain has started, so re-reading `reg.state` at that point would cancel
+    -- nothing. The snapshot is what the deadline cancels.
+    let inFlight ← reg.state.atomically (do return (← get))
     let cancel ← Task.Cancel.new
     let atDeadline : IO Unit := do
-      let hs ← reg.state.atomically (do return (← get))
-      for h in hs do
+      for h in inFlight do
         LeanIn.Task.Task.cancel h (fun it => e.pushInjectRaw it)
           (.error (.userError "the drain deadline expired"))
       Io.abortAll
     clock.schedule grace cancel atDeadline
     return (Task.Cancel.set cancel : IO Unit)
   serveUntilStoppedLoop hooks e l clock interval body beginStop reg
+
+/-- **`serveUntilStopped` with a grace deadline.** Once the executor is stopping, the loop arms a
+one-shot timer for `grace`: if the drain of in-flight connections has not returned by then, `Io.stop`
+retires the loop, which fails parked operations and aborts parked timers, so a handler that would sleep
+forever cannot hold shutdown. The timer is disarmed when the drain returns first, so a completed drain
+is not followed by an unrelated loop stop.
+
+Both instants this entry manages are one clock: `serveUntilStoppedWithDeadline` uses `Clock.live hooks` for the
+poll interval and the grace timer, and `serveUntilStoppedWithDeadlineWithClock` uses the caller's clock for both. -/
+def serveUntilStoppedWithDeadline (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener)
+    (interval : Std.Time.Millisecond.Offset) (grace : Std.Time.Millisecond.Offset)
+    (body : Conn → Task.EAsync IO.Error Unit)
+    (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit :=
+  serveUntilStoppedWithDeadlineWithClock hooks (Clock.live hooks) e l interval grace body hs
 
 /-- **An accept loop that waits on the listener instead of polling it.** `Listener.accept` parks until a
 connection arrives, so this loop neither sleeps between attempts nor delays an accept by a poll interval: where
@@ -1239,7 +1339,14 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
     (worker : Nat) (c : Conn) : Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
   monadLift (Conn.setDelivery c worker (pinnedOwnerPush e worker) (pinnedForeignPush e worker))
   Task.EAsync.ofAsync (spawnPinned e worker
-    (Pinned.run (PinnedConn.serve body (PinnedConn.ofConn c worker)) ⟨worker⟩))
+    (Pinned.run
+      (PinnedConn.serve body
+        (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
+          (pinnedForeignPush e worker) (pinnedOwnerPush e worker)))
+      { owner := worker
+        executorToken := Sched.Executor.ownerToken e
+        cleanupPush := pinnedForeignPush e worker
+        ownerPush := pinnedOwnerPush e worker }))
 
 /-- The shared body launch for the group route: spawn the handler on the shared inject and install no delivery
 route, so the connection keeps no pinned owner and an awaited completion falls through to the shared route. -/

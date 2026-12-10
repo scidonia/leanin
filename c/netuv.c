@@ -133,6 +133,7 @@
 
 typedef struct loop_ctx loop_ctx;
 typedef struct ctx_entry ctx_entry;
+typedef struct ctx_owner ctx_owner;
 
 typedef struct {
   uv_tcp_t handle;
@@ -473,21 +474,38 @@ static loop_ctx g_default_ctx = { .ops_report = -1 };
    when the allocator hands it the same storage. When no further nonzero identity can be issued, creation
    refuses with the existing failure value 0 and stays refused instead of wrapping. Handle 0 keeps naming the
    static default context, which the registry does not hold. */
+
+/* **The owner record a nonzero context publishes exactly once.** The private Lean binding's native
+   `np_uv_ctx_bind_owner` fills this record completely and only then stores its address in `ctx_entry.owner`
+   with a release store; a reader acquire-loads that address, so it observes either no owner or one fully
+   initialized record and never a half-published one. The record is immutable after publication.
+
+   The record carries a context reference instead of being a bare thread id: `uses` is one reference counted in
+   `reg->uses`, taken before the release store and released only when the record retires. While the record is
+   published, the context storage it names therefore cannot be released, and a reader that has admitted a call
+   holds its own reference for the length of the read, so neither the record nor the storage under it can be
+   freed while a reader is using it. */
+struct ctx_owner {
+  uv_thread_t tid; /* the one thread that may drive and release the context */
+  ctx_entry *reg;  /* the entry whose use count carries this record's reference */
+  size_t uses;     /* that reference: 1 while the record is published */
+};
+
 typedef struct ctx_entry {
   uint64_t id;
   loop_ctx *ctx;
   /* Admitted export calls and live asynchronous operations that may still touch `ctx`. Both are changed only
      under `g_ctx_lock`. The free path seals the entry so no new admission enters, waits for the admitted calls
-     to retire, retires the loop, then requires the callbacks to have retired before releasing the storage. */
+     to retire, retires the loop, then requires the callbacks to have retired before releasing the storage.
+     While an owner record is published, `uses` also carries the record's own reference; the drain excludes it,
+     because the record is not an admitted call and only the successful free path retires it. */
   size_t uses;
   size_t callbacks;
   int sealed; /* no new use may be admitted; one free owns the teardown */
-  /* The non-default context's immutable owner. It is set exactly once, under `g_ctx_lock`, by the private Lean
-     binding's native `np_uv_ctx_bind_owner`; no loop-affine call claims it implicitly. `owner_valid` is the
-     publication gate: the fields below are meaningless while it is clear. Handle 0 is never registered and never
-     bound. */
-  uv_thread_t owner;
-  int owner_valid;
+  /* The immutable owner record, or NULL while the context is unbound. It is published exactly once, under
+     `g_ctx_lock`, by native `np_uv_ctx_bind_owner`; no loop-affine call claims it implicitly. Handle 0 is never
+     registered and never bound. */
+  ctx_owner *owner;
 } ctx_entry;
 
 /* Stable heap entries, because `loop_ctx` keeps a back-pointer to its own entry while the pointer array may be
@@ -534,34 +552,24 @@ static int ctx_acquire(uint64_t handle, loop_ctx **out, ctx_entry **ref) {
   return 1;
 }
 
-/* Admit one loop-affine call on a nonzero handle without ever claiming ownership. The same critical section
-   resolves the identity, requires the context to be already bound to the calling thread, and takes the
-   live-use reference. Native `np_uv_ctx_bind_owner` is the only linearization point that publishes an owner, so
-   an accidental first call cannot bind a context that its Lean loop has not bound yet. A wrong owner and an
-   unbound context are both reported as an owner refusal, separately from a stale/sealed handle, so the export
-   can raise the owner-affinity `IO.Error` without touching loop state. Handle 0 is the static default context
-   and is exempt: it is never bound and never refused for owner affinity. */
-static int ctx_admit_affine(uint64_t handle, loop_ctx **out, ctx_entry **ref, int *owner_refused) {
-  *owner_refused = 0;
-  if (handle == 0) { *out = &g_default_ctx; *ref = NULL; return 1; }
-  uv_once(&g_ctx_lock_once, init_ctx_registry);
-  if (!g_ctx_lock_up) return 0;
+/* Whether the context's published owner record names the calling thread. The caller holds a live use of the
+   context, so the entry and the record it publishes cannot be retired while this reads them. The record is
+   read with one acquire load and no lock: it is immutable after publication, so the load observes either no
+   owner or one complete record. A NULL entry is the static default context, which is never owned. */
+static int ctx_owner_check(ctx_entry *ref) {
+  if (ref == NULL) return 1;
+  ctx_owner *owner = __atomic_load_n(&ref->owner, __ATOMIC_ACQUIRE);
+  if (owner == NULL) return 0;
   uv_thread_t self = uv_thread_self();
-  uv_mutex_lock(&g_ctx_lock);
-  ctx_entry *e = ctx_entry_find(handle);
-  int ok = 0;
-  if (e != NULL && !e->sealed) {
-    if (e->owner_valid && uv_thread_equal(&e->owner, &self)) {
-      e->uses++;
-      *out = e->ctx;
-      *ref = e;
-      ok = 1;
-    } else {
-      *owner_refused = 1;
-    }
-  }
-  uv_mutex_unlock(&g_ctx_lock);
-  return ok;
+  return uv_thread_equal(&owner->tid, &self) != 0;
+}
+
+/* Whether every admitted call has retired. The published owner record's own context reference is not an
+   admitted call: the free path holds it and releases it only when it retires the record, so the drain excludes
+   it. The caller holds `g_ctx_lock`. */
+static int ctx_uses_retired(ctx_entry *e) {
+  ctx_owner *owner = __atomic_load_n(&e->owner, __ATOMIC_ACQUIRE);
+  return e->uses == (owner != NULL ? owner->uses : 0);
 }
 
 /* Drop an admitted call's reference. A NULL entry is the default context, which holds none. */
@@ -569,8 +577,38 @@ static void ctx_release(ctx_entry *ref) {
   if (ref == NULL) return;
   uv_mutex_lock(&g_ctx_lock);
   if (ref->uses > 0) ref->uses--;
-  if (ref->uses == 0 && ref->sealed) uv_cond_broadcast(&g_ctx_cond);
+  if (ref->sealed && ctx_uses_retired(ref)) uv_cond_broadcast(&g_ctx_cond);
   uv_mutex_unlock(&g_ctx_lock);
+}
+
+/* Admit one loop-affine call on a nonzero handle without ever claiming ownership. The registry lock resolves
+   the identity and takes the live-use reference, so the storage cannot be released while the call runs; the
+   published owner record is then read without that lock, with the use just taken keeping its storage alive for
+   the comparison. Native `np_uv_ctx_bind_owner` is the only linearization point that publishes an owner, so an
+   accidental first call cannot bind a context that its Lean loop has not bound yet. A wrong owner and an
+   unbound context are both reported as an owner refusal, separately from a stale/sealed handle, so the export
+   can raise the owner-affinity `IO.Error` without touching loop state. Handle 0 is the static default context
+   and is exempt: it is never bound and never refused for owner affinity. */
+static int ctx_admit_affine(uint64_t handle, loop_ctx **out, ctx_entry **ref, int *owner_refused) {
+  *owner_refused = 0;
+  *out = NULL;
+  *ref = NULL;
+  if (handle == 0) { *out = &g_default_ctx; return 1; }
+  uv_once(&g_ctx_lock_once, init_ctx_registry);
+  if (!g_ctx_lock_up) return 0;
+  uv_mutex_lock(&g_ctx_lock);
+  ctx_entry *e = ctx_entry_find(handle);
+  if (e == NULL || e->sealed) { uv_mutex_unlock(&g_ctx_lock); return 0; }
+  e->uses++;
+  uv_mutex_unlock(&g_ctx_lock);
+  if (!ctx_owner_check(e)) {
+    ctx_release(e);
+    *owner_refused = 1;
+    return 0;
+  }
+  *out = e->ctx;
+  *ref = e;
+  return 1;
 }
 
 /* Protect one asynchronous operation that can call back into `ctx` after the export that started it returned.
@@ -618,8 +656,7 @@ static uint64_t ctx_id_assign(loop_ctx *ctx) {
       e->uses = 0;
       e->callbacks = 0;
       e->sealed = 0;
-      e->owner_valid = 0;
-      memset(&e->owner, 0, sizeof(e->owner));
+      e->owner = NULL;
       id = e->id;
       g_ctx_entries[g_ctx_entries_n++] = e;
       ctx->reg = e;
@@ -751,18 +788,6 @@ static int peer_snapshot_copy(loop_ctx *ctx, uint32_t idx, peer_snap_t *out) {
   *out = ctx->peers[idx];
   uv_mutex_unlock(&ctx->sub_lock);
   return out->valid;
-}
-
-/* Non-claiming admission for an export that reads owner-owned state. Handle 0 is the static default context
-   and keeps its legacy path; a nonzero context must already be bound to the calling thread, and an unbound or
-   wrong-thread caller is refused without claiming ownership. The caller holds `ref`'s live use. */
-static int ctx_owner_check(ctx_entry *ref) {
-  if (ref == NULL) return 1;
-  uv_thread_t self = uv_thread_self();
-  uv_mutex_lock(&g_ctx_lock);
-  int ok = ref->owner_valid && uv_thread_equal(&ref->owner, &self);
-  uv_mutex_unlock(&g_ctx_lock);
-  return ok;
 }
 
 /* The one key mapping the raw registry uses: `(slot, operation)` to `slot * RAW_OPS + operation`. It is
@@ -3431,28 +3456,64 @@ LEAN_EXPORT lean_object *np_uv_ctx_new(void) {
   return lean_io_result_mk_ok(lean_box_uint64(0));
 }
 
-/* Bind a nonzero context's immutable owner to the calling thread. The registry lock is the linearization
-   point with `np_uv_ctx_free`: a bind that wins makes every off-owner free and loop-affine call refuse; a free
-   that wins while the context is unbound removes it, so a later bind fails and publishes no Lean ownership.
-   Same-thread rebinding succeeds; any other thread is refused. Handle 0 is never bound and reports 0. */
+/* Bind a nonzero context's immutable owner to the calling thread, publishing its owner record exactly once.
+   The registry lock is the linearization point with `np_uv_ctx_free`: a bind that wins makes every off-owner
+   free and loop-affine call refuse; a free that wins while the context is unbound removes it, so a later bind
+   fails and publishes no Lean ownership. The record is fully built before a release store makes it reachable,
+   and a reader acquire-loads it, so a reader never observes a half-published owner. An already-published owner
+   is answered from the record without allocating: the same thread rebinds successfully, another thread is
+   refused. Handle 0 is never bound and reports 0. */
 LEAN_EXPORT lean_object *np_uv_ctx_bind_owner(uint64_t handle) {
   if (handle == 0) return lean_io_result_mk_ok(lean_box_uint32(0));
   uv_once(&g_ctx_lock_once, init_ctx_registry);
   if (!g_ctx_lock_up) return lean_io_result_mk_ok(lean_box_uint32(0));
   uv_thread_t self = uv_thread_self();
-  int ok = 0;
+
+  /* An entry that is gone or sealed, or that already publishes an owner, is answered here: the record is
+     immutable and only a free retires it, so the answer needs neither an allocation nor a second publication. */
   uv_mutex_lock(&g_ctx_lock);
   ctx_entry *e = ctx_entry_find(handle);
+  if (e == NULL || e->sealed) {
+    uv_mutex_unlock(&g_ctx_lock);
+    return lean_io_result_mk_ok(lean_box_uint32(0));
+  }
+  ctx_owner *cur = __atomic_load_n(&e->owner, __ATOMIC_ACQUIRE);
+  if (cur != NULL) {
+    int same = uv_thread_equal(&cur->tid, &self) != 0;
+    uv_mutex_unlock(&g_ctx_lock);
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)same));
+  }
+  uv_mutex_unlock(&g_ctx_lock);
+
+  /* The entry published no owner when observed above. Build the record outside the lock, then repeat the
+     lookup under it: a concurrent bind either published first, in which case this call answers from that
+     record, or it loses and frees its own; a concurrent free either removed or sealed the entry, which refuses
+     this call. Only the critical section that still finds no owner stores a record, so a context publishes
+     exactly once. */
+  ctx_owner *record = (ctx_owner *)malloc(sizeof(*record));
+  if (record == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
+  int ok = 0;
+  int published = 0;
+  uv_mutex_lock(&g_ctx_lock);
+  e = ctx_entry_find(handle);
   if (e != NULL && !e->sealed) {
-    if (!e->owner_valid) {
-      e->owner = self;
-      e->owner_valid = 1;
+    cur = __atomic_load_n(&e->owner, __ATOMIC_ACQUIRE);
+    if (cur == NULL) {
+      record->tid = self;
+      record->reg = e;
+      /* The record's own context reference, counted before the release store: while the record is published
+         the storage it names cannot be released. */
+      record->uses = 1;
+      e->uses++;
+      __atomic_store_n(&e->owner, record, __ATOMIC_RELEASE);
+      published = 1;
       ok = 1;
-    } else if (uv_thread_equal(&e->owner, &self)) {
+    } else if (uv_thread_equal(&cur->tid, &self)) {
       ok = 1;
     }
   }
   uv_mutex_unlock(&g_ctx_lock);
+  if (!published) free(record);
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ok));
 }
 
@@ -3464,9 +3525,9 @@ LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
 
   /* Check the owner and seal in one critical section. A bound context may only be freed by its owner, and that
      refusal happens before the seal, the stop/wake, the use drain or any other mutation, so the owner can still
-     retry. A truly unbound context may be freed by any thread; the same critical section then decides whether
-     that free or a racing bind wins. A concurrent free finds the entry sealed and reports 0 without touching
-     the storage. */
+     retry. The owner is read from the published record, which is immutable while published; a truly unbound
+     context may be freed by any thread, and the same critical section then decides whether that free or a
+     racing bind wins. A concurrent free finds the entry sealed and reports 0 without touching the storage. */
   uv_thread_t self = uv_thread_self();
   uv_mutex_lock(&g_ctx_lock);
   ctx_entry *e = ctx_entry_find(handle);
@@ -3474,14 +3535,17 @@ LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
     uv_mutex_unlock(&g_ctx_lock);
     return lean_io_result_mk_ok(lean_box_uint32(0));
   }
-  if (e->owner_valid && !uv_thread_equal(&e->owner, &self)) {
+  ctx_owner *owner = __atomic_load_n(&e->owner, __ATOMIC_ACQUIRE);
+  if (owner != NULL && !uv_thread_equal(&owner->tid, &self)) {
     uv_mutex_unlock(&g_ctx_lock);
     return lean_io_result_mk_ok(lean_box_uint32(0));
   }
   e->sealed = 1;
   /* Drain the calls admitted before the seal. The condition releases the registry lock while it waits, so a
-     finishing caller can drop its reference; no storage is released here yet. */
-  while (e->uses > 0) uv_cond_wait(&g_ctx_cond, &g_ctx_lock);
+     finishing caller can drop its reference; no storage is released here yet. The published record's own
+     reference is not an admitted call and does not hold the drain open, so a partial teardown below can still
+     be retried with the record in place. */
+  while (!ctx_uses_retired(e)) uv_cond_wait(&g_ctx_cond, &g_ctx_lock);
   loop_ctx *ctx = e->ctx;
   uv_mutex_unlock(&g_ctx_lock);
 
@@ -3517,11 +3581,18 @@ LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
      nothing can retire the missing reference, and unsealing would admit new users into storage that must not be
      reused. Keep the entry sealed and report 0; a later free likewise refuses without freeing storage. */
   uv_mutex_lock(&g_ctx_lock);
-  if (e->uses != 0 || e->callbacks != 0) {
+  if (!ctx_uses_retired(e) || e->callbacks != 0) {
     uv_mutex_unlock(&g_ctx_lock);
     return lean_io_result_mk_ok(lean_box_uint32(0));
   }
+  owner = __atomic_load_n(&e->owner, __ATOMIC_ACQUIRE);
   ctx_entry *removed = ctx_entry_remove(handle, ctx);
+  if (removed != NULL && owner != NULL) {
+    /* Retire the record: the entry leaves the registry in this same critical section, so no reader can reach
+       the record after this, and the context reference it carried is released with it. */
+    owner->uses = 0;
+    owner->reg->uses--;
+  }
   uv_mutex_unlock(&g_ctx_lock);
   if (removed == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
 
@@ -3532,6 +3603,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
   if (ctx->res_lock_up) uv_mutex_destroy(&ctx->res_lock);
   if (ctx->resint_up) uv_mutex_destroy(&ctx->resint_lock);
   free(ctx);
+  free(owner);
   free(removed);
   return lean_io_result_mk_ok(lean_box_uint32(1));
 }

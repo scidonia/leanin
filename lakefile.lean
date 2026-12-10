@@ -2,7 +2,7 @@ import Lake
 open System Lake DSL
 
 package leanin where
-  version := v!"0.9.2"
+  version := v!"0.10.0"
   description := "A concurrency runtime and work-stealing scheduler for Lean 4: Tokio's algorithms, an async that compiles to data rather than closures, and machine-checked proofs for the properties that matter."
   keywords := #["concurrency", "scheduler", "async", "runtime", "software-verification", "ffi"]
   license := "Apache-2.0"
@@ -149,21 +149,6 @@ lean_exe tcpClaim where
 
 lean_exe tlsClient where
   root := `LeanIn.Exe.TlsClient
-  moreLinkArgs := netuvLinkArgs ++ tlsLinkArgs
-
-lean_exe wsClient where
-  root := `LeanIn.Exe.WsClient
-  moreLinkArgs := netuvLinkArgs ++ tlsLinkArgs
-
-lean_exe wsCheck where
-  root := `LeanIn.Exe.WsCheck
-
-/-- The `ws://` and `wss://` binary-echo example under `examples/ws-echo/`. Its source is outside the library's
-directories, so the executable names its own source directory. Like every socket executable it links the shim,
-and the `wss` half also links the OpenSSL bridge. -/
-lean_exe wsEcho where
-  root := `WsEcho
-  srcDir := "examples/ws-echo"
   moreLinkArgs := netuvLinkArgs ++ tlsLinkArgs
 
 lean_exe dispatchBench where

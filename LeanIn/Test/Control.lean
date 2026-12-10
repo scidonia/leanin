@@ -17,7 +17,7 @@ public import LeanIn.Task.Sync
 public import LeanIn.Task.Registry
 public import LeanIn.Net.Transport
 public import LeanIn.Net.Tcp
-public import LeanIn.Test.WebSocketScripted
+public import LeanIn.Async.Service
 
 public section
 
@@ -2628,8 +2628,10 @@ def runtimeCancel : IO UInt32 := do
     let awaits ← monadLift (Runtime.pending benchHooks : IO Nat)
     let size ← monadLift (Runtime.Hooks.size benchHooks : IO Nat)
     let ranN ← monadLift (ran.get : IO Nat)
-    -- The parts of a cancellation, each alone. The retire runs over the registry as it stands — the N parkers'
-    -- entries — which is the shape a cancellation meets: one scan of the list it is about to shorten.
+    -- These loops time isolated operations, not a full cancellation decomposition: one token is set repeatedly
+    -- (only its first set changes it), and one cell is resolved repeatedly (only its first resolution wins).
+    -- The parkers' tokens remain unset, so each retire scan retains the N registry entries rather than modelling
+    -- cancellation-shaped removal.
     let one ← LeanIn.Task.MonadAsync.spawn (pure ())
     let t3 ← monadLift clock
     for _ in List.range benchN do monadLift (one.token.set : BaseIO Unit)
@@ -2754,8 +2756,9 @@ the operation parks.
   submission is still queued. It then runs an explicit loop pass, and only after that reads the counts: the
   started delta must stay 0, the parked registration must be gone, the native count must be 0, the shim's one
   late counter must not move, and the withdrawal's own counts must show the submission removed from the queue.
-  `parkedAtOuterResolve`, sampled in `Runtime.cancel` immediately before the outer handle is resolved, must also
-  be 0, while `parkedAtRegister=1` in the same record affirms the detector.
+  `parkedAtOuterResolve` is sampled in `Runtime.cancel`'s pre-settlement phase, after the loop withdrawal;
+  finalizer cleanup and terminal publication may still delay cell resolution. This mode registers no finalizers,
+  so that sample must be 0, while `parkedAtRegister=1` in the same record affirms the detector.
 
 The **executing-lookup** case is not asserted. Once the loop has applied the submission, the lookup has been
 handed to libuv's threadpool and can complete inside the same loop iteration; `native = 1` is therefore not
@@ -3357,18 +3360,15 @@ is a flake with a schedule):
 * `nsStd` — the same `n` messages through the stock channel in this same run, so the pair stays intact.
 * `nsLoopAsync` — the same program shape with `pure ()` in place of every send and receive: the CPS closure
   chain and the `forIn`/`bind` skeleton of the `Async` path, with no channel in it, per message.
-* `nsLoopIo` — the `IO` loop skeleton alone, per message, the baseline the two transaction rows are read
+* `nsLoopIo` — the `IO` loop skeleton alone, per message, the baseline the served transaction row is read
   against.
 * `nsServedTx` — the served transaction through the public `trySend`/`tryRecv`, which run the *same* critical
   section a served `send`/`recv` step runs (prune, the room check, enqueue/dequeue, the wake and the store),
   with `nsLoopIo` subtracted; the figure to compare against `--runtime-unit`'s bare-plumbing rows.
-* `nsBareTx` — a bare `Std.Mutex.atomically` (read the state, write it back) over the *same* `ChanState`, with
-  `nsLoopIo` subtracted; the delta to `nsServedTx` is what prune and the enqueue/dequeue and the wake add.
-* `nsPruneWalk` / `nsEnqueue` — that delta split in two, per message (`nsOpPrune`/`nsOpEnqueue`, per
-  operation, and the raw per-operation `nsOpBare`/`nsOpServed` beside them). A full capacity-1 channel's
-  `trySend` runs the served branch's `else` — the `live`/`prune` walk over the two waiter lists, the room
-  check and the state write, enqueuing nothing; a roomy channel's `trySend`/`tryRecv` run the `then` and add
-  the enqueue or the dequeue and the wake. The walk and the enqueue sum to `nsPruneEnqueue`.
+* `nsEnqueue` — the enqueue or dequeue and the wake, per message (`nsOpEnqueue` per operation): the public
+  difference between a roomy channel's `trySend`/`tryRecv`, which run the `then` and add the enqueue or the
+  dequeue, and a full capacity-1 channel's `trySend`, which runs the served branch's `else` — the `live`/`prune`
+  walk over the two waiter lists, the room check and the state write, enqueuing nothing.
 * `nsJoinPark` — `Join.new` then `Join.onReady`, the cell a **parked** waiter registers and parks on. The
   served path never reaches it (the capacity-`n` channel never fills), so its contribution to `nsWhole` is
   zero; the row prices the park path the served row does not take.
@@ -3379,8 +3379,10 @@ is a flake with a schedule):
 * `nsNative` — a native `Task` spawn+join, this window's calibration (§1).
 
 The channel's waiter lists are empty throughout the served path, so `live`'s `liftM`/`filterM` runs over `[]`
-and cannot be priced apart from prune without a non-empty list — which needs the park path. That is stated
-rather than approximated. -/
+and cannot be priced apart from prune without a non-empty list — which needs the park path. The private
+same-state baseline that isolated the walk — `nsOpBare`, with the `nsBareTx`, `nsOpPrune`, `nsPruneWalk` and
+`nsPruneEnqueue` readings derived from it — is withdrawn: pricing it took a bare `Std.Mutex.atomically` over
+the channel's state, which the opaque `Channel` no longer exposes. That is stated rather than approximated. -/
 def chanDecomp : IO String := do
   let n := 2000
   let k := 20000
@@ -3421,16 +3423,11 @@ def chanDecomp : IO String := do
   -- The `IO` loop skeleton alone, per message.
   let nsLoopIo ← bestNs n do
     for _ in List.range (2 * n) do pure ()
-  -- The served transaction split, **per operation**. A full capacity-1 channel's `trySend` runs the served
-  -- branch's `else`: `prune` the two waiter lists, check the room, write the state back, enqueue nothing. A
-  -- roomy channel's `trySend`/`tryRecv` run the `then`: the same prune and check, then the enqueue or the
-  -- dequeue and the wake. The per-message `nsServedTx`/`nsBareTx` and the halves `nsPruneWalk`/`nsEnqueue`
-  -- are all derived from these three, so the halves sum to `nsPruneEnqueue` by construction rather than to
-  -- within two independent best-of-two samples' noise.
-  let nsOpBare ← bestNs (2 * n) do
-    let c ← LeanIn.Task.Sync.Channel.new Nat 1
-    for _ in List.range (2 * n) do
-      c.state.atomically do let st ← get; set st
+  -- The served transaction and the enqueue half, **per operation**. A full capacity-1 channel's `trySend` runs
+  -- the served branch's `else`: `prune` the two waiter lists, check the room, write the state back, enqueue
+  -- nothing. A roomy channel's `trySend`/`tryRecv` run the `then`: the same prune and check, then the enqueue or
+  -- the dequeue and the wake. `nsOpEnqueue` is the public difference between the two, and `nsEnqueue` is that
+  -- difference per message.
   let nsOpFull ← bestNs (2 * n) do
     let c ← LeanIn.Task.Sync.Channel.new Nat 1
     let _ ← LeanIn.Task.Sync.Channel.trySend c 0 noWaiterPush
@@ -3449,6 +3446,8 @@ def chanDecomp : IO String := do
     , resume := noWaiterPush
     , routeAt := fun _ => noWaiterPush
     , resumeShared := noWaiterPush
+    , ownerWake := none
+    , executorToken := none
     , «local» := {} }
   let nsJoinPark ← bestNs k do
     for _ in List.range k do
@@ -3460,7 +3459,8 @@ def chanDecomp : IO String := do
     for _ in List.range k do
       let it := LeanIn.Task.Item.stamp (LeanIn.Task.Item.ofAction (pure ())) cancel
       if it.cancel.isNone then IO.println "chanunit: the stamp left the token empty"
-  -- The `Ctx` record's three `BaseIO` closure fields, per construction.
+  -- The `Ctx` record's three `BaseIO` closure fields, per construction; the owner-wake field is `none` here,
+  -- so it builds no fourth closure.
   let nsCtx ← bestNs k do
     for _ in List.range k do
       let ctx : LeanIn.Task.Ctx :=
@@ -3468,6 +3468,8 @@ def chanDecomp : IO String := do
         , resume := fun (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit)
         , routeAt := fun (_ : Nat) (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit)
         , resumeShared := fun (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit)
+        , ownerWake := none
+        , executorToken := none
         , «local» := {} }
       if ctx.cancel.id == 0 then IO.println "chanunit: the ctx has no token"
   -- This window's native calibration: a native `Task` spawned and joined.
@@ -3476,13 +3478,10 @@ def chanDecomp : IO String := do
       let t ← IO.asTask (pure ()) _root_.Task.Priority.default
       let _ ← IO.wait t
   let nsServedTx := 2 * nsOpServed - nsLoopIo
-  let nsBareTx := 2 * nsOpBare - nsLoopIo
-  let nsOpPrune := nsOpFull - nsOpBare
   let nsOpEnqueue := nsOpServed - nsOpFull
-  let nsPruneWalk := 2 * nsOpPrune
   let nsEnqueue := 2 * nsOpEnqueue
   let ours := max 1 nsWhole
-  return s!"n={n}|nsWhole={ours}|nsStd={nsStd}|chanRatioPct={nsStd * 100 / ours}|nsServedTx={nsServedTx}|nsBareTx={nsBareTx}|nsPruneEnqueue={nsServedTx - nsBareTx}|nsPruneWalk={nsPruneWalk}|nsEnqueue={nsEnqueue}|nsOpBare={nsOpBare}|nsOpPrune={nsOpPrune}|nsOpEnqueue={nsOpEnqueue}|nsOpServed={nsOpServed}|nsLoopAsync={nsLoopAsync}|nsLoopIo={nsLoopIo}|nsChanWork={nsWhole - nsLoopAsync}|nsJoinPark={nsJoinPark}|nsStep={nsStep}|nsCtx={nsCtx}|nsNative={nsNative}|load={← chanLoadAvg}"
+  return s!"n={n}|nsWhole={ours}|nsStd={nsStd}|chanRatioPct={nsStd * 100 / ours}|nsServedTx={nsServedTx}|nsEnqueue={nsEnqueue}|nsOpEnqueue={nsOpEnqueue}|nsOpServed={nsOpServed}|nsLoopAsync={nsLoopAsync}|nsLoopIo={nsLoopIo}|nsChanWork={nsWhole - nsLoopAsync}|nsJoinPark={nsJoinPark}|nsStep={nsStep}|nsCtx={nsCtx}|nsNative={nsNative}|load={← chanLoadAvg}"
 
 /-- Print the served channel operation's decomposition alone: the whole served send/receive, its parts, and
 the stock channel beside it, all in one run. Diagnostic, printed and never asserted — `lake exe controls
@@ -6057,260 +6056,6 @@ def transportReadSizeContract : IO UInt32 := do
   IO.println s!"transportReadSize|normalize={normalizeOk}|one={oneOk}|small={smallOk}|zero={zeroOk}|above={aboveOk}|{oneDetail}|{detail}|{zeroDetail}|{aboveDetail}"
   return if normalizeOk && oneOk && smallOk && zeroOk && aboveOk then 0 else 1
 
-/-- The record the pong control prints, one field per observable clause. -/
-private structure PongReport where
-  stopPrompt : Bool := false
-  busyWhileReading : Bool := false
-  retainedAfterStop : Nat := 0
-  noPongBeforeResume : Bool := false
-  resumedPing : Bool := false
-  resumedNext : Bool := false
-  pongsAfterResume : Nat := 0
-  deadlineExpired : Bool := false
-  repeatedRetained : Nat := 0
-  sweepBounded : Bool := false
-  sweepReady : Nat := 999
-  closeBounded : Bool := false
-  closeFrame : Bool := false
-  transportClosed : Bool := false
-  afterClose : String := ""
-  failureSurfaced : String := ""
-  failureTerminal : String := ""
-  unsupportedExplicit : String := ""
-
-private abbrev WsErr := LeanIn.Net.WebSocket.Error
-
-private def wsConnect (script : LeanIn.Test.WebSocketScripted.Script) (hooks : Runtime.Hooks)
-    (clock : Runtime.Clock) (readSize : Option UInt64 := none) :
-    LeanIn.Task.EAsync WsErr (LeanIn.Net.WebSocket.Client LeanIn.Test.WebSocketScripted.Script) :=
-  LeanIn.Net.WebSocket.connectOver LeanIn.Test.WebSocketScripted.scriptTransport hooks clock script
-    "127.0.0.1" "/" (readSize := readSize)
-
-private def wsNever : LeanIn.Task.EAsync WsErr (LeanIn.Task.Task Unit) :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO neverStopTask)
-
-private def wsFake (plan : LeanIn.Test.WebSocketScripted.Fake) :
-    LeanIn.Task.EAsync WsErr LeanIn.Test.WebSocketScripted.Script :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (Std.Mutex.new plan))
-
-private def wsPush : LeanIn.Task.EAsync WsErr (LeanIn.Task.Item → BaseIO Unit) :=
-  LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
-
-private def wsJoin : LeanIn.Task.EAsync WsErr (LeanIn.Task.Join Unit) :=
-  LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit)))
-
-private def wsCancel : LeanIn.Task.EAsync WsErr LeanIn.Task.Cancel :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new)
-
-private def wsSleep (clock : Runtime.Clock) (ms : Nat) : LeanIn.Task.EAsync WsErr Unit :=
-  LeanIn.Task.EAsync.ofAsync
-    (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat ms))
-
-private def wsState (script : LeanIn.Test.WebSocketScripted.Script) :
-    LeanIn.Task.EAsync WsErr LeanIn.Test.WebSocketScripted.Fake :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
-    (script.atomically do return (← get)))
-
-private def wsPending (ws : LeanIn.Net.WebSocket.Client LeanIn.Test.WebSocketScripted.Script) :
-    LeanIn.Task.EAsync WsErr Nat :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
-    (LeanIn.Net.WebSocket.pendingPongCount ws))
-
-private def wsCatch {α : Type} (a : LeanIn.Task.EAsync WsErr α)
-    (h : WsErr → LeanIn.Task.EAsync WsErr α) :
-    LeanIn.Task.EAsync WsErr α :=
-  MonadExcept.tryCatch (m := LeanIn.Task.EAsync WsErr) a h
-
-/-- **One retained pong under stop/deadline, exclusive resume, bounded sweep, terminal failure, and the
-unchanged close's active-reader path.** Actor: the `controls` executable driving the generic WebSocket client
-over the scripted byte transport, whose pong write is gated. Boundary: `lake exe controls --websocket-pong-stop`.
-Each clause is observed through the message API, the client's diagnostic pong count/readiness count, and the
-scripted transport's record of what the client wrote; no socket or live clock is reached. -/
-private def websocketPongProgram (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
-    LeanIn.Task.EAsync WsErr PongReport := do
-  -- A: stop while the pong is pending, retain it, then resume the same send from one later read.
-  let gateA ← wsJoin
-  let scriptA ← wsFake ({
-      frames :=
-        [LeanIn.Test.WebSocketScripted.serverFrame true 0x9 "p".toUTF8,
-         LeanIn.Test.WebSocketScripted.serverFrame true 0x1 "hi".toUTF8],
-      holdNextWrite := true, writeGate := some gateA } : LeanIn.Test.WebSocketScripted.Fake)
-  let wsA ← wsConnect scriptA hooks clock
-  let stopACell ← wsJoin
-  let stopAToken ← wsCancel
-  let firstA ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
-    (LeanIn.Net.WebSocket.recv? wsA ⟨stopACell, stopAToken⟩ none))
-  wsSleep clock 1
-  let neverA ← wsNever
-  let busyA ← wsCatch
-    (do let _ ← LeanIn.Net.WebSocket.recv? wsA neverA none; pure false)
-    (fun e => match e with
-      | .busy => pure true
-      | _ => throw e)
-  let pushA ← wsPush
-  LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst stopACell pushA ()))
-  let stoppedA ← match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await firstA) with
-    | .ok none => pure true
-    | _ => pure false
-  let retainedA ← wsPending wsA
-  let stateA0 ← wsState scriptA
-  LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst gateA pushA ()))
-  let resumedA ← LeanIn.Net.WebSocket.recv? wsA neverA none
-  let nextA ← LeanIn.Net.WebSocket.recv? wsA neverA none
-  let stateA1 ← wsState scriptA
-  let _ ← LeanIn.Net.WebSocket.close wsA
-  -- B: the unchanged close while the lease is suspended uses the active-reader branch.
-  let gateB ← wsJoin
-  let scriptB ← wsFake ({
-      frames := [LeanIn.Test.WebSocketScripted.serverFrame true 0x9 "q".toUTF8],
-      holdNextWrite := true, writeGate := some gateB } : LeanIn.Test.WebSocketScripted.Fake)
-  let wsB ← wsConnect scriptB hooks clock
-  let stopBCell ← wsJoin
-  let stopBToken ← wsCancel
-  let firstB ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
-    (LeanIn.Net.WebSocket.recv? wsB ⟨stopBCell, stopBToken⟩ none))
-  wsSleep clock 1
-  let pushB ← wsPush
-  LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst stopBCell pushB ()))
-  let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await firstB)
-  let closeB ← LeanIn.Net.WebSocket.close wsB
-  let stateB0 ← wsState scriptB
-  LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst gateB pushB ()))
-  wsSleep clock 1
-  let neverB ← wsNever
-  let afterCloseB ← wsCatch
-    (do let _ ← LeanIn.Net.WebSocket.recv? wsB neverB none; pure "open")
-    (fun e => pure e.describe)
-  -- C: a deadline while the pong is pending.
-  let gateC ← wsJoin
-  let scriptC ← wsFake ({
-      frames := [LeanIn.Test.WebSocketScripted.serverFrame true 0x9 "r".toUTF8],
-      holdNextWrite := true, writeGate := some gateC } : LeanIn.Test.WebSocketScripted.Fake)
-  let wsC ← wsConnect scriptC hooks clock
-  let neverC ← wsNever
-  let deadlineC ← wsCatch
-    (do let _ ← LeanIn.Net.WebSocket.recv? wsC neverC (some 5); pure "read")
-    (fun e => pure e.describe)
-  let retainedC ← wsPending wsC
-  let pushC ← wsPush
-  LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst gateC pushC ()))
-  let resumedC ← LeanIn.Net.WebSocket.recv? wsC neverC none
-  -- D: repeated canceled waits leave only a bounded readiness list on the retained pong.
-  let gateD ← wsJoin
-  let scriptD ← wsFake ({
-      frames := [LeanIn.Test.WebSocketScripted.serverFrame true 0x9 "s".toUTF8],
-      holdNextWrite := true, writeGate := some gateD } : LeanIn.Test.WebSocketScripted.Fake)
-  let wsD ← wsConnect scriptD hooks clock
-  let stopDCell ← wsJoin
-  let stopDToken ← wsCancel
-  let firstD ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
-    (LeanIn.Net.WebSocket.recv? wsD ⟨stopDCell, stopDToken⟩ none))
-  wsSleep clock 1
-  let pushD ← wsPush
-  LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst stopDCell pushD ()))
-  let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await firstD)
-  for _ in [0:40] do
-    let cell ← wsJoin
-    let token ← wsCancel
-    let push ← wsPush
-    LeanIn.Task.EAsync.ofAsync
-      (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst cell push ()))
-    let _ ← wsCatch
-      (do let _ ← LeanIn.Net.WebSocket.recv? wsD ⟨cell, token⟩ none; pure ())
-      (fun _ => pure ())
-  let readyD ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
-    (LeanIn.Net.WebSocket.pendingPongReadyCount wsD))
-  let retainedD ← wsPending wsD
-  LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst gateD pushD ()))
-  let resumedD ← do
-    let neverD ← wsNever
-    LeanIn.Net.WebSocket.recv? wsD neverD none
-  let stateD ← wsState scriptD
-  -- E: a failed pong write is surfaced and leaves the client terminal.
-  let scriptE ← wsFake ({
-      frames := [LeanIn.Test.WebSocketScripted.serverFrame true 0x9 "t".toUTF8],
-      failWritesAfterUpgrade := true } : LeanIn.Test.WebSocketScripted.Fake)
-  let wsE ← wsConnect scriptE hooks clock
-  let neverE ← wsNever
-  let failureE ← wsCatch
-    (do let _ ← LeanIn.Net.WebSocket.recv? wsE neverE none; pure "read")
-    (fun e => pure e.describe)
-  let terminalE ← wsCatch
-    (do let _ ← LeanIn.Net.WebSocket.recv? wsE neverE none; pure "open")
-    (fun e => pure e.describe)
-  -- F: asking for a size on a transport without the capability is refused explicitly.
-  let gateF ← wsJoin
-  let scriptF ← wsFake ({ holdNextWrite := true, writeGate := some gateF }
-    : LeanIn.Test.WebSocketScripted.Fake)
-  let unsupportedF ← wsCatch
-    (do let _ ← wsConnect scriptF hooks clock (some 2); pure "connected")
-    (fun e => pure e.describe)
-  let pingA := match resumedA with
-    | some (some (.ping value)) => value == "p".toUTF8
-    | _ => false
-  let nextAok := match nextA with
-    | some (some (.text value)) => value == "hi"
-    | _ => false
-  let pingC := match resumedC with
-    | some (some (.ping value)) => value == "r".toUTF8
-    | _ => false
-  let pingD := match resumedD with
-    | some (some (.ping value)) => value == "s".toUTF8
-    | _ => false
-  return {
-    stopPrompt := stoppedA && pingA,
-    busyWhileReading := busyA,
-    retainedAfterStop := retainedA,
-    noPongBeforeResume := stateA0.pongs.isEmpty,
-    resumedPing := pingA,
-    resumedNext := nextAok,
-    pongsAfterResume := stateA1.pongs.length,
-    deadlineExpired := deadlineC == "transport.deadline" && retainedC == 1 && pingC,
-    repeatedRetained := retainedD,
-    sweepBounded := pingD && (match readyD with | some n => n ≤ 2 | none => false),
-    sweepReady := readyD.getD 999,
-    closeBounded := (match closeB with | .bounded => true | .peerClosed => false),
-    closeFrame := stateB0.sentClose.isSome,
-    transportClosed := stateB0.closed,
-    afterClose := afterCloseB,
-    failureSurfaced := failureE,
-    failureTerminal := terminalE,
-    unsupportedExplicit := unsupportedF
-  }
-
-/-- **The observable record.** Actor and boundary as `websocketPongProgram`; it prints one
-`websocketPong|…` line and returns nonzero unless every clause holds. -/
-def websocketPongContract : IO UInt32 := do
-  let hooks ← Runtime.Hooks.new
-  let hc ← Runtime.HarnessClock.new
-  let clock := Runtime.HarnessClock.clock hc
-  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
-  let outcome ← Runtime.runVirtual hc e (websocketPongProgram hooks clock)
-  match outcome with
-  | .error err =>
-      IO.println s!"websocketPong|failed={err.describe}"
-      return 1
-  | .ok r =>
-      let ok := r.stopPrompt && r.busyWhileReading && r.retainedAfterStop == 1 &&
-        r.noPongBeforeResume && r.resumedPing && r.resumedNext && r.pongsAfterResume == 1 &&
-        r.deadlineExpired && r.repeatedRetained == 1 && r.sweepBounded &&
-        r.closeBounded && !r.closeFrame && r.transportClosed &&
-        r.afterClose == "transport.closed" &&
-        r.failureSurfaced == "transport.io:scripted write failure" &&
-        r.failureTerminal == "transport.closed" &&
-        r.unsupportedExplicit ==
-          "transport.io:WebSocket: the transport does not support the configured read size"
-      IO.println s!"websocketPong|stopPrompt={r.stopPrompt}|busy={r.busyWhileReading}|retained={r.retainedAfterStop}|noPongBeforeResume={r.noPongBeforeResume}|resumedPing={r.resumedPing}|resumedNext={r.resumedNext}|pongs={r.pongsAfterResume}|deadline={r.deadlineExpired}|repeatedRetained={r.repeatedRetained}|sweepBounded={r.sweepBounded}|ready={r.sweepReady}|closeBounded={r.closeBounded}|closeFrame={r.closeFrame}|transportClosed={r.transportClosed}|afterClose={r.afterClose}|failure={r.failureSurfaced}|terminal={r.failureTerminal}|unsupported={r.unsupportedExplicit}"
-      return if ok then 0 else 1
-
 /-- **R1 — a closed channel drains before it reports closed.** Actor: the `controls` executable driving a
 `LeanIn.Task.Sync.Channel`. Boundary: `lake exe controls --service-runtime-contract R1`; the shell fixture reads
 the one `serviceChannel|` record. Given a channel of capacity 2 and four spawned senders, and a second channel
@@ -6570,6 +6315,275 @@ def serviceWaitContract : IO UInt32 := do
   IO.println s!"serviceWait|zeroWait={zeroWait}|waitBlockedWhileOutstanding={blocked}|waitReturned={returned}|allFinished={finishedN}|failureCounted={failedN}|pendingAfter={pendingAfter}|pendingAtReturn={pendingAtReturn}|drained={br drained}|drainedMatch={drainedOk}|overdone={overdone}|normalDone={normalDone}"
   return 0
 
+/-! **S1 service affinity.** One compiled handler body runs three times on one executor with two carriers:
+through the affine service's per-entry capability, through the ordinary shared-resume service with no local hop,
+and through the affine service with the body resuming through the shared inject instead of the capability it was
+handed. The caller holds the carrier the handler's first step fired on, resolves the awaited handle from another
+carrier, and reads which carrier ran the post-await continuation. The control prints one record per arm and
+leaves the verdict to the scenario's fixture.
+
+The crossing is deterministic and event-driven throughout, with no clock read and no elapsed-time assertion:
+each carrier reports its own startup through a no-op item on its own pinned lane, the held carrier takes a gate
+item on that lane (a lane only its owner drains), the free carrier takes the waiter from the shared inject, and a
+fence queued behind the waiter on the same route reports when the waiter has been processed. For an arm whose
+continuation is delivered through the shared route, the driver also waits for the continuation's own entry
+acknowledgement before it releases the held carrier: the fence proves the waiter was processed, but the
+continuation's delivery is a later item, and releasing first would let either carrier take it. The affine arm's
+continuation is queued on the held carrier's own lane, so that arm releases first and then waits for the
+continuation — waiting for it under the hold would be the deadlock. The held gate item signals its own completion
+on the held lane once its release returns, and the driver waits for that acknowledgement before it waits on the
+continuation, so no next submission begins while the held item is still in flight. The assertion is the relation
+between the carrier that ran the first step and the carrier that ran the continuation; token presence is never
+read. -/
+
+namespace ServiceAffinity
+
+/-- A one-shot event: a flag under a lock and a condition variable to park on, signalled under the same lock
+the waiter re-checks it under. -/
+structure Event where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def Event.new : IO Event := do
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def Event.signal (ev : Event) : IO Unit := do
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def Event.wait (ev : Event) : IO Unit := do
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+/-- The thread this step is running on, read where it runs. -/
+private def threadNat : IO Nat := do return (← IO.getTID).toNat
+
+/-- One arm's observation points: the carrier of the first step, the carrier of the post-await continuation,
+and the published answers and faults. -/
+structure Arm where
+  before      : IO.Ref (Option Nat)
+  after       : IO.Ref (Option Nat)
+  published   : IO.Ref (List Nat)
+  faults      : IO.Ref Nat
+  beforeReady : Event
+  afterDone   : Event
+  /-- Signalled by the post-await continuation itself, as soon as it has recorded its carrier: the driver's
+  acknowledgement that the continuation's item ran. A fence behind the waiter reports only that the waiter was
+  processed; a shared-route arm's continuation is a later item again. -/
+  afterEntered : Event
+  /-- Signalled by the pinned hold action once `blockerRelease` has returned to it, as the last thing it does
+  before returning: the driver's acknowledgement that the hold item is done rather than merely released. -/
+  blockerDone : Event
+
+private def Arm.new : IO Arm := do
+  return { before := ← IO.mkRef (none : Option Nat)
+           after := ← IO.mkRef (none : Option Nat)
+           published := ← IO.mkRef ([] : List Nat)
+           faults := ← IO.mkRef (0 : Nat)
+           beforeReady := ← Event.new
+           afterDone := ← Event.new
+           afterEntered := ← Event.new
+           blockerDone := ← Event.new }
+
+/-- The common compiled handler body every arm runs: record the carrier its first step fired on, await one
+request/reply-shaped handle through `LeanIn.Async.awaitOp`, record the carrier its post-await continuation
+runs on, and return an answer. `wrap` is the arm's resume route — the shared path's identity, the entry's
+local capability, or a deliberate foreign delivery — so the body and the assertion are one for every arm. -/
+async def affinityHandler (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (wrap : LeanIn.Task.Async Unit → LeanIn.Task.Async Unit)
+    (gate : LeanIn.Task.Task Unit) (arm : Arm) : Nat := do
+  (do arm.before.set (some (← threadNat)); Event.signal arm.beforeReady)
+  let _gate : Unit := await (LeanIn.Async.awaitOp push (wrap (LeanIn.Task.Async.await gate)))
+  (do arm.after.set (some (← threadNat)); Event.signal arm.afterEntered; Event.signal arm.afterDone)
+  return 7
+
+/-- A continuation delivered through the shared inject instead of the entry's capability: the affine service's
+negative control. A body handed a `Local` that resumes through the shared route must be rejected by the same
+detector that accepts the capability route, exactly as the ordinary service's no-hop path is. -/
+private def foreignResume (push : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async Unit → LeanIn.Task.Async Unit :=
+  fun op => ⟨fun resume ctx =>
+    op.step (fun v ctx' =>
+      push (LeanIn.Task.Item.ofDeferred ctx' (fun ctx'' => resume v ctx''))) ctx⟩
+
+private abbrev Ex := LeanIn.Sched.Executor LeanIn.Task.Item 256
+
+/-- The carrier that recorded this thread: each carrier adopts its own loop and records itself as that loop's
+owner before it takes any work, so a step's thread id maps back to the worker that ran it. -/
+private def workerOf (carriers : LeanIn.Runtime.Carriers 256) (tid : Nat) : IO Nat := do
+  let observations ← carriers.loopObservations
+  match observations.find? (fun o => o.ownerTid == some tid) with
+  | some o => return o.workerIndex
+  | none => throw (IO.userError "service-affinity: an observed step ran off the started carriers")
+
+/-- **Every carrier's own startup report.** A no-op item on worker `i`'s own pinned lane is taken only by that
+carrier, so the event it signals is that carrier's own word that its shift has begun; every lane is written
+before the first wait, so no wait can look at a lane nothing was pushed to. It waits on events rather than
+reading a counter, so it states no order between the carriers and needs no clock. -/
+private def awaitCarriers (e : Ex) (n : Nat) : IO Unit := do
+  let events ← (List.range n).mapM (fun _ => Event.new)
+  let mut worker := 0
+  for ev in events do
+    e.pushPinnedRaw worker
+      (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction (Event.signal ev))).val
+    worker := worker + 1
+  for ev in events do
+    Event.wait ev
+
+/-- One arm's service, reduced to the operations the driver calls. The arm fixes the body and the route by
+building its own service — `Service.newLocal` for the affine arms, `Service.new` for the ordinary one — so the
+driver is the same for every arm and the service shapes stay distinct types. -/
+private structure Shell where
+  /-- One accept of the arm's single request. -/
+  accept : LeanIn.Task.Async LeanIn.Async.Service.AcceptResult
+  /-- One drain. -/
+  drain : LeanIn.Task.Async Unit
+  /-- The outstanding accepted units, read after the drain. -/
+  outstanding : IO Nat
+
+private def publishInto (arm : Arm) (res : Nat) : LeanIn.Task.EAsync Unit Unit :=
+  LeanIn.Task.EAsync.ofAsync (ε := Unit)
+    (LeanIn.Task.Async.ofIO (arm.published.modify (fun xs => xs ++ [res])))
+
+private def faultInto (arm : Arm) (_fault : LeanIn.Async.Service.Fault Unit) : IO Unit :=
+  arm.faults.modify (· + 1)
+
+/-- Run one arm on the started carriers and print its record. `build` constructs the arm's own service on the
+shared inject, so the ordinary service and the affine one are driven by the same code. The caller waits for the
+handler's first step, holds the carrier it fired on behind a gate item on that carrier's pinned lane, and resolves
+the awaited handle from the driver's thread through the shared route, fenced behind the waiter.
+`sharedContinuation` says where that arm's continuation is delivered: through the shared route, where the driver
+waits for the continuation's entry acknowledgement before releasing the held carrier, or onto the held carrier
+itself, where it releases first and lets the continuation follow. Either way it waits for the hold item's own
+completion acknowledgement before it awaits the continuation. Each submission is observed to completion before the
+next is made. -/
+private def runArm (e : Ex) (carriers : LeanIn.Runtime.Carriers 256) (label : String)
+    (sharedContinuation : Bool)
+    (build : Arm → LeanIn.Task.Task Unit → IO Shell) : IO Unit := do
+  let arm ← Arm.new
+  let gateCell ← LeanIn.Task.Join.new (α := Unit)
+  let gate : LeanIn.Task.Task Unit := ⟨gateCell, ← LeanIn.Task.Cancel.new⟩
+  let shell ← build arm gate
+  -- Accept one request through the public entry point, and wait for the accepting computation to report.
+  let accepted ← IO.mkRef (none : Option String)
+  let acceptedEvent ← Event.new
+  let acceptCancel ← LeanIn.Task.Cancel.new
+  let acceptComp : LeanIn.Task.Async Unit := do
+    let r ← shell.accept
+    let text ← LeanIn.Task.Async.ofIO do
+      match r with
+      | .accepted _ => pure "accepted"
+      | .full => pure "full"
+      | .closed => pure "closed"
+    LeanIn.Task.Async.ofIO do
+      accepted.set (some text)
+      Event.signal acceptedEvent
+  e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofIndexed (some acceptCancel)
+    (fun i => LeanIn.Runtime.fired acceptCancel e acceptComp (fun _ _ => pure ()) i)))
+  Event.wait acceptedEvent
+  match ← accepted.get with
+  | some "accepted" => pure ()
+  | other =>
+    throw (IO.userError s!"service-affinity: the service refused the request ({other})")
+  -- Hold the carrier the handler's first step fired on.
+  Event.wait arm.beforeReady
+  let some beforeTid ← arm.before.get
+    | throw (IO.userError "service-affinity: the handler's first step recorded no carrier")
+  let carrierA ← workerOf carriers beforeTid
+  let blockerReady ← Event.new
+  let blockerRelease ← Event.new
+  e.pushPinnedRaw carrierA (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction
+    (do Event.signal blockerReady; Event.wait blockerRelease; Event.signal arm.blockerDone))).val
+  Event.wait blockerReady
+  -- Resolve the awaited handle from the driver's thread through the shared route — the delivery the ordinary
+  -- service has always had — then fence that route behind the waiter, so the waiter has been processed before
+  -- the held carrier is released.
+  LeanIn.Task.Join.resolve gateCell (LeanIn.Runtime.sharedPush e) ()
+  let fenceDone ← Event.new
+  e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction (Event.signal fenceDone)))
+  Event.wait fenceDone
+  -- The fence proves the waiter was processed; the continuation is a later item. In a shared-route arm the free
+  -- carrier takes that item, so acknowledging it before the release settles which carrier runs the continuation
+  -- instead of leaving the choice to whoever wins after the held carrier is freed. In the affine arm the
+  -- continuation is queued on the held carrier's own lane, so the release has to come first.
+  if sharedContinuation then
+    Event.wait arm.afterEntered
+  Event.signal blockerRelease
+  -- The hold item signals `blockerDone` from `A` once the release has returned to it, so the next submission
+  -- cannot begin while that item is still in flight on `A`.
+  Event.wait arm.blockerDone
+  Event.wait arm.afterDone
+  -- Drain the entry, then record the relation the assertion binds.
+  let drainDone ← Event.new
+  let drainCancel ← LeanIn.Task.Cancel.new
+  let drainComp : LeanIn.Task.Async Unit := do
+    shell.drain
+    LeanIn.Task.Async.ofIO (Event.signal drainDone)
+  e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofIndexed (some drainCancel)
+    (fun i => LeanIn.Runtime.fired drainCancel e drainComp (fun _ _ => pure ()) i)))
+  Event.wait drainDone
+  let some afterTid ← arm.after.get
+    | throw (IO.userError "service-affinity: the post-await continuation recorded no carrier")
+  let carrierAfter ← workerOf carriers afterTid
+  let published ← arm.published.get
+  let faults ← arm.faults.get
+  let outstanding ← shell.outstanding
+  IO.println s!"serviceAffinity|arm={label}|beforeTid={beforeTid}|afterTid={afterTid}|beforeWorker={carrierA}|afterWorker={carrierAfter}|continuationOnHandlerCarrier={carrierAfter == carrierA}|published={published}|faults={faults}|outstanding={outstanding}"
+
+/-- **S1 — a service handler's post-await continuation stays on its carrier.** Actor: the `controls`
+executable on two runtime carriers. Boundary: `lake exe controls --service-affinity-contract SA1`. The three arms
+run in one process on one executor: the affine service's `LocalHandler` resuming through the capability it was
+handed, the ordinary service's `Handler.machine` with no local hop, and the affine service's handler resuming
+through the shared inject instead. The shell fixture asserts the relation between `beforeWorker` and
+`afterWorker` per arm and that every arm published the handler's answer, reported no fault, and drained with
+nothing outstanding. -/
+def serviceAffinityContract : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← LeanIn.Runtime.startCarriers e 2
+  try
+    awaitCarriers e 2
+    let observations ← carriers.loopObservations
+    let started := observations.filterMap fun o => o.ownerTid.map (fun t => (o.workerIndex, t))
+    match started with
+    | (w0, t0) :: (w1, t1) :: _ =>
+      if t0 == t1 then
+        throw (IO.userError "service-affinity: the two carriers recorded one thread id")
+      let caller ← threadNat
+      IO.println s!"serviceAffinityActors|worker0Index={w0}|worker0Tid={t0}|worker1Index={w1}|worker1Tid={t1}|callerTid={caller}"
+      runArm e carriers "candidate" false (fun arm gate => do
+        let svc ← LeanIn.Async.Service.newLocal
+          (LeanIn.Async.Service.Handler.machineLocal fun cap push _acc done =>
+            affinityHandler.run () push (LeanIn.Async.Service.Local.onOwner cap) gate arm done)
+          (publishInto arm) (faultInto arm) (LeanIn.Runtime.sharedPush e) 4
+        return { accept := LeanIn.Async.Service.LocalService.accept svc ()
+                 drain := LeanIn.Async.Service.LocalService.drain svc
+                 outstanding := LeanIn.Async.Service.LocalService.outstanding svc })
+      runArm e carriers "baseline" true (fun arm gate => do
+        let svc ← LeanIn.Async.Service.new
+          (LeanIn.Async.Service.Handler.machine fun push _acc done =>
+            affinityHandler.run () push id gate arm done)
+          (publishInto arm) (faultInto arm) (LeanIn.Runtime.sharedPush e) 4
+        return { accept := LeanIn.Async.Service.accept svc ()
+                 drain := LeanIn.Async.Service.drain svc
+                 outstanding := LeanIn.Async.Service.outstanding svc })
+      runArm e carriers "foreign" true (fun arm gate => do
+        -- The affine service, with a body that delivers its continuation through the shared inject instead of
+        -- the capability it was handed: the same detector has to reject it.
+        let svc ← LeanIn.Async.Service.newLocal
+          (LeanIn.Async.Service.Handler.machineLocal fun _cap push _acc done =>
+            affinityHandler.run () push (foreignResume push) gate arm done)
+          (publishInto arm) (faultInto arm) (LeanIn.Runtime.sharedPush e) 4
+        return { accept := LeanIn.Async.Service.LocalService.accept svc ()
+                 drain := LeanIn.Async.Service.LocalService.drain svc
+                 outstanding := LeanIn.Async.Service.LocalService.outstanding svc })
+      return 0
+    | _ => throw (IO.userError "service-affinity: fewer than two carriers started")
+  finally
+    carriers.stop
+    carriers.join
+
+end ServiceAffinity
+
 /-! **Test-only native owner-safety harness.** The five `--native-owner-safety` selectors exercise only
 public `CarrierLoop`/`npUvRunNowait`/native-free entry points; the local peer and the connect/drive
 helper are provided by the contract's link-time fixture (`tests/native-registration-driver.c`). They
@@ -6796,6 +6810,842 @@ def nativeOwnerSafety (args : List String) : IO UInt32 := do
     IO.eprintln "controls --native-owner-safety takes NR5-lease, NR11, NR18, NR19 or NR20"
     return 2
 
+/-! ## Cancellation-finalizer records
+
+These modes drive the public pinned route (`Runtime.serveGroupCarriers`) and its public task operations
+(`Pinned.spawn`, `Pinned.finally`, `Pinned.cancel`, `Pinned.await`). They record what a cancellation did
+to the child's registered finalizer and cell. `PinnedTask.awaitCleanup` exposes the separate terminal cleanup
+result; it does not replace the child outcome returned by `Pinned.await`. They add no test-only seam: the
+finalizer is the caller's own hook, and every observation is a record the caller's step writes.
+
+`Pinned.finally` is the only caller-facing registration operation the base has; a finalizer that parks
+does so through `PinnedConn.awaitLeaf`, the same public seam an application uses for arbitrary owner-side
+I/O. The gate in the CF2 record is released by a dedicated thread, so no carrier blocks and no clock is
+read; the `cfFakeClock` body never fires, so the child can only be settled by the cancellation. -/
+
+/-- A clock whose timers never fire: a pinned body that sleeps on it parks until its token is set. -/
+private def cfFakeClock : Runtime.Clock :=
+  { now := pure 0
+  , sleep := fun _ => (default : LeanIn.Task.Async Unit)
+  , schedule := fun _ _ _ => pure ()
+  , scheduleCancel := fun _ _ _ _ => pure (pure ())
+  , swept := false }
+
+/-- Run one IO action on the connection's owner through the public pinned leaf seam. -/
+private def cfOwnerIO {α : Type} (pc : Runtime.PinnedConn) (act : IO α) : Runtime.Pinned α := do
+  match ← Runtime.PinnedConn.awaitLeaf pc (fun resume => do
+      let r ←
+        try
+          let v ← act
+          pure (Except.ok v)
+        catch e =>
+          pure (Except.error e)
+      resume (match r with
+        | .ok v => .value v
+        | .error e => .error e)) with
+  | .value v => pure v
+  | .error e => throw e
+  | .abort e => throw e
+
+/-- The classification a record uses for a pinned outcome. -/
+private def cfKind : Except IO.Error Unit → String
+  | .ok () => "ok"
+  | .error (.userError _) => "userError"
+  | .error _ => "otherError"
+
+/-- Render an error-valued field. `.ok ()` does not apply and is `-`; a `.userError` carries its
+constructor tag and complete payload; any other constructor has no lossless exact payload and is the
+same `-` omission marker. -/
+private def cfErrorText : Except IO.Error Unit → String
+  | .ok () => "-"
+  | .error (.userError msg) => s!"userError:{msg}"
+  | .error _ => "-"
+
+/-- The child's first step: announce that it has started, then park. The announcement resumes a parked
+parent through the connection's owner route; the parent therefore cancels a child whose body has run. -/
+private def cfSignalStart (pc : Runtime.PinnedConn) (started : IO.Ref Bool)
+    (resumeCell : IO.Ref (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))) :
+    Runtime.Pinned Unit :=
+  cfOwnerIO pc do
+    started.set true
+    match ← resumeCell.get with
+    | some resume => resume (.value ())
+    | none => pure ()
+
+/-- The parent's wait for the child's start: park until the child announces, or read the announcement the
+child made before this step ran. -/
+private def cfAwaitStart (pc : Runtime.PinnedConn) (started : IO.Ref Bool)
+    (resumeCell : IO.Ref (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))) :
+    Runtime.Pinned Unit := do
+  let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+    if ← started.get then
+      resume (.value ())
+    else
+      resumeCell.set (some resume))
+  pure ()
+
+/-- Publish a parked finalizer's resume callback and mark the cleanup entered, under the gate lock. -/
+private def cfGateEnter (m : Std.BaseMutex) (cv : Std.Condvar) (entered : IO.Ref Bool)
+    (resumeCell : IO.Ref (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit)))
+    (resume : Runtime.PinnedConn.LeafResult Unit → IO Unit) : IO Unit := do
+  Std.BaseMutex.lock m
+  resumeCell.set (some resume)
+  entered.set true
+  Std.Condvar.notifyAll cv
+  Std.BaseMutex.unlock m
+
+/-- Mark the child's cell observed and release any gate waiter. -/
+private def cfGateSettle (m : Std.BaseMutex) (cv : Std.Condvar) (settled : IO.Ref Bool) : IO Unit := do
+  Std.BaseMutex.lock m
+  settled.set true
+  Std.Condvar.notifyAll cv
+  Std.BaseMutex.unlock m
+
+/-- Release a parked finalizer exactly once, or return when the child settled without one. The predicate
+uses the two events in the order the contract distinguishes: an entered finalizer is released; a child
+that settled with no finalizer is not. -/
+private def cfGateRelease (m : Std.BaseMutex) (cv : Std.Condvar) (entered settled : IO.Ref Bool)
+    (resumeCell : IO.Ref (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))) : IO Unit := do
+  Std.BaseMutex.lock m
+  Std.Condvar.waitUntil cv m (do return (← entered.get) || (← settled.get))
+  let e ← entered.get
+  let s ← settled.get
+  let r? ← resumeCell.get
+  Std.BaseMutex.unlock m
+  if e && !s then
+    match r? with
+    | some resume => resume (.value ())
+    | none => pure ()
+
+/-- Run one cancellation-finalizer record on one pinned connection. -/
+private def cancelFinalizer (args : List String) : IO UInt32 := do
+  let scenario := args.head?.getD "CF1"
+  let addrCell ← IO.mkRef (none : Option Std.Net.SocketAddress)
+  let announced ← IO.mkRef false
+  let announceM ← Std.BaseMutex.new
+  let announceCv ← Std.Condvar.new
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+    Std.BaseMutex.lock announceM
+    addrCell.set (some addr)
+    announced.set true
+    Std.Condvar.notifyAll announceCv
+    Std.BaseMutex.unlock announceM
+  let gateM ← Std.BaseMutex.new
+  let gateCv ← Std.Condvar.new
+  let gateEntered ← IO.mkRef false
+  let gateSettled ← IO.mkRef false
+  let gateResume ← IO.mkRef (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let gateWaiter? ←
+    if scenario == "CF2" then
+      some <$> IO.asTask (cfGateRelease gateM gateCv gateEntered gateSettled gateResume)
+        _root_.Task.Priority.dedicated
+    else pure none
+  let startedRef ← IO.mkRef false
+  let startResumeRef ← IO.mkRef (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let stepsRef ← IO.mkRef (0 : Nat)
+  let finalsRef ← IO.mkRef (0 : Nat)
+  let bodyTidRef ← IO.mkRef (0 : Nat)
+  let finalTidRef ← IO.mkRef (0 : Nat)
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc =>
+    match scenario with
+    | "CF1" => do
+        let childBody : Runtime.Pinned Unit := do
+          cfSignalStart pc startedRef startResumeRef
+          cfOwnerIO pc do
+            stepsRef.modify (· + 1)
+            bodyTidRef.set (← IO.getTID).toNat
+          Runtime.Pinned.sleep cfFakeClock 1000
+          cfOwnerIO pc (stepsRef.modify (· + 1))
+        let fin : Runtime.Pinned Unit := cfOwnerIO pc do
+          finalTidRef.set (← IO.getTID).toNat
+          finalsRef.modify (· + 1)
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally childBody fin)
+        cfAwaitStart pc startedRef startResumeRef
+        Runtime.Pinned.cancel child (IO.userError "cf: CF1 child cancelled")
+        let kind ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.await child
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        cfOwnerIO pc do
+          let c ← finalsRef.get
+          let s ← stepsRef.get
+          let b ← bodyTidRef.get
+          let f ← finalTidRef.get
+          let same := if b != 0 && b == f then "yes" else "no"
+          IO.println
+            s!"cf|case=CF1|finalizerCount={c}|bodySteps={s}|outcome={cfKind kind}|outcomeError={cfErrorText kind}|bodyTid={b}|finalizerTid={f}|sameThread={same}"
+    | "CF2" => do
+        let childBody : Runtime.Pinned Unit := do
+          cfSignalStart pc startedRef startResumeRef
+          cfOwnerIO pc (stepsRef.modify (· + 1))
+          Runtime.Pinned.sleep cfFakeClock 1000
+          cfOwnerIO pc (stepsRef.modify (· + 1))
+        let fin : Runtime.Pinned Unit := do
+          let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume =>
+            cfGateEnter gateM gateCv gateEntered gateResume resume)
+          cfOwnerIO pc (finalsRef.modify (· + 1))
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally childBody fin)
+        cfAwaitStart pc startedRef startResumeRef
+        Runtime.Pinned.cancel child (IO.userError "cf: CF2 child cancelled")
+        let kind ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.await child
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        cfOwnerIO pc do
+          cfGateSettle gateM gateCv gateSettled
+          let c ← finalsRef.get
+          let observed := if c > 0 then "yes" else "no"
+          IO.println
+            s!"cf|case=CF2|finalizerCount={c}|cleanupBeforeSettle={observed}|outcome={cfKind kind}|outcomeError={cfErrorText kind}"
+    | "CF3" => do
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.ret (7 : Nat))
+        let before ← Runtime.Pinned.await child
+        Runtime.Pinned.cancel child (IO.userError "cf: CF3 late cancellation")
+        let gate ← Runtime.Pinned.spawn (Runtime.Pinned.ret ())
+        let _ ← Runtime.Pinned.await gate
+        let after ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Nat) from do
+            let v ← Runtime.Pinned.await child
+            pure (Except.ok v))
+          (fun e => pure (Except.error e))
+        let afterText := match after with
+          | .ok v => s!"value:{v}"
+          | .error (.userError _) => "userError"
+          | .error _ => "otherError"
+        cfOwnerIO pc (IO.println s!"cf|case=CF3|before={before}|afterCancel={afterText}")
+    | "CF9a" => do
+        let fin : Runtime.Pinned Unit := cfOwnerIO pc (finalsRef.modify (· + 1))
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally (Runtime.Pinned.ret (5 : Nat)) fin)
+        let before ← Runtime.Pinned.await child
+        Runtime.Pinned.cancel child (IO.userError "cf: CF9a late cancellation")
+        let gate ← Runtime.Pinned.spawn (Runtime.Pinned.ret ())
+        let _ ← Runtime.Pinned.await gate
+        let after ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Nat) from do
+            let v ← Runtime.Pinned.await child
+            pure (Except.ok v))
+          (fun e => pure (Except.error e))
+        let afterText := match after with
+          | .ok v => s!"value:{v}"
+          | .error (.userError _) => "userError"
+          | .error _ => "otherError"
+        cfOwnerIO pc do
+          let c ← finalsRef.get
+          IO.println
+            s!"cf|case=CF9a|before={before}|afterCancel={afterText}|finalizerCount={c}"
+    | "CF9f" => do
+        let fin : Runtime.Pinned Unit := do
+          cfOwnerIO pc (finalsRef.modify (· + 1))
+          throw (.userError "cf: CF9f finalizer failed")
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally (Runtime.Pinned.ret ()) fin)
+        let first ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.await child
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        Runtime.Pinned.cancel child (IO.userError "cf: CF9f late cancellation")
+        let gate ← Runtime.Pinned.spawn (Runtime.Pinned.ret ())
+        let _ ← Runtime.Pinned.await gate
+        let second ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.await child
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        let cleanup ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.awaitShared
+              (Runtime.Shared.ofEAsync (Runtime.PinnedTask.awaitCleanup child))
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        cfOwnerIO pc do
+          let c ← finalsRef.get
+          IO.println
+            s!"cf|case=CF9f|finalizerCount={c}|outcome={cfKind first}|outcomeError={cfErrorText first}|afterCancel={cfKind second}|afterCancelError={cfErrorText second}|cleanupOutcome={cfKind cleanup}"
+    | _ =>
+        cfOwnerIO pc (IO.println s!"cf|case={scenario}|unknown=1")
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hooks ← Runtime.Hooks.new
+  let server ← IO.asTask (do
+    let (_, outcome) ← Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0) (some 1) true
+      announce body
+    match outcome with
+    | .ok () => pure ()
+    | .error err => IO.println s!"cf|case={scenario}|server=failed|message={toString err}")
+    _root_.Task.Priority.dedicated
+  Std.BaseMutex.lock announceM
+  Std.Condvar.waitUntil announceCv announceM (do return (← announced.get))
+  Std.BaseMutex.unlock announceM
+  match ← addrCell.get with
+  | none =>
+    IO.println s!"cf|case={scenario}|setup=no-address"
+    return 2
+  | some addr =>
+    let client ← IO.asTask (do
+      Std.Async.Async.block do
+        let c ← Std.Async.TCP.Socket.Client.mk
+        c.connect addr
+        c.shutdown) _root_.Task.Priority.dedicated
+    let _ ← IO.wait server
+    let _ ← IO.wait client
+    match gateWaiter? with
+    | some w =>
+        cfGateSettle gateM gateCv gateSettled
+        let _ ← IO.wait w
+        pure ()
+    | none => pure ()
+    return 0
+
+/-! ## Cancellation-model records (CM1–CM4)
+
+Each mode runs one deterministic public-runtime script on the pinned route and prints one `cm|` row per
+script step. A runtime row is event-scoped: it carries the trace metadata (`token`, `step`, `event`,
+`finalizer`) and only the measured values its event produces, in the frozen order. A key the event does
+not measure is absent, not `-`; `-` is a field that does not apply to the step. The pure model driver
+replays the same steps through `LeanIn.Model.Cancel` and prints the projection; model-only state stays on
+the model rows and is not a runtime field.
+
+CM1–CM3 record the counters and results the base publicly observes. CM4 records the real accessor's
+no-claim return, the claimed child's cancellation-token identity, the target waiter's delivery, the
+context it parked under and the actual cleanup result its continuation received. The CM4 target waiter is
+registered from the caller's own `Pinned.finally` cleanup context — captured through the public
+`Pinned.awaitShared` / `Shared.ofEAsync` pair — with only its `cancel` token replaced by the already
+cancelled child token; the captured `resume` and `resumeShared` are wrapped only to count and delegate.
+The `take/publish` row is written by a public `Runtime.spawnShared` sentinel enqueued from the child-cell
+continuation, after the target waiter and before that sentinel resumes under the one-worker FIFO. -/
+
+/-- A field that does not apply to the step. -/
+private def cmNa : String := "-"
+
+/-- The resume callback a parked pinned step publishes. -/
+private abbrev CMResume := Runtime.PinnedConn.LeafResult Unit → IO Unit
+
+/-- One `cm|` record: the trace metadata in the frozen order, then the event's own additions. `finalizer`
+is the constant this trace's records name. -/
+private def cmRecord (scenario token : String) (step : Nat) (event : String)
+    (additions : List (String × String)) : String :=
+  let common := s!"cm|case={scenario}|token={token}|step={step}|event={event}|finalizer=1"
+  additions.foldl (fun acc (k, v) => acc ++ s!"|{k}={v}") common
+
+/-- The preserved scalar slice of a `Task.Ctx`: the fields `Ctx.rebind` keeps. The route fields are
+functions and are not comparable, so the parked-context observation is this projection of the captured
+context, taken again from the context the delivery runs under. -/
+private def cm4CtxLabel (ctx : Task.Ctx) : String :=
+  let deadline := match ctx.«local».deadline with
+    | some n => toString n
+    | none   => "none"
+  s!"known={ctx.workerKnown}/request={ctx.«local».requestId}/deadline={deadline}"
+
+/-- **CM1.** The same-run ordinary control, then a cancelled pinned child.
+
+The ordinary child's `finally` hook completes normally, so `normalSettlements` reads one and the
+cancelled-child comparison is reached only after the finalizer path has run. The cancelled child
+announces its start, parks on a clock that never fires, and is cancelled and observed. `awaitResult` is
+emitted only on the two rows that read the cancelled handle's terminal await; `awaitError` is emitted
+only on `cancel-await`, the row that reads that await's exact payload. -/
+private def cm1Body (pc : Runtime.PinnedConn) (normal cancelled : IO.Ref Nat)
+    (started : IO.Ref Bool) (startResume : IO.Ref (Option CMResume)) : Runtime.Pinned Unit := do
+  let row (token : String) (step : Nat) (event : String) (awaitResult : Option String)
+      (awaitError : Option String) : Runtime.Pinned Unit :=
+    cfOwnerIO pc do
+      let n ← normal.get
+      let c ← cancelled.get
+      let additions :=
+        [("settlements", toString c), ("normalSettlements", toString n)] ++
+          (match awaitResult with
+           | some kind => [("awaitResult", kind)]
+           | none      => []) ++
+          (match awaitError with
+           | some text => [("awaitError", text)]
+           | none      => [])
+      IO.println (cmRecord "CM1" token step event additions)
+  let cn ← Runtime.Pinned.spawn (Runtime.Pinned.finally (Runtime.Pinned.ret ())
+    (cfOwnerIO pc (normal.modify (· + 1))))
+  row "1" 1 "ordinary-spawn" none none
+  let _ ← Runtime.Pinned.await cn
+  row "1" 2 "ordinary-await" none none
+  let childBody : Runtime.Pinned Unit := do
+    cfSignalStart pc started startResume
+    Runtime.Pinned.sleep cfFakeClock 1000
+  let cb ← Runtime.Pinned.spawn (Runtime.Pinned.finally childBody
+    (cfOwnerIO pc (cancelled.modify (· + 1))))
+  row "2" 3 "cancel-spawn" none none
+  cfAwaitStart pc started startResume
+  row "2" 4 "start" none none
+  Runtime.Pinned.cancel cb (IO.userError "cm: CM1 child cancelled")
+  row "2" 5 "cancel" none none
+  let kind ← Runtime.Pinned.handle
+    (show Runtime.Pinned (Except IO.Error Unit) from do
+      let _ ← Runtime.Pinned.await cb
+      pure (Except.ok ()))
+    (fun e => pure (Except.error e))
+  row "2" 6 "cancel-await" (some (cfKind kind)) (some (cfErrorText kind))
+  row "2" 7 "observe" (some (cfKind kind)) none
+
+/-- **CM2.** A successful child whose `finally` hook increments a counter and throws, the awaited error, a
+refused late cancellation, and an owner-lane sentinel that makes the post-cancellation read causal.
+
+`cleanup` is the `hookKind` the fixture derives from its own `hookError`, not a retyped literal. The
+result kinds appear only where the post-cancellation result is actually read: `await-error` records the
+first result, `re-read` the post-cancel second result, and the late-cancel and sentinel rows carry
+neither. `awaitError` accompanies each of those two reads with that result's exact payload. The `re-read`
+row's `ordinaryCell` is the original first result and `lateCancelNoOp` the post-cancel one; the
+contract's direct equality on them is what proves the refused late cancellation changed nothing. -/
+private def cm2Body (pc : Runtime.PinnedConn) (fails : IO.Ref Nat) : Runtime.Pinned Unit := do
+  let emit (step : Nat) (event : String) (adds : List (String × String)) : Runtime.Pinned Unit :=
+    cfOwnerIO pc do
+      let f ← fails.get
+      IO.println (cmRecord "CM2" "1" step event (("failedFinalizerCount", toString f) :: adds))
+  let hookError : IO.Error := .userError "cm: CM2 finalizer failed"
+  let hookKind : String := match hookError with
+    | .userError _ => "userError"
+    | _ => "otherError"
+  let fin : Runtime.Pinned Unit := do
+    cfOwnerIO pc (fails.modify (· + 1))
+    throw hookError
+  let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally (Runtime.Pinned.ret ()) fin)
+  emit 1 "spawn" []
+  let first ← Runtime.Pinned.handle
+    (show Runtime.Pinned (Except IO.Error Unit) from do
+      let _ ← Runtime.Pinned.await child
+      pure (Except.ok ()))
+    (fun e => pure (Except.error e))
+  let firstKind := cfKind first
+  emit 2 "await-error"
+    [("cleanup", hookKind), ("cause", firstKind), ("awaitError", cfErrorText first),
+     ("ordinaryCell", firstKind)]
+  Runtime.Pinned.cancel child (IO.userError "cm: CM2 late cancellation")
+  emit 3 "late-cancel" [("cleanup", hookKind)]
+  let sentinel ← Runtime.Pinned.spawn (Runtime.Pinned.ret ())
+  emit 4 "sentinel-spawn" [("cleanup", hookKind), ("sentinelProgress", "before")]
+  let _ ← Runtime.Pinned.await sentinel
+  emit 5 "sentinel-await" [("cleanup", hookKind), ("sentinelProgress", "after")]
+  let second ← Runtime.Pinned.handle
+    (show Runtime.Pinned (Except IO.Error Unit) from do
+      let _ ← Runtime.Pinned.await child
+      pure (Except.ok ()))
+    (fun e => pure (Except.error e))
+  let secondKind := cfKind second
+  emit 6 "re-read"
+    [("cleanup", hookKind), ("cause", secondKind), ("awaitError", cfErrorText second),
+     ("ordinaryCell", firstKind), ("lateCancelNoOp", secondKind), ("sentinelProgress", "after")]
+
+/-- **CM3.** A pinned parent waits for the child's start signal, cancels the parked child through the
+public route and observes its result. `cleanupCount` is the cancellation callback's own counter;
+`awaitResult` and `awaitError` are emitted only on the terminal observation, from that await's actual
+result kind and exact error payload. -/
+private def cm3Body (pc : Runtime.PinnedConn) (cleanup : IO.Ref Nat)
+    (started : IO.Ref Bool) (startResume : IO.Ref (Option CMResume)) : Runtime.Pinned Unit := do
+  let emit (step : Nat) (event : String) (awaitResult : Option String)
+      (awaitError : Option String) : Runtime.Pinned Unit :=
+    cfOwnerIO pc do
+      let c ← cleanup.get
+      let additions :=
+        [("cleanupCount", toString c)] ++
+          (match awaitResult with
+           | some kind => [("awaitResult", kind)]
+           | none      => []) ++
+          (match awaitError with
+           | some text => [("awaitError", text)]
+           | none      => [])
+      IO.println (cmRecord "CM3" "1" step event additions)
+  let childBody : Runtime.Pinned Unit := do
+    cfSignalStart pc started startResume
+    Runtime.Pinned.sleep cfFakeClock 1000
+  let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally childBody
+    (cfOwnerIO pc (cleanup.modify (· + 1))))
+  emit 1 "spawn" none none
+  cfAwaitStart pc started startResume
+  emit 2 "start" none none
+  Runtime.Pinned.cancel child (IO.userError "cm: CM3 child cancelled")
+  emit 3 "cancel" none none
+  let kind ← Runtime.Pinned.handle
+    (show Runtime.Pinned (Except IO.Error Unit) from do
+      let _ ← Runtime.Pinned.await child
+      pure (Except.ok ()))
+    (fun e => pure (Except.error e))
+  emit 4 "observe" (some (cfKind kind)) (some (cfErrorText kind))
+
+/-- **The CM4 state**: the two in-memory gates, the claimed child's published token and start signal,
+the captured pinned cleanup context, and the measured delivery, route and step counters. -/
+private structure CM4Base where
+  /-- The mutex the gate handshakes share. -/
+  gateM : Std.BaseMutex
+  /-- The condition variable the cleanup gate's releasing thread waits on. -/
+  gateCv : Std.Condvar
+  /-- The no-claim control's parked-finalizer resume. -/
+  noClaimResume : IO.Ref (Option CMResume)
+  /-- The no-claim control's waiter resume. -/
+  waitResume : IO.Ref (Option CMResume)
+  /-- The no-claim control's finalizer entered. -/
+  noClaimEntered : IO.Ref Bool
+  /-- The claimed child's cleanup finalizer entered. -/
+  cleanupEntered : IO.Ref Bool
+  /-- The claimed child's cell settled. -/
+  cleanupSettled : IO.Ref Bool
+  /-- The claimed child's parked cleanup-finalizer resume. -/
+  cleanupResume : IO.Ref (Option CMResume)
+  /-- The claimed child's published cancellation token. -/
+  tokenRef : IO.Ref (Option Task.Cancel)
+  /-- The claimed child announced its start. -/
+  started : IO.Ref Bool
+  /-- The claimed child's start announcement resume. -/
+  startResume : IO.Ref (Option CMResume)
+  /-- The claimed child's finalizer runs. -/
+  fired : IO.Ref Nat
+  /-- The caller's captured `Pinned.finally` cleanup context. -/
+  targetCtx : IO.Ref (Option Task.Ctx)
+  /-- The control child's parked finalizer context. -/
+  ctlCtx : IO.Ref (Option Task.Ctx)
+  /-- The control child's parked finalizer announced its start. -/
+  ctlStarted : IO.Ref Bool
+  /-- The control child's start announcement resume. -/
+  ctlStartResume : IO.Ref (Option CMResume)
+  /-- The cell the control finalizer parks on, resolved through the captured real resume. -/
+  ctlCell : Task.Join Unit
+  /-- The control cell's token. -/
+  ctlTok : Task.Cancel
+  /-- The target waiter's deliveries. -/
+  deliveries : IO.Ref Nat
+  /-- The cleanup result the target step stored. -/
+  cleanupResult : IO.Ref (Option String)
+  /-- The token the delivered continuation was resumed under. -/
+  waiterToken : IO.Ref (Option String)
+  /-- The context the delivered continuation ran under. -/
+  waiterRoute : IO.Ref (Option String)
+  /-- Calls to the target context's captured `resumeShared`. -/
+  sharedResumeCalls : IO.Ref Nat
+  /-- Calls to the target context's captured `resume`. -/
+  ownerResumeCalls : IO.Ref Nat
+  /-- Calls to the captured real `resume` that resumed the parked control finalizer body. -/
+  ownerBodyResumeCalls : IO.Ref Nat
+  /-- The ordinary-step detector's runs. -/
+  stepRuns : IO.Ref Nat
+  /-- Whether the uncancelled same-kind step ran. -/
+  ordinaryStep : IO.Ref String
+  /-- Whether the cancelled child's same-kind step ran. -/
+  cancelledStep : IO.Ref String
+
+/-- **The CM4 ordinary step**: one detector step, used by the uncancelled control and by the cancelled
+control. It is the same callback and the same counter in both runs. -/
+private def cm4StepDetector (b : CM4Base) : Task.Async Unit :=
+  ⟨fun k ctx => do
+    b.stepRuns.modify (· + 1)
+    k () ctx⟩
+
+/-- **CM4.** The no-claim return, then the claimed waiter's park and its single delivery.
+
+The caller first invokes the real accessor on a live task with an ordinary finalizer parked at a gate and
+no cancellation claim, and records `.ok ()` with zero deliveries before releasing that gate. It then
+spawns a child whose cancellation claim is adopted, registers the target waiter from the genuine cleanup
+context of its own `Pinned.finally` body with only `cancel` replaced by the child's already-cancelled
+token, and waits for the child cell. Publication settles the cell through the shared inject before it
+iterates the cleanup waiters, so the cell continuation is queued first; when it resumes it enqueues a
+public `Runtime.spawnShared` sentinel behind the target waiter. The one-worker FIFO fires (or skips) the
+target item before the sentinel resumes, and the sentinel writes the `take/publish` row from the counter
+and result the target step stored. The control child's parked finalizer is resumed through the captured
+real `resume`, and the ordinary-step detector runs uncancelled first and is then skipped for the cancelled
+child; the same invocation emits the route and step control record. -/
+private def cm4Body (pc : Runtime.PinnedConn) (e : Runtime.Executor 256) (b : CM4Base) :
+    Runtime.Pinned Unit := do
+  -- 1. The no-claim control: a live task whose ordinary finalizer is parked, with no cancellation claim.
+  let controlFin : Runtime.Pinned Unit := do
+    let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+      Std.BaseMutex.lock b.gateM
+      b.noClaimResume.set (some resume)
+      b.noClaimEntered.set true
+      let w? ← b.waitResume.get
+      b.waitResume.set none
+      Std.BaseMutex.unlock b.gateM
+      match w? with
+      | some w => w (.value ())
+      | none => pure ())
+    pure ()
+  let control ← Runtime.Pinned.spawn (Runtime.Pinned.finally (Runtime.Pinned.ret ()) controlFin)
+  let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+    Std.BaseMutex.lock b.gateM
+    if ← b.noClaimEntered.get then
+      Std.BaseMutex.unlock b.gateM
+      resume (.value ())
+    else
+      b.waitResume.set (some resume)
+      Std.BaseMutex.unlock b.gateM)
+  let noClaim ← Runtime.Pinned.handle
+    (show Runtime.Pinned (Except IO.Error Unit) from do
+      let _ ← Runtime.Pinned.awaitShared
+        (Runtime.Shared.ofEAsync (Runtime.PinnedTask.awaitCleanup control))
+      pure (.ok ()))
+    (fun err => pure (.error err))
+  let noClaimText := match noClaim with
+    | .ok () => ".ok ()"
+    | .error _ => ".error"
+  cfOwnerIO pc do
+    let d ← b.deliveries.get
+    IO.println (cmRecord "CM4" cmNa 1 "no-claim-return"
+      [("noCancelAwaitCleanup", noClaimText), ("waiterDeliveries", toString d)])
+  cfOwnerIO pc do
+    Std.BaseMutex.lock b.gateM
+    let hook? ← b.noClaimResume.get
+    b.noClaimResume.set none
+    Std.BaseMutex.unlock b.gateM
+    match hook? with
+    | some resume => resume (.value ())
+    | none => pure ()
+  let _ ← Runtime.Pinned.await control
+
+  -- 2. Capture the caller's own `Pinned.finally` cleanup context.
+  let grabCtx : Task.EAsync IO.Error Task.Ctx := ⟨fun k ctx => k (.ok ctx) ctx⟩
+  let captureTarget : Runtime.Pinned Unit := do
+    let ctx ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync grabCtx)
+    cfOwnerIO pc (b.targetCtx.set (some ctx))
+  let _ ← Runtime.Pinned.finally (Runtime.Pinned.ret ()) captureTarget
+
+  -- 3. The owner-route control: the same captured real `resume` resumes a parked finalizer-body
+  --    continuation in this run, so the target waiter's zero owner-resume count is not a dead counter.
+  let ctlAwait : Task.EAsync IO.Error Unit :=
+    ⟨fun k ctx =>
+      (Task.Async.await (show Task.Task Unit from ⟨b.ctlCell, b.ctlTok⟩)).step
+        (fun v ctx' => k (.ok v) ctx') ctx⟩
+  let ctlFin : Runtime.Pinned Unit := do
+    let ctx ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync grabCtx)
+    cfOwnerIO pc (b.ctlCtx.set (some ctx))
+    cfSignalStart pc b.ctlStarted b.ctlStartResume
+    let _ ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync ctlAwait)
+    pure ()
+  let ctl ← Runtime.Pinned.spawn (Runtime.Pinned.finally (Runtime.Pinned.ret ()) ctlFin)
+  cfAwaitStart pc b.ctlStarted b.ctlStartResume
+  let ctlCtx? ← cfOwnerIO pc (b.ctlCtx.get)
+  match ctlCtx? with
+  | none => throw (.userError "cm: CM4 the control finalizer body did not publish its context")
+  | some ctlCtx =>
+    let resumeThroughOwner : Task.Item → BaseIO Unit := fun it => do
+      b.ownerBodyResumeCalls.modify (· + 1)
+      ctlCtx.resume it
+    let resolveAsync : Task.Async Unit :=
+      ⟨fun k ctx => do
+        Task.Join.resolveFirst b.ctlCell ctx.resume ()
+        k () ctx⟩
+    let _ ← cfOwnerIO pc (resolveAsync.step (fun _ _ => pure ())
+      { ctlCtx with resume := resumeThroughOwner })
+    let _ ← Runtime.Pinned.await ctl
+
+  -- 4. The ordinary-step control: one uncancelled same-kind item runs, then the cancelled child's item
+  --    is skipped. Both use the same detector and counter.
+  let beforeStep ← cfOwnerIO pc (b.stepRuns.get)
+  let stepControl ← cfOwnerIO pc (Runtime.spawnShared e (cm4StepDetector b))
+  let stepAwait : Task.EAsync IO.Error Unit :=
+    ⟨fun k ctx => (Task.Async.await stepControl).step (fun v ctx' => k (.ok v) ctx') ctx⟩
+  let _ ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync stepAwait)
+  let afterStep ← cfOwnerIO pc (b.stepRuns.get)
+  cfOwnerIO pc (b.ordinaryStep.set (if afterStep == beforeStep + 1 then "ran" else "notRun"))
+  let cancelledControl ← cfOwnerIO pc (Runtime.spawnShared e (cm4StepDetector b))
+  let stepBeforeCancel ← cfOwnerIO pc (b.stepRuns.get)
+  cfOwnerIO pc (Task.Task.cancel cancelledControl (Runtime.sharedPush e) ())
+
+  -- 5. The claimed child: it publishes its own token, then parks on a clock that never fires.
+  let claimedBody : Runtime.Pinned Unit := do
+    let tok ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync
+      (show Task.EAsync IO.Error Task.Cancel from ⟨fun k ctx => k (.ok ctx.cancel) ctx⟩))
+    cfOwnerIO pc (b.tokenRef.set (some tok))
+    cfSignalStart pc b.started b.startResume
+    Runtime.Pinned.sleep cfFakeClock 1000
+  let cleanupFin : Runtime.Pinned Unit := do
+    cfOwnerIO pc (b.fired.modify (· + 1))
+    let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume =>
+      cfGateEnter b.gateM b.gateCv b.cleanupEntered b.cleanupResume resume)
+    pure ()
+  let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally claimedBody cleanupFin)
+  cfAwaitStart pc b.started b.startResume
+  let tok? ← cfOwnerIO pc (b.tokenRef.get)
+  match tok? with
+  | none => throw (.userError "cm: CM4 the child did not publish its cancellation token")
+  | some tok =>
+    let tokenText := toString (Task.Cancel.id tok)
+    let targetCtx? ← cfOwnerIO pc (b.targetCtx.get)
+    match targetCtx? with
+    | none => throw (.userError "cm: CM4 the pinned cleanup context was not captured")
+    | some captured =>
+      let targetCtx : Task.Ctx :=
+        { captured with
+          cancel := tok
+          resume := fun it => do
+            b.ownerResumeCalls.modify (· + 1)
+            captured.resume it
+          resumeShared := fun it => do
+            b.sharedResumeCalls.modify (· + 1)
+            captured.resumeShared it }
+      let observer : IO Unit := do
+        IO.println (cmRecord "CM4" tokenText 2 "claim"
+          [("waiterDeliveries", toString (← b.deliveries.get))])
+        (Runtime.PinnedTask.awaitCleanup child).step (fun r ctx' => do
+            b.deliveries.modify (· + 1)
+            b.cleanupResult.set (some (match r with
+              | .ok () => "ok"
+              | .error (.userError _) => "userError"
+              | .error _ => "otherError"))
+            b.waiterToken.set (some (toString (Task.Cancel.id ctx'.cancel)))
+            b.waiterRoute.set (some (cm4CtxLabel ctx')))
+          targetCtx
+        IO.println (cmRecord "CM4" cmNa 3 "waiter-park"
+          [("routeTableContext", cm4CtxLabel targetCtx),
+           ("waiterDeliveries", toString (← b.deliveries.get))])
+      let gateWaiter ← cfOwnerIO pc (IO.asTask
+        (cfGateRelease b.gateM b.gateCv b.cleanupEntered b.cleanupSettled b.cleanupResume)
+        _root_.Task.Priority.dedicated)
+      let _ ← cfOwnerIO pc (Runtime.watchCancel tok observer)
+      Runtime.Pinned.cancel child (IO.userError "cm: CM4 child cancelled")
+      let _ ← Runtime.Pinned.handle (show Runtime.Pinned Unit from Runtime.Pinned.await child)
+        (fun _ => pure ())
+      cfOwnerIO pc (cfGateSettle b.gateM b.gateCv b.cleanupSettled)
+      let _ ← cfOwnerIO pc (IO.wait gateWaiter)
+
+      -- 6. The sentinel: queued from the child-cell continuation behind the target waiter. The
+      --    one-worker FIFO fires or skips the target before the sentinel resumes, so this row's
+      --    readings are the post-drain observations.
+      let sentinel : Task.Async Unit :=
+        ⟨fun k ctx => do
+          let d ← b.deliveries.get
+          let cleanupText ← match ← b.cleanupResult.get with
+            | some s => pure s
+            | none => pure cmNa
+          let waiterTokenText ← match ← b.waiterToken.get with
+            | some s => pure s
+            | none => pure cmNa
+          let routeText ← match ← b.waiterRoute.get with
+            | some s => pure s
+            | none => pure cmNa
+          IO.println (cmRecord "CM4" cmNa 4 "take/publish"
+            [("waiterDeliveries", toString d), ("waiterToken", waiterTokenText),
+             ("routeTableContext", routeText), ("cleanup", cleanupText)])
+          k () ctx⟩
+      let sentinelTask ← cfOwnerIO pc (Runtime.spawnShared e sentinel)
+      let sentinelAwait : Task.EAsync IO.Error Unit :=
+        ⟨fun k ctx => (Task.Async.await sentinelTask).step (fun v ctx' => k (.ok v) ctx') ctx⟩
+      let _ ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync sentinelAwait)
+      -- The cancelled ordinary-step item was enqueued ahead of the sentinel on the same FIFO, so a
+      -- resumed sentinel means the one-worker executor already reached its skip.
+      let stepNow ← cfOwnerIO pc (b.stepRuns.get)
+      cfOwnerIO pc (b.cancelledStep.set (if stepNow == stepBeforeCancel then "skipped" else "ran"))
+      let shared ← cfOwnerIO pc (b.sharedResumeCalls.get)
+      let owner ← cfOwnerIO pc (b.ownerResumeCalls.get)
+      let body ← cfOwnerIO pc (b.ownerBodyResumeCalls.get)
+      let ordinary ← cfOwnerIO pc (b.ordinaryStep.get)
+      let skipped ← cfOwnerIO pc (b.cancelledStep.get)
+      cfOwnerIO pc (IO.println
+        (s!"cm-control|case=CM4|sharedResumeCalls={shared}|ownerResumeCalls={owner}" ++
+         s!"|ownerBodyResumeCalls={body}|ordinaryStepControl={ordinary}|cancelledStep={skipped}"))
+
+/-- Run one cancellation-model record on one pinned connection. -/
+private def cancelModel (args : List String) : IO UInt32 := do
+  let scenario := args.head?.getD "CM1"
+  if scenario != "CM1" && scenario != "CM2" && scenario != "CM3" && scenario != "CM4" then
+    IO.eprintln "controls --cancel-model takes CM1, CM2, CM3 or CM4"
+    return 2
+  let addrCell ← IO.mkRef (none : Option Std.Net.SocketAddress)
+  let announced ← IO.mkRef false
+  let announceM ← Std.BaseMutex.new
+  let announceCv ← Std.Condvar.new
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+    Std.BaseMutex.lock announceM
+    addrCell.set (some addr)
+    announced.set true
+    Std.Condvar.notifyAll announceCv
+    Std.BaseMutex.unlock announceM
+  let normal ← IO.mkRef (0 : Nat)
+  let cancelled ← IO.mkRef (0 : Nat)
+  let fails ← IO.mkRef (0 : Nat)
+  let cleanup ← IO.mkRef (0 : Nat)
+  let started ← IO.mkRef false
+  let startResume ← IO.mkRef (none : Option CMResume)
+  let c4gateM ← Std.BaseMutex.new
+  let c4gateCv ← Std.Condvar.new
+  let c4noClaimResume ← IO.mkRef (none : Option CMResume)
+  let c4waitResume ← IO.mkRef (none : Option CMResume)
+  let c4noClaimEntered ← IO.mkRef false
+  let c4cleanupEntered ← IO.mkRef false
+  let c4cleanupSettled ← IO.mkRef false
+  let c4cleanupResume ← IO.mkRef (none : Option CMResume)
+  let c4token ← IO.mkRef (none : Option Task.Cancel)
+  let c4started ← IO.mkRef false
+  let c4startResume ← IO.mkRef (none : Option CMResume)
+  let c4fired ← IO.mkRef (0 : Nat)
+  let c4targetCtx ← IO.mkRef (none : Option Task.Ctx)
+  let c4ctlCtx ← IO.mkRef (none : Option Task.Ctx)
+  let c4ctlStarted ← IO.mkRef false
+  let c4ctlStartResume ← IO.mkRef (none : Option CMResume)
+  let c4ctlCell ← (Task.Join.new : IO (Task.Join Unit))
+  let c4ctlTok ← Task.Cancel.new
+  let c4deliveries ← IO.mkRef (0 : Nat)
+  let c4cleanupResult ← IO.mkRef (none : Option String)
+  let c4waiterToken ← IO.mkRef (none : Option String)
+  let c4waiterRoute ← IO.mkRef (none : Option String)
+  let c4shared ← IO.mkRef (0 : Nat)
+  let c4owner ← IO.mkRef (0 : Nat)
+  let c4ownerBody ← IO.mkRef (0 : Nat)
+  let c4stepRuns ← IO.mkRef (0 : Nat)
+  let c4ordinaryStep ← IO.mkRef ""
+  let c4cancelledStep ← IO.mkRef ""
+  let c4 : CM4Base :=
+    { gateM := c4gateM
+      gateCv := c4gateCv
+      noClaimResume := c4noClaimResume
+      waitResume := c4waitResume
+      noClaimEntered := c4noClaimEntered
+      cleanupEntered := c4cleanupEntered
+      cleanupSettled := c4cleanupSettled
+      cleanupResume := c4cleanupResume
+      tokenRef := c4token
+      started := c4started
+      startResume := c4startResume
+      fired := c4fired
+      targetCtx := c4targetCtx
+      ctlCtx := c4ctlCtx
+      ctlStarted := c4ctlStarted
+      ctlStartResume := c4ctlStartResume
+      ctlCell := c4ctlCell
+      ctlTok := c4ctlTok
+      deliveries := c4deliveries
+      cleanupResult := c4cleanupResult
+      waiterToken := c4waiterToken
+      waiterRoute := c4waiterRoute
+      sharedResumeCalls := c4shared
+      ownerResumeCalls := c4owner
+      ownerBodyResumeCalls := c4ownerBody
+      stepRuns := c4stepRuns
+      ordinaryStep := c4ordinaryStep
+      cancelledStep := c4cancelledStep }
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc =>
+    if scenario == "CM1" then cm1Body pc normal cancelled started startResume
+    else if scenario == "CM2" then cm2Body pc fails
+    else if scenario == "CM3" then cm3Body pc cleanup started startResume
+    else cm4Body pc e c4
+  let hooks ← Runtime.Hooks.new
+  let server ← IO.asTask (do
+    let (_, outcome) ← Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0) (some 1) true
+      announce body
+    match outcome with
+    | .ok () => pure ()
+    | .error err => IO.println s!"cm|case={scenario}|server=failed|message={toString err}")
+    _root_.Task.Priority.dedicated
+  Std.BaseMutex.lock announceM
+  Std.Condvar.waitUntil announceCv announceM (do return (← announced.get))
+  Std.BaseMutex.unlock announceM
+  match ← addrCell.get with
+  | none =>
+    IO.println s!"cm|case={scenario}|setup=no-address"
+    return 2
+  | some addr =>
+    let client ← IO.asTask (do
+      Std.Async.Async.block do
+        let c ← Std.Async.TCP.Socket.Client.mk
+        c.connect addr
+        c.shutdown) _root_.Task.Priority.dedicated
+    let _ ← IO.wait server
+    let _ ← IO.wait client
+    return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -6827,7 +7677,6 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-read-deadline" :: rest => return ← runtimeReadDeadline rest
   | "--transport-slot-contract" :: _ => return ← transportSlotContract
   | "--transport-read-size" :: _ => return ← transportReadSizeContract
-  | "--websocket-pong-stop" :: _ => return ← websocketPongContract
   | "--service-runtime-contract" :: rest =>
     match rest with
     | "R1" :: _ => return ← serviceChannelContract
@@ -6836,10 +7685,18 @@ def runMode (args : List String) : IO UInt32 := do
     | _ =>
       IO.eprintln "controls --service-runtime-contract takes R1, R2 or R3"
       return 2
+  | "--service-affinity-contract" :: rest =>
+    match rest with
+    | [] | "SA1" :: _ => return ← ServiceAffinity.serviceAffinityContract
+    | _ =>
+      IO.eprintln "controls --service-affinity-contract takes SA1"
+      return 2
   | "--runtime-connect" :: _ => return ← runtimeConnect
   | "--per-loop-context" :: _ => return ← perLoopContext
   | "--runtime-drain" :: _ => return ← runtimeDrain
   | "--runtime-cancel" :: _ => return ← runtimeCancel
+  | "--cancel-finalizer" :: rest => return ← cancelFinalizer rest
+  | "--cancel-model" :: rest => return ← cancelModel rest
   | "--runtime-resolve-cancel" :: _ => return ← runtimeResolveCancel
   | "--runtime-blocking" :: _ => return ← runtimeBlocking
   | "--runtime-sync" :: _ => return ← runtimeSync

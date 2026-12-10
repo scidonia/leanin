@@ -1,0 +1,160 @@
+# The accepted connection: `PinnedConn`
+
+A downstream Lean server engine hands `Runtime.serveGroupCarriers` a handler of type `PinnedConn → Pinned Unit`,
+and the route runs that handler once for each connection its accepting loop admits. This page states
+what such a handler may rely on at the accepted side: that the connection stays on the carrier that accepted it,
+that the peer's bytes and the handler's bytes cross unchanged, that a clean peer half-close reads as end of
+stream rather than as an error, that a connection the handler has explicitly closed refuses a send with a typed
+error, that a finalizer registered with `Pinned.finally` runs exactly once, and that a shared crossing awaited
+with `Pinned.awaitShared` resumes the pinned continuation on the connection's recorded owner.
+
+The claims are each observed by one scenario in [`tests/pinned-conn-contract.md`](../tests/pinned-conn-contract.md),
+driven by [`tests/pinned-conn-contract.sh`](../tests/pinned-conn-contract.sh) against the public route. That page
+also records the scenario records and the fixture shape; this page states the contract a consumer reads, with the
+scenario that supports each claim. The `PinnedConn` and `Pinned` declarations discussed here are in
+[`LeanIn/Runtime/Net.lean`](../LeanIn/Runtime/Net.lean).
+
+## The handler and its token
+
+`PinnedConn` is an opaque token: it has no public constructor or eliminator, so a handler holds one and reaches
+the socket only through the pinned operations this file defines. A handler is a `Pinned` computation, not a raw
+`IO` one; the failure channel it carries is `IO.Error`, and `Pinned.handle` is the pinned computation's
+`tryCatch`, which lets a handler catch an operation's failure inside the body (SC4, SC5).
+
+The body's operations that this contract covers are `recv`, `send`, `close`, `peerAddr`, `acceptedLoopId?` and
+the callback registration `awaitLeaf`. Their public docstrings in `Net.lean` state the declaration shapes and
+what each operation does; the sections below state only what the accepted-connection scenarios observe with
+them.
+
+## The handler runs on the accepting loop
+
+The connection belongs to the loop that accepted it. `Runtime.PinnedConn.acceptedLoopId?` reports the accepting
+loop's own identity — a thread identity, not a worker index — and it is read-only and pinned. In the
+single-carrier route that SC1 drives, the route accepts the connection on worker 0's loop, the handler reads
+`acceptedLoopId?`, and then separately records `IO.getTID` inside a public `PinnedConn.awaitLeaf` registration.
+The two thread identities are therefore distinct observations rather than one reading compared with itself.
+
+SC1 asserts that both identities are present, that the registration completes with a value, and that
+
+- `acceptedLoopId?` is the thread that runs the handler, and
+- that thread is the first carrier's recorded thread.
+
+So in the tested route the accepting loop is the handler's owner. A handler's socket, child and cancellation
+work is owner-bound; the accepted connection's owner must be the loop that admitted it or that work would start
+on the wrong carrier.
+
+SC1 measures the one-carrier route: it establishes the identity for the connection worker 0 accepted there, not
+an identity rule for every connection a multi-carrier fan-out can produce.
+
+## Owner-only operations
+
+Connection-bound operations are owner-only. On the owner, `peerAddr` returns the peer's address when the shim
+can report it. SC6 makes that call on the owner as its affirmative control: it returns `some` address, and the
+recorded address is the loopback peer's `127.0.0.1:<port>`.
+
+SC6 then crosses the pinned step to worker 1 by constructing it as a public `Runtime.Shared.ofEAsync` over a
+`LeanIn.Task.EAsync.ofAsync`, placing it on worker 1's pinned lane with the public `Sched.Executor.pushPinnedRaw`,
+and marking its resumption with a gate; the handler joins it with the public `Runtime.Pinned.awaitShared`. The
+shared value resolves on worker 1, and `Pinned.awaitShared` hands the pinned continuation to the connection
+owner's pinned lane — the connection's foreign-safe enqueue, carrying the waiting step's token and ambient
+context, so a cancelled waiter's continuation is skipped before it runs. The staged identities are owner worker 0,
+crossing worker 1 and continuation worker 0, so the continuation's resumption on the owner is observed on a
+genuinely different carrier rather than inferred from a routing label. That continuation then calls
+`PinnedConn.peerAddr` and receives the loopback peer's address, the same address the owner-side control returned.
+
+The source still gives every connection-bound operation the same owner check before it touches the socket. That
+guard stays private to the pinned route: it is an invariant the route maintains, not a public refusal operation,
+and SC6 makes no such claim. The scenario's record carries no separate refusal field; what the contract
+establishes at the public boundary is the owner-route lift above.
+
+## Bytes cross unchanged, and the peer's read ends with EOF in the completed run
+
+SC2 drives one accepted connection with a same-host loopback client as the peer. The peer sends a fixed byte
+sequence; the handler's `recv` returns exactly those bytes. The handler sends a fixed reply; the peer receives
+exactly those bytes. Each relation binds the handler's record to the peer's own record — the hex byte field and
+its decimal length on both sides — rather than comparing a value either side chose.
+
+After the reply, the handler calls the public `PinnedConn.close`, records that the close step ran, and returns;
+the route completes. In that run the peer's read ends with `eof=1`; SC2 asserts the two byte relations
+and `eof=1`, and treats `closed=1` as the staging condition that the handler ran the explicit close. This
+contract attributes the peer's EOF to neither the handler's explicit `PinnedConn.close` nor the route's
+close, and claims no ordering between the peer's EOF and the earlier close. The explicit close's observable
+evidence in this contract is SC4's typed `send` refusal.
+
+The byte claims are about the fixed payloads SC2 sends and receives. They do not assert a framing rule, a
+message boundary, or that one `recv` returns a whole stream.
+
+## A clean peer half-close is `none`, not an error
+
+SC3 has the peer send a fixed payload and half-close its write side. The handler records its first `recv`, then
+calls `recv` again. The first read carries exactly the peer's payload and length — the affirmative control that
+the channel delivered data before the end of stream was observed — and the second result is `none`.
+
+SC3 distinguishes `none` from a typed failure and from a buffer outcome: a second read (even a zero-length one)
+or an error fails the scenario. The public `recv` docstring states the same reading: `none` is end of stream,
+which is not a failure.
+
+## A send after an explicit close is a typed error
+
+SC4's handler runs on the connection's owner, calls the public `PinnedConn.close`, records that the close step
+ran, and then calls the public `PinnedConn.send`. It catches the send's `IO.Error` locally with
+`Pinned.handle` rather than letting it escape the handler.
+
+The record shows that the handler's own step ran and that the close ran, and the caught result is
+`IO.Error.userError` — not a value. The error message is a diagnostic only and is not asserted; a consumer
+should not match on its text. The route's outer group result is recorded as observed and is not part of SC4's
+assertion, so this contract makes no claim that a handler's caught error reaches the route's result.
+
+## A successful body's finalizer runs exactly once, and its failure is the handler's typed error
+
+SC5 wraps a successful handler body in the public `Pinned.finally`. The finalizer increments a test-owned
+counter and then raises a fixed `IO.Error.userError`; the handler catches the composed computation's result
+locally with `Pinned.handle`.
+
+The record shows that the handler's own step ran, that the finalizer's counter is exactly one, and that the
+caught result is `IO.Error.userError` — not a value. The finalizer ran once for the body that succeeded, and its
+failure reached the handler as the typed error it raised. The message is a diagnostic only and is not asserted.
+As in SC4, the route's outer group result is recorded as observed only; this page makes no claim that the
+finalizer's error propagates to the route.
+
+## Limits
+
+- The evidence is public-boundary and same-host: one accepted connection at a time, a real loopback TCP peer,
+  and no remote peer, live clock, timing assertion, or ordering between threads. A scenario waits for the record
+  it parses.
+- A handler failure travels as the pinned computation's `Except IO.Error` outcome. A raw `IO` exception escaping
+  a handler, and calling `Runtime.serveGroupCarriers` on an executor that already has carriers, are unsupported
+  until `scidonia/leanin#65`; this contract establishes neither case.
+- SC2 observes the peer's read ending with `eof=1` in the run where the handler returned and the route
+  completed. This page attributes that EOF to neither the handler's explicit `PinnedConn.close` nor the route's
+  close and claims no ordering between that close and the peer's EOF; the explicit close's observable evidence
+  is SC4's typed `send` refusal.
+- The route's outer group result is reported only as observed in SC4 and SC5. This page does not state that a
+  handler error, a finalizer error, or a caught operation failure propagates to it.
+- Finalizer behavior for a cancelled child is not part of this page; it is pinned by
+  [`tests/cancel-finalizer-contract.md`](../tests/cancel-finalizer-contract.md) CF1/CF2 — the finalizer runs
+  exactly once on the connection's owner, and the handle settles only after that counted cleanup.
+- `acceptedLoopId?` is a thread identity, not a worker index. The worker identity SC6 records is computed by
+  equality against the executor's worker-ordered recorded thread ids; it is not the thread id used as an index.
+- This page says nothing about HTTP, TLS, or any other protocol layer.
+
+## Running the evidence
+
+In a clean checkout, resolve the local packages and build the executable the fixture links against once:
+
+```bash
+nix develop -c lake build controls
+```
+
+Then run one scenario:
+
+```bash
+nix develop -c bash tests/pinned-conn-contract.sh SC1
+```
+
+Substitute `SC2`, `SC3`, `SC4`, `SC5` or `SC6` for `SC1`. The fixture builds `controls`, compiles a temporary
+caller against the tree, and links it with the socket shim; a missing `.lake/packages`, an absent manifest, a
+failed build, compile or link, a caller or client that does not run, a watchdog expiry, or an absent, repeated
+or malformed record is a setup error and exits 2. A record whose asserted relation does not hold is the scenario's
+own assertion and exits 1. Exit 0 means the selected scenario's record holds, against the tree the scenario sits
+in.

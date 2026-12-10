@@ -64,8 +64,10 @@ structure Completion (α : Type) where
   fail : IO.Error → IO Unit
 
 /-- **Suspend a compiled machine on a pending computation.** `push` is the executor's inject (the shared
-route): the computation starts under a fresh token and every continuation it leaves is delivered through that
-inject. `op` is any `Task.Async α`, including a `Task.EAsync ε α` (which is `Task.Async (Except ε α)`), and
+route): the computation starts under a fresh token and the continuation it leaves is delivered through that
+inject — unless `op` is wrapped by `LeanIn.Async.Service.Local.onOwner`, which leaves the wrapped computation's
+registration and wake path unchanged but delivers its continuation to the service entry's carrier instead.
+`op` is any `Task.Async α`, including a `Task.EAsync ε α` (which is `Task.Async (Except ε α)`), and
 `resume` receives its result unchanged.
 
 The generated machine lowers `await (LeanIn.Async.awaitOp push op)` to
@@ -94,12 +96,16 @@ def awaitOp {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
   let cancel ← LeanIn.Task.Cancel.new
   -- The machine body has no firing worker, so no route can be local: the inject is the one queue that accepts
   -- a push from whatever thread delivers a continuation. `routeAt` answers the same function for the same
-  -- reason — nothing here reads a worker index.
+  -- reason — nothing here reads a worker index — and there is no owner to wake: `ownerWake` is `none`, so a
+  -- waiter registered here keeps the caller/shared fallback. It belongs to no executor, so `executorToken` is
+  -- `none` and an owner-only operation refuses rather than trusting the default index.
   let ctx : LeanIn.Task.Ctx :=
     { cancel := cancel
       resume := push
       routeAt := fun _ => push
       resumeShared := push
+      ownerWake := none
+      executorToken := none
       «local» := {} }
   op.step (fun v _ => resume v) ctx
 

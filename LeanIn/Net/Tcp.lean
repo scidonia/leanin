@@ -46,6 +46,13 @@ blocks. That lookup follows the platform's `/etc/hosts` and search domains; thos
 semantics, and a custom resolver promises only its own implementation's behaviour. The default keeps the
 resolver's A/AAAA order, and the total-deadline race cancels it with the resolution task when the deadline wins.
 
+**The runtime-managed deadlines come from one clock.** A host connect's total budget, its stagger timers and the
+returned client's stored clock — the clock `recv`'s idle deadline is measured on — are one `Runtime.Clock`. The
+production entries `connect`, `connectAddr`, `connectHost` and `connectHostRoot` build `Clock.live`, and their
+`WithClock` variants take the caller's clock instead; a `WithClock` path never selects a live one. The
+per-attempt connect timer is outside that seam: it belongs to the native libuv connect behind
+`Runtime.Io.connect`/`connectChecked` and keeps its own timer on every route.
+
 **Staggered attempts are not cancelled.** A native connect attempt has no cancellation in the runtime, so
 `connectHost` never cancels an attempt it has started. If the caller's own computation is cancelled while a
 staggered connect is in flight, the attempt tasks continue. A connect entered through `connectHostRoot` publishes
@@ -195,7 +202,8 @@ structure Client where
   private slot : ReadSlot
   /-- The hooks used by this client's own non-cancelable `recv` (`recv?` takes the caller's). -/
   private hooks : Runtime.Hooks
-  /-- The live clock used by `recv`'s idle deadline. -/
+  /-- The clock `recv`'s idle deadline is measured on: the production live clock on `connect`/`connectAddr`, the
+  caller's clock on `connectWithClock`/`connectAddrWithClock`. -/
   private clock : Runtime.Clock
   /-- The reader task, published once it starts. -/
   private reader : IO.Ref (Option (Task.Task Unit))
@@ -635,18 +643,19 @@ private def timeoutMs (timeout : Std.Time.Millisecond.Offset) : UInt32 :=
   let ms := timeout.toInt
   if ms <= 0 then 0 else ms.toNat.min 0xFFFFFFFF |>.toUInt32
 
-/-- Build a client around an already connected socket and start its reader. -/
-private def makeClient (conn : Runtime.Conn) : Task.EAsync IO.Error Client := do
+/-- Build a client around an already connected socket and start its reader. `hooks` are the client's own
+registrations for `recv`, and `clock` is what that receive's idle deadline is measured on. -/
+private def makeClient (hooks : Runtime.Hooks) (clock : Runtime.Clock) (conn : Runtime.Conn) :
+    Task.EAsync IO.Error Client := do
   let state ← (monadLift (Std.Mutex.new ({} : State) : IO (Std.Mutex State)))
   let closeGate ← (monadLift (Std.BaseMutex.new : IO Std.BaseMutex))
   let slot ← (monadLift (ReadSlot.new : IO ReadSlot))
-  let hooks ← (monadLift Runtime.Hooks.new)
   let reader ← (monadLift (IO.mkRef (none : Option (Task.Task Unit))))
   let retire ← (monadLift (IO.mkRef (none : Option (Task.EAsync IO.Error Unit))))
   let suffix ← (monadLift (Std.Mutex.new ByteArray.empty))
   let c : Client :=
     { conn := conn, state := state, closeGate := closeGate, slot := slot, hooks := hooks,
-      clock := Runtime.Clock.live hooks, reader := reader, retire := retire, suffix := suffix }
+      clock := clock, reader := reader, retire := retire, suffix := suffix }
   let h ← Task.EAsync.ofAsync (Task.Async.spawn (discardNet (readerLoop c)))
   Task.EAsync.ofAsync (Task.Async.ofIO (reader.set (some h)))
   return c
@@ -656,7 +665,17 @@ socket that never connected. The reader is started before the client is returned
 def connect (addr : Std.Net.SocketAddress)
     (timeout : Std.Time.Millisecond.Offset := 10000) : Task.EAsync IO.Error Client := do
   let conn ← Runtime.Io.connect addr (timeoutMs timeout)
-  makeClient conn
+  let hooks ← monadLift Runtime.Hooks.new
+  makeClient hooks (Runtime.Clock.live hooks) conn
+
+/-- **Connect** to a caller-resolved address on the caller's clock. The native attempt and the reader are
+`connect`'s; the supplied clock is what the returned client's `recv` measures its idle deadline on, and nothing
+here selects a live clock. The per-attempt connect timer is still the native one behind `Runtime.Io.connect`. -/
+def connectWithClock (addr : Std.Net.SocketAddress) (clock : Runtime.Clock)
+    (timeout : Std.Time.Millisecond.Offset := 10000) : Task.EAsync IO.Error Client := do
+  let conn ← Runtime.Io.connect addr (timeoutMs timeout)
+  let hooks ← monadLift Runtime.Hooks.new
+  makeClient hooks clock conn
 
 /-- Map the runtime's typed connect failure onto the transport channel: an expired connect deadline is
 `.deadline`, and every other cause is `.connect` with libuv's description. -/
@@ -674,18 +693,30 @@ private def mapDNS {α : Type} (a : Task.EAsync IO.Error α) : Task.EAsync LeanI
     | .ok v    => .ok v
     | .error e => .error (.dns (toString e))) ctx') ctx⟩
 
-/-- Connect to one resolved address on the transport channel, with a typed connect deadline. -/
-private def connectOne (addr : Std.Net.SocketAddress) (ms : UInt32) :
+/-- Connect to one resolved address on the transport channel, with a typed connect deadline. The client is built
+with `hooks` as its own registrations and `clock` as its stored clock. -/
+private def connectOne (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (addr : Std.Net.SocketAddress) (ms : UInt32) :
     Task.EAsync LeanIn.Net.Error Client := do
   let conn ← mapConnect (Runtime.Io.connectChecked addr ms)
-  mapIO (makeClient conn)
+  mapIO (makeClient hooks clock conn)
 
 /-- **Connect to a caller-resolved address** on the transport channel: a refused connect is `.connect`, an
 expired connect deadline `.deadline`, and a local loop/socket failure `.io`. -/
 def connectAddr (addr : Std.Net.SocketAddress)
     (timeout : Std.Time.Millisecond.Offset := 10000) :
-    Task.EAsync LeanIn.Net.Error Client :=
-  connectOne addr (timeoutMs timeout)
+    Task.EAsync LeanIn.Net.Error Client := do
+  let hooks ← liftIO Runtime.Hooks.new
+  connectOne hooks (Runtime.Clock.live hooks) addr (timeoutMs timeout)
+
+/-- **Connect to a caller-resolved address on the caller's clock.** The result channels and the native attempt
+timer are `connectAddr`'s; the supplied clock is the returned client's stored clock, and nothing here selects a
+live clock. -/
+def connectAddrWithClock (addr : Std.Net.SocketAddress) (clock : Runtime.Clock)
+    (timeout : Std.Time.Millisecond.Offset := 10000) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let hooks ← liftIO Runtime.Hooks.new
+  connectOne hooks clock addr (timeoutMs timeout)
 
 /-- The read on the transport channel: admission failures are `.busy`/`.closed`, the slot's outcome is data, an
 end of stream is `none`, and a deadline or read failure keeps its typed cause. -/
@@ -1233,13 +1264,14 @@ read. A first success on the ordinary route moves its client to the winner. Any 
 client and retains it there when that close fails. -/
 private def staggeredAttempt (group : RetireGroup)
     (winnerCell : Task.Join (Client × Std.Net.SocketAddress))
-    (root? : Option RootStage)
+    (root? : Option RootStage) (clock : Runtime.Clock)
     (gate : Task.Task StartGate) (addr : Std.Net.SocketAddress) (ms : UInt32) :
     Task.EAsync LeanIn.Net.Error Unit := do
   match ← Task.EAsync.ofAsync (Task.Async.await gate) with
   | .abort => pure ()
   | .go =>
-      match ← captureError (connectOne addr ms) with
+      let clientHooks ← liftIO Runtime.Hooks.new
+      match ← captureError (connectOne clientHooks clock addr ms) with
       | .error e => throw e
       | .ok c =>
           if ← liftIO (retireClaimWinner group) then
@@ -1270,14 +1302,14 @@ private def staggeredAttempt (group : RetireGroup)
 The gate is resolved only after admission, so a refused start never submits a native connect. -/
 private def startStaggeredAttempt (group : RetireGroup)
     (winnerCell : Task.Join (Client × Std.Net.SocketAddress))
-    (root? : Option RootStage)
+    (root? : Option RootStage) (clock : Runtime.Clock)
     (index : Nat) (addr : Std.Net.SocketAddress) (ms : UInt32) :
     Task.EAsync LeanIn.Net.Error (Option (Task.Task StaggerEvent)) := do
   let gateCell ← liftIO (Task.Join.new : IO (Task.Join StartGate))
   let gateToken ← liftIO Task.Cancel.new
   let gate : Task.Task StartGate := ⟨gateCell, gateToken⟩
   let handle ← Task.EAsync.ofAsync
-    (Task.Async.spawn (attemptEvent index (staggeredAttempt group winnerCell root? gate addr ms)))
+    (Task.Async.spawn (attemptEvent index (staggeredAttempt group winnerCell root? clock gate addr ms)))
   let admitted ← liftIO (retireAdmit group handle)
   let push ← Task.EAsync.ofAsync Task.Async.push
   liftIO (Task.Join.resolveFirst gateCell push
@@ -1317,7 +1349,7 @@ private def startAttemptNow (group : RetireGroup)
       match addrs[index]? with
       | none => return none
       | some addr =>
-        match ← startStaggeredAttempt group winnerCell root? index addr ms with
+        match ← startStaggeredAttempt group winnerCell root? clock index addr ms with
         | none => return none
         | some handle =>
           let next := index + 1
@@ -1875,9 +1907,11 @@ private def rootCompleted (resolver : Resolver) (run? : Option (Std.Mutex TraceR
 /-- The connect body shared by both paths. `start` is the connect's monotonic start, `gauge?` this resolver's
 traced in-flight gauge (absent without a sink), `run?` the per-call trace state (absent without a sink),
 `timeoutValue` the budget's own value, and `hooks` the runtime hooks every child registration is attributed to.
-`root?` is present only when the caller entered through `connectHostRoot`: a winning client is staged there
-instead of being handed over, so the root token's settlement decides whether it is delivered or disposed. Whether
-the resolver has a trace sink changes only the events, not the staging. -/
+`clock` is the clock the budget's own sleep and every attempt's client are measured on: the production live clock
+for `connectHost`/`connectHostRoot`, the caller's for their `WithClock` variants. `root?` is present only when the
+caller entered through `connectHostRoot`: a winning client is staged there instead of being handed over, so the
+root token's settlement decides whether it is delivered or disposed. Whether the resolver has a trace sink changes
+only the events, not the staging. -/
 private def connectHostBody (host : String) (port : UInt16)
     (timeout : Std.Time.Millisecond.Offset) (resolver : Resolver)
     (happyEyeballsDelay : Option Std.Time.Millisecond.Offset)
@@ -1965,7 +1999,8 @@ private def connectHostBody (host : String) (port : UInt16)
                   abandonConnect
               let remaining := total - spent
               let ms : UInt32 := ((remaining / 1000000).max 1).min 0xFFFFFFFF |>.toUInt32
-              match ← captureError (connectOne addr ms) with
+              let attemptHooks ← liftIO Runtime.Hooks.new
+              match ← captureError (connectOne attemptHooks clock addr ms) with
               | .ok c =>
                   match root? with
                   | some stage =>
@@ -2043,15 +2078,19 @@ root only) before handing the client over; a winning cancellation cuts the stage
 its native close, reporting `.connectCancelled` when the root is traced. This applies with or without a sink.
 Plain `connectHost` never enables it — neither as an ordinary `Task.Async.spawn` nor as a nested call inside a
 composition that runs as a direct root — so its client transfers ownership at the `connectHost` handoff, and a
-later cancellation of an enclosing task is the caller's exposure. -/
+later cancellation of an enclosing task is the caller's exposure.
+
+`hooks` is the connect's own registration set, and `clock` is the one clock its runtime-managed deadlines use:
+the total budget and each stagger timer, plus the clock every attempt stores on the client it builds. The
+production entries pass `Clock.live`, and the `WithClock` entries pass the caller's clock; the native
+per-attempt timer behind `Runtime.Io.connectChecked` is the same on both. -/
 private def connectHostCore (host : String) (port : UInt16)
     (timeout : Std.Time.Millisecond.Offset) (resolver : Resolver)
-    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset) (stageRoot : Bool) :
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stageRoot : Bool) :
     Task.EAsync LeanIn.Net.Error (Client × Std.Net.SocketAddress) :=
   ⟨fun k ctx => do
     let start ← IO.monoNanosNow
-    let hooks ← Runtime.Hooks.new
-    let clock := Runtime.Clock.live hooks
     let requested := timeoutMs timeout
     let timeoutValue : TracedResult :=
       .error ((.failed "the connect deadline expired during resolution"), resolver.source)
@@ -2157,7 +2196,22 @@ def connectHost (host : String) (port : UInt16)
     (resolver : Resolver := Resolver.default)
     (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
     Task.EAsync LeanIn.Net.Error Client := do
-  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay false
+  let hooks ← liftIO Runtime.Hooks.new
+  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay hooks
+    (Runtime.Clock.live hooks) false
+  return client
+
+/-- **`connectHost` on the caller's clock.** Resolution, attempts, typed errors, trace events and the ownership
+handoff are `connectHost`'s; the supplied clock drives the total connect budget, every stagger timer and the
+returned client's stored clock, and nothing here selects a live clock. The native per-attempt connect timer is
+unchanged, so a deterministic caller decides the host budget rather than the C shim's timeout. -/
+def connectHostWithClock (host : String) (port : UInt16) (clock : Runtime.Clock)
+    (timeout : Std.Time.Millisecond.Offset := 10000)
+    (resolver : Resolver := Resolver.default)
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let hooks ← liftIO Runtime.Hooks.new
+  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay hooks clock false
   return client
 
 /-- **Connect by host and port, taking the direct root's ownership.** This is the entry for a computation run as
@@ -2171,7 +2225,22 @@ def connectHostRoot (host : String) (port : UInt16)
     (resolver : Resolver := Resolver.default)
     (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
     Task.EAsync LeanIn.Net.Error Client := do
-  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay true
+  let hooks ← liftIO Runtime.Hooks.new
+  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay hooks
+    (Runtime.Clock.live hooks) true
+  return client
+
+/-- **`connectHostRoot` on the caller's clock.** The direct root's staging, settlement callbacks, typed errors and
+trace events are `connectHostRoot`'s; the supplied clock drives the total connect budget, every stagger timer and
+the returned client's stored clock, and nothing here selects a live clock. The native per-attempt connect timer is
+unchanged. -/
+def connectHostRootWithClock (host : String) (port : UInt16) (clock : Runtime.Clock)
+    (timeout : Std.Time.Millisecond.Offset := 10000)
+    (resolver : Resolver := Resolver.default)
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
+    Task.EAsync LeanIn.Net.Error Client := do
+  let hooks ← liftIO Runtime.Hooks.new
+  let (client, _) ← connectHostCore host port timeout resolver happyEyeballsDelay hooks clock true
   return client
 
 /-- **Take exclusive read-and-write ownership of the socket.** The claim is atomic over the shared lifecycle
@@ -2230,6 +2299,351 @@ def withClient (addr : Std.Net.SocketAddress)
     match bodyResult with
     | .ok v => pure v
     | .error e => throw e
+
+/-! ## The owner-only pinned client
+
+A distinct client-side handle over the same ticketed runtime connection. It is pinned where its connect ran: the
+connect captures the registering step's owner route, native loop and executor identity, registers on that loop,
+submits there, and publishes the connection's delivery route before returning. Every operation must come from that
+owner; a foreign or unbound step — a different worker, or the same worker index of another executor — is refused
+before any socket work, on the existing `LeanIn.Net.Error.io` channel. The handle keeps a minimal locked duplex
+lifecycle: one read and one write may be active together, a second operation in an occupied direction is `.busy`,
+one close is elected and moves the handle from open through closing to terminal, a new operation while that close
+awaits native release is also `.busy`, and a released handle refuses new operations as `.closed`. A receive's
+native read is parked on the connection until it completes, and its completed outcome is stored in a one-slot
+buffer; the selectable read races only a non-consuming readiness wait against the caller's stop and deadline, so
+bytes that arrive after a lost wait stay for the next receive. TLS, a shared client and per-write cancellation are
+not part of this surface. -/
+
+namespace PinnedClient
+
+/-- The handle's lifecycle, behind one lock: the two directional admissions, the close election, the terminal
+bit, and the read-path bookkeeping that keeps one native read and one buffered outcome at a time. -/
+private structure State where
+  /-- One admitted read holds the read direction. -/
+  reading : Bool := false
+  /-- One admitted write holds the write direction. -/
+  writing : Bool := false
+  /-- A close attempt has been elected and is in flight. -/
+  closing : Bool := false
+  /-- The handle has been released; new operations refuse as `.closed`. -/
+  closed : Bool := false
+  /-- Calls waiting on the elected close, each with the route its continuation resumes through. -/
+  closeWaiters : List (Task.Join (Except IO.Error Unit) × (Task.Item → BaseIO Unit)) := []
+  /-- One native read is outstanding; no second native read starts until its outcome has been published. -/
+  inflight : Bool := false
+  /-- A completed read outcome waits in the slot and has not been taken. -/
+  buffered : Bool := false
+
+/-- The representation: the connection, the executor-and-worker owner identity its connect captured, the
+lifecycle lock, and the one-slot read path that retains a completed read across a lost caller wait. -/
+private structure Impl where
+  conn : LeanIn.Runtime.Conn
+  /-- The stable identity of the executor the connect ran on. Paired with `ownerWorker`, because another
+  executor's worker `0` is a different owner. -/
+  ownerToken : Sched.Executor.OwnerToken
+  /-- The worker index that ran the connect, read as the executor indexes carriers. -/
+  ownerWorker : Nat
+  state : Std.Mutex State
+  /-- The one-slot read path: a native read publishes its completed outcome here, and a caller takes it only
+  after the non-consuming readiness wait has won. -/
+  slot : ReadSlot
+  /-- The registrations the ordinary receive races its never-set stop against; `recv?` takes the caller's. -/
+  hooks : Runtime.Hooks
+  /-- Plaintext a sized receive took from one slot outcome but did not return, reported before any later read. -/
+  suffix : Std.Mutex ByteArray
+
+/-- The operations behind a pinned client, kept in a private spec so the public type has no public eliminator:
+no `casesOn` can reach the connection, the owner, or the lifecycle behind one. -/
+private structure Spec where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation a constructor produced. -/
+  ofImpl : Impl → ty
+  /-- Unwrap a value for an operation inside this file. -/
+  toImpl : ty → Impl
+
+private def specImpl : Spec where
+  ty := Impl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end PinnedClient
+
+/-- **A client pinned to the carrier that opened it.** A token rather than a record: its representation is the
+private spec above, so a caller can hold one and hand it back to this file's operations, but cannot construct
+one, read its connection or lifecycle, or pattern-match it. `PinnedClient.connect` is the only producer. -/
+def PinnedClient : Type := (PinnedClient.spec).ty
+
+namespace PinnedClient
+
+private def ofImpl (i : Impl) : PinnedClient := (PinnedClient.spec).ofImpl i
+private def toImpl (pc : PinnedClient) : Impl := (PinnedClient.spec).toImpl pc
+
+/-- The refusal a foreign or unbound step gets: the existing `io` channel, so no error constructor is added. -/
+private def ownerRefusal : LeanIn.Net.Error :=
+  .io "PinnedClient: operation is not on its owning carrier"
+
+/-- The owner identity of the step that is running, read at that step: the executor's opaque token and the
+worker index, taken together from one context so neither can be paired with the other's origin. -/
+private def stepOwner? : Task.Async (Option (Sched.Executor.OwnerToken × Nat)) :=
+  withCtx fun ctx =>
+    pure (match ctx.executorToken, ctx.worker? with
+      | some token, some worker => some (token, worker)
+      | _, _ => none)
+
+/-- Refuse unless this step is the handle's owner: the same executor identity and the same worker index the
+connect captured. A foreign executor's worker `0` and an unbound step both count as foreign. -/
+private def requireOwner (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit := do
+  match ← Task.EAsync.ofAsync stepOwner? with
+  | some (token, worker) =>
+      if token.same (toImpl pc).ownerToken && worker == (toImpl pc).ownerWorker then pure ()
+      else throw ownerRefusal
+  | none => throw ownerRefusal
+
+/-- What a directional admission decided. -/
+private inductive Direction where
+  | admitted
+  | busy
+  | closed
+
+/-- Admit one direction of the duplex handle, holding it until `releaseDirection`. A released handle refuses
+`.closed`; a close that has been elected but has not yet seen native release, and an occupied direction, refuse
+`.busy`: only the acknowledgement's terminal publication turns the handle into `.closed`. -/
+private def admit (pc : PinnedClient) (reading : Bool) : IO Direction :=
+  (toImpl pc).state.atomically do
+    let s ← get
+    if s.closed then return .closed
+    else if s.closing then return .busy
+    else if (if reading then s.reading else s.writing) then return .busy
+    else
+      if reading then set { s with reading := true } else set { s with writing := true }
+      return .admitted
+
+/-- Release one admitted direction. -/
+private def releaseDirection (pc : PinnedClient) (reading : Bool) : IO Unit :=
+  (toImpl pc).state.atomically do
+    let s ← get
+    if reading then set { s with reading := false } else set { s with writing := false }
+
+/-- Admit a direction and run `op` under it, releasing on both outcomes and reporting a carrier failure through
+`ofCarrierIO`, so a released owning loop reads as `.closed`. -/
+private def withDirection {α : Type} (pc : PinnedClient) (reading : Bool)
+    (op : LeanIn.Runtime.Conn → Task.EAsync IO.Error α) :
+    Task.EAsync LeanIn.Net.Error α := do
+  match ← liftIO (admit pc reading) with
+  | .closed => throw .closed
+  | .busy   => throw .busy
+  | .admitted =>
+      match ← captureIO (op (toImpl pc).conn) with
+      | .ok v    => liftIO (releaseDirection pc reading); return v
+      | .error e => liftIO (releaseDirection pc reading); throw (ofCarrierIO e)
+
+/-- **Open a pinned client** to a caller-resolved address. The connect registers on the caller's own carrier: its
+waiter is submitted on that native context, its completion is enqueued on the owner lane and woken there, and the
+connection's delivery route is published before this returns. The handle's owner is the executor identity and the
+worker that ran the connect; a step that owns no carrier is refused by the runtime rather than falling back to
+shared delivery. -/
+def connect (addr : Std.Net.SocketAddress)
+    (timeout : Std.Time.Millisecond.Offset := 10000) :
+    Task.EAsync LeanIn.Net.Error PinnedClient := do
+  let (conn, token, owner) ← mapConnect (Runtime.Io.connectPinnedChecked addr (timeoutMs timeout))
+  let state ← liftIO (Std.Mutex.new ({} : State))
+  let slot ← liftIO (ReadSlot.new : IO ReadSlot)
+  let hooks ← liftIO Runtime.Hooks.new
+  let suffix ← liftIO (Std.Mutex.new ByteArray.empty)
+  return PinnedClient.ofImpl ⟨conn, token, owner, state, slot, hooks, suffix⟩
+
+/-- The bytes a previous sized take left from one slot outcome, in order, bounded by `limit`; a zero limit takes
+the whole suffix. -/
+private def takeReadSuffix (pc : PinnedClient) (limit : UInt64) : IO (Option ByteArray) :=
+  (toImpl pc).suffix.atomically do
+    let pending ← get
+    if pending.isEmpty then return none
+    else
+      let count := splitAt limit pending.size
+      set (pending.extract count pending.size)
+      return some (pending.extract 0 count)
+
+/-- Retain the part of a chunk the caller's maximum did not return. -/
+private def storeReadSuffix (pc : PinnedClient) (bytes : ByteArray) : IO Unit :=
+  (toImpl pc).suffix.atomically do set bytes
+
+/-- **One native read, whose outcome is published into the slot.** It runs as its own computation so a caller
+that stops waiting for it cannot cancel it: a stop or deadline settles only the caller's readiness wait, and the
+bytes this read produces are stored in the slot for the next receive. `inflight` is cleared once the publication
+has settled, whether it stored the outcome or was refused by a closed slot. -/
+private def readOnce (pc : PinnedClient) (size : UInt64) : Task.EAsync LeanIn.Net.Error Unit := do
+  let r ← captureIO (Runtime.Io.recv (toImpl pc).conn size)
+  let outcome : Except LeanIn.Net.Error (Option ByteArray) :=
+    match r with
+    | .ok v    => .ok v
+    | .error e => .error (ofCarrierIO e)
+  let stored ← captureError (ReadSlot.publish (toImpl pc).slot outcome)
+  let buffered := match stored with
+    | .ok ()   => true
+    | .error _ => false
+  liftIO ((toImpl pc).state.atomically do
+    let s ← get
+    set { s with inflight := false, buffered := buffered || s.buffered })
+
+/-- **Ask for one native read** unless one is outstanding or a completed outcome waits in the slot. The decision
+is made under the state lock, so two admitted receives cannot start a second native read; the read itself is a
+spawned computation that outlives the caller's wait. -/
+private def startRead (pc : PinnedClient) (size : UInt64) : Task.EAsync LeanIn.Net.Error Unit := do
+  let go ← liftIO ((toImpl pc).state.atomically do
+    let s ← get
+    if s.inflight || s.buffered then return false
+    else
+      set { s with inflight := true }
+      return true)
+  if go then
+    let _ ← Task.EAsync.ofAsync (Task.Async.spawn (discardNet (readOnce pc size)))
+    pure ()
+
+/-- **Take the slot's outcome after readiness wins**, clearing the buffered bit iff an outcome or a terminal
+slot state was taken. A stop (`outer none`) and a deadline take nothing, so the read's outcome stays in the slot
+for the next receive. -/
+private def consume (pc : PinnedClient) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
+  let r ← captureError (ReadSlot.recv? (toImpl pc).slot hooks clock stop deadline)
+  let took := match r with
+    | .ok (some _)   => true
+    | .error (.io _) => true
+    | .error .closed => true
+    | _              => false
+  if took then
+    liftIO ((toImpl pc).state.atomically (modify fun s => { s with buffered := false }))
+  match r with
+  | .ok v    => return v
+  | .error e => throw e
+
+/-- **The selectable read over one admitted direction.** Bytes a previous sized take left in the suffix are
+reported first; otherwise the native read is requested if none is outstanding, and the caller waits on the
+slot's non-consuming readiness, which `ReadSlot.recv?` races against `stop` and the optional deadline. The
+admission is released on every path, and a losing wait leaves the read running and its outcome buffered. -/
+private def select (pc : PinnedClient) (readSize suffixLimit : UInt64)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stop : Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
+  requireOwner pc
+  match ← liftIO (admit pc true) with
+  | .closed   => throw .closed
+  | .busy     => throw .busy
+  | .admitted =>
+      let r ← captureError (do
+        match ← liftIO (takeReadSuffix pc suffixLimit) with
+        | some bytes => return some (some bytes)
+        | none =>
+            startRead pc readSize
+            consume pc hooks clock stop deadline)
+      liftIO (releaseDirection pc true)
+      match r with
+      | .ok v    => return v
+      | .error e => throw e
+
+/-- **Receive up to `size` bytes**, `none` at end of stream. Owner-only; one read at a time. Bytes a stopped or
+expired selectable read left in the slot are reported first, and a chunk larger than `size` keeps its tail for the
+next receive. -/
+def recv (pc : PinnedClient) (size : UInt64 := 65536) :
+    Task.EAsync LeanIn.Net.Error (Option ByteArray) := do
+  let stop ← liftIO neverStop
+  let hooks := (toImpl pc).hooks
+  let r ← captureError (select pc size size hooks (Runtime.Clock.live hooks) stop none)
+  match r with
+  | .ok (some none) => return none
+  | .ok (some (some bytes)) =>
+      let count := splitAt size bytes.size
+      if count < bytes.size then liftIO (storeReadSuffix pc (bytes.extract count bytes.size))
+      return (bytes.extract 0 count)
+  | .ok none => throw (.io "PinnedClient: the receive stopped")
+  | .error e => throw e
+
+/-- **The selectable read.** The slot's readiness wait is raced against the caller's `stop` and optional deadline:
+a stop reports outer `none`, an expired deadline `.error .deadline`, and neither takes anything from the slot, so
+the next receive reports the bytes the read produced. Owner-only; a second concurrent read is `.busy`. -/
+def recv? (pc : PinnedClient) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) :=
+  select pc 65536 0 hooks clock stop deadline
+
+/-- **Send one buffer.** Owner-only; shares the write direction with `sendAll`. -/
+def send (pc : PinnedClient) (data : ByteArray) : Task.EAsync LeanIn.Net.Error Unit := do
+  requireOwner pc
+  withDirection pc false (fun conn => Runtime.Io.send conn data)
+
+/-- **Send several buffers as one write.** Owner-only; shares the write direction with `send`. -/
+def sendAll (pc : PinnedClient) (data : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit := do
+  requireOwner pc
+  withDirection pc false (fun conn => Runtime.Io.sendAll conn data)
+
+/-- The role one close call took: nothing left to do, joining the elected attempt, or leading it. -/
+private inductive CloseRole where
+  | done
+  | follower
+  | leader
+
+/-- **Close the connection.** Owner-only. The first call leads; calls that arrive while it is in flight join its
+result, and a call on a released handle is a no-op. A failed attempt leaves the handle unreleased, so a later call
+leads a fresh attempt rather than reporting success for a socket that is still open. -/
+def close (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit := do
+  requireOwner pc
+  let cell ← Task.EAsync.ofAsync
+    (Task.Async.ofIO (Task.Join.new : IO (Task.Join (Except IO.Error Unit))))
+  let token ← Task.EAsync.ofAsync (Task.Async.ofIO Task.Cancel.new)
+  let role ← Task.EAsync.ofAsync (withCtx fun ctx =>
+    (toImpl pc).state.atomically do
+      let s ← get
+      if s.closed then return CloseRole.done
+      else if s.closing then
+        set { s with closeWaiters :=
+          (cell, ctx.ownerWake?.getD ctx.resumeShared) :: s.closeWaiters }
+        return CloseRole.follower
+      else
+        set { s with closing := true }
+        return CloseRole.leader)
+  match role with
+  | .done => pure ()
+  | .follower =>
+      let r ← Task.EAsync.ofAsync (Task.Async.await
+        (show Task.Task (Except IO.Error Unit) from ⟨cell, token⟩))
+      match r with
+      | .ok ()   => pure ()
+      | .error e => throw (ofCarrierIO e)
+  | .leader =>
+      -- Close the slot before the native release: a caller parked on readiness is woken with `.closed`, and a
+      -- read that completes after this point publishes nothing.
+      liftIO (ReadSlot.close (toImpl pc).slot)
+      let result ← captureIO
+        (Runtime.Io.closeWaitWithRefusal (toImpl pc).conn Runtime.Io.loopGoneError)
+      let waiters ← liftIO ((toImpl pc).state.atomically do
+        let s ← get
+        let closed := match result with
+          | .ok ()   => true
+          | .error _ => s.closed
+        let waiters := s.closeWaiters
+        set { s with closing := false, closed := closed, closeWaiters := [] }
+        return waiters)
+      for (cell, push) in waiters do
+        liftIO (Task.Join.resolveFirst cell push result)
+      match result with
+      | .ok ()   => pure ()
+      | .error e => throw (ofCarrierIO e)
+
+/-- **The `Transport` dictionary for a pinned client.** The selectable read is the slot-backed `recv?`: a stop
+returns outer `none`, an expired deadline `.error .deadline`, and neither consumes the read's outcome. A carrier
+failure whose owning loop is gone reads as `.closed`. No sized selectable read is advertised, because the native
+read size belongs to the receive that requested it. -/
+def transport : Transport PinnedClient where
+  recv := fun pc size => recv pc size
+  sendAll := fun pc chunks => sendAll pc chunks
+  recv? := fun hooks clock pc stop deadline => recv? pc hooks clock stop deadline
+  close := fun pc => close pc
+
+end PinnedClient
 
 end LeanIn.Net.Tcp
 

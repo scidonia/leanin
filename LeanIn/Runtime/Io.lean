@@ -215,8 +215,12 @@ completion's bytes are still that connection's, before the next read on it can s
 /-! **Per-context exports.** Each binding below drives the loop context named by `ctx`; a handle of `0` names the
 default context and is therefore what each legacy binding above calls. A context made by `npUvCtxNew` carries its
 own loop, handles, submission and event queues, connection slots and resolver and signal state
-(`c/netuv.c:26-34`). A nonzero context becomes bound to its first loop-affine caller (or `npUvCtxBindOwner`);
-once bound, only that owner may drive or release it, and a wrong-owner loop-affine call or free is refused.
+(`c/netuv.c:26-34`). A nonzero context is bound to one owner thread by `npUvCtxBindOwner` alone: no loop-affine
+call claims it, and once bound only that owner may drive or release it, so a wrong-owner loop-affine call or free
+is refused. The native owner record is immutable, is published once, and carries a context reference, so once a
+call has resolved the identity and taken its use reference, the owner check and affine admission acquire-load it
+without `g_ctx_lock` while its storage stays alive under the reader. Identity and use admission still take that
+lock, as do bind, free and retirement, so the registry and lifecycle are serialized rather than lock-free.
 Handle `0` keeps the default context's multi-thread `DriverLease` path. -/
 
 /-- Create a loop context of its own. Never returns the default context's `0` handle. -/
@@ -227,9 +231,13 @@ Returns 1 on a complete teardown and 0 when the loop still owns a close or the c
 owner, so the owner can retry. -/
 @[extern "np_uv_ctx_free"] opaque npUvCtxFree (ctx : UInt64) : IO UInt32
 
-/-- Bind `ctx`'s immutable loop ownership to the calling thread. Called only by `CarrierLoop.bindOwner` while
-it holds the loop's Lean owner lock. Returns 1 when this thread now owns the context and 0 when the context is
-stale or sealed, or already owned by another thread; a failed bind publishes no Lean ownership. -/
+/-- Bind `ctx`'s immutable loop ownership to the calling thread, publishing the native owner record exactly
+once. Called only by `CarrierLoop.bindOwner` while it holds the loop's Lean owner lock. Returns 1 when this
+thread now owns the context and 0 when the context is stale or sealed, already owned by another thread, or the
+record could not be allocated; a failed bind publishes no Lean ownership. The published record is immutable and
+carries a native context reference, so a reader that finds it cannot observe a half-published owner or free the
+context under itself. After identity resolution and use admission, the owner check acquire-loads the record
+without a lock; binding, freeing and retirement stay serialized under `g_ctx_lock`. -/
 @[extern "np_uv_ctx_bind_owner"] private opaque npUvCtxBindOwner (ctx : UInt64) : IO UInt32
 
 /-- Bind `127.0.0.1:port` on `ctx` and listen; the port actually bound, or 0. This is the ordinary
@@ -601,11 +609,12 @@ private structure ConnImpl where
   listener, so it is the loop the connection's submissions reach rather than a process-global reading; a
   connection produced by `connect` has none. -/
   acceptedLoop : Option Nat
-  /-- Whether this connection's completions belong to the accepting loop's owner. Set for a connection a group
-  listener accepted (`reuseport`/`handoff`): its route is that worker's two pinned verbs, so a raw or awaited
-  completion is taken by that carrier and resumes there — the lane alone when the owner delivers, with the
-  readiness bit and broadcast otherwise — and the owning loop is woken natively after the enqueue. An exclusive
-  listener and a `connect` connection leave it `false` and keep the shared route. -/
+  /-- Whether this connection's completions belong to a recorded owner. Set for a connection a group listener
+  accepted (`reuseport`/`handoff`): its route is that worker's pinned verbs, so a raw or awaited completion is
+  taken by that carrier and resumes there — the lane alone when the owner delivers, with the readiness bit and
+  broadcast otherwise — and the owning loop is woken natively after the enqueue. An exclusive listener leaves it
+  `false`; so does an ordinary `connect`, while a connect pinned to its registering step's owner
+  (`connectPinnedChecked`) sets it and publishes that owner's route before returning. -/
   pinned : Bool
 
 namespace Listener
@@ -667,7 +676,8 @@ private def Conn.toImpl (c : Conn) : ConnImpl := (Conn.spec).toImpl c
 
 /-- Build a connection from a public id. The low 12 bits are the shallow slot index; the rest is the generation.
 `ctx` is the native shim context that owns the slot (`0` for the default context), `acceptedLoop` the loop that
-accepted it, and `pinned` whether its raw completions stay on that loop's own thread (a group listener). -/
+accepted it, and `pinned` whether its completions follow a recorded owner route (a group listener's accepted
+connection, or a pinned outbound connect). -/
 private def connOf (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0)
     (acceptedLoop : Option Nat := none) (pinned : Bool := false) : IO Conn := do
   let route ← routeCellNew
@@ -700,10 +710,13 @@ private def Conn.deliver (c : Conn) (act : IO Unit) : IO Unit := c.deliverOn fal
 /-- Deliver a completion made off the owning loop — a timer callback is the standing case. -/
 private def Conn.deliverForeign (c : Conn) (act : IO Unit) : IO Unit := c.deliverOn true act
 
-/-- **Install the route a connection's raw and awaited completions are delivered through.** The accepting
-carrier's owner passes the two pinned verbs and the worker index that owns them before the body's first step
-starts, so every later completion — including one the timer delivers from another thread — is enqueued for that
-carrier instead of running where it arrived. `Conn.deliverOn` wakes the owning loop after the enqueue.
+/-- **Install the route a connection's raw and awaited completions are delivered through.** A connection's
+registering owner passes the two pinned verbs and the worker index that owns them: for an accepted connection,
+the accepting carrier before the body's first step starts; for a pinned outbound connect, the connecting step's
+owner before the handle is returned. Every later completion — including one the timer delivers from another
+thread — is then enqueued for that carrier instead of running where it arrived. `Conn.deliverOn` wakes the owning
+loop after the enqueue; a route installed from a connect passes its single captured `Ctx.ownerWake?` verb as
+both pushes, because that verb is already foreign-safe.
 
 A connection installs its route exactly once: a second call is an invariant failure reported as an I/O error
 rather than a replacement, because a route that changed under a parked delivery would deliver it to the wrong
@@ -1197,8 +1210,9 @@ def CarrierLoop.newUnbound : IO CarrierLoop := do
   return (← CarrierLoop.create handle none)
 
 /-- Record the calling carrier as `l`'s owner. A loop has one owner; a second carrier claiming it is an error
-rather than a quiet takeover. The Lean owner is published only after the native bind succeeds, and a failed
-bind (a freed or sealed context, or one already bound to another thread) leaves it unpublished. -/
+rather than a quiet takeover. The native owner record is published by the bind, and the Lean owner only after
+that succeeds; a failed bind (a freed or sealed context, one already bound to another thread, or a record that
+could not be allocated) leaves both unpublished. -/
 def CarrierLoop.bindOwner (l : CarrierLoop) : IO Unit := do
   let tid := (← IO.getTID).toNat
   l.owner.atomically do
@@ -2907,6 +2921,80 @@ private def captureConnect {α : Type} (a : Task.EAsync IO.Error α) :
     | .ok v => .ok (.ok v)
     | .error e => .ok (.error e)) ctx') ctx⟩
 
+/-- **One pinned outbound connect attempt on either address family.** Registers the connect waiter on the
+connecting step's own owner route before submitting: the live `Ctx.ownerWake?` verb enqueues on that worker's
+lane, `npUvCtxWheelWake` wakes its native loop, and the submission names that same native context. The returned
+connection records the native context, has its delivery route published with the same lane verb before this
+returns, and travels beside the owner identity its handle's operations compare against — the executor's opaque
+token and the worker index, both read from the same `Task.Ctx` as the wake verb. A step that records no owner
+identity, or that owns no carrier loop, is refused rather than falling back to shared delivery. The libuv status
+is a value (`Except Int (Conn × Sched.Executor.OwnerToken × Nat)`) so the typed wrapper can classify it. -/
+private def connectPinnedAttempt (addr : Std.Net.SocketAddress) (timeoutMs : UInt32) :
+    Task.EAsync IO.Error (Except Int (Conn × Sched.Executor.OwnerToken × Nat)) :=
+  ⟨fun k ctx => do
+    let (execToken, owner, wake) ←
+      match ctx.executorToken, ctx.worker?, ctx.ownerWake? with
+      | some execToken, some owner, some wake => pure (execToken, owner, wake)
+      | _, _, _ =>
+          k (.error (.userError "Io.connect: a pinned connect requires an owning carrier")) ctx
+          return
+    let (table, loopCtx) ← clientLoopForCaller
+    if loopCtx == 0 then
+      k (.error (.userError "Io.connect: a pinned connect requires an owning carrier loop")) ctx
+      return
+    let push : Task.Item → BaseIO Unit := fun it => do
+      wake it
+      npUvCtxWheelWake loopCtx
+    let token ← connectNext.modifyGet fun n => (n, n + 1)
+    if token == 0 then
+      k (.error (.userError "Io.connect: the connect-token space is exhausted")) ctx
+      return
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "Io.connect: the registration-ticket space is exhausted")) ctx
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← register table token .connect ticket cell push with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+      let submitted ← match addr with
+        | .v4 a =>
+          let o := a.addr.octets
+          let bits : UInt32 :=
+            (o[0]!.toUInt32 <<< 24) ||| (o[1]!.toUInt32 <<< 16) ||| (o[2]!.toUInt32 <<< 8) ||| o[3]!.toUInt32
+          npUvCtxConnectT loopCtx bits a.port.toUInt32 token timeoutMs ticket
+        | .v6 a =>
+          let bytes := ipv6Wire a.addr
+          npUvCtxConnect6T loopCtx bytes a.port.toUInt32 token timeoutMs ticket
+      if submitted == 0 then
+        withdraw table token .connect ticket
+        k (.error (.userError "Io.connect: the loop refused a connect submission")) ctx
+      else
+        (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+          (fun r ctx' => do
+            let out ← match r with
+              | .ok (.accepted id)        => do
+                  let c ← connOf id table loopCtx (pinned := true)
+                  Conn.setDelivery c owner wake wake
+                  pure (.ok (.ok (c, execToken, owner)))
+              | .ok (.connectFailure st)  => pure (.ok (.error st))
+              | .ok _                     => pure (.error (.userError "Io.connect: the loop delivered a mismatched completion"))
+              | .error e                  => pure (.error e)
+            k out ctx') ctx⟩
+
+/-- **Classify a pinned connect attempt's outcome.** A connect deadline is `.timedOut`; a local registration or
+submission failure is `.local`; every libuv cause is `.failed` with its name and status. -/
+private def classifyPinnedConnect {α : Type} (a : Task.EAsync IO.Error (Except Int α)) :
+    Task.EAsync ConnectFailure α := do
+  match ← captureConnect a with
+  | .error e        => throw (.local (toString e))
+  | .ok (.ok v)     => return v
+  | .ok (.error st) =>
+      let name ← liftIOFail (npUvErrName st.natAbs.toUInt32)
+      if name == "ETIMEDOUT" then throw .timedOut
+      else throw (.failed s!"{name} ({st})")
+
 /-- **Connect with a typed failure.** A connect deadline is `.timedOut`; every other failure is `.failed` with
 libuv's name and status. The deadline is the shim's connect timer, so a stalled peer is the case this reports
 without waiting for the OS's own timeout. -/
@@ -2919,6 +3007,13 @@ def connectChecked (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) 
       let name ← liftIOFail (npUvErrName st.natAbs.toUInt32)
       if name == "ETIMEDOUT" then throw .timedOut
       else throw (.failed s!"{name} ({st})")
+
+/-- **Connect with a typed failure, pinned to the registering step's owner.** The failure classification is
+`connectChecked`'s. The connection is the one a pinned registration produced, and the executor token and owner
+index beside it are the identity its handle's operations compare against. -/
+def connectPinnedChecked (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) :
+    Task.EAsync ConnectFailure (Conn × Sched.Executor.OwnerToken × Nat) :=
+  classifyPinnedConnect (connectPinnedAttempt addr timeoutMs)
 
 /-- **Why a name resolution did not produce addresses.** `failed` is the resolver's own refusal (libuv status);
 `local` is this runtime's loop, submission or registration failing, which a caller reports on its I/O channel. -/

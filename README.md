@@ -190,7 +190,6 @@ and §4 carries the settled re-run beside it.
 | [`docs/tokio-workplan.md`](docs/tokio-workplan.md) | The eighteen deliverables of the current milestone, with the evidence each requires |
 | [`docs/nats-transport-plan.md`](docs/nats-transport-plan.md) | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next |
 | [`docs/transport.md`](docs/transport.md) | The carriers' trust, cancellation and close semantics, with the limits and non-goals |
-| [`examples/ws-echo/`](examples/ws-echo/README.md) | Runnable `ws://` and `wss://` binary-echo examples against local loopback peers |
 | [`docs/proof-strategy.md`](docs/proof-strategy.md) | Property ladder, three-layer architecture, trusted base, the hard parts |
 | [`docs/primitive-theory.md`](docs/primitive-theory.md) | What the externs guarantee: axioms, discharge, control tests |
 | [`docs/tokio-map.md`](docs/tokio-map.md) | What we are taking from Tokio, component by component, with line anchors |
@@ -213,3 +212,10 @@ Apache License 2.0 — the full text is [`LICENSE`](LICENSE), and the attributio
 [`NOTICE`](NOTICE).
 
 Copyright 2026 Scidonia Limited.
+
+## Releases
+
+- **0.10.0** - the runtime and pinned-transport release: the owner-only `PinnedClient` with a stable executor
+  token and lossless `Transport.recv?` stop/deadline, owner-route cancellation and handler affinity, and the
+  mailbox pattern. Breaking: the WebSocket client is removed.
+- **0.11.0** (upcoming) - removes TLS and HTTP from this repository; downstream protocols own both.

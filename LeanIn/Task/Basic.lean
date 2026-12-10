@@ -47,8 +47,8 @@ re-read one by one:
 | `Async.await` (`Task/Basic.lean`) | the awaiter's route, called on the resolver's thread | an item on the resolver's own queue |
 | `select`'s final continuation (`Task/Basic.lean`) | the awaiter's route, called on the resolver's thread | an item on the resolver's own queue |
 | `Semaphore.acquireStep` (`Task/Sync.lean`) | the waiter's route, from the releasing step | the resolvers' own queue |
-| `Channel.sendStep` (`Task/Sync.lean`) | the sender's route, from the receiving step | the resolvers' own queue |
-| `Channel.recvStep` (`Task/Sync.lean`) | the receiver's route, from the sending step | the resolvers' own queue |
+| `Channel.sendStep` (`Task/Sync.lean`) | the sender's route, from the receiving step | the recorded owner's lane, else the delivering step's queue |
+| `Channel.recvStep` (`Task/Sync.lean`) | the receiver's route, from the sending step | the recorded owner's lane, else the delivering step's queue |
 | `HarnessClock.clock`'s scheduled fire (`Runtime/Clock.lean`) | the sleeper's route, from the advancing thread | the **shared** route: an expiry is an event, not a step's own re-enqueue |
 
 The rule those sites are the reason for has **two halves**. A *step's own re-enqueue* takes the route of the
@@ -61,6 +61,14 @@ shared-by-design set is the two seam completions (`Runtime/Leaf.lean`'s leaf con
 `Runtime.Handle.spawn`, and the root pushes of `Runtime.run`/`runWith`/`runCarriers`. `Runtime.spawn` and the
 child a step starts (`Async.spawn`) push on the *spawning* worker's own route, which that worker is running when
 it makes the push.
+
+**The recorded-owner target.** A sync waiter is the one delivery that needs a *target* rather than a route read
+at fire time, and `Ctx.ownerWake` supplies it: the executor's foreign-safe pinned-lane push for each worker,
+indexed by the worker the registering step runs on. A `Channel` waiter records that entry, so a serving
+`send`/`recv`, a `trySend`/`tryRecv`, or an `IO` `close` on another carrier delivers the retry to the owner's
+lane, where the owner's take runs it and its step dequeues. It is a target, not a placement: the push is the
+foreign verb, so the waking thread need not own the carrier, and neither the shared route nor `routeAt` changes.
+A context built outside the runtime records no owner, so its waiters keep the caller/shared fallback.
 
 **The group-connection exception.** A connection accepted through `Runtime.serveGroupCarriers` takes neither of
 those routes. Before the body's first step its wrapper installs the accepting worker and the connection's two
@@ -87,9 +95,76 @@ inductive Settlement where
   | completed
   | cancelled
 
+/-- The ownership of one recorded ordinary-finalizer outcome. Recording makes it unowned; the ordinary
+completion claims an unowned receipt, and a cancellation claim adopts one that is still unowned. -/
+private inductive ReceiptState where
+  | absent
+  | unowned (outcome : Except IO.Error Unit)
+  | ownedOrdinary (outcome : Except IO.Error Unit)
+  | ownedCancellation (outcome : Except IO.Error Unit)
+
+/-- Which path owns a registered finalizer's counted slot. -/
+private inductive SlotOwner where
+  | unclaimed
+  | ordinary
+  | cancellation
+
+/-- One registered finalizer. Its execution is a thunk that receives the completion to call with the
+finalizer's outcome; the thunk owns the fresh cleanup token and the captured owner routes, so the token state
+holds no computation type. -/
+private structure CleanupEntry where
+  id : Nat
+  start : (Except IO.Error Unit → IO Unit) → IO Unit := fun _ => pure ()
+  slot : SlotOwner := .unclaimed
+
+/-- One parked cleanup-result waiter: the delivery closure, built when the accessor registered. -/
+private structure CleanupWaiter where
+  id : Nat
+  run : Except IO.Error Unit → IO Unit
+
+/-- The cleanup protocol's state: one counted slot per accepted finalizer, the receipt ledger, the
+cancellation batch, and the terminal publication. -/
+private structure CleanupState where
+  nextId : Nat := 0
+  nextWaiterId : Nat := 0
+  entries : List CleanupEntry := []
+  /-- Accepted slots without a terminal accounting event. -/
+  slots : List Nat := []
+  accounted : List Nat := []
+  receipts : List (Nat × ReceiptState) := []
+  batchOpen : Bool := false
+  batchReceipt : List (Nat × Except IO.Error Unit) := []
+  batchResults : List (Nat × Except IO.Error Unit) := []
+  takeCount : Nat := 0
+  preTakeRecorded : List (Nat × Except IO.Error Unit) := []
+  adoptObservedAbsent : List Nat := []
+  phaseDone : Bool := false
+  /-- The stable terminal cleanup result. It is stored after terminal observers and task-cell settlement run: the
+  first failure from either overrides the provisional cleanup aggregate. Waiter-delivery failures occur afterward
+  and do not alter this stored result; an accessor that arrives before the store parks until publication. -/
+  published : Option (Except IO.Error Unit) := none
+  /-- The task-cell settlement, built by the winning cancellation. -/
+  settle : Option (IO Unit) := none
+  waiters : List CleanupWaiter := []
+
+private instance : Inhabited CleanupState := ⟨{
+  nextId := 0, nextWaiterId := 0, entries := [], slots := [], accounted := [],
+  receipts := [], batchOpen := false, batchReceipt := [],
+  batchResults := [], takeCount := 0, preTakeRecorded := [], adoptObservedAbsent := [],
+  phaseDone := false, published := none, settle := none,
+  waiters := [] }⟩
+
+/-- What a terminal publication still has to do outside the token lock. `provisional` is the cleanup aggregate
+computed before the terminal observers run; the stable accessor result is the first observer or task-cell
+settlement failure, when one occurs, and this aggregate otherwise. -/
+private structure CleanupPublish where
+  observers : List (Nat × (Settlement → IO Unit)) := []
+  settle : Option (IO Unit) := none
+  waiters : List CleanupWaiter := []
+  provisional : Except IO.Error Unit := .ok ()
+
 /-- The settlement state of a token: the outcome once a writer has finalized it, a writer's reservation of the
-outcome it is about to finalize, and the root observers still waiting for it. Ordinary and nested tokens carry
-the state but no observers; only a direct root registers them.
+outcome it is about to finalize, the root observers still waiting for it, and the cleanup protocol's state.
 
 The reservation is what a cancellation takes before its pre-settlement phase. It is a claim on `.cancelled`,
 and `settle` refuses a `.completed` settlement while one is held, so a completion cannot decide the outcome
@@ -98,10 +173,11 @@ the cancellation then runs no phase and writes nothing. -/
 private structure CancelSettlement where
   /-- The outcome once its writer has finalized it. -/
   settled : Option Settlement := none
-  /-- The outcome a writer has reserved and will finalize; set by `reserveCancellation`. -/
+  /-- The outcome a writer has reserved and will finalize; set by `claimCancellation`. -/
   claim : Option Settlement := none
   nextId : Nat := 0
   observers : List (Nat × (Settlement → IO Unit)) := []
+  cleanup : CleanupState := {}
   deriving Inhabited, Nonempty
 
 /-- The representation behind a `Cancel`: one flag under the mutex its `set` and `isSet` share, the token's id,
@@ -199,7 +275,8 @@ private initialize preSettlementHook : IO.Ref (Option (Cancel → IO (Option IO.
 /-- **Install the runtime's pre-settlement cancellation phase.** `Runtime.cancel` runs the same phase directly;
 this is what makes a task owner's `Task.cancel` reach the same observer drain, loop withdrawal and reading. Only
 the cancellation that reserved the token's settlement runs it, and the phase reports the first IO failure it
-observed, which the cancellation reports after the handle is settled. -/
+observed. The cancellation reports that failure after starting counted cleanup; a parked finalizer can leave the
+handle unsettled when the failure returns. -/
 def installPreSettlement (phase : Cancel → IO (Option IO.Error)) : IO Unit :=
   preSettlementHook.set (some phase)
 
@@ -229,30 +306,242 @@ def onSettled (c : Cancel) (act : Settlement → IO Unit) : IO (Option Nat) := d
   | none   => pure ()
   return some id
 
-/-- **Reserve the cancellation outcome.** Returns whether this call reserved it. `true` makes this cancellation
-the winner: it is then the only caller that runs the pre-settlement phase and finalizes `.cancelled`. `false`
-means a completion has already settled the token, or another cancellation has reserved it and will finalize it,
-so this call runs no phase and writes nothing.
+/-- The receipt recorded for a finalizer, `.absent` when it has none. -/
+private def receiptOf (s : CleanupState) (id : Nat) : ReceiptState :=
+  match s.receipts.find? (fun p => p.1 == id) with
+  | some p => p.2
+  | none   => .absent
 
-The reservation is taken under the settlement's own lock, which makes the cancellation's phase and its outcome a
-single decision: while it is held every `.completed` settlement loses, and only the holder may finalize. Without
-it a completion could settle `.completed` after the phase had already frozen a direct root's tracing, leaving the
-completion to suppress its own terminal event while the cancellation's callback never ran. A registration made
-with `onSettled` while the reservation is held stays queued and runs when the holder finalizes. -/
-def reserveCancellation (c : Cancel) : IO Bool := (Cancel.toImpl c).settlement.atomically do
-  let s ← get
-  if s.settled.isSome || s.claim.isSome then return false
-  set { s with claim := some .cancelled }
-  return true
+/-- Record a receipt, replacing any earlier one for the same id. -/
+private def withReceipt (s : CleanupState) (id : Nat) (r : ReceiptState) : CleanupState :=
+  { s with receipts := (id, r) :: s.receipts.filter (fun p => p.1 != id) }
 
-/-- **Settle a token first-wins** — the finalizer for an outcome its writer owns. A `.cancelled` settlement
-requires the reservation `reserveCancellation` took, so only the winning cancellation finalizes a cancellation;
-`.completed` wins only while no reservation is held, so a reserved cancellation cannot be overtaken by a
-completion. The first call to win records the outcome and runs every observer registered for it; a later call, or
-one whose outcome another writer reserved, is a loser and runs nothing, and the cell `Join.resolveFirst?` writes
-is therefore written by exactly one writer. Returns whether this call won, together with the first observer
-failure — a failing observer neither undoes the settlement nor skips the remaining observers, so the caller can
-rethrow it once the settlement it observed is complete. -/
+/-- Look one outcome up by finalizer identity. -/
+private def outcomeOf (l : List (Nat × Except IO.Error Unit)) (id : Nat) :
+    Option (Except IO.Error Unit) :=
+  (l.find? (fun p => p.1 == id)).map (fun p => p.2)
+
+/-- Whether `id` already has a batch contribution of some kind. -/
+private def hasContribution (s : CleanupState) (id : Nat) : Bool :=
+  (match receiptOf s id with
+   | .ownedCancellation _ => true
+   | _                    => false)
+  || (outcomeOf s.batchReceipt id).isSome
+  || (outcomeOf s.batchResults id).isSome
+
+/-- The batch's contributions in registration order: an adopted cancellation receipt first, then a receipt
+captured at the take, then the counted runner's own result. -/
+private def contributions (s : CleanupState) : List (Except IO.Error Unit) :=
+  s.entries.filterMap fun e =>
+    match receiptOf s e.id with
+    | .ownedCancellation r => some r
+    | _ =>
+        match outcomeOf s.batchReceipt e.id with
+        | some r => some r
+        | none   => outcomeOf s.batchResults e.id
+
+/-- The first failure in registration order, or `.ok ()` for no contribution. -/
+private def firstFailure : List (Except IO.Error Unit) → Except IO.Error Unit
+  | []             => .ok ()
+  | .ok _ :: rest  => firstFailure rest
+  | .error e :: _  => .error e
+
+private def aggregate (s : CleanupState) : Except IO.Error Unit :=
+  firstFailure (contributions s)
+
+/-- Whether a cancellation claim has won. -/
+private def claimedCancellation (s : CancelSettlement) : Bool :=
+  match s.claim with
+  | some .cancelled => true
+  | _               => false
+
+/-- Take a terminal publication out of the state, if the cancellation's cleanup has reached terminal: the
+claim won, the batch is closed and taken, the pre-settlement phase finished, every accepted slot is accounted,
+and nothing was published yet. The observers, cell-settlement thunk and parked waiters leave shared state with it.
+`runPublication` stores the stable result after observers and cell settlement run; waiter delivery follows that
+store and cannot change the result an accessor reads. -/
+private def publishLocked (s : CancelSettlement) : Option (CleanupPublish × CancelSettlement) :=
+  if s.settled.isNone && claimedCancellation s && !s.cleanup.batchOpen
+      && s.cleanup.takeCount > 0 && s.cleanup.phaseDone
+      && s.cleanup.slots.isEmpty && s.cleanup.published.isNone then
+    some (⟨s.observers, s.cleanup.settle, s.cleanup.waiters, aggregate s.cleanup⟩,
+      { s with
+        settled := some .cancelled
+        observers := []
+        cleanup := { s.cleanup with
+          settle := none
+          waiters := [] } })
+  else
+    none
+
+/-- Run terminal publication outside the lock: terminal settlement observers, then the task cell's settlement,
+then store the stable cleanup result, then deliver parked cleanup-result waiters. The first observer or settlement
+failure overrides the provisional aggregate in the stored result. Waiter-delivery failures happen after that
+store and do not change it, but the first observer, settlement, or waiter-delivery failure is returned to the
+cancellation caller. A failure neither undoes publication nor skips the remaining work. -/
+private def runPublication (c : Cancel) (p : CleanupPublish) : IO (Option IO.Error) := do
+  let mut failure : Option IO.Error := none
+  for (_, f) in p.observers do
+    try
+      f .cancelled
+    catch e =>
+      if failure.isNone then failure := some e
+  match p.settle with
+  | some act =>
+      try
+        act
+      catch e =>
+        if failure.isNone then failure := some e
+  | none => pure ()
+  let result : Except IO.Error Unit :=
+    match failure with
+    | some e => .error e
+    | none   => p.provisional
+  -- Store the stable result and take the waiters that arrived while the observers ran, in one critical
+  -- section: a waiter is either taken here for delivery below or observes the stored result.
+  let late ← (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    let ws := s.cleanup.waiters
+    set { s with cleanup := { s.cleanup with published := some result, waiters := [] } }
+    return ws
+  for w in p.waiters ++ late do
+    try
+      w.run result
+    catch e =>
+      if failure.isNone then failure := some e
+  pure failure
+
+/-- Account one accepted slot exactly once. An ordinary slot records its outcome as unowned before accounting;
+a cancellation-owned slot contributes its runner result without a receipt. A late ordinary record captured by
+the take is added to the batch receipt at the take, not here. Returns the new state and any publication the
+accounting terminalized. -/
+private def completeLocked (s : CancelSettlement) (id : Nat) (r : Except IO.Error Unit)
+    (ordinary : Bool) : CancelSettlement × Option CleanupPublish :=
+  if !s.cleanup.slots.contains id then (s, none) else
+    let c0 := s.cleanup
+    let c1 := { c0 with slots := c0.slots.erase id, accounted := c0.accounted ++ [id] }
+    let c2 :=
+      if ordinary then
+        let c :=
+          match receiptOf c1 id with
+          | .absent => withReceipt c1 id (.unowned r)
+          | _       => c1
+        if claimedCancellation s && c.takeCount == 0 && c.adoptObservedAbsent.contains id then
+          { c with preTakeRecorded := c.preTakeRecorded ++ [(id, r)] }
+        else
+          c
+      else
+        c1
+    let c3 :=
+      if claimedCancellation s && !(hasContribution c2 id) then
+        { c2 with batchResults := c2.batchResults ++ [(id, r)] }
+      else
+        c2
+    let s3 := { s with cleanup := c3 }
+    match publishLocked s3 with
+    | some (p, s4) => (s4, some p)
+    | none         => (s3, none)
+
+/-- **The accounted cleanup runner's completion.** Accounting is one critical section; the publication it
+terminalizes runs outside it. -/
+private def completeSlot (c : Cancel) (id : Nat) (r : Except IO.Error Unit)
+    (ordinary : Bool) : IO (Option IO.Error) := do
+  let p? ← (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    let (s', p?) := completeLocked s id r ordinary
+    set s'
+    return p?
+  match p? with
+  | some p => runPublication c p
+  | none   => pure none
+
+/-- **Dispatch one accepted finalizer exactly once.** The completion is guarded, so a callback that runs and a
+synchronous throw both account the slot once and never twice; a throw before delivery becomes the slot's
+outcome. -/
+private def dispatchSlot (c : Cancel) (entry : CleanupEntry)
+    (onDone : Except IO.Error Unit → IO Unit) : IO Unit := do
+  let guard ← IO.mkRef false
+  let complete (r : Except IO.Error Unit) : IO Unit := do
+    let first ← guard.modifyGet fun b => (true, !b)
+    if first then
+      let failure ←
+        completeSlot c entry.id r
+          (match entry.slot with
+           | .ordinary => true
+           | _         => false)
+      try
+        onDone r
+      catch _ => pure ()
+      match failure with
+      | some e => throw e
+      | none   => pure ()
+  try
+    entry.start complete
+  catch e =>
+    try complete (.error e) catch _ => pure ()
+
+/-- The batch take: snapshot every still-open, unaccepted entry, count and close atomically, and capture the
+late unowned receipts recorded since the claim. -/
+private def takeLocked (s : CancelSettlement) : Option (List CleanupEntry × CancelSettlement) :=
+  if claimedCancellation s && s.cleanup.batchOpen then
+    let eligible := s.cleanup.entries.filter fun e =>
+      match e.slot with
+      | .unclaimed => !(s.cleanup.slots.contains e.id) && !(s.cleanup.accounted.contains e.id)
+      | _          => false
+    let ids := eligible.map (fun e => e.id)
+    let captures := s.cleanup.preTakeRecorded.filter fun p =>
+      (match receiptOf s.cleanup p.1 with
+       | .unowned _ => true
+       | _          => false)
+      && !(s.cleanup.batchReceipt.any (fun q => q.1 == p.1))
+    some (eligible,
+      { s with cleanup := { s.cleanup with
+          entries := s.cleanup.entries.map fun e =>
+            if ids.contains e.id then { e with slot := .cancellation } else e
+          slots := s.cleanup.slots ++ ids
+          batchReceipt := s.cleanup.batchReceipt ++ captures
+          batchOpen := false
+          takeCount := s.cleanup.takeCount + 1 } })
+  else
+    none
+
+/-- **Claim the cancellation outcome and adopt the unowned receipts already recorded**, atomically with taking
+the reservation. Returns whether this call won; a completion or another cancellation that got there first makes
+it a loser that runs no phase and writes nothing. The cell settlement is a thunk because its pushed value is
+the caller's and its type is not the token's. -/
+private def claimCancellation (c : Cancel) (settle : IO Unit) : IO Bool :=
+  (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    if s.settled.isSome || s.claim.isSome then return false
+    let receipts := s.cleanup.receipts.map fun p =>
+      (p.1,
+        match p.2 with
+        | .unowned r => .ownedCancellation r
+        | r          => r)
+    let observedAbsent := (s.cleanup.entries.filter fun e =>
+      match receiptOf s.cleanup e.id with
+      | .absent => true
+      | _       => false).map (fun e => e.id)
+    set { s with
+      claim := some .cancelled
+      cleanup := { s.cleanup with
+        batchOpen := true
+        settle := some settle
+        receipts := receipts
+        adoptObservedAbsent := observedAbsent } }
+    return true
+
+/-- **Settle a token first-wins** — the finalizer for an outcome its writer owns. `.completed` wins only while no
+outcome reservation or prior settlement exists and no counted cleanup slot remains outstanding, so completion
+cannot overtake a reserved cancellation or pending cleanup. A winning completion takes every unowned receipt
+into ordinary ownership. The first call to win records the outcome and runs every observer
+registered for it; a later call, or one whose outcome another writer reserved, is a loser and runs nothing, and the
+cell `Join.resolveFirst?` writes is therefore written by exactly one writer. Returns whether this call won,
+together with the first observer failure — a failing observer neither undoes the settlement nor skips the
+remaining observers, so the caller can rethrow it once the settlement it observed is complete.
+
+The cancellation outcome is finalized by the cleanup publication (`publishIfTerminal`), not here: it is
+withheld until the pre-settlement phase is done and every counted slot is accounted. -/
 def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
   let observers? ← (Cancel.toImpl c).settlement.atomically do
     let s ← get
@@ -261,13 +550,18 @@ def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
     | none =>
         let owned :=
           match o with
-          | .cancelled =>
-              match s.claim with
-              | some .cancelled => true
-              | _               => false
-          | .completed => s.claim.isNone
+          | .cancelled => false
+          | .completed => s.claim.isNone && s.cleanup.slots.isEmpty
         if !owned then return none
-        set { s with settled := some o, observers := [] }
+        let receipts := s.cleanup.receipts.map fun p =>
+          (p.1,
+            match p.2 with
+            | .unowned r => .ownedOrdinary r
+            | r          => r)
+        set { s with
+          settled := some o
+          observers := []
+          cleanup := { s.cleanup with receipts := receipts } }
         return some s.observers
   match observers? with
   | none => return (false, none)
@@ -283,6 +577,64 @@ def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
 def set (c : Cancel) : BaseIO Unit := (Cancel.toImpl c).flag.atomically do modify (fun _ => true)
 
 def isSet (c : Cancel) : BaseIO Bool := (Cancel.toImpl c).flag.atomically do get
+
+/-- internal: **Register a finalizer on a task token.** `start` receives the completion to call with the finalizer's
+outcome; it owns the fresh cleanup token and the captured owner routes, so no route type crosses into this
+layer. Returns the entry's identity, or `none` when the task already settled and the registration is refused. A
+registration that arrives after the cancellation batch closed but before settlement becomes cancellation-owned
+and is counted and dispatched immediately, so it cannot fall into a gap between the close and its own dispatch. -/
+def registerCleanup (c : Cancel) (start : (Except IO.Error Unit → IO Unit) → IO Unit) :
+    IO (Option Nat) := do
+  let decision ← (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    if s.settled.isSome then return none
+    let id := s.cleanup.nextId
+    let owned := claimedCancellation s && !s.cleanup.batchOpen
+    let entry : CleanupEntry :=
+      { id := id, start := start, slot := if owned then .cancellation else .unclaimed }
+    modify fun _ => { s with cleanup := { s.cleanup with
+      nextId := id + 1
+      entries := s.cleanup.entries ++ [entry]
+      slots := if owned then s.cleanup.slots ++ [id] else s.cleanup.slots } }
+    return some (id, owned)
+  match decision with
+  | none => return none
+  | some (id, owned) =>
+      if owned then
+        dispatchSlot c { id := id, start := start, slot := .cancellation } (fun _ => pure ())
+      return some id
+
+/-- **The pre-settlement phase finished.** Terminal observer release and publication wait on it, but a finalizer
+that finishes during the phase already records its outcome and accounts its slot. -/
+private def markPhaseDone (c : Cancel) : IO Unit :=
+  (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    modify fun _ => { s with cleanup := { s.cleanup with phaseDone := true } }
+
+/-- **Publish the cancellation's terminal cleanup result if the protocol reached terminal**, running the
+observer release, the task cell's settlement and the parked accessor deliveries outside the token lock. -/
+private def publishIfTerminal (c : Cancel) : IO (Option IO.Error) := do
+  let p? ← (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    match publishLocked s with
+    | some (p, s') => modify fun _ => s'; return some p
+    | none         => return none
+  match p? with
+  | some p => runPublication c p
+  | none   => pure none
+
+/-- **Take the cancellation batch**: one critical section snapshots the eligible open entries, counts them and
+closes the gate; the initial cleanup items are then dispatched on their captured owner lanes. Returns the
+publication's failure when the batch was already terminal (an empty batch, or every slot already accounted). -/
+private def takeCleanups (c : Cancel) : IO (Option IO.Error) := do
+  let entries ← (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    match takeLocked s with
+    | some (es, s') => modify fun _ => s'; return es
+    | none          => return []
+  for e in entries do
+    dispatchSlot c e (fun _ => pure ())
+  publishIfTerminal c
 
 end Cancel
 
@@ -369,6 +721,15 @@ continuation another worker resolves is delivered as an item whose action reads 
 *fired* with (`Item.ofDeferred`, `Ctx.rebind`), so a step's re-enqueue takes the route of the worker that fires
 it and no continuation holds a route that was resolved before it ran.
 
+`ownerWake` is the **recorded-owner route**: the runtime's foreign-safe push into a worker's pinned lane, held
+as a table indexed by the target so a delivery may wake the recorded owner from a thread that does not own it.
+`Ctx.rebind` keeps the table and moves the identity, and the firing index selects the lane, exactly as it
+selects `routeAt`'s route; a Channel waiter captures `Ctx.ownerWake?` when it registers and a wake then
+delivers its retry to that owner. It is not `routeAt` (placement, and no wake is owed), not `resumeShared` (the
+global inject), and never the owner-only pinned verb: a foreign push must be able to land on a parked carrier.
+A context built outside the runtime records no owner, so it holds `none` and a waiter registered under it keeps
+the caller/shared fallback.
+
 `resumeShared` is the **shared** route — the inject, whose push unparks a waiter — for a delivery made from a
 thread that is not the owning carrier: the two seam completions (`Runtime/Leaf.lean`'s leaf continuations and
 `Runtime/Blocking.lean`'s blocking completion), each of which runs on whichever thread completed the leaf or
@@ -380,13 +741,16 @@ leaf await attribute its registration to the computation that is waiting, which 
 registry that can be retired and one that can only grow.
 
 No route field has a default, so every construction site states all of them and the route rule is a reviewed
-line rather than a silent omission. The two identity fields do have defaults — `worker := 0`,
-`workerKnown := false` — because synthetic contexts exist outside the runtime; a default index is explicitly
-*not* an identity, so such a context reads as unknown and every delivery from it takes the foreign path.
-Runtime code populates and rebinds an identity through `Ctx.at` and `Ctx.rebind`, but `worker` and
-`workerKnown` are public writable fields: what they hold is scheduling metadata a caller can forge, not proof
-of the caller's identity and not an authorization capability, so a delivery path reads it to choose a route
-verb rather than to establish who is calling. -/
+line rather than a silent omission. The worker fields do have defaults — `worker := 0`, `workerKnown := false` —
+because synthetic contexts exist outside the runtime; a default index is explicitly *not* an identity, so such a
+context reads as unknown and every delivery from it takes the foreign path. The executor token has no default:
+`Ctx.at` requires the minted token and stores `some`, `Ctx.rebind` preserves it while moving the worker, and
+`Ctx.unbound` plus synthetic contexts explicitly store `none`, so an owner check that needs a stable identity
+refuses rather than falling back to an index. Runtime code populates and rebinds an identity through `Ctx.at`
+and `Ctx.rebind`, but `worker` and `workerKnown` are public writable fields: what they hold is scheduling
+metadata a caller can forge, not proof of the caller's identity. `executorToken` is the opaque identity beside
+them — a caller can put a token it holds into a context, but cannot derive one from a worker index — so an
+owner-only operation reads the token and the index together rather than treating the index as a capability. -/
 structure Ctx where
   /-- The token of the computation this step belongs to. -/
   cancel : Cancel
@@ -401,10 +765,21 @@ structure Ctx where
   `Runtime.serveGroupCarriers` is the runtime exception: its installed route records the accepting worker and
   the connection's pinned owner and foreign verbs, so its deliveries take that worker's pinned lane instead. -/
   resumeShared : Item → BaseIO Unit
-  /-- The worker index this context claims, read as a carrier index only when `workerKnown` is true. A pinned
-  step's owner check is a `Nat` compare against this value: `Ctx.at` sets it at the firing index and
-  `Ctx.rebind` moves it to the worker that fires the step, so a computation's identity follows the worker
-  that ran it rather than the worker that created it. -/
+  /-- The **recorded-owner route table**: `ownerWake i` is worker `i`'s foreign-safe pinned-lane push, the
+  route a delivery takes when it must wake the recorded owner from a thread that may not own it. Indexed by
+  the target so `Ctx.rebind` keeps the table and the firing index selects the lane. `none` for a context built
+  outside the runtime, which records no owner; **foreign-safe**, never the owner-only verb. -/
+  ownerWake : Option (Nat → Item → BaseIO Unit)
+  /-- **The stable identity of the executor this context runs on.** `Ctx.at` requires the minted token and
+  stores `some`; `Ctx.rebind` keeps it while moving the worker; `Ctx.unbound` and synthetic contexts store
+  `none`. Required, with no default: an owner check reads it beside the worker index, because worker `0` of one
+  executor is not worker `0` of another. The token's representation is opaque, so a caller can pass one on but
+  cannot derive one from the worker index. -/
+  executorToken : Option LeanIn.Sched.Executor.OwnerToken
+  /-- The worker index this context claims, read as a carrier index only when `workerKnown` is true.
+  The `PinnedClient` owner check compares this value *and* `executorToken` with the stored owner key: `Ctx.at` sets it at the firing
+  index and `Ctx.rebind` moves it to the worker that fires the step, so a computation's identity follows the
+  worker that ran it rather than the worker that created it. -/
   worker : Nat := 0
   /-- Whether this context claims a carrier identity. `Ctx.at` sets it and `Ctx.rebind` keeps it; a synthetic
   context built outside the runtime leaves it `false`, which a delivery path reads as "unknown caller" and
@@ -421,28 +796,47 @@ identity, which no delivery may treat as an owner; a `some` answer is the field'
 of the caller. -/
 def Ctx.worker? (c : Ctx) : Option Nat := if c.workerKnown then some c.worker else none
 
+/-- **The foreign-safe wake route for the owner this context records**, or `none` when it records none: an
+unknown identity and a context built outside the runtime both answer `none`, and a waiter registered under
+such a context keeps its operation's caller/shared fallback. The target is the recorded worker, so a rebound
+context asks for the lane of the worker that will run the retry. -/
+def Ctx.ownerWake? (c : Ctx) : Option (Item → BaseIO Unit) :=
+  match c.worker? with
+  | some i => c.ownerWake.map (fun route => route i)
+  | none   => none
+
 /-- **The context a step runs under when worker `i` fires it**: that worker's own route as the local route, the
-runtime's route table beside it, and the computation's token and ambient context. The one place the invariant
-`resume = routeAt i` is stated for a runtime-built context; it also names worker `i` as this step's identity,
-which is what an owner-only delivery compares against. -/
+runtime's route table beside it, the runtime's foreign-safe owner-wake table, the stable identity of the executor
+firing it, and the computation's token and ambient context. The one place the invariant `resume = routeAt i` is
+stated for a runtime-built context; it also names worker `i` and the executor token as this step's identity,
+which is what an owner-only delivery compares against, and names worker `i` as the owner a waiter asks for its
+lane when it registers. The token has no default: a caller that builds a runtime context states which executor
+fires it, and a context built outside the runtime uses `Ctx.unbound` instead. -/
 def Ctx.at (cancel : Cancel) (table : Nat → Item → BaseIO Unit) (shared : Item → BaseIO Unit)
-    (l : Local) (i : Nat) : Ctx :=
-  { cancel := cancel, resume := table i, routeAt := table, resumeShared := shared, «local» := l,
-    worker := i, workerKnown := true }
+    (ownerWake : Nat → Item → BaseIO Unit) (executorToken : Sched.Executor.OwnerToken) (l : Local)
+    (i : Nat) : Ctx :=
+  { cancel := cancel, resume := table i, routeAt := table, resumeShared := shared,
+    ownerWake := some ownerWake, executorToken := some executorToken, «local» := l, worker := i,
+    workerKnown := true }
 
 /-- **The same context, with the local route read for the worker that fires the step about to run.** This is
-what makes a route fire-time: the context travels — its token, its ambient context and the route table travel
-with it — and the route is read here, at the index the item is fired with. The identity travels the same way:
-the firing worker becomes the context's `worker`, and a context a runtime built stays known, so a step
-delivered to another carrier is the owner there rather than where it was created. -/
+what makes a route fire-time: the context travels — its token, its ambient context, the route table, the
+owner-wake table and the executor's identity — and the route is read here, at the index the item is fired with.
+The owner-wake table travels unresolved for the same reason: its index is the firing worker, so a step delivered
+to another carrier wakes the owner there. The identity travels the same way: the firing worker becomes the
+context's `worker`, a context a runtime built stays known, and the executor token is kept unchanged, so a step
+delivered to another carrier is the owner there rather than where it was created and still names the executor it
+runs on. -/
 def Ctx.rebind (c : Ctx) (i : Nat) : Ctx := { c with resume := c.routeAt i, worker := i }
 
-/-- **A context for a thread that owns no worker**: one push for every route, and no identity. A callback
-that registers a continuation on behalf of no carrier step uses this, so a delivery path that reads
-`Ctx.worker?` gets `none` and takes the foreign verb rather than trusting a worker index no thread supplied. -/
+/-- **A context for a thread that owns no worker**: the same push for every route, no owner-wake route, no
+executor identity, and no worker identity. A callback that registers a continuation on behalf of no carrier step
+uses this, so a delivery path that reads `Ctx.worker?` gets `none` and takes the foreign verb, an owner check
+that needs a stable identity refuses, and a waiter that reads `Ctx.ownerWake?` gets `none` and keeps its
+caller/shared fallback, rather than trusting a worker index no thread supplied. -/
 def Ctx.unbound (cancel : Cancel) (push : Item → BaseIO Unit) : Ctx :=
-  { cancel := cancel, resume := push, routeAt := fun _ => push, resumeShared := push,
-    «local» := {}, workerKnown := false }
+  { cancel := cancel, resume := push, routeAt := fun _ => push, resumeShared := push, ownerWake := none,
+    executorToken := none, «local» := {}, workerKnown := false }
 
 /-- **A continuation delivered to whichever worker fires it**: the waiting computation's token, and an action
 whose context is re-bound at the firing index. The token is the *waiter's* and only the route is the *firer's*
@@ -607,62 +1001,41 @@ structure Task (α : Type) where
   computation leaves behind is attributed to it. -/
   token : Cancel
 
-/-- **Cancel a handle's computation**: its token is set, so `Item.fire` skips its steps from now on, the
-cancellation reserves the token's settlement, and the caller whose reservation succeeded runs the runtime's
-pre-settlement phase and settles the cell with `v` through `resolveFirst?`.
-
-The pre-settlement phase is the one the runtime installs with `Cancel.installPreSettlement`: the cancellation
-observers registered for this token, the loop registrations and native submissions it owns, and the
-outer-resolution reading. It is the same phase `Runtime.cancel` runs, so a task owner's cancellation withdraws a
-queued lookup and runs the observers — a traced `connectHost`'s withdrawal and terminal reporting among them —
-before the handle is settled. The task layer cannot retire a `Runtime.Hooks` registry itself: a `Task`/`Cancel`
-carries no `Hooks`, so a stock-task registration left under a `Hooks` the caller owns is retired by
-`Runtime.cancel`, which holds one. A cancellation observer that captures its own `Hooks` retires them during its
-finalization, which is how a `Task.cancel` draining the observer still retires a traced connect's registrations.
-
-The settlement is a reservation rather than a bare write. `reserveCancellation` claims `.cancelled` under the
-token's settlement before the phase runs, so while the reservation is held every `.completed` settlement loses: a
-completion cannot decide a direct root between the phase's trace freeze and the cancellation's own callback, and
-the winning cancellation finalizes `.cancelled` and runs the token's `onSettled` callbacks — a `connectHost`'s
-pending-client cleanup among them — before the cell value is visible. A completion that settled `.completed`
-before the reservation is the winner instead: the reservation fails, this call runs no phase, and the value that
-completion delivered is never replaced. A second cancellation that loses the reservation returns without a phase
-or a write, so the phase runs exactly once. The winner resolves the cell with `v` exactly once and immediately,
-rather than leaving an awaiter parked forever on a value that will never come; `resolveFirst?` remains the cell's
-own first-wins check. A phase failure — including an unexpected `IO` exception — is reported only after the
-settlement and the cell write are complete, so it cannot strand the awaiter.
-
-`push` is the **cancelling step's own route** — `Async.ctx`'s `resume` — because a resolution delivers the cell's
-waiters as items on the resolving step's queue: the route comes from the firer and the token from the waiter, so a
-cancelled awaiter's continuation runs on the worker that cancelled, not on the one the waiter came from.
-
-`v` is the caller's because this layer has no error of its own to give: `EAsync`'s handles are `Task (Except ε α)`,
-so a server passes `.error (.userError "…")`.
-
-Retiring the computation's `Hooks` registrations is not here but in the runtime, which is where the registry is;
-the installed pre-settlement phase performs the runtime half of the cancellation. -/
-def Task.cancel (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
+/-- internal: **The one cancellation path both `Task.cancel` and `Runtime.cancel` run.** The token is set, the settlement
+is claimed and unowned receipts are adopted; the winning claim runs the pre-settlement phase, marks it done, takes
+the counted cleanup batch and starts it. The cell settles with `v` only when the protocol reaches terminal, so a
+parked finalizer delays it; when this call's claim wins, `after` runs exactly once, once the cell is settled. A
+losing claim runs no phase and does not wait for the winner's publication: it can lose while another
+cancellation holds the claim with its cleanup still pending, or while a completion has yet to write the cell, so
+`after` runs immediately there and the cell is not necessarily settled yet. -/
+def Task.cancelCore (t : Task α) (push : Item → BaseIO Unit) (v : α) (after : IO Unit) : IO Unit := do
   t.token.set
-  if ← Cancel.reserveCancellation t.token then
-    -- This call holds the reservation, so it is the one that runs the phase and finalizes. An unexpected phase
-    -- exception is captured rather than propagated here: the settlement and the cell write below must complete
-    -- first, or the awaiter would be stranded, and the exception is rethrown after them.
+  let settle : IO Unit := do
+    let _ ← Join.resolveFirst? t.cell push v
+    after
+  if ← Cancel.claimCancellation t.token settle then
     let phaseFailure ←
       try
         Cancel.preSettlement t.token
       catch e =>
         pure (some e)
-    let (_, failure) ← Cancel.settle t.token .cancelled
-    let _ ← Join.resolveFirst? t.cell push v
+    Cancel.markPhaseDone t.token
+    let cleanupFailure ← Cancel.takeCleanups t.token
     if let some e := phaseFailure then throw e
-    if let some e := failure then throw e
+    if let some e := cleanupFailure then throw e
+  else
+    after
 
-/-- **Complete a task handle first-wins.** A completion wins the token's settlement only while no cancellation
-has reserved or settled it; a winning completion runs the root's registered observers — a `Tcp.connectHost`'s
-`.connectWon`, for the one direct-root route — *before* the cell is written, and then sets the cell through
-`Join.resolveFirst?`. A token a cancellation reserved or already settled does not write, so a losing completion
-neither replaces the cancellation's value nor delays it. The error of a failing observer is rethrown after the
-cell is settled, because the settlement it observed is complete either way. -/
+def Task.cancel (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit :=
+  Task.cancelCore t push v (pure ())
+
+/-- **Complete a task handle first-wins.** A completion wins the token's settlement only while no outcome has
+reserved or settled it and no counted cleanup slot remains outstanding; a reserved cancellation or pending cleanup
+therefore cannot be overtaken by completion. A winning completion runs the root's registered observers — a
+`Tcp.connectHost`'s `.connectWon`, for the one direct-root route — *before* the cell is written, and then sets the
+cell through `Join.resolveFirst?`. An existing reservation or settlement makes this completion lose; it neither
+replaces the winner's value nor delays it. The error of a failing observer is rethrown after the cell is settled,
+because the settlement it observed is complete either way. -/
 def settleCompleted (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
   let (won, failure) ← Cancel.settle t.token .completed
   if won then
@@ -734,6 +1107,68 @@ def Async.await (t : Task α) : Async α := ⟨fun k ctx => do
   match ← t.cell.value? with
   | some v => k v ctx
   | none   => Join.onReady t.cell ctx k⟩
+
+namespace Cancel
+
+/-- internal: **Claim the ordinary path for one registered finalizer.** Returns the handle whose cell the finalizer's
+completion resolves, so the ordinary path awaits it cooperatively; `none` means this call did not acquire the slot
+and the finalizer must not be run here. The entry may be absent, already owned or accounted, or the task may already
+be claimed or settled. -/
+def beginOrdinaryCleanup (c : Cancel) (id : Nat) (push : Item → BaseIO Unit) :
+    IO (Option (Task (Except IO.Error Unit))) := do
+  let cell ← (Join.new : IO (Join (Except IO.Error Unit)))
+  let cancel ← Cancel.new
+  let entry? ← (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    if s.settled.isSome || s.claim.isSome then return none
+    match s.cleanup.entries.find? (fun e => e.id == id) with
+    | none => return none
+    | some entry =>
+        match entry.slot with
+        | .unclaimed =>
+            if s.cleanup.slots.contains id || s.cleanup.accounted.contains id then return none
+            modify fun _ => { s with cleanup := { s.cleanup with
+              entries := s.cleanup.entries.map fun e =>
+                if e.id == id then { e with slot := .ordinary } else e
+              slots := s.cleanup.slots ++ [id] } }
+            return some entry
+        | _ => return none
+  match entry? with
+  | none => return none
+  | some entry =>
+      dispatchSlot c entry (fun r => Join.resolveFirst cell push r)
+      return some ⟨cell, cancel⟩
+
+/-- **The cleanup accessor's poll.** Without a cancellation claim it reports `.ok ()` immediately — the cleanup
+channel belongs to cancellation, not to a live ordinary finalizer. After a claim it reports the published result,
+or parks the waiter until the terminal publication delivers it. -/
+private def pollCleanup (c : Cancel) (ctx : Ctx) (k : Except IO.Error Unit → Ctx → IO Unit) :
+    IO (Option (Except IO.Error Unit)) := do
+  let run : Except IO.Error Unit → IO Unit := fun r =>
+    ctx.resumeShared (Item.ofIndexed none (fun i => k r (ctx.rebind i)))
+  (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    let cancelled := claimedCancellation s
+        || (match s.settled with
+            | some .cancelled => true
+            | _               => false)
+    if !cancelled then return some (.ok ())
+    match s.cleanup.published with
+    | some r => return some r
+    | none =>
+        let id := s.cleanup.nextWaiterId
+        modify fun _ => { s with cleanup := { s.cleanup with
+          nextWaiterId := id + 1
+          waiters := s.cleanup.waiters ++ [{ id := id, run := run }] } }
+        return none
+
+end Cancel
+
+def Task.awaitCleanup (t : Task α) : Async (Except IO.Error Unit) :=
+  ⟨fun k ctx => do
+    match ← Cancel.pollCleanup t.token ctx k with
+    | some r => k r ctx
+    | none   => pure ()⟩
 
 /-- **The first of several handles to become ready.**
 

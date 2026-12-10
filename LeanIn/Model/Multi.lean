@@ -521,14 +521,16 @@ def Multi.stealInto (m : Multi α cap) (i j : Nat) : Option (Multi α cap) :=
           some { m with workers := setAt m.workers j (pv.takeFromRing).2, taken := m.taken + 1 }
         else none
 
-/-- **A carrier parks.** Only from its own empty queue, an empty pinned lane *and* an empty shared list, so
-the check and the park are one step and nothing can arrive between them. The pinned-lane requirement is what
-keeps `PinnedZero`: pinned work is a reason a carrier is not parked. -/
+/-- **A carrier parks.** Only from its own empty queue, an empty pinned lane *and* an empty shared list, and
+only while the composition is not stopping, so the check and the park are one step and nothing can arrive
+between them. The pinned-lane requirement is what keeps `PinnedZero`: pinned work is a reason a carrier is
+not parked. -/
 @[expose] def Multi.park (m : Multi α cap) (i : Nat) : Option (Multi α cap) :=
   match m.workers[i]? with
   | none => none
   | some p =>
-    if p.inFlight = 0 ∧ (m.pinned[i]?).getD [] = [] ∧ m.inject.items = [] ∧ m.parkedAt i = false then
+    if p.inFlight = 0 ∧ (m.pinned[i]?).getD [] = [] ∧ m.inject.items = []
+        ∧ m.stopping = false ∧ m.parkedAt i = false then
       some { m with parked := setAt m.parked i true }
     else none
 
@@ -718,7 +720,7 @@ theorem stealInto_spec {m m' : Multi α cap} {i j : Nat} (hs : m.stealInto i j =
 
 theorem park_spec {m m' : Multi α cap} {i : Nat} (hs : m.park i = some m') :
     ∃ p, m.workers[i]? = some p ∧ p.inFlight = 0 ∧ (m.pinned[i]?).getD [] = []
-      ∧ m.inject.items = [] ∧ m.parkedAt i = false
+      ∧ m.inject.items = [] ∧ m.stopping = false ∧ m.parkedAt i = false
       ∧ m' = { m with parked := setAt m.parked i true } := by
   unfold Multi.park at hs
   split at hs
@@ -727,8 +729,23 @@ theorem park_spec {m m' : Multi α cap} {i : Nat} (hs : m.park i = some m') :
     split at hs
     · rename_i hcond
       simp only [Option.some.injEq] at hs
-      exact ⟨p, hp, hcond.1, hcond.2.1, hcond.2.2.1, hcond.2.2.2, hs.symm⟩
+      exact ⟨p, hp, hcond.1, hcond.2.1, hcond.2.2.1, hcond.2.2.2.1, hcond.2.2.2.2, hs.symm⟩
     · exact absurd hs (by simp)
+
+/-- Nothing parks once the composition is stopping: a stop closes the park transition, rather than only
+being copied into the projection. -/
+theorem park_none_of_stopping {m : Multi α cap} {i : Nat}
+    (hstop : m.stopping = true) : m.park i = none := by
+  unfold Multi.park
+  split
+  · rfl
+  · rename_i p hp
+    split
+    · rename_i hcond
+      have hfalse : m.stopping = false := hcond.2.2.2.1
+      rw [hstop] at hfalse
+      exact absurd hfalse (by decide)
+    · rfl
 
 theorem pushPinned_spec {m m' : Multi α cap} {i : Nat} {x : α} (hs : m.pushPinned i x = some m') :
     ∃ lane, m.pinned[i]? = some lane
@@ -826,7 +843,7 @@ theorem held_stealInto {m m' : Multi α cap} {i j : Nat} (hs : m.stealInto i j =
 
 theorem held_park {m m' : Multi α cap} {i : Nat} (hs : m.park i = some m') :
     m'.held = m.held := by
-  obtain ⟨p, hp, _, _, _, _, heq⟩ := park_spec hs
+  obtain ⟨p, hp, _, _, _, _, _, heq⟩ := park_spec hs
   rw [heq]
   rfl
 
@@ -1143,7 +1160,7 @@ theorem stealInto_invariant {m m' : Multi α cap} {i j : Nat}
 
 theorem park_invariant {m m' : Multi α cap} {i : Nat}
     (hs : m.park i = some m') (h : m.Invariant) : m'.Invariant := by
-  obtain ⟨p, hp, hempty, hpinned, hinj, hfree, heq⟩ := park_spec hs
+  obtain ⟨p, hp, hempty, hpinned, hinj, _, hfree, heq⟩ := park_spec hs
   rw [heq]
   refine ⟨?_, ?_, ?_, h.bounded, ?_, by simpa only [Multi.PinnedAligned] using h.pinnedAligned, ?_⟩
   · refine ⟨h.wf.1, ?_, h.wf.2.2⟩
@@ -1606,6 +1623,27 @@ theorem parkHoldingOwnWork_breaks_ZeroParked (x : α) (hcap : 0 < cap) :
   have h0 := hz 0 (({ emptyPool α with cap := cap } : Pool α).submit [] x).2 rfl rfl
   have hq := inFlight_oneRing (α := α) (cap := cap) x hcap
   omega
+
+/-- **A park that does not test the stopping flag** — `Multi.park`'s guard with the stopping test
+dropped and spelled out rather than derived from `Multi.park`, so the control's transition does not
+change when the guard does. -/
+def Multi.parkIgnoringStopping (m : Multi α cap) (i : Nat) : Option (Multi α cap) :=
+  match m.workers[i]? with
+  | none => none
+  | some p =>
+    if p.inFlight = 0 ∧ (m.pinned[i]?).getD [] = [] ∧ m.inject.items = [] ∧ m.parkedAt i = false then
+      some { m with parked := setAt m.parked i true }
+    else none
+
+/-- **The stopping test is load-bearing.** A stopped composition still has an unparked carrier, and the
+same park without the stopping test parks it — the transition `park_none_of_stopping` refuses is
+reachable, so that guard is not vacuous. -/
+theorem parkIgnoringStopping_breaks_stopping :
+    ∃ m m' : Multi α cap,
+      m.Reachable ∧ m.stopping = true ∧ m.parkedAt 0 = false ∧
+      m.parkIgnoringStopping 0 = some m' ∧ m'.parkedAt 0 = true := by
+  refine ⟨(Multi.initial α cap 1).stop, { (Multi.initial α cap 1).stop with parked := [true] },
+    Multi.Reachable.stop (Multi.Reachable.init 1 (by omega)), rfl, rfl, rfl, rfl⟩
 
 /-- **The steal counts what it removes.** From a reachable state holding one item in a victim's ring, a
 steal that removes the element without counting the take leaves less held and taken than submitted. -/

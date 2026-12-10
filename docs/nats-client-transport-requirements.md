@@ -1,9 +1,11 @@
 # LeanIn requirements: a NATS client transport backend
 
-Status: requirements document for an independent implementation in LeanIn.
+Status: requirements document for the NATS client's transport backend. LeanIn
+supplies the TCP and verified TLS layers; `sc-http-lean` supplies the WebSocket
+layer for `ws://` and `wss://`.
 Consumer: `scidonia/nats-lean`, Lean 4.35.0.
 This is not an implementation plan; it states the observable capabilities and
-contracts the consumer needs.
+contracts the consumer needs from both layers.
 
 ## 1. Purpose and boundary
 
@@ -17,13 +19,19 @@ The NATS Lean client has four carriers:
 
 The client's protocol/session model is pure Lean and runtime-independent. The
 carriers currently live on `Std.Async` (plus `leanws` for WebSocket). The goal
-is a LeanIn backend for the same carriers, without a second copy of the NATS
-protocol and without running `Std.Async` inside a LeanIn carrier.
+is a backend for the same carriers, without a second copy of the NATS protocol
+and without running `Std.Async` inside a carrier: LeanIn supplies the TCP and
+verified TLS layers, and `sc-http-lean` supplies the WebSocket layer for
+`ws://` and `wss://`.
 
 LeanIn is a distinct runtime with its own libuv loop, `Task.Async`/`Task.EAsync`,
-scheduler, `select`, `Clock`, `Mutex`, `Channel`, TCP client, and WebSocket
-client. It has no TLS client, no DNS/IPv6 transport, and its WebSocket client is
-concrete over its TCP client. Those are the gaps this document scopes.
+scheduler, `select`, `Clock`, `Mutex`, `Channel`, TCP client, and verified TLS
+client; its `Tcp.connectAddr`/`connectHost` provide A/AAAA resolution and
+total-deadline handling (`TC4`, `TC5`), and G2 is met. The
+WebSocket layer for `ws://` and `wss://` is not part of LeanIn: `sc-http-lean`
+supplies it; the consumer obligations in §3.4 remain requirements on that
+external layer, and the W scenarios in §8 are the NATS client's own acceptance
+outside LeanIn.
 
 `Std.Async` compatibility is **not** a requirement. A production path must not
 call `Async.block`, a `Std.Async` promise, or the stock socket reactor from a
@@ -52,6 +60,11 @@ primitives below exist.
 | Race/select that can cancel a losing I/O operation | yes |
 | Timeout via LeanIn's clock | yes |
 | Service-runtime support: spawn handler tasks and wait for accepted work | yes |
+
+The consumer's `ws://` and `wss://` carriers still need a WebSocket client over
+TCP and over verified TLS. `sc-http-lean` supplies that layer, while the W
+scenarios in §8 are the NATS client's own acceptance of the composed carriers,
+not a LeanIn capability.
 
 ## 3. Required public surface
 
@@ -156,11 +169,11 @@ the constructor, not on parsing prose.
 
 ### 3.4 WebSocket
 
-The WebSocket client must be generic over the byte transport, or expose two
-constructors over TCP and TLS:
+The WebSocket client must be generic over the byte transport, or offer
+constructors over TCP and over a TLS stream:
 
-- `connect` over TCP for `ws://`;
-- `connectOver` over a TLS stream for `wss://`.
+- `ws://` — WebSocket over TCP;
+- `wss://` — WebSocket over verified TLS.
 
 It must support:
 
@@ -175,9 +188,10 @@ It must support:
 - no TLS code inside the WebSocket layer; `wss` is the TLS stream plus the same
   WebSocket implementation.
 
-The existing LeanIn WebSocket client is a useful starting point, but it is
-currently concrete over `Tcp.Client`, has no transport abstraction, no TLS, and
-its read path is not selectable/cancelable in the required sense.
+The WebSocket layer is supplied by `sc-http-lean`; these requirements are the
+consumer's obligations on that external layer, not a LeanIn module. The W
+scenarios in §8 are the NATS client's acceptance for `ws://` and `wss://`,
+owned and run outside LeanIn.
 
 ### 3.5 Runtime primitives needed by the NATS client shell
 
@@ -227,12 +241,14 @@ that the first bytes on the socket be a TLS ClientHello.
 
 ### 4.2 WebSocket over TLS
 
-```text
-tcp  ← Tcp.connect(host, port)
-tls  ← Tls.start(tcp, host, {caFile})
-ws   ← WebSocket.connectOver(tls, authority, target)
-recv binary messages; send binary messages; close with a bounded wait
-```
+For `wss://` the consumer needs two separately supplied layers composed in
+order: a verified TLS stream over TCP, then a WebSocket upgrade for the
+requested authority and target through the external WebSocket layer. The
+composition must carry exactly one verified TLS layer beneath the WebSocket
+upgrade; no second TLS layer is required. Binary messages cross the composed
+carrier byte-for-byte, and close waits a bounded time. This document names no
+LeanIn WebSocket entry point and prescribes no invocation route for the
+external layer.
 
 ### 4.3 Lifecycle
 
@@ -330,6 +346,10 @@ Minimum scenarios:
 
 ### WebSocket
 
+These scenarios are the NATS client's own acceptance for `ws://` and `wss://`,
+owned and run outside LeanIn; they exercise the WebSocket layer the client
+composes, not a LeanIn executable.
+
 - **W1** plaintext binary echo; exact bytes.
 - **W2** TLS binary echo through `wss`; exact bytes.
 - **W3** fragmented message reassembly and a max-message refusal.
@@ -338,6 +358,8 @@ Minimum scenarios:
   reader.
 - **W6** text versus binary distinction preserved.
 - **W7** bad accept / bad upgrade refusals are typed.
+- **W8** typed TLS errors through `wss`: chain and name refusal, plus timeout,
+  surface as the TLS layer's typed errors.
 
 ### Runtime/service
 
@@ -352,17 +374,21 @@ Minimum scenarios:
 ### Downstream integration
 
 The final integration test lives in `scidonia/nats-lean`, not LeanIn: its
-`nats://`, `tls://`, `ws://`, and `wss://` contract suites must run against a
-LeanIn transport backend, including chain/name refusal, timeout, tail handling,
-subscription, request/reply, drain/close, and passive TLS termination. LeanIn's
-own acceptance above is necessary but not sufficient for that integration.
+`nats://`, `tls://`, `ws://`, and `wss://` contract suites must run against the
+assembled backend — LeanIn's TCP and verified TLS layers with the WebSocket
+layer supplied by `sc-http-lean` — including chain/name refusal, timeout, tail
+handling, subscription, request/reply, drain/close, and passive TLS termination.
+The `ws://` and `wss://` suites exercise the external layer; the LeanIn
+acceptance above is necessary but not sufficient for that integration.
 
 ## 9. Deliverables
 
-- Public modules and docs for the new TCP/TLS/WebSocket capabilities.
-- Contract tests under `tests/` with adjacent shell fixtures, following
-  `tests/tcp-client-contract.md` and `tests/websocket-client-contract.md`.
-- At least one runnable example for `ws` and `wss`.
+- Public modules and docs for the new TCP/TLS capabilities in LeanIn, and public
+  modules, docs, and a runnable `ws`/`wss` example for the WebSocket layer in
+  `sc-http-lean`.
+- Contract tests under `tests/` with adjacent shell fixtures for the TCP/TLS
+  capabilities, following `tests/tcp-client-contract.md`; W1–W8 are the NATS
+  client's acceptance for `ws://` and `wss://`, owned and run outside LeanIn.
 - Documentation of trust behavior, cancellation, close semantics, and the
   explicit non-goals.
 - No change to existing server/HTTP behavior, proofs, or tests except where a
@@ -373,8 +399,8 @@ own acceptance above is necessary but not sufficient for that integration.
 These are for the implementing agent to decide and document:
 
 - typeclass versus record for the byte transport;
-- whether the WebSocket client is generic over transport or has TCP/TLS
-  constructors;
+- whether the external WebSocket client is generic over transport or has
+  TCP/TLS constructors;
 - DNS strategy (`uv_getaddrinfo` on the loop or blocking-pool `getaddrinfo`);
 - exact cancellation primitive for a losing read;
 - closeable-channel shape;

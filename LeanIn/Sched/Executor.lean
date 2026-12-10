@@ -310,6 +310,68 @@ private def pop (lane : PinnedLane α) : Option (α × PinnedLane α) :=
 
 end PinnedLane
 
+namespace Executor
+
+/-- The representation of an executor's identity token: the serial number `Executor.new` minted for it. Private,
+so the public token type has no numeric projection and no consumer can name the number behind one. -/
+private structure OwnerTokenImpl where
+  /-- The executor's own serial number, unique among the executors one process builds. -/
+  serial : Nat
+
+namespace OwnerToken
+
+/-- The operations behind an owner token, kept in a private spec so the public type has no public constructor
+and no numeric eliminator. -/
+private structure Spec where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation value a mint produced. -/
+  ofImpl : OwnerTokenImpl → ty
+  /-- Unwrap a value for the comparison inside this file. -/
+  toImpl : ty → OwnerTokenImpl
+
+private def specImpl : Spec where
+  ty := OwnerTokenImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end OwnerToken
+
+/-- **A stable identity for one executor instance.** Minted exactly once by `Executor.new` and carried by every
+`Task.Ctx` that executor fires, so an owner-only operation can tell two executors' worker `0` apart. A token
+rather than a number: its representation is the private spec above, so a caller can pass one and compare it with
+`OwnerToken.same`, but cannot construct one, read a serial out of it, or derive it from a worker index. -/
+def OwnerToken : Type := (OwnerToken.spec).ty
+
+namespace OwnerToken
+
+private def ofImpl (i : OwnerTokenImpl) : OwnerToken := (OwnerToken.spec).ofImpl i
+
+private def toImpl (t : OwnerToken) : OwnerTokenImpl := (OwnerToken.spec).toImpl t
+
+/-- The next unused serial number. Global because the identity of an executor is minted before any executor
+holds it, and every mint must be unique even when two executors are built concurrently. -/
+private initialize serialCounter : Std.Mutex Nat ← Std.Mutex.new 0
+
+/-- Mint one executor's identity. Private: `Executor.new` is the only caller, so no other declaration can mint a
+token that would name no executor. -/
+private def mint : IO OwnerToken := do
+  let serial ← serialCounter.atomically do
+    let n ← get
+    set (n + 1)
+    return n
+  return ofImpl ⟨serial⟩
+
+/-- **Whether two tokens name the same executor instance.** The identity comparison an owner check makes; not a
+`BEq` instance, so a token cannot be compared accidentally where a value comparison was meant. -/
+def same (a b : OwnerToken) : Bool := (toImpl a).serial == (toImpl b).serial
+
+end OwnerToken
+
+end Executor
+
 /-- An executor: one mutex per worker's pool, one per worker's pinned lane, one over the shared cell, and one
 condvar every park waits on. -/
 structure Executor (α : Type) (cap : Nat) where
@@ -344,6 +406,10 @@ which is why the ring can afford it and the unbounded inject could not (`Data/De
 critical section can see the placeholder: the lock is held for the whole transaction, and the value the
 transaction computes is written back before the lock is released. -/
   poolPlaceholder   : Pool α cap
+  /-- **This executor's stable identity**, minted once by `Executor.new`. The runtime puts it on every `Ctx` it
+  fires, so an owner-only operation can distinguish this executor's worker `i` from the same index of another
+  executor; a worker index alone cannot. -/
+  private token           : Executor.OwnerToken
 
 /-- **Replace the entry at index `i`**, leaving a list that is too short alone. Written out rather than taken
 from core because the per-carrier list is indexed by worker number and a partial list must not be a defect. -/
@@ -364,6 +430,9 @@ private def buildCells {β : Type} : (n : Nat) → IO β → IO { a : Array β /
       return ⟨a.push x, by simp [Array.size_push, ha]⟩
 
 def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) := do
+  -- The executor's identity is minted once, here, and carried by every context it fires; nothing later can
+  -- replace or re-derive it.
+  let token ← Executor.OwnerToken.mint
   -- A pool and a pinned lane per carrier, and never zero: every transaction resolves its worker index modulo
   -- these counts, and the proof each array carries is what makes that index land inside one of them.
   let n := max 1 workers
@@ -381,7 +450,12 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
            cv                := ← Std.Condvar.new
            metered           := false
            counters          := ← Std.Mutex.new ((List.range n).map (fun _ => ({} : CarrierCounters)))
-           poolPlaceholder   := emptyPool α cap }
+           poolPlaceholder   := emptyPool α cap
+           token             := token }
+
+/-- **This executor's stable identity token**, read by the runtime when it builds a step's `Ctx`. The represen-
+tation is private, so a holder can only pass it on or compare it with `OwnerToken.same`. -/
+def Executor.ownerToken (e : Executor α cap) : Executor.OwnerToken := e.token
 
 /-- How many carriers this executor was built with. -/
 def Executor.workerCount (e : Executor α cap) : Nat := e.workers.size

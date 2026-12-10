@@ -348,17 +348,19 @@ fields:
   by a computation it did not spawn: `child == scope`, `unrelated == root`. The affirmative control, in
   the same record, is `scope != root`, so the pair is not a comparison of two defaults; and
   `childOnCarrier == yes` with `childTid == carrier` and `childAfterPark == yes`, so the read happened
-  on the carrier, in the child's resumed step. `carrierCount` (recorded `1`, naming why the clause's
-  second half is W8's), `trace` and `runUs` are recorded, never asserted.
+  on the carrier, in the child's resumed step. `carrierCount` (recorded `1`, because this run is the
+  one-carrier control; the runtime supports P carriers (D19) and the cross-carrier law is stated at P
+  carriers (D16)), `trace` and `runUs` are recorded, never asserted.
 - **SC15-O2** — `Registry.drain` returns only after the outstanding handlers finish, and the live count
   falls to zero: `heldBefore == k` and `begins == k` (the registry held `k` handles and all began),
   `completions + cancelled == heldBefore` (every held handler is accounted for),
   `completedAtDrainReturn == completions`, `liveAtDrainReturn == 0` and `heldAfter == 0`. The
   affirmative control, in the same record, is `liveHighWater == heldBefore` and `heldBefore != 0`.
 - **SC15-O3** — a cancelled handle neither hangs the drain nor runs on: `cancelOutcome == error` (a
-  caller awaiting a handle the drain took gets the cancellation), `cancelledEndByHandler == no` (no
-  step of the cancelled handler ran after the cancellation; the canceller's own `end` is the control
-  that the append is reachable), `heldAfter == 0`, and `drainReturned == yes`.
+  caller awaiting a handle the drain took gets the cancellation), `cancelledEndByHandler == no` (the
+  cancellation settles the cell after its counted cleanup — an empty batch here — and no body step of
+  the cancelled handler runs afterwards; the canceller's own `end` is the control that the append is
+  reachable), `heldAfter == 0`, and `drainReturned == yes`.
 
 `cancelled` is the number of handles the mode cancelled; `completions` is the final reading of the
 handlers that reached their own end; `completedAtDrainReturn` and `liveAtDrainReturn` are `D`'s
@@ -390,31 +392,32 @@ SC15 Then: a task spawned from the client does not read the installed local
 
 and the same record carries SC15-O2's red: `heldBefore=4 begins=4 cancelled=1 completions=3
 completedAtDrainReturn=0 liveAtDrainReturn=3 heldAfter=0`, so `completedAtDrainReturn == completions` is
-false against `completions=3`. **SC15-O3 is green on the staged tree**: the cancellation resolves the
-cancelled handle's cell (`Join.resolveFirst`), so `drain`'s await takes `Async.await`'s "already there"
-path, `cancelOutcome=error`, `cancelledEndByHandler=no`, `heldAfter=0` and `drainReturned=yes`. Its value
-is the field that would otherwise be a hang: on the naive directions — awaiting a cell never resolved —
-the drain does not return, which the watchdog reports as a defect of the invocation rather than as an
-assertion. The record exercises O3's detector by a mutation of the fix (a "cancel-aware" `drain` that
-skips handles whose token is set), not by the staged tree. A red is only a red if it is a clause's own
-assertion: a missing or malformed record, a non-zero exit without a `fail` line, or a watchdog expiry is
-a setup error, not the `Then`.
+false against `completions=3`. **SC15-O3 is green on the staged tree**: the cancellation there resolved the
+cancelled handle's cell (`Join.resolveFirst`), so `drain`'s await takes `Async.await`'s "already there" path,
+`cancelOutcome=error`, `cancelledEndByHandler=no`, `heldAfter=0` and `drainReturned=yes`. On the current tree
+the same fields follow the cancellation's counted cleanup (an empty batch here), which settles the cell by the
+same first-wins write. Its value is the field that would otherwise be a hang: on the naive directions —
+awaiting a cell never resolved — the drain does not return, which the watchdog reports as a defect of the
+invocation rather than as an assertion. The record exercises O3's detector by a mutation of the fix
+(a "cancel-aware" `drain` that skips handles whose token is set), not by the staged tree. A red is only a
+red if it is a clause's own assertion: a missing or malformed record, a non-zero exit without a `fail` line,
+or a watchdog expiry is a setup error, not the `Then`.
 
 **Why, and what it rests on.** The value travels where the `ctx` travels, so a child inherits the
 innermost enclosing `withLocal` at its spawn site purely by the `ctx` its steps close over — the
 reader's signature gains no parameter. The second half of the acceptance clause, "not from a task on
-another carrier", is **not observable and is not asserted**: the runtime is single-carrier and the
-cross-carrier half is W8's, so `carrierCount=1` records the deferral and the clause is rendered as the
-inheritance/non-inheritance pair on one carrier. For the drain, the registry's membership is one
-`Std.Mutex`-guarded list; `drain`'s take-and-clear is a single critical section and its awaits happen
-outside it, so no `Async` is ever called under the lock. A cancelled handle cannot hang the drain because
-`Task.cancel` resolves its cell through `Join.resolveFirst`, and it cannot run on because every step of a
-cancelled computation is skipped at `Item.fire`; the presence of the canceller's `end` is what shows the
-append is reachable. No assertion is a duration and no order is a clock: the only orderings are enforced
-by the `IO.Promise` gates the mode's own steps resolve, and the three invocations must read the same
-fields. The mode also prints three measurement rows — `registrybench|`, `registryhand|` and
-`registryheld|`, the add path, the drain path and a bare-`List` hand comparison — printed and never
-asserted. `runUs` on both records, and `carrier`, are printed, never asserted.
+another carrier", is **not observable in this run and is not asserted**: the runtime supports P carriers
+(D19) and the cross-carrier half is the stated P-carrier law (D16), so `carrierCount=1` records that
+this run is the one-carrier control and the clause is rendered as the inheritance/non-inheritance pair.
+For the drain, the registry's membership is one `Std.Mutex`-guarded list; `drain`'s take-and-clear is a
+single critical section and its awaits happen outside it, so no `Async` is ever called under the lock.
+A cancelled handle cannot hang the drain because `Task.cancel` runs its counted cleanup and then settles its
+cell, and its body cannot run on because every body step of a cancelled computation is skipped at `Item.fire`;
+the presence of the canceller's `end` is what shows the append is reachable. No assertion is a duration and no
+order is a clock: the only orderings are enforced by the `IO.Promise` gates the mode's own steps resolve, and
+the three invocations must read the same fields. The mode also prints three measurement rows —
+`registrybench|`, `registryhand|` and `registryheld|`, the add path, the drain path and a bare-`List` hand
+comparison — printed and never asserted. `runUs` on both records, and `carrier`, are printed, never asserted.
 
 ______________________________________________________________________
 
@@ -475,12 +478,14 @@ servedBeforeNormal|runUs`. The three clauses are read from their own named field
   (`loserValue == 10`, its own value produced after `select` returned), with `join` collecting both
   values in list order (`joined == 10,20`). `winnerValue`, `carrier` and `runUs` are recorded, never
   asserted.
-- **SC16-O2** — `race` cancels its losers with W5's laws: `loserOutcome == error` (a caller awaiting
-  the cancelled loser gets the race's value, exactly once), `loserRanOn == no` (no step of the loser
-  ran after the race returned), `loserFinal == error`, and `pendingAfter == 0` read immediately after
-  `race` returned and before the loser's gate is released. The control, in the same record, is
-  `winnerRan == yes` and `pendingBefore != 0`: the loser was parked with a registration before the
-  race, so `pendingAfter == 0` is a change of state, not a reading of zero.
+- **SC16-O2** — `race` cancels its losers with W5's laws: it cancels the loser and does not wait for
+  its cleanup; the loser's cell settles with the race value after its counted cleanup, so
+  `loserOutcome == error` (a caller awaiting the cancelled loser gets the race's value, exactly once),
+  `loserRanOn == no` (no body step of the loser ran after the race returned), `loserFinal == error`,
+  and `pendingAfter == 0` read immediately after `race` returned and before the loser's gate is
+  released — the loser's registration is retired. The control, in the same record, is `winnerRan ==
+  yes` and `pendingBefore != 0`: the loser was parked with a registration before the race, so
+  `pendingAfter == 0` is a change of state, not a reading of zero.
 - **SC16-O3** — the priority argument changes the order the queue serves: `normalThenHigh ==
   high,normal` and `highThenNormal == high,normal` (a `.high` spawn is served before a `.normal` spawn
   regardless of issue order), with `servedBeforeHigh == 0` and `servedBeforeNormal == k`. The control,
@@ -524,9 +529,10 @@ body, so both handles resolve and the staged `select` does not hang.
 handle resolved while `select` waits resolves the shared target and a later resolution is ignored,
 which is why the root calls `select` before any child has run. `select` does not cancel its losers
 because the task layer has no `Hooks` to retire a registration and "wait for the first of several,
-then continue with the rest" is a legitimate use; `race` adds `cancel`, so a loser resolves with the
-race's value exactly once and immediately (`resolveFirst`), no step of it runs afterwards
-(`Item.fire`), and its registration is retired (`hooks.retire`). The priority argument is a placement
+then continue with the rest" is a legitimate use; `race` adds `cancel`, so a loser settles with the
+race's value exactly once after its counted cleanup (`resolveFirst`), no body step of it runs afterwards
+(`Item.fire`), and its registration is retired (`hooks.retire`); `race` returns the winner without waiting for
+the loser's cleanup (CF5). The priority argument is a placement
 choice — `.high` uses the one-slot LIFO buffer, `.normal` the FIFO ring — and promises nothing about
 when a task runs. No assertion is a duration and no order is a clock: the only orderings are the gates
 the mode's own steps resolve, and `carrier` and `runUs` are printed, never asserted. The mode also
@@ -1140,7 +1146,7 @@ unfixed route the job is one carrier step, so its start and completion are adjac
 
 ______________________________________________________________________
 
-### SC11 — a disconnect cancels the work, and no step of it runs afterwards
+### SC11 — a disconnect cancels the work, and no step of the cancelled body runs afterwards
 
 **Actor.** A Lean executable server, one process, three actors on one executor: a **work** computation that counts
 once and then parks on a leaf it does not own; the **watcher**, which is the run's own computation — it accepts the
@@ -1165,16 +1171,18 @@ again into `counterFinal`.
 `counterAtCancel`, `counterFinal`, `pendingAtCancel`, `pendingAfterCancel`, `cancelled`, `doubleCancel` and
 `runUs`, in that order with nonempty values.
 
-`counterAtCancel = counterFinal` is the assertion: **no step of a cancelled computation runs after the cancellation
-was requested.** It is the abort law rather than a timing claim — the counter is read inside the cancelling step and
-again after the run returns, so no clock enters it, and because the leaf is resolved after the cancellation, the
-resumed step is one that would otherwise have run. `counterAtCancel ≥ 1` forbids the vacuous reading: a run in which
-the work had not started would satisfy the equality with `0 = 0` and prove nothing. `pendingAtCancel = 1` says a
-registration of the work really was outstanding when the cancellation arrived; `pendingAfterCancel = 0` says it is no
-longer counted as work in flight. `cancelled = canceled` is the handle's awaiter waking with the cancellation rather
-than parking for a value that will never come, and `doubleCancel = ok` is the first-writer law holding when a second
-cancellation arrives. `second = yes` folds in W5's second clause: a connection served *after* a cancellation is
-unaffected by it. `runUs` is printed and never asserted on.
+`counterAtCancel = counterFinal` is the assertion: **no step of the cancelled body runs after the
+cancellation was requested.** Counted cleanup is separate: this handle registers no finalizer, so its empty
+cleanup batch adds no work, and the law under test is about the body's steps alone. It is the body-step law
+rather than a timing claim — the counter is read inside the cancelling step and again after the run returns,
+so no clock enters it, and because the leaf is resolved after the cancellation, the resumed step is one that
+would otherwise have run. `counterAtCancel ≥ 1` forbids the vacuous reading: a run in which the work had not
+started would satisfy the equality with `0 = 0` and prove nothing. `pendingAtCancel = 1` says a registration
+of the work really was outstanding when the cancellation arrived; `pendingAfterCancel = 0` says it is no
+longer counted as work in flight. `cancelled = canceled` is the handle's awaiter waking with the cancellation
+rather than parking for a value that will never come, and `doubleCancel = ok` is the first-writer law holding
+when a second cancellation arrives. `second = yes` folds in W5's second clause: a connection served *after* a
+cancellation is unaffected by it. `runUs` is printed and never asserted on.
 
 The detector is exercised inside the same invocation: it accepts a well-formed record and rejects nine near-miss
 records, among them `counterFinal` one past `counterAtCancel` — the shape production prints while nothing consults
@@ -1185,8 +1193,9 @@ from the mode's output, and a control that does not hold is a fixture defect rat
 runtime's own documentation is explicit that a task created by `IO.bindTask` "will run even if the last reference to
 the task is dropped" (`Init/System/IO.lean:266-269`), and a search of the whole `Std` tree finds `IO.cancel` and
 `IO.checkCanceled` in one test helper and nowhere a socket or timer would observe them. A leaf therefore cannot be
-cancelled, and the gate is placed where a step is run: a step whose token is set does not execute, whether it was
-enqueued before the cancellation or after it.
+cancelled, and the gate is placed where a step is run: a body step whose token is set does not execute, whether
+it was enqueued before the cancellation or after it, while counted cleanup is dispatched as cleanup work on its
+own route rather than a body step.
 
 The two counted operands are read about *this* computation's registrations rather than about the runtime's, because
 the runtime's total includes the cancelling computation's own and is not stable at the moment of a read — a
@@ -1195,7 +1204,7 @@ thread's business. `pendingAtCancel` is the work's own registration, outstanding
 leaf the watcher has not resolved yet. `pendingAfterCancel` is the same count read *in the cancelling step,
 immediately after the cancellation*: it is `0` because the cancellation retired the entry, which is what makes that
 reading the one that discriminates the retirement half. The gate's half is what the counter is for — with the gate
-missing, the resumed step runs and the counter advances.
+missing, the resumed body step runs and the counter advances.
 
 ______
 

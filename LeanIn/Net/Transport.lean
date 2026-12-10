@@ -10,7 +10,7 @@ public section
 /-!
 # The transport interface and the one-slot read behind `recv?`
 
-A carrier — TCP, TLS, WebSocket — is used through one record of four operations (plus an optional sized read),
+A carrier — TCP or TLS — is used through one record of four operations (plus an optional sized read),
 mirroring `Std.Http.Transport`'s shape while reporting on `LeanIn.Net.Error`:
 
 * `recv` is the ordinary read with no stop or deadline.
@@ -70,7 +70,7 @@ def normalizeReadSize (size : UInt64) : UInt64 :=
   if size == 0 || size > 65536 then 65536 else size
 
 /-- **A carrier's four operations**, one dictionary passed explicitly. `α` is the carrier's own value — a
-connected socket, a TLS stream, a WebSocket channel — and every operation reports on `LeanIn.Net.Error`. -/
+connected socket or a TLS stream — and every operation reports on `LeanIn.Net.Error`. -/
 structure Transport (α : Type) where
   /-- Read up to the given number of bytes, or `none` at end of stream. The ordinary read: it does not race a
   stop or a deadline. -/
