@@ -12,7 +12,7 @@ each carrier, then the non-goals and the limits of the evidence. The workplan an
 The evidence is loopback-only and public-boundary: the fixtures drive public executables
 (`tcpClient`, `tcpClaim`, `controls`) and local Python peers, and assert on
 their stdout, exit status, and the fixture's record of what crossed the socket. The TCP and claim groups run
-manually from the dev shell; the standalone contracts run in CI through the runner's `STANDALONE` selector. None
+manually from the dev shell; the standalone subset runs in CI through the runner's `STANDALONE` selector. None
 of it reaches a non-loopback address, and none of it proves libuv internals.
 
 ## Cancellation and the read shape
@@ -165,8 +165,8 @@ change to existing LeanIn serving behavior or its proofs. The contracts stay wit
 
 ## Evidence and limits
 
-The TCP and claim carrier contracts are manual and run on Linux loopback from the dev shell; the standalone
-contracts are CI-gated through the `STANDALONE` selector. The manual aggregate:
+The TCP and claim carrier contracts are manual and run on Linux loopback from the dev shell; the runnable
+standalone subset is CI-gated through the `STANDALONE` selector. The manual aggregate:
 
 ```sh
 nix develop -c lake build tcpClient tcpClaim controls
@@ -181,7 +181,11 @@ no-argument aggregate stays manual because its TCP and claim groups are the sock
 `.github/workflows/ci.yml` keeps by hand. CI runs the `STANDALONE` selector instead,
 `nix develop -c bash tests/transport-acceptance.sh STANDALONE`, which drives the standalone runtime contracts
 enumerated in [`tests/transport-acceptance.md`](../tests/transport-acceptance.md) without the TCP and claim
-groups. `T7` lives in
+groups. The selector reports `PC1`, `RV1`–`RV6`, `PA1` and `PA10` as excluded instead of running them: `PC1`
+runs but fails its own `Then` under the owner-loop rule, the raw-VM callers use a carrier signature the merged
+runtime no longer accepts (issue #110), `PA1` targets an unavailable `Runtime.Scope.toImpl`, and `PA10`'s
+generated caller does not compile against the current API. `tests/transport-acceptance.md` records the
+mismatch for each. `T7` lives in
 [`tests/read-deadline-contract.md`](../tests/read-deadline-contract.md) and runs separately as
 `nix develop -c bash tests/read-deadline-contract.sh T7`; it drives the runtime's read registration under a
 scripted sweep rather than through a carrier.

@@ -219,7 +219,7 @@ already closed and landed in 0.10.0; Windows is out of scope.
   {
    "id": "F2",
    "title": "Clock probe and standalone contract gates",
-   "outcome": "#83 and #82 land: the harness-clock probe refuses over cancelled schedule-wheel timers, and the standalone runtime contracts are gated.",
+   "outcome": "#83 and #82 land: the harness-clock probe refuses over cancelled schedule-wheel timers, and the standalone runtime contracts are gated, with PC1, RV1–RV6, PA1 and PA10 excluded.",
    "dependsOn": [
     "C2",
     "M1",
@@ -236,7 +236,7 @@ already closed and landed in 0.10.0; Windows is out of scope.
    "profile": "Standard",
    "workflow": "build-first",
    "evidence": [
-    "the clock-probe refusal, and the standalone contract gate: nix develop -c bash tests/transport-acceptance.sh STANDALONE"
+    "the clock-probe refusal, and the standalone contract gate: nix develop -c bash tests/transport-acceptance.sh STANDALONE; it excludes PC1, RV1–RV6, PA1 and PA10 — the RV caller signature is tracked in issue #110 — with every reason recorded in tests/transport-acceptance.md"
    ],
    "commit": "test: gate the standalone runtime contracts"
   },
