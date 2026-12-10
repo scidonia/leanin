@@ -602,7 +602,32 @@ release runs the full suite and the model checks.
         "tests/pinned-api-contract.md",
         "tests/pinned-api-contract.sh",
         "tests/effect-interface-contract.md",
-        "tests/effect-interface-contract.sh"
+        "tests/effect-interface-contract.sh",
+        "LeanIn/Exe/CompatProbe.lean",
+        "LeanIn/Exe/DispatchBench.lean",
+        "LeanIn/Exe/H1Bench.lean",
+        "LeanIn/Exe/H1Target.lean",
+        "LeanIn/Exe/Server.lean",
+        "LeanIn/Exe/StdBench.lean",
+        "LeanIn/Exe/StdEcho.lean",
+        "LeanIn/Exe/StreamEcho.lean",
+        "LeanIn/Test/HandlerContract.lean",
+        "LeanIn.lean",
+        "LeanIn/Async.lean",
+        "tests/effect-interface-contract.md",
+        "tests/effect-interface-contract.sh",
+        "tests/h1-core-contract.md",
+        "tests/h1-core-contract.sh",
+        "tests/per-carrier-loop-contract.md",
+        "tests/pinned-api-contract.md",
+        "tests/pinned-api-contract.sh",
+        "AGENTS.md",
+        "docs/PERFORMANCE.md",
+        "docs/async-guide.md",
+        "docs/async-vm.md",
+        "docs/tokio-workplan.md",
+        "docs/notes/LeanIO_to_LeanIn_Porting_Handoff.md",
+        "docs/notes/LeanIn_Std_Shaped_HTTP_Surface_Plan.md"
       ],
       "overlap": "serialize",
       "overlapNote": "Shares docs/interface/decisions/transport and Test/Control/executor with D0; serialized after D0. Downstream gate cleared: sc-http-lean v0.14.0 (HTTP/1.1 server) is released.",
@@ -751,6 +776,7 @@ release runs the full suite and the model checks.
   ]
 }
 ```
+
 
 
 
