@@ -225,10 +225,9 @@ serves exactly `count=64` connections on two carrier loops. The fixture holds 64
 `/pl3/<i>`.
 
 **When.** The fixture opens all 64 connections, sends one payload `/pl3/<i>` on each, half-closes each
-write side, and reads every echo. The finite group then serves its last body, stops every sibling
-acceptor, closes each loop's own listener, drains the bodies, and returns; the executable prints the
-returned carrier-loop rows and exits. After the exit the fixture binds the same `127.0.0.1:<port>`
-again.
+write side, and reads every echo. With the count then exhausted, the group stops accepting; the
+executable prints the returned carrier-loop rows and exits. After the exit the fixture binds the same
+`127.0.0.1:<port>` again.
 
 **Then.** The fixture asserts, in this order:
 
@@ -238,8 +237,8 @@ again.
   with both owner values represented and the owners distinct.
 - **PL3-O2 — the run selected the reuseport route.** The run reports exactly one route record, and its
   value is `reuseport`.
-- **PL3-O3 — the finite group shut down cleanly.** The control-server process returns with status 0 after
-  the last of the 64 exchanges; a non-zero status is the scenario's own failure, and a watchdog expiry is
+- **PL3-O3 — the finite group returned both loops and exited with status 0.** The control-server process
+  returns with status 0 after the last of the 64 exchanges; a non-zero status is the scenario's own failure, and a watchdog expiry is
   a setup error rather than an assertion. The two returned loop rows are the evidence that both member
   loops came back from the group rather than only the accepting one.
 - **PL3-O4 — the group released its port.** After the process exits, binding and listening on the same
@@ -249,8 +248,8 @@ again.
   cannot see a holder.
 
 **Mechanism.** With the count exhausted, one acceptor observes the shared counter at zero and aborts
-every sibling's parked accept; each loop then closes its own listener handle and drains the bodies it
-accepted before the group returns. On the reuseport route each loop owns an independent listening
+every sibling's parked accept; each loop then closes its own listener handle. The public return does not
+establish completion or cancellation of bodies accepted by sibling loops. On the reuseport route each loop owns an independent listening
 socket, so the return path retires both handles; on exit the process releases the descriptors. The
 port probe is a separate process on the same user, so it sees the kernel's bind conflict and its later
 absence.
