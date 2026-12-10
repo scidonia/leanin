@@ -330,6 +330,18 @@ Its current `Std.Async`-leaf user is the throwaway `runtimeSleep` diagnostic
 (`lake exe controls --runtime-sleep`, in `LeanIn/Test/Control.lean`), not a public scenario; the scenario
 controls reach the bridge only to await the stock promises and tasks that stage their own work.
 
+**Compiled machines also have a runtime-neutral `Std.Async` backend.** `LeanIn.Async.MachineEntry` and
+`LeanIn.Async.Machine.awaitOp` use `Op.Interface`, `Completion` and `Awaitable` without LeanIn runtime types.
+`LeanIn.Async.StdAsync` defines the `Std.Async` `Ops` interface and `drive`; its
+`Awaitable Unit (Std.Async.Async α) (Except IO.Error α)` instance delivers the error-or-value result to the
+machine continuation. A downstream consumer can import only `LeanIn.Async.StdAsync` to name `MachineEntry`
+and `drive`; this driver path imports no `LeanIn.Runtime`, `LeanIn.Task` or scheduler. The existing
+`LeanIn.Async` declaration/compiler module retains its LeanIn runtime imports, and `LeanIn.Async.awaitOp`
+remains the `Task.Async` adapter — this adds a driver for the neutral representation, not a compiler split.
+STD1 drives one generated `async def` through `Machine.awaitOp` and `Op.read` with this backend. *The public
+path is implemented in `LeanIn/Async/Machine.lean` and `LeanIn/Async/StdAsync.lean`, and exercised by
+`tests/std-async-contract.md`.*
+
 **Blocking work gets off the carrier through a pool.** `Runtime.spawnBlocking (p : BlockingPool) (hooks : Hooks) (act : IO α) : Task.Async α`
 submits `act` to a `BlockingPool` — a bounded set of worker threads off the executor's queue, with its own
 queue and its own shutdown — and returns the ordinary `Task.Task α` this layer gives a spawned computation, so
@@ -493,21 +505,26 @@ executable.*
 
 **The fresh-loop route is explicit, and plain `run` keeps the listener-bound driver.** `Runtime.runFresh
 (e : Executor cap) (a : Task.Async α) : IO α` names `run`'s fresh branch explicitly: a listener bound on the
-default context can stay there while the program runs on a loop this call creates and releases. The supported
-route is **one standalone caller on the calling thread, with no other active carrier that could take the
-program's root**; a started carrier taking that root is unsupported, and on that shape the entry carries no
-ownership guarantee, including for a loop the calling thread already had. With a listener pre-bound, the
-listener's own loop is neither taken over nor driven by the entry, and the program has no listener unless it
-binds one on this loop itself. The observable this route pins for the client is the **post-return send
-refusal**: a `Tcp.Client` connected inside the program records the loop the call created, and that client's next
-send after the entry returns is refused. That refusal is the promise — not an unconditional calling-thread loop,
-and not loop identity read from the connections separate exchanges used. Plain `Runtime.run` keeps the
-listener-bound selection: with a listener bound it drives the default context (`blockOnIo`), the server path
-unchanged, and a client created inside such a run is reused across later calls; with no listener bound `run`
-takes the fresh route itself. A program that serves a listener bound before it belongs on `run`; one that needs
-its own loop while a listener stays on the default context names `runFresh`. Overlapping entries on one executor
-are not a supported shape for this route. *It is built in `LeanIn/Runtime/Basic.lean`, and RF1 drives both
-routes through the public API from a compiled caller.*
+default context can stay there while the program runs on the loop this call creates and releases. The supported
+caller-owned shape reserves worker `0` to the calling thread: `runFresh` fires the root directly on that thread,
+and the caller drains its own lane. Live carriers may start on worker `1` or above, but a carrier must not consume
+worker `0`'s lane. A `Tcp.Client` created in the caller-rooted step, and that stored client's
+completion/submission chain, remain bound to this caller loop; client-completion delivery wakes worker `0`'s
+lane. With a listener pre-bound, its loop is neither taken over nor driven by the entry, and the program has no
+listener unless it binds one on this loop itself.
+
+The pinned public observables are the root TID, two correlated exchanges on that same client while a worker-`1`
+carrier is live, and a post-return send refusal while the carrier remains active. A client created later by a
+continuation that resumes on a carrier binds to that continuation's current loop. This route promises neither
+continuation OS-thread placement nor that every client is caller-bound; its caller-loop guarantee is for the
+caller-rooted client and its stored chain. It does not promise the peer connection survives the call.
+
+Plain `Runtime.run` keeps the listener-bound selection: with a listener bound it drives the default context
+(`blockOnIo`), the server path is unchanged, and a client created inside such a run is reused across later calls;
+with no listener bound `run` takes the fresh route itself. A program that serves a listener bound before it
+belongs on `run`; one that needs its own loop while a listener stays on the default context names `runFresh`.
+Overlapping entries on one executor are not a supported shape for this route. *It is built in
+`LeanIn/Runtime/Basic.lean`, and RF1 plus RFC1 drive the two routes through the public API from compiled callers.*
 
 **The caller-owned serve route serves one listener on a loop the caller already owns.** `Runtime.serveShared
 (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks) (addr : Std.Net.SocketAddress) (count? : Option Nat)

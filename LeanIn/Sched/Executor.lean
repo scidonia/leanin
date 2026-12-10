@@ -96,10 +96,14 @@ A push a step makes on its own worker is the owner's, and the owner is running t
 owes no wake — and on the ordinary route that is the only kind of local push there is. A step's own re-enqueue
 takes the route of the worker firing it (`Ctx.resume`), and a resume that is not a step's own — the two seam
 completions (`Runtime/Leaf.lean`'s leaf continuations and `Runtime/Blocking.lean`'s blocking completion), the
-harness clock's fire, `Runtime.Handle.spawn`, the root pushes — takes the **shared** route, whose push appends
-to the inject and unparks a parked waiter *inside that section* (`Executor.pushItems`). That is the model's
-`pushLocal` premise (`docs/interface.md`'s obligation table) as an implementation fact for the ordinary route,
-rather than a convention.
+harness clock's fire, `Runtime.Handle.spawn`, and roots submitted to the shared list — takes the **shared** route,
+whose push appends to the inject and unparks a parked waiter *inside that section* (`Executor.pushItems`);
+`runFresh` and `run`'s fresh branch fire the root on the caller and reserve worker `0` for that calling thread,
+with carriers starting at index `1`. Delivery to worker `0`'s lane is guaranteed only for the client created in
+the caller-rooted step and that stored client's completion/submission chain; a client a continuation creates
+later, after resuming on a carrier, binds to that continuation's current loop. That is the model's `pushLocal`
+premise (`docs/interface.md`'s obligation table) as an implementation fact for the ordinary route, rather than
+a convention.
 
 **The group-connection exception.** A connection accepted through `Runtime.serveGroupCarriers` is placed by its
 own route: its wrapper installs the accepting worker and the connection's two pinned verbs (`Conn.setDelivery`)
