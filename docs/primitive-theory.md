@@ -208,7 +208,8 @@ already `Ring`'s container). `IO.asTask … Task.Priority.dedicated` (**A6**) is
 `Runtime.startCarriers` in library code and is already controlled by `controlDedicated`. No atomics (the
 absence above still holds), no new syscall, and no `IO.Promise` construction, so `Blocking.lean`'s direct
 promise reach stays the only one and D7's register is unchanged. `#print axioms` for the new model theorems
-names nothing beyond `propext`/`Quot.sound`, and the finding is again D13's.
+names no bridge axioms: dependencies are the Lean built-ins `propext`, `Quot.sound` and
+`Classical.choice` where a proof uses `by_cases`, `simp` or `split`. The finding is again D13's.
 
 **No change from the sync primitives (W6, D14).** `LeanIn/Task/Sync.lean` adds no primitive above and no
 citation. Its whole mechanism is one `Std.Mutex` critical section per operation — `Std.Mutex.new` and

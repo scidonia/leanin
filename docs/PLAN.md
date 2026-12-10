@@ -195,7 +195,8 @@ ______________________________________________________________________
   fairness (`both_orders_permitted`, `reacquisition_while_others_wait`). Plus vacuity checks showing
   every hypothesis is inhabited and every predicate distinguishes. **No sorries.**
 - `LeanIn/Theory/Bridge.lean` — the bridge axioms, one declaration per native operation, each with its citation, plus the `#print axioms`
-  audit, which reports that the model's theorems depend only on `propext` and `Quot.sound`.
+  audit, whose output names Lean built-ins: `propext`, `Quot.sound`, and `Classical.choice`
+  where a proof uses `by_cases`, `simp` or `split`; none is a bridge axiom.
 - `LeanIn/Test/Control.lean` — the runtime controls, one per testable axiom (A1, A2, A4, A5, A7), with
   their observations in [`evidence.md`](docs/evidence.md) §6. A3 and A4 are documented as *not*
   testable rather than skipped quietly.
