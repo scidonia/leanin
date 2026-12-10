@@ -128,7 +128,8 @@ private structure PinnedEnv where
   executorToken : Sched.Executor.OwnerToken
   /-- The owner-lane enqueue that may be called from another thread. It takes the lane, the readiness bit and
   the broadcast: a registered finalizer's *initial* cleanup item, dispatched by a canceller that may be another
-  carrier, and an awaited child's continuation whose settlement was delivered off the owner. -/
+  carrier, an awaited child's continuation whose settlement was delivered off the owner, and a winning
+  `Pinned.sleep` timer fire delivered from whichever thread drives the clock's timer. -/
   cleanupPush : Task.Item → BaseIO Unit := fun _ => pure ()
   /-- The owner-only enqueue a step already on the owning carrier makes: a cleanup computation's continuations
   re-enqueue on after they park, and an awaited child's continuation whose settlement was delivered on the
@@ -452,16 +453,25 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
             | none => k r ctx') ctx⟩
 
 /-- **Sleep on the caller's clock.** The timer is armed on the caller's clock and the step parks on its own
-cell; a fire resumes it with unit and a retirement without firing resumes it with `Pinned.cancelledError`. No
-other carrier is occupied while it waits. -/
+cell, so no other carrier is occupied while it waits; a fire that wins resumes the parked step with `.ok ()`. The
+fire runs on whichever thread drives the clock's timer, not as a step of this computation, so its settlement is
+delivered through the environment's foreign-safe push (`env.cleanupPush`) onto the connection owner's pinned
+lane — the lane, the readiness bit and the broadcast — rather than through the shared inject, and the fire then
+ends every carrier loop's native park (`Io.wakeCarrierLoops`), the wake a carrier parked in its loop's poll needs
+to see the lane item. -/
 def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
-  Pinned.ofRun fun _ => ⟨fun k ctx => do
+  Pinned.ofRun fun env => ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Unit)))
     let cancel ← Task.Cancel.new
-    let fire : IO Unit := do
-      Task.Join.resolveFirst cell ctx.resume (.ok ())
-    let onCancel : IO Unit := do
-      Task.Join.resolveFirst cell ctx.resume (.error cancelledError)
+    -- The fire and the retirement run on whichever thread armed or retired the timer, not necessarily the
+    -- connection's carrier. A winning settlement is delivered through the connection's foreign-safe pinned
+    -- lane, which sets the owning worker's readiness bit and broadcasts, and then ends its native park; a
+    -- losing settlement wakes nothing.
+    let settle (o : Except IO.Error Unit) : IO Unit := do
+      if ← Task.Join.resolveFirst? cell env.cleanupPush o then
+        Io.wakeCarrierLoops
+    let fire : IO Unit := settle (.ok ())
+    let onCancel : IO Unit := settle (.error cancelledError)
     let _retire ← clock.scheduleCancel d cancel fire onCancel
     (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, ctx.cancel⟩)).step
       (fun r ctx' => k r ctx') ctx⟩
