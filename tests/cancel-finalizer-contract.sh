@@ -27,9 +27,12 @@
 # The scenarios that need a public registration surface the API does not yet expose, or a harness
 # control mode the control surface does not provide, report exit 2 with the missing operation. They
 # are not assertion reds. Only CF1, CF2, CF3, CF9a and CF9f run a behavioral case at this base; every
-# other selector exits 2 before any assertion, and a blocked selector is never behavioral evidence.
-# CF5, CF-drain, CF7b, CF11 and CF12 require record modes that are not on this base; those selectors exit 2
-# here as setup and run only where the mode is present.
+# other selector exits 2 before any assertion. With c4 and the exact F1 overlay, ten behavioral
+# selectors run: CF1, CF2, CF3, CF5, CF-drain, CF7b, CF9a, CF9f, CF11 and CF12; the five newer finalizer
+# modes require that overlay and exit 2 here as setup. The remaining blocked selectors are CF4,
+# CF6a-CF6c, CF7a, CF9b-CF9e and CF9g for absent receipt/cleanup/registration controls, CF8 for its
+# unsupported control mode and foreign-route witness (#89) despite same-executor cancelShared, and CF10
+# for the missing pre-enqueue refusal trigger; a blocked selector is never behavioral evidence.
 # No scenario reaches a network service, a language model or a live clock.
 
 set -uo pipefail
@@ -517,7 +520,7 @@ case "$scenario" in
     check_cf7b || exit 1
     ;;
   CF8)
-    blocked CF8 "the scenario needs a public foreign cancellation route for a pinned child (public-route gap #88; Pinned.cancel refuses a foreign step). The cleanup accessor is public on the fixed tree and absent at revision 43b, a setup prerequisite only"
+    blocked CF8 "the scenario needs its CF8 control mode and foreign-route witness, which remain unsupported (#89); the same-executor non-owner Pinned.cancelShared exists, but Pinned.cancel still refuses a foreign step. The cleanup accessor is public on the fixed tree and absent at revision 43b, a setup prerequisite only"
     ;;
   CF9a)
     run_case CF9a

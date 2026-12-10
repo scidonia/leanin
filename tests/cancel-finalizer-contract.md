@@ -72,16 +72,19 @@ separate.
 ### Supported selectors at this base
 
 Exactly five selectors run a behavioral case at this base: `CF1`, `CF2`, `CF3`, `CF9a` and `CF9f`. Every
-other defined selector (`CF4`, `CF5`, `CF6a`-`CF6c`, `CF7a`, `CF7b`, `CF8`, `CF9b`-`CF9e`, `CF9g`, `CF10`,
-`CF-drain`, `CF11`, `CF12`) exits `2` before any assertion on this base; an undefined selector name is a
-setup error. `CF5`, `CF-drain`, `CF7b`, `CF11` and `CF12` are defined against the public F1 finalizer
-surface, but their record modes are not on this base, so those selectors report the missing mode as setup
-here; `CF5`, `CF-drain`, `CF7b` and `CF11` have a finalizer-inert cut expectation, while `CF12` is
-fixed-tree only. `CF4`, `CF6a`-`CF6c`, `CF9b`-`CF9e` and `CF9g` need a receipt/batch or
-cleanup-error control mode the supported surface does not provide; `CF7a` needs a registration/take path
-whose post-take registration is absent; `CF8` needs the public foreign cancellation route (#88); and `CF10`
-a public pre-enqueue refusal trigger. A prerequisite exit is setup evidence, never behavioral evidence: the
-blocked selector neither passes nor fails the case it names, and no blocked case is counted as covered.
+other defined selector exits `2` before any assertion on this base, and an undefined selector name is a
+setup error. With `c4` and the exact F1 overlay, ten behavioral selectors run: `CF1`, `CF2`, `CF3`, `CF5`,
+`CF-drain`, `CF7b`, `CF9a`, `CF9f`, `CF11` and `CF12`. The five newer finalizer modes — `CF5`, `CF-drain`,
+`CF7b`, `CF11` and `CF12` — require that overlay and exit `2` as setup on this base; on it, `CF5`,
+`CF-drain`, `CF7b` and `CF11` exercise their finalizer-inert cut expectation, and `CF12` is fixed-tree only
+with no pre-fix assertion red.
+
+The remaining blocked selectors are `CF4`, `CF6a`-`CF6c`, `CF7a`, `CF9b`-`CF9e` and `CF9g`, each for an
+absent receipt/batch, cleanup-error or registration/take control; `CF8`, whose control mode and
+foreign-route witness remain unsupported (#89) even though the same-executor non-owner `cancelShared`
+exists; and `CF10`, which lacks a public pre-enqueue refusal trigger. A blocked selector exits `2` before any
+assertion and is setup evidence, never behavioral evidence: it neither passes nor fails the case it names,
+and no blocked case is counted as covered.
 
 ### Exact-error check mode
 
@@ -452,9 +455,9 @@ parked finalizer's continuation both ran on the captured owner route, not on the
 no caller-worker equality is asserted. The record does not infer the route from token equality or worker
 coincidence.
 
-**Prerequisite.** The cleanup accessor is public. A public foreign cancellation route for a pinned child
-remains absent (tracked in #88); `Pinned.cancel` refuses a foreign step by design. The shell reports a setup
-error (exit `2`).
+**Prerequisite.** The cleanup accessor is public. The same-executor non-owner `Pinned.cancelShared` now
+exists, but the CF8 control mode and its foreign-route witness remain unsupported (tracked in #89), so the
+scenario cannot be driven through the supported control surface. The shell reports a setup error (exit `2`).
 
 **Why.** Cleanup touches owner-local state (sockets, close callbacks, connection delivery). Running it on the
 thread that happened to request the cancellation breaks owner affinity for every later operation.
