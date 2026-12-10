@@ -5,7 +5,7 @@ algorithms taken from Tokio, and machine-checked proofs for the properties that 
 
 | Document | Contents |
 |---|---|
-| [`docs/decisions.md`](docs/decisions.md) | **D0–D7 settled, O1–O3 open.** Read this first |
+| [`docs/decisions.md`](docs/decisions.md) | **D0–D29 closed.** The 0.12 roadmap is [below](#012-roadmap). Read this first |
 | [`docs/primitive-theory.md`](docs/primitive-theory.md) | What the externs guarantee: axioms, discharge, control tests |
 | [`docs/interface.md`](docs/interface.md) | The fixed interface: one spec, two implementations |
 | [`docs/nats-transport-plan.md`](nats-transport-plan.md) | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next |
@@ -56,6 +56,33 @@ Two findings did the shaping, and both were surprises:
    sockets, `Std.Sync`) is reused.
 
 ______________________________________________________________________
+
+## 0.12 Roadmap
+
+0.12.0 prioritizes what dependent libraries need to ship a feature: carrier owner records behind a real
+atomic, the broader cross-carrier cancellation surface, the multi-carrier caller-owned serve, the service
+placement answer, and the contract and test gaps a pin depends on. Proof credibility (#114–#116) and Windows
+(#60) are deferred by design.
+
+| Item | Outcome | Depends on |
+|---|---|---|
+| **O1** | Carrier owner records are published and read through a real atomic whose ordering is defined, so the owner check has a stated memory model rather than a tests-only assumption; the owner-only default is unchanged (C3, #103). | — |
+| **O2** | Cross-executor and foreign `Pinned.cancel` are a defined surface with the wake, already-stopped, duplicate and exact-once outcomes asserted, or explicitly narrowed with a documented boundary; the 0.11.0 same-executor non-owner route is unchanged (#68, #88, #111). | — |
+| **O3** | With `lp` owned by the caller and carriers started at indices 1+, admitted bodies and their stored client-completion chain reach the caller's lane; the single-caller shape and the group routes are unchanged (#118). | O2 |
+| **O4** | Accepted service requests either dispatch across carriers or the public docs state the best-effort placement explicitly; the blocking-handler serialization is documented or removed (#117). | O3 |
+| **O5** | The named stale or blocked checks either pass with corrected contracts or are recorded with precise, evidence-backed reasons, and no excluded check is counted as a pass (#91, #89, #92, #109, #110). | — |
+
+O5 has no dependency edge, but it shares `LeanIn/Test/Control.lean` and `tests/` with O1–O4, so it follows
+any overlapping runtime work on those surfaces.
+
+**Deferred by design.** #114–#116 (state-or-prove proof credibility) and #60 (Windows) cost
+dependent-unblocking capacity without shipping a dependent feature, so they wait. Downstream work in
+sc-http-lean and nats-lean — h2, websocket, JetStream and service policy — is owned there. #91 PA9-state is
+folded into O5 and closes without code if its reference is already gone. O5 also corrects two documentation
+claims found while O1 updated its documentation: the README's old "D0–D22, all closed" claim (the register
+now ends at D29) and the missing 0.12 roadmap in the README docs index and this page. The nats-lean
+P5-pinning (#91) and local-await (#94) questions are answered by O1/O2/O3's outcomes; no separate LeanIn
+item is opened until the downstream repins and reports a gap.
 
 ## 1. What we are building
 
@@ -476,7 +503,8 @@ ______________________________________________________________________
 
 ## 7. Open decisions
 
-None. All of D0–D10 are closed in [`docs/decisions.md`](decisions.md).
+None. All of D0–D29 are closed in [`docs/decisions.md`](decisions.md); the current 0.12 roadmap is
+[above](#012-roadmap).
 
 **D9 is the one to revisit** — a marker type stands in for `Send`, which is sound only if users
 respect it. The better end state is a *proved* non-interference property for a restricted subset of

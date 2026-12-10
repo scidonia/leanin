@@ -74,7 +74,8 @@ Every CM4 runtime field is a measured observation and is never `unavailable`; a 
 The oracle imports no `LeanIn.Runtime`, network or FFI code: it computes from the action and identity inputs
 the rows carry. The shell adds no harness, driver or scratch program of its own. No scenario reaches a
 network service, a language model or a live clock: the pinned route is a local loopback connection, the
-child's clock never fires, and gates are in-memory mutexes and condition variables.
+child's clock never fires, and the gates are in-memory mutexes and condition variables, except the CM2
+direct-root gate, which is an in-memory `Task.Join` gate.
 
 Exit status:
 
@@ -83,7 +84,8 @@ Exit status:
 - `1` the case's own behavioral `Then` — a differential key disagrees with its model projection, a CM1
   `cancel-await`/`observe` `awaitResult` or a CM3 `observe` `awaitResult` is not `userError`, an `awaitError`
   is not the exact supplied `userError:<message>`, a CM2 re-read does not preserve the first result kind, a
-  CM4 `noCancelAwaitCleanup` result on the `no-claim-return` row
+  CM2 direct-root observation's early or late settlement/value pair is not the completion-before-cell-write
+  relation, a CM4 `noCancelAwaitCleanup` result on the `no-claim-return` row
   is present and not `.ok ()` or its `waiterDeliveries` is not `0`, a CM4 target delivery count is nonzero
   before the take or not exactly one after the sentinel drain, the delivery does not carry the token the
   caller claimed under or the context it parked under, the `take/publish` measured `cleanup` result is not
@@ -92,7 +94,7 @@ Exit status:
 - `2` setup or infrastructure — the record mode or oracle could not run, the rows are malformed, missing,
   duplicated or not their event's exact schema, the case's event script did not hold, a runtime row that
   carries `unavailable`, a differential-key mutation control or the CM4 model-only `cleanupPoll` control
-  failed, a CM4 measured route counter or
+  failed, a CM2 direct-root registration did not return a root observer id, a CM4 measured route counter or
   ordinary-step/cancelled-step control failed, the CM4 `no-claim-return < claim < waiter-park <
   take/publish` barrier did not hold, or a CM1/CM2 affirmative control did not hold before the case
   assertion.
@@ -199,7 +201,9 @@ then covers only the case's differential keys, on the steps whose event carries 
   oracle carries `sentinelProgress` and projects the outcome kinds it needs independently. `awaitError`
   appears only where a result is actually read: on `await-error` it records the first result's exact payload,
   and on `re-read` the post-cancel second result's, both `userError:cm: CM2 finalizer failed`. It is a
-  runtime observation and not a differential key.
+  runtime observation and not a differential key. The separate `cm-control|case=CM2|…` row is not a `cm|`
+  event row and not part of this schema: it records the independent direct-root completion observation
+  described under Affirmative and comparator controls.
 - **CM3.** `cleanupCount` is the cancellation callback's counter, read at the row. `awaitResult` is emitted
   only at `observe`, from the real `cfKind` value of the terminal await; neither `cell` nor the
   cancellation input's `cause` is used as a runtime echo. `awaitError` on that row records the same await's
@@ -261,9 +265,9 @@ as evidence.
 The behavior-bearing observations have their own direct checks, separately from the schema and carried
 fields. CM1's `normalSettlements` and CM2's `sentinelProgress` are affirmative controls (exit `2` when they
 fail). CM1's `cancel-await` `awaitResult` and `awaitError` and its `observe` `awaitResult`, CM3's `observe`
-`awaitResult` and `awaitError`, CM2's `awaitError` rows and re-read equality, and CM4's `noCancelAwaitCleanup`,
-`waiterDeliveries`, `waiterToken`, `routeTableContext` and measured `cleanup` are the case's direct runtime
-`Then`s (exit `1` when they fail).
+`awaitResult` and `awaitError`, CM2's `awaitError` rows, re-read equality and direct-root completion
+observation, and CM4's `noCancelAwaitCleanup`, `waiterDeliveries`, `waiterToken`, `routeTableContext` and
+measured `cleanup` are the case's direct runtime `Then`s (exit `1` when they fail).
 
 ## Affirmative and comparator controls
 
@@ -275,6 +279,18 @@ fail). CM1's `cancel-await` `awaitResult` and `awaitError` and its `observe` `aw
   final row's `sentinelProgress` must be `after`, so the post-cancellation observation is causal rather than
   a read that could have completed in-step. Without it the late-cancellation observation is vacuous
   (exit `2`).
+- **CM2 direct-root completion observation.** The same invocation runs a separate public
+  `Async.spawnRoot` whose `resultReady` is gated on an in-memory `Task.Join` gate. `Cancel.onSettled` is
+  registered on the root token while the gate is held and again after the handle settles. Its one
+  `cm-control|case=CM2|rootRegistered=…|earlySettlement=…|earlyValue=…|lateRegistered=…|lateSettlement=…|lateValue=…`
+  line is not a model row and is not part of the differential schema. Both registrations must return `some`
+  (a non-root token registers no observer, so the observation would be vacuous; exit `2`). The early
+  observer must record `completed` and `none`: the completion is recorded before the cell is written. The
+  late observer must record `completed` and `some`: it runs immediately with the recorded outcome, after
+  the cell write. Those four values are the case's own direct runtime `Then` (exit `1`). The observation is
+  independent of CM2's pinned child, which is not a root and registers no settlement observer, and it is not
+  credited to CF9f: CF9f reads the task cell's preserved result and the finalizer count and observes no
+  settlement callback.
 - **CM2 re-read equality.** On the `re-read` row, `ordinaryCell` carries the original `firstKind` and
   `lateCancelNoOp` the post-cancel `secondKind`; the shell requires them equal and both observed values
   rather than `-`, so the refused late cancellation preserved the first result kind. A `-` on either
@@ -451,6 +467,15 @@ ordinary terminal error kind from the reached `.ownedOrdinary (.error 17)` / `Or
 state. `ownership` and `accessor` are model-only projections of the base's receipt and accessor state, not
 runtime fields.
 
+**Direct-root completion observation.** The same invocation runs an independent public
+`Async.spawnRoot` with its `resultReady` gated on an in-memory `Task.Join` gate. An observer registered on the
+root token before the gate is released records `completed` with `Join.value? = none`, and an observer
+registered after the handle settles records `completed` with `Join.value? = some`. Both registrations return a
+root observer id, the early reading is taken from inside the settlement callback before the cell write, and
+the late reading is taken from the immediate callback a post-settlement registration runs. The observation is
+separate from the CM2 pinned child (which is not a root and registers no observer) and from CF9f's result-only
+reading.
+
 **Expected own-Then failure.** Against the unfixed success path, `Pinned.finally` runs the finalizer, catches
 its failure and runs the same finalizer again: the record reports `failedFinalizerCount = 2` while the model
 projects `1`. `cleanup`, `ordinaryCell`, `cause` and `lateCancelNoOp` remain `userError` and are not the red,
@@ -615,11 +640,11 @@ carrier turns. Shared-injection restoration of the caller worker is explicitly u
 | `.accountOutcome id outcome` — account an accepted slot once with its terminal outcome; record a batch contribution when the cancellation owns it | `LeanIn/Task/Basic.lean:425` (`completeLocked`), `:454` (`completeSlot`), reached from `:468` (`dispatchSlot`) | One token-mutex critical section erases the slot, appends `accounted`, decrements `pending`, records receipt or batch state, then runs any terminal publication outside the lock; a callback that throws before delivery accounts an error once | CM1, CM2 and CM3 compare start and accounting counts and cleanup kinds; CF9f checks the failing-finalizer count; the fixed-CM4 record checks the measured `cleanup` | No theorem relates the runtime's `Except IO.Error Unit` payload and `pending` arithmetic to the model's `Outcome` and slot lists; the outside-lock publication split is unproved |
 | `.takeCleanups` — snapshot eligible open entries, count and close the batch, and capture unowned receipts recorded since the claim, atomically | `LeanIn/Task/Basic.lean:492` (`takeLocked`), `:636` (`takeCleanups`), call at `:1030` | Eligibility is an unclaimed entry neither started nor accounted; snapshot and close are one critical section; captures were unowned at the take and not already in `batchReceipt`; taken items are dispatched after the lock | The fixed-CM4 record's `claim < waiter-park < take/publish` barrier exercises the take; CF9b and CF9c probe the late-receipt boundary but are prerequisite-blocked; source review | Prove the eligibility filter and capture predicate equivalent to `EligibleAtTake` and the model's take rule, including that a late ordinary outcome is captured but not retroactively adopted |
 | `.recordOutcome id outcome` — record a finalizer's outcome as unowned before completion or claim ownership | `LeanIn/Task/Basic.lean:425` (ordinary branch of `completeLocked`), `preTakeRecorded` assignment `:437` | A receipt is written only when absent; under a cancellation claim before the take, an outcome for an id observed absent is also stored in `preTakeRecorded`; all under the token mutex | CF9b and CF9c (blocked on the receipt/batch control path) describe the boundary; CM2's throwing hook and re-read exercise an ordinary receipt; source review of nested-callback ordering | Nested-callback receipt ownership is unproved: the model allows a `recordOutcome` history the runtime reaches only through limited call sites. Show those sites, the absent-receipt guard and the pre-take capture are the only entries |
-| `.acceptAtCompletion` — claim `.completed` and take unowned receipts into ordinary ownership; only while unclaimed and `pending = 0` | `LeanIn/Task/Basic.lean:552` (`Cancel.settle`), `:1046` (`Task.settleCompleted`), cell write `:913` (`Join.resolveFirst?`) | One mutex-protected claim; a reservation or a pending slot makes the completion lose; a winner maps unowned receipts to `ownedOrdinary` and writes the cell first-wins through `Join.resolveFirst?` | CF3, CF9a and CF9f observe the preserved value or failure; CM2's ordinary completion and re-read compare the projected result kind; source review of the internal order: `.completed` is reserved in `Cancel.settle` (`LeanIn/Task/Basic.lean:541-573`) before `Task.settleCompleted` writes the cell (`:1046-1050`), an order no public observation distinguishes (#91, source-only) | Show the token's `settled`/`claim` decision and the cell's first-wins write refine the model's completion rule, and that no observer or pushed cell write interleaves to create a second writer |
+| `.acceptAtCompletion` — claim `.completed` and take unowned receipts into ordinary ownership; only while unclaimed and `pending = 0` | `LeanIn/Task/Basic.lean:568` (`Cancel.settle`), `:1079` (`Task.settleCompleted`), cell write `:946` (`Join.resolveFirst?`) | One mutex-protected claim; a reservation or a pending slot makes the completion lose; a winner maps unowned receipts to `ownedOrdinary` and writes the cell first-wins through `Join.resolveFirst?` | CF3, CF9a and CF9f observe the preserved result (CF9f is result-only: the task cell's preserved failure and the finalizer count, not a settlement observer); CM2's ordinary completion and re-read compare the projected result kind; CM2's direct-root `cm-control` observation reads completion settlement `.completed` from inside an observer registered before the cell write and the written value from a late observer; source review of the internal order: `.completed` is reserved in `Cancel.settle` (`LeanIn/Task/Basic.lean:568`) before `Task.settleCompleted` writes the cell (`:1079`), an order the CM2 direct-root `cm-control` observation exercises at the public `Async.spawnRoot` boundary (the model still does not relate the observer callback to its cell state) | Show the token's `settled`/`claim` decision and the cell's first-wins write refine the model's completion rule, and that no observer or pushed cell write interleaves to create a second writer |
 | `.adoptAtClaim cause` — claim `.cancelled`, open the batch, adopt receipts already unowned at the claim, and remember entries observed absent | `LeanIn/Task/Basic.lean:519` (`claimCancellation`) | One mutex-protected claim; loses when already settled or claimed; adopts only unowned receipts; records `adoptObservedAbsent` for later capture; stores the cell-settlement thunk for the publication | CF1, CF2 and CF9f and CM1 and CM3 run the public cancellation; CM4's `claim` row and CM1 and CM3 model rows bind the claimed state; source review | Relate the adoption set and absent-observation set to the model's `receipts` and `adoptObservedAbsent`; prove atomic exclusion of a concurrent completion in the runtime, beyond a single-threaded trace |
 | `.phaseDone` — complete the pre-settlement external-work withdrawal phase | `LeanIn/Task/Basic.lean:287` (install) and `:291` (`preSettlement`), `:616` (`markPhaseDone`); runtime phase `LeanIn/Runtime/Leaf.lean:377`, installed at `:388` | The installed phase runs after the token is set and the claim won, before settlement; it drains the runtime's observers and work and retires loop entries; it returns the first IO failure; with no installed phase the task layer performs no runtime work | Source review only; no scenario measures the phase directly. CF and CM record the subsequent cleanup counts and settlement | The model has a boolean and the runtime an arbitrary callback. State which runtime effects the phase may have, prove none accounts a counted slot or publishes, and prove publication waits for the phase |
-| `.releaseObservers` — release the terminal settlement observers once, after the phase and with `pending = 0` | `LeanIn/Task/Basic.lean:370` (`publishLocked` gate) and `:389` (`runPublication`); registration `:300` (`Cancel.onSettled`) | Publication is removed under the token mutex; observer callbacks run outside it; each registered observer runs once with the recorded outcome; a failing observer neither undoes publication nor skips the rest | The fixed-CM4 record's sentinel and cleanup waiter observe one delivery; CF6a and CF6b (blocked) describe the observer and caller boundary; source review of the outside-lock callback loop | The model's observer set is a list and the runtime's is a callback list plus parked cleanup waiters. Prove one callback per registration, the order observers then cell then waiters, and failure isolation |
+| `.releaseObservers` — release the terminal settlement observers once, after the phase and with `pending = 0` | `LeanIn/Task/Basic.lean:386` (`publishLocked` gate) and `:405` (`runPublication`); registration `:316` (`Cancel.onSettled`) | Publication is removed under the token mutex; observer callbacks run outside it; each registered observer runs once with the recorded outcome; a failing observer neither undoes publication nor skips the rest | The fixed-CM4 record's sentinel and cleanup waiter observe one delivery; CM2's direct-root `cm-control` observation reads the one completion settlement callback before the cell write and the immediate post-settlement callback afterwards; CF6a and CF6b (blocked) describe the observer and caller boundary; source review of the outside-lock callback loop | The model's observer set is a list and the runtime's is a callback list plus parked cleanup waiters. Prove one callback per registration, the order observers then cell then waiters, and failure isolation |
 | `.publish batch owner` — compute and publish the batch aggregate; requires a closed batch, phase done, `pending = 0`, observers released, matching batch and owner, and no prior publication | `LeanIn/Task/Basic.lean:370` (`publishLocked`) and `:389` (`runPublication`), `:623` (`publishIfTerminal`), aggregate `:341` (`contributions`) and `:351` (`firstFailure`) | The result is the first failure in registration order, else `.ok ()`; publication writes the cleanup channel and then the cell; a write failure does not undo publication; one publication per batch | The fixed-CM4 record requires the measured `cleanup = ok`; CM1 and CM3 project the model-only cleanup kind; CF4, CF9b-CF9e and CF9g (blocked) state the aggregate and exactly-once boundary; source review | Prove the aggregate's registration order and first-failure rule refine `ExpectedBatchResult`, and that the outside-lock publication cannot interleave with a second take or a completion |
-| `.settleOrdinary` — settle a completed task's cell with its ordinary result, first-wins | `LeanIn/Task/Basic.lean:552` (`Cancel.settle`), `:1046` (`Task.settleCompleted`), `:913` (cell) | A winning completion stores `settled`; the cell is written first-wins; the ordinary result is the first owned-ordinary failure or `.ok ()`; observers run after | CF3, CF9a and CF9f observe the preserved value or failure; CM2 compares the projected ordinary kind on `await-error` and `re-read`; source review | The model writes `cell` at the abstract step while the runtime writes a `Task.Join` cell and may resume observers later. Relate the two and prove no second writer after the first settlement |
+| `.settleOrdinary` — settle a completed task's cell with its ordinary result, first-wins | `LeanIn/Task/Basic.lean:568` (`Cancel.settle`), `:1079` (`Task.settleCompleted`), `:946` (cell) | A winning completion stores `settled`; the cell is written first-wins; the ordinary result is the first owned-ordinary failure or `.ok ()`; observers run after | CF3, CF9a and CF9f observe the preserved result (CF9f result-only: the cell's preserved failure, not a settlement observer); CM2 compares the projected ordinary kind on `await-error` and `re-read`, and its direct-root `cm-control` observation reads `.completed` before the cell write and the written value afterwards; source review | The model writes `cell` at the abstract step while the runtime writes a `Task.Join` cell and may resume observers later. Relate the two and prove no second writer after the first settlement |
 | `.routeCaller who` — record the route that initiated a cancellation; the label only | `LeanIn/Runtime/Net.lean:542` (`Pinned.cancel`), `:564` (`Pinned.cancelShared`), `LeanIn/Runtime/Leaf.lean:390` (`Runtime.cancel`), route definitions `LeanIn/Task/Basic.lean:804` (`Ctx.worker?`), `:837` (`Ctx.rebind`), `:851` (`Item.ofDeferred`) | The canceller's route is the caller's `Ctx` or push; cleanup uses the entry's captured owner route, not the canceller's; the model records only a label and makes no caller/resumed-worker equality promise | The fixed-CM4 record measures `sharedResumeCalls = 1`, `ownerResumeCalls = 0`, `ownerBodyResumeCalls = 1`; the public foreign cancellation route is `Pinned.cancelShared` (same-executor, non-owner; CS1 exercises it) and CF8 remains blocked by its unsupported control mode (#89); source review of route capture | Map the cancellation-time route to `canceller`, prove cleanup and resumption use captured owner routes, and state that shared-injection restoration is not promised |
 | `.invokeDetachedFinalizer id` — invoke a fresh finalizer detached from the counted batch after settlement | `LeanIn/Runtime/Net.lean:457-460` (`Pinned.finally`'s registration-refused branch runs `start` with a no-op completion); retirement `LeanIn/Runtime/Leaf.lean:104` (`Hooks.retire`) | A finalizer registered after settlement runs through `start` on the caller's captured cleanup route with no counted slot and no publication; the model records only that it was invoked | Source review only; no current record observes a detached invocation | The runtime invocation is not instrumented, so `detachedInvoked` has no measured counterpart. Show the refusal branch creates no slot or publication and record the invocation without adding a production seam |
