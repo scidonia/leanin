@@ -633,7 +633,8 @@ release runs the full suite and the model checks.
         "tests/compat-handler.sh",
         "tests/handler-thread-contract.md",
         "tests/handler-thread-contract.sh",
-        "tests/multi-server.sh"
+        "tests/multi-server.sh",
+        "LeanIn/Exe/Hello.lean"
       ],
       "overlap": "serialize",
       "overlapNote": "Shares docs/interface/decisions/transport and Test/Control/executor with D0; serialized after D0. Downstream gate cleared: sc-http-lean v0.14.0 (HTTP/1.1 server) is released.",
@@ -788,6 +789,7 @@ release runs the full suite and the model checks.
   ]
 }
 ```
+
 
 
 
