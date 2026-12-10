@@ -29,8 +29,8 @@ installation, so those routes are unsupported when the body's continuations must
 owner; an ordinary `.exclusive` listener keeps the shared route. This file keeps the operations' names,
 types and meanings; what changed is what they run on.
 
-**One connection name.** `Conn` is the connection: what an accept loop hands to a per-connection body, what
-`Http.serveConn` drives, and what `Runtime.Io.connect` returns.
+**One connection name.** `Conn` is the connection: what an accept loop hands to a per-connection body, and what
+`Runtime.Io.connect` returns.
 
 **A connection's lifetime is its body's.** The accept loops run every body through `Conn.serveBody`, which closes the
 connection when the body is done with it — on its return and on its failure. The socket has to go either way: the
@@ -38,8 +38,8 @@ peer's read ends at the FIN, and the shim's slot comes back, which is what the s
 admitted connection by. The shim holds the handle, so whoever handed the connection over says so.
 
 **The accept loop is still ours, and that is W10's finding, not W9's convenience.** `Std.Http.Server` cannot give
-us one: its own loop runs as a stock `Task` (`Server.lean:193`), which is the observation SC19's carrier clause
-reports. So the loop lives here, over a listener whose accepts come back as our computations.
+us one: its own loop runs as a stock `Task` (`Server.lean:193`), which puts the accept and every connection's
+placement on the stock pool. So the loop lives here, over a listener whose accepts come back as our computations.
 
 **Every operation returns a failure rather than raising it.** This is the first place `EAsync` is the right
 answer rather than a convenience: a client that closes a connection mid-request, or a socket that reports
@@ -49,7 +49,7 @@ process down for an event a server meets every day.
 **What the leaf registry no longer sees.** `Runtime.Hooks` counts registrations on `Std.Async` leaves. A server
 operation on this path registers no leaf — it parks on a cell the libuv loop resolves — so `Runtime.pending`
 does not count a parked read or write any more. The `hooks` parameter below is carried because the accept loops
-and `Http.lean` pass it and their signatures are theirs; no socket operation here reads it.
+pass it and their signatures are theirs; no socket operation here reads it.
 -/
 
 namespace LeanIn.Runtime

@@ -7,6 +7,15 @@ This extends [`PLAN.md`](PLAN.md) rather than replacing it: **W4 is its M4** (th
 its M5** (multi-carrier and stealing). Everything else is new, and the milestone numbering here is deliberately
 separate so the two can be read side by side.
 
+**Update (0.11.0).** The HTTP surface this workplan built — W9's driver `LeanIn/Runtime/Http.lean`, the
+`LeanIn/Http/` modules it became, the `SC19`/`SC20` scenarios and the `bench/threeway.sh` arms — was removed
+with LeanIn's HTTP layer, so W9 is closed by that removal rather than by a further milestone. The text below
+is the record of what was built and measured; the scheduler, executor, service, transport and evidence items
+it also names are current, and the scenarios they cite (`SC1`–`SC18`, `SC21`–`SC27`, `SC14`, `SC7`) still run.
+`SC19` and `SC20` do not: the deadline clauses they carried are now `tests/timeout-cancel-contract.sh TC1` and
+`SC24`, so a current-tense reference to them further down is to a removed scenario just as much as W9's
+commands are to removed programs.
+
 Every deliverable states the artefact and the evidence that it is met. The evidence idiom is the repository's
 own: a **scenario** at an external boundary with its controls, a **proof** against the model, or a
 **measurement** from `--runtime-bench`, `--runtime-tail`, `--runtime-shared`, **measurement** from `--runtime-bench`, `--runtime-tail`, `--runtime-shared`, `--runtime-ops`, `--spike`,
@@ -648,6 +657,11 @@ release is the same question. It gates nothing on the critical path, which is wh
 than at the end.
 
 ### W9 — The HTTP surface
+
+**Update (0.11.0): removed.** This item's landed artefacts — `LeanIn/Runtime/Http.lean`, its successor
+`LeanIn/Http/`, the `SC19`/`SC20` scenarios and the `bench/threeway.sh` measurements — went with the HTTP
+layer. What follows is the record of the deliverable and its milestones; nothing in it is a current LeanIn
+surface, and the command names it prints do not run from this tree.
 
 **Deliverable.** The protocol **reused, the driver ours**. `Std.Http.Protocol.H1`'s `Machine` is pure —
 `feed`, `step`, `send`, `pullBody` — with `Data/*` for the typed messages and `Config` for the limits and

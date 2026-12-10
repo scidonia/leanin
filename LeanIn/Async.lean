@@ -45,7 +45,7 @@ unbound result discards it and the continuation still runs), `Io.closeRaw`, `VM.
 bind), and **machine calls**: any `*.run` application suspends on the callee, whose `run` must declare its
 completion last — a `Completion` the callee invokes with its result or failure; the generator fills that
 slot with the caller's continuation, so a machine awaiting a machine is a raw resume and **no cell**, exactly
-as `LeanIn.Http.Server.drive`'s `onClose` works. Field types are inferred without a general elaboration pass: a
+as any hand-written completion slot works. Field types are inferred without a general elaboration pass: a
 threaded parameter keeps its signature
 type, a `recvRaw`-bound variable is `ByteArray`, a `recvTimeoutRaw`-bound one is
 `Option (Except IO.Error (Option ByteArray))`, a `sendRaw`/`sendAllRaw`-bound one is `Except IO.Error Unit`,

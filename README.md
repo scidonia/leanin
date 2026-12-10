@@ -12,10 +12,12 @@ languages but which lives in a proof assistant. The basic trick is to use **data
 defunctionalisation rather than vanilla `do`.
 
 The default `LeanIn` library is the concurrency toolkit: `import LeanIn` brings in the runtime, scheduler, task
-and async interfaces, data structures and their model. The HTTP/1.1 codec, server, handler layer and
-compatibility shims are a separate optional Lake library target, `LeanIn.Http`: `import LeanIn` does not bring it
-in, and `lake build LeanIn.Http` builds it on demand. LeanIO consumes that serving layer as its native backend.
-Requests to `/bench`, both sides pinned to distinct P-cores:
+and async interfaces, data structures and their model. It carries no HTTP layer: **0.11.0 removes LeanIn's
+HTTP/1.1 codec, server, handler layer and compatibility shims, and the optional `LeanIn.Http` Lake target they
+were built as**; downstream protocols own that surface.
+
+The table below is the record of the last run measured through that server — requests to `/bench`, both sides
+pinned to distinct P-cores — kept because it prices the runtime the server drove:
 
 | shape | server | C=1 | C=8 | C=32 |
 |---|---|---|---|---|
@@ -34,9 +36,10 @@ Requests to `/bench`, both sides pinned to distinct P-cores:
 
 `C` is the number of concurrent connections; values are requests per second. Shapes: **depth 1** keeps one
 request in flight per connection, **pipe 16** keeps sixteen in flight, **churn** opens one connection per
-request. Measured on commit `554e3b0` with one invocation of `bench/screen.sh`; host load rose from ~2.5 to 8.1
-during the run after Node's rows were taken, so the single readings and ratios are an illustration — the
-paired instrument is `bench/paired.sh`. Method and ranges: [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
+request. Measured on commit `554e3b0` with one invocation of `bench/screen.sh` — one of the harnesses removed
+with the server in 0.11.0, so these rows are the run's record and not a reproduction. Host load rose from ~2.5 to
+8.1 during the run after Node's rows were taken, so the single readings and ratios are an illustration — the
+paired instrument was `bench/paired.sh`. Method and ranges: [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 
 LeanIO — the router and HTTP framework — lives in its own fork at
 [`scidonia/leanio`](https://github.com/scidonia/leanio), with LeanIn as a Lake dependency. It is no longer part of
@@ -45,12 +48,14 @@ this repository.
 ## Development Status
 
 **The `async` workplan is closed (M1–M5)** ([`docs/async-workplan.md`](docs/async-workplan.md)):
-sound authoring, composition, time as an effect, spawn and select, and accept — with the compiled server
-example and the authoring guide. The roadmap's own status is in [`PLAN.md`](docs/PLAN.md) §0. The pure model
+sound authoring, composition, time as an effect, spawn and select, and accept — with the compiled machines in
+`LeanIn/Exe/DefuncEcho.lean` and the authoring guide; the `hello` program that closed M5 was an HTTP server and
+went with the server in 0.11.0. The roadmap's own status is in [`PLAN.md`](docs/PLAN.md) §0. The pure model
 is implemented and machine-checked (`LeanIn/Model/`, `LeanIn/Theory/World.lean`) with an executable probe for
 its vacuity; `LeanIn/Theory/Bridge.lean` states the nine primitive contracts about the native operations, each
-with a control and three with native trace scenarios under `tests/`; and the runtime serves real connections
-on a carrier of our own, which is what the table above measures.
+with a control and three with native trace scenarios under `tests/`; and the runtime serves real connections on
+a carrier of our own — `tests/executor-contract.sh SC27` and the retained listener and pinned checks are where
+that is observed now, since the table above measures the server 0.11.0 removed.
 
 ## Design
 
@@ -101,16 +106,14 @@ tracks `nixos-unstable` with no revision written in the flake: `flake.lock` reco
 resolved, and `nix flake update` advances it.
 
 ```sh
-nix develop -c lake build              # the default `LeanIn` library and its proofs
-nix develop -c lake build LeanIn.Http  # the optional HTTP/1.1 library target, on demand
+nix develop -c lake build              # the library and its proofs
 ```
 
-Both library builds need nothing but the Lean toolchain. `LeanIn.Http` is not a default target, so a plain
-`lake build` leaves the HTTP modules and their server unbuilt. The executables are built on demand — `lake exe controls`,
-`lake exe server` — and **those** need one thing more: `c/netuv.c`, the socket shim, is an `extern_lib`, so Lake
-compiles it, archives it and links it into every executable of this package, which needs **libuv** (`uv.h` to
-compile, `-luv` to link). It is the only dependency outside the toolchain; the dev shell provides it, and a
-build without it still gets the library.
+The library needs nothing but the Lean toolchain. The executables are built on demand — `lake exe controls`,
+`lake exe defuncEcho`, `lake exe tcpClient` — and **those** need one thing more: `c/netuv.c`, the socket shim, is
+an `extern_lib`, so Lake compiles it, archives it and links it into every executable of this package, which
+needs **libuv** (`uv.h` to compile, `-luv` to link). It is the only dependency outside the toolchain; the dev
+shell provides it, and a build without it still gets the library.
 
 4.35 rather than 4.34 is deliberate: `Std.WP`, the weakest-precondition framework the proof strategy leans on,
 does not exist before 4.35.
@@ -128,20 +131,19 @@ the bridge theorems additionally name the primitive specifications they consume 
 
 ## Run
 
-Naming an HTTP executable such as `lake exe server` compiles the HTTP modules it imports on demand; the
-`LeanIn.Http` library target itself is built only by naming it, `lake build LeanIn.Http`.
+Each executable builds on demand. No LeanIn executable serves HTTP: the `server`, `stdServer`, `hello`,
+`h1bench`, `stdEcho`, `streamEcho`, `dispatchBench`, `stdBench`, `compatProbe` and `h1Target` programs were
+removed in 0.11.0 with the library target, handler layer and benchmark harness they were built for.
 
 ```sh
-nix develop -c lake exe controls        # runtime controls: the primitive bridge, executor scenarios, HTTP
+nix develop -c lake exe controls        # runtime controls: the primitive bridge and the executor scenarios
 nix develop -c lake exe dynamics        # the model probe: is each contract's hypothesis reachable?
-nix develop -c lake exe server          # the HTTP server on our runtime, port 8080
-nix develop -c lake exe stdServer       # the same response via the shipped Std.Http.Server, port 8090
-nix develop -c lake exe h1bench         # the head-parse microbenchmark
 nix develop -c lake exe defuncEcho      # the same echo: CPS closures against the compiled state machine
-nix develop -c lake exe hello           # the compiled `async` server example, port 8085
+nix develop -c lake build tcpClient     # the native TCP client, built for its fixture-backed contract
 
-nix develop -c bash tests/executor-contract.sh SC1    # one scenario (SC1..SC27)
+nix develop -c bash tests/executor-contract.sh SC1    # one scenario (SC1–SC18, SC21–SC27)
 nix develop -c bash tests/bridge-contract.sh BT1      # one native trace scenario (BT1..BT3)
+nix develop -c bash tests/tcp-client-contract.sh TC1  # the TCP client's fixture-backed exchange (TC1–TC9)
 
 nix fmt                                 # treefmt over nix, shell, markdown and TOML
 ```
@@ -159,26 +161,21 @@ executor scenarios independently.
 
 ## Benchmark
 
-`bench/threeway.sh` runs every arm on this box inside one invocation, in the same mode — a keep-alive
-per-request handler, `bench/load.mjs`, `5 s` per point — across four arms: Node, the compiled driver, the
-shipped `Std` server, and the compiled example (`hello keep`):
+There is no request benchmark in this tree. The request benchmarks measured LeanIn's HTTP server against Node
+and the shipped `Std.Http.Server`, and the server, the arms it drove (`server`, `hello keep`, `stdServer`) and
+the `bench/` harness were removed in 0.11.0, so those rows cannot be re-run from this repository. They are kept
+in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) as the run records they are, each with the commit it was
+measured on; that page's §1 states which of its sections are such a record.
+
+What this tree does measure is the runtime itself, through the printed diagnostics in `LeanIn/Test/Control.lean`:
 
 ```sh
-nix develop -c bash bench/threeway.sh          # levels 1 8 32
-nix develop -c bash bench/threeway.sh 1 4 16   # chosen levels
+nix develop -c lake exe controls --runtime-bench   # the two server shapes, and the thread count
+nix develop -c lake exe controls --runtime-sync    # the sync primitives, against Std.Sync
 ```
 
-Both sides are pinned to distinct cores (server 1, client 2 — `THREEWAY_SERVER_CPU` and `THREEWAY_CLIENT_CPU`
-override), and the energy-performance preference must be `performance` for rows to be comparable; an unpinned
-run lets the two sides compete for the same cores and moves the rows by up to 50 %. The table at the top of this
-file is that run's three server rows; the compiled example it also drives is a control, not a server row. Read
-the ratios, not the absolute figures:
-this instrument's run-to-run spread is ±30 % ([`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §4.7), and a run
-taken on a loaded box reads depressed — an earlier four-way of this shape was recorded at load average 4.8–6.0
-and §4 carries the settled re-run beside it.
-
-`bench/load.mjs` is a keep-alive client that sends, awaits the full response, and sends again;
-`bench/node-server.mjs` is the Node arm, the same hello response shape.
+Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the drift band that governs how much
+a single reading attributes.
 
 ## Documentation
 

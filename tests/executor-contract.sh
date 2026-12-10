@@ -142,46 +142,6 @@ field_may_be_empty() {
   printf '%s' "$val"
 }
 
-# record_is_may_be_empty <record> <field>... — `record_is` with named exceptions: a field written with a trailing
-# `?` may carry the empty value, and every other field must still be nonempty. The fields SC20 expects to be able
-# to see empty are exactly the byte readings of a clause that read nothing, so a record whose `handled` or
-# `stall` came through empty is still rejected as malformed — by this check, which the check reports as its own
-# assertion rather than as a setup error.
-record_is_may_be_empty() {
-  local rec="$1"
-  shift
-  local -a want=("$@")
-  local tok n=0 k key opt
-  while IFS= read -r tok; do
-    k="${want[$n]:-}"
-    [ -n "$k" ] || return 1
-    key="$k"
-    opt=0
-    case "$k" in
-    *'?')
-      key="${k%?}"
-      opt=1
-      ;;
-    esac
-    case "$tok" in
-    "$key="?*) : ;;
-    "$key=") [ "$opt" -eq 1 ] || return 1 ;;
-    *) return 1 ;;
-    esac
-    n=$((n + 1))
-  done < <(tokens "$rec")
-  [ "$n" -eq "${#want[@]}" ]
-}
-
-# bound_field_may_be_empty <variable> <key> <record> <what> — as `bound_field`, for a field whose expected
-# value may be the empty string. It writes through `printf -v` for the same reason.
-bound_field_may_be_empty() {
-  local var="$1" key="$2" rec="$3" what="$4" val
-  val="$(field_may_be_empty "$key" "$rec")" ||
-    setup_error "$what has no single $key field" "record: [$rec]"
-  printf -v "$var" '%s' "$val"
-}
-
 # diff_field <variable> <key> <observed> <expected> — append a `key=observed (expected expected)` note to
 # <variable> when the two differ. A clause's Then prints the notes it collected, so the conjunct that failed is
 # named in the output rather than left for a reader to find by comparing two long lines.
@@ -1468,466 +1428,6 @@ check_sc7() {
 
   printf 'SC7 ok: connections=%s serverThreads=%s clientAmongServer=%s echoes=%s heldBefore=%s inFlightAfter=%s\n' \
     "$connections" "$server_threads" "$client_among" "$echoes" "$held_before" "$in_flight_after"
-}
-
-# The SC19 detectors, each on its own clause, and then the three as one function so the near-miss control below
-# exercises the same detector the check asserts through rather than three lookalikes.
-#
-# http_bytes_ok <record> <expected> — SC19-O1: the bytes the client read are the pinned response byte for byte,
-# and the request was parsed as the pinned method and URI with the pinned status.
-http_bytes_ok() {
-  local rec="$1" want="$2" m u s got
-  m="$(field method "$rec")" || return 1
-  u="$(field uri "$rec")" || return 1
-  s="$(field status "$rec")" || return 1
-  got="$(field got "$rec")" || return 1
-  [ "$m" = "GET" ] || return 1
-  [ "$u" = "/" ] || return 1
-  [ "$s" = "200" ] || return 1
-  [ "$got" = "$want" ]
-}
-
-# http_carrier_ok <record> — SC19-O2: the server side ran on one thread, and that thread is not the client's.
-http_carrier_ok() {
-  local rec="$1" ct cam
-  ct="$(field carrierThreads "$rec")" || return 1
-  cam="$(field clientAmongServer "$rec")" || return 1
-  [ "$ct" = "1" ] || return 1
-  [ "$cam" = "false" ]
-}
-
-# http_idle_ok <record> — SC19-O3: nothing the connection owed is held afterwards, and the observer that says so
-# could see work before the run (heldBefore ≠ 0). `pendingHooks` is bound by its own named field — so a record
-# whose shape lost it is rejected — and its value is compared in no clause: the read that won the bounded race
-# leaves `Runtime.withTimeout`'s loser timer registered until it fires with nobody waiting, one timer per read
-# that won, so a leftover count is the race's relic rather than this driver's behaviour.
-http_idle_ok() {
-  local rec="$1" hb ifa ph
-  hb="$(field heldBefore "$rec")" || return 1
-  ifa="$(field inFlightAfter "$rec")" || return 1
-  ph="$(field pendingHooks "$rec")" || return 1
-  [ "$hb" != "0" ] || return 1
-  [ "$ifa" = "0" ]
-}
-
-# http_ok <record> <expected> — the three clauses as one detector.
-http_ok() {
-  http_bytes_ok "$1" "$2" && http_carrier_ok "$1" && http_idle_ok "$1"
-}
-
-# --- SC19 — one HTTP request over a real loopback socket: a byte-exact response, on our carrier ————————————
-check_sc19() {
-  local out status line ctl got method uri st carrier_threads client_among held_before in_flight_after pending_hooks
-  local ctl_threads_two ctl_threads_repeat
-  local base near
-  local -a records=()
-
-  # The pinned response: a fresh `H1.Machine .receiving` driven in memory with this request and this response
-  # head (`200`, `Content-Length: 5`, body `hello`), escaped the way the executable escapes `got` —
-  # `\`→`\\`, CR→`\r`, LF→`\n`. Derived from the machine, not typed by hand; the literal changes only if the
-  # protocol's own encoding does.
-  SC19_EXPECTED='HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello'
-
-  out="$(bounded lake exe controls --runtime-http)"
-  status=$?
-  check_status SC19 "$status" "lake exe controls --runtime-http"
-  require_header "$out"
-
-  mapfile -t records < <(grep '^http|' <<<"$out" || true)
-  [ "${#records[@]}" -eq 1 ] ||
-    fail "SC19 Then: one HTTP request over the loopback socket not observed exactly once" \
-      "expected exactly one http| record, saw ${#records[@]}"
-  line="${records[0]}"
-
-  record_is "${line#http|}" method uri status got carrierThreads clientAmongServer heldBefore inFlightAfter pendingHooks ||
-    fail "SC19 Then: one HTTP request over the loopback socket not observed exactly once" \
-      "the record is not exactly method/uri/status/got/carrierThreads/clientAmongServer/heldBefore/inFlightAfter/pendingHooks with nonempty values: [$line]"
-
-  # The detector's own control, from the record syntax and the expectation alone: it must accept a well-formed
-  # record, and reject the five near misses a runtime that appended a byte, lost a CR, answered another status,
-  # ran the handler on the client's thread or left a task in flight would produce.
-  base="method=GET|uri=/|status=200|got=$SC19_EXPECTED|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0"
-  http_ok "$base" "$SC19_EXPECTED" ||
-    setup_error "SC19: the HTTP-observation detector rejected a well-formed record" \
-      "the detector's own control, not the SC19 Then"
-  for near in \
-    "method=GET|uri=/|status=200|got=${SC19_EXPECTED}x|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
-    "method=GET|uri=/|status=200|got=${SC19_EXPECTED//\\r/}|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
-    "method=GET|uri=/|status=404|got=$SC19_EXPECTED|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
-    "method=GET|uri=/|status=200|got=$SC19_EXPECTED|carrierThreads=1|clientAmongServer=true|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
-    "method=GET|uri=/|status=200|got=$SC19_EXPECTED|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=1|pendingHooks=0"; do
-    if http_ok "$near" "$SC19_EXPECTED"; then
-      setup_error "SC19: the HTTP-observation detector accepted a near miss" \
-        "record: [$near]" \
-        "the detector's own control, not the SC19 Then"
-    fi
-  done
-  printf 'SC19 control: rejected a response with a byte appended, a CRLF rewritten to LF, a 404, a client on the server thread and a task left in flight\n'
-
-  ctl="$(grep '^httpctl|' <<<"$out" | head -1)"
-  [ -n "$ctl" ] ||
-    setup_error "SC19: the detector controls are missing" "no httpctl record in the invocation"
-  record_is "${ctl#httpctl|}" threadsOnTwo threadsOnRepeat ||
-    setup_error "SC19: the detector-control record is not the expected shape" "control: [$ctl]"
-  bound_field ctl_threads_two threadsOnTwo "$ctl" "SC19 control"
-  bound_field ctl_threads_repeat threadsOnRepeat "$ctl" "SC19 control"
-  [ "$ctl_threads_two" = "2" ] ||
-    setup_error "SC19: the distinct-thread detector did not count two on a two-distinct sample" \
-      "threadsOnTwo=$ctl_threads_two"
-  [ "$ctl_threads_repeat" = "1" ] ||
-    setup_error "SC19: the distinct-thread detector did not collapse a repeat" \
-      "threadsOnRepeat=$ctl_threads_repeat"
-
-  bound_field method method "$line" "SC19 Then"
-  bound_field uri uri "$line" "SC19 Then"
-  bound_field st status "$line" "SC19 Then"
-  bound_field got got "$line" "SC19 Then"
-  bound_field carrier_threads carrierThreads "$line" "SC19 Then"
-  bound_field client_among clientAmongServer "$line" "SC19 Then"
-  bound_field held_before heldBefore "$line" "SC19 Then"
-  bound_field in_flight_after inFlightAfter "$line" "SC19 Then"
-  bound_field pending_hooks pendingHooks "$line" "SC19 Then"
-
-  # Every clause is evaluated on its own named fields, in clause order, so the failing clause is named rather
-  # than described: the byte-exactness clause alone, the carrier clause alone, and the held-work clause alone.
-  if ! http_ok "${line#http|}" "$SC19_EXPECTED"; then
-    local clause
-    local -a then_lines=()
-    http_bytes_ok "${line#http|}" "$SC19_EXPECTED" || then_lines+=("SC19 Then: the bytes the client read are not the pinned response
-  observed: method=$method uri=$uri status=$st got=$got
-  expected: method=GET uri=/ status=200 got=$SC19_EXPECTED")
-    http_carrier_ok "${line#http|}" || then_lines+=("SC19 Then: the server side did not run on exactly one thread that is not the client's
-  observed: carrierThreads=$carrier_threads clientAmongServer=$client_among")
-    http_idle_ok "${line#http|}" || then_lines+=("SC19 Then: the executor was not left empty after the connection
-  observed: heldBefore=$held_before inFlightAfter=$in_flight_after pendingHooks=$pending_hooks")
-    for clause in "${then_lines[@]}"; do printf '%s\n' "$clause" >&2; done
-    exit 1
-  fi
-
-  printf 'SC19 ok: method=%s uri=%s status=%s got=%s carrierThreads=%s clientAmongServer=%s heldBefore=%s inFlightAfter=%s pendingHooks=%s\n' \
-    "$method" "$uri" "$st" "$got" "$carrier_threads" "$client_among" "$held_before" "$in_flight_after" "$pending_hooks"
-}
-
-# The SC20 detectors, one per clause, each a pure function of a record so the near-miss controls below exercise
-# the same detector the check asserts through rather than three lookalikes.
-#
-# ka_ok <record> <expected> — SC20-O1: one connection served two exchanges, both byte-exact, on one thread that
-# is not the client's, with nothing held afterwards and an observer that could see work before the run.
-#
-# `pendingHooks` is bound by its own named field — so a record whose shape lost it is rejected here — and its
-# value is compared in no clause: it counts `Runtime.withTimeout`'s leftover timers, one registration per read
-# that won, rather than this driver's behaviour, and even that count is a reading of the instant it is taken
-# rather than a quantity a clause can assert (clause two read 2 once in 60 runs of the mode, 1 in every other).
-ka_ok() {
-  local rec="$1" want="$2" h f s ct cam hb ifa ph
-  h="$(field handled "$rec")" || return 1
-  f="$(field_may_be_empty first "$rec")" || return 1
-  s="$(field_may_be_empty second "$rec")" || return 1
-  ct="$(field carrierThreads "$rec")" || return 1
-  cam="$(field clientAmongServer "$rec")" || return 1
-  hb="$(field heldBefore "$rec")" || return 1
-  ifa="$(field inFlightAfter "$rec")" || return 1
-  ph="$(field pendingHooks "$rec")" || return 1
-  [ "$h" = "2" ] || return 1
-  [ "$f" = "$want" ] || return 1
-  [ "$s" = "$want" ] || return 1
-  [ "$ct" = "1" ] || return 1
-  [ "$cam" = "false" ] || return 1
-  [ "$hb" != "0" ] || return 1
-  [ "$ifa" = "0" ]
-}
-
-# fa_ok <record> <expected> — SC20-O2: a handler that returned `error` was answered on the wire, and the
-# connection then ended, with nothing held.
-#
-# `pendingHooks` is bound by its own named field and compared nowhere — the same rule as clause one's, and the
-# one read that won here leaves one deadline timer registered.
-fa_ok() {
-  local rec="$1" want="$2" st got ct hb ifa ph
-  st="$(field status "$rec")" || return 1
-  got="$(field_may_be_empty got "$rec")" || return 1
-  ct="$(field carrierThreads "$rec")" || return 1
-  hb="$(field heldBefore "$rec")" || return 1
-  ifa="$(field inFlightAfter "$rec")" || return 1
-  ph="$(field pendingHooks "$rec")" || return 1
-  [ "$st" = "500" ] || return 1
-  [ "$got" = "$want" ] || return 1
-  [ "$ct" = "1" ] || return 1
-  [ "$hb" != "0" ] || return 1
-  [ "$ifa" = "0" ]
-}
-
-# idle_ok <record> — SC20-O3: the run ended at the mode's own stated instant with no other timer outstanding,
-# the client read nothing, and the client's own bound did not fire first.
-#
-# `stall` and `at` are harness-clock nanoseconds, so both read 30000000 for the mode's 30 ms `stallTimeout` API
-# offset: the relation is between the two record fields, never between the millisecond offset and the clock.
-#
-# `inFlightAfter` is asserted here against the immediate post-completion snapshot the mode takes once
-# `server3T` returns: no queued losing-read step is awaited or taken, and no native I/O cancellation
-# is claimed. The read of `inFlightAfter` follows the returned run directly, with no further executor
-# step in between; a run that never returns is reported by the check's watchdog as a setup error
-# rather than this
-# `Then`. `pendingHooks` is bound by its own named field and compared nowhere: here it counts nothing
-# of this driver's at all, because the timer that resolved the read is the harness clock's and registers no hook.
-idle_ok() {
-  local rec="$1" stall at pa got bounded ct cam hb ifa ph
-  stall="$(field stall "$rec")" || return 1
-  at="$(field at "$rec")" || return 1
-  pa="$(field pendingAfter "$rec")" || return 1
-  got="$(field_may_be_empty clientGot "$rec")" || return 1
-  bounded="$(field bounded "$rec")" || return 1
-  ct="$(field carrierThreads "$rec")" || return 1
-  cam="$(field clientAmongServer "$rec")" || return 1
-  hb="$(field heldBefore "$rec")" || return 1
-  ifa="$(field inFlightAfter "$rec")" || return 1
-  ph="$(field pendingHooks "$rec")" || return 1
-  [ "$stall" != "0" ] || return 1
-  [ "$at" = "$stall" ] || return 1
-  [ -z "$got" ] || return 1
-  [ "$bounded" = "no" ] || return 1
-  [ "$pa" = "0" ] || return 1
-  [ "$ct" = "1" ] || return 1
-  [ "$cam" = "false" ] || return 1
-  [ "$hb" != "0" ] || return 1
-  [ "$ifa" = "0" ]
-}
-
-# --- SC20 — a connection serves more than one request, a failing handler is answered on the wire, and a
-# stalled peer ends the connection at a stated instant ————————————————————————————————————————————————————————
-check_sc20() {
-  local out status line fa_line idle_line ctl
-  local handled first second carrier_threads client_among held_before in_flight_after pending_hooks run_us
-  local fa_status fa_got fa_carrier fa_held fa_in_flight fa_hooks fa_run
-  local stall at pending_after client_got bounded idle_carrier idle_among idle_held idle_in_flight idle_hooks idle_run
-  local ctl_threads_two ctl_threads_repeat
-  local sc19_response base near ka_bad fa_bad idle_bad note
-  local -a records=() then_lines=()
-
-  # The two pinned responses, derived rather than typed: a fresh `H1.Machine .receiving` driven in memory with
-  # this request and this response head, escaped the way the executable escapes the bytes a client read —
-  # `\`→`\\`, CR→`\r`, LF→`\n`. Clause one's carries no `Connection` header, because nothing asked for a close,
-  # which is what distinguishes it from SC19's; clause two's is the machine's own
-  # `closeWithError .internalServerError` shape.
-  SC20_RESPONSE='HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello'
-  SC20_FAILURE='HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'
-  # SC19's response, for the near miss that must not pass as clause one's second exchange: a connection that
-  # closed after the first exchange answering the second with the close-shaped response.
-  sc19_response='HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello'
-
-  # --- the detectors' own controls, each clause's before its record is read: accept a record written from the
-  # record syntax and the expectation, reject the near misses that clause is built to tell apart. A control
-  # that does not hold is a fixture defect, reported separately from the SC20 Then. ---
-  base="handled=2|first=$SC20_RESPONSE|second=$SC20_RESPONSE|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=3"
-  ka_ok "$base" "$SC20_RESPONSE" ||
-    setup_error "SC20: the keep-alive detector rejected a well-formed record" \
-      "the detectors' own control, not the SC20 Then"
-  for near in \
-    "handled=1|first=$SC20_RESPONSE|second=$SC20_RESPONSE|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=3" \
-    "handled=2|first=$SC20_RESPONSE|second=$sc19_response|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=3" \
-    "handled=2|first=${SC20_RESPONSE}x|second=$SC20_RESPONSE|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=3" \
-    "handled=2|first=$SC20_RESPONSE|second=$SC20_RESPONSE|carrierThreads=1|clientAmongServer=true|heldBefore=3|inFlightAfter=0|pendingHooks=3" \
-    "handled=2|first=$SC20_RESPONSE|second=$SC20_RESPONSE|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=1|pendingHooks=3"; do
-    if ka_ok "$near" "$SC20_RESPONSE"; then
-      setup_error "SC20: the keep-alive detector accepted a near miss" \
-        "record: [$near]" \
-        "the detectors' own control, not the SC20 Then"
-    fi
-  done
-  printf 'SC20 control: ka rejected one served exchange, a second response that asked for a close, a response with a byte appended, a client on the server thread and a task left in flight\n'
-
-  base="status=500|got=$SC20_FAILURE|carrierThreads=1|heldBefore=3|inFlightAfter=0|pendingHooks=1"
-  fa_ok "$base" "$SC20_FAILURE" ||
-    setup_error "SC20: the failure-response detector rejected a well-formed record" \
-      "the detectors' own control, not the SC20 Then"
-  for near in \
-    "status=200|got=$SC20_FAILURE|carrierThreads=1|heldBefore=3|inFlightAfter=0|pendingHooks=1" \
-    "status=500|got=${SC20_FAILURE}x|carrierThreads=1|heldBefore=3|inFlightAfter=0|pendingHooks=1" \
-    "status=500|got=${SC20_FAILURE//\\r\\n/\\n}|carrierThreads=1|heldBefore=3|inFlightAfter=0|pendingHooks=1" \
-    "status=500|got=$SC20_FAILURE|carrierThreads=1|heldBefore=3|inFlightAfter=1|pendingHooks=1"; do
-    if fa_ok "$near" "$SC20_FAILURE"; then
-      setup_error "SC20: the failure-response detector accepted a near miss" \
-        "record: [$near]" \
-        "the detectors' own control, not the SC20 Then"
-    fi
-  done
-  printf 'SC20 control: fa rejected a 200, a response with a byte appended, a response whose CRLF was rewritten to LF, and a task left in flight\n'
-
-  base="stall=30000000|at=30000000|pendingAfter=0|clientGot=|bounded=no|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0"
-  idle_ok "$base" ||
-    setup_error "SC20: the stalled-peer detector rejected a well-formed record" \
-      "the detectors' own control, not the SC20 Then"
-  for near in \
-    "stall=30000000|at=0|pendingAfter=0|clientGot=|bounded=no|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
-    "stall=30000000|at=30000000|pendingAfter=0|clientGot=x|bounded=no|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
-    "stall=30000000|at=30000000|pendingAfter=0|clientGot=|bounded=yes|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0" \
-    "stall=30000000|at=30000000|pendingAfter=1|clientGot=|bounded=no|carrierThreads=1|clientAmongServer=false|heldBefore=3|inFlightAfter=0|pendingHooks=0"; do
-    if idle_ok "$near"; then
-      setup_error "SC20: the stalled-peer detector accepted a near miss" \
-        "record: [$near]" \
-        "the detectors' own control, not the SC20 Then"
-    fi
-  done
-  printf 'SC20 control: idle rejected a run that never reached the stated instant, a client that read a byte, a client that gave up first, and a timer left outstanding\n'
-
-  out="$(bounded lake exe controls --runtime-http-service)"
-  status=$?
-  check_status SC20 "$status" "lake exe controls --runtime-http-service"
-  require_header "$out"
-
-  # --- clause one: one connection, two exchanges ---
-  mapfile -t records < <(grep '^ka|' <<<"$out" || true)
-  [ "${#records[@]}" -eq 1 ] ||
-    fail "SC20 Then (O1): one connection serving two requests was not observed exactly once" \
-      "expected exactly one ka| record, saw ${#records[@]}"
-  line="${records[0]}"
-  record_is_may_be_empty "${line#ka|}" handled 'first?' 'second?' carrierThreads clientAmongServer heldBefore \
-    inFlightAfter pendingHooks runUs ||
-    fail "SC20 Then (O1): one connection serving two requests was not observed exactly once" \
-      "the record is not exactly handled/first/second/carrierThreads/clientAmongServer/heldBefore/inFlightAfter/pendingHooks/runUs, with first and second allowed empty: [$line]"
-  bound_field handled handled "$line" "SC20 Then"
-  bound_field_may_be_empty first first "$line" "SC20 Then"
-  bound_field_may_be_empty second second "$line" "SC20 Then"
-  bound_field carrier_threads carrierThreads "$line" "SC20 Then"
-  bound_field client_among clientAmongServer "$line" "SC20 Then"
-  bound_field held_before heldBefore "$line" "SC20 Then"
-  bound_field in_flight_after inFlightAfter "$line" "SC20 Then"
-  bound_field pending_hooks pendingHooks "$line" "SC20 Then"
-  bound_field run_us runUs "$line" "SC20 Then"
-
-  # --- clause two: a handler that returned `error` ---
-  mapfile -t records < <(grep '^fa|' <<<"$out" || true)
-  [ "${#records[@]}" -eq 1 ] ||
-    fail "SC20 Then (O2): the answered failure was not observed exactly once" \
-      "expected exactly one fa| record, saw ${#records[@]}"
-  fa_line="${records[0]}"
-  record_is_may_be_empty "${fa_line#fa|}" status 'got?' carrierThreads heldBefore inFlightAfter pendingHooks \
-    runUs ||
-    fail "SC20 Then (O2): the answered failure was not observed exactly once" \
-      "the record is not exactly status/got/carrierThreads/heldBefore/inFlightAfter/pendingHooks/runUs, with got allowed empty: [$fa_line]"
-  bound_field fa_status status "$fa_line" "SC20 Then"
-  bound_field_may_be_empty fa_got got "$fa_line" "SC20 Then"
-  bound_field fa_carrier carrierThreads "$fa_line" "SC20 Then"
-  bound_field fa_held heldBefore "$fa_line" "SC20 Then"
-  bound_field fa_in_flight inFlightAfter "$fa_line" "SC20 Then"
-  bound_field fa_hooks pendingHooks "$fa_line" "SC20 Then"
-  bound_field fa_run runUs "$fa_line" "SC20 Then"
-
-  # --- clause three: a peer that never sent a byte ---
-  mapfile -t records < <(grep '^idle|' <<<"$out" || true)
-  [ "${#records[@]}" -eq 1 ] ||
-    fail "SC20 Then (O3): the stalled peer was not observed exactly once" \
-      "expected exactly one idle| record, saw ${#records[@]}"
-  idle_line="${records[0]}"
-  record_is_may_be_empty "${idle_line#idle|}" stall at pendingAfter 'clientGot?' bounded carrierThreads \
-    clientAmongServer heldBefore inFlightAfter pendingHooks runUs ||
-    fail "SC20 Then (O3): the stalled peer was not observed exactly once" \
-      "the record is not exactly stall/at/pendingAfter/clientGot/bounded/carrierThreads/clientAmongServer/heldBefore/inFlightAfter/pendingHooks/runUs, with clientGot allowed empty: [$idle_line]"
-  bound_field stall stall "$idle_line" "SC20 Then"
-  bound_field at at "$idle_line" "SC20 Then"
-  bound_field pending_after pendingAfter "$idle_line" "SC20 Then"
-  bound_field_may_be_empty client_got clientGot "$idle_line" "SC20 Then"
-  bound_field bounded bounded "$idle_line" "SC20 Then"
-  bound_field idle_carrier carrierThreads "$idle_line" "SC20 Then"
-  bound_field idle_among clientAmongServer "$idle_line" "SC20 Then"
-  bound_field idle_held heldBefore "$idle_line" "SC20 Then"
-  bound_field idle_in_flight inFlightAfter "$idle_line" "SC20 Then"
-  bound_field idle_hooks pendingHooks "$idle_line" "SC20 Then"
-
-  # The three clauses are evaluated first, in clause order O1, O2, O3 — and the record's own detector-control
-  # reading after them — so the first assertion a run reports is never interleaving-dependent. All three are
-  # evaluated before any of them fails, so the ones that hold are observed to hold. Each clause's Then names the
-  # conjuncts that failed, with what they observed and what they expected.
-  ka_bad=0 fa_bad=0 idle_bad=0
-  ka_ok "${line#ka|}" "$SC20_RESPONSE" || ka_bad=1
-  fa_ok "${fa_line#fa|}" "$SC20_FAILURE" || fa_bad=1
-  idle_ok "${idle_line#idle|}" || idle_bad=1
-
-  if [ "$ka_bad" -ne 0 ]; then
-    note=""
-    diff_field note handled "$handled" 2
-    diff_field note first "$first" "$SC20_RESPONSE"
-    diff_field note second "$second" "$SC20_RESPONSE"
-    diff_field note carrierThreads "$carrier_threads" 1
-    diff_field note clientAmongServer "$client_among" false
-    [ "$held_before" != "0" ] || note="$note  heldBefore=$held_before (expected nonzero)"$'\n'
-    diff_field note inFlightAfter "$in_flight_after" 0
-    then_lines+=("SC20 Then (O1): one connection did not serve two requests byte-exactly on one carrier
-${note%$'\n'}")
-  fi
-  if [ "$fa_bad" -ne 0 ]; then
-    note=""
-    diff_field note status "$fa_status" 500
-    diff_field note got "$fa_got" "$SC20_FAILURE"
-    diff_field note carrierThreads "$fa_carrier" 1
-    [ "$fa_held" != "0" ] || note="$note  heldBefore=$fa_held (expected nonzero)"$'\n'
-    diff_field note inFlightAfter "$fa_in_flight" 0
-    then_lines+=("SC20 Then (O2): a handler that returned an error was not answered on the wire
-${note%$'\n'}")
-  fi
-  if [ "$idle_bad" -ne 0 ]; then
-    note=""
-    [ "$stall" != "0" ] || note="$note  stall=$stall (expected the mode's own nonzero stated instant)"$'\n'
-    diff_field note at "$at" "$stall"
-    [ -z "$client_got" ] || note="$note  clientGot=$client_got (expected nothing read)"$'\n'
-    diff_field note bounded "$bounded" no
-    diff_field note pendingAfter "$pending_after" 0
-    diff_field note carrierThreads "$idle_carrier" 1
-    diff_field note clientAmongServer "$idle_among" false
-    [ "$idle_held" != "0" ] || note="$note  heldBefore=$idle_held (expected nonzero)"$'\n'
-    diff_field note inFlightAfter "$idle_in_flight" 0
-    then_lines+=("SC20 Then (O3): the stalled peer was not ended at the mode's stated instant
-${note%$'\n'}")
-  fi
-  if [ "${#then_lines[@]}" -ne 0 ]; then
-    for note in "${then_lines[@]}"; do printf '%s\n' "$note" >&2; done
-    exit 1
-  fi
-
-  # The executable's own tid-detector control, read after the clauses: the distinct-thread detector that reads
-  # every `carrierThreads` above counts two on a two-distinct sample and collapses a repeat.
-  ctl="$(grep '^connctl|' <<<"$out" | head -1)"
-  [ -n "$ctl" ] ||
-    setup_error "SC20: the detector controls are missing" "no connctl record in the invocation"
-  record_is "${ctl#connctl|}" threadsOnTwo threadsOnRepeat ||
-    setup_error "SC20: the detector-control record is not the expected shape" "control: [$ctl]"
-  bound_field ctl_threads_two threadsOnTwo "$ctl" "SC20 control"
-  bound_field ctl_threads_repeat threadsOnRepeat "$ctl" "SC20 control"
-  [ "$ctl_threads_two" = "2" ] ||
-    setup_error "SC20: the distinct-thread detector did not count two on a two-distinct sample" \
-      "threadsOnTwo=$ctl_threads_two"
-  [ "$ctl_threads_repeat" = "1" ] ||
-    setup_error "SC20: the distinct-thread detector did not collapse a repeat" \
-      "threadsOnRepeat=$ctl_threads_repeat"
-
-  printf 'SC20 ok: O1 handled=%s first=%s second=%s carrierThreads=%s clientAmongServer=%s inFlightAfter=%s pendingHooks=%s | O2 status=%s got=%s carrierThreads=%s inFlightAfter=%s pendingHooks=%s | O3 stall=%s at=%s pendingAfter=%s clientGot=%s bounded=%s carrierThreads=%s inFlightAfter=%s pendingHooks=%s\n' \
-    "$handled" "$first" "$second" "$carrier_threads" "$client_among" "$in_flight_after" "$pending_hooks" \
-    "$fa_status" "$fa_got" "$fa_carrier" "$fa_in_flight" "$fa_hooks" \
-    "$stall" "$at" "$pending_after" "$client_got" "$bounded" "$idle_carrier" "$idle_in_flight" "$idle_hooks"
-}
-
-# time_ok <record> — W3's observations as a detector, so its own control can reuse it rather than a lookalike:
-# every sleeper started before the first one woke, so the sleeps parked on the timer instead of occupying the
-# carrier; the task spawned while all of them slept ran between those two; each sleeper woke exactly once; each
-# timeout outcome is the one its inner computation must produce; and the task layer's first-writer law holds,
-# including the timeout's own loser, whose late write must have been ignored rather than overwriting.
-time_ok() {
-  local rec="$1" sl ov lb w hit miss fw lt
-  sl="$(field sleepers "$rec")" || return 1
-  ov="$(field overlap "$rec")" || return 1
-  lb="$(field lateBeforeWake "$rec")" || return 1
-  w="$(field wakes "$rec")" || return 1
-  hit="$(field timeoutHit "$rec")" || return 1
-  miss="$(field timeoutMiss "$rec")" || return 1
-  fw="$(field firstWins "$rec")" || return 1
-  lt="$(field lateTimerIgnored "$rec")" || return 1
-  [ "$ov" = "true" ] || return 1
-  [ "$lb" = "true" ] || return 1
-  [ "$w" = "$sl" ] || return 1
-  [ "$hit" = "none" ] || return 1
-  [ "$miss" = "some:7" ] || return 1
-  [ "$fw" = "some:1" ] || return 1
-  [ "$lt" = "some:7" ] || return 1
 }
 
 # --- SC8 — timers on our carriers: sleeps that park rather than occupy, and timeouts that fire ————————————
@@ -3575,8 +3075,8 @@ list_ids() {
 # carriers (`distinctCarriers ≥ 2`) and every tid the work recorded is one of the carriers' own
 # (`ranTids ⊆ carrierTids`), the same detector's `P = 1` control read exactly one carrier
 # (`carrierCount1 = 1`). `chainCarriers` is bound by its own named field — so a record whose shape lost it is
-# rejected — and its value is compared in no clause, the same treatment SC19's `pendingHooks` received under
-# D20: after W18's route rebinding the count is a consequence of the scheduler's choice (a chain follows the
+# rejected — and its value is compared in no clause, the same treatment D20 gave the leftover-timer
+# reading: after W18's route rebinding the count is a consequence of the scheduler's choice (a chain follows the
 # worker that fires each link), so `= 1` would assert the captured route and any other value a particular
 # interleaving. Every operand is read from its own named field. The record's `carriers` field (how many
 # carriers the entry actually started) is
@@ -4663,8 +4163,8 @@ check_sc22() {
 # on one connection (a machine awaiting a machine, the child's `onDone` being the parent's own continuation),
 # then sends what it was answered, and both machines report thread ids as they run. The client is a shell
 # pipeline — deliberately not ours. The records asserted on: the wire's own byte stream with the read's own
-# bound (`bounded` — in SC20-O3's idiom: the bound is an invocation bound, recorded, and asserted never to
-# have fired), and the server's `sc23|` tid records — the resume thread being the child's own completion
+# bound (`bounded` is an invocation bound — recorded, and asserted never to have fired), and the server's
+# `sc23|` tid records — the resume thread being the child's own completion
 # thread (a raw resume, no carrier hop), never the accept loop's.
 check_sc23() {
   local stream status bounded pid i accept_tid
@@ -4899,9 +4399,10 @@ check_sc26() {
 }
 
 
-# --- SC27 — the compiled server: bind, serve, a handler ————————————————————————————————————————————————
+# --- SC27 — a compiled raw-TCP server answers each connection byte-exactly and serves the next ————————
 # Request and expected bytes live in files so neither passes through command substitution (which strips
-# trailing newlines): the comparison is a byte-for-byte `cmp`.
+# trailing newlines): the comparison is a byte-for-byte `cmp`. The client half-closes after sending, which is
+# what ends the connection: the server's compiled handler reads, echoes, and closes on end of stream.
 ec_client_file() { # <port> <payload-file|-> <watchdog-seconds> <body-file>
   # The socket read itself carries no bound: the watchdog bounds the invocation, not the assertion.
   timeout "$3" python3 - "$1" "$2" >"$4" 2>"$4.err" <<'PY'
@@ -4910,6 +4411,7 @@ port, plfile = int(sys.argv[1]), sys.argv[2]
 s = socket.create_connection(('127.0.0.1', port), timeout=None)
 if plfile != "-":
     s.sendall(open(plfile, 'rb').read())
+    s.shutdown(socket.SHUT_WR)
 buf = b''
 while True:
     d = s.recv(4096)
@@ -4923,15 +4425,15 @@ PY
 
 check_sc27() {
   local status_a status_b pid i ready control
-  lake build hello >/dev/null 2>&1 ||
-    setup_error "SC27: hello did not build" "invocation: lake build hello"
+  lake build defuncEcho >/dev/null 2>&1 ||
+    setup_error "SC27: defuncEcho did not build" "invocation: lake build defuncEcho"
   if (exec 3<>/dev/tcp/127.0.0.1/8397) 2>/dev/null; then
     exec 3>&- 3<&-
     setup_error "SC27: port 8397 is already owned before the server starts" \
       "a leftover or unrelated listener; the check does not kill what it did not start"
   fi
   pid=""
-  ./.lake/build/bin/hello 8397 >/tmp/sc27_server.log 2>&1 &
+  ./.lake/build/bin/defuncEcho 8397 async >/tmp/sc27_server.log 2>&1 &
   pid=$!
   trap '[ -n "${pid:-}" ] && { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true; }' EXIT
   ready=0
@@ -4941,10 +4443,12 @@ check_sc27() {
   done
   [ "$ready" = 1 ] || {
     kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true
-    setup_error "SC27: hello did not listen on 8397 in time" "log: $(tail -2 /tmp/sc27_server.log)"
+    setup_error "SC27: the server did not listen on 8397 in time" "log: $(tail -2 /tmp/sc27_server.log)"
   }
-  printf 'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' > /tmp/sc27_req
-  printf 'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello' > /tmp/sc27_expected
+  # A raw payload, not an HTTP request: the compiled handler echoes exactly these bytes and closes on the
+  # client's half-close.
+  printf 'sc27 raw payload' > /tmp/sc27_req
+  cp /tmp/sc27_req /tmp/sc27_expected
   ec_client_file 8397 /tmp/sc27_req 20 /tmp/sc27_a; status_a=$?
   ec_client_file 8397 /tmp/sc27_req 20 /tmp/sc27_b; status_b=$?
   ec_client 8397 "" 1 /tmp/sc27_ctl; control=$?
@@ -4953,21 +4457,27 @@ check_sc27() {
   [ "$control" = 124 ] ||
     setup_error "SC27: the client's own bound did not fire on a connection that sends nothing" \
       "control exit=$control" "the handler waits for a request, so a silent connection must time out"
-  # O3: the read carries no socket bound; a watchdog hit is the completion proposition's failure.
-  [ "$status_a" = 0 ] ||
-    fail "SC27 Then (O3): the first exchange did not reach end of stream within the invocation watchdog" \
-      "client status=$status_a (124 is the watchdog; the read itself is unbounded)" \
-      "body: $(od -An -c /tmp/sc27_a | head -2)"
-  [ "$status_b" = 0 ] ||
-    fail "SC27 Then (O3): the second exchange did not reach end of stream within the invocation watchdog" \
-      "client status=$status_b" "body: $(od -An -c /tmp/sc27_b | head -2)"
+  # The client's socket read carries no bound, so a returned client is the reader reaching end of stream at
+  # the server's close. The 20 s outer timeout only bounds the invocation: a 124 means it never returned, so
+  # there is no completion to assert on. Bounded and failed invocations are setup, never the Then.
+  if [ "$status_a" -eq 124 ] || [ "$status_b" -eq 124 ]; then
+    setup_error "SC27: an exchange did not return within 20s — a bounded wait, not a check result" \
+      "client statuses: first=$status_a second=$status_b" \
+      "the read itself is unbounded; a bounded invocation yields no completion observation"
+  fi
+  [ "$status_a" -eq 0 ] ||
+    setup_error "SC27: the first exchange failed before producing a reply (exit $status_a)" \
+      "client stderr: $(tail -n 5 /tmp/sc27_a.err 2>/dev/null)"
+  [ "$status_b" -eq 0 ] ||
+    setup_error "SC27: the second exchange failed before producing a reply (exit $status_b)" \
+      "client stderr: $(tail -n 5 /tmp/sc27_b.err 2>/dev/null)"
   cmp -s /tmp/sc27_a /tmp/sc27_expected ||
     fail "SC27 Then (O1): the first response is not the pinned bytes" \
       "expected: $(od -An -c /tmp/sc27_expected)" "observed: $(od -An -c /tmp/sc27_a)"
   cmp -s /tmp/sc27_b /tmp/sc27_expected ||
     fail "SC27 Then (O2): the accept loop did not answer the second connection byte-exactly" \
       "expected: $(od -An -c /tmp/sc27_expected)" "observed: $(od -An -c /tmp/sc27_b)"
-  printf 'SC27 ok: compiled server answered twice byte-exactly, both reached EOF (watchdog not hit); control bound=%s\n' "$control"
+  printf 'SC27 ok: both exchanges returned at the server close (no bound fired) and answered byte-exactly; silent-peer control bound=%s\n' "$control"
 }
 
 # --- SC24 — time as an effect: sleeps and deadline races at the harness clock's stated instants ————————
@@ -5071,8 +4581,6 @@ SC15) check_sc15 ;;
 SC16) check_sc16 ;;
 SC17) check_sc17 ;;
 SC18) check_sc18 ;;
-SC19) check_sc19 ;;
-SC20) check_sc20 ;;
 SC21) check_sc21 ;;
 SC22) check_sc22 ;;
 SC23) check_sc23 ;;
@@ -5081,7 +4589,7 @@ SC26) check_sc26 ;;
 SC27) check_sc27 ;;
 SC24) check_sc24 ;;
 *)
-  printf 'usage: bash tests/executor-contract.sh SC1|SC2|SC3|SC4|SC5|SC6|SC7|SC8|SC9|SC10|SC11|SC12|SC13|SC14|SC15|SC16|SC17|SC18|SC19|SC20|SC21|SC22|SC23|SC24|SC25|SC26|SC27\n' >&2
+  printf 'usage: bash tests/executor-contract.sh SC1|SC2|SC3|SC4|SC5|SC6|SC7|SC8|SC9|SC10|SC11|SC12|SC13|SC14|SC15|SC16|SC17|SC18|SC21|SC22|SC23|SC24|SC25|SC26|SC27\n' >&2
   exit 2
   ;;
 esac

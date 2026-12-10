@@ -79,7 +79,7 @@ refused at registration instead of parking until the process ends.
 **The `hooks` registry is not on this path.** `Runtime.Hooks` counts registrations on `Std.Async` leaves, which
 is what a driver reads as "in flight". A socket operation here registers no leaf: it parks on a cell the loop
 thread resolves. `Runtime.pending` therefore does not count a parked read any more, which is why the callers'
-`hooks` parameter is carried but not read — the accept loops and `Http.lean` pass it, and their signatures are
+`hooks` parameter is carried but not read — the accept loops pass it, and their signatures are
 the callers'.
 -/
 
@@ -4085,9 +4085,9 @@ socket's native close can run, the peer eventually reads the FIN, and the shim's
 close is acknowledged. This is the rule the accept loops assume, and the rule the service's own obligations are
 stated over (`Service.NoDrop` and `Service.Bounded` count an admitted connection as gone when its body is done
 with it). The shim holds the handle, so the loop that handed the connection over says so on the body's behalf.
-`Http.serveConn` already shuts its write side down, and the close is a no-op only for a connection that is
-already closing when the close submission was accepted, while its native slot still identifies that same
-connection. This no-op statement does not cover a retained `Conn` after that slot is released and reused.
+The close is a no-op only for a connection that is already closing when the close submission was accepted,
+while its native slot still identifies that same connection. This no-op statement does not cover a retained
+`Conn` after that slot is released and reused.
 
 The close is submitted on both paths without waiting for the native retirement: `serve` returns once the close
 submission was accepted, not once the socket and its slot are gone. If the submission itself fails, that failure

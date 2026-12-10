@@ -69,9 +69,9 @@ Four things, and deliberately no more:
 1. **A theory of the primitives** — the axioms that make the rest provable
    ([`primitive-theory.md`](primitive-theory.md)).
 
-If the project ever reads as "reimplement Tokio", scope has escaped. Lean already has the async
-surface, the sync primitives, libuv I/O and an HTTP server; what it lacks is exactly the four items
-above.
+If the project ever reads as "reimplement Tokio", scope has escaped. Lean's standard library already has the
+async surface, the sync primitives, libuv I/O and an HTTP server (`Std.Http.Server`); what LeanIn lacks is
+exactly the four items above.
 
 ______________________________________________________________________
 
