@@ -1,16 +1,18 @@
 # Pinned sleep timer delivery — behaviour check
 
-PS1 covers a winning `Pinned.sleep` timer fire. A dedicated thread that owns no executor lane invokes the
-fake clock's stored callback. The fixture observes delivery to the connection owner through the public
-group route; it makes no claim about which thread arms or fires a real clock's deadline. Cancellation,
-retirement and losing settlements are outside this contract.
+PS1 covers a winning `Pinned.sleep` timer fire. PS2 covers a cancellation that must retire a pending
+`Pinned.sleep` timer. Each is selected explicitly by its own invocation. PS1 uses a dedicated thread that owns
+no executor lane to invoke the fake clock's stored callback and observes delivery to the connection owner
+through the public group route; it makes no claim about which thread arms or fires a real clock's deadline.
+Losing settlements are outside both contracts.
 
-The boundary is one invocation of the fixture in this directory. The fixture builds the library's static
-artifact, compiles and links a standalone LeanIn application (its source is the fixture's own heredoc, the
-shape `tests/pinned-lane-contract.sh` uses), starts the public group route on two carriers, and runs a loopback
-client as the only peer. The application reports the target measurement after the fake callback returns.
-Only if the fixture's broadcast assertion holds does it let the application wait for the owner-continuation
-event. The fixture then checks the owner's worker and pinned-lane take from the final record.
+Each contract's boundary is one invocation of the fixture in this directory. The fixture builds the library's
+static artifact, compiles and links a standalone LeanIn application (its source is the fixture's own heredoc,
+the shape `tests/pinned-lane-contract.sh` uses), and starts the public group route on two carriers. PS1 runs a
+loopback client as the only peer; the application reports the target measurement after the fake callback
+returns, and only if the fixture's broadcast assertion holds does it let the application wait for the
+owner-continuation event. The fixture then checks the owner's worker and pinned-lane take from the final
+record.
 
 ```bash
 nix develop -c bash tests/pinned-sleep-contract.sh PS1
@@ -110,6 +112,80 @@ taken0After - taken0Before                   == 1
 fireTid != ownerTid
 ownerWorker = 0, resumeWorker = ownerWorker, resumeTid = metric0Tid
 cancelSet = 0, fireCount = 1, outcome = ok
+```
+
+## PS2 — a cancellation retires the pending sleep timer
+
+```bash
+nix develop -c bash tests/pinned-sleep-contract.sh PS2
+```
+
+**Actor.** A standalone LeanIn application caller using the public group and pinned APIs:
+`Runtime.serveGroupCarriers`, `Runtime.Pinned.spawn`, `Runtime.Pinned.sleep`, `Runtime.Pinned.cancelShared`,
+`Runtime.Pinned.detach`, `Runtime.Pinned.awaitShared`, `Runtime.PinnedConn.awaitLeaf`,
+`Sched.Executor.newMetered` and `Sched.Executor.metrics`. Two loopback clients are the peers.
+
+**Boundary.** One invocation of `nix develop -c bash tests/pinned-sleep-contract.sh PS2`. Both peers cross the
+public `Runtime.serveGroupCarriers` local-loopback boundary; the cancellation is the public
+`Pinned.cancelShared` request from the second connection's carrier. The application never inspects a timer
+queue, a private clock operation, or an executor lane's private step.
+
+**Given.** One fresh metered executor with two workers and two carriers; one fresh `Runtime.Hooks.new`; one
+fake `Runtime.Clock` whose `now` is `0`, whose `sleep` is inert, and whose `scheduleCancel` stores one unique
+timer identity in its own pending set and returns a retirement action. The connection accepted by worker 0
+owns the body that spawns the sleeping child; worker 1 accepts the second connection that issues the
+cancellation. The retirement action removes exactly the stored identity and invokes `onCancel` once; the fake
+never invokes the fire.
+
+**When.** The owner body spawns a child that yields on `Pinned.sleep`. Once the child's `scheduleCancel` has
+stored the timer, and the same pending set is observed to hold that identity, the second carrier issues the
+public `Pinned.cancelShared` on the published handle and awaits the public `Pinned.detach` outcome.
+
+**Then.** The same unique timer identity is affirmatively present in the fake's pending set before the public
+cancellation (`pendingBefore = 1`) and absent from it after the detached outcome resolves (`pendingAfter = 0`);
+the stored retirement action ran exactly once and its single run invoked `onCancel` exactly once; and the
+cancelled child's detached outcome is an error. The record binds `pendingAfter = 0`, `retireCalls = 1`,
+`onCancelCount = 1`, `outcome = error`, `ownerWorker = 0` and `requestWorker = 1` with
+`ownerTid != requestTid`; `pendingBefore = 1` and `cancelResult = ok` are the staging conditions below. The
+same-ID pre-cancel reading is the affirmative control for the absence detector: it establishes that this
+pending set can report the armed identity, so a zero `pendingAfter` is the timer's removal rather than a set
+that never held it.
+
+**Why.** A cancelled sleep must take its timer off the wheel rather than leave it to the deadline. The
+detached outcome resolves only after the cancellation's registered observers have run, so the pending-set
+reading after it is the retirement's own effect and not a snapshot taken before the cancellation began.
+
+The application prints these records; every numeric field is decimal.
+
+```
+ps|ready=127.0.0.1:<port>
+ps|owner-ready=1
+ps|target=PS2|ownerTid=<tid>|ownerWorker=<w>|requestTid=<tid>|requestWorker=<w>|timerId=<n>|scheduleCalls=<n>|pendingBefore=<0|1>|pendingAfter=<0|1>|retireCalls=<n>|onCancelCount=<n>|cancelResult=<ok|error>|outcome=<ok|error>|done=1
+```
+
+`pendingBefore` is the fake's own pending set read for the armed identity after `scheduleCancel` stored the
+timer and before the cancellation is requested; it is the affirmative control that the same set can report
+that identity. `pendingAfter` is the same set read for the same identity after the detached outcome.
+`retireCalls` counts every invocation of the retirement action the fake returned; `onCancelCount` counts the
+`onCancel` calls that action made, and the fake makes them only while the identity is still pending. The two
+are distinct: one retirement runs both, a repeated idempotent retirement would raise `retireCalls` while the
+first removal already settled the identity. The protocol conditions — one `scheduleCancel` call,
+`pendingBefore = 1`, `cancelResult = ok`, the owner on worker 0 and the request on worker 1 — are staging: if
+one does not hold, the invocation exits `2` rather than reporting an assertion. The requester publishes the
+target record on both the admitted and the refused cancellation path, so a refusal reaches that staging check
+instead of leaving the invocation to the host watchdog.
+
+The first assertion is:
+
+```
+pendingAfter = 0        (the identity observed pending before the cancellation)
+```
+
+then:
+
+```
+retireCalls = 1         (the returned action itself ran exactly once)
+onCancelCount = 1, outcome = error
 ```
 
 ## Exit status

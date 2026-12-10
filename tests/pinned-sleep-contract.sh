@@ -32,9 +32,9 @@ readonly watchdog="${LEANIN_PINNED_SLEEP_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_PINNED_SLEEP_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-PS1) ;;
+PS1 | PS2) ;;
 *)
-  printf 'setup error: usage: %s PS1\n' "$0" >&2
+  printf 'setup error: usage: %s PS1|PS2\n' "$0" >&2
   exit 2
   ;;
 esac
@@ -47,7 +47,7 @@ setup_error() {
 }
 
 assertion_failed() {
-  printf 'pinned-sleep-contract: PS1 assertion failed: %s\n' "$1" >&2
+  printf 'pinned-sleep-contract: %s assertion failed: %s\n' "$scenario" "$1" >&2
   shift
   for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
   exit 1
@@ -92,8 +92,8 @@ require_nats() {
   local rec="$1" f v
   shift
   for f in "$@"; do
-    v="$(field "$rec" "$f")" || setup_error "PS1 record has no single nonempty $f field" "record: [$rec]"
-    is_nat "$v" || setup_error "PS1 record field '$f' is not decimal" "record: [$rec]"
+    v="$(field "$rec" "$f")" || setup_error "$scenario record has no single nonempty $f field" "record: [$rec]"
+    is_nat "$v" || setup_error "$scenario record field '$f' is not decimal" "record: [$rec]"
   done
 }
 
@@ -101,15 +101,16 @@ require_workers() {
   local rec="$1" f v
   shift
   for f in "$@"; do
-    v="$(field "$rec" "$f")" || setup_error "PS1 record has no single nonempty $f field" "record: [$rec]"
-    is_worker "$v" || setup_error "PS1 record field '$f' is neither decimal nor none" "record: [$rec]"
+    v="$(field "$rec" "$f")" || setup_error "$scenario record has no single nonempty $f field" "record: [$rec]"
+    is_worker "$v" || setup_error "$scenario record field '$f' is neither decimal nor none" "record: [$rec]"
   done
 }
 
 tmp="$(mktemp -d)" || setup_error "cannot create a temporary directory"
 helper_pid=""
 client_pid=""
-trap 'if [ -n "$helper_pid" ] && kill -0 "$helper_pid" 2>/dev/null; then kill "$helper_pid" 2>/dev/null || true; wait "$helper_pid" 2>/dev/null || true; fi; if [ -n "$client_pid" ] && kill -0 "$client_pid" 2>/dev/null; then kill "$client_pid" 2>/dev/null || true; wait "$client_pid" 2>/dev/null || true; fi; rm -rf "$tmp"' EXIT
+client2_pid=""
+trap 'if [ -n "$helper_pid" ] && kill -0 "$helper_pid" 2>/dev/null; then kill "$helper_pid" 2>/dev/null || true; wait "$helper_pid" 2>/dev/null || true; fi; if [ -n "$client_pid" ] && kill -0 "$client_pid" 2>/dev/null; then kill "$client_pid" 2>/dev/null || true; wait "$client_pid" 2>/dev/null || true; fi; if [ -n "$client2_pid" ] && kill -0 "$client2_pid" 2>/dev/null; then kill "$client2_pid" 2>/dev/null || true; wait "$client2_pid" 2>/dev/null || true; fi; rm -rf "$tmp"' EXIT
 caller_source() {
   cat >"$tmp/PinnedSleep.lean" <<'LEAN'
 module
@@ -470,11 +471,213 @@ private def runPinnedSleep : IO UInt32 := do
   | .ok () => pure ()
   | .error err => throw err
   IO.Process.exit 0
+/-- **PS2: a public cancellation on a second carrier retires the owner's pending `Pinned.sleep` timer.** The fake
+clock stores one timer identity in a pending set and returns a retirement action that removes exactly that
+identity and invokes `onCancel`; the fake never fires the timer. The connection accepted by worker 0 spawns the
+sleeping child and parks in a public leaf; the connection accepted by worker 1 issues the public
+`Pinned.cancelShared` on the published handle and observes the public `Pinned.detach` outcome. -/
+private structure RetireState where
+  executor      : Sched.Executor LeanIn.Task.Item 256
+  ownerTid      : Std.Mutex (Option Nat)
+  requestTid    : Std.Mutex (Option Nat)
+  task          : Std.Mutex (Option (Runtime.PinnedTask Unit))
+  release       : Std.Mutex (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  timerId       : Std.Mutex (Option Nat)
+  pending       : Std.Mutex (List Nat)
+  nextId        : Std.Mutex Nat
+  scheduleCalls : Std.Mutex Nat
+  retireCalls   : Std.Mutex Nat
+  onCancelCount : Std.Mutex Nat
+  cancelResult  : Std.Mutex (Option String)
+  outcome       : Std.Mutex (Option String)
+  armed         : Event
+  published     : Event
+  parked        : Event
+  requestDone   : Event
+  claimed       : IO.Ref (Bool × Bool)
+
+/-- The worker index of the thread this action runs on, by equality against the worker-ordered meters. -/
+private def workerOfExec (e : Sched.Executor LeanIn.Task.Item 256) : IO (Option Nat) := do
+  let tid := (← IO.getTID).toNat
+  return workerOf (← metricTids e) tid
+
+/-- Claim one of the two roles; a second connection on a worker leaves the route unused. -/
+private def retireClaim (s : RetireState) (owner : Bool) : IO Bool :=
+  s.claimed.modifyGet fun (o, r) =>
+    if owner then
+      (if o then (false, (o, r)) else (true, (true, r)))
+    else
+      (if r then (false, (o, r)) else (true, (o, true)))
+
+/-- Lift one observation into the shared computation. -/
+private def sharedIo {α : Type} (act : IO α) : Runtime.Shared (Except IO.Error α) :=
+  Runtime.Shared.ofEAsync (LeanIn.Task.EAsync.ofAsync ⟨fun k ctx => do k (← act) ctx⟩)
+
+/-- The fake clock: one unique timer identity per arm, held in a pending set; the returned retirement action
+removes exactly that identity and invokes `onCancel` once. The fire is never invoked. -/
+private def retireClock (s : RetireState) : Runtime.Clock :=
+  { now := pure 0
+  , sleep := fun _ => (default : LeanIn.Task.Async Unit)
+  , schedule := fun _ _ _ => pure ()
+  , scheduleCancel := fun _ _ _fire onCancel => do
+      let id ← s.nextId.atomically do
+        let n ← get
+        set (n + 1)
+        pure n
+      s.timerId.atomically do set (some id)
+      s.pending.atomically do modify (fun ids => id :: ids)
+      s.scheduleCalls.atomically do modify (fun n => n + 1)
+      Event.signal s.armed
+      pure (do
+        s.retireCalls.atomically do modify (fun n => n + 1)
+        let wasPending ← s.pending.atomically do
+          let ids ← get
+          set (ids.filter (fun x => x != id))
+          pure (ids.contains id)
+        if wasPending then
+          s.onCancelCount.atomically do modify (fun n => n + 1)
+          onCancel)
+  , swept := false }
+
+/-- The owner handler: spawn one pending sleep on the fake clock, publish its handle, and park in a public leaf
+until the control releases it. -/
+private def retireOwner (s : RetireState) (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
+  let tid ← ownerIO pc IO.getTID
+  ownerIO pc (s.ownerTid.atomically do set (some tid.toNat))
+  let task ← Runtime.Pinned.spawn (Runtime.Pinned.sleep (retireClock s) (Std.Time.Millisecond.Offset.ofNat 1000))
+  ownerIO pc (s.task.atomically do set (some task))
+  ownerIO pc (Event.signal s.published)
+  let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+    s.release.atomically do set (some resume)
+    Event.signal s.parked)
+  pure ()
+
+/-- The request itself, on the requester's step: one public `Pinned.cancelShared`, then the public detached
+outcome. -/
+private def retireRequest (s : RetireState) (task : Runtime.PinnedTask Unit) :
+    Runtime.Shared (Except IO.Error Unit) := do
+  let res ← Runtime.Pinned.cancelShared task (IO.userError "ps2: cancel the pending sleep")
+  let resultText := match res with
+    | .ok () => "ok"
+    | .error _ => "error"
+  let _ ← sharedIo (s.cancelResult.atomically do set (some resultText))
+  match res with
+  | .error err => do
+      -- The target record must appear on both paths, so a refused cancellation is reported as a staging
+      -- failure by the fixture instead of leaving the invocation to the host watchdog.
+      let _ ← sharedIo (Event.signal s.requestDone)
+      pure (.error err)
+  | .ok () =>
+      let outcome ← Runtime.Pinned.detach task
+      let outcomeText := match outcome with
+        | .ok () => "ok"
+        | .error _ => "error"
+      let _ ← sharedIo (do
+        s.outcome.atomically do set (some outcomeText)
+        Event.signal s.requestDone)
+      pure (.ok ())
+
+/-- The requester handler on the second carrier. -/
+private def retireRequester (s : RetireState) (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
+  let tid ← ownerIO pc IO.getTID
+  ownerIO pc (s.requestTid.atomically do set (some tid.toNat))
+  let task? ← ownerIO pc (s.task.atomically do pure (← get))
+  match task? with
+  | none => pure ()
+  | some task =>
+      let _ ← Runtime.Pinned.awaitShared (retireRequest s task)
+      pure ()
+
+/-- One public handler: the first connection on each worker claims its role, later ones leave at once. -/
+private def retireBody (s : RetireState) (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
+  let w ← ownerIO pc (workerOfExec s.executor)
+  match w with
+  | some 0 =>
+      if ← ownerIO pc (retireClaim s true) then retireOwner s pc else pure ()
+  | some 1 =>
+      if ← ownerIO pc (retireClaim s false) then retireRequester s pc else pure ()
+  | _ => pure ()
+
+/-- Run the retirement record. -/
+private def runPinnedSleepRetire : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let hooks ← Runtime.Hooks.new
+  let s : RetireState :=
+    { executor := e
+    , ownerTid := ← Std.Mutex.new (none : Option Nat)
+    , requestTid := ← Std.Mutex.new (none : Option Nat)
+    , task := ← Std.Mutex.new (none : Option (Runtime.PinnedTask Unit))
+    , release := ← Std.Mutex.new (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+    , timerId := ← Std.Mutex.new (none : Option Nat)
+    , pending := ← Std.Mutex.new ([] : List Nat)
+    , nextId := ← Std.Mutex.new (0 : Nat)
+    , scheduleCalls := ← Std.Mutex.new 0
+    , retireCalls := ← Std.Mutex.new 0
+    , onCancelCount := ← Std.Mutex.new 0
+    , cancelResult := ← Std.Mutex.new (none : Option String)
+    , outcome := ← Std.Mutex.new (none : Option String)
+    , armed := ← Event.new
+    , published := ← Event.new
+    , parked := ← Event.new
+    , requestDone := ← Event.new
+    , claimed := ← IO.mkRef (false, false) }
+  let addrCell ← Std.Mutex.new (none : Option String)
+  let addrEv ← Event.new
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+    let text : String := match addr with
+      | .v4 a => s!"127.0.0.1:{a.port}"
+      | .v6 _ => "127.0.0.1:0"
+    addrCell.atomically do set (some text)
+    Event.signal addrEv
+  let server ← IO.asTask (do
+      let (_, outcome) ← Runtime.serveGroupCarriers e hooks 2 (Runtime.loopback 0) (some 2) true
+        announce (fun pc => retireBody s pc)
+      match outcome with
+      | .ok () => pure ()
+      | .error err => throw err) _root_.Task.Priority.dedicated
+  Event.wait addrEv
+  let addr ← match ← addrCell.atomically do pure (← get) with
+    | some a => pure a
+    | none   => pure "127.0.0.1:0"
+  say s!"ps|ready={addr}"
+  Event.wait s.published
+  Event.wait s.parked
+  Event.wait s.armed
+  let timerId ← match ← readOptNat s.timerId with
+    | some id => pure id
+    | none => throw (IO.userError "pinned-sleep-contract: the fake clock stored no timer id")
+  let pendingBefore ← s.pending.atomically do pure ((← get).contains timerId)
+  say "ps|owner-ready=1"
+  Event.wait s.requestDone
+  let pendingAfter ← s.pending.atomically do pure ((← get).contains timerId)
+  let resume? ← s.release.atomically do pure (← get)
+  match resume? with
+  | some resume => resume (.value ())
+  | none => pure ()
+  match ← IO.wait server with
+  | .ok () => pure ()
+  | .error err => throw err
+  let tids ← metricTids e
+  let ownerTid ← readNat s.ownerTid
+  let requestTid ← readNat s.requestTid
+  let scheduleCalls ← s.scheduleCalls.atomically do pure (← get)
+  let retireCalls ← s.retireCalls.atomically do pure (← get)
+  let onCancelCount ← s.onCancelCount.atomically do pure (← get)
+  let cancelResult ← getString s.cancelResult
+  let outcome ← getString s.outcome
+  say (s!"ps|target=PS2|ownerTid={ownerTid}|ownerWorker={natText (workerOf tids ownerTid)}" ++
+    s!"|requestTid={requestTid}|requestWorker={natText (workerOf tids requestTid)}" ++
+    s!"|timerId={timerId}|scheduleCalls={scheduleCalls}|pendingBefore={boolText pendingBefore}" ++
+    s!"|pendingAfter={boolText pendingAfter}|retireCalls={retireCalls}" ++
+    s!"|onCancelCount={onCancelCount}" ++
+    s!"|cancelResult={cancelResult}|outcome={outcome}|done=1")
+  return 0
 public def main (args : List String) : IO UInt32 := do
   match args with
   | "PS1" :: _ => runPinnedSleep
+  | "PS2" :: _ => runPinnedSleepRetire
   | _ =>
-      say "ps|usage=PS1"
+      say "ps|usage=PS1|PS2"
       return 2
 LEAN
 }
@@ -560,6 +763,111 @@ finish_scenario() {
       "log: $(tail -n 40 "$log")"
   [ "$rc" -eq 0 ] || setup_error "the caller exited $rc" "$(tail -n 40 "$log")"
 }
+# PS2 — a public cancellation on the second carrier retires the owner's pending sleep timer. The two loopback
+# clients are opened in accept order, so the owner's body lands on worker 0 and the cancellation request on
+# worker 1. The assertion samples the fake clock's own pending set after the detached outcome resolves, which
+# is after the cancellation's registered observers have run.
+if [ "$scenario" = "PS2" ]; then
+  driver=""
+  build_driver
+
+  log="$tmp/ps2.log"
+  : >"$log"
+  timeout "$watchdog" "$driver" PS2 >"$log" 2>&1 &
+  helper_pid=$!
+  port="$(ready_port "$log")"
+  client_run "$port" "$tmp/client1.log" &
+  client_pid=$!
+  wait_for_line "$log" '^ps\|owner-ready=1$' "$helper_pid"
+  owner_rc=$?
+  [ "$owner_rc" -eq 0 ] ||
+    setup_error "the caller did not publish the owner's parked record within the setup bound" \
+      "$(tail -n 40 "$log")"
+  client_run "$port" "$tmp/client2.log" &
+  client2_pid=$!
+  wait_for_line "$log" '^ps\|target=PS2\|' "$helper_pid"
+  target_rc=$?
+  if [ "$target_rc" -eq 2 ]; then
+    setup_error "the caller did not publish its target measurement within the setup bound" \
+      "$(tail -n 40 "$log")"
+  fi
+  [ "$target_rc" -eq 0 ] ||
+    setup_error "the caller exited before publishing its target measurement" "$(tail -n 40 "$log")"
+  target_count="$(grep -c '^ps|target=PS2|' "$log" || true)"
+  [ "$target_count" -eq 1 ] ||
+    setup_error "PS2 produced no single target measurement" "found $target_count target record(s)" \
+      "log: $(tail -n 40 "$log")"
+  target_line="$(grep '^ps|target=PS2|' "$log" | head -1)"
+
+  require_nats "$target_line" ownerTid requestTid timerId scheduleCalls pendingBefore pendingAfter \
+    retireCalls onCancelCount
+  require_workers "$target_line" ownerWorker requestWorker
+
+  # Staging conditions establish that the target observation is reachable.
+  [ "$(field "$target_line" scheduleCalls)" = "1" ] ||
+    setup_error "the fake clock's scheduleCancel was not called exactly once" "record: $target_line"
+  [ "$(field "$target_line" pendingBefore)" = "1" ] ||
+    setup_error "the fake's pending set did not hold the armed timer id before the cancellation" \
+      "record: $target_line"
+  [ "$(field "$target_line" cancelResult)" = "ok" ] ||
+    setup_error "the public cancellation request was not admitted" "record: $target_line"
+  [ "$(field "$target_line" ownerWorker)" = "0" ] ||
+    setup_error "the group route did not place the owner connection on worker 0" "record: $target_line"
+  [ "$(field "$target_line" requestWorker)" = "1" ] ||
+    setup_error "the cancellation request did not run on the second carrier" "record: $target_line"
+  [ "$(field "$target_line" ownerTid)" != "$(field "$target_line" requestTid)" ] ||
+    setup_error "the owner and the requester recorded one thread" "record: $target_line"
+
+  # PS2 Then: the same timer id is gone, and the stored retirement action ran exactly once, invoking
+  # onCancel. retireCalls counts the action's invocations; onCancelCount counts the onCancel calls it made,
+  # which the fake guards on the identity still being pending, so the pair rejects a repeated retirement that
+  # only looked settled. The pre-cancel pendingBefore reading is the control for the absence detector: it
+  # establishes that this same pending set could report the armed identity at all.
+  [ "$(field "$target_line" pendingAfter)" = "0" ] ||
+    assertion_failed "the same timer id is not pending after the cancellation" \
+      "timerId=$(field "$target_line" timerId)" \
+      "pendingBefore=$(field "$target_line" pendingBefore)" \
+      "pendingAfter=$(field "$target_line" pendingAfter)" \
+      "retireCalls=$(field "$target_line" retireCalls)" \
+      "onCancelCount=$(field "$target_line" onCancelCount)" \
+      "record: $target_line"
+  [ "$(field "$target_line" retireCalls)" = "1" ] ||
+    assertion_failed "the stored retirement action did not run exactly once" \
+      "retireCalls=$(field "$target_line" retireCalls)" \
+      "onCancelCount=$(field "$target_line" onCancelCount)" \
+      "record: $target_line"
+  [ "$(field "$target_line" onCancelCount)" = "1" ] ||
+    assertion_failed "the timer retirement did not invoke onCancel exactly once" \
+      "retireCalls=$(field "$target_line" retireCalls)" \
+      "onCancelCount=$(field "$target_line" onCancelCount)" \
+      "record: $target_line"
+  [ "$(field "$target_line" outcome)" = "error" ] ||
+    assertion_failed "the cancelled sleep settled with a non-error outcome" "record: $target_line"
+
+  wait "$client_pid"
+  client_rc=$?
+  client_pid=""
+  [ "$client_rc" -eq 0 ] ||
+    setup_error "the owner's loopback client did not finish" "exit status: $client_rc" \
+      "$(tail -n 20 "$tmp/client1.log")"
+  wait "$client2_pid"
+  client2_rc=$?
+  client2_pid=""
+  [ "$client2_rc" -eq 0 ] ||
+    setup_error "the requester's loopback client did not finish" "exit status: $client2_rc" \
+      "$(tail -n 20 "$tmp/client2.log")"
+  finish_scenario "$log"
+
+  printf 'pinned-sleep-contract|PS2|ownerTid=%s|ownerWorker=%s|requestTid=%s|requestWorker=%s|timerId=%s|pendingBefore=%s|pendingAfter=%s|retireCalls=%s|onCancelCount=%s|cancelResult=%s|outcome=%s\n' \
+    "$(field "$target_line" ownerTid)" "$(field "$target_line" ownerWorker)" \
+    "$(field "$target_line" requestTid)" "$(field "$target_line" requestWorker)" \
+    "$(field "$target_line" timerId)" "$(field "$target_line" pendingBefore)" \
+    "$(field "$target_line" pendingAfter)" "$(field "$target_line" retireCalls)" \
+    "$(field "$target_line" onCancelCount)" \
+    "$(field "$target_line" cancelResult)" "$(field "$target_line" outcome)"
+  exit 0
+fi
+
 driver=""
 build_driver
 
