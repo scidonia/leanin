@@ -509,6 +509,37 @@ its own loop while a listener stays on the default context names `runFresh`. Ove
 are not a supported shape for this route. *It is built in `LeanIn/Runtime/Basic.lean`, and RF1 drives both
 routes through the public API from a compiled caller.*
 
+**The caller-owned serve route serves one listener on a loop the caller already owns.** `Runtime.serveShared
+(lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks) (addr : Std.Net.SocketAddress) (count? : Option Nat)
+(announce : Std.Net.SocketAddress → ListenerRoute → IO Unit) (body : Conn → Shared (Except IO.Error Unit)) :
+IO (Except IO.Error Unit)` binds `addr` on the carrier loop `lp` the caller created and registered through
+`Runtime.withCarrierLoop`, announces the bound address and its route, and accepts on that loop while
+`Runtime.runOn lp e` drives the calling thread. The loop's lifetime, its registration and its driver are the
+caller's: the route creates, registers, stops and frees no loop and starts no carrier, so the loop outlives the
+call and an operation the caller issues after it returns still submits on a live loop. A call from a thread that
+owns no carrier loop is refused rather than bound on the default context. Each admitted body is the shared
+effect, spawned on the shared inject, and a handler's `IO` — an `sc-http-lean` pool client included — enters
+through the existing `monadLift` pattern and `Runtime.runOn lp e` against the same loop: a
+`TransportLeanin.Pool` constructed with this same `lp` and `e` composes with the route, on the supported shape of
+one standalone caller on the calling thread with no other active carrier that could take the shared work, so the
+bodies resume through the thread inside `runOn` and the route promises no thread affinity beyond that shape.
+
+`count? = some n` admits up to `n` connections and stops once it has admitted `n` or a failure stopped
+accepting; `count? = none` keeps accepting until a handler failure or an accept failure stops it. Both forms
+drain every admitted body and select the first failure in this order: a refused accept stop, then the first
+handler or accept failure, then a drained body's own error. That selection is the returned inner `Except`;
+startup — the bind, the address and route queries, and `announce` — and any failure after the bind, an exception
+`runOn`'s driver throws included, are outer `IO` errors the call raises instead of returning.
+
+The serving program attempts the listener's close once, after the drain, and a close failure never replaces a
+serving failure the call already observed: with both, the serving failure is the error and the close failure is
+appended as context, while with no serving failure the close failure is the inner result. A post-bind startup or
+driver failure rolls the bound listener back instead: the call attempts that same single close — in the serving
+program or in the rollback, at most once either way — and drives the caller's loop twice so the queued close work
+is applied, then raises the original exception unchanged or, when the rollback itself fails, an exception
+carrying the original failure first and the cleanup failure after it. *It is built in `LeanIn/Runtime/Net.lean`,
+and CL1 drives the composition and the startup-failure boundary through the public API from a compiled caller.*
+
 ______________________________________________________________________
 
 ## 5. Deliberately absent

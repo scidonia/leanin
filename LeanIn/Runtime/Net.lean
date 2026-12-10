@@ -1645,6 +1645,168 @@ def serveGroupCarriersShared (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr
     (body : Conn → Shared (Except IO.Error Unit)) : IO (Carriers cap × Except IO.Error Unit) :=
   serveGroupWith e p addr count? forceHandoff announce (groupLaunchedShared e body)
 
+/-! ## The caller-owned serve route
+
+`serveShared` is the same shared serving shape as `serveGroupCarriersShared`, on a loop the caller already owns
+instead of loops the route creates. It binds on that loop, accepts on it and spawns the handler bodies on the
+shared inject; the loop's lifetime, its registration and its driver are the caller's, through
+`Runtime.withCarrierLoop` and `Runtime.runOn`.
+-/
+
+/-- The one close `serveShared` allows itself for the listener it bound: whether an attempt has been made. The
+serving program makes the normal attempt and the post-bind rollback makes it when startup or the driver failed
+before that. A close can queue part of its work and then report a failure, so the attempt is recorded before
+`Listener.close` is called and is never repeated. -/
+private def newServeCloseAttempt : IO (IO.Ref Bool) :=
+  IO.mkRef false
+
+/-- Attempt the listener's close unless the route already has. -/
+private def closeListenerOnce (attempted : IO.Ref Bool) (l : Listener) : IO Unit := do
+  let already ← attempted.modifyGet fun seen => (seen, true)
+  unless already do
+    Listener.close l
+
+/-- The accept loop `serveShared` drives on the caller's loop. `count? = some n` stops after `n` admissions; the
+unbounded form stops only when the accept side does, which a handler failure or an accept failure causes. A
+stopped accept is a deliberate end and is not the call's failure; any other accept failure is recorded on the
+group and stops accepting, so the caller learns it from the result instead of a thrown step. Each body is spawned
+on the shared inject through the group's shared failure report, so the first handler failure stops accepting before
+`Conn.serveBody` closes that connection. -/
+private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l : Listener)
+    (count? : Option Nat) (served : Nat) (group : GroupListeners)
+    (body : Conn → Shared (Except IO.Error Unit))
+    (reg : Task.Registry (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
+  let finished : Bool := match count? with
+    | none => false
+    | some n => served >= n
+  if finished then
+    pure ()
+  else
+    let accepted : Except IO.Error Conn ←
+      try
+        pure (.ok (← Listener.accept l hooks))
+      catch acceptError => pure (.error acceptError)
+    match accepted with
+    | .error acceptError =>
+        if ← monadLift (Io.Listener.acceptWasStopped l) then
+          pure ()
+        else
+          monadLift (group.recordTerminalError acceptError)
+          monadLift (group.abortAccepts e none)
+    | .ok c =>
+        let h ← monadLift (spawnShared e
+          (serveSharedBody (fun c' => groupReportShared e group (body c')) c))
+        monadLift (Task.Registry.add reg h)
+        serveSharedAcceptLoop e hooks l count? (served + 1) group body reg
+
+/-- `serveShared`'s program on the caller's loop: admit connections, drain every admitted body, and close the
+listener it was given through the route's single close attempt. The result carries the first failure the serving
+observed — a refused accept stop first, then the group's recorded handler or accept failure, then a drained body's
+own error. The close is attempted before that result is selected, so the driver's final loop pass applies it, and
+its failure is captured rather than thrown: a serving failure already observed stays the result, with the close
+failure appended to it, and the close failure is the result only when none was observed. -/
+private def serveSharedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
+    (closeAttempt : IO.Ref Bool)
+    (count? : Option Nat) (body : Conn → Shared (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
+  let group ← monadLift (GroupListeners.new : IO GroupListeners)
+  monadLift (group.add l)
+  let reg : Task.Registry (Except IO.Error Unit) ←
+    monadLift (Task.Registry.new (α := Except IO.Error Unit))
+  serveSharedAcceptLoop e hooks l count? 0 group body reg
+  let bodyError? ← Task.EAsync.ofAsync (Task.Registry.joinAllFirstError reg)
+  let abortError? : Option IO.Error ← monadLift group.abortError?
+  let terminalError? : Option IO.Error ← monadLift group.terminalError?
+  -- A close can queue part of its work and then fail; capturing the failure keeps it from ending the computation
+  -- before the serving result it must not replace has been selected.
+  let closeFailure? : Option IO.Error ←
+    monadLift (show IO (Option IO.Error) from
+      try
+        closeListenerOnce closeAttempt l
+        pure none
+      catch closeError => pure (some closeError))
+  let servingError? : Option IO.Error :=
+    match abortError? with
+    | some abortError => some abortError
+    | none =>
+        match terminalError? with
+        | some terminalError => some terminalError
+        | none => bodyError?
+  match servingError?, closeFailure? with
+  | some servingError, some closeError =>
+      throw (.userError s!"{servingError}; the listener close also failed: {closeError}")
+  | some servingError, none => throw servingError
+  | none, some closeError => throw closeError
+  | none, none => pure ()
+
+/-- **Serve one listener on the caller's own carrier loop.** The caller creates, registers and owns `lp` through
+`Runtime.withCarrierLoop`; this route binds `addr` on that same loop, announces the bound address and its route,
+and accepts on it while `Runtime.runOn` drives the calling thread. It creates, registers, stops and frees no loop
+and starts no carrier, so the loop outlives the call and a later operation on it stays the caller's to issue.
+
+Each admitted connection's body is the shared effect: it is spawned on the shared inject, the connection keeps the
+exclusive listener's shared delivery, and a handler's `IO` — a pool client included — enters through the existing
+`monadLift` pattern and `Runtime.runOn lp e` against the same loop. The connection is closed when the body is done
+with it, by `Conn.serveBody`'s lifetime rule.
+
+**Supported shape: one standalone caller on the calling thread, with no other active carrier that could take the
+shared work.** The bodies resume through the executor's shared route, which on this shape is the thread inside
+`runOn`; an active carrier could take them instead, and the route then makes no thread-affinity promise. `lp` must
+be the calling thread's registered loop, which `withCarrierLoop` establishes for its continuation, and a call from
+a thread that owns no loop is refused rather than bound on the default context.
+
+An `sc-http-lean` handler can construct its `TransportLeanin.Pool` with this same `lp` and `e`; its client
+operations enter that loop through `Runtime.runOn lp e`. This composition relies on the supported shape above,
+with no other active carrier that could take the shared work.
+
+`count? = some n` admits up to `n` connections and returns once it has admitted `n` or a failure stopped
+accepting. `count? = none` keeps accepting until a handler failure or an accept failure stops it. Both forms then
+drain every admitted body and report the first failure in this order: a refused accept stop, then the first
+handler or accept failure, then a drained body's own error. After that drain the serving program attempts the
+listener's close, and a close failure never replaces a serving failure the call already observed: with both, the
+serving failure is the error and the close failure is appended as context; with no serving failure, the close
+failure is the error. Startup — the bind, the address and route queries, and
+`announce` — is an IO exception, as it is for the group routes. Any failure after the bind — a query or `announce`
+exception, or an exception thrown by `runOn`'s driver — best-effort rolls the bound listener back: the call
+attempts the listener's close at most once, in the serving program or in this rollback, and pumps the caller's
+loop twice so the queued close work is applied. The call raises the original exception unchanged; when the
+rollback itself fails, the raised exception carries the original failure first and the cleanup failure after it. -/
+def serveShared (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks)
+    (addr : Std.Net.SocketAddress) (count? : Option Nat)
+    (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
+    (body : Conn → Shared (Except IO.Error Unit)) : IO (Except IO.Error Unit) := do
+  unless ← Io.ownsCarrierLoop do
+    throw (.userError
+      "Runtime.serveShared: the calling thread owns no carrier loop; serve on the loop Runtime.withCarrierLoop provides")
+  let l ← Listener.bind addr
+  let closeAttempt ← newServeCloseAttempt
+  try
+    let boundAddr ← Listener.sockName l
+    let route ← Listener.routeOf l
+    announce boundAddr route
+    runOn lp e (serveSharedProgram e hooks l closeAttempt count? body)
+  catch err =>
+    let closeFailure? : Option IO.Error ←
+      try
+        closeListenerOnce closeAttempt l
+        pure none
+      catch closeError => pure (some closeError)
+    -- A close can queue part of its work and then fail, and a program that already attempted the close can
+    -- still leave submissions behind when the driver fails. Apply the queue twice, as `runOn` does on finish.
+    let pumpOnce : IO (Option IO.Error) :=
+      try
+        let _ ← Io.npUvRunNowait
+        pure none
+      catch pumpError => pure (some pumpError)
+    let firstPump ← pumpOnce
+    let secondPump ← pumpOnce
+    let cleanupFailure? :=
+      (closeFailure?.orElse (fun _ => firstPump)).orElse (fun _ => secondPump)
+    match cleanupFailure? with
+    | none => throw err
+    | some cleanupError =>
+        throw (.userError
+          s!"{err}; the post-bind listener rollback also failed: {cleanupError}")
+
 /-- **The loopback address a scenario binds**: `127.0.0.1` and a port. -/
 def loopback (port : UInt16 := 0) : Std.Net.SocketAddress :=
   .v4 ⟨⟨#v[127, 0, 0, 1]⟩, port⟩
