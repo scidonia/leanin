@@ -7476,6 +7476,61 @@ private def cm2Body (pc : Runtime.PinnedConn) (fails : IO.Ref Nat) : Runtime.Pin
     [("cleanup", hookKind), ("cause", secondKind), ("awaitError", cfErrorText second),
      ("ordinaryCell", firstKind), ("lateCancelNoOp", secondKind), ("sentinelProgress", "after")]
 
+/-- **CM2's direct-root completion observation.** A separate public `Async.spawnRoot` in the same invocation
+settles `.completed` with its `resultReady` gated on an in-memory `Task.Join` cell: an observer registered on
+the root token while the gate is held runs before the cell is written (`Join.value? = none`), and one registered
+after the settlement runs immediately with the recorded outcome and sees the written value (`some`). The token is
+a root token, which is what makes `Cancel.onSettled` register the observer at all; the control record carries
+both registration results so a non-root token cannot make the observation vacuous. The caller releases the gate
+after registering the early observer, so the ordering is decided by the in-memory cell rather than by elapsed
+time. The observation is independent of CM2's pinned child, which is not a root and registers no settlement
+observer. -/
+private def cm2RootObservation : IO Unit := do
+  let gate ← Task.Join.new (α := Unit)
+  let earlySettlement ← IO.mkRef "unobserved"
+  let earlyValue ← IO.mkRef "unobserved"
+  let lateSettlement ← IO.mkRef "unobserved"
+  let lateValue ← IO.mkRef "unobserved"
+  let earlyRegistered ← IO.mkRef false
+  let lateRegistered ← IO.mkRef false
+  let settlementText (o : Task.Settlement) : String :=
+    match o with
+    | .completed => "completed"
+    | .cancelled => "cancelled"
+  let valueText (v : Option Unit) : String :=
+    match v with
+    | some _ => "some"
+    | none   => "none"
+  -- The gate wait as a step: registration parks the root's continuation among the cell's own waiters, and a
+  -- resolution that arrives first runs it immediately under this context.
+  let waitGate : Task.Async Unit :=
+    ⟨fun k ctx => Task.Join.onReady gate ctx k⟩
+  let program : Task.Async Unit := do
+    let root ← Task.Async.spawnRoot (Task.Async.ofIO (pure ()))
+      (fun _ => waitGate)
+    let early ← Task.Async.ofIO (Task.Cancel.onSettled root.token (fun outcome => do
+      let v ← Task.Join.value? root.cell
+      earlySettlement.set (settlementText outcome)
+      earlyValue.set (valueText v)))
+    Task.Async.ofIO (earlyRegistered.set early.isSome)
+    let push ← Task.Async.push
+    Task.Async.ofIO (Task.Join.resolve gate push ())
+    let _ ← Task.Async.await root
+    let late ← Task.Async.ofIO (Task.Cancel.onSettled root.token (fun outcome => do
+      let v ← Task.Join.value? root.cell
+      lateSettlement.set (settlementText outcome)
+      lateValue.set (valueText v)))
+    Task.Async.ofIO (lateRegistered.set late.isSome)
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let _ ← Runtime.run e program
+  let registeredText (b : Bool) : String := if b then "some" else "none"
+  let earlyRegisteredText := registeredText (← earlyRegistered.get)
+  let lateRegisteredText := registeredText (← lateRegistered.get)
+  IO.println (s!"cm-control|case=CM2|rootRegistered={earlyRegisteredText}" ++
+    s!"|earlySettlement={← earlySettlement.get}|earlyValue={← earlyValue.get}" ++
+    s!"|lateRegistered={lateRegisteredText}|lateSettlement={← lateSettlement.get}" ++
+    s!"|lateValue={← lateValue.get}")
+
 /-- **CM3.** A pinned parent waits for the child's start signal, cancels the parked child through the
 public route and observes its result. `cleanupCount` is the cancellation callback's own counter;
 `awaitResult` and `awaitError` are emitted only on the terminal observation, from that await's actual
@@ -7889,6 +7944,8 @@ private def cancelModel (args : List String) : IO UInt32 := do
         c.shutdown) _root_.Task.Priority.dedicated
     let _ ← IO.wait server
     let _ ← IO.wait client
+    if scenario == "CM2" then
+      cm2RootObservation
     return 0
 
 /-- Run every control that can be run, or one executor scenario when named. -/

@@ -21,16 +21,17 @@
 #      measured observation, and the case's affirmative and direct runtime controls hold;
 #   1  the case's own behavioral Then: a differential key disagrees, a CM1 `cancel-await`/`observe` or CM3
 #      `observe` awaitResult is not `userError`, an `awaitError` is not the exact supplied
-#      `userError:<message>`, a CM2 re-read does not preserve the first result kind, a
-#      CM4 no-claim return is not `.ok ()` or its row counts a waiter delivery, a CM4 target delivery count
+#      `userError:<message>`, a CM2 re-read does not preserve the first result kind, a CM2 direct-root
+#      observation's early or late settlement/value pair is not the completion-before-cell-write relation,
+#      a CM4 no-claim return is not `.ok ()` or its row counts a waiter delivery, a CM4 target delivery count
 #      is nonzero before the take or not exactly one after the sentinel drain, the delivery does not carry
 #      the token the caller claimed under or the context it parked under, the measured cleanup result is
 #      not `ok`, or a CM4 model claim/park/publish binding is wrong;
 #   2  setup or infrastructure: the record mode or oracle could not run, a row is malformed, missing,
 #      duplicated or not its event's exact schema, the case's event script did not hold, a runtime row
 #      reporting `unavailable`, a differential-key mutation control or the CM4 model-only `cleanupPoll`
-#      control failed, a CM4 measured route counter or ordinary-step/cancelled-step control failed, or the
-#      CM4 barrier did not hold.
+#      control failed, a CM2 direct-root registration did not return a root observer id, a CM4 measured
+#      route counter or ordinary-step/cancelled-step control failed, or the CM4 barrier did not hold.
 #
 # `unavailable` is not a case observation: CM4 records every field on its one record path, so a runtime
 # row reporting it is setup (exit 2), never a comparison, a red or a prerequisite. `-` means the field
@@ -513,24 +514,30 @@ event_row() {
   EVENT_ROW="$(printf '%s\n' "$rows" | grep -F -- "|event=${event}|" | head -n 1)"
 }
 
-# CM4's separate control record: exactly one `cm-control|case=CM4|...` line carrying the measured route
-# call counts and the ordinary-step/cancelled-step control. It is not a model row and not part of the
-# differential schema; a missing, duplicated or malformed record is setup (exit 2), never the case's own
-# red.
+# The side's control record: exactly one `cm-control|case=<case>|...` line carrying the case's separate
+# measured controls. CM2 carries the direct-root completion observation's registration results and the
+# settlement/value readings taken before and after the cell write; CM4 carries the measured route call counts
+# and the ordinary-step/cancelled-step control. It is not a model row and not part of the differential schema;
+# a missing, duplicated or malformed record is setup (exit 2), never the case's own red.
 control_row() {
-  local scenario="$1" count actual field_text
+  local scenario="$1" count actual field_text expected
   count="$(printf '%s\n' "$runtime_output" | grep -cF -- "cm-control|case=${scenario}|" || true)"
   if [ "$count" -ne 1 ]; then
     setup_error "$scenario: expected exactly one cm-control record, found ${count}" \
-      "the measured route counters and cancelled-step controls did not run"
+      "the case's separate control did not run"
   fi
   CONTROL_ROW="$(printf '%s\n' "$runtime_output" | grep -F -- "cm-control|case=${scenario}|" | head -n 1)"
   actual="$(printf '%s' "${CONTROL_ROW#cm-control|case=${scenario}|}" | awk -F'|' '{
     for (i = 1; i <= NF; i++) { split($i, a, "="); printf "%s%s", (i > 1 ? " " : ""), a[1] }
     printf "\n"
   }')"
-  if [ "$actual" != "sharedResumeCalls ownerResumeCalls ownerBodyResumeCalls ordinaryStepControl cancelledStep" ]; then
-    setup_error "$scenario: the cm-control record's fields are [${actual}], not [sharedResumeCalls ownerResumeCalls ownerBodyResumeCalls ordinaryStepControl cancelledStep]" \
+  case "$scenario" in
+    CM2) expected="rootRegistered earlySettlement earlyValue lateRegistered lateSettlement lateValue" ;;
+    CM4) expected="sharedResumeCalls ownerResumeCalls ownerBodyResumeCalls ordinaryStepControl cancelledStep" ;;
+    *) setup_error "$scenario: no cm-control schema is defined" ;;
+  esac
+  if [ "$actual" != "$expected" ]; then
+    setup_error "$scenario: the cm-control record's fields are [${actual}], not [${expected}]" \
       "record=[$CONTROL_ROW]"
   fi
   while IFS= read -r field_text; do
@@ -549,6 +556,19 @@ require_value() {
   if [ "$value" != "$expected" ]; then
     printf '%s Then: %s %s is %s at step %s, expected %s\n' \
       "$scenario" "$side" "$key" "$value" "$(field "$row" step)" "$expected" >&2
+    printf '  record=[%s]\n' "$row" >&2
+    return 1
+  fi
+}
+
+# One control record's field must carry the expected value; a mismatch is the case's own Then failure
+# (exit 1). The control record has no step, so this reports the field and the record instead.
+require_control_value() {
+  local scenario="$1" row="$2" key="$3" expected="$4" value
+  value="$(field "$row" "$key")"
+  if [ "$value" != "$expected" ]; then
+    printf '%s Then: cm-control %s is %s, expected %s\n' \
+      "$scenario" "$key" "$value" "$expected" >&2
     printf '  record=[%s]\n' "$row" >&2
     return 1
   fi
@@ -681,6 +701,21 @@ require_re_read_preserved() {
   fi
 }
 
+# CM2's separate direct-root completion observation. The root registration is an affirmative control (exit 2):
+# a non-root token registers no observer, so the observation would be vacuous. The settlement/value pairs are
+# the case's own direct runtime Then (exit 1): the observer registered before the gated result is released sees
+# the completion recorded and no cell value yet, and the observer registered after the settlement sees the
+# same recorded outcome and the written value.
+cm2_direct_root_observation() {
+  control_row CM2
+  affirm_equals CM2 "$CONTROL_ROW" rootRegistered some
+  affirm_equals CM2 "$CONTROL_ROW" lateRegistered some
+  require_control_value CM2 "$CONTROL_ROW" earlySettlement completed || return 1
+  require_control_value CM2 "$CONTROL_ROW" earlyValue none || return 1
+  require_control_value CM2 "$CONTROL_ROW" lateSettlement completed || return 1
+  require_control_value CM2 "$CONTROL_ROW" lateValue some || return 1
+}
+
 # `unavailable` is not a case observation: CM4 records every field on its one record path, so a runtime row
 # that reports it is setup (exit 2), never a comparison, a red or a prerequisite. This runs after the
 # runtime rows validate, so a malformed row keeps its own setup message.
@@ -720,6 +755,7 @@ check_case() {
       event_row CM2 "$runtime_rows" re-read; row="$EVENT_ROW"
       require_value CM2 runtime "$row" awaitError "userError:cm: CM2 finalizer failed" || return 1
       require_re_read_preserved "$row" || return 1
+      cm2_direct_root_observation || return 1
       ;;
     CM3)
       event_row CM3 "$runtime_rows" observe; row="$EVENT_ROW"

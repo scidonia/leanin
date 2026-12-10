@@ -1430,6 +1430,33 @@ check_sc7() {
     "$connections" "$server_threads" "$client_among" "$echoes" "$held_before" "$in_flight_after"
 }
 
+# time_ok <record> — SC8's timer observations as a detector, so its own control can reuse it: the record is
+# about the Given's `16` sleepers (`sleepers` is `16`), every sleeper parked rather than occupied the carrier
+# (`overlap` and `lateBeforeWake` both true), every one of them woke (`wakes` equals `sleepers`, hence `16`),
+# the never-finished inner computation timed out while the immediate one did not, and the first writer's value
+# survived both the second write and the late timer. `sleepUs` is a diagnostic and is deliberately not asserted.
+time_ok() {
+  local rec="$1" sleepers overlap late_before wakes timeout_hit timeout_miss first_wins late_timer
+  sleepers="$(field sleepers "$rec")" || return 1
+  overlap="$(field overlap "$rec")" || return 1
+  late_before="$(field lateBeforeWake "$rec")" || return 1
+  wakes="$(field wakes "$rec")" || return 1
+  timeout_hit="$(field timeoutHit "$rec")" || return 1
+  timeout_miss="$(field timeoutMiss "$rec")" || return 1
+  first_wins="$(field firstWins "$rec")" || return 1
+  late_timer="$(field lateTimerIgnored "$rec")" || return 1
+  case "$sleepers" in '' | *[!0-9]*) return 1 ;; esac
+  case "$wakes" in '' | *[!0-9]*) return 1 ;; esac
+  [ "$sleepers" -eq 16 ] || return 1
+  [ "$overlap" = "true" ] || return 1
+  [ "$late_before" = "true" ] || return 1
+  [ "$wakes" -eq "$sleepers" ] || return 1
+  [ "$timeout_hit" = "none" ] || return 1
+  [ "$timeout_miss" = "some:7" ] || return 1
+  [ "$first_wins" = "some:1" ] || return 1
+  [ "$late_timer" = "some:7" ] || return 1
+}
+
 # --- SC8 — timers on our carriers: sleeps that park rather than occupy, and timeouts that fire ————————————
 check_sc8() {
   local out status line ctl sleepers overlap late_before_wakes wakes timeout_hit timeout_miss
@@ -1460,6 +1487,7 @@ check_sc8() {
     'sleepers=16|overlap=false|lateBeforeWake=true|wakes=16|timeoutHit=none|timeoutMiss=some:7|firstWins=some:1|lateTimerIgnored=some:7|sleepUs=1' \
     'sleepers=16|overlap=true|lateBeforeWake=false|wakes=16|timeoutHit=none|timeoutMiss=some:7|firstWins=some:1|lateTimerIgnored=some:7|sleepUs=1' \
     'sleepers=16|overlap=true|lateBeforeWake=true|wakes=15|timeoutHit=none|timeoutMiss=some:7|firstWins=some:1|lateTimerIgnored=some:7|sleepUs=1' \
+    'sleepers=15|overlap=true|lateBeforeWake=true|wakes=15|timeoutHit=none|timeoutMiss=some:7|firstWins=some:1|lateTimerIgnored=some:7|sleepUs=1' \
     'sleepers=16|overlap=true|lateBeforeWake=true|wakes=16|timeoutHit=some|timeoutMiss=some:7|firstWins=some:1|lateTimerIgnored=some:7|sleepUs=1' \
     'sleepers=16|overlap=true|lateBeforeWake=true|wakes=16|timeoutHit=none|timeoutMiss=none|firstWins=some:1|lateTimerIgnored=some:7|sleepUs=1' \
     'sleepers=16|overlap=true|lateBeforeWake=true|wakes=16|timeoutHit=none|timeoutMiss=some:7|firstWins=some:2|lateTimerIgnored=some:7|sleepUs=1' \
@@ -1470,7 +1498,7 @@ check_sc8() {
         "the detectors' own control, not the SC8 Then"
     fi
   done
-  printf 'SC8 control: rejected sleeps that occupied the carrier, a late task that did not run, a missed wake, either timeout outcome swapped, a second writer overwriting the first and a late timer overwriting the winner\n'
+  printf 'SC8 control: rejected sleeps that occupied the carrier, a late task that did not run, a missed wake, a count-preserving fifteen sleepers whose wakes matched, either timeout outcome swapped, a second writer overwriting the first and a late timer overwriting the winner\n'
 
   ctl="$(grep '^timectl|' <<<"$out" | head -1)"
   [ -n "$ctl" ] ||
@@ -1488,7 +1516,7 @@ check_sc8() {
       "missingWakeWakes=$ctl_missing against sleepers=$sleepers"
 
   time_ok "${line#time|}" ||
-    fail "SC8 Then: sleeps were not observed to park on the timer with every sleeper waking" \
+    fail "SC8 Then: sleeps were not observed to park on the timer with all sixteen sleepers waking" \
       "record=[$line]"
 
   bound_field overlap overlap "$line" "SC8 Then"
