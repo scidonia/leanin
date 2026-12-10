@@ -80,7 +80,7 @@ confirms it, so the claim is mechanical rather than a promise:
 ```
 
 Lean's built-in axioms only — no bridge axioms. What remains axiomatic is the connection between the
-model and the running program (`LeanIn/Theory/Bridge.lean`, seven axioms), each citing the C++ or the
+model and the running program (`LeanIn/Theory/Bridge.lean`, one bridge axiom per native operation), each citing the C++ or the
 standard clause it claims the runtime honours. **The TCB is therefore smaller than this document
 originally claimed**, and the audit is a build step rather than an intention.
 

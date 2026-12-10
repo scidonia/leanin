@@ -136,9 +136,17 @@
   broadcast is the standing mechanism for that third off-owner
   site, and the two seam completions take `Ctx.resumeShared`.
   Check `#print axioms` for each new
-  theorem. The permitted axioms are `propext` and `Quot.sound`;
-  any additional axiom must be named explicitly. Know what the
-  check does not see: an assumption stated as
+  theorem. Three axioms are permitted: `propext`, `Quot.sound`
+  and `Classical.choice`. All three are Lean's own rather than
+  declarations in this repository, and the third reaches an audit
+  through `by_cases` -- or through `simp`/`split` -- so its
+  presence in an audit is not a defect to remove. Name any further
+  axiom explicitly in `AGENTS.md` before use. This list is the
+  permit; it must agree with the declarations in
+  `LeanIn/Theory/Bridge.lean` and the audits' printed output, which
+  are the evidence for it and not an independent list, and no count
+  repeated in prose outranks either.
+  Know what the check does not see: an assumption stated as
   an `opaque` predicate has a hidden value and is not an axiom, so
   `#print axioms` never names it; provide that assumption as a
   proposition with content rather than as an `opaque` predicate. The list it
