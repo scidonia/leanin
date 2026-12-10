@@ -75,9 +75,13 @@ B, so each own `Then` fails. Assertion reds.
 **Actor.** One native thread that first drives a nonzero context, and a distinct off-owner thread.
 **Boundary.** `np_uv_ctx_run_nowait(handle)` then `np_uv_ctx_free(handle)` from the off-owner thread.
 **Given.** The first thread drives the context once; parsed TIDs differ. **When.** The off-owner thread
-calls free once. **Then.** The free result is `0`, bound to the handle and distinct TIDs. The base free
-has no owner admission and returns `1`. Base assertion red. Only one direct-C first driver is covered;
-the concurrent-first-driver lock race is focused source review.
+calls free once. **Then.** The free result is `0`, bound to the handle and distinct TIDs. Only one direct-C
+first driver is covered; the concurrent-first-driver lock race is focused source review.
+
+The fixture binds the context's owner on the first-driver thread before that thread's first drive. Before
+that binding was present, the fixture drove an unbound context, so the off-owner free took the unbound
+release path and returned `1`; that was a fixture setup deficiency, not evidence about the owner-bound
+refusal behaviour this Then asserts.
 
 ## Same-slot accept route
 
@@ -816,7 +820,10 @@ assertion red. Context zero is excluded from this refusal path.
 
 ### NR12 — owner teardown waits for one admitted use
 
-Fixed-tree only; the selector is executable but is not run against the base. **Actor.** The context
+The fixture binds the context's owner on the owner thread before that thread's first loop drive. Before that
+binding was present, the selector stopped before its Then, which was a fixture setup failure rather than an
+assertion red for this native behaviour.
+**Actor.** The context
 owner, a worker with one admitted resolver use, and a fixture observer. **Boundary.** One public owner
 `np_uv_ctx_free` while the admitted `np_uv_ctx_resolve` is paused at a link-time pass-through
 `uv_async_send` gate after queue admission but before the call returns. **Given.** The deterministic

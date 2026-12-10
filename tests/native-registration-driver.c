@@ -67,6 +67,7 @@ extern int __real_uv_accept(struct uv_stream_s *server, struct uv_stream_s *clie
 extern int __real_uv_run(struct uv_loop_s *loop, int mode);
 
 extern lean_object *np_uv_ctx_new(void);
+extern lean_object *np_uv_ctx_bind_owner(uint64_t handle);
 extern lean_object *np_uv_ctx_free(uint64_t handle);
 extern lean_object *np_uv_ctx_run_nowait(uint64_t handle);
 extern lean_object *np_uv_ctx_run_once_timeout(uint64_t handle, uint32_t timeout_ms);
@@ -1134,7 +1135,11 @@ static int sel_nr10(void) {
   struct nr10_args args = {0};
   pthread_t th;
   uint32_t drive;
+  u32_result bind;
   args.h = h;
+  bind = read_u32(np_uv_ctx_bind_owner(h));
+  if (!bind.ok || bind.value != 1)
+    return setup_fail("NR10 owner bind", "np_uv_ctx_bind_owner failed");
   (void)np_uv_ctx_run_nowait(h);
   drive = ok_u32(np_uv_ctx_run_nowait(h));
   args.tid = 0;
@@ -1143,7 +1148,8 @@ static int sel_nr10(void) {
   pthread_join(th, NULL);
   rec("event=nr10|owner-tid=%ld|free-tid=%ld|free-result=%u|second-drive=%u",
       (long)syscall(SYS_gettid), args.tid, args.result, drive);
-  /* A failed free is the base behaviour; the handle is released by the free, so nothing else runs. */
+  /* The bound context refuses the off-owner free, which is this selector's Then; the selector ends
+     without releasing the handle. */
   return 0;
 }
 
@@ -3071,7 +3077,7 @@ static pthread_cond_t g_nr12_phase_cv = PTHREAD_COND_INITIALIZER;
 static int g_nr12_owner_ready;
 static int g_nr12_go_free;
 
-struct nr12_free_args { uint64_t h; uint32_t free_result; long tid; };
+struct nr12_free_args { uint64_t h; uint32_t free_result; long tid; int owner_bound; };
 struct nr12_resolve_args {
   uint64_t h;
   lean_object *host;
@@ -3160,11 +3166,19 @@ static uint32_t nr12_free_observed(const char *who, uint64_t h) {
 
 static void *nr12_free_thread(void *p) {
   struct nr12_free_args *a = (struct nr12_free_args *)p;
+  u32_result bind;
   a->tid = (long)syscall(SYS_gettid);
-  (void)np_uv_ctx_run_nowait(a->h);       /* claim the first-driver owner and create the loop */
+  bind = read_u32(np_uv_ctx_bind_owner(a->h));
+  a->owner_bound = bind.ok && bind.value == 1;
+  if (a->owner_bound)
+    (void)np_uv_ctx_run_nowait(a->h);       /* create the loop after binding this owner */
   pthread_mutex_lock(&g_nr12_phase_mu);
   g_nr12_owner_ready = 1;
   pthread_cond_broadcast(&g_nr12_phase_cv);
+  if (!a->owner_bound) {
+    pthread_mutex_unlock(&g_nr12_phase_mu);
+    return NULL;
+  }
   while (!g_nr12_go_free) pthread_cond_wait(&g_nr12_phase_cv, &g_nr12_phase_mu);
   pthread_mutex_unlock(&g_nr12_phase_mu);
   a->free_result = nr12_free_observed("target", a->h);
@@ -3238,13 +3252,17 @@ static int sel_nr12(void) {
       (unsigned long long)(uintptr_t)g_nr12_store[0],
       (unsigned long long)(uintptr_t)g_nr12_store[1]);
 
-  /* The owner thread drives once to create the loop and claim ownership, then waits to free. */
+  /* The owner thread binds before its first loop drive, then waits to free. */
   fargs.h = target;
   if (pthread_create(&free_th, NULL, nr12_free_thread, &fargs) != 0)
     return setup_fail("NR12 owner thread", "pthread_create failed");
   pthread_mutex_lock(&g_nr12_phase_mu);
   while (!g_nr12_owner_ready) pthread_cond_wait(&g_nr12_phase_cv, &g_nr12_phase_mu);
   pthread_mutex_unlock(&g_nr12_phase_mu);
+  if (!fargs.owner_bound) {
+    pthread_join(free_th, NULL);
+    return setup_fail("NR12 owner bind", "np_uv_ctx_bind_owner failed");
+  }
 
   /* Admit one resolver use on a worker and hold it inside uv_async_send. */
   rargs.h = target;
