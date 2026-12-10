@@ -109,28 +109,6 @@ already closed and landed in 0.10.0; Windows is out of scope.
       "commit": "net: remove TLS from the runtime"
     },
     {
-      "id": "C1",
-      "title": "Surface serve handler errors",
-      "outcome": "A serve route reports a handler's Except instead of ok, and serveGroupCarriers cannot report success without the body.",
-      "dependsOn": [
-        "R0H",
-        "R0T"
-      ],
-      "ownedPaths": [
-        "LeanIn/Task/Registry.lean",
-        "LeanIn/Runtime/Net.lean"
-      ],
-      "overlap": "serialize",
-      "overlapNote": "Shares Test/Control and Runtime/Net with the other runtime items.",
-      "order": 30,
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "a red scenario for the discarded handler Except, then the fixed green"
-      ],
-      "commit": "runtime: surface serve handler errors"
-    },
-    {
       "id": "C2",
       "title": "Wake Pinned.sleep through the owner path",
       "outcome": "A Pinned.sleep timer completion wakes the owner through a wakeable owner path rather than a park that can be missed.",
@@ -156,10 +134,7 @@ already closed and landed in 0.10.0; Windows is out of scope.
       "id": "C5",
       "title": "Cross-carrier cancellation",
       "outcome": "cancelShared is a defined cross-carrier surface (or explicitly narrowed with a documented boundary), with the owner-only default unchanged.",
-      "dependsOn": [
-        "C1",
-        "C2"
-      ],
+      "dependsOn": [],
       "ownedPaths": [
         "LeanIn/Task/Basic.lean",
         "LeanIn/Task/Sync.lean",
@@ -167,7 +142,7 @@ already closed and landed in 0.10.0; Windows is out of scope.
         "LeanIn/Net/Tcp.lean"
       ],
       "overlap": "serialize",
-      "overlapNote": "Shares Runtime/Net, Task and Net/Tcp with C1/C2/F1.",
+      "overlapNote": "Independent of the removals; shares Runtime/Net with R0H (declared shared surface) and Test/Control with the other runtime items.",
       "order": 50,
       "profile": "Assurance",
       "workflow": "build-first",
@@ -176,26 +151,6 @@ already closed and landed in 0.10.0; Windows is out of scope.
         "the existing owner-only controls unchanged"
       ],
       "commit": "runtime: define cross-carrier cancellation"
-    },
-    {
-      "id": "V1",
-      "title": "Verify C3 and the caller-owned serve surface",
-      "outcome": "The C3 owner-record atomic and the caller-owned serve/CarrierLoop surface are checked against the landed code; each issue is closed with evidence or scheduled with a named gap.",
-      "dependsOn": [
-        "R0H",
-        "R0T"
-      ],
-      "ownedPaths": [
-        "docs/interface.md"
-      ],
-      "overlap": "advisory",
-      "order": 55,
-      "profile": "Focused",
-      "workflow": "build-first",
-      "evidence": [
-        "a source/contract check naming the exact landed surface for #103 and #79"
-      ],
-      "commit": "docs: verify the owner-record and serve surfaces"
     },
     {
       "id": "D1",
