@@ -125,7 +125,10 @@ feature.
    "ownedPaths": [
     "LeanIn/Model/",
     "LeanIn/Test/Control.lean",
-    "tests/"
+    "tests/",
+    "README.md",
+    "docs/PLAN.md",
+    "docs/decisions.md"
    ],
    "overlap": "serialize",
    "overlapNote": "Shares Test/Control and tests with O1-O4; run after a runtime item if both touch Control.",
@@ -147,5 +150,8 @@ feature.
 - #114-#116 proof credibility (state-or-prove; the multi-week part), #60 Windows.
 - Downstream-owned work in sc-http-lean and nats-lean (h2, websocket, JetStream, service policy).
 - #91 PA9-state is folded into O5; if its reference is already gone it closes without code.
+- O5 also carries two pre-existing docs claims found during O1's wiki stage: README.md:185's
+  "D0-D22, all closed" (decisions.md now has D0-D29), and the 0.12 ROADMAP/index absence in
+  README.md's docs index and docs/PLAN.md; correct both under O5's Standard docs scope.
 - The nats-lean P5-pinning (#91) and local-await (#94) questions are answered by O1/O2/O3's
   outcomes; no separate LeanIn item is opened until the downstream repins and reports a gap.
