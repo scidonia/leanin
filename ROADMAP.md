@@ -300,6 +300,21 @@ already closed and landed in 0.10.0; Windows is out of scope.
         "a raw-exit carrier scenario for the group listener"
       ],
       "commit": "runtime: define group-listener lifetime on carrier exit"
+    },
+    {
+      "id": "D2",
+      "outcome": "The last stale axiom-count comment at LeanIn/Theory/Bridge.lean:59 says the operation contracts, matching the file's own inventory and the D1 policy.",
+      "dependsOn": [],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "ownedPaths": [
+        "LeanIn/Theory/Bridge.lean"
+      ],
+      "evidence": [
+        "a read-through of the corrected comment against the file's declaration inventory; no build"
+      ],
+      "commit": "proofs: correct the Bridge axiom-count comment",
+      "order": 130
     }
   ]
 }
