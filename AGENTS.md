@@ -146,6 +146,19 @@
   `LeanIn/Theory/Bridge.lean` and the audits' printed output, which
   are the evidence for it and not an independent list, and no count
   repeated in prose outranks either.
+  The four model modules are enforced, not only printed:
+  `nix develop -c bash LeanIn/Test/axiom-audit.sh` resolves
+  every source-authored theorem in `Cancel`, `Cell`,
+  `OwnerLifetime` and `Ordering` under `LeanIn/Model/`, collects
+  each theorem's transitive axioms, and fails compilation on any
+  axiom outside the three above, naming the theorem and the
+  axiom. The check also compares its explicit manifest with each
+  module's `theorem`/`lemma` count and confirms, through a
+  temporary seeded forbidden dependency, that the failure is
+  real. Build the model modules first -- `nix develop -c lake
+  build LeanIn.Model.Cancel LeanIn.Model.Cell
+  LeanIn.Model.OwnerLifetime LeanIn.Model.Ordering` -- because
+  `LeanIn/Test` lies outside the default build.
   Know what the check does not see: an assumption stated as
   an `opaque` predicate has a hidden value and is not an axiom, so
   `#print axioms` never names it; provide that assumption as a
