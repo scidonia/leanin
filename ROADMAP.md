@@ -1,340 +1,151 @@
-# Roadmap: 0.11.0 removals and runtime backlog
+# Roadmap: 0.12.0 dependent-unblocking runtime and ownership work
 
-0.11.0 removes the remaining HTTP server surface and TLS from LeanIn and lands the open
-runtime, contract, and model work that is still scheduled. The thread-per-core track is
-already closed and landed in 0.10.0; Windows is out of scope.
+0.12.0 prioritizes what dependent libraries need to ship a feature: owner atomics, the broader
+cross-carrier cancellation, the multi-carrier caller-owned serve, the service placement answer,
+and the contract/test gaps that pins depend on. Proof credibility (#114-#116) and Windows (#60)
+are deferred by design: they cost dependent-unblocking capacity without shipping a dependent
+feature.
 
 ```json
 {
  "version": 2,
- "collector": "dag/leanin-0.11",
- "base": "2279576d5d414360b5c4737f5b5999e71b31fc33",
+ "collector": "dag/leanin-0.12",
+ "base": "fd0446f183c1b131c9f034a4af34c09de9fe8a5d",
  "merge": "merge",
  "delivery": "branch",
  "ci": "advisory",
  "gate": "nix develop -c lake build",
  "items": [
   {
-   "id": "R0H",
-   "title": "Remove the HTTP server surface",
-   "outcome": "LeanIn no longer provides an HTTP server or handler layer; no tracked import or lake target reaches LeanIn.Http, and the non-HTTP runtime witnesses still run.",
+   "id": "O1",
+   "title": "Carrier owner records behind a real atomic (C3, #103)",
+   "outcome": "The carrier owner records are published and read through a real atomic whose ordering is defined, so the owner check has a stated memory model rather than a tests-only assumption; the owner-only default is unchanged.",
    "dependsOn": [],
    "ownedPaths": [
-    "LeanIn/Http.lean",
-    "LeanIn/Http/",
-    "LeanIn/Net.lean",
-    "LeanIn/Test/Control.lean",
-    "LeanIn/Test/HandlerContract.lean",
-    "LeanIn/Exe/Controls.lean",
-    "LeanIn.lean",
-    "LeanIn/Async.lean",
+    "LeanIn/Sched/Executor.lean",
     "LeanIn/Runtime/Net.lean",
-    "lakefile.lean",
-    "README.md",
-    "AGENTS.md",
-    "docs/interface.md",
-    "docs/decisions.md",
-    "docs/transport.md",
-    "docs/PLAN.md",
-    "docs/TODO.md",
-    "docs/async-workplan.md",
-    "docs/notes/",
-    "tests/",
-    "bench/",
-    ".github/workflows/",
-    "LeanIn/Exe/CompatProbe.lean",
-    "LeanIn/Exe/DispatchBench.lean",
-    "LeanIn/Exe/H1Bench.lean",
-    "LeanIn/Exe/H1Target.lean",
-    "LeanIn/Exe/Hello.lean",
-    "LeanIn/Exe/Server.lean",
-    "LeanIn/Exe/StdBench.lean",
-    "LeanIn/Exe/StdEcho.lean",
-    "LeanIn/Exe/StreamEcho.lean"
+    "LeanIn/Test/Control.lean",
+    "tests/"
    ],
    "overlap": "serialize",
-   "overlapNote": "Shares Net.lean, Test/Control, README, docs, tests and CI with R0T; R0H lands first.",
+   "overlapNote": "Touches Net.lean and Test/Control, shared with O2/O3/O4.",
    "order": 10,
-   "profile": "Standard",
+   "profile": "Assurance",
    "workflow": "build-first",
-   "branch": "wi/http-removal",
+   "branch": "wi/o1-owner-atomics",
    "evidence": [
-    "no tracked import or lake target reaches LeanIn.Http",
-    "default lake build plus the surviving contract/model checks"
+    "the owner atomic's ordering stated and exercised; the owner-only refusal contract unchanged",
+    "the PC1/owner-loop Then that currently fails is re-checked against the changed publication"
    ],
-   "commit": "net: remove the HTTP server surface"
+   "commit": "runtime: publish carrier owner records through a real atomic"
   },
   {
-   "id": "R0T",
-   "title": "Remove TLS from LeanIn",
-   "outcome": "LeanIn no longer provides TLS; no tracked import or lake target reaches LeanIn.Net.Tls, and the TCP/pinned transport evidence still runs.",
-   "dependsOn": [],
-   "ownedPaths": [
-    "LeanIn/Net/Tls.lean",
-    "LeanIn/Exe/TlsClient.lean",
-    "LeanIn/Net.lean",
-    "LeanIn/Net/Error.lean",
-    "LeanIn/Test/TransportContract.lean",
-    "lakefile.lean",
-    "lake-manifest.json",
-    "flake.nix",
-    "examples/handler-package/lake-manifest.json",
-    "tests/tls-client-contract.md",
-    "tests/tls-client-contract.sh",
-    "tests/tls-fixture.py",
-    "tests/tls-fixture.sh",
-    "tests/multi-chunk-read-contract.md",
-    "tests/multi-chunk-read-contract.sh",
-    "tests/transport-acceptance.md",
-    "tests/transport-acceptance.sh",
-    "tests/tcp-claim-contract.md",
-    ".github/workflows/ci.yml",
-    "docs/interface.md",
-    "docs/decisions.md",
-    "docs/transport.md",
-    "docs/nats-client-transport-requirements.md",
-    "docs/nats-transport-plan.md",
-    "README.md"
-   ],
-   "overlap": "serialize",
-   "overlapNote": "Shares Net.lean, README, docs, tests, CI and lakefile with R0H; R0T lands after R0H.",
-   "order": 20,
-   "profile": "Standard",
-   "workflow": "build-first",
-   "branch": "wi/tls-removal",
-   "evidence": [
-    "no tracked import or lake target reaches LeanIn.Net.Tls",
-    "TCP/pinned contract scripts and default lake build"
-   ],
-   "commit": "net: remove TLS from the runtime"
-  },
-  {
-   "id": "C2",
-   "title": "Wake Pinned.sleep through the owner path",
-   "outcome": "A Pinned.sleep timer completion wakes the owner through a wakeable owner path rather than a park that can be missed.",
-   "dependsOn": [
-    "R0H",
-    "R0T"
-   ],
-   "ownedPaths": [
-    "LeanIn/Runtime/Io.lean",
-    "LeanIn/Runtime/Net.lean"
-   ],
-   "overlap": "serialize",
-   "overlapNote": "Shares Runtime/Io and Runtime/Net with C1/C5/F4.",
-   "order": 40,
-   "profile": "Standard",
-   "workflow": "build-first",
-   "evidence": [
-    "a deterministic sleep-completion scenario, red before the fix"
-   ],
-   "commit": "runtime: wake Pinned.sleep through the owner path"
-  },
-  {
-   "id": "C5",
-   "title": "Cross-carrier cancellation",
-   "outcome": "cancelShared is a defined cross-carrier surface (or explicitly narrowed with a documented boundary), with the owner-only default unchanged.",
+   "id": "O2",
+   "title": "Broader cross-carrier cancellation (#68, #88, #111)",
+   "outcome": "Cross-executor and foreign Pinned.cancel are a defined surface with the wake, already-stopped, duplicate and exact-once outcomes asserted, or explicitly narrowed with a documented boundary; the same-executor non-owner route from 0.11.0 is unchanged.",
    "dependsOn": [],
    "ownedPaths": [
     "LeanIn/Task/Basic.lean",
     "LeanIn/Task/Sync.lean",
+    "LeanIn/Runtime/Basic.lean",
     "LeanIn/Runtime/Net.lean",
-    "LeanIn/Net/Tcp.lean"
+    "LeanIn/Net/Tcp.lean",
+    "LeanIn/Test/Control.lean",
+    "tests/"
    ],
    "overlap": "serialize",
-   "overlapNote": "Independent of the removals; shares Runtime/Net with R0H (declared shared surface) and Test/Control with the other runtime items.",
-   "order": 50,
+   "overlapNote": "Shares Task/Basic with O3 and Net.lean/Test/Control/tests with O1/O3/O4.",
+   "order": 20,
    "profile": "Assurance",
    "workflow": "build-first",
+   "branch": "wi/o2-cross-carrier-cancel",
    "evidence": [
-    "the cross-carrier cancel contract red/green",
-    "the existing owner-only controls unchanged"
+    "the PA10 outcomes reach their own Then on the fixed tree (foreign wake, stopped route, duplicate, exact-once)",
+    "the same-executor cancellation contracts still pass unchanged"
    ],
-   "commit": "runtime: define cross-carrier cancellation"
+   "commit": "runtime: define the broader cross-carrier cancellation surface"
   },
   {
-   "id": "D1",
-   "title": "Record the allowed-axiom policy",
-   "outcome": "AGENTS.md states the allowed-axiom policy and the proof-audit expectations.",
+   "id": "O3",
+   "title": "Multi-carrier caller-owned serve (#118)",
+   "outcome": "With lp owned by the caller and carriers started at indices 1+, admitted bodies and their stored client-completion chain reach the caller's lane; the single-caller shape and the group routes are unchanged.",
    "dependsOn": [
-    "R0H"
+    "O2"
    ],
    "ownedPaths": [
-    "AGENTS.md"
+    "LeanIn/Runtime/Basic.lean",
+    "LeanIn/Runtime/Net.lean",
+    "LeanIn/Runtime/Io.lean",
+    "LeanIn/Test/Control.lean",
+    "tests/"
    ],
    "overlap": "serialize",
-   "overlapNote": "Shares AGENTS.md with R0H.",
-   "order": 60,
-   "profile": "Focused",
+   "overlapNote": "Shares Runtime/Basic with O2; Net/Io/Test/Control/tests with O1/O2/O4.",
+   "order": 30,
+   "profile": "Assurance",
    "workflow": "build-first",
+   "branch": "wi/o3-multi-carrier-serve",
    "evidence": [
-    "a read-through of AGENTS.md confirming it names the policy (no check existed when D1 landed; the audit check landed later at LeanIn/Test/axiom-audit.sh)"
+    "the #78 caller/worker-0 observations plus at least one active carrier, bodies and same-loop clients reach lp",
+    "the post-return and close behavior unchanged"
    ],
-   "commit": "docs: record the allowed-axiom policy"
+   "commit": "runtime: serve on a caller-owned loop with carriers active"
   },
   {
-   "id": "M1",
-   "title": "CM and test completeness batch",
-   "outcome": "The C20 transition table and the #91/#92/#94/#89 contract gaps are closed with the model/test evidence they name.",
+   "id": "O4",
+   "title": "Service placement across carriers (#117)",
+   "outcome": "Accepted service requests either dispatch across carriers or the public docs state the best-effort placement explicitly; the blocking-handler serialization is documented or removed.",
    "dependsOn": [
-    "R0H",
-    "C5"
+    "O3"
    ],
+   "ownedPaths": [
+    "LeanIn/Runtime/Basic.lean",
+    "LeanIn/Runtime/Net.lean",
+    "LeanIn/Async/Service.lean",
+    "LeanIn/Test/Control.lean",
+    "docs/interface.md",
+    "tests/"
+   ],
+   "overlap": "serialize",
+   "overlapNote": "Shares the serve/placement machinery with O3; docs/interface.md with no other item.",
+   "order": 40,
+   "profile": "Assurance",
+   "workflow": "build-first",
+   "branch": "wi/o4-service-placement",
+   "evidence": [
+    "accepted requests dispatch (or the documented placement is exercised) with the stated guarantee"
+   ],
+   "commit": "runtime: state or implement service placement across carriers"
+  },
+  {
+   "id": "O5",
+   "title": "Contract/test gap set (#91, #89, #92, #109, #110)",
+   "outcome": "The named stale or blocked checks either pass with corrected contracts or are recorded with precise, evidence-backed reasons; no excluded check is counted as a pass.",
+   "dependsOn": [],
    "ownedPaths": [
     "LeanIn/Model/",
     "LeanIn/Test/Control.lean",
     "tests/"
    ],
    "overlap": "serialize",
-   "overlapNote": "Shares Test/Control and tests with the runtime items.",
-   "order": 70,
+   "overlapNote": "Shares Test/Control and tests with O1-O4; run after a runtime item if both touch Control.",
+   "order": 50,
    "profile": "Standard",
    "workflow": "build-first",
+   "branch": "wi/o5-contract-gaps",
    "evidence": [
-    "the named contract scenarios and model checks reach their Then"
+    "each named check's status and its reason recorded; passing checks reach their Then"
    ],
-   "commit": "model: close the CM and test completeness gaps"
-  },
-  {
-   "id": "F1",
-   "title": "Registry and finalizer surfaces",
-   "outcome": "#87 and #86 land: registered-handle/Registry access for drain and public registration of a plain-Task finalizer for a race.",
-   "dependsOn": [
-    "C5"
-   ],
-   "ownedPaths": [
-    "LeanIn/Task/Registry.lean",
-    "LeanIn/Task/Basic.lean"
-   ],
-   "overlap": "serialize",
-   "overlapNote": "Shares Task and Registry with C5/C1.",
-   "order": 80,
-   "profile": "Standard",
-   "workflow": "build-first",
-   "evidence": [
-    "the registered-handle and finalizer scenarios"
-   ],
-   "commit": "task: add the registry and finalizer surfaces"
-  },
-  {
-   "id": "F2",
-   "title": "Clock probe and standalone contract gates",
-   "outcome": "#83 and #82 land: the harness-clock probe refuses over cancelled schedule-wheel timers, and the standalone runtime contracts are gated, with PC1, RV1–RV6, PA1 and PA10 excluded.",
-   "dependsOn": [
-    "C2",
-    "M1",
-    "C5"
-   ],
-   "ownedPaths": [
-    "LeanIn/Runtime/Clock.lean",
-    "LeanIn/Test/Control.lean",
-    "tests/"
-   ],
-   "overlap": "serialize",
-   "overlapNote": "Shares Test/Control and Clock with C2/M1.",
-   "order": 90,
-   "profile": "Standard",
-   "workflow": "build-first",
-   "evidence": [
-    "the clock-probe refusal, and the standalone contract gate: nix develop -c bash tests/transport-acceptance.sh STANDALONE; it excludes PC1, RV1–RV6, PA1 and PA10 — the RV caller signature is tracked in issue #110 — with every reason recorded in tests/transport-acceptance.md"
-   ],
-   "commit": "test: gate the standalone runtime contracts"
-  },
-  {
-   "id": "F3",
-   "title": "Std.Async driver and runFresh ownership",
-   "outcome": "#81 and #78 land: a Std.Async driver for the compiled machine, and runFresh keeps the client loop on the caller when carriers are active.",
-   "dependsOn": [
-    "C2"
-   ],
-   "ownedPaths": [
-    "LeanIn/Async.lean",
-    "LeanIn/Runtime/Basic.lean"
-   ],
-   "overlap": "serialize",
-   "overlapNote": "Shares Async and Runtime/Basic with the runtime items.",
-   "order": 100,
-   "profile": "Standard",
-   "workflow": "build-first",
-   "evidence": [
-    "the driver scenario and the runFresh caller-loop scenario"
-   ],
-   "commit": "async: add the driver and caller-owned runFresh"
-  },
-  {
-   "id": "F4",
-   "title": "Off-carrier submit and native registration",
-   "outcome": "#73 and #72 land: off-carrier submit-and-await for independent IO callers, and NR10/NR12 no longer setup-blocked by the owner binding.",
-   "dependsOn": [
-    "C2",
-    "C5"
-   ],
-   "ownedPaths": [
-    "LeanIn/Runtime/Io.lean",
-    "c/netuv.c"
-   ],
-   "overlap": "serialize",
-   "overlapNote": "Shares Runtime/Io with C2 and the shim with other native work.",
-   "order": 110,
-   "profile": "Standard",
-   "workflow": "build-first",
-   "evidence": [
-    "the off-carrier submit scenario and the NR10/NR12 controls"
-   ],
-   "commit": "runtime: off-carrier submit and native registration"
-  },
-  {
-   "id": "F5",
-   "title": "Group-listener lifetime on a raw-exit carrier",
-   "outcome": "#65 lands: a group listener's lifetime is defined when a carrier exits on a raw exception.",
-   "dependsOn": [],
-   "ownedPaths": [
-    "LeanIn/Runtime/Net.lean"
-   ],
-   "overlap": "serialize",
-   "overlapNote": "Shares Runtime/Net with C1/C5.",
-   "order": 120,
-   "profile": "Standard",
-   "workflow": "build-first",
-   "evidence": [
-    "a raw-exit carrier scenario for the group listener"
-   ],
-   "commit": "runtime: define group-listener lifetime on carrier exit"
-  },
-  {
-   "id": "D2",
-   "outcome": "The last stale axiom-count comment at LeanIn/Theory/Bridge.lean:59 says the operation contracts, matching the file's own inventory and the D1 policy.",
-   "dependsOn": [],
-   "profile": "Focused",
-   "workflow": "build-first",
-   "ownedPaths": [
-    "LeanIn/Theory/Bridge.lean"
-   ],
-   "evidence": [
-    "a read-through of the corrected comment against the file's declaration inventory; no build"
-   ],
-   "commit": "proofs: correct the Bridge axiom-count comment",
-   "order": 130
-  },
-  {
-   "id": "F6",
-   "outcome": "Confirm and, if required, make a cancelled Pinned.sleep invoke the retirement action returned by Clock.scheduleCancel; otherwise document the deliberate discard. Public behavior only if the contract says the timer must retire.",
-   "ownedPaths": [
-    "LeanIn/Runtime/Net.lean",
-    "LeanIn/Runtime/Io.lean",
-    "tests/"
-   ],
-   "dependsOn": [
-    "C2"
-   ],
-   "order": 130,
-   "workflow": "build-first",
-   "evidence": [
-    "a public Pinned.sleep cancellation scenario on the fake clock, or a documented discard decision with the clock contract anchors"
-   ],
-   "commit": "runtime: settle the Pinned.sleep cancel retirement",
-   "profile": "Standard"
+   "commit": "tests: close the contract gaps between stale fixtures and the runtime"
   }
  ]
 }
 ```
+
+## Deferred
+
+- #114-#116 proof credibility (state-or-prove; the multi-week part), #60 Windows.
+- Downstream-owned work in sc-http-lean and nats-lean (h2, websocket, JetStream, service policy).
+- #91 PA9-state is folded into O5; if its reference is already gone it closes without code.
+- The nats-lean P5-pinning (#91) and local-await (#94) questions are answered by O1/O2/O3's
+  outcomes; no separate LeanIn item is opened until the downstream repins and reports a gap.
