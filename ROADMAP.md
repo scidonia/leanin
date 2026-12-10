@@ -168,7 +168,7 @@ already closed and landed in 0.10.0; Windows is out of scope.
       "profile": "Focused",
       "workflow": "build-first",
       "evidence": [
-        "a docs check that AGENTS.md names the policy"
+        "a read-through of AGENTS.md confirming it names the policy (nothing in the tree runs a check)"
       ],
       "commit": "docs: record the allowed-axiom policy"
     },
@@ -245,7 +245,6 @@ already closed and landed in 0.10.0; Windows is out of scope.
       "title": "Std.Async driver and runFresh ownership",
       "outcome": "#81 and #78 land: a Std.Async driver for the compiled machine, and runFresh keeps the client loop on the caller when carriers are active.",
       "dependsOn": [
-        "C1",
         "C2"
       ],
       "ownedPaths": [
@@ -288,9 +287,7 @@ already closed and landed in 0.10.0; Windows is out of scope.
       "id": "F5",
       "title": "Group-listener lifetime on a raw-exit carrier",
       "outcome": "#65 lands: a group listener's lifetime is defined when a carrier exits on a raw exception.",
-      "dependsOn": [
-        "C1"
-      ],
+      "dependsOn": [],
       "ownedPaths": [
         "LeanIn/Runtime/Net.lean"
       ],
