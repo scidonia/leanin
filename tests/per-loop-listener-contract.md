@@ -226,9 +226,10 @@ serves exactly `count=64` connections on two carrier loops. The fixture holds 64
 targets `/pl3/<i>`.
 
 **When.** The fixture opens all 64 connections, sends one `GET /pl3/<i>` with `Connection: close` on
-each, and reads every reply. The finite group then serves its last body, stops every sibling acceptor,
-closes each loop's own listener, drains the bodies, and returns; the executable prints the returned
-carrier-loop rows and exits. After the exit the fixture binds the same `127.0.0.1:<port>` again.
+each, and reads every reply; all 64 replies are observed as successful responses bound to their own
+targets. With the count then exhausted, the group stops accepting, the executable prints its returned
+carrier-loop rows, and the process exits. After the exit the fixture binds the same `127.0.0.1:<port>`
+again.
 
 **Then.** The fixture asserts, in this order:
 
@@ -238,22 +239,20 @@ carrier-loop rows and exits. After the exit the fixture binds the same `127.0.0.
   with both owner values represented and the owners distinct.
 - **PL3-O2 — the run selected the reuseport route.** The run reports exactly one route record, and its
   value is `reuseport`.
-- **PL3-O3 — the finite group shut down cleanly.** The server process returns with status 0 after the
-  last of the 64 exchanges; a non-zero status is the scenario's own failure, and a watchdog expiry is a
-  setup error rather than an assertion. The two returned loop rows are the evidence that both member
-  loops came back from the group rather than only the accepting one.
+- **PL3-O3 — the finite group returned both loops and exited with status 0.** The server process
+  returns with status 0 after the 64 exchanges; a non-zero status is the scenario's own failure, and a
+  watchdog expiry is a setup error rather than an assertion. The two returned loop rows are the evidence
+  that both member loops came back from the group rather than only the accepting one.
 - **PL3-O4 — the group released its port.** After the process exits, binding and listening on the same
   `127.0.0.1:<port>` succeeds. The same probe run while the service was listening is the affirmative
   control: a plain bind without `SO_REUSEPORT` must fail with the address in use, which shows the port
   was held by the running group and that the post-exit success is a release rather than a probe that
   cannot see a holder.
 
-**Mechanism.** With the count exhausted, one acceptor observes the shared counter at zero and aborts
-every sibling's parked accept; each loop then closes its own listener handle and drains the bodies it
-accepted before the group returns. On the reuseport route each loop owns an independent listening
-socket, so the return path retires both handles; on exit the process releases the descriptors. The
-port probe is a separate process on the same user, so it sees the kernel's bind conflict and its later
-absence.
+**Mechanism.** PL3 observes all 64 successful replies, the returned carrier-loop rows, process exit,
+and successful same-port binding afterwards. It does not observe a body in flight when the public route
+returns, so it cannot establish whether an active body completed or was cancelled relative to that return.
+The in-service probe observes the bind conflict before exit; the post-exit probe observes port availability.
 
 **Controls, in the same invocation.** The record detector is exercised before the exchange with the
 same well-formed pair and near misses as PL1. Before the absence of group fields is asserted, the
@@ -263,19 +262,21 @@ no group records. The in-service bind probe is the port detector's affirmative c
 unexpected success is a setup error; the post-exit probe's failure is the scenario's own `Then`. A
 control that does not hold is a setup error, never the `Then`.
 
-**Why.** The group promises a finite workload that ends with every member loop returned and no
-listener still holding the port. The returned loop rows and the process exit show the whole group
-returned; the same-port bind after the exit shows no lingering holder, and the in-service bind shows
-the check observes a real held port rather than an always-free one. The accept-loop relation is
-asserted first so the shutdown claim is made about a run that actually served both loops, not about a
-group that never distributed anything.
+**Why.** PL3 checks a finite reuseport workload by observing all 64 targets served across both loops and
+the port available after exit. The returned loop rows and process exit show both loops returned; the
+in-service bind control shows the port was held, and the post-exit bind shows it is available. The
+accept-loop relation is asserted first so the port-release check concerns a run that actually served both
+loops.
 
-**Limits, stated.** (i) The scenario observes a full-group close followed by process exit. It does not
-exercise an individual loop closing its listener while its siblings keep serving the same port; that
-mid-service closure is a separate behavior and is not claimed here. (ii) The post-exit probe uses
-`SO_REUSEADDR` and binds after the process has exited, so it shows that the group's listener handles
-did not outlive the run; it does not by itself distinguish an in-process close from process teardown.
-(iii) The probe asserts the port's availability, not that a particular loop closed first or in any
+**Limits, stated.** (i) The scenario observes count exhaustion stopping accepting, the 64 successful
+replies bound to their own targets, the two returned loop rows, process exit with status 0, and the
+port's availability afterwards. It does not observe a connection body still in flight when the public
+route returns, so it establishes neither completion nor cancellation of an active body relative to that
+return. It also does not exercise an individual loop closing its listener while its siblings keep
+serving the same port; that mid-service closure is a separate behavior and is not claimed here. (ii) The
+post-exit probe uses `SO_REUSEADDR` and binds after the process has exited; it observes port availability
+after exit but does not distinguish a listener close from process teardown. (iii) The probe asserts the port's
+availability, not that a particular loop closed first or in any
 order. (iv) `test-clock` never advances, so a read deadline cannot fire; the watchdog bounds a hang
 and its expiry is a setup error, never the `Then`.
 

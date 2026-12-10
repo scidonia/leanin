@@ -31,8 +31,10 @@ single-acceptor fallback on a platform that also supports SO_REUSEPORT.
 
 `Runtime.serveNJoinShared` is the accept loop when `count=N` is given, and `Runtime.serveForeverShared` is the
 loop otherwise: both spawn each connection's body on the shared inject, and the finite form awaits every body
-before the program returns. The group route has its own finite and unbounded acceptors and drains every body it
-spawned before a member loop closes its listener.
+before the program returns. `Runtime.serveGroupCarriers` returns the first handler's typed `IO.Error`; in the
+unbounded form, that error stops accepting before another request is served. Active-sibling drain is not asserted at
+the public boundary; this route makes no promise about when already accepted sibling bodies complete or are
+cancelled relative to route return.
 -/
 
 open LeanIn
