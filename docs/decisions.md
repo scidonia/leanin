@@ -1483,6 +1483,13 @@ Three rules follow.
   `SharedTask` cells are the mutexed, explicit surface; a cancellation is delivered as an item to the owner, so
   the canceller never writes the owner's cell.
 
+**The executor token is the additional identity.** `Ctx` also carries `executorToken : Option
+Sched.Executor.OwnerToken`, minted once by `Executor.new` and preserved by `Ctx.rebind`. The `PinnedClient` owner
+check — the client-side path, `LeanIn/Net/Tcp.lean:2399` — compares that token *and* the worker index, because
+worker `0` of one executor is not worker `0` of another (PC3X, `tests/pinned-client-contract.md`). The index
+compares above stay as they are: the token is an additional identity a client handle carries, not a replacement
+for the accepted-connection path.
+
 **Evidence.** A service-shape spike (pinned connections, 16-byte request/reply, a shared subject registry,
 `p=1` and `p=4`, paired rounds) measured server CPU per exchange: base 10.1 µs (`p=1`) and 14–15 µs (`p=4`); an
 owner-only pinned push cut 4–5% (`p=1`) and 14–16% (`p=4`); owner-only awaits and route cut ~3% and ~10%; the

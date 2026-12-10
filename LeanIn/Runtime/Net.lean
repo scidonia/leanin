@@ -115,13 +115,17 @@ typed crossing below, and the only way to run arbitrary IO on the owner is `Pinn
 the completion back through the connection's installed delivery route.
 -/
 
-/-- The environment a pinned computation runs with: the executor worker that owns the connection it serves.
-Private: ownership is a property of the connection's installed delivery route, so it is never a value a handler
-supplies for itself. -/
+/-- The environment a pinned computation runs with: the executor identity and the worker that own the connection
+it serves. Private: ownership is a property of the connection's installed delivery route, so it is never a value a
+handler supplies for itself. -/
 private structure PinnedEnv where
   /-- The worker that owns this connection, as the executor indexes carriers. An index rather than an OS thread
   id: it is the identity an owner check compares, never a thread diagnostic. -/
   owner : Nat
+  /-- The stable identity of the executor that owns this connection. Carried so the cleanup context this
+  environment builds names the same executor as the runtime context it was derived from, rather than only the
+  same worker index — another executor's worker `0` is a different owner. -/
+  executorToken : Sched.Executor.OwnerToken
   /-- The owner-lane enqueue that may be called from another thread. It takes the lane, the readiness bit and
   the broadcast: a registered finalizer's *initial* cleanup item, dispatched by a canceller that may be another
   carrier, and an awaited child's continuation whose settlement was delivered off the owner. -/
@@ -367,11 +371,11 @@ private def stepWorker? : Task.Async (Option Nat) :=
 
 namespace PinnedConn
 
-/-- Build a pinned connection from the socket and the worker that owns it. Private: a route in this file
-constructs one only after installing that worker's delivery route on the connection. -/
-private def ofConn (c : Conn) (owner : Nat) (cleanupPush ownerPush : Task.Item → BaseIO Unit) :
-    PinnedConn :=
-  (PinnedConn.spec).ofImpl ⟨c, ⟨owner, cleanupPush, ownerPush⟩⟩
+/-- Build a pinned connection from the socket, the executor identity and the worker that owns it. Private: a route
+in this file constructs one only after installing that worker's delivery route on the connection. -/
+private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.OwnerToken)
+    (cleanupPush ownerPush : Task.Item → BaseIO Unit) : PinnedConn :=
+  (PinnedConn.spec).ofImpl ⟨c, ⟨owner, executorToken, cleanupPush, ownerPush⟩⟩
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -407,6 +411,7 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
             routeAt := fun _ => env.ownerPush
             resumeShared := ctx.resumeShared
             ownerWake := some fun _ => env.cleanupPush
+            executorToken := some env.executorToken
             worker := env.owner
             workerKnown := true
             «local» := ctx.«local» }
@@ -1330,8 +1335,10 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
   Task.EAsync.ofAsync (spawnPinned e worker
     (Pinned.run
       (PinnedConn.serve body
-        (PinnedConn.ofConn c worker (pinnedForeignPush e worker) (pinnedOwnerPush e worker)))
+        (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
+          (pinnedForeignPush e worker) (pinnedOwnerPush e worker)))
       { owner := worker
+        executorToken := Sched.Executor.ownerToken e
         cleanupPush := pinnedForeignPush e worker
         ownerPush := pinnedOwnerPush e worker }))
 

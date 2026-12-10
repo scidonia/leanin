@@ -81,12 +81,15 @@ worker, which is what lets a continuation another worker delivers read *its* rou
 (`Task.Item.ofDeferred`). The owner-wake table beside it is the executor's **foreign-safe** pinned-lane push for
 each worker: a waiter that records its owner (`Ctx.ownerWake?`, e.g. a `Channel` waiter) takes that lane, so a
 step on another carrier can wake it before its retry dequeues. The shared route is the inject, for the
-deliveries made from a thread that is not the owning carrier. `done` is the computation's finish, and it takes
-the context of the step that finished, so a completion delivers its awaiter on that worker's own queue. -/
+deliveries made from a thread that is not the owning carrier. The context also names this executor's minted
+identity, so an owner check can tell this executor's worker `i` from the same index of another executor. `done`
+is the computation's finish, and it takes the context of the step that finished, so a completion delivers its
+awaiter on that worker's own queue. -/
 def fired (cancel : Task.Cancel) (e : Executor cap) (a : Task.Async α) (done : α → Task.Ctx → IO Unit)
     (i : Nat) : IO Unit :=
   a.step done (Task.Ctx.at cancel (fun n it => (e.route n).enqueue it) (sharedPush e)
-    (fun n it => Sched.Executor.pushPinnedRaw e n (Task.Item.sendable it).val) {} i)
+    (fun n it => Sched.Executor.pushPinnedRaw e n (Task.Item.sendable it).val)
+    (Sched.Executor.ownerToken e) {} i)
 
 /-- **Spawn from the calling thread**: the placement `prio` asks for, on worker `0` — `.high` puts the step in
 the LIFO slot and `.normal` in the ring — so the lane keeps the mechanism `SC16` asserts. A `.high` task is
