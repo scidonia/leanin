@@ -1,17 +1,20 @@
 # Transport acceptance runner
 
-`tests/transport-acceptance.sh` is the one command that runs the remaining carrier contracts and the runtime
-contract together on one tree. It is a harness over the existing fixtures; it adds no scenario of its own and
-does not change any contract.
+`tests/transport-acceptance.sh` runs the remaining carrier contracts and the runtime contract together on one
+tree, and carries the downstream-consumer contract for the public module boundary. It is a harness over the
+existing fixtures; apart from AP1 it adds no scenario of its own and does not change any contract.
 
 ```sh
-nix develop -c bash tests/transport-acceptance.sh
+nix develop -c bash tests/transport-acceptance.sh        # the aggregate carrier run
+nix develop -c bash tests/transport-acceptance.sh AP1    # the downstream-import contract
 ```
+
+## The aggregate run
 
 From the repository root. The script builds the public boundary first —
 
 ```sh
-lake build tcpClient tlsClient tcpClaim controls
+lake build tcpClient tcpClaim controls
 ```
 
 — and aborts as a setup error before running any fixture if the build fails. It then runs each group with every
@@ -21,9 +24,8 @@ scenario ID and prints one line per group:
 transport-acceptance|build|ok
 transport-acceptance|tcp|ok|scenarios=8
 transport-acceptance|claim|ok|scenarios=5
-transport-acceptance|tls|ok|scenarios=12
 transport-acceptance|runtime|ok|scenarios=3
-transport-acceptance|result|ok|groups=4
+transport-acceptance|result|ok|groups=3
 ```
 
 ## Groups
@@ -32,16 +34,50 @@ transport-acceptance|result|ok|groups=4
 |---|---|---|---|
 | `tcp` | `tests/tcp-client-contract.sh` | `TC1`–`TC8` | `tests/tcp-client-contract.md` |
 | `claim` | `tests/tcp-claim-contract.sh` | `C1a`–`C1e` | `tests/tcp-claim-contract.md` |
-| `tls` | `tests/tls-client-contract.sh` | `S1`–`S12` | `tests/tls-client-contract.md` |
 | `runtime` | `tests/service-runtime-contract.sh` | `R1`–`R3` | `tests/service-runtime-contract.md` |
 
 `TC1`–`TC8` cover the requirements' `T1`–`T6`; the fixture's own header carries the exact mapping (`TC4`–`TC8` are
 `T2`–`T6`, and `TC2`/`TC3` are the refused-connect and idle-receive-deadline cases). The runtime group drives
 `controls` and needs neither a socket nor a live clock.
 
+## AP1 — a downstream consumer cannot import the removed TLS module
+
+**Actor:** a downstream Lean package consumer that invokes `nix develop -c bash tests/transport-acceptance.sh AP1`
+and compiles temporary consumer files with `lake env lean`; it does not call LeanIn internals.
+
+**Given:** the tree's own manifest. If it pins the `sc_tls` package, the run requires that package already
+resolved at `.lake/packages/sc_tls` at the revision the manifest records — it never fetches — and an absent
+checkout or a different revision is a setup error.
+
+**When:** the run cleans the package's Lake outputs, builds the `LeanIn` library, and then compiles three
+one-line temporary consumers in turn: `import LeanIn.Net.Tcp`, `import LeanIn.Net.AP1KnownMissingControl`, and
+`import LeanIn.Net.Tls`.
+
+**Then:** the `LeanIn.Net.Tcp` consumer compiles; the `LeanIn.Net.AP1KnownMissingControl` consumer is rejected by
+the module-not-found detector, whose diagnostic names that module; and `import LeanIn.Net.Tls` is rejected by the
+same detector, whose diagnostic names `LeanIn.Net.Tls`. On a tree that still provides the TLS module the TLS
+consumer compiles, so AP1's own assertion fails while both controls pass.
+
+The clean rebuild belongs to the scenario: a stale `LeanIn/Net/Tls.olean` left by an earlier build would let the
+import succeed, so the run measures module availability in the sources it was given.
+
+```
+transport-acceptance|AP1|build|ok|target=LeanIn
+transport-acceptance|AP1|tcp|ok|import LeanIn.Net.Tcp compiled
+transport-acceptance|AP1|known-missing|ok|rejected|… error: object file '…' of module LeanIn.Net.AP1KnownMissingControl does not exist
+transport-acceptance|AP1|tls|ok|rejected|… error: object file '…' of module LeanIn.Net.Tls does not exist
+transport-acceptance|AP1|result|ok|probes=3
+```
+
+The detector accepts Lean's two module-resolution diagnostics — the object-file error for an absent module under
+a resolvable prefix, and the unknown-module-prefix error — and requires the exact module name in either. A compile
+that fails for any other reason is a setup error, not the assertion. The controls run before the target probe: a
+control that does not pass, a failed `lake clean` or `lake build LeanIn`, and an absent or differently pinned
+dependency checkout are all setup errors (exit 2), not AP1's own outcome.
+
 ## Failure classification
 
-The fixture's own exit status is the classification, and the runner does not reinterpret it:
+The fixture's own exit status is the classification, and the aggregate runner does not reinterpret it:
 
 - **0** — every scenario in the group reported its own outcome and passed. The runner prints `|ok`.
 - **1** — a scenario's own `Then` assertion failed. The runner prints `|assertion-failed` and echoes that
@@ -51,22 +87,24 @@ The fixture's own exit status is the classification, and the runner does not rei
 - **124** — the group exhausted `LEANIN_ACCEPTANCE_WATCHDOG` (default 900 seconds per group). The group never
   reached its assertions, so it is reported as `|setup-error|timeout=…` and exits 2.
 
+AP1 prints one line per probe and then its result line. Exit 1 is the target probe's own `Then`: the TLS import
+was accepted. Exit 2 is a failed clean build, a control probe that did not show the expected outcome, a compile
+that failed without the module-not-found diagnostic, a probe watchdog expiry, or an unresolved pinned dependency.
+
 The build has its own `LEANIN_BUILD_WATCHDOG` (default 1800 seconds), because a first build of the socket
 executables is longer than any group. Each fixture keeps its own `LEANIN_WATCHDOG` for the individual
 executable invocations.
 
 ## Why it stays manual
 
-The fixtures bind loopback TCP and TLS listeners and run local Python peers; the TLS group also needs the dev
-shell's `openssl` to generate certificate material for the run. CI builds `tcpClient`, `tlsClient`, and
-`tcpClaim` so a compile or link failure cannot hide, but the socket-backed client fixtures remain manual by the
-policy comment in `.github/workflows/ci.yml`. This script adds no CI job and no
-new dependency; it requires `lake`, `python3`, and `openssl` from the dev shell, and it fails as a setup error
-before the first fixture if one is absent.
+The fixtures bind loopback TCP listeners and run local Python peers. CI builds `tcpClient` and `tcpClaim` so a
+compile or link failure cannot hide, but the socket-backed client fixtures remain manual by the policy comment in
+`.github/workflows/ci.yml`. This script adds no CI job and no new dependency; it requires `lake` and `python3` from
+the dev shell, and it fails as a setup error before the first fixture if one is absent. AP1 additionally needs
+`git` to read the cached dependency revision.
 
 ## What it does not include
 
 `T7` is a runtime read-registration scenario with its own scripted order, not a carrier group:
-`nix develop -c bash tests/read-deadline-contract.sh T7`. The transport semantics, including the compiled
-default trust store's uncontracted status and the untested TLS alert write, are stated in
+`nix develop -c bash tests/read-deadline-contract.sh T7`. The transport semantics are stated in
 [`docs/transport.md`](../docs/transport.md).

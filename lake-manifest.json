@@ -1,16 +1,6 @@
 {"version": "1.3.0",
  "packagesDir": ".lake/packages",
- "packages":
- [{"url": "https://github.com/scidonia/sc-tls-lean.git",
-   "type": "git",
-   "subDir": null,
-   "scope": "",
-   "rev": "de0adf131e4ee262e2ec9777b2f5fe9084857970",
-   "name": "sc_tls",
-   "manifestFile": "lake-manifest.json",
-   "inputRev": "v0.6.0",
-   "inherited": false,
-   "configFile": "lakefile.lean"}],
+ "packages": [],
  "name": "leanin",
  "lakeDir": ".lake",
  "fixedToolchain": true}

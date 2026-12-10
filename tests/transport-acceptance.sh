@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Aggregate acceptance for the remaining carriers and the runtime contract: see tests/transport-acceptance.md.
+# Transport acceptance: the remaining carrier groups and the runtime contract, plus the downstream-consumer
+# contract for the public module boundary: see tests/transport-acceptance.md.
 #
-#   nix develop -c bash tests/transport-acceptance.sh
+#   nix develop -c bash tests/transport-acceptance.sh          # every remaining group
+#   nix develop -c bash tests/transport-acceptance.sh AP1      # the downstream import probes only
 #
-# Builds the socket executables, then runs each carrier contract fixture with every scenario ID and prints one
-# result line per group. The fixtures are manual and loopback-only; this script adds no CI job.
+# The aggregate run builds the socket executables, then runs each carrier contract fixture with every scenario
+# ID and prints one result line per group. AP1 cleans the package's Lean library outputs, rebuilds `LeanIn`, and
+# compiles three temporary downstream consumer files. The fixtures are manual and loopback-only; this script
+# adds no CI job.
 #
-# Exit: 0 every group passed; 1 a scenario's own assertion failed; 2 a setup error (missing dev-shell tool, the
-# build failed, a fixture reported a setup error, or a group exhausted its watchdog).
+# Exit: 0 every group or probe passed; 1 a scenario's own assertion failed; 2 a setup error (missing dev-shell
+# tool, a failed build, a fixture reported a setup error, a group exhausted its watchdog, or the AP1 dependency
+# cache is absent or not the manifest's pinned revision).
 set -u -o pipefail
 
 readonly WATCHDOG="${LEANIN_ACCEPTANCE_WATCHDOG:-900}"
@@ -25,30 +30,150 @@ setup_error() {
 }
 note() { printf '%s\n' "$*"; }
 
-command -v lake >/dev/null 2>&1 ||
-  setup_error "lake is not on PATH" "run inside the dev shell: nix develop -c bash tests/transport-acceptance.sh"
-command -v python3 >/dev/null 2>&1 ||
-  setup_error "python3 is not on PATH" "run inside the dev shell: nix develop -c bash tests/transport-acceptance.sh"
-command -v openssl >/dev/null 2>&1 ||
-  setup_error "openssl is not on PATH" "run inside the dev shell: nix develop -c bash tests/transport-acceptance.sh"
-
 tmp="$(mktemp -d)"
 cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT
 
-# Build the public boundary before any fixture can mistake a missing executable for a failed assertion.
-build_log="$tmp/build.log"
-timeout "$BUILD_WATCHDOG" lake build tcpClient tlsClient tcpClaim controls \
-  >"$build_log" 2>&1
-build_rc=$?
-if [ "$build_rc" -ne 0 ]; then
-  note "transport-acceptance|build|setup-error|exit=$build_rc"
-  sed 's/^/  /' "$build_log" >&2
-  exit 2
-fi
-note "transport-acceptance|build|ok"
+# --- AP1 — the downstream consumer's view of the public module boundary ————————————————————————————————————
 
-status=0
+# pinned_package_rev <manifest> <package> — print the revision the manifest pins for <package>, or fail when the
+# manifest pins no such package. Lake writes each package object's `rev` before its `name`.
+pinned_package_rev() {
+  local manifest="$1" package="$2" line rev=""
+  while IFS= read -r line; do
+    case "$line" in
+    *'"rev": "'*)
+      rev="${line#*\"rev\": \"}"
+      rev="${rev%%\"*}"
+      ;;
+    *'"name": "'*)
+      local name="${line#*\"name\": \"}"
+      name="${name%%\"*}"
+      if [ "$name" = "$package" ]; then
+        [ -n "$rev" ] || return 1
+        printf '%s' "$rev"
+        return 0
+      fi
+      rev=""
+      ;;
+    esac
+  done <"$manifest"
+  return 1
+}
+
+# check_dependency_cache — a dependency the manifest pins must already be resolved at that revision, because the
+# probes build offline. An absent checkout or a different revision is a setup condition, never the assertion.
+check_dependency_cache() {
+  local manifest="$repo_root/lake-manifest.json" package=sc_tls
+  local cache="$repo_root/.lake/packages/$package" rev head
+  rev="$(pinned_package_rev "$manifest" "$package")" || return 0
+  [ -d "$cache/.git" ] ||
+    setup_error "the pinned $package package is not checked out at .lake/packages/$package" \
+      "revision $rev is pinned in lake-manifest.json; copy the resolved checkout into place — an absent cache is a setup error, not the AP1 assertion"
+  head="$(git -C "$cache" rev-parse HEAD 2>/dev/null)" ||
+    setup_error "cannot read the cached $package revision at .lake/packages/$package" "expected $rev"
+  [ "$head" = "$rev" ] ||
+    setup_error "the cached $package checkout is not the manifest's pinned revision" \
+      "manifest: $rev" "cache: $head"
+}
+
+# module_not_found <log> <module> — true when the log carries Lean's module-resolution diagnostic naming
+# <module>: the object-file error for an absent module under a resolvable prefix, or the unknown-prefix error.
+module_not_found() {
+  local log="$1" module="$2"
+  grep -Fq "of module $module does not exist" "$log" ||
+    grep -Fq "unknown module prefix '$module'" "$log"
+}
+
+# probe_import <name> <module> <accept|reject> — compile a one-line temporary consumer with `lake env lean`.
+# Returns 0 when the observed outcome is the expected one, 1 when the consumer produced the other outcome (the
+# probe's own assertion), and 2 when the compile failed in some way that is not the module-not-found detector.
+probe_import() {
+  local name="$1" module="$2" expectation="$3"
+  local src="$tmp/AP1probe.lean" log="$tmp/AP1$name.log" rc
+  printf 'import %s\n' "$module" >"$src"
+  timeout "$WATCHDOG" lake env lean "$src" >"$log" 2>&1
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    note "transport-acceptance|AP1|$name|setup-error|timeout=${WATCHDOG}s"
+    sed 's/^/  /' "$log" >&2
+    return 2
+  fi
+  case "$expectation" in
+  accept)
+    if [ "$rc" -ne 0 ]; then
+      note "transport-acceptance|AP1|$name|assertion-failed|import $module did not compile (exit=$rc)"
+      sed 's/^/  /' "$log" >&2
+      return 1
+    fi
+    note "transport-acceptance|AP1|$name|ok|import $module compiled"
+    return 0
+    ;;
+  reject)
+    if [ "$rc" -eq 0 ]; then
+      note "transport-acceptance|AP1|$name|assertion-failed|import $module was accepted; the module must be unavailable"
+      return 1
+    fi
+    if ! module_not_found "$log" "$module"; then
+      note "transport-acceptance|AP1|$name|setup-error|the compile failed without the module-not-found diagnostic for $module"
+      sed 's/^/  /' "$log" >&2
+      return 2
+    fi
+    note "transport-acceptance|AP1|$name|ok|rejected|$(head -n 1 "$log")"
+    return 0
+    ;;
+  *)
+    setup_error "unknown probe expectation: $expectation"
+    ;;
+  esac
+}
+
+# ap1_control <name> <module> <accept|reject> — the TCP and known-missing controls. A control that does not pass
+# means the run never established the outcome the target probe is read against, so it is a setup error.
+ap1_control() {
+  local rc=0
+  probe_import "$1" "$2" "$3" || rc=$?
+  [ "$rc" -eq 0 ] ||
+    setup_error "the AP1 $1 control did not pass (probe exit=$rc)" \
+      "a control failure before the target probe is a setup error, not the AP1 assertion"
+}
+
+run_ap1() {
+  command -v lake >/dev/null 2>&1 ||
+    setup_error "lake is not on PATH" "run inside the dev shell: nix develop -c bash tests/transport-acceptance.sh AP1"
+  command -v git >/dev/null 2>&1 ||
+    setup_error "git is not on PATH" "run inside the dev shell: nix develop -c bash tests/transport-acceptance.sh AP1"
+  check_dependency_cache
+
+  # Module availability is read from this tree's sources, not from a stale build: a `LeanIn/Net/Tls.olean` left
+  # by an earlier build would let the import succeed. Clean the package's outputs, then build only the library.
+  timeout "$BUILD_WATCHDOG" lake clean >"$tmp/ap1-clean.log" 2>&1 ||
+    setup_error "lake clean failed" "$(tail -n 20 "$tmp/ap1-clean.log")"
+  timeout "$BUILD_WATCHDOG" lake build LeanIn >"$tmp/ap1-build.log" 2>&1 ||
+    setup_error "lake build LeanIn failed" "$(tail -n 20 "$tmp/ap1-build.log")"
+  note "transport-acceptance|AP1|build|ok|target=LeanIn"
+
+  ap1_control tcp LeanIn.Net.Tcp accept
+  ap1_control known-missing LeanIn.Net.AP1KnownMissingControl reject
+
+  local rc=0
+  probe_import tls LeanIn.Net.Tls reject || rc=$?
+  case "$rc" in
+  0)
+    note "transport-acceptance|AP1|result|ok|probes=3"
+    return 0
+    ;;
+  1)
+    note "transport-acceptance|AP1|result|assertion-failed"
+    return 1
+    ;;
+  *)
+    setup_error "the AP1 tls probe failed before its assertion (probe exit=$rc)"
+    ;;
+  esac
+}
+
+# --- the aggregate carrier run ——————————————————————————————————————————————————————————————————————————————
 
 # run_group <name> <fixture> <scenario-count> <scenario ids...>
 #
@@ -89,18 +214,45 @@ record() {
   fi
 }
 
-run_group tcp tests/tcp-client-contract.sh 8 TC1 TC2 TC3 TC4 TC5 TC6 TC7 TC8
-record $?
-run_group claim tests/tcp-claim-contract.sh 5 C1a C1b C1c C1d C1e
-record $?
-run_group tls tests/tls-client-contract.sh 12 S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12
-record $?
-run_group runtime tests/service-runtime-contract.sh 3 R1 R2 R3
-record $?
+run_aggregate() {
+  command -v lake >/dev/null 2>&1 ||
+    setup_error "lake is not on PATH" "run inside the dev shell: nix develop -c bash tests/transport-acceptance.sh"
+  command -v python3 >/dev/null 2>&1 ||
+    setup_error "python3 is not on PATH" "run inside the dev shell: nix develop -c bash tests/transport-acceptance.sh"
 
-case "$status" in
-  0) note "transport-acceptance|result|ok|groups=4" ;;
+  # Build the public boundary before any fixture can mistake a missing executable for a failed assertion.
+  local build_log="$tmp/build.log" build_rc
+  timeout "$BUILD_WATCHDOG" lake build tcpClient tcpClaim controls \
+    >"$build_log" 2>&1
+  build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    note "transport-acceptance|build|setup-error|exit=$build_rc"
+    sed 's/^/  /' "$build_log" >&2
+    exit 2
+  fi
+  note "transport-acceptance|build|ok"
+
+  status=0
+  run_group tcp tests/tcp-client-contract.sh 8 TC1 TC2 TC3 TC4 TC5 TC6 TC7 TC8
+  record $?
+  run_group claim tests/tcp-claim-contract.sh 5 C1a C1b C1c C1d C1e
+  record $?
+  run_group runtime tests/service-runtime-contract.sh 3 R1 R2 R3
+  record $?
+
+  case "$status" in
+  0) note "transport-acceptance|result|ok|groups=3" ;;
   1) note "transport-acceptance|result|assertion-failed" ;;
   2) note "transport-acceptance|result|setup-error" ;;
+  esac
+  return "$status"
+}
+
+case "${1:-}" in
+'') run_aggregate ;;
+AP1) run_ap1 ;;
+*)
+  setup_error "unknown selector: $1" "expected AP1, or no argument for the aggregate run"
+  ;;
 esac
-exit "$status"
+exit $?
