@@ -86,7 +86,7 @@ These are the forms that compile. Anything else in `await` position is rejected 
 | `RawCell.new` / `RawCell.resolve cell v` | `RawCell α` / `Unit` |
 | `VM.selectRaw h0 h1` | `Nat × α` (the winning index and value) |
 | `VM.runAsync m` | the interpreted machine's result |
-| `LeanIn.Async.awaitOp push op` | the pending computation's own result type |
+| `LeanIn.Async.Machine.awaitOp` / `LeanIn.Async.awaitOp` | the selected `Awaitable` result type |
 
 A machine call compiles to the callee's `run` with the caller's continuation as its last argument — no cell,
 no carrier hop — so both machines' state layouts stay in that one call. `spawn` hands back a `RawCell`, and
@@ -100,21 +100,26 @@ new effect (D23). The scoped-service checks (`tests/scope-cancel.sh`, `tests/dra
 
 ### Awaiting an operation from another package
 
-The effect set keeps one public entry for a pending computation that is not one of the forms above:
-`LeanIn.Async.awaitOp push op`.
+The neutral effect for awaiting a pending computation is `LeanIn.Async.Machine.awaitOp push op`. It
+delegates to `LeanIn.Async.Machine.Awaitable ρ op α`: the instance supplies route `ρ`, starts `op`, and
+delivers result `α` to the generated continuation. The preserved `LeanIn.Async.awaitOp push op` spelling
+selects the LeanIn `Task.Async` adapter; with `LeanIn.Task.EAsync ε α`, the continuation receives
+`Except ε α`. Both forms lower to the same machine effect.
 
-`LeanIn.Async.awaitOp` (`LeanIn/Async.lean`) takes the executor's inject (`push : Task.Item → BaseIO Unit`,
-normally `LeanIn.Runtime.sharedPush e`), an ordinary `Task.Async α`, and the continuation the generator fills.
-Its resume value is `α`; a `Task.EAsync ε α` is `Task.Async (Except ε α)`, so awaiting one yields
-`Except ε α` and the author matches the error channel. The bound value needs an ascription, because the
-compiler reads a field's type from the effect and this form carries only the author's declared parameter type.
+For the stock backend, a body writes `await (LeanIn.Async.Machine.awaitOp () pending)` with
+`pending : Std.Async.Async α`. Its `Awaitable Unit (Std.Async.Async α) (Except IO.Error α)` instance sends
+`Except IO.Error α` to the continuation. `LeanIn.Async.StdAsync.drive ops entry` returns
+`Std.Async.Async` for the machine's result; it does not start or poll a stock loop, so the caller runs the
+returned computation (for example, with `Std.Async.Async.block`).
 
-**Direct-import compatibility.** `LeanIn.Async.awaitOp` is declared in `LeanIn/Async.lean`;
-`LeanIn/Async/Op.lean` no longer declares it and now imports only `Std`. A module that imported
-`LeanIn.Async.Op` solely for `awaitOp` must import `LeanIn.Async` instead — the qualified name and signature
-are unchanged, and `LeanIn.lean` still re-exports `LeanIn.Async`. A module that relied on `LeanIn.Task.Basic`
-or `LeanIn.Sched.Executor` being exposed transitively by `LeanIn.Async.Op` must now import the module that
-declares the name it uses.
+**Direct-import compatibility.** `LeanIn.Async.Machine.awaitOp`, `Awaitable` and `MachineEntry` are
+declared in `LeanIn/Async/Machine.lean`; `LeanIn.Async.StdAsync` publicly imports that neutral API and
+provides the `Std.Async` instance and driver. This path does not import LeanIn runtime modules. `LeanIn.Async`
+still declares the compiler and the existing `LeanIn.Async.awaitOp` adapter over `LeanIn.Task.Async`, and
+retains its LeanIn runtime imports. `LeanIn.Async.Op` defines the operation interface and imports only
+`Std`; it does not declare that adapter. A module using the old spelling must import `LeanIn.Async` instead
+of `LeanIn.Async.Op`; a driver-only consumer can import `LeanIn.Async.StdAsync`, while an `async def`
+declaration still imports the compiler module `LeanIn.Async`. This adds a backend, not a compiler split.
 
 **Generated machine surface.** A compiled machine's generated `run`, `spawn` and `step` names are its public
 surface, and its state type name (`name.St`) is public while its constructors and fields are internal. Nothing
@@ -122,21 +127,22 @@ promises that layout across cuts, and a surface that is removed takes its genera
 `LeanIn.Http.Server.drive` and `driveStream` machines, whose generated names this paragraph once pinned for
 LeanIO, went with the HTTP layer in 0.11.0.
 
-The operation runs as one step on whichever carrier fires the item. It is not wrapped in an `IO` action and
-nothing blocks: if it suspends, its continuation is delivered through the same inject. A synchronous
-completion resumes in-step. In a service `LocalHandler` body (below), wrapping `op` with
-`LeanIn.Async.Service.Local.onOwner` keeps that outer composition — `await (LeanIn.Async.awaitOp push
-(Local.onOwner l op))` — and delivers the wrapped continuation to the entry's carrier instead of the inject,
-while the wrapped computation's own registration and wake path is unchanged. The operation runs with an empty
-ambient `Local` — a machine body carries no firing context — so an operation that needs a request id, deadline
-or stop handle takes it as a parameter.
+The compiled body's neutral `awaitOp` invokes the selected `Awaitable` instance with its route and the generated
+`resume`/`fail` callbacks; it captures no firing carrier or executor. Under the LeanIn instance, the existing
+`LeanIn.Async.awaitOp` starts a `Task.Async` under `push : LeanIn.Task.Item → BaseIO Unit`; an asynchronous
+completion is delivered through that inject, while a synchronous completion resumes in-step. In a service
+`LocalHandler` body, `LeanIn.Async.Service.Local.onOwner` keeps that LeanIn continuation on the entry's carrier
+without changing the wrapped operation's registration or wake path.
+The `Std.Async` instance uses route `Unit`; it resumes a `.pure` computation inline and chains an `.ofTask`
+continuation to the task. The driver returns `Std.Async.Async` and the caller runs it; the driver does not poll
+the stock loop.
 
 The decision, recorded before the implementation:
 
-- **Chosen: one fixed public combinator**, classified syntactically like the other effects. A machine body has
-  no firing `Ctx` of its own, so a free-form `await` on a `Task.Async` value cannot build the routes a pending
-  computation needs; the inject is the one route a caller can supply, and `awaitOp` takes it explicitly. That
-  keeps the closed effect set, adds no macro registry, and is checked by the ordinary classifier.
+- **Chosen: one fixed public machine form**, `LeanIn.Async.Machine.awaitOp`, classified syntactically like
+  the other effects. `Awaitable` supplies the route and computation behavior: LeanIn retains its inject-backed
+  `Task.Async` adapter, while the stock backend uses `Unit` for `Std.Async.Async`. The body still has no firing
+  `Ctx`; the selected instance provides the route without a global executor.
 - **Rejected: a public effect-classifier registry.** An attribute mapping a syntax pattern to a resume shape
   would expose the compiler's private effect descriptors and their lowering, and would make an external
   package's macro-time registration order part of the public contract.
@@ -146,12 +152,14 @@ The decision, recorded before the implementation:
   accepted, because the tag is written by the generator.
 - **Rejected: an `async def` wrapper that blocks on `IO`.** That occupies the carrier for the operation's whole
   duration and makes cancellation unreachable, which is exactly what the NATS consumer cannot have.
-- **Rejected: an implicit global or hidden executor.** The push is the runtime's inject; taking it as a
-  parameter is what lets the same machine run under any executor and keeps the effect non-blocking.
+- **Rejected: an implicit global or hidden executor.** The backend route stays explicit on
+  `LeanIn.Async.Machine.awaitOp`; the Std driver uses `Unit`, while LeanIn's adapter uses its inject. Neither
+  backend depends on a hidden executor.
 
-Cancellation is not part of this form: the operation's own stop handle (the `Task.Task Unit` argument the
-transport operations take) is how a caller cancels it. Cancelling the enclosing request is the service shell's
-job (`LeanIn.Async.Service` below): it settles the entry and resolves the stop handle the handler was given.
+Cancellation is not added by the neutral await form. For LeanIn transport operations, callers resolve the
+operation's own stop handle; `awaitOp` does not cancel a computation that ignores it. Cancelling an enclosing
+request remains the `LeanIn.Async.Service` shell's job: it settles the entry and resolves the stop handle given
+to the handler.
 
 ### Authoring machines from another package
 

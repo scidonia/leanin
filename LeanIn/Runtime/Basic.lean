@@ -30,9 +30,16 @@ supplies it. `fired` builds a root's `Ctx` with that worker's own route as the l
 so a step's re-enqueue takes the route of the worker that fires it — `docs/interface.md` §3's
 rule ("a chain stays on the core its parent ran on") stated at P carriers — and a continuation another worker
 delivers (`Task.Item.ofDeferred`) reads the table at the index it is fired with rather than holding a route that
-was resolved before it ran. The root of a chain is submitted to the **shared list** (`Executor.pushInject`),
-because no worker owns it, and the owner-wake table does not narrow that route: a delivery made from a thread
-that owns no queue still takes the inject.
+was resolved before it ran. The root of a chain is normally submitted to the **shared list**
+(`Executor.pushInject`), because no worker owns it, and the owner-wake table does not narrow that route: a
+delivery made from a thread that owns no queue still takes the inject. `runFresh` — and `run` through its fresh
+branch — is the exception: it fires the root itself on the calling thread under worker `0`'s index. That loop is
+the caller's own, and a client connected in the root records the loop of the thread the root runs on, so the
+root runs on the thread that owns and drives that loop. That root also gets worker `0`'s pinned lane as its
+shared-route verb, so a delivery made from another thread wakes the calling driver instead of landing on the
+list any carrier could take from. Worker `0` belongs to the calling driver on this route, so a carrier must not
+be started for it; carriers started at nonzero indices may still resume continuations, and the client
+submissions a continuation makes stay on the connection's recorded loop.
 
 **What crosses a carrier boundary.** Every push into a carrier's queue goes through `Task.Send.lean`'s marker
 (`Executor.pushInject`/`spawnLocal`/`submitLocal`, all of which take a `Sendable`), so the values that cross
@@ -59,7 +66,8 @@ inductive Priority where
 /-- **The shared route as a push function**: the inject, whose push unparks a parked waiter. A thread that is not
 a carrier reaches the composition through this — `Handle.spawn`'s items, the seam completions' continuations, and
 a resolution made off-carrier (`Join.resolve`'s `push`) — which is why those pushes need no wake flag of their
-own. It is also the `Ctx.resumeShared` every step carries. -/
+own. It is the `Ctx.resumeShared` of every root the shared entries fire; `runFresh` gives its root the
+worker-`0` lane push (`callerRootPush`) instead, because the driver that must be woken is its own. -/
 def sharedPush (e : Executor cap) : Task.Item → BaseIO Unit :=
   fun it => do
     e.pushInject (Task.Item.sendable it)
@@ -72,6 +80,16 @@ def sharedPush (e : Executor cap) : Task.Item → BaseIO Unit :=
     npUvWheelWake
     Io.wakeCarrierLoops
 
+/-- **`fired` with the root `Ctx`'s shared-route verb supplied by the entry.** The verb is what a delivery made
+from a thread that is not the owning carrier uses — an ordinary connection's awaited completion among them — so
+an entry that owns its loop supplies a push that wakes *its* driver. `fired` passes `sharedPush e`, which keeps
+every other entry's behavior as it was; `runFresh` passes `callerRootPush e`. -/
+private def firedWithShared (cancel : Task.Cancel) (e : Executor cap) (a : Task.Async α)
+    (done : α → Task.Ctx → IO Unit) (shared : Task.Item → BaseIO Unit) (i : Nat) : IO Unit :=
+  a.step done (Task.Ctx.at cancel (fun n it => (e.route n).enqueue it) shared
+    (fun n it => Sched.Executor.pushPinnedRaw e n (Task.Item.sendable it).val)
+    (Sched.Executor.ownerToken e) {} i)
+
 /-- **The fire entry for an `ofIndexed` root**: run computation `a` on the worker whose index is `i`, with that
 worker's own route and the runtime's route *table* on the `Ctx`.
 
@@ -81,15 +99,30 @@ worker, which is what lets a continuation another worker delivers read *its* rou
 (`Task.Item.ofDeferred`). The owner-wake table beside it is the executor's **foreign-safe** pinned-lane push for
 each worker: a waiter that records its owner (`Ctx.ownerWake?`, e.g. a `Channel` waiter) takes that lane, so a
 step on another carrier can wake it before its retry dequeues. The shared route is the inject, for the
-deliveries made from a thread that is not the owning carrier. The context also names this executor's minted
-identity, so an owner check can tell this executor's worker `i` from the same index of another executor. `done`
-is the computation's finish, and it takes the context of the step that finished, so a completion delivers its
-awaiter on that worker's own queue. -/
+deliveries made from a thread that is not the owning carrier; it is a parameter at the private seam
+(`firedWithShared`), and `fired` passes the inject while `runFresh` passes worker `0`'s lane push. The context
+also names this executor's minted identity, so an owner check can tell this executor's worker `i` from the same
+index of another executor. `done` is the computation's finish, and it takes the context of the step that
+finished, so a completion delivers its awaiter on that worker's own queue. -/
 def fired (cancel : Task.Cancel) (e : Executor cap) (a : Task.Async α) (done : α → Task.Ctx → IO Unit)
     (i : Nat) : IO Unit :=
-  a.step done (Task.Ctx.at cancel (fun n it => (e.route n).enqueue it) (sharedPush e)
-    (fun n it => Sched.Executor.pushPinnedRaw e n (Task.Item.sendable it).val)
-    (Sched.Executor.ownerToken e) {} i)
+  firedWithShared cancel e a done (sharedPush e) i
+
+/-- **The fresh entry's shared-route verb: worker `0`'s pinned lane, with the wakes that reach the calling
+driver.** A root `Ctx`'s `resumeShared` is what an ordinary connection's awaited completion delivers through
+(`ConnImpl.joinPush`), so giving `runFresh`'s root this verb keeps that continuation on the lane the calling
+driver drains instead of on the shared list, which any carrier could take from. Worker `0` is the calling
+driver's on this route, so a carrier must not be started for it: the lane has one consumer, and this thread is
+the one that takes the completion. The push is the lane's **foreign** verb — the resolver may be the caller's
+own loop or another thread — so it sets the lane's readiness bit and broadcasts, which releases a caller parked
+in `Executor.waitForWork`. The two wake calls are the shared route's, so a driver parked in a loop's own poll is
+released too: the default wheel for a listener that stays on the default context, and every registered carrier
+loop for the fresh loop this call owns. -/
+private def callerRootPush (e : Executor cap) : Task.Item → BaseIO Unit :=
+  fun it => do
+    Sched.Executor.pushPinnedRaw e 0 (Task.Item.sendable it).val
+    npUvWheelWake
+    Io.wakeCarrierLoops
 
 /-- **Spawn from the calling thread**: the placement `prio` asks for, on worker `0` — `.high` puts the step in
 the LIFO slot and `.normal` in the ring — so the lane keeps the mechanism `SC16` asserts. A `.high` task is
@@ -605,10 +638,21 @@ scenario runs through. -/
 def blockOn (e : Executor cap) (finished : IO Bool) : IO Unit :=
   blockOnIo e IO.monoNanosNow finished
 
-/-- **The driver body the entries share**: push the computation's root onto the shared list, then drive worker
-`0` on this thread until the completion cell holds the value. `drive` is the entry's own idle and stop step — a
-virtual clock for `runWith`, the caller's carrier loop for `run` and `runOn`. -/
-private def runDriving (e : Executor cap) (a : Task.Async α) (drive : (IO Bool) → IO Unit) : IO α := do
+/-- **Submit a computation's root to the shared list.** No worker owns the root of a chain, so an entry that
+does not fire it itself hands it to the inject; the worker that fires it supplies the route its children
+follow. -/
+private def submitRootShared (e : Executor cap) (it : Task.Item) : IO Unit :=
+  e.pushInject (Task.Item.sendable it)
+
+/-- **The driver body the entries share**: submit the computation's root, then drive worker `0` on this thread
+until the completion cell holds the value. `rootShared` is the root `Ctx`'s shared-route verb — the shared
+inject for every entry but `runFresh`, which supplies worker `0`'s lane push so its own driver is the one woken
+— and `submit` is the root's placement: the shared list for those other entries, a direct fire on the calling
+thread for `runFresh`. `drive` is the entry's idle and stop step: a virtual clock for `runWith`, the caller's
+carrier loop for `run`, `runFresh` and `runOn`. -/
+private def runDriving (e : Executor cap) (a : Task.Async α)
+    (rootShared : Task.Item → BaseIO Unit) (submit : Task.Item → IO Unit)
+    (drive : (IO Bool) → IO Unit) : IO α := do
   -- **The completion cell is lock-guarded, and the completion records itself in the cell the driver waits on.**
   -- The program's last step may run on a carrier while the driver is parked on the calling thread, so the value
   -- cell is cross-thread state (D8) and a plain `IO.Ref` would be a violation; and a driver parked on the
@@ -626,12 +670,18 @@ private def runDriving (e : Executor cap) (a : Task.Async α) (drive : (IO Bool)
     done.atomically do set (some v)
     e.noteFinished
     if let some e := failure then throw e
-  let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
-  e.pushInject (Task.Item.sendable it)
+  let it := Task.Item.ofIndexed (some cancel) (firedWithShared cancel e a finish rootShared)
+  submit it
   drive (do return (← done.atomically do return (← get)).isSome)
   match ← done.atomically do return (← get) with
   | some v => return v
   | none   => throw (IO.userError "Runtime.run: the driver stopped before the computation finished")
+
+/-- **The driver body for the entries whose root placement and root shared route are both the shared ones**:
+`runWith`, `run`'s listener-bound branch and `runOn`. -/
+private def runDrivingShared (e : Executor cap) (a : Task.Async α)
+    (drive : (IO Bool) → IO Unit) : IO α :=
+  runDriving e a (sharedPush e) (submitRootShared e) drive
 
 /-- Run one computation to completion on the caller's thread and return its value, driving it with `now` and
 `idle`: `idle` is the driver's own step when nothing in the queues can run, which is where a virtual clock
@@ -643,70 +693,100 @@ last step writes, so the driver's stop condition is the value arriving rather th
 driver stops for another reason — the executor stopping — the missing value is reported rather than filled in
 with a default. -/
 def runWith (e : Executor cap) (now : IO Nat) (idle : IO Bool) (a : Task.Async α) : IO α :=
-  runDriving e a (fun finished => blockOnWith e now idle finished)
+  runDrivingShared e a (fun finished => blockOnWith e now idle finished)
 
 /-- **Run one computation on a loop this call creates for the calling thread.** This names `run`'s fresh branch
 explicitly: a listener bound on the default context can stay there while the program runs on a fresh loop
 instead of the listener's default driver.
 
-**The supported route is one standalone caller on the calling thread, with no other active carrier that could
-take the program's root.** The root goes to the shared list, so a started carrier could take it; an active
-carrier taking that root is unsupported, and on that shape the entry carries no ownership guarantee, including
-for a loop the calling thread already had. One call at a time on one executor.
+**The root runs on the calling thread, on this call's loop.** The loop is bootstrapped and recorded for the
+calling thread's carrier identity before the root is fired, and the root is fired directly there, under worker
+`0`'s index, rather than submitted to the shared list — a carrier does not take it. A `Tcp.Client` connected
+during that step records this call's loop, and only this calling thread drives that loop, so the connection's
+submissions are dispatched on it. **The root's shared-route verb is worker `0`'s pinned lane, not the shared
+list**: an awaited client completion is enqueued on the lane this thread drains, and its push sets the lane's
+readiness bit and broadcasts, so a caller parked waiting for work is released, as is a driver parked in the
+loop's own poll. **Worker `0` is the calling driver's on this route, so a carrier must not be started for
+worker `0`**: with that lane reserved, an awaited client completion is taken by this calling thread and
+continues there, while the submissions it makes still reach the loop the connection recorded. No general
+continuation OS-thread placement is promised; only this client-completion path is caller-bound. One call at a
+time on one executor.
+A client first created by a later continuation that resumes on a carrier binds that continuation's current loop;
+this caller-loop guarantee is for the client created in the caller-rooted step and that stored client's
+completion/submission chain.
 
 With a listener pre-bound, the listener's default-context loop is neither taken over nor driven here, and the
 program has no listener unless it binds one on this loop itself. A program that serves a listener bound on the
 default context belongs on `run`, which keeps that listener's driver.
 
-**The pinned observable is the client's post-return send refusal.** A `Tcp.Client` connected inside the program
-records the loop this call created; the loop is gone once the entry returns, and that client's next send is
-refused. The entry promises that refusal about the client's lifetime — not an unconditional calling-thread loop,
-and not loop identity inferred from the connections separate exchanges used. -/
+**The pinned observable is the client's post-return send refusal.** A `Tcp.Client` created in the caller-rooted
+step, and the completion/submission chain it stores, records the loop this call created; the loop is gone once
+the entry returns, and that client's next send is refused. Worker `0` is caller-reserved on this route, so
+carriers begin at index `1` and never take that client's deliveries. The entry promises that refusal about the
+caller-rooted client and its stored chain together with the caller-loop ownership above: the root runs on the
+calling thread, and that connection's submissions are serviced by this call's loop. A client first created by a
+continuation resumed on a carrier binds that continuation's loop, which this entry does not promise about. -/
 def runFresh (e : Executor cap) (a : Task.Async α) : IO α := do
   let lp ← Io.CarrierLoop.new
   try
     lp.bootstrap
     Io.registerCarrierLoop lp
-    runDriving e a (fun finished => blockOnCarrierLoop e lp IO.monoNanosNow finished)
+    -- The root is fired here, on the calling thread, rather than handed to the shared list: the fresh loop is
+    -- this call's own, so the root that binds a client to it runs on the thread that owns and drives it. Its
+    -- shared-route verb is worker 0's lane, so an awaited delivery wakes this driver instead of landing on the
+    -- list any carrier could take from.
+    runDriving e a (callerRootPush e) (fun it => e.fireMetered 0 (fun idx item => item.fireWith idx) it)
+      (fun finished => blockOnCarrierLoop e lp IO.monoNanosNow finished)
   finally
     lp.shutdownAndFree
 
 /-- Run one computation to completion on the caller's thread and return its value.
 
-The caller-thread API is unchanged: the program and its continuations run on this thread, through worker `0`'s
-executor loop. What the client operations reach depends on the loop the thread has. A default-context loop that
-was already bound for a listener keeps the existing driver (`blockOnIo`), so a listener bound before this entry
-is served exactly as before. Otherwise `run` runs through `runFresh`, which creates a loop context of the
-caller's own, records it for this thread's carrier identity, and drives it on this thread — the single-carrier
-shape with the caller as the carrier — releasing it on the way out. Client submits made during the program
-therefore name that context and park in its table, instead of the default one. A caller that wants its own loop
-even with a listener bound names `runFresh` directly.
+The caller-thread API is unchanged: the caller drives worker `0`'s executor loop on this thread. What the
+client operations reach depends on the loop the thread has. A default-context loop that was already bound for a
+listener keeps the existing driver (`blockOnIo`), so a listener bound before this entry is served exactly as
+before; the program's root there still goes to the shared list. Otherwise `run` runs through `runFresh`, which
+creates a loop context of the caller's own, records it for this thread's carrier identity, fires the program's
+root on this thread, and drives the loop on this thread — the caller reserves worker `0` for this route, and
+carriers start at index `1` and never take it — releasing it on the way out. A client created in the
+caller-rooted step therefore records that context and parks in its table, instead of the default one; an awaited
+completion of that client is delivered on worker `0`'s lane, whose push wakes the calling driver, rather than on
+the shared list, and worker `0` is that caller's lane, so a carrier must not be started for it. A client first
+created by a later continuation resumed on a carrier binds that continuation's current loop instead. A caller
+that wants its own loop even with a listener bound names `runFresh` directly.
 
 **The two branches have different loop lifetimes.** On the fresh branch — `runFresh`, taken here when no
-listener is bound — the context is this call's: `shutdownAndFree` runs in a `finally`, so a `Tcp.Client`
-connected inside the program records that context, and an operation issued after this call returns has no loop
-to submit on, because the loop is gone. A handle that must outlive one operation is opened under
-`withCarrierLoop` and used through `runOn`. On the listener-bound branch the driver uses the default-context
-loop already bound for the listener, not a loop of this call's own, and that loop is not released when `run`
-returns: a client created inside such a run remains usable across later calls. -/
+listener is bound — the context is this call's: `shutdownAndFree` runs in a `finally`, so the client created in
+the caller-rooted step records that context, and an operation issued on that client after this call returns has
+no loop to submit on, because the loop is gone. On this branch the root runs on the calling thread and that
+connection's client submissions are serviced by this call's loop; an awaited client completion is delivered on
+worker `0`'s lane with a wake for the calling driver, and worker `0` is caller-reserved here — carriers begin at
+index `1` and never take that lane — so a carrier must not be started for worker `0` on this branch. No general
+continuation OS-thread placement is promised, and a client first created by a continuation resumed on a carrier
+binds that continuation's loop. A handle that must outlive one operation is opened under `withCarrierLoop` and
+used through `runOn`. On the listener-bound branch the driver uses the default-context loop already bound for the
+listener, not a loop of this call's own, and that loop is not released when `run` returns: a client created
+inside such a run remains usable across later calls. -/
 def run (e : Executor cap) (a : Task.Async α) : IO α := do
   if ← Io.hasListener then
-    runDriving e a (fun finished => blockOnIo e IO.monoNanosNow finished)
+    runDrivingShared e a (fun finished => blockOnIo e IO.monoNanosNow finished)
   else
     runFresh e a
 
-/-- **Run one computation against a loop the caller already has.** The driver is the one `run` uses for its own
-loop: the computation's root goes to the shared list, and worker `0`'s executor loop is driven on the calling
-thread while `lp` supplies the idle step. Because the loop is neither created nor released here, the handles a
-computation leaves behind — a connected `Tcp.Client`, its reader task, a listener's accepted connection — keep the
-loop their operations submit on, and a later `runOn` call against the same `lp` can issue more of them.
+/-- **Run one computation against a loop the caller already has.** The drive is the one `run` uses for its own
+loop: worker `0`'s executor loop is driven on the calling thread while `lp` supplies the idle step. The
+computation's root goes to the shared list, as it does for `runWith` and `run`'s listener-bound branch;
+`runFresh` and `run`'s fresh branch fire it on the calling thread instead. Because the loop is neither created
+nor released here, the handles a computation leaves behind — a connected `Tcp.Client`, its reader task, a
+listener's accepted connection — keep the loop their operations submit on, and a later `runOn` call against the
+same `lp` can issue more of them.
 
 `lp` must be the calling thread's own registered loop; `withCarrierLoop` establishes that for the continuation it
 runs. The executor is the one whose worker `0` the computation's continuations resume through, so every `runOn`
 call in a chain passes the same executor and the same loop. The loop is not driven between calls: an operation
 left parked when a call returns is serviced when the next call drives the loop. -/
 def runOn (lp : Io.CarrierLoop) (e : Executor cap) (a : Task.Async α) : IO α :=
-  runDriving e a (fun finished => blockOnCarrierLoop e lp IO.monoNanosNow finished)
+  runDrivingShared e a (fun finished => blockOnCarrierLoop e lp IO.monoNanosNow finished)
 
 /-- **Give a carrier loop a lifetime that spans several operations.** Creates a fresh loop of the calling
 thread's own, binds it to this thread, bootstraps it, records it for this thread's carrier identity, and runs `k`
