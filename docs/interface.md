@@ -410,21 +410,28 @@ whoever holds the clock. *This is D16's design, and it is built: `LeanIn/Task/Re
 **A handle is the off-carrier entry point, and its executor is not sealed.** `Runtime.handle (e : Sched.Executor α cap) : Handle α cap`
 builds a handle and gives a thread that is not a carrier the runtime helpers it is meant to use:
 `Handle.spawn (h) (prio) (a) : IO (Task.Task α)`, which builds the child's item — `Join.new`, `Cancel.new`,
-`Task.Item.stamp` — and puts it on the shared list through `Executor.pushInject`, where whichever carrier fires
-it supplies the routes and `prio` is a request that route honours; `Handle.submit (h : Handle Task.Item cap)
-(stop : Task.Task Unit) (a : Task.EAsync IO.Error α) : IO (Except IO.Error α)`, which routes a result-bearing
-computation the same way and blocks the calling thread until the child cell settles; `Handle.stop (h) : IO Unit`,
-which is `Executor.stop`; `Handle.metrics (h) : IO Metrics`; and `Handle.workerCount (h) : Nat`. That list is the
-intended surface, not a type-enforced capability boundary: `e` is a **public field**, the structure command
-generates a public `casesOn`, and `Runtime.handle` is a public constructor route, so a caller can project the
-executor out and call any executor operation through it. The private constructor withholds only an anonymous
-`⟨e⟩` outside the module. The off-carrier soundness argument is therefore scoped to the audited helpers: every
-shared cell they reach is read and written inside that cell's own lock — the executor's `state`, its `cv` only
-inside a `state` section, `Cancel`'s counter, `Join`'s own lock, and the counters — so their critical sections
-are serializable against a carrier's and the executor's `State.Aligned`/`Scheduler.Live` invariants survive a
-foreign-thread spawn. `Executor.submitBase`'s `cv.notifyOne` is issued inside the same `state` critical section
-that records the work, which is the same lock the parking predicate is re-checked under, so a spawn from a
-parked-against thread cannot be lost (P6 for this producer). This is an argument, not a theorem — it needs the
+`Task.Item.ofIndexed` over the fired action — and puts it on the shared list through `Runtime.sharedPush`: its
+inner `Executor.pushInject` → `pushInjectRaw` → `pushItems` appends to the shared list and notifies one parked
+carrier inside the shared cell's own section, and the route then ends the I/O loop's park (`npUvWheelWake`) and
+every carrier loop's poll (`Io.wakeCarrierLoops`); whichever carrier fires it supplies the routes, and `prio` is
+**ignored** on this route — the body binds it and never reads it, so a handle's spawn is placed like any other
+shared push; `Handle.submit (h : Handle Task.Item cap) (stop : Task.Task Unit)
+(a : Task.EAsync IO.Error α) : IO (Except IO.Error α)`, which routes a result-bearing computation the same
+way and blocks the calling thread until the child cell settles; `Handle.stop (h) : IO Unit`, which is
+`Executor.stop`; `Handle.metrics (h) : IO Metrics`; and
+`Handle.workerCount (h) : Nat`. That list is the intended surface, not a type-enforced capability boundary:
+`e` is a **public field**, the structure command generates a public `casesOn`, and `Runtime.handle` is a
+public constructor route, so a caller can project the executor out and call any executor operation through it.
+The private constructor withholds only an anonymous `⟨e⟩` outside the module. The off-carrier soundness
+argument is therefore scoped to the audited helpers: every shared cell they reach is read and written inside
+that cell's own lock — the executor's `state`, its `cv` only inside a `state` section, `Cancel`'s counter,
+`Join`'s own lock, and the counters — so their critical sections are serializable against a carrier's and
+the executor's `State.Aligned`/`Scheduler.Live` invariants survive a foreign-thread spawn.
+`Executor.pushItems`' `cv.notifyOne` is issued inside the shared cell's own section that appends the work,
+which is the same lock the parking predicate is re-checked under, so a spawn from a parked-against thread
+cannot be lost (P6 for this producer); the shared route's `npUvWheelWake` and `Io.wakeCarrierLoops` then end
+the native-loop park the notification does not reach, so the item is not left behind a parked driver or carrier
+loop. This is an argument, not a theorem — it needs the
 serializability lemma [`primitive-theory.md`](primitive-theory.md) §4 states as unproved — and it says nothing
 about executor operations a caller reaches directly through the public field. It is **not** a `Send` marker: it
 fixes one object by audit and checks nothing a caller shares with a thread. The audit's one finding is a real
@@ -527,13 +534,13 @@ Each of these is a decision, not an oversight:
 - **`Send`/`Sync`, narrowed to what the marker enforces.** There is no `Send`/`Sync` in Lean, so the
   boundary is a marker, and its enforcement splits in two. **Compiler-enforced**: `Task.Sendable`'s
   constructor is private to `LeanIn.Task`, so only this library mints one; the library's own marker-requiring
-  routes take one (`Executor.pushInject`/`spawnLocal`/`submitLocal`); and the capability boundary is narrowed
-  the way `Handle` is — `Sched.Executor`'s constructor and fields are private, verified cross-module by
-  `LeanIn/Test/ExecutorNarrowing.lean`. **Audit-enforced, and stated rather than implied**: the raw
-  transactions (`pushInjectRaw`/`submitLocalRaw`/`spawnLocalRaw`) are public, because `Sendable` sits above
-  `Sched.Executor` in the import DAG (`Executor` ← `Task.Basic` ← `Task.Send`) and no module the executor can
-  see can both mint a `Sendable` and consume it; "the runtime never calls a raw push" is therefore a fact about
-  this library's call sites, not a compiler one. What the
+  routes take one (`Executor.pushInject`/`spawnLocal`/`submitLocal`); and `Sched.Executor`'s constructor and
+  fields are private, verified cross-module by `LeanIn/Test/ExecutorNarrowing.lean` — a narrowing of the
+  executor itself, which the `Handle` of §4 does not extend because its `e` is public. **Audit-enforced, and
+  stated rather than implied**: the raw transactions (`pushInjectRaw`/`submitLocalRaw`/`spawnLocalRaw`) are
+  public, because `Sendable` sits above `Sched.Executor` in the import DAG (`Executor` ← `Task.Basic` ←
+  `Task.Send`) and no module the executor can see can both mint a `Sendable` and consume it; "the runtime never
+  calls a raw push" is therefore a fact about this library's call sites, not a compiler one. What the
   mechanism **cannot** reach, and what the interface therefore states as a **convention** rather than a
   promise, is a caller's captured environment: a private constructor narrows a *type*, and a closure's
   environment is not a type this library names. `Runtime.spawn`'s docstring states the obligation (share

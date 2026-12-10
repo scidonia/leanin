@@ -151,14 +151,20 @@ def handle (e : Sched.Executor α cap) [Inhabited α] : Handle α cap := ⟨e⟩
 /-- **Spawn from a thread that is not a carrier.** The handle must be one over a task executor — the runtime's
 only executor, whose items are steps — because the child's first step is what it enqueues; the item it builds
 carries the child's completion cell and the child's token, and its route is supplied by whichever carrier fires
-it. The step goes to the **shared list**, which is the one queue an off-carrier thread can reach; `prio` is
-therefore a request the firing worker's own route honours, not a choice this call can make. -/
+it. The step goes to the **shared list**, which is the one queue an off-carrier thread can reach, through
+`sharedPush`: its inner `Executor.pushInject` → `pushInjectRaw` → `pushItems` appends to the shared list and,
+when a carrier is parked, notifies one, all in the shared cell's own section, and the route then ends the I/O
+loop's park (`npUvWheelWake`) and every carrier loop's poll (`Io.wakeCarrierLoops`), because a single-carrier
+driver parks on the loop rather than on the executor's condvar, which the notification does not reach. `prio`
+is **ignored** on this route: the signature binds it and the body never reads it, so a handle's spawn is placed
+like any other shared push and no route consults `prio`. `Runtime.spawn` is the route that selects a lane from a
+`Priority`. -/
 def Handle.spawn (h : Handle Task.Item cap) (_prio : Priority) (a : Task.Async α) : IO (Task.Task α) := do
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new
   let it := Task.Item.ofIndexed (some cancel)
     (fired cancel h.e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resume v))
-  h.e.pushInject (Task.Item.sendable it)
+  sharedPush h.e it
   return ⟨cell, cancel⟩
 
 /- **One blocking submit's wait cell.** The outcome once the submitted computation's join cell settles, and

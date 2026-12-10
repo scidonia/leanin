@@ -779,29 +779,34 @@ nothing). `LeanIn/Runtime/Clock.lean` is new: `Clock`, `Clock.live`, `HarnessClo
 `tests/off-carrier-submit-contract.md` (OS1).
 
 **The handle offers an intended off-carrier surface, and the type does not seal it.** `Handle α cap` holds the
-executor and provides `spawn` (build the child's item and put it on the shared list through `Executor.pushInject`,
-with `prio` a request the firing worker's route honours), `submit` (route a result-bearing computation the same
-way, then block the calling thread until the child cell settles and return its value), `stop` (`Executor.stop`),
-`metrics`, and `workerCount`. That is the design's intended surface, not an enforced capability boundary: `e` is a
-**public field**, the structure command generates a public `casesOn`, and `Runtime.handle` is a public constructor
-route, so a caller can project the executor out and call any executor operation through it. The constructor is
-private, which withholds only the anonymous `⟨e⟩` outside the module; it does not make the executor inaccessible.
+executor and provides `spawn` (build the child's item and put it on the shared list through `Runtime.sharedPush`:
+its inner `Executor.pushInject` → `pushInjectRaw` → `pushItems` appends to the shared list and notifies one
+parked carrier, and the route then ends the I/O loop's park (`npUvWheelWake`) and every carrier loop's poll
+(`Io.wakeCarrierLoops`); `prio` is ignored on this route — the body binds it and never reads it), `submit` (route
+a result-bearing computation the same way, then block the calling thread until the child cell settles and return
+its value), `stop` (`Executor.stop`), `metrics`, and `workerCount`. That is the design's intended surface, not an
+enforced capability boundary: `e` is a **public field**, the structure command generates a public `casesOn`, and
+`Runtime.handle` is a public constructor route, so a caller can project the executor out and call any executor
+operation through it. The constructor is private, which withholds only the anonymous `⟨e⟩` outside the module;
+it does not make the executor inaccessible.
 The useful claim is therefore about the audited helpers, not about arbitrary executor access:
 `Handle.CriticalSections` covers every field of shared state those helpers read or write through their own
 routes, each inside a critical section of the one lock that guards it, and every lock on the path is one of A1's.
 Audited cell by cell — `state` (itself), `cv` (only inside a `state` section), `Cancel.counter` (after the fix),
 `Join`'s own lock, and the counters — so the helpers' critical sections are serializable against a carrier's, and
-`State.Aligned`/`Scheduler.Live` survive a foreign-thread spawn. `Executor.submitBase`'s `notifyOne` is issued
-inside the same `state` critical section that writes the pool, which is the lock the parking predicate is
-re-checked under, so a spawn from a parked-against thread cannot be lost. **Argued, not proved**, exactly as
-D14/D15/D16's propositions are: the refinement needs the serializability lemma
-[`primitive-theory.md`](primitive-theory.md) §4 states as unproved, so the audit is the whole of what is claimed —
-and it says nothing about executor methods a caller reaches directly through the public field. **This is not O2**:
-a `Handle` is not a `Send` marker, it neither checks nor restricts what a caller shares with a thread, and it fixes
-one object on one carrier (D2). Sharing an `IO.Ref`, a `Hooks`, a registry or a `Join` cell across threads remains
-exactly as unsafe as it was. **`submit` waits on settlement, and its stop input is per submission.** One
-`Task.Task Unit` is passed per submission; the caller requests a stop by settling that task through the task
-protocol, `Task.Task.cancel stop (Runtime.sharedPush h.e) ()` or `Runtime.cancel` where the runtime's cancellation
+`State.Aligned`/`Scheduler.Live` survive a foreign-thread spawn. `Executor.pushItems`' `notifyOne` is issued
+inside the shared cell's own section that appends the work, which is the lock the parking predicate is
+re-checked under, so a spawn from a parked-against thread cannot be lost; the shared route's `npUvWheelWake`
+and `Io.wakeCarrierLoops` then end the native-loop park that notification does not reach.
+**Argued, not proved**, exactly as D14/D15/D16's propositions are: the refinement needs the serializability
+lemma [`primitive-theory.md`](primitive-theory.md) §4 states as unproved, so the audit is the whole of what is
+claimed — and it says nothing about executor methods a caller reaches directly through the public field.
+**This is not O2**: a `Handle` is not a `Send` marker, it neither checks nor restricts what a caller shares with a
+thread, and it fixes one object on one carrier (D2). Sharing an `IO.Ref`, a `Hooks`, a registry or a `Join` cell
+across threads remains exactly as unsafe as it was.
+**`submit` waits on settlement, and its stop input is per submission.** One `Task.Task Unit` is passed per
+submission; the caller requests a stop by settling that task through the task protocol,
+`Task.Task.cancel stop (Runtime.sharedPush h.e) ()` or `Runtime.cancel` where the runtime's cancellation
 phase belongs, while a bare `Task.Cancel.set` only marks the token and wakes no cell. The call blocks off-carrier
 until the child's join cell actually settles, even when the cancellation call returns or throws first, and only
 then reports: the settled value after a clean cancellation, or the cancellation failure in its place when the call

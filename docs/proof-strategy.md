@@ -118,12 +118,13 @@ list code; it reaches no `IO.Promise`, no atomics and no new syscall, so no entr
 place a child's `Ctx` is built, and the drain awaits handles outside the lock, so neither introduces substrate.
 The two model propositions and the liveness limit are stated and argued in §3.
 
-**W13's handle, counters and clock change the TCB in no way (D18).** The handle's three operations are
-compositions of shipped transactions, so their whole mechanism is `Std.Mutex`/`Std.Condvar` — A1, A4/A5 —
-over pure list and natural-number code, and `Cancel.new`'s allocator becomes one such critical section rather
-than an unguarded `IO.Ref`. `Clock.live` composes `IO.monoNanosNow` (**A7**) with the timer leaf behind W1's
-seam, and `HarnessClock` calls no clock at all. The one new import edge into `Std.Async` is `Std.Async.Signal`
-in `LeanIn/Runtime/Leaf.lean`, and it supplies only the signum enumeration: the watcher is the shim's own
+**W13's handle, counters and clock change the TCB in no way (D18).** The handle's helpers are compositions of
+shipped transactions, so their whole mechanism is `Std.Mutex`/`Std.Condvar` — A1, A4/A5 — over pure list and
+natural-number code, with `workerCount` a read of the executor's fixed worker array, and `Cancel.new`'s
+allocator becomes one such critical section rather than an unguarded `IO.Ref`. `Clock.live` composes
+`IO.monoNanosNow` (**A7**) with the timer leaf behind W1's seam, and `HarnessClock` calls no clock at all. The
+one new import edge into `Std.Async` is `Std.Async.Signal` in `LeanIn/Runtime/Leaf.lean`, and it supplies only
+the signum enumeration: the watcher is the shim's own
 (`np_uv_signal_watch`/`np_uv_ctx_signal_watch` → `uv_signal_start`, `c/netuv.c`), through `Runtime.awaitSignal`
 → `Io.signalWatch`, delivered as an `EV_SIGNAL` event — the leaf layer's wholesale reuse D3 names rather than a
 new substrate; `IO.asTask … Task.Priority.dedicated`
@@ -266,14 +267,15 @@ a server's liveness is argued from a drain deadline (W13) — then `LeanIn/Model
 
 **What W13 states and argues.** The handle's usable-off-carrier property, `Handle.CriticalSections`, and the
 counters' consistency with the model are **argued, not proved**, for D14's reasons: the refinement they would
-need is the missing serializability lemma (§4), and the handle's surface is fixed by an audit of the cells its
-three operations reach under their own locks. The counters are read through `Executor.observe`, the same
-projection the refinement is stated over, so their consistency is the projection's own fact rather than a
-second obligation. Their executable half is SC17, whose clause-O1 reads the counters across a thread boundary
-and whose `tokens|` control reads the token-id property the allocator fix exists for. **The deadline arm's
-obligation is not discharged:** a deadline is expressible (the clock plus `spawn` and `select`, exercised by
-SC17-O3), but `Registry`'s cancel-what-outlives-a-deadline arm and the drain-liveness argument D16 deferred
-remain absent, and D18 records the trigger as met with the item open.
+need is the missing serializability lemma (§4), and the handle's helpers — `spawn`, `submit`, `stop` and
+`metrics` — are fixed by an audit of the cells they reach under their own locks, an argument that says nothing
+about executor operations a caller reaches through the public `e`. The counters are read through
+`Executor.observe`, the same projection the refinement is stated over, so their consistency is the
+projection's own fact rather than a second obligation. Their executable half is SC17, whose clause-O1 reads the
+counters across a thread boundary and whose `tokens|` control reads the token-id property the allocator fix
+exists for. **The deadline arm's obligation is not discharged:** a deadline is expressible (the clock plus
+`spawn` and `select`, exercised by SC17-O3), but `Registry`'s cancel-what-outlives-a-deadline arm and the
+drain-liveness argument D16 deferred remain absent, and D18 records the trigger as met with the item open.
 
 ______________________________________________________________________
 

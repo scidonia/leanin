@@ -823,6 +823,7 @@ assertion red. Context zero is excluded from this refusal path.
 The fixture binds the context's owner on the owner thread before that thread's first loop drive. Before that
 binding was present, the selector stopped before its Then, which was a fixture setup failure rather than an
 assertion red for this native behaviour.
+
 **Actor.** The context
 owner, a worker with one admitted resolver use, and a fixture observer. **Boundary.** One public owner
 `np_uv_ctx_free` while the admitted `np_uv_ctx_resolve` is paused at a link-time pass-through
