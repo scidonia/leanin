@@ -136,9 +136,12 @@
   broadcast is the standing mechanism for that third off-owner
   site, and the two seam completions take `Ctx.resumeShared`.
   Check `#print axioms` for each new
-  theorem, and know what it does not see: an assumption stated as
+  theorem. The permitted axioms are `propext` and `Quot.sound`;
+  any additional axiom must be named explicitly. Know what the
+  check does not see: an assumption stated as
   an `opaque` predicate has a hidden value and is not an axiom, so
-  `#print axioms` never names it. The list it
+  `#print axioms` never names it; provide that assumption as a
+  proposition with content rather than as an `opaque` predicate. The list it
   prints is dependencies, not hypotheses: a lemma carrying a local assumption such as
   `Rep.NonAliasing` prints the same list either way, so an axiom-free line means
   "nothing was assumed as an axiom", never "nothing was assumed". Visibility
