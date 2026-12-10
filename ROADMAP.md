@@ -590,7 +590,11 @@ release runs the full suite and the model checks.
         "tests/executor-contract.md",
         "tests/executor-contract.sh",
         "bench/",
-        ".github/workflows/"
+        ".github/workflows/",
+        "docs/PLAN.md",
+        "docs/TODO.md",
+        "docs/async-workplan.md",
+        "docs/notes/LeanIn_Tcp_WebSocket_Client_Design.md"
       ],
       "overlap": "serialize",
       "overlapNote": "Shares docs/interface/decisions/transport and Test/Control/executor with D0; serialized after D0. Downstream gate cleared: sc-http-lean v0.14.0 (HTTP/1.1 server) is released.",
@@ -734,6 +738,7 @@ release runs the full suite and the model checks.
   ]
 }
 ```
+
 
 
 
