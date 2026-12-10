@@ -2,8 +2,7 @@
 #
 # Raw-completion and multi-carrier control contract. See tests/raw-vm-multi-carrier-contract.md.
 #
-# In a clean checkout, resolve the local packages and build the controls executable once before the
-# scenarios; the guard below checks `.lake/packages`, which this setup step creates:
+# In a clean checkout, build the controls executable once before the scenarios:
 #
 #   nix develop -c lake build controls
 #
@@ -11,23 +10,28 @@
 #
 #   nix develop -c bash tests/raw-vm-multi-carrier-contract.sh RV1
 #
-# The scenarios drive a temporary native caller compiled against this tree's library. RV2, RV3, RV4 and RV5
-# start the public group route `Runtime.serveGroupCarriers` on two carriers, hand a connection body that
-# reports the connection's own `acceptedLoopId?`, the handler's first-step thread and the thread that resumed
-# it, and occupy the accepting carrier's own LIFO slot with a chain that keeps that carrier off the shared
-# inject. The chain is built from public executor operations only; it changes no production behavior. RV2
-# observes a raw read completion, RV3 a raw deadline expiry whose fake fire runs on the caller's own thread,
-# and RV5 an awaited recv followed by an awaited send. RV4 overlaps a pinned awaited receive with a generic
-# item in worker 0's ring that worker 1 steals and runs while the receive continuation is suspended on an
-# acknowledgement gate. RV1 runs two tasks, one per carrier's LIFO slot: carrier 0 registers a `RawCell`
-# waiter, runs `VM.sleep` through `VM.runAsync` on a fake clock, and reads `Task.Cancel.isSet`; carrier 1
-# fires the stored fake-clock action once `runAsync` has parked and sets the token, and the machine's resume
-# resolves the `RawCell` twice. RV6 runs in-process on the public executor driver: it stages one marker only
-# in worker 0's pinned lane, calls public `Sched.Executor.takeReport` and `Sched.Executor.take`, and reports
-# each staged marker with the returned item and — for the report — the decision's source name.
+# The scenarios drive a temporary native caller compiled against this tree's library. RV5 starts the public
+# group route `Runtime.serveGroupCarriers` on two carriers with a pinned connection body, reports the
+# connection's own `acceptedLoopId?`, the handler's first-step thread, the thread the awaited receive that
+# completed the request line resumed on and the thread the awaited `PinnedConn.send` resumed on, and occupies
+# the accepting carrier's own LIFO slot with a chain that keeps that carrier off the shared inject. The chain
+# is built from public executor operations only; it changes no production behavior. RV1 runs two tasks, one
+# per carrier's LIFO slot: carrier 0 registers a `RawCell` waiter, runs `VM.sleep` through `VM.runAsync` on a
+# fake clock, and reads `Task.Cancel.isSet`; carrier 1 fires the stored fake-clock action once `runAsync` has
+# parked and sets the token, and the machine's resume resolves the `RawCell` twice. RV6 runs in-process on the
+# public executor driver: it stages one marker only in worker 0's pinned lane, calls public
+# `Sched.Executor.takeReport` and `Sched.Executor.take`, and reports each staged marker with the returned item
+# and — for the report — the decision's source name.
+#
+# RV2, RV3 and RV4 stop before compiling: their callers need public seams the pinned group body does not
+# expose. RV2 needs a raw `Runtime.Io.recvRaw` completion on the pinned connection; RV3 needs an
+# after-submission barrier that `Runtime.Io.recvTimeoutRaw` does not provide, because its schedule runs
+# before `recvRawTicket` submits the read; RV4 needs `Runtime.Io.recvOnRegistered`'s registration
+# acknowledgement and handler context, which `PinnedConn.awaitLeaf` does not expose. Each reports a
+# prerequisite (exit 2) and is never counted as a pass.
 #
 # Exit: 0 when the selected scenario's records hold; 1 when its own assertion fails; 2 on a setup error
-# (build, run, watchdog, connection, or an absent/repeated/malformed record).
+# (build, run, watchdog, connection, an absent/repeated/malformed record, or a prerequisite-blocked caller).
 
 set -uo pipefail
 
@@ -63,6 +67,15 @@ assertion_failed() {
   exit 1
 }
 
+# prerequisite_blocked <scenario> <missing public seam> — a scenario whose caller cannot be written against the
+# supported public surface is recorded as a prerequisite (exit 2). It is not compiled, its assertions are not
+# reached, and it is never counted as a pass.
+prerequisite_blocked() {
+  printf 'raw-vm-multi-carrier-contract: %s PREREQUISITE BLOCKED: %s\n' "$1" "$2" >&2
+  printf '  %s\n' "the scenario caller was not compiled or run; this is not its own Then" >&2
+  exit 2
+}
+
 bounded_build() {
   timeout "$build_watchdog" "$@"
 }
@@ -82,9 +95,6 @@ is_nat() {
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"
 [[ -f LeanIn/Runtime/Multi.lean ]] || setup_error "LeanIn/Runtime/Multi.lean is absent"
-[[ -d .lake/packages ]] ||
-  setup_error ".lake/packages is absent; run 'nix develop -c lake build controls' in this checkout first" \
-    "resolved local dependencies are required (no fetch, no lake update, no manifest mutation)"
 
 tmp="$(mktemp -d)" || setup_error "cannot create a temporary directory"
 trap 'rm -rf "$tmp"' EXIT
@@ -135,11 +145,6 @@ private def natText (n : Option Nat) : String :=
   | some v => toString v
   | none   => "none"
 
-private def hasNewline (b : ByteArray) : Bool :=
-  match String.fromUTF8? b with
-  | some s => s.contains '\n'
-  | none   => false
-
 /-- Lower-case hexadecimal of every byte, with no separators. This is the record's unambiguous rendering of
 the exact bytes: the length is recorded separately, and no trimming, decoding or newline folding happens. -/
 private def hexDigit (n : Nat) : Char :=
@@ -172,250 +177,13 @@ private def queueChain (e : Sched.Executor LeanIn.Task.Item 256) (stop : IO.Ref 
     (Runtime.fired cancel e (chainStep e stop cancel) (fun _ _ => pure ()))
   e.spawnInto 0 item
 
-/-- The same chain with its successor placed **before** the step drives the loop. The slot is therefore
-occupied for almost the whole step, so a continuation pushed onto worker 0's own route finds the slot taken and
-displaces the successor rather than being displaced by it; the owner takes that continuation next. -/
-private partial def chainStepFirst (e : Sched.Executor LeanIn.Task.Item 256) (stop : IO.Ref Bool)
-    (cancel : LeanIn.Task.Cancel) : LeanIn.Task.Async Unit := do
-  let done ← LeanIn.Task.Async.ofIO (stop.get)
-  unless done do
-    let item := LeanIn.Task.Item.ofIndexed (some cancel)
-      (Runtime.fired cancel e (chainStepFirst e stop cancel) (fun _ _ => pure ()))
-    let _ ← LeanIn.Task.Async.ofIO (e.spawnInto 0 item)
-  let _ ← LeanIn.Task.Async.ofIO (Runtime.Io.driveOnce true)
-  let _ ← LeanIn.Task.Async.ofIO (e.tickFor 0)
-  pure ()
-
-private def queueChainFirst (e : Sched.Executor LeanIn.Task.Item 256) (stop : IO.Ref Bool) : IO Unit := do
-  let cancel ← LeanIn.Task.Cancel.new
-  let item := LeanIn.Task.Item.ofIndexed (some cancel)
-    (Runtime.fired cancel e (chainStepFirst e stop cancel) (fun _ _ => pure ()))
-  e.spawnInto 0 item
-
-/-- **Read until the peer's newline** through `Runtime.Io.recvRaw`, then hand the accumulated bytes to
-`finish` on whichever thread delivered the completion. -/
-private partial def readLine (c : Runtime.Conn) (acc : ByteArray)
-    (finish : ByteArray → IO Unit) : IO Unit := do
-  Runtime.Io.recvRaw c 256 (fun r => match r with
-    | .ok (some data) =>
-        let acc := acc ++ data
-        if hasNewline acc then finish acc else readLine c acc finish
-    | .ok none => finish acc
-    | .error _ => finish acc)
-
-/-- The connection body. It records the connection's accepted loop, the step's own thread and the thread
-the raw completion resumed on, then answers the peer. The timeout mode supplies a schedule that only
-stores the fire; the caller's own thread invokes it after the read is registered, so the expiry is
-delivered from a non-owner thread with no clock and no elapsed-time wait. -/
-private def connectionBody (mode : String) (stop : IO.Ref Bool)
-    (records : Std.Mutex (List String)) (armed : Std.Mutex (Option (IO Unit)))
-    (firedTid : Std.Mutex (Option Nat))
-    (armedEv submittedEv : Event) : Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit :=
-  fun c => ⟨fun k ctx => do
-    let accepted? ← Runtime.Conn.acceptedLoopId? c
-    let accepted := natText accepted?
-    let firstTid ← IO.getTID
-    let record (fields : String) : IO Unit := do
-      records.atomically do
-        modify (fun xs => xs ++ [s!"rv|mode={mode}|acceptedLoop={accepted}|{fields}"])
-    match mode with
-    | "read" =>
-        readLine c ByteArray.empty (fun data => do
-          let resumeTid ← IO.getTID
-          let payload := data
-          record s!"firstStepTid={firstTid}|readResumeTid={resumeTid}|receivedHex={hexBytes data}|receivedLen={data.size}|sendHex={hexBytes payload}|sendLen={payload.size}"
-          stop.set true
-          Runtime.Io.sendRaw c payload (fun _ => k (.ok ()) ctx))
-    | "timeout" =>
-        let schedule (d : Std.Time.Millisecond.Offset) (_cancel : LeanIn.Task.Cancel)
-            (fire : IO Unit) : IO Unit := do
-          armed.atomically do set (some fire)
-          Event.signal armedEv
-        Runtime.Io.recvTimeoutRaw c schedule (Std.Time.Millisecond.Offset.ofNat 1000) 64
-          (fun r => do
-            let resumeTid ← IO.getTID
-            let fireTid? ← firedTid.atomically do pure (← get)
-            let outcome := match r with
-              | none             => "timeout"
-              | some (.ok _)     => "read"
-              | some (.error _)  => "error"
-            let reply := "timeout\n".toUTF8
-            record s!"firstStepTid={firstTid}|timeoutResumeTid={resumeTid}|fireTid={natText fireTid?}|outcome={outcome}|sendHex={hexBytes reply}|sendLen={reply.size}"
-            stop.set true
-            Runtime.Io.sendRaw c reply (fun _ => k (.ok ()) ctx))
-        Event.signal submittedEv
-    | _ =>
-        record s!"firstStepTid={firstTid}|modeError=unknown"
-        stop.set true
-        k (.ok ()) ctx
-  ⟩
-
-/-- The awaited handler. Its first step records the connection's accepted loop; the `recv` continuation
-records the thread the read resumed on; the `send` continuation records the thread the write resumed on and
-that the same bytes were echoed. The handler echoes exactly what it received, so the peer reads its request
-back and then the close that ends its stream. -/
-private def awaitedBody (stop : IO.Ref Bool) (records : Std.Mutex (List String)) :
-    Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit :=
-  fun c => ⟨fun k ctx => do
-    let accepted? ← Runtime.Conn.acceptedLoopId? c
-    let accepted := natText accepted?
-    let firstTid ← IO.getTID
-    let record (fields : String) : IO Unit := do
-      records.atomically do
-        modify (fun xs => xs ++ [s!"rv|mode=easync|acceptedLoop={accepted}|{fields}"])
-    (Runtime.Io.recv c 256).step (fun rr ctxRecv => do
-      let recvTid ← IO.getTID
-      match rr with
-      | .ok (some data) =>
-          let payload := data
-          (Runtime.Io.send c payload).step (fun sr ctxSend => do
-            let sendTid ← IO.getTID
-            match sr with
-            | .ok () =>
-                record s!"firstStepTid={firstTid}|recvResumeTid={recvTid}|receivedHex={hexBytes data}|receivedLen={data.size}|sendResumeTid={sendTid}|sendHex={hexBytes payload}|sendLen={payload.size}"
-            | .error _ =>
-                record s!"firstStepTid={firstTid}|recvResumeTid={recvTid}|receivedHex={hexBytes data}|receivedLen={data.size}|sendResumeTid={sendTid}|sendHex={hexBytes payload}|sendLen={payload.size}|sendStatus=error"
-            stop.set true
-            k (.ok ()) ctxSend) ctxRecv
-      | .ok none =>
-          record s!"firstStepTid={firstTid}|recvResumeTid={recvTid}|receivedHex=|receivedLen=0|sendResumeTid=0|sendHex=|sendLen=0|recvStatus=eof"
-          stop.set true
-          k (.ok ()) ctxRecv
-      | .error _ =>
-          record s!"firstStepTid={firstTid}|recvResumeTid={recvTid}|receivedHex=|receivedLen=0|sendResumeTid=0|sendHex=|sendLen=0|recvStatus=error"
-          stop.set true
-          k (.ok ()) ctxRecv) ctx⟩
-
-/-- The overlapping handler. Its awaited receive registers through `recvOnRegistered`, so the caller learns the
-native read is in place; the receive continuation records its thread and the handler's context, releases the
-generic start gate through the shared route, and suspends on an acknowledgement gate. The generic task, running
-on the carrier that stole it, records its work step and resolves that gate through the saved handler route. The
-handler's send then resumes on the accepted connection's route. -/
-private def stealBody (stop : IO.Ref Bool) (records : Std.Mutex (List String))
-    (readArmed : Event)
-    (startGate ackGate : LeanIn.Task.Join Unit)
-    (genericStart genericWork : Std.Mutex (Option Nat))
-    (handlerCtx : IO.Ref (Option LeanIn.Task.Ctx)) :
-    Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit :=
-  fun c => ⟨fun k ctx => do
-    let accepted? ← Runtime.Conn.acceptedLoopId? c
-    let accepted := natText accepted?
-    let firstTid ← IO.getTID
-    let record (fields : String) : IO Unit := do
-      records.atomically do
-        modify (fun xs => xs ++ [s!"rv|mode=steal|acceptedLoop={accepted}|{fields}"])
-    (Runtime.Io.recvOnRegistered c 256 (Event.signal readArmed)).step (fun rr ctxRecv => do
-      let recvTid ← IO.getTID
-      handlerCtx.set (some ctxRecv)
-      match rr with
-      | .ok (some data) =>
-          LeanIn.Task.Join.resolve startGate ctxRecv.resumeShared ()
-          LeanIn.Task.Join.onReady ackGate ctxRecv (fun _ ctxAck => do
-            let payload := data
-            (Runtime.Io.send c payload).step (fun sr ctxSend => do
-              let sendTid ← IO.getTID
-              let genericStartTid ← genericStart.atomically do pure (← get)
-              let genericWorkTid ← genericWork.atomically do pure (← get)
-              let status := match sr with
-                | .ok ()    => ""
-                | .error _  => "|sendStatus=error"
-              record s!"firstStepTid={firstTid}|recvResumeTid={recvTid}|receivedHex={hexBytes data}|receivedLen={data.size}|sendResumeTid={sendTid}|sendHex={hexBytes payload}|sendLen={payload.size}{status}|genericStartTid={natText genericStartTid}|genericWorkTid={natText genericWorkTid}"
-              stop.set true
-              k (.ok ()) ctxSend) ctxAck)
-      | .ok none =>
-          record s!"firstStepTid={firstTid}|recvResumeTid={recvTid}|receivedHex=|receivedLen=0|sendResumeTid=0|sendHex=|sendLen=0|recvStatus=eof|genericStartTid=none|genericWorkTid=none"
-          stop.set true
-          k (.ok ()) ctxRecv
-      | .error _ =>
-          record s!"firstStepTid={firstTid}|recvResumeTid={recvTid}|receivedHex=|receivedLen=0|sendResumeTid=0|sendHex=|sendLen=0|recvStatus=error|genericStartTid=none|genericWorkTid=none"
-          stop.set true
-          k (.ok ()) ctxRecv) ctx⟩
-
-private def runGroup (mode : String) (count : Nat) : IO UInt32 := do
-  let hooks ← Runtime.Hooks.new
-  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
-  let stop ← IO.mkRef false
-  let records ← Std.Mutex.new ([] : List String)
-  let armed ← Std.Mutex.new (none : Option (IO Unit))
-  let firedTid ← Std.Mutex.new (none : Option Nat)
-  let armedEv ← Event.new
-  let submittedEv ← Event.new
-  let readArmed ← Event.new
-  let genericParked ← Event.new
-  let startGate ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
-  let ackGate ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
-  let genericStart ← Std.Mutex.new (none : Option Nat)
-  let genericWork ← Std.Mutex.new (none : Option Nat)
-  let handlerCtx ← IO.mkRef (none : Option LeanIn.Task.Ctx)
-  let addrCell ← Std.Mutex.new (none : Option String)
-  let addrEv ← Event.new
-  let groupOk ← IO.mkRef false
-  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
-    let text : String := match addr with
-      | .v4 a => s!"127.0.0.1:{a.port}"
-      | .v6 _ => "127.0.0.1:0"
-    addrCell.atomically do set (some text)
-    Event.signal addrEv
-  let body : Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit :=
-    if mode == "easync" then awaitedBody stop records
-    else if mode == "steal" then
-      stealBody stop records readArmed startGate ackGate genericStart genericWork handlerCtx
-    else connectionBody mode stop records armed firedTid armedEv submittedEv
-  let server ← IO.asTask (do
-      let (_, outcome) ← Runtime.serveGroupCarriers e hooks 2 (Runtime.loopback 0) (some count) true
-        announce body
-      match outcome with
-      | .ok () =>
-          groupOk.set true
-          say "rv|group=ok"
-      | .error err => say s!"rv|group=error|{toString err}"
-      Runtime.Io.stop) _root_.Task.Priority.dedicated
-  Event.wait addrEv
-  let addr ← match ← addrCell.atomically do pure (← get) with
-    | some a => pure a
-    | none   => pure "127.0.0.1:0"
-  -- Install the chain before the peer is told the route is ready, so the accepting carrier is already
-  -- taking its own slot when the first connection completes.
-  if mode == "steal" then queueChainFirst e stop else queueChain e stop
-  say s!"rv|ready={addr}"
-  if mode == "timeout" then
-    Event.wait armedEv
-    Event.wait submittedEv
-    match ← armed.atomically do pure (← get) with
-    | some fire =>
-        let fireTid ← IO.getTID
-        firedTid.atomically do set (some fireTid.toNat)
-        fire
-    | none      => throw (IO.userError "the timeout schedule stored no fire action")
-  if mode == "steal" then
-    Event.wait readArmed
-    let generic : LeanIn.Task.Async Unit := ⟨fun k ctx => do
-      let tid ← IO.getTID
-      genericStart.atomically do set (some tid.toNat)
-      LeanIn.Task.Join.onReady startGate ctx (fun _ ctx' => do
-        let workTid ← IO.getTID
-        genericWork.atomically do set (some workTid.toNat)
-        match ← handlerCtx.get with
-        | some hctx => LeanIn.Task.Join.resolve ackGate hctx.resume ()
-        | none      => throw (IO.userError "rv4: the handler context was not recorded")
-        k () ctx')
-      Event.signal genericParked⟩
-    let cancel ← LeanIn.Task.Cancel.new
-    let item := LeanIn.Task.Item.ofIndexed (some cancel)
-      (Runtime.fired cancel e generic (fun _ _ => pure ()))
-    e.submitInto 0 item
-    Event.wait genericParked
-    say "rv|send=1"
-  let outcome ← IO.wait server
-  match outcome with
-  | .error err =>
-      say s!"rv|serverError|{toString err}"
-  | .ok () => pure ()
-  let lines ← records.atomically do pure (← get)
-  for line in lines do say line
-  let ok ← groupOk.get
-  say "rv|done=1"
-  return if ok then 0 else 2
+LEAN
+  # Emit only the selected caller. RV2-RV4 stop before this point (their public group-body seams are
+  # recorded below), and the retired shared-signature group callbacks no longer exist to break RV1, RV5 and
+  # RV6 compilation.
+  case "$scenario" in
+    RV1)
+      cat >>"$tmp/RawVmMultiCarrier.lean" <<'LEAN'
 
 private def runRawCell : IO UInt32 := do
   let e ← Sched.Executor.new LeanIn.Task.Item 256 2
@@ -524,9 +292,134 @@ private def runRawCell : IO UInt32 := do
   LeanIn.Runtime.Io.stop
   return 0
 LEAN
-  # Select the RV6 caller only for RV6. Its pinned-lane staging names `Sched.Executor.pushPinnedRaw`, which
-  # exists on the D12 shapes but not on the exact base revision; RV1–RV5 must compile their own caller there
-  # and reach their own assertions rather than fail in a helper their scenario never runs.
+      ;;
+    RV5)
+      cat >>"$tmp/RawVmMultiCarrier.lean" <<'LEAN'
+
+/-- Run one `IO` action on the pinned connection's owner and return its result, through the public
+`PinnedConn.awaitLeaf` seam. -/
+private def ownerIO {α : Type} (pc : Runtime.PinnedConn) (act : IO α) : Runtime.Pinned α := do
+  match ← Runtime.PinnedConn.awaitLeaf pc (fun resume => do
+      let r ←
+        try
+          let v ← act
+          pure (Except.ok v)
+        catch e => pure (Except.error e)
+      resume (match r with
+        | .ok v => .value v
+        | .error e => .error e)) with
+  | .value v => pure v
+  | .error e => throw e
+  | .abort e => throw e
+
+/-- What one request-line read produced: the completed line, an end of stream before the line delimiter, or a
+transport error. `eof` keeps the partial bytes, so a truncated request is never mistaken for a complete one.
+`Nonempty` is derived so that `recvLine`, a `partial` definition, has the nonempty witness its return type
+needs. -/
+private inductive RecvLine where
+  | line (data : ByteArray)
+  | eof (partialBytes : ByteArray)
+  | failed
+  deriving Nonempty
+
+/-- Read one request line on a pinned connection: successive public `PinnedConn.recv` chunks are accumulated
+until the line delimiter `\n` arrives. The public receive promises only up to the requested bytes, so one
+chunk is not a complete request. -/
+private partial def recvLine (pc : Runtime.PinnedConn) (acc : ByteArray) : Runtime.Pinned RecvLine := do
+  match ← Runtime.Pinned.handle
+      (show Runtime.Pinned (Option (Option ByteArray)) from do
+        let r ← Runtime.PinnedConn.recv pc 256
+        pure (some r))
+      (fun _ => pure none) with
+  | none => pure RecvLine.failed
+  | some none => pure (RecvLine.eof acc)
+  | some (some chunk) =>
+      let acc := acc ++ chunk
+      if acc.toList.any (fun b => b == 0x0A) then pure (RecvLine.line acc)
+      else recvLine pc acc
+
+/-- The pinned awaited handler. Its first step records the connection's accepted loop. Successive
+`PinnedConn.recv` chunks are accumulated until the request line's `\n`, and the continuation of the read that
+completed the line records the thread it resumed on; the `PinnedConn.send` continuation records the thread the
+write resumed on and that the same bytes were echoed. The handler echoes exactly the completed request line,
+so the peer reads its request back and then the close that ends its stream. An end of stream before the
+delimiter is recorded as an incomplete request and is never echoed. -/
+private def pinnedAwaitedBody (stop : IO.Ref Bool) (records : Std.Mutex (List String)) :
+    Runtime.PinnedConn → Runtime.Pinned Unit :=
+  fun pc => do
+    let accepted? ← Runtime.PinnedConn.acceptedLoopId? pc
+    let accepted := natText accepted?
+    let firstTid ← ownerIO pc IO.getTID
+    let record (fields : String) : Runtime.Pinned Unit :=
+      ownerIO pc (records.atomically do
+        modify (fun xs => xs ++ [s!"rv|mode=easync|acceptedLoop={accepted}|{fields}"]))
+    let outcome ← recvLine pc ByteArray.empty
+    let recvTid ← ownerIO pc IO.getTID
+    match outcome with
+    | RecvLine.failed =>
+        record s!"firstStepTid={firstTid}|recvResumeTid={recvTid}|receivedHex=|receivedLen=0|sendResumeTid=0|sendHex=|sendLen=0|recvStatus=error"
+        ownerIO pc (stop.set true)
+    | RecvLine.eof partialBytes =>
+        record s!"firstStepTid={firstTid}|recvResumeTid={recvTid}|receivedHex={hexBytes partialBytes}|receivedLen={partialBytes.size}|sendResumeTid=0|sendHex=|sendLen=0|recvStatus=eof"
+        ownerIO pc (stop.set true)
+    | RecvLine.line data =>
+        let sendOk ← Runtime.Pinned.handle
+          (show Runtime.Pinned Bool from do
+            Runtime.PinnedConn.send pc data
+            pure true)
+          (fun _ => pure false)
+        let sendTid ← ownerIO pc IO.getTID
+        let status := if sendOk then "|sendStatus=ok" else "|sendStatus=error"
+        record s!"firstStepTid={firstTid}|recvResumeTid={recvTid}|receivedHex={hexBytes data}|receivedLen={data.size}|sendResumeTid={sendTid}|sendHex={hexBytes data}|sendLen={data.size}{status}"
+        ownerIO pc (stop.set true)
+
+/-- The pinned group caller for RV5: two carriers, one fallback connection, and the worker-0 LIFO chain that
+keeps the accepting carrier off the shared inject. -/
+private def runPinnedGroup (count : Nat) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let stop ← IO.mkRef false
+  let records ← Std.Mutex.new ([] : List String)
+  let addrCell ← Std.Mutex.new (none : Option String)
+  let addrEv ← Event.new
+  let groupOk ← IO.mkRef false
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+    let text : String := match addr with
+      | .v4 a => s!"127.0.0.1:{a.port}"
+      | .v6 _ => "127.0.0.1:0"
+    addrCell.atomically do set (some text)
+    Event.signal addrEv
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := pinnedAwaitedBody stop records
+  let server ← IO.asTask (do
+      let (_, outcome) ← Runtime.serveGroupCarriers e hooks 2 (Runtime.loopback 0) (some count) true
+        announce body
+      match outcome with
+      | .ok () =>
+          groupOk.set true
+          say "rv|group=ok"
+      | .error err => say s!"rv|group=error|{toString err}"
+      Runtime.Io.stop) _root_.Task.Priority.dedicated
+  Event.wait addrEv
+  let addr ← match ← addrCell.atomically do pure (← get) with
+    | some a => pure a
+    | none   => pure "127.0.0.1:0"
+  queueChain e stop
+  say s!"rv|ready={addr}"
+  let outcome ← IO.wait server
+  match outcome with
+  | .error err =>
+      say s!"rv|serverError|{toString err}"
+  | .ok () => pure ()
+  let lines ← records.atomically do pure (← get)
+  for line in lines do say line
+  let ok ← groupOk.get
+  say "rv|done=1"
+  return if ok then 0 else 2
+LEAN
+      ;;
+  esac
+  # The RV6 caller is emitted only for RV6. Its pinned-lane staging uses the public driver operations the
+  # RV1 and RV5 callers do not need.
   if [ "$scenario" = RV6 ]; then
     cat >>"$tmp/RawVmMultiCarrier.lean" <<'LEAN'
 
@@ -565,15 +458,12 @@ LEAN
 
 public def main (args : List String) : IO UInt32 := do
   match args with
-  | "RV1" :: _ => runRawCell
-  | "RV2" :: _ => runGroup "read" 4
-  | "RV3" :: _ => runGroup "timeout" 1
-  | "RV4" :: _ => runGroup "steal" 1
-  | "RV5" :: _ => runGroup "easync" 1
 LEAN
-    if [ "$scenario" = RV6 ]; then
-      printf '  | "RV6" :: _ => runTakeReport\n'
-    fi
+    case "$scenario" in
+      RV1) printf '  | "RV1" :: _ => runRawCell\n' ;;
+      RV5) printf '  | "RV5" :: _ => runPinnedGroup 1\n' ;;
+      RV6) printf '  | "RV6" :: _ => runTakeReport\n' ;;
+    esac
     cat <<'LEAN'
   | _ =>
       say "rv|usage=RV1|RV2|RV3|RV4|RV5|RV6"
@@ -623,60 +513,30 @@ wait_for_line() {
 }
 
 client_run() {
-  local port="$1" count="$2" mode="$3" out="$4" gate="${5:-}"
-  if ! timeout 120 python3 - "$port" "$count" "$mode" "$gate" >"$out" 2>&1 <<'PY'
+  local port="$1" count="$2" out="$3"
+  if ! timeout 120 python3 - "$port" "$count" >"$out" 2>&1 <<'PY'
 import socket
 import sys
-import time
 
 port = int(sys.argv[1])
 count = int(sys.argv[2])
-mode = sys.argv[3]
-gate = sys.argv[4]
-
-def send_granted():
-    if not gate:
-        return True
-    try:
-        with open(gate, "r") as fh:
-            return any(line.rstrip("\n") == "rv|send=1" for line in fh)
-    except FileNotFoundError:
-        return False
 
 for i in range(1, count + 1):
     sock = socket.create_connection(("127.0.0.1", port), timeout=30)
     try:
-        deadline = time.time() + 60
-        while not send_granted():
-            if time.time() > deadline:
-                raise SystemExit("the caller did not grant the send within 60s")
-            time.sleep(0.005)
-        if mode == "timeout":
-            payload = b""
-        else:
-            payload = ("rv-%d\n" % i).encode()
-            sock.sendall(payload)
-        # RV2 (read mode) reads exactly the known length of its echo and then closes; it does not wait
-        # for the server's close, so it makes no EOF or trailing-byte claim. RV3, RV4 and RV5 read every
-        # byte until the server closes, so their reply and eof cover the whole wire response rather than
-        # a line prefix. A timeout, an early close, or a trailing read is visible in the printed length
-        # and hex.
+        payload = ("rv-%d\n" % i).encode()
+        sock.sendall(payload)
+        # RV5 reads every byte until the server closes, so its reply and eof cover the whole wire
+        # response rather than a line prefix. An early close or a trailing read is visible in the
+        # printed length and hex.
         reply = b""
         eof = 0
-        if mode == "read":
-            wanted = len(payload)
-            while len(reply) < wanted:
-                chunk = sock.recv(wanted - len(reply))
-                if not chunk:
-                    raise SystemExit("the server closed before the full echo arrived")
-                reply += chunk
-        else:
-            while True:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    eof = 1
-                    break
-                reply += chunk
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                eof = 1
+                break
+            reply += chunk
         print("client|i=%d|sentHex=%s|sentLen=%d|replyHex=%s|replyLen=%d|eof=%d"
               % (i, payload.hex(), len(payload), reply.hex(), len(reply), eof))
     finally:
@@ -697,8 +557,9 @@ is_hex() {
 
 # group_record_fields <record> <mode> — parse one connection record's named fields into GR_ACCEPTED,
 # GR_FIRST, GR_RESUME, GR_SEND, GR_FIRE, GR_GEN_START, GR_GEN_WORK, GR_RECV_HEX, GR_RECV_LEN,
-# GR_SEND_HEX, GR_SEND_LEN and GR_OUTCOME. The byte fields are lower-case hex with a separate decimal
-# length; a missing, non-numeric, non-hex, inconsistent-length or wrong-mode field is a malformed record.
+# GR_SEND_HEX, GR_SEND_LEN, GR_SEND_STATUS and GR_OUTCOME. The byte fields are lower-case hex with a
+# separate decimal length; a missing, non-numeric, non-hex, inconsistent-length or wrong-mode field is a
+# malformed record, as is an awaited send status outside the closed `ok`/`error` vocabulary.
 group_record_fields() {
   local line="$1" mode="$2" value
   case "$line" in
@@ -716,6 +577,7 @@ group_record_fields() {
   GR_RECV_LEN=""
   GR_SEND_HEX=""
   GR_SEND_LEN=""
+  GR_SEND_STATUS=""
   GR_OUTCOME=""
   if [ "$mode" = "read" ]; then
     GR_RESUME="$(field "$line" readResumeTid)"
@@ -727,6 +589,13 @@ group_record_fields() {
   else
     GR_RESUME="$(field "$line" recvResumeTid)"
     GR_SEND="$(field "$line" sendResumeTid)"
+    if [ "$mode" = "easync" ]; then
+      GR_SEND_STATUS="$(field "$line" sendStatus)"
+      case "$GR_SEND_STATUS" in
+        ok | error) ;;
+        *) return 1 ;;
+      esac
+    fi
     if [ "$mode" = "steal" ]; then
       GR_GEN_START="$(field "$line" genericStartTid)"
       GR_GEN_WORK="$(field "$line" genericWorkTid)"
@@ -764,6 +633,12 @@ group_record_fields() {
 # expiry. It is not part of the shape parser, so the resume and fire relations are asserted first.
 group_timeout_outcome_ok() {
   [ "$(field "$1" outcome)" = "timeout" ]
+}
+
+# group_send_status_ok <record> — RV5's awaited-send predicate. The shape parser accepts the closed
+# `ok`/`error` vocabulary structurally; the scenario's own assertion requires the write to have completed.
+group_send_status_ok() {
+  [ "$(field "$1" sendStatus)" = "ok" ]
 }
 
 # exchange_expect <index> — derive the exact request bytes from the same expression the client uses, so
@@ -911,25 +786,42 @@ group_parser_control() {
     steal &&
     setup_error "the record parser accepted an overlap record with no send payload"
   group_record_fields \
-    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=10|sendHex=72762d310a|sendLen=5' \
+    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=10|sendHex=72762d310a|sendLen=5|sendStatus=ok' \
     easync ||
     setup_error "the record parser rejected a well-formed awaited record"
+  group_send_status_ok \
+    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=10|sendHex=72762d310a|sendLen=5|sendStatus=ok' ||
+    setup_error "the awaited-send check rejected a completed send"
   group_record_fields \
-    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=10|sendHex=72762d310a|sendLen=5' easync &&
+    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=10|sendHex=72762d310a|sendLen=5|sendStatus=error' \
+    easync ||
+    setup_error "the record parser rejected a well-formed failed-send record"
+  group_send_status_ok \
+    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=10|sendHex=72762d310a|sendLen=5|sendStatus=error' &&
+    setup_error "the awaited-send check accepted a failed send"
+  group_record_fields \
+    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=10|sendHex=72762d310a|sendLen=5|sendStatus=ok' easync &&
     setup_error "the record parser accepted an awaited record with no recvResumeTid"
   group_record_fields \
-    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendHex=72762d310a|sendLen=5' easync &&
+    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendHex=72762d310a|sendLen=5|sendStatus=ok' easync &&
     setup_error "the record parser accepted an awaited record with no sendResumeTid"
   group_record_fields \
-    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=10|sendLen=5' easync &&
+    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=10|sendLen=5|sendStatus=ok' easync &&
     setup_error "the record parser accepted an awaited record with no send payload"
   group_record_fields \
-    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedLen=5|sendResumeTid=10|sendHex=72762d310a|sendLen=5' easync &&
+    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedLen=5|sendResumeTid=10|sendHex=72762d310a|sendLen=5|sendStatus=ok' easync &&
     setup_error "the record parser accepted an awaited record with no received bytes"
   group_record_fields \
-    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=x|sendHex=72762d310a|sendLen=5' \
+    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=x|sendHex=72762d310a|sendLen=5|sendStatus=ok' \
     easync &&
     setup_error "the record parser accepted a non-numeric sendResumeTid"
+  group_record_fields \
+    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=10|sendHex=72762d310a|sendLen=5' easync &&
+    setup_error "the record parser accepted an awaited record with no send status"
+  group_record_fields \
+    'rv|mode=easync|acceptedLoop=10|firstStepTid=10|recvResumeTid=10|receivedHex=72762d310a|receivedLen=5|sendResumeTid=10|sendHex=72762d310a|sendLen=5|sendStatus=partial' \
+    easync &&
+    setup_error "the record parser accepted an awaited record with an unknown send status"
 }
 
 parse_group_records() {
@@ -1155,163 +1047,16 @@ RV1)
     "$(field "$cancelSetLine" tid)" "$(field "$cancelRead" tid)"
   ;;
 RV2)
-  build_driver
-  group_parser_control
-  log="$tmp/rv2.log"
-  : >"$log"
-  timeout "$watchdog" "$driver" RV2 >"$log" 2>&1 &
-  helper_pid=$!
-  wait_for_line "$log" '^rv\|ready=127\.0\.0\.1:[0-9]+$' "$helper_pid"
-  wrc=$?
-  if [ "$wrc" -ne 0 ]; then
-    cleanup_helper
-    if [ "$wrc" -eq 2 ]; then
-      setup_error "the caller did not publish a ready address" "$(tail -n 20 "$log")"
-    fi
-    setup_error "the caller exited before publishing a ready address" "$(tail -n 20 "$log")"
-  fi
-  port="$(sed -n 's/^rv|ready=127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$log" | head -1)"
-  [ -n "$port" ] || setup_error "the ready address could not be read" "$(tail -n 20 "$log")"
-  client_run "$port" 4 read "$tmp/rv2-client.log"
-  wait "$helper_pid"
-  rc=$?
-  helper_pid=""
-  [ "$rc" -ne 124 ] || setup_error "the caller did not finish within ${watchdog}s" "$(tail -n 20 "$log")"
-  [ "$rc" -eq 0 ] || setup_error "the caller exited $rc" "$(tail -n 20 "$log")"
-  parse_group_records "$log" read 4
-  # Every sent request was answered with its own bytes, and its record names that request.
-  client_lines=$(grep -c '^client|' "$tmp/rv2-client.log" || true)
-  [ "$client_lines" -eq 4 ] ||
-    setup_error "expected four client exchanges, found $client_lines" "$(cat "$tmp/rv2-client.log")"
-  rx_hexes=()
-  for idx in 1 2 3 4; do
-    exchange_expect "$idx" || setup_error "could not encode request rv-$idx"
-    rx_hexes+=("$EX_REQUEST_HEX")
-    matched=0
-    matched_record=""
-    for record in "${GROUP_RECORDS[@]}"; do
-      if [ "$(field "$record" receivedHex)" = "$EX_REQUEST_HEX" ]; then
-        matched=$((matched + 1))
-        matched_record="$record"
-      fi
-    done
-    [ "$matched" -eq 1 ] ||
-      assertion_failed "request rv-$idx does not appear on exactly one record" \
-        "expectedHex: $EX_REQUEST_HEX" "matches: $matched"
-    client_line="$(grep "^client|i=$idx|" "$tmp/rv2-client.log" | head -1)"
-    [ -n "$client_line" ] ||
-      setup_error "request rv-$idx produced no client exchange" "$(cat "$tmp/rv2-client.log")"
-    bind_exchange "$matched_record" "$client_line" "$EX_REQUEST_HEX" "$EX_REQUEST_LEN" 0
-  done
-  unique_loops=$(printf '%s\n' "${PARSED_LOOPS[@]}" | sort -u | wc -l)
-  [ "$unique_loops" -eq 2 ] ||
-    assertion_failed "the group did not serve the requests from both accepted loops" \
-      "acceptedLoops: ${PARSED_LOOPS[*]}"
-  printf 'raw-vm-multi-carrier-contract|RV2|records=4|acceptedLoops=%s|requestHex=%s\n' \
-    "${PARSED_LOOPS[*]}" "$(IFS=,; printf '%s' "${rx_hexes[*]}")"
+  prerequisite_blocked RV2 \
+    "the handler needs Runtime.Io.recvRaw on a Runtime.Conn, while Runtime.serveGroupCarriers admits a Runtime.PinnedConn → Runtime.Pinned Unit body and PinnedConn exposes no raw receive operation"
   ;;
 RV3)
-  build_driver
-  group_parser_control
-  log="$tmp/rv3.log"
-  : >"$log"
-  timeout "$watchdog" "$driver" RV3 >"$log" 2>&1 &
-  helper_pid=$!
-  wait_for_line "$log" '^rv\|ready=127\.0\.0\.1:[0-9]+$' "$helper_pid"
-  wrc=$?
-  if [ "$wrc" -ne 0 ]; then
-    cleanup_helper
-    if [ "$wrc" -eq 2 ]; then
-      setup_error "the caller did not publish a ready address" "$(tail -n 20 "$log")"
-    fi
-    setup_error "the caller exited before publishing a ready address" "$(tail -n 20 "$log")"
-  fi
-  port="$(sed -n 's/^rv|ready=127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$log" | head -1)"
-  [ -n "$port" ] || setup_error "the ready address could not be read" "$(tail -n 20 "$log")"
-  client_run "$port" 1 timeout "$tmp/rv3-client.log"
-  wait "$helper_pid"
-  rc=$?
-  helper_pid=""
-  [ "$rc" -ne 124 ] || setup_error "the caller did not finish within ${watchdog}s" "$(tail -n 20 "$log")"
-  [ "$rc" -eq 0 ] || setup_error "the caller exited $rc" "$(tail -n 20 "$log")"
-  parse_group_records "$log" timeout 1
-  client_lines=$(grep -c '^client|' "$tmp/rv3-client.log" || true)
-  [ "$client_lines" -eq 1 ] ||
-    setup_error "expected one client exchange, found $client_lines" "$(cat "$tmp/rv3-client.log")"
-  client_line="$(grep '^client|' "$tmp/rv3-client.log" | head -1)"
-  [ -n "$client_line" ] ||
-    setup_error "the timed-out request produced no client exchange" "$(cat "$tmp/rv3-client.log")"
-  expected_reply_hex="$(printf 'timeout\n' | od -An -v -tx1 | tr -d ' \n')"
-  expected_reply_len="$(printf 'timeout\n' | wc -c | tr -d ' ')"
-  reply_hex="$(field "$client_line" replyHex)"
-  reply_len="$(field "$client_line" replyLen)"
-  reply_eof="$(field "$client_line" eof)"
-  is_nat "$reply_len" && is_nat "$reply_eof" ||
-    setup_error "the client's reply byte count or EOF field is not decimal" "client: $client_line"
-  [ -n "$reply_hex" ] && [ "$reply_len" -ne 0 ] ||
-    setup_error "the timed-out request received no reply bytes" "$(cat "$tmp/rv3-client.log")"
-  [ "$reply_eof" = "1" ] ||
-    assertion_failed "the timeout reply was not followed by EOF" \
-      "client: $client_line" "expected: eof=1"
-  [ "$reply_hex" = "$expected_reply_hex" ] ||
-    assertion_failed "the timed-out request did not receive its exact reply bytes" \
-      "client: $client_line" "expectedHex: $expected_reply_hex"
-  [ "$reply_len" = "$expected_reply_len" ] ||
-    assertion_failed "the timed-out reply has the wrong byte count" \
-      "client: $client_line" "expectedLen: $expected_reply_len"
-  send_hex="$(field "${GROUP_RECORDS[0]}" sendHex)"
-  send_len="$(field "${GROUP_RECORDS[0]}" sendLen)"
-  [ "$send_hex" = "$expected_reply_hex" ] ||
-    assertion_failed "the handler sent different bytes than the client observed" \
-      "record: ${GROUP_RECORDS[0]}" "expectedHex: $expected_reply_hex"
-  [ "$send_len" = "$expected_reply_len" ] ||
-    assertion_failed "the handler's reply payload has the wrong byte count" \
-      "record: ${GROUP_RECORDS[0]}" "expectedLen: $expected_reply_len"
-  first="$(field "${GROUP_RECORDS[0]}" firstStepTid)"
-  accepted="$(field "${GROUP_RECORDS[0]}" acceptedLoop)"
-  [ "$first" = "$accepted" ] ||
-    assertion_failed "a handler's first step did not run on its connection's accepted loop" \
-      "record: ${GROUP_RECORDS[0]}" "acceptedLoop=$accepted firstStepTid=$first"
-  printf 'raw-vm-multi-carrier-contract|RV3|acceptedLoop=%s|fireTid=%s|timeoutResumeTid=%s|replyHex=%s\n' \
-    "$(field "${GROUP_RECORDS[0]}" acceptedLoop)" "$(field "${GROUP_RECORDS[0]}" fireTid)" \
-    "$(field "${GROUP_RECORDS[0]}" timeoutResumeTid)" "$reply_hex"
+  prerequisite_blocked RV3 \
+    "the scenario needs an after-submission barrier, but Runtime.Io.recvTimeoutRaw schedules the deadline before recvRawTicket submits the read, and the pinned PinnedConn.recvTimeout exposes no registration hook"
   ;;
 RV4)
-  build_driver
-  group_parser_control
-  log="$tmp/rv4.log"
-  : >"$log"
-  timeout "$watchdog" "$driver" RV4 >"$log" 2>&1 &
-  helper_pid=$!
-  wait_for_line "$log" '^rv\|ready=127\.0\.0\.1:[0-9]+$' "$helper_pid"
-  wrc=$?
-  if [ "$wrc" -ne 0 ]; then
-    cleanup_helper
-    if [ "$wrc" -eq 2 ]; then
-      setup_error "the caller did not publish a ready address" "$(tail -n 20 "$log")"
-    fi
-    setup_error "the caller exited before publishing a ready address" "$(tail -n 20 "$log")"
-  fi
-  port="$(sed -n 's/^rv|ready=127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$log" | head -1)"
-  [ -n "$port" ] || setup_error "the ready address could not be read" "$(tail -n 20 "$log")"
-  client_run "$port" 1 steal "$tmp/rv4-client.log" "$log"
-  wait "$helper_pid"
-  rc=$?
-  helper_pid=""
-  [ "$rc" -ne 124 ] || setup_error "the caller did not finish within ${watchdog}s" "$(tail -n 20 "$log")"
-  [ "$rc" -eq 0 ] || setup_error "the caller exited $rc" "$(tail -n 20 "$log")"
-  parse_group_records "$log" steal 1
-  client_lines=$(grep -c '^client|' "$tmp/rv4-client.log" || true)
-  [ "$client_lines" -eq 1 ] ||
-    setup_error "expected one client exchange, found $client_lines" "$(cat "$tmp/rv4-client.log")"
-  client_line="$(grep '^client|' "$tmp/rv4-client.log" | head -1)"
-  exchange_expect 1 || setup_error "could not encode request rv-1"
-  bind_exchange "${GROUP_RECORDS[0]}" "$client_line" "$EX_REQUEST_HEX" "$EX_REQUEST_LEN"
-  printf 'raw-vm-multi-carrier-contract|RV4|acceptedLoop=%s|genericStartTid=%s|recvResumeTid=%s|sendResumeTid=%s|genericWorkTid=%s|requestHex=%s|sendHex=%s|replyHex=%s\n' \
-    "$(field "${GROUP_RECORDS[0]}" acceptedLoop)" "$(field "${GROUP_RECORDS[0]}" genericStartTid)" \
-    "$(field "${GROUP_RECORDS[0]}" recvResumeTid)" "$(field "${GROUP_RECORDS[0]}" sendResumeTid)" \
-    "$(field "${GROUP_RECORDS[0]}" genericWorkTid)" "$EX_REQUEST_HEX" \
-    "$(field "${GROUP_RECORDS[0]}" sendHex)" "$(field "$client_line" replyHex)"
+  prerequisite_blocked RV4 \
+    "the scenario needs Runtime.Io.recvOnRegistered's registration acknowledgement and handler context, which PinnedConn.awaitLeaf does not expose: it hands over a completion callback and no task, cell, token, context or route"
   ;;
 RV5)
   build_driver
@@ -1331,7 +1076,7 @@ RV5)
   fi
   port="$(sed -n 's/^rv|ready=127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$log" | head -1)"
   [ -n "$port" ] || setup_error "the ready address could not be read" "$(tail -n 20 "$log")"
-  client_run "$port" 1 easync "$tmp/rv5-client.log"
+  client_run "$port" 1 "$tmp/rv5-client.log"
   wait "$helper_pid"
   rc=$?
   helper_pid=""
@@ -1342,6 +1087,9 @@ RV5)
   [ "$client_lines" -eq 1 ] ||
     setup_error "expected one client exchange, found $client_lines" "$(cat "$tmp/rv5-client.log")"
   client_line="$(grep '^client|' "$tmp/rv5-client.log" | head -1)"
+  group_send_status_ok "${GROUP_RECORDS[0]}" ||
+    assertion_failed "the handler's awaited send did not complete" \
+      "record: ${GROUP_RECORDS[0]}" "sendStatus=$(field "${GROUP_RECORDS[0]}" sendStatus)"
   exchange_expect 1 || setup_error "could not encode request rv-1"
   bind_exchange "${GROUP_RECORDS[0]}" "$client_line" "$EX_REQUEST_HEX" "$EX_REQUEST_LEN"
   printf 'raw-vm-multi-carrier-contract|RV5|acceptedLoop=%s|firstStepTid=%s|recvResumeTid=%s|sendResumeTid=%s|requestHex=%s|sendHex=%s|replyHex=%s\n' \

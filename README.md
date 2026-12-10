@@ -181,8 +181,8 @@ a single reading attributes.
 
 | Document | Contents |
 |---|---|
-| [`PLAN.md`](docs/PLAN.md) | The plan, the roadmap, and the status |
-| [`docs/decisions.md`](docs/decisions.md) | D0–D22, all closed, each with its evidence — and the limits each entry leaves open |
+| [`PLAN.md`](docs/PLAN.md#012-roadmap) | The plan, the 0.12 roadmap, and the status |
+| [`docs/decisions.md`](docs/decisions.md) | D0–D29, all closed, each with its evidence — and the limits each entry leaves open |
 | [`docs/interface.md`](docs/interface.md) | The fixed interface: one spec, two implementations |
 | [`docs/tokio-workplan.md`](docs/tokio-workplan.md) | The eighteen deliverables of the current milestone, with the evidence each requires |
 | [`docs/nats-transport-plan.md`](docs/nats-transport-plan.md) | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next |
