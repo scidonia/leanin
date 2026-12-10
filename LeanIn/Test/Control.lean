@@ -6810,6 +6810,249 @@ private def cancelFinalizer (args : List String) : IO UInt32 := do
     | none => pure ()
     return 0
 
+/-! ## Cross-carrier cancellation record (CS1)
+
+One metered two-carrier executor serves one public group route. The connection accepted by worker `0` spawns a
+single pending `Pinned.sleep` child on a fake clock that never fires, publishes the child's handle, and parks in
+a public `awaitLeaf`; the connection accepted by worker `1` invokes the public `Pinned.cancelShared` on that
+handle and awaits the public `Pinned.detach` outcome. Both handlers are public `Runtime.serveGroupCarriers`
+bodies, and the request runs on the requester's own step: the record binds the cancellation to the owner's lane
+with `Snapshot.pinnedTaken`, read before and after the detached child outcome, and reports the observed worker
+indices from `Executor.metrics`. No finalizer and no other owner-lane work exist between the two readings. -/
+
+/-- One signal the record's control thread and the two handlers share. -/
+private structure CsEvent where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def CsEvent.new : IO CsEvent :=
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def CsEvent.signal (ev : CsEvent) : IO Unit := do
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def CsEvent.wait (ev : CsEvent) : IO Unit := do
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+/-- A clock whose timers never fire. `scheduleCancel` marks the child as parked: the sleep has registered its
+cancellation hook, so nothing else will enqueue work for the target before the request is made. -/
+private def csClock (scheduled : CsEvent) : Runtime.Clock :=
+  { now := pure 0
+  , sleep := fun _ => (default : LeanIn.Task.Async Unit)
+  , schedule := fun _ _ _ => pure ()
+  , scheduleCancel := fun _ _ _ _ => do
+      CsEvent.signal scheduled
+      pure (pure ())
+  , swept := false }
+
+/-- The worker index whose carrier thread this is, mapped through the executor's own per-carrier meters. -/
+private def csWorkerOf (e : Sched.Executor LeanIn.Task.Item 256) : IO (Option Nat) := do
+  let tid := (← IO.getTID).toNat
+  match ← e.metrics with
+  | some cs =>
+      let tids := cs.map (fun c => c.tid.toNat)
+      let rec go (i : Nat) : List Nat → Option Nat
+        | [] => none
+        | t :: rest => if t == tid then some i else go (i + 1) rest
+      pure (go 0 tids)
+  | none => pure none
+
+/-- Lift one observation into the shared computation. -/
+private def csIo {α : Type} (act : IO α) : Runtime.Shared (Except IO.Error α) :=
+  Runtime.Shared.ofEAsync (LeanIn.Task.EAsync.ofAsync ⟨fun k ctx => do k (← act) ctx⟩)
+
+private def csNatText : Option Nat → String
+  | some n => toString n
+  | none   => "none"
+
+private def csNatList (xs : List Nat) : String :=
+  String.intercalate "," (xs.map toString)
+
+/-- The shared state the public route's two handlers and the control thread read. -/
+private structure Cs1 where
+  executor      : Sched.Executor LeanIn.Task.Item 256
+  ownerWorker   : Std.Mutex (Option Nat)
+  requestWorker : Std.Mutex (Option Nat)
+  task          : Std.Mutex (Option (Runtime.PinnedTask Unit))
+  release       : Std.Mutex (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  published     : CsEvent
+  parked        : CsEvent
+  scheduled     : CsEvent
+  requestDone   : CsEvent
+  firstCancel   : Std.Mutex (Option String)
+  childOutcome  : Std.Mutex (Option String)
+  taken         : Std.Mutex (Option (List Nat × List Nat))
+  claimed       : IO.Ref (Bool × Bool)
+
+/-- Claim one of the two roles; a connection that is not the first on its worker leaves the route unused. -/
+private def csClaim (b : Cs1) (owner : Bool) : IO Bool :=
+  b.claimed.modifyGet fun (o, r) =>
+    if owner then
+      (if o then (false, (o, r)) else (true, (true, r)))
+    else
+      (if r then (false, (o, r)) else (true, (o, true)))
+
+/-- The owner handler: publish one pending child and park in a public leaf until the control releases it. -/
+private def csOwnerRole (b : Cs1) (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
+  let w ← cfOwnerIO pc (csWorkerOf b.executor)
+  cfOwnerIO pc (b.ownerWorker.atomically do set w)
+  let task ← Runtime.Pinned.spawn (Runtime.Pinned.sleep (csClock b.scheduled) 1000)
+  cfOwnerIO pc (b.task.atomically do set (some task))
+  cfOwnerIO pc (CsEvent.signal b.published)
+  let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+    b.release.atomically do set (some resume)
+    CsEvent.signal b.parked)
+  pure ()
+
+/-- The request itself, on the requester's step: one public `Pinned.cancelShared`, then the public detached
+child outcome, then the owner-lane reading that binds the action to the child's owner. -/
+private def csRequest (b : Cs1) (task : Runtime.PinnedTask Unit) :
+    Runtime.Shared (Except IO.Error Unit) := do
+  let beforeE ← csIo (b.executor.snapshot)
+  match beforeE with
+  | .error err => pure (.error err)
+  | .ok before =>
+      let res ← Runtime.Pinned.cancelShared task (IO.userError "cs1: cancel the target child")
+      let firstText := match res with
+        | .ok () => "ok"
+        | .error _ => "error"
+      match res with
+      | .error _ =>
+          let _ ← csIo (do
+            b.firstCancel.atomically do set (some firstText)
+            CsEvent.signal b.requestDone)
+          pure (.error (.userError "cs1: the target owner's route was not available"))
+      | .ok () =>
+          let outcome ← Runtime.Pinned.detach task
+          let outcomeText := match outcome with
+            | .ok () => "ok"
+            | .error _ => "error"
+          let afterE ← csIo (b.executor.snapshot)
+          match afterE with
+          | .error err => pure (.error err)
+          | .ok after =>
+              let _ ← csIo (do
+                b.firstCancel.atomically do set (some firstText)
+                b.childOutcome.atomically do set (some outcomeText)
+                b.taken.atomically do set (some (before.pinnedTaken, after.pinnedTaken))
+                CsEvent.signal b.requestDone)
+              pure (.ok ())
+
+/-- The requester handler: invoke the public crossing on the owner's published handle. -/
+private def csRequesterRole (b : Cs1) (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
+  let w ← cfOwnerIO pc (csWorkerOf b.executor)
+  cfOwnerIO pc (b.requestWorker.atomically do set w)
+  let task? ← cfOwnerIO pc (b.task.atomically do pure (← get))
+  match task? with
+  | none => pure ()
+  | some task =>
+      let _ ← Runtime.Pinned.awaitShared (csRequest b task)
+      pure ()
+
+/-- One public handler: the first connection on each worker claims its role, later ones leave at once. -/
+private def csBody (b : Cs1) (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
+  let w ← cfOwnerIO pc (csWorkerOf b.executor)
+  match w with
+  | some 0 =>
+      if ← cfOwnerIO pc (csClaim b true) then csOwnerRole b pc else pure ()
+  | some 1 =>
+      if ← cfOwnerIO pc (csClaim b false) then csRequesterRole b pc else pure ()
+  | _ => pure ()
+
+/-- Run the cross-carrier cancellation record. Exit `0` once the single record is printed; a setup failure is
+reported as its own record line so the contract shell can separate it from the scenario's assertion. -/
+private def cancelSharedControl (args : List String) : IO UInt32 := do
+  match args with
+  | [] | ["CS1"] =>
+    let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+    let hooks ← Runtime.Hooks.new
+    let b : Cs1 :=
+      { executor := e
+      , ownerWorker := ← Std.Mutex.new (none : Option Nat)
+      , requestWorker := ← Std.Mutex.new (none : Option Nat)
+      , task := ← Std.Mutex.new (none : Option (Runtime.PinnedTask Unit))
+      , release := ← Std.Mutex.new (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+      , published := ← CsEvent.new
+      , parked := ← CsEvent.new
+      , scheduled := ← CsEvent.new
+      , requestDone := ← CsEvent.new
+      , firstCancel := ← Std.Mutex.new (none : Option String)
+      , childOutcome := ← Std.Mutex.new (none : Option String)
+      , taken := ← Std.Mutex.new (none : Option (List Nat × List Nat))
+      , claimed := ← IO.mkRef (false, false) }
+    let addrCell ← IO.mkRef (none : Option Std.Net.SocketAddress)
+    let announced ← IO.mkRef false
+    let announceM ← Std.BaseMutex.new
+    let announceCv ← Std.Condvar.new
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      Std.BaseMutex.lock announceM
+      addrCell.set (some addr)
+      announced.set true
+      Std.Condvar.notifyAll announceCv
+      Std.BaseMutex.unlock announceM
+    let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => csBody b pc
+    let server ← IO.asTask (do
+      let (_, outcome) ← Runtime.serveGroupCarriers e hooks 2 (Runtime.loopback 0) (some 2) true
+        announce body
+      match outcome with
+      | .ok () => pure ()
+      | .error err => throw err) _root_.Task.Priority.dedicated
+    Std.BaseMutex.lock announceM
+    Std.Condvar.waitUntil announceCv announceM (do return (← announced.get))
+    let addr? ← addrCell.get
+    Std.BaseMutex.unlock announceM
+    match addr? with
+    | none =>
+      IO.println "cs|scenario=CS1|setup=no-address"
+      return 2
+    | some addr =>
+      -- The acceptor's round-robin places the first connection on worker 0 and the second on worker 1:
+      -- the first client waits until the owner's child has parked before the second is opened.
+      let connect := fun () =>
+        IO.asTask (do
+          Std.Async.Async.block do
+            let c ← Std.Async.TCP.Socket.Client.mk
+            c.connect addr
+            c.shutdown) _root_.Task.Priority.dedicated
+      let client1 ← connect ()
+      CsEvent.wait b.parked
+      CsEvent.wait b.scheduled
+      IO.println "cs|scenario=CS1|owner-ready=1"
+      (← IO.getStdout).flush
+      let client2 ← connect ()
+      CsEvent.wait b.requestDone
+      match ← IO.wait client2 with
+      | .ok _ => pure ()
+      | .error err => throw err
+      let resume? ← b.release.atomically do pure (← get)
+      match resume? with
+      | some resume => resume (.value ())
+      | none => pure ()
+      match ← IO.wait client1 with
+      | .ok _ => pure ()
+      | .error err => throw err
+      match ← IO.wait server with
+      | .ok _ => pure ()
+      | .error err => throw err
+      let ownerW ← b.ownerWorker.atomically do pure (← get)
+      let requestW ← b.requestWorker.atomically do pure (← get)
+      let firstCancel ← b.firstCancel.atomically do pure (← get)
+      let childOutcome ← b.childOutcome.atomically do pure (← get)
+      let taken ← b.taken.atomically do pure (← get)
+      match taken with
+      | none =>
+        IO.println s!"cs|scenario=CS1|ownerWorker={csNatText ownerW}|requestWorker={csNatText requestW}|firstCancelResult={firstCancel.getD "none"}|childOutcome={childOutcome.getD "none"}|setup=no-observation"
+        return 2
+      | some (beforeTaken, afterTaken) =>
+        IO.println
+          s!"cs|scenario=CS1|ownerWorker={csNatText ownerW}|requestWorker={csNatText requestW}|firstCancelResult={firstCancel.getD "none"}|childOutcome={childOutcome.getD "none"}|beforeTaken={csNatList beforeTaken}|afterTaken={csNatList afterTaken}"
+        return 0
+  | _ =>
+    IO.eprintln "controls --cancel-shared takes CS1"
+    return 2
+
 /-! ## Cancellation-model records (CM1–CM4)
 
 Each mode runs one deterministic public-runtime script on the pinned route and prints one `cm|` row per
@@ -7408,6 +7651,7 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-drain" :: _ => return ← runtimeDrain
   | "--runtime-cancel" :: _ => return ← runtimeCancel
   | "--cancel-finalizer" :: rest => return ← cancelFinalizer rest
+  | "--cancel-shared" :: rest => return ← cancelSharedControl rest
   | "--cancel-model" :: rest => return ← cancelModel rest
   | "--runtime-resolve-cancel" :: _ => return ← runtimeResolveCancel
   | "--runtime-blocking" :: _ => return ← runtimeBlocking

@@ -67,6 +67,28 @@ guard stays private to the pinned route: it is an invariant the route maintains,
 and SC6 makes no such claim. The scenario's record carries no separate refusal field; what the contract
 establishes at the public boundary is the owner-route lift above.
 
+## A non-owner carrier requests cancellation through `Pinned.cancelShared`
+
+`Pinned.cancel` is owner-only: a step whose worker is not both the connection's owner and the child's owner is
+refused. The public crossing `Pinned.cancelShared (t : PinnedTask α) (e : IO.Error) : Shared (Except IO.Error Unit)`
+is the request a non-owner carrier of the same executor makes instead. CS1 in
+[`tests/cancel-shared-owner-contract.md`](../tests/cancel-shared-owner-contract.md) drives it through the public
+route: the worker-0 handler spawns one `Pinned.sleep` child on a clock that never fires and parks in
+`PinnedConn.awaitLeaf`; the worker-1 handler invokes one `cancelShared` on that pending handle, rejoins the
+shared computation with `Pinned.awaitShared` to read the detached child's outcome.
+
+For that call the request is enqueued as an action on the target task owner's pinned lane, so the owner's carrier
+takes and runs the cancellation; the requester writes no owner-local state. `.ok ()` means the request was
+admitted and enqueued, not that the target has settled. The target task then terminates with the supplied
+cancellation error. CS1 binds the enqueue to the owner's lane with `Snapshot.pinnedTaken` read before the request
+and after the detached outcome: exactly one item was taken from the target owner's pinned lane, and the child's
+outcome is `.error`.
+
+The contract covers one request from a non-owner carrier of the same executor against a pending target. A call
+from another executor is outside it, as are the outcomes of a request on a stopped route, a request that repeats
+one already issued, and exactly-once finalization or settlement for a shared request; this section states none of
+those.
+
 ## Bytes cross unchanged, and the peer's read ends with EOF in the completed run
 
 SC2 drives one accepted connection with a same-host loopback client as the peer. The peer sends a fixed byte
