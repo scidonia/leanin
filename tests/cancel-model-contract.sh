@@ -17,8 +17,8 @@
 # No argument selects CM1.
 #
 # Exit status:
-#   0  every differential key agrees on every step whose event carries it, no required runtime field is
-#      `unavailable`, and the case's affirmative and direct runtime controls hold;
+#   0  every differential key agrees on every step whose event carries it, every runtime field is a
+#      measured observation, and the case's affirmative and direct runtime controls hold;
 #   1  the case's own behavioral Then: a differential key disagrees, a CM1 `cancel-await`/`observe` or CM3
 #      `observe` awaitResult is not `userError`, an `awaitError` is not the exact supplied
 #      `userError:<message>`, a CM2 re-read does not preserve the first result kind, a
@@ -27,16 +27,14 @@
 #      the token the caller claimed under or the context it parked under, the measured cleanup result is
 #      not `ok`, or a CM4 model claim/park/publish binding is wrong;
 #   2  setup or infrastructure: the record mode or oracle could not run, a row is malformed, missing,
-#      duplicated or not its event's exact schema, the case's event script did not hold, a partial or
-#      unexpected `unavailable` value, a differential-key mutation control or the CM4 model-only
-#      `cleanupPoll` control failed, a CM4 measured route counter or ordinary-step/cancelled-step control
-#      failed, or the CM4 barrier did not hold.
+#      duplicated or not its event's exact schema, the case's event script did not hold, a runtime row
+#      reporting `unavailable`, a differential-key mutation control or the CM4 model-only `cleanupPoll`
+#      control failed, a CM4 measured route counter or ordinary-step/cancelled-step control failed, or the
+#      CM4 barrier did not hold.
 #
-# `unavailable` is an explicit base observation limit, never a mismatch or a red: CM4's exact all-five
-# accessor `unavailable` set is prerequisite-pending (exit 2) after the runtime rows validate and before
-# the model dependency build, the oracle or any comparison, which is not setup. A partial or unexpected
-# set is setup. `-` means the field does not apply to that step. No scenario reaches a network service, a
-# language model or a live clock.
+# `unavailable` is not a case observation: CM4 records every field on its one record path, so a runtime
+# row reporting it is setup (exit 2), never a comparison, a red or a prerequisite. `-` means the field
+# does not apply to that step. No scenario reaches a network service, a language model or a live clock.
 
 set -uo pipefail
 
@@ -238,13 +236,16 @@ row_at() {
 }
 
 # Compare two records on the given keys. Prints one `key<TAB>left<TAB>right` line per disagreement.
-# Returns 1 when any available field disagrees, 2 when a model row reports `unavailable`, 0 otherwise.
+# Returns 1 when any measured field disagrees, 2 when either row reports `unavailable`, 0 otherwise.
 disagreements() {
   local keys="$3" key left right n=0
   for key in $keys; do
     left="$(field "$1" "$key")"
     right="$(field "$2" "$key")"
-    if [ "$left" = "unavailable" ]; then continue; fi
+    if [ "$left" = "unavailable" ]; then
+      printf 'malformed\t%s\truntime reported unavailable\n' "$key"
+      return 2
+    fi
     if [ "$right" = "unavailable" ]; then
       printf 'malformed\t%s\tmodel reported unavailable\n' "$key"
       return 2
@@ -353,8 +354,7 @@ check_event_script() {
 }
 
 # Runtime rows are validated before any model build: row syntax, each row's exact event key set, numeric
-# and unique steps, and the full ordered event script. A malformed runtime side is setup, never
-# prerequisite evidence.
+# and unique steps, and the full ordered event script. A malformed runtime side is setup.
 validate_runtime_rows() {
   local scenario="$1" rec step rt_steps=""
   while IFS= read -r rec; do
@@ -556,8 +556,8 @@ require_value() {
 
 # CM4's no-claim return, claimed-route binding, sentinel drain, measured cleanup result and model state
 # bindings. The no-claim return is the case's own Then; a missing, duplicated or out-of-order event is
-# setup (exit 2), and a required field reported `unavailable` is prerequisite-pending before this function
-# runs. The measured route counters and the ordinary-step/cancelled-step control are separate preservation
+# setup (exit 2), and a runtime field reporting `unavailable` is setup before this function runs. The
+# measured route counters and the ordinary-step/cancelled-step control are separate preservation
 # controls (exit 2); the delivery count is checked before the cleanup result so a skipped target reports its
 # own count red.
 cm4_controls() {
@@ -576,7 +576,7 @@ cm4_controls() {
 
   # The immediate no-claim return is the case's own Then: it is recorded on the pre-claim event row, before
   # the gate is released, and is never a waiter delivery. Only the event's absence, duplication or order
-  # (above) is setup; a required `unavailable` field is prerequisite-pending before this function runs.
+  # (above) is setup; a runtime field reporting `unavailable` was already rejected as setup.
   require_value CM4 runtime "$no_claim" noCancelAwaitCleanup '.ok ()' || return 1
   require_value CM4 runtime "$no_claim" waiterDeliveries 0 || return 1
 
@@ -612,9 +612,9 @@ cm4_controls() {
   # `Ctx.rebind`-preserved `known/request/deadline` projection. The equality asserts preservation of that
   # context projection alone, not equality or identity of a route function, a route table or a route
   # selection; the accessor waiter's route selection is established by the measured sharedResumeCalls=1
-  # and ownerResumeCalls=0. Both operands must be actual observations: a required `unavailable` field was
-  # classified as prerequisite-pending (exit `2`) before this function ran, while `-` on either operand is
-  # the case's own Then failure here.
+  # and ownerResumeCalls=0. Both operands must be actual observations: a `unavailable` field was rejected
+  # as setup (exit `2`) before this function ran, while `-` on either operand is the case's own Then
+  # failure here.
   if [ "$(field "$claim" token)" = "-" ]; then
     printf 'CM4 Then: claim token is - at step %s, expected an observed caller token\n' \
       "$(field "$claim" step)" >&2
@@ -681,13 +681,11 @@ require_re_read_preserved() {
   fi
 }
 
-# A complete `unavailable` set on CM4's five accessor observations is prerequisite-pending (exit 2) before
-# the model dependency build, the oracle, any control or any comparison. It is classified only after the
-# runtime rows have been validated, so missing, duplicated, out-of-order or malformed rows are setup.
-# Only the exact all-five set is prerequisite evidence: a partial or unexpected `unavailable` value is
-# setup, and CM1-CM3 record only measured values and never report `unavailable`.
-prerequisite_pending_check() {
-  local scenario="$1" rec event key schema seen="" expected
+# `unavailable` is not a case observation: CM4 records every field on its one record path, so a runtime row
+# that reports it is setup (exit 2), never a comparison, a red or a prerequisite. This runs after the
+# runtime rows validate, so a malformed row keeps its own setup message.
+reject_unavailable_fields() {
+  local scenario="$1" rec event key schema
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
     event="$(field "$rec" event)"
@@ -695,25 +693,11 @@ prerequisite_pending_check() {
       setup_error "$scenario: the runtime row's event [${event}] has no schema" "record=[$rec]"
     for key in $schema; do
       if [ "$(field "$rec" "$key")" = "unavailable" ]; then
-        if [ "$scenario" != "CM4" ]; then
-          setup_error "$scenario: the runtime row reports unavailable for [${key}]; the case records only measured values" \
-            "record=[$rec]"
-        fi
-        seen="$seen ${event}:${key}"
+        setup_error "$scenario: the runtime row reports unavailable for [${key}]; every field is a measured observation" \
+          "record=[$rec]"
       fi
     done
   done <<<"$runtime_rows"
-  seen="$(printf '%s\n' $seen | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
-  if [ -z "$seen" ]; then return 0; fi
-  expected="claim:waiterDeliveries no-claim-return:noCancelAwaitCleanup no-claim-return:waiterDeliveries take/publish:cleanup take/publish:routeTableContext take/publish:waiterDeliveries take/publish:waiterToken waiter-park:routeTableContext waiter-park:waiterDeliveries"
-  expected="$(printf '%s\n' $expected | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
-  if [ "$seen" != "$expected" ]; then
-    setup_error "CM4: the unavailable fields [$seen] are not the exact all-five accessor prerequisite set [$expected]"
-  fi
-  printf 'CM4: prerequisite-pending — the accessor observations [%s] are unavailable at the nominated base; this is not a red and not a green\n' \
-    "$seen" >&2
-  printf '  the public Task.awaitCleanup / PinnedTask.awaitCleanup accessor observation is absent at this revision\n' >&2
-  exit 2
 }
 
 check_case() {
@@ -756,7 +740,8 @@ check_case() {
     out="$(disagreements "$rt" "$model" "$keys")"
     rc=$?
     if [ "$rc" -eq 2 ]; then
-      setup_error "$scenario: malformed model row at step ${step}" "model=[$model]"
+      setup_error "$scenario: a row at step ${step} reports unavailable and is not a measured observation" \
+        "runtime=[$rt]" "model=[$model]"
     fi
     if [ "$rc" -eq 1 ]; then
       IFS=$'\t' read -r key left right <<<"$(printf '%s\n' "$out" | head -n 1)"
@@ -776,7 +761,7 @@ case "$scenario" in
   CM1 | CM2 | CM3 | CM4)
     run_runtime "$scenario"
     validate_runtime_rows "$scenario"
-    prerequisite_pending_check "$scenario"
+    reject_unavailable_fields "$scenario"
     build_model_dependency
     run_oracle "$scenario"
     validate_model_rows "$scenario"

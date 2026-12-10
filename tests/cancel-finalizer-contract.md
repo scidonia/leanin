@@ -11,7 +11,7 @@ The task handle's original cell and the cleanup-result channel are separate obse
 carries the task's own outcome; the cleanup channel carries only the terminal published result of the
 cancellation's counted cleanup batch. That channel's off-owner route is `Task.awaitCleanup`, with the
 forwarding `PinnedTask.awaitCleanup`; both are public operations on the fixed tree
-(`LeanIn/Task/Basic.lean:1094`, `LeanIn/Runtime/Net.lean:391`). Exact revision 43b (`43b1698`) does not yet
+(`LeanIn/Task/Basic.lean:1174`, `LeanIn/Runtime/Net.lean:413`). Exact revision 43b (`43b1698`) does not yet
 declare either, so a run at that revision that requires either accessor is prerequisite-blocked at setup
 (exit `2`), not a behavior red. Scenarios whose remaining prerequisite is a cleanup-batch or control-path
 capability the supported surface does not yet provide report a prerequisite (exit `2`) rather than passing
@@ -63,6 +63,20 @@ the named `.userError` values as `userError:<message>`. The marker `-` means no 
 the result category. `IO.Error` has no `Eq` instance, so these fields are compared by rendered text; this is
 lossless for the fixed `.userError` values this contract supplies. Category and exact-payload assertions are
 separate.
+
+### Supported selectors at this base
+
+Exactly five selectors run a behavioral case at this base: `CF1`, `CF2`, `CF3`, `CF9a` and `CF9f`. Every
+other defined selector (`CF4`, `CF5`, `CF6a`-`CF6c`, `CF7a`, `CF7b`, `CF8`, `CF9b`-`CF9e`, `CF9g`, `CF10`,
+`CF-drain`) reports the prerequisite it cannot satisfy and exits `2` before any assertion; an undefined
+selector name is a setup error. `CF4`, `CF6a`-`CF6c`, `CF9b`-`CF9e` and `CF9g` need a receipt/batch or
+cleanup-error control mode the supported surface does not provide, and `CF7a` needs a registration/take path
+whose post-take registration is absent. A prerequisite exit is setup evidence, never behavioral evidence: the
+blocked selector neither passes nor fails the case it names, and no blocked case is counted as covered.
+`CF5`, `CF8` and `CF-drain` remain blocked before their public routes are complete (#86, #88, #87), and
+`CF10` before a public pre-enqueue refusal trigger exists. `CF7b` is not supported yet: its adapted
+public-observable case arrives with the F1 finalizer surface, and the unregister-ID criterion recorded below
+is not the case that will be pinned.
 
 ### Exact-error check mode
 
