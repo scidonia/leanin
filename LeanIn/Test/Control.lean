@@ -6560,19 +6560,297 @@ private def cfOwnerIO {α : Type} (pc : Runtime.PinnedConn) (act : IO α) : Runt
   | .error e => throw e
   | .abort e => throw e
 
-/-- The classification a record uses for a pinned outcome. -/
-private def cfKind : Except IO.Error Unit → String
-  | .ok () => "ok"
+/-- The classification a record uses for an outcome, whatever payload a success carries. -/
+private def cfKind {α : Type} : Except IO.Error α → String
+  | .ok _ => "ok"
   | .error (.userError _) => "userError"
   | .error _ => "otherError"
 
-/-- Render an error-valued field. `.ok ()` does not apply and is `-`; a `.userError` carries its
-constructor tag and complete payload; any other constructor has no lossless exact payload and is the
-same `-` omission marker. -/
-private def cfErrorText : Except IO.Error Unit → String
-  | .ok () => "-"
+/-- Render an error-valued field. A success is `-` because the field names an error; a `.userError`
+carries its constructor tag and complete payload; any other constructor has no lossless exact payload
+and is the same `-` omission marker. -/
+private def cfErrorText {α : Type} : Except IO.Error α → String
+  | .ok _ => "-"
   | .error (.userError msg) => s!"userError:{msg}"
   | .error _ => "-"
+
+/-- Signal on a one-slot control channel. The channel is never closed and the send never finds it full,
+so both refusals are a broken control rather than a record value. -/
+private def cfTaskSignal (c : LeanIn.Task.Sync.Channel Unit) : LeanIn.Task.Async Unit := do
+  match ← LeanIn.Task.Sync.Channel.send c () with
+  | .sent => pure ()
+  | .full =>
+      monadLift (throw (IO.userError "cf: a control channel was full on a parking send") : IO Unit)
+  | .closed =>
+      monadLift (throw (IO.userError "cf: a control channel was closed before its signal") : IO Unit)
+
+/-- Wait for a one-slot control channel's signal. The channel is never closed and the wait always parks
+on an empty channel, so a close or a non-parking empty report is a broken control. -/
+private def cfTaskWait (c : LeanIn.Task.Sync.Channel Unit) : LeanIn.Task.Async Unit := do
+  match ← LeanIn.Task.Sync.Channel.recv c with
+  | .value () => pure ()
+  | .closed =>
+      monadLift (throw (IO.userError "cf: a control channel was closed before its signal") : IO Unit)
+  | .empty =>
+      monadLift (throw (IO.userError "cf: a control channel reported empty on a parking wait") : IO Unit)
+
+/-- Run one `Task.Async` record script on a fresh one-carrier executor. The script's own steps print the
+record; no pinned connection, no listener and no other harness state are involved. -/
+private def cfRunTaskScript (prog : LeanIn.Task.Async Unit) : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let _ ← Runtime.run e prog
+  return 0
+
+/-- **CF5's record.** `Runtime.race` returns the ready `Nat` task while the losing wrapped task's gated
+finalizer has only entered. The loser is probed with the public `Task.select` against the finalizer's own
+entry observer, so a handle that settled before its cleanup completed would win that select instead of the
+entry; the loser's own result is read only after the gate is released. The race contributes the
+`(index, value)` pair it returns; the entry observer contributes a fixed sentinel and no cleanup outcome. -/
+private def cfRaceRecord : LeanIn.Task.Async Unit := do
+  let startC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let enteredC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let gateC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let entered ← monadLift (IO.mkRef false)
+  let finals ← monadLift (IO.mkRef (0 : Nat))
+  let hooks ← monadLift Runtime.Hooks.new
+  -- The ready first task: resolve it before the race so its own value, not a cancellation, is the winner.
+  let winner ← LeanIn.Task.Async.spawn (pure (17 : Nat))
+  let _ ← LeanIn.Task.Async.await winner
+  -- The loser's body announces that its step ran and then parks; the wrapper registers the finalizer in
+  -- its first step, so the announcement also establishes that registration.
+  let loser ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal startC
+      let _ ← (Runtime.never : LeanIn.Task.Async Unit)
+      pure (0 : Nat))
+    (do
+      monadLift (entered.set true)
+      cfTaskSignal enteredC
+      cfTaskWait gateC
+      monadLift (finals.modify (· + 1))))
+  let enteredH ← LeanIn.Task.Async.spawn (do
+    cfTaskWait enteredC
+    pure (9 : Nat))
+  cfTaskWait startC
+  let v : Nat := 29
+  let (winnerIndex, winnerValue) ← Runtime.race hooks v winner [loser]
+  let (sel, _) ← LeanIn.Task.select loser [enteredH]
+  let entry ← monadLift (entered.get)
+  let entryText := if entry then "yes" else "no"
+  if sel == 1 then
+    cfTaskSignal gateC
+    let loserValue ← LeanIn.Task.Async.await loser
+    let count ← monadLift (finals.get)
+    monadLift (IO.println
+      (s!"cf|case=CF5|winnerIndex={winnerIndex}|winnerValue={winnerValue}|raceValue={v}" ++
+       s!"|selectIndex={sel}|finEntry={entryText}" ++
+       s!"|loserValueAfterGate={loserValue}|loserFinalizerCount={count}"))
+  else
+    -- The settled loser won the select, so no entry will come: nothing is released or awaited here.
+    let count ← monadLift (finals.get)
+    monadLift (IO.println
+      (s!"cf|case=CF5|winnerIndex={winnerIndex}|winnerValue={winnerValue}|raceValue={v}" ++
+       s!"|selectIndex={sel}|finEntry={entryText}" ++
+       s!"|loserValueAfterGate=-|loserFinalizerCount={count}"))
+
+/-- **CF-drain's record.** Public `Registry.drain` is still running while the cancelled wrapped handle's
+gated finalizer has only entered. The drain is spawned so its own step signals before it takes the
+registry, a same-executor heartbeat signals from its own step while the drain is pending, and the drain and
+the entry observer are selected between: a drain that returned before the entry would win that select
+instead. The heartbeat is the preservation control — it runs only if the drain did not block the carrier. -/
+private def cfDrainRecord : LeanIn.Task.Async Unit := do
+  let startC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let enteredC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let gateC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let drainStartedC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let heartbeatC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let entered ← monadLift (IO.mkRef false)
+  let finals ← monadLift (IO.mkRef (0 : Nat))
+  let reg ← monadLift
+    (LeanIn.Task.Registry.new : IO (LeanIn.Task.Registry (Except IO.Error Unit)))
+  let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal startC
+      let _ ← (Runtime.never : LeanIn.Task.Async Unit)
+      pure (Except.ok () : Except IO.Error Unit))
+    (do
+      monadLift (entered.set true)
+      cfTaskSignal enteredC
+      cfTaskWait gateC
+      monadLift (finals.modify (· + 1))))
+  let enteredH ← LeanIn.Task.Async.spawn (do
+    cfTaskWait enteredC
+    pure ())
+  cfTaskWait startC
+  let push ← LeanIn.Task.Async.push
+  monadLift (LeanIn.Task.Registry.add reg h)
+  monadLift (LeanIn.Task.Task.cancel h push
+    (Except.error (IO.userError "cf: CF-drain child cancelled")))
+  let drainH ← LeanIn.Task.Async.spawn (do
+    cfTaskSignal drainStartedC
+    LeanIn.Task.Registry.drain reg)
+  cfTaskWait drainStartedC
+  let _ ← LeanIn.Task.Async.spawn (cfTaskSignal heartbeatC)
+  cfTaskWait heartbeatC
+  let (sel, _) ← LeanIn.Task.select drainH [enteredH]
+  let entry ← monadLift (entered.get)
+  let entryText := if entry then "yes" else "no"
+  if sel == 1 then
+    cfTaskSignal gateC
+    let settled ← LeanIn.Task.Async.await h
+    let _ ← LeanIn.Task.Async.await drainH
+    let count ← monadLift (finals.get)
+    monadLift (IO.println
+      (s!"cf|case=CF-drain|selectIndex={sel}|finEntry={entryText}" ++
+       s!"|finalizerCount={count}|carrierBlocked=no" ++
+       s!"|outcome={cfKind settled}|outcomeError={cfErrorText settled}"))
+  else
+    -- The drain returned and won the select: neither handle is released or awaited, and the fields the
+    -- cut cannot observe are omitted rather than synthesised. The heartbeat signalled here too, so the
+    -- preservation control reports the event it measured rather than an omission.
+    monadLift (IO.println
+      (s!"cf|case=CF-drain|selectIndex={sel}|finEntry={entryText}" ++
+       "|finalizerCount=-|carrierBlocked=no|outcome=-|outcomeError=-"))
+
+/-- **CF7b's record.** A wrapped handle whose body has completed while its gated finalizer is running: the
+fin-entry observer wins the public `Task.select` while the handle is still unsettled, the cancellation then
+arrives, the handle is probed for readiness with a second `Task.select` before the gate is released, and it
+is awaited once after the release. -/
+private def cfCancelWhileGatedRecord : LeanIn.Task.Async Unit := do
+  let startC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let enteredC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let gateC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let entered ← monadLift (IO.mkRef false)
+  let finals ← monadLift (IO.mkRef (0 : Nat))
+  let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal startC
+      pure (Except.ok (7 : Nat)))
+    (do
+      monadLift (entered.set true)
+      cfTaskSignal enteredC
+      cfTaskWait gateC
+      monadLift (finals.modify (· + 1))))
+  let enteredH ← LeanIn.Task.Async.spawn (do
+    cfTaskWait enteredC
+    pure (Except.ok (9 : Nat)))
+  cfTaskWait startC
+  let (sel, _) ← LeanIn.Task.select h [enteredH]
+  let entry ← monadLift (entered.get)
+  let entryText := if entry then "yes" else "no"
+  if sel == 1 then
+    let push ← LeanIn.Task.Async.push
+    monadLift (LeanIn.Task.Task.cancel h push
+      (Except.error (IO.userError "cf: CF7b child cancelled")))
+    -- An already-resolved sentinel makes the second select a readiness probe: the handle wins only if it
+    -- has settled, and the sentinel wins while the parked finalizer still holds the settlement.
+    let readyH ← LeanIn.Task.Async.spawn (pure (Except.ok (0 : Nat)))
+    let _ ← LeanIn.Task.Async.await readyH
+    let (readySel, _) ← LeanIn.Task.select h [readyH]
+    let before := if readySel == 1 then "pending" else "ready"
+    cfTaskSignal gateC
+    let settled ← LeanIn.Task.Async.await h
+    let count ← monadLift (finals.get)
+    monadLift (IO.println
+      (s!"cf|case=CF7b|selectIndex={sel}|finEntry={entryText}|handleBeforeRelease={before}" ++
+       s!"|finalizerCount={count}" ++
+       s!"|outcome={cfKind settled}|outcomeError={cfErrorText settled}"))
+  else
+    -- The settled handle won the select, so no entry will come: no cancellation is issued and no cleanup
+    -- field is observed or synthesised.
+    monadLift (IO.println
+      (s!"cf|case=CF7b|selectIndex={sel}" ++
+       s!"|finEntry={entryText}" ++
+       "|handleBeforeRelease=-|finalizerCount=-|outcome=-|outcomeError=-"))
+
+/-- **CF11's record.** The finalizer's entry observer wins the public `Task.select` against the wrapped
+handle, which settles with the body's own value only after the gate is released. The observer waits on a
+sync channel, so the caller inspects no task cell and installs no registration hook. -/
+private def cfEntryObserverRecord : LeanIn.Task.Async Unit := do
+  let startC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let enteredC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let gateC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let finals ← monadLift (IO.mkRef (0 : Nat))
+  let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal startC
+      pure (7 : Nat))
+    (do
+      cfTaskSignal enteredC
+      cfTaskWait gateC
+      monadLift (finals.modify (· + 1))))
+  let entered ← LeanIn.Task.Async.spawn (do
+    cfTaskWait enteredC
+    pure (9 : Nat))
+  cfTaskWait startC
+  let (sel, selValue) ← LeanIn.Task.select h [entered]
+  if sel == 1 then
+    cfTaskSignal gateC
+    let value ← LeanIn.Task.Async.await h
+    let count ← monadLift (finals.get)
+    monadLift (IO.println
+      (s!"cf|case=CF11|selectIndex={sel}|selectedValue={selValue}" ++
+       s!"|finalizerCount={count}|handleValue={value}"))
+  else
+    -- The settled handle won the select, so no entry will come and the handle is not awaited here.
+    monadLift (IO.println
+      (s!"cf|case=CF11|selectIndex={sel}|selectedValue={selValue}|finalizerCount=-|handleValue=-"))
+
+/-- **CF12's record.** A cancelled wrapped handle whose finalizer is resumed through an ordinary
+sync-channel wait and then throws. A spawned `enteredH` owns the finalizer's entry signal, so
+`Task.select drainH [enteredH]` returns the entry observer only if the drain is still unsettled when the
+finalizer has entered and parked; the caller itself reads no entry event. Then one separate observer awaits
+the handle, the caller-side cleanup accessor is read only after that observer returns, and the drain is
+awaited separately: the handle keeps the caller's cancellation while the cleanup channel carries the
+finalizer's own failure. -/
+private def cfCleanupDeliveryRecord : LeanIn.Task.Async Unit := do
+  let startC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let enteredC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let gateC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let drainStartedC ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let reg ← monadLift
+    (LeanIn.Task.Registry.new : IO (LeanIn.Task.Registry (Except IO.Error Unit)))
+  let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal startC
+      let _ ← (Runtime.never : LeanIn.Task.Async Unit)
+      pure (Except.ok () : Except IO.Error Unit))
+    (do
+      cfTaskSignal enteredC
+      cfTaskWait gateC
+      monadLift (throw (IO.userError "cf: CF12 finalizer failed") : IO Unit)))
+  cfTaskWait startC
+  let push ← LeanIn.Task.Async.push
+  monadLift (LeanIn.Task.Registry.add reg h)
+  -- The entry observer is the signal's only reader, so its resolved cell is the select's second handle. It
+  -- is spawned before the cancellation, which is what starts the finalizer that signals the channel.
+  let enteredH ← LeanIn.Task.Async.spawn (do
+    cfTaskWait enteredC
+    pure ())
+  monadLift (LeanIn.Task.Task.cancel h push
+    (Except.error (IO.userError "cf: CF12 child cancelled")))
+  let drainH ← LeanIn.Task.Async.spawn (do
+    cfTaskSignal drainStartedC
+    LeanIn.Task.Registry.drain reg)
+  cfTaskWait drainStartedC
+  let (sel, _) ← LeanIn.Task.select drainH [enteredH]
+  if sel == 1 then
+    -- The entry observer won while the drain was unsettled and the gate was still closed, so the drain's
+    -- own await of `h` cannot have returned before the finalizer's cleanup.
+    let observer ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.await h)
+    cfTaskSignal gateC
+    let settled ← LeanIn.Task.Async.await observer
+    let cleanup ← LeanIn.Task.Task.awaitCleanup h
+    let _ ← LeanIn.Task.Async.await drainH
+    monadLift (IO.println
+      (s!"cf|case=CF12|drainSelectIndex={sel}|awaitOutcome={cfKind settled}" ++
+       s!"|awaitError={cfErrorText settled}|cleanupOutcome={cfKind cleanup}" ++
+       s!"|cleanupError={cfErrorText cleanup}"))
+  else
+    -- The drain settled before the finalizer entered: nothing further is released or awaited.
+    monadLift (IO.println
+      (s!"cf|case=CF12|drainSelectIndex={sel}" ++
+       "|awaitOutcome=-|awaitError=-|cleanupOutcome=-|cleanupError=-"))
 
 /-- The child's first step: announce that it has started, then park. The announcement resumes a parked
 parent through the connection's owner route; the parent therefore cancels a child whose body has run. -/
@@ -6630,9 +6908,8 @@ private def cfGateRelease (m : Std.BaseMutex) (cv : Std.Condvar) (entered settle
     | some resume => resume (.value ())
     | none => pure ()
 
-/-- Run one cancellation-finalizer record on one pinned connection. -/
-private def cancelFinalizer (args : List String) : IO UInt32 := do
-  let scenario := args.head?.getD "CF1"
+/-- Run one pinned cancellation-finalizer record on one pinned connection. -/
+private def cancelFinalizerPinned (scenario : String) : IO UInt32 := do
   let addrCell ← IO.mkRef (none : Option Std.Net.SocketAddress)
   let announced ← IO.mkRef false
   let announceM ← Std.BaseMutex.new
@@ -6809,6 +7086,18 @@ private def cancelFinalizer (args : List String) : IO UInt32 := do
         pure ()
     | none => pure ()
     return 0
+
+/-- Dispatch one cancellation-finalizer record. The `Task.Async` cases run their own script on a fresh
+executor; every other selector keeps the pinned owner-route harness above. -/
+private def cancelFinalizer (args : List String) : IO UInt32 := do
+  let scenario := args.head?.getD "CF1"
+  match scenario with
+  | "CF5" => cfRunTaskScript cfRaceRecord
+  | "CF-drain" => cfRunTaskScript cfDrainRecord
+  | "CF7b" => cfRunTaskScript cfCancelWhileGatedRecord
+  | "CF11" => cfRunTaskScript cfEntryObserverRecord
+  | "CF12" => cfRunTaskScript cfCleanupDeliveryRecord
+  | _ => cancelFinalizerPinned scenario
 
 /-! ## Cross-carrier cancellation record (CS1)
 
