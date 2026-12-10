@@ -568,10 +568,14 @@ release runs the full suite and the model checks.
       "dependsOn": [],
       "consumes": [],
       "ownedPaths": [
-        "LeanIn/Http/",
+        "LeanIn/Http.lean",
+        "LeanIn/Http",
         "LeanIn/Net.lean",
         "LeanIn/Test/Control.lean",
         "LeanIn/Exe/Controls.lean",
+        "LeanIn/Exe/StdServer.lean",
+        "LeanIn/Exe/HandlerContract.lean",
+        "LeanIn/Exe/Examples.lean",
         "lakefile.lean",
         "README.md",
         "docs/interface.md",
@@ -584,7 +588,9 @@ release runs the full suite and the model checks.
         "tests/std-date.sh",
         "tests/http-stream.sh",
         "tests/executor-contract.md",
-        "tests/executor-contract.sh"
+        "tests/executor-contract.sh",
+        "bench/",
+        ".github/workflows/"
       ],
       "overlap": "serialize",
       "overlapNote": "Shares docs/interface/decisions/transport and Test/Control/executor with D0; serialized after D0. Downstream gate cleared: sc-http-lean v0.14.0 (HTTP/1.1 server) is released.",
@@ -724,4 +730,5 @@ release runs the full suite and the model checks.
   ]
 }
 ```
+
 
