@@ -675,7 +675,9 @@ release runs the full suite and the model checks.
         "LeanIn/Net/Error.lean",
         "LeanIn/Test/TransportContract.lean",
         "docs/nats-client-transport-requirements.md",
-        "docs/nats-transport-plan.md"
+        "docs/nats-transport-plan.md",
+        "examples/handler-package/lake-manifest.json",
+        "flake.nix"
       ],
       "overlap": "serialize",
       "overlapNote": "Shares docs/Net with R0H and D0; serialized after them. TLS ownership is downstream (nats-lean/sc-http-lean); not a release gate per the release decision.",
@@ -781,6 +783,7 @@ release runs the full suite and the model checks.
   ]
 }
 ```
+
 
 
 
