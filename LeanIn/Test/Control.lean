@@ -6624,10 +6624,10 @@ private def cfRaceRecord : LeanIn.Task.Async Unit := do
       let _ ← (Runtime.never : LeanIn.Task.Async Unit)
       pure (0 : Nat))
     (do
-      monadLift (entered.set true)
+      monadLift (entered.set true : IO Unit)
       cfTaskSignal enteredC
       cfTaskWait gateC
-      monadLift (finals.modify (· + 1))))
+      monadLift (finals.modify (· + 1) : IO Unit)))
   let enteredH ← LeanIn.Task.Async.spawn (do
     cfTaskWait enteredC
     pure (9 : Nat))
@@ -6635,19 +6635,19 @@ private def cfRaceRecord : LeanIn.Task.Async Unit := do
   let v : Nat := 29
   let (winnerIndex, winnerValue) ← Runtime.race hooks v winner [loser]
   let (sel, _) ← LeanIn.Task.select loser [enteredH]
-  let entry ← monadLift (entered.get)
+  let entry ← monadLift (entered.get : IO Bool)
   let entryText := if entry then "yes" else "no"
   if sel == 1 then
     cfTaskSignal gateC
     let loserValue ← LeanIn.Task.Async.await loser
-    let count ← monadLift (finals.get)
+    let count ← monadLift (finals.get : IO Nat)
     monadLift (IO.println
       (s!"cf|case=CF5|winnerIndex={winnerIndex}|winnerValue={winnerValue}|raceValue={v}" ++
        s!"|selectIndex={sel}|finEntry={entryText}" ++
        s!"|loserValueAfterGate={loserValue}|loserFinalizerCount={count}"))
   else
     -- The settled loser won the select, so no entry will come: nothing is released or awaited here.
-    let count ← monadLift (finals.get)
+    let count ← monadLift (finals.get : IO Nat)
     monadLift (IO.println
       (s!"cf|case=CF5|winnerIndex={winnerIndex}|winnerValue={winnerValue}|raceValue={v}" ++
        s!"|selectIndex={sel}|finEntry={entryText}" ++
@@ -6674,10 +6674,10 @@ private def cfDrainRecord : LeanIn.Task.Async Unit := do
       let _ ← (Runtime.never : LeanIn.Task.Async Unit)
       pure (Except.ok () : Except IO.Error Unit))
     (do
-      monadLift (entered.set true)
+      monadLift (entered.set true : IO Unit)
       cfTaskSignal enteredC
       cfTaskWait gateC
-      monadLift (finals.modify (· + 1))))
+      monadLift (finals.modify (· + 1) : IO Unit)))
   let enteredH ← LeanIn.Task.Async.spawn (do
     cfTaskWait enteredC
     pure ())
@@ -6693,13 +6693,13 @@ private def cfDrainRecord : LeanIn.Task.Async Unit := do
   let _ ← LeanIn.Task.Async.spawn (cfTaskSignal heartbeatC)
   cfTaskWait heartbeatC
   let (sel, _) ← LeanIn.Task.select drainH [enteredH]
-  let entry ← monadLift (entered.get)
+  let entry ← monadLift (entered.get : IO Bool)
   let entryText := if entry then "yes" else "no"
   if sel == 1 then
     cfTaskSignal gateC
     let settled ← LeanIn.Task.Async.await h
     let _ ← LeanIn.Task.Async.await drainH
-    let count ← monadLift (finals.get)
+    let count ← monadLift (finals.get : IO Nat)
     monadLift (IO.println
       (s!"cf|case=CF-drain|selectIndex={sel}|finEntry={entryText}" ++
        s!"|finalizerCount={count}|carrierBlocked=no" ++
@@ -6727,16 +6727,16 @@ private def cfCancelWhileGatedRecord : LeanIn.Task.Async Unit := do
       cfTaskSignal startC
       pure (Except.ok (7 : Nat)))
     (do
-      monadLift (entered.set true)
+      monadLift (entered.set true : IO Unit)
       cfTaskSignal enteredC
       cfTaskWait gateC
-      monadLift (finals.modify (· + 1))))
+      monadLift (finals.modify (· + 1) : IO Unit)))
   let enteredH ← LeanIn.Task.Async.spawn (do
     cfTaskWait enteredC
     pure (Except.ok (9 : Nat)))
   cfTaskWait startC
   let (sel, _) ← LeanIn.Task.select h [enteredH]
-  let entry ← monadLift (entered.get)
+  let entry ← monadLift (entered.get : IO Bool)
   let entryText := if entry then "yes" else "no"
   if sel == 1 then
     let push ← LeanIn.Task.Async.push
@@ -6750,7 +6750,7 @@ private def cfCancelWhileGatedRecord : LeanIn.Task.Async Unit := do
     let before := if readySel == 1 then "pending" else "ready"
     cfTaskSignal gateC
     let settled ← LeanIn.Task.Async.await h
-    let count ← monadLift (finals.get)
+    let count ← monadLift (finals.get : IO Nat)
     monadLift (IO.println
       (s!"cf|case=CF7b|selectIndex={sel}|finEntry={entryText}|handleBeforeRelease={before}" ++
        s!"|finalizerCount={count}" ++
@@ -6778,7 +6778,7 @@ private def cfEntryObserverRecord : LeanIn.Task.Async Unit := do
     (do
       cfTaskSignal enteredC
       cfTaskWait gateC
-      monadLift (finals.modify (· + 1))))
+      monadLift (finals.modify (· + 1) : IO Unit)))
   let entered ← LeanIn.Task.Async.spawn (do
     cfTaskWait enteredC
     pure (9 : Nat))
@@ -6787,7 +6787,7 @@ private def cfEntryObserverRecord : LeanIn.Task.Async Unit := do
   if sel == 1 then
     cfTaskSignal gateC
     let value ← LeanIn.Task.Async.await h
-    let count ← monadLift (finals.get)
+    let count ← monadLift (finals.get : IO Nat)
     monadLift (IO.println
       (s!"cf|case=CF11|selectIndex={sel}|selectedValue={selValue}" ++
        s!"|finalizerCount={count}|handleValue={value}"))
