@@ -632,7 +632,12 @@ release runs the full suite and the model checks.
         "lakefile.lean",
         "lake-manifest.json",
         "tests/tls-fixture.py",
-        "tests/tls-fixture.sh"
+        "tests/tls-fixture.sh",
+        "tests/multi-chunk-read-contract.md",
+        "tests/multi-chunk-read-contract.sh",
+        "tests/transport-acceptance.md",
+        "tests/transport-acceptance.sh",
+        ".github/workflows/ci.yml"
       ],
       "overlap": "serialize",
       "overlapNote": "Shares docs/Net with R0H and D0; serialized after them. TLS ownership is downstream (nats-lean/sc-http-lean); not a release gate per the release decision.",
@@ -738,6 +743,7 @@ release runs the full suite and the model checks.
   ]
 }
 ```
+
 
 
 
