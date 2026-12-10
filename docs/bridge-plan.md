@@ -1,6 +1,6 @@
 # The runtime bridge: the decision, the corrections, and the programme
 
-`LeanIn/Theory/Bridge.lean` states seven axioms — A1–A5 and A7 — as the whole of the trusted connection
+`LeanIn/Theory/Bridge.lean` states the operation contracts — one per native operation the scheduler uses — as the whole of the trusted connection
 between the model in `LeanIn/Theory/World.lean` and the running `BaseIO` operations. This document
 records what those statements can and cannot carry, the single decision the rest follows from, the
 corrections that decision implies, and the larger undertaking that would replace them with a
@@ -257,7 +257,7 @@ correct it, so it belongs with the owner of the plan, not in a repair.
 
 ## The evidence, and its limits
 
-The defects above come from reading the seven axioms, `World.lean`, `Control.lean` and
+The defects above come from reading the bridge axioms, `World.lean`, `Control.lean` and
 `LeanIn_Bridge_Axioms_Handoff.txt`, together with the repairs already landed.
 
 Two limits are worth stating plainly:
