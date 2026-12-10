@@ -56,9 +56,9 @@ The mapping from runtime objects to model indices is carried **alongside** the w
 
 It has to be, for a mechanical reason rather than an aesthetic one: a world-indexed claim has to be
 re-established after every step, and no axiom did. After any call you no longer knew that `m` was the
-lock at `l`, so no *second* call on the same object could be reasoned about -- the seven axioms were
-unusable in sequence, which is why nothing downstream consumed them. With the map fixed outside the
-world, `IsLock r m l` survives every transition for free and the axioms compose.
+lock at `l`, so no *second* call on the same object could be reasoned about -- the operation contracts
+were unusable in sequence, which is why nothing downstream consumed them. With the map fixed outside
+the world, `IsLock r m l` survives every transition for free and the axioms compose.
 
 It is a **parameter of the interpretation**, not only of the statements that use it, and that is a repair
 rather than a tidy-up. With the map outside `Runs`, one witness could be re-instantiated at every
