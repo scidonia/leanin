@@ -912,18 +912,16 @@ def spawnShared (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) := do
   e.pushInject (Task.Item.sendable it)
   return ⟨cell, cancel⟩
 
-/-- **Run `a` on `p` carriers and wait for it.** The caller does not park on the carriers' condition
-variable: it polls the program's completion cell, so a `notifyOne` meant for a worker cannot be taken by the
-caller. The poll also watches the carriers themselves (`Carriers.anyFinished`), so a carrier that ends before the
-program completes — an exception escaping its shift — ends the wait instead of leaving the caller polling for a
-completion that cannot arrive. The carriers are stopped and joined on every exit after they start, and a worker's
-own failure is raised by the join rather than reported as a clean run; a carrier that left without a result
-surfaces as the existing no-result error. -/
-def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carriers cap × α) := do
-  if p == 0 then throw (.userError "Runtime.runCarriersWait: at least one carrier is required")
-  let c ← startCarriersFrom e 0 p
+/-- **Wait for the program a route drives on carriers it already started, then release them.** The caller does
+not park on the carriers' condition variable: it polls the program's completion cell, so a `notifyOne` meant for
+a worker cannot be taken by the caller. The poll also watches the carriers themselves (`Carriers.anyFinished`),
+so a carrier that ends before the program completes — an exception escaping its shift — ends the wait instead of
+leaving the caller polling for a completion that cannot arrive. The carriers are stopped and joined on every
+exit, and a worker's own failure is raised by the join rather than reported as a clean run; a carrier that left
+without a result surfaces as the existing no-result error. -/
+private def waitCarriers (e : Executor cap) (c : Carriers cap) (a : Task.Async α) : IO α := do
   -- Everything after startup — allocating the completion cell, clearing the flag, building and pushing the root's
-  -- item, the wait, and reading the result — is under one cleanup: any failure stops the carriers it started and
+  -- item, the wait, and reading the result — is under one cleanup: any failure stops the carriers it was given and
   -- joins them before it is propagated. `Carriers.join` awaits every thread before raising, so a failure does not
   -- skip the carriers after the one that reported it.
   try
@@ -950,7 +948,7 @@ def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carri
     -- Read the result after the wait only: a completion recorded while a carrier is leaving is still returned,
     -- and a carrier that left without one surfaces as the existing no-result error.
     match ← done.atomically do return (← get) with
-    | some v => return (c, v)
+    | some v => return v
     | none => throw (.userError "runCarriersWait: no result")
   finally
     -- A stop that throws must not skip the join: joining is what awaits every carrier and surfaces a worker's
@@ -959,6 +957,19 @@ def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carri
       c.stop
     finally
       c.join
+
+/-- **Run `a` on `p` carriers and wait for it.** The caller does not park on the carriers' condition
+variable: it polls the program's completion cell, so a `notifyOne` meant for a worker cannot be taken by the
+caller. The poll also watches the carriers themselves (`Carriers.anyFinished`), so a carrier that ends before the
+program completes — an exception escaping its shift — ends the wait instead of leaving the caller polling for a
+completion that cannot arrive. The carriers are stopped and joined on every exit after they start, and a worker's
+own failure is raised by the join rather than reported as a clean run; a carrier that left without a result
+surfaces as the existing no-result error. -/
+def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carriers cap × α) := do
+  if p == 0 then throw (.userError "Runtime.runCarriersWait: at least one carrier is required")
+  let c ← startCarriersFrom e 0 p
+  let v ← waitCarriers e c a
+  return (c, v)
 
 /-- The owner-only pinned verb for a worker: the lane alone, no readiness bit and no wake, because the owner
 is the caller. -/
@@ -1053,9 +1064,11 @@ private def GroupListeners.abortAccepts (g : GroupListeners) (e : Executor cap)
     catch _ =>
       pure ()
 
-/-- Close every registered member's accept side, best effort. Used by a startup rollback: a failed arming must
-not leave a sibling listening on a group that will never accept, so each loop's close is queued even though
-the sibling also closes its own listener after the terminal result reaches it. -/
+/-- Close every registered member's accept side, best effort. Used by a startup rollback and by a carrier's own
+exit: a failed arming must not leave a sibling listening on a group that will never accept, and a carrier that
+leaves must not leave its siblings accepting on a group it can no longer serve. Each loop's close is queued even
+though the sibling also closes its own listener after the terminal result reaches it, or after its own accept is
+stopped. -/
 private def GroupListeners.closeAll (g : GroupListeners) : IO Unit := do
   let ls ← g.members.atomically do pure (← get)
   for l in ls do
@@ -1383,7 +1396,21 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
   let program : Task.EAsync IO.Error Unit := do
     let cancel ← monadLift Task.Cancel.new
     Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨result, cancel⟩)
-  let (c, outcome) ← runCarriersWait e p program
+  -- The carriers this route starts retire the whole listener group from their own threads as they leave, before
+  -- each loop context is released. A raw exception ends a carrier's shift before any group callback runs, so this
+  -- is what closes the source and every sibling listener on that path: the leaving carrier still owns its loop,
+  -- and `abortAccepts` reaches each member's parked accept through that member's own lane.
+  let c ← startCarriersFromOnExit e 0 p (fun worker => do
+    group.abortAccepts e worker
+    group.closeAll)
+  -- The wait raises what a carrier's own exit reported — a raw exception ends that carrier's thread and the
+  -- join raises it. The route reports that failure through the result shape it already returns, so the caller
+  -- reads the same `IO.Error` from the pair's `Except` instead of from a throw.
+  let outcome : Except IO.Error Unit ←
+    try
+      waitCarriers e c program
+    catch err =>
+      pure (.error err)
   return (c, outcome)
 
 /-- **Serve one listener per carrier for the explicit group route, pinned by default.** Worker `0` binds the
@@ -1403,9 +1430,13 @@ step and every later completion stay on the accepting carrier, and `Conn.deliver
 after enqueueing. The bootstrap tasks are placed in each worker's own LIFO slot before the carriers start, so
 the owner that binds a loop is fixed by placement rather than by a wake that cannot target it.
 
-The handler is the route's `Pinned Unit` body over a `PinnedConn`, so a handler failure must travel as the
-pinned effect's error. A raw `IO` exception escaping a handler, and calling `serveGroupCarriers` on an executor
-with pre-existing carriers, are unsupported until lifecycle hardening under `scidonia/leanin#65`. -/
+The handler is the route's `Pinned Unit` body over a `PinnedConn`. A typed handler failure travels through the
+pinned effect's error. Any failure from `waitCarriers` is returned in the existing inner `.error` instead of
+being thrown by this route; this includes raw carrier exit, `c.stop` failure, and a carrier that leaves without a
+result. The returned error may come from cleanup or teardown rather than the original failure. On raw carrier
+exit, the route aborts accepts and closes the group's listeners before that carrier's loop is released. Direct
+`runCarriersWait`, `Carriers.join`, and `c.stop` calls remain throwing; startup/preflight failures remain outer
+IO exceptions. Calling `serveGroupCarriers` on an executor with pre-existing carriers remains unsupported. -/
 def serveGroupCarriers (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
@@ -1414,7 +1445,12 @@ def serveGroupCarriers (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std
 
 /-- **The shared counterpart of `serveGroupCarriers`.** The same carrier-local accept loops and startup
 protocol; each accepted connection's handler is spawned on the shared inject instead of being pinned to the
-accepting worker, and no delivery route is installed. -/
+accepting worker, and no delivery route is installed. Any failure from `waitCarriers` is returned in the
+existing inner `.error` instead of being thrown; this includes raw carrier exit, `c.stop` failure, and a carrier
+that leaves without a result. The returned error may come from cleanup or teardown rather than the original
+failure. On raw carrier exit, the group aborts accepts and closes its listeners before that carrier's loop is
+released. Direct `runCarriersWait`, `Carriers.join`, and `c.stop` calls remain throwing; startup/preflight
+failures remain outer IO exceptions. Serving with pre-existing carriers remains unsupported. -/
 def serveGroupCarriersShared (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)

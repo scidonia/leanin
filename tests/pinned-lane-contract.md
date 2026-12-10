@@ -20,9 +20,10 @@ production behavior is changed to make a record appear, and the local loopback c
 remote service and no live clock.
 
 **Limits.** Handlers are `PinnedConn → Pinned Unit`, and a handler failure travels as that computation's
-`Except IO.Error` outcome. A raw
-`IO` exception escaping a handler, and calling `Runtime.serveGroupCarriers` on an executor that already has
-carriers, are unsupported until `scidonia/leanin#65`; this contract does not establish either case.
+`Except IO.Error` outcome. A raw handler exception exiting a carrier in either group route returns in its
+existing inner `.error` after group listeners are aborted and closed before carrier-loop shutdown; other raw
+`IO` exceptions remain unsupported. Calling `Runtime.serveGroupCarriers` on an executor that already has
+carriers remains unsupported; this contract does not establish that case.
 
 Thread fields are decimal thread ids. `acceptedLoop` is the owner thread of the loop that accepted the
 connection, read with `Runtime.PinnedConn.acceptedLoopId?` before the body's first operation. The record also carries
