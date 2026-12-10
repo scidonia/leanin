@@ -2,15 +2,16 @@
 #
 # Per-loop listener contract. See tests/per-loop-listener-contract.md.
 #
-# The actor is the existing `server` executable plus loopback HTTP clients. PL1 and PL3 select the explicit
-# group route with `LEANIN_PER_LOOP_LISTENERS=reuseport`; PL2 forces the single-acceptor fallback with
-# `LEANIN_PER_LOOP_LISTENERS=handoff`. Every scenario starts `server 0 workers=2 count=64 test-clock`, reads
-# the announced ephemeral loopback port, opens 64 connections (one distinct source port and one distinct
-# target `/plN/<i>` per connection), sends all requests, and reads every reply. The run then reports one
-# `perLoop|route=<route>` record, one handler record per request with that connection's `acceptedLoop`, and
-# one `loopObservation` row per returned carrier loop. The fixture binds each request's target to the same
-# record's `acceptedLoop`, binds those values to the loop owners reported for workers 0 and 1, and requires
-# both loops to be represented.
+# The actor is the `controls` executable's raw-TCP serving mode plus loopback clients. PL1 and PL3 select
+# the explicit group route with `LEANIN_PER_LOOP_LISTENERS=reuseport`; PL2 forces the single-acceptor
+# fallback with `LEANIN_PER_LOOP_LISTENERS=handoff`. PL1–PL3 start
+# `controls --carrier-server 0 workers=2 count=64 test-clock`, read the announced ephemeral loopback port,
+# open 64 connections (one distinct source port and one distinct payload `/plN/<i>` per connection), send
+# every payload and half-close, and read every echo. The run then reports one `perLoop|route=<route>`
+# record, one handler record per connection with that connection's `acceptedLoop`, and one `loopObservation`
+# row per returned carrier loop. The fixture binds each connection's payload to the same record's
+# `acceptedLoop`, binds those values to the loop owners reported for workers 0 and 1, and requires both
+# loops to be represented.
 #
 # PL1 requires the reuseport route and both loops represented by per-connection records. PL2 requires the
 # handoff route and both target loops represented, so at least one connection's record names a loop other than
@@ -19,21 +20,22 @@
 # control that must find the port held, and a post-exit bind that must find it free. PL3 observes a full-group
 # close followed by process exit; it does not exercise a mid-service per-loop closure.
 #
-# The record detector is exercised in the same invocation on a well-formed pair of loop rows and request
-# records and on near misses it must reject: one loop only, a repeated request ID, an acceptedLoop that is not a
-# reported owner, a request record without acceptedLoop, a route record for the other route, and a single
-# loop row. The ordinary route is the affirmative control that the group fields are not default server output:
-# `server 0 workers=1 count=2 test-clock` with no selector must print two ordinary handler records, no
-# `perLoop|` record, and no `acceptedLoop` field. Before that absence is asserted, the same raw-log route and
-# `acceptedLoop` detectors must report presence on a synthetic group log, so an absence check that cannot see
-# the field does not pass vacuously. A control that does not hold is a setup error (exit 2).
+# The record detector is exercised in the same invocation on a well-formed pair of loop rows and connection
+# records and on near misses it must reject: one loop only, a repeated payload, an acceptedLoop that is not a
+# reported owner, a connection record without acceptedLoop, a route record for the other route, and a single
+# loop row. PL1–PL3 also run the ordinary route as the affirmative control that the group fields are not
+# default control output: `controls --carrier-server 0 workers=1 count=2 test-clock` with no selector must
+# print two ordinary handler records, no `perLoop|` record, and no `acceptedLoop` field. Before that absence
+# is asserted, the same raw-log route and `acceptedLoop` detectors must report presence on a synthetic group
+# log, so an absence check that cannot see the field does not pass vacuously. A control that does not hold is
+# a setup error (exit 2).
 #
 # C4 separately launches a temporary Lean helper whose top-level main binds with the existing ordinary
 # `Listener.bind` API outside any carrier or single-carrier driver. A Python loopback client is accepted by the
 # default pump; while the helper holds that listener, a same-UID `SO_REUSEADDR` + `SO_REUSEPORT` probe first
 # proves group joining on a separate ephemeral port and then requires `EADDRINUSE` at the ordinary listener's
-# exact address. The default-server output control above binds inside `runCarriersWait` and is not evidence for
-# this off-carrier path.
+# exact address. C4 starts no control server: the ordinary-route output control above belongs to PL1–PL3, binds
+# inside `runCarriersWait`, and is not evidence for this off-carrier path.
 
 #
 # Output absence is classified as the scenario's own Then: a missing or malformed group record, a request
@@ -63,19 +65,19 @@ PL1)
   readonly route='reuseport'
   readonly selector='reuseport'
   readonly target_prefix='pl1'
-  readonly then_text='PL1 Then: the reuseport group reports exactly one reuseport route record, serves the 64 distinct request targets once each, and every request record pairs its target with an acceptedLoop that is a loop owner reported for worker 0 or 1, with both owners represented and distinct'
+  readonly then_text='PL1 Then: the reuseport group reports exactly one reuseport route record, serves the 64 distinct payloads once each, and every connection record pairs its payload with an acceptedLoop that is a loop owner reported for worker 0 or 1, with both owners represented and distinct'
   ;;
 PL2)
   readonly route='handoff'
   readonly selector='handoff'
   readonly target_prefix='pl2'
-  readonly then_text='PL2 Then: the single-acceptor handoff group reports exactly one handoff route record, serves the 64 distinct request targets once each, and every request record pairs its target with an acceptedLoop that is a loop owner reported for worker 0 or 1, with both owners represented and distinct'
+  readonly then_text='PL2 Then: the single-acceptor handoff group reports exactly one handoff route record, serves the 64 distinct payloads once each, and every connection record pairs its payload with an acceptedLoop that is a loop owner reported for worker 0 or 1, with both owners represented and distinct'
   ;;
 PL3)
   readonly route='reuseport'
   readonly selector='reuseport'
   readonly target_prefix='pl3'
-  readonly then_text='PL3 Then: the reuseport group serves the 64 distinct request targets once each with every acceptedLoop a distinct reported loop owner for worker 0 or 1 and both represented, reports the reuseport route, returns both loops with process status 0 after the finite group, and leaves the group port bindable again while it was held during service'
+  readonly then_text='PL3 Then: the reuseport group serves the 64 distinct payloads once each with every acceptedLoop a distinct reported loop owner for worker 0 or 1 and both represented, reports the reuseport route, returns both loops with process status 0 after the finite group, and leaves the group port bindable again while it was held during service'
   ;;
 C4)
   readonly then_text='C4 Then: a same-UID socket configured with SO_REUSEADDR and SO_REUSEPORT cannot join the exact address of an ordinary Listener.bind listener; bind must fail with EADDRINUSE'
@@ -140,7 +142,7 @@ trap cleanup EXIT
 # The Then detector, as one function over canonical records:
 #   route-file:    one `reuseport` or `handoff` line per printed perLoop record, or a MALFORMED: line
 #   loops-file:    `<worker><TAB><owner>` per loopObservation row, or an `M<TAB>...` malformed line
-#   handlers-file: `<target><TAB><acceptedLoop or ->` per request record, or an `M<TAB>...` malformed line
+#   handlers-file: `<payload><TAB><acceptedLoop or ->` per connection record, or an `M<TAB>...` malformed line
 #   targets-file:  the targets the fixture sent, one per line
 #
 # It binds each request's own target to that record's acceptedLoop, binds those values to the owners reported
@@ -192,32 +194,32 @@ for raw in open(handlers_file, errors='replace'):
     if not line:
         continue
     if line.startswith('M\t'):
-        fail('malformed request record: ' + line[2:])
+        fail('malformed connection record: ' + line[2:])
     parts = line.split('\t')
     if len(parts) != 2:
-        fail('request record does not carry a target and an acceptedLoop: ' + line)
+        fail('connection record does not carry a payload and an acceptedLoop: ' + line)
     handlers.append((parts[0], parts[1]))
 
 if len(handlers) != expected_count:
-    fail('expected %d request records, got %d' % (expected_count, len(handlers)))
+    fail('expected %d connection records, got %d' % (expected_count, len(handlers)))
 
 seen = {}
 accepted = []
 for target, loop in handlers:
     if target not in target_set:
-        fail('request record names an unexpected target %r' % target)
+        fail('connection record names an unexpected payload %r' % target)
     if target in seen:
-        fail('duplicate request record for target %r' % target)
+        fail('duplicate connection record for payload %r' % target)
     seen[target] = loop
     if loop in ('', '-', 'none'):
-        fail('request record for %r carries no acceptedLoop' % target)
+        fail('connection record for %r carries no acceptedLoop' % target)
     if not loop.isdigit():
-        fail('request record for %r carries a non-numeric acceptedLoop %r' % (target, loop))
+        fail('connection record for %r carries a non-numeric acceptedLoop %r' % (target, loop))
     accepted.append(int(loop))
 
 missing = [t for t in targets if t not in seen]
 if missing:
-    fail('no request record for targets %r' % missing)
+    fail('no connection record for payloads %r' % missing)
 
 owners = (owner[0], owner[1])
 for loop in accepted:
@@ -225,7 +227,7 @@ for loop in accepted:
         fail('acceptedLoop %d is not a reported loop owner %r' % (loop, owners))
 for owner_id in owners:
     if owner_id not in accepted:
-        fail('no request record reports loop owner %d, so both loops are not represented' % owner_id)
+        fail('no connection record reports loop owner %d, so both loops are not represented' % owner_id)
 
 routes = [line.strip() for line in open(route_file, errors='replace') if line.strip()]
 for line in routes:
@@ -234,7 +236,7 @@ for line in routes:
 if routes != [expected_route]:
     fail('route records are %r, expected exactly [%r]' % (routes, expected_route))
 
-print('ok: %d request records across both loops %d and %d, route %s'
+print('ok: %d connection records across both loops %d and %d, route %s'
       % (expected_count, owner[0], owner[1], expected_route))
 PY
 }
@@ -254,7 +256,7 @@ log, route_out, loops_out, handlers_out = sys.argv[1:5]
 route_re = re.compile(r'^perLoop[|]route=(reuseport|handoff)$')
 loop_re = re.compile(r'^loopObservation[|]worker=([0-9]+)[|]owner=(some:([0-9]+)|none)[|]handle=[0-9]+[|]polls=[0-9]+$')
 handler_re = re.compile(
-    r'^  ([A-Z]+) (\S+) -> 200, on carrier ([0-9]+), pump (none|[0-9]+)(?: acceptedLoop=([0-9]+|none))?$')
+    r'^  (\S+) -> echo, on carrier ([0-9]+), pump (none|[0-9]+)(?: acceptedLoop=([0-9]+|none))?$')
 
 routes = []
 loops = []
@@ -273,11 +275,11 @@ for raw in open(log, errors='replace'):
             loops.append('%s\t%s' % (worker, owner))
         else:
             loops.append('M\t' + line)
-    elif '-> 200, on carrier' in line:
+    elif '-> echo, on carrier' in line:
         match = handler_re.match(line)
         if match:
-            accepted = match.group(5)
-            handlers.append('%s\t%s' % (match.group(2), accepted if accepted is not None else '-'))
+            accepted = match.group(4)
+            handlers.append('%s\t%s' % (match.group(1), accepted if accepted is not None else '-'))
         else:
             handlers.append('M\t' + line)
 
@@ -321,11 +323,10 @@ wait_for_port() {
   return 1
 }
 
-# client_exchange <port> <targets-file> — open one connection per target (each a distinct source port), send
-# all requests before reading any reply, and read every reply to EOF. The reply must be `HTTP/1.1 200 OK`
-# whose body is exactly the echo for that connection's own target, so a crossed or absent response fails the
-# exchange. This is setup, not the scenario's Then: a connection, reply or timeout failure exits nonzero and
-# the caller reports a setup error.
+# client_exchange <port> <targets-file> — open one connection per payload (each a distinct source port), send
+# every payload, half-close each write side, and read every echo to EOF. The reply must be exactly that
+# connection's own payload, so a crossed or absent echo fails the exchange. This is setup, not the scenario's
+# Then: a connection, echo or timeout failure exits nonzero and the caller reports a setup error.
 client_exchange() {
   timeout "$watchdog_seconds" python3 - "$1" "$2" <<'PY'
 import socket
@@ -344,7 +345,8 @@ try:
         sock.settimeout(20)
         connections.append((target, sock))
     for target, sock in connections:
-        sock.sendall(("GET %s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" % target).encode())
+        sock.sendall(target.encode())
+        sock.shutdown(socket.SHUT_WR)
     for target, sock in connections:
         data = b""
         while True:
@@ -352,14 +354,8 @@ try:
             if not chunk:
                 break
             data += chunk
-        head, separator, body = data.partition(b"\r\n\r\n")
-        expected = ("hello from leanin\nmethod=GET path=%s version=HTTP/1.1\n" % target).encode()
-        if not separator:
-            failures.append((target, "no header terminator", data[:80]))
-        elif not head.startswith(b"HTTP/1.1 200 OK"):
-            failures.append((target, "status", head[:80]))
-        elif body != expected:
-            failures.append((target, "body", body[:80]))
+        if data != target.encode():
+            failures.append((target, "echo", data[:80]))
         sock.close()
 except OSError as error:
     failures.append(("<exchange>", "socket error", repr(error)))
@@ -375,7 +371,7 @@ if failures:
         print("client failure: %s %s: %r" % (target, what, detail), file=sys.stderr)
     exit_code = 3
 else:
-    print("client-ok: %d replies bound to their own targets" % len(targets))
+    print("client-ok: %d replies bound to their own payloads" % len(targets))
 sys.exit(exit_code)
 PY
 }
@@ -677,18 +673,18 @@ expect_reject() {
 
 expect_reject "a one-loop run on the handoff route" handoff 4 "$ctl/route-handoff" "$ctl/loops" \
   "$ctl/handlers-one-loop" "$ctl/targets"
-expect_reject "a duplicate request ID" reuseport 4 "$ctl/route-reuseport" "$ctl/loops" \
+expect_reject "a duplicate payload" reuseport 4 "$ctl/route-reuseport" "$ctl/loops" \
   "$ctl/handlers-duplicate" "$ctl/targets"
 expect_reject "a misbound acceptedLoop" reuseport 4 "$ctl/route-reuseport" "$ctl/loops" \
   "$ctl/handlers-misbound" "$ctl/targets"
-expect_reject "a request record without acceptedLoop" reuseport 4 "$ctl/route-reuseport" "$ctl/loops" \
+expect_reject "a connection record without acceptedLoop" reuseport 4 "$ctl/route-reuseport" "$ctl/loops" \
   "$ctl/handlers-no-accepted" "$ctl/targets"
 expect_reject "the other route record" reuseport 4 "$ctl/route-handoff" "$ctl/loops" \
   "$ctl/handlers-ok" "$ctl/targets"
 expect_reject "a single loop row" reuseport 4 "$ctl/route-reuseport" "$ctl/loops-one" \
   "$ctl/handlers-ok" "$ctl/targets"
 
-printf 'controls: detector accepted the well-formed pair and rejected a one-loop run, a duplicate request ID, a misbound acceptedLoop, a record without acceptedLoop, the other route, and a single loop row\n'
+printf 'controls: detector accepted the well-formed pair and rejected a one-loop run, a duplicate payload, a misbound acceptedLoop, a record without acceptedLoop, the other route, and a single loop row\n'
 
 # ---- raw-log detector control, before the ordinary-route absence checks ----------------------------
 # The ordinary-route control below asserts that the real server's log holds no group route record and no
@@ -700,7 +696,7 @@ mkdir -p "$ctl/raw-scratch" || setup_error "cannot create the raw-log control sc
 printf '%s\n' \
   'leanin server listening on 127.0.0.1:40123' \
   'perLoop|route=reuseport' \
-  '  GET /c/0 -> 200, on carrier 4242, pump none acceptedLoop=1001' \
+  '  /c/0 -> echo, on carrier 4242, pump none acceptedLoop=1001' \
   'loopObservation|worker=0|owner=some:1001|handle=3|polls=1' \
   >"$raw_log"
 
@@ -718,20 +714,27 @@ if ! awk -F'\t' 'NF == 2 && $2 ~ /^[0-9]+$/ { found = 1 } END { exit found ? 0 :
 fi
 printf 'controls: the raw-log route and acceptedLoop detectors reported presence on a synthetic group log\n'
 
-# The build precedes every server invocation, so a clean tree without `.lake/build/bin/server` still reaches
-# the controls and the scenario instead of failing at the first launch. It is setup, not the invocation whose
-# exchange the scenario watchdog bounds.
-bounded_build lake build server >"$tmp/build.log" 2>&1 ||
-  setup_error "$scenario: the server executable did not build" "$(tail -n 20 "$tmp/build.log")"
-[ -x ./.lake/build/bin/server ] ||
-  setup_error "$scenario: the server executable is absent" "./.lake/build/bin/server"
+# C4 needs no serving process: its own temporary helper binds the ordinary listener off-carrier. The
+# detector controls above are pure, so the shared serving preamble is skipped for it.
+if [ "$scenario" = "C4" ]; then
+  run_c4_listener
+  exit 0
+fi
 
-# The ordinary route is the affirmative control that the group fields are not default server output.
+# The build precedes every serving invocation, so a clean tree without `.lake/build/bin/controls` still
+# reaches the controls and the scenario instead of failing at the first launch. It is setup, not the
+# invocation whose exchange the scenario watchdog bounds.
+bounded_build lake build controls >"$tmp/build.log" 2>&1 ||
+  setup_error "$scenario: the controls executable did not build" "$(tail -n 20 "$tmp/build.log")"
+[ -x ./.lake/build/bin/controls ] ||
+  setup_error "$scenario: the controls executable is absent" "./.lake/build/bin/controls"
+
+# The ordinary route is the affirmative control that the group fields are not default control output.
 default_log="$tmp/default-server.log"
 default_targets="$tmp/default-targets"
 printf '/default/0\n/default/1\n' >"$default_targets"
 : >"$default_log"
-bounded env -u LEANIN_PER_LOOP_LISTENERS stdbuf -oL -eL ./.lake/build/bin/server \
+bounded env -u LEANIN_PER_LOOP_LISTENERS stdbuf -oL -eL ./.lake/build/bin/controls --carrier-server \
   0 workers=1 count=2 test-clock >"$default_log" 2>&1 &
 server_pid=$!
 
@@ -776,11 +779,6 @@ else
 fi
 printf 'controls: the ordinary route printed 2 handler records with no group route record and no acceptedLoop field\n'
 
-if [ "$scenario" = "C4" ]; then
-  run_c4_listener
-  exit 0
-fi
-
 
 # ---- the scenario ---------------------------------------------------------------------------------
 targets="$tmp/targets"
@@ -793,15 +791,15 @@ done
 
 server_log="$tmp/server.log"
 : >"$server_log"
-bounded env LEANIN_PER_LOOP_LISTENERS="$selector" stdbuf -oL -eL ./.lake/build/bin/server \
+bounded env LEANIN_PER_LOOP_LISTENERS="$selector" stdbuf -oL -eL ./.lake/build/bin/controls --carrier-server \
   0 workers=2 "count=$pl_n" test-clock >"$server_log" 2>&1 &
 server_pid=$!
 
 if ! port="$(wait_for_port "$server_log" "$server_pid")"; then
   wait "$server_pid" 2>/dev/null || true
   server_pid=""
-  setup_error "$scenario: the server did not announce its loopback port" \
-    "invocation: ./.lake/build/bin/server 0 workers=2 count=$pl_n test-clock" \
+  setup_error "$scenario: the control server did not announce its loopback port" \
+    "invocation: ./.lake/build/bin/controls --carrier-server 0 workers=2 count=$pl_n test-clock" \
     "server output: $(tail -n 10 "$server_log" | tr '\n' ' ')"
 fi
 
@@ -855,7 +853,7 @@ if ! relation_detector "$route" "$pl_n" "$tmp/route-records" "$tmp/loops" "$tmp/
     "$(cat "$tmp/relation.out")" \
     "route records: $(tr '\n' ' ' <"$tmp/route-records")" \
     "loop rows: $(tr '\n' ' ' <"$tmp/loops")" \
-    "request records: $(wc -l <"$tmp/handlers")" \
+    "connection records: $(wc -l <"$tmp/handlers")" \
     "server output: $server_log"
 fi
 

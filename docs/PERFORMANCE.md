@@ -5,9 +5,12 @@ layer, which is what a Lean service would use today — and the **stock task poo
 which is the only scheduler Lean currently has. Tokio is not a comparison here: it is Rust, and the copy under
 `Vendor/tokio/` is an algorithm reference, not something that runs in this toolchain.
 
-Every row is a diagnostic in `LeanIn/Test/Control.lean`, reproducible with the command printed beside it. None
-of them gates anything: a check that reads elapsed time is a check that fails on a busy machine, which is why
-the repository's *checks* are scenarios with controls and these are measurements.
+The runtime rows are diagnostics in `LeanIn/Test/Control.lean`, reproducible with the command printed beside
+them (§6 lists the modes). The rows that measured the HTTP server are historical records instead: its server, its
+tools and the commands that drove them were removed with the HTTP layer in 0.11.0, so those rows keep their
+method, context and values and are not reproducible from this tree — the status note below names the sections.
+None of them gates anything: a check that reads elapsed time is a check that fails on a busy machine, which is
+why the repository's *checks* are scenarios with controls and these are measurements.
 
 ## 1. How to read these
 
@@ -28,6 +31,14 @@ the repository's *checks* are scenarios with controls and these are measurements
   comparison crosses runs it is marked as such rather than quietly multiplied.
 - Both pool sizes are reported for `Std.Async`: its default thread count (8 here) *and* `LEAN_NUM_THREADS=1`,
   the equal-thread comparison for our single carrier.
+
+**Status (0.11.0): the HTTP server these rows measured has been removed.** LeanIn's HTTP layer, the `server`,
+`hello`, `stdServer`, `h1bench`, `dispatchBench` and `stdBench` programs, and the `bench/` harness were deleted
+with the `LeanIn.Http` target. The sections that measured through them — §3.6, "The libuv server path (W16)",
+"The serving carrier drives the loop", "The `Std`-shaped handler layer (D24)", and the serving/parser rows above
+and below them — are kept as the run records they are, each with the commit it was measured on; the tools and
+commands behind them were removed with the server, so those rows cannot be re-run here. What still
+reproduces is §6's table: the `controls` modes, which measure the runtime rather than a server.
 
 ## 2. The server-shaped workload: 10 000 tasks, one mutex each, spawned then joined
 
@@ -82,7 +93,7 @@ Each multiplier is same-run, as in §2.
 | 16 concurrent 50 ms sleeps, one carrier | 51–52 ms | the same 16 sleeps as stock tasks on the pool: 100 ms — two rounds on eight workers, because a blocking sleep occupies the worker it runs on | 🟢 **1.9× better, one thread against eight** | `--runtime-time` |
 | those 16 waits issued one after another on one thread | — | 801 ms | ⚪ **not a baseline**: this is what *not* overlapping them costs, which is the reason the row above exists | `--runtime-time` |
 | the same 16 sleeps against the shipped *timer* path | 51–52 ms | 64 × 100 ms in 102 ms | ⚪ parity, and a citation rather than a same-run pair (`docs/evidence.md`) | `spike` |
-| 16 concurrent echo connections on one carrier | 4.8–11 ms of wall time across runs (≈ 1.5–3.3 k connections/s) | — | ⚪ no baseline yet: the shipped server on this workload is W16 | `--runtime-net` |
+| 16 concurrent echo connections on one carrier | 4.8–11 ms of wall time across runs (≈ 1.5–3.3 k connections/s) | — | ⚪ no baseline: the W16 comparison was against the HTTP server, removed with the HTTP layer in 0.11.0, so the current `runtime-net` row has no surviving server baseline | `--runtime-net` |
 | bounded accept path (`Runtime.serveBounded`): one 5-connection run, bound 2 | 101 630–102 766 µs for the whole run; 20 326–20 553 µs per connection; 48–49 connections/s | — | ⚪ no baseline: the loop is new, and the run's wall time is dominated by the staged 100 ms deadline (id 1's `Runtime.never`), not by admission — the row is what the command reproduces, not an accept-throughput figure | `--runtime-service` |
 | a stop with a connection in flight, draining it | 0.6–1.9 ms to return the loop's value | — | ⚪ not a comparison: the poll interval bounds it, because accept-versus-shutdown is a `select` and we have none yet (W7); an earlier shape whose stop arrived with an empty pool read 95 µs – 1.0 ms | `--runtime-drain` |
 | a cancellation, decomposed | spawn and await 1.40–1.56 µs without one; spawn and cancel 1.16–1.21 µs; the parts measured alone over one computation and one cell: token set 0.11–0.33 µs, `resolveFirst` 0.14–0.58 µs, **retire 7.9–8.7 µs** (200 iterations each) | — | ⚪ no baseline: the operation did not exist before this milestone. The two whole-operation loops differ in shape as well as in the cancellation they do or do not make, so the parts are the decomposition and the retire is its finding — a linear scan of the registry, measured over the 201 entries the parkers leave, while the cancel loop's own retire scans a registry its own cycles keep empty | `--runtime-cancel` |
@@ -457,8 +468,9 @@ The parse, isolated and driven in-memory for the same request by `h1bench` (comp
 4.3 %, but the parse's real cost is the memory-management column it drives — `lean_dec_ref_cold` 13.2 %,
 `mi_free` 9.7 %, `lean_alloc_small_object_core` 6.3 % — the allocations the token-to-`String` round trip makes.
 
-**The server cannot see that at one connection.** `server static quiet` driven by `bench/load.mjs` in keep-alive,
-same box and session, `maxMessages` bumped on both arms so neither closes mid-run:
+**The server cannot see that at one connection.** The removed server's `static` `quiet` mode, driven by the
+removed keep-alive loader (`bench/load.mjs`), same box and session, with the per-connection request cap raised on
+both arms so neither closes mid-run:
 
 | arm | C=1 rps | C=1 p50 | C=4 rps | C=4 p50 |
 |---|---|---|---|---|
@@ -472,18 +484,19 @@ seven times cheaper is seven times cheaper on the slice of the path the handoffs
 1.7× lower p50**. The parse row is the claim; the C=4 row is what the server instrument can see of it; the C=1
 row is recorded as a wash, not claimed as a win.
 
-The behaviour is gated, not measured: `tests/executor-contract.sh SC20` drives the connection through
-`LeanIn.Http.Server.serveConn` and compares the wire bytes against a `Std.Http.Protocol.H1.Machine` driven in memory
+The behaviour was gated, not measured: `tests/executor-contract.sh SC20` drove the connection through
+`LeanIn.Http.Server.serveConn` and compared the wire bytes against a `Std.Http.Protocol.H1.Machine` driven in memory
 as an independent oracle — one connection serving two exchanges, a handler failure answered as
-`500 Connection: close`, and a stalled peer — so the bytes are checked against the protocol it replaces, not only
-against a pinned literal.
+`500 Connection: close`, and a stalled peer — so the bytes were checked against the protocol it replaced, not
+only against a pinned literal. Both the parser and that scenario were removed with the HTTP layer in 0.11.0, so
+the comparison has no successor in this tree.
 
-Reproduce. Parse and instructions:
-`nix develop -c lake build h1bench && ./.lake/build/bin/h1bench` for ns/parse, and
-`nix develop -c valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out ./.lake/build/bin/h1bench 4000`
-read with `--inclusive=yes` for the instruction split. Server rows, the binary needing the shell's libraries:
-`LD_LIBRARY_PATH="$(nix develop -c printenv LD_LIBRARY_PATH)" ./.lake/build/bin/server <port> static quiet`
-driven by `node bench/load.mjs <port> <C> 5 /bench`.
+Method, and why it is not reproducible: the ns/parse rows came from `h1bench`, a compiled in-memory driver of
+the two parsers (`stdOnce`/`ourOnce`, no sockets, no timers), and the instruction split from a `callgrind` run
+over that binary at 4 000 parses, read with `--inclusive=yes`. The server rows came from the removed server's
+`static` `quiet` mode, driven by the keep-alive loader for 5 s per level. `h1bench`, the server, the loader and
+the `LeanIn.Http.H1` parser were all removed with the HTTP layer in 0.11.0, so neither form can be run from this
+tree.
 
 ## 4. 🔴 Where we are worse
 
@@ -752,16 +765,24 @@ at 16× the depth, with its control at 18.3×; on the fixed code 0.99× and 1.07
 
 ### The libuv server path (W16): the socket layer without the promise bridge
 
-`c/netuv.c` and `LeanIn/Runtime/Io.lean` are a server-side socket layer on our own libuv loop. The five
-operations `Http.serveConn` and the accept loops use — `Listener.bind`/`sockName`/`accept`,
-`Conn.recv`/`send`/`sendAll`/`shutdown` — keep their names, types and semantics, `Http.lean` and the accept loops
-are unchanged, and the handler still runs on one of our carriers (SC19's `carrierThreads = 1` holds). What
-changes is where a completion comes from: the shim's loop runs on a dedicated stock Lean task, and it resolves
-the runtime's own `Join` cell through `Runtime.sharedPush`, so it no longer matters that the lease arrives
-through a promise.
+**Record (0.11.0):** every row in this section was measured through LeanIn's HTTP server, which was removed with
+the HTTP layer, so the driver rows and the `Server.lean`/`Http.serveConn` references below are the record of that
+code. The socket layer the rows also exercised — `c/netuv.c`, `LeanIn/Runtime/Io.lean` and the accept loops — is
+current, and so is the method each row states.
 
-**Where it lands, connection-per-request, the same client and mode as §2's baseline** (`load.mjs`, `close`,
-5-second runs, `server static`):
+`c/netuv.c` and `LeanIn/Runtime/Io.lean` are the server-side socket layer on our own libuv loop, and that layer
+is current: `Listener.bind`/`sockName`/`accept` and `Conn.recv`/`send`/`sendAll`/`shutdown` keep their names,
+types and semantics, and the runtime's accept loops run a connection's body on one of our carriers. Its
+completion mechanism is current as well: the shim's loop runs on a dedicated stock Lean task, and it resolves the
+runtime's own `Join` cell through `Runtime.sharedPush`, so it no longer matters that the lease arrives through a
+promise. What was removed is the HTTP layer's serve loop — its accept loop over the runtime's `serveNJoin`,
+with `LeanIn.Http`'s `Http.serveConn` as the per-connection body and its handler — while the runtime's own
+accept loops (`serveNJoin`, `serveUntilStopped*`, `serveBounded`, `serveGroupCarriers`) are retained. With the
+HTTP loop went SC19's `carrierThreads = 1` reading; today's per-carrier evidence is the raw-TCP `SC34` and
+PL1–PL3.
+
+**Where it landed, connection-per-request, the same client and mode as §2's baseline** (the keep-alive loader in
+its `close` mode, 5-second runs, the former server's `static` handler):
 
 | connections | `Std.Async` path | libuv path |
 |---|---|---|
@@ -789,10 +810,10 @@ earlier reading of 2 072–2 148 µs against 17 µs) to **~5×**. **The load ave
 Node's own row sits below its recorded 41 195 / 95 800, so the absolute figures are depressed and the ratios are
 what to read; a settled re-run is owed for the record.**
 
-**That re-run, at the four-way's own levels** — `bench/threeway.sh`, which is this driver committed rather than
-kept in run notes, so the rows below are re-runnable from the tree
-(`nix develop -c bash bench/threeway.sh 1 8 32`). Load average **2.59**, echo handler, one invocation, 5 s per
-point:
+**That re-run, at the four-way's own levels** — the `bench/threeway.sh` script, which was this driver committed
+rather than kept in run notes, so the rows below were reproducible from the tree while it existed; the script and
+the driver it drove were removed with the HTTP layer in 0.11.0. Load average **2.59**, echo handler, one
+invocation, 5 s per point:
 
 | server | C=1 | C=8 | C=32 |
 |---|---|---|---|
@@ -802,13 +823,14 @@ point:
 
 The shape is the contended run's, less the depression the paragraph above names. Against the shipped server ours
 reads **13.8× / 12.6× / 14.0×**; against Node we are **1.5× / 3.3× / 2.7×** behind at the three levels. That
-last direction is neither the parser nor the driver: `Server.lean` runs `workers := 1`, one carrier, so added
+last direction is neither the parser nor the driver: `Server.lean` ran `workers := 1`, one carrier, so added
 connections queue on a single thread while Node's one event loop stays ahead by not paying the handoffs. The
 `e2b2988` row above is left as history and not re-read — it is a superseded commit, and re-reading it costs a
 build of that commit for a path nothing runs now.
 
-**The compiled `async` driver, four arms** — `nix develop -c bash bench/threeway.sh 1 8 32`, which now
-builds `hello` too; one invocation, 5 s per point. Both sides are pinned to distinct P-cores (server core 1,
+**The compiled `async` driver, four arms** — one invocation of the `bench/threeway.sh` script, which also built
+the removed `hello` example; 5 s per point. (The script and both programs it drove were removed with the HTTP
+layer in 0.11.0; the rows are the run's record.) Both sides are pinned to distinct P-cores (server core 1,
 client core 2; `THREEWAY_SERVER_CPU`/`THREEWAY_CLIENT_CPU` override) and the host's energy-performance
 preference is `performance`. Those two conditions are not optional: this host is an Intel Ultra 7 268V with
 P-cores 0–3 and E-cores 4–7, and an unpinned client lands on either, which moved the rows below by up to 50 %
@@ -849,7 +871,7 @@ inside one round — both servers up, one arm after the other, order alternating
 round and only then medianed — cancels that drift where averaging rows cannot. Second, a server left running
 across levels carries heap and connection state into the next: over one long invocation Node's C=32 rows fell
 about 30 % while ours held, which reading rows alone would have reported as a win for us. `bench/paired.sh`
-does both, restarting both servers fresh at each level. Nine rounds per level, five seconds per arm, host load
+did both, restarting both servers fresh at each level. Nine rounds per level, five seconds per arm, host load
 2.3–4.5:
 
 | level | leanin / Node, median of round ratios | IQR | medians, node / leanin |
@@ -864,7 +886,7 @@ is the protocol layer rather than the I/O path: in the same session the compiled
 than Node, and the ~3 µs gap is parse, pump, framing and response encoding. **The C=8 "0.84×" in earlier
 single-run rows was drift, not a deficit** — paired, the two are level (1.002, IQR straddling 1.0). At C=32 we
 are ahead by ~24 %; Node's absolute there settles near 85 k in this harness after warm-up, which is why the
-ratio, not the row, is the claim. The four-arm three-way remains the instrument for the shipped-server
+ratio, not the row, is the claim. The four-arm three-way was the instrument for the shipped-server
 multiplier (medians of three invocations, load 3.31→6.76: Node 74 427 / 89 950 / 92 055, driver 69 096 / 122 546
 / 109 623, `hello keep` 79 692 / 181 354 / 176 237, shipped server 4 306 / 4 456 / 6 709 — 12–24× our favour).
 Per-request CPU still grows with connections (7.0 → 8.3 µs from C=8 to C=32), which is the remaining gap and
@@ -1091,8 +1113,9 @@ during the run and Node's rows were taken first, into the lighter load. Requests
 
 Against the earlier `e55b7db` run this is 0.98 / 1.06 / 0.88 at depth 1, 2.59 / 3.05 / 2.31 pipelined and
 0.62 / 0.91 / 0.82 under churn: the pipelined lead reproduces, depth-1 C=32 and churn move with the load, and the
-honest reading is that the screen is an illustration, not a ratio claim — `bench/paired.sh` remains the instrument
-for that. Depth-1 C=32 is the figure most sensitive to a busy box and is the one to re-check settled.
+honest reading is that the screen is an illustration, not a ratio claim — `bench/paired.sh` was the instrument
+for that, until it was removed with the server in 0.11.0. Depth-1 C=32 is the figure most sensitive to a busy
+box and is the one to re-check settled.
 
 **The close path is where the resets were, and it was worth more than everything else here together.** The first
 version closed the handle from the shutdown callback. Closing a socket whose receive buffer still holds unread
@@ -1133,8 +1156,9 @@ loop thread does not yet double as a carrier.
   level — so the multiplier was ours, and the close-path fix is what removed it.
 
 - **Where the CPU actually is, from a profile rather than from arithmetic.** `callgrind` over ~1 100 requests at
-  one connection (keep-alive, echo handler, `server static quiet`) records **300 M instructions, about 272 000 per
-  request**, and its self-cost table is a memory-management table: `lean_dec_ref_cold` 16.1%, `lean_mark_mt` (the
+  one connection (keep-alive, echo handler, the removed server's `static` `quiet` mode) records **300 M
+  instructions, about 272 000 per request**, and its self-cost table is a memory-management table:
+  `lean_dec_ref_cold` 16.1%, `lean_mark_mt` (the
   GC mark phase) 8.2%, `mi_free` 8.1%, `lean_alloc_small_object_core` 3.8%, `mi_theap_malloc_zero` 2.8%,
   `lean_alloc_object` 1.6%, `lean_free_object` 1.2% — **allocation, refcounting and GC together above 42%** — with
   closure application (`lean_apply_1/2/3/4`) about 12%, `Std.Mutex` and `pthread_mutex_lock`/`unlock` under 3%,
@@ -1168,10 +1192,10 @@ loop thread does not yet double as a carrier.
   them was wrong. The instrument to reuse is the switch count: a count, therefore load-invariant on a machine that
   never idles, and the only one in this section that prices waiting rather than work.
 
-  Reproduce it with the shell's own `valgrind`: start the server under
-  `nix develop -c valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out ./.lake/build/bin/server <port> static quiet`,
-  drive it with `load.mjs` in keep-alive at one connection for a few seconds (callgrind is 20–50× slower, so a
-  small load is the point), and read it with `nix develop -c callgrind_annotate --inclusive=yes /tmp/cg.out`.
+  The method, as taken: the removed server's `static` `quiet` mode ran under `callgrind`, driven by the
+  keep-alive loader at one connection for a few seconds (callgrind is 20–50× slower, so a small load is the
+  point), and the output was read with `--inclusive=yes` in `callgrind_annotate`. The server and the loader were
+  removed with the HTTP layer in 0.11.0, so the profile cannot be retaken from this tree.
 
 - **The 41 ms floor was ours, and no scenario could see it.** Before the fix, stage timing put 4–5 µs in
   enqueue→apply and 42 244 µs in apply→completion; the shim asked for the read promptly and the completion
@@ -1217,9 +1241,10 @@ timeout and the timers already due, are O(log n) where a flat list paid O(n) for
 halved an earlier flat-list attempt's throughput (3 809 req/s) and doubled its p50 (240 µs). The thread that
 parked only for timers is gone from the switch attribution entirely.
 
-Reproduce with the switch count from the row above: `./.lake/build/bin/server <port> static quiet`, drive it
-with `load.mjs` in keep-alive at one connection for 5 s, and sum `voluntary_ctxt_switches` over
-`/proc/<pid>/task/*` divided by `completed`.
+The method, as taken: the removed server's `static` `quiet` mode driven by the keep-alive loader at one
+connection for 5 s, with `voluntary_ctxt_switches` summed over `/proc/<pid>/task/*` and divided by `completed`.
+The server and the loader were removed with the HTTP layer in 0.11.0; the `/proc` reading itself is of any
+process and outlives them.
 
 ### The serving carrier drives the loop: the handoff removed
 
@@ -1262,11 +1287,18 @@ teardown (SC20); and one nothing-to-drive test served both the pump and the sing
 stranded a `runVirtual` accept or loop-parked a bare `Join` wait (SC20 and SC17 respectively). The gate holds at
 **22/22** with the fix.
 
-Reproduce: `bash pred-compare.sh` (run notes) interleaves the two servers at each connection level; the
-predecessor is a worktree at `5e608ba`, built with `nix develop -c lake build server`. The switch count is
-`voluntary_ctxt_switches` summed over `/proc/<pid>/task/*` divided by `completed`, as in the 7.98 row.
+The method, as taken: a run-notes script, `pred-compare.sh`, interleaved the two servers at each connection
+level, the predecessor being a worktree at `5e608ba` whose server was built from that revision. The server went
+with the HTTP layer in 0.11.0, so the comparison cannot be repeated here. The switch count is
+`voluntary_ctxt_switches` summed over `/proc/<pid>/task/*` divided by `completed`, as in the 7.98 row — a `/proc`
+reading of any process, so it outlives the server.
 
 ### The `Std`-shaped handler layer (D24): what the stock types cost
+
+**Record (0.11.0):** the layer, its `StdHandler` type, the `dispatchBench`/`stdBench` executables and
+`bench/stdpaired.sh` were removed with the HTTP layer, so nothing below can be run from this tree: each row's
+method is stated as history. The rows are kept because the decision they settled is recorded against them in
+D24.
 
 ⚪ **Not an external comparison**: both arms are this runtime, through the same streaming driver; the pair prices
 the layer `StdHandler` adds on top of a native `StreamHandler`. Measured on the layer as committed in `9564a64`
@@ -1275,11 +1307,10 @@ the layer `StdHandler` adds on top of a native `StreamHandler`. Measured on the 
 aarch64 Linux container (18 cores, kernel 7.0.14-linuxkit), server pinned to CPU 1 and client to CPU 2, Node
 v24.21.0 from `nix shell nixpkgs#nodejs`.
 
-**In memory** (`nix develop -c lake build dispatchBench && ./.lake/build/bin/dispatchBench 200000`, three
-invocations, each alternating the arms twice; load average 0.92). `native` parses the head and builds the response
-head the writer encodes; `std` adds `headToStock`, the `Request` with its `RemoteAddr`, the stock `Response`, its
-conversion back and the cached `Date`; `head` is `std` stopped after `headToStock`. Ranges are over the six
-readings per arm:
+**In memory** (the `dispatchBench` executable, 200 000 iterations while it existed, three invocations, each
+alternating the arms twice; load average 0.92). `native` parses the head and builds the response head the writer
+encodes; `std` adds `headToStock`, the `Request` with its `RemoteAddr`, the stock `Response`, its conversion
+back and the cached `Date`; `head` is `std` stopped after `headToStock`. Ranges are over the six readings per arm:
 
 | request | native | head | std | std − native |
 |---|---|---|---|---|
@@ -1293,8 +1324,8 @@ request (temporary arms, one invocation, not kept) split its ~11 µs as: the hea
 validation and URI parsing — the cost of producing its types at all, which `Std.Http.Server`'s own parser pays
 too — and ~10 % is the UTF-8 conversion on our side.
 
-**At the socket, on the target x86_64 host** (`PAIRS=9 DURATION=5 nix develop -c nix shell nixpkgs#nodejs -c
-bash bench/stdpaired.sh 1 8 32`, measured on `38f7ccb`: `load.mjs`, keep-alive, depth 1, `/bench`, both arms
+**At the socket, on the target x86_64 host** (the `bench/stdpaired.sh` script while it existed, nine paired
+rounds of five seconds per level, measured on `38f7ccb`: the keep-alive loader, depth 1, `/bench`, both arms
 started fresh per level and alternated within it; Intel Core Ultra 7 268V, 8 cores, server pinned to CPU 1 and
 client to CPU 2, load average 4.06 before and 8.24 after; shared host, so the absolute rates are lower than the
 aarch64 container's and only the paired ratios are comparable):
@@ -1305,9 +1336,10 @@ aarch64 container's and only the paired ratios are comparable):
 | 8 | **0.804** | 0.769–0.831 | 28 171 req/s | 22 697 req/s |
 | 32 | **0.779** | 0.735–0.792 | 32 271 req/s | 24 305 req/s |
 
-**On the aarch64 container**, retained as a cross-platform shape rather than the target record
-(`PAIRS=9 DURATION=5 …`, measured on `db8be50` with the script's start fix below: same load shape, both arms
-started fresh per level and alternated within it; 18 cores, load average 0.25 before, 1.88 after):
+**On the aarch64 container**, retained as a cross-platform shape rather than the target record (the
+`bench/stdpaired.sh` script at nine paired rounds of five seconds per level, measured on `db8be50` with the
+script's start fix below: same load shape, both arms started fresh per level and alternated within it; 18 cores,
+load average 0.25 before, 1.88 after):
 
 | C | median std/native | IQR | median native | median std |
 |---|---|---|---|---|
@@ -1326,9 +1358,10 @@ At C=32 that is ~1.79 µs more per request (8.48 → 10.27 µs), consistent with
 the `Date` and the response conversion. `load.mjs` sends two headers, so a browser's requests would pay more: on
 the in-memory figures, roughly ten microseconds more per request.
 
-**Decision.** Keep the layer as an opt-in alongside the native path; **reject** making it the only public
-handler shape, which D24 left to this measurement. Both hosts agree on the direction: the layer retains roughly
-78–85 % of native throughput at the socket, and the remaining cost is mostly inside `Std.Http`'s constructors.
+**Decision, as recorded at the time.** Keep the layer as an opt-in alongside the native path; **reject** making
+it the only public handler shape, which D24 left to this measurement. Both hosts agree on the direction: the
+layer retains roughly 78–85 % of native throughput at the socket, and the remaining cost is mostly inside
+`Std.Http`'s constructors.
 Cutting it would mean building `Headers` without re-validating what LeanIn's parser has already accepted, which
 the public `Std` API does not offer.
 

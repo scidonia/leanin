@@ -92,10 +92,11 @@ A machine call compiles to the callee's `run` with the caller's continuation as 
 no carrier hop — so both machines' state layouts stay in that one call. `spawn` hands back a `RawCell`, and
 `RawCell.await` on it is the join.
 
-The machine handed to `VM.runAsync` may be a `VM.requestScope` of a handler: the await then yields that
-machine's `Outcome` — a value, an ordinary error, or a transport abort — and the driver matches on the three
-cases. The scope is inside the machine, so the compiled form is still the same syntactic `VM.runAsync m` and the
-compiler needs no new effect (D23).
+The machine handed to `VM.runAsync` may be a `VM.requestScope`: the await then yields that machine's `Outcome`
+— a value, an ordinary error, or a transport abort — and the caller matches on the three cases. The scope is
+inside the machine, so the compiled form is still the same syntactic `VM.runAsync m` and the compiler needs no
+new effect (D23). The scoped-service checks (`tests/scope-cancel.sh`, `tests/drain-deadline.sh`,
+`tests/stop-deadline.sh`) are what exercise it now that the HTTP driver that first put it to work is gone.
 
 ### Awaiting an operation from another package
 
@@ -115,10 +116,11 @@ are unchanged, and `LeanIn.lean` still re-exports `LeanIn.Async`. A module that 
 or `LeanIn.Sched.Executor` being exposed transitively by `LeanIn.Async.Op` must now import the module that
 declares the name it uses.
 
-**Generated server surface.** `LeanIn.Http.Server.drive` and `driveStream` remain result-bearing `async`
-machines, so their generated `run`, `spawn` and `step` names keep their signatures and the public
-`drive.St`/`driveStream.St` type names remain available. The generated constructors and fields of those state
-types are internal and are not preserved against the previous layout.
+**Generated machine surface.** A compiled machine's generated `run`, `spawn` and `step` names are its public
+surface, and its state type name (`name.St`) is public while its constructors and fields are internal. Nothing
+promises that layout across cuts, and a surface that is removed takes its generated names with it: the
+`LeanIn.Http.Server.drive` and `driveStream` machines, whose generated names this paragraph once pinned for
+LeanIO, went with the HTTP layer in 0.11.0.
 
 The operation runs as one step on whichever carrier fires the item. It is not wrapped in an `IO` action and
 nothing blocks: if it suspends, its continuation is delivered through the same inject. A synchronous
@@ -246,23 +248,18 @@ A result-bearing call needs no push of its own: `name args` is a `Task.EAsync`, 
 `LeanIn.Runtime.run e (name args)` drives it to `Except IO.Error T`. `push` is the executor's inject for
 `spawn`, `acceptRaw`, and the internal runner when a long-lived machine is started without awaiting a terminal.
 
-## The complete server
+## A complete server, worked through
 
-`LeanIn/Exe/Hello.lean` is a bind/serve/handler server whose serving path is a set of machines: a connection
-machine, an accept loop that spawns one per connection, and two child machines used to build each answer. It
-covers the shapes a server actually uses: a read with a deadline, a spawn-and-select race, a timer, keep-alive
-recursion, and a close whose refusal is reported. Build and run it:
+The program this section was written around, `LeanIn/Exe/Hello.lean`, was removed in 0.11.0 with the rest of
+the HTTP layer: it was a bind/serve/handler server, and its handler answered an HTTP request. What remains in
+the tree is the same composition without a protocol — `LeanIn/Exe/DefuncEcho.lean`, whose hand-written accept
+loop over `Runtime.Listener.accept` runs a compiled machine on each accepted connection (its `cps` mode spawns
+the comparison instead). The machines below are `hello`'s as they were, kept because they are the shapes a
+server actually uses: a read with a deadline, a spawn-and-select race, a timer, keep-alive recursion, and a
+close whose refusal is reported.
 
-```bash
-nix develop -c lake build hello
-./.lake/build/bin/hello 8405 &
-sleep 0.5
-printf 'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' | timeout 5 nc 127.0.0.1 8405
-kill %1
-```
-
-The last command prints `HTTP/1.1 200 OK` with a five-byte body, `hello`. The scenario that checks it is
-`SC27`:
+The runnable witness is `SC27`, which drives the compiled raw-TCP echo machine `defuncEcho async` over two
+sequential loopback connections and compares the echoed bytes:
 
 ```bash
 nix develop -c bash tests/executor-contract.sh SC27
@@ -362,8 +359,10 @@ supervision unless the loop awaits it.
 ### What the example does not do
 
 It does not supervise the spawned connection handles, and it has no graceful-stop path: the accept loop ends
-only when `acceptRaw` can no longer complete. The shipped `Http.Server` adds request scopes, a drain deadline
-and multi-carrier serving; the compiled example stays small enough to read.
+only when `acceptRaw` can no longer complete. The runtime's own serving entries add the rest —
+`Runtime.Net.serveUntilStoppedWithDeadline` gives a drain a deadline, `VM.requestScope` gives a connection a
+request scope, and `Runtime.Net.runCarriersWait` starts carriers — so the compiled example stays small enough
+to read.
 
 ## Cleanup ownership
 
@@ -414,15 +413,15 @@ nix develop -c bash tests/async-diagnostics.sh
   `EAsync`; it is not a catchable local exception in this compiled subset.
 - A running handler is not cancelled by a scope of its own: closing a connection ends the I/O but not a
   suspended computation. A **peer-I/O failure** does end the request: a failed body read, a stall, a peer close
-  mid-body or a failed response send is a VM abort, which the streaming driver's `requestScope` turns into an
-  `aborted` outcome, so the connection closes as a transport error with no further response attempted — bytes
+  mid-body or a failed response send is a VM abort, which a `VM.requestScope` around the machine turns into an
+  `aborted` outcome, so the connection closes as a transport error with nothing further attempted — bytes
   already sent stand — instead of sitting parked on a read whose peer is gone (D23). That is not arbitrary
   cancellation — a handler parked on a leaf nothing falsifies still never returns, and no child computation is
   cancelled.
-- The `hello` example is single-carrier: the accept loop, the connection's effects and its resumes run on one
-  thread. The shipped `Http.Server` supports `workers=N` through the multi-carrier entry; the compiled example
-  deliberately stays single-carrier.
-- A spawned handler's outcome is not supervised by the example's loop (the handle is discarded): each
+- `defuncEcho` is single-carrier: the accept loop, the connection's effects and its resumes run on one
+  thread. The runtime's multi-carrier entries (`Runtime.Net.runCarriersWait`, `Runtime.Net.serveGroupCarriers`)
+  serve with `workers=N`; the compiled example deliberately stays single-carrier.
+- A spawned connection's outcome is not supervised by the example's loop (the handle is discarded): each
   connection's failure is handled at that connection's own boundary — an unbound send discards its failure result and does not
   end the path (the loop still closes the failed connection) — and reaches no other connection. A loop that must observe its children awaits their handles; a child that can
   end without resolving one (an end of stream before its continuation is reached) makes that wait unbounded,

@@ -227,7 +227,7 @@ selector in the flake and no Windows fallback in the shim.
 Requirements §6 is unchanged, and none of these are acceptance criteria for LeanIn's carriers: Unix-domain
 sockets; MQTT, leafnode, gateways, or HTTP; reconnect, subscription replay, or connection pooling inside LeanIn;
 client certificates or mTLS; HTTP/2, HTTP/3, QUIC, proxies, or TLS termination; browser integration; and any
-change to existing LeanIn server/HTTP behavior or its proofs. The contracts stay within loopback TCP and TLS.
+change to existing LeanIn serving behavior or its proofs. The contracts stay within loopback TCP and TLS.
 
 ## Evidence and limits
 

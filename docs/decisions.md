@@ -6,6 +6,11 @@ we are taking), [`evidence.md`](evidence.md) (the claim-to-source register) and
 [`PERFORMANCE.md`](PERFORMANCE.md) (the measured rows the cost records cite). No decision is open: each
 entry states its own limits, and the ones D20, D21, D22, D23 and D24 leave are named in them.
 
+The HTTP-driver entries — D20, D23, D24 and D27 — are withdrawn in 0.11.0: LeanIn's HTTP layer was removed,
+and each entry carries a **Later history** paragraph naming what was removed and what, if anything, remains.
+They are kept as the record of the design and of the measurements they rest on, not as a description of a
+current surface.
+
 ______________________________________________________________________
 
 ## Settled
@@ -478,7 +483,7 @@ are therefore one lock, not an unsynchronized half. W8's multi-carrier scheduler
 second carrier is the supported runtime rather than a future one; the cancelled-waiter law the mechanism
 satisfies is unchanged.
 
-The request cancellation the HTTP driver now has (D23) is **not** `Task.Cancel`: it is a typed abort raised by
+The request cancellation the HTTP driver had (D23) is **not** `Task.Cancel`: it is a typed abort raised by
 the operation that observed the peer's failure, in the step that observed it, and it neither reads nor writes
 this token, so nothing here changes and the register stays as it is.
 
@@ -1082,13 +1087,19 @@ same way — the difference is that no 500 is attempted first, because the trans
 it — while bytes already written (a started head, earlier chunks, or the prefix the failed send delivered) stand
 and are not retracted.
 
-**Evidence.** SC20 (`nix develop -c bash tests/executor-contract.sh SC20`): the stalled peer's clause asserts the
+**Evidence.** SC20 (the scenario later removed with the HTTP layer): the stalled peer's clause asserts the
 harness clock's own stated instant (`at == stall` with `stall = 30`, `clientGot` empty and `bounded == no`), and
 the failure clause binds the client's bytes to the derived `500` literal. The relics above are read rather than
 asserted: `pendingHooks` prints 3 / 1 / 0 across the three clauses — one timer per read that won, and none where
 the read lost — and the stalled
 clause's `inFlightAfter` is read after the drive that consumes the losing read arm — so both relics' identity is
 in the record without either becoming a claim about `withTimeout`.
+
+**Later history (0.11.0).** The driver this decision describes — the streaming HTTP server, its `Config`,
+`SC19`/`SC20` — was removed with the HTTP layer, so the per-read bound and the `500` answer are the record of a
+removed behavior. The relics it identifies are `Runtime.withTimeout`'s and are unchanged:
+`tests/timeout-cancel-contract.sh TC1` still reads the loser's record, and the deadline checks named in
+[`TODO.md`](TODO.md) still cover cancellation.
 
 ______________________________________________________________________
 
@@ -1243,7 +1254,7 @@ the ordinary error channel: an application `throw` after a successful send is an
 abort. That property was the reason for the shape: an earlier encoding, a node whose interpreter converted the
 error channel of an enclosed subtree, also converted every later step of a `bind` and was rejected for it.
 
-**Where the driver puts the scopes.** [`LeanIn/Http/Server.lean`](../LeanIn/Http/Server.lean)'s
+**Where the driver puts the scopes.** `LeanIn/Http/Server.lean`'s
 `driveStream` wraps the handler in `VM.requestScope` and puts the body reader's five read sites (raw read
 failure, stall, peer close, in fixed-length and chunked framing alike) and the response writer's head, body-chunk
 and terminating-chunk sends on the abort channel. On `.aborted` the driver closes the connection and reports
@@ -1272,9 +1283,16 @@ reported a transport error" is **tested, not proved**: HC1 at the public socket
 (`tests/http-cancel-contract.md`), the focused VM controls in `LeanIn/Test/Control.lean`, and the callsite audit
 of `Stream.responseWriter`. It is not a discharge of P7 or P8 ([`proof-strategy.md`](proof-strategy.md) §2, §5).
 
+**Later history (0.11.0).** The driver half of this entry was removed: with `LeanIn/Http/` gone there is no
+`driveStream` to wrap a handler in `VM.requestScope`, and `HC1` and its contract moved with LeanIO to
+`scidonia/leanio`. The VM half is current — `abortE`, `tryAbortE`, `Outcome`, `VM.requestScope` and
+`abortOnFailure` are `LeanIn/Runtime/VM.lean` and are exercised by `tests/scope-cancel.sh`,
+`tests/drain-deadline.sh` and `tests/stop-deadline.sh` — so what survives is the abort channel and its
+observable outcome, not the driver that first used it.
+
 ### D24 — `Std.Http`'s request, response and handler hooks are a layer on the streaming driver, not a second driver.
 
-**What it is.** [`LeanIn/Http/StdHandler.lean`](../LeanIn/Http/StdHandler.lean) defines `StdHandler`: a handler
+**What it is.** `LeanIn/Http/StdHandler.lean` defines `StdHandler`: a handler
 from `Std.Http.Request Server.BodyReader` to `VM (Std.Http.Response ResponseBody)`, with `Std.Http.Server.Handler`'s
 `onFailure` and `onContinue`. `StdHandler.toStream` converts one to a `StreamHandler`, and `Server.serveConnStd`
 serves it through `serveConnStream`. Libraries written against `Std.Http.Server`'s request and response types
@@ -1311,10 +1329,10 @@ cost.
   (`Config.generateDate`, default `true`). It is formatted from `Std.Time.Timestamp.now` at most once a second,
   with no time zone database.
 
-**Evidence.** `tests/std-handler-contract.md`: SH1 (head, repeated headers, `RemoteAddr`, `Date`), SH2 (`417`,
-close, handler not run), SH3 (`onFailure` once for a raise and once for a mid-body disconnect, never for a clean
-request) and SH4 (`400`, handler not run). All four were run against the conversion without these contracts first
-and failed on their own assertions; `tests/std-date.sh` checks the date formatter at fixed instants.
+**Evidence, as taken.** `tests/std-handler-contract.md`: SH1 (head, repeated headers, `RemoteAddr`, `Date`), SH2
+(`417`, close, handler not run), SH3 (`onFailure` once for a raise and once for a mid-body disconnect, never for a
+clean request) and SH4 (`400`, handler not run). All four were run against the conversion without these contracts
+first and failed on their own assertions; `tests/std-date.sh` checked the date formatter at fixed instants.
 
 **What it does not claim.** (i) **Not every `onFailure` site `Std` has.** A stall before a head arrives (`Std`
 answers `408`), a head the H1 machine itself rejects, and a send failure outside the request's scope are the
@@ -1327,6 +1345,12 @@ primitive register is unchanged except for one direct external operation in the 
 `Std.Time.Timestamp.now`, reached for the `Date` value; the module's only new import
 edge into `Std` is `Std.Http.Server` (for `RemoteAddr`), which `Compat` already had. (v) A trace test; it can
 falsify these contracts and cannot establish them for requests it does not send.
+
+**Later history (0.11.0).** Withdrawn with the surface it describes: `LeanIn/Http/StdHandler.lean`, the
+`stdEcho` executable and `tests/std-handler-contract.*`, `tests/std-date.sh` and `tests/compat-handler.sh` were
+removed with the HTTP layer, so LeanIn has no `Std.Http`-shaped handler layer and no stock-handler adapter. The
+entry is kept as the record of the conversion's design and of the measurement it rested on
+([`PERFORMANCE.md`](PERFORMANCE.md), "The `Std`-shaped handler layer (D24)").
 
 ______________________________________________________________________
 
@@ -1458,14 +1482,22 @@ be runtime-neutral without losing what it depends on. The H1 core is the opposit
 bytes with `Std` alone, so keeping it in its own module leaves it usable without the scheduler, socket stack or
 adapters. Packaging the server in `leanin` keeps `LeanIn.Http` outside the default `LeanIn` target: the default
 target still includes runtime network modules such as `LeanIn.Runtime.Net` and `LeanIn.Runtime.Io`, while
-consumers build the HTTP server by naming the separate `LeanIn.Http` target.
+consumers built the HTTP server by naming the separate `LeanIn.Http` target.
 
-**Evidence and scope.** `lakefile.lean` gives the default target globs that exclude `LeanIn/Http` and a separate
-`lean_lib LeanIn.Http`; `LeanIn.lean` states that `import LeanIn` does not bring in `LeanIn.Http`;
-`LeanIn/Http/Core.lean` imports only `Std`, and `LeanIn/Http/Server.lean` imports the H1 and runtime APIs.
-`tests/http-target-contract.md` HT1 checks the built set with an affirmative control: `LeanIn/Http/Server.olean`
-is absent after `lake build` and found after `lake build LeanIn.Http` by the same detector. This is a record of
-the current package and module boundary; it moves no source and changes no package metadata.
+**Evidence and scope, as of the decision.** `lakefile.lean` gave the default target globs that excluded
+`LeanIn/Http` and a separate `lean_lib LeanIn.Http`; `LeanIn.lean` states that `import LeanIn` does not bring in
+`LeanIn.Http`; `LeanIn/Http/Core.lean` imported only `Std`, and `LeanIn/Http/Server.lean` imported the H1 and
+runtime APIs. `tests/http-target-contract.md`'s HT1 checked the built set with an affirmative control:
+`LeanIn/Http/Server.olean` was absent after the default build and found after the optional target was built, by
+the same detector. This was a record of the then-current package and module boundary; it moved no source and
+changed no package metadata.
+
+**Later history (0.11.0) — withdrawn.** LeanIn no longer ships the HTTP server, so the packaging this entry
+argues for no longer exists: `LeanIn/Http/` and its seven modules, the `lean_lib LeanIn.Http` target, the
+executables that built it and the `tests/http-target-contract.*` `HT1` check are all deleted, and the
+downstream protocols own the surface. The dependency-direction and packaging argument above is kept as the
+record of why the surface lived here while it existed; nothing in the current tree excludes HTTP from the
+`LeanIn` target, because no HTTP module is in the tree.
 
 ______________________________________________________________________
 

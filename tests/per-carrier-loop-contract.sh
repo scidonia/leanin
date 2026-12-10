@@ -104,16 +104,17 @@
 # or watchdog failure is a setup error with exit 2; a record that does not hold the relation is SC33's own Then
 # and exits 1.
 #
-# SC34 builds and runs the existing `server` executable, not a compiled caller: `server 0 workers=1 count=1
-# test-clock` binds an ephemeral loopback port and announces it, serves exactly one connection, and exits. The
-# fixture reads the announced port, sends one `GET /sc34` request, reads the reply until the connection closes,
-# and reads the one placement record the handler prints and the one carrier-loop row the test-clock run reports
-# after `Runtime.runCarriersWait`. The record must name that request, its handler thread must be a decimal number
-# equal to its numeric pump thread, and that pump thread must be the `owner=some:<tid>` thread of the returned
-# loop row; the reply must be `HTTP/1.1 200 OK` with a `Content-Length` delimiting exactly the echo body for
-# `/sc34`. The announcement wait and connection attempt are setup with bounded retries; a build, startup,
-# exchange, exit-status, watchdog, or absent/malformed/repeated observation is a setup error with exit 2, while a
-# payload, handler/pump or owner-member assertion that does not hold is SC34's own Then and exits 1.
+# SC34 builds and runs the `controls` executable's raw-TCP serving mode, not a compiled caller:
+# `controls --carrier-server 0 workers=1 count=1 test-clock` binds an ephemeral loopback port and announces
+# it, serves exactly one connection, and exits. The fixture reads the announced port, sends the raw payload
+# `sc34` and half-closes, reads the echo until the connection closes, and reads the one placement record the
+# handler prints and the one carrier-loop row the test-clock run reports after `Runtime.runCarriersWait`. The
+# record must name that payload, its handler thread must be a decimal number equal to its numeric pump thread,
+# and that pump thread must be the `owner=some:<tid>` thread of the returned loop row; the reply must be
+# exactly the bytes the client sent. The announcement wait and connection attempt are setup with bounded
+# retries; a build, startup, exchange, exit-status, watchdog, or absent/malformed/repeated observation is a
+# setup error with exit 2, while a payload, handler/pump or owner-member assertion that does not hold is
+# SC34's own Then and exits 1.
 #
 # SC35 runs `Runtime.startCarriers e 1` and queues one task in worker 0's LIFO slot before the carrier exists. The
 # task queues a readiness successor, arms a public `Runtime.awaitSignal hooks .sigterm false`, and suspends; the
@@ -166,7 +167,7 @@ SC33)
   readonly then_text='SC33 Then: the local control timer fires exactly once with its harness marker one while armed and zero after the single advance; the target timer armed through Clock.scheduleCancel on worker 0 never fires, its explicit retirement invoked on worker 1 runs onCancel exactly once and synchronously raises SC33_SENTINEL_TARGET, two carrier markers are live before that retirement and only the distinct sibling timer armed on worker 1 remains pending after it, the sibling own fire and onCancel counts are both still zero before its own cleanup, and that cleanup then returns normally with the sibling onCancel count one and no carrier marker left'
   ;;
 SC34)
-  readonly then_text='SC34 Then: the single server run prints one placement record naming GET /sc34 whose numeric handler thread equals its numeric pump thread and one returned carrier-loop row whose owner is that same pump thread, and the client receives HTTP/1.1 200 OK whose Content-Length delimits exactly the hello-from-leanin body for that request'
+  readonly then_text='SC34 Then: the single control-server run prints one placement record naming the raw payload sc34 whose numeric handler thread equals its numeric pump thread and one returned carrier-loop row whose owner is that same pump thread, and the client receives exactly the payload bytes it sent followed by end of stream'
   ;;
 SC35)
   readonly then_text='SC35 Then: the public teardown waiter result is the typed ok:0, the unique worker-0 carrier-loop observation carries one signal-waiter record binding signum 15 to a refused disposition and resolutionCount 1 for the second wait the caller armed and left unsignalled, while the same-run normal SIGTERM continuation completed exactly once'
@@ -2249,34 +2250,32 @@ sc35_row_ok "$sc35_ok_row" ||
   setup_error "SC35: the row parser accepted signum and disposition split across two records"
 printf 'SC35 control: the row parser accepted one refused signum-15 resolutionCount-1 record and rejected the pre-fix shape, worker index 1, another signum, a non-refused disposition, counts 0 and 2, a missing field, two waiter records, and fields split across records\n'
 else
-sc34_record_re='^  (GET|POST) (/[^ ]+) -> 200, on carrier ([0-9]+), pump (none|[0-9]+)$'
+sc34_record_re='^  ([^ ]+) -> echo, on carrier ([0-9]+), pump (none|[0-9]+)$'
 sc34_row_re='^loopObservation[|]worker=[0-9]+[|]owner=(none|some:[0-9]+)[|]handle=[0-9]+[|]polls=[0-9]+$'
-# sc34_ok <record> <row> — the SC34 Then, as one detector: the record names GET /sc34, its pump field is a
-# numeric thread rather than `none`, the handler and pump fields are the same number, and the returned row's
-# owner is exactly `some:<pump>`.
+# sc34_ok <record> <row> — the SC34 Then, as one detector: the record names the raw payload `sc34`, its pump
+# field is a numeric thread rather than `none`, the handler and pump fields are the same number, and the
+# returned row's owner is exactly `some:<pump>`.
 sc34_ok() {
   [ "$#" -eq 2 ] || return 1
-  local rec="$1" row="$2" method target handler pump
+  local rec="$1" row="$2" payload handler pump
   [[ $rec =~ $sc34_record_re ]] || return 1
-  method="${BASH_REMATCH[1]}"
-  target="${BASH_REMATCH[2]}"
-  handler="${BASH_REMATCH[3]}"
-  pump="${BASH_REMATCH[4]}"
-  [ "$method" = "GET" ] || return 1
-  [ "$target" = "/sc34" ] || return 1
+  payload="${BASH_REMATCH[1]}"
+  handler="${BASH_REMATCH[2]}"
+  pump="${BASH_REMATCH[3]}"
+  [ "$payload" = "sc34" ] || return 1
   [ "$pump" != "none" ] || return 1
   [ "$handler" = "$pump" ] || return 1
   [[ $row =~ $sc34_row_re ]] || return 1
   [ "${BASH_REMATCH[1]}" = "some:$pump" ]
 }
-sc34_ok_record='  GET /sc34 -> 200, on carrier 101, pump 101'
+sc34_ok_record='  sc34 -> echo, on carrier 101, pump 101'
 sc34_ok_row='loopObservation|worker=0|owner=some:101|handle=9001|polls=4'
 sc34_ok "$sc34_ok_record" "$sc34_ok_row" ||
   setup_error "SC34: the record detector rejected a well-formed pair" \
     "record: [$sc34_ok_record]" "row: [$sc34_ok_row]"
-! sc34_ok '  GET /sc34 -> 200, on carrier 101, pump none' "$sc34_ok_row" ||
+! sc34_ok '  sc34 -> echo, on carrier 101, pump none' "$sc34_ok_row" ||
   setup_error "SC34: the record detector accepted a none pump thread"
-! sc34_ok '  GET /sc34 -> 200, on carrier 101, pump 202' "$sc34_ok_row" ||
+! sc34_ok '  sc34 -> echo, on carrier 101, pump 202' "$sc34_ok_row" ||
   setup_error "SC34: the record detector accepted different handler and pump threads"
 ! sc34_ok "$sc34_ok_record" 'loopObservation|worker=0|owner=some:202|handle=9001|polls=4' ||
   setup_error "SC34: the record detector accepted a returned row whose owner is not the pump thread"
@@ -2284,15 +2283,13 @@ sc34_ok "$sc34_ok_record" "$sc34_ok_row" ||
   setup_error "SC34: the record detector accepted a returned row with no owner"
 ! sc34_ok "$sc34_ok_record" 'loopObservation|worker=0|owner=some:101|handle=9001|polls=4|extra=0' ||
   setup_error "SC34: the record detector accepted a returned row with trailing text"
-! sc34_ok '  POST /sc34 -> 200, on carrier 101, pump 101' "$sc34_ok_row" ||
-  setup_error "SC34: the record detector accepted a record that is not the GET request"
-! sc34_ok '  GET /other -> 200, on carrier 101, pump 101' "$sc34_ok_row" ||
-  setup_error "SC34: the record detector accepted a record for another target"
-! sc34_ok '  GET /sc34 -> 200, on carrier 101' "$sc34_ok_row" ||
+! sc34_ok '  other -> echo, on carrier 101, pump 101' "$sc34_ok_row" ||
+  setup_error "SC34: the record detector accepted a record for another payload"
+! sc34_ok '  sc34 -> echo, on carrier 101' "$sc34_ok_row" ||
   setup_error "SC34: the record detector accepted a record with a missing pump field"
-! sc34_ok '  GET /sc34 -> 200, on carrier 101, pump 101 trailing' "$sc34_ok_row" ||
+! sc34_ok '  sc34 -> echo, on carrier 101, pump 101 trailing' "$sc34_ok_row" ||
   setup_error "SC34: the record detector accepted a record with trailing text"
-printf 'SC34 control: rejected a none pump thread, different handler and pump threads, an owner that is not the pump, a none owner, a row with trailing text, a non-GET method, another target, a missing pump field, and a record with trailing text\n'
+printf 'SC34 control: rejected a none pump thread, different handler and pump threads, an owner that is not the pump, a none owner, a row with trailing text, another payload, a missing pump field, and a record with trailing text\n'
 fi
 
 if [ "$scenario" != "SC34" ]; then
@@ -2757,21 +2754,19 @@ printf '%s\n' "$sibling_line"
 printf '%s\n' "$then_text"
 elif [ "$scenario" = "SC34" ]; then
 server_log="$tmp/sc34-server.log"
-resp_file="$tmp/sc34-response"
-body_file="$tmp/sc34-body"
-expected_body="$tmp/sc34-expected-body"
+echo_file="$tmp/sc34-echo"
+expected_file="$tmp/sc34-expected"
 : >"$server_log"
-printf '%s' $'hello from leanin\nmethod=GET path=/sc34 version=HTTP/1.1\n' >"$expected_body"
-expected_length="$(wc -c <"$expected_body")"
+printf 'sc34' >"$expected_file"
 
-bounded_build lake build server >"$tmp/sc34-build.log" 2>&1 ||
-  setup_error "SC34: the server executable did not build" "$(tail -n 20 "$tmp/sc34-build.log")"
-[ -x ./.lake/build/bin/server ] ||
-  setup_error "SC34: the server executable is absent" "./.lake/build/bin/server"
+bounded_build lake build controls >"$tmp/sc34-build.log" 2>&1 ||
+  setup_error "SC34: the controls executable did not build" "$(tail -n 20 "$tmp/sc34-build.log")"
+[ -x ./.lake/build/bin/controls ] ||
+  setup_error "SC34: the controls executable is absent" "./.lake/build/bin/controls"
 
 # `stdbuf -oL` line-buffers the announcement while the process is still running; without it the
-# server's stdout is flushed only at exit and the announced port cannot be read.
-bounded stdbuf -oL -eL ./.lake/build/bin/server 0 workers=1 count=1 test-clock \
+# control server's stdout is flushed only at exit and the announced port cannot be read.
+bounded stdbuf -oL -eL ./.lake/build/bin/controls --carrier-server 0 workers=1 count=1 test-clock \
   >"$server_log" 2>&1 &
 run_pid=$!
 
@@ -2783,85 +2778,61 @@ for attempt in $(seq 1 600); do
   sleep 0.02
 done
 [ -n "$port" ] ||
-  setup_error "SC34: the server did not announce its loopback port" \
-    "invocation: ./.lake/build/bin/server 0 workers=1 count=1 test-clock" \
+  setup_error "SC34: the control server did not announce its loopback port" \
+    "invocation: ./.lake/build/bin/controls --carrier-server 0 workers=1 count=1 test-clock" \
     "server output: $(tail -n 10 "$server_log" | tr '\n' ' ')"
 
-fd=""
-for attempt in $(seq 1 200); do
-  if exec {fd}<>/dev/tcp/127.0.0.1/"$port"; then break; fi
-  fd=""
-  sleep 0.05
-done
-[ -n "$fd" ] ||
-  setup_error "SC34: the announced loopback port did not accept a connection" "port: $port"
-
-printf 'GET /sc34 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' >&"$fd"
-timeout 30 cat <&"$fd" >"$resp_file"
+# One connection, sending the raw payload `sc34` and half-closing: the server answers with those bytes,
+# closes on the peer's end of stream, and the read reaches EOF.
+timeout 30 python3 - "$port" >"$echo_file" 2>"$tmp/sc34-client.err" <<'PY'
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=20)
+s.settimeout(20)
+s.sendall(b"sc34")
+s.shutdown(socket.SHUT_WR)
+out = b""
+while True:
+    d = s.recv(4096)
+    if not d:
+        break
+    out += d
+s.close()
+sys.stdout.buffer.write(out)
+PY
 read_rc=$?
-exec {fd}>&- || true
 [ "$read_rc" -eq 0 ] ||
-  setup_error "SC34: reading the response failed or was bounded (exit $read_rc)" "port: $port"
+  setup_error "SC34: the loopback exchange failed or was bounded (exit $read_rc)" \
+    "client stderr: $(tail -n 5 "$tmp/sc34-client.err")"
 
 wait "$run_pid"
 srv_rc=$?
 run_pid=""
 if [ "$srv_rc" -eq 124 ]; then
-  setup_error "SC34: the server did not exit within ${watchdog_seconds}s — a bounded wait, not a check result" \
+  setup_error "SC34: the control server did not exit within ${watchdog_seconds}s — a bounded wait, not a check result" \
     "server output: $server_log"
 fi
 [ "$srv_rc" -eq 0 ] ||
-  setup_error "SC34: the server exited $srv_rc" \
+  setup_error "SC34: the control server exited $srv_rc" \
     "server output: $(tail -n 10 "$server_log" | tr '\n' ' ')"
 
-# The reply's payload, bound to the one request. The header/body split is the first CRLFCRLF;
-# `Content-Length` must delimit exactly the bytes received after it.
-split_at="$(python3 -c '
-import sys
-data = open(sys.argv[1], "rb").read()
-i = data.find(b"\r\n\r\n")
-print(i if i >= 0 else "")
-' "$resp_file")"
-[ -n "$split_at" ] ||
-  setup_error "SC34: the response has no header terminator" \
-    "response began: $(head -c 120 "$resp_file" | tr '\r\n' ' ')"
-head_text="$(head -c "$split_at" "$resp_file" | tr -d '\r')"
-tail -c +$((split_at + 5)) "$resp_file" >"$body_file"
-status_line="${head_text%%$'\n'*}"
-content_length="$(printf '%s\n' "$head_text" | sed -n 's/^[Cc]ontent-[Ll]ength: *\([0-9][0-9]*\)$/\1/p' | head -1)"
-body_length="$(wc -c <"$body_file")"
+cmp -s "$echo_file" "$expected_file" ||
+  fail "$then_text" \
+    "the reply is not the payload the client sent" \
+    "expected: [$(cat "$expected_file")]" \
+    "received: $(od -An -c "$echo_file" | head -2)"
 
-[ "$status_line" = "HTTP/1.1 200 OK" ] ||
-  fail "$then_text" \
-    "the reply status line is not HTTP/1.1 200 OK" \
-    "status line: [$status_line]"
-[ -n "$content_length" ] ||
-  fail "$then_text" \
-    "the reply declares no Content-Length" \
-    "header: [$head_text]"
-[ "$content_length" -eq "$expected_length" ] && [ "$content_length" -eq "$body_length" ] ||
-  fail "$then_text" \
-    "the declared Content-Length does not delimit the received body" \
-    "Content-Length: [${content_length:-absent}] expected: $expected_length received body bytes: $body_length"
-cmp -s "$body_file" "$expected_body" ||
-  fail "$then_text" \
-    "the reply body is not the payload for the request" \
-    "expected: [$(cat "$expected_body")]" \
-    "received: [$(cat "$body_file")]"
-
-placement_total="$(grep -c -- '-> 200, on carrier ' "$server_log" || true)"
+placement_total="$(grep -c -- ' -> echo, on carrier ' "$server_log" || true)"
 [ "$placement_total" -eq 1 ] ||
   setup_error "SC34: expected exactly one placement record, found $placement_total" \
     "server output: $server_log"
-record_line="$(grep -- '-> 200, on carrier ' "$server_log" | head -1)"
+record_line="$(grep -- ' -> echo, on carrier ' "$server_log" | head -1)"
 if [[ ! $record_line =~ $sc34_record_re ]]; then
   setup_error "SC34: the placement record is malformed" \
     "line: $record_line" "server output: $server_log"
 fi
-rec_method="${BASH_REMATCH[1]}"
-rec_target="${BASH_REMATCH[2]}"
-rec_handler="${BASH_REMATCH[3]}"
-rec_pump="${BASH_REMATCH[4]}"
+rec_payload="${BASH_REMATCH[1]}"
+rec_handler="${BASH_REMATCH[2]}"
+rec_pump="${BASH_REMATCH[3]}"
 
 loop_total="$(grep -c -- '^loopObservation|' "$server_log" || true)"
 [ "$loop_total" -eq 1 ] ||
@@ -2876,15 +2847,15 @@ rec_owner="${BASH_REMATCH[1]}"
 
 if ! sc34_ok "$record_line" "$loop_line"; then
   fail "$then_text" \
-    "the placement record does not bind GET /sc34 to one numeric thread shared by the handler and the pump and to that same number as the returned carrier-loop row's owner" \
+    "the placement record does not bind the raw payload sc34 to one numeric thread shared by the handler and the pump and to that same number as the returned carrier-loop row's owner" \
     "record: [$record_line]" \
     "observation: [$loop_line]" \
-    "parsed: method=[$rec_method] target=[$rec_target] handler=[$rec_handler] pump=[$rec_pump] owner=[$rec_owner]"
+    "parsed: payload=[$rec_payload] handler=[$rec_handler] pump=[$rec_pump] owner=[$rec_owner]"
 fi
 
 printf '%s\n' "$record_line"
 printf '%s\n' "$loop_line"
-printf 'SC34 reply: %s, %s bytes\n' "$status_line" "$body_length"
+printf 'SC34 reply: %s bytes\n' "$(wc -c <"$echo_file")"
 printf '%s\n' "$then_text"
 elif [ "$scenario" = "SC35" ]; then
 outfile="$tmp/driver.out"

@@ -25,12 +25,6 @@ theory that verify them. It imports nothing from `LeanIn/Examples/` or `LeanIn/E
              .submodules `LeanIn.Task,
              .submodules `LeanIn.Theory]
 
-/-- The **HTTP library**: the HTTP/1.1 protocol, server, handler layer, and compatibility shims under
-`LeanIn/Http/`. It is a target of its own rather than part of the default `LeanIn` library, because its server
-layer pulls in the socket stack. Name this target to build it on demand. -/
-lean_lib LeanIn.Http where
-  globs := #[.andSubmodules `LeanIn.Http]
-
 /-- The socket shim: `c/netuv.c` compiled and archived by Lake rather than by the dev shell, so that a plain
 `lake build` produces it and no store path appears in any build flag. Lake traces the source, so editing the C
 rebuilds the object and relinks everything that uses it. -/
@@ -58,8 +52,7 @@ def tlsLinkArgs : Array String := #["-lssl", "-lcrypto"]
 /- The library is the only default target, and that is deliberate. Every executable of this package links the
 socket shim, so building **any** of them needs `libuv` -- a bare `lake build` is what a registry and a
 first-time user run, and it must not need anything outside the Lean toolchain. The executables, and the shim
-with them, are built on demand: `lake exe controls`, `lake exe server`, and so on, which is how the fixtures
-and `bench/threeway.sh` already reach them. -/
+with them, are built on demand: `lake exe controls`, and so on, which is how the fixtures reach them. -/
 
 lean_exe controls where
   root := `LeanIn.Exe.Controls
@@ -69,19 +62,9 @@ lean_exe dynamics where root := `LeanIn.Exe.Dynamics
 
 lean_exe bridgecontrols where root := `LeanIn.Exe.BridgeControls
 
-lean_exe server where
-  root := `LeanIn.Exe.Server
-  moreLinkArgs := netuvLinkArgs
-
 lean_exe defuncEcho where
   root := `LeanIn.Exe.DefuncEcho
   moreLinkArgs := netuvLinkArgs
-
-lean_exe stdServer where
-  root := `LeanIn.Exe.StdServer
-  moreLinkArgs := #["-luv"]
-
-lean_exe hello where root := `LeanIn.Exe.Hello
 
 lean_exe asyncRelay where
   root := `LeanIn.Exe.AsyncRelay
@@ -99,15 +82,8 @@ lean_exe queueScaling where
   root := `LeanIn.Exe.QueueScaling
   moreLinkArgs := netuvLinkArgs
 
-lean_exe compatProbe where
-  root := `LeanIn.Exe.CompatProbe
-  moreLinkArgs := netuvLinkArgs
-
 lean_exe vmScope where
   root := `LeanIn.Exe.VMScope
-
-lean_exe h1Target where
-  root := `LeanIn.Exe.H1Target
 
 lean_exe scopeCancel where
   root := `LeanIn.Exe.ScopeCancel
@@ -129,16 +105,6 @@ lean_exe handlerService where
   root := `LeanIn.Exe.HandlerService
   moreLinkArgs := netuvLinkArgs
 
-lean_exe h1bench where root := `LeanIn.Exe.H1Bench
-
-lean_exe streamEcho where
-  root := `LeanIn.Exe.StreamEcho
-  moreLinkArgs := netuvLinkArgs
-
-lean_exe stdEcho where
-  root := `LeanIn.Exe.StdEcho
-  moreLinkArgs := netuvLinkArgs
-
 lean_exe tcpClient where
   root := `LeanIn.Exe.TcpClient
   moreLinkArgs := netuvLinkArgs
@@ -150,11 +116,3 @@ lean_exe tcpClaim where
 lean_exe tlsClient where
   root := `LeanIn.Exe.TlsClient
   moreLinkArgs := netuvLinkArgs ++ tlsLinkArgs
-
-lean_exe dispatchBench where
-  root := `LeanIn.Exe.DispatchBench
-  moreLinkArgs := netuvLinkArgs
-
-lean_exe stdBench where
-  root := `LeanIn.Exe.StdBench
-  moreLinkArgs := netuvLinkArgs

@@ -4,6 +4,13 @@ Status: draft, 2026-10-18. Grounding: milestone 3 of `docs/tokio-workplan.md` (t
 measured); `docs/async-vm.md` (the experiment arc and its deleted modules); the review record of the driver
 change (error model, red evidence).
 
+**Update (0.11.0).** LeanIn's HTTP layer was removed, so this page is the record of a closed workplan rather
+than a description of what the tree ships: the HTTP server that was M5's showcase, its `hello` example, the
+`server`/`stdServer` arms and the `bench/` harness are gone, and `SC19`/`SC20` with them. Where the milestones
+below name those artefacts, they name what the evidence was taken on. The compiled surface each one landed is
+current — `LeanIn/Async.lean`, `LeanIn/Runtime/VM.lean`, the generated machines and today's non-HTTP witnesses,
+`tests/executor-contract.sh SC23`–`SC27` and the current `SC27` on `defuncEcho async`.
+
 ## 0. Where things stand
 
 Three models are visible in the tree, and a user can see the seams:
@@ -16,7 +23,8 @@ Three models are visible in the tree, and a user can see the seams:
   the tree and the interpreter walks it. This is the
   *escape hatch* for code the compiler cannot express, not the fast path.
 - **`async`** — the compiler: a do-body becomes a per-function state machine resumed by raw delivery.
-  Proven on the production HTTP driver (`×1.42–1.57` over the CPS driver, SC19/SC20 byte-identical), but a
+  Proved on the production HTTP driver (`×1.42–1.57` over the CPS driver, SC19/SC20 byte-identical; that driver
+  was removed in 0.11.0 and the measurements stand as its record), and at the time of writing a
   **closed per-connection DSL**: six socket effects plus `VM.runAsync`, no spawn, no select, no first-class
   timer. (M1, landed: field types are inferred or rejected with the field named — the `Unit` fallback is
   gone — and every parameter is a threaded field, so the never-rebound silent-constant shape cannot occur.)
@@ -31,6 +39,8 @@ One authoring model: a do-body that compiles, with spawn, await, select, timers,
 effects, machine-to-machine composition without the interpreted hop — and the HTTP server as the showcase a
 user reads first, benchmarked against Node as a standing comparison. `EAsync` stays as reference semantics and
 the controls' harness; `VM` stays as the escape hatch; neither is what the documentation shows a new user.
+**The showcase half of that target is withdrawn**: the HTTP server was removed in 0.11.0 (the update above), so
+the authoring surface is what remains and the Node comparison went with the server.
 
 The trap this plan was ordered around, and M1 closed: the compiler's failure modes were *silent* (a parameter
 never rebound stayed a constant, a bare statement never ran, a field type fell back to `Unit`). M1 removed all
@@ -165,17 +175,19 @@ rather than multiplying the silent-wrongness surface.
 - **Landed**: `Io.acceptRaw l push` is the callback form of accept — an arrived connection resumes in the
   step, a parked accept resumes through the app's inject when the loop delivers — so a compiled accept loop
   needs no stock task. The machine syntax's first parameter is now typed by its declaration rather than fixed
-  to `Conn`, which lets an accept loop carry its listener; connection loops are unchanged. `lean_exe hello`
-  (`LeanIn/Exe/Hello.lean`) binds, serves and answers with three machines — `helloConn`, `helloServe`
-  (accept, spawn per connection, recurse), and the per-connection spawn as an executor item. `SC27` drives
-  it over loopback: two sequential connections each read the pinned HTTP response byte-exactly (`cmp`
-  against a byte file), with no socket bound on the read, the invocation's 20 s watchdog as the completion
-  detector, and a silent connection under a 1 s client bound as the detector's control.
+  to `Conn`, which lets an accept loop carry its listener; connection loops are unchanged. The example landed
+  as `lean_exe hello` (`LeanIn/Exe/Hello.lean`), which bound, served and answered with three machines —
+  `helloConn`, `helloServe` (accept, spawn per connection, recurse), and the per-connection spawn as an
+  executor item; it was an HTTP server and was removed with the rest of the HTTP layer in 0.11.0. The scenario
+  that carried this item is `SC27` (`tests/executor-contract.md`), which drives the compiled accept loop over
+  loopback with no socket bound on the read, the invocation's 20 s watchdog as the completion detector, and a
+  silent connection under a 1 s client bound as the detector's control; it now runs the raw-TCP `defuncEcho
+  async` machine and compares the echoed bytes, so it observes no HTTP request or response.
 - **Guide**: `docs/async-guide.md` names the effect set, the threading and ascription rules, the loud
   failures, the runtime you need, and the limits; every command it displays names its own inputs.
-- **CI**: the scenario job's list runs through `SC27`, and the same job runs `bench/threeway.sh` (one level)
-  after the scenario loop, because the comparison needs the `server`/`stdServer` binaries and libuv, not a
-  ratio gate.
+- **CI**: the scenario job's list runs through `SC27`. The job also ran `bench/threeway.sh` (one level) after
+  the scenario loop for the Node comparison; that step went with the `server`/`stdServer` binaries and the
+  `bench/` harness in 0.11.0.
 
 ## 3. What each model is for, after this lands
 

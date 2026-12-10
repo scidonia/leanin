@@ -45,9 +45,10 @@ possible target and sibling callbacks are retirements. The target's outcome and 
 and pending readings are snapshotted on the invoking thread immediately after the target retirement and before
 the sibling's own cleanup, which is then invoked explicitly.
 
-SC34 uses the same command shape with `SC34` as the argument but compiles no caller: it builds the existing
-`server` executable and drives it as the actor described below. The server binds an ephemeral loopback port,
-serves exactly one request on one carrier, prints the placement record its handler reads, and exits.
+SC34 uses the same command shape with `SC34` as the argument but compiles no caller: it builds the `controls`
+executable and drives its raw-TCP serving mode as the actor described below. The control server binds an
+ephemeral loopback port, serves exactly one connection on one carrier, prints the placement record its handler
+reads, and exits.
 
 Command: `nix develop -c bash tests/per-carrier-loop-contract.sh SC28`. The fixture compiles a
 temporary native caller against the library, starts it in the background, blocks on a read of the
@@ -56,9 +57,9 @@ it to exit, and asserts on the caller's stdout and exit status. The only externa
 signal; the caller binds one unused `127.0.0.1` loopback listener and sends no traffic. No scenario
 assertion or action consumes elapsed time: the waits are a condition-variable event, a blocking pipe
 read, or a read-only poll-count spin. The `timeout` wrapper is a watchdog only, and its expiry is
-reported as a setup error, never as the `Then`. SC34 runs no compiled caller: it starts the `server`
-executable, reads the port it announces, sends its request, and observes the reply, the placement
-record and the exit status.
+reported as a setup error, never as the `Then`. SC34 runs no compiled caller: it starts the `controls`
+executable in its raw-TCP serving mode, reads the port it announces, sends its payload, and observes the
+echo, the placement record and the exit status.
 
 ## SC28 — a signal wait registered on each carrier is owned and driven by that carrier's own loop
 
@@ -691,38 +692,37 @@ due.
 
 ## SC34 — the server serves an accepted connection on the loop that accepted it
 
-**Actor.** The existing `server` executable (`LeanIn/Exe/Server.lean`) acting as the HTTP service, and a
-local loopback HTTP client — the shell fixture's own connection. The fixture starts the server, reads the
-port it announces, and reads the reply the client receives, the placement record the handler prints, and
-the carrier-loop observation row the test-clock run reports after `Runtime.runCarriersWait`.
+**Actor.** The `controls` executable (`LeanIn/Exe/Controls.lean`), in the raw-TCP serving mode defined in
+`LeanIn/Test/Control.lean`, and a local loopback client — the shell fixture's own connection. The fixture
+starts the control server, reads the port it announces, and reads the echo the client receives, the
+placement record the handler prints, and the carrier-loop observation row the test-clock run reports after
+`Runtime.runCarriersWait`.
 
-**Boundary.** `nix develop -c bash tests/per-carrier-loop-contract.sh SC34`, which observes the server's
-stdout and exit status and the bytes the client reads. The server is started as
-`server 0 workers=1 count=1 test-clock`; it binds one IPv4 loopback port the OS chooses, prints
-`leanin server listening on 127.0.0.1:<port>`, serves exactly one connection, and exits 0. The one placement
-record its handler prints names the thread that ran the handler step (`IO.getTID`) and the thread
-`Runtime.Io.pumpTid?` reports as driving the socket loop at that step. After `Runtime.runCarriersWait`
-returns, the same test-clock run prints one row per returned `Carriers.loopObservations` entry. With one
-worker that is exactly one row:
+**Boundary.** `nix develop -c bash tests/per-carrier-loop-contract.sh SC34`, which observes the control
+server's stdout and exit status and the bytes the client reads. The server is started as
+`controls --carrier-server 0 workers=1 count=1 test-clock`; it binds one IPv4 loopback port the OS chooses,
+prints `leanin server listening on 127.0.0.1:<port>`, serves exactly one connection, and exits 0. The one
+placement record its handler prints names the payload the peer sent, the thread that ran the handler step
+(`IO.getTID`) and the thread `Runtime.Io.pumpTid?` reports as driving the socket loop at that step. After
+`Runtime.runCarriersWait` returns, the same test-clock run prints one row per returned
+`Carriers.loopObservations` entry. With one worker that is exactly one row:
 
 ```
 loopObservation|worker=<workerIndex>|owner=<none|some:<ownerTid>>|handle=<handle>|polls=<polls>
 ```
 
-The reply is the response `LeanIn.Http.Server.serveConn` writes for the echoed `reply`.
+The handler answers with the bytes it read; no protocol sits between the socket and the record.
 
-**Given.** No fixture-held file or service. The client connects to the announced port, sends one
-`GET /sc34 HTTP/1.1` request with `Host: x` and `Connection: close`, and reads the response until the
-connection closes. `test-clock` selects a static `Runtime.HarnessClock` for the driver's read deadlines: the
-deadlines are armed on that clock rather than a live reading, no live clock is read, and the fixture never
-advances it, so no deadline can fire before the request's reads complete.
+**Given.** A single connection. The client connects to the announced port, sends the raw payload `sc34`,
+half-closes its write side, and reads until the connection closes. `test-clock` selects printing the returned
+carrier-loop rows; no deadline or live clock is read.
 
-**When.** The fixture sends the one request and reads the reply, then waits for the server process to exit.
+**When.** The fixture sends the payload and reads the echo, then waits for the control process to exit.
 
 **Then.** The server prints exactly one record
 
 ```
-  GET /sc34 -> 200, on carrier <handlerTid>, pump <pumpTid>
+  sc34 -> echo, on carrier <handlerTid>, pump <pumpTid>
 ```
 
 and exactly one returned carrier-loop row
@@ -731,24 +731,16 @@ and exactly one returned carrier-loop row
 loopObservation|worker=<workerIndex>|owner=<none|some:<ownerTid>>|handle=<handle>|polls=<polls>
 ```
 
-and the client receives a response whose status line is `HTTP/1.1 200 OK`, whose `Content-Length` equals the
-size of the body it delimits, and whose body is exactly
+and the client receives exactly the bytes it sent, then end of stream. The fixture asserts, from parsed
+fields:
 
-```
-hello from leanin
-method=GET path=/sc34 version=HTTP/1.1
-```
-
-including the trailing newline. The fixture asserts, from parsed fields:
-
-- **SC34-O1 — the reply is the payload for the request the client sent.** The status line is `HTTP/1.1 200
-  OK`; the declared `Content-Length` equals the number of body bytes received; and the body is the exact
-  bytes above, whose `method=GET path=/sc34` names the one request. A body that differs in any byte, a
-  declared length that does not delimit it, or another status line does not satisfy the clause.
-- **SC34-O2 — the record is that same request's placement.** The record's method is `GET` and its target is
-  `/sc34`, and it is the only placement record the server prints: the record, the reply and the request are
-  one exchange rather than a reading of some other connection. It is also the only returned carrier-loop
-  row, so the row and the record are observations of the same invocation.
+- **SC34-O1 — the reply is the payload for the connection the client sent.** The bytes the client read are
+  the exact four bytes `sc34`, and the read reached end of stream. A reply that differs in any byte, one
+  that appends another byte, or a read that never ended does not satisfy the clause.
+- **SC34-O2 — the record is that same exchange's placement.** The record's payload is `sc34`, and it is the
+  only placement record the server prints: the record, the reply and the sent payload are one exchange
+  rather than a reading of some other connection. It is also the only returned carrier-loop row, so the row
+  and the record are observations of the same invocation.
 - **SC34-O3 — the handler ran on the loop thread, and that loop is the returned carrier's loop.**
   `handlerTid` and `pumpTid` are decimal numbers, `pumpTid` is not `none`, and `handlerTid` equals
   `pumpTid`. The returned row's `owner` is `some:<ownerTid>` with `ownerTid` a decimal number exactly
@@ -761,31 +753,30 @@ including the trailing newline. The fixture asserts, from parsed fields:
 No clause asserts elapsed time, a poll count or the listener's numeric address, and no clause reads a clock.
 
 **Controls, in the same invocation.** The detector is exercised before the invocation on a well-formed
-`GET /sc34` record with equal numeric threads and a returned row whose owner is that same number, and on
-near misses it must reject: the same record with `pump none`, the same record with a different numeric pump
+`sc34` record with equal numeric threads and a returned row whose owner is that same number, and on near
+misses it must reject: the same record with `pump none`, the same record with a different numeric pump
 thread, the same record with a returned row owned by another number, the same record with a `none` owner, a
-returned row with trailing text, a `POST /sc34` record, a `GET /other` record, a record with a missing
-field, and a record with trailing text. A control that does not hold is a fixture defect, reported as a
-setup error separately from the `Then`.
+returned row with trailing text, a record naming another payload, a record with a missing pump field, and a
+record with trailing text. A control that does not hold is a fixture defect, reported as a setup error
+separately from the `Then`.
 
 **Why.** A connection accepted on a carrier-owned listener loop must be served on the loop that accepted it:
 accept, the connection's reads and writes, and the handler step belong to that loop, so the thread that runs
 the handler step is the thread the runtime reports as driving the loop. A server that accepts on one loop and
 hands the connection's steps to a different driver reports a different pump thread, and a handler that ran
 elsewhere reports a different handler thread; binding both ids to the record of the one exchange, binding the
-record's pump to the owner of the loop row the run returns, and binding that record to the exact reply, is
-what tells a connection served on its listener's loop from one served elsewhere.
+record's pump to the owner of the loop row the run returns, and binding that record to the exact echoed
+payload, is what tells a connection served on its listener's loop from one served elsewhere.
 
 **Limits, stated.** (i) The announcement wait and the connection attempt are setup with bounded retries; a
-watchdog expiry is a setup error, never the `Then`. (ii) `test-clock` selects a static harness clock, so the
-read deadlines are armed on it and are never advanced; the request arrives before any deadline, and no
-assertion reads time, waits on the clock or measures how long a read took. (iii) `handlerTid == pumpTid`
-and `owner == some:<pumpTid>` state that one thread ran the handler step, was reported as driving the loop
-then, and is the owner of the loop the run returned; they do not claim a carrier index, a listener ownership
-decision, or that the thread is a carrier beyond those readings. (iv) The reply's incidental headers, the
-listening line's timing, the row's native handle and poll count are not asserted; the payload is the body and
-its declared length. (v) An absent, repeated or malformed placement record or carrier-loop row is a setup
-error — the exchange produced no single observation — while the relation and payload are the `Then`.
+watchdog expiry is a setup error, never the `Then`. (ii) `test-clock` selects printing the returned
+carrier-loop rows; no assertion reads time, waits on a clock or measures how long a read took.
+(iii) `handlerTid == pumpTid` and `owner == some:<pumpTid>` state that one thread ran the handler step, was
+reported as driving the loop then, and is the owner of the loop the run returned; they do not claim a carrier
+index, a listener ownership decision, or that the thread is a carrier beyond those readings. (iv) The
+listening line's timing, the row's native handle and poll count are not asserted; the payload is the exact
+echoed bytes. (v) An absent, repeated or malformed placement record or carrier-loop row is a setup error —
+the exchange produced no single observation — while the relation and payload are the `Then`.
 
 ## SC35 — a public signal waiter parked on a carrier is refused exactly once by teardown
 
