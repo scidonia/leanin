@@ -118,7 +118,7 @@ Protocol, stated as the obligations it must meet rather than the calls it makes:
 | Operation | Obligation |
 |---|---|
 | `pushLocal i x` | worker `i` is not parked; the item joins `i`'s own queue (slot, ring, or overflow to the inject) |
-| `pushShared x` | the inject gains one **and** one parked worker is unparked, in one step; every off-owner push with no recorded-owner route takes this route, and a delivery with one — the `Channel` waiter route, `Pinned.awaitShared`, and a `Pinned.sleep` timer fire, stated below and in §4 — takes that route instead |
+| `pushShared x` | the inject gains one **and** one parked worker is unparked, in one step; every off-owner push with no recorded-owner route takes this route, and a delivery with one — the `Channel` waiter route, `Pinned.awaitShared`, an admitted `Pinned.await`'s deferred continuation, and a `Pinned.sleep` timer fire, stated below and in §4 — takes that route instead |
 | `Channel.close` | a step-less `IO` wake: a parked sender or receiver that a runtime step registered is woken on its recorded owner's foreign-safe wake route, and one that recorded no owner through that waiter's captured **shared** route (`pushShared`); the wake transfers nothing |
 | `flushLocal i` | worker `i` is not parked; the spent allowance's slot item moves into the inject — a re-queue, so `held`, `pushed` and `taken` do not move |
 | `stealInto i j` | `i ≠ j` and `j`'s ring holds something; the thief takes **one** element, so `held` −1 and `taken` +1 |
@@ -134,10 +134,12 @@ the core its parent ran on* — the parent *ran* there, which is what makes the 
 re-scheduled by a worker follows that worker, not the site that created the computation. Every resume that is
 not a step's own — a leaf completion, a blocking completion, a clock's fire, or a resolution made by a thread
 that owns no queue — takes `pushShared` instead, which is why those sites need no repair on the local route and
-why no thread other than a worker's own step writes that worker's queue. Three deliveries are the owner-route
+why no thread other than a worker's own step writes that worker's queue. Four deliveries are the owner-route
 exceptions to that second half, each stated with its operation: a `Channel` waiter registered by a runtime step
 wakes on its recorded owner's foreign-safe lane route; `Pinned.awaitShared` hands its continuation to the
-connection owner's pinned lane; and a `Pinned.sleep` timer fire is delivered on that owner's lane too: the fire
+connection owner's pinned lane; an admitted `Pinned.await` hands a pending child's deferred continuation to that
+captured owner route, after its admission guard has matched the child's executor token and the connection and
+child owner worker; and a `Pinned.sleep` timer fire is delivered on that owner's lane too: the fire
 runs on whichever thread drives the clock's timer rather than on the owner's carrier, so a winning settlement
 goes through the foreign-safe pinned push — which sets that worker's readiness bit and, with a carrier parked,
 broadcasts — and the fire then ends every carrier loop's native park (`Io.wakeCarrierLoops`) so a carrier
@@ -218,11 +220,14 @@ derive one from a worker index.
 Each operation that *delivers* a waiter takes the route it delivers on — `Async.push`, read in the step that
 makes the call — and each registration carries the context of the computation that registers. That is the rule
 in two halves: a step's own re-enqueue takes the route of the worker firing it (§3), and every resume that is
-not a step's own takes the shared route. That rule has three recorded-owner exceptions, each stated with its
+not a step's own takes the shared route. That rule has four recorded-owner exceptions, each stated with its
 operation: a `Channel` waiter registered by a runtime step is woken on its recorded owner's foreign-safe lane;
-`Pinned.awaitShared` delivers its continuation on the connection owner's pinned lane; and a winning
-`Pinned.sleep` timer fire is delivered on that lane as well, followed by the carrier-loop wake §3 describes;
-none of them narrows `pushShared` for a resume that records no owner. `Join.onReady`'s "already resolved" case still runs the continuation
+`Pinned.awaitShared` delivers its continuation on the connection owner's pinned lane; a direct `Pinned.await`
+admits only a step that is on the child's executor and is both the connection and child owner worker — a
+same-number caller from another executor is refused through the pinned error channel — and, once admitted,
+delivers a pending child's deferred continuation on that captured owner route; and a winning `Pinned.sleep`
+timer fire is delivered on that lane as well, followed by the carrier-loop wake §3 describes; none of them
+narrows `pushShared` for a resume that records no owner. `Join.onReady`'s "already resolved" case still runs the continuation
 inline, under its own context, because that is the same worker's step.
 
 with instances so that generic code works over either implementation:
