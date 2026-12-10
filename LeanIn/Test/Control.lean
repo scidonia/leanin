@@ -3447,6 +3447,7 @@ def chanDecomp : IO String := do
     , routeAt := fun _ => noWaiterPush
     , resumeShared := noWaiterPush
     , ownerWake := none
+    , executorToken := none
     , «local» := {} }
   let nsJoinPark ← bestNs k do
     for _ in List.range k do
@@ -3468,6 +3469,7 @@ def chanDecomp : IO String := do
         , routeAt := fun (_ : Nat) (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit)
         , resumeShared := fun (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit)
         , ownerWake := none
+        , executorToken := none
         , «local» := {} }
       if ctx.cancel.id == 0 then IO.println "chanunit: the ctx has no token"
   -- This window's native calibration: a native `Task` spawned and joined.

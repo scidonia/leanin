@@ -68,6 +68,17 @@ consumer's stop returns without a clock advance and without taking the bytes, a 
 reader remains alive until its publication is refused by close (R2). An ordinary receive deadline is the typed
 deadline path (TC3), and close wakes a parked read and a parked write (TC8).
 
+**The owner-pinned client keeps a completed read across a lost wait.** `Tcp.PinnedClient.connect` opens the
+handle, and `Tcp.PinnedClient.transport` is the dictionary over it: its `recv?` starts one native read as its own
+computation and publishes the completed outcome into a one-slot buffer, then races only that slot's non-consuming
+readiness wait. A stop or an expired deadline ends only the wait, and the read's outcome — whenever it completes —
+stays buffered for the next `recv?` (PC6s, PC6d) only if the slot stays open until that publication: a close
+that arrives first refuses the publication, and the next receive then reports `.closed` (PC7). A second
+concurrent read is `.busy` (PC4D). The native read is not handed the caller's stop or deadline, so neither
+settles it; the scenarios observe the retained payload rather than which OS read delivered it, so native-read
+continuity is source evidence, and [`tests/pinned-client-contract.md`](../tests/pinned-client-contract.md) carries
+them.
+
 **The additive sized read.** `Transport.recvSized?` is an optional capability:
 
 ```lean
@@ -132,6 +143,16 @@ quiescence path is what the scenarios can exercise, not the alert write.
 |---|---|---|
 | `nats://` | `Tcp.connect` (untyped `IO.Error` channel), or `Tcp.connectAddr`/`Tcp.connectHost` (typed), then `Tcp.transport` | TC1–TC8; C1a–C1e |
 | `tls://` | `Tcp.connectAddr`/`connectHost`, `Tls.readPreface` for the plaintext greeting, `Tls.start tcp host config`, `Tls.Stream.transport`, `Tls.close` | S1–S12; S7, S8; C1 |
+| owner-pinned client | `Tcp.PinnedClient.connect`, then `Tcp.PinnedClient.transport` | PC1–PC7 |
+
+**The owner-pinned client is additive.** `Tcp.PinnedClient.connect` takes the same `Std.Net.SocketAddress` as
+`Tcp.connectAddr` and opens a handle pinned to the carrier step that calls it; `Tcp.PinnedClient.transport` is
+the `Transport` dictionary over it, and the handle's operations are owner-only — a foreign step, the same worker
+index of another executor, and an unbound step are refused as `.io` before any socket work (PC3R–PC3U,
+[`tests/pinned-client-contract.md`](../tests/pinned-client-contract.md)). No existing entry changes:
+`Tcp.connect`, `Tcp.connectAddr`, `Tcp.connectHost` and `Tcp.transport` keep their signatures. TLS is not built
+into `PinnedClient`; a downstream TLS layer composes over the `Transport` dictionary the handle returns, with
+certificate policy its own. A shared handle and per-write cancellation are not part of this surface.
 
 **TCP.** `Tcp.connect` opens the same client on the untyped `IO.Error` channel; `Tcp.connectAddr` and
 `Tcp.connectHost` are the typed forms the carriers use. `Tcp.connectAddr` takes a `Std.Net.SocketAddress` in

@@ -182,12 +182,13 @@ signatures that state this are the task layer's and the runtime's:
 ```lean
 structure Ctx where                   -- a step's token, the firing worker's local route (`resume`), the runtime's
   ...                                  -- route table (`routeAt`), the shared route (`resumeShared`), the
-                                       -- owner-wake table (`ownerWake`), its `local`
+                                       -- owner-wake table (`ownerWake`), the executor's identity (`executorToken`),
+                                       -- its `local`
 structure Async (α : Type) where
   step : (α → Ctx → IO Unit) → Ctx → IO Unit   -- the continuation takes the context it will run under
 
 def Ctx.at (cancel : Cancel) (table : Nat → Item → BaseIO Unit) (shared : Item → BaseIO Unit) (ownerWake : Nat → Item → BaseIO Unit)
-    (l : Local) (i : Nat) : Ctx      -- the context for a step fired by worker `i`
+    (executorToken : OwnerToken) (l : Local) (i : Nat) : Ctx   -- the context for a step fired by worker `i`
 def Ctx.rebind (c : Ctx) (i : Nat) : Ctx               -- the same context, route read for worker `i`
 def Item.ofDeferred (c : Ctx) (act : Ctx → IO Unit) : Item   -- a continuation delivered to whichever worker fires it
 def Async.push : Async (Item → BaseIO Unit)            -- the local route of the step being run
@@ -200,6 +201,15 @@ def Task.cancel (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit
 def Runtime.cancel (hooks : Hooks) (t : Task.Task α) (push : Task.Item → BaseIO Unit) (v : α) : IO Unit
 def Runtime.sharedPush (e : Executor cap) : Task.Item → BaseIO Unit   -- the shared route as a push
 ```
+
+**The executor's identity is stated as a value.** `Ctx` carries `executorToken : Option Executor.OwnerToken`:
+the opaque identity of the executor that fires the step, minted once by `Executor.new`, kept unchanged by
+`Ctx.rebind` while the worker index moves, and explicitly `none` on `Ctx.unbound` and other contexts built
+outside the runtime. The field is required — no default — so every construction site states whether it has an identity.
+The `PinnedClient` owner check compares the token *and* the worker index (through
+`Executor.OwnerToken.same`), because worker `0` of one executor is not worker `0` of another — the pair PC3X
+drives from two live executors; the token has no public constructor or numeric projection, and a caller cannot
+derive one from a worker index.
 
 Each operation that *delivers* a waiter takes the route it delivers on — `Async.push`, read in the step that
 makes the call — and each registration carries the context of the computation that registers. That is the rule
@@ -279,6 +289,28 @@ is `LeanIn.Net.Tcp`; `Clock.live` schedules timers with `Io.liveSchedule`, and `
 signals with `Io.signalWatch` and resolves with `Except IO.Error Int`: `.ok signum` when the watcher fires, an
 accepted `uv_signal_init`/`uv_signal_start` failure as `.error` carrying the failing operation and its signed
 libuv status, and `.ok 0` when teardown settles a waiter still armed at stop. Our task bodies are never `Task`s.
+
+**An outgoing connection can be pinned to the carrier that opened it.** `LeanIn.Net.Tcp.PinnedClient` is an
+opaque handle over one runtime connection, and `PinnedClient.connect` — an additive entry beside `Tcp.connect`,
+`Tcp.connectAddr` and `Tcp.connectHost` — is its only producer: the connect registers its waiter on the calling
+step's owner route, names that worker's native loop in the submission, and publishes the connection's delivery
+route before it returns; a step that records no owner is refused rather than falling back to shared delivery.
+Every later operation — `recv`, `send`, `sendAll`, `close`, and the `Transport` dictionary over them — must come
+from that owner: a foreign step, the same worker index of another executor, and an unbound step are refused as
+`LeanIn.Net.Error.io` before any socket work. The handle admits one read and one write together, refuses a
+second operation in an occupied direction as `.busy`, and elects one close whose concurrent callers share its
+result and whose in-flight window refuses a new receive or send as `.busy`; a new receive or send on a released
+handle is refused as `.closed`, and a repeated close on it is a no-op; a failed close leaves the handle
+unreleased, so a later call leads a fresh attempt. Its `Transport` read races only the slot's non-consuming
+readiness wait against the caller's stop or deadline — a stop reports outer `none`, and a deadline
+`.error .deadline`; neither consumes or cancels the native read, and its completed outcome stays buffered for the
+next receive only while the slot stays open until that publication — a close that arrives first refuses the
+publication, and the next receive then reports `.closed`. TLS is not built into `PinnedClient`: a downstream
+TLS layer composes over the `Transport` dictionary the handle returns, and certificate policy belongs with that
+layer. A shared client and per-write cancellation are not part of this surface. *It is built in
+[`LeanIn/Net/Tcp.lean`](../LeanIn/Net/Tcp.lean), and
+[`tests/pinned-client-contract.md`](../tests/pinned-client-contract.md) drives the scenarios at the public
+boundary.*
 
 **The `Std.Async` bridge remains for stock computations and promises.** `Runtime/Leaf.lean` is the whole of it:
 `awaitAsync`/`awaitAsyncE` run a `Std.Async` computation and attach a continuation that pushes into `inject` and
