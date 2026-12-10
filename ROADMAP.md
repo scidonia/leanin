@@ -236,7 +236,7 @@ already closed and landed in 0.10.0; Windows is out of scope.
    "profile": "Standard",
    "workflow": "build-first",
    "evidence": [
-    "the clock-probe refusal and the standalone contract gate"
+    "the clock-probe refusal, and the standalone contract gate: nix develop -c bash tests/transport-acceptance.sh STANDALONE"
    ],
    "commit": "test: gate the standalone runtime contracts"
   },
