@@ -125,24 +125,27 @@ deriving Repr
 
 /-- **The capability handed to a thread that is not a carrier.**
 
-It holds the executor and exposes exactly three operations — `spawn`, `stop`, `metrics` — and the withheld half
-is the point: `Executor.workerLoop`, `Executor.park`, `Executor.takeFor`, `Executor.snapshot` and every
-`Hooks` operation are carrier-side and are not reachable from here.
+It holds the executor and offers the runtime helpers an off-carrier caller is meant to use — `spawn`, `submit`,
+`stop`, `metrics` and `workerCount`. That list is the intended surface, not a boundary the type enforces: `e` is
+a public field, the structure command generates a public `casesOn`, and `handle` builds a handle from any
+executor, so a caller can project the executor out and reach its operations through it. The private constructor
+withholds only an anonymous `⟨e⟩` outside this module; it does not make the executor inaccessible.
 
-What makes it usable off-carrier is that every shared cell those three operations reach is read and written
-inside that cell's own lock, so their critical sections are serializable against a carrier's; and a spawn from
-a parked-against thread cannot be lost, because the push's unpark is issued inside the same lock the parking
-predicate is re-checked under. That is an argument, not a theorem — it needs the serializability lemma
-`docs/primitive-theory.md` §4 states as unproved — and it is not a `Send` marker: it fixes one object by
-audit and checks nothing a caller shares with a thread. -/
+The off-carrier soundness argument is scoped to the audited helpers, not to arbitrary executor access: every
+shared cell those helpers reach is read and written inside that cell's own lock, so their critical sections are
+serializable against a carrier's, and a spawn from a parked-against thread cannot be lost because the push's
+unpark is issued inside the same lock the parking predicate is re-checked under. That is an argument, not a
+theorem — it needs the serializability lemma `docs/primitive-theory.md` §4 states as unproved — and it says
+nothing about operations a caller reaches directly through `e`. It is not a `Send` marker: it fixes one object
+by audit and checks nothing a caller shares with a thread. -/
 structure Handle (α : Type) (cap : Nat) where
   private mk ::
-    /-- The executor the handle holds. The constructor is **private**, so only this module makes a `Handle`;
-    the field is readable because the public operations below project it, but no caller can forge a handle
-    around an executor it built. -/
+    /-- The executor the handle holds. The constructor is **private**, so an anonymous `⟨e⟩` cannot forge a
+    `Handle` outside this module; `handle` is the public route that builds one, and this field is readable. -/
     e : Sched.Executor α cap
 
-/-- The handle for an executor. -/
+/-- **Build a handle around an executor.** This is the public constructor route; the constructor itself is
+private. -/
 def handle (e : Sched.Executor α cap) [Inhabited α] : Handle α cap := ⟨e⟩
 
 /-- **Spawn from a thread that is not a carrier.** The handle must be one over a task executor — the runtime's
@@ -256,7 +259,28 @@ private def submitAwait {cap : Nat} {α : Type} (h : Handle Task.Item cap) (stop
           throw (IO.userError
             "Runtime.Handle.submit: the child cell did not settle after cancellation")
 
-/- **Submit a computation through the handle and await its result, watching a per-submission stop handle.** -/
+/-- **Submit a computation through the handle and await its result, watching a per-submission stop handle.**
+
+`submit h stop a` builds the computation's first step and routes it to the shared list exactly as `Handle.spawn`
+does, then blocks the calling thread until the child's join cell settles; it does not return while work is merely
+pending. The result is that cell's settled value, except that a cancellation call that throws is reported in its
+place after settlement.
+
+`stop` is one `Task.Task Unit` per submission, not a handle returned with pending work. The caller requests a
+stop by settling that task through the task protocol — `Task.Task.cancel stop (Runtime.sharedPush h.e) ()`, or
+`Runtime.cancel` where the runtime's cancellation phase belongs — and the shared route is what carries the
+delivery to a carrier. A bare `Task.Cancel.set` only marks the token, settles no cell and wakes nobody, so it
+does not stop a submission.
+
+A stop observed before the computation settles asks the child to cancel through the same protocol. `Task.cancel`
+returning, or throwing, promises neither outcome: a losing claim writes nothing, and a winning claim finalizes
+the cell only after the pre-settlement phase and counted cleanup reach terminal. `submit` therefore keeps
+waiting for the child cell's actual settlement even when the cancellation call returns or throws first. After
+settlement a clean cancellation call reports the settled value — the cancellation value when the stop won, the
+computation's own outcome when the claim was lost — while a throwing call reports that failure in place of the
+value, because it means this submission's claim won and the protocol surfaced a pre-settlement or cleanup
+failure. A cancellation protocol that never reaches terminal settlement can leave `submit` waiting, and an
+unsettled stop cell retains its registered waiter and token until it settles. -/
 def Handle.submit (h : Handle Task.Item cap) (stop : Task.Task Unit) (a : Task.EAsync IO.Error α) :
     IO (Except IO.Error α) :=
   submitAwait h stop a
