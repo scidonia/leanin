@@ -28,7 +28,10 @@ handoff is a POSIX-descriptor route, not a Windows fallback, and Windows is unsu
 
 A connection is accepted on, and submits to, the loop that owns its listener; `Conn.acceptedLoopId?` reports
 that loop per connection. With a count, one shared counter stops every sibling acceptor, each loop closes its
-own listener, and every accepted body is drained before the group returns. The pinned default keeps the
+own listener. Both group APIs return the first handler's typed `IO.Error`; in the unbounded route, that error stops
+accepting before another request is served. Active-sibling drain is not asserted at the public boundary; the APIs
+make no promise about when already accepted sibling bodies finish or are cancelled relative to route return. The
+pinned default keeps the
 connection on its carrier: its accept loop and each body's first step are enqueued on the accepting worker's
 owner-only pinned lane, and the connection's delivery route is installed before the body starts, so a socket
 completion is enqueued for the accepting carrier and the owning loop is woken to take it.

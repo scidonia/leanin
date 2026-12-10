@@ -91,6 +91,21 @@ def Registry.joinAll (r : Registry α) : Async Unit := do
     let _ ← Async.await h
   return ()
 
+/-- **Internal group-listener utility.** The runtime uses this result-preserving drain to surface body errors; it
+is not a public serving or loop API. Await every registered handle, keeping them registered, and report the first
+failure the values carry. The wait is `joinAll`'s — snapshot under the lock, release it, await each handle outside
+it — but a handle's value is kept instead of dropped: for a registry of failing computations the `Except` is the
+only place the failure exists, so a caller that awaits such a registry has to read it or the failure is gone.
+Awaiting continues past a failure, because this return must still mean every handle it awaited finished; the error
+reported is the first one found while awaiting the membership, whose order the registry does not specify. -/
+def Registry.joinAllFirstError (r : Registry (Except ε α)) : Async (Option ε) := do
+  let hs ← monadLift (r.state.atomically (do return (← get)) : IO (List (Task (Except ε α))))
+  let found : Option ε ← hs.foldlM (fun first h => do
+    match ← Async.await h with
+    | .ok _ => pure first
+    | .error e => pure (if first.isNone then some e else first)) none
+  return found
+
 /-- **Take the whole membership, clear the registry, and await every handle taken.** One critical section takes
 the list and leaves the registry empty; the take is what makes a drain a registry operation rather than a caller's
 `List.forM`. The taken handles are then awaited *outside* the lock, in the step that took them.
