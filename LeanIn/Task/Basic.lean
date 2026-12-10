@@ -62,6 +62,13 @@ shared-by-design set is the two seam completions (`Runtime/Leaf.lean`'s leaf con
 child a step starts (`Async.spawn`) push on the *spawning* worker's own route, which that worker is running when
 it makes the push.
 
+**The pinned-timer exception.** A `Pinned.sleep` timer fire is the foreign-timer delivery that does *not* take
+the shared route: the pinned environment carries the connection owner's foreign-safe pinned-lane push
+(`env.cleanupPush`), so a winning fire is delivered on that owner's lane — the lane, the readiness bit and the
+broadcast — and the fire then ends every carrier loop's native park (`Io.wakeCarrierLoops`), because it runs on
+whichever thread drives the clock's timer and that thread need not own the carrier it wakes. The harness clock's
+own fire above keeps the shared route: it records no connection owner.
+
 **The recorded-owner target.** A sync waiter is the one delivery that needs a *target* rather than a route read
 at fire time, and `Ctx.ownerWake` supplies it: the executor's foreign-safe pinned-lane push for each worker,
 indexed by the worker the registering step runs on. A `Channel` waiter records that entry, so a serving
