@@ -587,7 +587,7 @@ release runs the full suite and the model checks.
         "tests/executor-contract.sh"
       ],
       "overlap": "serialize",
-      "overlapNote": "Shares docs/interface/decisions/transport and Test/Control/executor with D0; serialized after D0. Gated downstream by sc-http-lean#77's server package.",
+      "overlapNote": "Shares docs/interface/decisions/transport and Test/Control/executor with D0; serialized after D0. Downstream gate cleared: sc-http-lean v0.14.0 (HTTP/1.1 server) is released.",
       "order": 17,
       "profile": "Standard",
       "workflow": "build-first",
@@ -621,7 +621,7 @@ release runs the full suite and the model checks.
         "README.md"
       ],
       "overlap": "serialize",
-      "overlapNote": "Shares docs/Net with R0H and D0; serialized after them. Gated downstream by nats-lean's TLS seam and the 0.9.x #95 patch.",
+      "overlapNote": "Shares docs/Net with R0H and D0; serialized after them. TLS ownership is downstream (nats-lean/sc-http-lean); not a release gate per the release decision.",
       "order": 18,
       "profile": "Standard",
       "workflow": "build-first",
@@ -724,3 +724,4 @@ release runs the full suite and the model checks.
   ]
 }
 ```
+
