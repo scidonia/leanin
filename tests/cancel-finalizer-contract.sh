@@ -26,7 +26,9 @@
 #
 # The scenarios that need a public registration surface the API does not yet expose, or a harness
 # control mode the control surface does not provide, report exit 2 with the missing operation. They
-# are not assertion reds. No scenario reaches a network service, a language model or a live clock.
+# are not assertion reds. Only CF1, CF2, CF3, CF9a and CF9f run a behavioral case at this base; every
+# other selector exits 2 before any assertion, and a blocked selector is never behavioral evidence.
+# No scenario reaches a network service, a language model or a live clock.
 
 set -uo pipefail
 
