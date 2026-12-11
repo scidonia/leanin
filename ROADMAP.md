@@ -42,6 +42,7 @@ finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CP
         "LeanIn/Sched/Executor.lean",
         "c/netuv.c",
         "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/AtomicUInt64.lean",
         "LeanIn/Exe/",
         "LeanIn/Test/Control.lean",
         "tests/"
