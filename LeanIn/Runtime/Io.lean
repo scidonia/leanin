@@ -1208,8 +1208,8 @@ private def CarrierLoop.create (handle : UInt64) (owner : Option Nat) : IO Carri
     signalWaiterOutcome, connectNext, polls, wheelDomain, readGate⟩
 
 /-- **A loop with no owner yet**, for the carrier startup path: startup creates one per carrier before the
-carrier thread runs, and the carrier records itself with `bindOwner` as its first act. Nothing drives the loop
-before that call. -/
+carrier thread runs; that thread runs its start hook, records its own id, and only then records itself with
+`bindOwner`. Nothing drives the loop before that call. -/
 def CarrierLoop.newUnbound : IO CarrierLoop := do
   let handle ← npUvCtxNew
   if handle == 0 then

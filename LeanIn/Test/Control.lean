@@ -6143,6 +6143,122 @@ private def awaitCarriers (e : Ex) (n : Nat) : IO Unit := do
   for ev in events do
     Event.wait ev
 
+/-! ### Carrier start hook contract — `tests/carrier-start-hook-contract.md`. -/
+
+/-- One observed carrier-start event: its kind (`hook` or `work`), the absolute worker index it was recorded
+for, and the thread that recorded it. -/
+private abbrev CarrierStartEvent := String × Nat × UInt64
+
+/-- The shared event log both scenarios record into. Every append happens under the one mutex, so the list's
+order is the order the recording threads observed, and a waiter is woken from the same critical section that
+appended the event its predicate reads. -/
+private structure CarrierStartLog where
+  events : Std.Mutex (List CarrierStartEvent)
+  cv     : Std.Condvar
+
+private def CarrierStartLog.new : IO CarrierStartLog := do
+  return { events := ← Std.Mutex.new ([] : List CarrierStartEvent), cv := ← Std.Condvar.new }
+
+/-- Append one event and return the recording thread's id. -/
+private def CarrierStartLog.record (log : CarrierStartLog) (kind : String) (worker : Nat) :
+    IO UInt64 := do
+  let tid ← IO.getTID
+  log.events.atomically do
+    set ((← get) ++ [(kind, worker, tid)])
+    log.cv.notifyAll
+  return tid
+
+/-- How many events of one kind the log holds. -/
+private def CarrierStartLog.count (log : CarrierStartLog) (kind : String) : IO Nat :=
+  log.events.atomically do
+    return (← get).countP (fun e => e.1 == kind)
+
+/-- Wait, by the log's own predicate, until `n` events of `kind` have been recorded. No clock is read: the wait
+is the event list's condition variable and the predicate re-checks the list under its lock. -/
+private def CarrierStartLog.waitFor (log : CarrierStartLog) (kind : String) (n : Nat) : IO Unit :=
+  log.events.atomicallyOnce log.cv
+    (pred := do return n <= (← get).countP (fun e => e.1 == kind))
+    (k := pure ())
+
+/-- Stage one worker-pinned work item on `worker`'s own lane before any carrier exists. The item records the
+lane it was queued for — the executor's lane binds it to that worker — and the thread that took it. -/
+private def stagePinnedWork (e : Ex) (log : CarrierStartLog) (worker : Nat) : IO Unit :=
+  e.pushPinnedRaw worker
+    (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction do
+      let _ ← log.record "work" worker)).val
+
+/-- **CSH1 — every carrier runs its own start hook before its own queued work.** Three carriers on worker
+indices 2–4, one pinned item staged on each lane first. Each hook records its index and thread and waits at the
+gate; the control thread opens the gate only after all three arrivals, then waits for all three work records
+before it stops and joins. The records are the whole boundary: the shell binds the hook and work records of the
+same worker and asserts nothing about cross-worker order. -/
+private def carrierStartHookCSH1 : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 5
+  let log ← CarrierStartLog.new
+  let release ← Event.new
+  for worker in ([2, 3, 4] : List Nat) do
+    stagePinnedWork e log worker
+  let carriers ← LeanIn.Runtime.startCarriersWith e 2 3 (fun worker => do
+    let _ ← log.record "hook" worker
+    Event.wait release)
+  -- all three hooks are live at the gate before it opens, so three distinct carrier threads are held together
+  log.waitFor "hook" 3
+  Event.signal release
+  -- each pre-staged lane is drained by its own carrier before the stop
+  log.waitFor "work" 3
+  carriers.stop
+  carriers.join
+  let events ← log.events.atomically do return (← get)
+  let tids ← carriers.tids
+  for (kind, worker, tid) in events do
+    IO.println s!"carrierStartHook|scenario=CSH1|event|kind={kind}|worker={worker}|tid={tid}"
+  IO.println s!"carrierStartHook|scenario=CSH1|tids|tids={String.intercalate "," (tids.map toString)}"
+  return 0
+
+/-- **CSH2 — one throwing start hook fails only its carrier and surfaces through join.** Workers 0, 1 and 2 get
+one pinned item each. Every hook records its index and thread; worker 1's then throws the sentinel, while the
+siblings wait at the gate. The control thread opens the gate after all three arrivals, waits for the two sibling
+work records, stops, and records what `join` raised. The failed carrier's lane is never drained, so a work
+record for worker 1 would be the defect the shell checks for. -/
+private def carrierStartHookCSH2 : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
+  let log ← CarrierStartLog.new
+  let release ← Event.new
+  let sentinel := "CSH2_HOOK_SENTINEL"
+  for worker in ([0, 1, 2] : List Nat) do
+    stagePinnedWork e log worker
+  let carriers ← LeanIn.Runtime.startCarriersWith e 0 3 (fun worker => do
+    let _ ← log.record "hook" worker
+    if worker == 1 then
+      throw (IO.userError sentinel)
+    else
+      Event.wait release)
+  log.waitFor "hook" 3
+  Event.signal release
+  log.waitFor "work" 2
+  carriers.stop
+  let mut joined : Option String := none
+  try
+    carriers.join
+  catch err =>
+    joined := some err.toString
+  let events ← log.events.atomically do return (← get)
+  let tids ← carriers.tids
+  for (kind, worker, tid) in events do
+    IO.println s!"carrierStartHook|scenario=CSH2|event|kind={kind}|worker={worker}|tid={tid}"
+  IO.println s!"carrierStartHook|scenario=CSH2|tids|tids={String.intercalate "," (tids.map toString)}"
+  IO.println s!"carrierStartHook|scenario=CSH2|join|error={joined.getD "<none>"}|expected={toString (IO.userError sentinel)}"
+  return 0
+
+/-- The `--carrier-start-hook` entry: run `CSH1` or `CSH2`. -/
+def carrierStartHookContract (scenario : String) : IO UInt32 := do
+  match scenario with
+  | "CSH1" => carrierStartHookCSH1
+  | "CSH2" => carrierStartHookCSH2
+  | _ =>
+    IO.eprintln "controls --carrier-start-hook takes CSH1 or CSH2"
+    return 2
+
 /-- One arm's service, reduced to the operations the driver calls. The arm fixes the body and the route by
 building its own service — `Service.newLocal` for the affine arms, `Service.new` for the ordinary one — so the
 driver is the same for every arm and the service shapes stay distinct types. -/
@@ -7992,6 +8108,8 @@ def runMode (args : List String) : IO UInt32 := do
     | _ =>
       IO.eprintln "controls --service-affinity-contract takes SA1"
       return 2
+  | "--carrier-start-hook" :: rest =>
+    return ← ServiceAffinity.carrierStartHookContract (rest.head?.getD "")
   | "--runtime-connect" :: _ => return ← runtimeConnect
   | "--per-loop-context" :: _ => return ← perLoopContext
   | "--runtime-drain" :: _ => return ← runtimeDrain
