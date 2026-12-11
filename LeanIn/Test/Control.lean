@@ -8064,6 +8064,124 @@ private def cancelModel (args : List String) : IO UInt32 := do
       cm2RootObservation
     return 0
 
+/-- Join one dedicated control task, rethrowing its own error with the control's name. -/
+private def joinControl {α : Type} (what : String) (t : Task (Except IO.Error α)) : IO α := do
+  match ← IO.wait t with
+  | .ok v => return v
+  | .error err => throw (IO.userError s!"{what}: the dedicated task failed with {err}")
+
+/-- **Direct atomic readiness publication.**
+
+`LeanIn.Runtime.AtomicUInt64` is the single-cell primitive the pinned lanes publish a readiness bit
+through: a release store while the lane lock is held, and an acquire load by the park. This control
+drives that primitive alone, with no executor, over one fresh cell created at 0, and pairs it with the
+ordinary non-atomic payload the bit is there to announce: a shared `IO.Ref` that the atomic word is the
+only ordering for. A dedicated reader and a dedicated writer take turns:
+
+1. the reader acquire-loads the fresh cell and observes the initial 0, then resolves the gate the
+   writer waits on;
+2. the writer resolves the gate the reader waits on, writes the ordinary payload, and release-stores 1;
+3. the reader acquire-loads until it observes 1, and only then reads the payload;
+4. the reader acknowledges with a gate the writer waits on;
+5. the writer release-stores 0 and resolves the reader's last gate;
+6. the reader acquire-loads and observes the cleared 0.
+
+The payload is a separate reading of its own: the writer's ordinary store is sequenced before the
+release store, the reader's ordinary load is sequenced after an acquire load that observed that store,
+and those two atomic operations are the *only* ordering between them. The wake gate is resolved before
+the payload write and the acknowledgement after the payload read, so no gate carries the payload to the
+reader. The reader learns the payload is ready from the word itself, by acquire-loading it, which is why
+`published` stays 0 (rather than the payload being read anyway) when the release store never lands.
+
+Both the nonzero and the zero reading come from the same cell in the same run, so a reader that returns
+a constant, and a writer whose store never lands, each fail a different reading. The gates are stock
+`IO.Promise`s: they decide *when* an operation runs and carry no value, so the only source of the value
+the reader reports is the atomic cell. No network, no clock, no sleep, and no `fetchAddRelaxed`
+participates. The orders are N1570 7.17.3's release store and acquire load; see
+`LeanIn/Runtime/AtomicUInt64.lean` and `c/netuv.c`.
+
+The mode prints what it observed and exits 0 even when the observation is wrong: the assertion lives in
+`tests/pinned-readiness-publication.sh`, so a wrong value is the scenario's red rather than an
+invocation error. -/
+def pinnedReadinessPublication : IO UInt32 := do
+  let cell ← Runtime.AtomicUInt64.new 0
+  let sentinel : UInt64 := 1
+  -- The ordinary payload, deliberately not atomic and not passed through any gate: the follower may
+  -- read it only because its acquire load observed the release store of `sentinel`, and the two are
+  -- the whole of the ordering between the write and this read.
+  let payload : UInt64 := 0x5A17C0DE
+  let publishedPayload ← IO.mkRef (0 : UInt64)
+  -- One gate per direction. `initialRead` orders the reader's first load before everything the writer
+  -- does, so the initial absence is observed before the payload exists; `wake` only tells the reader
+  -- to start acquire-loading and is resolved *before* the payload write, so it carries nothing;
+  -- `oneObserved` is the ack that lets the writer clear the cell and is resolved after the payload
+  -- read; `cleared` orders the clearing store before the last load.
+  let initialRead ← IO.Promise.new (α := Unit)
+  let wake ← IO.Promise.new (α := Unit)
+  let oneObserved ← IO.Promise.new (α := Unit)
+  let cleared ← IO.Promise.new (α := Unit)
+  -- A bound only so that a release store that never lands is reported as an observed 0 (the fixture's
+  -- assertion failure) instead of hanging into the watchdog. A store that lands is observed within a
+  -- handful of loads; the number is not a timing assumption and no clock is read.
+  let spinBudget : Nat := 2 ^ 30
+  let reader ← IO.asTask (do
+      let initial ← Runtime.AtomicUInt64.loadAcquire cell
+      initialRead.resolve ()
+      let _ ← IO.wait (wake.result?)
+      let mut one ← Runtime.AtomicUInt64.loadAcquire cell
+      let mut spins : Nat := 0
+      while one != sentinel && spins < spinBudget do
+        spins := spins + 1
+        one ← Runtime.AtomicUInt64.loadAcquire cell
+      -- Read only after an acquire load has observed the release-stored sentinel: nothing else the
+      -- reader has done orders the writer's payload write before this load.
+      let seen ← if one == sentinel then publishedPayload.get else pure 0
+      oneObserved.resolve ()
+      let _ ← IO.wait (cleared.result?)
+      let zero ← Runtime.AtomicUInt64.loadAcquire cell
+      return (initial, one, zero, seen)) _root_.Task.Priority.dedicated
+  let writer ← IO.asTask (do
+      let _ ← IO.wait (initialRead.result?)
+      wake.resolve ()
+      publishedPayload.set payload
+      let _ ← Runtime.AtomicUInt64.storeRelease cell sentinel
+      let _ ← IO.wait (oneObserved.result?)
+      let _ ← Runtime.AtomicUInt64.storeRelease cell 0
+      cleared.resolve ()) _root_.Task.Priority.dedicated
+  let _ ← joinControl "pinned readiness publication writer" writer
+  let (initial, one, zero, seen) ← joinControl "pinned readiness publication reader" reader
+  IO.println s!"atomicu64|phase=publication|initial={initial}|published={one}|cleared={zero}|sentinel={sentinel}|payload_expected={payload}|payload_observed={seen}"
+  return 0
+
+/-- **The absence control for the publication read.**
+
+The same cell construction and the same cross-thread acquire load, with no publisher and no gate: a
+dedicated reader must observe the initial 0. Without it, the publication control's sentinel reading
+could not be attributed to the store, and a read that always returned a fixed constant would not be
+caught. The mode prints its observation and exits 0; the fixture asserts. -/
+def pinnedReadinessAbsent : IO UInt32 := do
+  let cell ← Runtime.AtomicUInt64.new 0
+  let reader ← IO.asTask (do
+      return (← Runtime.AtomicUInt64.loadAcquire cell)) _root_.Task.Priority.dedicated
+  let observed ← joinControl "pinned readiness absence reader" reader
+  IO.println s!"atomicu64|phase=absence|initial=0|observed={observed}|zero={observed == 0}|publisher=none"
+  return 0
+
+/-- **The fetch-add word's prior value.**
+
+Pins `fetchAddRelaxed`'s prior-value return and its monotonic order on one cell: a cell created at 10,
+incremented by 1 three times, must return 10, 11 and 12, and a final acquire load must read 13. This is
+the sequential use a carrier makes of the word; the concurrent no-lost-update argument across carriers
+is A4's control, not this one. The mode prints what it observed and exits 0; the fixture asserts. -/
+def atomicU64FetchAdd : IO UInt32 := do
+  let cell ← Runtime.AtomicUInt64.new 10
+  let prior1 ← Runtime.AtomicUInt64.fetchAddRelaxed cell 1
+  let prior2 ← Runtime.AtomicUInt64.fetchAddRelaxed cell 1
+  let prior3 ← Runtime.AtomicUInt64.fetchAddRelaxed cell 1
+  let after ← Runtime.AtomicUInt64.loadAcquire cell
+  IO.println s!"atomicu64|phase=fetchAdd|initial=10|prior1={prior1}|prior2={prior2}|prior3={prior3}|after={after}"
+  return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -8076,6 +8194,9 @@ def runMode (args : List String) : IO UInt32 := do
   | "--executor-queue" :: _ => return ← executorQueue
   | "--executor-lifo-turns" :: _ => return ← executorLifoTurns
   | "--executor-pinned-take" :: _ => return ← executorPinnedTake
+  | "--pinned-readiness-publication" :: _ => return ← pinnedReadinessPublication
+  | "--pinned-readiness-absent" :: _ => return ← pinnedReadinessAbsent
+  | "--atomic-u64-fetch-add" :: _ => return ← atomicU64FetchAdd
   | "--executor-route" :: rest => return ← executorRoute (argNat rest "--bound" 200000)
   | "--runtime-threads" :: _ => return ← runtimeThreads
   | "--runtime-bench" :: _ => return ← runtimeBench
