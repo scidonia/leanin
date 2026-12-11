@@ -85,7 +85,7 @@ finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CP
     {
       "id": "A5",
       "title": "runtime: Task.JoinSet - a Tokio-shaped explicit task group (#127)",
-      "outcome": "A policy-free group mirroring tokio's JoinSet: spawn, joinNext/tryJoinNext (completion order, no contract asserts order), abortAll, shutdown (abort then drain), joinAll returning results in spawn order with errors as values, and binding to a Scope so scope exit cancels members (the explicit substitute for Drop). No automatic failure propagation: the supported fail-fast recipe is joinNext plus abortAll/shutdown on the first error, documented rather than built in. Built on Task.Registry and the existing per-task cancel protocol; no change to Async.spawn's fresh-token model.",
+      "outcome": "A policy-free group mirroring tokio's JoinSet: spawn, joinNext/tryJoinNext returning a completed member with no ordering promise (which member is scheduler-dependent; strict settlement order is not observable and is not promised), abortAll, shutdown (abort then drain), joinAll returning results in spawn order with errors as values, and binding to a Scope so scope exit cancels members (the explicit substitute for Drop). No automatic failure propagation: the supported fail-fast recipe is joinNext plus abortAll/shutdown on the first error, documented rather than built in. Built on Task.Registry and the existing per-task cancel protocol; no change to Async.spawn's fresh-token model.",
       "profile": "standard",
       "workflow": "scidonia-build-first-review",
       "dependsOn": [],
