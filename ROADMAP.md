@@ -4,7 +4,7 @@
 The line delivers the first-principles introduction series (#120), the honest proof-side
 documents for #114 (the composition named as an assumption) and #116 (the FIFO non-promise
 and the one-shot's structural status), and the housekeeping that closes or records the
-remaining 0.12-era items. Proofs beyond the docs statements (#114's actual composition
+remaining 0.12-era items, plus a timeboxed attempt at the #114 composition proof. Proofs beyond the docs statements (#114's actual composition
 proof) and Windows (#60) stay deferred.
 
 ```json
@@ -91,6 +91,32 @@ proof) and Windows (#60) stay deferred.
         "the docs claims match the dispositions"
       ],
       "commit": "chore: close or record the 0.12-era residuals"
+    },
+    {
+      "id": "D4",
+      "title": "Attempt the model-to-implementation composition proof (#114)",
+      "outcome": "The pool->executor composition (Impl.op ⊑ Model.op over the Multi/Pool/Scheduler laws) is either proved and exported with axioms checked, or a precise blocked report names the exact step that resists and the timebox expires. A proved result supersedes D2's assumption wording; a blocked result keeps D2's assumption record and opens the residual.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Model/Multi.lean",
+        "LeanIn/Model/Pool.lean",
+        "LeanIn/Sched/Scheduler.lean",
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Test/",
+        "docs/proof-strategy.md"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "Proof code is disjoint from D1/D2's docs; docs/proof-strategy.md overlaps D2, so D4's doc delta lands after D2.",
+      "order": 40,
+      "profile": "Assurance",
+      "workflow": "lean-proof-review",
+      "branch": "wi/d4-composition-proof",
+      "evidence": [
+        "either a kernel-checked, sorry-free composition theorem with #print axioms showing only the three permitted axioms",
+        "or the exact blocked report: the step, the goal, and what would discharge it",
+        "no weakening of the model laws or the statement to make it fit"
+      ],
+      "commit": "proof: attempt the pool->executor composition"
     }
   ],
   "excluded": [
