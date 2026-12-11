@@ -34,6 +34,27 @@ setup_error() {
   exit 2
 }
 
+# Test-only import support: the interpreter runs imported module initializers while it elaborates a probe or
+# caller, and `Task.Basic` creates its atomic cell through a native extern. Load the built interpreter
+# implementation of `AtomicUInt64` (plus the shim providing its C symbol) for every compile step below.
+mkdir -p "$repo_root/.lake" || setup_error "cannot create the package build directory"
+a4_loader_so="$repo_root/.lake/a4-loader-pinned-api.so"
+a4_atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+a4_netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+if ! timeout 1800 lake build LeanIn.Runtime.AtomicUInt64:c.o.export netuv >"$repo_root/.lake/a4-loader-pinned-api.build.log" 2>&1; then
+  setup_error "the loader's native dependencies did not build" \
+    "$(tail -n 20 "$repo_root/.lake/a4-loader-pinned-api.build.log")"
+fi
+[ -f "$a4_atomic_obj" ] ||
+  setup_error "missing interpreter object: $a4_atomic_obj" "run: lake build LeanIn.Runtime.AtomicUInt64"
+[ -f "$a4_netuv_lib" ] ||
+  setup_error "missing socket shim archive: $a4_netuv_lib" "run: lake build netuv"
+if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" "$a4_atomic_obj" "$a4_netuv_lib" -luv \
+    >"$repo_root/.lake/a4-loader-pinned-api.log" 2>&1; then
+  setup_error "the fixture's interpreter library did not build" \
+    "$(tail -n 20 "$repo_root/.lake/a4-loader-pinned-api.log")"
+fi
+
 field() {
   printf '%s\n' "$1" | tr '|' '\n' | sed -n "s/^$2=//p" | head -n 1
 }
@@ -59,7 +80,7 @@ emit() { sed 's/^/  /' "$1" >&2; }
 # for absence. The raw-extraction probes must fail with one type diagnostic naming both types.
 
 pa1_negative_name() {
-  local tmp="$1" name="$2" target="$3" control="$4"
+  local tmp="$1" name="$2" target="$3" control="$4" rendered="${5:-$4}"
   cat >"$tmp/neg-$name.lean" <<LEAN
 import LeanIn.Runtime.Net
 
@@ -68,14 +89,14 @@ open LeanIn.Runtime
 #check ${control}
 #check ${target}
 LEAN
-  lake env lean "$tmp/neg-$name.lean" >"$tmp/neg-$name.out" 2>"$tmp/neg-$name.err"
+  lake env lean --load-dynlib="$a4_loader_so" "$tmp/neg-$name.lean" >"$tmp/neg-$name.out" 2>"$tmp/neg-$name.err"
   local rc=$?
   cat "$tmp/neg-$name.out" "$tmp/neg-$name.err" >"$tmp/neg-$name.all"
   if [ "$rc" -eq 0 ]; then
     printf 'PA1 Then failed — %s resolves from an external consumer module\n' "$target" >&2
     return 1
   fi
-  if ! grep -qF "$control" "$tmp/neg-$name.out"; then
+  if ! grep -qF "$rendered" "$tmp/neg-$name.out"; then
     setup_error "the PA1 positive control did not resolve in the $name probe" \
       "$(cat "$tmp/neg-$name.all")"
   fi
@@ -120,7 +141,7 @@ def leakTask (t : PinnedTask Unit) : LeanIn.Task.Task (Except IO.Error Unit) := 
 LEAN
       ;;
   esac
-  lake env lean "$tmp/raw-$name.lean" >"$tmp/raw-$name.out" 2>"$tmp/raw-$name.err"
+  lake env lean --load-dynlib="$a4_loader_so" "$tmp/raw-$name.lean" >"$tmp/raw-$name.out" 2>"$tmp/raw-$name.err"
   local rc=$? flat
   cat "$tmp/raw-$name.out" "$tmp/raw-$name.err" >"$tmp/raw-$name.all"
   flat="$(tr '\n' ' ' <"$tmp/raw-$name.all" | tr -s ' ')"
@@ -212,7 +233,7 @@ structure ConnectionPlan where
   child : PinnedTask Unit
   body : PinnedConn → Pinned Unit
 LEAN
-  if ! lake env lean "$tmp/available.lean" >"$tmp/available.out" 2>"$tmp/available.err"; then
+  if ! lake env lean --load-dynlib="$a4_loader_so" "$tmp/available.lean" >"$tmp/available.out" 2>"$tmp/available.err"; then
     cat "$tmp/available.out" "$tmp/available.err" >"$tmp/available.all"
     setup_error "the PA1 positive surface probe did not compile" "$(cat "$tmp/available.all")"
   fi
@@ -220,7 +241,8 @@ LEAN
   pa1_negative_name "$tmp" no-run Pinned.run @Pinned.ret || rc=1
   pa1_negative_name "$tmp" no-ofio Pinned.ofIO @Pinned.ret || rc=1
   pa1_negative_name "$tmp" no-adopt PinnedConn.adopt @PinnedConn.awaitLeaf || rc=1
-  pa1_negative_name "$tmp" no-token LeanIn.Runtime.Scope.toImpl @LeanIn.Runtime.Scope.cancelled? || rc=1
+  pa1_negative_name "$tmp" no-token LeanIn.Runtime.Scope.toImpl '@LeanIn.Runtime.Scope.cancelled?' \
+    'Scope.cancelled? : Scope → IO Bool' || rc=1
   pa1_raw_probe "$tmp" pinned \
     'has type Pinned Unit but is expected to have type LeanIn.Task.EAsync IO.Error Unit' || rc=1
   pa1_raw_probe "$tmp" shared \
@@ -852,7 +874,7 @@ prepare_link() {
 
 build_stock_probe() {
   probe_stock="$tmp/probe-stock"
-  lake env lean --stdin -c "$tmp/probe-stock.c" <"$tmp/PinnedApiRoute.lean" \
+  lake env lean --load-dynlib="$a4_loader_so" --stdin -c "$tmp/probe-stock.c" <"$tmp/PinnedApiRoute.lean" \
     >"$tmp/probe-stock.lean.log" 2>&1 ||
     setup_error "the PA2–PA7 caller did not compile" "$(tail -n 40 "$tmp/probe-stock.lean.log")"
   [ -s "$tmp/probe-stock.c" ] ||
@@ -1693,7 +1715,7 @@ LEAN
 
 build_pa10_probe() {
   probe_pa10="$tmp/probe-pa10"
-  lake env lean --stdin -c "$tmp/probe-pa10.c" <"$tmp/PinnedApiPA10.lean" \
+  lake env lean --load-dynlib="$a4_loader_so" --stdin -c "$tmp/probe-pa10.c" <"$tmp/PinnedApiPA10.lean" \
     >"$tmp/probe-pa10.lean.log" 2>&1 ||
     setup_error "the PA10 caller did not compile" "$(tail -n 40 "$tmp/probe-pa10.lean.log")"
   [ -s "$tmp/probe-pa10.c" ] ||
@@ -2079,7 +2101,7 @@ LEAN
 
   scr1_watchdog="${LEANIN_WATCHDOG:-300}"
   scr1_status=0
-  timeout "$scr1_watchdog" lake env lean --run "$scr1_tmp/scr1-driver.lean" \
+  timeout "$scr1_watchdog" lake env lean --load-dynlib="$a4_loader_so" --run "$scr1_tmp/scr1-driver.lean" \
     >"$scr1_tmp/driver.out" 2>"$scr1_tmp/driver.err" || scr1_status=$?
   if [ "$scr1_status" -ne 0 ]; then
     if [ "$scr1_status" -eq 124 ]; then
