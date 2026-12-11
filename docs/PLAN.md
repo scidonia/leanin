@@ -13,7 +13,8 @@ algorithms taken from Tokio, and machine-checked proofs for the properties that 
 | [`docs/tokio-map.md`](docs/tokio-map.md) | What we take from Tokio, component by component |
 | [`docs/proof-strategy.md`](docs/proof-strategy.md) | Property ladder, TCB, the hard parts |
 | [`docs/reading-list.md`](docs/reading-list.md) | Annotated primary sources with verification status |
-| [`docs/evidence.md`](docs/evidence.md) | Every measured and read-first-hand fact, with anchors |
+| [`docs/evidence.md`](evidence.md) | Every measured and read-first-hand fact, with anchors |
+| [`docs/introduction.md`](introduction.md) | The first-principles introduction and design series, from mental model to using LeanIn |
 
 ______________________________________________________________________
 
