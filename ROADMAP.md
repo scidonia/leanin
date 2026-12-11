@@ -237,7 +237,8 @@ The release is cut after the slate lands and the full gate is green; the final p
       "dependsOn": [],
       "ownedPaths": [
         "LeanIn/Sched/Pool.lean",
-        "LeanIn/Sched/Ring.lean",
+        "LeanIn/Data/Ring.lean",
+        "LeanIn/Sched/Basic.lean",
         "tests/ring-capacity.sh",
         "tests/queue-scaling.sh"
       ],
