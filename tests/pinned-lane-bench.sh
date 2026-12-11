@@ -1,140 +1,81 @@
 #!/usr/bin/env bash
 #
-# Paired pinned-lane measurements: nine rounds over two already-built `controls` binaries.
+# Paired pinned-lane measurements over already-built `controls` binaries.
 #
-# The benchmark is the `controls` executable's `--pinned-lane-bench` mode. One invocation measures owner-only
-# push/take, foreign push/drain at one and four producers, and the parked wake at one and four carriers, and
-# ends with a summary line carrying F, W1, W4 and D=(W4-W1)/3. This runner builds nothing and changes no
-# binary: it runs the two it is given, labels every record with the supplied commit, and records
-# /proc/loadavg around each run and each pair.
+# The benchmark is the `controls` executable's `--pinned-lane-bench` mode. This runner builds nothing and
+# changes no binary: it runs the artifacts it is given and records the digest, commit and host load around
+# every invocation. Two modes exist, and nothing else:
 #
-# Frozen protocol: nine pairs (`--pairs 9`), a one-second warm-up (`--warmup-seconds 1`) and a three-second
-# sample (`--sample-seconds 3`). Each invocation measures the two wake loads in the order given by
-# `--wake-order`; the runner alternates that order per pair (w1-first on odd pairs, w4-first on even) and
-# alternates the two binaries' order per pair (base first on odd pairs, candidate first on even). Both
-# binaries of a pair get the same wake order, so a round is not biased by which load ran first.
+#   --component-entry  the single-thread p=1 component cost. One binary, one carrier: `owner-take` is
+#                      `pushPinnedOwnerRaw` followed by the owner's `takePinned`; `foreign-take` is the
+#                      same-thread `pushPinnedRaw` followed by `takePinned`. Each arm runs one invocation that
+#                      warms up for 500 pairs and then times one fixed batch of 3,000 pairs with one monotonic
+#                      start/end (no per-item clocks). Every returned ID is checked by the driver, which exits
+#                      2 on a mismatch. The runner alternates the two arms' order over nine pairs (owner-take
+#                      first on odd pairs, foreign-take first on even) and reports
+#                      `delta = foreignNsPerDelivery - ownerNsPerDelivery`: the wall subgate holds when delta is
+#                      positive in at least 8 of 9 pairs and median(delta) > IQR(delta). The overall entry
+#                      decision also requires the separate Callgrind instruction floor and is computed
+#                      outside this runner, never emitted here.
 #
-# The compared values are per completed delivery:
-#   F  = foreign-1 per-delivery span from the producer's own push to the owner's take that returned that
-#        ID, with no parked carrier (lane and shared cell, no broadcast); the phase gate, the producer
-#        quiescence and the log join are outside the span, and the producers push freely while it is open
-#   W1 = push to one parked target, timed from the push to the target's take that returned the pushed ID
-#   W4 = the same push with four parked carriers: the target plus three decoys on distinct empty lanes
-#   D  = (W4 - W1) / 3, nanoseconds per additional parked carrier per delivery
+#   --owner-work 4096  the retention comparison. The same binary layout as above, but each invocation runs
+#                      the synthetic W=4096 owner-work cycle: one off-owner producer with one delivery in
+#                      flight, a one-operation prefix, the item's window opened and closed under the gate
+#                      state mutex, the remaining 4,095 dependent integer operations inside that window, and
+#                      one exact `takePinned`. The producer waits for that exact window and pushes its exact
+#                      ID while holding the same mutex; a missed window or an unpushed take is a setup
+#                      failure. The phase's one monotonic span is divided by exactly 3,000 completed
+#                      deliveries. Base (pre-change) and candidate (Stage 1) alternate order over nine pairs.
+#                      Immediately after each side's phase the runner runs both 3,000-cycle calibrations on
+#                      the same binary: `--work-only` (the identical W=4096 chunks with no gate) and
+#                      `--gate-only` (the identical open/signal/entry/close window with no push or take). It
+#                      reports `workOnlyNsPerCycle`, `gateOnlyNsPerCycle`, their difference as the estimated
+#                      gate overhead, and `deliveryShareNsPerDelivery = phaseNsPerDelivery - gateOnlyNsPerCycle`
+#                      as context, never as a second gate.
 #
-# Only a delivery whose take returned the ID the load pushed contributes to its average. Every load record
-# carries that coverage: `attempted` deliveries, `matched` takes that returned the pushed ID and were
-# averaged, `unmatched` takes that did not pair and were excluded, and `emptyPolls` between them. The loads
-# whose deliveries carry an item ID also record a bounded witness of the pairing — at most eight exact
-# `(itemId, t0, t1)` triples as `witnessCap=8|witnessCount=…|witness=id,t0,t1;…` — so the record names the
-# IDs and stamps it paired rather than only how many; the owner load pairs each take's value and records no
-# ID witness. A foreign load whose item IDs do not pair does not record at all: it prints one
-# `pinnedbenchpairingerror` record and exits 2. The runner prints one `pinnedbenchcoverage` line per load per
-# run, tagged with the pair and role and carrying that witness, so a round whose pairing was incomplete or
-# unnamed is visible in the output rather than silently averaged.
+#                      When the base and candidate binaries have the same SHA-256 the run is a baseline-only
+#                      self-pair: it records all nine paired rows, both calibrations and the self-pair
+#                      delta median/IQR, emits `status=baseline-only`, and never prints a keep/revert
+#                      verdict. A distinct-binary candidate run requires `--baseline-run <captured
+#                      baseline-only log>`; the runner validates that log's status, equal binary SHA fields,
+#                      harness digest, pair count and delta median/IQR, requires the current base binary and
+#                      harness digests to match it and the candidate digest to differ, records the log's
+#                      SHA-256 and all validated fields, and decides keep/revert only from the candidate
+#                      run's own paired deltas and IQR.
 #
-# Each wake push is gated on the carriers' current park state: every named actor must be inside its own
-# `Executor.park` call — the target having entered a new call since the previous push, a decoy possibly still
-# inside the call that a broadcast released and re-waited — and only then on the public `snapshot.parked`
-# count being exactly 1 or 4. A decoy's readiness token therefore may stay unchanged while its call has not
-# returned. A gate that does not converge is a setup failure: the driver prints a `pinnedbenchgateerror`
-# record naming the arm, the actors not at their park and the tokens it read, and exits 2, which this runner
-# reports as a setup error (exit 2) naming the same arm and actors — never as a measurement failure. The
-# driver prints the actor labels and the token it observed for each in the wake record it emits.
+# The protocol is frozen: nine pairs, 500 warm-up items, 3,000 measured items, a one-second warm-up cap and
+# a three-second measured cap, alternating arm order. The caps bound a phase; they do not define one, and a
+# phase that overruns its cap is a setup failure (exit 2) from the driver. A driver setup defect prints one
+# `pinnedbenchpairingerror` record naming the load, the defect and the offending ID or count; the runner
+# reports the same fields as a setup error and never as a measurement.
 #
-# Predeclared fan-out materiality rule, evaluated per side over the nine rounds:
+# Callgrind is not driven by this script. The instruction floor uses the same committed binary directly at
+# two counts, with no caps and no warm-up:
 #
-#   all nine D_j > 0   and   median(D) >= median(F) + IQR(D)
+#   valgrind --tool=callgrind --callgrind-out-file=cgf.<mode>.<n> --quiet \
+#     ./.lake/build/bin/controls --pinned-lane-bench --component-take <mode> --iterations <n>
 #
-# where F is the foreign-1 `nsPerDelivery` of the same round, the median is the fifth of the nine sorted
-# values, Q1 is the third and Q3 the seventh (the median of each five-value half), and IQR = Q3 - Q1. The rule
-# is advisory only: the runner reports whether the arithmetic would motivate a fan-out change, and never a
-# go/no-go decision. The result is read from the candidate's summary; the base's summary is printed for the
-# paired comparison.
+# for `<mode>` in `owner-take` and `foreign-take` and `<n>` in 10,000 and 100,000. Read `Ir` from
+# `PROGRAM TOTALS` of `callgrind_annotate --auto=no --threshold=95`, take the slope
+# `(I100000-I10000)/90000`, and require `foreignSlope-ownerSlope >= 0.10*foreignSlope`. The slope cancels the
+# process-startup constant, so the same binary must serve all four runs.
 #
-# The unoptimized binary is compared as base against a candidate by passing one in each slot. The fan-out
-# diagnostic must self-pair a single binary: pass that one binary as both base and candidate and append
-# `--stage2-diagnostic --baseline-run <log> --rejected-run <log>`, so every F/W1/W4/D in the rule comes from
-# that artifact. `--baseline-run` is the captured output of a baseline run that completed all nine pairs —
-# the only kind of run that prints a `pinnedbenchbaseline` record — and `--rejected-run` is the captured
-# output of the attempt that failed, whose artifact must never be reused as a baseline.
+# Provenance: every run prints `pinnedbenchprovenance` with the full Git HEAD, the ordered content digest over
+# exactly `LeanIn/Exe/Controls.lean`, `LeanIn/Exe/PinnedLaneBench.lean` and `tests/pinned-lane-bench.sh`, the
+# binary SHA-256 (both slots in the owner-work mode) and `/proc/loadavg`, and every invocation and pair is
+# tagged with its own before/after load reading. The digest covers uncommitted harness edits, which a commit
+# id cannot.
 #
-# Every successful run ends by printing four `pinnedbenchbaseline|` lines, one field each, and nothing else
-# claims to be a baseline:
+# Output records are pipe-delimited: `pinnedbenchprovenance` and `pinnedbenchthreshold` once, `pinnedbenchrun`
+# and `pinnedbenchcoverage` per invocation, `pinnedbenchround` and `pinnedbenchpair` per pair,
+# `pinnedbenchrate` per owner-work side (phase, both calibrations and the delivery share), and
+# `pinnedbenchsummary` per side and for the gate. `pinnedbenchstart` names each driver batch as it begins,
+# flushed before its warm-up, so a watchdog timeout is attributed to the arm that was running.
 #
-#   pinnedbenchbaseline|gitHead=<commit>
-#   pinnedbenchbaseline|harnessSha256=<64 hex characters>
-#   pinnedbenchbaseline|binarySha256=<64 hex characters>
-#   pinnedbenchbaseline|hostLoadAverage=<load1,load5,load15>
-#
-# `harnessSha256` is one SHA-256 over the contents of the harness's own sources in a fixed order —
-# `LeanIn/Exe/Controls.lean`, `LeanIn/Exe/PinnedLaneBench.lean`, then this runner — so an uncommitted harness
-# edit between a baseline run and a fan-out diagnostic run changes the digest. `gitHead` records the commit
-# the run happened on, for orientation only: it is not compared, because a commit id cannot distinguish a
-# committed harness from an edited one. `binarySha256` names the measured artifact, the candidate slot; a
-# self-pair makes that the only binary in the run, which is why only a self-paired baseline log is accepted as
-# provenance.
-#
-# The runner reports the advisory diagnostic `fanout=would-motivate|would-not-motivate` only when all of the
-# following hold: `--stage2-diagnostic` was given with both logs; the baseline log is a completed nine-pair
-# self-pair and its four-field record parsed with every field valid; the current `harnessSha256` equals the
-# record's; both binary digests were computed and validated and match each other (a true self-pair); and the
-# self-paired digest differs from both the record's `binarySha256` and the digest the rejected log's
-# `pinnedbenchrunner` header names. A missing or invalid record field, an incomplete or non-self-paired
-# baseline log, a baseline that equals the rejected attempt's digest, a changed harness, a non-self-pair, and
-# a self-paired digest equal to either the baseline or the rejected artifact are all setup errors (exit 2) and
-# never produce a diagnostic result. Without the flag the candidate's summary carries
-# `fanout=not-applicable` and the base's `fanout=not-evaluated`, so no diagnostic is reported.
-#
-# Usage (the binary paths must be absolute; commits are full 40- or 64-character ids):
-#
-#   nix develop -c bash tests/pinned-lane-bench.sh \
-#     --base-bin <absolute controls path> --base-commit <full commit> \
-#     --candidate-bin <absolute controls path> --candidate-commit <full commit> \
-#     --pairs 9 --warmup-seconds 1 --sample-seconds 3
-#
-# Harness self-test (no arguments, no binary, no measurement): PINNED_LANE_BENCH_TIMEOUT_TEST=<load> checks
-# the watchdog diagnostic. A stub prints an arm that completed and then the chosen arm's flushed start
-# banner, then overruns a one-second timeout; the self-test exits 0 only when the same handler exits 2 and
-# names exactly that arm. It writes nothing and takes about a second. PINNED_LANE_BENCH_GATE_TEST=1 feeds a
-# synthetic `pinnedbenchgateerror` record through the gate handler and exits 0 only when that handler exits 2
-# naming the record's load arm and missing actors.
-#
-# For the initial baseline self-pair, pass the same binary and commit on both sides, capture the run's output,
-# and keep that capture: its `pinnedbenchbaseline` record is the only valid baseline provenance, and the log
-# of an attempt that failed carries none. To compare two builds, save the prior build's `controls` binary
-# outside the worktree and pair it with the newly built one. The advisory fan-out diagnostic is taken only on
-# a self-pair of one binary, appending
-# `--stage2-diagnostic --baseline-run <baseline capture> --rejected-run <failed attempt capture>`, never on the
-# baseline self-pair.
-#
-# Output is pipe-delimited on stdout: `pinnedbenchrunner` and `pinnedbenchthreshold` for the setup,
-# `pinnedbenchpair` and `pinnedbenchrun` for the pairing, `pinnedbenchcoverage` for each measured load's
-# attempted/matched/unmatched delivery coverage and exact-ID witness within a run, `pinnedbenchround` for
-# each side's per-round values, `pinnedbenchsummary` for the median/IQR and the fan-out diagnostic's inputs
-# and — only under the conditions above — its advisory `fanout=would-motivate|would-not-motivate` result, and
-# `pinnedbenchbaseline` for the four provenance fields,
-# printed once after the last pair and both summaries. `pinnedbenchstart` names each load arm as it begins,
-# flushed before its warm-up, so a watchdog timeout is attributed to the arm that was running rather than to
-# the last arm that finished. A wake load whose readiness gate does not converge ends the driver with exit 2
-# and one `pinnedbenchgateerror` record carrying `load`, `missingActors`, `atPark`, `actorTokens` and the last
-# public state; a foreign load whose item IDs do not pair ends it with exit 2 and one
-# `pinnedbenchpairingerror` record carrying the load, the defect and the offending ID or count. The runner
-# reports both as setup errors. The mode's own `pinnedbench|...` records are printed
-# in between, including each load's `attempted`, `matched`, `unmatched` counts and its exact-ID witness, and
-# each wake record's actor labels and per-actor tokens. No file is written: the measurement record belongs
-# outside this repository.
-#
-# This can falsify a reading and cannot establish adequacy, and it cannot separate the change from the
-# machine: a pair is evidence about this host at this time. Exit 1 is a failed measurement; exit 2 is a
-# setup error, including a binary digest or harness path that is missing, unreadable or not 64 hex characters,
-# a baseline record with a missing, repeated or malformed field, a baseline that is the rejected attempt's
-# artifact, a harness whose content digest differs from the baseline's, an invalid fan-out diagnostic flag
-# combination, a wake readiness gate that did not converge (the arm and the actors not at their park are
-# named), a foreign item-ID pairing defect (the load, the defect and the ID or count are named), a completed
-# run whose five load records do not carry their matched-ID coverage and exact-ID witness (the average would
-# otherwise hide which deliveries it paired), and a run that exceeds the watchdog (the arm whose start banner
-# was last read is named, or `load=unobserved` when none was).
+# Exit status: 0 is a completed comparison, whose `pinnedbenchsummary` carries `entryWallSubgate=pass|fail`,
+# `status=baseline-only`, or `retention=keep|revert`; 1 is a failed measurement (a missing or malformed
+# record after a successful exit); 2 is a setup error and never a measurement. Exit 1/2 output names the
+# pair, the arm and the offending field.
 
 set -u -o pipefail
 
@@ -145,16 +86,29 @@ setup_error() {
 
 usage() {
   cat >&2 <<'EOF'
-usage: tests/pinned-lane-bench.sh --base-bin ABS --base-commit SHA
-                                  --candidate-bin ABS --candidate-commit SHA
-                                  [--pairs 9] [--warmup-seconds 1] [--sample-seconds 3]
-                                  [--stage2-diagnostic --baseline-run LOG --rejected-run LOG]
+usage:
+  tests/pinned-lane-bench.sh --component-entry --bin ABS --commit SHA \
+    --pairs 9 --warmup-items 500 --iterations 3000 --warmup-seconds 1 --sample-seconds 3
 
---stage2-diagnostic reports the advisory fanout=would-motivate|would-not-motivate result, and only for a
-true self-pair (the same binary in both slots) whose verified SHA-256 differs from both the binarySha256 of a
-completed baseline run and the SHA-256 the rejected attempt's log records, while the harness content digest
-still matches the baseline's. --baseline-run and --rejected-run are both required with it; either flag alone
-is a setup error. The result is a diagnostic, not a go/no-go decision.
+  tests/pinned-lane-bench.sh --owner-work 4096 \
+    --base-bin ABS --base-commit SHA --candidate-bin ABS --candidate-commit SHA \
+    [--baseline-run ABS] \
+    --pairs 9 --warmup-items 500 --items 3000 --warmup-seconds 1 --sample-seconds 3
+
+--component-entry pairs the owner-take and foreign-take routes of one binary and reports
+entryWallSubgate=pass|fail: delta=foreign-owner positive in at least 8 of 9 pairs and median(delta)>IQR(delta).
+This is the wall subgate only; the overall entry gate also requires the separate Callgrind instruction floor
+and is decided outside this runner, which emits no overall entry verdict.
+
+--owner-work 4096 runs the gated W=4096 cycle over nine pairs and, after each side's phase, the
+identical work-only and gate-only calibrations. Equal base/candidate binary SHA-256 emits
+status=baseline-only with the nine rows, both calibrations and the self-pair delta median/IQR, and never a
+verdict. A distinct candidate binary requires --baseline-run naming a captured baseline-only log, and
+reports retention=keep|revert from its own paired deltas: delta=base-candidate positive in at least 8 of 9
+pairs and median(delta)>IQR(delta). The calibrations and the delivery share are context, not a gate.
+
+Exit 0 is a completed comparison (read the summary verdict); exit 1 is a failed measurement; exit 2 is a
+setup error, never a measurement.
 EOF
 }
 
@@ -169,18 +123,17 @@ is_uint() {
   esac
 }
 
+# A whole signed integer, for a paired delta or its IQR, which may legitimately be negative.
+is_int() {
+  printf '%s' "$1" | grep -Eq '^-?[0-9]+$'
+}
+
 is_commit() {
   printf '%s' "$1" | grep -Eq '^[0-9a-f]{40}([0-9a-f]{24})?$'
 }
 
 is_sha256() {
   printf '%s' "$1" | grep -Eq '^[0-9a-fA-F]{64}$'
-}
-
-# The three load figures `/proc/loadavg` starts with, as `loadavg()` renders them. A baseline record binds a
-# real reading, so the explicit `unavailable` fallback is not a provenance value here.
-is_loadavg() {
-  printf '%s' "$1" | grep -Eq '^[0-9]+\.[0-9]+,[0-9]+\.[0-9]+,[0-9]+\.[0-9]+$'
 }
 
 is_absolute() {
@@ -190,20 +143,48 @@ is_absolute() {
   esac
 }
 
-loadavg() {
-  if [ -r /proc/loadavg ]; then
-    awk '{ printf "%s,%s,%s", $1, $2, $3 }' /proc/loadavg
-  else
-    printf 'unavailable'
+# Parse the first three numeric fields of one loadavg line into `loadavg_value`; a line without them is a
+# setup failure (exit 2) naming the field, the source and the arm. `$1` is the raw line, `$2` the source that
+# produced it, `$3` the invocation being recorded.
+loadavg_from_raw() {
+  local raw=$1 source=$2 where=$3 value
+  value=$(printf '%s\n' "$raw" | awk -v num='^[0-9]+([.][0-9]+)?$' \
+    'NF >= 3 && $1 ~ num && $2 ~ num && $3 ~ num { printf "%s,%s,%s", $1, $2, $3; exit }')
+  if [ -z "$value" ]; then
+    setup_error "loadavg field is malformed for $where: expected three numeric fields at the start of $source, got '${raw}'"
   fi
+  loadavg_value=$value
 }
 
-# The SHA-256 of one binary, checked at every step: an unavailable `sha256sum`, an unreadable file, a nonzero
-# status, or any output that is not exactly 64 hex characters is a setup failure (exit 2), never a measurement.
-digest() {
+# Read one loadavg file and parse it. A missing or unreadable file, or one that cannot be read, is a setup
+# failure (exit 2) naming the path and the arm, never a measurement. Ordinary runs always pass
+# `/proc/loadavg`; the self-test is the only caller with another path, and it adds no override to a normal
+# run.
+loadavg_from_file() {
+  local path=$1 where=$2 raw
+  if [ ! -r "$path" ]; then
+    setup_error "loadavg field is unreadable for $where: $path is missing or unreadable; host load is required around every measurement"
+  fi
+  if ! raw=$(cat -- "$path" 2>/dev/null); then
+    setup_error "loadavg field is unreadable for $where: cannot read $path; host load is required around every measurement"
+  fi
+  loadavg_from_raw "$raw" "$path" "$where"
+}
+
+# The first three numeric fields of /proc/loadavg, left in `loadavg_value` for the caller's record. Host load
+# is required provenance around every invocation: a missing or unreadable file, or a line without three
+# numeric fields, is a setup failure (exit 2) naming the loadavg field and arm, never a measurement.
+loadavg() {
+  loadavg_from_file /proc/loadavg "$1"
+}
+
+# The SHA-256 of one file, checked at every step: an unavailable `sha256sum`, an unreadable file, a nonzero
+# status, or any output that is not exactly 64 hex characters is a setup failure (exit 2), never a
+# measurement. Callers use it for the binaries and for a supplied baseline-only log.
+sha256_file() {
   local path=$1 out status
   if ! command -v sha256sum >/dev/null 2>&1; then
-    printf 'pinned-lane-bench: SETUP ERROR: sha256sum is unavailable; cannot verify binary digests\n' >&2
+    printf 'pinned-lane-bench: SETUP ERROR: sha256sum is unavailable; cannot verify the required digests\n' >&2
     return 2
   fi
   if out=$(sha256sum -- "$path" 2>/dev/null); then
@@ -234,11 +215,8 @@ script_root=$(cd -- "$script_dir/.." && pwd) ||
 harness_paths=(LeanIn/Exe/Controls.lean LeanIn/Exe/PinnedLaneBench.lean tests/pinned-lane-bench.sh)
 
 # One SHA-256 over the harness's own sources, fed as `path NUL contents NUL` for each path in the fixed order
-# above. The path and the NUL after each file keep the stream unambiguous — no two different harnesses can
-# concatenate to the same bytes — and the digest names the content that produced a run's numbers, which a
-# commit id cannot, because a commit id stays the same across an uncommitted harness edit. An unreadable path
-# or an unusable `sha256sum` is a setup failure (exit 2): the callers report the return status and exit,
-# because a value that is not a digest must never be recorded.
+# above. The path and the NUL after each file keep the stream unambiguous, so no two harnesses concatenate to
+# the same bytes. An unreadable path or an unusable `sha256sum` is a setup failure (exit 2).
 harness_digest() {
   local root=$1 out status file
   if ! command -v sha256sum >/dev/null 2>&1; then
@@ -275,9 +253,7 @@ harness_digest() {
   printf '%s' "$out"
 }
 
-# The repository's HEAD as this run saw it, recorded beside the digest for orientation. The fan-out
-# diagnostic's provenance guard compares the content digest rather than this commit id, because a commit id
-# names a whole tree and does not change when the harness is edited without committing.
+# The repository's HEAD as this run saw it, recorded beside the digest for orientation.
 git_head() {
   local root=$1 out
   if ! command -v git >/dev/null 2>&1; then
@@ -296,158 +272,296 @@ git_head() {
   printf '%s' "$out"
 }
 
-# The value of one pipe-delimited field of one record line.
+# The value of one pipe-delimited field of one record line, left in `field_value`. The first segment is the
+# record name; every later segment must be exactly one `key=value`, no key may repeat, and no value may carry
+# a second `=`. A malformed line is a setup failure (exit 2) naming `$3`, so a record is never read past a
+# defect. A requested key that is absent leaves `field_value` empty for the caller's required-field check.
 field() {
-  printf '%s\n' "$1" | tr '|' '\n' | awk -F= -v key="$2" '$1 == key { print $2; exit }'
+  local line=$1 key=$2 where=$3 rest name seg field_key value seen='|'
+  case "$line" in
+    *'|') setup_error "$where record ends with an empty segment: $line" ;;
+    *'|'*) ;;
+    *) setup_error "$where record is not pipe-delimited: $line" ;;
+  esac
+  name=${line%%|*}
+  [ -n "$name" ] || setup_error "$where record has an empty record name: $line"
+  case "$name" in
+    *=*) setup_error "$where record name carries '=': $line" ;;
+  esac
+  rest=${line#*|}
+  field_value=''
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *'|'*) seg=${rest%%|*}; rest=${rest#*|} ;;
+      *) seg=$rest; rest='' ;;
+    esac
+    case "$seg" in
+      *=*) ;;
+      *) setup_error "$where record has a malformed segment '$seg' (expected key=value): $line" ;;
+    esac
+    field_key=${seg%%=*}
+    value=${seg#*=}
+    [ -n "$field_key" ] || setup_error "$where record has an empty field name in segment '$seg': $line"
+    case "$value" in
+      *=*) setup_error "$where record has an extra '=' in the value of $field_key: $line" ;;
+    esac
+    case "$seen" in
+      *"|$field_key|"*) setup_error "$where record repeats the field $field_key: $line" ;;
+    esac
+    seen="$seen$field_key|"
+    if [ "$field_key" = "$key" ]; then
+      field_value=$value
+    fi
+  done
 }
 
-# One coverage line per measured load in a completed run: the deliveries the load attempted, the takes that
-# returned the ID it pushed — only those contributed a span to that load's average — the takes that did not
-# pair, which the driver counted and excluded rather than averaging, and the bounded witness of the pairing:
-# up to eight exact `(itemId, t0, t1)` triples. Tagged with the pair and role, so each round's coverage is
-# attributable; the load record itself carries the same counts, and this line makes an incomplete or unnamed
-# round visible in the run's output instead of leaving it inside an average.
-#
-# A completed run prints five measured loads — owner, foreign-1, foreign-4, wake-1 and wake-4 — and each of
-# them carries the three coverage counts. The four loads whose deliveries carry item IDs also carry
-# `witnessCap`, `witnessCount` and `witness`; the witness must hold exactly `min(matched, witnessCap)` exact
-# triples, each of them `itemId,t0,t1`. The owner load pairs each take's value instead, so its witness reads
-# `valueCheckedAtTake`. A binary that leaves the counts or the witness out is reporting an average without
-# saying which deliveries it paired, so its records are refused as a setup error rather than summarized.
-print_coverage() {
-  local pair=$1 role=$2 captured=$3 line load attempted matched unmatched wcap wcount witness fraction expected loads=0 entry
-  local -a entries=()
-  while IFS= read -r line; do
-    case "$line" in
-      'pinnedbench|load='*) ;;
-      *) continue ;;
-    esac
-    loads=$(( loads + 1 ))
-    load=$(field "$line" load)
-    attempted=$(field "$line" attempted)
-    matched=$(field "$line" matched)
-    unmatched=$(field "$line" unmatched)
-    [ -n "$load" ] ||
-      setup_error "pair $pair $role printed a pinnedbench load record without a load field: $line"
-    case "$attempted" in '' | *[!0-9]*)
-      setup_error "pair $pair $role load=$load printed no numeric attempted coverage, so its average cannot say which deliveries it paired"
-      ;;
-    esac
-    case "$matched" in '' | *[!0-9]*)
-      setup_error "pair $pair $role load=$load printed no numeric matched coverage, so its average cannot say which deliveries it paired"
-      ;;
-    esac
-    case "$unmatched" in '' | *[!0-9]*)
-      setup_error "pair $pair $role load=$load printed no numeric unmatched coverage, so its average cannot say which deliveries it excluded"
-      ;;
-    esac
-    if [ "$load" = owner ]; then
-      # The owner load pairs each take's value with the push it serves; it has no item IDs to witness.
-      wcap=n/a
-      wcount=0
-      witness=valueCheckedAtTake
-    else
-      wcap=$(field "$line" witnessCap)
-      wcount=$(field "$line" witnessCount)
-      witness=$(field "$line" witness)
-      [ "$wcap" = 8 ] ||
-        setup_error "pair $pair $role load=$load printed witnessCap='$wcap', expected the frozen cap of 8"
-      case "$wcount" in '' | *[!0-9]*)
-        setup_error "pair $pair $role load=$load printed no numeric witnessCount, so its record names no exact item ID it paired"
-        ;;
-      esac
-      expected=$matched
-      if [ "$expected" -gt 8 ]; then expected=8; fi
-      [ "$wcount" -eq "$expected" ] ||
-        setup_error "pair $pair $role load=$load printed witnessCount=$wcount, expected min(matched=$matched, witnessCap=8)"
-      entries=()
-      if [ -n "$witness" ]; then
-        IFS=';' read -r -a entries <<< "$witness"
-      fi
-      [ "${#entries[@]}" -eq "$wcount" ] ||
-        setup_error "pair $pair $role load=$load names ${#entries[@]} witness entries but witnessCount=$wcount"
-      for entry in "${entries[@]}"; do
-        if ! [[ "$entry" =~ ^[0-9]+,[0-9]+,[0-9]+$ ]]; then
-          setup_error "pair $pair $role load=$load witness entry '$entry' is not an exact itemId,t0,t1 triple"
-        fi
-      done
-    fi
-    fraction=undefined
-    if [ "$attempted" -gt 0 ]; then
-      fraction=$(awk -v m="$matched" -v a="$attempted" 'BEGIN { printf "%.6f", m / a }')
-    fi
-    printf 'pinnedbenchcoverage|pair=%s|role=%s|load=%s|attempted=%s|matched=%s|unmatched=%s|witnessCap=%s|witnessCount=%s|witness=%s|rateBasis=matched/attempted|matchedFraction=%s\n' \
-      "$pair" "$role" "$load" "$attempted" "$matched" "$unmatched" "$wcap" "$wcount" "$witness" "$fraction"
-  done < <(printf '%s\n' "$captured")
-  [ "$loads" -eq 5 ] ||
-    setup_error "pair $pair $role printed $loads measured load records, expected 5 (owner, foreign-1, foreign-4, wake-1, wake-4)"
+# Validate that one field of a record equals the expected value; a missing or different value is a setup
+# error naming the pair, the arm and the field. `field_value` holds the read value for callers.
+require_field() {
+  local pair=$1 label=$2 line=$3 key=$4 want=$5
+  field "$line" "$key" "pair $pair ($label)"
+  [ "$field_value" = "$want" ] ||
+    setup_error "pair $pair ($label) record has $key='${field_value}' expected '$want' (record: $line)"
 }
 
-# The load arm named by the last start banner in one run's captured output, or empty when the run printed
-# none before the watchdog ended it. The arms run in sequence, so the last banner is the arm that was
-# running. A completion record is deliberately not consulted: an arm prints its `pinnedbench|load=` record
-# only after it ends, so a killed arm never has one and any record seen here belongs to an earlier arm.
+# Validate that one field of a record is a whole number; a missing or non-numeric value is a setup error.
+# `field_value` holds the number for callers.
+require_uint_field() {
+  local pair=$1 label=$2 line=$3 key=$4
+  field "$line" "$key" "pair $pair ($label)"
+  case "$field_value" in
+    '' | *[!0-9]*)
+      setup_error "pair $pair ($label) record has a missing or non-numeric $key: '${field_value}' (record: $line)"
+      ;;
+  esac
+}
+
+# The load arm named by the last start banner in one captured run, or empty when the run printed none before
+# the watchdog ended it.
 last_started_arm() {
   printf '%s\n' "$1" | sed -n 's/^pinnedbenchstart|load=\([^|]*\).*/\1/p' | tail -n 1
 }
 
-# Report one watchdog timeout as a setup failure (exit 2), naming the arm whose start banner was last read,
-# or `load=unobserved` when the run printed none.
+# Report one watchdog timeout as a setup failure (exit 2), naming the arm whose start banner was last read, or
+# the arm that was requested when the driver printed none. A banner naming a different arm than the one
+# requested is itself a setup error: the invocation ran something other than what the runner asked for.
 timeout_setup_error() {
-  local pair=$1 role=$2 bin=$3 seconds=$4 captured=$5 args=$6 arm
+  local pair=$1 label=$2 bin=$3 seconds=$4 captured=$5 args=$6 requested=$7 arm
   arm=$(last_started_arm "$captured")
-  if [ -n "$arm" ]; then
-    setup_error "pair $pair $role timed out after ${seconds}s during load=${arm}: setup failure, not a measurement (binary=$bin args=${args})"
+  if [ -n "$arm" ] && [ "$arm" != "$requested" ]; then
+    setup_error "pair $pair ($label) timed out after ${seconds}s: requested load=$requested but the last start banner named load=$arm: setup failure, not a measurement (binary=$bin args=$args)"
   fi
-  setup_error "pair $pair $role timed out after ${seconds}s with no started load arm observed (load=unobserved): setup failure, not a measurement (binary=$bin args=${args})"
+  [ -n "$arm" ] || arm=$requested
+  setup_error "pair $pair ($label) timed out after ${seconds}s during load=$arm: setup failure, not a measurement (binary=$bin args=$args)"
 }
 
-# Report one wake-gate failure as a setup failure (exit 2): the driver exits 2 and prints one
-# `pinnedbenchgateerror` record naming the load arm, the actors not at their park and the generations it last
-# read. The runner names the same arm and actors, so a gate that never converged is never read as a
-# measurement failure.
-gate_setup_error() {
-  local pair=$1 role=$2 bin=$3 status=$4 record=$5 load missing
-  load=$(field "$record" load)
-  missing=$(field "$record" missingActors)
-  [ -n "$load" ] || load=unknown
-  [ -n "$missing" ] || missing=none
-  setup_error "pair $pair $role exited $status at the wake readiness gate (load=$load missingActors=$missing): setup failure, not a measurement (binary=$bin record=$record)"
+# Report one driver setup defect as a setup failure (exit 2): the driver exits 2 and prints one
+# `pinnedbenchpairingerror` or `pinnedbenchtraceerror` record naming the load, the defect and its fields. The
+# runner names the same load, defect and fields, so a mismatched ID, an empty take or an incomplete count is
+# never read as a measurement failure.
+driver_setup_error() {
+  local pair=$1 label=$2 bin=$3 status=$4 record=$5 load kind detail
+  field "$record" load "pair $pair ($label)"
+  load=$field_value
+  field "$record" kind "pair $pair ($label)"
+  kind=$field_value
+  detail=${record#*|kind=*|}
+  [ "$detail" != "$record" ] || detail=none
+  [ -n "$detail" ] || detail=none
+  setup_error "pair $pair ($label) exited $status at a driver setup check (load=${load:-unknown} kind=${kind:-unknown} $detail): setup failure, not a measurement (binary=$bin record=$record)"
 }
 
-# Report one foreign item-ID pairing defect as a setup failure (exit 2): the driver exits 2 and prints one
-# `pinnedbenchpairingerror` record naming the load, the defect and the offending ID or count. The runner names
-# the same load, defect and ID or count, so a missing, duplicate or unpaired ID is never read as a
-# measurement.
-pairing_setup_error() {
-  local pair=$1 role=$2 bin=$3 status=$4 record=$5 load kind id
-  load=$(field "$record" load)
-  kind=$(field "$record" kind)
-  id=$(field "$record" itemId)
-  [ -n "$load" ] || load=unknown
-  [ -n "$kind" ] || kind=unknown
-  [ -n "$id" ] || id=none
-  setup_error "pair $pair $role exited $status with a foreign item-ID pairing defect (load=$load kind=$kind itemId=$id): setup failure, not a measurement (binary=$bin record=$record)"
+# Classify one invocation's exit status. Zero returns; a watchdog timeout or a named driver defect is a setup
+# error (exit 2); any other nonzero status is a failed measurement (exit 1).
+report_driver_status() {
+  local pair=$1 label=$2 bin=$3 status=$4 captured=$5 args=$6 requested=$7 defect
+  [ "$status" -eq 0 ] && return 0
+  if [ "$status" -eq 124 ]; then
+    timeout_setup_error "$pair" "$label" "$bin" "$watchdog" "$captured" "$args" "$requested"
+  fi
+  defect=$(printf '%s\n' "$captured" | grep -m1 '^pinnedbenchpairingerror|' || true)
+  if [ -n "$defect" ]; then
+    driver_setup_error "$pair" "$label" "$bin" "$status" "$defect"
+  fi
+  defect=$(printf '%s\n' "$captured" | grep -m1 '^pinnedbenchtraceerror|' || true)
+  if [ -n "$defect" ]; then
+    driver_setup_error "$pair" "$label" "$bin" "$status" "$defect"
+  fi
+  if [ "$status" -eq 2 ]; then
+    setup_error "pair $pair ($label) exited 2 without a named setup-error record: setup failure, not a measurement (binary=$bin args=$args)"
+  fi
+  printf 'pinned-lane-bench: MEASUREMENT FAILED: pair=%s %s status=%s binary=%s args=%s\n' \
+    "$pair" "$label" "$status" "$bin" "$args" >&2
+  exit 1
 }
 
-# Harness self-test, no arguments and no measurement: PINNED_LANE_BENCH_TIMEOUT_TEST=<load> checks the
-# watchdog diagnostic above. A stub stands in for one run: it prints an arm that already completed, then the
-# chosen arm's start banner (the driver flushes that line before its warm-up), then overruns a one-second
-# timeout. The same parser and handler decide the outcome, and the self-test exits 0 only when the handler
-# exits 2 and names exactly the chosen arm. It writes nothing and takes about a second.
+# Validate the one measured record a driver invocation prints for the expected arm, and leave its numbers in
+# the `batch_*` globals. Each mode checks the fields that make the record a measurement of its fixed count:
+# the load and (for owner-work) the work size, the fixed item count, the exact paired count, the zero
+# unmatched count, the single elapsed span, and the per-delivery or per-cycle figure derived from it. A
+# missing, duplicated, non-numeric or inconsistent field is a setup failure (exit 2), never a measurement.
+validate_batch() {
+  local pair=$1 label=$2 captured=$3 expected_items=$4 kind=$5 count line
+  count=$(printf '%s\n' "$captured" | grep -c '^pinnedbench|load=' || true)
+  [ "$count" -eq 1 ] ||
+    setup_error "pair $pair ($label) printed $count measured load records, expected exactly 1"
+  line=$(printf '%s\n' "$captured" | grep -m1 '^pinnedbench|load=' || true)
+  case "$kind" in
+    component)
+      require_field "$pair" "$label" "$line" load "$label"
+      require_uint_field "$pair" "$label" "$line" items
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) measured $field_value items, expected the fixed batch of $expected_items"
+      batch_items=$field_value
+      require_uint_field "$pair" "$label" "$line" attempted
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) attempted $field_value deliveries, expected $expected_items"
+      batch_attempted=$field_value
+      require_uint_field "$pair" "$label" "$line" matched
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) matched $field_value deliveries, expected all $expected_items to pair; an incomplete sample is a setup failure, not a measurement"
+      batch_matched=$field_value
+      require_field "$pair" "$label" "$line" unmatched 0
+      require_field "$pair" "$label" "$line" pairing exactId
+      require_uint_field "$pair" "$label" "$line" elapsedNs
+      batch_elapsed=$field_value
+      require_uint_field "$pair" "$label" "$line" nsPerDelivery
+      batch_ns=$field_value
+      [ "$batch_items" -gt 0 ] ||
+        setup_error "pair $pair ($label) reported items=0, so its per-delivery figure has no divisor"
+      [ "$batch_ns" -eq $(( batch_elapsed / batch_items )) ] ||
+        setup_error "pair $pair ($label) reports nsPerDelivery=$batch_ns, which is not elapsedNs=$batch_elapsed over items=$batch_items"
+      ;;
+    owner-work)
+      require_field "$pair" "$label" "$line" load owner-work
+      require_field "$pair" "$label" "$line" ownerWork "$owner_work"
+      require_field "$pair" "$label" "$line" gate oneOpPrefixMutexWindow
+      require_field "$pair" "$label" "$line" prefix 1
+      require_field "$pair" "$label" "$line" remaining "$(( owner_work - 1 ))"
+      require_uint_field "$pair" "$label" "$line" items
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) measured $field_value items, expected the fixed sample of $expected_items"
+      batch_items=$field_value
+      require_uint_field "$pair" "$label" "$line" attempted
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) attempted $field_value deliveries, expected $expected_items"
+      batch_attempted=$field_value
+      require_uint_field "$pair" "$label" "$line" matched
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) matched $field_value deliveries, expected all $expected_items to pair; an incomplete sample is a setup failure, not a measurement"
+      batch_matched=$field_value
+      require_field "$pair" "$label" "$line" unmatched 0
+      require_field "$pair" "$label" "$line" pairing exactId
+      require_uint_field "$pair" "$label" "$line" warmupWindows
+      [ "$field_value" -eq "$warmup_items" ] ||
+        setup_error "pair $pair ($label) recorded warmupWindows=$field_value, expected the fixed warm-up of $warmup_items; a phase-boundary mismatch is a setup failure, not a measurement"
+      batch_warmup_windows=$field_value
+      require_uint_field "$pair" "$label" "$line" warmupEntries
+      [ "$field_value" -eq "$warmup_items" ] ||
+        setup_error "pair $pair ($label) recorded warmupEntries=$field_value, expected the fixed warm-up of $warmup_items; a phase-boundary mismatch is a setup failure, not a measurement"
+      batch_warmup_entries=$field_value
+      require_uint_field "$pair" "$label" "$line" measuredWindows
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) recorded measuredWindows=$field_value, expected $expected_items; a cycle without its window is a setup failure, not a measurement"
+      batch_windows=$field_value
+      require_uint_field "$pair" "$label" "$line" measuredEntries
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) recorded measuredEntries=$field_value, expected $expected_items; an incomplete window is a setup failure, not a measurement"
+      batch_entries=$field_value
+      require_uint_field "$pair" "$label" "$line" totalWindows
+      [ "$field_value" -eq $(( warmup_items + expected_items )) ] ||
+        setup_error "pair $pair ($label) recorded totalWindows=$field_value, expected the structural total of $(( warmup_items + expected_items )); the warm-up and measured phases must not cross"
+      batch_total_windows=$field_value
+      [ "$batch_total_windows" -eq $(( batch_warmup_windows + batch_windows )) ] ||
+        setup_error "pair $pair ($label) reports totalWindows=$batch_total_windows, which is not warmupWindows=$batch_warmup_windows plus measuredWindows=$batch_windows"
+      require_uint_field "$pair" "$label" "$line" totalEntries
+      [ "$field_value" -eq $(( warmup_items + expected_items )) ] ||
+        setup_error "pair $pair ($label) recorded totalEntries=$field_value, expected the structural total of $(( warmup_items + expected_items )); the warm-up and measured phases must not cross"
+      batch_total_entries=$field_value
+      [ "$batch_total_entries" -eq $(( batch_warmup_entries + batch_entries )) ] ||
+        setup_error "pair $pair ($label) reports totalEntries=$batch_total_entries, which is not warmupEntries=$batch_warmup_entries plus measuredEntries=$batch_entries"
+      require_uint_field "$pair" "$label" "$line" elapsedNs
+      batch_elapsed=$field_value
+      require_uint_field "$pair" "$label" "$line" nsPerDelivery
+      batch_ns=$field_value
+      [ "$batch_items" -gt 0 ] ||
+        setup_error "pair $pair ($label) reported items=0, so its per-delivery figure has no divisor"
+      [ "$batch_ns" -eq $(( batch_elapsed / batch_items )) ] ||
+        setup_error "pair $pair ($label) reports nsPerDelivery=$batch_ns, which is not elapsedNs=$batch_elapsed over items=$batch_items"
+      ;;
+    owner-work-only)
+      require_field "$pair" "$label" "$line" load owner-work-only
+      require_field "$pair" "$label" "$line" ownerWork "$owner_work"
+      require_uint_field "$pair" "$label" "$line" items
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) calibrated $field_value work cycles, expected $expected_items"
+      batch_items=$field_value
+      require_uint_field "$pair" "$label" "$line" elapsedNs
+      batch_elapsed=$field_value
+      require_uint_field "$pair" "$label" "$line" nsPerCycle
+      batch_ns=$field_value
+      [ "$batch_items" -gt 0 ] ||
+        setup_error "pair $pair ($label) calibrated items=0 cycles, so its per-cycle figure has no divisor"
+      [ "$batch_ns" -eq $(( batch_elapsed / batch_items )) ] ||
+        setup_error "pair $pair ($label) reports nsPerCycle=$batch_ns, which is not elapsedNs=$batch_elapsed over items=$batch_items"
+      ;;
+    owner-work-gate-only)
+      require_field "$pair" "$label" "$line" load owner-work-gate-only
+      require_field "$pair" "$label" "$line" ownerWork "$owner_work"
+      require_field "$pair" "$label" "$line" gate oneOpPrefixMutexWindow
+      require_field "$pair" "$label" "$line" prefix 1
+      require_field "$pair" "$label" "$line" remaining "$(( owner_work - 1 ))"
+      require_uint_field "$pair" "$label" "$line" items
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) calibrated $field_value gate cycles, expected $expected_items"
+      batch_items=$field_value
+      require_uint_field "$pair" "$label" "$line" cycles
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) recorded $field_value gate cycles, expected $expected_items"
+      require_uint_field "$pair" "$label" "$line" cycleEntries
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) recorded $field_value accepted producer entries, expected exactly one per cycle ($expected_items)"
+      batch_entries=$field_value
+      require_uint_field "$pair" "$label" "$line" cycleWindows
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) opened $field_value gate windows, expected $expected_items"
+      batch_windows=$field_value
+      require_uint_field "$pair" "$label" "$line" cycleAcked
+      [ "$field_value" -eq "$expected_items" ] ||
+        setup_error "pair $pair ($label) acknowledged $field_value gate cycles, expected $expected_items"
+      require_uint_field "$pair" "$label" "$line" elapsedNs
+      batch_elapsed=$field_value
+      require_uint_field "$pair" "$label" "$line" nsPerCycle
+      batch_ns=$field_value
+      [ "$batch_items" -gt 0 ] ||
+        setup_error "pair $pair ($label) calibrated items=0 cycles, so its per-cycle figure has no divisor"
+      [ "$batch_ns" -eq $(( batch_elapsed / batch_items )) ] ||
+        setup_error "pair $pair ($label) reports nsPerCycle=$batch_ns, which is not elapsedNs=$batch_elapsed over items=$batch_items"
+      ;;
+    *)
+      setup_error "unknown validation kind '$kind'"
+      ;;
+  esac
+}
+
+# Harness self-test, no arguments and no measurement: PINNED_LANE_BENCH_TIMEOUT_TEST=<arm> checks the watchdog
+# diagnostic. A stub prints an arm that already completed, then the chosen arm's start banner, then overruns a
+# one-second timeout. The same parser and handler decide the outcome, and the self-test exits 0 only when the
+# handler exits 2 and names exactly the chosen arm, including the no-banner case where it must fall back to
+# the requested arm rather than to an unobserved placeholder.
 if [ -n "${PINNED_LANE_BENCH_TIMEOUT_TEST:-}" ]; then
   self_arm=$PINNED_LANE_BENCH_TIMEOUT_TEST
   self_seconds=1
   case "$self_arm" in
-    owner | foreign-1 | foreign-4 | wake-1 | wake-4) ;;
+    owner-take | foreign-take | owner-work | owner-work-only | owner-work-gate-only) ;;
     *)
-      printf 'pinned-lane-bench: SELF-TEST FAILED: unknown load arm %s (expected owner, foreign-1, foreign-4, wake-1 or wake-4)\n' \
+      printf 'pinned-lane-bench: SELF-TEST FAILED: unknown load arm %s (expected owner-take, foreign-take, owner-work, owner-work-only or owner-work-gate-only)\n' \
         "$self_arm" >&2
       exit 1
       ;;
   esac
   self_out=$(timeout "$self_seconds" bash -c '
-    printf "pinnedbench|load=stub-previous-arm|items=1|ops=2|nsPerDelivery=1\n"
+    printf "pinnedbench|load=stub-previous-arm|items=1|attempted=1|matched=1|unmatched=0|elapsedNs=1|nsPerDelivery=1\n"
     printf "pinnedbenchstart|load=%s\n" "$1"
     exec sleep 30
   ' pinned-lane-bench-selftest "$self_arm")
@@ -457,8 +571,8 @@ if [ -n "${PINNED_LANE_BENCH_TIMEOUT_TEST:-}" ]; then
       "$self_status" >&2
     exit 1
   fi
-  self_message=$(timeout_setup_error 1 base /stub/controls "$self_seconds" "$self_out" \
-    "--pinned-lane-bench --warmup-seconds 1 --sample-seconds 3 --wake-order w1-first" 2>&1)
+  self_message=$(timeout_setup_error 1 "arm=$self_arm" /stub/controls "$self_seconds" "$self_out" \
+    "--pinned-lane-bench --component-take $self_arm --iterations 3000" "$self_arm" 2>&1)
   self_handler_status=$?
   if [ "$self_handler_status" -ne 2 ]; then
     printf 'pinned-lane-bench: SELF-TEST FAILED: the timeout handler exited %s, expected 2\n%s\n' \
@@ -474,14 +588,14 @@ if [ -n "${PINNED_LANE_BENCH_TIMEOUT_TEST:-}" ]; then
       ;;
   esac
   case "$self_message" in
-    *"load=stub-previous-arm"* | *"load=unobserved"*)
+    *"load=stub-previous-arm"*)
       printf 'pinned-lane-bench: SELF-TEST FAILED: the timeout handler attributed the timeout to an arm other than load=%s\n%s\n' \
         "$self_arm" "$self_message" >&2
       exit 1
       ;;
   esac
-  self_unobserved=$(timeout_setup_error 1 base /stub/controls "$self_seconds" "" \
-    "--pinned-lane-bench" 2>&1)
+  self_unobserved=$(timeout_setup_error 1 "arm=$self_arm" /stub/controls "$self_seconds" "" \
+    "--pinned-lane-bench --component-take $self_arm --iterations 3000" "$self_arm" 2>&1)
   self_unobserved_status=$?
   if [ "$self_unobserved_status" -ne 2 ]; then
     printf 'pinned-lane-bench: SELF-TEST FAILED: the timeout handler exited %s without a start banner, expected 2\n%s\n' \
@@ -489,10 +603,10 @@ if [ -n "${PINNED_LANE_BENCH_TIMEOUT_TEST:-}" ]; then
     exit 1
   fi
   case "$self_unobserved" in
-    *"load=unobserved"*) ;;
+    *"load=${self_arm}"*) ;;
     *)
-      printf 'pinned-lane-bench: SELF-TEST FAILED: output without a start banner did not report load=unobserved\n%s\n' \
-        "$self_unobserved" >&2
+      printf 'pinned-lane-bench: SELF-TEST FAILED: output without a start banner did not fall back to load=%s\n%s\n' \
+        "$self_arm" "$self_unobserved" >&2
       exit 1
       ;;
   esac
@@ -500,383 +614,595 @@ if [ -n "${PINNED_LANE_BENCH_TIMEOUT_TEST:-}" ]; then
   exit 0
 fi
 
-# Harness self-test for the wake-gate handler: PINNED_LANE_BENCH_GATE_TEST=1 feeds one synthetic
-# `pinnedbenchgateerror` record through the same handler and exits 0 only when it exits 2 and names that arm
-# and the actors the record listed as missing. It writes nothing and runs no binary.
-if [ -n "${PINNED_LANE_BENCH_GATE_TEST:-}" ]; then
-  gate_record='pinnedbenchgateerror|load=wake-4|expected=4|parked=1|held=0|stopping=false|gateRounds=200000|missingActors=decoy:lane2,decoy:lane4|atPark=target:lane1@park,decoy:lane2@away,decoy:lane3@park,decoy:lane4@away|actorTokens=lane1:2,lane2:1,lane3:1,lane4:1'
-  gate_message=$(gate_setup_error 1 base /stub/controls 2 "$gate_record" 2>&1)
-  gate_status=$?
-  if [ "$gate_status" -ne 2 ]; then
-    printf 'pinned-lane-bench: SELF-TEST FAILED: the gate handler exited %s, expected 2\n%s\n' \
-      "$gate_status" "$gate_message" >&2
+# Harness self-test, no arguments and no measurement: PINNED_LANE_BENCH_RECORD_TEST=1 checks the strict record
+# parser and the loadavg field helper. A well-formed measured record must validate, while a record repeating a
+# key and a record carrying a second `=` inside a value must each be refused with exit 2 and a diagnostic
+# naming the offending field. A valid loadavg line must parse, while a malformed line, a missing file and an
+# unreadable path must each be refused with exit 2 naming the field; the normal run path still reads
+# /proc/loadavg, and only this self-test calls the helper with another path.
+if [ -n "${PINNED_LANE_BENCH_RECORD_TEST:-}" ]; then
+  self_record='pinnedbench|load=owner-take|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|elapsedNs=3000000|nsPerDelivery=1000'
+  self_duplicate='pinnedbench|load=owner-take|items=3000|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|elapsedNs=3000000|nsPerDelivery=1000'
+  self_extra='pinnedbench|load=owner-take|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|elapsedNs=3000000|nsPerDelivery=1000=0'
+  self_accepted=$( (validate_batch 1 owner-take "$self_record" 3000 component) 2>&1 )
+  self_accepted_status=$?
+  if [ "$self_accepted_status" -ne 0 ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: a well-formed record was refused with status %s\n%s\n' \
+      "$self_accepted_status" "$self_accepted" >&2
     exit 1
   fi
-  for gate_expect in 'SETUP ERROR' 'load=wake-4' 'missingActors=decoy:lane2,decoy:lane4'; do
-    case "$gate_message" in
-      *"$gate_expect"*) ;;
-      *)
-        printf 'pinned-lane-bench: SELF-TEST FAILED: the gate handler did not report %s\n%s\n' \
-          "$gate_expect" "$gate_message" >&2
-        exit 1
-        ;;
-    esac
-  done
-  case "$gate_message" in
-    *"MEASUREMENT FAILED"*)
-      printf 'pinned-lane-bench: SELF-TEST FAILED: the gate handler reported a measurement failure\n%s\n' \
-        "$gate_message" >&2
-      exit 1
-      ;;
-  esac
-  gate_empty_record='pinnedbenchgateerror|load=wake-1|expected=1|parked=0|held=0|stopping=false|gateRounds=200000|missingActors=|atPark=target:lane1@away|actorTokens=lane1:2'
-  gate_empty_message=$(gate_setup_error 1 base /stub/controls 2 "$gate_empty_record" 2>&1)
-  gate_empty_status=$?
-  if [ "$gate_empty_status" -ne 2 ]; then
-    printf 'pinned-lane-bench: SELF-TEST FAILED: the gate handler exited %s for an empty missingActors list, expected 2\n%s\n' \
-      "$gate_empty_status" "$gate_empty_message" >&2
+  self_duplicate_out=$( (validate_batch 1 owner-take "$self_duplicate" 3000 component) 2>&1 )
+  self_duplicate_status=$?
+  if [ "$self_duplicate_status" -ne 2 ] ||
+    ! printf '%s\n' "$self_duplicate_out" | grep -q 'repeats the field items'; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: a record repeating items did not exit 2 naming items (status %s)\n%s\n' \
+      "$self_duplicate_status" "$self_duplicate_out" >&2
     exit 1
   fi
-  case "$gate_empty_message" in
-    *"missingActors=none"*) ;;
-    *)
-      printf 'pinned-lane-bench: SELF-TEST FAILED: an empty missingActors list was not reported as none\n%s\n' \
-        "$gate_empty_message" >&2
-      exit 1
-      ;;
-  esac
-  printf 'pinned-lane-bench: SELF-TEST PASSED: a wake-gate failure exits 2, names load=wake-4 and the missing actors\n'
+  self_extra_out=$( (validate_batch 1 owner-take "$self_extra" 3000 component) 2>&1 )
+  self_extra_status=$?
+  if [ "$self_extra_status" -ne 2 ] ||
+    ! printf '%s\n' "$self_extra_out" | grep -q "extra '=' in the value of nsPerDelivery"; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: a record with a second = in a value did not exit 2 naming nsPerDelivery (status %s)\n%s\n' \
+      "$self_extra_status" "$self_extra_out" >&2
+    exit 1
+  fi
+  printf 'pinned-lane-bench: SELF-TEST PASSED: the record parser accepts a measured record and refuses a repeated key and a second = in a value\n'
+  # The owner-work record must name its gate counts per phase: a record with 500 warm-up and 3,000 measured
+  # windows/entries and a 3,500 total validates, while a record whose total is not the sum and the superseded
+  # ambiguous record with only `windows`/`entries` are each refused with exit 2 naming the offending field.
+  owner_work=4096
+  warmup_items=500
+  self_owner='pinnedbench|load=owner-work|ownerWork=4096|gate=oneOpPrefixMutexWindow|prefix=1|remaining=4095|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|warmupWindows=500|warmupEntries=500|measuredWindows=3000|measuredEntries=3000|totalWindows=3500|totalEntries=3500|elapsedNs=3000000|nsPerDelivery=1000'
+  self_owner_badtotal='pinnedbench|load=owner-work|ownerWork=4096|gate=oneOpPrefixMutexWindow|prefix=1|remaining=4095|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|warmupWindows=500|warmupEntries=500|measuredWindows=3000|measuredEntries=3000|totalWindows=3000|totalEntries=3500|elapsedNs=3000000|nsPerDelivery=1000'
+  self_owner_legacy='pinnedbench|load=owner-work|ownerWork=4096|gate=oneOpPrefixMutexWindow|prefix=1|remaining=4095|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|windows=3000|entries=3000|elapsedNs=3000000|nsPerDelivery=1000'
+  self_owner_out=$( (validate_batch 1 owner-work "$self_owner" 3000 owner-work) 2>&1 )
+  self_owner_status=$?
+  if [ "$self_owner_status" -ne 0 ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: a well-formed owner-work record with split phase counts was refused with status %s\n%s\n' \
+      "$self_owner_status" "$self_owner_out" >&2
+    exit 1
+  fi
+  self_owner_badtotal_out=$( (validate_batch 1 owner-work "$self_owner_badtotal" 3000 owner-work) 2>&1 )
+  self_owner_badtotal_status=$?
+  if [ "$self_owner_badtotal_status" -ne 2 ] ||
+    ! printf '%s\n' "$self_owner_badtotal_out" | grep -q 'totalWindows=3000'; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: an owner-work record whose totalWindows is not the warm-up plus measured sum did not exit 2 naming totalWindows (status %s)\n%s\n' \
+      "$self_owner_badtotal_status" "$self_owner_badtotal_out" >&2
+    exit 1
+  fi
+  self_owner_legacy_out=$( (validate_batch 1 owner-work "$self_owner_legacy" 3000 owner-work) 2>&1 )
+  self_owner_legacy_status=$?
+  if [ "$self_owner_legacy_status" -ne 2 ] ||
+    ! printf '%s\n' "$self_owner_legacy_out" | grep -q 'warmupWindows'; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: an owner-work record without per-phase counts did not exit 2 naming warmupWindows (status %s)\n%s\n' \
+      "$self_owner_legacy_status" "$self_owner_legacy_out" >&2
+    exit 1
+  fi
+  printf 'pinned-lane-bench: SELF-TEST PASSED: the owner-work record validates split phase counts and refuses a total that is not their sum or a record without them\n'
+  # The loadavg field helper: a valid line parses, while a malformed line, a missing file and a path that
+  # cannot be read are each a setup failure (exit 2) naming the field. The ordinary run path always reads
+  # /proc/loadavg; only this self-test calls the helper with another path.
+  self_load_ok=$( (loadavg_from_raw '1.25 0.75 0.50 1/100 42' /proc/loadavg selftest && printf '%s' "$loadavg_value") 2>&1 )
+  self_load_ok_status=$?
+  if [ "$self_load_ok_status" -ne 0 ] || [ "$self_load_ok" != '1.25,0.75,0.50' ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: a valid loadavg line did not parse to 1.25,0.75,0.50 (status %s output %s)\n' \
+      "$self_load_ok_status" "$self_load_ok" >&2
+    exit 1
+  fi
+  self_load_bad=$( (loadavg_from_raw 'garbage' /proc/loadavg selftest) 2>&1 )
+  self_load_bad_status=$?
+  if [ "$self_load_bad_status" -ne 2 ] ||
+    ! printf '%s\n' "$self_load_bad" | grep -q 'loadavg field is malformed'; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: a malformed loadavg line did not exit 2 naming the malformed field (status %s)\n%s\n' \
+      "$self_load_bad_status" "$self_load_bad" >&2
+    exit 1
+  fi
+  self_load_missing=$( (loadavg_from_file /nonexistent/pinned-bench-loadavg selftest) 2>&1 )
+  self_load_missing_status=$?
+  if [ "$self_load_missing_status" -ne 2 ] ||
+    ! printf '%s\n' "$self_load_missing" | grep -q 'loadavg field is unreadable'; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: a missing loadavg file did not exit 2 naming the unreadable field (status %s)\n%s\n' \
+      "$self_load_missing_status" "$self_load_missing" >&2
+    exit 1
+  fi
+  self_load_unread=$( (loadavg_from_file / selftest) 2>&1 )
+  self_load_unread_status=$?
+  if [ "$self_load_unread_status" -ne 2 ] ||
+    ! printf '%s\n' "$self_load_unread" | grep -q 'cannot read'; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: an unreadable loadavg path did not exit 2 naming the unreadable field (status %s)\n%s\n' \
+      "$self_load_unread_status" "$self_load_unread" >&2
+    exit 1
+  fi
+  printf 'pinned-lane-bench: SELF-TEST PASSED: the loadavg helper accepts a valid line and refuses a malformed line, a missing file and an unreadable path\n'
   exit 0
 fi
 
-# Read the four-field baseline record a completed run prints. Every field is required and validated, and the
-# record must come from a completed nine-pair self-pair: only then does its `binarySha256` name the whole
-# measured artifact rather than the candidate side of a pair, and only then is there a measurement behind the
-# record. A missing or malformed field, a header naming another protocol, or a missing role summary is a setup
-# failure naming that field — a partial or edited record is not provenance, and the failed attempt's log
-# carries no record at all.
-read_baseline_record() {
-  local log=$1 block header count key status summaries line role
-  local header_base header_candidate
-  [ -r "$log" ] || setup_error "--baseline-run is not a readable file: $log"
-  count=$(grep -c '^pinnedbenchbaseline|' "$log" || true)
-  [ "$count" -eq 4 ] ||
-    setup_error "--baseline-run $log holds $count pinnedbenchbaseline lines, expected exactly 4 (gitHead, harnessSha256, binarySha256, hostLoadAverage); a completed run prints that record once, after its last pair"
-  block=$(grep '^pinnedbenchbaseline|' "$log")
-  for key in gitHead harnessSha256 binarySha256 hostLoadAverage; do
-    [ "$(printf '%s\n' "$block" | grep -c "|${key}=" || true)" -eq 1 ] ||
-      setup_error "--baseline-run $log repeats or omits the pinnedbenchbaseline field $key"
-  done
-  baseline_git_head=$(field "$block" gitHead)
-  baseline_harness=$(field "$block" harnessSha256)
-  baseline_sha=$(field "$block" binarySha256)
-  baseline_load=$(field "$block" hostLoadAverage)
-  is_commit "$baseline_git_head" ||
-    setup_error "--baseline-run $log has an invalid gitHead field: '$baseline_git_head' (expected a full 40- or 64-character hex id)"
-  is_sha256 "$baseline_harness" ||
-    setup_error "--baseline-run $log has an invalid harnessSha256 field: '$baseline_harness' (expected 64 hex characters)"
-  is_sha256 "$baseline_sha" ||
-    setup_error "--baseline-run $log has an invalid binarySha256 field: '$baseline_sha' (expected 64 hex characters)"
-  is_loadavg "$baseline_load" ||
-    setup_error "--baseline-run $log has an invalid hostLoadAverage field: '$baseline_load' (expected load1,load5,load15 as decimal numbers)"
-  baseline_harness=$(printf '%s' "$baseline_harness" | tr 'A-F' 'a-f')
-  baseline_sha=$(printf '%s' "$baseline_sha" | tr 'A-F' 'a-f')
-  header=$(grep -m1 '^pinnedbenchrunner|' "$log" || true)
-  [ -n "$header" ] ||
-    setup_error "--baseline-run $log has no pinnedbenchrunner header; the record cannot be attributed to a run"
-  status=$(field "$header" selfPaired)
-  [ "$status" = true ] ||
-    setup_error "--baseline-run $log records a run that was not a self-pair (selfPaired=${status:-missing}); a baseline record's binarySha256 names the measured artifact only when both slots hold it"
-  status=$(field "$header" pairs)
-  [ "$status" = 9 ] ||
-    setup_error "--baseline-run $log records a run of ${status:-missing} pairs, expected the frozen protocol's 9; the record is only issued by a completed nine-pair run"
-  summaries=$(grep '^pinnedbenchsummary|' "$log" || true)
-  status=$(printf '%s\n' "$summaries" | grep -c . || true)
-  [ "$status" -eq 2 ] ||
-    setup_error "--baseline-run $log holds $status pinnedbenchsummary lines, expected the base and candidate summaries of a completed run"
-  for role in base candidate; do
-    line=$(printf '%s\n' "$summaries" | grep -m1 "|role=${role}|" || true)
-    [ -n "$line" ] ||
-      setup_error "--baseline-run $log has no pinnedbenchsummary for role=$role; the run did not reach its summary"
-    status=$(field "$line" rounds)
-    [ "$status" = 9 ] ||
-      setup_error "--baseline-run $log's $role summary covers ${status:-missing} rounds, expected 9"
-    status=$(field "$line" selfPaired)
-    [ "$status" = true ] ||
-      setup_error "--baseline-run $log's $role summary records selfPaired=${status:-missing}, expected a self-pair"
-  done
-  header_base=$(printf '%s' "$(field "$header" baseSha256)" | tr 'A-F' 'a-f')
-  header_candidate=$(printf '%s' "$(field "$header" candidateSha256)" | tr 'A-F' 'a-f')
-  if [ "$header_base" != "$baseline_sha" ] || [ "$header_candidate" != "$baseline_sha" ]; then
-    setup_error "--baseline-run $log's binarySha256=$baseline_sha is not the digest its own header measured (baseSha256=${header_base:-missing} candidateSha256=${header_candidate:-missing})"
-  fi
-}
-
-# The digest the rejected attempt measured, read from its own `pinnedbenchrunner` header. The attempt this
-# guard exists for is the baseline self-pair that failed, so both header slots name one artifact; a header
-# whose two slots disagree names no single rejected digest and is refused. A missing or malformed digest is a
-# setup failure naming the field, never a reason to fall back to another value.
-read_rejected_digest() {
-  local log=$1 header rejected_base rejected_candidate
-  [ -r "$log" ] || setup_error "--rejected-run is not a readable file: $log"
-  header=$(grep -m1 '^pinnedbenchrunner|' "$log" || true)
-  [ -n "$header" ] ||
-    setup_error "--rejected-run $log has no pinnedbenchrunner header, so it names no rejected attempt"
-  rejected_base=$(field "$header" baseSha256)
-  rejected_candidate=$(field "$header" candidateSha256)
-  is_sha256 "$rejected_base" ||
-    setup_error "--rejected-run $log has an invalid baseSha256 field: '$rejected_base' (expected 64 hex characters)"
-  is_sha256 "$rejected_candidate" ||
-    setup_error "--rejected-run $log has an invalid candidateSha256 field: '$rejected_candidate' (expected 64 hex characters)"
-  if [ "$rejected_base" != "$rejected_candidate" ]; then
-    setup_error "--rejected-run $log names two different artifacts (baseSha256=$rejected_base candidateSha256=$rejected_candidate); the rejected attempt is one self-paired artifact"
-  fi
-  rejected_sha=$(printf '%s' "$rejected_base" | tr 'A-F' 'a-f')
-}
-
+component_mode=false
+owner_work=""
+component_bin=""
+component_commit=""
 base_bin=""
 base_commit=""
 candidate_bin=""
 candidate_commit=""
-pairs=9
-warmup_seconds=1
-sample_seconds=3
-watchdog=300
-fanout_diagnostic=false
 baseline_run=""
-rejected_run=""
-baseline_sha=""
-baseline_harness=""
-baseline_git_head=""
-baseline_load=""
-rejected_sha=""
-harness_sha=""
-git_head_sha=""
+pairs=""
+warmup_items=""
+iterations=""
+items=""
+warmup_seconds=""
+sample_seconds=""
+watchdog=300
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --component-entry) component_mode=true; shift ;;
+    --owner-work) expect_value "$@"; owner_work=$2; shift 2 ;;
+    --bin) expect_value "$@"; component_bin=$2; shift 2 ;;
+    --commit) expect_value "$@"; component_commit=$2; shift 2 ;;
     --base-bin) expect_value "$@"; base_bin=$2; shift 2 ;;
     --base-commit) expect_value "$@"; base_commit=$2; shift 2 ;;
     --candidate-bin) expect_value "$@"; candidate_bin=$2; shift 2 ;;
     --candidate-commit) expect_value "$@"; candidate_commit=$2; shift 2 ;;
+    --baseline-run) expect_value "$@"; baseline_run=$2; shift 2 ;;
     --pairs) expect_value "$@"; pairs=$2; shift 2 ;;
+    --warmup-items) expect_value "$@"; warmup_items=$2; shift 2 ;;
+    --iterations) expect_value "$@"; iterations=$2; shift 2 ;;
+    --items) expect_value "$@"; items=$2; shift 2 ;;
     --warmup-seconds) expect_value "$@"; warmup_seconds=$2; shift 2 ;;
     --sample-seconds) expect_value "$@"; sample_seconds=$2; shift 2 ;;
-    --stage2-diagnostic) fanout_diagnostic=true; shift ;;
-    --baseline-run) expect_value "$@"; baseline_run=$2; shift 2 ;;
-    --rejected-run) expect_value "$@"; rejected_run=$2; shift 2 ;;
     -h | --help) usage; exit 0 ;;
     *) setup_error "unknown argument: $1" ;;
   esac
 done
 
-[ -n "$base_bin" ] || setup_error "--base-bin is required"
-[ -n "$base_commit" ] || setup_error "--base-commit is required"
-[ -n "$candidate_bin" ] || setup_error "--candidate-bin is required"
-[ -n "$candidate_commit" ] || setup_error "--candidate-commit is required"
-is_absolute "$base_bin" || setup_error "--base-bin must be absolute, got '$base_bin'"
-is_absolute "$candidate_bin" || setup_error "--candidate-bin must be absolute, got '$candidate_bin'"
-[ -x "$base_bin" ] || setup_error "base binary is not executable: $base_bin"
-[ -x "$candidate_bin" ] || setup_error "candidate binary is not executable: $candidate_bin"
-is_commit "$base_commit" || setup_error "--base-commit must be a full 40- or 64-character hex id, got '$base_commit'"
-is_commit "$candidate_commit" || setup_error "--candidate-commit must be a full 40- or 64-character hex id, got '$candidate_commit'"
-is_uint "$pairs" && [ "$pairs" -eq 9 ] || setup_error "the frozen protocol is nine pairs, got --pairs '$pairs'"
-is_uint "$warmup_seconds" && [ "$warmup_seconds" -eq 1 ] ||
-  setup_error "the frozen protocol is a one-second warm-up, got --warmup-seconds '$warmup_seconds'"
-is_uint "$sample_seconds" && [ "$sample_seconds" -eq 3 ] ||
-  setup_error "the frozen protocol is a three-second sample, got --sample-seconds '$sample_seconds'"
-
-if [ "$fanout_diagnostic" = true ]; then
-  [ -n "$baseline_run" ] ||
-    setup_error "--stage2-diagnostic requires --baseline-run <log of a completed baseline run>"
-  [ -n "$rejected_run" ] ||
-    setup_error "--stage2-diagnostic requires --rejected-run <log of the attempt that failed>"
-else
+if [ "$component_mode" = true ]; then
+  [ -z "$owner_work" ] || setup_error "--component-entry and --owner-work are separate modes; give one"
   [ -z "$baseline_run" ] ||
-    setup_error "--baseline-run is only meaningful with --stage2-diagnostic; add the flag or drop the log"
-  [ -z "$rejected_run" ] ||
-    setup_error "--rejected-run is only meaningful with --stage2-diagnostic; add the flag or drop the log"
+    setup_error "--baseline-run belongs to --owner-work, not --component-entry"
+  [ -z "$base_bin" ] && [ -z "$base_commit" ] && [ -z "$candidate_bin" ] && [ -z "$candidate_commit" ] ||
+    setup_error "--component-entry measures one binary; give --bin/--commit, not --base-*/--candidate-*"
+  [ -z "$items" ] ||
+    setup_error "--component-entry takes --iterations, not --items; the measured batch is the same fixed count under either spelling, so the frozen option is required"
+  [ -n "$component_bin" ] || setup_error "--bin is required"
+  [ -n "$component_commit" ] || setup_error "--commit is required"
+  is_absolute "$component_bin" || setup_error "--bin must be absolute, got '$component_bin'"
+  [ -x "$component_bin" ] || setup_error "binary is not executable: $component_bin"
+  is_commit "$component_commit" ||
+    setup_error "--commit must be a full 40- or 64-character hex id, got '$component_commit'"
+  is_uint "$pairs" && [ "$pairs" -eq 9 ] ||
+    setup_error "the frozen protocol is nine pairs, got --pairs '${pairs}'"
+  is_uint "$warmup_items" && [ "$warmup_items" -eq 500 ] ||
+    setup_error "the frozen protocol warms up 500 pairs, got --warmup-items '${warmup_items}'"
+  is_uint "$iterations" && [ "$iterations" -eq 3000 ] ||
+    setup_error "the frozen protocol measures 3,000 pairs, got --iterations '${iterations}'"
+  is_uint "$warmup_seconds" && [ "$warmup_seconds" -eq 1 ] ||
+    setup_error "the frozen protocol caps the warm-up at one second, got --warmup-seconds '${warmup_seconds}'"
+  is_uint "$sample_seconds" && [ "$sample_seconds" -eq 3 ] ||
+    setup_error "the frozen protocol caps the measured batch at three seconds, got --sample-seconds '${sample_seconds}'"
+else
+  [ -n "$owner_work" ] ||
+    setup_error "expected --component-entry or --owner-work 4096; neither mode was selected"
+  [ -z "$component_bin" ] && [ -z "$component_commit" ] ||
+    setup_error "--owner-work pairs two binaries; give --base-*/--candidate-*, not --bin/--commit"
+  [ -z "$iterations" ] ||
+    setup_error "--owner-work takes --items, not --iterations; the frozen option is required"
+  is_uint "$owner_work" && [ "$owner_work" -eq 4096 ] ||
+    setup_error "the frozen owner-work size is 4,096 dependent operations, got --owner-work '${owner_work}'"
+  [ -n "$base_bin" ] || setup_error "--base-bin is required"
+  [ -n "$base_commit" ] || setup_error "--base-commit is required"
+  [ -n "$candidate_bin" ] || setup_error "--candidate-bin is required"
+  [ -n "$candidate_commit" ] || setup_error "--candidate-commit is required"
+  is_absolute "$base_bin" || setup_error "--base-bin must be absolute, got '$base_bin'"
+  is_absolute "$candidate_bin" || setup_error "--candidate-bin must be absolute, got '$candidate_bin'"
+  [ -x "$base_bin" ] || setup_error "base binary is not executable: $base_bin"
+  [ -x "$candidate_bin" ] || setup_error "candidate binary is not executable: $candidate_bin"
+  is_commit "$base_commit" ||
+    setup_error "--base-commit must be a full 40- or 64-character hex id, got '$base_commit'"
+  is_commit "$candidate_commit" ||
+    setup_error "--candidate-commit must be a full 40- or 64-character hex id, got '$candidate_commit'"
+  if [ -n "$baseline_run" ]; then
+    is_absolute "$baseline_run" ||
+      setup_error "--baseline-run must be absolute, got '$baseline_run'"
+  fi
+  is_uint "$pairs" && [ "$pairs" -eq 9 ] ||
+    setup_error "the frozen protocol is nine pairs, got --pairs '${pairs}'"
+  is_uint "$warmup_items" && [ "$warmup_items" -eq 500 ] ||
+    setup_error "the frozen protocol warms up 500 cycles, got --warmup-items '${warmup_items}'"
+  is_uint "$items" && [ "$items" -eq 3000 ] ||
+    setup_error "the frozen protocol measures 3,000 cycles, got --items '${items}'"
+  is_uint "$warmup_seconds" && [ "$warmup_seconds" -eq 1 ] ||
+    setup_error "the frozen protocol caps the warm-up at one second, got --warmup-seconds '${warmup_seconds}'"
+  is_uint "$sample_seconds" && [ "$sample_seconds" -eq 3 ] ||
+    setup_error "the frozen protocol caps the measured phase at three seconds, got --sample-seconds '${sample_seconds}'"
 fi
 
 harness_sha=$(harness_digest "$script_root") || exit 2
 git_head_sha=$(git_head "$script_root") || exit 2
 
-if [ "$fanout_diagnostic" = true ]; then
-  read_baseline_record "$baseline_run"
-  read_rejected_digest "$rejected_run"
-fi
+# The median, first quartile and third quartile of nine values, left in `median_value`, `q1_value` and
+# `q3_value`: the fifth, third and seventh of the sorted nine, so IQR = q3 - q1. Called directly rather than
+# in a command substitution, so a wrong round count is a real setup failure and not a subshell's empty
+# output.
+stats_of() {
+  local -n stats_values=$1
+  local -a sorted
+  [ "${#stats_values[@]}" -eq 9 ] ||
+    setup_error "expected 9 round values for ${2:-rounds}, got ${#stats_values[@]}"
+  mapfile -t sorted < <(printf '%s\n' "${stats_values[@]}" | sort -n)
+  [ "${#sorted[@]}" -eq 9 ] ||
+    setup_error "expected 9 sorted round values for ${2:-rounds}, got ${#sorted[@]}"
+  median_value=${sorted[4]}
+  q1_value=${sorted[2]}
+  q3_value=${sorted[6]}
+}
 
-base_sha=$(digest "$base_bin") || exit 2
-candidate_sha=$(digest "$candidate_bin") || exit 2
-self_paired=false
-if [ "$base_sha" = "$candidate_sha" ]; then
-  self_paired=true
-fi
-if [ "$fanout_diagnostic" = true ]; then
-  [ "$baseline_sha" != "$rejected_sha" ] ||
-    setup_error "--baseline-run records the rejected attempt's binarySha256 $baseline_sha, which is not a valid baseline: $baseline_run names the failed artifact, not a completed baseline run"
-  [ "$harness_sha" = "$baseline_harness" ] ||
-    setup_error "--stage2-diagnostic refuses a changed harness: the current harnessSha256 $harness_sha differs from the baseline's $baseline_harness; the baseline and the fan-out diagnostic's measurements must come from the same harness content"
-  [ "$self_paired" = true ] ||
-    setup_error "--stage2-diagnostic needs a true self-pair, but the binary digests differ (base $base_sha, candidate $candidate_sha); pass one binary in both slots"
-  [ "$candidate_sha" != "$baseline_sha" ] ||
-    setup_error "--stage2-diagnostic refuses the baseline artifact: the self-paired digest $candidate_sha equals the baseline record's binarySha256; measure the candidate artifact instead"
-  [ "$candidate_sha" != "$rejected_sha" ] ||
-    setup_error "--stage2-diagnostic refuses the rejected attempt: the self-paired digest $candidate_sha equals the failed attempt's SHA-256 from $rejected_run; measure the candidate artifact instead"
-fi
+# The median of nine values, left in `median_value` for the caller's record.
+median_of() {
+  stats_of "$@"
+}
 
-declare -a base_f=() base_d=() cand_f=() cand_d=()
+# The predeclared one-sided gate: `delta` positive in at least 8 of 9 pairs, and median(delta) > IQR(delta),
+# where IQR = q3 - q1 over the sorted nine deltas. `$1` mode, `$2` direction label, `$3` the deltas array,
+# `$4` verdict field name, `$5` pass word, `$6` fail word.
+gate_summary() {
+  local mode=$1 direction=$2 dname=$3 verdict_key=$4 pass_word=$5 fail_word=$6
+  local -n round_deltas=$dname
+  stats_of "$dname" "$mode"
+  local median=$median_value q1=$q1_value q3=$q3_value
+  local iqr=$(( q3 - q1 )) positives=0 d
+  for d in "${round_deltas[@]}"; do
+    if [ "$d" -gt 0 ]; then positives=$(( positives + 1 )); fi
+  done
+  local median_gt_iqr=false verdict=$fail_word
+  if [ "$median" -gt "$iqr" ]; then median_gt_iqr=true; fi
+  if [ "$positives" -ge 8 ] && [ "$median_gt_iqr" = true ]; then verdict=$pass_word; fi
+  printf 'pinnedbenchsummary|mode=%s|direction=%s|pairs=%s|positivePairs=%s|positiveRequired=8|medianDeltaNsPerDelivery=%s|q1DeltaNsPerDelivery=%s|q3DeltaNsPerDelivery=%s|iqrDeltaNsPerDelivery=%s|medianGreaterThanIQR=%s|%s=%s\n' \
+    "$mode" "$direction" "${#round_deltas[@]}" "$positives" "$median" "$q1" "$q3" "$iqr" \
+    "$median_gt_iqr" "$verdict_key" "$verdict"
+}
 
-# Run one binary once for one pair and one role; print its records, then the round line the summary reads.
-run_one() {
-  local pair=$1 role=$2 commit=$3 bin=$4 order=$5
-  local -a args=(--pinned-lane-bench --warmup-seconds "$warmup_seconds"
-                 --sample-seconds "$sample_seconds" --wake-order "$order")
-  local before after out status line f w1 w4 d value arm gate pairing
-  before=$(loadavg)
-  out=$(timeout "$watchdog" "$bin" "${args[@]}")
+# The owner-work summary, self-contained: `$1` is `baseline-only` or `candidate`, `$2` the nine paired deltas.
+# A baseline-only self-pair prints `status=baseline-only` with its delta median and IQR, and never a verdict.
+# A candidate run prints its own delta median/IQR, the keep gate, and every field it validated from the
+# baseline-only log, so the log alone identifies the comparison.
+retention_summary() {
+  local role=$1 dname=$2
+  local -n summary_deltas=$dname
+  stats_of "$dname" owner-work
+  local median=$median_value q1=$q1_value q3=$q3_value
+  local iqr=$(( q3 - q1 )) positives=0 d
+  for d in "${summary_deltas[@]}"; do
+    if [ "$d" -gt 0 ]; then positives=$(( positives + 1 )); fi
+  done
+  if [ "$role" = baseline-only ]; then
+    printf 'pinnedbenchsummary|mode=owner-work|role=baseline-only|status=baseline-only|baseBinarySha256=%s|candidateBinarySha256=%s|harnessSha256=%s|rounds=%s|selfPairDeltaMedianNs=%s|selfPairDeltaIqrNs=%s|gitHead=%s|baseCommit=%s|candidateCommit=%s|ownerWork=%s|warmupItems=%s|measuredItems=%s\n' \
+      "$base_sha" "$candidate_sha" "$harness_sha" "${#summary_deltas[@]}" "$median" "$iqr" \
+      "$git_head_sha" "$base_commit" "$candidate_commit" "$owner_work" "$warmup_items" "$items"
+    return 0
+  fi
+  local median_gt_iqr=false verdict=revert
+  if [ "$median" -gt "$iqr" ]; then median_gt_iqr=true; fi
+  if [ "$positives" -ge 8 ] && [ "$median_gt_iqr" = true ]; then verdict=keep; fi
+  printf 'pinnedbenchsummary|mode=owner-work|role=retention|status=candidate|rounds=%s|baselineRounds=%s|baselineRunSha256=%s|baselineBaseBinarySha256=%s|baseBinarySha256=%s|candidateBinarySha256=%s|baselineHarnessSha256=%s|harnessSha256=%s|gitHead=%s|baseCommit=%s|candidateCommit=%s|ownerWork=%s|warmupItems=%s|measuredItems=%s|selfPairDeltaMedianNs=%s|candidateDeltaMedianNs=%s|selfPairDeltaIqrNs=%s|candidateDeltaIqrNs=%s|positivePairs=%s|positiveRequired=8|medianGreaterThanIQR=%s|retention=%s\n' \
+    "${#summary_deltas[@]}" "$baseline_rounds" "$baseline_run_sha" "$baseline_base_sha" "$base_sha" \
+    "$candidate_sha" "$baseline_harness_sha" "$harness_sha" "$git_head_sha" "$base_commit" \
+    "$candidate_commit" "$owner_work" "$warmup_items" "$items" "$baseline_self_median" "$median" \
+    "$baseline_self_iqr" "$iqr" "$positives" "$median_gt_iqr" "$verdict"
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# Component entry
+# ---------------------------------------------------------------------------------------------------------
+
+# Run one component arm once and validate its one measured record. The arm's nsPerDelivery is left in
+# `batch_ns` after validation.
+run_component_arm() {
+  local pair=$1 order=$2 arm=$3
+  local -a args=(--pinned-lane-bench --component-take "$arm" --warmup-items "$warmup_items"
+                 --iterations "$iterations" --warmup-seconds "$warmup_seconds"
+                 --sample-seconds "$sample_seconds")
+  local before after out status
+  loadavg "pair $pair arm=$arm loadavgBefore"
+  before=$loadavg_value
+  out=$(timeout "$watchdog" "$component_bin" "${args[@]}")
   status=$?
-  after=$(loadavg)
-  if [ "$status" -ne 0 ]; then
-    if [ "$status" -eq 124 ]; then
-      timeout_setup_error "$pair" "$role" "$bin" "$watchdog" "$out" "${args[*]}"
-    fi
-    gate=$(printf '%s\n' "$out" | grep -m1 '^pinnedbenchgateerror|' || true)
-    if [ -n "$gate" ]; then
-      gate_setup_error "$pair" "$role" "$bin" "$status" "$gate"
-    fi
-    pairing=$(printf '%s\n' "$out" | grep -m1 '^pinnedbenchpairingerror|' || true)
-    if [ -n "$pairing" ]; then
-      pairing_setup_error "$pair" "$role" "$bin" "$status" "$pairing"
-    fi
-    if [ "$status" -eq 2 ]; then
-      setup_error "pair $pair $role exited 2 without a named error record: setup failure, not a measurement (binary=$bin args=${args[*]})"
-    fi
-    printf 'pinned-lane-bench: MEASUREMENT FAILED: pair=%s role=%s status=%s binary=%s args=%s\n' \
-      "$pair" "$role" "$status" "$bin" "${args[*]}" >&2
-    exit 1
-  fi
-  printf 'pinnedbenchrun|pair=%s|role=%s|commit=%s|wakeOrder=%s|bin=%s|args=%s|loadavgBefore=%s\n' \
-    "$pair" "$role" "$commit" "$order" "$bin" "${args[*]}" "$before"
+  loadavg "pair $pair arm=$arm loadavgAfter"
+  after=$loadavg_value
+  report_driver_status "$pair" "arm=$arm" "$component_bin" "$status" "$out" "${args[*]}" "$arm"
+  printf 'pinnedbenchrun|pair=%s|mode=component-entry|arm=%s|order=%s|commit=%s|binarySha256=%s|bin=%s|args=%s|loadavgBefore=%s|loadavgAfter=%s\n' \
+    "$pair" "$arm" "$order" "$component_commit" "$component_sha" "$component_bin" "${args[*]}" "$before" "$after"
   printf '%s\n' "$out"
-  print_coverage "$pair" "$role" "$out"
-  printf 'pinnedbenchrun|pair=%s|role=%s|commit=%s|wakeOrder=%s|loadavgAfter=%s\n' \
-    "$pair" "$role" "$commit" "$order" "$after"
-  line=$(printf '%s\n' "$out" | grep -m1 '^pinnedbenchsummary|' || true)
-  if [ -z "$line" ]; then
-    printf 'pinned-lane-bench: MEASUREMENT FAILED: pair=%s role=%s printed no pinnedbenchsummary line\n' \
-      "$pair" "$role" >&2
-    exit 1
-  fi
-  f=$(field "$line" F)
-  w1=$(field "$line" W1)
-  w4=$(field "$line" W4)
-  d=$(field "$line" D)
-  for value in "$f" "$w1" "$w4" "$d"; do
-    if ! [[ "$value" =~ ^-?[0-9]+$ ]]; then
-      printf 'pinned-lane-bench: MEASUREMENT FAILED: pair=%s role=%s summary has a malformed numeric field (%s)\n' \
-        "$pair" "$role" "$line" >&2
-      exit 1
-    fi
-  done
-  printf 'pinnedbenchround|pair=%s|role=%s|commit=%s|wakeOrder=%s|F=%s|W1=%s|W4=%s|D=%s|loadavgBefore=%s|loadavgAfter=%s\n' \
-    "$pair" "$role" "$commit" "$order" "$f" "$w1" "$w4" "$d" "$before" "$after"
-  if [ "$role" = base ]; then
-    base_f+=("$f")
-    base_d+=("$d")
-  else
-    cand_f+=("$f")
-    cand_d+=("$d")
-  fi
+  validate_batch "$pair" "$arm" "$out" "$iterations" component
+  printf 'pinnedbenchcoverage|pair=%s|arm=%s|load=%s|items=%s|attempted=%s|matched=%s|unmatched=0|pairing=exactId|elapsedNs=%s|nsPerDelivery=%s\n' \
+    "$pair" "$arm" "$arm" "$batch_items" "$batch_attempted" "$batch_matched" "$batch_elapsed" "$batch_ns"
 }
 
-# Median and IQR over the nine rounds of one side, then the predeclared fan-out materiality rule. The advisory
-# would-motivate/would-not-motivate result is reported only for the candidate side and only when
-# --stage2-diagnostic was given, which the setup checks confined to a true self-pair of the baseline harness
-# content whose digest differs from both the recorded baseline and the rejected attempt. Every other
-# combination stays not-applicable; a baseline self-pair never yields a diagnostic.
-summarize() {
-  local role=$1 dname=$2 fname=$3
-  local -n ds=$dname
-  local -n fs=$fname
-  if [ "${#ds[@]}" -ne "$pairs" ] || [ "${#fs[@]}" -ne "$pairs" ]; then
-    setup_error "summary for $role expected $pairs rounds, got ${#ds[@]} D and ${#fs[@]} F"
-  fi
-  local -a sd sf
-  mapfile -t sd < <(printf '%s\n' "${ds[@]}" | sort -n)
-  mapfile -t sf < <(printf '%s\n' "${fs[@]}" | sort -n)
-  local median_d=${sd[4]} q1_d=${sd[2]} q3_d=${sd[6]}
-  local median_f=${sf[4]}
-  local iqr_d=$(( q3_d - q1_d ))
-  local all_positive=true met=false fanout=not-applicable v
-  for v in "${ds[@]}"; do
-    if [ "$v" -le 0 ]; then all_positive=false; fi
-  done
-  if [ "$all_positive" = true ] && [ "$median_d" -ge $(( median_f + iqr_d )) ]; then
-    met=true
-  fi
-  if [ "$role" = candidate ] && [ "$fanout_diagnostic" = true ]; then
-    if [ "$met" = true ]; then fanout=would-motivate; else fanout=would-not-motivate; fi
-  elif [ "$role" = base ]; then
-    fanout=not-evaluated
-  fi
-  printf 'pinnedbenchsummary|role=%s|rounds=%s|selfPaired=%s|fanoutDiagnostic=%s|baselineSha256=%s|medianD=%s|q1D=%s|q3D=%s|iqrD=%s|medianF=%s|allPositive=%s|thresholdMet=%s|fanout=%s\n' \
-    "$role" "$pairs" "$self_paired" "$fanout_diagnostic" "$baseline_field" \
-    "$median_d" "$q1_d" "$q3_d" "$iqr_d" "$median_f" "$all_positive" "$met" "$fanout"
-}
-
-baseline_field=none
-baseline_harness_field=none
-baseline_git_head_field=none
-baseline_load_field=none
-rejected_field=none
-if [ "$fanout_diagnostic" = true ]; then
-  baseline_field=$baseline_sha
-  baseline_harness_field=$baseline_harness
-  baseline_git_head_field=$baseline_git_head
-  baseline_load_field=$baseline_load
-  rejected_field=$rejected_sha
-fi
-
-printf 'pinnedbenchrunner|pairs=%s|warmupSeconds=%s|sampleSeconds=%s|selfPaired=%s|fanoutDiagnostic=%s|gitHead=%s|harnessSha256=%s|baselineSha256=%s|baselineHarnessSha256=%s|baselineGitHead=%s|baselineHostLoadAverage=%s|rejectedSha256=%s|baseBin=%s|baseCommit=%s|baseSha256=%s|candidateBin=%s|candidateCommit=%s|candidateSha256=%s\n' \
-  "$pairs" "$warmup_seconds" "$sample_seconds" "$self_paired" "$fanout_diagnostic" \
-  "$git_head_sha" "$harness_sha" \
-  "$baseline_field" "$baseline_harness_field" "$baseline_git_head_field" "$baseline_load_field" \
-  "$rejected_field" \
-  "$base_bin" "$base_commit" "$base_sha" \
-  "$candidate_bin" "$candidate_commit" "$candidate_sha"
-printf 'pinnedbenchthreshold|rule=all nine D_j > 0 and median(D) >= median(F) + IQR(D)|units=ns per completed delivery, D ns per additional parked carrier per delivery|D=(W4-W1)/3|F=foreign-1 per-delivery push-to-drain-take span, no parked carrier|wakeGate=per-actor activeAtPark, the target on a new generation, then snapshot.parked|median=5th of nine sorted|q1=3rd|q3=7th|iqr=q3-q1|gate=stage2-diagnostic on a true self-pair of the baseline harness content, whose digest differs from both the baseline record binarySha256 and the rejected attempt, otherwise not reported\n'
-
-for (( pair = 1; pair <= pairs; pair++ )); do
-  if (( pair % 2 == 1 )); then
-    order=w1-first
-    roles=(base candidate)
-  else
-    order=w4-first
-    roles=(candidate base)
-  fi
-  printf 'pinnedbenchpair|pair=%s|wakeOrder=%s|order=%s-first|loadavgBefore=%s\n' \
-    "$pair" "$order" "${roles[0]}" "$(loadavg)"
-  for role in "${roles[@]}"; do
-    if [ "$role" = base ]; then
-      run_one "$pair" base "$base_commit" "$base_bin" "$order"
+run_component_entry() {
+  local pair first_arm second_arm arm owner_ns foreign_ns delta
+  local -a deltas=()
+  local -a owner_values=()
+  local -a foreign_values=()
+  component_sha=$(sha256_file "$component_bin") || exit 2
+  loadavg "mode=component-entry hostLoadAverage"
+  printf 'pinnedbenchprovenance|mode=component-entry|gitHead=%s|commit=%s|harnessSha256=%s|binarySha256=%s|hostLoadAverage=%s\n' \
+    "$git_head_sha" "$component_commit" "$harness_sha" "$component_sha" "$loadavg_value"
+  printf 'pinnedbenchthreshold|mode=component-entry|rule=delta=foreignNsPerDelivery-ownerNsPerDelivery|deltaPositiveRequiredPairs=8|median>IQR|median=5th of nine sorted|q1=3rd|q3=7th|iqr=q3-q1|oneSidedExactP=10/512|timedBatch=oneMonotonicStartAndEnd|warmupItems=%s|measuredItems=%s\n' \
+    "$warmup_items" "$iterations"
+  for (( pair = 1; pair <= pairs; pair++ )); do
+    if (( pair % 2 == 1 )); then
+      first_arm=owner-take
+      second_arm=foreign-take
     else
-      run_one "$pair" candidate "$candidate_commit" "$candidate_bin" "$order"
+      first_arm=foreign-take
+      second_arm=owner-take
     fi
+    loadavg "pair $pair loadavgBefore"
+    printf 'pinnedbenchpair|pair=%s|mode=component-entry|order=%s-first|loadavgBefore=%s\n' \
+      "$pair" "$first_arm" "$loadavg_value"
+    for arm in "$first_arm" "$second_arm"; do
+      run_component_arm "$pair" "$first_arm" "$arm"
+      if [ "$arm" = owner-take ]; then
+        owner_ns=$batch_ns
+      else
+        foreign_ns=$batch_ns
+      fi
+    done
+    delta=$(( foreign_ns - owner_ns ))
+    deltas+=("$delta")
+    owner_values+=("$owner_ns")
+    foreign_values+=("$foreign_ns")
+    printf 'pinnedbenchround|pair=%s|mode=component-entry|order=%s-first|ownerNsPerDelivery=%s|foreignNsPerDelivery=%s|delta=%s\n' \
+      "$pair" "$first_arm" "$owner_ns" "$foreign_ns" "$delta"
+    loadavg "pair $pair loadavgAfter"
+    printf 'pinnedbenchpair|pair=%s|mode=component-entry|loadavgAfter=%s\n' "$pair" "$loadavg_value"
   done
-  printf 'pinnedbenchpair|pair=%s|wakeOrder=%s|loadavgAfter=%s\n' "$pair" "$order" "$(loadavg)"
-done
+  median_of owner_values component-entry
+  local owner_median=$median_value
+  median_of foreign_values component-entry
+  printf 'pinnedbenchsummary|mode=component-entry|role=owner-take|rounds=%s|medianNsPerDelivery=%s\n' \
+    "$pairs" "$owner_median"
+  printf 'pinnedbenchsummary|mode=component-entry|role=foreign-take|rounds=%s|medianNsPerDelivery=%s\n' \
+    "$pairs" "$median_value"
+  gate_summary component-entry foreignMinusOwner deltas entryWallSubgate pass fail
+}
 
-summarize base base_d base_f
-summarize candidate cand_d cand_f
+# ---------------------------------------------------------------------------------------------------------
+# Owner-work retention
+# ---------------------------------------------------------------------------------------------------------
 
-# The baseline record, printed only here: every pair ran and both summaries resolved, so its presence is this
-# run's own claim that the measurement completed. One line per field, in the same pipe-delimited shape as the
-# rest, and the only lines that ever claim to describe a baseline. `binarySha256` names the candidate slot;
-# `read_baseline_record` accepts the record as provenance only from a self-paired log, where both slots hold
-# that artifact. This is written on stdout with the rest of the run's records, so the caller captures it by
-# capturing the run.
-printf 'pinnedbenchbaseline|gitHead=%s\n' "$git_head_sha"
-printf 'pinnedbenchbaseline|harnessSha256=%s\n' "$harness_sha"
-printf 'pinnedbenchbaseline|binarySha256=%s\n' "$candidate_sha"
-printf 'pinnedbenchbaseline|hostLoadAverage=%s\n' "$(loadavg)"
+# Run one side's owner-work phase and, immediately afterwards in the same round, the identical work-only and
+# gate-only calibrations on the same binary. Leaves the side's phase, work-only, gate-only and delivery-share
+# figures in `role_phase_ns`, `role_work_ns`, `role_gate_ns` and `role_share_ns`.
+run_retention_role() {
+  local pair=$1 role=$2 bin=$3 commit=$4 bin_sha=$5
+  local -a phase_args=(--pinned-lane-bench --owner-work "$owner_work" --warmup-items "$warmup_items"
+                       --items "$items" --warmup-seconds "$warmup_seconds"
+                       --sample-seconds "$sample_seconds")
+  local -a work_args=(--pinned-lane-bench --owner-work "$owner_work" --items "$items" --work-only)
+  local -a gate_args=(--pinned-lane-bench --owner-work "$owner_work" --items "$items" --gate-only)
+  local before after out status phase_ns work_ns gate_ns
+  loadavg "pair $pair role=$role arm=owner-work loadavgBefore"
+  before=$loadavg_value
+  out=$(timeout "$watchdog" "$bin" "${phase_args[@]}")
+  status=$?
+  loadavg "pair $pair role=$role arm=owner-work loadavgAfter"
+  after=$loadavg_value
+  report_driver_status "$pair" "role=$role arm=owner-work" "$bin" "$status" "$out" "${phase_args[*]}" owner-work
+  printf 'pinnedbenchrun|pair=%s|mode=owner-work|role=%s|arm=owner-work|commit=%s|binarySha256=%s|bin=%s|args=%s|loadavgBefore=%s|loadavgAfter=%s\n' \
+    "$pair" "$role" "$commit" "$bin_sha" "$bin" "${phase_args[*]}" "$before" "$after"
+  printf '%s\n' "$out"
+  validate_batch "$pair" "role=$role arm=owner-work" "$out" "$items" owner-work
+  phase_ns=$batch_ns
+  printf 'pinnedbenchcoverage|pair=%s|role=%s|load=owner-work|ownerWork=%s|items=%s|attempted=%s|matched=%s|unmatched=0|pairing=exactId|warmupWindows=%s|warmupEntries=%s|measuredWindows=%s|measuredEntries=%s|totalWindows=%s|totalEntries=%s|elapsedNs=%s|nsPerDelivery=%s\n' \
+    "$pair" "$role" "$owner_work" "$batch_items" "$batch_attempted" "$batch_matched" \
+    "$batch_warmup_windows" "$batch_warmup_entries" "$batch_windows" "$batch_entries" \
+    "$batch_total_windows" "$batch_total_entries" "$batch_elapsed" "$phase_ns"
+  loadavg "pair $pair role=$role arm=owner-work-only loadavgBefore"
+  before=$loadavg_value
+  out=$(timeout "$watchdog" "$bin" "${work_args[@]}")
+  status=$?
+  loadavg "pair $pair role=$role arm=owner-work-only loadavgAfter"
+  after=$loadavg_value
+  report_driver_status "$pair" "role=$role arm=owner-work-only" "$bin" "$status" "$out" "${work_args[*]}" owner-work-only
+  printf 'pinnedbenchrun|pair=%s|mode=owner-work|role=%s|arm=owner-work-only|commit=%s|binarySha256=%s|bin=%s|args=%s|loadavgBefore=%s|loadavgAfter=%s\n' \
+    "$pair" "$role" "$commit" "$bin_sha" "$bin" "${work_args[*]}" "$before" "$after"
+  printf '%s\n' "$out"
+  validate_batch "$pair" "role=$role arm=owner-work-only" "$out" "$items" owner-work-only
+  work_ns=$batch_ns
+  printf 'pinnedbenchcoverage|pair=%s|role=%s|load=owner-work-only|ownerWork=%s|items=%s|elapsedNs=%s|nsPerCycle=%s\n' \
+    "$pair" "$role" "$owner_work" "$batch_items" "$batch_elapsed" "$work_ns"
+  loadavg "pair $pair role=$role arm=owner-work-gate-only loadavgBefore"
+  before=$loadavg_value
+  out=$(timeout "$watchdog" "$bin" "${gate_args[@]}")
+  status=$?
+  loadavg "pair $pair role=$role arm=owner-work-gate-only loadavgAfter"
+  after=$loadavg_value
+  report_driver_status "$pair" "role=$role arm=owner-work-gate-only" "$bin" "$status" "$out" \
+    "${gate_args[*]}" owner-work-gate-only
+  printf 'pinnedbenchrun|pair=%s|mode=owner-work|role=%s|arm=owner-work-gate-only|commit=%s|binarySha256=%s|bin=%s|args=%s|loadavgBefore=%s|loadavgAfter=%s\n' \
+    "$pair" "$role" "$commit" "$bin_sha" "$bin" "${gate_args[*]}" "$before" "$after"
+  printf '%s\n' "$out"
+  validate_batch "$pair" "role=$role arm=owner-work-gate-only" "$out" "$items" owner-work-gate-only
+  gate_ns=$batch_ns
+  printf 'pinnedbenchcoverage|pair=%s|role=%s|load=owner-work-gate-only|ownerWork=%s|items=%s|cycleEntries=%s|cycleWindows=%s|elapsedNs=%s|nsPerCycle=%s\n' \
+    "$pair" "$role" "$owner_work" "$batch_items" "$batch_entries" "$batch_windows" "$batch_elapsed" "$gate_ns"
+  role_share_ns=$(( phase_ns - gate_ns ))
+  printf 'pinnedbenchrate|pair=%s|role=%s|phaseNsPerDelivery=%s|workOnlyNsPerCycle=%s|gateOnlyNsPerCycle=%s|estimatedGateOverheadNs=%s|deliveryShareNsPerDelivery=%s|shareBasis=phaseNsPerDelivery-gateOnlyNsPerCycle|shareIsContext=notAGate\n' \
+    "$pair" "$role" "$phase_ns" "$work_ns" "$gate_ns" "$(( gate_ns - work_ns ))" "$role_share_ns"
+  role_phase_ns=$phase_ns
+  role_work_ns=$work_ns
+  role_gate_ns=$gate_ns
+}
+
+# Validate the captured baseline-only log a distinct-binary candidate run must supply. The log must contain
+# exactly one `status=baseline-only` summary, a nine-pair count, equal base/candidate binary digests, a
+# harness digest and the self-pair delta median/IQR; those values are left in the `baseline_*` globals and the
+# log's own SHA-256 in `baseline_run_sha`. A missing, equal or mismatched field is a setup failure (exit 2)
+# naming the field.
+validate_baseline_run() {
+  local path=$1 count line
+  [ -r "$path" ] ||
+    setup_error "--baseline-run path is unreadable: $path"
+  count=$(grep -c 'pinnedbenchsummary|.*|status=baseline-only' -- "$path" 2>/dev/null || true)
+  count=${count:-0}
+  [ "$count" -eq 1 ] ||
+    setup_error "baseline run $path has $count pinnedbenchsummary records with status=baseline-only, expected exactly 1"
+  line=$(grep -m1 'pinnedbenchsummary|.*|status=baseline-only' -- "$path" 2>/dev/null || true)
+  [ -n "$line" ] ||
+    setup_error "baseline run $path has no pinnedbenchsummary record with status=baseline-only"
+  if grep -qE '\|retention=(keep|revert)(\||$)' -- "$path" 2>/dev/null; then
+    setup_error "baseline run $path contains a retention keep/revert verdict; a baseline-only log never records one"
+  fi
+  field "$line" status "baseline run $path"
+  [ "$field_value" = baseline-only ] ||
+    setup_error "baseline run $path records status='${field_value}', expected baseline-only"
+  field "$line" rounds "baseline run $path"
+  is_uint "$field_value" && [ "$field_value" -eq "$pairs" ] ||
+    setup_error "baseline run $path records rounds='${field_value}', expected $pairs"
+  baseline_rounds=$field_value
+  field "$line" baseBinarySha256 "baseline run $path"
+  baseline_base_sha=$field_value
+  is_sha256 "$baseline_base_sha" ||
+    setup_error "baseline run $path records a missing or invalid baseBinarySha256: '${baseline_base_sha}'"
+  field "$line" candidateBinarySha256 "baseline run $path"
+  baseline_candidate_sha=$field_value
+  is_sha256 "$baseline_candidate_sha" ||
+    setup_error "baseline run $path records a missing or invalid candidateBinarySha256: '${baseline_candidate_sha}'"
+  [ "$baseline_base_sha" = "$baseline_candidate_sha" ] ||
+    setup_error "baseline run $path records baseBinarySha256=$baseline_base_sha and candidateBinarySha256=$baseline_candidate_sha; a baseline-only self-pair requires equal binary digests"
+  field "$line" harnessSha256 "baseline run $path"
+  baseline_harness_sha=$field_value
+  is_sha256 "$baseline_harness_sha" ||
+    setup_error "baseline run $path records a missing or invalid harnessSha256: '${baseline_harness_sha}'"
+  field "$line" selfPairDeltaMedianNs "baseline run $path"
+  baseline_self_median=$field_value
+  is_int "$baseline_self_median" ||
+    setup_error "baseline run $path records a missing or non-integer selfPairDeltaMedianNs: '${baseline_self_median}'"
+  field "$line" selfPairDeltaIqrNs "baseline run $path"
+  baseline_self_iqr=$field_value
+  is_int "$baseline_self_iqr" ||
+    setup_error "baseline run $path records a missing or non-integer selfPairDeltaIqrNs: '${baseline_self_iqr}'"
+  [ "$baseline_base_sha" = "$base_sha" ] ||
+    setup_error "baseline run $path records baseBinarySha256=$baseline_base_sha but --base-bin digests to $base_sha"
+  [ "$baseline_harness_sha" = "$harness_sha" ] ||
+    setup_error "baseline run $path records harnessSha256=$baseline_harness_sha but the current harness digests to $harness_sha"
+  [ "$candidate_sha" != "$baseline_candidate_sha" ] ||
+    setup_error "candidate binary digests to $candidate_sha, the same value baseline run $path records; a candidate comparison requires a distinct candidateBinarySha256"
+  baseline_run_sha=$(sha256_file "$path") || exit 2
+}
+
+run_owner_work() {
+  local pair role
+  local base_phase_pair candidate_phase_pair delta
+  local baseline_only=false
+  local -a deltas=()
+  local -a base_phase=()
+  local -a candidate_phase=()
+  local -a base_work=()
+  local -a candidate_work=()
+  local -a base_gate=()
+  local -a candidate_gate=()
+  local -a base_overhead=()
+  local -a candidate_overhead=()
+  local -a base_share=()
+  local -a candidate_share=()
+  local -a roles=()
+  base_sha=$(sha256_file "$base_bin") || exit 2
+  candidate_sha=$(sha256_file "$candidate_bin") || exit 2
+  if [ "$base_sha" = "$candidate_sha" ]; then
+    baseline_only=true
+    [ -z "$baseline_run" ] ||
+      setup_error "--baseline-run belongs to a distinct-binary candidate comparison; this run's base and candidate both digest to $base_sha, so it is a baseline-only self-pair"
+  else
+    [ -n "$baseline_run" ] ||
+      setup_error "--baseline-run is required for a distinct-binary candidate comparison (base=$base_sha candidate=$candidate_sha); give the captured baseline-only log"
+    validate_baseline_run "$baseline_run"
+  fi
+  loadavg "mode=owner-work hostLoadAverage"
+  if [ "$baseline_only" = true ]; then
+    printf 'pinnedbenchprovenance|mode=owner-work|status=baseline-only|gitHead=%s|baseCommit=%s|candidateCommit=%s|harnessSha256=%s|baseBinarySha256=%s|candidateBinarySha256=%s|ownerWork=%s|hostLoadAverage=%s\n' \
+      "$git_head_sha" "$base_commit" "$candidate_commit" "$harness_sha" "$base_sha" "$candidate_sha" \
+      "$owner_work" "$loadavg_value"
+  else
+    printf 'pinnedbenchprovenance|mode=owner-work|status=candidate|gitHead=%s|baseCommit=%s|candidateCommit=%s|harnessSha256=%s|baseBinarySha256=%s|candidateBinarySha256=%s|ownerWork=%s|baselineRunSha256=%s|baselineBaseBinarySha256=%s|baselineHarnessSha256=%s|baselineRounds=%s|hostLoadAverage=%s\n' \
+      "$git_head_sha" "$base_commit" "$candidate_commit" "$harness_sha" "$base_sha" "$candidate_sha" \
+      "$owner_work" "$baseline_run_sha" "$baseline_base_sha" "$baseline_harness_sha" "$baseline_rounds" \
+      "$loadavg_value"
+  fi
+  printf 'pinnedbenchthreshold|mode=owner-work|rule=delta=baseNsPerDelivery-candidateNsPerDelivery|deltaPositiveRequiredPairs=8|median>IQR|median=5th of nine sorted|q1=3rd|q3=7th|iqr=q3-q1|oneSidedExactP=10/512|timedPhase=oneMonotonicStartAndEnd|warmupItems=%s|measuredItems=%s|ownerWork=%s|gate=oneOpPrefixMutexWindow|context=workOnlyNsPerCycle,gateOnlyNsPerCycle,deliveryShareNsPerDelivery\n' \
+    "$warmup_items" "$items" "$owner_work"
+  for (( pair = 1; pair <= pairs; pair++ )); do
+    if (( pair % 2 == 1 )); then
+      roles=(base candidate)
+    else
+      roles=(candidate base)
+    fi
+    loadavg "pair $pair loadavgBefore"
+    printf 'pinnedbenchpair|pair=%s|mode=owner-work|order=%s-first|loadavgBefore=%s\n' \
+      "$pair" "${roles[0]}" "$loadavg_value"
+    for role in "${roles[@]}"; do
+      if [ "$role" = base ]; then
+        run_retention_role "$pair" base "$base_bin" "$base_commit" "$base_sha"
+        base_phase_pair=$role_phase_ns
+        base_phase+=("$role_phase_ns")
+        base_work+=("$role_work_ns")
+        base_gate+=("$role_gate_ns")
+        base_overhead+=("$(( role_gate_ns - role_work_ns ))")
+        base_share+=("$role_share_ns")
+      else
+        run_retention_role "$pair" candidate "$candidate_bin" "$candidate_commit" "$candidate_sha"
+        candidate_phase_pair=$role_phase_ns
+        candidate_phase+=("$role_phase_ns")
+        candidate_work+=("$role_work_ns")
+        candidate_gate+=("$role_gate_ns")
+        candidate_overhead+=("$(( role_gate_ns - role_work_ns ))")
+        candidate_share+=("$role_share_ns")
+      fi
+    done
+    delta=$(( base_phase_pair - candidate_phase_pair ))
+    deltas+=("$delta")
+    printf 'pinnedbenchround|pair=%s|mode=owner-work|order=%s-first|baseNsPerDelivery=%s|candidateNsPerDelivery=%s|delta=%s\n' \
+      "$pair" "${roles[0]}" "$base_phase_pair" "$candidate_phase_pair" "$delta"
+    loadavg "pair $pair loadavgAfter"
+    printf 'pinnedbenchpair|pair=%s|mode=owner-work|loadavgAfter=%s\n' "$pair" "$loadavg_value"
+  done
+  median_of base_phase owner-work
+  local base_phase_median=$median_value
+  median_of base_work owner-work
+  local base_work_median=$median_value
+  median_of base_gate owner-work
+  local base_gate_median=$median_value
+  median_of base_overhead owner-work
+  local base_overhead_median=$median_value
+  median_of base_share owner-work
+  local base_share_median=$median_value
+  median_of candidate_phase owner-work
+  local candidate_phase_median=$median_value
+  median_of candidate_work owner-work
+  local candidate_work_median=$median_value
+  median_of candidate_gate owner-work
+  local candidate_gate_median=$median_value
+  median_of candidate_overhead owner-work
+  local candidate_overhead_median=$median_value
+  median_of candidate_share owner-work
+  local candidate_share_median=$median_value
+  printf 'pinnedbenchsummary|mode=owner-work|role=base|rounds=%s|medianNsPerDelivery=%s|medianWorkOnlyNsPerCycle=%s|medianGateOnlyNsPerCycle=%s|medianEstimatedGateOverheadNs=%s|medianDeliveryShareNsPerDelivery=%s\n' \
+    "$pairs" "$base_phase_median" "$base_work_median" "$base_gate_median" "$base_overhead_median" \
+    "$base_share_median"
+  printf 'pinnedbenchsummary|mode=owner-work|role=candidate|rounds=%s|medianNsPerDelivery=%s|medianWorkOnlyNsPerCycle=%s|medianGateOnlyNsPerCycle=%s|medianEstimatedGateOverheadNs=%s|medianDeliveryShareNsPerDelivery=%s\n' \
+    "$pairs" "$candidate_phase_median" "$candidate_work_median" "$candidate_gate_median" \
+    "$candidate_overhead_median" "$candidate_share_median"
+  if [ "$baseline_only" = true ]; then
+    retention_summary baseline-only deltas
+  else
+    retention_summary candidate deltas
+  fi
+}
+
+if [ "$component_mode" = true ]; then
+  run_component_entry
+else
+  run_owner_work
+fi
