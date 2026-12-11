@@ -1536,9 +1536,22 @@ Three rules follow.
   `SharedTask` cells are the mutexed, explicit surface; a cancellation is delivered as an item to the owner, so
   the canceller never writes the owner's cell.
 
-**The service shell's two routes.** The ordinary `Handler.machine`/`Service.new` path stays on the
-shared-inject resume, while `Handler.machineLocal`/`Service.newLocal` use the entry's recorded owner
-lane and an opaque `Local` capability, so only that path is affine (S1, SA1).
+**The service shell's two routes, with best-effort initial placement.** The ordinary
+`Handler.machine`/`Service.new` path stays on the shared-inject resume, while
+`Handler.machineLocal`/`Service.newLocal` use the entry's recorded owner lane and an opaque `Local` capability, so
+only that path is affine (S1, SA1). Neither route selects the carrier an entry first runs on: the dispatcher
+spawns each entry through its own local route, so a new task first takes the dispatcher's LIFO slot. If it remains
+in that slot when the LIFO allowance expires, the executor flushes it to shared inject, where another carrier may
+take it. A later spawn may also displace a slot occupant into the ring for a thief to steal. Neither path chooses
+the worker: no round-robin, fairness, N-on-N distribution or per-subscription order. A `Local` is minted from the
+carrier that actually
+first fires the entry, so it is continuation affinity to that carrier, not a placement choice. `Handler.io` runs
+its action inside that first step and blocks its carrier until it returns: on the dispatcher's carrier the dispatch
+loop takes no further handoff, so admission backs up behind the dispatch capacity; the action is not
+interrupted by cancellation — a successful cancel settles the unit immediately — so drain may return while that
+action is still running. Per-subscription inbox, target/sharding and FIFO policy is downstream's —
+`scidonia/nats-lean#116` records that NATS owns it, and LeanIn offers executor tasks plus
+optional continuation affinity, not a target or order policy.
 
 **The executor token is the additional identity.** `Ctx` also carries `executorToken : Option
 Sched.Executor.OwnerToken`, minted once by `Executor.new` and preserved by `Ctx.rebind`. The `PinnedClient` owner

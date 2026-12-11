@@ -35,18 +35,36 @@ computation and done-counts the entry only after that computation completes. A p
 fault channel and still done-counts. A handler failure goes to the fault channel and done-counts without
 publishing an answer.
 
+**Initial entry placement is best effort.** The dispatcher starts each accepted request's handler machine with
+`LeanIn.Task.Async.spawn`, which enqueues the child's first step through the *receiving step's* local route: the
+new task takes that carrier's LIFO slot, and a task the slot already held is displaced into that worker's ring.
+A thief can take a ring item, but not the slot. If a slot remains occupied when its LIFO polling allowance expires,
+the executor flushes it to the shared inject, where an ordinary take by any carrier may consume it. Thus an entry
+may run on another carrier through a ring steal or shared-inject take; neither path selects a worker. That is the
+whole guarantee: no round-robin, no fairness, no N-on-N distribution (one entry per carrier) and no
+per-subscription order, and a caller that needs an entry on a particular carrier must build that policy itself.
+
 **The entry's carrier capability.** When an entry's handler first fires, the shell mints that entry's `Local`
 from the firing step's recorded-owner route (`Ctx.ownerWake?`): the entry carrier's foreign-safe pinned-lane
 push. A compiled handler that resumes through `Local.onOwner` keeps its own continuations on the entry's
-carrier, even when a shared serving push completes the pending computation on another carrier.
+carrier, even when a shared serving push completes the pending computation on another carrier. The capability
+follows the carrier that actually fires the entry, not a worker selected for it: it is continuation affinity,
+and it neither pins the entry's first step nor repairs the best-effort placement above.
 
 **Two handler constructors, and a second service.** `Handler.machine` takes the generated `run` shape with the
 executor's inject supplied — a compiled machine on the **shared-resume** path: its own continuations resume on
 whichever carrier completes a pending computation. `Handler.io` is the compatibility bridge: the `IO` action
-runs as the body of one executor step on the dispatcher's carrier, so it **blocks that carrier until it
-returns**, is not interrupted by cancellation (the stop handle is advisory; the body may poll it), and is
-counted and waited for like a machine. Both are built into the ordinary `Service` by `Service.new`, publish
-through the same path, and report failures through the same fault channel.
+runs as the body of the entry's first executor step on whichever carrier
+takes it: the dispatcher can run it from its local LIFO slot; a thief can take
+it from the ring after displacement; and any carrier can take it from the shared
+inject after the slot's LIFO allowance expires. It **blocks that carrier until
+it returns**; on the dispatcher's carrier, the dispatch loop takes no further
+handoff until the action returns, so admission backs up behind the dispatch
+capacity. Cancellation does not interrupt it (the stop handle is advisory; the
+body may poll it): a successful `Entry.cancel` settles the entry's unit
+immediately, so drain may return while the synchronous action is still running.
+Both are built into the ordinary `Service` by `Service.new`, publish through the same
+path, and report failures through the same fault channel.
 
 **The affine service.** `Handler.machineLocal` builds a `LocalHandler` instead: a body that is handed the
 entry's capability when it fires, and that resumes its own continuations through `Local.onOwner`.
@@ -138,7 +156,9 @@ end Local
 
 /-- **An entry's carrier capability.** Minted by the shell when the entry's handler first fires, from that
 step's recorded-owner route (`Ctx.ownerWake?`): the entry carrier's foreign-safe pinned-lane push. A completion
-another carrier delivers can therefore put the handler's own continuation back on the entry's carrier.
+another carrier delivers can therefore put the handler's own continuation back on the entry's carrier. It
+records the carrier that actually fired the entry, not one chosen for it — the first step's carrier is the local
+spawn's best-effort placement — so this is continuation affinity and no placement promise.
 
 The type is the private spec's, so it has no public eliminator: a `cases` or recursor over a `Local` reaches
 neither the push behind it nor any other way to deliver an item, and `Local.onOwner` is the only operation this
@@ -206,9 +226,12 @@ own continuations are delivered to that carrier. The result is a `LocalHandler`:
 and the ordinary `Service.new` does not. -/
 def machineLocal (f : Local → Runner Req Res) : LocalHandler Req Res := ⟨f⟩
 
-/-- **The `IO` compatibility bridge.** The action runs as one executor step, blocking the dispatcher's carrier
-until it returns; it is not interrupted by cancellation, and drain counts it and waits for it. A thrown
-`IO.Error` is delivered to the handler's failure channel. -/
+/-- **The `IO` compatibility bridge.** The action runs as the body of the entry's first executor step, blocking
+the carrier that fires it until it returns: on the dispatcher's carrier the dispatch loop takes no further handoff
+until it returns, so admission backs up behind the dispatch queue's capacity, and a carrier that runs a stolen,
+displaced entry blocks on it too. It is not interrupted by cancellation; a successful `Entry.cancel` settles the
+entry's unit immediately, so drain may return while this synchronous action is still running. A thrown `IO.Error`
+is delivered to the handler's failure channel. -/
 def io (f : Accepted (Request Req) → IO Res) : Handler Req Res :=
   ⟨fun _push acc done => do
     let r : Except IO.Error Res ←
@@ -303,8 +326,11 @@ private def localLaunch {Req Res ε : Type} (s : Service Req Res ε) (h : LocalH
     LeanIn.Task.Ctx → Runner Req Res :=
   fun ctx => h.run (Local.ofPush (ctx.ownerWake?.getD s.push))
 
-/-- One handler machine on the dispatcher's carrier: `launch` starts this entry's handler body, and the machine
-may suspend while its completion callbacks settle the entry. -/
+/-- One handler machine on the carrier that fires this entry's first step — best effort, never a chosen worker.
+Initial placement is the dispatcher's carrier, but the entry can leave it before firing: a later spawn displaces
+the occupied LIFO slot into that worker's ring, where a thief may steal it, or the slot's LIFO allowance is spent
+and flushes it to the shared inject, where another carrier's ordinary take may pick it up. `launch` starts the
+handler body, and the machine may suspend while its completion callbacks settle the entry. -/
 private def runEntry {Req Res ε : Type} (s : Service Req Res ε)
     (launch : LeanIn.Task.Ctx → Runner Req Res) (acc : Accepted (Request Req))
     (e : Entry) : LeanIn.Task.Async Unit :=
@@ -321,8 +347,12 @@ private def runEntry {Req Res ε : Type} (s : Service Req Res ε)
       finishFail s e err
     k () ctx⟩
 
-/-- The dispatcher: one handler machine per accepted request, until the channel is closed and drained. `launch`
-is the route the owning service dispatches through, so both services share this loop. -/
+/-- The dispatcher: one handler machine per accepted request, until the channel is closed and drained. Each entry
+is spawned through the receiving step's local route and first occupies that carrier's LIFO slot; if it remains
+there when the LIFO allowance is exhausted, the executor flushes it to the shared inject, where another carrier
+may take it. A later spawn may instead displace it into the ring for a thief to steal. Placement is best effort,
+never a worker choice. `launch` is the route the owning service dispatches through, so both services share this
+loop. -/
 private partial def loop {Req Res ε : Type} (s : Service Req Res ε)
     (launch : LeanIn.Task.Ctx → Runner Req Res) : LeanIn.Task.Async Unit := do
   match ← LeanIn.Task.Sync.Channel.recv s.accepted with

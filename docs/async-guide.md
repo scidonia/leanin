@@ -196,28 +196,39 @@ and the dispatch capacity. `accept` mints `Accepted (Request Req)` — the const
 receives only a payload the shell accepted, together with the entry's stop handle — counts one outstanding unit
 in a `Task.Sync.WaitGroup`, hands the request to a `Task.Sync.Channel`, and starts one dispatcher (idempotently;
 `start` is public for a caller that wants the dispatcher's handle). The dispatcher spawns one handler
-computation per accepted request until the channel is closed and drained. The handoff does not park: a full
-dispatch queue reports `AcceptResult.full` and a draining service `AcceptResult.closed`, and both roll the unit
-back, so capacity is the caller's backpressure and no counted request is left unhanded.
+computation per accepted request until the channel is closed and drained. Each of those spawns is routed through
+the receiving step's local route, so the new handler takes the dispatcher's LIFO slot. A later spawn may displace a
+slot occupant into that worker's ring, where a thief may steal it. If a slot remains occupied when its LIFO
+allowance expires, the executor flushes it to the shared inject, where another carrier's ordinary take may consume
+it. Initial entry placement is best effort, with no round-robin, no fairness, no N-on-N distribution (one entry per
+carrier) and no per-subscription order. The
+handoff does not park: a full dispatch queue reports `AcceptResult.full` and a draining service
+`AcceptResult.closed`, and both roll the unit back, so capacity is the caller's backpressure and no counted
+request is left unhanded.
 
 A handler result starts the publication computation as an `awaitOp`, and the unit is done only after that
 computation completes; a handler failure reaches the fault sink and done-counts without publishing an answer; a
 publication failure reaches the same sink and still done-counts. `drain` closes the accepted channel and waits
-on the wait group, so a request queued before the close is still handled, and an accepted handler and its
-publication are both waited for.
+on the outstanding units, so a request queued before the close is still handled; each entry is waited for until
+it settles, and a successful cancellation settles it at once.
 
 `Handler.machine` adapts a compiled machine's generated `run` (the shell supplies the inject and the completion).
-`Handler.io` is the compatibility bridge: the action runs as one executor step, blocking the dispatcher's
-carrier until it returns, not interrupted by cancellation, and counted and waited for like a machine.
+`Handler.io` is the compatibility bridge: the action runs inside the entry's first step, blocking the carrier that
+fires it until it returns — on the dispatcher's carrier no further handoff is taken until then, so admission backs
+up behind the dispatch capacity, and a carrier that runs a stolen, displaced entry blocks on it too. It is not
+interrupted by cancellation: a successful `Entry.cancel` settles the entry's unit immediately, so drain may
+return while the synchronous action still runs.
 
 `Handler.machineLocal` instead builds a `LocalHandler` whose body receives the entry's `Local` capability;
 awaiting through `LeanIn.Async.awaitOp push (Local.onOwner l op)` resumes the generated post-await continuation
 on the carrier that fired the handler's first step, even when the pending computation is completed from another
-carrier. `Service.newLocal` builds that handler into a separate `LocalService` (`accept`, `start`, `drain`,
-`outstanding`, `cancel`), which runs every entry on that route. Only that route is affine: `Handler.machine` and
-`Service.new` stay on the shared-inject route, where a continuation resumes on whichever carrier completes its
-pending computation, and a `LocalHandler` is not a `Handler`. `tests/service-affinity-contract.md` states the
-same-run SA1 check, with the ordinary service and a deliberate foreign delivery as controls.
+carrier. That capability records the carrier that actually fired the entry rather than one chosen for it, so it
+is continuation affinity and not an initial placement guarantee. `Service.newLocal` builds that handler into a
+separate `LocalService` (`accept`, `start`, `drain`, `outstanding`, `cancel`), which runs every entry on that
+route. Only that route is affine: `Handler.machine` and `Service.new` stay on the shared-inject route, where a
+continuation resumes on whichever carrier completes its pending computation, and a `LocalHandler` is not a
+`Handler`. `tests/service-affinity-contract.md` states the same-run SA1 check, with the ordinary service and a
+deliberate foreign delivery as controls.
 
 `Entry.cancel` succeeds while the handler is running: it settles the unit immediately (so drain no longer waits
 for it), marks the entry cancelled, and resolves the stop handle, which is what a stop-aware operation returns
@@ -412,8 +423,10 @@ nix develop -c bash tests/async-diagnostics.sh
   `VM.runAsync` of the interpreted machine, at the cost of an interpreter step.
 - The service shell's cancellation is cooperative: it settles the entry and resolves the stop handle, but a
   handler that never awaits or polls that handle keeps running uncounted, and drain does not wait for it. The
-  `IO` bridge blocks the dispatcher's carrier for the action's duration. Publication is the caller's effect; the
-  shell starts it and counts it, and does not retry it.
+  `IO` bridge runs its action inside the entry's first step on whichever carrier fires it — the dispatcher's
+  local slot, a thief's ring take after displacement, or any carrier's shared-inject take — and blocks that
+  carrier for the action's duration. Publication is the caller's effect; the shell starts it and counts it, and
+  does not retry it.
 - Machine calls take one continuation last; `select` is over two cells of one type (no heterogeneous race).
 - A declaration's public `name` is an `EAsync` value; compiled code calls its internal `name.run`, which the
   classifier fills with a `Completion`. `await (name …)` on the public value is not a classified effect.
