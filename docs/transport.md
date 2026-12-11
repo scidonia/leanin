@@ -181,10 +181,12 @@ no-argument aggregate stays manual because its TCP and claim groups are the sock
 `.github/workflows/ci.yml` keeps by hand. CI runs the `STANDALONE` selector instead,
 `nix develop -c bash tests/transport-acceptance.sh STANDALONE`, which drives the standalone runtime contracts
 enumerated in [`tests/transport-acceptance.md`](../tests/transport-acceptance.md) without the TCP and claim
-groups. The selector reports `PC1`, `RV1`–`RV6`, `PA1` and `PA10` as excluded instead of running them: `PC1`
-runs but fails its own `Then` under the owner-loop rule, the raw-VM callers use a carrier signature the merged
-runtime no longer accepts (issue #110), `PA1` targets an unavailable `Runtime.Scope.toImpl`, and `PA10`'s
-generated caller does not compile against the current API. `tests/transport-acceptance.md` records the
+groups. The selector reports `PC1`, `RV2`–`RV4`, `PA1` and `PA10` as excluded. `PC1` is excluded because its
+own `Then` fails under the owner-loop rule. `RV2`–`RV4` are blocked by missing seams rather than a stale
+signature: raw `Runtime.Io.recvRaw` completion, a timeout/registration barrier after submission, and a
+registration context (issue #110). `PA1` targets an unavailable `Runtime.Scope.toImpl`, and `PA10`'s generated
+caller does not compile against the current API. `RV1`, `RV5` and `RV6` compile against the current pinned
+surface and run. `tests/transport-acceptance.md` records the
 mismatch for each. `T7` lives in
 [`tests/read-deadline-contract.md`](../tests/read-deadline-contract.md) and runs separately as
 `nix develop -c bash tests/read-deadline-contract.sh T7`; it drives the runtime's read registration under a

@@ -276,15 +276,18 @@ drain unbounded. **Trigger to take a model:** before `Registry` gains a bound or
 a server's liveness is argued from a drain deadline (W13) — then `LeanIn/Model/Registry.lean` with
 `Registry.Sound` and a reachability probe in `LeanIn/Test/Dynamics.lean`'s idiom.
 
-**What W13 states and argues.** The handle's usable-off-carrier property, `Handle.CriticalSections`, and the
-counters' consistency with the model are **argued, not proved**, for D14's reasons: the refinement they would
-need is the missing serializability lemma (§4), and the handle's helpers — `spawn`, `submit`, `stop` and
-`metrics` — are fixed by an audit of the cells they reach under their own locks, an argument that says nothing
-about executor operations a caller reaches through the public `e`. The counters are read through
-`Executor.observe`, the same projection the refinement is stated over, so their consistency is the
-projection's own fact rather than a second obligation. Their executable half is SC17, whose clause-O1 reads the
-counters across a thread boundary and whose `tokens|` control reads the token-id property the allocator fix
-exists for. **The deadline arm's obligation is not discharged:** a deadline is expressible (the clock plus
+**What W13 states and argues.** The handle's usable-off-carrier property and `Handle.CriticalSections` are
+**argued, not proved**, for D14's reasons: the refinement they would need is the missing serializability
+lemma (§4), and the handle's helpers — `spawn`, `submit`, `stop` and `metrics` — are fixed by an audit of the cells
+they reach under their own locks, an argument that says nothing about executor operations a caller reaches
+through the public `e`. The counters are read component by component under each component's own lock, so
+`Executor.observe` produces a sequence of readings rather than one globally atomic view; `Snapshot.held` matches
+the model's `Multi.held` by the same formula, which is structural, and the equality of a snapshot with a reachable
+`Model.Multi` state is D30's argued, unproved composition. `Snapshot.toModel` is a diagnostic projection, not a
+claimed reachable state. Their executable half is SC17, whose clause-O1 reads the ready and parked counters
+across a thread boundary and whose `tokens|` control reads the token-id property the allocator fix exists for;
+the scenario does not establish the projection's reachability.
+**The deadline arm's obligation is not discharged:** a deadline is expressible (the clock plus
 `spawn` and `select`, exercised by SC17-O3), but `Registry`'s cancel-what-outlives-a-deadline arm and the
 drain-liveness argument D16 deferred remain absent, and D18 records the trigger as met with the item open.
 
