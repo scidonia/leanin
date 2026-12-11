@@ -217,6 +217,8 @@ The release is cut after the slate lands and the full gate is green; the final p
       "ownedPaths": [
         "LeanIn/Task/Basic.lean",
         "c/netuv.c",
+        "tests/cancel-counter-visibility-contract.md",
+        "tests/cancel-counter-visibility-contract.sh",
         "tests/caller-multicarrier-serve-contract.sh",
         "tests/channel-mailbox-contract.sh",
         "tests/channel-opacity-contract.sh",
