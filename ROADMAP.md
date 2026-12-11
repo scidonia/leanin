@@ -42,6 +42,7 @@ finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CP
         "LeanIn/Sched/Executor.lean",
         "c/netuv.c",
         "LeanIn/Runtime/Io.lean",
+        "LeanIn/Exe/",
         "tests/",
         "bench/"
       ],
@@ -55,8 +56,11 @@ finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CP
 
 ## Measurement note for A2
 
-Performance numbers stay in the item's plan and the pull request until the documentation workstream
-returns; `PERFORMANCE.md`'s record (commit, command, host, levels) is added then, not from this cycle.
+The `bench/` harness was removed with the HTTP layer in 0.11.0, so A2 creates a minimal reproducible
+driver (a `lake exe` bench mode or a `tests/` fixture) rather than reusing one: paired/interleaved
+in one invocation, commit + command + host load recorded, a few seconds per point. Performance
+numbers stay in the item's plan and the pull request until the documentation workstream returns;
+`PERFORMANCE.md`'s record is added then, not from this cycle.
 
 ## Candidates (not yet committed; add when the shape is decided)
 
