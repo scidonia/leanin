@@ -718,6 +718,34 @@ if [ -n "${PINNED_LANE_BENCH_RECORD_TEST:-}" ]; then
   exit 0
 fi
 
+# Harness self-test, no measurement: PINNED_LANE_BENCH_CAPS_TEST=1 invokes the built controls executable's
+# cap-inspection mode and asserts the seconds-to-nanoseconds conversion through the driver's own output, so
+# the asserted value is the one the benchmark's cap check uses rather than a copy of the multiplication. The
+# self-test builds nothing: a missing or stale executable fails it.
+if [ -n "${PINNED_LANE_BENCH_CAPS_TEST:-}" ]; then
+  caps_bin=$script_root/.lake/build/bin/controls
+  if [ ! -x "$caps_bin" ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the built controls executable is missing at %s; build it with `nix develop -c lake build controls` before running the caps self-test\n' \
+      "$caps_bin" >&2
+    exit 1
+  fi
+  caps_expected='pinnedbenchcaps|warmupCapNs=1000000000|sampleCapNs=3000000000'
+  caps_out=$(timeout 30 "$caps_bin" --pinned-lane-bench --show-caps --warmup-seconds 1 --sample-seconds 3)
+  caps_status=$?
+  if [ "$caps_status" -ne 0 ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: controls --show-caps exited %s, expected 0\n%s\n' \
+      "$caps_status" "$caps_out" >&2
+    exit 1
+  fi
+  if [ "$caps_out" != "$caps_expected" ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the driver printed %s for 1s and 3s caps, expected %s\n' \
+      "$caps_out" "$caps_expected" >&2
+    exit 1
+  fi
+  printf 'pinned-lane-bench: SELF-TEST PASSED: the driver converts 1s and 3s caps to 1000000000ns and 3000000000ns\n'
+  exit 0
+fi
+
 component_mode=false
 owner_work=""
 component_bin=""

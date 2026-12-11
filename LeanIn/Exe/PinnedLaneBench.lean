@@ -533,6 +533,7 @@ private structure Options where
   workOnly      : Bool := false
   gateOnly      : Bool := false
   traceAck      : Bool := false
+  showCaps      : Bool := false
   warmupItems   : Nat := 0
   items         : Nat := 3000
   warmupSeconds : Option Nat := none
@@ -575,12 +576,13 @@ private partial def parseArgs (o : Options) : List String → IO Options
   | "--work-only" :: rest => parseArgs { o with workOnly := true } rest
   | "--gate-only" :: rest => parseArgs { o with gateOnly := true } rest
   | "--trace-ack" :: rest => parseArgs { o with traceAck := true } rest
+  | "--show-caps" :: rest => parseArgs { o with showCaps := true } rest
   | a :: _ =>
       throw (IO.userError
-        s!"pinned bench: unknown or incomplete argument {a}; expected --component-take owner-take|foreign-take, --owner-work W, --items N, --warmup-items N, --warmup-seconds N, --sample-seconds N, --work-only, --gate-only or --trace-ack")
+        s!"pinned bench: unknown or incomplete argument {a}; expected --component-take owner-take|foreign-take, --owner-work W, --items N, --warmup-items N, --warmup-seconds N, --sample-seconds N, --work-only, --gate-only, --trace-ack or --show-caps")
 
-/-- A cap flag must be positive: a zero-second cap cannot contain any batch, so it is a mistyped option
-rather than a bound. -/
+/-- A cap flag must be positive and is converted from seconds to the nanoseconds `checkCap` compares: a
+zero-second cap cannot contain any batch, so it is a mistyped option rather than a bound. -/
 private def positiveSeconds (flag : String) (value : Option Nat) : IO (Option Nat) := do
   match value with
   | none => return none
@@ -588,7 +590,7 @@ private def positiveSeconds (flag : String) (value : Option Nat) : IO (Option Na
       if n == 0 then
         throw (IO.userError s!"pinned bench: {flag} must be positive, got 0")
       else
-        return some n
+        return some (n * 1_000_000_000)
 
 /-- The component mode: one route, an optional warm-up, one timed batch. Work-only, gate-only and trace flags
 do not belong here and are refused instead of ignored. -/
@@ -649,18 +651,43 @@ private def runOwnerWork (o : Options) (ownerWork : Nat) : IO UInt32 := do
     ownerWorkSample ownerWork o.warmupItems o.items caps
     return 0
 
-/-- **The mode's entry point.** Exactly one mode: a component route or an owner-work run. Both at once, or
-neither, is refused rather than guessed. -/
+/-- **The cap-inspection mode.** With no measurement, convert both cap flags through the same parser and
+converter the benchmark uses and print the exact nanosecond values. A missing or zero cap, or any benchmark
+mode, is refused rather than silently ignored. -/
+private def showCaps (o : Options) : IO UInt32 := do
+  if o.componentTake.isSome then
+    throw (IO.userError "pinned bench: --show-caps inspects the caps only; it does not take --component-take")
+  if o.ownerWork.isSome then
+    throw (IO.userError "pinned bench: --show-caps inspects the caps only; it does not take --owner-work")
+  if o.workOnly || o.gateOnly then
+    throw (IO.userError
+      "pinned bench: --show-caps inspects the caps only; it does not take --work-only or --gate-only")
+  if o.traceAck then
+    throw (IO.userError "pinned bench: --show-caps inspects the caps only; it does not take --trace-ack")
+  let warmupCaps ← positiveSeconds "--warmup-seconds" o.warmupSeconds
+  let sampleCaps ← positiveSeconds "--sample-seconds" o.sampleSeconds
+  match warmupCaps, sampleCaps with
+  | some warmupCapNs, some sampleCapNs =>
+      IO.println s!"pinnedbenchcaps|warmupCapNs={warmupCapNs}|sampleCapNs={sampleCapNs}"
+      return 0
+  | none, _ => throw (IO.userError "pinned bench: --show-caps needs --warmup-seconds")
+  | _, none => throw (IO.userError "pinned bench: --show-caps needs --sample-seconds")
+
+/-- **The mode's entry point.** Exactly one mode: a cap inspection, a component route, or an owner-work run.
+More than one, or none, is refused rather than guessed. -/
 def run (args : List String) : IO UInt32 := do
   let o ← parseArgs ({} : Options) args
-  match o.componentTake, o.ownerWork with
-  | some mode, none => runComponent o mode
-  | none, some ownerWork => runOwnerWork o ownerWork
-  | some _, some _ =>
-      throw (IO.userError
-        "pinned bench: --component-take and --owner-work are separate modes; give exactly one")
-  | none, none =>
-      throw (IO.userError
-        "pinned bench: expected --component-take owner-take|foreign-take --iterations N or --owner-work W --items N")
+  if o.showCaps then
+    showCaps o
+  else
+    match o.componentTake, o.ownerWork with
+    | some mode, none => runComponent o mode
+    | none, some ownerWork => runOwnerWork o ownerWork
+    | some _, some _ =>
+        throw (IO.userError
+          "pinned bench: --component-take and --owner-work are separate modes; give exactly one")
+    | none, none =>
+        throw (IO.userError
+          "pinned bench: expected --component-take owner-take|foreign-take --iterations N or --owner-work W --items N")
 
 end LeanIn.Exe.PinnedLaneBench
