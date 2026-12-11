@@ -122,7 +122,7 @@ The release is cut after the slate lands and the full gate is green; the final p
       ],
       "overlap": "serialize",
       "overlapNote": "LeanIn/Sched/Executor.lean is shared with L1 and L2; LeanIn/Test/Control.lean with L2",
-      "order": 4,
+      "order": 6,
       "commit": "runtime: synchronize pinned-lane stop and admission",
       "evidence": [
         "tests/stop-drain-contract.sh: the staged accepted-then-stopped sequence drains or refuses exactly once in the current lane",
@@ -144,7 +144,7 @@ The release is cut after the slate lands and the full gate is green; the final p
       ],
       "overlap": "serialize",
       "overlapNote": "LeanIn/Sched/Executor.lean is shared with S1 and L2",
-      "order": 5,
+      "order": 7,
       "commit": "runtime: use a lean owner cell for the worker pool",
       "evidence": [
         "tests/pool-owner-cell.sh: paired owner submit/take against the current cell, commit/command/load recorded",
@@ -175,7 +175,7 @@ The release is cut after the slate lands and the full gate is green; the final p
       ],
       "overlap": "serialize",
       "overlapNote": "LeanIn/Sched/Executor.lean is shared with S1 and L1; LeanIn/Test/Control.lean with S1",
-      "order": 6,
+      "order": 8,
       "commit": "runtime: give the pinned lane a private owner queue",
       "evidence": [
         "tests/pinned-private-lane.sh: owner-only pushes/takes, foreign timer into a busy and a parked owner, cross-carrier and cross-executor cancellation, drain/finalizer, 40,000-delivery stress, per-producer FIFO",
@@ -199,7 +199,7 @@ The release is cut after the slate lands and the full gate is green; the final p
       ],
       "overlap": "serialize",
       "overlapNote": "c/netuv.c and Task/Basic.lean are shared with A4; Control.lean is a narrow comment correction shared with S1/L2, landing first",
-      "order": 1,
+      "order": 4,
       "commit": "runtime: publish a resolved join value atomically",
       "evidence": [
         "tests/join-fast-path.sh: paired await of a finished handle against the current lock path, commit/command/load recorded",
@@ -221,7 +221,7 @@ The release is cut after the slate lands and the full gate is green; the final p
       ],
       "overlap": "serialize",
       "overlapNote": "c/netuv.c and LeanIn/Task/Basic.lean are shared with A3",
-      "order": 8,
+      "order": 9,
       "commit": "runtime: allocate task ids atomically",
       "evidence": [
         "tests/spawn-id.sh: distinct ids across carriers at one moment, exact count against spawns",
@@ -247,7 +247,7 @@ The release is cut after the slate lands and the full gate is green; the final p
       ],
       "overlap": "serialize",
       "overlapNote": "LeanIn/Sched/Executor.lean is a comment-only correction shared with S1/L1/L2; L3 lands first on that file",
-      "order": 1,
+      "order": 5,
       "commit": "runtime: remove the owner ring's capacity-scaled copy",
       "evidence": [
         "tests/ring-capacity.sh: paired owner ring pair at several capacities, commit/command/load recorded",
