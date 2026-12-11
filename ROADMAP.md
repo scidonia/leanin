@@ -34,7 +34,7 @@ finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CP
     {
       "id": "A2",
       "title": "runtime: pinned-lane lock elision - atomic readiness bit and measurement (#125 stages 1-2)",
-      "outcome": "The foreign-delivery path on a pinned lane stops taking the shared inject lock only to publish the readiness bit: the bit becomes a single-cell atomic (release store under the lane lock, acquire read by the park, the same precedent as the route cell and the carrier owner record), and the lane's bitSet mirror disappears. The broadcast is replaced by a targeted wake only if the measurement shows it dominates. Fully lock-free lane and node reclamation stay out of scope unless the numbers justify them.",
+      "outcome": "The foreign-delivery path on a pinned lane stops taking the shared inject lock only to publish the readiness bit: the bit becomes a single-cell atomic (release store under the lane lock, acquire read by the park, the same precedent as the route cell and the carrier owner record), and the lane's bitSet mirror disappears. The targeted wake (Stage 2) is out of scope for this item: it changes the public `pinnedBroadcasts` metric and the contracts that read it, so it is a separate item carrying the counter/contract/docs migration. Fully lock-free lane and node reclamation stay out of scope unless the numbers justify them.",
       "profile": "standard",
       "workflow": "scidonia-build-first-review",
       "dependsOn": [],
@@ -43,12 +43,62 @@ finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CP
         "c/netuv.c",
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Exe/",
-        "tests/",
-        "bench/"
+        "LeanIn/Test/Control.lean",
+        "tests/"
       ],
       "overlap": [],
       "order": 2,
       "commit": "runtime: publish pinned readiness atomically"
+    },
+    {
+      "id": "A3",
+      "title": "runtime: per-task Join fast path - atomic published value",
+      "outcome": "Join.value? on an already-resolved cell becomes an acquire load of an atomically published value instead of a mutex acquisition, so every Async.await of a finished handle stops paying a lock; the lock remains only for waiter registration and delivery. resolve stays loud on a second writer and resolveFirst? keeps first-wins semantics. Scheduled behind A2 because both items add to the same atomic extern family in c/netuv.c.",
+      "profile": "standard",
+      "workflow": "scidonia-build-first-review",
+      "dependsOn": ["A2"],
+      "ownedPaths": [
+        "LeanIn/Task/Basic.lean",
+        "c/netuv.c",
+        "tests/"
+      ],
+      "overlap": ["c/netuv.c"],
+      "order": 3,
+      "commit": "runtime: publish a resolved join value atomically"
+    },
+    {
+      "id": "A4",
+      "title": "runtime: spawn id allocation - atomic counter",
+      "outcome": "The global Std.Mutex counter that hands out task ids on every spawn is replaced by an atomic fetch-add in the same extern family; id uniqueness at one moment is argued and a control observes distinct ids across carriers. Depends on A3 because both edit LeanIn/Task/Basic.lean and c/netuv.c.",
+      "profile": "standard",
+      "workflow": "scidonia-build-first-review",
+      "dependsOn": ["A2", "A3"],
+      "ownedPaths": [
+        "LeanIn/Task/Basic.lean",
+        "c/netuv.c",
+        "tests/"
+      ],
+      "overlap": ["c/netuv.c"],
+      "order": 4,
+      "commit": "runtime: allocate task ids atomically"
+    },
+    {
+      "id": "A5",
+      "title": "runtime: Task.JoinSet - a Tokio-shaped explicit task group (#127)",
+      "outcome": "A policy-free group mirroring tokio's JoinSet: spawn, joinNext/tryJoinNext returning a completed member with no ordering promise (which member is scheduler-dependent; strict settlement order is not observable and is not promised), abortAll, shutdown (abort then drain), joinAll returning results in spawn order with errors as values, and binding to a Scope so scope exit cancels members (the explicit substitute for Drop). No automatic failure propagation: the supported fail-fast recipe is joinNext plus abortAll/shutdown on the first error, documented rather than built in. Built on Task.Registry and the existing per-task cancel protocol; no change to Async.spawn's fresh-token model.",
+      "profile": "standard",
+      "workflow": "scidonia-build-first-review",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn.lean",
+        "LeanIn/Task/Registry.lean",
+        "LeanIn/Task/Set.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/"
+      ],
+      "overlap": [],
+      "order": 5,
+      "commit": "runtime: add an explicit task group"
     }
   ]
 }
@@ -61,6 +111,14 @@ driver (a `lake exe` bench mode or a `tests/` fixture) rather than reusing one: 
 in one invocation, commit + command + host load recorded, a few seconds per point. Performance
 numbers stay in the item's plan and the pull request until the documentation workstream returns;
 `PERFORMANCE.md`'s record is added then, not from this cycle.
+
+## Next release (0.14.0 line, not this cycle)
+
+The IO breadth work is scheduled for the release after 0.13.0, with the subprocess workstream
+first because it is the capability with real demand (#130). Its stdio plumbing is uv_pipe, so the
+pipe stream work (#129) is the enabling slice and lands with it; the Unix-socket surface follows
+from the same plumbing. UDP (#128) stays unscheduled: QUIC belongs downstream, and LeanIn would
+owe it only a datagram primitive when a real QUIC effort exists. None of this is part of 0.13.0.
 
 ## Candidates (not yet committed; add when the shape is decided)
 
