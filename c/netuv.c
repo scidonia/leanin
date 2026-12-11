@@ -545,6 +545,37 @@ LEAN_EXPORT uint64_t np_atomic_u64_fetch_add_relaxed(b_lean_obj_arg cell_arg, ui
   return __atomic_fetch_add(&cell->value, delta, __ATOMIC_RELAXED);
 }
 
+/* **Checked increment: the prior value, or `UINT64_MAX` with the word left unchanged.** A compare-exchange loop
+   rather than `fetch_add`, because the caller must never be handed a wrapped value: once the word holds
+   `UINT64_MAX` there is no prior value left to return, so every later call reports `UINT64_MAX` -- a sentinel no
+   successful call can return, since a success returns the value it exchanged from, which is at most
+   `UINT64_MAX - 1`. The word is written only by a successful exchange, so an exhausted word stays at
+   `UINT64_MAX` and the refusal repeats unchanged.
+
+   Both the load and the exchange are `memory_order_relaxed`: the result is a prior-value counter and an
+   exhaustion test only, so the operation orders nothing and publishes nothing (N1570 7.17.3p2, 5.1.2.4p5).
+   Uniqueness of successful results is the exchange itself: each success moves the word from exactly the loaded
+   value it returns to that value plus one, so two successes cannot return the same prior. */
+static uint64_t atomic_u64_increment_checked_on(atomic_u64_t *cell) {
+  uint64_t cur = __atomic_load_n(&cell->value, __ATOMIC_RELAXED);
+  for (;;) {
+    if (cur == UINT64_MAX)
+      return UINT64_MAX;
+    uint64_t expected = cur;
+    if (__atomic_compare_exchange_n(&cell->value, &expected, cur + 1, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      return cur;
+    /* A concurrent exchange moved the word; `expected` holds what it moved to. Re-check that value for
+       exhaustion rather than assuming the one loaded above is still there. */
+    cur = expected;
+  }
+}
+
+/* The checked increment on a caller-owned cell, so a fixture can drive it on a word it seeded. */
+LEAN_EXPORT uint64_t np_atomic_u64_increment_checked(b_lean_obj_arg cell_arg) {
+  return atomic_u64_increment_checked_on((atomic_u64_t *)lean_get_external_data(cell_arg));
+}
+
 /* **One loop context.** Every mutable part of the shim lives here: the libuv loop and its handles, the
    connection slot table, the submission queue, the event queue, the raw completion registry, the resolve
    slots and request table, the signal watcher, and the timing wheel timer. The default context below is what

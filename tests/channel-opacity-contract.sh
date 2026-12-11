@@ -76,6 +76,23 @@ fi
 printf 'oc1: source sha256 %s\n' "$(sha256sum "$sync_src" | cut -d' ' -f1)"
 printf 'oc1: artifact %s\n' "$olean"
 
+# Test-only import support: the interpreter runs imported module initializers while it elaborates a consumer,
+# and `Task.Basic` creates its atomic cell through a native extern. Load the built interpreter implementation
+# of `AtomicUInt64` (plus the shim providing its C symbol) for the compile probes below.
+atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+if ! timeout 1800 lake build LeanIn.Runtime.AtomicUInt64:c.o.export netuv >"$tmp/a4-loader-build.log" 2>&1; then
+  setup_error "the loader's native dependencies did not build" "$(tail -n 20 "$tmp/a4-loader-build.log")"
+fi
+[ -f "$atomic_obj" ] ||
+  setup_error "missing interpreter object: $atomic_obj" "run: lake build LeanIn.Runtime.AtomicUInt64:c.o.export"
+[ -f "$netuv_lib" ] ||
+  setup_error "missing socket shim archive: $netuv_lib" "run: lake build LeanIn.Task.Sync"
+if ! "${CC:-cc}" -shared -fPIC -o "$tmp/lp-atomic.so" "$atomic_obj" "$netuv_lib" -luv \
+    >"$tmp/dynlib.out" 2>&1; then
+  setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/dynlib.out")"
+fi
+
 # --- The warning marker: one detector over the pinned base source, then the candidate ------------------
 # The base input is `LeanIn/Task/Sync.lean` at the pre-slice revision, bound by its sha256. Read it from git
 # when the object is in this tree's history; an isolated base tree without git history supplies the same file
@@ -168,7 +185,8 @@ example : LeanIn.Task.Sync.RecvResult Nat := .empty
 example : LeanIn.Task.Sync.RecvResult Nat := .closed
 LEAN
 
-if ! lake env lean "$tmp/positive.lean" >"$tmp/positive.out" 2>"$tmp/positive.err"; then
+if ! lake env lean --load-dynlib="$tmp/lp-atomic.so" "$tmp/positive.lean" \
+    >"$tmp/positive.out" 2>"$tmp/positive.err"; then
   printf 'oc1: setup failure: the positive consumer did not compile\n' >&2
   sed 's/^/  /' "$tmp/positive.err" >&2
   exit 2
@@ -179,7 +197,7 @@ printf 'oc1: positive consumer compiled; seven operations, Channel and Std.Mutex
 expect_rejected() {
   local label="$1" expected="$2" file="$3"
   local out rc
-  out="$(lake env lean "$file" 2>&1)"
+  out="$(lake env lean --load-dynlib="$tmp/lp-atomic.so" "$file" 2>&1)"
   rc=$?
   if [ "$rc" -eq 0 ]; then
     failures+=("$label: the consumer resolved the representation (probe compiled)")

@@ -1,6 +1,7 @@
 module
 
 public import Std
+public import LeanIn.Runtime.AtomicUInt64
 public import LeanIn.Sched.Executor
 
 
@@ -253,19 +254,51 @@ private def Cancel.toImpl (c : Cancel) : CancelImpl := cancelSpec.toImpl c
 
 namespace Cancel
 
+/-- `2^64 - 1` (`UINT64_MAX`): the value the C increment reports once its word can no longer advance. -/
+private def idExhausted : UInt64 := (2^64 - 1 : UInt64)
+
 /-- The token allocator, module-level because a token is made wherever a computation is spawned, by code that owns
-no runtime. The read and the write are one critical section under the counter's own lock, so two spawns running
-concurrently — one on a carrier, one off it, as a `Runtime.Handle` lets a plain thread do — cannot both read the
-same `n` and hand out the same id. That matters because an id is how a question is asked *about one computation*
-(`Hooks.pendingFor` attributes a registration by it, and a retire reads it): two live tokens sharing an id would
-make that answer wrong. An id only has to distinguish the tokens alive at one moment. -/
-initialize counter : Std.Mutex Nat ← Std.Mutex.new 0
+no runtime. It is one 64-bit atomic word, and every mint is the same checked read-modify-write: the prior value is
+the id and the word becomes prior + 1, so two spawns running concurrently — one on a carrier, one off it, as a
+`Runtime.Handle` lets a plain thread do — cannot both read the same `n` and hand out the same id. That matters
+because an id is how a question is asked *about one computation* (`Hooks.pendingFor` attributes a registration by
+it, and a retire reads it): two live tokens sharing an id would make that answer wrong. An id only has to
+distinguish the tokens alive at one moment.
+
+The increment is `np_atomic_u64_increment_checked`, bound privately below rather than added to
+`Runtime.AtomicUInt64`: it returns the word's prior value, or `idExhausted` (`2^64 - 1`) as an exhaustion sentinel
+when the word already holds that value, leaving the word unchanged in that case. A success therefore returns a
+value in `[0, 2^64 - 2]` and stores prior + 1, so the sentinel is never a prior value a successful mint may
+return. `mint` tests for the sentinel before constructing a token and refuses loudly instead of wrapping; a wrapped
+id would repeat the identity of a token that is still alive, which is exactly what this allocator must not do.
+
+The operation is a relaxed compare-exchange loop: it is an atomic prior-value counter only, orders nothing of its
+own, and creates no synchronizes-with or publication edge (N1570 7.17.3p2, 5.1.2.4p5). It carries no data between
+spawns, so no visibility protocol is needed on this word; successful results are unique because each exchange moves
+the word from exactly the value it returned to that value plus one, on one atomic object.
+
+The word is the Lean-owned cell created once during module initialization. It sits behind an `IO.Ref (Option _)`
+because an `initialize` target needs an `Inhabited` or `Nonempty` instance, which the opaque cell type cannot
+supply; the initializer fills it with `some` before any token can be minted, and the reference never changes
+afterwards. -/
+private initialize counter : IO.Ref (Option LeanIn.Runtime.AtomicUInt64) ← do
+  let cell ← LeanIn.Runtime.AtomicUInt64.new 0
+  IO.mkRef (some cell)
+
+/-- The checked increment, private to this module: `c/netuv.c` owns the compare-exchange loop, and no caller
+outside this file names the word. -/
+@[extern "np_atomic_u64_increment_checked"]
+private opaque incrementChecked (cell : @& LeanIn.Runtime.AtomicUInt64) : BaseIO UInt64
 
 private def mint (root : Bool) (stepFailure : Option (IO.Error → IO Unit)) : IO Cancel := do
-  let n ← counter.atomically do
-    let n ← get
-    set (n + 1)
-    return n
+  let some cell ← counter.get
+    | throw (IO.userError "LeanIn.Task.Cancel: the id allocator was initialized without a cell")
+  let prior ← incrementChecked cell
+  if prior == idExhausted then
+    throw (IO.userError
+      "LeanIn.Task.Cancel: the 64-bit task/token id space is exhausted; no further token can be minted \
+       without repeating the id of a token that may still be alive")
+  let n : Nat := prior.toNat
   return Cancel.ofImpl ⟨← Std.Mutex.new false, n, root, ← Std.Mutex.new ({} : CancelSettlement),
     stepFailure⟩
 

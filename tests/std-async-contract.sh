@@ -49,6 +49,24 @@ tmp="$(mktemp -d "$repo_root/.lake/std-async-contract.XXXXXX")" ||
   setup_error "cannot create a scratch directory under .lake"
 trap 'rm -rf "$tmp"' EXIT
 
+# Test-only import support: the interpreter runs imported module initializers while it elaborates the caller,
+# and `Task.Basic` creates its atomic cell through a native extern. Load the built interpreter implementation
+# of `AtomicUInt64` (plus the shim providing its C symbol) for the interpreted consumer and machine runs.
+a4_loader_so="$tmp/lp-atomic.so"
+a4_atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+a4_netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+if ! timeout 1800 lake build LeanIn.Runtime.AtomicUInt64:c.o.export netuv >"$tmp/a4-loader-build.log" 2>&1; then
+  setup_error "the loader's native dependencies did not build" "$(tail -n 20 "$tmp/a4-loader-build.log")"
+fi
+[ -f "$a4_atomic_obj" ] ||
+  setup_error "missing interpreter object: $a4_atomic_obj" "run: lake build LeanIn.Runtime.AtomicUInt64"
+[ -f "$a4_netuv_lib" ] ||
+  setup_error "missing socket shim archive: $a4_netuv_lib" "run: lake build netuv"
+if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" "$a4_atomic_obj" "$a4_netuv_lib" -luv \
+    >"$tmp/a4-loader.log" 2>&1; then
+  setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/a4-loader.log")"
+fi
+
 readonly WATCHDOG="${STD1_WATCHDOG:-120}"
 
 # --- The driver-only consumer: one import, one hand-written MachineEntry, one drive -------------------
@@ -102,7 +120,7 @@ def main : IO UInt32 := do
 LEAN
 
 consumer_status=0
-consumer_out="$(timeout "$WATCHDOG" lake env lean --run "$tmp/consumer.lean" 2>&1)" || consumer_status=$?
+consumer_out="$(timeout "$WATCHDOG" lake env lean --load-dynlib="$a4_loader_so" --run "$tmp/consumer.lean" 2>&1)" || consumer_status=$?
 if [ "$consumer_status" -eq 124 ]; then
   setup_error "the driver-only consumer did not finish within ${WATCHDOG}s" "$consumer_out"
 fi
@@ -234,7 +252,7 @@ def main : IO UInt32 := do
 LEAN
 
 machine_status=0
-machine_out="$(timeout "$WATCHDOG" lake env lean --run "$tmp/machine.lean" 2>&1)" || machine_status=$?
+machine_out="$(timeout "$WATCHDOG" lake env lean --load-dynlib="$a4_loader_so" --run "$tmp/machine.lean" 2>&1)" || machine_status=$?
 if [ "$machine_status" -eq 124 ]; then
   setup_error "the generated machine did not finish within ${WATCHDOG}s" "$machine_out"
 fi
