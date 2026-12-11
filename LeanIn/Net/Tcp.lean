@@ -2317,6 +2317,19 @@ not part of this surface. -/
 
 namespace PinnedClient
 
+/-- One caller waiting on the elected close. A step that carries the owner-stop capability parks on its
+one-shot registration; a synthetic step without one parks on the ordinary route it recorded, and the leader
+delivers the result there — settling it closed when that route reports the executor's closed admission. -/
+private structure CloseWaiter where
+  /-- The owner-stop registration, when the waiting step carried the capability. -/
+  stopId : Option Nat := none
+  /-- The ordinary shared route in its reporting form, when the step's context carries one. -/
+  admission : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none
+  /-- The ordinary shared route in its `Unit` form. -/
+  route : Task.Item → BaseIO Unit := fun _ => pure ()
+  /-- The joining caller's continuation; the item the arbitration selects resumes it. -/
+  run : Except LeanIn.Net.Error Unit → Task.Ctx → IO Unit
+
 /-- The handle's lifecycle, behind one lock: the two directional admissions, the close election, the terminal
 bit, and the read-path bookkeeping that keeps one native read and one buffered outcome at a time. -/
 private structure State where
@@ -2328,8 +2341,10 @@ private structure State where
   closing : Bool := false
   /-- The handle has been released; new operations refuse as `.closed`. -/
   closed : Bool := false
-  /-- Calls waiting on the elected close, each with the route its continuation resumes through. -/
-  closeWaiters : List (Task.Join (Except IO.Error Unit) × (Task.Item → BaseIO Unit)) := []
+  /-- Calls waiting on the elected close. Each carries either its owner-stop registration or the ordinary
+  route it recorded, so a joined caller whose executor has closed admission is settled rather than assumed
+  resumed. -/
+  closeWaiters : List CloseWaiter := []
   /-- One native read is outstanding; no second native read starts until its outcome has been published. -/
   inflight : Bool := false
   /-- A completed read outcome waits in the slot and has not been taken. -/
@@ -2580,58 +2595,129 @@ def sendAll (pc : PinnedClient) (data : Array ByteArray) : Task.EAsync LeanIn.Ne
   requireOwner pc
   withDirection pc false (fun conn => Runtime.Io.sendAll conn data)
 
-/-- The role one close call took: nothing left to do, joining the elected attempt, or leading it. -/
+/-- The role one close call took: nothing left to do, joining the elected attempt, leading it, or failing
+before a settlement could be installed. -/
 private inductive CloseRole where
   | done
   | follower
+  /-- The close already took its registrations: no settlement can be installed, so settle the caller closed. -/
+  | refused
   | leader
+
+/-- The error a joined close reports when the owner's executor closed before the leader's result reached it. -/
+private def closedCloseError : IO.Error :=
+  .userError "Net.Tcp.close: the connection owner's executor closed before the close result was delivered"
 
 /-- **Close the connection.** Owner-only. The first call leads; calls that arrive while it is in flight join its
 result, and a call on a released handle is a no-op. A failed attempt leaves the handle unreleased, so a later call
-leads a fresh attempt rather than reporting success for a socket that is still open. -/
-def close (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit := do
-  requireOwner pc
-  let cell ← Task.EAsync.ofAsync
-    (Task.Async.ofIO (Task.Join.new : IO (Task.Join (Except IO.Error Unit))))
-  let token ← Task.EAsync.ofAsync (Task.Async.ofIO Task.Cancel.new)
-  let role ← Task.EAsync.ofAsync (withCtx fun ctx =>
-    (toImpl pc).state.atomically do
-      let s ← get
-      if s.closed then return CloseRole.done
-      else if s.closing then
-        set { s with closeWaiters :=
-          (cell, ctx.ownerWake?.getD ctx.resumeShared) :: s.closeWaiters }
-        return CloseRole.follower
-      else
-        set { s with closing := true }
-        return CloseRole.leader)
-  match role with
-  | .done => pure ()
-  | .follower =>
-      let r ← Task.EAsync.ofAsync (Task.Async.await
-        (show Task.Task (Except IO.Error Unit) from ⟨cell, token⟩))
+leads a fresh attempt rather than reporting success for a socket that is still open.
+
+A joining call is classified first and installs its closed settlement in the same state section that makes it a
+joiner, before its step ends without resuming: a leader or a released handle never leaves a registration behind,
+and `OwnerStop.cancel` is never relied on to retract a hook the stop section may already have drained.
+`OwnerStop.commit` is the single arbitration. If the leader's commit wins it retires the registration and queues
+the exact result item on the owner's lane; if the stop wins, the stop section places the registered closed item
+instead. Either way exactly one item runs, and it calls the joining caller's own continuation - with the
+committed result or with the closed error.
+
+A joining step whose context carries no capability cannot install a stop settlement; it is classified into the
+same section and the leader delivers the result on the ordinary route that step recorded, settling it closed
+when that route reports the executor's closed admission. A capability whose `register` already answers `none`
+means the close took its registrations, so that call settles closed at once instead of parking on nothing. -/
+def close (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit :=
+  ⟨fun k ctx =>
+    (requireOwner pc).step (fun r ctx1 =>
       match r with
-      | .ok ()   => pure ()
-      | .error e => throw (ofCarrierIO e)
-  | .leader =>
-      -- Close the slot before the native release: a caller parked on readiness is woken with `.closed`, and a
-      -- read that completes after this point publishes nothing.
-      liftIO (ReadSlot.close (toImpl pc).slot)
-      let result ← captureIO
-        (Runtime.Io.closeWaitWithRefusal (toImpl pc).conn Runtime.Io.loopGoneError)
-      let waiters ← liftIO ((toImpl pc).state.atomically do
-        let s ← get
-        let closed := match result with
-          | .ok ()   => true
-          | .error _ => s.closed
-        let waiters := s.closeWaiters
-        set { s with closing := false, closed := closed, closeWaiters := [] }
-        return waiters)
-      for (cell, push) in waiters do
-        liftIO (Task.Join.resolveFirst cell push result)
-      match result with
-      | .ok ()   => pure ()
-      | .error e => throw (ofCarrierIO e)
+      | .error e => k (.error e) ctx1
+      | .ok () => do
+          -- The joining caller's settlement is built from this step's own continuation, so the item the
+          -- arbitration selects is what resumes it.
+          let closedItem : Task.Item :=
+            Task.Item.ofDeferred ctx1 fun ctx' => k (.error (ofCarrierIO closedCloseError)) ctx'
+          -- Classify and, for a joiner, install its closed settlement in the same state section: a leader or
+          -- a released handle therefore never leaves a registration for the stop section to drain, and a
+          -- joiner cannot be missed by a leader that drains `closeWaiters` first. The registration is not
+          -- made speculatively, because `OwnerStop.cancel` cannot retract a hook the stop section has taken.
+          let role ← (toImpl pc).state.atomically do
+            let s ← get
+            if s.closed then return CloseRole.done
+            else if s.closing then
+              match ctx1.ownerStop with
+              | some cap =>
+                  match ← Sched.Executor.OwnerStop.register cap closedItem with
+                  | some id =>
+                      set { s with closeWaiters :=
+                        { stopId := some id, run := k } :: s.closeWaiters }
+                      return CloseRole.follower
+                  | none =>
+                      -- The close already took its registrations: no settlement can be installed and no
+                      -- route outlives the closed admission, so settle this caller closed now.
+                      return CloseRole.refused
+              | none =>
+                  -- No capability: park on the ordinary route this step recorded. The leader delivers the
+                  -- result there, and a closed-admission refusal settles this caller closed.
+                  set { s with closeWaiters :=
+                    { admission := ctx1.resumeSharedAdmission, route := ctx1.resumeShared, run := k }
+                      :: s.closeWaiters }
+                  return CloseRole.follower
+            else
+              set { s with closing := true }
+              return CloseRole.leader
+          match role with
+          | .done => k (.ok ()) ctx1
+          | .refused => k (.error (ofCarrierIO closedCloseError)) ctx1
+          | .follower => pure ()
+          | .leader =>
+              ReadSlot.close (toImpl pc).slot
+              (captureIO (Runtime.Io.closeWaitWithRefusal (toImpl pc).conn Runtime.Io.loopGoneError)).step
+                (fun r ctx2 => do
+                  -- `captureIO` wraps the operation's own outcome: the outer error channel is the Net error
+                  -- (always `ok` for it), the inner is `closeWaitWithRefusal`'s `IO.Error` result. Unwrap both
+                  -- into the one leader outcome the joiners must observe.
+                  let result : Except LeanIn.Net.Error Unit :=
+                    match r with
+                    | .error e => .error e
+                    | .ok inner =>
+                        match inner with
+                        | .ok ()   => .ok ()
+                        | .error e => .error (ofCarrierIO e)
+                  -- The attempt is terminal on either outcome, so the election and every joiner are detached
+                  -- under the one state lock before any of them is resumed: a later `close` leads a fresh
+                  -- attempt (a failure leaves the handle unreleased), and no joined caller is left on a stop
+                  -- hook. The leader's own outcome is the joiners' committed result; when the stop section
+                  -- already took a registration its closed item is that joiner's settlement instead.
+                  let waiters ← (toImpl pc).state.atomically do
+                    let s ← get
+                    let closed := match result with
+                      | .ok ()   => true
+                      | .error _ => s.closed
+                    let ws := s.closeWaiters
+                    set { s with closing := false, closed := closed, closeWaiters := [] }
+                    return ws
+                  for w in waiters do
+                    let item : Task.Item :=
+                      Task.Item.ofDeferred ctx2 fun ctx' => w.run result ctx'
+                    match w.stopId with
+                    | some stopId =>
+                        (match ctx2.ownerStop with
+                         | some cap => do
+                             let _ ← Sched.Executor.OwnerStop.commit cap stopId item
+                             pure ()
+                         | none => pure ())
+                    | none =>
+                        -- A caller with no capability is settled on the ordinary route it recorded: a live
+                        -- delivery succeeds, and the executor's designated closed refusal settles it closed
+                        -- (this runs on the owner's carrier, not on a foreign completion thread). A Unit
+                        -- route reports no admission decision, so its success is the delivery.
+                        match w.admission with
+                        | some typed =>
+                            match ← typed item with
+                            | .accepted => pure ()
+                            | .refused  => w.run (.error (ofCarrierIO closedCloseError)) ctx2
+                        | none => monadLift (w.route item)
+                  match result with
+                  | .ok ()   => k (.ok ()) ctx2
+                  | .error e => k (.error e) ctx2) ctx1) ctx⟩
 
 /-- **The `Transport` dictionary for a pinned client.** The selectable read is the slot-backed `recv?`: a stop
 returns outer `none`, an expired deadline `.error .deadline`, and neither consumes the read's outcome. A carrier

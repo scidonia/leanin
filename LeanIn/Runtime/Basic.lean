@@ -70,25 +70,43 @@ own. It is the `Ctx.resumeShared` of every root the shared entries fire; `runFre
 worker-`0` lane push (`callerRootPush`) instead, because the driver that must be woken is its own. -/
 def sharedPush (e : Executor cap) : Task.Item → BaseIO Unit :=
   fun it => do
-    e.pushInject (Task.Item.sendable it)
-    -- A delivery from a thread that owns no queue — a stock-task completion, a `Handle.spawn`, an off-carrier
-    -- resolution — must also end the I/O loop's park, because a single-carrier driver parks on the loop, not on
-    -- the executor's condvar, and only this wake reaches it there. The shim fires it only when the loop is
-    -- genuinely parked, so a busy driver's own pushes are not woken spuriously. A carrier may instead be parked
-    -- in its own loop's bounded poll, which the executor's notification does not reach, so every carrier loop is
-    -- woken too.
-    npUvWheelWake
-    Io.wakeCarrierLoops
+    -- This route is `BaseIO`, which has no exception channel, so `pushInject`'s typed answer is consumed here
+    -- rather than reported: a live push gets the wakes below, and a refusal appended nothing, so no delivery
+    -- exists for a wake to release. The same refusal is propagated on the producer channels beside this route:
+    -- `Executor.pushInjectIO` (IO) and the context's typed `resumeSharedAdmission`; neither turns this route's
+    -- consumed value into a success claim.
+    match ← e.pushInject (Task.Item.sendable it) with
+    | .ok () =>
+        -- A delivery from a thread that owns no queue — a stock-task completion, a `Handle.spawn`, an
+        -- off-carrier resolution — must also end the I/O loop's park, because a single-carrier driver parks on
+        -- the loop, not on the executor's condvar, and only this wake reaches it there. The shim fires it only
+        -- when the loop is genuinely parked, so a busy driver's own pushes are not woken spuriously. A carrier
+        -- may instead be parked in its own loop's bounded poll, which the executor's notification does not
+        -- reach, so every carrier loop is woken too.
+        npUvWheelWake
+        Io.wakeCarrierLoops
+    | .error _ =>
+        -- Consumed, not discarded through a Unit producer: the item was refused, so it is not on the shared
+        -- list and the wakes have nothing to release.
+        pure ()
 
 /-- **`fired` with the root `Ctx`'s shared-route verb supplied by the entry.** The verb is what a delivery made
 from a thread that is not the owning carrier uses — an ordinary connection's awaited completion among them — so
 an entry that owns its loop supplies a push that wakes *its* driver. `fired` passes `sharedPush e`, which keeps
 every other entry's behavior as it was; `runFresh` passes `callerRootPush e`. -/
 private def firedWithShared (cancel : Task.Cancel) (e : Executor cap) (a : Task.Async α)
-    (done : α → Task.Ctx → IO Unit) (shared : Task.Item → BaseIO Unit) (i : Nat) : IO Unit :=
+    (done : α → Task.Ctx → IO Unit) (shared : Task.Item → BaseIO Unit)
+    (sharedAdmission : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none)
+    (i : Nat) : IO Unit :=
   a.step done (Task.Ctx.at cancel (fun n it => (e.route n).enqueue it) shared
-    (fun n it => Sched.Executor.pushPinnedRaw e n (Task.Item.sendable it).val)
-    (Sched.Executor.ownerToken e) {} i)
+    (fun n it => Sched.Executor.tryPushPinnedRaw e n (Task.Item.sendable it).val)
+    (Sched.Executor.ownerToken e) {} i sharedAdmission
+    -- The owner's lane, named by this step's own identity. While the close is still open the completion is
+    -- registered with the owner-keyed close hook and answers `accepted`; the stop section places it on that lane,
+    -- where the owner's take or final drain serves it. Once the close is published there is no owner lane left,
+    -- so the route answers `refused`: nothing is written to a lane a drain has already passed, and the refusal
+    -- reaches the producer.
+    (some (Sched.Executor.ownerStop e (Sched.Executor.workerId e i))))
 
 /-- **The fire entry for an `ofIndexed` root**: run computation `a` on the worker whose index is `i`, with that
 worker's own route and the runtime's route *table* on the `Ctx`.
@@ -106,7 +124,8 @@ index of another executor. `done` is the computation's finish, and it takes the 
 finished, so a completion delivers its awaiter on that worker's own queue. -/
 def fired (cancel : Task.Cancel) (e : Executor cap) (a : Task.Async α) (done : α → Task.Ctx → IO Unit)
     (i : Nat) : IO Unit :=
-  firedWithShared cancel e a done (sharedPush e) i
+  firedWithShared cancel e a done (sharedPush e)
+    (some fun it => Sched.Executor.tryPushInjectRaw e (Task.Item.sendable it).val) i
 
 /-- **The fresh entry's shared-route verb: worker `0`'s pinned lane, with the wakes that reach the calling
 driver.** A root `Ctx`'s `resumeShared` is what an ordinary connection's awaited completion delivers through
@@ -120,9 +139,14 @@ released too: the default wheel for a listener that stays on the default context
 loop for the fresh loop this call owns. -/
 private def callerRootPush (e : Executor cap) : Task.Item → BaseIO Unit :=
   fun it => do
-    Sched.Executor.pushPinnedRaw e 0 (Task.Item.sendable it).val
-    npUvWheelWake
-    Io.wakeCarrierLoops
+    match ← Sched.Executor.tryPushPinnedRaw e 0 (Task.Item.sendable it).val with
+    | .accepted =>
+        npUvWheelWake
+        Io.wakeCarrierLoops
+    | .refused =>
+        -- Worker `0`'s lane is closed, so the item the wakes exist to publish was not enqueued: the driver this
+        -- verb wakes has a stop to observe instead, and there is nothing for a wake to release it for.
+        pure ()
 
 /-- **Spawn from the calling thread**: the placement `prio` asks for, on worker `0` — `.high` puts the step in
 the LIFO slot and `.normal` in the ring — so the lane keeps the mechanism `SC16` asserts. A `.high` task is
@@ -152,7 +176,8 @@ def spawnCallerLane (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) :
   let cancel ← Task.Cancel.new
   let it := Task.Item.ofIndexed (some cancel)
     (firedWithShared cancel e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resumeShared v)
-      (callerRootPush e))
+      (callerRootPush e)
+      (some fun item => Sched.Executor.tryPushPinnedRaw e 0 (Task.Item.sendable item).val))
   callerRootPush e it
   return ⟨cell, cancel⟩
 
@@ -201,10 +226,13 @@ def handle (e : Sched.Executor α cap) [Inhabited α] : Handle α cap := ⟨e⟩
 only executor, whose items are steps — because the child's first step is what it enqueues; the item it builds
 carries the child's completion cell and the child's token, and its route is supplied by whichever carrier fires
 it. The step goes to the **shared list**, which is the one queue an off-carrier thread can reach, through
-`sharedPush`: its inner `Executor.pushInject` → `pushInjectRaw` → `pushItems` appends to the shared list and,
-when a carrier is parked, notifies one, all in the shared cell's own section, and the route then ends the I/O
-loop's park (`npUvWheelWake`) and every carrier loop's poll (`Io.wakeCarrierLoops`), because a single-carrier
-driver parks on the loop rather than on the executor's condvar, which the notification does not reach. `prio`
+`sharedPush`: its inner `Executor.pushInject` reads the shared gate's typed admission, and `.accepted` is the
+item appended to the shared list and one parked carrier notified, all in the shared cell's own section — the
+gate's own append, with no further hop. `.refused` appends nothing, so the route then issues neither wake. A
+live push ends the I/O loop's park (`npUvWheelWake`) and every carrier loop's poll (`Io.wakeCarrierLoops`),
+because a single-carrier driver parks on the loop rather than on the executor's condvar, which the notification
+does not reach; the refusal is carried on the producer channels (`Executor.pushInjectIO`,
+`Ctx.resumeSharedAdmission`), never turned into a delivery. `prio`
 is **ignored** on this route: the signature binds it and the body never reads it, so a handle's spawn is placed
 like any other shared push and no route consults `prio`. `Runtime.spawn` is the route that selects a lane from a
 `Priority`. -/
@@ -392,22 +420,29 @@ bounded poll is the only wait, and a park follows only when it reports nothing t
 
 The executor's public carrier primitives are used as they are (`takeFor`, `fireMetered`, `isStopping`, `park`),
 so the scheduler needs no idle hook. A loop is adopted, driven and released by the same thread, which is the
-thread the shim's context contract names. -/
+thread the shim's context contract names. A stop drains here as it does in `Executor.workerLoop`: once the flag
+is seen, `drainAfterStop` takes and fires until nothing is left before this shift leaves, so an item a foreign
+push accepted just before the close is served rather than left on a lane no owner reads again. -/
 private def carrierShift (e : Executor cap) (fire : Nat → Task.Item → IO Unit) (i : Nat)
     (lp : Io.CarrierLoop) : IO Unit := do
   e.noteTid i
+  let owner := e.workerId i
   let mut go := true
   while go do
     match ← e.takeFor i with
     | some x => e.fireMetered i fire x
     | none   =>
-      if ← e.isStopping then go := false
+      if ← e.isStopping then
+        e.drainAfterStop owner i fire
+        go := false
       else
         let drove ← lp.driveOnce true
         match ← e.takeFor i with
         | some x => e.fireMetered i fire x
         | none   =>
-          if ← e.isStopping then go := false
+          if ← e.isStopping then
+            e.drainAfterStop owner i fire
+            go := false
           else
             if drove then pure ()
             else
@@ -450,6 +485,13 @@ private def startCarriersOn (e : Executor cap) (first p : Nat) (onStart onExit :
     IO (Carriers cap) := do
   if p > 0 && (first > e.workerCount || p > e.workerCount - first) then
     throw (IO.userError s!"Runtime.startCarriersFrom: carriers {first}..{first + p - 1} exceed the executor's {e.workerCount} workers")
+  -- A carrier parked in its own loop's poll is not reached by the executor's condition variable, so the close
+  -- must also end that park. The installed callback is the loop layer's process-wide wake: it ends the poll of
+  -- every loop in that layer's registry — a carrier's own loop or a caller-owned driver loop alike — because the
+  -- executor holds no per-instance handle to the loop layer. It is installed on every carrier start — including
+  -- a zero-carrier start, where it is never needed — before any carrier thread runs, so a carrier that parks
+  -- during startup is already reachable by the close.
+  e.setCarrierWake Io.wakeCarrierLoops
   let tids ← Std.Mutex.new ([] : List UInt64)
   let mut ts : Array (_root_.Task (Except IO.Error Unit)) := #[]
   let mut loops : Array (Nat × Io.CarrierLoop) := #[]
@@ -705,7 +747,7 @@ def blockOn (e : Executor cap) (finished : IO Bool) : IO Unit :=
 does not fire it itself hands it to the inject; the worker that fires it supplies the route its children
 follow. -/
 private def submitRootShared (e : Executor cap) (it : Task.Item) : IO Unit :=
-  e.pushInject (Task.Item.sendable it)
+  e.pushInjectIO (Task.Item.sendable it)
 
 /-- **The driver body the entries share**: submit the computation's root, then drive worker `0` on this thread
 until the completion cell holds the value. `rootShared` is the root `Ctx`'s shared-route verb — the shared
@@ -733,7 +775,9 @@ private def runDriving (e : Executor cap) (a : Task.Async α)
     done.atomically do set (some v)
     e.noteFinished
     if let some e := failure then throw e
-  let it := Task.Item.ofIndexed (some cancel) (firedWithShared cancel e a finish rootShared)
+  let it := Task.Item.ofIndexed (some cancel)
+    (firedWithShared cancel e a finish rootShared
+      (some fun item => Sched.Executor.tryPushInjectRaw e (Task.Item.sendable item).val))
   submit it
   drive (do return (← done.atomically do return (← get)).isSome)
   match ← done.atomically do return (← get) with
@@ -914,7 +958,7 @@ def runCarriers (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carriers 
         e.noteFinished
         if let some e := failure then throw e
       let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
-      e.pushInject (Task.Item.sendable it)
+      e.pushInjectIO (Task.Item.sendable it)
       e.waitFinished
       done.atomically do return (← get)
     finally

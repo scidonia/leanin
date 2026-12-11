@@ -451,8 +451,11 @@ def executorPark (cap : Nat) : IO UInt32 := do
   -- A producer that is not the parked carrier takes the **shared** route: a local push into a worker's own
   -- queue is the owner's alone (the owner is running the step that makes it), so the foreign producer here is
   -- the shape the shared inject exists for. The assertion is unchanged — a notification with no waiter is lost.
-  e2.pushInjectRaw 7
-  record "producer=emitted-after-park"
+  -- A refused push would leave the staged park waiting for a notification this scenario asserts, so it is a
+  -- setup failure, retired through the stop and the staged join rather than counted as a success.
+  match ← e2.pushInjectRaw 7 with
+  | .accepted => record "producer=emitted-after-park"
+  | .refused  => setupParkFailure e2 (← IO.mkRef [w2])
   match ← IO.wait w2 with
   | .ok _    => got2.set true; record "parked-first=completed"
   | .error e => IO.println s!"executor-park: order 2 errored: {e}"
@@ -1739,7 +1742,14 @@ def executorRoute (bound : Nat) : IO UInt32 := do
     k () ctx⟩
   let resolverItem := Task.Item.ofIndexed (some tokResolver)
     (fun i => Runtime.fired tokResolver er resolverProg (fun _ _ => pure ()) i)
-  er.pushInject (Task.Item.sendable resolverItem)
+  match ← er.pushInject (Task.Item.sendable resolverItem) with
+  | .ok () => pure ()
+  | .error _ =>
+      -- A refused stimulus would leave the resolver never fired and this arm waiting on it, so retire the
+      -- staged executor and its peer thread before reporting the setup failure.
+      er.stop
+      let _ ← IO.wait peer
+      throw (IO.userError "controls: the route arm's shared push was refused")
   let mut resolverRounds : Nat := 0
   let mut resolvedNow := false
   while !resolvedNow && resolverRounds < bound do
@@ -1818,7 +1828,13 @@ def executorRoute (bound : Nat) : IO UInt32 := do
         continuationTidX.set (← IO.getTID)
         continuationRunsX.modify (· + 1)
         Task.Join.resolve finished ctx'.resume ()) i)
-  ec.pushInject (Task.Item.sendable creatorItem)
+  match ← ec.pushInject (Task.Item.sendable creatorItem) with
+  | .ok () => pure ()
+  | .error _ =>
+      -- A refused stimulus would leave the completion the arm waits for never produced; retire the carriers
+      -- before reporting the setup failure.
+      c.stop
+      throw (IO.userError "controls: the crossing arm's shared push was refused")
   let mut completionRounds : Nat := 0
   while (← Task.Join.value? finished).isNone && completionRounds < bound do
     completionRounds := completionRounds + 1
@@ -6310,8 +6326,10 @@ private def runArm (e : Ex) (carriers : LeanIn.Runtime.Carriers 256) (label : St
     LeanIn.Task.Async.ofIO do
       accepted.set (some text)
       Event.signal acceptedEvent
-  e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofIndexed (some acceptCancel)
-    (fun i => LeanIn.Runtime.fired acceptCancel e acceptComp (fun _ _ => pure ()) i)))
+  match ← e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofIndexed (some acceptCancel)
+    (fun i => LeanIn.Runtime.fired acceptCancel e acceptComp (fun _ _ => pure ()) i))) with
+  | .ok () => pure ()
+  | .error _ => throw (IO.userError "service-affinity: the driver's accept push was refused")
   Event.wait acceptedEvent
   match ← accepted.get with
   | some "accepted" => pure ()
@@ -6332,7 +6350,13 @@ private def runArm (e : Ex) (carriers : LeanIn.Runtime.Carriers 256) (label : St
   -- the held carrier is released.
   LeanIn.Task.Join.resolve gateCell (LeanIn.Runtime.sharedPush e) ()
   let fenceDone ← Event.new
-  e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction (Event.signal fenceDone)))
+  match ← e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction (Event.signal fenceDone))) with
+  | .ok () => pure ()
+  | .error _ =>
+      -- A refused fence would leave the hold item on A waiting for a release that never comes while the
+      -- fixture's `finally` joins the carriers, so release it before reporting the setup failure.
+      Event.signal blockerRelease
+      throw (IO.userError "service-affinity: the driver's fence push was refused")
   Event.wait fenceDone
   -- The fence proves the waiter was processed; the continuation is a later item. In a shared-route arm the free
   -- carrier takes that item, so acknowledging it before the release settles which carrier runs the continuation
@@ -6351,8 +6375,10 @@ private def runArm (e : Ex) (carriers : LeanIn.Runtime.Carriers 256) (label : St
   let drainComp : LeanIn.Task.Async Unit := do
     shell.drain
     LeanIn.Task.Async.ofIO (Event.signal drainDone)
-  e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofIndexed (some drainCancel)
-    (fun i => LeanIn.Runtime.fired drainCancel e drainComp (fun _ _ => pure ()) i)))
+  match ← e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofIndexed (some drainCancel)
+    (fun i => LeanIn.Runtime.fired drainCancel e drainComp (fun _ _ => pure ()) i))) with
+  | .ok () => pure ()
+  | .error _ => throw (IO.userError "service-affinity: the driver's drain push was refused")
   Event.wait drainDone
   let some afterTid ← arm.after.get
     | throw (IO.userError "service-affinity: the post-await continuation recorded no carrier")
@@ -6408,6 +6434,28 @@ def serviceAffinityContract : IO UInt32 := do
         return { accept := LeanIn.Async.Service.LocalService.accept svc ()
                  drain := LeanIn.Async.Service.LocalService.drain svc
                  outstanding := LeanIn.Async.Service.LocalService.outstanding svc })
+      -- **Refused fence, cleanup only.** The refusal is staged at the public boundary: hold one carrier behind
+      -- an event, close the executor through `Executor.stop`, and observe that the next shared push answers the
+      -- closed error. The held carrier must be released before the carriers are stopped and joined, and the join
+      -- must return, so no worker is left parked by the failed setup.
+      let fenceReady ← Event.new
+      let fenceRelease ← Event.new
+      let fenceDone ← Event.new
+      e.pushPinnedRaw w1 (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction
+        (do Event.signal fenceReady; Event.wait fenceRelease; Event.signal fenceDone))).val
+      Event.wait fenceReady
+      e.stop
+      let refused ← match ← e.pushInject
+          (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction (pure ()))) with
+        | .ok () => pure false
+        | .error _ => pure true
+      Event.signal fenceRelease
+      Event.wait fenceDone
+      carriers.stop
+      carriers.join
+      IO.println s!"serviceAffinityRefusedFence|worker={w1}|fence={if refused then "refused" else "accepted"}|released=1|joined=1"
+      if !refused then
+        throw (IO.userError "service-affinity: the fence push was accepted after the executor stopped")
       return 0
     | _ => throw (IO.userError "service-affinity: fewer than two carriers started")
   finally

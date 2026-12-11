@@ -49,7 +49,9 @@ nothing to retire, and `Runtime.pending` does not count a parked lock waiter.
 
 **Close, drain, and outstanding work.** A channel can be closed: later sends are refused with a visible
 `SendResult.closed`, queued values stay readable, a receiver drains them and then observes `RecvResult.closed`
-(never an inference from a value's absence), and every parked sender or receiver is woken so none stays parked.
+(never an inference from a value's absence), and every parked sender or receiver whose executor still accepts
+pinned work is woken so none stays parked; one whose owner's executor has closed admission is not, and that
+executor is stopping, so its retry has no carrier left to run.
 `close` is idempotent. A `WaitGroup` counts outstanding work with `add`/`done` and parks a `wait` computation
 until the count reaches zero, built from the same waiter list rather than a new scheduler mechanism. `close` and
 `done` are plain `IO` with no step context, so their wakes take each waiter's captured route: a channel waiter
@@ -104,12 +106,28 @@ structure Waiter where
   /-- The cell this waiter parks on. A wake resolves it; resolving it transfers nothing. -/
   wake : Join Unit
   /-- The recorded owner's foreign-safe wake route, when the registering step had one; `none` keeps this
-  operation's caller/shared fallback. -/
-  ownerWake : Option (Item → BaseIO Unit)
+  operation's caller/shared fallback. The route reports the executor's admission decision: `refused` means the
+  recorded owner's executor has stopped accepting pinned work, so the retry has no carrier left to run it. -/
+  ownerWake : Option (Item → BaseIO Sched.Executor.PinnedAdmission)
   /-- The waiting computation's shared route, for a wake issued by an `IO` operation with no step context. -/
   resumeShared : Item → BaseIO Unit
   /-- The waiting computation's cancellation token, read when the entry is pruned. -/
   token : Cancel
+
+/-- **The route one wake takes, with the executor's refusal observed at the wake.** A refused owner wake means
+the recorded owner's executor has stopped accepting pinned work: the waiter's retry was not enqueued, and it has
+no carrier left to run it. The wake is issued after the operation committed its state transition — the channel
+enqueue is the acceptance point, and a receive's dequeue is its value delivery — so the refused notice belongs
+to that waiter's stopped executor and never turns the issuing operation into a failure. The fallback is the
+delivering step's own route for a waiter that recorded no owner. -/
+private def wakeRoute (fallback : Item → BaseIO Unit) (w : Waiter) : Item → BaseIO Unit :=
+  match w.ownerWake with
+  | some route =>
+      fun it => do
+        match ← route it with
+        | .accepted => pure ()
+        | .refused  => pure ()
+  | none => fallback
 
 /-- **Resolve every taken waiter, outside the state lock**, on its own recorded-owner route when it has one and
 on `push` otherwise. The list has already been cleared from the primitive's state, so a resolution here only
@@ -120,16 +138,16 @@ wake is a hint and a second one for the same cell is not a defect.
 waiter registered outside the runtime, a delivery is an item on the route of the worker that runs the step that
 delivers it, so the push is owner-made and a parked waiter is not written to from another thread. A waiter that
 recorded its owner takes the foreign-safe lane for that owner instead, because the delivering step may run on
-another carrier. -/
+another carrier; a refusal there ends the wake (`wakeRoute`). -/
 private def wakeAll (push : Item → BaseIO Unit) (ws : List Waiter) : IO Unit :=
-  for w in ws do Join.resolveFirst w.wake (w.ownerWake.getD push) ()
+  for w in ws do Join.resolveFirst w.wake (wakeRoute push w) ()
 
 /-- **Wake every taken waiter on its own captured route.** For an operation with no step context —
 `Channel.close` and `WaitGroup.done` — a waiter that recorded its owner is delivered to that owner's
 foreign-safe pinned lane; one that recorded none wakes on its captured `resumeShared`, the route that may be
 pushed from a thread that owns no queue (`docs/interface.md` §3). -/
 private def wakeAllShared (ws : List Waiter) : IO Unit :=
-  for w in ws do Join.resolveFirst w.wake (w.ownerWake.getD w.resumeShared) ()
+  for w in ws do Join.resolveFirst w.wake (wakeRoute w.resumeShared w) ()
 
 /-- **The semaphore's state**: the permits available, and the computations parked for one.
 
@@ -466,7 +484,14 @@ private partial def sendStep (c : Channel α) (v : α) (k : SendResult → Ctx �
 
 /-- Send a value, parking the computation while the channel is full. The result is `.sent` when the value
 entered the queue and `.closed` when the channel was closed first; a value that was refused is reported to the
-sender, never dropped silently. -/
+sender, never dropped silently.
+
+**The committed enqueue is the acceptance point, and it comes first.** The state section commits the value (or
+refuses it because the channel is closed) and only then are the taken waiter cells resolved, outside that
+section. So a send succeeds once its value is committed, whatever happens to the individual wakes it issues: a
+waiter whose recorded-owner lane has closed admission has its notice refused on its own stopped executor, and
+that refusal never rewrites the sender's result and never rolls the committed value back. `.closed` stays
+reserved for an enqueue the channel itself refused. -/
 def send (c : Channel α) (v : α) : Task.Async SendResult :=
   ⟨fun k ctx => sendStep c v k ctx⟩
 

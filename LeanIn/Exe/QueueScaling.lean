@@ -55,7 +55,13 @@ def inject (depth : Nat) : IO Nat := do
   let e ← Sched.Executor.new It 256 1
   share (do let _ ← e.isStopping)
   let t0 ← IO.monoNanosNow
-  for _ in [0:depth] do e.pushInjectRaw item
+  for _ in [0:depth] do
+    match ← e.pushInjectRaw item with
+    | .accepted => pure ()
+    | .refused  =>
+        -- A refused enqueue means the gate closed and this depth was never filled; measuring it as a
+        -- completed enqueue would report a run that did not happen, so abort as a setup failure.
+        throw (IO.userError "queue-scaling: the shared inject refused an enqueue")
   for _ in [0:depth] do let _ ← e.popInject
   return (← IO.monoNanosNow) - t0
 

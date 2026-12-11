@@ -26,7 +26,12 @@ flag. The parked count lives with the inject's contents because a push that must
 re-check the inject are then the *same* critical section: that is what makes a cross-carrier wake impossible
 to lose between the check and the wait. A carrier's pinned lane adds its own mutex and one atomic readiness
 word, and that word is deliberately *not* in the shared cell: a park loads it there, but the pusher stores it
-under the lane's lock, so a foreign enqueue no longer enters the shared cell merely to publish readiness.
+under the lane's lock, so a foreign enqueue no longer enters the shared cell merely to publish readiness. One
+more atomic word stands beside those cells for the whole executor: the admission word `stop` closes before it
+publishes the stopping flag, and a foreign pinned push reads it inside the target lane's lock, so the close and
+the admission are decided by the lane's own exclusion without the push entering the shared cell. The push
+reports which happened (`Executor.PinnedAdmission`), so a producer whose delivery needs an outcome can tell an
+accepted item from one the close left out.
 
 ## The critical sections, per queue
 
@@ -115,12 +120,12 @@ before the body's first step, so the accept loop, that first step and the connec
 on that worker's pinned lane. A push the owner makes — the loop draining a raw completion, or an awaited delivery
 from the worker recorded on the connection — takes `Executor.pushPinnedOwnerRaw`: the lane alone, no readiness
 word, no wake. A delivery from another thread — a timer firing off-owner, or a sibling acceptor aborting this
-accept (`Listener.abortAcceptForeign`) — takes `Executor.pushPinnedRaw`: the lane, the readiness word and the
-broadcast. An awaited completion picks between the two verbs by comparing the registering step's recorded worker
-with the accepting worker recorded on the connection, and an unknown worker takes the foreign verb; a raw
-completion states its identity at the call site. On this route, therefore, a thread other than the owner can
-write the lane. The body's completion still takes the ordinary local route, so the registry's join can collect
-it.
+accept (`Listener.abortAcceptForeign`) — takes `Executor.tryPushPinnedRaw`: the lane, the readiness word and the
+broadcast, or a reported refusal once `stop` has closed the lane. An awaited completion picks between the two
+verbs by comparing the registering step's recorded worker with the accepting worker recorded on the connection,
+and an unknown worker takes the foreign verb; a raw completion states its identity at the call site. On this
+route, therefore, a thread other than the owner can write the lane. The body's completion still takes the
+ordinary local route, so the registry's join can collect it.
 
 **This section is history, kept because it is what the code used to do.** The third off-owner local push —
 `LeanIn/Task/Basic.lean`'s `Async.await` and `select`, which registered `ctx.resume` on a `Join` cell and had
@@ -180,6 +185,98 @@ structure CarrierCounters where
   busyNanos : Nat := 0
 deriving Inhabited, Repr
 
+namespace Executor
+
+/-- **What an executor enqueue did.** A result rather than a discarded value because the two outcomes differ to
+the producer: an `accepted` item was enqueued and owes a delivery, while a `refused` item was not enqueued at
+all — `stop` has closed admission, and the owners' final drain covers only what was accepted before that close.
+A producer whose delivery has to be paired with an observable outcome reads this and stops producing for the
+stopped executor instead of assuming the queue took the item. The same two outcomes are reported by the foreign
+pinned push (`Executor.tryPushPinnedRaw`) and by the raw shared push (`Executor.tryPushInjectRaw`). -/
+inductive PinnedAdmission where
+  /-- The item was enqueued and owes one delivery: on the owner's lane (whose readiness word is set) or on the
+  shared list. -/
+  | accepted
+  /-- The executor has closed admission: nothing was appended, no readiness word was set, and no waiter was
+  notified. -/
+  | refused
+deriving Inhabited, BEq, Repr
+
+/-- The representation of an executor's identity token: the serial number `Executor.new` minted for it. Private,
+so the public token type has no numeric projection and no consumer can name the number behind one. -/
+private structure OwnerTokenImpl where
+  /-- The executor's own serial number, unique among the executors one process builds. -/
+  serial : Nat
+
+namespace OwnerToken
+
+/-- The operations behind an owner token, kept in a private spec so the public type has no public constructor
+and no numeric eliminator. -/
+private structure Spec where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation value a mint produced. -/
+  ofImpl : OwnerTokenImpl → ty
+  /-- Unwrap a value for the comparison inside this file. -/
+  toImpl : ty → OwnerTokenImpl
+
+private def specImpl : Spec where
+  ty := OwnerTokenImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end OwnerToken
+
+/-- **A stable identity for one executor instance.** Minted exactly once by `Executor.new` and carried by every
+`Task.Ctx` that executor fires, so an owner-only operation can tell two executors' worker `0` apart. A token
+rather than a number: its representation is the private spec above, so a caller can pass one and compare it with
+`OwnerToken.same`, but cannot construct one, read a serial out of it, or derive it from a worker index. -/
+def OwnerToken : Type := (OwnerToken.spec).ty
+
+namespace OwnerToken
+
+private def ofImpl (i : OwnerTokenImpl) : OwnerToken := (OwnerToken.spec).ofImpl i
+
+private def toImpl (t : OwnerToken) : OwnerTokenImpl := (OwnerToken.spec).toImpl t
+
+/-- The next unused serial number. Global because the identity of an executor is minted before any executor
+holds it, and every mint must be unique even when two executors are built concurrently. -/
+private initialize serialCounter : Std.Mutex Nat ← Std.Mutex.new 0
+
+/-- Mint one executor's identity. Private: `Executor.new` is the only caller, so no other declaration can mint a
+token that would name no executor. -/
+private def mint : IO OwnerToken := do
+  let serial ← serialCounter.atomically do
+    let n ← get
+    set (n + 1)
+    return n
+  return ofImpl ⟨serial⟩
+
+/-- **Whether two tokens name the same executor instance.** The identity comparison an owner check makes; not a
+`BEq` instance, so a token cannot be compared accidentally where a value comparison was meant. -/
+def same (a b : OwnerToken) : Bool := (toImpl a).serial == (toImpl b).serial
+
+end OwnerToken
+
+/-- **The stable identity of one worker of one executor**: the executor's minted token paired with the worker
+index, and nothing else. The constructor is private and the only mint is `Executor.workerId`, so a value is
+always a real executor's real worker; it is data that can be carried across a boundary (a lane selector, an
+owner check) without the holder being able to re-point it at another worker or another executor.
+
+The pair is not a convenience for one number. The token alone cannot tell two workers of one executor apart,
+and the index alone cannot tell two executors apart: a delivery from another executor's worker `0` names the
+same index as this one's, so an owner decision has to compare both halves. -/
+structure WorkerId where
+  private mk ::
+  /-- The minted identity of the executor this worker belongs to. -/
+  token : Executor.OwnerToken
+  /-- The worker's index on that executor, normalized to the carrier count when it was minted. -/
+  index : Nat
+
+end Executor
+
 /-- **The shared cell**: the inject's items and the idle bookkeeping, under one lock.
 
 `served` is what this cell has handed out, so the composition's own take count is the sum of the places an
@@ -214,6 +311,16 @@ stale completion. Overlapping runs therefore neither erase each other's wake nor
   with a waiter parked, so a reading separates an owner-made enqueue (which cannot wake anyone) from a foreign
   delivery (which must). A diagnostic reading, not a scheduling input. -/
   pinnedBroadcasts : Nat := 0
+  /-- **Stop-time settlement items, `(number, owner WorkerId, item)`, keyed by owner.** A settlement whose
+  waiter no further delivery will reach once the executor closes registers here before it parks, carrying the
+  full capability — the executor's minted token and the worker index — so the entry names its owner rather than
+  an index that could belong to another executor. `stop` places every one on that owner's pinned lane inside the
+  same section that publishes `stopping`, so no owner observes the close before its settlement is queued and the
+  take or final drain serves it on that owner's carrier. A registration removed first (`Executor.cancelStop`) is
+  not run; one that arrives after `stopping` is answered `none` and is never retained. -/
+  stopHooks : List (Nat × Executor.WorkerId × α) := []
+  /-- The next stop registration number. -/
+  stopHookNext : Nat := 0
 deriving Inhabited
 
 /-- The composition's own accounting, read component by component: every worker's pool and pinned lane, the
@@ -311,70 +418,10 @@ private def pop (lane : PinnedLane α) : Option (α × PinnedLane α) :=
 
 end PinnedLane
 
-namespace Executor
-
-/-- The representation of an executor's identity token: the serial number `Executor.new` minted for it. Private,
-so the public token type has no numeric projection and no consumer can name the number behind one. -/
-private structure OwnerTokenImpl where
-  /-- The executor's own serial number, unique among the executors one process builds. -/
-  serial : Nat
-
-namespace OwnerToken
-
-/-- The operations behind an owner token, kept in a private spec so the public type has no public constructor
-and no numeric eliminator. -/
-private structure Spec where
-  /-- The value's own type. -/
-  ty : Type
-  /-- Wrap the implementation value a mint produced. -/
-  ofImpl : OwnerTokenImpl → ty
-  /-- Unwrap a value for the comparison inside this file. -/
-  toImpl : ty → OwnerTokenImpl
-
-private def specImpl : Spec where
-  ty := OwnerTokenImpl
-  ofImpl := id
-  toImpl := id
-
-private opaque spec : Spec := specImpl
-
-end OwnerToken
-
-/-- **A stable identity for one executor instance.** Minted exactly once by `Executor.new` and carried by every
-`Task.Ctx` that executor fires, so an owner-only operation can tell two executors' worker `0` apart. A token
-rather than a number: its representation is the private spec above, so a caller can pass one and compare it with
-`OwnerToken.same`, but cannot construct one, read a serial out of it, or derive it from a worker index. -/
-def OwnerToken : Type := (OwnerToken.spec).ty
-
-namespace OwnerToken
-
-private def ofImpl (i : OwnerTokenImpl) : OwnerToken := (OwnerToken.spec).ofImpl i
-
-private def toImpl (t : OwnerToken) : OwnerTokenImpl := (OwnerToken.spec).toImpl t
-
-/-- The next unused serial number. Global because the identity of an executor is minted before any executor
-holds it, and every mint must be unique even when two executors are built concurrently. -/
-private initialize serialCounter : Std.Mutex Nat ← Std.Mutex.new 0
-
-/-- Mint one executor's identity. Private: `Executor.new` is the only caller, so no other declaration can mint a
-token that would name no executor. -/
-private def mint : IO OwnerToken := do
-  let serial ← serialCounter.atomically do
-    let n ← get
-    set (n + 1)
-    return n
-  return ofImpl ⟨serial⟩
-
-/-- **Whether two tokens name the same executor instance.** The identity comparison an owner check makes; not a
-`BEq` instance, so a token cannot be compared accidentally where a value comparison was meant. -/
-def same (a b : OwnerToken) : Bool := (toImpl a).serial == (toImpl b).serial
-
-end OwnerToken
-
-end Executor
 
 /-- An executor: one mutex per worker's pool, one per worker's pinned lane, one readiness word per lane outside
-every lock, one mutex over the shared cell, and one condvar every park waits on. -/
+every lock, one admission word for every foreign pinned push, one mutex over the shared cell, and one condvar
+every park waits on. -/
 structure Executor (α : Type) (cap : Nat) where
   private mk ::
   /-- One pool per carrier, each behind its own lock. A pool's ring is an `OwnerRing` over the two-list
@@ -388,7 +435,7 @@ structure Executor (α : Type) (cap : Nat) where
   /-- **One readiness word per carrier, for its pinned lane, outside every lock.** A foreign enqueue stores it
   with release after pushing into the lane and reads nothing here; a take that drains the lane stores it clear;
   a park loads its own word with acquire while holding the shared cell, which is what makes a foreign push
-  unable to slip between the park's check and its wait (`Executor.pushPinnedRaw` has the two-order argument).
+  unable to slip between the park's check and its wait (`Executor.tryPushPinnedRaw` has the two-order argument).
   An owner-made enqueue does not touch it: the owner is running the step that makes the push and takes the lane
   itself, so it neither sets the word nor wakes anyone. -/
   private pinnedReady       : Array LeanIn.Runtime.AtomicUInt64
@@ -396,6 +443,15 @@ structure Executor (α : Type) (cap : Nat) where
   from one count and never from zero, so an index taken modulo `workers.size` — or `pinned.size`, which is
   that same count — is always in range: there is no fallback cell for an index that cannot occur. -/
   private sizePos : 0 < workers.size ∧ 0 < pinned.size ∧ 0 < pinnedReady.size
+  /-- **The admission word for foreign pinned enqueues**, one for the whole executor and outside every lock.
+  Holds `0` while the lanes accept a delivery from another thread and `1` once `stop` has closed them. `stop`
+  stores it with release before it publishes `stopping`; `Executor.tryPushPinnedRaw` loads it with acquire
+  inside the target lane's section, before it appends, and answers `PinnedAdmission.refused` when it reads the
+  word set. Both ends of that race are then the lane's own exclusion: a push that is admitted holds the lane
+  until its append is complete, so the owner's final drain either follows that append or, when the owner's lane
+  read came first, the push's own load observes this close and the push is refused. The owner-only verb reads
+  nothing here, because its caller is the running owner and cannot be the late producer this word is about. -/
+  private admission : LeanIn.Runtime.AtomicUInt64
   /-- The shared list and the idle counters. The *cell* says a carrier is parked; only the condvar makes a
   thread sleep, and a push notifies under the same lock a park re-checks its predicate under. -/
   private inject            : Std.Mutex (InjectState α)
@@ -408,6 +464,14 @@ structure Executor (α : Type) (cap : Nat) where
   carrier, mutates nothing and notifies nobody; holding the counters lock can nevertheless contend with
   and delay a carrier's accrual. -/
   private counters          : Std.Mutex (List CarrierCounters)
+  /-- **The wake this executor runs when it closes**, installed by the I/O layer's carrier startup. A carrier
+  may be parked in its own native loop poll, which the shared cell's notification does not reach, so a close has
+  to end that park through the loop layer's own wake; `stop` runs this after the flag and the registered
+  settlements are published. The installed callback is that layer's process-wide wake — every loop in its
+  registry, which is the only handle this struct has to the loop layer — so it is installed on any carrier start,
+  including a zero-carrier one, where it is simply never needed. Empty until such a start; harmless for an
+  executor with no native-park carrier. -/
+  private carrierWake       : IO.Ref (Option (BaseIO Unit))
   /-- **This executor's stable identity**, minted once by `Executor.new`. The runtime puts it on every `Ctx` it
   fires, so an owner-only operation can distinguish this executor's worker `i` from the same index of another
   executor; a worker index alone cannot. -/
@@ -449,11 +513,13 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
            pinned            := ps
            pinnedReady       := rs
            sizePos           := ⟨hw, hp, hr⟩
+           admission         := ← LeanIn.Runtime.AtomicUInt64.new 0
            inject            := ← Std.Mutex.new
              { items := {}, parked := 0, total := n, stopping := false, served := 0 }
            cv                := ← Std.Condvar.new
            metered           := false
            counters          := ← Std.Mutex.new ((List.range n).map (fun _ => ({} : CarrierCounters)))
+           carrierWake       := ← IO.mkRef (none : Option (BaseIO Unit))
            token             := token }
 
 /-- **This executor's stable identity token**, read by the runtime when it builds a step's `Ctx`. The represen-
@@ -462,6 +528,18 @@ def Executor.ownerToken (e : Executor α cap) : Executor.OwnerToken := e.token
 
 /-- How many carriers this executor was built with. -/
 def Executor.workerCount (e : Executor α cap) : Nat := e.workers.size
+
+
+/-- **This executor's identity for worker `i`.** The index is normalized the way every lane resolution
+normalizes it, so a minted pair always names a lane the executor has: an index past the carrier count is the
+lane it aliases, not an identity of its own. -/
+def Executor.workerId (e : Executor α cap) (i : Nat) : Executor.WorkerId := ⟨e.token, i % e.workerCount⟩
+
+/-- **Whether `who` names this executor's worker `i`.** Both halves are checked: the token must name this
+executor's minted identity and the index must resolve to the worker being acted on. Equal worker indices from
+two executors are therefore not ownership, and no OS thread id is consulted anywhere in the comparison. -/
+def Executor.identifies (e : Executor α cap) (who : Executor.WorkerId) (i : Nat) : Bool :=
+  Executor.OwnerToken.same who.token e.token && who.index == i % e.workerCount
 
 /-- **Whether this executor accumulates per-carrier counters.** A read of the one flag the item path tests. -/
 def Executor.isMetered (e : Executor α cap) : Bool := e.metered
@@ -496,16 +574,60 @@ private def Executor.pinnedReadyCell (e : Executor α cap) (i : Nat) : LeanIn.Ru
 passes through.
 
 The items are the overflow of a placement or the task a flush cleared out of a slot; either way they are
-appended here rather than written into a pool, because the list is shared. -/
+appended here rather than written into a pool, because the list is shared.
+
+This is the drain's own sink and stays open after `stop`: a flush has already removed the item from its pool
+(`Pool.takeReport` clears the slot before returning it to be flushed), so refusing the append here would destroy
+work the drain had accepted. Admission is decided at the two doors into the list — the foreign pinned push and
+`tryPushInjectRaw` — not at this append. -/
 def Executor.pushItems (e : Executor α cap) (xs : List α) : BaseIO Unit :=
   e.inject.atomically do
     let st ← get
     set { st with items := xs.foldl (fun d x => d.push x) st.items }
     if 0 < st.parked then e.cv.notifyOne
 
-/-- Push one item into the shared list, across a carrier boundary. -/
-def Executor.pushInjectRaw (e : Executor α cap) (x : α) : BaseIO Unit :=
-  e.pushItems [x]
+/-- **Push one item into the shared list across a carrier boundary, reporting whether the executor admitted it.**
+
+The check and the append are the same `e.inject` section that `stop` publishes `stopping` in, so the two orders
+are the whole protocol: the push's section first appends and answers `accepted`, and a stop that follows lets the
+owners' final drain deliver it; `stop`'s section first, and the push answers `refused` without appending
+anything, without setting a readiness word and without waking a waiter. A refused item is therefore never left in
+the list for a drain that has already passed, and an accepted one is always visible to the drain that follows the
+close. -/
+def Executor.tryPushInjectRaw (e : Executor α cap) (x : α) : BaseIO Executor.PinnedAdmission :=
+  e.inject.atomically do
+    let st ← get
+    if st.stopping then
+      return .refused
+    else
+      -- `items.push x` appends this one item to the shared list, inside the section that published `stopping`.
+      set { st with items := st.items.push x }
+      if 0 < st.parked then e.cv.notifyOne
+      return .accepted
+
+/-- The message the closed shared refusal carries; one constant so the error and its recognizer cannot drift. -/
+private def closedSharedMessage : String := "Executor.pushInjectRaw: the shared list has closed admission"
+
+def Executor.closedSharedError : IO.Error :=
+  .userError closedSharedMessage
+
+/-- **Whether `e` is the designated closed shared refusal.** A route that cannot carry the typed result maps
+this one error to `refused`; every other `IO.Error` is a genuine failure and travels unchanged. -/
+def Executor.isClosedSharedError (e : IO.Error) : Bool :=
+  match e with
+  | .userError msg => msg == closedSharedMessage
+  | _              => false
+
+/-- **The shared push, reporting the admission it got**, for the producers whose captured route carries the
+typed decision.
+
+The same gate decides both doors: once `stop` has published `stopping`, this push appends nothing and wakes no
+waiter, so no item is left for a drain that has already passed. The answer is the gate's own — `.accepted` means
+the item is in the shared list for the drain that follows the close, `.refused` means nothing was written — and
+is never synthesised. A captured route with no room for the decision discards it at that adapter, on the
+best-effort Unit producers; this verb does not convert a refusal into a success. -/
+def Executor.pushInjectRaw (e : Executor α cap) (x : α) : BaseIO Executor.PinnedAdmission :=
+  e.tryPushInjectRaw x
 
 /-- Pop one item off the front of the shared list. -/
 def Executor.popInject (e : Executor α cap) : IO (Option α) :=
@@ -532,7 +654,7 @@ executor-wide readiness word is set and no waiter is notified. That is the whole
 step's own re-enqueue takes one lane lock and does not enter the readiness or broadcast path.
 
 Safe only for a caller that is worker `i`'s carrier. A delivery that may arrive from another thread takes
-`pushPinnedRaw` instead. -/
+`tryPushPinnedRaw` instead, which reports whether the executor admitted it. -/
 def Executor.pushPinnedOwnerRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
   (e.pinnedCell i).atomically do
     set ((← get).push x)
@@ -546,6 +668,21 @@ the lane's lock; the shared cell is entered afterwards only to count and issue t
 than one-wake, because the woken carrier must be the one whose readiness word this push set and a single
 notification can be taken by a carrier whose own word is still clear. A call from the owner itself is safe but
 pays for a wake it does not need; an owner-made push uses `pushPinnedOwnerRaw`.
+
+**Admission is decided inside that lane section.** Its first act is an acquire load of the executor's admission
+word; when the word is set, the push appends nothing, stores no readiness, and returns without entering the
+shared cell. `stop` stores that word with release before it publishes `stopping`, so the lane's exclusion
+decides every race between a foreign append and the owner's final drain:
+
+* **The owner's stop-path lane read comes first.** The push's later lane section loads the admission word,
+  which `stop` has already set, and refuses; nothing was accepted that a drain would have to account for.
+* **The push's lane section comes first.** It holds the lane until its append is complete, so the owner's read
+  cannot pass it and the drain serves what it finds.
+
+An item is therefore either refused before acceptance or accepted and visible to the drain of the owner that
+takes that lane, which is the whole claim the stop path rests on. Which of the two happened is the result this
+verb returns: `PinnedAdmission.refused` means nothing was appended, and a producer that must not assume delivery
+stops producing for the stopped executor on it.
 
 `pinnedBroadcasts` counts the broadcast, and only in the branch that actually issues it.
 
@@ -565,16 +702,34 @@ so one of them runs first:
 
 Either order ends with the target runnable, and the drained lane needs no wake at all: the owner whose take
 makes it empty is about to take ordinary work or park, and a park re-reads the word it just cleared. -/
+def Executor.tryPushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) :
+    BaseIO Executor.PinnedAdmission := do
+  let admitted ← (e.pinnedCell i).atomically do
+    let closed ← LeanIn.Runtime.AtomicUInt64.loadAcquire e.admission
+    if closed ≠ 0 then
+      return false
+    else
+      let word := e.pinnedReadyCell i
+      set ((← get).push x)
+      LeanIn.Runtime.AtomicUInt64.storeRelease word 1
+      return true
+  if admitted then
+    e.inject.atomically do
+      let st ← get
+      if 0 < st.parked then
+        set { st with pinnedBroadcasts := st.pinnedBroadcasts + 1 }
+        e.cv.notifyAll
+    return .accepted
+  else
+    return .refused
+
+/-- **The outcome-discarding spelling of a foreign pinned enqueue**, for a caller with no place to report the
+result: the placement is the one `Executor.tryPushPinnedRaw` performs, so a refusal leaves the lane, the
+readiness word and the parked waiters untouched. A caller whose delivery has to be paired with an observable
+outcome — every production pinned producer — takes `Executor.tryPushPinnedRaw` and handles `refused` instead of
+calling this. -/
 def Executor.pushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
-  (e.pinnedCell i).atomically do
-    let word := e.pinnedReadyCell i
-    set ((← get).push x)
-    LeanIn.Runtime.AtomicUInt64.storeRelease word 1
-  e.inject.atomically do
-    let st ← get
-    if 0 < st.parked then
-      set { st with pinnedBroadcasts := st.pinnedBroadcasts + 1 }
-      e.cv.notifyAll
+  let _ ← e.tryPushPinnedRaw i x
 
 /-- Pop one entry off worker `i`'s pinned lane. A pop that leaves the lane empty stores its readiness word clear
 in the same lane section, so a park that reads a word still set from an earlier push re-checks the lane rather
@@ -648,13 +803,160 @@ def Executor.clearFinished (e : Executor α cap) : IO Unit :=
 def Executor.isStopping (e : Executor α cap) : IO Bool :=
   e.inject.atomically do return (← get).stopping
 
-/-- Shutdown: the flag is set under the shared lock, so a park either sees it or is refused, and every
-parked carrier is woken. -/
-def Executor.stop (e : Executor α cap) : IO Unit :=
+/-- **Register a settlement item for one owner's pinned lane**, answering the number that removes it, or `none`
+when `stopping` is already published.
+
+Registration and the close are the shared cell's own section: a registration that arrives first is taken by
+`stop` exactly once; one that arrives after reads `stopping` and is answered `none`, is never retained, and its
+caller settles immediately instead. The identity is checked before anything is stored: `who` must name this
+executor's worker whose lane the item will be placed on, so another executor's worker cannot seed this list.
+
+`stop` places every registered item on its owner's lane inside that section — the lane push and its readiness
+word only, with no second entry into the shared cell — before it publishes `stopping`. The item is therefore
+queued before any owner can observe the close, and the take or final drain that follows the close serves it on
+that owner's carrier: the owner-keyed path, never the shared list and never a continuation run on the thread
+that called `stop`. The registrant must remain idempotent with its waiter's own completion: both claim the one
+settlement of the same cell. -/
+private def Executor.onStopItem (e : Executor α cap) (who : Executor.WorkerId) (x : α) : BaseIO (Option Nat) := do
+  if e.identifies who who.index then
+    e.inject.atomically do
+      let st ← get
+      if st.stopping then
+        return none
+      else
+        let id := st.stopHookNext
+        set { st with stopHookNext := id + 1, stopHooks := st.stopHooks ++ [(id, who, x)] }
+        return some id
+  else
+    return none
+
+/-- **Retire one stop-time settlement that has not run**, bound to the capability's owner exactly as `commit` is:
+only a live registration with this number *and* this very `WorkerId` is removed. A retired number, an unknown
+number, or a registration that names another executor's worker (or another worker of this one) is a no-op with no
+state mutation, so one worker's capability cannot retire another worker's settlement. -/
+private def Executor.cancelStop (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) : IO Unit := do
+  unless e.identifies who who.index do
+    throw (IO.userError "Executor.cancelStop: the identity does not name this executor's worker")
   e.inject.atomically do
     let st ← get
-    set { st with stopping := true }
+    let keeps (p : Nat × Executor.WorkerId × α) : Bool :=
+      match p with
+      | (n, reg, _) =>
+          !(n == id && Executor.OwnerToken.same reg.token who.token && reg.index == who.index)
+    set { st with stopHooks := st.stopHooks.filter keeps }
+
+/-- **Commit one settlement for one owner, retiring its stop registration in the same transition.**
+
+The shared cell's section is the arbitration between a waiter's own completion and the close: the registration
+`id` is removed and the item is placed on owner `who`'s pinned lane (`accepted`) only while `stopping` is false;
+once that section has published the close, the answer is `refused` and nothing is placed. The caller's own
+completion and the stop drain therefore cannot both queue a settlement: whichever section runs first wins, the
+loser's item never exists, and exactly one item reaches the owner's carrier. The identity is checked first.
+
+The **origin** says which thread makes the delivery, and it is the caller's to state rather than something read
+from an OS thread id:
+
+* **Foreign** (`ownerOrigin = false`): the completion may arrive on any thread — another carrier, a timer, a
+  teardown. The item is live work for a carrier that may already be parking, so the append stores the lane's
+  readiness word and, when a waiter is parked, counts one broadcast and wakes every parked carrier. The count
+  moves only in the branch that actually issues `notifyAll`.
+* **Owner** (`ownerOrigin = true`): the delivery is made by the owner's own carrier loop, so that carrier is
+  running and will take the lane itself. The append takes the lane alone — no readiness word, no broadcast, no
+  wake — exactly as `Executor.pushPinnedOwnerRaw` does for a raw owner-made delivery.
+
+Both origins share the one-shot arbitration above, so a registration is settled exactly once either way.
+
+`refused` means the caller does not append anything and does not need to: the stop section has taken the
+registration and will place the closed settlement itself. The commit is one-shot — a registration is live
+exactly once — so a repeated or retired id is refused without a queue mutation. -/
+private def Executor.commitStopItemCore (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α)
+    (ownerOrigin : Bool) : BaseIO Executor.PinnedAdmission := do
+  let ownerOk := e.identifies who who.index
+  e.inject.atomically do
+    let st ← get
+    if !ownerOk || st.stopping then
+      return .refused
+    else
+      -- One-shot: the registration must be live and name this very owner. A retired, absent or mismatched id is
+      -- refused without touching the queues, so a second commit cannot duplicate the settlement.
+      match st.stopHooks.find? (fun p => p.1 == id) with
+      | some (_, who', _) =>
+          if Executor.OwnerToken.same who'.token who.token && who'.index == who.index then
+            -- Only a delivery that can reach a parked carrier notifies, and only the branch that notifies
+            -- counts a broadcast. An owner-made delivery wakes nobody because its carrier is running.
+            let notify := !ownerOrigin && 0 < st.parked
+            set { st with
+              stopHooks := st.stopHooks.filter (fun p => p.1 ≠ id)
+              pinnedBroadcasts := if notify then st.pinnedBroadcasts + 1 else st.pinnedBroadcasts }
+            (e.pinnedCell who.index).atomically do
+              set ((← get).push x)
+              unless ownerOrigin do
+                LeanIn.Runtime.AtomicUInt64.storeRelease (e.pinnedReadyCell who.index) 1
+            if notify then e.cv.notifyAll
+            return .accepted
+          else
+            return .refused
+      | none => return .refused
+
+/-- **Commit a settlement the owner itself delivered**, retiring the registration in the same transition: the
+owner-origin spelling of `Executor.commitStopItemCore`. The lane takes the item alone — no readiness word and no
+wake — because the owning carrier is the thread making this delivery and will take its own lane. -/
+private def Executor.commitStopItemOwner (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α) :
+    BaseIO Executor.PinnedAdmission :=
+  e.commitStopItemCore who id x true
+
+/-- **Commit a settlement that may arrive from any thread**, retiring the registration in the same transition:
+the foreign-origin spelling of `Executor.commitStopItemCore`. The lane becomes ready and, with a waiter parked,
+one broadcast is counted and every parked carrier is woken. -/
+private def Executor.commitStopItem (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α) :
+    BaseIO Executor.PinnedAdmission :=
+  e.commitStopItemCore who id x false
+
+/-- **Install the wake `stop` runs after the close is published.** A carrier parked in its own native loop poll
+is not reached by the shared cell's condition variable, so stopping also ends that park through this callback.
+The I/O layer installs its carrier-loop wake before it starts any carrier thread; the executor itself does not
+know the loop layer. -/
+def Executor.setCarrierWake (e : Executor α cap) (wake : BaseIO Unit) : IO Unit :=
+  e.carrierWake.set (some wake)
+
+/-- **Shutdown: close foreign pinned admission, then set the flag under the shared lock and wake every parked
+carrier.**
+
+The admission word goes first, with release. It is not what orders an append against the flag — an admitted
+push may append after the store — but it makes the lane's exclusion decisive: a push reads the word inside the
+target lane's section and holds that lane across its append, so the owner's stop-path lane read either follows
+the append or, if it came first, the push's own load observes this close and refuses. The flag itself is set
+under the shared lock, so a park either sees it or is refused.
+
+Two wakes follow the published close: the shared cell's `notifyAll`, for a carrier parked on this executor, and
+the loop layer's process-wide carrier-loop wake (`Executor.setCarrierWake`), which ends the native poll of every
+loop in that layer's registry — the executor has no per-instance handle to it — so a carrier parked in the loop
+it owns is reached too. Both run after `stopping` and the registered settlements are published, so a woken
+carrier re-checks the flag and drains what the close queued. The wake runs outside the shared cell. -/
+def Executor.stop (e : Executor α cap) : IO Unit := do
+  LeanIn.Runtime.AtomicUInt64.storeRelease e.admission 1
+  -- **The registrations and the close are one section.** Every registered settlement item is placed on its
+  -- owner's pinned lane inside this section — the lane push and its readiness word, with no second entry into
+  -- the shared cell — before `stopping` is published, so no owner can observe the close before its settlement
+  -- is queued. The section's own `notifyAll` releases a parked owner, and the take or final drain serves the
+  -- item on that owner's carrier. A registration arriving after this section reads `stopping` and settles
+  -- immediately instead of being retained.
+  e.inject.atomically do
+    let st ← get
+    for (_, who, x) in st.stopHooks do
+      unless e.identifies who who.index do
+        throw (IO.userError "Executor.stop: a registered settlement names another executor's worker")
+      (e.pinnedCell who.index).atomically do
+        set ((← get).push x)
+        LeanIn.Runtime.AtomicUInt64.storeRelease (e.pinnedReadyCell who.index) 1
+    set { st with stopping := true, stopHooks := [] }
     e.cv.notifyAll
+  -- **A carrier parked in its own native loop poll is woken here**, outside the shared cell. The condition
+  -- variable above releases a carrier parked on the executor, but not one parked in the I/O loop it owns, so
+  -- the close runs the wake the loop layer installed when it started carriers. It runs after the flag and the
+  -- registered settlements are published, so every woken carrier re-checks `stopping` and takes what the close
+  -- queued rather than observing a half-published close.
+  if let some wake ← e.carrierWake.get then (liftM wake : IO Unit)
 
 /-! ### A worker's own queue -/
 
@@ -769,13 +1071,14 @@ is not running a step — and the shared list, the stopping flag and *its own* a
 re-checked **inside** the shared section that records the park and waits. The word lives outside both the
 lane's lock and this one, so the acquire load inverts no lock order and never waits on the pusher. An
 owner-made enqueue needs no word: its caller is the owner running a step, so it cannot be the parked wait this
-predicate protects. That re-check is what a foreign push cannot slip past: the pusher stores the word before it
-takes this cell, so this load sees the word set when the pusher's section ran first, and otherwise the pusher
-enters only after the park is recorded and broadcasts — the case split is stated once at `pushPinnedRaw`.
+predicate protects. That re-check is what an admitted foreign push cannot slip past: the pusher stores the word
+before it takes this cell, so this load sees the word set when the pusher's section ran first, and otherwise
+the pusher enters only after the park is recorded and broadcasts — the case split is stated once at
+`tryPushPinnedRaw`.
 
-The word is resolved at the same modulo-normalized index `pushPinnedRaw` writes and `pinnedCell` resolves, so an
-index past the carrier count reads the word of the lane that index aliases rather than missing it entirely. The
-park is recorded in the shared cell, which is what makes `parked` readable — and what a push tests before it
+The word is resolved at the same modulo-normalized index `tryPushPinnedRaw` writes and `pinnedCell` resolves, so
+an index past the carrier count reads the word of the lane that index aliases rather than missing it entirely.
+The park is recorded in the shared cell, which is what makes `parked` readable — and what a push tests before it
 notifies. -/
 def Executor.park (e : Executor α cap) (i : Nat) : IO Bool := do
   let empty ← (e.cell i).atomically do return (← get).inFlight == 0
@@ -884,12 +1187,97 @@ def Executor.noteTid (e : Executor α cap) (i : Nat) : IO Unit := do
   e.counters.atomically do
     set (countersAt i (fun c => { c with tid := tid }) (← get))
 
+/-- **One worker's owner-keyed close-hook capability.** Its representation is private and the only value is the
+one `Executor.ownerStop` mints for a worker of this executor, so the register/cancel/`same`/commit/commitOwner
+operations are the whole surface: a delivery that must settle on its owner's carrier after the close registers
+an item before it parks, a settlement that arrives another way retires the registration, and a committed
+transition retires and queues the item in one step. The commit's origin is the caller's to state — a delivery
+the owner's own carrier loop made takes the lane alone (`commitOwner`), while one that can arrive from any
+thread makes the lane ready and wakes a parked carrier (`commit`). `same` is how a producer tells which case its
+delivery is in: it compares two capabilities as full worker identities, so the lane this one acts on is the
+loop owner's only when the two were minted for the same executor and worker. -/
+structure Executor.OwnerStop (α : Type) where
+  private mk ::
+  /-- Register an item for the owner's pinned lane, answering its retirement number or `none` once the close has
+  taken its registrations. -/
+  private registerImpl : α → BaseIO (Option Nat)
+  /-- Retire a registration whose settlement arrived another way. -/
+  private cancelImpl   : Nat → IO Unit
+  /-- Retire a registration and place the item on the owner's lane in one committed transition. -/
+  private commitImpl   : Nat → α → BaseIO Executor.PinnedAdmission
+  /-- The same transition for a settlement the owner's own carrier loop delivered: the lane alone, with no
+  readiness word, broadcast or wake. -/
+  private commitOwnerImpl : Nat → α → BaseIO Executor.PinnedAdmission
+  /-- The worker this capability was minted for. Kept so two capabilities can be compared as identities; it is
+  never exposed as a number. -/
+  private who           : Executor.WorkerId
+
+namespace Executor
+namespace OwnerStop
+
+/-- Register an item with this worker's owner-keyed close hook. -/
+def register (c : Executor.OwnerStop α) (x : α) : BaseIO (Option Nat) := c.registerImpl x
+
+/-- Retire a registration whose settlement arrived another way. -/
+def cancel (c : Executor.OwnerStop α) (id : Nat) : IO Unit := c.cancelImpl id
+
+/-- Retire the registration and place the item on the owner's lane in one committed transition. The delivery may
+arrive from any thread, so the lane is made ready and every parked carrier is woken. -/
+def commit (c : Executor.OwnerStop α) (id : Nat) (x : α) : BaseIO Executor.PinnedAdmission :=
+  c.commitImpl id x
+
+/-- Retire the registration and place the item on the owner's lane in one committed transition, for a delivery
+the owner's own carrier loop made: the lane alone, with no readiness word, broadcast or wake. -/
+def commitOwner (c : Executor.OwnerStop α) (id : Nat) (x : α) : BaseIO Executor.PinnedAdmission :=
+  c.commitOwnerImpl id x
+
+/-- **Whether two capabilities were minted for the same worker of the same executor.** The comparison is the
+full `WorkerId` — the executor's minted token and the normalized worker index — so the same numeric worker
+index in another executor's capability is not a match. A delivery uses it to ask whether the lane it commits to
+is the lane the connection's route installed for the loop that delivers the completion. -/
+def same (a b : Executor.OwnerStop α) : Bool :=
+  Executor.OwnerToken.same a.who.token b.who.token && a.who.index == b.who.index
+
+end OwnerStop
+end Executor
+
+/-- **The owner-keyed close-hook capability for one worker of this executor.** The identity is checked by the
+operations that use it; this value only names the lane they act on. -/
+def Executor.ownerStop (e : Executor α cap) (who : Executor.WorkerId) : Executor.OwnerStop α :=
+  ⟨(fun it => e.onStopItem who it), (fun id => e.cancelStop who id),
+   (fun id it => e.commitStopItem who id it), (fun id it => e.commitStopItemOwner who id it), who⟩
+
+/-- **The owner's final drain on the stop path.**
+
+Called by the carrier that has just observed `stopping`, it takes and fires until nothing is left. The empty
+take that observed the flag can itself precede a foreign push's append, so leaving there would abandon an item
+the push had already been accepted for; this pass is what serves it. Termination is the close's: after `stop`
+no foreign push is accepted, so the lane cannot gain an item behind this loop, and the loop ends at the first
+empty take.
+
+The identity is checked before the lane is touched. `who` carries the executor's minted token and the worker
+index, and it must name both this executor and the worker `i` whose lane this drain will read: a token from
+another executor at the same index is refused loudly rather than allowed to drain a lane that is not that
+executor's. Neither half is enough alone, and no OS thread id stands in for either. -/
+def Executor.drainAfterStop (e : Executor α cap) (who : Executor.WorkerId) (i : Nat)
+    (fire : Nat → α → IO Unit) : IO Unit := do
+  unless e.identifies who i do
+    throw (IO.userError
+      s!"Executor.drainAfterStop: the identity does not name worker {i} of this executor, so this lane has \
+         a different owner")
+  let mut go := true
+  while go do
+    match ← e.takeFor i with
+    | some x => e.fireMetered i fire x
+    | none   => go := false
+
 /-- **A carrier's shift.**
 
 Take or park, until `stopping` is seen with nothing left to take; `fire` is the caller's, because what an item
-is and how it runs belong to the layer above. A stop is a *drain*: the loop leaves when the flag is set **and**
-this worker's own queue, its owner-only pinned lane and the shared list are all empty, which is what `takeFor`
-returning `none` with `stopping` set means.
+is and how it runs belong to the layer above. A stop is a *drain*: when the flag is seen, the loop takes and
+fires once more until `takeFor` returns `none`, through the same owner-checked pass `Executor.drainAfterStop`
+gives the runtime carrier, and only then leaves. That pass is not a courtesy: the empty take that observed the
+flag can precede a foreign push's append, and it is what serves an item that push was already accepted for.
 
 There is deliberately **no** staged cut on this path. A cut on the wake half — the shared push's notify, this
 predicate's re-check of the shared list, the take's consultation of it — reds the shipped single-carrier
@@ -898,12 +1286,15 @@ the staged reds this milestone measures are the parallel entry and the steal, an
 accounting. -/
 def Executor.workerLoop (e : Executor α cap) (fire : Nat → α → IO Unit) (i : Nat) : IO Unit := do
   e.noteTid i
+  let owner := e.workerId i
   let mut go := true
   while go do
     match ← e.takeFor i with
     | some x => e.fireMetered i fire x
     | none   =>
-      if ← e.isStopping then go := false
+      if ← e.isStopping then
+        e.drainAfterStop owner i fire
+        go := false
       else let _ ← e.park i; pure ()
 
 /-! ### The driver's operations: worker 0 on the calling thread -/

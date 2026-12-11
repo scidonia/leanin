@@ -111,9 +111,15 @@ def Conn.shutdown (c : Conn) (_hooks : Hooks) : Task.EAsync IO.Error Unit :=
 A pinned computation belongs to the carrier that owns its connection. Its representation is one runtime step
 plus the connection's environment, and it is file-private: a consumer holds a `Pinned` token, composes it with
 `Monad`/`MonadExcept`, and hands it back to a route in this file. The only way across to the shared side is the
-typed crossing below, and the only way to run arbitrary IO on the owner is `PinnedConn.awaitLeaf`, which routes
-the completion back through the connection's installed delivery route.
+typed crossing below, and the only way to run arbitrary IO on the owner is `PinnedConn.awaitLeaf`, which
+settles the completion through the connection owner's close registration so it resumes on that owner's carrier.
 -/
+
+/-- The error an owner-side waiter reports when the connection owner's executor closed before the awaited work
+settled. It is the public result of a `Pinned.await` whose child never completed, of a `Pinned.sleep` whose
+timer never fired, and of a `PinnedConn.awaitLeaf` whose effect never completed. -/
+private def closedError : IO.Error :=
+  .userError "Pinned: the connection owner's executor closed before the awaited work settled"
 
 /-- The environment a pinned computation runs with: the executor identity and the worker that own the connection
 it serves. Private: ownership is a property of the connection's installed delivery route, so it is never a value a
@@ -127,18 +133,32 @@ private structure PinnedEnv where
   same worker index — another executor's worker `0` is a different owner. -/
   executorToken : Sched.Executor.OwnerToken
   /-- The owner's foreign-safe lane enqueue, callable off-owner. It sets readiness and broadcasts to a parked
-  owner; it delivers initial finalizer cleanup, every pending `Pinned.await` continuation (the resolver's
-  executor cannot be inferred from its worker number), and `Pinned.sleep` timer fires. -/
+  owner, and it delivers the completion of a `Pinned.awaitShared` crossing, whose resolver may be on another
+  executor with the same worker number. -/
   cleanupPush : Task.Item → BaseIO Unit := fun _ => pure ()
   /-- The owner-only enqueue used by computations already executing on the owner carrier; finalizer continuations
-  use it when re-enqueueing after they park. Deferred `Pinned.await` completions use `cleanupPush` instead,
-  because their resolver may be on another executor with the same worker number. -/
+  use it when re-enqueueing after they park. -/
   ownerPush : Task.Item → BaseIO Unit := fun _ => pure ()
+  /-- The same foreign-safe lane enqueue as `cleanupPush`, reporting the executor's admission decision. The one
+  producer whose public result must match the delivery it asks for is `Pinned.cancelShared`: a request the target
+  owner's executor refused was not enqueued, so the answer cannot be the `.ok ()` that means admitted. No
+  default: a route that stores the outcome must be given the verb that reports it. -/
+  admissionPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission
   /-- Whether the recorded owner's route is still available, read before a request from another carrier is
   enqueued. A stopped executor keeps its lane values, but no carrier will take an item from them, so a request
   that would land there answers an error instead of leaving a request nothing can settle. No default: a route
   is only live when the construction site says how that is read. -/
   routeLive : IO Bool
+  /-- Register a settlement item for this connection owner's pinned lane, answering the number that removes it or
+  `none` once the owner's executor has taken its stop registrations. -/
+  onStopItem : Task.Item → BaseIO (Option Nat)
+  /-- Retire a stop registration and place the waiter's own settlement on the owner's lane in one committed
+  transition (`Executor.commitStopItem`). Refused once the close has published: the stop section has taken the
+  registration and places the closed settlement itself, so the caller queues nothing. -/
+  commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- Retire one registration whose settlement will never be delivered — a sleep cancelled before its timer
+  armed never parks, so its pre-registered closed item must not wait for the close. -/
+  cancelStop : Nat → IO Unit
 
 namespace Pinned
 
@@ -346,10 +366,11 @@ private structure PinnedTaskImpl (α : Type) where
   owner : Nat
   /-- The identity of the executor that owns the child. A worker index is only meaningful within this executor. -/
   executorToken : Sched.Executor.OwnerToken
-  /-- The captured owner's foreign-safe pinned-lane enqueue. A request from another carrier is delivered here
-  rather than through the requesting step's own route, whose worker index names a carrier of the requesting
-  executor rather than of the owner's. -/
-  foreignPush : Task.Item → BaseIO Unit
+  /-- The captured owner's foreign-safe pinned-lane enqueue, reporting the executor's admission decision. A
+  request from another carrier is delivered here rather than through the requesting step's own route, whose
+  worker index names a carrier of the requesting executor rather than of the owner's; the reported refusal is
+  what keeps `Pinned.cancelShared` from answering `.ok ()` for a request that was not enqueued. -/
+  foreignPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission
   /-- Whether the captured owner's route is still available. -/
   routeLive : IO Bool
 
@@ -389,8 +410,10 @@ namespace PinnedConn
 /-- Build a pinned connection from the socket, the executor identity and the worker that owns it. Private: a route
 in this file constructs one only after installing that worker's delivery route on the connection. -/
 private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.OwnerToken)
-    (cleanupPush ownerPush : Task.Item → BaseIO Unit) (routeLive : IO Bool) : PinnedConn :=
-  (PinnedConn.spec).ofImpl ⟨c, ⟨owner, executorToken, cleanupPush, ownerPush, routeLive⟩⟩
+    (cleanupPush ownerPush : Task.Item → BaseIO Unit)
+    (admissionPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission) (routeLive : IO Bool)
+    (cancelStop : Nat → IO Unit) : PinnedConn :=
+  (PinnedConn.spec).ofImpl
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -403,7 +426,8 @@ namespace PinnedTask
 Private: only `Pinned.spawn` does. -/
 private def ofHandle {α : Type} (h : Task.Task (Except IO.Error α)) (owner : Nat)
     (executorToken : Sched.Executor.OwnerToken)
-    (foreignPush : Task.Item → BaseIO Unit) (routeLive : IO Bool) : PinnedTask α :=
+    (foreignPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission) (routeLive : IO Bool) :
+    PinnedTask α :=
   (PinnedTask.spec α).ofImpl ⟨h, owner, executorToken, foreignPush, routeLive⟩
 
 /-- The handle and owner behind a pinned child task, for this file's operations. -/
@@ -431,7 +455,9 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
             resume := env.ownerPush
             routeAt := fun _ => env.ownerPush
             resumeShared := ctx.resumeShared
-            ownerWake := some fun _ => env.cleanupPush
+            resumeSharedAdmission := ctx.resumeSharedAdmission
+            ownerStop := ctx.ownerStop
+            ownerWake := some fun _ => env.admissionPush
             executorToken := some env.executorToken
             worker := env.owner
             workerKnown := true
@@ -449,7 +475,14 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
           catch e =>
             if ← handedOff.get then throw e
             else complete (.error e))
-        env.cleanupPush item
+        match ← env.admissionPush item with
+        | .accepted => pure ()
+        | .refused  =>
+            -- The owner's lane is closed, so the finalizer's first step was not enqueued. The slot this start
+            -- claimed must still be accounted, or the cancellation's terminal publication — which requires
+            -- every claimed slot to be done — would wait forever: report the owner-unavailable failure
+            -- through the finalizer's own completion.
+            complete (.error (.userError "Pinned.finally: the connection owner's executor stopped accepting work before the finalizer could start"))
       let combine (r : Except IO.Error α) (cleanup : Except IO.Error Unit) : Except IO.Error α :=
         match cleanup with
         | .error e => .error e
@@ -472,10 +505,11 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
 /-- **Sleep on the caller's clock.** The timer is armed on the caller's clock and the step parks on its own
 cell, so no other carrier is occupied while it waits; a fire that wins resumes the parked step with `.ok ()`. The
 fire runs on whichever thread drives the clock's timer, not as a step of this computation, so its settlement is
-delivered through the environment's foreign-safe push (`env.cleanupPush`) onto the connection owner's pinned
-lane — the lane, the readiness bit and the broadcast — rather than through the shared inject, and the fire then
-ends every carrier loop's native park (`Io.wakeCarrierLoops`), the wake a carrier parked in its loop's poll needs
-to see the lane item.
+committed through the environment's owner-keyed close registration (`env.commitStop`): the commit retires the
+registration and places the sole result item on the connection owner's pinned lane, while a refusal means the
+stop section already placed the closed item. Nothing is published on the timer's thread, so the cell is written
+only by the item that won that arbitration; an accepted settlement then ends every carrier loop's native park
+(`Io.wakeCarrierLoops`), the wake a carrier parked in its loop's poll needs to see the lane item.
 
 A cancelled sleep retires its timer. The step registers the timer's retirement as a cancellation observer of its
 own token before it arms, so a cancellation that wins while the deadline is still queued or wheeled takes the
@@ -487,13 +521,29 @@ taken as due is decided by the same token the step observes: the cell takes one 
 def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
   Pinned.ofRun fun env => ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Unit)))
+    -- The one-shot close settlement is registered before the timer is armed and before the step can park: the
+    -- stop section places the closed item on the owner's lane, where it publishes the closed error and enqueues
+    -- the parked awaiter on that worker's own queue. A refused registration means the close already took its
+    -- registrations, so this sleep settles closed on its own carrier instead of arming a timer nothing can
+    -- settle.
+    let closedItem : Task.Item :=
+      Task.Item.ofIndexed none (fun i => do
+        let _ ← Task.Join.resolveFirst? cell (ctx.routeAt i) (.error closedError)
+        pure ())
+    let some stopId ← env.onStopItem closedItem | k (.error closedError) ctx
     -- The fire and the retirement run on whichever thread armed or retired the timer, not necessarily the
-    -- connection's carrier. A winning settlement is delivered through the connection's foreign-safe pinned
-    -- lane, which sets the owning worker's readiness bit and broadcasts, and then ends its native park; a
-    -- losing settlement wakes nothing.
+    -- connection's carrier. A settlement commits its result item through the close registration: the commit
+    -- retires the registration and queues the item on the owner's lane, while a refusal means the stop section
+    -- already placed the closed item. Nothing is published here, so the cell is written only by the item that
+    -- won the arbitration.
     let settle (o : Except IO.Error Unit) : IO Unit := do
-      if ← Task.Join.resolveFirst? cell env.cleanupPush o then
-        Io.wakeCarrierLoops
+      let item : Task.Item :=
+        Task.Item.ofIndexed none (fun i => do
+          let _ ← Task.Join.resolveFirst? cell (ctx.routeAt i) o
+          pure ())
+      match ← env.commitStop stopId item with
+      | .accepted => Io.wakeCarrierLoops
+      | .refused  => pure ()
     let fire : IO Unit := settle (.ok ())
     let onCancel : IO Unit := settle (.error cancelledError)
     -- The timer's retirement, written once the arm returns and taken by whichever route applies it, so the
@@ -509,8 +559,9 @@ def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
       retire
     match ← watchCancel ctx.cancel retireNow with
     | none =>
-        -- The cancellation claimed the sleep before its timer existed, so there is nothing to retire: this
-        -- step stops here and the cancelled computation's own handle carries the outcome.
+        -- The cancellation claimed the sleep before its timer existed, so nothing will arm or park. Retire the
+        -- pre-registered close settlement as well: it must not outlive the sleep that can no longer use it.
+        env.cancelStop stopId
         pure ()
     | some registration =>
         let unwatch : IO Unit := unwatchCancel ctx.cancel registration
@@ -520,8 +571,10 @@ def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
             clock.scheduleCancel d ctx.cancel (do unwatch; fire) (do unwatch; onCancel)
           catch e =>
             -- The arm refused before it queued anything (a loop a harness clock drives), so the observer has
-            -- no timer to retire and must not outlive the failed arm.
+            -- no timer to retire and must not outlive the failed arm. The step never parks, so its
+            -- pre-registered close settlement is retired before the failure is rethrown.
             unwatch
+            env.cancelStop stopId
             throw e
         retireRef.atomically do set retire
         -- A cancellation that drained the observer before the slot was written retired nothing, so it is
@@ -544,16 +597,16 @@ def spawn {α : Type} (a : Pinned α) : Pinned (PinnedTask α) :=
     | some w =>
         if w == env.owner then
           let h ← Task.MonadAsync.spawn (Pinned.run a env)
-          pure (PinnedTask.ofHandle h env.owner env.executorToken env.cleanupPush env.routeLive)
+          pure (PinnedTask.ofHandle h env.owner env.executorToken env.admissionPush env.routeLive)
         else
           throw (.userError s!"Pinned.spawn: worker {w} is not the connection's owner {env.owner}")
 
 /-- **Await a child this connection started.** The guard runs before any await: the step must know its worker,
 must be on the child's executor, and that worker must be both this connection's owner and the child's owner, or
 the await is refused through the pinned error channel. A same-number caller from another executor is not
-ownership. Only an admitted, same-owner step reaches the raw await. A pending child's deferred continuation is
-re-enqueued through this connection's captured foreign-safe owner route, because the resolver's worker number
-alone cannot identify its executor. -/
+ownership. Only an admitted, same-owner step reaches the raw await. A pending child's result commits through
+the connection owner's close registration, so it reaches that owner's carrier exactly once and the stop's
+closed settlement competes with it in one transition rather than racing it. -/
 def await {α : Type} (t : PinnedTask α) : Pinned α :=
   Pinned.ofRun fun env => do
     let impl := PinnedTask.toImpl t
@@ -568,11 +621,28 @@ def await {α : Type} (t : PinnedTask α) : Pinned α :=
             match ← impl.handle.cell.value? with
             | some v => k v ctx
             | none =>
-                Task.Join.onReady impl.handle.cell ctx fun r _ => do
-                  -- The firing context retains the waiter's executor token, so its numeric worker alone cannot
-                  -- distinguish an owner resolver from worker 0 of another executor. Always use the captured
-                  -- foreign-safe owner route for this deferred continuation.
-                  env.cleanupPush (Task.Item.ofDeferred ctx fun ctx'' => k r ctx'')⟩
+                -- The child's cell is not resolved. Two settlements exist: the child's own result and the
+                -- closed error the close path holds. The registration and the child's commit are one
+                -- shared-cell transition (`commitStop`): the child retires the registration and queues its
+                -- result only while the close is unpublished; once the close has published, it queues nothing
+                -- and the stop section queues the closed settlement itself. Exactly one item reaches the
+                -- owner's carrier, and the loser queues no duplicate.
+                let resultItem (r : Except IO.Error α) : Task.Item :=
+                  Task.Item.ofDeferred ctx fun ctx'' => k r ctx''
+                let closedItem : Task.Item :=
+                  Task.Item.ofDeferred ctx fun ctx'' => k (.error closedError) ctx''
+                match ← env.onStopItem closedItem with
+                | some id =>
+                    Task.Join.onReady impl.handle.cell ctx fun r _ => do
+                      match ← env.commitStop id (resultItem r) with
+                      | .accepted => pure ()
+                      | .refused  => pure ()
+                | none =>
+                    -- The close already took its registrations, so the child's commit would be refused too.
+                    -- Settle the await closed as the pinned effect's value on this carrier: the error travels
+                    -- through the step's own continuation, where an enclosing `Pinned.handle` recovers it,
+                    -- rather than as a thrown IO exception that would end the carrier before its final drain.
+                    k (.error closedError) ctx⟩
         else
           throw (.userError
             s!"Pinned.await: worker {w} is not the owner {env.owner} of the connection and its child \
@@ -607,7 +677,8 @@ def cancel {α : Type} (t : PinnedTask α) (e : IO.Error) : Pinned Unit :=
 the captured target-owner lane, including when the requester is on another executor; the caller does not write
 owner-local state. For that request, `.ok ()` means admitted/enqueued, not settled. With a live route, a
 completed or already cancelling target returns `.ok ()` without another enqueue; an unavailable owner route
-returns `.error` even if the target is already terminal.
+returns `.error` even if the target is already terminal, and so does a route whose executor refuses the enqueue
+because its close raced the `routeLive` read: `.ok ()` is only answered for a request whose item the lane took.
 The cross-executor public guarantee covers a detached requester and one target-owner `Pinned.await` waiter; it
 does not establish behavior for multiple or arbitrary concurrent owner-side waiters. The same-executor non-owner
 route remains available. -/
@@ -621,9 +692,13 @@ def cancelShared {α : Type} (t : PinnedTask α) (e : IO.Error) : Shared (Except
         match ← impl.handle.cell.value? with
         | some _ => k (.ok ()) ctx
         | none =>
-            impl.foreignPush
-              (Task.Item.ofAction (Task.Task.cancel impl.handle ctx.resumeShared (Except.error e)))
-            k (.ok ()) ctx
+            match ← impl.foreignPush
+                (Task.Item.ofAction (Task.Task.cancel impl.handle ctx.resumeShared (Except.error e))) with
+            | .accepted => k (.ok ()) ctx
+            | .refused  =>
+                k (.error (.userError
+                  "Pinned.cancelShared: the target owner's executor stopped accepting pinned work before the \
+                   request")) ctx
     else
       k (.error (.userError "Pinned.cancelShared: the target owner's route is no longer available")) ctx⟩
 
@@ -734,9 +809,16 @@ inductive LeafResult (α : Type) where
   | abort (e : IO.Error)
 
 /-- **Run one callback-registered effect on the connection it belongs to.** `register` is invoked once, in this
-step, with the completion callback; every completion it reports re-enters the pinned step only through the
-connection's installed owner route (`Io.Conn.deliverOnOwner`), so an effect a timer or another carrier completes
-still resumes on the carrier that owns the connection. The first completion wins and later ones are dropped.
+step, with the completion callback. The step registers its closed settlement with the connection owner's
+close capability before `register` runs, and every completion it reports commits its result item through the
+same capability: the registration is retired and the item placed on the owner's pinned lane in one transition
+while the close is open, and a refused commit means the stop section has already placed the closed item. A
+completion that wins the registration publishes its outcome before it commits, so a stop that takes the
+registration in that race still settles the step with the effect's own outcome rather than the closed error.
+Either way exactly one item settles the step, on the carrier that owns the connection, so an effect a timer or
+another carrier completes still resumes there. A completion whose registration was refused because the close had
+already published is delivered in place instead: no lane route outlives the close, and dropping it would strand
+the step. The first completion wins and later ones are dropped.
 
 Only a connection a pinned serving route admitted is accepted: the running step must be the connection's
 owner, and an unknown or different step worker is refused through the pinned error channel before `register`
@@ -744,20 +826,48 @@ runs. The registration receives a callback and nothing else — no task, cell, t
 exposed. -/
 def awaitLeaf {α : Type} (pc : PinnedConn)
     (register : (LeafResult α → IO Unit) → IO Unit) : Pinned (LeafResult α) :=
-  Pinned.ofRun fun _ => do
+  Pinned.ofRun fun env => do
     PinnedConn.requireOwner pc "PinnedConn.awaitLeaf"
-    let conn := PinnedConn.raw pc
     ⟨fun k ctx => do
       let done ← Std.Mutex.new false
-      let resume (outcome : LeafResult α) : IO Unit := do
+      let produced ← Std.Mutex.new (none : Option (LeafResult α))
+      let firstOnly (deliver : IO Unit) : IO Unit := do
         let first ← done.atomically do
           let fired ← get
           if fired then return false
           else
             set true
             return true
-        if first then Io.Conn.deliverOnOwner conn (fun o => k (.ok o) ctx) outcome
-      register resume⟩
+        if first then deliver
+      -- A stop that takes the registration while the effect is completing would otherwise deliver the closed
+      -- error for an effect whose outcome is already in hand. The first completion publishes its outcome here
+      -- before it commits, and the stop's closed item delivers that outcome when it finds one.
+      let closedItem : Task.Item :=
+        Task.Item.ofDeferred ctx fun ctx' => do
+          match ← produced.atomically do pure (← get) with
+          | some outcome => k (.ok outcome) ctx'
+          | none         => k (.error closedError) ctx'
+      match ← env.onStopItem closedItem with
+      | some stopId =>
+          let resume (outcome : LeafResult α) : IO Unit :=
+            firstOnly do
+              produced.atomically do set (some outcome)
+              let item : Task.Item := Task.Item.ofDeferred ctx fun ctx' => k (.ok outcome) ctx'
+              match ← env.commitStop stopId item with
+              | .accepted => Io.wakeCarrierLoops
+              | .refused  => pure ()
+          -- A registration that throws before it produces an outcome leaves the stop hook behind otherwise;
+          -- retire it so the stop places no settlement for a step that has already failed.
+          try
+            register resume
+          catch e =>
+            env.cancelStop stopId
+            throw e
+      | none =>
+          -- The close already took its registrations, so no stop settlement can be installed and no lane
+          -- route outlives it. The effect still runs on the owner's carrier, so its completion is delivered
+          -- in place rather than dropped.
+          register fun outcome => firstOnly (k (.ok outcome) ctx)⟩
 
 end PinnedConn
 
@@ -877,8 +987,11 @@ def serveUntilStoppedWithDeadlineWithClock (hooks : Hooks) (clock : Clock)
     let inFlight ← reg.state.atomically (do return (← get))
     let cancel ← Task.Cancel.new
     let atDeadline : IO Unit := do
+      -- The deadline's job is to end the drain, not to promise a delivery: a shared push the closed
+      -- admission refuses means the executor is stopping already, and the loop abort below must still run.
+      -- The typed answer is therefore discarded at this best-effort cancellation seam.
       for h in inFlight do
-        LeanIn.Task.Task.cancel h (fun it => e.pushInjectRaw it)
+        LeanIn.Task.Task.cancel h (fun it => do let _ ← e.pushInjectRaw it)
           (.error (.userError "the drain deadline expired"))
       Io.abortAll
     clock.schedule grace cancel atDeadline
@@ -1004,7 +1117,7 @@ def spawnShared (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) := do
   let cancel ← Task.Cancel.new
   let it := Task.Item.ofIndexed (some cancel)
     (fired cancel e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resumeShared v))
-  e.pushInject (Task.Item.sendable it)
+  e.pushInjectIO (Task.Item.sendable it)
   return ⟨cell, cancel⟩
 
 /-- **Wait for the program a route drives on carriers it already started, then release them.** The caller does
@@ -1029,7 +1142,7 @@ private def waitCarriers (e : Executor cap) (c : Carriers cap) (a : Task.Async �
       e.noteFinished
       if let some e := failure then throw e
     let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
-    e.pushInject (Task.Item.sendable it)
+    e.pushInjectIO (Task.Item.sendable it)
     -- **Stop waiting when the program finishes, or when a carrier leaves.** Polling only the program's own cell
     -- would wait forever if a carrier raised: the exception ends that thread and nothing then delivers the
     -- completion. The cadence is `Executor.waitFinished`'s — one millisecond between reads, and no wait on `e.cv`,
@@ -1071,10 +1184,24 @@ is the caller. -/
 private def pinnedOwnerPush (e : Executor cap) (worker : Nat) : Task.Item → BaseIO Unit :=
   fun it => Sched.Executor.pushPinnedOwnerRaw e worker (Task.Item.sendable it).val
 
-/-- The foreign pinned verb for a worker: the lane, the readiness bit and the broadcast, for a delivery that
-may arrive from another thread — a timer, a sibling acceptor's abort, a synchronous refusal. -/
+/-- The foreign pinned verb for a worker in its reporting form: the lane, the readiness bit and the broadcast,
+or the executor's reported refusal once `stop` has closed admission. The producer whose public answer must match
+the delivery is `Pinned.cancelShared`, so the connection's environment captures this form as `admissionPush`. -/
+private def pinnedForeignAdmissionPush (e : Executor cap) (worker : Nat) :
+    Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+  fun it => Sched.Executor.tryPushPinnedRaw e worker (Task.Item.sendable it).val
+
+/-- The same foreign pinned verb in the shape the route fields carry (`Item → BaseIO Unit`), for the deliveries
+that have no result channel: a timer, a deferred `await` continuation, a finalizer cleanup, a sibling acceptor's
+abort. The executor decides admission (`Sched.Executor.tryPushPinnedRaw`), and this wrapper is where a refused
+delivery ends: the owner's executor has closed admission, so the lane it drains takes no further item and the
+delivery that would have re-entered the connection there has no owner left to run it. Nothing is appended on
+that branch, so a refused delivery leaves no lane item behind. -/
 private def pinnedForeignPush (e : Executor cap) (worker : Nat) : Task.Item → BaseIO Unit :=
-  fun it => Sched.Executor.pushPinnedRaw e worker (Task.Item.sendable it).val
+  fun it => do
+    match ← pinnedForeignAdmissionPush e worker it with
+    | .accepted => pure ()
+    | .refused  => pure ()
 
 /-- **Run `a` with the local route replaced for its own first step**, restoring the caller's route for the
 continuation. A spawn reads `ctx.resume` to enqueue the child, so the override wraps the *spawn computation*,
@@ -1185,8 +1312,13 @@ private def GroupListeners.abortAccepts (g : GroupListeners) (e : Executor cap)
       if owns then
         l.abortAccept
       else
-        l.abortAcceptForeign (fun it =>
-          Sched.Executor.pushPinnedRaw e l.ownerWorker (Task.Item.sendable it).val)
+        l.abortAcceptForeign (fun it => do
+          match ← Sched.Executor.tryPushPinnedRaw e l.ownerWorker (Task.Item.sendable it).val with
+          | .accepted => pure ()
+          | .refused =>
+              -- The sibling's executor has closed admission, which is also what ends that listener's accept
+              -- loop, so the abort this push would have delivered has nothing left to interrupt.
+              pure ())
     catch err =>
       g.recordAbortError err
 
@@ -1528,17 +1660,32 @@ step, then enqueue that step on the same worker's lane. -/
 private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned Unit) (group : GroupListeners)
     (worker : Nat) (c : Conn) : Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
   let routeLive : IO Bool := do return !(← e.isStopping)
-  monadLift (Conn.setDelivery c worker (pinnedOwnerPush e worker) (pinnedForeignPush e worker))
+  let cap := e.ownerStop (e.workerId worker)
+  monadLift (Conn.setDelivery c worker (pinnedOwnerPush e worker) (pinnedForeignPush e worker)
+    (some (pinnedForeignAdmissionPush e worker))
+    (some fun item => do
+      match ← Sched.Executor.OwnerStop.register cap item with
+      | some _ => return .accepted
+      | none   => return .refused)
+    (some cap))
   Task.EAsync.ofAsync (spawnPinned e worker
     (Pinned.run
       (PinnedConn.serve (groupReportPinned e group worker body)
         (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
-          (pinnedForeignPush e worker) (pinnedOwnerPush e worker) routeLive))
+          (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
+          (pinnedForeignAdmissionPush e worker) routeLive
+          (Sched.Executor.OwnerStop.register cap)
+          (Sched.Executor.OwnerStop.commit cap)
+          (fun id => Sched.Executor.OwnerStop.cancel cap id)))
       { owner := worker
         executorToken := Sched.Executor.ownerToken e
         cleanupPush := pinnedForeignPush e worker
         ownerPush := pinnedOwnerPush e worker
-        routeLive := routeLive }))
+        admissionPush := pinnedForeignAdmissionPush e worker
+        routeLive := routeLive
+        onStopItem := Sched.Executor.OwnerStop.register cap
+        commitStop := Sched.Executor.OwnerStop.commit cap
+        cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id }))
 
 /-- The shared body launch for the group route: spawn the handler on the shared inject and install no delivery
 route, so the connection keeps no pinned owner and an awaited completion falls through to the shared route. -/
@@ -1572,7 +1719,7 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
     let a : Task.EAsync IO.Error Unit :=
       groupBootstrap e p worker addr count? forceHandoff announce launch start group remaining
     let cancel ← Task.Cancel.new
-    let done : Except IO.Error Unit → Task.Ctx → IO Unit := fun r _ => do
+    let done : Except IO.Error Unit → Task.Ctx → IO Unit := fun r ctx => do
       -- The last decrement is decided under the same lock, so exactly one completion resolves the result.
       let last ← doneLeft.atomically do
         let n ← get
@@ -1587,7 +1734,12 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
         let outcome ← match ← group.terminalError? with
           | some e => pure (.error e)
           | none   => pure r
-        Task.Join.resolveFirst result (sharedPush e) outcome
+        -- The driver's waiter is parked on a carrier, not on the shared list, and a stop issued before the last
+        -- bootstrap finished has closed shared admission. Delivering there would refuse the resolution and
+        -- leave the driver's continuation undelivered while the carriers drain. This callback runs on the
+        -- finishing carrier, so its own local route is open: that carrier takes the item as soon as this step
+        -- returns, before its drain's empty take, and the result is delivered exactly once where it will run.
+        Task.Join.resolveFirst result ctx.resume outcome
     e.spawnInto worker (Task.Item.ofIndexed (some cancel) (fired cancel e a done))
   let program : Task.EAsync IO.Error Unit := do
     let cancel ← monadLift Task.Cancel.new

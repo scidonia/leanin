@@ -64,12 +64,11 @@ registered through `Async.«finally»`, which a cancellation dispatches from whi
 `Runtime.spawn` and the child a step starts (`Async.spawn`) push on the *spawning* worker's own route, which
 that worker is running when it makes the push.
 
-**The pinned-timer exception.** A `Pinned.sleep` timer fire is the foreign-timer delivery that does *not* take
-the shared route: the pinned environment carries the connection owner's foreign-safe pinned-lane push
-(`env.cleanupPush`), so a winning fire is delivered on that owner's lane — the lane, the readiness bit and the
-broadcast — and the fire then ends every carrier loop's native park (`Io.wakeCarrierLoops`), because it runs on
-whichever thread drives the clock's timer and that thread need not own the carrier it wakes. The harness clock's
-own fire above keeps the shared route: it records no connection owner.
+**The pinned-timer exception.** A `Pinned.sleep` timer fire does not use `env.cleanupPush`: it registers a
+one-shot `OwnerStop` before arming, and its timer result commits through that registration against the stop's
+closed item. The winner places one settlement on the owner's pinned lane; a winning timer commit wakes the
+carrier loops so an owner in its native poll can recheck and drain. The harness clock's own fire above keeps
+the shared route: it records no connection owner.
 
 **The recorded-owner target.** A sync waiter is the one delivery that needs a *target* rather than a route read
 at fire time, and `Ctx.ownerWake` supplies it: the executor's foreign-safe pinned-lane push for each worker,
@@ -82,17 +81,13 @@ A context built outside the runtime records no owner, so its waiters keep the ca
 **The group-connection exception.** A connection accepted through `Runtime.serveGroupCarriers` takes neither of
 those routes. Before the body's first step its wrapper installs the accepting worker and the connection's two
 pinned verbs on the connection (`Conn.setDelivery`); the accept loop and the body's first step are then enqueued
-on that worker's owner-only pinned lane, and the connection's raw and awaited completions are enqueued there
-too. A push the owner makes — the loop draining a raw completion, or an awaited delivery from the worker
-recorded on the connection — takes the lane alone (`Executor.pushPinnedOwnerRaw`). A delivery from another
-thread — a timer that fires off-owner, or a sibling acceptor's abort of this accept
-(`Listener.abortAcceptForeign`) — takes the lane, the readiness bit and the broadcast
-(`Executor.pushPinnedRaw`). An awaited completion chooses between the two verbs by comparing the registering
-step's recorded worker with the accepting worker recorded on the connection, and an unknown worker takes the
-foreign verb; a raw completion states at its call site whether it is the owning loop's. This route therefore
-writes a worker's pinned lane from outside the worker; it is a runtime placement fact, not a premise of the
-model's `pushLocal` obligation. The body's completion still takes the ordinary local route, so the registry's
-join can collect it.
+on that worker's owner-only pinned lane. A raw completion made by the owner loop uses the owner-only push; one
+from another thread uses typed foreign admission and reports refusal. Awaited completions register their
+settlement against the connection's `OwnerStop`; the owner-only commit is selected only when the caller's full
+capability identity matches the route's stop capability and the context is pinned. Otherwise the foreign commit
+sets readiness and notifies a parked owner. An owner-origin completion appends without a wake because the
+carrier is already running it; the stop hook and foreign result paths are drained on that owner's lane. The
+body's completion still takes the ordinary local route, so the registry's join can collect it.
 -/
 
 namespace LeanIn.Task
@@ -838,11 +833,27 @@ structure Ctx where
   `Runtime.serveGroupCarriers` is the runtime exception: its installed route records the accepting worker and
   the connection's pinned owner and foreign verbs, so its deliveries take that worker's pinned lane instead. -/
   resumeShared : Item → BaseIO Unit
+  /-- **The shared route in its reporting form**, when the runtime context was built with one: the same
+  destination as `resumeShared`, answering the executor's admission decision. A late delivery reads it so a
+  refused enqueue is never reported as delivered; `none` for a context that carries no such route, and for a
+  route whose producers only hold the outcome-discarding `resumeShared`. -/
+  resumeSharedAdmission : Option (Item → BaseIO Sched.Executor.PinnedAdmission) := none
+  /-- **The owner-keyed close hook for a delivery that must settle on its owner's carrier after the close**,
+  when the runtime built this context. The capability is the whole arbitration and it reports typed outcomes:
+  `register` answers the settlement's retirement number while the close is open and `none` once the stop has
+  taken its registrations; `commit` answers `accepted` when it retired that registration and queued the item on
+  the owner's lane in the same transition, and `refused` once the stop owns the settlement; `cancel` retires a
+  live registration that settled another way. Each caller decides its own public settlement from those answers -
+  the capability neither raises an error nor appends after the close. `none` for a context built outside the
+  runtime. -/
+  ownerStop : Option (Sched.Executor.OwnerStop Item) := none
   /-- The **recorded-owner route table**: `ownerWake i` is worker `i`'s foreign-safe pinned-lane push, the
   route a delivery takes when it must wake the recorded owner from a thread that may not own it. Indexed by
   the target so `Ctx.rebind` keeps the table and the firing index selects the lane. `none` for a context built
-  outside the runtime, which records no owner; **foreign-safe**, never the owner-only verb. -/
-  ownerWake : Option (Nat → Item → BaseIO Unit)
+  outside the runtime, which records no owner; **foreign-safe**, never the owner-only verb. The push reports
+  the executor's admission decision (`Executor.PinnedAdmission`), so a delivery path reads `refused` and stops
+  producing for that owner instead of assuming the wake it asked for ran. -/
+  ownerWake : Option (Nat → Item → BaseIO Sched.Executor.PinnedAdmission)
   /-- **The stable identity of the executor this context runs on.** `Ctx.at` requires the minted token and
   stores `some`; `Ctx.rebind` keeps it while moving the worker; `Ctx.unbound` and synthetic contexts store
   `none`. Required, with no default: an owner check reads it beside the worker index, because worker `0` of one
@@ -872,8 +883,10 @@ def Ctx.worker? (c : Ctx) : Option Nat := if c.workerKnown then some c.worker el
 /-- **The foreign-safe wake route for the owner this context records**, or `none` when it records none: an
 unknown identity and a context built outside the runtime both answer `none`, and a waiter registered under
 such a context keeps its operation's caller/shared fallback. The target is the recorded worker, so a rebound
-context asks for the lane of the worker that will run the retry. -/
-def Ctx.ownerWake? (c : Ctx) : Option (Item → BaseIO Unit) :=
+context asks for the lane of the worker that will run the retry. The route reports the executor's admission
+decision: `refused` means the recorded owner's executor has stopped accepting pinned work, so the delivery has
+no carrier left to run it. -/
+def Ctx.ownerWake? (c : Ctx) : Option (Item → BaseIO Sched.Executor.PinnedAdmission) :=
   match c.worker? with
   | some i => c.ownerWake.map (fun route => route i)
   | none   => none
@@ -886,9 +899,12 @@ which is what an owner-only delivery compares against, and names worker `i` as t
 lane when it registers. The token has no default: a caller that builds a runtime context states which executor
 fires it, and a context built outside the runtime uses `Ctx.unbound` instead. -/
 def Ctx.at (cancel : Cancel) (table : Nat → Item → BaseIO Unit) (shared : Item → BaseIO Unit)
-    (ownerWake : Nat → Item → BaseIO Unit) (executorToken : Sched.Executor.OwnerToken) (l : Local)
-    (i : Nat) : Ctx :=
+    (ownerWake : Nat → Item → BaseIO Sched.Executor.PinnedAdmission)
+    (executorToken : Sched.Executor.OwnerToken) (l : Local) (i : Nat)
+    (resumeSharedAdmission : Option (Item → BaseIO Sched.Executor.PinnedAdmission) := none)
+    (ownerStop : Option (Sched.Executor.OwnerStop Item) := none) : Ctx :=
   { cancel := cancel, resume := table i, routeAt := table, resumeShared := shared,
+    resumeSharedAdmission := resumeSharedAdmission, ownerStop := ownerStop,
     ownerWake := some ownerWake, executorToken := some executorToken, «local» := l, worker := i,
     workerKnown := true }
 

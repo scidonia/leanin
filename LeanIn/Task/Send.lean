@@ -74,9 +74,23 @@ namespace Sched
 variable {α : Type} [Inhabited α]
 
 /-- **Push a step into the shared inject, across a carrier boundary** — the external route, and a queue whose
-push has this signature and no other. -/
-def Executor.pushInject (e : Executor α cap) (x : Sendable α) : BaseIO Unit :=
-  e.pushInjectRaw x.val
+push has this signature and no other.
+
+The typed admission is reported as a value: `.ok ()` once the step is in the shared list, and
+`.error Executor.closedSharedError` when the closed list refused it. `BaseIO` has no exception instance, so the
+error has to be a value here; an IO producer maps it onto its own error channel with
+`Executor.pushInjectIO`. Neither spelling reports a refusal as a delivery. -/
+def Executor.pushInject (e : Executor α cap) (x : Sendable α) : BaseIO (Except IO.Error Unit) := do
+  match ← e.pushInjectRaw x.val with
+  | .accepted => pure (.ok ())
+  | .refused  => pure (.error Executor.closedSharedError)
+
+/-- **The IO producer seam for the shared route**: run `Executor.pushInject` and raise its refusal on the
+`IO.Error` channel, so an IO producer observes that its step was not accepted. -/
+def Executor.pushInjectIO (e : Executor α cap) (x : Sendable α) : IO Unit := do
+  match ← e.pushInject x with
+  | .ok ()    => pure ()
+  | .error e  => throw e
 
 /-- **Push a step into worker `i`'s own queue, across a carrier boundary** — the local route, the LIFO slot,
 overflowing through the ring's placement rule when the slot displaces an occupant. -/

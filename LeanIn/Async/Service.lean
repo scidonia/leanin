@@ -321,10 +321,21 @@ private def legacyLaunch {Req Res ε : Type} (s : Service Req Res ε) :
 /-- The affine launcher: the entry's `Local` is minted from the firing step's recorded owner
 (`Ctx.ownerWake?`), the carrier's foreign-safe pinned-lane push, and never from the shared inject. A context
 built outside the runtime records no owner, so the capability falls back to the service's inject, which still
-delivers the item but promises no carrier. -/
+delivers the item but promises no carrier. A recorded owner whose executor has closed admission refuses the
+push: the entry's next unit is not enqueued, there is no fallback route to take in its place — the delivery was
+for that carrier — and the unit stops at the refusal, which is the same stop the executor is making. -/
 private def localLaunch {Req Res ε : Type} (s : Service Req Res ε) (h : LocalHandler Req Res) :
     LeanIn.Task.Ctx → Runner Req Res :=
-  fun ctx => h.run (Local.ofPush (ctx.ownerWake?.getD s.push))
+  fun ctx =>
+    let push : LeanIn.Task.Item → BaseIO Unit :=
+      match ctx.ownerWake? with
+      | some wake =>
+          fun it => do
+            match ← wake it with
+            | .accepted => pure ()
+            | .refused  => pure ()
+      | none => s.push
+    h.run (Local.ofPush push)
 
 /-- One handler machine on the carrier that fires this entry's first step — best effort, never a chosen worker.
 Initial placement is the dispatcher's carrier, but the entry can leave it before firing: a later spawn displaces
