@@ -1,6 +1,7 @@
-# Roadmap: 0.14.0 - the per-carrier start hook and evidence closures
+# Roadmap: 0.13.0 - the per-carrier start hook and evidence closures
 
-0.14.0 is the next versioned release. The unversioned 0.13 cycle (the first-principles docs) is
+0.13.0 is the next versioned release: the last tag is v0.12.0, and the unversioned 0.13
+docs cycle did not consume the version number, so its content ships here. The unversioned 0.13 cycle (the first-principles docs) is
 already on `main`; this cycle adds the per-carrier start hook (#122-A) and, if they fit, the
 finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CPU pinning
 (#122-B) stays deferred: the hook is the Tokio-parity shape, a pinning helper is not.
@@ -8,7 +9,7 @@ finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CP
 ```json
 {
   "version": 2,
-  "collector": "dag/leanin-0.14",
+  "collector": "dag/leanin-0.13.0",
   "base": "7bce970ee96c195123d94e6ff2313e237b2f2d40",
   "merge": "merge",
   "items": [
@@ -52,4 +53,5 @@ can be observed red there. The check is a focused one - the hook runs on the car
 before any work, distinct threads for distinct carriers, and a throwing hook fails the carrier and
 surfaces through `join` - with the reason the red-then-green path does not apply recorded here.
 
-0.14.0 is a runtime release: no docs rewrites are in scope for this cycle.
+0.13.0 is a runtime release: no docs rewrites are in scope for this cycle. The docs cycle
+shipped in the previous merge on `main`; this cycle does not revise those pages.
