@@ -8,10 +8,12 @@ stream rather than as an error, that a connection the handler has explicitly clo
 error, that a finalizer registered with `Pinned.finally` runs exactly once, and that a shared crossing awaited
 with `Pinned.awaitShared` resumes the pinned continuation on the connection's recorded owner.
 
-The claims are each observed by one scenario in [`tests/pinned-conn-contract.md`](../tests/pinned-conn-contract.md),
-driven by [`tests/pinned-conn-contract.sh`](../tests/pinned-conn-contract.sh) against the public route. That page
-also records the scenario records and the fixture shape; this page states the contract a consumer reads, with the
-scenario that supports each claim. The `PinnedConn` and `Pinned` declarations discussed here are in
+The connection and stream claims above are each observed by one scenario in [`tests/pinned-conn-contract.md`](../tests/pinned-conn-contract.md),
+driven by [`tests/pinned-conn-contract.sh`](../tests/pinned-conn-contract.sh) against the public route. The cancellation
+and owner-await boundary below is exercised by [`tests/pinned-cross-executor-cancel-contract.md`](../tests/pinned-cross-executor-cancel-contract.md)
+and [`tests/pinned-cross-executor-cancel-contract.sh`](../tests/pinned-cross-executor-cancel-contract.sh). These pages
+record their scenario evidence and fixture shapes; this page states the contract a consumer reads. The `PinnedConn` and
+`Pinned` declarations discussed here are in
 [`LeanIn/Runtime/Net.lean`](../LeanIn/Runtime/Net.lean).
 
 ## The handler and its token
@@ -69,8 +71,9 @@ establishes at the public boundary is the owner-route lift above.
 
 ## A non-owner carrier requests cancellation through `Pinned.cancelShared`
 
-`Pinned.cancel` is owner-only: a step whose worker is not both the connection's owner and the child's owner is
-refused. The public crossing `Pinned.cancelShared (t : PinnedTask α) (e : IO.Error) : Shared (Except IO.Error Unit)`
+`Pinned.cancel` is owner-only: the caller must be on both the pinned task's executor and its owner worker. A
+foreign executor's worker `0` is refused even when the target owner is also worker `0`. The public crossing
+`Pinned.cancelShared (t : PinnedTask α) (e : IO.Error) : Shared (Except IO.Error Unit)`
 is the request a non-owner carrier of the same executor makes instead. CS1 in
 [`tests/cancel-shared-owner-contract.md`](../tests/cancel-shared-owner-contract.md) drives it through the public
 route: the worker-0 handler spawns one `Pinned.sleep` child on a clock that never fires and parks in
@@ -84,10 +87,32 @@ cancellation error. CS1 binds the enqueue to the owner's lane with `Snapshot.pin
 and after the detached outcome: exactly one item was taken from the target owner's pinned lane, and the child's
 outcome is `.error`.
 
-The contract covers one request from a non-owner carrier of the same executor against a pending target. A call
-from another executor is outside it, as are the outcomes of a request on a stopped route, a request that repeats
-one already issued, and exactly-once finalization or settlement for a shared request; this section states none of
-those.
+CS1 covers one request from a non-owner carrier of the same executor against a pending target. PCX1 and PCX2 in
+[`tests/pinned-cross-executor-cancel-contract.md`](../tests/pinned-cross-executor-cancel-contract.md) extend that
+public surface across two one-carrier executors whose workers are both `0`. PCX1 shows that a foreign
+`Pinned.cancel` on a completed child is refused while a cross-executor `cancelShared` on a pending child is
+admitted: the target owner takes one pinned-lane item and records one `pinnedBroadcasts` increment, and the
+detached child settles with the supplied error. A second pending target binds exact-once behavior: its finalizer
+runs once and its detached settlement is observed once; a duplicate terminal request is `.ok` without another
+queued item. After the target route returns and its carrier has stopped, a stale shared request is `.error` and
+enqueues nothing.
+
+PCX2 covers a foreign `cancelShared` when exactly one target-owner `Pinned.await` waiter is registered: the
+continuation runs on the target owner's carrier thread and the owner records one foreign wake before a separate
+recovery connection is used.
+
+PCX3 covers the ordinary `Pinned.await` boundary itself. `Pinned.await` admits only a step on the child's
+executor that is also both the connection and child owner worker; a same-number caller on another executor is
+refused through the pinned error channel even when the target owner worker is also `0`. The scenario drives two
+one-carrier executors whose workers are both `0`: the owner's own `Pinned.await` on a completed child returns its
+value, and the foreign worker-0 `Pinned.await` is refused as a `userError`. A foreign direct `Pinned.await` is
+not a supported route; only an admitted owner await's pending continuation is delivered, and PCX2 remains the
+one-waiter shape that measures that delivery.
+
+Together PCX1 and PCX2 establish cross-executor cancellation for a detached requester and for exactly one
+owner-side `Pinned.await` waiter; PCX3 pins the direct-await admission those cases rely on. This page makes no
+guarantee for multiple owner-side waiters or arbitrary concurrent `Pinned.await` and `cancelShared`. The
+owner-only default and CS1's same-executor non-owner route remain unchanged.
 
 ## Bytes cross unchanged, and the peer's read ends with EOF in the completed run
 

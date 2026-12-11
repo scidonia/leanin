@@ -118,7 +118,7 @@ Protocol, stated as the obligations it must meet rather than the calls it makes:
 | Operation | Obligation |
 |---|---|
 | `pushLocal i x` | worker `i` is not parked; the item joins `i`'s own queue (slot, ring, or overflow to the inject) |
-| `pushShared x` | the inject gains one **and** one parked worker is unparked, in one step; every off-owner push with no recorded-owner route takes this route, and a delivery with one — the `Channel` waiter route, `Pinned.awaitShared`, and a `Pinned.sleep` timer fire, stated below and in §4 — takes that route instead |
+| `pushShared x` | the inject gains one **and** one parked worker is unparked, in one step; every off-owner push with no recorded-owner route takes this route, and a delivery with one — the `Channel` waiter route, `Pinned.awaitShared`, an admitted `Pinned.await`'s deferred continuation, and a `Pinned.sleep` timer fire, stated below and in §4 — takes that route instead |
 | `Channel.close` | a step-less `IO` wake: a parked sender or receiver that a runtime step registered is woken on its recorded owner's foreign-safe wake route, and one that recorded no owner through that waiter's captured **shared** route (`pushShared`); the wake transfers nothing |
 | `flushLocal i` | worker `i` is not parked; the spent allowance's slot item moves into the inject — a re-queue, so `held`, `pushed` and `taken` do not move |
 | `stealInto i j` | `i ≠ j` and `j`'s ring holds something; the thief takes **one** element, so `held` −1 and `taken` +1 |
@@ -134,10 +134,12 @@ the core its parent ran on* — the parent *ran* there, which is what makes the 
 re-scheduled by a worker follows that worker, not the site that created the computation. Every resume that is
 not a step's own — a leaf completion, a blocking completion, a clock's fire, or a resolution made by a thread
 that owns no queue — takes `pushShared` instead, which is why those sites need no repair on the local route and
-why no thread other than a worker's own step writes that worker's queue. Three deliveries are the owner-route
+why no thread other than a worker's own step writes that worker's queue. Four deliveries are the owner-route
 exceptions to that second half, each stated with its operation: a `Channel` waiter registered by a runtime step
 wakes on its recorded owner's foreign-safe lane route; `Pinned.awaitShared` hands its continuation to the
-connection owner's pinned lane; and a `Pinned.sleep` timer fire is delivered on that owner's lane too: the fire
+connection owner's pinned lane; an admitted `Pinned.await` hands a pending child's deferred continuation to that
+captured owner route, after its admission guard has matched the child's executor token and the connection and
+child owner worker; and a `Pinned.sleep` timer fire is delivered on that owner's lane too: the fire
 runs on whichever thread drives the clock's timer rather than on the owner's carrier, so a winning settlement
 goes through the foreign-safe pinned push — which sets that worker's readiness bit and, with a carrier parked,
 broadcasts — and the fire then ends every carrier loop's native park (`Io.wakeCarrierLoops`) so a carrier
@@ -218,11 +220,14 @@ derive one from a worker index.
 Each operation that *delivers* a waiter takes the route it delivers on — `Async.push`, read in the step that
 makes the call — and each registration carries the context of the computation that registers. That is the rule
 in two halves: a step's own re-enqueue takes the route of the worker firing it (§3), and every resume that is
-not a step's own takes the shared route. That rule has three recorded-owner exceptions, each stated with its
+not a step's own takes the shared route. That rule has four recorded-owner exceptions, each stated with its
 operation: a `Channel` waiter registered by a runtime step is woken on its recorded owner's foreign-safe lane;
-`Pinned.awaitShared` delivers its continuation on the connection owner's pinned lane; and a winning
-`Pinned.sleep` timer fire is delivered on that lane as well, followed by the carrier-loop wake §3 describes;
-none of them narrows `pushShared` for a resume that records no owner. `Join.onReady`'s "already resolved" case still runs the continuation
+`Pinned.awaitShared` delivers its continuation on the connection owner's pinned lane; a direct `Pinned.await`
+admits only a step that is on the child's executor and is both the connection and child owner worker — a
+same-number caller from another executor is refused through the pinned error channel — and, once admitted,
+delivers a pending child's deferred continuation on that captured owner route; and a winning `Pinned.sleep`
+timer fire is delivered on that lane as well, followed by the carrier-loop wake §3 describes; none of them
+narrows `pushShared` for a resume that records no owner. `Join.onReady`'s "already resolved" case still runs the continuation
 inline, under its own context, because that is the same worker's step.
 
 with instances so that generic code works over either implementation:
@@ -386,15 +391,25 @@ exactly that: a cancelled waiter is granted nothing and consumes nothing. Our me
 wake is only a hint — the waiter acquires in its own step, and a skipped wake transfers nothing. *This is D14's
 design, and it is built: `LeanIn/Task/Sync.lean`, and SC13 drives it at the public executable.*
 
-**The service shell has an affine route and a legacy shared route.** `LeanIn.Async.Service`'s
-`Handler.machine`/`Service.new` are the legacy shared-resume path: a continuation resumes on whichever carrier
-completes the pending computation. `Handler.machineLocal`/`Service.newLocal` are the affine path: the shell mints
-an opaque `LeanIn.Async.Service.Local` capability from the entry's first firing step, and the handler resumes
-through `Local.onOwner`, so its continuations return to that carrier. A `LocalHandler` is not a `Handler`, and
-`LocalService` is a separate opaque type sharing the ordinary lifecycle; only the local route is affine. SA1
-checks it with the ordinary service and a deliberate foreign delivery as same-run controls. `Entry.cancel` is the
-service shell's stop-handle settlement — it settles the entry and cancels its stop handle — and not the
-counted-cleanup contract §4 states for a computation (D29).
+**The service shell has an affine route and a legacy shared route.** The dispatcher starts one handler machine
+per accepted request with `Async.spawn`, which enqueues its first step through the receiving step's local route:
+the entry first takes that carrier's LIFO slot. A later spawn may displace a slot occupant into the ring, where a
+thief may steal it. If a slot remains occupied when its LIFO allowance expires, the executor flushes it to shared
+inject, where another carrier's ordinary take may consume it. Initial placement is best effort—not a worker chosen
+per request—and `Async.Service` promises no round-robin, no fairness, no N-on-N distribution (one entry per carrier)
+or per-subscription order. `Handler.machine`/`Service.new` are the legacy shared-resume path: a continuation
+resumes on whichever carrier completes the pending computation. `Handler.machineLocal`/`Service.newLocal` are the
+affine path: the shell mints an opaque `LeanIn.Async.Service.Local` capability from the entry's first firing step,
+and the handler resumes through `Local.onOwner`, so its continuations return to that carrier — the one that
+actually fired the entry, not a selected worker. A `LocalHandler` is not a `Handler`, and `LocalService` is a
+separate opaque type sharing the ordinary lifecycle; only the local route is affine. SA1 checks it with the
+ordinary service and a deliberate foreign delivery as same-run controls. `Handler.io` runs its action inside the
+entry's first step, so it blocks the carrier that fires it until it returns; on the dispatcher's carrier the
+dispatch loop takes no further handoff until then, so admission backs up behind the dispatch capacity. It is not
+interrupted by cancellation: a successful `Entry.cancel` settles the entry's unit immediately, so drain may return
+while the synchronous action continues. `Entry.cancel` is the service shell's stop-handle settlement — it
+settles the entry and cancels its stop handle — and not the counted-cleanup contract §4 states for a
+computation (D29).
 
 **A task-local context is carried, not threaded.** `LeanIn/Task/Basic.lean` gives the layer a
 `LeanIn.Task.Local` record — a `requestId`, a `deadline` and a tracing `trace` — carried as a field of `Ctx`
@@ -534,12 +549,17 @@ IO (Except IO.Error Unit)` binds `addr` on the carrier loop `lp` the caller crea
 `Runtime.runOn lp e` drives the calling thread. The loop's lifetime, its registration and its driver are the
 caller's: the route creates, registers, stops and frees no loop and starts no carrier, so the loop outlives the
 call and an operation the caller issues after it returns still submits on a live loop. A call from a thread that
-owns no carrier loop is refused rather than bound on the default context. Each admitted body is the shared
-effect, spawned on the shared inject, and a handler's `IO` — an `sc-http-lean` pool client included — enters
-through the existing `monadLift` pattern and `Runtime.runOn lp e` against the same loop: a
-`TransportLeanin.Pool` constructed with this same `lp` and `e` composes with the route, on the supported shape of
-one standalone caller on the calling thread with no other active carrier that could take the shared work, so the
-bodies resume through the thread inside `runOn` and the route promises no thread affinity beyond that shape.
+owns no carrier loop is refused rather than bound on the default context. Each admitted body keeps the `Shared`
+effect but is launched on worker `0`'s pinned lane — the lane the calling driver drains — rather than the shared
+list, with a root route that wakes that driver; on the supported shape below, its first step runs on the calling
+thread. That first step is where `Conn.serveBody` publishes the connection's delivery route, so the accepted
+connection's completions enqueue on the same caller lane. A handler's `IO` — an `sc-http-lean` pool client
+included — still enters through the existing `monadLift` pattern, so a `TransportLeanin.Pool` constructed with
+this same `lp` and `e` composes with the route; a nested `Runtime.runOn lp e` client operation keeps its existing
+placement, because its root is submitted to the shared list that any active carrier may take, so that operation
+and the continuations it resumes carry no caller thread-affinity promise. The supported shape is one standalone
+caller on the calling thread with a caller-owned `lp`, and any active carrier at an executor index of `1` or
+above, leaving worker `0`'s lane to the calling driver; no carrier consumes the caller lane.
 
 `count? = some n` admits up to `n` connections and stops once it has admitted `n` or a failure stopped
 accepting; `count? = none` keeps accepting until a handler failure or an accept failure stops it. Both forms

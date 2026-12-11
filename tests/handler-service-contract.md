@@ -131,8 +131,14 @@ detector records a value when one is published.
 **Then.** `published = [io!]`; `faults = 0`; `outstanding = 0`.
 
 **Why.** Existing `IO` handlers keep a supported constructor. Its semantics are stated in
-`LeanIn/Async/Service.lean`: the action runs as one executor step, blocks the dispatcher's carrier until it
-returns, is not interrupted by cancellation, and is counted and waited for by drain. The compiled server's
+`LeanIn/Async/Service.lean`: the action runs synchronously on whichever carrier
+fires the entry's first step. The dispatcher initially queues it in its local
+LIFO slot; when that slot's LIFO allowance expires, the executor flushes it to
+the shared inject, where another carrier may take it. A later spawn may instead
+displace it into the ring for a thief to steal. It blocks whichever carrier
+takes it; if that is the dispatcher, admission waits for it to return.
+Cancellation does not interrupt the action; a successful `Entry.cancel` settles
+the unit immediately, so drain may return while it continues. The compiled server's
 own scenario (`SC27`) runs the raw `defuncEcho async` witness in `tests/executor-contract.md`; this
 scenario checks the bridge, not a server protocol.
 

@@ -126,14 +126,13 @@ private structure PinnedEnv where
   environment builds names the same executor as the runtime context it was derived from, rather than only the
   same worker index — another executor's worker `0` is a different owner. -/
   executorToken : Sched.Executor.OwnerToken
-  /-- The owner-lane enqueue that may be called from another thread. It takes the lane, the readiness bit and
-  the broadcast: a registered finalizer's *initial* cleanup item, dispatched by a canceller that may be another
-  carrier, an awaited child's continuation whose settlement was delivered off the owner, and a winning
-  `Pinned.sleep` timer fire delivered from whichever thread drives the clock's timer. -/
+  /-- The owner's foreign-safe lane enqueue, callable off-owner. It sets readiness and broadcasts to a parked
+  owner; it delivers initial finalizer cleanup, every pending `Pinned.await` continuation (the resolver's
+  executor cannot be inferred from its worker number), and `Pinned.sleep` timer fires. -/
   cleanupPush : Task.Item → BaseIO Unit := fun _ => pure ()
-  /-- The owner-only enqueue a step already on the owning carrier makes: a cleanup computation's continuations
-  re-enqueue on after they park, and an awaited child's continuation whose settlement was delivered on the
-  owner. -/
+  /-- The owner-only enqueue used by computations already executing on the owner carrier; finalizer continuations
+  use it when re-enqueueing after they park. Deferred `Pinned.await` completions use `cleanupPush` instead,
+  because their resolver may be on another executor with the same worker number. -/
   ownerPush : Task.Item → BaseIO Unit := fun _ => pure ()
   /-- Whether the recorded owner's route is still available, read before a request from another carrier is
   enqueued. A stopped executor keeps its lane values, but no carrier will take an item from them, so a request
@@ -338,13 +337,15 @@ are the private spec's, so only this file constructs one, and a handler holds it
 this file's operations. -/
 def PinnedConn : Type := (PinnedConn.spec).ty
 
-/-- The representation of a pinned child task: the handle on it, the worker that owns it, and the captured
-owner route another carrier's cancellation request is delivered through. -/
+/-- The representation of a pinned child task: its handle and executor/worker owner identity, plus the captured
+route used for another carrier's cancellation request. -/
 private structure PinnedTaskImpl (α : Type) where
   /-- The child computation's runtime handle. -/
   handle : Task.Task (Except IO.Error α)
   /-- The worker that owns the child computation. -/
   owner : Nat
+  /-- The identity of the executor that owns the child. A worker index is only meaningful within this executor. -/
+  executorToken : Sched.Executor.OwnerToken
   /-- The captured owner's foreign-safe pinned-lane enqueue. A request from another carrier is delivered here
   rather than through the requesting step's own route, whose worker index names a carrier of the requesting
   executor rather than of the owner's. -/
@@ -374,7 +375,8 @@ private opaque spec (α : Type) : Spec α := specImpl α
 end PinnedTask
 
 /-- **A pinned computation's handle on work it started.** Its representation — the child's runtime handle and
-the worker that owns it — is the private spec's, so no operation unwraps one; `Pinned.spawn` is the only producer. -/
+the executor/worker identity that owns it — is the private spec's, so no operation unwraps one; `Pinned.spawn` is
+the only producer. -/
 def PinnedTask (α : Type) : Type := (PinnedTask.spec α).ty
 
 /-- **The step's own worker identity**, read at the step that is running. A pinned operation compares it with a
@@ -397,11 +399,12 @@ end PinnedConn
 
 namespace PinnedTask
 
-/-- Build a handle on a spawned child, the worker that owns it, and that owner's captured foreign route.
+/-- Build a handle on a spawned child, its owner executor and worker, and that owner's captured foreign route.
 Private: only `Pinned.spawn` does. -/
 private def ofHandle {α : Type} (h : Task.Task (Except IO.Error α)) (owner : Nat)
+    (executorToken : Sched.Executor.OwnerToken)
     (foreignPush : Task.Item → BaseIO Unit) (routeLive : IO Bool) : PinnedTask α :=
-  (PinnedTask.spec α).ofImpl ⟨h, owner, foreignPush, routeLive⟩
+  (PinnedTask.spec α).ofImpl ⟨h, owner, executorToken, foreignPush, routeLive⟩
 
 /-- The handle and owner behind a pinned child task, for this file's operations. -/
 private def toImpl {α : Type} (t : PinnedTask α) : PinnedTaskImpl α :=
@@ -541,13 +544,16 @@ def spawn {α : Type} (a : Pinned α) : Pinned (PinnedTask α) :=
     | some w =>
         if w == env.owner then
           let h ← Task.MonadAsync.spawn (Pinned.run a env)
-          pure (PinnedTask.ofHandle h env.owner env.cleanupPush env.routeLive)
+          pure (PinnedTask.ofHandle h env.owner env.executorToken env.cleanupPush env.routeLive)
         else
           throw (.userError s!"Pinned.spawn: worker {w} is not the connection's owner {env.owner}")
 
 /-- **Await a child this connection started.** The guard runs before any await: the step must know its worker,
-and that worker must be both this connection's owner and the child's owner, or the await is refused through the
-pinned error channel. Only an adopted, same-owner step reaches the raw await. -/
+must be on the child's executor, and that worker must be both this connection's owner and the child's owner, or
+the await is refused through the pinned error channel. A same-number caller from another executor is not
+ownership. Only an admitted, same-owner step reaches the raw await. A pending child's deferred continuation is
+re-enqueued through this connection's captured foreign-safe owner route, because the resolver's worker number
+alone cannot identify its executor. -/
 def await {α : Type} (t : PinnedTask α) : Pinned α :=
   Pinned.ofRun fun env => do
     let impl := PinnedTask.toImpl t
@@ -556,27 +562,28 @@ def await {α : Type} (t : PinnedTask α) : Pinned α :=
     | none =>
         throw (.userError "Pinned.await: the step has no known worker, so same-owner awaits cannot be checked")
     | some w =>
-        if w == env.owner && w == impl.owner then
+        if Sched.Executor.OwnerToken.same env.executorToken impl.executorToken &&
+            w == env.owner && w == impl.owner then
           ⟨fun k ctx => do
             match ← impl.handle.cell.value? with
             | some v => k v ctx
             | none =>
-                Task.Join.onReady impl.handle.cell ctx fun r ctx' => do
-                  let push : Task.Item → BaseIO Unit :=
-                    match ctx'.worker? with
-                    | some w' => if w' == env.owner then env.ownerPush else env.cleanupPush
-                    | none    => env.cleanupPush
-                  push (Task.Item.ofDeferred ctx fun ctx'' => k r ctx'')⟩
+                Task.Join.onReady impl.handle.cell ctx fun r _ => do
+                  -- The firing context retains the waiter's executor token, so its numeric worker alone cannot
+                  -- distinguish an owner resolver from worker 0 of another executor. Always use the captured
+                  -- foreign-safe owner route for this deferred continuation.
+                  env.cleanupPush (Task.Item.ofDeferred ctx fun ctx'' => k r ctx'')⟩
         else
           throw (.userError
-            s!"Pinned.await: worker {w} is not the owner {env.owner} of the connection and its child {impl.owner}")
+            s!"Pinned.await: worker {w} is not the owner {env.owner} of the connection and its child \
+              {impl.owner}, or this step is on a different executor")
 
-/-- **Cancel a child on its owner.** The cancellation is enqueued as an item on the owner's own route rather
-than written to owner-local state from the cancelling step; the item's action runs on the carrier the child
-belongs to and begins the cancellation. Enqueuing is not settlement: if this request wins, the handle's cell
-is resolved with `e` only after the cancellation's registered cleanup reaches terminal; a losing request does
-not replace the winner's result. The step that enqueues the item returns first. The same-owner guard as
-`Pinned.await` runs first. -/
+/-- **Cancel a child on its owner.** The current step must match both the connection/child owner worker and the
+executor that owns the child; equal worker numbers from different executors are not ownership. The cancellation
+is enqueued on the owner's route rather than written to owner-local state from the cancelling step; the item's
+action runs on the child's carrier and begins cancellation. Enqueuing is not settlement: if this request wins,
+the handle's cell is resolved with `e` only after registered cleanup reaches terminal; a losing request does not
+replace the winner's result. The step that enqueues the item returns first. -/
 def cancel {α : Type} (t : PinnedTask α) (e : IO.Error) : Pinned Unit :=
   Pinned.ofRun fun env => do
     let impl := PinnedTask.toImpl t
@@ -585,20 +592,25 @@ def cancel {α : Type} (t : PinnedTask α) (e : IO.Error) : Pinned Unit :=
     | none =>
         throw (.userError "Pinned.cancel: the step has no known worker, so the child's carrier is unknown")
     | some w =>
-        if w == env.owner && w == impl.owner then
+        if Sched.Executor.OwnerToken.same env.executorToken impl.executorToken &&
+            w == env.owner && w == impl.owner then
           let push ← Task.EAsync.ofAsync Task.Async.push
           let settle ← Task.EAsync.ofAsync Task.Async.resumeShared
           monadLift (push (Task.Item.ofAction
             (Task.Task.cancel impl.handle settle (Except.error e))))
         else
           throw (.userError
-            s!"Pinned.cancel: worker {w} is not the owner {env.owner} of the connection and its child {impl.owner}")
+            s!"Pinned.cancel: worker {w} is not the owner {env.owner} of the connection and its child \
+              {impl.owner}, or this step is on a different executor")
 
-/-- **Request cancellation of a pinned task from a non-owner carrier of the same executor.** For the supported
-case—a pending target and one request from a non-owner carrier on the same executor—cancellation is enqueued on
-the task owner's pinned lane; the caller does not write owner-local state. For that call, .ok () means the
-request was admitted/enqueued, not that the target has already settled. The target task terminates with the
-supplied cancellation error. Calls from a different executor are outside this API contract. -/
+/-- **Request cancellation of a pinned task through its owner route.** A pending target's request is enqueued on
+the captured target-owner lane, including when the requester is on another executor; the caller does not write
+owner-local state. For that request, `.ok ()` means admitted/enqueued, not settled. With a live route, a
+completed or already cancelling target returns `.ok ()` without another enqueue; an unavailable owner route
+returns `.error` even if the target is already terminal.
+The cross-executor public guarantee covers a detached requester and one target-owner `Pinned.await` waiter; it
+does not establish behavior for multiple or arbitrary concurrent owner-side waiters. The same-executor non-owner
+route remains available. -/
 def cancelShared {α : Type} (t : PinnedTask α) (e : IO.Error) : Shared (Except IO.Error Unit) :=
   Shared.ofAsync ⟨fun k ctx => do
     let impl := PinnedTask.toImpl t
@@ -1102,9 +1114,12 @@ private def PinnedConn.serve (body : PinnedConn → Pinned Unit) (pc : PinnedCon
     | none   => pure ()
     | some e => throw e
 
-/-- **Run a shared handler on its connection**, keeping the close-on-exit lifetime rule. A shared route spawns
-this on the shared inject; an exclusive connection records the shared route in its first step, so a raw
-completion is enqueued for a carrier rather than run on the loop thread. -/
+/-- **Run a shared handler on its connection**, keeping the close-on-exit lifetime rule. The launch supplies the
+route: `Conn.serveBody` publishes the first step's shared-route verb on an exclusive connection, so the
+group-shared route's launch on the shared inject enqueues a raw completion for a carrier rather than running it on
+the loop thread — the pinned group route installs its accepting worker's lane before the first step instead —
+while the caller-owned route's `spawnCallerLane` places this on worker `0`'s pinned lane with `callerRootPush`,
+the lane the calling driver drains, so the body and the accepted connection's completion follow it. -/
 private def serveSharedBody (body : Conn → Shared (Except IO.Error Unit)) (c : Conn) :
     Task.EAsync IO.Error Unit :=
   Conn.serveBody (fun c => Shared.toAsync (body c)) c
@@ -1647,10 +1662,13 @@ def serveGroupCarriersShared (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr
 
 /-! ## The caller-owned serve route
 
-`serveShared` is the same shared serving shape as `serveGroupCarriersShared`, on a loop the caller already owns
-instead of loops the route creates. It binds on that loop, accepts on it and spawns the handler bodies on the
-shared inject; the loop's lifetime, its registration and its driver are the caller's, through
-`Runtime.withCarrierLoop` and `Runtime.runOn`.
+`serveShared` is the same serving shape as `serveGroupCarriersShared`, on a loop the caller already owns instead
+of loops the route creates. It binds on that loop, accepts on it and launches each admitted handler body with
+`spawnCallerLane`, on worker `0`'s pinned lane with `callerRootPush` as its shared route, so the accepted
+connection's completion follows that lane too; the group-shared route keeps its independent launch on the shared
+inject, while the pinned group route installs its accepting carrier's delivery before the body's first step.
+The loop's lifetime, its registration and its driver are the caller's, through `Runtime.withCarrierLoop` and
+`Runtime.runOn`.
 -/
 
 /-- The one close `serveShared` allows itself for the listener it bound: whether an attempt has been made. The
@@ -1669,8 +1687,9 @@ private def closeListenerOnce (attempted : IO.Ref Bool) (l : Listener) : IO Unit
 /-- The accept loop `serveShared` drives on the caller's loop. `count? = some n` stops after `n` admissions; the
 unbounded form stops only when the accept side does, which a handler failure or an accept failure causes. A
 stopped accept is a deliberate end and is not the call's failure; any other accept failure is recorded on the
-group and stops accepting, so the caller learns it from the result instead of a thrown step. Each body is spawned
-on the shared inject through the group's shared failure report, so the first handler failure stops accepting before
+group and stops accepting, so the caller learns it from the result instead of a thrown step. Each body is launched
+with `spawnCallerLane` on worker `0`'s pinned lane, with the connection's published delivery route on
+`callerRootPush`, through the group's shared failure report, so the first handler failure stops accepting before
 `Conn.serveBody` closes that connection. -/
 private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l : Listener)
     (count? : Option Nat) (served : Nat) (group : GroupListeners)
@@ -1694,7 +1713,7 @@ private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l 
           monadLift (group.recordTerminalError acceptError)
           monadLift (group.abortAccepts e none)
     | .ok c =>
-        let h ← monadLift (spawnShared e
+        let h ← monadLift (spawnCallerLane e
           (serveSharedBody (fun c' => groupReportShared e group (body c')) c))
         monadLift (Task.Registry.add reg h)
         serveSharedAcceptLoop e hooks l count? (served + 1) group body reg
@@ -1743,20 +1762,24 @@ private def serveSharedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
 and accepts on it while `Runtime.runOn` drives the calling thread. It creates, registers, stops and frees no loop
 and starts no carrier, so the loop outlives the call and a later operation on it stays the caller's to issue.
 
-Each admitted connection's body is the shared effect: it is spawned on the shared inject, the connection keeps the
-exclusive listener's shared delivery, and a handler's `IO` — a pool client included — enters through the existing
-`monadLift` pattern and `Runtime.runOn lp e` against the same loop. The connection is closed when the body is done
-with it, by `Conn.serveBody`'s lifetime rule.
+Each admitted connection's body is the shared effect, launched with `spawnCallerLane`: its first step is placed on
+worker `0`'s pinned lane and `callerRootPush` is its shared-route verb, so the body's continuations and the
+accepted connection's published completion route stay on the lane `Runtime.runOn` drains on the calling thread.
+The group-shared route keeps its own launch on the shared inject and the pinned group route installs its
+accepting carrier's lane; this route's bodies and their `Conn` completion are on the caller's lane instead.
+The connection is closed when the body is done with it, by `Conn.serveBody`'s lifetime rule.
 
-**Supported shape: one standalone caller on the calling thread, with no other active carrier that could take the
-shared work.** The bodies resume through the executor's shared route, which on this shape is the thread inside
-`runOn`; an active carrier could take them instead, and the route then makes no thread-affinity promise. `lp` must
-be the calling thread's registered loop, which `withCarrierLoop` establishes for its continuation, and a call from
-a thread that owns no loop is refused rather than bound on the default context.
+**Supported shape: a caller-owned `lp` on the calling thread, with the caller at worker `0` and any carriers at
+indices `1+`.** Admitted bodies and their accepted `Conn` completion are placed on the caller's own lane, so they
+reach the thread inside `runOn` whether or not carriers are active. A handler's `IO` — a pool client included —
+enters through the existing `monadLift` pattern and `Runtime.runOn lp e` against the same loop; that nested `runOn`
+keeps its existing shared/stealable root placement, so with carriers active its continuations may resume on a
+carrier and this route makes no caller-thread affinity promise for them. `lp` must be the calling thread's
+registered loop, which `withCarrierLoop` establishes for its continuation, and a call from a thread that owns no
+loop is refused rather than bound on the default context.
 
 An `sc-http-lean` handler can construct its `TransportLeanin.Pool` with this same `lp` and `e`; its client
-operations enter that loop through `Runtime.runOn lp e`. This composition relies on the supported shape above,
-with no other active carrier that could take the shared work.
+operations enter that loop through `Runtime.runOn lp e` and follow the nested placement above.
 
 `count? = some n` admits up to `n` connections and returns once it has admitted `n` or a failure stopped
 accepting. `count? = none` keeps accepting until a handler failure or an accept failure stops it. Both forms then

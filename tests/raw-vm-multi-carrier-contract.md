@@ -1,39 +1,48 @@
 # Raw completion and multi-carrier control contract
 
 The explicit group route of `Runtime.serveGroupCarriers` accepts each connection on one carrier's own
-native loop. This contract observes, at that connection's own request, that the handler's first step, the
-raw socket completion, a raw deadline expiry, an awaited receive followed by an awaited send, and an awaited
-receive that overlaps generic work stolen from its carrier's ring all resume on the loop that accepted the
-connection. It also observes, from two carriers, that `Runtime.RawCell` delivers its first value once to a
+native loop. The runnable group scenario (RV5) observes, at that connection's own request, that the
+handler's first step, an awaited receive and the following awaited send resume on the loop that accepted the
+connection. The blocked scenarios retain the intended statements for the raw socket completion (RV2), a raw
+deadline expiry (RV3), and an awaited receive that overlaps generic work stolen from its carrier's ring
+(RV4). The contract also observes, from two carriers, that `Runtime.RawCell` delivers its first value once to a
 waiter that registered on the other carrier, that a `VM.sleep` started on one carrier completes only when the
 fake clock is fired from the other, and that a `Task.Cancel` set on one carrier is read as set on the other
 after a barrier. In-process, it observes the public worker-0 driver taking work that only that worker's
 pinned lane holds, through both `Sched.Executor.takeReport` and its delegating `Sched.Executor.take`.
 
+**Status at this base.** RV1, RV5 and RV6 compile against the current public surface and reach their own
+`Then`s. RV2, RV3 and RV4 stop before compiling and report a prerequisite (exit `2`): their callers need a
+public seam the pinned group body does not expose, and neither a compile failure nor an unrun assertion is
+counted as a result. The exact blocks are stated in the [Command](#command) section and repeated in each
+scenario's **Prerequisite** note.
+
 The boundary is a temporary native caller compiled against this tree's library, the same shape
 `tests/per-carrier-loop-contract.sh` uses. The caller starts the public carrier and group entries, prints
 one record per connection, and is driven by the fixture's loopback clients; RV6 instead calls the public
-executor driver directly and prints its two in-process records. The caller uses only public
-operations: `Runtime.startCarriers`, `Runtime.serveGroupCarriers`, `Runtime.Conn.acceptedLoopId?`,
-`Runtime.Io.recv`, `Runtime.Io.send`, `Runtime.Io.recvRaw`, `Runtime.Io.sendRaw`, `Runtime.Io.recvTimeoutRaw`,
-`Runtime.Io.recvOnRegistered`, `Runtime.Io.driveOnce`, `Sched.Executor.spawnInto`,
-`Sched.Executor.submitInto`, `Sched.Executor.tickFor`, `Sched.Executor.pushPinnedRaw`,
-`Sched.Executor.takeReport`, `Sched.Executor.take`, `LeanIn.Task.Join`, `Runtime.RawCell`,
-`Runtime.VM.runAsync`, `Runtime.VM.sleep`, a fake `Runtime.Clock` and `LeanIn.Task.Cancel`. No production
-behavior is changed to make a record appear.
+executor driver directly and prints its two in-process records. The caller uses only public operations. RV1
+uses `Runtime.startCarriers`, `Runtime.RawCell`, `Runtime.VM.runAsync`/`Runtime.VM.sleep`, a fake
+`Runtime.Clock` and `LeanIn.Task.Cancel`. RV5 uses `Runtime.serveGroupCarriers` with a
+`Runtime.PinnedConn → Runtime.Pinned Unit` body, `Runtime.PinnedConn.acceptedLoopId?`,
+`Runtime.PinnedConn.recv`, `Runtime.PinnedConn.send` and the public `Runtime.PinnedConn.awaitLeaf` seam for
+its owner-side thread readings, plus `Sched.Executor.spawnInto`/`tickFor` for the chain. RV6 uses
+`Sched.Executor.pushPinnedRaw`, `Sched.Executor.takeReport` and `Sched.Executor.take`. The blocked RV2–RV4
+descriptions name `Runtime.Conn.acceptedLoopId?`, `Runtime.Io.recvRaw`, `Runtime.Io.recvTimeoutRaw` and
+`Runtime.Io.recvOnRegistered` as the seams those scenarios still need; those callers are not compiled here.
+No production behavior is changed to make a record appear.
 
 The connection records are `|`-separated. Thread fields are decimal; byte fields are lower-case hexadecimal
 with no separators plus a decimal byte count, so every comparison is over the exact bytes including the
 newline and, for a client that reads through EOF, any trailing byte. `receivedHex`/`receivedLen` are the
 bytes the handler read from the socket, `sendHex`/`sendLen` are the bytes actually passed to the send
-operation, and the client log's
-`sentHex`/`sentLen`, `replyHex`/`replyLen` and `eof` are its own raw observation of the wire. Nothing is
-trimmed, decoded or newline-folded:
+operation, and `sendStatus` is that awaited send's result: `ok` when it completed and `error` when it
+failed, with RV5 requiring `ok`. The client log's `sentHex`/`sentLen`, `replyHex`/`replyLen` and `eof` are
+its own raw observation of the wire. Nothing is trimmed, decoded or newline-folded:
 
 ```
 rv|mode=read|acceptedLoop=<tid>|firstStepTid=<tid>|readResumeTid=<tid>|receivedHex=<hex>|receivedLen=<n>|sendHex=<hex>|sendLen=<n>
 rv|mode=timeout|acceptedLoop=<tid>|firstStepTid=<tid>|timeoutResumeTid=<tid>|fireTid=<tid>|outcome=timeout|sendHex=<hex>|sendLen=<n>
-rv|mode=easync|acceptedLoop=<tid>|firstStepTid=<tid>|recvResumeTid=<tid>|receivedHex=<hex>|receivedLen=<n>|sendResumeTid=<tid>|sendHex=<hex>|sendLen=<n>
+rv|mode=easync|acceptedLoop=<tid>|firstStepTid=<tid>|recvResumeTid=<tid>|receivedHex=<hex>|receivedLen=<n>|sendResumeTid=<tid>|sendHex=<hex>|sendLen=<n>|sendStatus=<ok|error>
 rv|mode=steal|acceptedLoop=<tid>|firstStepTid=<tid>|recvResumeTid=<tid>|receivedHex=<hex>|receivedLen=<n>|sendResumeTid=<tid>|sendHex=<hex>|sendLen=<n>|genericStartTid=<tid>|genericWorkTid=<tid>
 client|i=<i>|sentHex=<hex>|sentLen=<n>|replyHex=<hex>|replyLen=<n>|eof=<0|1>
 rv1|stage=start|worker=<0|1>|tid=<tid>
@@ -62,49 +71,60 @@ that differs from the expected reply is an assertion, and an empty reply is a se
 not a connection record:
 it is the caller's grant to RV4's client that the generic ring item has been stolen and parked, so the client
 may send. `acceptedLoop` is read from the connection with
-`Runtime.Conn.acceptedLoopId?` before the body starts its first operation. The accepted-loop value is the owner
-thread id of the native loop that accepted the socket, and it is compared as the same record's own field,
-never through the handler or pump reading.
+`Runtime.PinnedConn.acceptedLoopId?` in the running RV5 body, before that body starts its first operation
+(the blocked RV2–RV4 descriptions retain `Runtime.Conn.acceptedLoopId?` for their intended shared bodies).
+The accepted-loop value is the owner thread id of the native loop that accepted the socket, and it is
+compared as the same record's own field, never through the handler or pump reading.
 
 ## The accepting carrier's own slot
 
-RV2, RV3, RV4 and RV5 place a chain in worker 0's LIFO slot after the route announces its address and before
-the fixture connects. Each chain step drives worker 0's own loop once, refreshes that pool's LIFO allowance
-with `tickFor`, and — unless stopped — re-enqueues itself into the same LIFO slot. The slot is owner-local and
-is never stolen, so worker 0 takes the slot before the shared inject every time. RV2, RV3 and RV5 enqueue the
-successor at the end of a step; RV4 enqueues it at the start, so the slot is occupied when the suspended
-receive resumes and its continuation displaces the successor rather than being displaced by it. The chain is
-built from public executor operations, ends when the connection's body records its result, and is the control
-that makes placement observable: a route that enqueues the accept continuation or the body on the shared
-inject is driven by worker 1, while a route that enqueues them on worker 0's owner-only lane is driven by
-worker 0 only. The chain does not intercept, replace or modify a library operation.
+RV5 places a chain in worker 0's LIFO slot after the route announces its address and before the fixture
+connects. Each chain step drives worker 0's own loop once, refreshes that pool's LIFO allowance with
+`tickFor`, and — unless stopped — re-enqueues itself into the same LIFO slot. The slot is owner-local and is
+never stolen, so worker 0 takes the slot before the shared inject every time. RV5 enqueues the successor at
+the end of a step. The blocked scenarios' intended shapes are the same chain: RV2 and RV3 enqueue at the end
+of a step, and RV4 would enqueue at the start, so the slot would be occupied when the suspended receive
+resumed and its continuation would displace the successor rather than be displaced by it. The chain is built
+from public executor operations, ends when the connection's body records its result, and is the control that
+makes placement observable: a route that enqueues the accept continuation or the body on the shared inject
+is driven by worker 1, while a route that enqueues them on worker 0's owner-only lane is driven by worker 0
+only. The chain does not intercept, replace or modify a library operation.
 
 ## Command
 
-In a clean checkout, run the setup step once before the first scenario. It resolves `.lake/packages` and
-builds the executable the fixture links against, without `lake update` and without editing
-`lake-manifest.json`:
+In a clean checkout, run the setup step once before the first scenario. It builds the executable the
+fixture links against, without `lake update` and without editing `lake-manifest.json`:
 
 ```bash
 nix develop -c lake build controls
 ```
 
-The contract script checks `.lake/packages` at its start, before its own build, so this step must come
-first; it is the repository's [README Install](../README.md#install) and
+The contract script builds `controls` and checks its link response and object files itself; this setup
+step is the repository's [README Install](../README.md#install) and
 [README Run](../README.md#run) build. Then run a scenario:
 
 ```bash
 nix develop -c bash tests/raw-vm-multi-carrier-contract.sh RV1
 ```
 
-`RV2`, `RV3`, `RV4`, `RV5` and `RV6` run the other scenarios. The fixture builds `controls`, copies that
-executable's link response, appends the runtime, task and executor objects a caller may need, compiles the
-caller, and links it with the socket shim. RV6 runs that compiled caller in-process, with no listener,
-carrier or client. A missing `.lake/packages`, a tree without `lakefile.lean` or
-`lake-manifest.json`, a failed build, compile or link, a caller that does not run, a watchdog expiry, a
-failed connection or reply, or an absent, repeated or malformed record after the caller reports completion
-is a setup error and exits 2. A record whose named relation does not hold is the scenario's own assertion
-and exits 1. The selected scenario runs against the tree it sits in.
+`RV5` and `RV6` are the other runnable scenarios. RV1, RV5 and RV6 build and link their caller; RV6 runs
+that compiled caller in-process, with no listener, carrier or client. RV2, RV3 and RV4 stop before compiling
+and report a prerequisite (exit `2`):
+
+- **RV2** needs a raw `Runtime.Io.recvRaw` completion on the connection, but `Runtime.serveGroupCarriers`
+  admits a `Runtime.PinnedConn → Runtime.Pinned Unit` body and `PinnedConn` exposes no raw receive operation.
+- **RV3** needs an after-submission barrier, but `Runtime.Io.recvTimeoutRaw` schedules the deadline before
+  `recvRawTicket` submits the read, and the pinned `PinnedConn.recvTimeout` exposes no registration hook.
+- **RV4** needs `Runtime.Io.recvOnRegistered`'s registration acknowledgement and handler context, which
+  `PinnedConn.awaitLeaf` does not expose: it hands over a completion callback and no task, cell, token,
+  context or route.
+
+The fixture builds `controls`, copies that executable's link response, appends the runtime, task and
+executor objects a caller may need, compiles the caller, and links it with the socket shim. A tree without
+`lakefile.lean` or `lake-manifest.json`, a failed build, compile or link, a caller that does not run, a
+watchdog expiry, a failed connection or reply, or an absent, repeated or malformed record after the caller
+reports completion is a setup error and exits 2. A record whose named relation does not hold is the
+scenario's own assertion and exits 1. The selected scenario runs against the tree it sits in.
 
 ## RV1 — a raw cell, a fake-clock sleep and a cancellation token cross two carriers
 
@@ -203,6 +223,12 @@ Runtime.serveGroupCarriers e hooks 2 (Runtime.loopback 0) (some 4) true announce
 so the single-acceptor fallback is selected explicitly and the accept target order is the registered
 worker order.
 
+**Prerequisite.** At this base the fixture stops before compiling and reports a prerequisite (exit `2`).
+RV2's handler needs a raw `Runtime.Io.recvRaw` completion on the connection, while
+`Runtime.serveGroupCarriers` admits a `Runtime.PinnedConn → Runtime.Pinned Unit` body and `PinnedConn` exposes
+no raw receive operation. The `Then` below is preserved as the scenario's intended outcome and is not
+reached or counted as a pass.
+
 **Given.** Two carriers. The caller publishes the bound address only after it has installed the chain in
 worker 0's LIFO slot. Each client opens its own connection, sends exactly one request `rv-<i>\n`, and keeps
 the connection open until it has read the exact echo of that request. The clients run one after the other,
@@ -281,6 +307,11 @@ neither a carrier nor the loop owner, invokes the stored fake-clock fire.
 one connection record, the client's one reply, and the caller's exit status. The caller starts the same
 `Runtime.serveGroupCarriers` group with `count = 1` and the fallback route.
 
+**Prerequisite.** At this base the fixture stops before compiling and reports a prerequisite (exit `2`).
+RV3 needs an after-submission barrier, but `Runtime.Io.recvTimeoutRaw` schedules the deadline before
+`recvRawTicket` submits the read, and the pinned `PinnedConn.recvTimeout` exposes no registration hook. The
+`Then` below is preserved as the scenario's intended outcome and is not reached or counted as a pass.
+
 **Given.** Two carriers, the chain in worker 0's LIFO slot, and one connection accepted on one target loop.
 The body arms `Runtime.Io.recvTimeoutRaw` with a fake schedule that arms no live timer: it stores the fire
 action and signals an `armed` event. `recvTimeoutRaw` submits the read synchronously, so the body signals a
@@ -342,6 +373,12 @@ operations on two carriers, plus the existing loopback client fixture.
 connection record, the client's exact echo and end of stream, and the process exit status. No external
 service, model, or live clock is used; the existing two-carrier executor and local socket fixture are the
 control shape.
+
+**Prerequisite.** At this base the fixture stops before compiling and reports a prerequisite (exit `2`).
+RV4 needs `Runtime.Io.recvOnRegistered`'s registration acknowledgement and handler context, which
+`PinnedConn.awaitLeaf` does not expose: it hands over a completion callback and no task, cell, token,
+context or route. The `Then` below is preserved as the scenario's intended outcome and is not reached or
+counted as a pass.
 
 **Given.** The fallback group route runs with `count = 1`, so worker 0 accepts the one connection, and the
 worker-0 `queueChain` occupies its owner-local LIFO slot. The handler uses public
@@ -416,9 +453,10 @@ being displaced behind it.
 
 ## RV5 — an awaited receive and send stay on the loop that accepted their connection
 
-**Actor.** The compiled caller, acting as a client of `Runtime.serveGroupCarriers`, `Runtime.Io.recv` and
-`Runtime.Io.send`, plus one loopback client that sends one request and keeps the connection open for the
-reply and the server's close.
+**Actor.** The compiled caller, acting as a client of `Runtime.serveGroupCarriers` with a
+`Runtime.PinnedConn → Runtime.Pinned Unit` body, `Runtime.PinnedConn.recv` and `Runtime.PinnedConn.send`,
+plus one loopback client that sends one request and keeps the connection open for the reply and the
+server's close.
 
 **Boundary.** `nix develop -c bash tests/raw-vm-multi-carrier-contract.sh RV5`, which observes the caller's
 one connection record, the client's echo and end of stream, and the caller's exit status. The caller starts
@@ -426,8 +464,9 @@ the same `Runtime.serveGroupCarriers` group with `count = 1` and the fallback ro
 is accepted by worker 0.
 
 **Given.** Two carriers, the chain in worker 0's LIFO slot, and the fallback group route with `count = 1`, so
-the first connection is accepted by worker 0's loop. The caller publishes its ready address before the
-client connects.
+the first connection is accepted by worker 0's loop. The body runs as a `Pinned Unit` computation on the
+connection's owner; its owner-side thread readings go through the public `PinnedConn.awaitLeaf` seam. The
+caller publishes its ready address before the client connects.
 
 **When.** One loopback client connects after the caller publishes its ready address, sends one request
 `rv-1\n`, reads the exact echo, and waits for the caller to close the connection.
@@ -452,24 +491,32 @@ the scenario's assertion. After the caller reports completion and the client exc
 or malformed record is the scenario's own Then, like one of the four relations above; an echo, trailing
 byte or end of stream that does not match is also the scenario's Then.
 
-**Mechanism.** The connection body is an `EAsync` computation that records the connection's
-`acceptedLoopId?` and its own first-step thread, then awaits `Runtime.Io.recv c 256`. When that awaited
-receive resumes it records `recvResumeTid` and the exact bytes it received, then echoes those bytes through
-an awaited `Runtime.Io.send` and records `sendResumeTid` with the bytes actually passed to send.
-`Runtime.Io.recv` and `Runtime.Io.send` register a `Join` cell and resume through the route the connection
-recorded for awaited completions. A group listener installs the accepting worker's pinned lane on the
-connection before its body starts, so both the read completion that arrives on the native loop and the
-write completion that follows are enqueued for worker 0, and its native loop is woken to take them. A route
-that instead used the registering step's shared inject would hand the continuation to worker 1 while the
-chain keeps worker 0 on its own slot, so the record's thread relation makes the difference observable. The
-chain drives worker 0's loop across the suspension, so the read and write submissions are applied even while
-the handler is parked, and the body's return ends the exchange with the server's close; the client reads the
-reply through EOF rather than up to the first newline.
+**Mechanism.** The connection body is a `Pinned Unit` computation over its `PinnedConn`. It records the
+connection's `PinnedConn.acceptedLoopId?` and its own first-step thread, then awaits `PinnedConn.recv pc 256`
+repeatedly, accumulating the chunks until the request line's `\n` arrives; the public receive promises only
+up to the requested bytes, so one chunk is not a complete request. `recvResumeTid` is the thread observed
+after the read that completes the line, and `receivedHex`/`receivedLen` are the accumulated request bytes;
+those same bytes go through an awaited `PinnedConn.send`, which records `sendStatus=ok` when the write
+completed and `sendStatus=error` when it failed; `sendResumeTid` is the thread observed after it, with
+`sendHex`/`sendLen` the bytes actually passed to send. The scenario requires `sendStatus=ok` before it binds
+the client's reply, so a failed send is its own assertion rather than a missing reply; a record whose send
+status is absent or outside `ok`/`error` is malformed. An end of stream before the delimiter produces
+the record's `recvStatus=eof` incomplete-request shape instead, with no send. The pinned operations check that
+the running step is the connection's owner and resume through the route the pinned serving route installed on
+the connection. A group listener installs the accepting worker's pinned lane on the connection before its
+body starts, so the read completions that arrive on the native loop and the write completion that follows
+are enqueued for worker 0, and its native loop is woken to take them.
+A route that instead used the registering step's shared inject would hand the continuation to worker 1
+while the chain keeps worker 0 on its own slot, so the record's thread relation makes the difference
+observable. The chain drives worker 0's loop across the suspension, so the read and write submissions are
+applied even while the handler is parked, and the body's return ends the exchange with the server's close;
+the client reads the reply through EOF rather than up to the first newline.
 
-**Limits, stated.** (i) The scenario uses one request and one connection; RV2 is the multiple-request and
-two-loop statement, and RV3 the expiry statement. (ii) It does not assert `sendAll`, shutdown or close
+**Limits, stated.** (i) The scenario uses one request and one connection; RV2 and RV3 are the blocked
+multiple-request and expiry statements. (ii) It does not assert `sendAll`, shutdown or close
 placement, only the single awaited send that carries the echo. (iii) No live clock is read and no assertion
-consumes elapsed time. (iv) The chain is the same public scheduling control as RV2 and RV3.
+consumes elapsed time. (iv) The chain is the same public scheduling control the blocked RV2–RV4 descriptions
+specify.
 
 ## RV6 — the public driver takes work that only the pinned lane holds
 
@@ -527,13 +574,14 @@ no elapsed time.
   `LeanIn/Model/Multi.lean`, and the executor snapshot's projection of it, are statements about the model's
   reachable states. They are not an observable of the socket boundary, and this contract makes no executable
   claim about them.
-- **Reuseport route selection and distribution.** RV2, RV3, RV4 and RV5 select the fallback acceptor
-  explicitly. The owner-placement guarantee is for the explicit `Runtime.serveGroupCarriers` wrapper, which
-  installs the connection's delivery route before the body starts on either `.handoff` or `.reuseport`;
-  this contract does not force reuseport, expose a worker index, or assert kernel hashing, route selection
-  or distribution. Those remain covered by the existing per-loop route contract and focused source review
-  only.
-- **A live-clock stall deadline.** RV3 is the timeout-delivery statement: its deadline is a fake schedule
+- **Reuseport route selection and distribution.** RV5 selects the fallback acceptor explicitly; RV2–RV4
+  would select the same route but are prerequisite-blocked. The owner-placement guarantee is for the explicit
+  `Runtime.serveGroupCarriers` wrapper, which installs the connection's delivery route before the body starts
+  on either `.handoff` or `.reuseport`; this contract does not force reuseport, expose a worker index, or
+  assert kernel hashing, route selection or distribution. Those remain covered by the existing per-loop route
+  contract and focused source review only.
+- **A live-clock stall deadline.** RV3 is the intended timeout-delivery statement, prerequisite-blocked at
+  this base: its deadline is a fake schedule
   that stores the fire action, which the caller invokes explicitly. `Runtime.Io.recvStall` arms its timer
   through the driver's own sweep, which reads `IO.monoNanosNow`, so its owner-routed push is checked by
   focused source and type review rather than by a live-clock scenario here; this contract adds no

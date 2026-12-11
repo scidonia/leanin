@@ -1333,10 +1333,11 @@ order with nonempty values.
 sleeps parked on the timer rather than occupying the carrier. That is the clock-free form of "they finish in
 about `d`, not `N × d`" — an implementation that slept on the carrier would wake the first sleeper between the
 first two starts, and this reading would be `false`. `lateBeforeWake` is `true`: the task spawned while every
-sleeper was pending ran before the first wake, which is the same fact seen from the other side. `wakes` equals
-`sleepers`, so every sleeper did wake, and `timeoutHit` is `none` while `timeoutMiss` is `some:7` — the inner
-computation that never finishes times out, the one that finishes immediately does not, and neither outcome
-depends on how long a run takes.
+sleeper was pending ran before the first wake, which is the same fact seen from the other side. `sleepers` is
+`16` — the Given's count, so a run that slept a different number cannot carry this record's claim — and `wakes`
+equals `sleepers`, so every one of the sixteen did wake; `timeoutHit` is `none` while `timeoutMiss` is `some:7` —
+the inner computation that never finishes times out, the one that finishes immediately does not, and neither
+outcome depends on how long a run takes.
 
 `firstWins` and `lateTimerIgnored` are the task layer's first-writer law, which is the only thing W3 added to
 it, and they are recorded rather than left to the timeout cases above. `firstWins` is `some:1`: two writes to one
@@ -1350,12 +1351,14 @@ detector are a first value that was overwritten and a late timer that overwrote 
 
 `sleepUs` is printed and never asserted, for the reason SC7 gives.
 
-The detector reading those seven conditions is exercised inside the same invocation: it accepts a well-formed
-record and rejects seven near misses — `overlap=false`, `lateBeforeWake=false`, `wakes` one short, each timeout
-outcome swapped, `timeoutMiss=none`, a `firstWins` of `some:2` where the second writer overwrote the first, and a
-`lateTimerIgnored` of `none` where the timer overwrote the winner. Every near miss is built from the record syntax and the expectation,
-never from the executable's output, and a control that does not hold is a fixture defect rather than this
-`Then`. The executable's own two controls are read from its `timectl|` record and required to hold: its overlap
+The detector reading those eight conditions is exercised inside the same invocation: it accepts a well-formed
+record and rejects eight near misses — `overlap=false`, `lateBeforeWake=false`, `wakes` one short, a
+count-preserving `sleepers=15,wakes=15` where every sleeper wakes but the run is not the Given's sixteen,
+`timeoutHit=some` where the immediate computation timed out, `timeoutMiss=none` where the never-finished one did
+not, a `firstWins` of `some:2` where the second writer overwrote the first, and a `lateTimerIgnored` of `none`
+where the timer overwrote the winner. Every near miss is built from the record syntax and the expectation, never
+from the executable's output, and a control that does not hold is a fixture defect rather than this `Then`.
+The executable's own two controls are read from its `timectl|` record and required to hold: its overlap
 detector reads `false` on a deliberately blocking-shaped order (`start,wake,start,wake`), and its wake counter
 reads one fewer than `sleepers` when a wake is removed — the second derived from the record's own `sleepers`
 field rather than retyped.
