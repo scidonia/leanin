@@ -30,10 +30,33 @@ finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CP
       "overlap": [],
       "order": 1,
       "commit": "runtime: add a per-carrier start hook"
+    },
+    {
+      "id": "A2",
+      "title": "runtime: pinned-lane lock elision - atomic readiness bit and measurement (#125 stages 1-2)",
+      "outcome": "The foreign-delivery path on a pinned lane stops taking the shared inject lock only to publish the readiness bit: the bit becomes a single-cell atomic (release store under the lane lock, acquire read by the park, the same precedent as the route cell and the carrier owner record), and the lane's bitSet mirror disappears. The broadcast is replaced by a targeted wake only if the measurement shows it dominates. Fully lock-free lane and node reclamation stay out of scope unless the numbers justify them.",
+      "profile": "standard",
+      "workflow": "scidonia-build-first-review",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Sched/Executor.lean",
+        "c/netuv.c",
+        "LeanIn/Runtime/Io.lean",
+        "tests/",
+        "bench/"
+      ],
+      "overlap": [],
+      "order": 2,
+      "commit": "runtime: publish pinned readiness atomically"
     }
   ]
 }
 ```
+
+## Measurement note for A2
+
+Performance numbers stay in the item's plan and the pull request until the documentation workstream
+returns; `PERFORMANCE.md`'s record (commit, command, host, levels) is added then, not from this cycle.
 
 ## Candidates (not yet committed; add when the shape is decided)
 
