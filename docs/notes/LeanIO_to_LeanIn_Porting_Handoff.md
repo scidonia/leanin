@@ -17,11 +17,11 @@ Preserve LeanIO's route/extractor/middleware programming model while moving its 
 
 Distinguish three goals:
 
-| Goal | Meaning | Scope |
-| --- | --- | --- |
-| Compatibility bridge | LeanIO handlers behind a LeanIn-facing entry point | May retain stock Async tasks, promises, and body channels; useful only as an explicitly labelled interim integration |
-| Native LeanIn backend | Handler effects, body streams, and child work use LeanIn | Recommended initial destination |
-| Compiled handlers | Selected handler and middleware logic lowers to explicit machines | Subsequent optimisation and compiler-generalisation work |
+| Goal                  | Meaning                                                           | Scope                                                                                                                |
+| --------------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Compatibility bridge  | LeanIO handlers behind a LeanIn-facing entry point                | May retain stock Async tasks, promises, and body channels; useful only as an explicitly labelled interim integration |
+| Native LeanIn backend | Handler effects, body streams, and child work use LeanIn          | Recommended initial destination                                                                                      |
+| Compiled handlers     | Selected handler and middleware logic lowers to explicit machines | Subsequent optimisation and compiler-generalisation work                                                             |
 
 Do not claim a native port merely because `Router.serve` was replaced. Do not require all higher-order framework code to compile to `async` before the native port can be useful.
 
@@ -46,20 +46,20 @@ LeanIO is MIT-licensed; preserve its copyright and license notices in copied or 
 
 ## Current coupling and required seams
 
-| Source | Current coupling | Porting action |
-| --- | --- | --- |
-| `LeanIO/Router/Route.lean` | `HandlerFn := Request Body.Stream → ContextAsync (Response Body.Any)`; middleware wraps that type | Introduce a backend-aware handler and body pair |
-| `LeanIO/Router/Basic.lean` | `Router.serve` calls `Std.Http.Server.serve` | Add LeanIn startup, configuration, and lifetime adapter |
-| `LeanIO/Router/RouteTrie.lean` | Stores concrete `HandlerFn`; dispatch implements Std server handler | Separate route lookup/storage from server instance and native dispatch |
-| `LeanIO/Router/Macro.lean` | Quotes `Std.Async.ContextAsync` explicitly into handler bodies | Select backend through expected types or explicit backend syntax/configuration |
-| `LeanIO/Router/Extractor.lean` | Recursive extractor instances hard-code `ContextAsync` and body types | Retain extractor rules while changing their effect/body boundary |
-| `FromRequestParts.lean` | Even metadata extraction accepts `Request Body.Stream` | Generalise request-body parameter where metadata extraction does not use it |
-| `FromRequestBody.lean` | Reads stock `Body.Stream` in `ContextAsync` | Use native body reads, limits, framing, and errors |
-| `Response/IntoResponse.lean` | Conversion methods accept computations in `ContextAsync` | Generalise both effect and response-body type |
-| Multipart definitions/API/streaming | Store `Body.Stream`; callbacks return `ContextAsync` | Replace stream/effect boundary; retain parsing algorithms |
-| `Data/BodyExt.lean` | `StateT σ Std.Async.Async`, stock body iteration and background stream producer | Native transforms and producer lifetime/backpressure |
-| Authentication middleware | Validator callbacks return `Std.Async.Async Bool` | Native asynchronous validation |
-| File and range responses | Stock body streaming plus ordinary filesystem IO | Native response producer and blocking-I/O strategy |
+| Source                              | Current coupling                                                                                  | Porting action                                                                 |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `LeanIO/Router/Route.lean`          | `HandlerFn := Request Body.Stream → ContextAsync (Response Body.Any)`; middleware wraps that type | Introduce a backend-aware handler and body pair                                |
+| `LeanIO/Router/Basic.lean`          | `Router.serve` calls `Std.Http.Server.serve`                                                      | Add LeanIn startup, configuration, and lifetime adapter                        |
+| `LeanIO/Router/RouteTrie.lean`      | Stores concrete `HandlerFn`; dispatch implements Std server handler                               | Separate route lookup/storage from server instance and native dispatch         |
+| `LeanIO/Router/Macro.lean`          | Quotes `Std.Async.ContextAsync` explicitly into handler bodies                                    | Select backend through expected types or explicit backend syntax/configuration |
+| `LeanIO/Router/Extractor.lean`      | Recursive extractor instances hard-code `ContextAsync` and body types                             | Retain extractor rules while changing their effect/body boundary               |
+| `FromRequestParts.lean`             | Even metadata extraction accepts `Request Body.Stream`                                            | Generalise request-body parameter where metadata extraction does not use it    |
+| `FromRequestBody.lean`              | Reads stock `Body.Stream` in `ContextAsync`                                                       | Use native body reads, limits, framing, and errors                             |
+| `Response/IntoResponse.lean`        | Conversion methods accept computations in `ContextAsync`                                          | Generalise both effect and response-body type                                  |
+| Multipart definitions/API/streaming | Store `Body.Stream`; callbacks return `ContextAsync`                                              | Replace stream/effect boundary; retain parsing algorithms                      |
+| `Data/BodyExt.lean`                 | `StateT σ Std.Async.Async`, stock body iteration and background stream producer                   | Native transforms and producer lifetime/backpressure                           |
+| Authentication middleware           | Validator callbacks return `Std.Async.Async Bool`                                                 | Native asynchronous validation                                                 |
+| File and range responses            | Stock body streaming plus ordinary filesystem IO                                                  | Native response producer and blocking-I/O strategy                             |
 
 This is not a mechanical `ContextAsync` rename. The body operations themselves embed the old effect type.
 
@@ -144,7 +144,7 @@ LeanIn's own H1 engine documents Content-Length-only request framing; chunked tr
 Select one of these paths deliberately:
 
 1. Extend the custom H1 engine for the declared ported feature set.
-2. Provide a compatibility backend using standard HTTP protocol code driven through LeanIn's native runtime/body layer.
+1. Provide a compatibility backend using standard HTTP protocol code driven through LeanIn's native runtime/body layer.
 
 Using standard HTTP data or pure protocol code does not inherently require using the stock scheduler. The second path may reach broad feature coverage sooner; benchmark the resulting backend rather than assuming it preserves the custom parser's speed.
 
@@ -156,31 +156,15 @@ Track unsupported features explicitly. Unknown-length response streams need suit
 
 `ContextAsync` provides a cancellation context over stock `Async`. Map its required semantics to an explicit LeanIn request scope rather than dropping the context parameter.
 
-**What the native streaming path now does, and what it does not.** A request's *peer-I/O* cancellation is
-implemented: `LeanIn.Runtime.VM` raises a typed abort (`abortE`, with `tryAbortE`/`Outcome`/`requestScope` as its
-only handler), and the streaming driver puts a failed body read, a stall, a peer close mid-body and a failed
-response send on that channel; the driver closes the connection and reports the transport error, attempting no
-further response — bytes already sent stand and are not retracted, since a failed send does not establish that
-none arrived (`tests/http-cancel-contract.md` HC1, whose zero **post-close** bytes are the pre-response
-body-read case; `docs/decisions.md` D23). It is *not* a context parameter and not
-`Task.Cancel`. **Outstanding:** cancellation of an arbitrary parked handler by its own request scope, child
-authentication/backend requests, blocking-job cancellation, shutdown/drain, and scope-exit cleanup — and the
-buffered entrypoint (`drive`/`serveConn`) has no scope, so an explicit `VM.abort` in one of its handlers fails
-loudly rather than closing.
+**What the native streaming path now does, and what it does not.** A request's *peer-I/O* cancellation is implemented: `LeanIn.Runtime.VM` raises a typed abort (`abortE`, with `tryAbortE`/`Outcome`/`requestScope` as its only handler), and the streaming driver puts a failed body read, a stall, a peer close mid-body and a failed response send on that channel; the driver closes the connection and reports the transport error, attempting no further response — bytes already sent stand and are not retracted, since a failed send does not establish that none arrived (`tests/http-cancel-contract.md` HC1, whose zero **post-close** bytes are the pre-response body-read case; `docs/decisions.md` D23). It is *not* a context parameter and not `Task.Cancel`. **Outstanding:** cancellation of an arbitrary parked handler by its own request scope, child authentication/backend requests, blocking-job cancellation, shutdown/drain, and scope-exit cleanup — and the buffered entrypoint (`drive`/`serveConn`) has no scope, so an explicit `VM.abort` in one of its handlers fails loudly rather than closing.
 
 On client disconnect, cancellation, or shutdown, specify what happens to:
 
-- A handler parked on a body read. *(A peer close, stall or read failure aborts it: the handler cannot catch the
-  abort, the connection closes, and a later connection is served normally — HC1.)*
-- A producer parked on a full/unconsumed response stream. *(Not implemented: a failed send aborts, but
-  backpressure and a producer parked behind a slow peer are still outstanding.)*
+- A handler parked on a body read. *(A peer close, stall or read failure aborts it: the handler cannot catch the abort, the connection closes, and a later connection is served normally — HC1.)*
+- A producer parked on a full/unconsumed response stream. *(Not implemented: a failed send aborts, but backpressure and a producer parked behind a slow peer are still outstanding.)*
 - Multipart parser state and file handles. *(Outstanding.)*
 - Child authentication/backend requests. *(Outstanding: no child cancellation.)*
-- Queued writes and late completions. *(Partly: `withTimeout` cancels the `Task.Async` computation whose deadline
-  won — its token is set, so steps it had queued are skipped at `Item.fire` and it runs nothing further. That is
-  not a withdrawal of an already-submitted raw read or write, and it does not preempt an operation already
-  executing on a blocking or foreign thread: those finish, and the race's first writer stands. Cancelling them is
-  outstanding.)*
+- Queued writes and late completions. *(Partly: `withTimeout` cancels the `Task.Async` computation whose deadline won — its token is set, so steps it had queued are skipped at `Item.fire` and it runs nothing further. That is not a withdrawal of an already-submitted raw read or write, and it does not preempt an operation already executing on a blocking or foreign thread: those finish, and the race's first writer stands. Cancelling them is outstanding.)*
 
 Every terminating handler/producer must have an observable outcome. Do not inherit the current compiled-machine possibility of ending a path without resolving its completion handle. *(For a cancelled streaming request that is now the case: the request scope resolves the driver's await with an `aborted` outcome, the driver closes the connection and reports the transport error, so nothing stays parked — HC1 observes the connection complete and the service answering again. Buffered handlers and producers are unchanged.)*
 
@@ -234,17 +218,17 @@ Acceptance: equivalent results and lifecycle behaviour between native reference 
 
 ## Tests that should decide readiness
 
-| Area | Required observation |
-| --- | --- |
-| Routing | Literal/parameter/wildcard priority, mounts, fallback, 404/405 behaviour, middleware ordering |
-| Request metadata | URI/query decoding, repeated headers, extensions, remote address |
-| Bodies | Empty body, fragmented body, body limit, truncation, unread body followed by keep-alive |
-| Streaming | Slow consumer/producer, bounded memory, close and error wake parked peers |
-| Multipart | Boundaries split across arrivals, sequential entry consumption, discard, save failure |
-| Responses | Known/unknown lengths as supported, range responses, disconnect mid-write |
-| Errors | Catch scope before/after suspension, lifted IO errors, finally/cleanup exactly once |
-| Cancellation | Disconnect, timeout, scope exit, shutdown, late completion |
-| Runtime | Genuine suspension does not block siblings; blocking filesystem work stays off the carrier |
+| Area             | Required observation                                                                          |
+| ---------------- | --------------------------------------------------------------------------------------------- |
+| Routing          | Literal/parameter/wildcard priority, mounts, fallback, 404/405 behaviour, middleware ordering |
+| Request metadata | URI/query decoding, repeated headers, extensions, remote address                              |
+| Bodies           | Empty body, fragmented body, body limit, truncation, unread body followed by keep-alive       |
+| Streaming        | Slow consumer/producer, bounded memory, close and error wake parked peers                     |
+| Multipart        | Boundaries split across arrivals, sequential entry consumption, discard, save failure         |
+| Responses        | Known/unknown lengths as supported, range responses, disconnect mid-write                     |
+| Errors           | Catch scope before/after suspension, lifted IO errors, finally/cleanup exactly once           |
+| Cancellation     | Disconnect, timeout, scope exit, shutdown, late completion                                    |
+| Runtime          | Genuine suspension does not block siblings; blocking filesystem work stays off the carrier    |
 
 Preserve current behaviours intentionally, including any compatibility quirks. For example, LeanIO's HEAD dispatch includes documented behaviour tied to the current writer; do not silently change it as an incidental backend conversion. Review protocol corrections separately from compatibility work.
 

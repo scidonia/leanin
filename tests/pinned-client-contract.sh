@@ -51,7 +51,8 @@ bounded_build() { timeout "$BUILD_WATCHDOG" "$@"; }
   setup_error "expected one scenario id" "usage: nix develop -c bash tests/pinned-client-contract.sh <PC1|PC2|PC3R|PC3S|PC3A|PC3C|PC3X|PC3U|PC4D|PC4W|PC4C|PC4L|PC5|PC6s|PC6d|PC7>"
 scenario="$1"
 
-tmp="$(mktemp -d)"
+mkdir -p "$repo_root/.lake" || setup_error "cannot create the package build directory"
+tmp="$(mktemp -d "$repo_root/.lake/pinned-client.XXXXXX")"
 peer_pids=()
 cleanup() {
   local p
@@ -59,6 +60,31 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
+
+# Test-only import support: the interpreter runs imported module initializers while it elaborates the caller,
+# and `Task.Basic` creates its atomic cell through a native extern. Load the built interpreter implementation
+# of `AtomicUInt64` (plus the shim providing its C symbol) for the compile step; the linked caller uses the
+# ordinary target response.
+a4_loader_so="$tmp/lp-atomic.so"
+a4_atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+a4_netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+if ! timeout 1800 lake build LeanIn.Runtime.AtomicUInt64:c.o.export netuv >"$tmp/a4-loader-build.log" 2>&1; then
+  setup_error "the loader's native dependencies did not build" "$(tail -n 20 "$tmp/a4-loader-build.log")"
+fi
+[ -f "$a4_atomic_obj" ] ||
+  setup_error "missing interpreter object: $a4_atomic_obj" "run: lake build LeanIn.Runtime.AtomicUInt64"
+[ -f "$a4_netuv_lib" ] ||
+  setup_error "missing socket shim archive: $a4_netuv_lib" "run: lake build netuv"
+if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" "$a4_atomic_obj" "$a4_netuv_lib" -luv \
+    >"$tmp/a4-loader.log" 2>&1; then
+  setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/a4-loader.log")"
+fi
+
+# The PC1 consumer probe imports this tree's public `LeanIn.Net.Tcp` module, so build that module here instead
+# of assuming a previously warmed `.lake`.
+if ! bounded_build lake build LeanIn.Net.Tcp >"$tmp/tcp-build.log" 2>&1; then
+  setup_error "LeanIn.Net.Tcp did not build" "$(tail -n 20 "$tmp/tcp-build.log")"
+fi
 
 # --- record reading ------------------------------------------------------------------------------
 
@@ -1481,7 +1507,7 @@ build_driver() {
   [ -f "$RSP" ] ||
     setup_error "missing link response file: $RSP" "run: nix develop -c lake build tcpClient"
   driver_source "$tmp/PinnedClientContract.lean"
-  bounded_build lake env lean --stdin -c "$tmp/PinnedClientContract.c" \
+  bounded_build lake env lean --load-dynlib="$a4_loader_so" --stdin -c "$tmp/PinnedClientContract.c" \
     <"$tmp/PinnedClientContract.lean" >"$tmp/lean.log" 2>&1 ||
     setup_error "the temporary caller did not compile" "$(tail -n 30 "$tmp/lean.log")"
   [ -s "$tmp/PinnedClientContract.c" ] || setup_error "the temporary caller produced no C output"
@@ -1551,16 +1577,16 @@ def ownerOf (pc : LeanIn.Net.Tcp.PinnedClient) : Nat :=
 
 end PinnedClientDestructure
 LEAN
-  bounded_build lake env lean --stdin <"$tmp/positive.lean" >"$tmp/positive.log" 2>&1
+  bounded_build lake env lean --load-dynlib="$a4_loader_so" --stdin <"$tmp/positive.lean" >"$tmp/positive.log" 2>&1
   pr=$?
   if [ "$pr" -ne 0 ]; then
     note "PC1|Then failed|consumer=rejected"
     sed 's/^/  /' "$tmp/positive.log" >&2
     exit 1
   fi
-  bounded_build lake env lean --stdin <"$tmp/forge.lean" >"$tmp/forge.log" 2>&1
+  bounded_build lake env lean --load-dynlib="$a4_loader_so" --stdin <"$tmp/forge.lean" >"$tmp/forge.log" 2>&1
   fr=$?
-  bounded_build lake env lean --stdin <"$tmp/destructure.lean" >"$tmp/destructure.log" 2>&1
+  bounded_build lake env lean --load-dynlib="$a4_loader_so" --stdin <"$tmp/destructure.lean" >"$tmp/destructure.log" 2>&1
   dr=$?
   forge=rejected
   if [ "$fr" -eq 0 ]; then

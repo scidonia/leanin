@@ -1,135 +1,304 @@
-# Roadmap: the 0.13 quality-work cycle - first-principles docs and the proof-side statements
+# Roadmap: 0.13.0 - lock fixes on the hot paths
 
-**Status: closed without a version.** This cycle changed no runtime or API behavior, so it
-landed on `main` as a docs merge; no `0.13.0` tag or release is cut, and downstreams do not
-bump pins.
+0.13.0 is the next versioned release; v0.12.0 is the last tag. Its core is removing unnecessary synchronization and Lean marking from hot runtime paths. Already landed in this line: the per-carrier start hook (A1), the pinned-lane atomic readiness bit (A2, kept on the component gate; the owner-work retention instrument is blocked in #136), the explicit `Task.JoinSet` (A5), and the documentation rewrite. This slate finishes the lock work:
 
-0.13 is quality work, not dependent-unblocking: every dependent is unblocked on 0.12.0.
-The line delivers the first-principles introduction series (#120), the honest proof-side
-documents for #114 (the composition named as an assumption) and #116 (the FIFO non-promise
-and the one-shot's structural status), and the housekeeping that closes or records the
-remaining 0.12-era items, plus a timeboxed attempt at the #114 composition proof. Proofs beyond the docs statements (#114's actual composition
-proof) and Windows (#60) stay deferred.
+- **S1** - the pinned-lane stop/admission gap (#139): an item accepted between an empty take and the stop flag is currently stranded, in the current lane and both alternatives.
+- **L1** - the ordinary worker pool's lean owner cell: keep the same mutex semantics for thieves/flush, remove `Std.Mutex.atomically`'s wrapper from the owner path.
+- **L2** - the private pinned owner lane (#138): a carrier-local C/FFI cell for the owner's own wins, a mutex submission queue for foreign producers, the owner drains; per-producer FIFO.
+- **A3/A4** - the per-task Join fast path and the atomic spawn-id counter, queued behind A2.
+- **L3** - the owner ring's capacity-scaled copy: measure and either replace it with a depth-independent representation or record the rejection.
+
+Shared surfaces order the work. S1, L1 and L2 all edit `LeanIn/Sched/Executor.lean` and land in that order; L2 also depends on S1's stop/admission contract (interface T1) and follows L1 in the serialize component. A3 and A4 share `LeanIn/Task/Basic.lean` and `c/netuv.c` and land in that order. L3 owns `LeanIn/Sched/Pool.lean` and is independent. L2 uses a new C file, not `c/netuv.c`, so the pinned-lane work does not serialise behind A3/A4.
+
+The private lane's ordering decision is recorded here: the owner's private lane preserves owner-push order, the foreign submission queue preserves submission order, and **global cross-producer oldest-first is not part of the contract** after L2; the current lane's implementation happens to be one FIFO per carrier, and the model/doc must be narrowed accordingly. SC1/SC2 and PLA/PLB do not observe the cross-producer order.
+
+Measurement rules: paired or interleaved in one invocation, host load recorded, commit and command recorded, and no ratio from a single reading. The focused owner-pair numbers are mechanism attribution; the end-to-end continuation and bulk numbers are the claim. Performance records go to `docs/PERFORMANCE.md` with the commit each was measured on after the release.
+
+The release is cut after the slate lands and the full gate is green; the final pull request is the existing draft against `main` (#124). The IO breadth line (0.14) is unchanged.
 
 ```json
 {
   "version": 2,
-  "collector": "dag/leanin-0.13",
-  "base": "db79d5b3d9401683cdb972e3ded2539c550648d3",
+  "collector": "dag/leanin-0.13.0",
+  "base": "06bbbefdb66882f2592d033aac127150bbe187ed",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop -c lake build",
-  "items": [
+  "interfaces": [
     {
-      "id": "D1",
-      "title": "First-principles introduction series (#120)",
-      "outcome": "A reader from either the Lean side or the systems side can state what a carrier, a pinned lane, a shared inject, the wheel, and the service are after a narrative series under docs/, with the two-door intro, the cross-language glossary, the eight design chapters, and the two sidebars.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "docs/introduction.md",
-        "docs/design/",
-        "README.md",
-        "docs/reading-list.md",
-        "docs/PLAN.md"
-      ],
-      "overlap": "independent",
-      "overlapNote": "New pages only; links into the existing reference pages, never rewrites them.",
-      "order": 10,
-      "profile": "Standard",
-      "workflow": "build-first",
-      "branch": "wi/d1-intro-docs",
-      "evidence": [
-        "the eight chapters and glossary exist and read linearly",
-        "every code anchor resolves in the current tree",
-        "the proofs chapter's ledger matches docs/proof-strategy.md and the axiom audit",
-        "the worked example matches the shipped serve+pool+cancellation shape"
-      ],
-      "commit": "docs: add the first-principles introduction series"
-    },
-    {
-      "id": "D2",
-      "title": "The proof-side statements (#114 assumption, #116 FIFO/one-shot)",
-      "outcome": "#114 is recorded as an explicit named assumption (the pool->executor composition, its status, and a tracked follow-up); #116 states the FIFO non-promise and the one-shot's structural resolve-once (with the tests cited as operational evidence, never as proof). No LeanIn guarantee is stated over the composition.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "docs/decisions.md",
-        "docs/interface.md",
-        "docs/channels.md",
-        "docs/proof-strategy.md",
-        "docs/primitive-theory.md"
-      ],
-      "overlap": "serialize",
-      "overlapNote": "Shares docs/decisions.md and docs/interface.md with D3's doc claims; D2 lands first.",
-      "order": 20,
-      "profile": "Standard",
-      "workflow": "build-first",
-      "branch": "wi/d2-proof-docs",
-      "evidence": [
-        "#114: the assumption record names the bridge, its status, and the follow-up",
-        "#116: the FIFO non-promise and the one-shot structural statement, with anchors and the test coverage",
-        "no 'proved' claim beyond the recorded status"
-      ],
-      "commit": "docs: record the composition assumption and the mailbox settlement status"
-    },
-    {
-      "id": "D3",
-      "title": "Housekeeping - verify/close or record the 0.12-era items",
-      "outcome": "Each remaining 0.12-era open item is verified against the released tree and either closed with the evidence or recorded with its exact residual and boundary: #103 (O1 verified), #111 (PCX1 covers the PA10 outcomes), #84/#89/#91/#92/#109/#110 (stale repairs or the exact blocked reason), #68/#88/#118 (the honest boundaries).",
-      "dependsOn": ["D2"],
-      "ownedPaths": [
-        "tests/",
-        "docs/decisions.md",
-        "docs/interface.md",
-        "docs/proof-strategy.md"
-      ],
-      "overlap": "serialize",
-      "overlapNote": "Serialized after D2 on the shared docs; the issue closings are out-of-tree actions.",
-      "order": 30,
-      "profile": "Standard",
-      "workflow": "build-first",
-      "branch": "wi/d3-housekeeping",
-      "evidence": [
-        "each item's disposition cites the check or the exact residual",
-        "no behavior change unless a check fails",
-        "the docs claims match the dispositions"
-      ],
-      "commit": "chore: close or record the 0.12-era residuals"
-    },
-    {
-      "id": "D4",
-      "title": "Attempt the model-to-implementation composition proof (#114)",
-      "outcome": "The pool->executor composition (Impl.op ⊑ Model.op over the Multi/Pool/Scheduler laws) is either proved and exported with axioms checked, or a precise blocked report names the exact step that resists and the timebox expires. A proved result supersedes D2's assumption wording; a blocked result keeps D2's assumption record and opens the residual.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "LeanIn/Model/Multi.lean",
-        "LeanIn/Model/Pool.lean",
-        "LeanIn/Sched/Scheduler.lean",
-        "LeanIn/Sched/Executor.lean",
-        "LeanIn/Test/",
-        "docs/proof-strategy.md"
-      ],
-      "overlap": "serialize",
-      "overlapNote": "Proof code is disjoint from D1/D2's docs; docs/proof-strategy.md overlaps D2, so D4's doc delta lands after D2.",
-      "order": 40,
-      "profile": "Assurance",
-      "workflow": "lean-proof-review",
-      "branch": "wi/d4-composition-proof",
-      "evidence": [
-        "either a kernel-checked, sorry-free composition theorem with #print axioms showing only the three permitted axioms",
-        "or the exact blocked report: the step, the goal, and what would discharge it",
-        "no weakening of the model laws or the statement to make it fit"
-      ],
-      "commit": "proof: attempt the pool->executor composition"
+      "id": "T1",
+      "name": "pinned-lane stop/admission contract",
+      "owner": "S1",
+      "surface": ["LeanIn/Sched/Executor.lean"]
     }
   ],
-  "excluded": [
-    "#114's actual composition proof (multi-week; the assumption is recorded)",
-    "#60 Windows (deferred)",
-    "the global Runtime.runOn caller-lane placement (withdrawn; needs a real requirement)"
+  "settlements": [],
+  "items": [
+    {
+      "id": "A1",
+      "title": "runtime: per-carrier start hook (#122-A)",
+      "outcome": "A public per-carrier start callback runs on each new carrier thread as its first act, before the carrier shift, so user code can set a thread name, TLS, profiling hooks, or CPU affinity from inside the thread it describes. The runtime claims no placement guarantee. A throwing hook fails that carrier and the error surfaces through Carriers.join instead of a silently unpinned carrier.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/carrier-start-hook-contract.md",
+        "tests/carrier-start-hook-contract.sh"
+      ],
+      "order": 1,
+      "commit": "runtime: add a per-carrier start hook",
+      "evidence": [
+        "tests/carrier-start-hook-contract.md and .sh: hook runs first on the carrier thread, distinct threads, throwing hook fails the carrier and surfaces through join"
+      ]
+    },
+    {
+      "id": "A2",
+      "title": "runtime: pinned-lane atomic readiness bit (#125 stages 1-2)",
+      "outcome": "The foreign pinned push and the draining take stop taking the shared inject lock only to publish the readiness bit: the bit is a single-cell AtomicUInt64 (release store under the lane lock, acquire read by the park, the route-cell and carrier-owner-record precedent), and the lane's bitSet mirror is gone. The component keep/revert gate measured the owner push+take pair before/after; the end-to-end owner-work retention arm is blocked by its placement instrument (#136), so no end-to-end claim is made. The lane lock and the notification path remain.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Sched/Executor.lean",
+        "c/netuv.c",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/AtomicUInt64.lean",
+        "LeanIn/Exe/PinnedLaneBench.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/pinned-lane-bench.sh",
+        "tests/pinned-readiness-publication.sh",
+        "tests/pinned-lane-contract.sh",
+        "tests/pinned-api-contract.sh",
+        "tests/pinned-cross-executor-cancel-contract.sh"
+      ],
+      "order": 2,
+      "commit": "runtime: publish the pinned readiness bit atomically",
+      "evidence": [
+        "tests/pinned-readiness-publication.sh: 0 -> store1 -> 1 -> store0 -> 0, absence with an affirmative publication=1, fetch-add prior 10/11/12 -> 13, payload release/acquire edge",
+        "tests/pinned-lane-contract.sh PL1-PL2: pinnedBroadcasts owner 0, foreign +1, wake worker1->owner0",
+        "tests/pinned-api-contract.sh PA2-PA7 and SCR1; tests/pinned-cross-executor-cancel-contract.sh PCX1-PCX3; SC6; SC2",
+        "tests/pinned-lane-bench.sh component entry (wall and callgrind) and the component keep/revert with distinct base/candidate digests"
+      ]
+    },
+    {
+      "id": "A5",
+      "title": "runtime: Task.JoinSet - an explicit task group (#127)",
+      "outcome": "A policy-free group mirroring tokio's JoinSet: spawn, joinNext/tryJoinNext returning one settled member with no ordering promise, abortAll (request cancellation, never closes), shutdown (close, take, cancel, drain), joinAll returning results in spawn order with errors as values. A closed set rejects spawn with a typed EAsync IO.Error failure without running the member body, and joinNext/tryJoinNext return none while joinAll returns []. No automatic failure propagation; the documented fail-fast recipe is joinNext plus abortAll/shutdown. Cancellation-request failure behavior is deliberately not contracted, and later asynchronous finalizer failures are outside it.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn.lean",
+        "LeanIn/Task/Registry.lean",
+        "LeanIn/Task/Set.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/join-set-contract.md",
+        "tests/join-set-contract.sh"
+      ],
+      "order": 3,
+      "commit": "runtime: add an explicit task group",
+      "evidence": [
+        "tests/join-set-contract.sh JS1-JS6 and PARSER: settled-member positive, closed rejection tag, per-member cleanup counts, empty-set observations",
+        "SC15 and CF-drain on the frozen bytes",
+        "JS2 and JS6 mutation controls each failing only at its own Then, with the rest baseline-equivalent"
+      ]
+    },
+    {
+      "id": "S1",
+      "title": "runtime: synchronize pinned-lane stop and admission (#139)",
+      "outcome": "A stop requested after a foreign enqueue is accepted does not strand the item. Close and admission are synchronized so an item is either refused before acceptance or drained after it, the owner performs a final drain on the stop path, and the owner identity used for that decision is enforceable and not a transient OS thread id. The staged sequence empty take -> foreign enqueue completes -> stop -> owner checks stopping, plus the parked and quiet variants, are contracted; PL1/PL2, PCX1-PCX3 and the queue-scaling control stay green.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Task/Sync.lean",
+        "LeanIn/Async/Service.lean",
+        "LeanIn/Net/Tcp.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/stop-drain-contract.md",
+        "tests/stop-drain-contract.sh"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "LeanIn/Sched/Executor.lean is shared with L1 and L2; LeanIn/Test/Control.lean with L2",
+      "order": 6,
+      "commit": "runtime: synchronize pinned-lane stop and admission",
+      "evidence": [
+        "tests/stop-drain-contract.sh: the staged accepted-then-stopped sequence drains or refuses exactly once in the current lane",
+        "PL1/PL2; PCX1-PCX3; tests/queue-scaling.sh",
+        "the reproducer from the private-lane integration: empty take, completed foreign enqueue, stop, owner stops"
+      ]
+    },
+    {
+      "id": "L1",
+      "title": "runtime: lean owner cell for the ordinary worker pool",
+      "outcome": "The ordinary worker pool's owner submit/take path stops paying Std.Mutex.atomically's closure and try-finally while keeping the same mutex semantics for thieves and flush and the existing pool laws. A paired owner-cell measurement records the gain, and the queue-scaling and executor contracts are unchanged and green.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Sched/OwnerCell.lean",
+        "tests/pool-owner-cell.sh"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "LeanIn/Sched/Executor.lean is shared with S1 and L2",
+      "order": 7,
+      "commit": "runtime: use a lean owner cell for the worker pool",
+      "evidence": [
+        "tests/pool-owner-cell.sh: paired owner submit/take against the current cell, commit/command/load recorded",
+        "tests/queue-scaling.sh: depth independence unchanged",
+        "the existing executor and pool contracts"
+      ]
+    },
+    {
+      "id": "L2",
+      "title": "runtime: private owner lane for pinned deliveries (#138)",
+      "outcome": "The pinned lane's owner push and take use a carrier-local C/FFI cell outside Lean's marking traversal; foreign producers hand off through a mutex submission queue and the readiness word, and the owner alone drains it. The owner path no longer takes the lane mutex; the foreign interface is unchanged in kind. Per-producer FIFO is explicit; global cross-producer oldest-first is not promised. The owner cell's lifetime is tied to the executor/worker with an explicit destroy; items are RC-managed, never stored in a Lean container. The stop path includes S1's final drain and enforceable owner identity. PL1/PL2, PCX1-PCX3, the stop/drain contract and the existing executor contracts stay green, the private container is not marked, and the stress check shows no RC leaks.",
+      "profile": "Assurance",
+      "workflow": "plan-first",
+      "dependsOn": ["S1"],
+      "consumes": ["T1"],
+      "ownedPaths": [
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Runtime/PinnedCell.lean",
+        "LeanIn/Runtime/Io.lean",
+        "c/pinned_cell.c",
+        "lakefile.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/PinnedPrivateBench.lean",
+        "tests/pinned-private-lane.md",
+        "tests/pinned-private-lane.sh",
+        "tests/pinned-lane-contract.sh",
+        "tests/pinned-cross-executor-cancel-contract.sh"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "LeanIn/Sched/Executor.lean is shared with S1 and L1; LeanIn/Test/Control.lean with S1",
+      "order": 8,
+      "commit": "runtime: give the pinned lane a private owner queue",
+      "evidence": [
+        "tests/pinned-private-lane.sh: owner-only pushes/takes, foreign timer into a busy and a parked owner, cross-carrier and cross-executor cancellation, drain/finalizer, 40,000-delivery stress, per-producer FIFO",
+        "PL1/PL2; PCX1-PCX3; tests/stop-drain-contract.sh; the existing executor contracts",
+        "RC/marking check: the private container is not marked or traversed; Valgrind or a counted finalizer shows no leak/double-free",
+        "paired owner continuation, foreign bulk completion and parked-handoff measurements with commit/command/load; timer handoff reported unchanged"
+      ]
+    },
+    {
+      "id": "A3",
+      "title": "runtime: per-task Join fast path - atomic published value",
+      "outcome": "Join.value? on an already-resolved cell becomes an acquire load of an atomically published value instead of a mutex acquisition, so every Async.await of a finished handle stops paying a lock; the lock remains only for waiter registration and delivery. resolve stays loud on a second writer and resolveFirst? keeps first-wins semantics. Scheduled behind A2 because both items add to the same atomic extern family in c/netuv.c.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "dependsOn": ["A2"],
+      "ownedPaths": [
+        "LeanIn/Task/Basic.lean",
+        "c/netuv.c",
+        "LeanIn/Test/Control.lean",
+        "tests/join-fast-path.sh"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "c/netuv.c and Task/Basic.lean are shared with A4; Control.lean is a narrow comment correction shared with S1/L2, landing first",
+      "order": 4,
+      "commit": "runtime: publish a resolved join value atomically",
+      "evidence": [
+        "tests/join-fast-path.sh: paired await of a finished handle against the current lock path, commit/command/load recorded",
+        "the existing Join/executor contracts; resolve and resolveFirst? loudness/first-wins controls",
+        "the atomic published-value control with an acquire load and a second-writer refusal"
+      ]
+    },
+    {
+      "id": "A4",
+      "title": "runtime: spawn id allocation - atomic counter",
+      "outcome": "The global Std.Mutex counter that hands out task ids on every spawn is replaced by an atomic fetch-add in the same extern family; id uniqueness at one moment is argued and a control observes distinct ids across carriers. Depends on A3 because both edit LeanIn/Task/Basic.lean and c/netuv.c.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "dependsOn": ["A2", "A3"],
+      "ownedPaths": [
+        "LeanIn/Task/Basic.lean",
+        "c/netuv.c",
+        "tests/cancel-counter-visibility-contract.md",
+        "tests/cancel-counter-visibility-contract.sh",
+        "tests/caller-multicarrier-serve-contract.sh",
+        "tests/channel-mailbox-contract.sh",
+        "tests/channel-opacity-contract.sh",
+        "tests/channel-owner-route-contract.sh",
+        "tests/clock-seam-contract.sh",
+        "tests/concurrent-driver-contract.sh",
+        "tests/effect-interface-contract.sh",
+        "tests/happy-eyeballs-contract.sh",
+        "tests/join-fast-path.sh",
+        "tests/multi-chunk-read-contract.sh",
+        "tests/native-registration-contract.sh",
+        "tests/off-carrier-submit-contract.sh",
+        "tests/pinned-api-contract.sh",
+        "tests/pinned-client-contract.sh",
+        "tests/resolve-telemetry-contract.sh",
+        "tests/resolver-cache-contract.sh",
+        "tests/resolver-contract.sh",
+        "tests/run-fresh-carriers-contract.sh",
+        "tests/spawn-id.sh",
+        "tests/std-async-contract.sh"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "c/netuv.c and LeanIn/Task/Basic.lean are shared with A3; the listed shell contracts receive narrow test-only native-loader adaptations of their existing callers, every assertion/name/outcome preserved",
+      "order": 9,
+      "commit": "runtime: allocate task ids atomically",
+      "evidence": [
+        "tests/spawn-id.sh: distinct ids across carriers at one moment, exact count against spawns",
+        "the existing spawn/executor contracts; the queue-scaling control",
+        "the atomic fetch-add prior-value control"
+      ]
+    },
+    {
+      "id": "L3",
+      "title": "runtime: make the owner ring independent of its capacity",
+      "outcome": "The ordinary owner ring's cap-scaled copy is measured with a capacity sweep. Either a representation whose owner-path cost is independent of capacity is adopted and the queue-scaling control plus the pool laws stay green, or the change is rejected and recorded with the measurement and the reason; no unmeasured performance claim is made.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Sched/Pool.lean",
+        "LeanIn/Data/Ring.lean",
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Sched/Basic.lean",
+        "LeanIn/Task/Send.lean",
+        "tests/ring-capacity.sh",
+        "tests/queue-scaling.sh"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "LeanIn/Sched/Executor.lean is a comment-only correction shared with S1/L1/L2; L3 lands first on that file",
+      "order": 5,
+      "commit": "runtime: remove the owner ring's capacity-scaled copy",
+      "evidence": [
+        "tests/ring-capacity.sh: paired owner ring pair at several capacities, commit/command/load recorded",
+        "tests/queue-scaling.sh: depth independence preserved or the rejection recorded",
+        "the adopted representation's contract or the recorded rejection"
+      ]
+    }
   ]
 }
 ```
 
-0.13 is deliberately small and documentation-shaped: no runtime behavior changes are
-planned, and the only Lean code touch is a check that a disposition needs.
+## Notes
+
+- **A2's end-to-end gap.** The readiness bit is kept on the component gate (owner/foreign push+take pair). The owner-work retention arm was blocked by its placement instrument (#136); the release does not claim an end-to-end gain for A2 beyond what the component and the deep integration measured.
+- **L2's design basis.** The deep integration spike (`/home/maren/.omp/spike-evidence-pinned-private-deep-sol-20261211/`) gives the protocol: payload before the readiness word, the owner-only swap, clear only when the submission queue is empty inside that section, park re-check, exactly-once transfer, parked-submission-empty. The focused C/FFI cell spike gives the cell ownership/marking result. The item's plan reads both, plus #138 and #139.
+- **L2's FFI details.** `BaseIO Bool` is an unboxed `uint8_t` in this toolchain; `BaseIO (Option α)` is an object; the submission queue is a list/deque, not a marked Lean `Array` (push copies O(n)). The private cell holds RC-managed Lean items, never in a Lean container.
+- **A3/A4 placement.** Both are per-task locks and were queued behind A2; they do not depend on S1/L1/L2. The c/netuv.c and Task/Basic.lean overlap is serialized, and L2 uses a new C file to stay out of that chain.
+- **Full gate.** The wave gates run the item's evidence; the release gate runs the full suite: `nix develop -c lake build`, `nix develop -c lake build controls`, and the contract shells (carrier-start-hook, pinned readiness/lane/API/cross-executor, join-set JS1-JS6 and PARSER, stop-drain, pool-owner-cell, join-fast-path, spawn-id, pinned-private-lane, queue-scaling, ring-capacity) on the collector tip.
+
+## Next release (0.14.0 line, not this cycle)
+
+The IO breadth work remains the next line's first workstream, subprocesses first (#130), with the pipe/Unix-socket enabling work (#129) and the buffered stream seam (#132/#133) after. UDP (#128) stays unscheduled; QUIC belongs downstream. None of this is part of 0.13.0.
+
+## Documentation
+
+The design series is updated for the landed A1/A2/A5 work (commit `06bbbef`). The reference/register pages, `AGENTS.md` test decisions, and `PERFORMANCE.md` entries for the lock slate remain with the documentation workstream; performance records are added with the commit each was measured on, after the item lands.

@@ -79,6 +79,25 @@ is_nat() {
 tmp="$(mktemp -d)" || setup_error "cannot create a temporary directory"
 trap 'rm -rf "$tmp"' EXIT
 
+# Test-only import support: the interpreter runs imported module initializers while it elaborates the caller,
+# and `Task.Basic` creates its atomic cell through a native extern. Load the built interpreter implementation
+# of `AtomicUInt64` (plus the shim providing its C symbol) for the compile step; the linked caller uses the
+# ordinary target response.
+a4_loader_so="$tmp/lp-atomic.so"
+a4_atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+a4_netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+if ! timeout 1800 lake build LeanIn.Runtime.AtomicUInt64:c.o.export netuv >"$tmp/a4-loader-build.log" 2>&1; then
+  setup_error "the loader's native dependencies did not build" "$(tail -n 20 "$tmp/a4-loader-build.log")"
+fi
+[ -f "$a4_atomic_obj" ] ||
+  setup_error "missing interpreter object: $a4_atomic_obj" "run: lake build LeanIn.Runtime.AtomicUInt64"
+[ -f "$a4_netuv_lib" ] ||
+  setup_error "missing socket shim archive: $a4_netuv_lib" "run: lake build netuv"
+if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" "$a4_atomic_obj" "$a4_netuv_lib" -luv \
+    >"$tmp/a4-loader.log" 2>&1; then
+  setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/a4-loader.log")"
+fi
+
 caller_source() {
   cat >"$tmp/ChannelOwnerRoute.lean" <<'LEAN'
 import LeanIn
@@ -126,13 +145,6 @@ private def Event.wait (ev : Event) : IO Unit := do
 private def say (line : String) : IO Unit := do
   IO.println line
   (← IO.getStdout).flush
-
-/-- Position `i` of a list, or `none`. Written out because a bare `List` in this toolchain has no `get?`
-projection. -/
-private def listAt? {α : Type} : List α → Nat → Option α
-  | [], _ => none
-  | a :: _, 0 => some a
-  | _ :: rest, n + 1 => listAt? rest n
 
 private def tidText (t : UInt64) : String := toString t.toNat
 
@@ -193,28 +205,30 @@ private def recvText : RecvRes → String
   | .empty   => "empty"
   | .closed  => "closed"
 
-/-- The thread ids the carriers recorded, waited for within a bound: a carrier records its id as it starts,
-so a read taken before both have started is a waiting condition rather than an answer. -/
-private partial def recordedTids (carriers : LeanIn.Runtime.Carriers 256) (fuel : Nat) : IO (List UInt64) := do
-  let tids ← carriers.tids
-  if tids.length >= 2 then return tids
+/-- The carriers' loop observations in worker order, waited for within a bound. Each row names its worker index
+and the thread that adopted that worker's loop, so the worker→thread mapping never depends on the order the
+carrier threads started. -/
+private partial def recordedOwners (carriers : LeanIn.Runtime.Carriers 256) (fuel : Nat) :
+    IO (List LeanIn.Runtime.CarrierLoopObservation) := do
+  let rows ← carriers.loopObservations
+  if rows.length >= 2 && rows.all (fun row => row.ownerTid.isSome) then return rows
   if fuel == 0 then
-    throw (IO.userError "the carriers did not record their thread ids within the bound")
+    throw (IO.userError "the carriers did not record their owner thread ids within the bound")
   IO.sleep 2
-  recordedTids carriers (fuel - 1)
+  recordedOwners carriers (fuel - 1)
 
-/-- The four actors of a scenario: the metered-off executor, its two carriers, and the two carrier thread
-ids in worker order. The caller prints them once, before any scenario action. -/
+/-- The four actors of a scenario: the metered-off executor, its two carriers, and the two carrier owner
+thread ids keyed by the observations' worker index. The caller prints them once, before any scenario action. -/
 private def startActors : IO (Ex × LeanIn.Runtime.Carriers 256 × String × String) := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
   let carriers ← LeanIn.Runtime.startCarriers e 2
-  let tids ← recordedTids carriers 6000
-  let w0 ← match listAt? tids 0 with
-    | some t => pure (tidText t)
-    | none   => throw (IO.userError "the carriers recorded no worker-0 thread id")
-  let w1 ← match listAt? tids 1 with
-    | some t => pure (tidText t)
-    | none   => throw (IO.userError "the carriers recorded no worker-1 thread id")
+  let rows ← recordedOwners carriers 6000
+  let w0 ← match (rows.find? (fun row => row.workerIndex == 0)).bind (fun row => row.ownerTid) with
+    | some t => pure (toString t)
+    | none   => throw (IO.userError "the carriers recorded no worker-0 owner thread id")
+  let w1 ← match (rows.find? (fun row => row.workerIndex == 1)).bind (fun row => row.ownerTid) with
+    | some t => pure (toString t)
+    | none   => throw (IO.userError "the carriers recorded no worker-1 owner thread id")
   if w0 == w1 then
     throw (IO.userError "the two carriers recorded one thread id")
   let callerTid ← threadText
@@ -605,7 +619,7 @@ build_caller() {
     setup_error "missing link response file: $rsp" "run: nix develop -c lake build tcpClient"
   grep -v 'LeanIn/Exe/TcpClient\.c\.o\.export' "$rsp" >"$link" ||
     setup_error "could not read the link response file: $rsp"
-  bounded_build lake env lean --stdin -c "$tmp/ChannelOwnerRoute.c" \
+  bounded_build lake env lean --load-dynlib="$a4_loader_so" --stdin -c "$tmp/ChannelOwnerRoute.c" \
     <"$tmp/ChannelOwnerRoute.lean" >"$tmp/lean.log" 2>&1 ||
     setup_error "the scenario caller did not compile" "$(tail -n 40 "$tmp/lean.log")"
   [ -s "$tmp/ChannelOwnerRoute.c" ] ||

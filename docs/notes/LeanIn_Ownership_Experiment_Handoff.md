@@ -18,12 +18,12 @@ Keep the HashMap and operation semantics unchanged for this experiment. Do not c
 
 `docs/PERFORMANCE.md` reports the following individual paired comparisons:
 
-| Change | C=1 | C=8 | C=32 |
-| --- | ---: | ---: | ---: |
-| UInt32 event fields | +2.8% | +0.5% | +0.9% |
+| Change                                            |   C=1 |   C=8 |  C=32 |
+| ------------------------------------------------- | ----: | ----: | ----: |
+| UInt32 event fields                               | +2.8% | +0.5% | +0.9% |
 | Deadline slots carrying data rather than closures | +1.6% | +2.5% | +1.2% |
-| Activated owner-gated direct writes | -2.8% | +1.1% | -1.5% |
-| Completion-first variant | -1.9% | -2.4% | -5.0% |
+| Activated owner-gated direct writes               | -2.8% | +1.1% | -1.5% |
+| Completion-first variant                          | -1.9% | -2.4% | -5.0% |
 
 The first two changes are progress. These rows are not a measured cumulative gain: benchmark the final combined build against the pre-handoff revision to establish that.
 
@@ -35,11 +35,11 @@ The latest performance note proposes registering a stable trampoline in the sync
 
 This may reduce map operations. It does not inherently avoid multi-thread marking:
 
-| Step | Expected behaviour from the pinned runtime |
-| --- | --- |
-| Store trampoline in a global registry | Mark newly reachable captures multi-threaded |
-| Trampoline captures an ordinary Lean IO.Ref | Mark that reference and its current reachable value multi-threaded |
-| Later store a fresh continuation into that reference | Mark the new continuation and its captures multi-threaded |
+| Step                                                 | Expected behaviour from the pinned runtime                         |
+| ---------------------------------------------------- | ------------------------------------------------------------------ |
+| Store trampoline in a global registry                | Mark newly reachable captures multi-threaded                       |
+| Trampoline captures an ordinary Lean IO.Ref          | Mark that reference and its current reachable value multi-threaded |
+| Later store a fresh continuation into that reference | Mark the new continuation and its captures multi-threaded          |
 
 The reason is explicit in Lean `v4.35.0-rc3`:
 
@@ -56,10 +56,10 @@ Indirection through a normal Lean cell is therefore not an ownership boundary. D
 Build a small, deterministic control on the pinned toolchain:
 
 1. Allocate a cell inside the executing thread and leave it initially empty.
-2. Create a callback capturing that cell.
-3. Publish the callback into a global registry equivalent to the current raw table.
-4. Write fresh continuation/state data into the captured cell.
-5. Inspect whether the cell and newly stored state are classified as multi-threaded, and whether a subsequent consumed-state update can use its exclusive path.
+1. Create a callback capturing that cell.
+1. Publish the callback into a global registry equivalent to the current raw table.
+1. Write fresh continuation/state data into the captured cell.
+1. Inspect whether the cell and newly stored state are classified as multi-threaded, and whether a subsequent consumed-state update can use its exclusive path.
 
 Include a positive control where the cell is never published. Use the same fresh-state shape and update in both cases. Retain the published callback observably so the compiler cannot eliminate the publication.
 
@@ -73,12 +73,12 @@ The reported replacement of the raw registry's `Std.Mutex` with an `IO.Ref` save
 
 Keep the same HashMap, callback payload, registration/removal sequence, and workload across this matrix:
 
-| Variant | Ownership / allocation lifetime | Synchronization | Purpose |
-| --- | --- | --- | --- |
-| A | Current global registry | Std.Mutex | Baseline |
-| B | Global registry | IO.Ref without outer lock | Diagnostic lock-removal comparison only |
-| C | Allocated within the driver; never published | Std.Mutex | Retain locking while changing shared reachability |
-| D | Allocated within the driver; never published | Owner-only IO.Ref | Test the combined owner-local design |
+| Variant | Ownership / allocation lifetime              | Synchronization           | Purpose                                           |
+| ------- | -------------------------------------------- | ------------------------- | ------------------------------------------------- |
+| A       | Current global registry                      | Std.Mutex                 | Baseline                                          |
+| B       | Global registry                              | IO.Ref without outer lock | Diagnostic lock-removal comparison only           |
+| C       | Allocated within the driver; never published | Std.Mutex                 | Retain locking while changing shared reachability |
+| D       | Allocated within the driver; never published | Owner-only IO.Ref         | Test the combined owner-local design              |
 
 Variant B must not be exposed as a safe public concurrent implementation. Run it only under the controlled single-owner experiment. Thread-safe individual reference operations do not make a compound map read/modify/write atomic.
 
@@ -139,9 +139,9 @@ Follow `AGENTS.md`, the pinned toolchain, and existing public executor-contract 
 
 For each matrix arm record:
 
-| Variant | C | Depth | CPU/request | Requests/s | p50 / p99 | Marking | Allocation / copies | Errors |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| A/B/C/D | 1, 8, 32 | 1; optionally 16 | measured | measured | measured | measured | measured | measured |
+| Variant | C        | Depth            | CPU/request | Requests/s | p50 / p99 | Marking  | Allocation / copies | Errors   |
+| ------- | -------- | ---------------- | ----------- | ---------- | --------- | -------- | ------------------- | -------- |
+| A/B/C/D | 1, 8, 32 | 1; optionally 16 | measured    | measured   | measured  | measured | measured            | measured |
 
 Use matched accounting windows for CPU and completed requests. Alternate baseline/candidate order, retain spread and paired effect sizes, and check for stale benchmark processes and unrelated load. Report sustained-load behaviour separately from short paired comparisons.
 

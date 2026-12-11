@@ -54,12 +54,12 @@ The current read form delivers bytes on success and closes on EOF. Binding versu
 
 Prefer these distinctions:
 
-| Layer | Responsibility |
-| --- | --- |
-| Primitive read/write | Report bytes, EOF, or error with documented transport cleanup ownership |
-| Error-propagation notation | Decide whether failure exits the surrounding computation |
-| Resource scope | Release what this computation owns on every exit path |
-| Server convenience combinator | Apply close-on-EOF or close-on-error policy where appropriate |
+| Layer                         | Responsibility                                                          |
+| ----------------------------- | ----------------------------------------------------------------------- |
+| Primitive read/write          | Report bytes, EOF, or error with documented transport cleanup ownership |
+| Error-propagation notation    | Decide whether failure exits the surrounding computation                |
+| Resource scope                | Release what this computation owns on every exit path                   |
+| Server convenience combinator | Apply close-on-EOF or close-on-error policy where appropriate           |
 
 Discarding a result must have an explicit, documented meaning. Merely adding a binder should not silently select a different resource policy.
 
@@ -69,14 +69,14 @@ The socket compiler must also use the operands actually written by the author. A
 
 ## 3. Define a small public concurrency vocabulary
 
-| Concept | Meaning |
-| --- | --- |
-| Call/await | Sequential composition with a typed result |
-| Spawn | Start separately progressing work; specify whether it is scheduled or may start inline |
-| Join handle | Observe that child's terminal outcome |
-| Scope | Own and account for child lifetimes |
-| Cancel | Request termination with specified observation and cleanup rules |
-| Select/race | Wait for alternatives with an explicit policy for losers |
+| Concept     | Meaning                                                                                |
+| ----------- | -------------------------------------------------------------------------------------- |
+| Call/await  | Sequential composition with a typed result                                             |
+| Spawn       | Start separately progressing work; specify whether it is scheduled or may start inline |
+| Join handle | Observe that child's terminal outcome                                                  |
+| Scope       | Own and account for child lifetimes                                                    |
+| Cancel      | Request termination with specified observation and cleanup rules                       |
+| Select/race | Wait for alternatives with an explicit policy for losers                               |
 
 Do not expose the ability to resolve a child's result through an ordinary join handle. Keep promise/resolver capabilities separate from handles that observe completion. `RawCell` can remain a runtime substrate.
 
@@ -118,11 +118,11 @@ Awaiting an already-ready operation is not necessarily a yield. Define immediate
 
 Preserve three distinct layers:
 
-| Layer | Purpose |
-| --- | --- |
-| Source program | Operations, dependencies, and synchronization |
+| Layer                       | Purpose                                                          |
+| --------------------------- | ---------------------------------------------------------------- |
+| Source program              | Operations, dependencies, and synchronization                    |
 | Generated transition system | Control states, live values, suspension and terminal transitions |
-| Execution plan | Carrier placement, queueing, wakeups, and cooperative budgeting |
+| Execution plan              | Carrier placement, queueing, wakeups, and cooperative budgeting  |
 
 This supports single-carrier execution today without hard-coding that placement into every application API. Claims about parallel execution still need appropriate thread-safety boundaries.
 
@@ -146,8 +146,8 @@ Do not require this exact syntax before settling the lifecycle semantics. A shor
 ## Acceptance workloads
 
 1. **Socket relay:** two independently identified connections, partial reads/writes, half-close, error, cancellation, and cleanup.
-2. **Bounded producer/consumer pipeline:** channel backpressure, child failure, cancellation, and scope exit.
-3. **Request with timeout:** both winner orders, immediate completion, cancellation of a loser where specified, and harmless late completion.
+1. **Bounded producer/consumer pipeline:** channel backpressure, child failure, cancellation, and scope exit.
+1. **Request with timeout:** both winner orders, immediate completion, cancellation of a loser where specified, and harmless late completion.
 
 Each workload should compose reusable helpers without new cases in `classify` or datatype workarounds. Test every terminal path and observe outcomes through public handles, including EOF and errors before the source's normal return. Check that bound/discarded results obey the documented policy.
 
@@ -156,10 +156,10 @@ Follow repository `AGENTS.md` and existing executable-contract idioms. Measure p
 ## Suggested implementation order
 
 1. Define terminal outcomes and compiler-owned completion; close the dangling-join paths.
-2. Preserve actual operation operands and separate primitive results from application cleanup policy.
-3. Introduce join handles, child scopes, and cancellation contracts.
-4. Introduce typed extensibility and move field analysis toward elaborated bindings.
-5. Add the shorter authoring name as a compatibility alias, then migrate examples.
+1. Preserve actual operation operands and separate primitive results from application cleanup policy.
+1. Introduce join handles, child scopes, and cancellation contracts.
+1. Introduce typed extensibility and move field analysis toward elaborated bindings.
+1. Add the shorter authoring name as a compatibility alias, then migrate examples.
 
 Do not rename generated namespaces, proof artifacts, and user syntax in one unreviewable change. Preserve `async` during migration and avoid conflating a naming-only patch with lifecycle changes.
 
@@ -169,13 +169,13 @@ Recommend `proc` as the short authoring declaration, retaining `async` as the im
 
 `async def` is the strongest alternative for familiarity. It describes the programming model clearly and resembles an ordinary function declaration, but the word `async` already appears as methods in `Std.Async`. That is a naming overlap, not proof of a command-parser conflict.
 
-| Candidate | Assessment |
-| --- | --- |
-| `proc` | Recommended: short, general, and no matching declaration/command found in the scanned pinned Lean source. Clarify that it is not an OS process. |
+| Candidate   | Assessment                                                                                                                                                         |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `proc`      | Recommended: short, general, and no matching declaration/command found in the scanned pinned Lean source. Clarify that it is not an OS process.                    |
 | `async def` | Clear function-oriented alternative. No matching command syntax found, but `Std.Async` already has `async` methods. Test tokenisation and imports before adopting. |
-| `fiber` | No matching declaration/command found, but better describes a running lightweight task than a reusable computation declaration. |
-| `coro` | No matching declaration/command found; concise but emphasizes coroutines more than general concurrency. |
-| `task` | Avoid as the principal name: Lean already has `Task`, and LeanIn also has task abstractions. The conceptual ambiguity is greater than the saving. |
+| `fiber`     | No matching declaration/command found, but better describes a running lightweight task than a reusable computation declaration.                                    |
+| `coro`      | No matching declaration/command found; concise but emphasizes coroutines more than general concurrency.                                                            |
+| `task`      | Avoid as the principal name: Lean already has `Task`, and LeanIn also has task abstractions. The conceptual ambiguity is greater than the saving.                  |
 
 Verification scope: checked a local checkout of Lean `v4.35.0-rc3`, commit `470d5ce1400764999581fd26d5d72b00d990b0f4`. Searched `.lean` sources under `src/Init`, `src/Std`, and `src/Lean` for candidate syntax literals, and searched declarations in Init/Std/parser sources. Existing `async` definitions were found in `Std/Async/Basic.lean` and `Std/Async/ContextAsync.lean`; the standard `Task` namespace is also present. No candidate keyword syntax was found for the short names above. This is a source scan, not an executed parser-compatibility test, and does not cover Mathlib, downstream plugins, or future Lean releases.
 
@@ -184,10 +184,10 @@ Use the `LeanIn` namespace for public types and implementation declarations. Eva
 Before landing a rename:
 
 1. Compile minimal import combinations with Lean core, `Std`, and LeanIn.
-2. Check ordinary identifiers and qualified method uses, especially existing `.async` calls if choosing an async-prefixed command.
-3. Exercise ordinary declaration modifiers, documentation comments, namespaces, and diagnostics on the chosen surface.
-4. Keep old examples working through an alias, without duplicating the compiler.
-5. Retain qualified runtime types and a documented escape spelling if another library adds overlapping syntax.
+1. Check ordinary identifiers and qualified method uses, especially existing `.async` calls if choosing an async-prefixed command.
+1. Exercise ordinary declaration modifiers, documentation comments, namespaces, and diagnostics on the chosen surface.
+1. Keep old examples working through an alias, without duplicating the compiler.
+1. Retain qualified runtime types and a documented escape spelling if another library adds overlapping syntax.
 
 No name can be guaranteed collision-free against arbitrary future imports. The claim for `proc` is limited to the scanned pinned distribution.
 

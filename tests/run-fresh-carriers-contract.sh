@@ -42,8 +42,12 @@ RFC1) ;;
   ;;
 esac
 
-tmp="$(mktemp -d)" || {
-  printf 'setup error: cannot create a temporary directory\n' >&2
+mkdir -p "$repo_root/.lake" || {
+  printf 'setup error: cannot create the package build directory\n' >&2
+  exit 2
+}
+tmp="$(mktemp -d "$repo_root/.lake/run-fresh-carriers.XXXXXX")" || {
+  printf 'setup error: cannot create a scratch directory under the package root\n' >&2
   exit 2
 }
 peer_pid=""
@@ -71,6 +75,25 @@ then_failed() {
 bounded_build() {
   timeout "$build_watchdog" "$@"
 }
+
+# Test-only import support: the interpreter runs imported module initializers while it elaborates the caller,
+# and `Task.Basic` creates its atomic cell through a native extern. Load the built interpreter implementation
+# of `AtomicUInt64` (plus the shim providing its C symbol) for the compile step; the linked caller uses the
+# ordinary target response.
+a4_loader_so="$tmp/lp-atomic.so"
+a4_atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+a4_netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+if ! timeout 1800 lake build LeanIn.Runtime.AtomicUInt64:c.o.export netuv >"$tmp/a4-loader-build.log" 2>&1; then
+  setup_error "the loader's native dependencies did not build" "$(tail -n 20 "$tmp/a4-loader-build.log")"
+fi
+[ -f "$a4_atomic_obj" ] ||
+  setup_error "missing interpreter object: $a4_atomic_obj" "run: lake build LeanIn.Runtime.AtomicUInt64"
+[ -f "$a4_netuv_lib" ] ||
+  setup_error "missing socket shim archive: $a4_netuv_lib" "run: lake build netuv"
+if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" "$a4_atomic_obj" "$a4_netuv_lib" -luv \
+    >"$tmp/a4-loader.log" 2>&1; then
+  setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/a4-loader.log")"
+fi
 
 # tokens <record> — the |-separated fields of a record, one per line, the final line newline terminated so a
 # `read` loop delivers the last field instead of stopping at EOF without it.
@@ -493,6 +516,12 @@ printf 'RFC1 control: the detector accepted a well-formed caller/peer pair and r
 # --- the caller and the peer, under the fixture's temporary directory ——————————————————————————————————————
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent in $repo_root"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent in $repo_root"
+# A manifest that declares no packages needs no resolved package set: Lake creates `.lake/packages` only when
+# it resolves dependencies, so create the empty directory for a fresh checkout.
+if [[ ! -d .lake/packages ]] &&
+    grep -Eq '"packages"[[:space:]]*:[[:space:]]*\[\]' lake-manifest.json; then
+  mkdir -p .lake/packages || setup_error "cannot create the resolved package directory"
+fi
 [[ -d .lake/packages ]] ||
   setup_error ".lake/packages is absent; resolved local dependencies are required and this fixture does not fetch" \
     "run from a tree whose dependencies are already resolved"
@@ -812,7 +841,7 @@ rsp="$repo_root/.lake/build/bin/tcpClient.rsp"
 grep -v 'LeanIn/Exe/TcpClient\.c\.o\.export' "$rsp" >"$tmp/link.rsp" ||
   setup_error "could not read the link response file: $rsp"
 
-bounded_build lake env lean --stdin -c "$tmp/RFC1Caller.c" <"$tmp/RFC1Caller.lean" \
+bounded_build lake env lean --load-dynlib="$a4_loader_so" --stdin -c "$tmp/RFC1Caller.c" <"$tmp/RFC1Caller.lean" \
   >"$tmp/lean.log" 2>&1 ||
   setup_error "the scenario caller did not compile" "$(tail -n 30 "$tmp/lean.log")"
 [ -s "$tmp/RFC1Caller.c" ] ||

@@ -28,6 +28,7 @@ public import LeanIn.Task.Basic
 public import LeanIn.Task.Error
 public import LeanIn.Task.Registry
 public import LeanIn.Task.Send
+public import LeanIn.Task.Set
 public import LeanIn.Task.Sync
 public import LeanIn.Theory.Bridge
 public import LeanIn.Theory.World

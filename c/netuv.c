@@ -371,6 +371,211 @@ LEAN_EXPORT lean_object *np_route_cell_acquire(b_lean_obj_arg cell_arg) {
   return lean_io_result_mk_ok(r);
 }
 
+/* **A join cell's one published payload.** A `Join` resolves once, and every later read of a resolved cell is a
+   read of this slot: `np_join_value_publish` fills it with a compare-exchange against the empty slot and
+   `np_join_value_acquire` loads it with acquire semantics. The waiter mutex stays the coordination point for
+   registration and delivery; this cell is what lets the resolved-value read skip it.
+
+   The cell is a Lean external object whose data is the pointer below and whose value is the published `α`.
+   The reference it keeps is dropped exactly once, by the finalizer, when the last Lean value naming the cell is
+   gone; `foreach` reports the value so a traversal that marks the cell's graph multi-threaded reaches it.
+
+   Order. Publication is a compare-exchange against the empty slot with release semantics and a read is an
+   acquire load (N1570 7.17.3p2-p4, 5.1.2.4p10-p11): a reader that observes the pointer observes the whole
+   payload the release store was ordered after. The payload never changes after publication, so acquire and
+   release suffice and no sequentially consistent operation is needed. A losing publisher drops its reference,
+   which is what makes the second writer's value reclaimed rather than leaked. */
+typedef struct { lean_object *value; } join_value_cell_t;
+
+static void join_value_cell_finalize(void *data);
+static void join_value_cell_foreach(void *data, b_lean_obj_arg fn);
+
+static lean_external_class *g_join_value_cell_class;
+static uv_once_t g_join_value_cell_once = UV_ONCE_INIT;
+
+static void init_join_value_cell_class(void) {
+  g_join_value_cell_class = lean_register_external_class(join_value_cell_finalize, join_value_cell_foreach);
+}
+
+/* Drop the cell's reference to the published value, if there is one, then release the cell. The value was
+   marked multi-threaded before publication, so this release may run on any thread. */
+static void join_value_cell_finalize(void *data) {
+  join_value_cell_t *cell = (join_value_cell_t *)data;
+  lean_object *v = __atomic_load_n(&cell->value, __ATOMIC_ACQUIRE);
+  if (v != NULL) lean_dec(v);
+  free(cell);
+}
+
+/* Report the published value as a Lean object the cell keeps alive. The callback consumes the reference it is
+   handed and the runtime keeps its own reference to the callback, so both are incremented here; the cell's own
+   reference is not moved. */
+static void join_value_cell_foreach(void *data, b_lean_obj_arg fn) {
+  join_value_cell_t *cell = (join_value_cell_t *)data;
+  lean_object *v = __atomic_load_n(&cell->value, __ATOMIC_ACQUIRE);
+  if (v == NULL) return;
+  lean_inc(v);
+  lean_inc(fn);
+  lean_apply_1(fn, v);
+}
+
+/* An empty cell, marked multi-threaded at creation because its owner is handed to other carriers. */
+LEAN_EXPORT lean_object *np_join_value_cell_new(void) {
+  uv_once(&g_join_value_cell_once, init_join_value_cell_class);
+  join_value_cell_t *cell = (join_value_cell_t *)malloc(sizeof(join_value_cell_t));
+  if (cell == NULL)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(
+      "Task.Join: the value cell could not be allocated")));
+  cell->value = NULL;
+  lean_object *o = lean_alloc_external(g_join_value_cell_class, cell);
+  lean_mark_mt(o);
+  return lean_io_result_mk_ok(o);
+}
+
+/* Publish `v` into an empty cell, taking ownership of the reference. The value is about to become reachable
+   from other threads, so it and everything it names are marked shared before the release store. A cell that
+   already holds a value refuses this one: it drops the reference it was handed and reports `false`, and the
+   caller decides whether the losing writer is a defect (`Join.resolve`) or the first-wins rule
+   (`Join.resolveFirst?`). */
+LEAN_EXPORT lean_object *np_join_value_publish(b_lean_obj_arg cell_arg, lean_object *v) {
+  join_value_cell_t *cell = (join_value_cell_t *)lean_get_external_data(cell_arg);
+  if (!lean_is_scalar(v)) lean_mark_mt(v);
+  lean_object *expected = NULL;
+  if (__atomic_compare_exchange_n(&cell->value, &expected, v, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    return lean_io_result_mk_ok(lean_box(1));
+  lean_dec(v);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* The published value with the caller's own reference, or `none` while the cell is empty. The caller holds
+   the cell for the duration of the call, so the reference the cell keeps cannot be dropped between the
+   acquire load and the increment. */
+LEAN_EXPORT lean_object *np_join_value_acquire(b_lean_obj_arg cell_arg) {
+  join_value_cell_t *cell = (join_value_cell_t *)lean_get_external_data(cell_arg);
+  lean_object *v = __atomic_load_n(&cell->value, __ATOMIC_ACQUIRE);
+  lean_object *r;
+  if (v == NULL) {
+    r = lean_box(0);
+  } else {
+    lean_inc(v);
+    r = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(r, 0, v);
+  }
+  return lean_io_result_mk_ok(r);
+}
+
+/* **A 64-bit atomic cell shared by Lean threads.** The scheduler's per-worker readiness bits are written by a
+   pusher on whatever thread delivers work and read by a parking carrier under the shared cell's lock, so the
+   word itself must be atomic rather than a `List Bool` in a mutex-guarded structure. This cell is that word: an
+   ordinary `uint64_t` touched only through the `__atomic_*` builtins, never through a plain load or store.
+
+   The cell is a Lean external object whose data is the malloc'd word and whose finalizer frees it when the
+   last Lean value naming it is gone; it holds no Lean references, so its foreach has nothing to report. It is
+   marked multi-threaded at creation because its owner is handed to other carriers: the Lean type is a plain
+   `opaque`, carries no lock, and every read and write may run on any thread.
+
+   Order. The three orders used here are the ones N1570 7.17.3p2-p4 defines: `memory_order_relaxed`,
+   `memory_order_release` and `memory_order_acquire`. A release store and an acquire load do not by themselves
+   promise that the load observes the store: the synchronizes-with edge exists only when the load reads the
+   value the release store wrote, or a value in that store's release sequence (N1570 5.1.2.4p10-p11), so a
+   caller that needs that edge must arrange for exactly that read rather than rely on the two operations being
+   ordered in time. What the callers here use instead is the ordering their mutexes provide; the atomic word
+   itself needs no sequentially consistent operation, which would make every access a full fence.
+   `fetch_add` is an atomic read-modify-write whose prior-value result N1570 7.17.7.5p3-p4 specifies; with
+   `memory_order_relaxed` it orders nothing of its own and is not a synchronization operation (N1570 7.17.3p2,
+   5.1.2.4p5): it is a prior-value counter only, not a publication. Data visibility requires a separate
+   release/acquire protocol on some location; if the increment itself must carry data, use a future
+   release/acquire-ordered RMW variant. */
+typedef struct { uint64_t value; } atomic_u64_t;
+
+static void atomic_u64_finalize(void *data);
+static void atomic_u64_foreach(void *data, b_lean_obj_arg fn);
+
+static lean_external_class *g_atomic_u64_class;
+static uv_once_t g_atomic_u64_once = UV_ONCE_INIT;
+
+static void init_atomic_u64_class(void) {
+  g_atomic_u64_class = lean_register_external_class(atomic_u64_finalize, atomic_u64_foreach);
+}
+
+/* Free the word the last Lean value naming this cell held. The finalizer may run on any thread: the cell has
+   no Lean references and its storage is the external object's own. */
+static void atomic_u64_finalize(void *data) {
+  free(data);
+}
+
+/* The cell holds no Lean objects, so a traversal has nothing to visit. `fn` is borrowed and the runtime keeps
+   its own reference, so an empty traversal consumes nothing. */
+static void atomic_u64_foreach(void *data, b_lean_obj_arg fn) {
+  (void)data;
+  (void)fn;
+}
+
+/* A cell holding `initial`. Marked multi-threaded at creation because a carrier hands it to other threads. */
+LEAN_EXPORT lean_object *np_atomic_u64_new(uint64_t initial) {
+  uv_once(&g_atomic_u64_once, init_atomic_u64_class);
+  atomic_u64_t *cell = (atomic_u64_t *)malloc(sizeof(atomic_u64_t));
+  if (cell == NULL)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(
+      "Runtime.AtomicUInt64: the atomic cell could not be allocated")));
+  __atomic_store_n(&cell->value, initial, __ATOMIC_RELAXED);
+  lean_object *o = lean_alloc_external(g_atomic_u64_class, cell);
+  lean_mark_mt(o);
+  return lean_io_result_mk_ok(o);
+}
+
+/* Acquire load: a reader that observes a value stored with `np_atomic_u64_store_release` also observes every
+   ordinary write that store was ordered after. */
+LEAN_EXPORT uint64_t np_atomic_u64_load_acquire(b_lean_obj_arg cell_arg) {
+  atomic_u64_t *cell = (atomic_u64_t *)lean_get_external_data(cell_arg);
+  return __atomic_load_n(&cell->value, __ATOMIC_ACQUIRE);
+}
+
+/* Release store: everything this thread wrote before the call is visible to a thread whose acquire load reads
+   the stored value. */
+LEAN_EXPORT lean_object *np_atomic_u64_store_release(b_lean_obj_arg cell_arg, uint64_t value) {
+  atomic_u64_t *cell = (atomic_u64_t *)lean_get_external_data(cell_arg);
+  __atomic_store_n(&cell->value, value, __ATOMIC_RELEASE);
+  return lean_box(0);
+}
+
+/* Relaxed read-modify-write, returning the value the cell held before the addition. It is a counter only; it
+   does not publish or acquire other writes. See the ordering discussion above. */
+LEAN_EXPORT uint64_t np_atomic_u64_fetch_add_relaxed(b_lean_obj_arg cell_arg, uint64_t delta) {
+  atomic_u64_t *cell = (atomic_u64_t *)lean_get_external_data(cell_arg);
+  return __atomic_fetch_add(&cell->value, delta, __ATOMIC_RELAXED);
+}
+
+/* **Checked increment: the prior value, or `UINT64_MAX` with the word left unchanged.** A compare-exchange loop
+   rather than `fetch_add`, because the caller must never be handed a wrapped value: once the word holds
+   `UINT64_MAX` there is no prior value left to return, so every later call reports `UINT64_MAX` -- a sentinel no
+   successful call can return, since a success returns the value it exchanged from, which is at most
+   `UINT64_MAX - 1`. The word is written only by a successful exchange, so an exhausted word stays at
+   `UINT64_MAX` and the refusal repeats unchanged.
+
+   Both the load and the exchange are `memory_order_relaxed`: the result is a prior-value counter and an
+   exhaustion test only, so the operation orders nothing and publishes nothing (N1570 7.17.3p2, 5.1.2.4p5).
+   Uniqueness of successful results is the exchange itself: each success moves the word from exactly the loaded
+   value it returns to that value plus one, so two successes cannot return the same prior. */
+static uint64_t atomic_u64_increment_checked_on(atomic_u64_t *cell) {
+  uint64_t cur = __atomic_load_n(&cell->value, __ATOMIC_RELAXED);
+  for (;;) {
+    if (cur == UINT64_MAX)
+      return UINT64_MAX;
+    uint64_t expected = cur;
+    if (__atomic_compare_exchange_n(&cell->value, &expected, cur + 1, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      return cur;
+    /* A concurrent exchange moved the word; `expected` holds what it moved to. Re-check that value for
+       exhaustion rather than assuming the one loaded above is still there. */
+    cur = expected;
+  }
+}
+
+/* The checked increment on a caller-owned cell, so a fixture can drive it on a word it seeded. */
+LEAN_EXPORT uint64_t np_atomic_u64_increment_checked(b_lean_obj_arg cell_arg) {
+  return atomic_u64_increment_checked_on((atomic_u64_t *)lean_get_external_data(cell_arg));
+}
+
 /* **One loop context.** Every mutable part of the shim lives here: the libuv loop and its handles, the
    connection slot table, the submission queue, the event queue, the raw completion registry, the resolve
    slots and request table, the signal watcher, and the timing wheel timer. The default context below is what

@@ -414,28 +414,39 @@ private def carrierShift (e : Executor cap) (fire : Nat → Task.Item → IO Uni
               let _ ← e.park i
               pure ()
 
-/-- **Launch one carrier's thread.** The thread records its id, adopts and registers the loop context started
-for it, and runs the runtime's carrier shift on the worker index it was given. `onExit` then runs on that same
-thread, after the shift ends and before `shutdownAndFree` releases the loop, so a raw exception that ended the
-shift still passes through it. A failing callback is reported as the thread's failure in place of the shift's
-own. -/
-private def launchCarrier (e : Executor cap) (worker : Nat) (onExit : Nat → IO Unit)
+/-- **Launch one carrier's thread.** The thread runs `onStart` on the worker index it was given as its very
+first action, then records its id, adopts and registers the loop context started for it, and runs the runtime's
+carrier shift. Running the hook first is what lets a caller name the thread, set thread-local storage, or
+install a profiling hook from inside the thread it describes. A hook that throws ends this carrier before it
+adopts the loop or enters the shift, so its loop is released while it is still unbound; its id is recorded on
+that failure path too, so the carrier stays accountable. `onExit` runs on that same thread after the shift ends
+and before `shutdownAndFree` releases the loop, so a raw exception that ended the shift still passes through it —
+a start hook that threw never reaches the shift and therefore does not reach `onExit` either. A failing callback
+is reported as the thread's failure in place of the shift's own. -/
+private def launchCarrier (e : Executor cap) (worker : Nat) (onStart onExit : Nat → IO Unit)
     (lp : Io.CarrierLoop) (ids : Std.Mutex (List UInt64)) :
     IO (_root_.Task (Except IO.Error Unit)) :=
   IO.asTask (do
-      ids.atomically do set ((← get) ++ [← IO.getTID])
+      let recordTid : IO Unit := ids.atomically do set ((← get) ++ [← IO.getTID])
       try
-        lp.bindOwner
-        lp.bootstrap
-        Io.registerCarrierLoop lp
-        carrierShift e (fun idx it => it.fireWith idx) worker lp
+        try
+          onStart worker
+        finally
+          recordTid
+        try
+          lp.bindOwner
+          lp.bootstrap
+          Io.registerCarrierLoop lp
+          carrierShift e (fun idx it => it.fireWith idx) worker lp
+        finally
+          onExit worker
       finally
-        try onExit worker
-        finally lp.shutdownAndFree) _root_.Task.Priority.dedicated
+        lp.shutdownAndFree) _root_.Task.Priority.dedicated
 
--- Internal Basic→Net bridge: starts `p` carriers and runs the group cleanup on the carrier after its shift ends,
--- before the loop is shut down and freed. Not part of the runtime's public per-carrier callback surface.
-def startCarriersFromOnExit (e : Executor cap) (first p : Nat) (onExit : Nat → IO Unit) :
+-- Internal carrier startup shared by the exit-hook and start-hook routes: validate the worker range, allocate one
+-- unbound loop per carrier, and launch `p` dedicated threads that each run their start hook before adopting
+-- their loop.
+private def startCarriersOn (e : Executor cap) (first p : Nat) (onStart onExit : Nat → IO Unit) :
     IO (Carriers cap) := do
   if p > 0 && (first > e.workerCount || p > e.workerCount - first) then
     throw (IO.userError s!"Runtime.startCarriersFrom: carriers {first}..{first + p - 1} exceed the executor's {e.workerCount} workers")
@@ -446,17 +457,32 @@ def startCarriersFromOnExit (e : Executor cap) (first p : Nat) (onExit : Nat →
     let worker := first + i
     let lp ← Io.CarrierLoop.newUnbound
     loops := loops.push (worker, lp)
-    let t ← launchCarrier e worker onExit lp tids
+    let t ← launchCarrier e worker onStart onExit lp tids
     ts := ts.push t
   return ⟨e, ts, tids, loops⟩
 
+-- Internal Basic→Net bridge: starts `p` carriers and runs the group cleanup on the carrier after its shift ends,
+-- before the loop is shut down and freed. Not part of the runtime's public per-carrier callback surface. Its
+-- start hook is the no-op callback every carrier thread runs first; after it returns, the launch records the
+-- thread's TID (visible through `Carriers.tids`) before binding it as its loop's owner.
+def startCarriersFromOnExit (e : Executor cap) (first p : Nat) (onExit : Nat → IO Unit) :
+    IO (Carriers cap) :=
+  startCarriersOn e first p (fun _ => pure ()) onExit
+
+-- Internal startup bridge for the public start-hook route: same range validation and launch path as the
+-- exit-hook bridge, with a no-op exit hook.
+private def startCarriersFromOnStart (e : Executor cap) (first p : Nat) (onStart : Nat → IO Unit) :
+    IO (Carriers cap) :=
+  startCarriersOn e first p onStart (fun _ => pure ())
+
 /-- **Start `p` carriers for worker indices beginning at `first`** — `first`, `first + 1`, …, `first + p - 1`.
-Each is a dedicated thread that adopts the shim loop context started for it — it records itself as the loop's
-owner before doing anything else — and runs the runtime's carrier shift on the index it was given: the step runs
-on the worker's own route, so a chain stays where its parent ran, and an idle step drives that carrier's own
-loop. The loop association and the thread's id are recorded before the shift, which is what makes "which
-carriers, and which loop each owns" readable without the client keeping a log. On the way out the carrier
-releases its loop's Lean bookkeeping and frees its native context.
+Each is a dedicated thread that adopts the shim loop context started for it and runs the runtime's carrier shift
+on the index it was given: once the start hook this route supplies (a no-op) has returned and its thread id is
+recorded, it binds that loop as its owner and enters the shift. The step runs on the worker's own route, so a
+chain stays where its parent ran, and an idle step drives that carrier's own loop. The loop association and
+the thread's id are recorded before the shift, which is what makes "which carriers, and which loop each owns"
+readable without the client keeping a log. On the way out the carrier releases its loop's Lean bookkeeping
+and frees its native context.
 
 A nonempty range outside `[0, e.workerCount)` is refused before any carrier is allocated or started, because a
 worker index the executor has no lane for would alias another carrier's readiness state. The bound is checked as
@@ -468,6 +494,24 @@ def startCarriersFrom (e : Executor cap) (first p : Nat) : IO (Carriers cap) :=
 /-- **Start `p` carriers**, one for each of worker indices `0 … p - 1`. -/
 def startCarriers (e : Executor cap) (p : Nat) : IO (Carriers cap) :=
   startCarriersFrom e 0 p
+
+/-- **Start `p` carriers for worker indices beginning at `first`, running `onStart` on each carrier's own
+thread as its first action** — before that thread adopts its loop, records itself as the loop's owner, enters
+the runtime's carrier shift, or takes any work. The callback receives the absolute worker index it was started
+for (`first + i`), and because it runs inside the carrier rather than on the calling thread, user code can set a
+thread name, thread-local storage, a profiling hook, or CPU affinity from inside the thread it describes.
+
+This is a starting point, not a placement policy. The runtime offers **no placement guarantee** for a carrier or
+for its work, and it does not pin, name, or otherwise schedule carriers on its own: whatever the hook installs
+belongs to the caller, and nothing here promises a particular core, a stable affinity, or that the hook's
+effects outlive the thread.
+
+A hook that throws fails that carrier alone. The carrier never enters the shift or takes work, its fresh loop
+context is released while it is still unbound, and `Carriers.join` raises the hook's error after the other
+carriers have been awaited. Range validation and the zero-carrier case are those of `startCarriersFrom`. -/
+def startCarriersWith (e : Executor cap) (first p : Nat) (onStart : Nat → IO Unit) :
+    IO (Carriers cap) :=
+  startCarriersFromOnStart e first p onStart
 
 /-- Stop the carriers: the flag, and every parked carrier woken. A stop is a drain rather than a cut — a
 worker's loop leaves only when the flag is set and it has nothing left to take. -/
@@ -507,7 +551,10 @@ def Carriers.anyFinished (c : Carriers cap) : IO Bool := do
     if !any then any ← IO.hasFinished t
   return any
 
-/-- The thread ids the carriers recorded as they started. -/
+/-- The thread ids the carriers recorded as they started. A carrier records its id after its start hook has
+returned or thrown, on that carrier's own thread, so an id is included even when the hook failed and the carrier
+never adopted its loop or entered service: a recorded id says which threads ran, not that every one of them did
+work. -/
 def Carriers.tids (c : Carriers cap) : IO (List UInt64) :=
   c.ids.atomically do return (← get)
 

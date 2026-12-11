@@ -91,25 +91,48 @@ esac
 watchdog_seconds="${LEANIN_WATCHDOG:-300}"
 build_watchdog_seconds="${LEANIN_BUILD_WATCHDOG:-1800}"
 
-tmp="$(mktemp -d)" || {
-  printf 'setup error: cannot create a temporary directory\n' >&2
+mkdir -p "$repo_root/.lake" || {
+  printf 'setup error: cannot create the package build directory\n' >&2
+  exit 2
+}
+tmp="$(mktemp -d "$repo_root/.lake/clock-seam.XXXXXX")" || {
+  printf 'setup error: cannot create a scratch directory under the package root\n' >&2
   exit 2
 }
 cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT
-
-fail() {
-  printf '%s\n' "$1" >&2
-  shift
-  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
-  exit 1
-}
 
 setup_error() {
   printf 'setup error: %s\n' "$1" >&2
   shift
   for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
   exit 2
+}
+
+# Test-only import support: the interpreter runs imported module initializers while it elaborates the caller,
+# and `Task.Basic` creates its atomic cell through a native extern. Load the built interpreter implementation
+# of `AtomicUInt64` (plus the shim providing its C symbol) for the compile step; the linked caller uses the
+# ordinary target response.
+a4_loader_so="$tmp/lp-atomic.so"
+a4_atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+a4_netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+if ! timeout 1800 lake build LeanIn.Runtime.AtomicUInt64:c.o.export netuv >"$tmp/a4-loader-build.log" 2>&1; then
+  setup_error "the loader's native dependencies did not build" "$(tail -n 20 "$tmp/a4-loader-build.log")"
+fi
+[ -f "$a4_atomic_obj" ] ||
+  setup_error "missing interpreter object: $a4_atomic_obj" "run: lake build LeanIn.Runtime.AtomicUInt64"
+[ -f "$a4_netuv_lib" ] ||
+  setup_error "missing socket shim archive: $a4_netuv_lib" "run: lake build netuv"
+if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" "$a4_atomic_obj" "$a4_netuv_lib" -luv \
+    >"$tmp/a4-loader.log" 2>&1; then
+  setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/a4-loader.log")"
+fi
+
+fail() {
+  printf '%s\n' "$1" >&2
+  shift
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 1
 }
 
 # bounded <command...> — run the caller under the scenario watchdog.
@@ -1332,7 +1355,7 @@ prepare_caller() {
     setup_error "missing link response file: $rsp" "run: nix develop -c lake build tcpClient"
   grep -v 'LeanIn/Exe/TcpClient\.c\.o\.export' "$rsp" >"$link" ||
     setup_error "could not read the link response file: $rsp"
-  bounded_build lake env lean --stdin -c "$tmp/ClockSeamContract.c" \
+  bounded_build lake env lean --load-dynlib="$a4_loader_so" --stdin -c "$tmp/ClockSeamContract.c" \
     <"$tmp/ClockSeamContract.lean" >"$tmp/caller-compile.log" 2>&1 ||
     setup_error "the CS1 caller did not compile" "$(tail -n 40 "$tmp/caller-compile.log")"
   [ -s "$tmp/ClockSeamContract.c" ] ||

@@ -41,12 +41,32 @@ note() { printf '%s\n' "$*"; }
 bounded() { timeout "$WATCHDOG" "$@"; }
 bounded_build() { timeout "$BUILD_TIMEOUT" "$@"; }
 
-tmp="$(mktemp -d)"
+mkdir -p "$repo_root/.lake" || setup_error "cannot create the package build directory"
+tmp="$(mktemp -d "$repo_root/.lake/multi-chunk.XXXXXX")"
 cleanup() {
   if [ -n "$peer_pid" ]; then kill "$peer_pid" 2>/dev/null || true; fi
   rm -rf "$tmp"
 }
 trap cleanup EXIT
+
+# Test-only import support: the interpreter runs imported module initializers while it elaborates the caller,
+# and `Task.Basic` creates its atomic cell through a native extern. Load the built interpreter implementation
+# of `AtomicUInt64` (plus the shim providing its C symbol) for the compile step; the linked caller uses the
+# ordinary target response.
+a4_loader_so="$tmp/lp-atomic.so"
+a4_atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+a4_netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+if ! timeout 1800 lake build LeanIn.Runtime.AtomicUInt64:c.o.export netuv >"$tmp/a4-loader-build.log" 2>&1; then
+  setup_error "the loader's native dependencies did not build" "$(tail -n 20 "$tmp/a4-loader-build.log")"
+fi
+[ -f "$a4_atomic_obj" ] ||
+  setup_error "missing interpreter object: $a4_atomic_obj" "run: lake build LeanIn.Runtime.AtomicUInt64"
+[ -f "$a4_netuv_lib" ] ||
+  setup_error "missing socket shim archive: $a4_netuv_lib" "run: lake build netuv"
+if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" "$a4_atomic_obj" "$a4_netuv_lib" -luv \
+    >"$tmp/a4-loader.log" 2>&1; then
+  setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/a4-loader.log")"
+fi
 
 # --- record reading —————————————————————————————————————————————————————————————————————————————————————————
 
@@ -205,7 +225,7 @@ build_driver() {
     setup_error "missing link response file: $TCP_RSP" "run: nix develop -c lake build tcpClient"
 
   driver_source "$tmp/MultiChunk.lean"
-  bounded lake env lean --stdin -c "$tmp/MultiChunk.c" <"$tmp/MultiChunk.lean" \
+  bounded lake env lean --load-dynlib="$a4_loader_so" --stdin -c "$tmp/MultiChunk.c" <"$tmp/MultiChunk.lean" \
     >"$tmp/lean.log" 2>&1 ||
     setup_error "the temporary multi-chunk driver did not compile" "$(tail -n 30 "$tmp/lean.log")"
   [ -s "$tmp/MultiChunk.c" ] || setup_error "the temporary driver produced no C output"

@@ -269,7 +269,22 @@ bounded_build lake build tcpClient >"$tmp/build.log" 2>&1 ||
 grep -v 'LeanIn/Exe/TcpClient\.c\.o\.export' "$RSP" >"$tmp/link.rsp" ||
   setup_error "could not read the link response file: $RSP"
 
-bounded_build lake env lean --stdin -c "$tmp/CMS1.c" <"tests/caller-multicarrier-serve-contract.lean" \
+# Test-only import support: the interpreter runs imported module initializers while it elaborates the caller,
+# and `Task.Basic` creates its atomic cell through a native extern. Load the built interpreter implementation
+# of `AtomicUInt64` (plus the shim providing its C symbol) for the compile step; the linked caller uses the
+# ordinary target response below.
+atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+[ -f "$atomic_obj" ] ||
+  setup_error "missing interpreter object: $atomic_obj" "run: lake build tcpClient"
+[ -f "$netuv_lib" ] ||
+  setup_error "missing socket shim archive: $netuv_lib" "run: lake build tcpClient"
+bounded_build "${CC:-cc}" -shared -fPIC -o "$tmp/lp-atomic.so" "$atomic_obj" "$netuv_lib" -luv \
+  >"$tmp/dynlib.log" 2>&1 ||
+  setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/dynlib.log")"
+
+bounded_build lake env lean --load-dynlib="$tmp/lp-atomic.so" --stdin -c "$tmp/CMS1.c" \
+  <"tests/caller-multicarrier-serve-contract.lean" \
   >"$tmp/lean.log" 2>&1 ||
   setup_error "the scenario caller did not compile" "$(tail -n 30 "$tmp/lean.log")"
 [ -s "$tmp/CMS1.c" ] ||

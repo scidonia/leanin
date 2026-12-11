@@ -2,12 +2,14 @@ module
 
 public import Std
 public import Std.Async.TCP
+public import LeanIn
 public import LeanIn.Sched.Basic
 public import LeanIn.Sched.Executor
 public import LeanIn.Runtime.Basic
 public import LeanIn.Runtime.Multi
 public import LeanIn.Runtime.Leaf
 public import LeanIn.Runtime.Net
+public import LeanIn.Runtime.Scope
 public import LeanIn.Runtime.Time
 public import LeanIn.Runtime.Blocking
 public import LeanIn.Test.Machines
@@ -750,9 +752,10 @@ def roundTripMicros (k : Nat) : IO Nat := do
 paying for it, in nanoseconds, best of three.
 
 Each row is one call, so a task's cost is the sum of the rows it uses: a spawn-and-join task takes one submit
-or spawn, one `work` per step, usually an `await` (two cell locks) and a `resume`. The comparison rows are the
-primitives Tokio-style designs do *not* pay: a mutex critical section, a condvar notification with nobody
-parked, and a `Join` (whose own `Std.Mutex` is built with it).
+or spawn, one `work` per step, usually an `await` (an acquire load when the cell is already resolved, one
+waiter-lock critical section when it has to register) and a `resume`. The comparison rows are the primitives
+Tokio-style designs do *not* pay: a mutex critical section, a condvar notification with nobody parked, and a
+`Join` (whose own `Std.Mutex` is built with it).
 
 The last row is the blocking pool's cost from the carrier, decomposed the way the cancellation rows are: the
 submission alone and a spawn-and-await round trip through the runtime, each over `k` trivial jobs at a pool
@@ -6143,6 +6146,122 @@ private def awaitCarriers (e : Ex) (n : Nat) : IO Unit := do
   for ev in events do
     Event.wait ev
 
+/-! ### Carrier start hook contract — `tests/carrier-start-hook-contract.md`. -/
+
+/-- One observed carrier-start event: its kind (`hook` or `work`), the absolute worker index it was recorded
+for, and the thread that recorded it. -/
+private abbrev CarrierStartEvent := String × Nat × UInt64
+
+/-- The shared event log both scenarios record into. Every append happens under the one mutex, so the list's
+order is the order the recording threads observed, and a waiter is woken from the same critical section that
+appended the event its predicate reads. -/
+private structure CarrierStartLog where
+  events : Std.Mutex (List CarrierStartEvent)
+  cv     : Std.Condvar
+
+private def CarrierStartLog.new : IO CarrierStartLog := do
+  return { events := ← Std.Mutex.new ([] : List CarrierStartEvent), cv := ← Std.Condvar.new }
+
+/-- Append one event and return the recording thread's id. -/
+private def CarrierStartLog.record (log : CarrierStartLog) (kind : String) (worker : Nat) :
+    IO UInt64 := do
+  let tid ← IO.getTID
+  log.events.atomically do
+    set ((← get) ++ [(kind, worker, tid)])
+    log.cv.notifyAll
+  return tid
+
+/-- How many events of one kind the log holds. -/
+private def CarrierStartLog.count (log : CarrierStartLog) (kind : String) : IO Nat :=
+  log.events.atomically do
+    return (← get).countP (fun e => e.1 == kind)
+
+/-- Wait, by the log's own predicate, until `n` events of `kind` have been recorded. No clock is read: the wait
+is the event list's condition variable and the predicate re-checks the list under its lock. -/
+private def CarrierStartLog.waitFor (log : CarrierStartLog) (kind : String) (n : Nat) : IO Unit :=
+  log.events.atomicallyOnce log.cv
+    (pred := do return n <= (← get).countP (fun e => e.1 == kind))
+    (k := pure ())
+
+/-- Stage one worker-pinned work item on `worker`'s own lane before any carrier exists. The item records the
+lane it was queued for — the executor's lane binds it to that worker — and the thread that took it. -/
+private def stagePinnedWork (e : Ex) (log : CarrierStartLog) (worker : Nat) : IO Unit :=
+  e.pushPinnedRaw worker
+    (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction do
+      let _ ← log.record "work" worker)).val
+
+/-- **CSH1 — every carrier runs its own start hook before its own queued work.** Three carriers on worker
+indices 2–4, one pinned item staged on each lane first. Each hook records its index and thread and waits at the
+gate; the control thread opens the gate only after all three arrivals, then waits for all three work records
+before it stops and joins. The records are the whole boundary: the shell binds the hook and work records of the
+same worker and asserts nothing about cross-worker order. -/
+private def carrierStartHookCSH1 : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 5
+  let log ← CarrierStartLog.new
+  let release ← Event.new
+  for worker in ([2, 3, 4] : List Nat) do
+    stagePinnedWork e log worker
+  let carriers ← LeanIn.Runtime.startCarriersWith e 2 3 (fun worker => do
+    let _ ← log.record "hook" worker
+    Event.wait release)
+  -- all three hooks are live at the gate before it opens, so three distinct carrier threads are held together
+  log.waitFor "hook" 3
+  Event.signal release
+  -- each pre-staged lane is drained by its own carrier before the stop
+  log.waitFor "work" 3
+  carriers.stop
+  carriers.join
+  let events ← log.events.atomically do return (← get)
+  let tids ← carriers.tids
+  for (kind, worker, tid) in events do
+    IO.println s!"carrierStartHook|scenario=CSH1|event|kind={kind}|worker={worker}|tid={tid}"
+  IO.println s!"carrierStartHook|scenario=CSH1|tids|tids={String.intercalate "," (tids.map toString)}"
+  return 0
+
+/-- **CSH2 — one throwing start hook fails only its carrier and surfaces through join.** Workers 0, 1 and 2 get
+one pinned item each. Every hook records its index and thread; worker 1's then throws the sentinel, while the
+siblings wait at the gate. The control thread opens the gate after all three arrivals, waits for the two sibling
+work records, stops, and records what `join` raised. The failed carrier's lane is never drained, so a work
+record for worker 1 would be the defect the shell checks for. -/
+private def carrierStartHookCSH2 : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
+  let log ← CarrierStartLog.new
+  let release ← Event.new
+  let sentinel := "CSH2_HOOK_SENTINEL"
+  for worker in ([0, 1, 2] : List Nat) do
+    stagePinnedWork e log worker
+  let carriers ← LeanIn.Runtime.startCarriersWith e 0 3 (fun worker => do
+    let _ ← log.record "hook" worker
+    if worker == 1 then
+      throw (IO.userError sentinel)
+    else
+      Event.wait release)
+  log.waitFor "hook" 3
+  Event.signal release
+  log.waitFor "work" 2
+  carriers.stop
+  let mut joined : Option String := none
+  try
+    carriers.join
+  catch err =>
+    joined := some err.toString
+  let events ← log.events.atomically do return (← get)
+  let tids ← carriers.tids
+  for (kind, worker, tid) in events do
+    IO.println s!"carrierStartHook|scenario=CSH2|event|kind={kind}|worker={worker}|tid={tid}"
+  IO.println s!"carrierStartHook|scenario=CSH2|tids|tids={String.intercalate "," (tids.map toString)}"
+  IO.println s!"carrierStartHook|scenario=CSH2|join|error={joined.getD "<none>"}|expected={toString (IO.userError sentinel)}"
+  return 0
+
+/-- The `--carrier-start-hook` entry: run `CSH1` or `CSH2`. -/
+def carrierStartHookContract (scenario : String) : IO UInt32 := do
+  match scenario with
+  | "CSH1" => carrierStartHookCSH1
+  | "CSH2" => carrierStartHookCSH2
+  | _ =>
+    IO.eprintln "controls --carrier-start-hook takes CSH1 or CSH2"
+    return 2
+
 /-- One arm's service, reduced to the operations the driver calls. The arm fixes the body and the route by
 building its own service — `Service.newLocal` for the affine arms, `Service.new` for the ordinary one — so the
 driver is the same for every arm and the service shapes stay distinct types. -/
@@ -7948,6 +8067,664 @@ private def cancelModel (args : List String) : IO UInt32 := do
       cm2RootObservation
     return 0
 
+/-- Join one dedicated control task, rethrowing its own error with the control's name. -/
+private def joinControl {α : Type} (what : String) (t : Task (Except IO.Error α)) : IO α := do
+  match ← IO.wait t with
+  | .ok v => return v
+  | .error err => throw (IO.userError s!"{what}: the dedicated task failed with {err}")
+
+/-- **Direct atomic readiness publication.**
+
+`LeanIn.Runtime.AtomicUInt64` is the single-cell primitive the pinned lanes publish a readiness bit
+through: a release store while the lane lock is held, and an acquire load by the park. This control
+drives that primitive alone, with no executor, over one fresh cell created at 0, and pairs it with the
+ordinary non-atomic payload the bit is there to announce: a shared `IO.Ref` that the atomic word is the
+only ordering for. A dedicated reader and a dedicated writer take turns:
+
+1. the reader acquire-loads the fresh cell and observes the initial 0, then resolves the gate the
+   writer waits on;
+2. the writer resolves the gate the reader waits on, writes the ordinary payload, and release-stores 1;
+3. the reader acquire-loads until it observes 1, and only then reads the payload;
+4. the reader acknowledges with a gate the writer waits on;
+5. the writer release-stores 0 and resolves the reader's last gate;
+6. the reader acquire-loads and observes the cleared 0.
+
+The payload is a separate reading of its own: the writer's ordinary store is sequenced before the
+release store, the reader's ordinary load is sequenced after an acquire load that observed that store,
+and those two atomic operations are the *only* ordering between them. The wake gate is resolved before
+the payload write and the acknowledgement after the payload read, so no gate carries the payload to the
+reader. The reader learns the payload is ready from the word itself, by acquire-loading it, which is why
+`published` stays 0 (rather than the payload being read anyway) when the release store never lands.
+
+Both the nonzero and the zero reading come from the same cell in the same run, so a reader that returns
+a constant, and a writer whose store never lands, each fail a different reading. The gates are stock
+`IO.Promise`s: they decide *when* an operation runs and carry no value, so the only source of the value
+the reader reports is the atomic cell. No network, no clock, no sleep, and no `fetchAddRelaxed`
+participates. The orders are N1570 7.17.3's release store and acquire load; see
+`LeanIn/Runtime/AtomicUInt64.lean` and `c/netuv.c`.
+
+The mode prints what it observed and exits 0 even when the observation is wrong: the assertion lives in
+`tests/pinned-readiness-publication.sh`, so a wrong value is the scenario's red rather than an
+invocation error. -/
+def pinnedReadinessPublication : IO UInt32 := do
+  let cell ← Runtime.AtomicUInt64.new 0
+  let sentinel : UInt64 := 1
+  -- The ordinary payload, deliberately not atomic and not passed through any gate: the follower may
+  -- read it only because its acquire load observed the release store of `sentinel`, and the two are
+  -- the whole of the ordering between the write and this read.
+  let payload : UInt64 := 0x5A17C0DE
+  let publishedPayload ← IO.mkRef (0 : UInt64)
+  -- One gate per direction. `initialRead` orders the reader's first load before everything the writer
+  -- does, so the initial absence is observed before the payload exists; `wake` only tells the reader
+  -- to start acquire-loading and is resolved *before* the payload write, so it carries nothing;
+  -- `oneObserved` is the ack that lets the writer clear the cell and is resolved after the payload
+  -- read; `cleared` orders the clearing store before the last load.
+  let initialRead ← IO.Promise.new (α := Unit)
+  let wake ← IO.Promise.new (α := Unit)
+  let oneObserved ← IO.Promise.new (α := Unit)
+  let cleared ← IO.Promise.new (α := Unit)
+  -- A bound only so that a release store that never lands is reported as an observed 0 (the fixture's
+  -- assertion failure) instead of hanging into the watchdog. A store that lands is observed within a
+  -- handful of loads; the number is not a timing assumption and no clock is read.
+  let spinBudget : Nat := 2 ^ 30
+  let reader ← IO.asTask (do
+      let initial ← Runtime.AtomicUInt64.loadAcquire cell
+      initialRead.resolve ()
+      let _ ← IO.wait (wake.result?)
+      let mut one ← Runtime.AtomicUInt64.loadAcquire cell
+      let mut spins : Nat := 0
+      while one != sentinel && spins < spinBudget do
+        spins := spins + 1
+        one ← Runtime.AtomicUInt64.loadAcquire cell
+      -- Read only after an acquire load has observed the release-stored sentinel: nothing else the
+      -- reader has done orders the writer's payload write before this load.
+      let seen ← if one == sentinel then publishedPayload.get else pure 0
+      oneObserved.resolve ()
+      let _ ← IO.wait (cleared.result?)
+      let zero ← Runtime.AtomicUInt64.loadAcquire cell
+      return (initial, one, zero, seen)) _root_.Task.Priority.dedicated
+  let writer ← IO.asTask (do
+      let _ ← IO.wait (initialRead.result?)
+      wake.resolve ()
+      publishedPayload.set payload
+      let _ ← Runtime.AtomicUInt64.storeRelease cell sentinel
+      let _ ← IO.wait (oneObserved.result?)
+      let _ ← Runtime.AtomicUInt64.storeRelease cell 0
+      cleared.resolve ()) _root_.Task.Priority.dedicated
+  let _ ← joinControl "pinned readiness publication writer" writer
+  let (initial, one, zero, seen) ← joinControl "pinned readiness publication reader" reader
+  IO.println s!"atomicu64|phase=publication|initial={initial}|published={one}|cleared={zero}|sentinel={sentinel}|payload_expected={payload}|payload_observed={seen}"
+  return 0
+
+/-- **The absence control for the publication read.**
+
+The same cell construction and the same cross-thread acquire load, with no publisher and no gate: a
+dedicated reader must observe the initial 0. Without it, the publication control's sentinel reading
+could not be attributed to the store, and a read that always returned a fixed constant would not be
+caught. The mode prints its observation and exits 0; the fixture asserts. -/
+def pinnedReadinessAbsent : IO UInt32 := do
+  let cell ← Runtime.AtomicUInt64.new 0
+  let reader ← IO.asTask (do
+      return (← Runtime.AtomicUInt64.loadAcquire cell)) _root_.Task.Priority.dedicated
+  let observed ← joinControl "pinned readiness absence reader" reader
+  IO.println s!"atomicu64|phase=absence|initial=0|observed={observed}|zero={observed == 0}|publisher=none"
+  return 0
+
+/-- **The fetch-add word's prior value.**
+
+Pins `fetchAddRelaxed`'s prior-value return and its monotonic order on one cell: a cell created at 10,
+incremented by 1 three times, must return 10, 11 and 12, and a final acquire load must read 13. This is
+the sequential use a carrier makes of the word; the concurrent no-lost-update argument across carriers
+is A4's control, not this one. The mode prints what it observed and exits 0; the fixture asserts. -/
+def atomicU64FetchAdd : IO UInt32 := do
+  let cell ← Runtime.AtomicUInt64.new 10
+  let prior1 ← Runtime.AtomicUInt64.fetchAddRelaxed cell 1
+  let prior2 ← Runtime.AtomicUInt64.fetchAddRelaxed cell 1
+  let prior3 ← Runtime.AtomicUInt64.fetchAddRelaxed cell 1
+  let after ← Runtime.AtomicUInt64.loadAcquire cell
+  IO.println s!"atomicu64|phase=fetchAdd|initial=10|prior1={prior1}|prior2={prior2}|prior3={prior3}|after={after}"
+  return 0
+
+/-- A member result as a stable label: a success carries its value, a failure its message, so a scenario can
+show which member a join returned and that a member's own error survived the join. -/
+private def joinSetLabel (r : Except IO.Error Nat) : String :=
+  match r with
+  | .ok n    => s!"ok:{n}"
+  | .error e => s!"err:{e}"
+
+/-- The same label for a poll result, with "nothing ready" spelled out. -/
+private def joinSetLabelOpt (r : Option (Except IO.Error Nat)) : String :=
+  match r with
+  | none   => "none"
+  | some v => joinSetLabel v
+
+/-- A poll result that names the option's presence too: `some:<member label>` or `none`. -/
+private def joinSetLabelSome (r : Option (Except IO.Error Nat)) : String :=
+  match r with
+  | none   => "none"
+  | some v => s!"some:{joinSetLabel v}"
+
+/-- A join result as `ok`/`error`, for the scenarios that name no values. -/
+private def joinSetOutcome (r : Except IO.Error Nat) : String :=
+  match r with
+  | .ok _    => "ok"
+  | .error _ => "error"
+
+/-- The outcomes of a joined list, comma-separated. -/
+private def joinSetOutcomes (rs : List (Except IO.Error Nat)) : String :=
+  String.intercalate "," (rs.map joinSetOutcome)
+
+/-- A poll result as `ok`/`error`, with a handle that has not settled spelled `none`. -/
+private def joinSetOutcomeOpt (r : Option (Except IO.Error Nat)) : String :=
+  match r with
+  | none   => "none"
+  | some v => joinSetOutcome v
+
+/-- **JS1.** Controlled sequential release: with one member settled at each call, the pre-release probe reports
+nothing and then every member is joined exactly once, the failing member's error intact and a sibling still
+returning its own success. Each released member is settled before its join by publicly awaiting the handle the
+spawn returned, so no join depends on elapsed time or on a member that is merely ready-but-unsettled; nothing
+here reads an order among members that are ready together. A fresh empty set is then polled, waited on, listed,
+aborted while it is still open, and shut down, and those observations are recorded too: nothing is ever reported
+and both actions return. A separate fresh one-member set, gated and settled the same way, reports its member's
+value on the first poll and nothing on the second — a settled member is consumed by the poll that returns it —
+and is then shut down. A second fresh one-member set, settled the same way, shows `joinAll` reporting that
+member's value, so the empty list is a property of the empty set rather than of `joinAll`. -/
+private def joinSetJ1 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let set ← LeanIn.Task.JoinSet.new (α := Nat)
+  let g0 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let g1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let g2 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let settledGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let settledStarted ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let nonEmptyGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let nonEmptyStarted ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let line ← IO.mkRef ""
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let member (gate : IO.Promise (Except IO.Error Unit)) (r : Except IO.Error Nat) :
+        LeanIn.Task.EAsync IO.Error Nat := do
+      let _ ← Runtime.awaitPromiseE hooks gate
+      match r with
+      | .ok v => return v
+      | .error e => throw e
+    let h0 ← LeanIn.Task.JoinSet.spawn set (member g0 (.ok 10))
+    let h1 ← LeanIn.Task.JoinSet.spawn set (member g1 (.error (.userError "member-1")))
+    let h2 ← LeanIn.Task.JoinSet.spawn set (member g2 (.ok 30))
+    let before ← monadLift (LeanIn.Task.JoinSet.tryJoinNext set)
+    monadLift (IO.Promise.resolve (.ok ()) g0 : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h0)
+    let first ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinNext set)
+    monadLift (IO.Promise.resolve (.ok ()) g1 : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h1)
+    let second ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinNext set)
+    monadLift (IO.Promise.resolve (.ok ()) g2 : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h2)
+    let third ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinNext set)
+    let rest ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinNext set)
+    -- A fresh empty set: polling, waiting and listing report nothing; abortAll is called while the set is still
+    -- open, then shutdown closes it, and both return.
+    let emptySet ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
+    let emptyTry ← monadLift (LeanIn.Task.JoinSet.tryJoinNext emptySet)
+    let emptyJoin ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinNext emptySet)
+    let emptyAll ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinAll emptySet)
+    monadLift (LeanIn.Task.JoinSet.abortAll emptySet)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown emptySet)
+    let emptyAllLabel := if emptyAll.isEmpty then "[]" else joinSetOutcomes emptyAll
+    -- A separate fresh one-member set: the member announces that it started and then parks on its own gate.
+    -- Releasing that gate and publicly awaiting the saved handle settle it, so the first poll consumes the
+    -- settled member and the second reports nothing.
+    let settledSet ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
+    let settledMember : LeanIn.Task.EAsync IO.Error Nat := do
+      monadLift (IO.Promise.resolve (.ok ()) settledStarted : BaseIO Unit)
+      let _ ← Runtime.awaitPromiseE hooks settledGate
+      return 40
+    let settledHandle ← LeanIn.Task.JoinSet.spawn settledSet settledMember
+    let _ ← Runtime.awaitPromiseE hooks settledStarted
+    monadLift (IO.Promise.resolve (.ok ()) settledGate : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await settledHandle)
+    let trySettled ← monadLift (LeanIn.Task.JoinSet.tryJoinNext settledSet)
+    let tryAfterSettled ← monadLift (LeanIn.Task.JoinSet.tryJoinNext settledSet)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown settledSet)
+    -- A second fresh one-member set, settled the same way: `joinAll` on a non-empty set reports that member's
+    -- value, so the empty list above is a property of the empty set rather than of `joinAll`.
+    let nonEmptySet ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
+    let nonEmptyMember : LeanIn.Task.EAsync IO.Error Nat := do
+      monadLift (IO.Promise.resolve (.ok ()) nonEmptyStarted : BaseIO Unit)
+      let _ ← Runtime.awaitPromiseE hooks nonEmptyGate
+      return 41
+    let nonEmptyHandle ← LeanIn.Task.JoinSet.spawn nonEmptySet nonEmptyMember
+    let _ ← Runtime.awaitPromiseE hooks nonEmptyStarted
+    monadLift (IO.Promise.resolve (.ok ()) nonEmptyGate : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await nonEmptyHandle)
+    let nonEmptyAll ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinAll nonEmptySet)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown nonEmptySet)
+    let nonEmptyAllLabel := String.intercalate "," (nonEmptyAll.map joinSetLabel)
+    line.set s!"record:joinset|case=JS1|members=3|before={joinSetLabelOpt before}|first={joinSetLabelOpt first}|second={joinSetLabelOpt second}|third={joinSetLabelOpt third}|rest={joinSetLabelOpt rest}|emptyTry={joinSetLabelOpt emptyTry}|emptyJoin={joinSetLabelOpt emptyJoin}|emptyAll={emptyAllLabel}|nonEmptyAll={nonEmptyAllLabel}|emptyShutdown=yes|emptyAbort=ok|trySettled={joinSetLabelSome trySettled}|tryAfterSettled={joinSetLabelSome tryAfterSettled}"
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"joinset|case=JS1|failed={err}"; return 1
+  | .ok () => IO.println (← line.get); return 0
+
+/-- A stage marker on stdout, flushed as it is written: a driver that kills a stalled run still holds the last
+stage the scenario reached in its captured output. A marker records progress and is never an assertion. -/
+private def joinSetStage (scenario name : String) : IO Unit := do
+  IO.println s!"joinset|case={scenario}|stage={name}"
+  (← IO.getStdout).flush
+
+/-- **JS2.** `Scope.onExit` requests cancellation of a parked set. The exit runs the registered `abortAll`, the
+tokens are read, every gate is released unconditionally, `joinNext` is called exactly once and its result is
+saved without reading it, and `shutdown` drains. The record is emitted after those observations: each saved
+handle's token identity and resolved outcome, the joined member's tag and value, each member's own cleanup
+count, and whether `shutdown` returned. A cancellation request that never arrived is observable rather than
+fatal here, because the gates are released before `joinNext`; the record reports what happened and the
+driver decides whether it matches the contract. Each boundary before the record — the gated members, the scope
+exit, the flag read, the gate release, the `joinNext` return and the drain — writes a flushed `stage=` marker,
+so a killed run still reports the last stage it reached. A failure of the scenario's own setup prints a partial
+record carrying `setupError` and exits 2; a mismatch between the observations and the contract still prints a
+normal record and exits 0. -/
+private def joinSetJ2 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let scope ← Runtime.Scope.new
+  let set ← LeanIn.Task.JoinSet.new (α := Nat)
+  let gA ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let gB ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let sA ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let sB ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let cleanupA ← IO.mkRef (0 : Nat)
+  let cleanupB ← IO.mkRef (0 : Nat)
+  let handles ← IO.mkRef ([] : List (LeanIn.Task.Task (Except IO.Error Nat)))
+  let line ← IO.mkRef ""
+  Runtime.Scope.onExit scope (LeanIn.Task.JoinSet.abortAll set)
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let member (id : Nat) (gate started : IO.Promise (Except IO.Error Unit))
+        (cleanups : IO.Ref Nat) : LeanIn.Task.EAsync IO.Error Nat :=
+      LeanIn.Task.Async.«finally»
+        ((do
+          monadLift (IO.Promise.resolve (.ok ()) started : BaseIO Unit)
+          let _ ← Runtime.awaitPromiseE hooks gate
+          return id) : LeanIn.Task.EAsync IO.Error Nat)
+        (LeanIn.Task.Async.ofIO (cleanups.modify (· + 1)))
+    let hA ← LeanIn.Task.JoinSet.spawn set (member 1 gA sA cleanupA)
+    let hB ← LeanIn.Task.JoinSet.spawn set (member 2 gB sB cleanupB)
+    handles.set [hA, hB]
+    let _ ← Runtime.awaitPromiseE hooks sA
+    let _ ← Runtime.awaitPromiseE hooks sB
+    monadLift (joinSetStage "JS2" "gated")
+    monadLift (Runtime.Scope.exit scope)
+    monadLift (joinSetStage "JS2" "scopeExited")
+    let hs ← handles.get
+    let ids := String.intercalate "," ((hs.map (fun h => h.token.id)).map toString)
+    let flags ← monadLift (hs.mapM (fun h => h.token.isSet) : IO (List Bool))
+    let cancelled := String.intercalate "," (flags.map (fun b => if b then "true" else "false"))
+    monadLift (joinSetStage "JS2" "flagsRead")
+    -- Unconditional, before `joinNext`: a member parked on a gate must not outlive this scenario, and a
+    -- cancellation that never arrived must still report a settled member rather than park the wait.
+    monadLift (IO.Promise.resolve (.ok ()) gA : BaseIO Unit)
+    monadLift (IO.Promise.resolve (.ok ()) gB : BaseIO Unit)
+    monadLift (joinSetStage "JS2" "gatesReleased")
+    let joined ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinNext set)
+    monadLift (joinSetStage "JS2" "joinNextTaken")
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown set)
+    monadLift (joinSetStage "JS2" "drained")
+    let awaited : LeanIn.Task.Async (List (Except IO.Error Nat)) :=
+      hs.mapM LeanIn.Task.Async.await
+    let vals ← LeanIn.Task.EAsync.ofAsync awaited
+    let cleanedA ← cleanupA.get
+    let cleanedB ← cleanupB.get
+    let joinedTag := joinSetOutcomeOpt joined
+    let joinedValue := match joined with
+      | none           => "-"
+      | some (.ok n)   => s!"ok:{n}"
+      | some (.error e) => s!"error:{e}"
+    let results := joinSetOutcomes vals
+    line.set s!"record:joinset|case=JS2|members=2|handleIds={ids}|cancelled={cancelled}|joinNext={joinedTag}|joinNextValue={joinedValue}|results={results}|cleanupCounts={cleanedA},{cleanedB}|shutdown=yes"
+  let runResult ← try
+      some <$> Runtime.run e program
+    catch err =>
+      IO.println s!"joinset|case=JS2|setupError={err}"
+      pure none
+  match runResult with
+  | none => return 2
+  | some (.error err) => IO.println s!"joinset|case=JS2|setupError={err}"; return 2
+  | some (.ok ()) => IO.println (← line.get); return 0
+
+/-- **JS3.** `shutdown` alone, with parked members: each member's own cleanup count is read only after `shutdown`
+returned, and every member is an error result by then. -/
+private def joinSetJ3 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let set ← LeanIn.Task.JoinSet.new (α := Nat)
+  let gA ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let gB ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let sA ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let sB ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let cleanupA ← IO.mkRef (0 : Nat)
+  let cleanupB ← IO.mkRef (0 : Nat)
+  let handles ← IO.mkRef ([] : List (LeanIn.Task.Task (Except IO.Error Nat)))
+  let line ← IO.mkRef ""
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let member (id : Nat) (gate started : IO.Promise (Except IO.Error Unit))
+        (cleanups : IO.Ref Nat) : LeanIn.Task.EAsync IO.Error Nat :=
+      LeanIn.Task.Async.«finally»
+        ((do
+          monadLift (IO.Promise.resolve (.ok ()) started : BaseIO Unit)
+          let _ ← Runtime.awaitPromiseE hooks gate
+          return id) : LeanIn.Task.EAsync IO.Error Nat)
+        (LeanIn.Task.Async.ofIO (cleanups.modify (· + 1)))
+    let hA ← LeanIn.Task.JoinSet.spawn set (member 1 gA sA cleanupA)
+    let hB ← LeanIn.Task.JoinSet.spawn set (member 2 gB sB cleanupB)
+    handles.set [hA, hB]
+    let _ ← Runtime.awaitPromiseE hooks sA
+    let _ ← Runtime.awaitPromiseE hooks sB
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown set)
+    let cleanedA ← cleanupA.get
+    let cleanedB ← cleanupB.get
+    let hs ← handles.get
+    let vals ← LeanIn.Task.EAsync.ofAsync (hs.mapM LeanIn.Task.Async.await)
+    line.set s!"record:joinset|case=JS3|members=2|cleanupCounts={cleanedA},{cleanedB}|results={joinSetOutcomes vals}|shutdown=yes"
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"joinset|case=JS3|failed={err}"; return 1
+  | .ok () => IO.println (← line.get); return 0
+
+/-- **JS4.** Members finish in reverse spawn order; `joinAll` still returns every result in spawn order, with
+the middle member's failure as a value and no sibling cancelled. The reverse order is controlled by publicly
+awaiting each saved handle before the next gate is released, so no clock and no scheduler detail is read. A
+fresh one-member set is polled the same way first, so the trailing `none` follows a poll that does report. -/
+private def joinSetJ4 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let set ← LeanIn.Task.JoinSet.new (α := Nat)
+  let g0 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let g1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let g2 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let controlGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let controlStarted ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let line ← IO.mkRef ""
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let member (gate : IO.Promise (Except IO.Error Unit)) (r : Except IO.Error Nat) :
+        LeanIn.Task.EAsync IO.Error Nat := do
+      let _ ← Runtime.awaitPromiseE hooks gate
+      match r with
+      | .ok v => return v
+      | .error e => throw e
+    let h0 ← LeanIn.Task.JoinSet.spawn set (member g0 (.ok 10))
+    let h1 ← LeanIn.Task.JoinSet.spawn set (member g1 (.error (.userError "member-1")))
+    let h2 ← LeanIn.Task.JoinSet.spawn set (member g2 (.ok 30))
+    -- Positive control on a fresh one-member set: settled through its own gate and saved handle, it reports
+    -- its member on the first poll, so the trailing `none` follows a poll that does report.
+    let controlSet ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
+    let controlMember : LeanIn.Task.EAsync IO.Error Nat := do
+      monadLift (IO.Promise.resolve (.ok ()) controlStarted : BaseIO Unit)
+      let _ ← Runtime.awaitPromiseE hooks controlGate
+      return 41
+    let controlHandle ← LeanIn.Task.JoinSet.spawn controlSet controlMember
+    let _ ← Runtime.awaitPromiseE hooks controlStarted
+    monadLift (IO.Promise.resolve (.ok ()) controlGate : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await controlHandle)
+    let tryControl ← monadLift (LeanIn.Task.JoinSet.tryJoinNext controlSet)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown controlSet)
+    -- Reverse finish: each saved handle is publicly settled before the next gate is released.
+    monadLift (IO.Promise.resolve (.ok ()) g2 : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h2)
+    monadLift (IO.Promise.resolve (.ok ()) g1 : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h1)
+    monadLift (IO.Promise.resolve (.ok ()) g0 : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h0)
+    let rs ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinAll set)
+    let remaining ← monadLift (LeanIn.Task.JoinSet.tryJoinNext set)
+    line.set s!"record:joinset|case=JS4|members=3|results={String.intercalate "," (rs.map joinSetLabel)}|remaining={joinSetLabelOpt remaining}|tryControl={joinSetLabelSome tryControl}"
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"joinset|case=JS4|failed={err}"; return 1
+  | .ok () => IO.println (← line.get); return 0
+
+/-- The fail-fast recipe as a program step: loop on `joinNext`, and on the first `.error` request cancellation
+of the remaining members (`abortAll`) and drain the set (`shutdown`), returning that failure. A successful member
+is skipped and an empty set ends the loop with `none`. It is a caller's recipe rather than a `JoinSet` method,
+because the set is policy-free — a member's failure is a value, not the set's failure. -/
+private partial def joinSetFailFast (set : LeanIn.Task.JoinSet Nat) :
+    LeanIn.Task.EAsync IO.Error (Option (Except IO.Error Nat)) := do
+  let next ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinNext set)
+  match next with
+  | some (.error _) => do
+      monadLift (LeanIn.Task.JoinSet.abortAll set)
+      let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown set)
+      return next
+  | some (.ok _) => joinSetFailFast set
+  | none => return none
+
+/-- **JS5.** The two recipes that drain a set, each with its own fresh members, gates and cleanup counters.
+
+* The **fail-fast recipe** loops on `joinNext` until a member fails, then calls `abortAll` and `shutdown`. The
+  saved handles and each member's own cleanup count is read after that drain and reported.
+* The **finalizer recipe** is `Async.finally body (JoinSet.shutdown set)`. The body starts two gated members,
+  records that both are still pending, and returns without cancelling or draining anything; the outer finalizer
+  is the only drain. The saved handles and each member's own cleanup count are read and reported after the
+  wrapper returns.
+
+Both sub-cases release their still-parked gates after the readings, so no gate outlives the scenario even when
+the observations do not match the contract. The record reports what happened; the driver decides whether it
+matches. Every boundary in both sub-cases — the recipe's gates, release and drain, and the finalizer body's
+pending observation and wrapper drain — writes a flushed `stage=` marker before the record, so a killed run
+still reports the last stage it reached. A failure of the scenario's own setup prints a partial record carrying
+`setupError` and exits 2, while a contract mismatch still prints a normal record and exits 0. -/
+private def joinSetJ5 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let recipeSet ← LeanIn.Task.JoinSet.new (α := Nat)
+  let gr0 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let gr1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let gr2 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let rs0 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let rs1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let rs2 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let recipeCleanup0 ← IO.mkRef (0 : Nat)
+  let recipeCleanup1 ← IO.mkRef (0 : Nat)
+  let recipeCleanup2 ← IO.mkRef (0 : Nat)
+  let recipeHandles ← IO.mkRef ([] : List (LeanIn.Task.Task (Except IO.Error Nat)))
+  let finalSet ← LeanIn.Task.JoinSet.new (α := Nat)
+  let gf0 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let gf1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let fs0 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let fs1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let finalCleanupA ← IO.mkRef (0 : Nat)
+  let finalCleanupB ← IO.mkRef (0 : Nat)
+  let finalHandles ← IO.mkRef ([] : List (LeanIn.Task.Task (Except IO.Error Nat)))
+  let finalPending ← IO.mkRef false
+  let line ← IO.mkRef ""
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let member (gate started : IO.Promise (Except IO.Error Unit)) (cleanups : IO.Ref Nat)
+        (r : Except IO.Error Nat) : LeanIn.Task.EAsync IO.Error Nat :=
+      LeanIn.Task.Async.«finally»
+        ((do
+          monadLift (IO.Promise.resolve (.ok ()) started : BaseIO Unit)
+          let _ ← Runtime.awaitPromiseE hooks gate
+          match r with
+          | .ok v => return v
+          | .error e => throw e) : LeanIn.Task.EAsync IO.Error Nat)
+        (LeanIn.Task.Async.ofIO (cleanups.modify (· + 1)))
+    -- The fail-fast recipe, with no outer finalizer: the recipe itself is the drain.
+    let h0 ← LeanIn.Task.JoinSet.spawn recipeSet
+      (member gr0 rs0 recipeCleanup0 (.error (.userError "member-0")))
+    let h1 ← LeanIn.Task.JoinSet.spawn recipeSet
+      (member gr1 rs1 recipeCleanup1 (.ok 1))
+    let h2 ← LeanIn.Task.JoinSet.spawn recipeSet
+      (member gr2 rs2 recipeCleanup2 (.ok 2))
+    recipeHandles.set [h0, h1, h2]
+    let _ ← Runtime.awaitPromiseE hooks rs0
+    let _ ← Runtime.awaitPromiseE hooks rs1
+    let _ ← Runtime.awaitPromiseE hooks rs2
+    monadLift (joinSetStage "JS5" "recipeGated")
+    monadLift (IO.Promise.resolve (.ok ()) gr0 : BaseIO Unit)
+    monadLift (joinSetStage "JS5" "recipeReleased")
+    let firstFailure ← joinSetFailFast recipeSet
+    let recipeCleaned0 ← recipeCleanup0.get
+    let recipeCleaned1 ← recipeCleanup1.get
+    let recipeCleaned2 ← recipeCleanup2.get
+    monadLift (joinSetStage "JS5" "recipeDrained")
+    let recipeVals ← LeanIn.Task.EAsync.ofAsync
+      ((← recipeHandles.get).mapM LeanIn.Task.Async.await)
+    -- Hygiene: the recipe never released these two gates.
+    monadLift (IO.Promise.resolve (.ok ()) gr1 : BaseIO Unit)
+    monadLift (IO.Promise.resolve (.ok ()) gr2 : BaseIO Unit)
+    let firstLabel := joinSetOutcomeOpt firstFailure
+    let recipeResults := String.intercalate "," (recipeVals.map joinSetOutcome)
+    monadLift (joinSetStage "JS5" "recipeRead")
+    -- The finalizer recipe: this body starts gated members and returns while they are still pending, with no
+    -- abortAll or shutdown of its own. The wrapper below is the only drain.
+    let finalBody : LeanIn.Task.EAsync IO.Error Unit := do
+      let f0 ← LeanIn.Task.JoinSet.spawn finalSet
+        (member gf0 fs0 finalCleanupA (.ok 5))
+      let f1 ← LeanIn.Task.JoinSet.spawn finalSet
+        (member gf1 fs1 finalCleanupB (.ok 6))
+      finalHandles.set [f0, f1]
+      let _ ← Runtime.awaitPromiseE hooks fs0
+      let _ ← Runtime.awaitPromiseE hooks fs1
+      monadLift (joinSetStage "JS5" "finalGated")
+      -- A public reading of "both still pending": a member's cell settles only after its counted finalizer, and
+      -- the gates are unresolved, so both counts untouched means neither member has settled yet.
+      let pendingA ← finalCleanupA.get
+      let pendingB ← finalCleanupB.get
+      finalPending.set (pendingA + pendingB == 0)
+      monadLift (joinSetStage "JS5" "finalPending")
+    let wrapped := LeanIn.Task.Async.«finally» finalBody (LeanIn.Task.JoinSet.shutdown finalSet)
+    let _ ← wrapped
+    let finalCleanedA ← finalCleanupA.get
+    let finalCleanedB ← finalCleanupB.get
+    monadLift (joinSetStage "JS5" "finalDrained")
+    let finalVals ← LeanIn.Task.EAsync.ofAsync
+      ((← finalHandles.get).mapM LeanIn.Task.Async.await)
+    let bodyPending ← finalPending.get
+    -- Hygiene: only the outer finalizer was allowed to settle these members; the parked gates go now.
+    monadLift (IO.Promise.resolve (.ok ()) gf0 : BaseIO Unit)
+    monadLift (IO.Promise.resolve (.ok ()) gf1 : BaseIO Unit)
+    let finalResults := String.intercalate "," (finalVals.map joinSetOutcome)
+    monadLift (joinSetStage "JS5" "finalRead")
+    line.set s!"record:joinset|case=JS5|recipeMembers=3|recipeFirst={firstLabel}|recipeFailFast=abortAll+shutdown|recipeResults={recipeResults}|recipeCleanupCounts={recipeCleaned0},{recipeCleaned1},{recipeCleaned2}|finallyMembers=2|finallyBodyPending={bodyPending}|finallyResults={finalResults}|finallyCleanupCounts={finalCleanedA},{finalCleanedB}"
+  let runResult ← try
+      some <$> Runtime.run e program
+    catch err =>
+      IO.println s!"joinset|case=JS5|setupError={err}"
+      pure none
+  match runResult with
+  | none => return 2
+  | some (.error err) => IO.println s!"joinset|case=JS5|setupError={err}"; return 2
+  | some (.ok ()) => IO.println (← line.get); return 0
+
+/-- **JS6.** A closed set stays closed. A gated member is spawned into a fresh set, and `shutdown` closes the
+set, cancels that member and drains it before returning; the cleanup count is read after that return and the
+saved handle is awaited publicly there, its `.error` recorded. A `spawn` after the close returns a typed
+`IO.Error` failure in its `Except` channel before starting anything; a concurrent close that wins the
+registration race instead cancels the parked wrapper without awaiting it, and no member body runs either way.
+Before the close, three fresh one-member sets, each settled through its own gate and saved handle and shut
+down after its read, show `tryJoinNext`, `joinNext` and `joinAll` reporting a member on an open set, so the
+closed set's later `none` and empty list follow observations that do report. The closed set is then polled,
+waited on and listed, and a second `shutdown` returns; the record is emitted after all of those observations.
+The scenario is sequential: it asserts nothing about a concurrent interleaving of `spawn` and `shutdown`,
+only the state the total order leaves behind. -/
+private def joinSetJ6 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let set ← LeanIn.Task.JoinSet.new (α := Nat)
+  let gate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let started ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let tryControlGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let tryStarted ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let joinControlGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let joinStarted ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let allControlGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let allStarted ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let cleanups ← IO.mkRef (0 : Nat)
+  let closedBodyRan ← IO.mkRef false
+  let line ← IO.mkRef ""
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    -- Pre-close positives on fresh one-member sets: each poll and the list report a settled member, so the
+    -- closed set's later `none` and empty list follow observations that do report. Each control set is shut
+    -- down after its read and is never reused.
+    let trySet ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
+    let tryMember : LeanIn.Task.EAsync IO.Error Nat := do
+      monadLift (IO.Promise.resolve (.ok ()) tryStarted : BaseIO Unit)
+      let _ ← Runtime.awaitPromiseE hooks tryControlGate
+      return 41
+    let tryHandle ← LeanIn.Task.JoinSet.spawn trySet tryMember
+    let _ ← Runtime.awaitPromiseE hooks tryStarted
+    monadLift (IO.Promise.resolve (.ok ()) tryControlGate : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await tryHandle)
+    let tryControl ← monadLift (LeanIn.Task.JoinSet.tryJoinNext trySet)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown trySet)
+    let joinSetC ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
+    let joinMember : LeanIn.Task.EAsync IO.Error Nat := do
+      monadLift (IO.Promise.resolve (.ok ()) joinStarted : BaseIO Unit)
+      let _ ← Runtime.awaitPromiseE hooks joinControlGate
+      return 42
+    let joinHandle ← LeanIn.Task.JoinSet.spawn joinSetC joinMember
+    let _ ← Runtime.awaitPromiseE hooks joinStarted
+    monadLift (IO.Promise.resolve (.ok ()) joinControlGate : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await joinHandle)
+    let joinControl ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinNext joinSetC)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown joinSetC)
+    let allSetC ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
+    let allMember : LeanIn.Task.EAsync IO.Error Nat := do
+      monadLift (IO.Promise.resolve (.ok ()) allStarted : BaseIO Unit)
+      let _ ← Runtime.awaitPromiseE hooks allControlGate
+      return 43
+    let allHandle ← LeanIn.Task.JoinSet.spawn allSetC allMember
+    let _ ← Runtime.awaitPromiseE hooks allStarted
+    monadLift (IO.Promise.resolve (.ok ()) allControlGate : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await allHandle)
+    let allControl ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinAll allSetC)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown allSetC)
+    let allControlLabel := String.intercalate "," (allControl.map joinSetLabel)
+    -- Affirmative control for the marker the refused spawn below is expected not to set: a member that does
+    -- run records itself, so the later `false` follows a marker that reports when it is set.
+    let probeSet ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
+    let probeMember : LeanIn.Task.EAsync IO.Error Nat := do
+      monadLift (closedBodyRan.set true : BaseIO Unit)
+      return 44
+    let probeHandle ← LeanIn.Task.JoinSet.spawn probeSet probeMember
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await probeHandle)
+    let openBodyRan ← closedBodyRan.get
+    monadLift (closedBodyRan.set false : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown probeSet)
+    let member : LeanIn.Task.EAsync IO.Error Nat :=
+      LeanIn.Task.Async.«finally»
+        ((do
+          monadLift (IO.Promise.resolve (.ok ()) started : BaseIO Unit)
+          let _ ← Runtime.awaitPromiseE hooks gate
+          return 1) : LeanIn.Task.EAsync IO.Error Nat)
+        (LeanIn.Task.Async.ofIO (cleanups.modify (· + 1)))
+    let h ← LeanIn.Task.JoinSet.spawn set member
+    let _ ← Runtime.awaitPromiseE hooks started
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown set)
+    let cleanedAtShutdown ← cleanups.get
+    -- The saved handle, awaited publicly only after the first shutdown returned: its cancellation is the value.
+    let result ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h)
+    -- The rejection rides in the spawn's `Except` channel; catching it as a value keeps the scenario running.
+    let refusal? ← (try
+        let h ← LeanIn.Task.JoinSet.spawn set (do
+          monadLift (closedBodyRan.set true : BaseIO Unit)
+          return 99)
+        -- If the rejection is disabled (the separate mutant), the body above runs and records itself, and the
+        -- returned handle is completed through the public await before continuing: the scenario must not leave
+        -- an untracked member or park on one.
+        let _ ← LeanIn.Task.Async.await h
+        pure (none : Option IO.Error)
+      catch err => pure (some err))
+    let refusal := match refusal? with
+      | some err => s!"error:{err}"
+      | none     => "none"
+    let bodyRan ← closedBodyRan.get
+    let tryAfter ← monadLift (LeanIn.Task.JoinSet.tryJoinNext set)
+    let joinAfter ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinNext set)
+    let allAfter ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinAll set)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown set)
+    let allLabel := if allAfter.isEmpty then "[]" else joinSetOutcomes allAfter
+    line.set s!"record:joinset|case=JS6|tryControl={joinSetLabelSome tryControl}|joinControl={joinSetLabelSome joinControl}|allControl={allControlLabel}|members=1|cleanupAtShutdown={cleanedAtShutdown}|shutdown=yes|result={joinSetOutcome result}|spawnAfterClose={refusal}|openBodyRan={openBodyRan}|closedBodyRan={bodyRan}|tryJoinNext={joinSetLabelOpt tryAfter}|joinNext={joinSetLabelOpt joinAfter}|joinAll={allLabel}|secondShutdown=yes"
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"joinset|case=JS6|failed={err}"; return 1
+  | .ok () => IO.println (← line.get); return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -7960,6 +8737,9 @@ def runMode (args : List String) : IO UInt32 := do
   | "--executor-queue" :: _ => return ← executorQueue
   | "--executor-lifo-turns" :: _ => return ← executorLifoTurns
   | "--executor-pinned-take" :: _ => return ← executorPinnedTake
+  | "--pinned-readiness-publication" :: _ => return ← pinnedReadinessPublication
+  | "--pinned-readiness-absent" :: _ => return ← pinnedReadinessAbsent
+  | "--atomic-u64-fetch-add" :: _ => return ← atomicU64FetchAdd
   | "--executor-route" :: rest => return ← executorRoute (argNat rest "--bound" 200000)
   | "--runtime-threads" :: _ => return ← runtimeThreads
   | "--runtime-bench" :: _ => return ← runtimeBench
@@ -7992,6 +8772,8 @@ def runMode (args : List String) : IO UInt32 := do
     | _ =>
       IO.eprintln "controls --service-affinity-contract takes SA1"
       return 2
+  | "--carrier-start-hook" :: rest =>
+    return ← ServiceAffinity.carrierStartHookContract (rest.head?.getD "")
   | "--runtime-connect" :: _ => return ← runtimeConnect
   | "--per-loop-context" :: _ => return ← perLoopContext
   | "--runtime-drain" :: _ => return ← runtimeDrain
@@ -8008,6 +8790,17 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-carriers" :: rest =>
     return ← runtimeCarriers (argNat rest "--workers" 4) (argNat rest "--bound" 20000)
   | "--runtime-select" :: _ => return ← runtimeSelect
+  | "--join-set" :: rest =>
+    match rest with
+    | [] | "JS1" :: _ => return ← joinSetJ1
+    | "JS2" :: _ => return ← joinSetJ2
+    | "JS3" :: _ => return ← joinSetJ3
+    | "JS4" :: _ => return ← joinSetJ4
+    | "JS5" :: _ => return ← joinSetJ5
+    | "JS6" :: _ => return ← joinSetJ6
+    | _ =>
+      IO.eprintln "controls --join-set takes JS1, JS2, JS3, JS4, JS5 or JS6"
+      return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=
       match argValue rest "--ready-file" with

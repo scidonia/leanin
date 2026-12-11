@@ -1,6 +1,7 @@
 module
 
 public import Std
+public import LeanIn.Runtime.AtomicUInt64
 public import LeanIn.Sched.Executor
 
 
@@ -253,19 +254,51 @@ private def Cancel.toImpl (c : Cancel) : CancelImpl := cancelSpec.toImpl c
 
 namespace Cancel
 
+/-- `2^64 - 1` (`UINT64_MAX`): the value the C increment reports once its word can no longer advance. -/
+private def idExhausted : UInt64 := (2^64 - 1 : UInt64)
+
 /-- The token allocator, module-level because a token is made wherever a computation is spawned, by code that owns
-no runtime. The read and the write are one critical section under the counter's own lock, so two spawns running
-concurrently — one on a carrier, one off it, as a `Runtime.Handle` lets a plain thread do — cannot both read the
-same `n` and hand out the same id. That matters because an id is how a question is asked *about one computation*
-(`Hooks.pendingFor` attributes a registration by it, and a retire reads it): two live tokens sharing an id would
-make that answer wrong. An id only has to distinguish the tokens alive at one moment. -/
-initialize counter : Std.Mutex Nat ← Std.Mutex.new 0
+no runtime. It is one 64-bit atomic word, and every mint is the same checked read-modify-write: the prior value is
+the id and the word becomes prior + 1, so two spawns running concurrently — one on a carrier, one off it, as a
+`Runtime.Handle` lets a plain thread do — cannot both read the same `n` and hand out the same id. That matters
+because an id is how a question is asked *about one computation* (`Hooks.pendingFor` attributes a registration by
+it, and a retire reads it): two live tokens sharing an id would make that answer wrong. An id only has to
+distinguish the tokens alive at one moment.
+
+The increment is `np_atomic_u64_increment_checked`, bound privately below rather than added to
+`Runtime.AtomicUInt64`: it returns the word's prior value, or `idExhausted` (`2^64 - 1`) as an exhaustion sentinel
+when the word already holds that value, leaving the word unchanged in that case. A success therefore returns a
+value in `[0, 2^64 - 2]` and stores prior + 1, so the sentinel is never a prior value a successful mint may
+return. `mint` tests for the sentinel before constructing a token and refuses loudly instead of wrapping; a wrapped
+id would repeat the identity of a token that is still alive, which is exactly what this allocator must not do.
+
+The operation is a relaxed compare-exchange loop: it is an atomic prior-value counter only, orders nothing of its
+own, and creates no synchronizes-with or publication edge (N1570 7.17.3p2, 5.1.2.4p5). It carries no data between
+spawns, so no visibility protocol is needed on this word; successful results are unique because each exchange moves
+the word from exactly the value it returned to that value plus one, on one atomic object.
+
+The word is the Lean-owned cell created once during module initialization. It sits behind an `IO.Ref (Option _)`
+because an `initialize` target needs an `Inhabited` or `Nonempty` instance, which the opaque cell type cannot
+supply; the initializer fills it with `some` before any token can be minted, and the reference never changes
+afterwards. -/
+private initialize counter : IO.Ref (Option LeanIn.Runtime.AtomicUInt64) ← do
+  let cell ← LeanIn.Runtime.AtomicUInt64.new 0
+  IO.mkRef (some cell)
+
+/-- The checked increment, private to this module: `c/netuv.c` owns the compare-exchange loop, and no caller
+outside this file names the word. -/
+@[extern "np_atomic_u64_increment_checked"]
+private opaque incrementChecked (cell : @& LeanIn.Runtime.AtomicUInt64) : BaseIO UInt64
 
 private def mint (root : Bool) (stepFailure : Option (IO.Error → IO Unit)) : IO Cancel := do
-  let n ← counter.atomically do
-    let n ← get
-    set (n + 1)
-    return n
+  let some cell ← counter.get
+    | throw (IO.userError "LeanIn.Task.Cancel: the id allocator was initialized without a cell")
+  let prior ← incrementChecked cell
+  if prior == idExhausted then
+    throw (IO.userError
+      "LeanIn.Task.Cancel: the 64-bit task/token id space is exhausted; no further token can be minted \
+       without repeating the id of a token that may still be alive")
+  let n : Nat := prior.toNat
   return Cancel.ofImpl ⟨← Std.Mutex.new false, n, root, ← Std.Mutex.new ({} : CancelSettlement),
     stepFailure⟩
 
@@ -896,20 +929,98 @@ structure Waiter (α : Type) where
 
 end Join
 
+/-- **The published payload of a join cell.** A native one-shot slot: empty until the resolution that fills it,
+and the value never changes afterwards. `joinValueCellNew` allocates it, `joinValuePublish` fills it with a
+release compare-exchange, and `joinValueAcquire` reads it with an acquire load.
+
+The cell keeps its own reference to the published value, dropped once by the finalizer when the last Lean value
+naming the cell is gone, and a traversal reports the value so marking the cell's graph multi-threaded reaches
+it too. It is marked multi-threaded at creation because a handle is handed to other carriers. The waiter list
+stays in Lean, behind the mutex beside it: only the already-published value lives in this cell. -/
+private opaque JoinValueCell (α : Type) : Type
+
+/-- **An empty value cell**, marked multi-threaded at creation. -/
+@[extern "np_join_value_cell_new"] private opaque joinValueCellNew : IO (JoinValueCell α)
+
+/-- **Publish `v` into an empty cell**, taking ownership of the reference, and report whether this call
+published it. The value and everything it names are marked shared before the release store, so a reader that
+observes it on another thread may increment and release it atomically. A cell that already holds a value drops
+the reference it was handed and reports `false`; the caller decides whether the losing writer is a defect
+(`resolve`) or the first-wins rule (`resolveFirst?`). -/
+@[extern "np_join_value_publish"] private opaque joinValuePublish (cell : @& JoinValueCell α) (v : α) :
+  IO Bool
+
+/-- **The published value**, with the caller's own reference, or `none` while the cell is empty. An acquire
+load: a reader that observes a published value also observes every ordinary write the publisher made before
+that release store (N1570 7.17.3p2-p4, 5.1.2.4p10-p11), and no lock is taken. The caller holds the cell for the
+duration of the call, so the cell's own reference cannot be dropped between the load and the increment. -/
+@[extern "np_join_value_acquire"] private opaque joinValueAcquire (cell : @& JoinValueCell α) :
+  IO (Option α)
+
+/-- The representation behind a `Join`: the waiters registered before the value arrived, newest first, and the
+one-shot value cell. The mutex orders registration against the drain that delivers the registered waiters; the
+value is not in it. Private — a handle exposes neither. -/
+private structure JoinImpl (α : Type) where
+  /-- The waiters registered before the value arrived. -/
+  waiters : Std.Mutex (List (Join.Waiter α))
+  /-- The one published value, empty until the resolution that fills it. -/
+  value : JoinValueCell α
+
+/-- The operations behind a join cell, kept in a private spec so the public type has no public eliminator: no
+`cases` can reach the waiter mutex or the value cell behind a handle, and no caller can read the value without
+the acquire load the operations run. -/
+private structure JoinSpec (α : Type) where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation value a constructor produced. -/
+  ofImpl : JoinImpl α → ty
+  /-- Unwrap a value for an operation inside this module. -/
+  toImpl : ty → JoinImpl α
+
+private def joinSpecImpl (α : Type) : JoinSpec α where
+  ty := JoinImpl α
+  ofImpl := id
+  toImpl := id
+
+private opaque joinSpec (α : Type) : JoinSpec α := joinSpecImpl α
+
 /-- **The join cell**: what a handle is. The value once there is one, and the continuations left by whoever
 awaited it before then.
 
-One lock, because the resolver and the awaiter can be different threads — and here they usually are: the
-resolver is whoever finished the task, the awaiter is a carrier that yielded. -/
-structure Join (α : Type) where
-  lock : Std.Mutex (Option α × List (Join.Waiter α))
+A value of this type, not a record: the representation is the private spec above, so a holder can hand it to
+the operations here but cannot construct one, read its fields, or pattern-match it.
 
-def Join.new : IO (Join α) := return ⟨← Std.Mutex.new (none, [])⟩
+Reading a resolved handle is an acquire load of the published value and takes no lock. The mutex is the
+coordination point for *waiters* — registration against the drain that delivers them — because the resolver and
+the awaiter can be different threads, and here they usually are: the resolver is whoever finished the task, the
+awaiter is a carrier that yielded. -/
+def Join (α : Type) : Type := (joinSpec α).ty
+
+private def Join.ofImpl {α : Type} (j : JoinImpl α) : Join α := (joinSpec α).ofImpl j
+private def Join.toImpl {α : Type} (j : Join α) : JoinImpl α := (joinSpec α).toImpl j
+
+/-- The waiter list and its lock, for this file's own operations only. -/
+private def Join.waiters {α : Type} (j : Join α) : Std.Mutex (List (Join.Waiter α)) :=
+  (Join.toImpl j).waiters
+
+/-- The one-shot value cell, for this file's own operations only. -/
+private def Join.valueCell {α : Type} (j : Join α) : JoinValueCell α := (Join.toImpl j).value
+
+/-- **An empty cell**: a mutex with no waiters, and a value cell with nothing published. -/
+def Join.new : IO (Join α) := do
+  let waiters ← Std.Mutex.new ([] : List (Join.Waiter α))
+  let value : JoinValueCell α ← joinValueCellNew
+  return Join.ofImpl (⟨waiters, value⟩ : JoinImpl α)
 
 /-- **A cell that already holds its value.** Nothing can have registered on it — a waiter exists only after the
 cell is handed out — so there is no delivery and no route to state: the value is put in at the construction
 rather than by a resolution. -/
-def Join.resolved (v : α) : IO (Join α) := return ⟨← Std.Mutex.new (some v, [])⟩
+def Join.resolved (v : α) : IO (Join α) := do
+  let value : JoinValueCell α ← joinValueCellNew
+  unless ← joinValuePublish value v do
+    throw (IO.userError "Join.resolved: a fresh value cell already held a value")
+  let waiters ← Std.Mutex.new ([] : List (Join.Waiter α))
+  return Join.ofImpl (⟨waiters, value⟩ : JoinImpl α)
 
 /-- **Deliver one waiter as an item on `push`.**
 
@@ -919,20 +1030,30 @@ with its context re-bound at the firing index: the route comes from the firer an
 private def Join.deliver (push : Item → BaseIO Unit) (w : Join.Waiter α) (v : α) : BaseIO Unit :=
   push (Item.ofDeferred w.ctx (fun ctx => w.run v ctx))
 
-/-- **Resolve**, delivering whoever was waiting as an item on `push`.
+/-- Take the registered waiters, leaving the cell's list empty. The drain runs once, after the value is
+published, and no later registration can add to it: a waiter that arrives afterwards finds the value. -/
+private def Join.takeWaiters {α : Type} (j : Join α) : IO (List (Join.Waiter α)) :=
+  j.waiters.atomically do
+    let ws ← get
+    set ([] : List (Join.Waiter α))
+    return ws
 
-Inside the lock the value goes in and the waiting waiters come out; outside it they are delivered. A delivery
-inside would mean enqueuing — which takes the executor's lock, or borrows a worker's own queue — while holding
-this one, and two locks in one path is how a runtime acquires a lock order nobody chose.
+/-- **Resolve**, publishing the value and delivering whoever was waiting as an item on `push`.
+
+The value is published first, through the cell's release compare-exchange: from that point a reader of `value?`
+sees it without taking this cell's lock, and a waiter that arrives afterwards is run by `onReady` instead of
+registering. Only then does the waiter list come out, under the one lock registration shares, and the waiters
+are delivered outside it. A delivery inside would mean enqueuing — which takes the executor's lock, or borrows
+a worker's own queue — while holding this one, and two locks in one path is how a runtime acquires a lock order
+nobody chose.
 
 Resolving twice is a defect rather than a race to be tolerated, so it is loud: a handle is resolved by the one
 computation that owns it, exactly once, and a second resolution means two writers. -/
 def Join.resolve (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
-  let ws ← j.lock.atomically do
-    let st ← get
-    match st.1 with
-    | some _ => throw (IO.userError "Join.resolve: a task was resolved twice")
-    | none   => set (some v, ([] : List (Join.Waiter α))); return st.2
+  let cell := j.valueCell
+  unless ← joinValuePublish cell v do
+    throw (IO.userError "Join.resolve: a task was resolved twice")
+  let ws ← j.takeWaiters
   for w in ws do Join.deliver push w v
 
 /-- **Resolve unless it is already resolved**, reporting whether this call won: the first writer wins and a later
@@ -942,18 +1063,19 @@ Separate from `resolve` on purpose, and the difference is a law rather than a co
 that a handle has one writer, and is loud when that is broken; this states that several writers may race and
 the result is the first of them, which is what a timeout or a `select`-shaped operation needs. The `Bool` is what
 a task completion checks against its token's settlement: only the winner writes, and a loser never replaces the
-value. -/
+value.
+
+The winner is the one whose release compare-exchange finds the cell empty. It publishes the value and then takes
+the registered waiters and delivers them; a loser's reference is dropped by the publication rather than leaked,
+and it touches neither the cell nor the waiter list. -/
 def Join.resolveFirst? (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO Bool := do
-  let ws? ← j.lock.atomically do
-    let st ← get
-    match st.1 with
-    | some _ => return none
-    | none   => set (some v, ([] : List (Join.Waiter α))); return some st.2
-  match ws? with
-  | some ws =>
-      for w in ws do Join.deliver push w v
-      return true
-  | none    => return false
+  let cell := j.valueCell
+  if ← joinValuePublish cell v then
+    let ws ← j.takeWaiters
+    for w in ws do Join.deliver push w v
+    return true
+  else
+    return false
 
 /-- The former `IO Unit` shape of `resolveFirst?`, kept for the many callers that only need the cell settled and
 do not ask who won. -/
@@ -962,19 +1084,24 @@ def Join.resolveFirst (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO 
   pure ()
 
 /-- **Register, or run now.** An awaiter that arrives after the value did must not be left waiting: it runs
-immediately under its own context — the same worker's step, so nothing is deferred and no route is needed. That
-is also what makes awaiting a finished handle return at once instead of yielding.
+immediately under its own context — the same worker's step, so nothing is deferred and no route is needed. The
+check and the registration are one critical section, so a value that lands between the caller's own `value?`
+read and this call is seen here rather than missed: a waiter is either in the list the resolver drains or it
+finds the value itself.
 
 **Registration prepends, and that is deliberate.** Every waiter of a cell is delivered the same value, and the
 order their continuations are pushed in is read by no clause — a `JoinSet` promises no order, which is the same
 property that lets `Registry.add` cons. Prepending allocates one cons and copies no spine, where appending
 allocated that cons *and* a fresh one-element list and walked the list already there. -/
 def Join.onReady (j : Join α) (ctx : Ctx) (k : α → Ctx → IO Unit) : IO Unit := do
-  let now? ← j.lock.atomically do
-    let st ← get
-    match st.1 with
+  let cell := j.valueCell
+  let now? ← j.waiters.atomically do
+    match ← liftM (joinValueAcquire cell) with
     | some v => return some v
-    | none   => set (st.1, { ctx := ctx, run := k } :: st.2); return none
+    | none   =>
+        let ws ← get
+        set ({ ctx := ctx, run := k } :: ws)
+        return none
   match now? with
   | some v => k v ctx
   | none   => pure ()
@@ -1128,14 +1255,20 @@ def Async.spawnRoot (a : Async α) (resultReady : α → Async Unit) : Async (Ta
         { ctx.rebind i with cancel := cancel }))
     k ⟨cell, cancel⟩ ctx⟩
 
-/-- **The value, if it is already there.** -/
-def Join.value? (j : Join α) : IO (Option α) := j.lock.atomically do return (← get).1
+/-- **The value, if it is already there.** A resolved handle's value is read with an acquire load of the
+published cell — no lock, no scheduling round — and a pending handle reports `none`. The value is safe to use
+on the reading thread: the cell hands over a reference of its own, and the value was marked shared before it
+was published. -/
+def Join.value? (j : Join α) : IO (Option α) := do
+  let cell := j.valueCell
+  joinValueAcquire cell
 
 /-- **Await.** If the value is already there, `k` is called now and the step does not yield: awaiting a
-finished handle costs a lock and no scheduling round, which is what a `JoinHandle` polled as ready does.
-Otherwise the continuation left behind is **delivered as an item** when the value arrives — on the queue of the
-worker that resolves the cell (`Join.onReady`, `Join.resolve`) — carrying this computation's token and ambient
-context and reading *that* worker's route, and `step` returns without calling `k`.
+finished handle is an acquire load of the published value, with no lock and no scheduling round, which is what
+a `JoinHandle` polled as ready does. Otherwise the continuation left behind is **delivered as an item** when
+the value arrives — on the queue of the worker that resolves the cell (`Join.onReady`, `Join.resolve`) —
+carrying this computation's token and ambient context and reading *that* worker's route, and `step` returns
+without calling `k`.
 
 That is the site the per-worker wake flag used to stand in for: the continuation used to close over the
 *awaiting* step's route and be run on the *resolver's* thread, which is a push into a queue whose owner may be
