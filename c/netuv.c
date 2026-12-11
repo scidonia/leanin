@@ -371,6 +371,98 @@ LEAN_EXPORT lean_object *np_route_cell_acquire(b_lean_obj_arg cell_arg) {
   return lean_io_result_mk_ok(r);
 }
 
+/* **A join cell's one published payload.** A `Join` resolves once, and every later read of a resolved cell is a
+   read of this slot: `np_join_value_publish` fills it with a compare-exchange against the empty slot and
+   `np_join_value_acquire` loads it with acquire semantics. The waiter mutex stays the coordination point for
+   registration and delivery; this cell is what lets the resolved-value read skip it.
+
+   The cell is a Lean external object whose data is the pointer below and whose value is the published `α`.
+   The reference it keeps is dropped exactly once, by the finalizer, when the last Lean value naming the cell is
+   gone; `foreach` reports the value so a traversal that marks the cell's graph multi-threaded reaches it.
+
+   Order. Publication is a compare-exchange against the empty slot with release semantics and a read is an
+   acquire load (N1570 7.17.3p2-p4, 5.1.2.4p10-p11): a reader that observes the pointer observes the whole
+   payload the release store was ordered after. The payload never changes after publication, so acquire and
+   release suffice and no sequentially consistent operation is needed. A losing publisher drops its reference,
+   which is what makes the second writer's value reclaimed rather than leaked. */
+typedef struct { lean_object *value; } join_value_cell_t;
+
+static void join_value_cell_finalize(void *data);
+static void join_value_cell_foreach(void *data, b_lean_obj_arg fn);
+
+static lean_external_class *g_join_value_cell_class;
+static uv_once_t g_join_value_cell_once = UV_ONCE_INIT;
+
+static void init_join_value_cell_class(void) {
+  g_join_value_cell_class = lean_register_external_class(join_value_cell_finalize, join_value_cell_foreach);
+}
+
+/* Drop the cell's reference to the published value, if there is one, then release the cell. The value was
+   marked multi-threaded before publication, so this release may run on any thread. */
+static void join_value_cell_finalize(void *data) {
+  join_value_cell_t *cell = (join_value_cell_t *)data;
+  lean_object *v = __atomic_load_n(&cell->value, __ATOMIC_ACQUIRE);
+  if (v != NULL) lean_dec(v);
+  free(cell);
+}
+
+/* Report the published value as a Lean object the cell keeps alive. The callback consumes the reference it is
+   handed and the runtime keeps its own reference to the callback, so both are incremented here; the cell's own
+   reference is not moved. */
+static void join_value_cell_foreach(void *data, b_lean_obj_arg fn) {
+  join_value_cell_t *cell = (join_value_cell_t *)data;
+  lean_object *v = __atomic_load_n(&cell->value, __ATOMIC_ACQUIRE);
+  if (v == NULL) return;
+  lean_inc(v);
+  lean_inc(fn);
+  lean_apply_1(fn, v);
+}
+
+/* An empty cell, marked multi-threaded at creation because its owner is handed to other carriers. */
+LEAN_EXPORT lean_object *np_join_value_cell_new(void) {
+  uv_once(&g_join_value_cell_once, init_join_value_cell_class);
+  join_value_cell_t *cell = (join_value_cell_t *)malloc(sizeof(join_value_cell_t));
+  if (cell == NULL)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(
+      "Task.Join: the value cell could not be allocated")));
+  cell->value = NULL;
+  lean_object *o = lean_alloc_external(g_join_value_cell_class, cell);
+  lean_mark_mt(o);
+  return lean_io_result_mk_ok(o);
+}
+
+/* Publish `v` into an empty cell, taking ownership of the reference. The value is about to become reachable
+   from other threads, so it and everything it names are marked shared before the release store. A cell that
+   already holds a value refuses this one: it drops the reference it was handed and reports `false`, and the
+   caller decides whether the losing writer is a defect (`Join.resolve`) or the first-wins rule
+   (`Join.resolveFirst?`). */
+LEAN_EXPORT lean_object *np_join_value_publish(b_lean_obj_arg cell_arg, lean_object *v) {
+  join_value_cell_t *cell = (join_value_cell_t *)lean_get_external_data(cell_arg);
+  if (!lean_is_scalar(v)) lean_mark_mt(v);
+  lean_object *expected = NULL;
+  if (__atomic_compare_exchange_n(&cell->value, &expected, v, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    return lean_io_result_mk_ok(lean_box(1));
+  lean_dec(v);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* The published value with the caller's own reference, or `none` while the cell is empty. The caller holds
+   the cell for the duration of the call, so the reference the cell keeps cannot be dropped between the
+   acquire load and the increment. */
+LEAN_EXPORT lean_object *np_join_value_acquire(b_lean_obj_arg cell_arg) {
+  join_value_cell_t *cell = (join_value_cell_t *)lean_get_external_data(cell_arg);
+  lean_object *v = __atomic_load_n(&cell->value, __ATOMIC_ACQUIRE);
+  lean_object *r;
+  if (v == NULL) {
+    r = lean_box(0);
+  } else {
+    lean_inc(v);
+    r = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(r, 0, v);
+  }
+  return lean_io_result_mk_ok(r);
+}
+
 /* **A 64-bit atomic cell shared by Lean threads.** The scheduler's per-worker readiness bits are written by a
    pusher on whatever thread delivers work and read by a parking carrier under the shared cell's lock, so the
    word itself must be atomic rather than a `List Bool` in a mutex-guarded structure. This cell is that word: an

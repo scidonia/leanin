@@ -752,9 +752,10 @@ def roundTripMicros (k : Nat) : IO Nat := do
 paying for it, in nanoseconds, best of three.
 
 Each row is one call, so a task's cost is the sum of the rows it uses: a spawn-and-join task takes one submit
-or spawn, one `work` per step, usually an `await` (two cell locks) and a `resume`. The comparison rows are the
-primitives Tokio-style designs do *not* pay: a mutex critical section, a condvar notification with nobody
-parked, and a `Join` (whose own `Std.Mutex` is built with it).
+or spawn, one `work` per step, usually an `await` (an acquire load when the cell is already resolved, one
+waiter-lock critical section when it has to register) and a `resume`. The comparison rows are the primitives
+Tokio-style designs do *not* pay: a mutex critical section, a condvar notification with nobody parked, and a
+`Join` (whose own `Std.Mutex` is built with it).
 
 The last row is the blocking pool's cost from the carrier, decomposed the way the cancellation rows are: the
 submission alone and a spawn-and-await round trip through the runtime, each over `k` trivial jobs at a pool
