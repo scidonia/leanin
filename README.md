@@ -197,6 +197,7 @@ a single reading attributes.
 | [`docs/reading-list.md`](docs/reading-list.md) | Annotated primary sources for proving scheduler facts, with verification status |
 | [`docs/evidence.md`](docs/evidence.md) | Every measured and read-first-hand fact, with commands and anchors |
 | [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) | Measured performance, its instruments, and the shapes where we are worse |
+| [`docs/introduction.md`](docs/introduction.md) | The first-principles introduction and design series, from mental model to using LeanIn |
 
 ## Reference material
 
