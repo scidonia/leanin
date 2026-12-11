@@ -239,13 +239,10 @@ The release is cut after the slate lands and the full gate is green; the final p
         "LeanIn/Sched/Pool.lean",
         "LeanIn/Data/Ring.lean",
         "LeanIn/Sched/Basic.lean",
-        "LeanIn/Test/Control.lean",
         "tests/ring-capacity.sh",
         "tests/queue-scaling.sh"
       ],
-      "overlap": "serialize",
-      "overlapNote": "LeanIn/Test/Control.lean is shared with S1 and L2; L3 updates the runtimeUnit Ring rows and lands first",
-      "order": 1,
+      "order": 9,
       "commit": "runtime: remove the owner ring's capacity-scaled copy",
       "evidence": [
         "tests/ring-capacity.sh: paired owner ring pair at several capacities, commit/command/load recorded",
