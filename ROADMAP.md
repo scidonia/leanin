@@ -34,7 +34,7 @@ finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CP
     {
       "id": "A2",
       "title": "runtime: pinned-lane lock elision - atomic readiness bit and measurement (#125 stages 1-2)",
-      "outcome": "The foreign-delivery path on a pinned lane stops taking the shared inject lock only to publish the readiness bit: the bit becomes a single-cell atomic (release store under the lane lock, acquire read by the park, the same precedent as the route cell and the carrier owner record), and the lane's bitSet mirror disappears. The broadcast is replaced by a targeted wake only if the measurement shows it dominates. Fully lock-free lane and node reclamation stay out of scope unless the numbers justify them.",
+      "outcome": "The foreign-delivery path on a pinned lane stops taking the shared inject lock only to publish the readiness bit: the bit becomes a single-cell atomic (release store under the lane lock, acquire read by the park, the same precedent as the route cell and the carrier owner record), and the lane's bitSet mirror disappears. The targeted wake (Stage 2) is out of scope for this item: it changes the public `pinnedBroadcasts` metric and the contracts that read it, so it is a separate item carrying the counter/contract/docs migration. Fully lock-free lane and node reclamation stay out of scope unless the numbers justify them.",
       "profile": "standard",
       "workflow": "scidonia-build-first-review",
       "dependsOn": [],
