@@ -1,34 +1,15 @@
 # Plan: a Std-shaped HTTP surface over LeanIn
 
-Date: 22 October 2026  
-Status: implementation proposal; the Phase 0–2 boundary is implemented, Phase 3 is partial, and Phases 4–5
-remain. The generic handler sketch was corrected: stock hooks run in `Async` while `onRequest` runs in
-`ContextAsync`, so the contract carries two monads rather than coercing one.
+Date: 22 October 2026\
+Status: implementation proposal; the Phase 0–2 boundary is implemented, Phase 3 is partial, and Phases 4–5 remain. The generic handler sketch was corrected: stock hooks run in `Async` while `onRequest` runs in `ContextAsync`, so the contract carries two monads rather than coercing one.
 
 ## Current status
 
-- **Phase 0**: done — VM lexical catch/finalizer fix and `tests/vm-scope.sh`; target-host paired baseline in
-  `docs/PERFORMANCE.md`.
-- **Phase 1**: done — `LeanIn/Http/Contract.lean` defines `HandlerM m n ReqBody ResBody`, `MiddlewareM`,
-  `withHeader` and the `BodyInput` capability. `LeanIn.Http.Stock` instantiates the stock host
-  (`ContextAsync`/`Async`, `Body.Stream`/`Body.Any`); `LeanIn.Http.StdHandler` is the LeanIn instantiation over
-  `VM`, `Server.BodyReader` and `ResponseBody`. `LeanIn/Test/HandlerContract.lean` compiles the same middleware
-  and `readAllBody` helper for both hosts.
-- **Phase 2**: done — metadata conversion, `RemoteAddr`, validated heads, `417`, explicit continue policy and the
-  settled `onFailure` contract; see D24 and `tests/std-handler-contract.md`.
-- **Phase 3**: done except for the explicit trailer boundary — `ResponseBody.bytes`/`.stream` exist. SH5 checks producer cleanup exactly once after
-  a complete stream and after a client disconnect. SH6 checks that `HEAD` and `204` suppress the body, keep the
-  `HEAD` content length, and skip a stream producer. SH7 checks that a declared length the producer under- or
-  over-runs closes the connection and notifies `onFailure`. Trailers are explicitly unsupported: neither
-  `ResponseBody` nor the native `ResponseWriter` has a trailer channel.
-- **Phase 4**: implemented on `lean-routing` (PR scidonia/lean-routing#1, merged into `leanin-backend`).
-  `RequestM`, `ResultM` and `StatelessHandlerM` parameterize the monad and request body; `Routing.Stock` serves
-  the same route source at `ContextAsync`/`Body.Stream`. `Routing.Body` adds the request-read and response-body
-  capabilities, and `Routing.BodyHandlerM`/`BodyResultM` carry a `ResponseBody` result to both hosts.
-  Shared header, matched-route tracing, session, bounded multipart and deferred static-file pilots are tested.
-  True streaming multipart needs the LeanIO-style incremental parser adapted to `RequestBody`; handle-backed
-  static files need an explicit handle-close primitive. A shared application under both hosts remains the
-  integration gate.
+- **Phase 0**: done — VM lexical catch/finalizer fix and `tests/vm-scope.sh`; target-host paired baseline in `docs/PERFORMANCE.md`.
+- **Phase 1**: done — `LeanIn/Http/Contract.lean` defines `HandlerM m n ReqBody ResBody`, `MiddlewareM`, `withHeader` and the `BodyInput` capability. `LeanIn.Http.Stock` instantiates the stock host (`ContextAsync`/`Async`, `Body.Stream`/`Body.Any`); `LeanIn.Http.StdHandler` is the LeanIn instantiation over `VM`, `Server.BodyReader` and `ResponseBody`. `LeanIn/Test/HandlerContract.lean` compiles the same middleware and `readAllBody` helper for both hosts.
+- **Phase 2**: done — metadata conversion, `RemoteAddr`, validated heads, `417`, explicit continue policy and the settled `onFailure` contract; see D24 and `tests/std-handler-contract.md`.
+- **Phase 3**: done except for the explicit trailer boundary — `ResponseBody.bytes`/`.stream` exist. SH5 checks producer cleanup exactly once after a complete stream and after a client disconnect. SH6 checks that `HEAD` and `204` suppress the body, keep the `HEAD` content length, and skip a stream producer. SH7 checks that a declared length the producer under- or over-runs closes the connection and notifies `onFailure`. Trailers are explicitly unsupported: neither `ResponseBody` nor the native `ResponseWriter` has a trailer channel.
+- **Phase 4**: implemented on `lean-routing` (PR scidonia/lean-routing#1, merged into `leanin-backend`). `RequestM`, `ResultM` and `StatelessHandlerM` parameterize the monad and request body; `Routing.Stock` serves the same route source at `ContextAsync`/`Body.Stream`. `Routing.Body` adds the request-read and response-body capabilities, and `Routing.BodyHandlerM`/`BodyResultM` carry a `ResponseBody` result to both hosts. Shared header, matched-route tracing, session, bounded multipart and deferred static-file pilots are tested. True streaming multipart needs the LeanIO-style incremental parser adapted to `RequestBody`; handle-backed static files need an explicit handle-close primitive. A shared application under both hosts remains the integration gate.
 - **Phase 5**: not started.
 
 ## Objective
@@ -52,17 +33,17 @@ Recheck these observations against the implementation branch before editing. Thi
 
 ## Architectural decisions
 
-| Concern | Decision |
-| --- | --- |
-| Metadata | Reuse Std request/response records, heads, headers, status, URI and extensions |
-| Computation | Generic handler interface; native LeanIn instantiation |
-| Bodies | Explicit capabilities with backend-specific implementations |
-| Transport | LeanIn owns framing, writes, backpressure and connection lifetime |
-| Metadata conversion | Once per request entering the shared boundary |
-| Native interface | Retain the existing slice-based, imperative streaming interface |
-| Stock compatibility | Separate adapter with its execution limitations documented |
-| Syntax | Ordinary `do` first; optional `async def` lowering later |
-| Public naming | Keep `async`; expose concise HTTP aliases in examples |
+| Concern             | Decision                                                                       |
+| ------------------- | ------------------------------------------------------------------------------ |
+| Metadata            | Reuse Std request/response records, heads, headers, status, URI and extensions |
+| Computation         | Generic handler interface; native LeanIn instantiation                         |
+| Bodies              | Explicit capabilities with backend-specific implementations                    |
+| Transport           | LeanIn owns framing, writes, backpressure and connection lifetime              |
+| Metadata conversion | Once per request entering the shared boundary                                  |
+| Native interface    | Retain the existing slice-based, imperative streaming interface                |
+| Stock compatibility | Separate adapter with its execution limitations documented                     |
+| Syntax              | Ordinary `do` first; optional `async def` lowering later                       |
+| Public naming       | Keep `async`; expose concise HTTP aliases in examples                          |
 
 Shared HTTP records do not require stock `Body.Stream`, `Body.Any`, `ContextAsync`, selectors, or the stock server loop.
 
@@ -88,9 +69,9 @@ The shared contracts should depend on Std HTTP data and Lean interfaces, without
 ### Work
 
 1. Pin matching Lean and library versions for the integration branch.
-2. Record representative current programs: immediate GET, header middleware, typed route, JSON/form POST, suspended handler, streamed response, and disconnect during body consumption.
-3. Audit VM catch and finalization behavior before relying on it for resource-owning middleware.
-4. Record native dispatch and end-to-end baselines with the existing benchmark methodology.
+1. Record representative current programs: immediate GET, header middleware, typed route, JSON/form POST, suspended handler, streamed response, and disconnect during body consumption.
+1. Audit VM catch and finalization behavior before relying on it for resource-owning middleware.
+1. Record native dispatch and end-to-end baselines with the existing benchmark methodology.
 
 The reviewed VM appears to extend a `tryE` catch through subsequent binds. The reviewed `MonadFinally` implementation also places its success finalizer inside a catch whose handler invokes the finalizer again. Treat these as source-level findings to reproduce, not established test results.
 
@@ -169,12 +150,12 @@ A header-only middleware and a body-consuming helper can be written once and ins
 ### Work
 
 1. Convert the parsed H1 head into a validated `Std.Http.Request.Head` once when entering this boundary.
-2. Attach the native body reader as the body parameter.
-3. Populate extensions, including the Std `RemoteAddr` type when peer information is available.
-4. Execute the handler on LeanIn's computation machinery.
-5. Convert response metadata to native writer operations.
-6. Keep the current native `StreamHandler` entry available.
-7. Establish one authoritative continue policy so the H1 machine and application hook cannot both send the interim response.
+1. Attach the native body reader as the body parameter.
+1. Populate extensions, including the Std `RemoteAddr` type when peer information is available.
+1. Execute the handler on LeanIn's computation machinery.
+1. Convert response metadata to native writer operations.
+1. Keep the current native `StreamHandler` entry available.
+1. Establish one authoritative continue policy so the H1 machine and application hook cannot both send the interim response.
 
 ### Hook contracts
 
@@ -247,13 +228,13 @@ A response middleware can modify headers and wrap a streamed body without buffer
 
 Port a deliberately varied sample before changing the entire stack:
 
-| Pilot | Capability exercised |
-| --- | --- |
-| Security headers | Shared response metadata |
-| Cookies/session | Headers, extensions and effectful storage |
-| Tracing | RemoteAddr, matched-route metadata, hook policy |
-| Form/multipart | Bounded streaming input and lexical error handling |
-| Static file | Deferred resource lifetime and streaming output |
+| Pilot            | Capability exercised                               |
+| ---------------- | -------------------------------------------------- |
+| Security headers | Shared response metadata                           |
+| Cookies/session  | Headers, extensions and effectful storage          |
+| Tracing          | RemoteAddr, matched-route metadata, hook policy    |
+| Form/multipart   | Bounded streaming input and lexical error handling |
+| Static file      | Deferred resource lifetime and streaming output    |
 
 Keep external services out of deterministic contract fixtures; use staged fakes.
 
@@ -299,11 +280,11 @@ Extracting a handler fragment into a helper preserves results, error scope, canc
 Measure these dimensions separately:
 
 1. Metadata conversion and allocation.
-2. Dispatch and middleware overhead.
-3. Immediate versus genuinely suspended handlers.
-4. Buffered versus streaming bodies.
-5. Connection churn and keep-alive behavior.
-6. Native entry versus shared boundary.
+1. Dispatch and middleware overhead.
+1. Immediate versus genuinely suspended handlers.
+1. Buffered versus streaming bodies.
+1. Connection churn and keep-alive behavior.
+1. Native entry versus shared boundary.
 
 Use paired/interleaved before-and-after runs with response validation. Record throughput, CPU cost where available, latency distribution and memory/allocation evidence. Preserve workload and transport settings.
 
@@ -313,15 +294,15 @@ No specific retained speedup is promised by this plan.
 
 ## Suggested PR sequence
 
-| PR | Scope | Review gate |
-| --- | --- | --- |
-| 1 | VM scope/finalization reproduction and any required repair | Lexical catch scope; exactly-once cleanup |
-| 2 | Shared handler/body contract prototype and both host adapters | One generic header middleware and body helper |
-| 3 | LeanIn metadata boundary and hook integration | Cooperative suspension; RemoteAddr; refusal skips handler |
-| 4 | Native returned streaming body | Backpressure; resource lifetime; disconnect cleanup |
-| 5 | Generic lean-routing and middleware pilot | One application source on both hosts |
-| 6 | Aliases, builders, migration guide and examples | Routine code needs no raw completion/executor plumbing |
-| 7 | Broader compiled authoring support | Helper extraction and interpreted/compiled behavior checks |
+| PR  | Scope                                                         | Review gate                                                |
+| --- | ------------------------------------------------------------- | ---------------------------------------------------------- |
+| 1   | VM scope/finalization reproduction and any required repair    | Lexical catch scope; exactly-once cleanup                  |
+| 2   | Shared handler/body contract prototype and both host adapters | One generic header middleware and body helper              |
+| 3   | LeanIn metadata boundary and hook integration                 | Cooperative suspension; RemoteAddr; refusal skips handler  |
+| 4   | Native returned streaming body                                | Backpressure; resource lifetime; disconnect cleanup        |
+| 5   | Generic lean-routing and middleware pilot                     | One application source on both hosts                       |
+| 6   | Aliases, builders, migration guide and examples               | Routine code needs no raw completion/executor plumbing     |
+| 7   | Broader compiled authoring support                            | Helper extraction and interpreted/compiled behavior checks |
 
 PRs 2–3 may evolve together on an integration branch. Settle the contract before migrating every consumer. Streaming can begin with a narrow implemented body capability; do not advertise full generality until the pilot exercises it.
 
@@ -340,4 +321,3 @@ PRs 2–3 may evolve together on an integration branch. Settle the contract befo
 The work is complete when an application can use Std-shaped requests and responses, ordinary monadic handlers, typed routes and shared middleware on LeanIn; streamed bodies remain incremental; suspended work remains cooperative; cleanup and hooks have executable contracts; and measured costs are recorded.
 
 The optional compiler work is a further milestone: the same authoring contract can lower supported code to inspectable LeanIn state machines without changing application semantics.
-

@@ -25,7 +25,7 @@ Lean supports reuse of exclusively owned constructor allocations. Functional rec
 Two conditions must be distinguished:
 
 1. The old frame is exclusively owned at the update boundary.
-2. The compiler emits reuse for that reconstruction.
+1. The compiler emits reuse for that reconstruction.
 
 The first enables the second; it does not prove the second. A single carrier prevents simultaneous execution on that carrier, but does not prevent multiple references or callback reentrancy.
 
@@ -91,10 +91,10 @@ The handle adds storage and operations, so evaluate its cost separately. Use gen
 ## Experiment and evidence
 
 1. **Pure update:** compile a consumed-frame transition and inspect whether reconstruction emits field writes and a reuse path. Add an intentionally shared case that retains and observes the old frame; it must preserve the old value and exercise allocation where necessary.
-2. **Callback boundary:** park the frame in one callback, remove the registration, resume, and update. Determine whether the callback’s environment or table temporaries prevent exclusivity at the update.
-3. **Repeated suspension:** use synchronized/scripted completions to run many read/write cycles. Measure frame allocations separately from closures, table operations, payloads, and I/O requests.
-4. **Race handling:** cover read-first, timeout-first, cancellation, submission refusal, and late completion. Check exactly one terminal claim, no duplicate resume, and no retained frame after termination.
-5. **Real driver:** integrate only after the small experiment succeeds. Compare against the same raw-delivery driver with matching timeout, error-handling, and workload behaviour.
+1. **Callback boundary:** park the frame in one callback, remove the registration, resume, and update. Determine whether the callback’s environment or table temporaries prevent exclusivity at the update.
+1. **Repeated suspension:** use synchronized/scripted completions to run many read/write cycles. Measure frame allocations separately from closures, table operations, payloads, and I/O requests.
+1. **Race handling:** cover read-first, timeout-first, cancellation, submission refusal, and late completion. Check exactly one terminal claim, no duplicate resume, and no retained frame after termination.
+1. **Real driver:** integrate only after the small experiment succeeds. Compare against the same raw-delivery driver with matching timeout, error-handling, and workload behaviour.
 
 Use the repository-pinned toolchain. Follow `AGENTS.md` for controls and executable scenarios; a successful build does not establish runtime correspondence or an allocation guarantee.
 

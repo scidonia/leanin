@@ -138,7 +138,11 @@
 
             programs = {
               deadnix.enable = true;
-              mdformat.enable = true;
+              mdformat = {
+                enable = true;
+                plugins = ps: [ ps.mdformat-gfm ];
+                settings.wrap = "no";
+              };
               nixfmt.enable = true;
               shellcheck.enable = true;
               shfmt.enable = true;
