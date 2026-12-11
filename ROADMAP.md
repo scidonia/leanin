@@ -43,8 +43,8 @@ finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CP
         "c/netuv.c",
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Exe/",
-        "tests/",
-        "bench/"
+        "LeanIn/Test/Control.lean",
+        "tests/"
       ],
       "overlap": [],
       "order": 2,
