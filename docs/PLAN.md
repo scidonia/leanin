@@ -5,7 +5,7 @@ algorithms taken from Tokio, and machine-checked proofs for the properties that 
 
 | Document | Contents |
 |---|---|
-| [`docs/decisions.md`](docs/decisions.md) | **D0–D29 closed.** The 0.12 roadmap is [below](#012-roadmap). Read this first |
+| [`docs/decisions.md`](docs/decisions.md) | **D0–D30 closed.** The 0.12 roadmap is [below](#012-roadmap). Read this first |
 | [`docs/primitive-theory.md`](docs/primitive-theory.md) | What the externs guarantee: axioms, discharge, control tests |
 | [`docs/interface.md`](docs/interface.md) | The fixed interface: one spec, two implementations |
 | [`docs/nats-transport-plan.md`](nats-transport-plan.md) | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next |
@@ -77,10 +77,10 @@ any overlapping runtime work on those surfaces.
 
 **Deferred by design.** #114–#116 (state-or-prove proof credibility) and #60 (Windows) cost
 dependent-unblocking capacity without shipping a dependent feature, so they wait. Downstream work in
-sc-http-lean and nats-lean — h2, websocket, JetStream and service policy — is owned there. #91 PA9-state is
+sc-http-lean and nats-lean — h2, websocket, JetStream and service policy — is owned there. #84 PA9-state is
 folded into O5 and closes without code if its reference is already gone. O5 also corrects two documentation
 claims found while O1 updated its documentation: the README's old "D0–D22, all closed" claim (the register
-now ends at D29) and the missing 0.12 roadmap in the README docs index and this page. The nats-lean
+now ends at D30) and the missing 0.12 roadmap in the README docs index and this page. The nats-lean
 P5-pinning (#91) and local-await (#94) questions are answered by O1/O2/O3's outcomes; no separate LeanIn
 item is opened until the downstream repins and reports a gap.
 
@@ -503,7 +503,7 @@ ______________________________________________________________________
 
 ## 7. Open decisions
 
-None. All of D0–D29 are closed in [`docs/decisions.md`](decisions.md); the current 0.12 roadmap is
+None. All of D0–D30 are closed in [`docs/decisions.md`](decisions.md); the current 0.12 roadmap is
 [above](#012-roadmap).
 
 **D9 is the one to revisit** — a marker type stands in for `Send`, which is sound only if users

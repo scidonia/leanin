@@ -16,7 +16,7 @@ operations that cannot park are `IO`.
 
 **The mechanism is the task layer's own, and the one idea it turns on is that a wake is a hint, never a
 hand-off.** A `Semaphore` is a permit count plus a waiter list, both under one `Std.Mutex`; a `Mutex` is a
-semaphore of one permit; a `Channel` is a bounded FIFO queue with a sender list and a receiver list beside it.
+semaphore of one permit; a `Channel` is a bounded queue with a sender list and a receiver list beside it.
 An operation that cannot be served registers `{wake := fresh Join, token := ctx.cancel}` and, outside the
 critical section, parks on that cell with `Join.onReady`; its continuation re-enters the same step through
 `ctx.resume`, so the retry is a step stamped with the waiting computation's own token. A `release` — and a
@@ -376,7 +376,7 @@ empty and the channel open, and `closed` means the queue is drained and the chan
 parks while the queue is empty and open, so it reports only `.value` or `.closed`; draining a closed channel
 therefore ends with `closed` rather than an inference from a value's absence. -/
 inductive RecvResult (α : Type) where
-  /-- A queued value, in FIFO order. -/
+  /-- A queued value. -/
   | value (v : α)
   /-- A `tryRecv` found nothing queued and the channel open. A blocking `recv` never reports this. -/
   | empty
@@ -535,10 +535,10 @@ first; once the queue is drained and the channel closed the result is `.closed`,
 def recv (c : Channel α) : Task.Async (RecvResult α) :=
   ⟨fun k ctx => recvStep c k ctx⟩
 
-/-- **Receive every queued value, then observe the close.** Parks while the channel is empty and open, collects
-values in FIFO order, and returns once the queue is drained and the channel closed. This is the drain a
-consumer runs on shutdown: values queued before the close are still delivered, and the terminal `closed` is the
-return itself rather than an inference.
+/-- **Receive queued values, then observe the close.** Parks while the channel is empty and open and collects
+values in the order this receiver obtains them; the public Channel API makes no delivery-order guarantee. The
+values queued before close are still delivered, and terminal `closed` is the return itself rather than an
+inference.
 
 One receiver: the channel is drained by a single computation, and a second concurrent `recv` would take values
 from under it. -/
@@ -550,8 +550,8 @@ private partial def drainStep (c : Channel α) (acc : List α)
     | .closed  => k acc.reverse ctx'
     | .empty   => k acc.reverse ctx') ctx
 
-/-- Drain a channel into the values queued before it closed, in FIFO order. See `drainStep`: it returns when
-the channel is closed and empty. -/
+/-- Drain a channel into the values this receiver obtains before observing close; their delivery order is
+unspecified by the public API. See `drainStep`: it returns when the channel is closed and empty. -/
 def drain (c : Channel α) : Task.Async (List α) :=
   ⟨fun k ctx => drainStep c [] k ctx⟩
 

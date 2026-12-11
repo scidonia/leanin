@@ -158,10 +158,11 @@ def spawnCallerLane (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) :
 
 /-- **The counters a handle reports.**
 
-`ready` and `parked` are the composition's own two numbers, read through `Executor.observe` — every worker's
-own queue and pinned lane, plus the shared list, and the parked count out of the shared cell — so a counter
-cannot disagree with the composition about what the executor holds. `carriers` is per carrier, index `i` for
-worker `i`, and `some` only for an executor built metered. -/
+`ready` and `parked` are the composition's two numbers as `Executor.observe` reads them: every worker's own
+queue and pinned lane, plus the shared list, and the parked count out of the shared cell, read component by
+component under each component's own lock. A snapshot is a sequence of readings rather than one globally atomic
+view, and its equality with a reachable `Model.Multi` state is D30's argued, unproved relation. `carriers` is
+per carrier, index `i` for worker `i`, and `some` only for an executor built metered. -/
 structure Metrics where
   /-- Work ready to be taken: every worker's own queue and pinned lane, plus the shared list. -/
   ready    : Nat

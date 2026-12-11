@@ -218,9 +218,11 @@ stale completion. Overlapping runs therefore neither erase each other's wake nor
   pinnedBroadcasts : Nat := 0
 deriving Inhabited
 
-/-- The composition's own accounting, as one reading: every worker's pool, the shared list, and the two
-counters that say what has left. `held` is the same sum the model's `Multi.held` is, which is what makes a
-record read through it a reading of the specification's own quantity rather than a second count. -/
+/-- The composition's own accounting, read component by component: every worker's pool and pinned lane, the
+shared list, and the two counters that say what has left. `held` uses the same sum formula as the model's
+`Multi.held`, a structural match with the specification's own quantity rather than a second count; because the
+components are read under separate locks in sequence, a `Snapshot` is not one globally atomic view and not a
+claim of a reachable model state. -/
 structure Snapshot (α : Type) (cap : Nat) where
   /-- Every worker's pool, read under its own lock. -/
   workers      : List (Pool α cap)
@@ -398,7 +400,8 @@ structure Executor (α : Type) (cap : Nat) where
   private metered           : Bool
   /-- Per-carrier accumulators, one entry per carrier, index `i` for worker `i`. Written by a carrier when
   it starts and around each item it runs, and read by a metrics read; a read copies a few scalars per
-  carrier, mutates nothing and notifies nobody, so it cannot perturb what it measures. -/
+  carrier, mutates nothing and notifies nobody; holding the counters lock can nevertheless contend with
+  and delay a carrier's accrual. -/
   private counters          : Std.Mutex (List CarrierCounters)
   /-- **What a transaction writes into a pool's cell while it holds that pool's lock.**
 
@@ -1014,8 +1017,9 @@ def Executor.workWith (e : Executor α cap) (idle : IO Bool) : IO (Option α) :=
 /-- One step of the driver with nowhere to advance to. -/
 def Executor.work (e : Executor α cap) : IO (Option α) := e.workWith (do return false)
 
-/-- **The whole composition as one reading**, for a client that needs more than the two counts: every
-worker's pool and pinned lane under their own locks, the shared list, and the idle counters. -/
+/-- **The whole composition, read component by component**, for a client that needs more than the two counts:
+every worker's pool and pinned lane under their own locks, then the shared list, in sequence. It is a set of
+readings, not one globally atomic view and not a proof of a reachable model state. -/
 def Executor.snapshot (e : Executor α cap) : IO (Snapshot α cap) := do
   let mut ps : List (Pool α cap) := []
   let mut pins : List (List α) := []
@@ -1033,7 +1037,8 @@ def Executor.snapshot (e : Executor α cap) : IO (Snapshot α cap) := do
            total := st.total, stopping := st.stopping }
 
 /-- **What the executor currently holds and how many carriers are parked**: the composition's own two
-numbers, read as one snapshot. -/
+numbers, read as a sequence of component snapshots rather than one atomic view — diagnostic readings, not a
+reachable model state. -/
 def Executor.observe (e : Executor α cap) : IO (Nat × Nat) := do
   let s ← e.snapshot
   return (s.held, s.parked)

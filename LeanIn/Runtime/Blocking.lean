@@ -39,8 +39,8 @@ made under, so a wakeup cannot be lost in the gap between deciding to park and p
 deliberately no `parked` counter — a notification does not depend on one being recorded.
 
 **The pool is not part of the executor, the model, `Item` or `Hooks`.** Its threads hold no executor state
-and take no items, so the single-carrier statement (`State.Aligned`) is unchanged; the pool's own counts
-live on the pool under the pool's lock, not in `Executor.State`.
+and take no items, and the pool's own counts live on the pool under the pool's own lock rather than in the
+executor's state.
 
 **Lifetime is the caller's.** `new` has no default width and there is no global pool: the width is the
 caller's argument and the caller shuts the pool down. A width of zero is the one rejected: a pool with no

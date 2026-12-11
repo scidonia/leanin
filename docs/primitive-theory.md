@@ -268,10 +268,11 @@ sockets and timers already stand on the same shim seam — so it is a leaf the r
 events"; timers, sockets, signals, processes) rather than a new primitive. No atomics (the absence above still
 holds), no new syscall or `IO.Promise` construction in this runtime change. At that revision, `Blocking.lean`'s
 direct Promise reach was the only one; the `Std.Async` driver is a later user of the same D7 operations, noted
-above, so D7's register is unchanged. `#print axioms` is unchanged too, because W13 adds no
-theorem — the
-handle's critical-section claim and the counters' consistency are stated and argued in D18, not proved here. The
-finding is again D13's: a new mechanism over already-registered primitives adds a design, not a primitive.
+above, so D7's register is unchanged. `#print axioms` is unchanged too, because W13 adds no theorem — the
+handle's critical-section claim is argued in D18, not proved here; the counter-to-model relation is not
+established there either — D30's pool→executor composition is argued, not proved, and `Snapshot.toModel` is a
+diagnostic projection rather than a claimed reachable state. The finding is again D13's: a new mechanism over
+already-registered primitives adds a design, not a primitive.
 
 
 ## Socket bind and peer address lookup
