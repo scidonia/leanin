@@ -194,11 +194,12 @@ The release is cut after the slate lands and the full gate is green; the final p
       "ownedPaths": [
         "LeanIn/Task/Basic.lean",
         "c/netuv.c",
+        "LeanIn/Test/Control.lean",
         "tests/join-fast-path.sh"
       ],
       "overlap": "serialize",
-      "overlapNote": "c/netuv.c and LeanIn/Task/Basic.lean are shared with A4",
-      "order": 7,
+      "overlapNote": "c/netuv.c and Task/Basic.lean are shared with A4; Control.lean is a narrow comment correction shared with S1/L2, landing first",
+      "order": 1,
       "commit": "runtime: publish a resolved join value atomically",
       "evidence": [
         "tests/join-fast-path.sh: paired await of a finished handle against the current lock path, commit/command/load recorded",
