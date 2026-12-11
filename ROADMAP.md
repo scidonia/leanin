@@ -117,6 +117,9 @@ The release is cut after the slate lands and the full gate is green; the final p
       "ownedPaths": [
         "LeanIn/Sched/Executor.lean",
         "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Task/Basic.lean",
         "LeanIn/Test/Control.lean",
         "tests/stop-drain-contract.md",
         "tests/stop-drain-contract.sh"
