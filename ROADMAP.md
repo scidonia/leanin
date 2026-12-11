@@ -120,6 +120,9 @@ The release is cut after the slate lands and the full gate is green; the final p
         "LeanIn/Runtime/Net.lean",
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Task/Basic.lean",
+        "LeanIn/Task/Sync.lean",
+        "LeanIn/Async/Service.lean",
+        "LeanIn/Net/Tcp.lean",
         "LeanIn/Test/Control.lean",
         "tests/stop-drain-contract.md",
         "tests/stop-drain-contract.sh"
