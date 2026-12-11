@@ -539,12 +539,17 @@ IO (Except IO.Error Unit)` binds `addr` on the carrier loop `lp` the caller crea
 `Runtime.runOn lp e` drives the calling thread. The loop's lifetime, its registration and its driver are the
 caller's: the route creates, registers, stops and frees no loop and starts no carrier, so the loop outlives the
 call and an operation the caller issues after it returns still submits on a live loop. A call from a thread that
-owns no carrier loop is refused rather than bound on the default context. Each admitted body is the shared
-effect, spawned on the shared inject, and a handler's `IO` — an `sc-http-lean` pool client included — enters
-through the existing `monadLift` pattern and `Runtime.runOn lp e` against the same loop: a
-`TransportLeanin.Pool` constructed with this same `lp` and `e` composes with the route, on the supported shape of
-one standalone caller on the calling thread with no other active carrier that could take the shared work, so the
-bodies resume through the thread inside `runOn` and the route promises no thread affinity beyond that shape.
+owns no carrier loop is refused rather than bound on the default context. Each admitted body keeps the `Shared`
+effect but is launched on worker `0`'s pinned lane — the lane the calling driver drains — rather than the shared
+list, with a root route that wakes that driver; on the supported shape below, its first step runs on the calling
+thread. That first step is where `Conn.serveBody` publishes the connection's delivery route, so the accepted
+connection's completions enqueue on the same caller lane. A handler's `IO` — an `sc-http-lean` pool client
+included — still enters through the existing `monadLift` pattern, so a `TransportLeanin.Pool` constructed with
+this same `lp` and `e` composes with the route; a nested `Runtime.runOn lp e` client operation keeps its existing
+placement, because its root is submitted to the shared list that any active carrier may take, so that operation
+and the continuations it resumes carry no caller thread-affinity promise. The supported shape is one standalone
+caller on the calling thread with a caller-owned `lp`, and any active carrier at an executor index of `1` or
+above, leaving worker `0`'s lane to the calling driver; no carrier consumes the caller lane.
 
 `count? = some n` admits up to `n` connections and stops once it has admitted `n` or a failure stopped
 accepting; `count? = none` keeps accepting until a handler failure or an accept failure stops it. Both forms

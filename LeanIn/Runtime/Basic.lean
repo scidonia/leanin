@@ -141,6 +141,21 @@ def spawn (e : Executor cap) (prio : Priority) (a : Task.Async α) : IO (Task.Ta
   | .normal => e.submitLocal 0 (Task.Item.sendable it)
   return ⟨cell, cancel⟩
 
+/-- **Spawn a computation whose root belongs to the calling driver's lane.** The root is enqueued on worker
+`0`'s pinned lane rather than the shared list, so no carrier takes it, and the root `Ctx`'s shared-route verb
+is `callerRootPush`, so a delivery the chain makes from another thread wakes the driver draining that lane.
+The completion is delivered on that route too, so an awaiter parked on a handle is reached even though it is
+not inside the spawner's step. The push is the lane's foreign verb because the step that spawns may itself
+have resumed on another carrier; it is safe on the owner's thread too. -/
+def spawnCallerLane (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) := do
+  let cell ← Task.Join.new
+  let cancel ← Task.Cancel.new
+  let it := Task.Item.ofIndexed (some cancel)
+    (firedWithShared cancel e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resumeShared v)
+      (callerRootPush e))
+  callerRootPush e it
+  return ⟨cell, cancel⟩
+
 /-- **The counters a handle reports.**
 
 `ready` and `parked` are the composition's own two numbers, read through `Executor.observe` — every worker's

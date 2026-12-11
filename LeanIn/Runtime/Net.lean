@@ -1114,9 +1114,12 @@ private def PinnedConn.serve (body : PinnedConn → Pinned Unit) (pc : PinnedCon
     | none   => pure ()
     | some e => throw e
 
-/-- **Run a shared handler on its connection**, keeping the close-on-exit lifetime rule. A shared route spawns
-this on the shared inject; an exclusive connection records the shared route in its first step, so a raw
-completion is enqueued for a carrier rather than run on the loop thread. -/
+/-- **Run a shared handler on its connection**, keeping the close-on-exit lifetime rule. The launch supplies the
+route: `Conn.serveBody` publishes the first step's shared-route verb on an exclusive connection, so the
+group-shared route's launch on the shared inject enqueues a raw completion for a carrier rather than running it on
+the loop thread — the pinned group route installs its accepting worker's lane before the first step instead —
+while the caller-owned route's `spawnCallerLane` places this on worker `0`'s pinned lane with `callerRootPush`,
+the lane the calling driver drains, so the body and the accepted connection's completion follow it. -/
 private def serveSharedBody (body : Conn → Shared (Except IO.Error Unit)) (c : Conn) :
     Task.EAsync IO.Error Unit :=
   Conn.serveBody (fun c => Shared.toAsync (body c)) c
@@ -1659,10 +1662,13 @@ def serveGroupCarriersShared (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr
 
 /-! ## The caller-owned serve route
 
-`serveShared` is the same shared serving shape as `serveGroupCarriersShared`, on a loop the caller already owns
-instead of loops the route creates. It binds on that loop, accepts on it and spawns the handler bodies on the
-shared inject; the loop's lifetime, its registration and its driver are the caller's, through
-`Runtime.withCarrierLoop` and `Runtime.runOn`.
+`serveShared` is the same serving shape as `serveGroupCarriersShared`, on a loop the caller already owns instead
+of loops the route creates. It binds on that loop, accepts on it and launches each admitted handler body with
+`spawnCallerLane`, on worker `0`'s pinned lane with `callerRootPush` as its shared route, so the accepted
+connection's completion follows that lane too; the group-shared route keeps its independent launch on the shared
+inject, while the pinned group route installs its accepting carrier's delivery before the body's first step.
+The loop's lifetime, its registration and its driver are the caller's, through `Runtime.withCarrierLoop` and
+`Runtime.runOn`.
 -/
 
 /-- The one close `serveShared` allows itself for the listener it bound: whether an attempt has been made. The
@@ -1681,8 +1687,9 @@ private def closeListenerOnce (attempted : IO.Ref Bool) (l : Listener) : IO Unit
 /-- The accept loop `serveShared` drives on the caller's loop. `count? = some n` stops after `n` admissions; the
 unbounded form stops only when the accept side does, which a handler failure or an accept failure causes. A
 stopped accept is a deliberate end and is not the call's failure; any other accept failure is recorded on the
-group and stops accepting, so the caller learns it from the result instead of a thrown step. Each body is spawned
-on the shared inject through the group's shared failure report, so the first handler failure stops accepting before
+group and stops accepting, so the caller learns it from the result instead of a thrown step. Each body is launched
+with `spawnCallerLane` on worker `0`'s pinned lane, with the connection's published delivery route on
+`callerRootPush`, through the group's shared failure report, so the first handler failure stops accepting before
 `Conn.serveBody` closes that connection. -/
 private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l : Listener)
     (count? : Option Nat) (served : Nat) (group : GroupListeners)
@@ -1706,7 +1713,7 @@ private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l 
           monadLift (group.recordTerminalError acceptError)
           monadLift (group.abortAccepts e none)
     | .ok c =>
-        let h ← monadLift (spawnShared e
+        let h ← monadLift (spawnCallerLane e
           (serveSharedBody (fun c' => groupReportShared e group (body c')) c))
         monadLift (Task.Registry.add reg h)
         serveSharedAcceptLoop e hooks l count? (served + 1) group body reg
@@ -1755,20 +1762,24 @@ private def serveSharedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
 and accepts on it while `Runtime.runOn` drives the calling thread. It creates, registers, stops and frees no loop
 and starts no carrier, so the loop outlives the call and a later operation on it stays the caller's to issue.
 
-Each admitted connection's body is the shared effect: it is spawned on the shared inject, the connection keeps the
-exclusive listener's shared delivery, and a handler's `IO` — a pool client included — enters through the existing
-`monadLift` pattern and `Runtime.runOn lp e` against the same loop. The connection is closed when the body is done
-with it, by `Conn.serveBody`'s lifetime rule.
+Each admitted connection's body is the shared effect, launched with `spawnCallerLane`: its first step is placed on
+worker `0`'s pinned lane and `callerRootPush` is its shared-route verb, so the body's continuations and the
+accepted connection's published completion route stay on the lane `Runtime.runOn` drains on the calling thread.
+The group-shared route keeps its own launch on the shared inject and the pinned group route installs its
+accepting carrier's lane; this route's bodies and their `Conn` completion are on the caller's lane instead.
+The connection is closed when the body is done with it, by `Conn.serveBody`'s lifetime rule.
 
-**Supported shape: one standalone caller on the calling thread, with no other active carrier that could take the
-shared work.** The bodies resume through the executor's shared route, which on this shape is the thread inside
-`runOn`; an active carrier could take them instead, and the route then makes no thread-affinity promise. `lp` must
-be the calling thread's registered loop, which `withCarrierLoop` establishes for its continuation, and a call from
-a thread that owns no loop is refused rather than bound on the default context.
+**Supported shape: a caller-owned `lp` on the calling thread, with the caller at worker `0` and any carriers at
+indices `1+`.** Admitted bodies and their accepted `Conn` completion are placed on the caller's own lane, so they
+reach the thread inside `runOn` whether or not carriers are active. A handler's `IO` — a pool client included —
+enters through the existing `monadLift` pattern and `Runtime.runOn lp e` against the same loop; that nested `runOn`
+keeps its existing shared/stealable root placement, so with carriers active its continuations may resume on a
+carrier and this route makes no caller-thread affinity promise for them. `lp` must be the calling thread's
+registered loop, which `withCarrierLoop` establishes for its continuation, and a call from a thread that owns no
+loop is refused rather than bound on the default context.
 
 An `sc-http-lean` handler can construct its `TransportLeanin.Pool` with this same `lp` and `e`; its client
-operations enter that loop through `Runtime.runOn lp e`. This composition relies on the supported shape above,
-with no other active carrier that could take the shared work.
+operations enter that loop through `Runtime.runOn lp e` and follow the nested placement above.
 
 `count? = some n` admits up to `n` connections and returns once it has admitted `n` or a failure stopped
 accepting. `count? = none` keeps accepting until a handler failure or an accept failure stops it. Both forms then
