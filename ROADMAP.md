@@ -1,6 +1,10 @@
-# Roadmap: 0.13.0 quality work - first-principles docs and the proof-side statements
+# Roadmap: the 0.13 quality-work cycle - first-principles docs and the proof-side statements
 
-0.13.0 is quality work, not dependent-unblocking: every dependent is unblocked on 0.12.0.
+**Status: closed without a version.** This cycle changed no runtime or API behavior, so it
+landed on `main` as a docs merge; no `0.13.0` tag or release is cut, and downstreams do not
+bump pins.
+
+0.13 is quality work, not dependent-unblocking: every dependent is unblocked on 0.12.0.
 The line delivers the first-principles introduction series (#120), the honest proof-side
 documents for #114 (the composition named as an assumption) and #116 (the FIFO non-promise
 and the one-shot's structural status), and the housekeeping that closes or records the
