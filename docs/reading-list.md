@@ -8,6 +8,9 @@ how projects end up claiming more than they have.
 Legend: **[V]** verified status stated explicitly below · ⚠️ = known gap or limitation we must plan
 around.
 
+**Start here:** [`docs/introduction.md`](introduction.md) is the first-principles introduction to LeanIn and its
+design series; this page remains the primary-source reading list.
+
 ______________________________________________________________________
 
 ## Part I — What a scheduler must be proven to do

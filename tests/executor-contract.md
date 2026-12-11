@@ -643,15 +643,17 @@ token-id control's — and a near miss the detector accepts is a fixture defect 
 separately from the `Then`. The mode's own `handlectl|` readings must hold too: `accepted` for the
 well-formed set, `rejected` for each of the four near misses, and `variants = 4`.
 
-**Assertion order.** `check_sc17` evaluates the three clauses first, in order O1, O2, O3, and the
-`tokens|` control after them, so the first assertion a run reports is never the one whose failure is
-interleaving-dependent.
+**Assertion order.** `check_sc17` evaluates O1, then O3, then the `tokens|` control, and O2 last, so a failure
+in O1, O3 or the control terminates as that check's own named outcome rather than as the signal clause's
+assertion, and the signal clause is evaluated only after the other clauses and the control have passed.
 
 **Why, and what it rests on.** Clause one is the reason the handle exists: a thread that is not a carrier
 originates work, the item is queued by the shared push — `Executor.pushInject` → `pushItems` — whose
 check-and-notify is issued under the shared cell's own lock, the lock the parking predicate is re-checked
 under, and whose route then ends the native-loop park that notification does not reach (`npUvWheelWake`,
-`Io.wakeCarrierLoops`); and the counters are read through the model projection across the thread boundary.
+`Io.wakeCarrierLoops`); the counters are read as component-wise snapshot readings across the thread boundary,
+each component under its own lock, not as one atomic view, and their equality with a reachable `Model.Multi`
+state is D30's unproved relation.
 The handle is not a `Send` marker and the claim is argued, not proved — the serializability lemma
 `docs/primitive-theory.md` §4 states as unproved is what would close it — so the scenario asserts tids and
 counters, not sharing. Clause two's signal is real and delivered from outside:
@@ -865,9 +867,10 @@ The same fields on the fixed tree read `carriers = 4`, `carrierTids` = the four 
 two reads `victimRingAfter = 199` with `thiefSlotAfter = -`. A red is only a red if it is a clause's own
 assertion: a missing or malformed record, a non-zero exit without the check's printed lines, or a watchdog
 expiry is a setup error, not the `Then`. Clause three's evidence is SC17-O1 at `P = 1` (a foreign push
-against a parked carrier, green on every run since W13), the model's `Model.Multi.reachable_live` with
-`ZeroParked` and `InjectWatched`, and this clause's own readings on the fixed tree, the scale arm included —
-a green O3 must **not** be read as the wake having been measured by a staged red, because there is none. The
+against a parked carrier, green on every run since W13), the model's abstract `Model.Multi.reachable_live` with
+`ZeroParked` and `InjectWatched` — evidence about the model, separate from and not a reachable-state proof for
+the concrete SC17 and fixed-tree readings — and this clause's own readings on the fixed tree, the scale arm
+included — a green O3 must **not** be read as the wake having been measured by a staged red, because there is none. The
 `sendctl|` readings are not reds: the marker's enforcement is a compile-level fact.
 
 **Why, and what it rests on.** Clause one is the deliverable: work is spread over `P` carriers rather

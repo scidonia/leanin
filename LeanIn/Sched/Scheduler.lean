@@ -105,9 +105,10 @@ theorem toModel_take (s : Scheduler) : (s.take).map Scheduler.toModel = (s.toMod
 theorem toModel_stop (s : Scheduler) : (s.stop).toModel = (s.toModel).stop := by
   simp [Scheduler.stop, Scheduler.toModel, Model.Sched.stop]
 
-/-- **The invariants transfer.** They are stated over the same fields, so the projection carries them
-across unchanged — which is what lets the model's `reachable_live` be read as a claim about the
-implementation's state. -/
+/-- **The invariants transfer to `Model.Sched`.** They are stated over the same fields, so `toModel` carries them
+across unchanged. This is a statement about the scheduler alone: it does not establish executor reachability, so
+the model's `reachable_live` cannot be read from it as a claim about the executor's pools, pinned lanes and
+shared inject. -/
 theorem toModel_WF (s : Scheduler) (h : s.WF) : s.toModel.WF := by
   simp [Scheduler.WF, Scheduler.toModel, Model.Sched.WF] at h ⊢
   exact h

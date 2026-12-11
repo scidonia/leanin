@@ -52,9 +52,10 @@ fixed implementation reports `1`. A failed control, a setup failure or a hang is
 pending public Pinned.sleep target. The request is enqueued on the target owner's pinned lane; .ok means
 admitted/enqueued, not that cancellation has completed. The detached target terminates with the supplied
 cancellation error. Calls from another executor are outside this contract; the cross-executor case is asserted separately by
-`tests/pinned-cross-executor-cancel-contract.*` (PCX1-PCX3). The stopped-route `.error`/unchanged-lane and
-duplicate no-op behavior are asserted there (PCX1); the broader foreign-wake/PA10 outcomes remain tracked in
-scidonia/leanin#111.
+`tests/pinned-cross-executor-cancel-contract.*` (PCX1-PCX3). `PCX1` asserts the stopped-route refusal, the
+duplicate no-op, and exact-once finalizer/settlement; `PCX2` asserts one foreign wake with exactly one parked
+owner waiter. `PA10` itself is excluded and does not run; arbitrary concurrent or multi-waiter cases remain
+unclaimed and are tracked in scidonia/leanin#111.
 
 **Why.** Owner-local state belongs to the target's carrier. A request that runs the cancellation on whichever
 thread asked breaks ownership for every later operation, while a queued owner-lane item is safe only if the

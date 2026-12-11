@@ -9,10 +9,10 @@
 # The aggregate run builds the socket executables, then runs each carrier contract fixture with every scenario
 # ID and prints one result line per group. STANDALONE builds `controls` and `tcpClient` and runs the standalone
 # runtime contracts serially; it is the selector CI invokes, and it runs neither the manual TCP group nor the
-# claim group. PC1, RV2–RV4, PA1 and PA10 are excluded from that selector — PC1 runs but fails its own Then
-# under the owner-loop rule, RV2–RV4 need public raw-receive or registration seams the pinned group body does
-# not expose (issue #110), and PA1 and PA10 are unavailable or stale fixture APIs — and are reported as
-# excluded rows, never run and never counted. RV1, RV5 and RV6 do run in that selector. AP1 cleans the
+# claim group. PC1, RV2–RV4, PA1 and PA10 are excluded from that selector:
+# PC1's own Then would fail under the owner-loop rule; RV2–RV4 need public raw-receive or registration seams
+# the pinned group body does not expose (issue #110); PA1 and PA10 target unavailable or stale fixture APIs.
+# They are reported as excluded rows, never run and never counted. RV1, RV5 and RV6 do run in that selector. AP1 cleans the
 # package's Lean library outputs,
 # rebuilds `LeanIn`, and compiles three temporary downstream consumer files. The aggregate run's fixtures are
 # manual and loopback-only.

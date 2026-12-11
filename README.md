@@ -182,7 +182,7 @@ a single reading attributes.
 | Document | Contents |
 |---|---|
 | [`PLAN.md`](docs/PLAN.md#012-roadmap) | The plan, the 0.12 roadmap, and the status |
-| [`docs/decisions.md`](docs/decisions.md) | D0–D29, all closed, each with its evidence — and the limits each entry leaves open |
+| [`docs/decisions.md`](docs/decisions.md) | D0–D30, all closed, each with its evidence — and the limits each entry leaves open |
 | [`docs/interface.md`](docs/interface.md) | The fixed interface: one spec, two implementations |
 | [`docs/tokio-workplan.md`](docs/tokio-workplan.md) | The eighteen deliverables of the current milestone, with the evidence each requires |
 | [`docs/nats-transport-plan.md`](docs/nats-transport-plan.md) | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next |
@@ -197,6 +197,7 @@ a single reading attributes.
 | [`docs/reading-list.md`](docs/reading-list.md) | Annotated primary sources for proving scheduler facts, with verification status |
 | [`docs/evidence.md`](docs/evidence.md) | Every measured and read-first-hand fact, with commands and anchors |
 | [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) | Measured performance, its instruments, and the shapes where we are worse |
+| [`docs/introduction.md`](docs/introduction.md) | The first-principles introduction and design series, from mental model to using LeanIn |
 
 ## Reference material
 

@@ -9,6 +9,15 @@ on this page use capacities 1 and 2.
 A `Channel` is opaque: its representation is private. The operations below are the public operations used on
 this page, not the whole public surface.
 
+**No ordering promise.** The public Channel surface promises no FIFO, arrival-order or waiter order. Which of
+several parked senders a receive admits, the order in which concurrently offered messages are delivered, and
+which parked waiter a wake serves are all unspecified; the implementation's current queue order is not an API
+promise. A downstream protocol that needs order — one request outstanding at a time, a per-connection sequence
+number, a single writer — must establish that order itself. The examples below state order only where their
+gates bind it, and each such statement is scoped to the test that observed it
+([`tests/channel-mailbox-contract.md`](../tests/channel-mailbox-contract.md);
+[#116](https://github.com/scidonia/leanin/issues/116)).
+
 ## Public operations used here
 
 | operation | shape | behaviour |
@@ -30,10 +39,13 @@ other carriers send. A receive parks the *computation*, not the carrier, so an o
 other work while its receiver waits. When a send finds room, it enqueues the value and wakes the parked
 receiver; the receive itself — the dequeue — then runs on the carrier that owns the receiver.
 
-With a capacity-one mailbox and three offers from two sender carriers, the first offer is queued, the second
-and third senders park on the full queue, and all three sends complete with `.sent` once the receiver takes the
-queued values. Every message is consumed exactly once, and each receive carries the request identifier and
-payload of the offer it took rather than another message's.
+With a capacity-one mailbox and three offers from two sender carriers, the MB2 scenario observes the first offer
+queued, the second and third senders parked on the full queue, and all three sends completing with `.sent` once
+the receiver takes the queued values. It also observes that each send is matched by exactly one receive carrying
+the same request identifier and payload (`tests/channel-mailbox-contract.md:86-95,105-116`), so every message in that
+run was consumed once and carried its own payload. That is an observation of one gated scenario, not a
+delivery-order promise: MB2 states explicitly that the order in which concurrently offered messages are
+consumed is not asserted (`tests/channel-mailbox-contract.md:188-191`).
 
 ## Offers and pressure
 
@@ -75,11 +87,35 @@ receiving computation handles the request and resolves the cell with `Task.Join.
 delivered to the sender's registered continuation.
 
 `Join.onReady` runs its continuation immediately when the cell is already resolved, so an answer that arrives
-before the sender awaits is not lost. `Join.resolve` is deliberately strict: a second resolution throws rather
-than replacing the first value, which makes a request cell one-shot.
+before the sender awaits is not lost. The cell's one-shot behaviour is **structural**, not a proved theorem:
+`Join.resolve` reads the cell under the cell's single lock, throws when the slot already holds a value, and
+otherwise installs the value and takes the waiters out to deliver them
+(`LeanIn/Task/Basic.lean:899-905,928-936`). The separate `Join.resolveFirst?` is the first-wins operation: it
+reports whether this call won, and a later writer is ignored rather than refused
+(`LeanIn/Task/Basic.lean:938-956`). A task completion uses it only after winning its token's settlement
+(`LeanIn/Task/Basic.lean:1072-1084`). No theorem proves `Task.Join`, either resolution operation, or the
+delivery of its waiters; a request cell is one-shot here because of the code's structure under its lock, and
+because each request creates its own cell and only the receiving computation resolves it.
+
+The model carries two separate one-shot and accounting results, and neither is a model of `Task.Join`. The P4
+delivery-cell model proves that a published descriptor slot is never replaced — one-shot publication
+(`LeanIn/Model/Cell.lean:8-14,309-311,330-334`) — over an abstract slot with borrows, readers and a finalizer
+credit. The cancellation model proves that an accepted slot starts at most once and is terminally accounted at
+most once (`LeanIn/Model/Cancel.lean:1679-1684`), which is settlement accounting rather than message delivery.
+They are evidence about those protocols; reading either as a model of `Task.Join`'s resolve/onReady path would
+be a scope error.
+
+Operational evidence for the request/reply pattern is MB3, and it is operational evidence only, not proof. Its
+duplicate-resolution control records `attempt=refused` and `observed=first-reply`, so a second resolution is
+refused and the first value stands; each dispatcher record's `replyTo` and `reply` match the sender that
+recorded them (`tests/channel-mailbox-contract.md:135-142,158-163`). The control deliberately runs on a
+**separate** `Task.Join` cell, not on either request's cell (`tests/channel-mailbox-contract.md:202-204`): it
+pins what a second resolution does, while the two request cells are each resolved once. MB3 asserts nothing
+about concurrent message order (`tests/channel-mailbox-contract.md:188-191`).
 
 Each request gets its own cell. A reply is bound to the request that carried that cell, so a sender reads its
-own answer rather than another request's.
+own answer rather than another request's — MB3's matching records are the observation of that binding in its
+run.
 
 ## Selecting among Task handles
 

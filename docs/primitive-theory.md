@@ -91,7 +91,9 @@ caveat we note and move past.
 
 **A1 — no fairness, no order.** `std::mutex` is explicitly unspecified-order. So: no
 starvation-freedom, no FIFO *across threads*, no bounded acquisition latency. Our own FIFO discipline
-governs **queue order, not dispatch order**, and the docs must not conflate them. This is exactly
+governs the **scheduler's queue order, not dispatch order**, and the docs must not conflate them. It says
+nothing about the public `Channel` surface: that API promises no FIFO/arrival order for buffered delivery and
+no waiter order at all ([`interface.md`](interface.md) §5, [`channels.md`](channels.md)). This is exactly
 mCertiKOS's position — their lock starvation-freedom holds only under an explicit fairness assumption
 on the hardware/OS scheduler.
 
@@ -115,11 +117,18 @@ ______________________________________________________________________
 
 ## 4. What the axioms are consumed by
 
-Exactly one place: a **serializability lemma**.
+Exactly one place: a **serializability lemma**, which this document states but does not prove.
 
 > If the interpretation of each critical section is a transaction on the guarded state, and A1–A3
 > hold, then every observable behaviour of the concurrent program is the behaviour of *some*
 > sequential execution of those transactions.
+
+**The lemma is not proved in this tree.** It is the load-bearing missing link behind every
+argued-not-proved refinement here: the executor composition `Impl.op ⊑ Model.op` is recorded as an explicit
+assumption in [`decisions.md`](decisions.md) D30, with its proof tracked as
+[`scidonia/leanin#114`](https://github.com/scidonia/leanin/issues/114), and the service-level correspondence
+is D15's separate unproved argument. "Once that is proved" below is therefore a conditional, not a
+description of the current state.
 
 Once that is proved, all scheduler correctness is **sequential reasoning about transactions** — which
 is why the axioms stay out of the way instead of threading through every proof. Concretely:
@@ -259,10 +268,11 @@ sockets and timers already stand on the same shim seam — so it is a leaf the r
 events"; timers, sockets, signals, processes) rather than a new primitive. No atomics (the absence above still
 holds), no new syscall or `IO.Promise` construction in this runtime change. At that revision, `Blocking.lean`'s
 direct Promise reach was the only one; the `Std.Async` driver is a later user of the same D7 operations, noted
-above, so D7's register is unchanged. `#print axioms` is unchanged too, because W13 adds no
-theorem — the
-handle's critical-section claim and the counters' consistency are stated and argued in D18, not proved here. The
-finding is again D13's: a new mechanism over already-registered primitives adds a design, not a primitive.
+above, so D7's register is unchanged. `#print axioms` is unchanged too, because W13 adds no theorem — the
+handle's critical-section claim is argued in D18, not proved here; the counter-to-model relation is not
+established there either — D30's pool→executor composition is argued, not proved, and `Snapshot.toModel` is a
+diagnostic projection rather than a claimed reachable state. The finding is again D13's: a new mechanism over
+already-registered primitives adds a design, not a primitive.
 
 
 ## Socket bind and peer address lookup

@@ -22,10 +22,12 @@ staged). A build, fixture or setup failure is never the red.
 pinned serving lane and Scope cancellation, and they hold on this tree. The rest are delegated, and are
 kept here as the written shape of the boundary they will be checked against:
 
-- `PA1` and `PA10` need `Pinned.cancelShared`, now implemented. `CS1` verifies same-Executor
-  non-owner owner-lane request/enqueue. The PA10 foreign-wake-while-parked, stopped-route
-  `.error`, duplicate terminal no-op, and exact-once finalizer/settlement outcomes remain
-  unverified and are tracked in scidonia/leanin#111; PA10 does not verify these outcomes.
+- `PA1` needs `Pinned.cancelShared`, now implemented; `PA10` does not run because its generated caller does not
+  compile against the current API. `CS1` verifies same-Executor non-owner owner-lane request/enqueue. The named
+  outcomes `PA10` would have read are covered by equivalent public contracts: `PCX1` covers the stopped-route
+  refusal, the duplicate no-op, and exact-once finalizer/settlement, and `PCX2` covers one foreign wake with
+  exactly one parked owner waiter. Arbitrary concurrent or multi-waiter cases remain unclaimed and are tracked
+  in scidonia/leanin#111; `PA10` itself verifies none of these outcomes.
 
 A scenario outside that first group is not a LeanIn promise, and its failure is not a P3 red.
 

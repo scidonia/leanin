@@ -281,10 +281,13 @@ own. So a ring mutation under `Mutex.atomically` copies the slots (2 KB at `cap 
 most of the garbage the pool produces. Writing a placeholder into the cell first makes the state the
 transaction read the only owner, and the mutation happens in place; the computed state is written back before
 the lock is released, so nothing outside the critical section can observe the placeholder. Only sites that
-*replace* the pool can do this, and the take sites reach the same place by asking the scheduler *before* they
-read the pool: under `Aligned` a refusal means an empty pool, so nothing needs restoring and only the accept
-path releases the hold. A site that restored a pool it had already read could not: the in-place mutation moves
-the value it means to restore.
+*replace* the pool can do this, and the take sites reach the same place inside the pool's own transaction:
+`Executor.takeOrdinaryReport` reads worker `i`'s cell, writes `e.poolPlaceholder` into it, applies
+`Pool.takeReport` to the pool it read, and writes the resulting pool back before the lock is released; the
+decision's `flushed` item is appended to the shared list from inside that same section. `Pool.takeReport` is a
+pure function of the pool it read, so there is no scheduler read before the pool and nothing is restored after
+the fact. The relation between this implementation and the model's pool is D30's argued composition, not a
+proved equality, so this is an implementation note and not an alignment theorem.
 
 **Correction: the placeholder is necessary and not sufficient.** A store into a cell another thread can reach
 marks the value multi-threaded, and a marked array is never exclusive, so once a pool's cell is shared each ring
@@ -408,7 +411,7 @@ ______________________________________________________________________
 
 **What it is, and where it lives.** `LeanIn/Task/Sync.lean` holds an async mutex, an async semaphore and a
 bounded channel. A `Semaphore` is a permit count and a waiter list under one `Std.Mutex`; a `Mutex` is a
-semaphore of one permit; a `Channel α` is a bounded FIFO queue with a sender list and a receiver list beside it,
+semaphore of one permit; a `Channel α` is a bounded queue with a sender list and a receiver list beside it,
 and a capacity the caller supplies — the runtime has no configuration surface, so a default bound would be an
 unstated policy. Awaiting operations (`Mutex.lock`, `Semaphore.acquire`, `Channel.send`, `Channel.recv`) are
 `Task.Async`; operations that cannot park (`Mutex.tryLock`, `Semaphore.tryAcquire`, `Channel.trySend`,
@@ -453,8 +456,10 @@ stamped by the same `Ctx.resume`. There is **no** `MutexGuard`/RAII release (Lea
 release, so a guard would silently never release, and guarding a value stays the caller's business), **no** owner
 or reentrancy check (a mutex is one permit; an `unlock` by a computation that did not `lock` is undetected),
 **no** `Broadcast`/`select`/`Notify` or cancellation-token surface on the mutex and the semaphore (a channel has
-`close`, and a `WaitGroup` counts outstanding work), and **no** fairness or FIFO promise for waiters — the queue
-is FIFO, the waiter order is not (§5 of [`interface.md`](interface.md)). A capacity of zero is refused rather
+`close`, and a `WaitGroup` counts outstanding work), and **no** fairness or ordering promise — waiter order is
+unspecified and buffered delivery carries no FIFO/arrival-order promise, so a downstream protocol that needs
+order must establish it itself (§5 of [`interface.md`](interface.md);
+[scidonia/leanin#116](https://github.com/scidonia/leanin/issues/116)). A capacity of zero is refused rather
 than silently serving nothing.
 
 **The model obligation, stated and deferred.** A semaphore does admit a real invariant — over
@@ -489,7 +494,7 @@ this token, so nothing here changes and the register stays as it is.
 
 ______________________________________________________________________
 
-### D15 — The service's obligations are proved over the model; their refinement to the executor is argued, with an executable correspondence test.
+### D15 — The service's obligations are proved over the model; their refinement to the executor is argued, not proved, with an executable correspondence test.
 
 **What it is, and where it lives.** W14 states the three obligations a *server* has and checks them at the
 executor boundary. The model is [`LeanIn/Model/Service.lean`](../LeanIn/Model/Service.lean), pure and decidable
@@ -528,8 +533,16 @@ own `begin`/`end` annotations, not from a clock.
 and each model operation with its executor counterpart: `Service.accept` with the loop's
 `tryAcquire`-then-`accept`, `Service.request` with the body's `recv`, `Service.respond` with the echo,
 `Service.deadline` with `withTimeout` returning `none`, `Service.complete` with the body's `.ok`, and
-`Service.close` with the body's `.error`. It is an argued correspondence: the refinement theorem
-`Impl.op ⊑ Model.op` remains open (P8).
+`Service.close` with the body's `.error`. It is an argued correspondence: the service-level refinement from
+`Model.Service` to `Runtime.serveBounded` remains open (P8), and it is a different statement from D30's
+executor composition.
+
+**Its status, and its relation to D30.** This is a *service-level* correspondence — `Model.Service` against
+`Runtime.serveBounded` — and D30 is the executor's P-carrier composition, one `Model.Pool` per carrier with the
+shared inject and the parked set. Neither proves nor discharges the other: D30's assumption says nothing about
+the service's six operations or its model, and this record's argument adds no theorem about a pool, the inject
+or the parked flags. Both are argued, unproved, and not a LeanIn guarantee; #114 tracks the composition proof
+and does not fund this refinement, which remains P8's separate open item.
 
 **The two limits, stated where the guarantee is read.** Both are findings, not fixes.
 
@@ -547,13 +560,18 @@ and each model operation with its executor counterpart: `Service.accept` with th
    `serveBounded`. SC14 exercises no cancellation. D23's request abort is a different mechanism — a machine
    value raised in the step that observed the peer's failure — and it does not reach this gate.
 
-**What it does not claim.** Not that the executor is a refinement of the model (argued, not proved); not the
-liveness half of "within its deadline" — that a pending request *eventually* reaches its deadline is P9-class and
-not provable from A1–A7 ([`primitive-theory.md`](primitive-theory.md) §6), so obligation 3's `deadline`
+**What it does not claim.** Not that `Runtime.serveBounded` is a refinement of `Model.Service` (argued, not
+proved, and distinct from D30's argued composition); not the liveness half of "within its deadline" — that a
+pending request *eventually* reaches its deadline is P9-class and not provable from A1–A7
+([`primitive-theory.md`](primitive-theory.md) §6), so obligation 3's `deadline`
 transition is shown to exist, to be enabled exactly for a pending request, and to have an executor witness that
 is observed to fire, and nothing more; not that the connection↔task correspondence composes the executor's own
-single-carrier invariants (`Sched.Executor`'s `State.Aligned`) — the model is deliberately above the pool; not
-cross-carrier ([`interface.md`](interface.md) §5); not HTTP.
+invariants — the model is deliberately above the pool, there is no executor-level alignment theorem in the
+tree (the former `Sched.Executor.State.Aligned` is gone), the projection `Snapshot.toModel` is a diagnostic
+reading rather than a claimed reachable state (`LeanIn/Sched/Executor.lean:258-272`), and `Sched.Scheduler`'s
+`WF`/`Live` transfer (`LeanIn/Sched/Scheduler.lean:111-118`) says nothing about the executor's pools and
+inject, so that relation is unresolved and is not a LeanIn guarantee; not cross-carrier
+([`interface.md`](interface.md) §5; the P-carrier composition is D30's scope); not HTTP.
 
 **D14's trigger, partially activated and restated.** D14 deferred the semaphore's own invariant
 (`permits + holders = capacity`) with a trigger reading "before ... the sync layer is used by a server whose
@@ -766,7 +784,7 @@ milestone does not have. `interface.md` §5 records both as the residual absence
 
 ______________________________________________________________________
 
-### D18 — Runtime handle helpers, counters via model projection, and injected time.
+### D18 — Runtime handle helpers, executor snapshots, and injected time.
 
 **What it is, and where it lives.** `LeanIn/Runtime/Basic.lean` gains `Handle` (`handle`, `spawn`, `submit`,
 `stop`, `metrics`, `workerCount`), `Metrics`/`CarrierCounters`, `Executor.newMetered`, `Executor.counters`/`accrue`,
@@ -793,11 +811,14 @@ The useful claim is therefore about the audited helpers, not about arbitrary exe
 `Handle.CriticalSections` covers every field of shared state those helpers read or write through their own
 routes, each inside a critical section of the one lock that guards it, and every lock on the path is one of A1's.
 Audited cell by cell — `state` (itself), `cv` (only inside a `state` section), `Cancel.counter` (after the fix),
-`Join`'s own lock, and the counters — so the helpers' critical sections are serializable against a carrier's, and
-`State.Aligned`/`Scheduler.Live` survive a foreign-thread spawn. `Executor.pushItems`' `notifyOne` is issued
-inside the shared cell's own section that appends the work, which is the lock the parking predicate is
-re-checked under, so a spawn from a parked-against thread cannot be lost; the shared route's `npUvWheelWake`
-and `Io.wakeCarrierLoops` then end the native-loop park that notification does not reach.
+`Join`'s own lock, and the counters — so the helpers' critical sections are serializable against a carrier's.
+That is a serializability argument, not an executor-level alignment theorem: it does not claim `State.Aligned` or
+`Scheduler.Live` for the executor's state under a foreign-thread spawn, because the tree has no executor-level
+alignment statement and D30 records the pool→executor composition as argued, not proved.
+`Executor.pushItems`' `notifyOne` is issued inside the shared cell's own section that appends the work, which is
+the lock the parking predicate is re-checked under, so a spawn from a parked-against thread cannot be lost; the
+shared route's `npUvWheelWake` and `Io.wakeCarrierLoops` then end the native-loop park that notification does
+not reach.
 **Argued, not proved**, exactly as D14/D15/D16's propositions are: the refinement needs the serializability
 lemma [`primitive-theory.md`](primitive-theory.md) §4 states as unproved, so the audit is the whole of what is
 claimed — and it says nothing about executor methods a caller reaches directly through the public field.
@@ -825,24 +846,31 @@ duplicate ids in 128 contended allocations by two foreign threads — while `seq
 The **sequential** reading (`n` `Handle.spawn`s on the non-carrier thread give `n` distinct ids) is deterministic
 and fails if a duplicate is ever handed out; the **contended** reading is sound because the lock is the guarantee,
 and it can pass on an unfixed allocator when the interleaving goes luckily, which is why it is a control and the
-fourth `handlectl|` variant rather than one of the clause assertions. `check_sc17` evaluates the three clauses
-before this control for that reason.
+fourth `handlectl|` variant rather than one of the clause assertions. `check_sc17` evaluates O1, then O3, then
+this control, and O2 last, so a control that can pass by a lucky interleaving is not reported as a clause's
+outcome and the signal clause is evaluated only after the other clauses and the control have passed.
 
-**The counters are read through the model projection, so a counter cannot disagree with the model.** `Metrics` is
-`ready`, `parked` and `carriers : Option (List CarrierCounters)`; `ready` is `pool.inFlight`, which `State.Aligned`
-proves equals `sched.work`, `parked` is `sched.parked`, and `Executor.observe` reports the model projection's
-own two fields — `work` and `parked` out of `Scheduler.toModel`, the scheduler half of `State.toModel` — read in
-one critical section that mutates nothing, enqueues nothing and notifies nobody, so a read cannot perturb what
-it measures. `carriers[i]` is `fired` and
+**The counters are component-wise snapshot readings; the model relation is D30's and unproved.** `Metrics` is
+`ready`, `parked` and `carriers : Option (List CarrierCounters)`; `ready` is `Snapshot.held` — every worker's
+`Pool.inFlight`, every pinned lane's length and the shared list's length — and `parked` is the shared cell's
+parked count, both read by `Executor.observe` through `Executor.snapshot`, which reads each pool, each pinned
+lane and then the shared cell under that component's own lock. A snapshot is a sequence of readings, not one
+globally atomic view, so two components can be read at different instants. `Snapshot.held` uses the same sum
+formula as the model's `Multi.held`: a structural match, not a claim that a `Snapshot` is a reachable `Model.Multi`
+state. That equality is D30's argued, unproved composition, and `Snapshot.toModel` is a diagnostic projection
+that rebuilds the park flags from a count rather than a claimed reachable state. The read makes no direct state
+mutation, enqueue, or notification; acquiring the component locks can nevertheless contend with and delay
+writers. `carriers[i]` is `fired` and
 `busyNanos` per carrier, index 0 while there is one carrier (D2), and is `some` only for an executor built metered
 (`Executor.newMetered`): metering is **opt-in**, so `Executor.new` keeps its signature and the default item path
 pays one `Bool` test and neither a lock nor a clock read. Busy time is measured in nanoseconds of whichever clock
 the driver was given — under `Clock.live` that is `IO.monoNanosNow` (A7), under a harness clock it is virtual
 nanoseconds that do not advance while work runs, so a harness run's busy time is zero by construction — so it is
-printed and never asserted, the `runUs` precedent. No field is added to `Sched.State`, so `State.Aligned`'s four
-preservation theorems are untouched. **Rejected: an `IO.Ref`/model field for the counters** — an `IO.Ref` read
-outside a lock is D8's forbidden shape, and a model field would make the counters a second accounting the
-refinement would then have to relate; the projection makes them a *consequence* of the refinement instead.
+printed and never asserted, the `runUs` precedent. No field is added to the model or to a pool, so the counters
+are not a second accounting a refinement would have to relate. **Rejected: an `IO.Ref`/model field
+for the counters** — an `IO.Ref` read outside a lock is D8's forbidden shape, and a model field would make the
+counters a second accounting the refinement would then have to relate; the snapshot reads the composition's own
+state instead.
 
 **The clock is injected and the harness drives time; the timer is not simulated away.** `Clock` is
 `{ now : IO Nat, sleep : Offset → Task.Async Unit }`, and `Clock.live hooks` composes `IO.monoNanosNow` for the
@@ -1630,15 +1658,74 @@ The parked `Task.awaitCleanup` delivery route, waiter's cancellation token and r
 the public API. Those properties cannot be publicly tested and remain a source-level argument (tracked in
 [`scidonia/leanin#94`](https://github.com/scidonia/leanin/issues/94)).
 
+______________________________________________________________________
+
+### D30 — The pool→executor composition is a named assumption: `Impl.op ⊑ Model.op` is argued, not proved.
+
+**What it assumes.** The relation `Impl.op ⊑ Model.op` over the P-carrier executor composition: one `Model.Pool`
+per carrier, the shared `Model.Inject`, and the parked-worker flags — the state `Model.Multi` describes.
+On the implementation side the relation covers the operations over that state: `pushLocal`,
+`pushShared`, `flushLocal`, `stealInto`, `takeLocal`/`tick`, and the placements of `spawn` and `submit`. It is
+the relation that [`interface.md`](interface.md) §6's table reads and that
+[`proof-strategy.md`](proof-strategy.md) §3's P8 row reads as "the running implementation is a refinement of the
+pure model". The notation is scoped to the projection `Pool.toModel`, whose doc comment states that
+`Impl.push ⊑ Model.push` is a statement about that function and `Pool.submit` (`LeanIn/Sched/Pool.lean:79-81`);
+the pair lemmas that discharge the queue half are `toModel_toRing`/`toModel_submit`/`toModel_spawn` at
+`:407-470`. A downstream argument may use the composition, but only as the assumption it is, and it must name
+it.
+
+**What is proved, and what that is not.** Two families of statements in that table are theorems, and neither is
+the composition. The model's own laws: `Pool.Consistent` (`p.inFlight + inj.length + p.taken = p.pushed`) with
+its step laws `take_conserves`, `steal_conserves`, `submit_conserves` and `spawn_conserves`
+(`LeanIn/Model/Pool.lean:84-87,274-278,297-299,331-371,463-471`), and the multi-carrier obligations
+`Multi.reachable_live`, `Multi.reachable_consistent` and `Multi.reachable_bound` over `Model.Multi` — no lost
+wakeup, no lost work, bounded work per tick, with their breaking controls — whose `#print axioms` lines record
+exactly `[propext, Quot.sound]` and no other axiom: `reachable_live`, `reachable_consistent` and
+`reachable_bound` each, the projection corollary `reachable_toSched_live` likewise, and `tick_other_untouched`
+`[propext]` alone, with no bridge axiom (`LeanIn/Model/Multi.lean:1815-1824`; statements at
+`:20-25,1397-1428`). The pairwise placement
+lemmas: `toModel_toRing`, `toModel_submit` and `toModel_spawn` state that the implementation's placement,
+projected into the specification and threaded through the shared list, is exactly the specification's
+placement (`LeanIn/Sched/Pool.lean:423-470`), and `toModel_initial` through `toModel_Live` transfer the
+scheduler's operations and invariants to `Model.Sched` (`LeanIn/Sched/Scheduler.lean:90-118`).
+
+Those lemmas tie one implementation rule to one model rule at the pair of pool and shared list. They do not
+compose into an executor-level refinement: the composition also needs the executor's whole state to be a state
+the model can reach under its transition relation, and no theorem states that. The projection
+`Snapshot.toModel` is a diagnostic reading rather than a claimed reachable state — it rebuilds the park flags
+from a count, and with pinned work in flight that choice can name a carrier whose lane is not empty, which
+`Multi.PinnedZero` does not admit (`LeanIn/Sched/Executor.lean:258-272`).
+
+**What is missing.** The serializability lemma of [`primitive-theory.md`](primitive-theory.md) §4, which is
+stated there and not proved. Without it the executor's critical sections cannot be read as transactions on the
+model state, and the per-operation lemmas cannot be assembled into the operation-level relation. The composition
+is therefore an argument assembled from proved parts, not a proved composition.
+
+**Status, and what a consumer may read into it.** It is an explicit assumption for downstream use — argued,
+not proved — and it is not a LeanIn theorem or guarantee. This entry is recorded so that no page presents the
+composition as either. No proof is funded in 0.13. The tracked follow-up is
+[`scidonia/leanin#114`](https://github.com/scidonia/leanin/issues/114), which records the composition proof as
+deferred rather than attempted. A consumer that needs it proved must treat this entry as the premise it is,
+and a consumer that reports it as proved is misreading the record.
+
+**What it does not cover.** D15's service-level correspondence — `Model.Service` against
+`Runtime.serveBounded` — is a distinct statement: it is argued, unproved and not a LeanIn guarantee, and this
+assumption, together with #114, neither proves nor discharges it; conversely D15's argument says nothing about
+this composition. The sync primitives' model obligation stays deferred (D14), `Task.Join`'s one-shot behaviour
+is structural rather than modelled ([`channels.md`](channels.md)), and cancellation's runtime correspondence
+is D29's argued link. Progress (P2/P9) stays conditional on A6's fairness hypothesis and is not claimed here.
 
 ______________________________________________________________________
 
 ## Open
 
-No decision is open: D19's residual is closed by D22, D27's by D28, and D29 is this register's last entry. The
-limits those records leave open — the uncarried cumulative head deadline, the trickling peer, `withTimeout`'s inert wheel
-entry when its computation wins and the skipped step it leaves queued when its deadline wins, the second
-measurement condition as D21 reads it, the harness clock's single-advancer convention as D22 reads it, D23's
-request scope limited to peer I/O on the streaming path, the `onFailure` sites D24 leaves to the driver, and
-D29's remaining foreign-cancellation control path and argued-not-proved runtime
-correspondence — are stated in their own entries rather than here.
+No decision is open: D19's residual is closed by D22, D27's by D28, and D30 is this register's last entry.
+D30's composition is not an open design decision — it is recorded as an explicit assumption, and the proof of
+it is a tracked follow-up ([#114](https://github.com/scidonia/leanin/issues/114)) rather than work this
+register leaves undecided. The limits those records leave open — the uncarried cumulative head deadline, the
+trickling peer, `withTimeout`'s inert wheel entry when its computation wins and the skipped step it leaves
+queued when its deadline wins, the second measurement condition as D21 reads it, the harness clock's
+single-advancer convention as D22 reads it, D23's request scope limited to peer I/O on the streaming path, the
+`onFailure` sites D24 leaves to the driver, D29's remaining foreign-cancellation control path and
+argued-not-proved runtime correspondence, and D30's unproved composition with its #114 follow-up — are stated
+in their own entries rather than here.
