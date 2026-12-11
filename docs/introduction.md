@@ -35,8 +35,7 @@ inject
 `select` and `join` are ordinary combinators over handles, and `select` detects readiness without cancelling
 anything
 ([interface:268–278](interface.md#L268-L278)).
-Chapter 07 carries the proof caveat: `#print axioms` lists axiom dependencies only, while explicit hypotheses
-such as `Rep.NonAliasing` remain separate
+`#print axioms` lists axiom dependencies only, while explicit hypotheses such as `Rep.NonAliasing` remain separate
 ([Bridge:19–23](../LeanIn/Theory/Bridge.lean#L19-L23),
 [465–467](../LeanIn/Theory/Bridge.lean#L465-L467)); per-operation refinement is argued, gated on the
 missing serializability lemma
