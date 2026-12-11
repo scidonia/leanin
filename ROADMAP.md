@@ -112,6 +112,14 @@ in one invocation, commit + command + host load recorded, a few seconds per poin
 numbers stay in the item's plan and the pull request until the documentation workstream returns;
 `PERFORMANCE.md`'s record is added then, not from this cycle.
 
+## Next release (0.14.0 line, not this cycle)
+
+The IO breadth work is scheduled for the release after 0.13.0, with the subprocess workstream
+first because it is the capability with real demand (#130). Its stdio plumbing is uv_pipe, so the
+pipe stream work (#129) is the enabling slice and lands with it; the Unix-socket surface follows
+from the same plumbing. UDP (#128) stays unscheduled: QUIC belongs downstream, and LeanIn would
+owe it only a datagram primitive when a real QUIC effort exists. None of this is part of 0.13.0.
+
 ## Candidates (not yet committed; add when the shape is decided)
 
 - **#89** - the missing finalizer-control paths (CF4/CF6/CF7/CF9b-e,g): add control cases and drive
