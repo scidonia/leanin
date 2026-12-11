@@ -241,6 +241,7 @@ The release is cut after the slate lands and the full gate is green; the final p
         "LeanIn/Data/Ring.lean",
         "LeanIn/Sched/Executor.lean",
         "LeanIn/Sched/Basic.lean",
+        "LeanIn/Task/Send.lean",
         "tests/ring-capacity.sh",
         "tests/queue-scaling.sh"
       ],
