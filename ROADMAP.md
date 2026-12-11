@@ -218,11 +218,12 @@ The release is cut after the slate lands and the full gate is green; the final p
         "LeanIn/Task/Basic.lean",
         "c/netuv.c",
         "tests/caller-multicarrier-serve-contract.sh",
+        "tests/channel-opacity-contract.sh",
         "tests/join-fast-path.sh",
         "tests/spawn-id.sh"
       ],
       "overlap": "serialize",
-      "overlapNote": "c/netuv.c and LeanIn/Task/Basic.lean are shared with A3; tests/caller-multicarrier-serve-contract.sh and tests/join-fast-path.sh are narrow test-only native-loader adaptations of existing contracts, assertions preserved",
+      "overlapNote": "c/netuv.c and LeanIn/Task/Basic.lean are shared with A3; tests/caller-multicarrier-serve-contract.sh, tests/channel-opacity-contract.sh, and tests/join-fast-path.sh are narrow test-only native-loader adaptations of existing contracts, assertions preserved",
       "order": 9,
       "commit": "runtime: allocate task ids atomically",
       "evidence": [
