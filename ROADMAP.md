@@ -49,6 +49,38 @@ finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CP
       "overlap": [],
       "order": 2,
       "commit": "runtime: publish pinned readiness atomically"
+    },
+    {
+      "id": "A3",
+      "title": "runtime: per-task Join fast path - atomic published value",
+      "outcome": "Join.value? on an already-resolved cell becomes an acquire load of an atomically published value instead of a mutex acquisition, so every Async.await of a finished handle stops paying a lock; the lock remains only for waiter registration and delivery. resolve stays loud on a second writer and resolveFirst? keeps first-wins semantics. Scheduled behind A2 because both items add to the same atomic extern family in c/netuv.c.",
+      "profile": "standard",
+      "workflow": "scidonia-build-first-review",
+      "dependsOn": ["A2"],
+      "ownedPaths": [
+        "LeanIn/Task/Basic.lean",
+        "c/netuv.c",
+        "tests/"
+      ],
+      "overlap": ["c/netuv.c"],
+      "order": 3,
+      "commit": "runtime: publish a resolved join value atomically"
+    },
+    {
+      "id": "A4",
+      "title": "runtime: spawn id allocation - atomic counter",
+      "outcome": "The global Std.Mutex counter that hands out task ids on every spawn is replaced by an atomic fetch-add in the same extern family; id uniqueness at one moment is argued and a control observes distinct ids across carriers. Depends on A3 because both edit LeanIn/Task/Basic.lean and c/netuv.c.",
+      "profile": "standard",
+      "workflow": "scidonia-build-first-review",
+      "dependsOn": ["A2", "A3"],
+      "ownedPaths": [
+        "LeanIn/Task/Basic.lean",
+        "c/netuv.c",
+        "tests/"
+      ],
+      "overlap": ["c/netuv.c"],
+      "order": 4,
+      "commit": "runtime: allocate task ids atomically"
     }
   ]
 }
