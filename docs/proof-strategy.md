@@ -199,7 +199,7 @@ Stated so that each rung is independently meaningful and independently provable.
 | **P5** | Work-first / no idle worker with available work | if the local deque is non-empty the worker takes from it before stealing; the schedule is therefore greedy | pure model | new |
 | **P6** | No lost wakeup | a task enqueued while all workers are parked results in a worker running | scheduler loop | `iris-lean` |
 | **P7** | Cancellation correctness | a cancelled task never observes a post-cancellation step; cancellation is idempotent; a cancelled child cannot outlive its context | async layer | `iris-lean` + model |
-| **P8** | Refinement | the running implementation is a refinement of the pure model of P3–P5 | the bridge | layered refinement; the service-level fallback was taken at W14 (`LeanIn/Model/Service.lean`, `docs/decisions.md` D15) and the refinement theorem remains open |
+| **P8** | Refinement | the running implementation is a refinement of the pure model of P3–P5 | the bridge | layered refinement; the pool→executor composition is an explicit assumption (`docs/decisions.md` D30, #114), argued not proved; the service-level fallback is W14's separate relation (`LeanIn/Model/Service.lean`, D15), also argued not proved |
 | **P9** | Fairness (optional) | no ready task starves | scheduler loop | liveness logics |
 
 The ladder is deliberately ordered so that **P3/P4/P5 are provable first and independently** — they
@@ -216,15 +216,22 @@ moving one element, `held` −1 and `taken` +1; and the allowance is `reachable_
 `stealDropping_breaks_consistent`, `fourthPoll_breaks_bound`,
 `parkIgnoringStopping_breaks_stopping`), and the single-carrier statement is a
 corollary through the projection `Multi.toSched`. `Model.Scheduler`'s own proof is untouched. Their
-`#print axioms` lines name nothing beyond `propext`/`Quot.sound`. **P2 (completion) and P9 (fairness) stay
-conditional on A6's fairness hypothesis and are not discharged**, exactly as before — `Multi.Live` is a
-safety obligation, and no theorem claims progress.
+`#print axioms` lines record exactly `[propext, Quot.sound]` — `reachable_live`, `reachable_consistent`,
+`reachable_bound` and `reachable_toSched_live` each, and `tick_other_untouched` `[propext]` alone — with no
+bridge axiom (`LeanIn/Model/Multi.lean:1815-1824`). **P2 (completion) and P9 (fairness) stay conditional on
+A6's fairness hypothesis and are not discharged**, exactly as before — `Multi.Live` is a safety obligation, and
+no theorem claims progress.
 
-**P8's refinement status is unchanged in kind.** The queue's refinement is now stated *at the pair* — the
-pool and the shared list together — by `Sched.Pool`'s `toModel_toRing`/`toModel_submit`/`toModel_spawn`
-(`docs/interface.md` §6), which close the queue half of the table at P carriers; the per-operation
-refinement `Impl.op ⊑ Model.op` over the composition is still argued, not proved, and is still gated on the
-serializability lemma `docs/primitive-theory.md` §4 states as unproved.
+**P8's refinement status is unchanged in kind, and the composition is now a named assumption.** The queue's
+refinement is stated *at the pair* — the pool and the shared list together — by `Sched.Pool`'s
+`toModel_toRing`/`toModel_submit`/`toModel_spawn` (`docs/interface.md` §6), which close the queue half of the
+table at P carriers. The per-operation composition `Impl.op ⊑ Model.op` over the pools, the shared inject and
+the parked set is *not* proved: `docs/decisions.md` D30 records it as an explicit assumption for downstream use,
+argued from those pair lemmas and the model laws, and gated on the serializability lemma
+`docs/primitive-theory.md` §4 states as unproved. It is not a LeanIn guarantee, and its proof is the tracked
+follow-up [`scidonia/leanin#114`](https://github.com/scidonia/leanin/issues/114), not funded in 0.13. D15's
+service-level correspondence (`Model.Service` to `Runtime.serveBounded`) is a separate, also-unproved
+statement: D30 neither proves nor discharges it, and D15's argument says nothing about the composition.
 
 The ladder is deliberately ordered so that **P3/P4/P5 are provable first and independently** — they
 need no concurrency logic, no Iris, no runtime, and no semantics of Lean. They are pure mathematics
@@ -234,13 +241,17 @@ about DAGs and schedules.
 (`LeanIn/Model/Service.lean`) and checked at the executor boundary (SC14), and the following are the
 P8-class items W14 does *not* discharge — it records them rather than leaving them implied:
 
-1. The refinement theorem `Impl.op ⊑ Model.op` for the service's six operations (`accept`, `request`,
-   `respond`, `deadline`, `complete`, `close`); the correspondence is argued in `docs/interface.md` §6
-   and `docs/decisions.md` D15.
+1. The service-level refinement from `Model.Service` to `Runtime.serveBounded` for the six operations
+   (`accept`, `request`, `respond`, `deadline`, `complete`, `close`); the correspondence is argued in
+   `docs/interface.md` §6 and `docs/decisions.md` D15, and it is distinct from D30's executor composition.
 2. The liveness half of obligation 3 — that a pending request *eventually* reaches its deadline. It is
    P9-class, not provable from A1–A7, and not claimed (`docs/primitive-theory.md` §6).
-3. That the connection↔task correspondence composes the executor's own single-carrier invariants
-   (`Sched.Executor`'s `State.Aligned`); the service model is deliberately above the pool.
+3. That the connection↔task correspondence composes the executor's own invariants. There is no
+   executor-level alignment theorem in the tree (the former `Sched.Executor.State.Aligned` is gone), the
+   scheduler's `WF`/`Live` transfer (`LeanIn/Sched/Scheduler.lean:111-118`) is about `Sched.Scheduler` and
+   not the executor's pools and inject, and `Snapshot.toModel` is a diagnostic projection
+   (`LeanIn/Sched/Executor.lean:258-272`); the service model is deliberately above the pool, and that
+   relation stays unresolved and is not a LeanIn guarantee.
 4. That `Hooks`/leaf registrations are conserved at a stop — SC10's `pendingHooks=0` remains the
    executor's own evidence, because the service model does not model leaves.
 5. D14's deferred semaphore invariant (`permits + holders = capacity`) stays deferred: D15 records the
