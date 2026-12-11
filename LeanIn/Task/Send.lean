@@ -68,8 +68,9 @@ end Task
 
 namespace Sched
 
--- Anything holding a `Pool` needs `Inhabited α`, because the ring's ghost view falls back to it; the boundary
--- operations reach a pool, so the instance travels with them (the repository's existing convention).
+-- Neither `Pool` nor its owner ring requires `Inhabited α`: the ring's ghost view is the exact
+-- `OwnerRing.toList`, and nothing here needs a default element. The binder below is retained as this
+-- module's existing convention; no declaration here requires it.
 variable {α : Type} [Inhabited α]
 
 /-- **Push a step into the shared inject, across a carrier boundary** — the external route, and a queue whose
