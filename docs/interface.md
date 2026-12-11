@@ -391,15 +391,25 @@ exactly that: a cancelled waiter is granted nothing and consumes nothing. Our me
 wake is only a hint — the waiter acquires in its own step, and a skipped wake transfers nothing. *This is D14's
 design, and it is built: `LeanIn/Task/Sync.lean`, and SC13 drives it at the public executable.*
 
-**The service shell has an affine route and a legacy shared route.** `LeanIn.Async.Service`'s
-`Handler.machine`/`Service.new` are the legacy shared-resume path: a continuation resumes on whichever carrier
-completes the pending computation. `Handler.machineLocal`/`Service.newLocal` are the affine path: the shell mints
-an opaque `LeanIn.Async.Service.Local` capability from the entry's first firing step, and the handler resumes
-through `Local.onOwner`, so its continuations return to that carrier. A `LocalHandler` is not a `Handler`, and
-`LocalService` is a separate opaque type sharing the ordinary lifecycle; only the local route is affine. SA1
-checks it with the ordinary service and a deliberate foreign delivery as same-run controls. `Entry.cancel` is the
-service shell's stop-handle settlement — it settles the entry and cancels its stop handle — and not the
-counted-cleanup contract §4 states for a computation (D29).
+**The service shell has an affine route and a legacy shared route.** The dispatcher starts one handler machine
+per accepted request with `Async.spawn`, which enqueues its first step through the receiving step's local route:
+the entry first takes that carrier's LIFO slot. A later spawn may displace a slot occupant into the ring, where a
+thief may steal it. If a slot remains occupied when its LIFO allowance expires, the executor flushes it to shared
+inject, where another carrier's ordinary take may consume it. Initial placement is best effort—not a worker chosen
+per request—and `Async.Service` promises no round-robin, no fairness, no N-on-N distribution (one entry per carrier)
+or per-subscription order. `Handler.machine`/`Service.new` are the legacy shared-resume path: a continuation
+resumes on whichever carrier completes the pending computation. `Handler.machineLocal`/`Service.newLocal` are the
+affine path: the shell mints an opaque `LeanIn.Async.Service.Local` capability from the entry's first firing step,
+and the handler resumes through `Local.onOwner`, so its continuations return to that carrier — the one that
+actually fired the entry, not a selected worker. A `LocalHandler` is not a `Handler`, and `LocalService` is a
+separate opaque type sharing the ordinary lifecycle; only the local route is affine. SA1 checks it with the
+ordinary service and a deliberate foreign delivery as same-run controls. `Handler.io` runs its action inside the
+entry's first step, so it blocks the carrier that fires it until it returns; on the dispatcher's carrier the
+dispatch loop takes no further handoff until then, so admission backs up behind the dispatch capacity. It is not
+interrupted by cancellation: a successful `Entry.cancel` settles the entry's unit immediately, so drain may return
+while the synchronous action continues. `Entry.cancel` is the service shell's stop-handle settlement — it
+settles the entry and cancels its stop handle — and not the counted-cleanup contract §4 states for a
+computation (D29).
 
 **A task-local context is carried, not threaded.** `LeanIn/Task/Basic.lean` gives the layer a
 `LeanIn.Task.Local` record — a `requestId`, a `deadline` and a tracing `trace` — carried as a field of `Ctx`
