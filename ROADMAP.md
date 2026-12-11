@@ -1,15 +1,8 @@
 # Roadmap: the 0.13 quality-work cycle - first-principles docs and the proof-side statements
 
-**Status: closed without a version.** This cycle changed no runtime or API behavior, so it
-landed on `main` as a docs merge; no `0.13.0` tag or release is cut, and downstreams do not
-bump pins.
+**Status: closed without a version.** This cycle changed no runtime or API behavior, so it landed on `main` as a docs merge; no `0.13.0` tag or release is cut, and downstreams do not bump pins.
 
-0.13 is quality work, not dependent-unblocking: every dependent is unblocked on 0.12.0.
-The line delivers the first-principles introduction series (#120), the honest proof-side
-documents for #114 (the composition named as an assumption) and #116 (the FIFO non-promise
-and the one-shot's structural status), and the housekeeping that closes or records the
-remaining 0.12-era items, plus a timeboxed attempt at the #114 composition proof. Proofs beyond the docs statements (#114's actual composition
-proof) and Windows (#60) stay deferred.
+0.13 is quality work, not dependent-unblocking: every dependent is unblocked on 0.12.0. The line delivers the first-principles introduction series (#120), the honest proof-side documents for #114 (the composition named as an assumption) and #116 (the FIFO non-promise and the one-shot's structural status), and the housekeeping that closes or records the remaining 0.12-era items, plus a timeboxed attempt at the #114 composition proof. Proofs beyond the docs statements (#114's actual composition proof) and Windows (#60) stay deferred.
 
 ```json
 {
@@ -131,5 +124,4 @@ proof) and Windows (#60) stay deferred.
 }
 ```
 
-0.13 is deliberately small and documentation-shaped: no runtime behavior changes are
-planned, and the only Lean code touch is a check that a disposition needs.
+0.13 is deliberately small and documentation-shaped: no runtime behavior changes are planned, and the only Lean code touch is a check that a disposition needs.

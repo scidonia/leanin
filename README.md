@@ -6,88 +6,47 @@
 
 [![CI](https://github.com/scidonia/leanin/actions/workflows/ci.yml/badge.svg)](https://github.com/scidonia/leanin/actions/workflows/ci.yml)
 
-LeanIn is a concurrency runtime with a work-stealing scheduler for **Lean 4**. The basic thrust is that we can use
-techniques found in tokio and node to get a runtime for concurrency that is on par with other highly concurrent
-languages but which lives in a proof assistant. The basic trick is to use **data, not closures** — i.e.
-defunctionalisation rather than vanilla `do`.
+LeanIn is a concurrency runtime with a work-stealing scheduler for **Lean 4**. The basic thrust is that we can use techniques found in tokio and node to get a runtime for concurrency that is on par with other highly concurrent languages but which lives in a proof assistant. The basic trick is to use **data, not closures** — i.e. defunctionalisation rather than vanilla `do`.
 
-The default `LeanIn` library is the concurrency toolkit: `import LeanIn` brings in the runtime, scheduler, task
-and async interfaces, data structures and their model. It carries no HTTP layer: **0.11.0 removes LeanIn's
-HTTP/1.1 codec, server, handler layer and compatibility shims, and the optional `LeanIn.Http` Lake target they
-were built as**; downstream protocols own that surface.
+The default `LeanIn` library is the concurrency toolkit: `import LeanIn` brings in the runtime, scheduler, task and async interfaces, data structures and their model. It carries no HTTP layer: **0.11.0 removes LeanIn's HTTP/1.1 codec, server, handler layer and compatibility shims, and the optional `LeanIn.Http` Lake target they were built as**; downstream protocols own that surface.
 
-The table below is the record of the last run measured through that server — requests to `/bench`, both sides
-pinned to distinct P-cores — kept because it prices the runtime the server drove:
+A first-time reader should start with [`docs/introduction.md`](docs/introduction.md): the first-principles introduction and design series builds the shared vocabulary and a mental model first, and the rest of this README assumes them.
 
-| shape | server | C=1 | C=8 | C=32 |
-|---|---|---|---|---|
-| depth 1 | Node 22 | 64 100 | 140 011 | 144 473 |
-| depth 1 | **leanin** | **62 568** | **147 791** | **126 481** |
-| depth 1 | shipped `Std.Http.Server` | 5 323 | 5 584 | 7 626 |
-| pipe 16 | Node 22 | 164 090 | 168 179 | 177 930 |
-| pipe 16 | **leanin** | **424 573** | **512 451** | **411 417** |
-| pipe 16 | shipped `Std.Http.Server` | 7 472 | 11 436 | 12 462 |
-| churn | Node 22 | 26 067 | 46 106 | 48 686 |
-| churn | **leanin** | 16 128 | 42 115 | 39 992 |
-| churn | shipped `Std.Http.Server` | 2 815 | 1 923 | 1 438 |
-| **depth 1** | **leanin / Node** | **0.98×** | **1.06×** | **0.88×** |
-| **pipe 16** | **leanin / Node** | **2.59×** | **3.05×** | **2.31×** |
-| **churn** | **leanin / Node** | **0.62×** | **0.91×** | **0.82×** |
+The table below is the record of the last run measured through that server — requests to `/bench`, both sides pinned to distinct P-cores — kept because it prices the runtime the server drove:
 
-`C` is the number of concurrent connections; values are requests per second. Shapes: **depth 1** keeps one
-request in flight per connection, **pipe 16** keeps sixteen in flight, **churn** opens one connection per
-request. Measured on commit `554e3b0` with one invocation of `bench/screen.sh` — one of the harnesses removed
-with the server in 0.11.0, so these rows are the run's record and not a reproduction. Host load rose from ~2.5 to
-8.1 during the run after Node's rows were taken, so the single readings and ratios are an illustration — the
-paired instrument was `bench/paired.sh`. Method and ranges: [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
+| shape       | server                    | C=1         | C=8         | C=32        |
+| ----------- | ------------------------- | ----------- | ----------- | ----------- |
+| depth 1     | Node 22                   | 64 100      | 140 011     | 144 473     |
+| depth 1     | **leanin**                | **62 568**  | **147 791** | **126 481** |
+| depth 1     | shipped `Std.Http.Server` | 5 323       | 5 584       | 7 626       |
+| pipe 16     | Node 22                   | 164 090     | 168 179     | 177 930     |
+| pipe 16     | **leanin**                | **424 573** | **512 451** | **411 417** |
+| pipe 16     | shipped `Std.Http.Server` | 7 472       | 11 436      | 12 462      |
+| churn       | Node 22                   | 26 067      | 46 106      | 48 686      |
+| churn       | **leanin**                | 16 128      | 42 115      | 39 992      |
+| churn       | shipped `Std.Http.Server` | 2 815       | 1 923       | 1 438       |
+| **depth 1** | **leanin / Node**         | **0.98×**   | **1.06×**   | **0.88×**   |
+| **pipe 16** | **leanin / Node**         | **2.59×**   | **3.05×**   | **2.31×**   |
+| **churn**   | **leanin / Node**         | **0.62×**   | **0.91×**   | **0.82×**   |
 
-LeanIO — the router and HTTP framework — lives in its own fork at
-[`scidonia/leanio`](https://github.com/scidonia/leanio), with LeanIn as a Lake dependency. It is no longer part of
-this repository.
+`C` is the number of concurrent connections; values are requests per second. Shapes: **depth 1** keeps one request in flight per connection, **pipe 16** keeps sixteen in flight, **churn** opens one connection per request. Measured on commit `554e3b0` with one invocation of `bench/screen.sh` — one of the harnesses removed with the server in 0.11.0, so these rows are the run's record and not a reproduction. Host load rose from ~2.5 to 8.1 during the run after Node's rows were taken, so the single readings and ratios are an illustration — the paired instrument was `bench/paired.sh`. Method and ranges: [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 
-## Development Status
-
-**The `async` workplan is closed (M1–M5)** ([`docs/async-workplan.md`](docs/async-workplan.md)):
-sound authoring, composition, time as an effect, spawn and select, and accept — with the compiled machines in
-`LeanIn/Exe/DefuncEcho.lean` and the authoring guide; the `hello` program that closed M5 was an HTTP server and
-went with the server in 0.11.0. The roadmap's own status is in [`PLAN.md`](docs/PLAN.md) §0. The pure model
-is implemented and machine-checked (`LeanIn/Model/`, `LeanIn/Theory/World.lean`) with an executable probe for
-its vacuity; `LeanIn/Theory/Bridge.lean` states the nine primitive contracts about the native operations, each
-with a control and three with native trace scenarios under `tests/`; and the runtime serves real connections on
-a carrier of our own — `tests/executor-contract.sh SC27` and the retained listener and pinned checks are where
-that is observed now, since the table above measures the server 0.11.0 removed.
+LeanIO — the router and HTTP framework — lives in its own fork at [`scidonia/leanio`](https://github.com/scidonia/leanio), with LeanIn as a Lake dependency. It is no longer part of this repository.
 
 ## Design
 
-Our current focus is a single threaded carrier with high concurrency. In order to achieve that we borrow liberally
-from the following:
+Our current focus is a single threaded carrier with high concurrency. In order to achieve that we borrow liberally from the following:
 
-- **Tokio** — the scheduler architecture, taken component by component from the Rust source. The reference copy
-  is `Vendor/tokio/`, and [`docs/tokio-map.md`](docs/tokio-map.md) anchors every borrowing to a line in it: the
-  multi-thread work-stealing flavour (per-worker local queue, shared inject queue, stealing), the LIFO slot, the
-  current-thread flavour, the blocking pool, `defer`, `block_in_place`.
-- **Node** — the I/O completion model. Our socket layer is a libuv loop of our own (`c/netuv.c`) but has Node's
-  shape.
+- **Tokio** — the scheduler architecture, taken component by component from the Rust source. The reference copy is `Vendor/tokio/`, and [`docs/tokio-map.md`](docs/tokio-map.md) anchors every borrowing to a line in it: the multi-thread work-stealing flavour (per-worker local queue, shared inject queue, stealing), the LIFO slot, the current-thread flavour, the blocking pool, `defer`, `block_in_place`.
+- **Node** — the I/O completion model. Our socket layer is a libuv loop of our own (`c/netuv.c`) but has Node's shape.
 
 ## State machines for async
 
-Our client code reads like a monadic async similar to what ships with Lean — `do`, with `←` for a suspension — but
-our version is **compiled** and not threaded through closures with `bind`.
+Our client code reads like a monadic async similar to what ships with Lean — `do`, with `←` for a suspension — but our version is **compiled** and not threaded through closures with `bind`.
 
-`async` (`LeanIn/Async.lean`) lowers a `do` block to a **flat state machine**: with one constructor per
-suspension point, carrying the variables which live across invocations as *data* (after a liveness analysis); a `step`
-function the driver matches on; pure code inlined into the current state; and `if`, `while`, `for`, `break` and
-`continue` lowered to transitions between states. Suspensions are marked `await`. Parameters are **threaded
-fields of state 0**: a parameter the body does not rebind keeps its value across `recurse` (the clock, the
-handler), and one it rebinds advances (the H1 machine — which is how keep-alive state survives across
-requests). The connection is the `step` function's own argument.
+`async` (`LeanIn/Async.lean`) lowers a `do` block to a **flat state machine**: one constructor per suspension point, carrying the variables which live across invocations as *data* (after a liveness analysis); a `step` function the driver matches on; pure code inlined into the current state; and `if`, `while`, `for`, `break` and `continue` lowered to transitions between states. Suspensions are marked `await`. Parameters are **threaded fields of state 0**: a parameter the body does not rebind keeps its value across `recurse` (the clock, the handler), and one it rebinds advances. The connection is the `step` function's own argument.
 
-On the default-context path, a suspension allocates no `Join` cell, `Item`, inject or carrier fire. Its completion
-resumes the continuation on the loop thread by raw delivery, a direct call rather than a wakeup round trip.
-Carrier-bound `Conn` bodies capture shared delivery in their first step, so raw socket completions enqueue their
-continuation for a carrier instead of resuming it inline. The loop-thread scaling trade below describes the
-default-context path: each connection's steps and resumes run on that one loop thread, which is the ceiling the
-measurements below read.
+The lowering changes what a suspension is: control state becomes data the driver matches on rather than a chain of closures. [01 — Mental model](docs/design/01-mental-model.md) works that distinction through, and [06 — I/O and timers](docs/design/06-io-and-timers.md) covers how a completion reaches the loop and resumes a step.
 
 Details are in [`docs/async-vm.md`](docs/async-vm.md).
 
@@ -95,45 +54,28 @@ Details are in [`docs/async-vm.md`](docs/async-vm.md).
 
 The toolchain uses both lake and nix.
 
-| File | For | Toolchain |
-|---|---|---|
-| `lean-toolchain` | `elan` users | `leanprover/lean4:v4.35.0` |
-| `flake.nix` | `nix` users | the official `v4.35.0` binary release |
+| File             | For          | Toolchain                             |
+| ---------------- | ------------ | ------------------------------------- |
+| `lean-toolchain` | `elan` users | `leanprover/lean4:v4.35.0`            |
+| `flake.nix`      | `nix` users  | the official `v4.35.0` binary release |
 
-The nix path builds that release from nixpkgs' own derivation rather than installing through `elan`, because
-`elan` resolves `lean-toolchain` by downloading from the network, which an offline run may not do. nixpkgs
-tracks `nixos-unstable` with no revision written in the flake: `flake.lock` records the revision actually
-resolved, and `nix flake update` advances it.
+The nix path builds that release from nixpkgs' own derivation rather than installing through `elan`, because `elan` resolves `lean-toolchain` by downloading from the network, which an offline run may not do. nixpkgs tracks `nixos-unstable` with no revision written in the flake: `flake.lock` records the revision actually resolved, and `nix flake update` advances it.
 
 ```sh
 nix develop -c lake build              # the library and its proofs
 ```
 
-The library needs nothing but the Lean toolchain. The executables are built on demand — `lake exe controls`,
-`lake exe defuncEcho`, `lake exe tcpClient` — and **those** need one thing more: `c/netuv.c`, the socket shim, is
-an `extern_lib`, so Lake compiles it, archives it and links it into every executable of this package, which
-needs **libuv** (`uv.h` to compile, `-luv` to link). It is the only dependency outside the toolchain; the dev
-shell provides it, and a build without it still gets the library.
+The library needs nothing but the Lean toolchain. The executables are built on demand — `lake exe controls`, `lake exe defuncEcho`, `lake exe tcpClient` — and **those** need one thing more: `c/netuv.c`, the socket shim, is an `extern_lib`, so Lake compiles it, archives it and links it into every executable of this package, which needs **libuv** (`uv.h` to compile, `-luv` to link). It is the only dependency outside the toolchain; the dev shell provides it, and a build without it still gets the library.
 
-4.35 rather than 4.34 is deliberate: `Std.WP`, the weakest-precondition framework the proof strategy leans on,
-does not exist before 4.35.
+4.35 rather than 4.34 is deliberate: `Std.WP`, the weakest-precondition framework the proof strategy leans on, does not exist before 4.35.
 
-One gotcha, because it looks like a code failure when it happens: the flake's `lean4` is an `overrideAttrs` of
-nixpkgs' derivation, which no binary cache serves, so a store that lacks it compiles Lean from source — an hour
-or more. Until the store has it, the same commands can run through the toolchain `lean-toolchain` names, which
-`elan` provides at the same version; say which of the two ran.
+One gotcha, because it looks like a code failure when it happens: the flake's `lean4` is an `overrideAttrs` of nixpkgs' derivation, which no binary cache serves, so a store that lacks it compiles Lean from source — an hour or more. Until the store has it, the same commands can run through the toolchain `lean-toolchain` names, which `elan` provides at the same version; say which of the two ran.
 
-`lake build` also prints the `#print axioms` audit from `LeanIn/Theory/Bridge.lean`, reporting what the model's
-theorems rest on: the pure-model theorems rest on Lean's `propext`, `Quot.sound` and `Classical.choice`, and
-the bridge theorems additionally name the primitive specifications they consume as axioms (`clock_spec`,
-`lock_spec`, `unlock_spec`, `wait_spec`, `notifyOne_spec`, `notifyAll_spec`) — the trusted base
-[`docs/proof-strategy.md`](docs/proof-strategy.md) describes.
+`lake build` also prints the `#print axioms` audit from `LeanIn/Theory/Bridge.lean`, reporting what the model's theorems rest on: the pure-model theorems rest on Lean's `propext`, `Quot.sound` and `Classical.choice`, and the bridge theorems additionally name the primitive specifications they consume as axioms (`clock_spec`, `lock_spec`, `unlock_spec`, `wait_spec`, `notifyOne_spec`, `notifyAll_spec`) — the trusted base that [`docs/proof-strategy.md`](docs/proof-strategy.md) describes.
 
 ## Run
 
-Each executable builds on demand. No LeanIn executable serves HTTP: the `server`, `stdServer`, `hello`,
-`h1bench`, `stdEcho`, `streamEcho`, `dispatchBench`, `stdBench`, `compatProbe` and `h1Target` programs were
-removed in 0.11.0 with the library target, handler layer and benchmark harness they were built for.
+Each executable builds on demand. No LeanIn executable serves HTTP: the `server`, `stdServer`, `hello`, `h1bench`, `stdEcho`, `streamEcho`, `dispatchBench`, `stdBench`, `compatProbe` and `h1Target` programs were removed in 0.11.0 with the library target, handler layer and benchmark harness they were built for.
 
 ```sh
 nix develop -c lake exe controls        # runtime controls: the primitive bridge and the executor scenarios
@@ -148,24 +90,15 @@ nix develop -c bash tests/tcp-client-contract.sh TC1  # the TCP client's fixture
 nix fmt                                 # treefmt over nix, shell, markdown and TOML
 ```
 
-`nix fmt` runs treefmt: `nixfmt`, `deadnix` and `statix` on Nix, `shfmt` and `shellcheck` on shell, `mdformat`
-on Markdown and `taplo` on TOML. Lean sources are the one file type it does not cover — neither treefmt-nix nor
-nixpkgs ships a Lean formatter.
+`nix fmt` runs treefmt: `nixfmt`, `deadnix` and `statix` on Nix, `shfmt` and `shellcheck` on shell, `mdformat` on Markdown and `taplo` on TOML. Lean sources are the one file type it does not cover — neither treefmt-nix nor nixpkgs ships a Lean formatter.
 
-The shell runs `lake` and `lean` under `nice -n 19` by default, so elaborating `Std` yields to anything
-interactive; `LEANIN_LEAN_NICE=0 nix develop` opts out.
+The shell runs `lake` and `lean` under `nice -n 19` by default, so elaborating `Std` yields to anything interactive; `LEANIN_LEAN_NICE=0 nix develop` opts out.
 
-Scenarios name an actor, an external boundary and an observable outcome, and live with their executable checks
-in `tests/*.md` and the adjacent shell fixture. `tests/ModelOracle.lean` computes the pure-model side of the
-executor scenarios independently.
+Scenarios name an actor, an external boundary and an observable outcome, and live with their executable checks in `tests/*.md` and the adjacent shell fixture. `tests/ModelOracle.lean` computes the pure-model side of the executor scenarios independently.
 
 ## Benchmark
 
-There is no request benchmark in this tree. The request benchmarks measured LeanIn's HTTP server against Node
-and the shipped `Std.Http.Server`, and the server, the arms it drove (`server`, `hello keep`, `stdServer`) and
-the `bench/` harness were removed in 0.11.0, so those rows cannot be re-run from this repository. They are kept
-in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) as the run records they are, each with the commit it was
-measured on; that page's §1 states which of its sections are such a record.
+There is no request benchmark in this tree. The request benchmarks measured LeanIn's HTTP server against Node and the shipped `Std.Http.Server`, and the server, the arms it drove (`server`, `hello keep`, `stdServer`) and the `bench/` harness were removed in 0.11.0, so those rows cannot be re-run from this repository. They are kept in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) as the run records they are, each with the commit it was measured on; that page's §1 states which of its sections are such a record.
 
 What this tree does measure is the runtime itself, through the printed diagnostics in `LeanIn/Test/Control.lean`:
 
@@ -174,47 +107,45 @@ nix develop -c lake exe controls --runtime-bench   # the two server shapes, and 
 nix develop -c lake exe controls --runtime-sync    # the sync primitives, against Std.Sync
 ```
 
-Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the drift band that governs how much
-a single reading attributes.
+Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the drift band that governs how much a single reading attributes.
 
 ## Documentation
 
-| Document | Contents |
-|---|---|
-| [`PLAN.md`](docs/PLAN.md#012-roadmap) | The plan, the 0.12 roadmap, and the status |
-| [`docs/decisions.md`](docs/decisions.md) | D0–D30, all closed, each with its evidence — and the limits each entry leaves open |
-| [`docs/interface.md`](docs/interface.md) | The fixed interface: one spec, two implementations |
-| [`docs/tokio-workplan.md`](docs/tokio-workplan.md) | The eighteen deliverables of the current milestone, with the evidence each requires |
-| [`docs/nats-transport-plan.md`](docs/nats-transport-plan.md) | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next |
-| [`docs/transport.md`](docs/transport.md) | The TCP and pinned carriers' cancellation and close semantics, with the limits and non-goals |
-| [`docs/proof-strategy.md`](docs/proof-strategy.md) | Property ladder, three-layer architecture, trusted base, the hard parts |
-| [`docs/primitive-theory.md`](docs/primitive-theory.md) | What the externs guarantee: axioms, discharge, control tests |
-| [`docs/tokio-map.md`](docs/tokio-map.md) | What we are taking from Tokio, component by component, with line anchors |
-| [`docs/async-vm.md`](docs/async-vm.md) | The defunctionalization approach: raw delivery, `VM`, `async` |
-| [`docs/async-guide.md`](docs/async-guide.md) | Writing a server with `async`: result-bearing declarations, the callback integration form, the effect set, the rules, and the limits |
-| [`docs/lean-scheduler.md`](docs/lean-scheduler.md) | The scheduler Lean actually uses today, read out of the runtime source |
-| [`docs/lean-concurrency-today.md`](docs/lean-concurrency-today.md) | What Lean 4.35 already gives you, and the measured gaps |
-| [`docs/reading-list.md`](docs/reading-list.md) | Annotated primary sources for proving scheduler facts, with verification status |
-| [`docs/evidence.md`](docs/evidence.md) | Every measured and read-first-hand fact, with commands and anchors |
-| [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) | Measured performance, its instruments, and the shapes where we are worse |
-| [`docs/introduction.md`](docs/introduction.md) | The first-principles introduction and design series, from mental model to using LeanIn |
+| Document                                                           | Contents                                                                                                                             |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| [`PLAN.md`](docs/PLAN.md#012-roadmap)                              | The plan, the 0.12 roadmap that shipped, and the status                                                                              |
+| [`ROADMAP.md`](ROADMAP.md)                                         | The current cycle: 0.13 quality work, closed without a version                                                                       |
+| [`docs/decisions.md`](docs/decisions.md)                           | D0–D30, all closed, each with its evidence — and the limits each entry leaves open                                                   |
+| [`docs/interface.md`](docs/interface.md)                           | The fixed interface: one spec, two implementations                                                                                   |
+| [`docs/tokio-workplan.md`](docs/tokio-workplan.md)                 | The eighteen deliverables of the current milestone, with the evidence each requires                                                  |
+| [`docs/nats-transport-plan.md`](docs/nats-transport-plan.md)       | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next                                         |
+| [`docs/transport.md`](docs/transport.md)                           | The TCP and pinned carriers' cancellation and close semantics, with the limits and non-goals                                         |
+| [`docs/proof-strategy.md`](docs/proof-strategy.md)                 | Property ladder, three-layer architecture, trusted base, the hard parts                                                              |
+| [`docs/primitive-theory.md`](docs/primitive-theory.md)             | What the externs guarantee: axioms, discharge, control tests                                                                         |
+| [`docs/tokio-map.md`](docs/tokio-map.md)                           | What we are taking from Tokio, component by component, with line anchors                                                             |
+| [`docs/async-vm.md`](docs/async-vm.md)                             | The defunctionalisation approach: raw delivery, `VM`, `async`                                                                        |
+| [`docs/async-guide.md`](docs/async-guide.md)                       | Writing a server with `async`: result-bearing declarations, the callback integration form, the effect set, the rules, and the limits |
+| [`docs/lean-scheduler.md`](docs/lean-scheduler.md)                 | The scheduler Lean actually uses today, read out of the runtime source                                                               |
+| [`docs/lean-concurrency-today.md`](docs/lean-concurrency-today.md) | What Lean 4.35 already gives you, and the measured gaps                                                                              |
+| [`docs/reading-list.md`](docs/reading-list.md)                     | Annotated primary sources for proving scheduler facts, with verification status                                                      |
+| [`docs/evidence.md`](docs/evidence.md)                             | Every measured and read-first-hand fact, with commands and anchors                                                                   |
+| [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)                       | Measured performance, its instruments, and the shapes where we are worse                                                             |
+| [`docs/introduction.md`](docs/introduction.md)                     | The first-principles introduction and design series, from mental model to using LeanIn                                               |
 
 ## Reference material
 
-`Vendor/tokio/` is a read-only copy of the Tokio source, kept so that "this algorithm came from Tokio" is
-checkable line by line. It is outside the build and carries Tokio's own licence.
+`Vendor/tokio/` is a read-only copy of the Tokio source, kept so that "this algorithm came from Tokio" is checkable line by line. It is outside the build and carries Tokio's own licence.
 
 ## Licence
 
-Apache License 2.0 — the full text is [`LICENSE`](LICENSE), and the attribution it asks for is in
-[`NOTICE`](NOTICE).
+Apache License 2.0 — the full text is [`LICENSE`](LICENSE), and the attribution it asks for is in [`NOTICE`](NOTICE).
 
 Copyright 2026 Scidonia Limited.
 
 ## Releases
 
-- **0.10.0** - the runtime and pinned-transport release: the owner-only `PinnedClient` with a stable executor
-  token and lossless `Transport.recv?` stop/deadline, owner-route cancellation and handler affinity, and the
-  mailbox pattern. Breaking: the WebSocket client is removed.
+- **0.10.0** - the runtime and pinned-transport release: the owner-only `PinnedClient` with a stable executor token and lossless `Transport.recv?` stop/deadline, owner-route cancellation and handler affinity, and the mailbox pattern. Breaking: the WebSocket client is removed.
 - **0.10.1** - group serving now returns handler errors instead of reporting success.
-- **0.11.0** (upcoming) - removes TLS and HTTP from this repository; downstream protocols own both.
+- **0.11.0** - removal and the non-Windows runtime backlog: TLS and HTTP leave this repository, so downstream protocols own both, alongside the per-loop accept seam, IPv6, and the correctness and contract completions. Released as `v0.11.0` ([`docs/releases/0.11.0.md`](docs/releases/0.11.0.md)).
+- **0.12.0** - the dependent-unblocking runtime and ownership work: owner atomics, the broader cross-executor cancellation, the multi-carrier caller-owned serve, the service placement answer, and the contract and test gaps downstream pins depend on. Released as `v0.12.0` ([`docs/releases/0.12.0.md`](docs/releases/0.12.0.md)).
+- **0.13** - the quality-work cycle: the first-principles documentation and the proof-side statements, closed without a version. No runtime or API behaviour changed, so it landed on `main` as a docs merge, no `0.13.0` tag is cut, and downstreams do not bump pins ([`ROADMAP.md`](ROADMAP.md)).

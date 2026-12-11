@@ -11,8 +11,8 @@ Status: source-grounded investigation proposal. The proposed changes have not be
 Investigate three candidates in this order:
 
 1. Remove heap-allocated integer boxes from the completion-event bridge.
-2. Verify direct-write fast-path reachability and make recorded completions prevent blocking polls.
-3. Keep loop-owned continuation state outside unnecessarily shared/global reference graphs.
+1. Verify direct-write fast-path reachability and make recorded completions prevent blocking polls.
+1. Keep loop-owned continuation state outside unnecessarily shared/global reference graphs.
 
 The first is a small representation experiment. The second addresses concrete control-flow concerns. The third targets multi-thread marking and the loss of exclusive updates, rather than treating all memory-management cost as ordinary allocation or GC.
 
@@ -22,11 +22,11 @@ Do not combine the three into one performance patch. Retain separate results so 
 
 The current README reports approximately parity with Node at eight concurrent keep-alive connections, a small deficit at one, and a larger deficit at thirty-two. Reported medians are:
 
-| Connections | LeanIn | Node |
-| --- | ---: | ---: |
-| 1 | 70.0 k requests/s | 72.8 k requests/s |
-| 8 | 128.5 k requests/s | 126.9 k requests/s |
-| 32 | 116.1 k requests/s | 125.5 k requests/s |
+| Connections |             LeanIn |               Node |
+| ----------- | -----------------: | -----------------: |
+| 1           |  70.0 k requests/s |  72.8 k requests/s |
+| 8           | 128.5 k requests/s | 126.9 k requests/s |
+| 32          | 116.1 k requests/s | 125.5 k requests/s |
 
 These are distributions on one host, not universal performance claims. The repository records substantial variation, especially in Node's results. Make the primary experiment a paired baseline/candidate comparison; use Node as an external reference after establishing the candidate's effect.
 
@@ -126,7 +126,7 @@ Do not globally suppress wakes based only on an unsynchronized parked/running fl
 The pinned runtime establishes two relevant facts:
 
 1. `src/runtime/io.cpp` treats persistent/global references as potentially multi-threaded, and marks values stored into them accordingly (`ref_maybe_mt`, `lean_st_ref_put`, `lean_st_ref_swap`).
-2. `src/include/lean/lean.h` makes `lean_is_exclusive` return false for multi-threaded objects.
+1. `src/include/lean/lean.h` makes `lean_is_exclusive` return false for multi-threaded objects.
 
 Thus publishing a continuation into a global reference can mark newly captured protocol data multi-threaded, increasing reference-counting costs and preventing ordinary exclusive-update reuse. The marking traversal skips graphs already marked shared; do not describe it as a full repeated scan of every object on every insertion.
 
@@ -178,13 +178,13 @@ The previous fixed-slot experiments under shared/global storage do not isolate t
 
 ## Secondary candidates and deferred work
 
-| Candidate | Recommendation |
-| --- | --- |
-| `TreeMap.toList` in `stallNext?` and `sweepDue` | Direct traversal can avoid transient list allocation. Rank below the first experiments: cached-minimum work already measured neutral. |
-| Generated frame reuse | Reassess after establishing whether publication marks the relevant objects shared. Redesigning a frame cannot force exclusive reuse of a multi-threaded object. |
-| More carriers with a wake/inject per completion | Already measured worse. Revisit only with a distinct batching or ownership architecture and a workload that needs it. |
-| Fixed slots under the existing global mutex | Already tested. Do not substitute this for the thread-local ownership experiment. |
-| Response encoding/header micro-rewrites | Previous variants regressed or had a small isolated ceiling. Do not prioritize without new attribution. |
+| Candidate                                       | Recommendation                                                                                                                                                  |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TreeMap.toList` in `stallNext?` and `sweepDue` | Direct traversal can avoid transient list allocation. Rank below the first experiments: cached-minimum work already measured neutral.                           |
+| Generated frame reuse                           | Reassess after establishing whether publication marks the relevant objects shared. Redesigning a frame cannot force exclusive reuse of a multi-threaded object. |
+| More carriers with a wake/inject per completion | Already measured worse. Revisit only with a distinct batching or ownership architecture and a workload that needs it.                                           |
+| Fixed slots under the existing global mutex     | Already tested. Do not substitute this for the thread-local ownership experiment.                                                                               |
+| Response encoding/header micro-rewrites         | Previous variants regressed or had a small isolated ceiling. Do not prioritize without new attribution.                                                         |
 
 ## Measurement and acceptance
 
@@ -194,9 +194,9 @@ Use the existing paired benchmark method with baseline and candidate interleaved
 
 At a minimum report:
 
-| Revision / variant | C | Depth | Completed / errors | CPU/request | Requests/s | p50 / p99 | Mechanism counter |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Baseline / candidate | 1, 8, 32 | 1; optionally 16 | measured | measured | measured | measured | boxes, fast writes, polls, or marking |
+| Revision / variant   | C        | Depth            | Completed / errors | CPU/request | Requests/s | p50 / p99 | Mechanism counter                     |
+| -------------------- | -------- | ---------------- | ------------------ | ----------- | ---------- | --------- | ------------------------------------- |
+| Baseline / candidate | 1, 8, 32 | 1; optionally 16 | measured           | measured    | measured   | measured  | boxes, fast writes, polls, or marking |
 
 Count paired signs and report effect sizes and spread. If an effect remains inside noise, call it inconclusive rather than proving the mechanism irrelevant. Separate short controlled comparisons from sustained-load checks.
 

@@ -118,12 +118,12 @@ Define a small operational model containing a protected heap, object identity, a
 Prove:
 
 1. **Primitive observations:** `get` and `size` leave protected state unchanged and their results contain no protected locations.
-2. **Reader composition:** sequencing and pure continuations preserve the no-protected-reference property of results and accessible client environments, under an appropriate semantic relation.
-3. **Fraction conservation:** the sum of shares assigned to active leaves equals the authority allocated to their subtree; do not double-count internal tree nodes.
-4. **Exclusion:** no write transition is enabled while any protected reader remains active.
-5. **Join:** completing a subtree restores its authority only when all descendants have stopped and its result contains no protected aliases.
-6. **Write preservation:** certified write primitives preserve the protected ownership invariant when executed exclusively.
-7. **Whole-program safety:** composition preserves these properties from construction through session completion.
+1. **Reader composition:** sequencing and pure continuations preserve the no-protected-reference property of results and accessible client environments, under an appropriate semantic relation.
+1. **Fraction conservation:** the sum of shares assigned to active leaves equals the authority allocated to their subtree; do not double-count internal tree nodes.
+1. **Exclusion:** no write transition is enabled while any protected reader remains active.
+1. **Join:** completing a subtree restores its authority only when all descendants have stopped and its result contains no protected aliases.
+1. **Write preservation:** certified write primitives preserve the protected ownership invariant when executed exclusively.
+1. **Whole-program safety:** composition preserves these properties from construction through session completion.
 
 Model higher-order continuations honestly. If the proof models only first-order command trees, say so; that does not establish a theorem for arbitrary Lean continuations. A semantic relation for client values/functions or a precisely stated abstraction-boundary assumption is needed. Avoid introducing a large reflective language just to disguise this obligation.
 
@@ -135,11 +135,11 @@ Internal construction removes caller-provided aliases, but compiler sharing and 
 
 Distinguish three deliverables:
 
-| Claim | Evidence |
-| --- | --- |
-| Read/write protocol and fraction conservation | Proofs over the structured execution semantics |
-| No escaping protected aliases in that semantics | Primitive ownership specs plus composition theorem |
-| Actual compiled in-place updates | Runtime assertions and compiled-code harness; stronger correspondence remains future work |
+| Claim                                           | Evidence                                                                                  |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Read/write protocol and fraction conservation   | Proofs over the structured execution semantics                                            |
+| No escaping protected aliases in that semantics | Primitive ownership specs plus composition theorem                                        |
+| Actual compiled in-place updates                | Runtime assertions and compiled-code harness; stronger correspondence remains future work |
 
 Concurrent sharing may also affect runtime representation and reference-count handling. Do not assume that the state becomes physically exclusive immediately after tasks have returned; verify it with the pinned runtime.
 
@@ -169,16 +169,16 @@ Check exclusivity before writes following concurrent reads. Add the counter/log 
 
 ## 10. Required acceptance evidence
 
-| Case | Expected outcome |
-| --- | --- |
-| Write, two overlapping readers, join, write | Correct results; no write overlaps readers; compiled exclusivity checked |
-| Nested parallel readers | All descendants joined before next write |
-| Attempted write inside `Reader` | Rejected by the public API |
-| Attempted raw-array extraction or forged runner | Rejected through all audited public routes |
-| Reader returns a closure over a scalar observation | Accepted; closure does not retain protected storage |
-| Reader failure while sibling is running | No subsequent write until sibling has stopped; error semantics recorded |
-| Reuse one program description in two fresh sessions | Independent objects and results |
-| Literal/CSE/shared-array controls in the existing harness | Continue to expose actual sharing; no inflated uniqueness claims |
+| Case                                                      | Expected outcome                                                         |
+| --------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Write, two overlapping readers, join, write               | Correct results; no write overlaps readers; compiled exclusivity checked |
+| Nested parallel readers                                   | All descendants joined before next write                                 |
+| Attempted write inside `Reader`                           | Rejected by the public API                                               |
+| Attempted raw-array extraction or forged runner           | Rejected through all audited public routes                               |
+| Reader returns a closure over a scalar observation        | Accepted; closure does not retain protected storage                      |
+| Reader failure while sibling is running                   | No subsequent write until sibling has stopped; error semantics recorded  |
+| Reuse one program description in two fresh sessions       | Independent objects and results                                          |
+| Literal/CSE/shared-array controls in the existing harness | Continue to expose actual sharing; no inflated uniqueness claims         |
 
 Use controlled internal test barriers to demonstrate actual reader overlap and join ordering without adding public `liftIO`. Validate failure ordering with an internal backend fault-injection mechanism. Functional equality alone does not demonstrate concurrency or exclusivity.
 

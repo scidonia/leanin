@@ -31,16 +31,16 @@ Preserve these strengths. In particular, do not require application authors to g
 
 ## Current friction and desired behavior
 
-| Current compiled surface | Authoring consequence | Desired direction |
-| --- | --- | --- |
-| Last-parameter `onDone` callback; `halt` and terminal-path conventions | Authors implement the result-delivery protocol themselves | Declared result type and ordinary `return`; generated completion machinery |
-| Calls through generated `.run` | Extracting a helper changes how it is called | Ordinary typed calls with a supported lowering or bridge |
-| `.spawn push …` | Executor delivery details enter application signatures | Spawn obtains its route from execution context |
-| Special first carried parameter | Parameter order has operational significance | Ordinary parameters; compiler determines state representation |
-| Field types inferred partly from syntax and later uses | A refactoring across a suspension can require surprising annotations | Elaborate types before lowering; retain explicit annotations as optional assistance |
-| Closed syntactic effect classifier | A wrapper around a known operation can cease to be awaitable | A documented extension/bridge protocol |
-| Destructuring `let` rejected | Normal Lean idioms require manual projections | Ordinary binding patterns in the supported subset |
-| `for` lowered through `.size` and indexing | Familiar syntax has a narrower collection contract than general Lean iteration | Support normal iteration where feasible, or diagnose/document the restriction precisely |
+| Current compiled surface                                               | Authoring consequence                                                          | Desired direction                                                                       |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| Last-parameter `onDone` callback; `halt` and terminal-path conventions | Authors implement the result-delivery protocol themselves                      | Declared result type and ordinary `return`; generated completion machinery              |
+| Calls through generated `.run`                                         | Extracting a helper changes how it is called                                   | Ordinary typed calls with a supported lowering or bridge                                |
+| `.spawn push …`                                                        | Executor delivery details enter application signatures                         | Spawn obtains its route from execution context                                          |
+| Special first carried parameter                                        | Parameter order has operational significance                                   | Ordinary parameters; compiler determines state representation                           |
+| Field types inferred partly from syntax and later uses                 | A refactoring across a suspension can require surprising annotations           | Elaborate types before lowering; retain explicit annotations as optional assistance     |
+| Closed syntactic effect classifier                                     | A wrapper around a known operation can cease to be awaitable                   | A documented extension/bridge protocol                                                  |
+| Destructuring `let` rejected                                           | Normal Lean idioms require manual projections                                  | Ordinary binding patterns in the supported subset                                       |
+| `for` lowered through `.size` and indexing                             | Familiar syntax has a narrower collection contract than general Lean iteration | Support normal iteration where feasible, or diagnose/document the restriction precisely |
 
 `try`/`catch`, `finally`, early return, mutable local state, and common `do` macros should each have an explicit support policy. Their availability in the monadic layer does not establish their availability across suspension in the compiled subset.
 
@@ -103,10 +103,10 @@ The port currently provides `AppM.onExit`, a shared request cancellation flag, a
 Before calling the surface general-purpose, specify:
 
 1. **Child ownership:** which scope owns each child, whether detachment is permitted, and how child errors are observed.
-2. **Scope exit:** whether children are cancelled, joined, or allowed to continue; when resources become unavailable to them.
-3. **Cleanup:** whether it may suspend, its ordering, how cleanup failures interact with the original outcome, and whether cancellation can interrupt it.
-4. **Races/timeouts:** whether the loser is cancelled, whether its registrations are withdrawn, and whether return waits for its cleanup.
-5. **Cancellation:** where it is observed, how a parked operation is woken or retired, and how cancellation differs from an ordinary catchable error.
+1. **Scope exit:** whether children are cancelled, joined, or allowed to continue; when resources become unavailable to them.
+1. **Cleanup:** whether it may suspend, its ordering, how cleanup failures interact with the original outcome, and whether cancellation can interrupt it.
+1. **Races/timeouts:** whether the loser is cancelled, whether its registrations are withdrawn, and whether return waits for its cleanup.
+1. **Cancellation:** where it is observed, how a parked operation is woken or retired, and how cancellation differs from an ordinary catchable error.
 
 Keep the application's ordinary error channel distinct from transport aborts where the HTTP driver requires that distinction. However, transport-specific policy should sit at the connection/request boundary rather than becoming the universal meaning of every async primitive.
 
@@ -153,15 +153,15 @@ Add result-bearing child handles and explicit scopes; settle cancellation, clean
 
 Use programs that reveal authoring and semantic constraints rather than tests that merely mirror compiler output:
 
-| Program | What it should establish |
-| --- | --- |
-| Two-socket relay | Receivers are preserved, EOF can be handled explicitly, read sizes are honored |
-| Handler factored into helpers | Refactoring preserves results, errors, and suspension behavior |
-| Two children returning different types | Concurrency is not restricted to a shared result type |
-| Failure after a suspension inside a local catch | Error handling has the documented lexical scope |
-| Timeout while a child is parked | Loser policy, registration retirement, and cleanup are observable |
-| Streaming handler whose peer disconnects | Request abort reaches the boundary and resources have one cleanup owner |
-| Bounded producer/consumer with early exit | Backpressure and cancellation cooperate without abandoning a waiter |
+| Program                                         | What it should establish                                                       |
+| ----------------------------------------------- | ------------------------------------------------------------------------------ |
+| Two-socket relay                                | Receivers are preserved, EOF can be handled explicitly, read sizes are honored |
+| Handler factored into helpers                   | Refactoring preserves results, errors, and suspension behavior                 |
+| Two children returning different types          | Concurrency is not restricted to a shared result type                          |
+| Failure after a suspension inside a local catch | Error handling has the documented lexical scope                                |
+| Timeout while a child is parked                 | Loser policy, registration retirement, and cleanup are observable              |
+| Streaming handler whose peer disconnects        | Request abort reaches the boundary and resources have one cleanup owner        |
+| Bounded producer/consumer with early exit       | Backpressure and cancellation cooperate without abandoning a waiter            |
 
 Follow the repository's executable-contract idiom. Use deterministic staged completions or harness clocks where needed; retain the stated limits of each observation. For any interpreted/compiled equivalence claim, compare externally visible behavior on both paths and state what remains unproved.
 
@@ -180,29 +180,17 @@ After semantic checks pass, measure representative workloads to ensure the autho
 
 ## Implementation status (2026-10-21)
 
-Released as `v0.3.0`: one declaration form (`async def … : T`), compiler-owned completion through
-`Completion`, delivered `throw`, machine-to-machine result calls, and the callback syntax removed after the
-migration. `v0.2.0` carried the earlier operand, send-policy and shim fixes.
+Released as `v0.3.0`: one declaration form (`async def … : T`), compiler-owned completion through `Completion`, delivered `throw`, machine-to-machine result calls, and the callback syntax removed after the migration. `v0.2.0` carried the earlier operand, send-policy and shim fixes.
 
 Resolved in `v0.2.0` (`edaa99a`):
 
-- Raw effects carry the authored receiver and read size through classification and lowering; `async-operands.sh`
-  observes seven bytes read from one of two connections and written to the other.
-- Bound and unbound sends share one policy: the `Except` is returned to a bound result and discarded by an
-  unbound one, and the continuation runs in both cases.
-- `np_uv_take` now consumes exactly the completed byte count, so a submitted read size is honored even when
-  bytes were already buffered by the shim. The previous whole-buffer take made the size advisory at delivery.
+- Raw effects carry the authored receiver and read size through classification and lowering; `async-operands.sh` observes seven bytes read from one of two connections and written to the other.
+- Bound and unbound sends share one policy: the `Except` is returned to a bound result and discarded by an unbound one, and the continuation runs in both cases.
+- `np_uv_take` now consumes exactly the completed byte count, so a submitted read size is honored even when bytes were already buffered by the shim. The previous whole-buffer take made the size advisory at delivery.
 
 Still open from this handoff:
 
-- Result-bearing declarations and compiler-owned completion: the first slice landed (`async def … : T`,
-  `return`, public `Task.EAsync` entry, `tests/async-result.sh`), and `throw` is delivered as `.error`.
-  `onDone` remains the internal runner parameter; machine-to-machine composition and scopes are still open.
-  Single syntax is now enforced: `async def … : T` is the only declaration form. The callback syntax was
-  removed after all production drivers, test machines, diagnostics and call sites migrated. Machine-to-machine
-  calls keep their payload `T` through a generated `Completion` (`done`/`fail`), and a callee failure reaches
-  the caller's failure channel.
+- Result-bearing declarations and compiler-owned completion: the first slice landed (`async def … : T`, `return`, public `Task.EAsync` entry, `tests/async-result.sh`), and `throw` is delivered as `.error`. `onDone` remains the internal runner parameter; machine-to-machine composition and scopes are still open. Single syntax is now enforced: `async def … : T` is the only declaration form. The callback syntax was removed after all production drivers, test machines, diagnostics and call sites migrated. Machine-to-machine calls keep their payload `T` through a generated `Completion` (`done`/`fail`), and a callee failure reaches the caller's failure channel.
 - Typed helper lowering / extension rules, destructuring `let`, and the collapsed effect classifier.
 - Result-bearing child handles, explicit scopes, and the cancellation/cleanup/timeout lifetime contract.
-- ~~A dedicated runtime fixture for the send-failure policy~~ — added as `tests/async-failure.sh`: a peer RST
-  and a delayed megabyte write, with both bound and unbound machines required to reach a terminal.
+- ~~A dedicated runtime fixture for the send-failure policy~~ — added as `tests/async-failure.sh`: a peer RST and a delayed megabyte write, with both bound and unbound machines required to reach a terminal.

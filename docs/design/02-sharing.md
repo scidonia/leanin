@@ -1,0 +1,43 @@
+# 02 — Sharing
+
+The executor schedules at two scales: a pool for each worker, and one shared inject ([Executor:379–395](../../LeanIn/Sched/Executor.lean#L379-L395)). This chapter follows the ordinary path between a worker's pool and the shared list, then the `Shared` computation type, which is a different use of the word “shared.” The owner-only pinned lane — [04 — Pinning](04-pinning.md)'s subject — is a third path; `takeFor` may alternate it with the ordinary one, but its mechanics are not repeated here ([Executor:745–750](../../LeanIn/Sched/Executor.lean#L745-L750)).
+
+## The worker's pool
+
+A pool is a worker's own bounded FIFO ring plus a one-slot LIFO buffer. Submission appends to the ring while there's room; spawn puts the new task in the slot ([Pool:41–57](../../LeanIn/Sched/Pool.lean#L41-L57), [Pool:181–228](../../LeanIn/Sched/Pool.lean#L181-L228)). Both act on that worker's own pool, not the shared list.
+
+When the ring is full, it does not grow and nothing is dropped: the *older* half stays — intake always appends at the back, so the front half is provably not freshly added — and the *newer* half is evicted as one batch to the shared inject, where any carrier may take it. The item being submitted joins the retained older half rather than going to the inject itself. Spawn's slot displacement uses this exact same rule, so a task the LIFO slot pushes out can overflow too, by the same split ([Pool:195–218](../../LeanIn/Sched/Pool.lean#L195-L218)).
+
+The LIFO slot is served while its allowance lasts. When the allowance is spent with the slot occupied, the slot is cleared for the shared inject before the ring is consulted ([Pool:136–171](../../LeanIn/Sched/Pool.lean#L136-L171)).
+
+The ordinary take runs that pool decision. If it finds no item, it tries one steal from the next worker's ring only when another worker exists, then pops the shared inject ([Executor:711–743](../../LeanIn/Sched/Executor.lean#L711-L743)). The steal takes one item from the victim's ring and never the LIFO slot ([Executor:695–709](../../LeanIn/Sched/Executor.lean#L695-L709), [Pool:90–93](../../LeanIn/Sched/Pool.lean#L90-L93)).
+
+When nothing is found, the worker parks only after re-checking its own queue, pinned lane, shared list and stopping flag ([Executor:771–811](../../LeanIn/Sched/Executor.lean#L771-L811)). The operational contracts for queue order, the allowance and the scheduling obligations are in [`docs/interface.md:25–69`](../interface.md#L25-L69), [`docs/interface.md:111–126`](../interface.md#L111-L126), and [`docs/interface.md:160–168`](../interface.md#L160-L168).
+
+## The shared inject
+
+The inject is one cell holding the shared items and the idle bookkeeping, under one lock; the lock order is pool before inject ([Executor:19–36](../../LeanIn/Sched/Executor.lean#L19-L36)).
+
+`Executor.pushItems` appends a batch and unparks one parked worker; `pushInjectRaw` pushes one item; `popInject` takes the front ([Executor:500–522](../../LeanIn/Sched/Executor.lean#L500-L522)). `Runtime.sharedPush` is the shared route as a push function: it pushes into the inject and also wakes the I/O loop's park ([Runtime/Basic:66–81](../../LeanIn/Runtime/Basic.lean#L66-L81)). A root normally enters the shared list because no worker owns it; `runFresh` and `run`'s fresh branch are the exception, firing the root on the calling thread ([Runtime/Basic:33–42](../../LeanIn/Runtime/Basic.lean#L33-L42)).
+
+## Two different shareds
+
+"Shared" means two different things in this chapter, and keeping them apart matters. The shared inject, above, is the scheduler's queue — a place work waits. `Shared α` is a computation *type* — a kind of value a caller writes code against. A `Shared α` computation is simply one that isn't tied to any one carrier's connection: it can run, or resume, on whichever carrier happens to be free, the way ordinary movable work can — unlike a `Pinned` computation ([04 — Pinning](04-pinning.md)), which is locked to the carrier that owns its connection.
+
+A caller builds one the usual way: `pure`/`Shared.ret` wraps a plain value into a pure `Shared` computation with no failure case, and `Shared.ofEAsync` builds one from a computation that can fail, lifting a `Task.EAsync IO.Error α` into `Shared (Except IO.Error α)`. Composition uses the ordinary `Monad` instance — the same `do`/`bind` as any other computation type here.
+
+What a caller can't do is reach inside one. The one public way out is `Shared.repr` — but its result is the opaque `Shared.Repr α`: no exposed constructor, no field. The underlying `Task.Async α` step a `Shared` computation actually runs stays behind the private `Shared.toAsync`, unreachable from outside this file ([Net:265–276](../../LeanIn/Runtime/Net.lean#L265-L276), [284–302](../../LeanIn/Runtime/Net.lean#L284-L302), [764–771](../../LeanIn/Runtime/Net.lean#L764-L771)).
+
+`EAsync ε α` is a smaller, separate idea: `Async (Except ε α)`, an ordinary async computation whose value happens to be an `Except`. It exists so a failing computation composes the normal way — the error rides along in the value and `bind` short-circuits the chain on `.error` — rather than needing a second failure channel the task layer has to understand specially; the task layer itself gains no new scheduling or resolution law from it ([Task/Error:14–23](../../LeanIn/Task/Error.lean#L14-L23)).
+
+### From the systems side
+
+Read the pool as a per-worker run queue with a front slot, and the inject as the shared overflow list. A take spends the local pool decision, at most one steal from another worker's ring, then the inject.
+
+### From the Lean side
+
+`Shared α` is a carrier-unbound computation type; its public surface is `repr : Shared.Repr α`, while the runtime step is an implementation detail.
+
+## References
+
+The full contracts are in [`docs/interface.md`](../interface.md), the authoring surface is in [`docs/async-guide.md`](../async-guide.md), and the Tokio comparison is in [`docs/tokio-map.md`](../tokio-map.md).
