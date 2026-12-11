@@ -2,6 +2,7 @@ module
 
 public import Std
 public import LeanIn.Data.Slots
+public import LeanIn.Data.Deque
 
 
 public section
@@ -43,6 +44,12 @@ conjunct load-bearing — without it, a `pop` on a non-empty ring could return `
 In `LeanIn.slot_ne`, and nowhere else. It says distinct live indices occupy distinct slots, so the ghost
 view reads distinct elements and a write at the free position cannot disturb a live one. Nothing below the
 ghost view ever sees `%`.
+
+The scheduler's own ring is a second, separate container defined at the end of this file. It is bounded like
+the public ring but built on the two-list `Deque`, because its ordinary path must not copy a store: on a cell
+another thread has already reached, a marked `Array` is never exclusive. Its ordinary cost is O(1) amortised,
+not a worst-case bound. The public ring above stays unchanged: it is the Array-backed baseline and the
+container the historical measurements price.
 -/
 
 namespace LeanIn
@@ -312,6 +319,192 @@ example : (Ring.pop (Ring.push (emptyRing Nat 4) 7)).1.isSome := by
 #print axioms LeanIn.pop_toList
 #print axioms LeanIn.push_wf
 #print axioms LeanIn.pop_wf
+
+/-! ### The owner ring
+
+The public container above is the Array-backed baseline. The scheduler's own ring needs the same surface over
+a bound, but it is written by one owner while that owner holds the pool's mutex, and a cell another thread has
+already reached stores a marked value: a marked `Array` is never exclusive, so every `Ring.push` copies all
+`cap` slots (`docs/PERFORMANCE.md`, §4.5). `OwnerRing` therefore keeps its elements the way the shared inject
+does: `LeanIn.Data.Deque`'s two lists, a push consing one cell onto `back` and a pop reading the head of
+`front`.
+
+The ordinary owner operation is **O(1) amortised**: a pop that finds `front` empty reverses `back` into it,
+and that walk is linear in the backlog and paid once. It is not a worst-case bound. The full-ring overflow in
+`LeanIn.Sched.Pool.toRing` rebuilds the kept half, and is the separately covered path.
+
+The store's count and its two sides agree **intrinsically**: `storeWF` is a field, so every value of this
+public structure carries the proof, `size` is the store's own stored count (O(1)), and `toList` is exact for
+every value rather than for one a caller was told to assume well-formed. `WF` is then only the bound.
+-/
+
+section
+omit [Inhabited α]
+
+/-- A bounded owner ring over the two-list deque. `cap` is a type parameter, not a field: the bound is a
+static claim about the value's use, and `WF` ties the count to it. -/
+structure OwnerRing (α : Type) (cap : Nat) where
+  /-- The two-list store: pushes enter at the back, reads leave the front. -/
+  store : Deque α
+  /-- The store's own consistency: its count is its two sides' lengths. A proof field, so it costs nothing
+  at runtime and every value is exact. -/
+  storeWF : store.WF
+
+namespace OwnerRing
+
+/-- Live elements: the store's own count, a stored field, so the capacity test never walks a list. -/
+@[expose] def size (r : OwnerRing α cap) : Nat := r.store.size
+
+/-- **The ghost view**: the store's live elements, oldest first. Exact for every value because the store's
+consistency is carried. -/
+@[expose] def toList (r : OwnerRing α cap) : List α := r.store.toList
+
+/-- Well-formedness for a bounded ring: the live count fits the capacity. The store's own consistency is
+intrinsic, so this is the one part a value can still fail. -/
+@[expose] def WF (r : OwnerRing α cap) : Prop := r.size ≤ cap
+
+instance : Inhabited (OwnerRing α cap) where
+  default := { store := { front := [], back := [], size := 0 }, storeWF := by simp [Deque.WF] }
+
+instance [Repr α] : Repr (OwnerRing α cap) where
+  reprPrec r n := Repr.reprPrec r.store n
+
+/-- The empty owner ring: no store cells and nothing held. -/
+def empty (α : Type) (cap : Nat) : OwnerRing α cap :=
+  { store := { front := [], back := [], size := 0 }, storeWF := by simp [Deque.WF] }
+
+/-- A fresh owner ring is well-formed: nothing is held. -/
+theorem empty_wf (cap : Nat) : (empty α cap).WF := by
+  show (empty α cap).size ≤ cap
+  unfold empty size
+  simp
+
+/-- **The ghost view has as many elements as the ring reports.** Unconditional: `storeWF` is carried by the
+value, so the store's view and its count agree for every public value. -/
+theorem toList_length (r : OwnerRing α cap) : r.toList.length = r.size := by
+  unfold toList size
+  exact Deque.toList_length r.store r.storeWF
+
+/-- Push at the back: one new cell, nothing existing written. -/
+@[expose] def push (r : OwnerRing α cap) (x : α) : OwnerRing α cap :=
+  { store := r.store.push x, storeWF := Deque.push_wf r.store x r.storeWF }
+
+/-- **A push appends to the view.** -/
+theorem push_toList (r : OwnerRing α cap) (x : α) : (r.push x).toList = r.toList ++ [x] :=
+  Deque.push_toList r.store x
+
+/-- A push adds one to the count, with no store walk. -/
+theorem push_size (r : OwnerRing α cap) (x : α) : (r.push x).size = r.size + 1 := rfl
+
+/-- A push keeps the bound when there was room. -/
+theorem push_wf (r : OwnerRing α cap) (x : α) (hroom : r.size < cap) : (r.push x).WF := by
+  have h : r.size + 1 ≤ cap := by omega
+  simpa only [WF, push_size] using h
+
+/-- A successful pop's store is well-formed: the deque's own pop preserves it. -/
+theorem pop_store_wf (r : OwnerRing α cap) (hpos : 0 < r.size) : (r.store.pop).2.WF :=
+  Deque.pop_wf r.store r.storeWF (by simpa only [size] using hpos)
+
+/-- Pop the oldest: the head of the read side, reversing the write side into it when the read side is empty.
+The guard is the count, so a value outside the bound cannot be popped past what it counts. -/
+@[expose] def pop (r : OwnerRing α cap) : Option α × OwnerRing α cap :=
+  if h : 0 < r.size then
+    let p := r.store.pop
+    match p.1 with
+    | some x => (some x, { store := p.2, storeWF := pop_store_wf r h })
+    | none   => (none, r)
+  else (none, r)
+
+/-- **A pop removes from the front of the view.** -/
+theorem pop_toList (r : OwnerRing α cap) (hpos : 0 < r.size) :
+    ∃ x, (r.pop).1 = some x ∧ r.toList = x :: (r.pop).2.toList := by
+  have hsz : 0 < r.store.size := by simpa only [size] using hpos
+  obtain ⟨x, hx, hlist⟩ := Deque.pop_toList r.store r.storeWF hsz
+  unfold pop
+  rw [dite_eq_left hpos]
+  dsimp only
+  rw [hx]
+  exact ⟨x, rfl, hlist⟩
+
+/-- **Popping leaves one fewer element.** -/
+theorem pop_size (r : OwnerRing α cap) (hpos : 0 < r.size) :
+    (r.pop).2.size + 1 = r.size := by
+  obtain ⟨x, _, hlist⟩ := pop_toList r hpos
+  have h := congrArg List.length hlist
+  simp only [List.length_cons] at h
+  rw [toList_length, toList_length] at h
+  omega
+
+/-- A pop that returned an element had one: the guard is the count. -/
+theorem pop_isSome_size {r : OwnerRing α cap} (h : (r.pop).1.isSome) : 0 < r.size := by
+  by_cases hpos : 0 < r.size
+  · exact hpos
+  · unfold pop at h
+    rw [dite_eq_right hpos] at h
+    simp at h
+
+/-- Keep the first `min k size` live elements and shed the rest. Rebuilding the kept prefix from a list view
+is proportional to the ring size and is used on the full-ring overflow path, and it is not the only
+linear-time operation: ordinary pushes are O(1), pops are O(1) amortized, but a single Deque `pop` may
+reverse `back` into `front` and be linear. -/
+@[expose] def keepFirst (r : OwnerRing α cap) (k : Nat) : OwnerRing α cap :=
+  let n := min k r.size
+  { store := { front := r.store.toList.take n, back := [], size := n },
+    storeWF := by
+      show n = (r.store.toList.take n).length + [].length
+      rw [List.length_take]
+      have hn : n ≤ r.store.toList.length := by
+        have hlen : r.store.toList.length = r.size := by
+          have h := toList_length r
+          unfold toList at h
+          exact h
+        rw [hlen]
+        exact Nat.min_le_right _ _
+      rw [Nat.min_eq_left hn]
+      simp }
+
+/-- The kept ring's count is the prefix length, with no store walk. -/
+theorem keepFirst_size (r : OwnerRing α cap) (k : Nat) :
+    (r.keepFirst k).size = min k r.size := rfl
+
+/-- **Shedding from the back does not disturb the front.** The kept ring's view is the first `min k size` of
+the old view — the specification's `take`. -/
+theorem keepFirst_toList (r : OwnerRing α cap) (k : Nat) :
+    (r.keepFirst k).toList = r.toList.take (min k r.size) := by
+  unfold keepFirst toList size
+  simp only [Deque.toList, List.reverse_nil, List.append_nil]
+
+/-- Shedding keeps the bound. -/
+theorem keepFirst_wf (r : OwnerRing α cap) (k : Nat) (hw : r.WF) : (r.keepFirst k).WF := by
+  unfold WF at hw ⊢
+  rw [keepFirst_size]
+  exact Nat.le_trans (Nat.min_le_right _ _) hw
+
+/-! ### Vacuity and the audit -/
+
+/-- A fresh owner ring is well-formed. -/
+example : (OwnerRing.empty Nat 8).WF := OwnerRing.empty_wf 8
+
+/-- …and a ring holding more than its capacity is **not**, so `WF` is not true of everything. -/
+example : ¬ (WF (α := Nat) (cap := 4)
+    { store := { front := [1, 2, 3, 4, 5], back := [], size := 5 }, storeWF := rfl }) := by
+  simp [WF, size]
+
+/-- The laws compose: a push is visible in the view. -/
+example : ((OwnerRing.empty Nat 4).push 7).toList = [7] := by
+  rw [OwnerRing.push_toList]
+  simp [OwnerRing.empty, OwnerRing.toList, Deque.toList]
+
+-- The audit: the owner ring's reasoning is Lean's own.
+#print axioms LeanIn.OwnerRing.toList_length
+#print axioms LeanIn.OwnerRing.push_toList
+#print axioms LeanIn.OwnerRing.pop_toList
+#print axioms LeanIn.OwnerRing.pop_size
+#print axioms LeanIn.OwnerRing.keepFirst_toList
+
+end OwnerRing
+
+end
 
 end LeanIn
 

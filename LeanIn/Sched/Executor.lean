@@ -10,8 +10,9 @@ public import LeanIn.Runtime.AtomicUInt64
 
 public import Std.Sync.Mutex
 public section
--- `Pool` is built on `Ring`, whose operations need `Inhabited α` (`toList` falls back to `default`), so
--- anything holding a `Pool` needs the instance in scope. Carried once here rather than at each mention.
+-- `Pool` is built on `OwnerRing`, whose ghost view is exact and whose operations need nothing from `α`:
+-- holding a `Pool` does not require `Inhabited α`. The variable below is still carried for this file's own
+-- declarations, once here rather than at each mention.
 set_option linter.unusedSectionVars false
 
 /-!
@@ -376,7 +377,10 @@ end Executor
 every lock, one mutex over the shared cell, and one condvar every park waits on. -/
 structure Executor (α : Type) (cap : Nat) where
   private mk ::
-  /-- One pool per carrier, each behind its own lock. -/
+  /-- One pool per carrier, each behind its own lock. A pool's ring is an `OwnerRing` over the two-list
+  `LeanIn.Data.Deque`: the capacity is the model's bound rather than an in-place `Array`'s, and the store is
+  never written in place, so a transaction stores only the value it computed and pays no placeholder cell or
+  cap-sized copy. -/
   private workers           : Array (Std.Mutex (Pool α cap))
   /-- One pinned FIFO per carrier, behind its own lock. Only that carrier takes from it; it is not a pool
   lane, so no placement rule, flush or steal can move an entry. -/
@@ -404,16 +408,6 @@ structure Executor (α : Type) (cap : Nat) where
   carrier, mutates nothing and notifies nobody; holding the counters lock can nevertheless contend with
   and delay a carrier's accrual. -/
   private counters          : Std.Mutex (List CarrierCounters)
-  /-- **What a transaction writes into a pool's cell while it holds that pool's lock.**
-
-Writing this value releases the cell's hold on the pool the transaction read, which is necessary for an in-place
-ring write and not sufficient. It helps only while the cell is unshared: once another thread can reach the cell,
-every value stored in it is marked multi-threaded, a marked array is never exclusive, and each ring write copies
-the `cap` slots regardless. That is the state a running carrier's pool is in, and the cost is bounded by `cap`,
-which is why the ring can afford it and the unbounded inject could not (`Data/Deque.lean`). Nothing outside the
-critical section can see the placeholder: the lock is held for the whole transaction, and the value the
-transaction computes is written back before the lock is released. -/
-  poolPlaceholder   : Pool α cap
   /-- **This executor's stable identity**, minted once by `Executor.new`. The runtime puts it on every `Ctx` it
   fires, so an owner-only operation can distinguish this executor's worker `i` from the same index of another
   executor; a worker index alone cannot. -/
@@ -460,7 +454,6 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
            cv                := ← Std.Condvar.new
            metered           := false
            counters          := ← Std.Mutex.new ((List.range n).map (fun _ => ({} : CarrierCounters)))
-           poolPlaceholder   := emptyPool α cap
            token             := token }
 
 /-- **This executor's stable identity token**, read by the runtime when it builds a step's `Ctx`. The represen-
@@ -676,7 +669,6 @@ and takes no second section; the overflow, if any, unparks through `pushItems` a
 def Executor.submitLocalRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit :=
   (e.cell i).atomically do
     let p ← get
-    set e.poolPlaceholder
     let r := p.submit x
     set r.2
     if !r.1.isEmpty then e.pushItems r.1
@@ -687,7 +679,6 @@ rule a submit uses. Owner-made, so no wake (see `submitLocalRaw`). -/
 def Executor.spawnLocalRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit :=
   (e.cell i).atomically do
     let p ← get
-    set e.poolPlaceholder
     let r := p.spawn x
     set r.2
     if !r.1.isEmpty then e.pushItems r.1
@@ -707,7 +698,6 @@ cross carriers. -/
 def Executor.stealInto (e : Executor α cap) (_i j : Nat) : IO (Option α) := do
   (e.cell j).atomically do
     let p ← get
-    set e.poolPlaceholder
     let r := p.takeFromRing
     set r.2
     return r.1
@@ -726,7 +716,6 @@ the shared list, and the driver's `takeReport` adds the shared list alone. -/
 private def Executor.takeOrdinaryReport (e : Executor α cap) (i : Nat) : IO (TakeReport α cap) := do
   (e.cell i).atomically do
     let p ← get
-    set e.poolPlaceholder
     let rep := p.takeReport
     set rep.pool
     if !rep.flushed.isEmpty then e.pushItems rep.flushed

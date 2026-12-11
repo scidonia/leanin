@@ -2,7 +2,6 @@ module
 
 public import Std
 public import LeanIn.Data.Ring
-public import LeanIn.Data.Deque
 public import LeanIn.Model.Pool
 
 
@@ -14,9 +13,12 @@ M3's refinement target. `LeanIn.Model.Pool` is the specification and this is the
 actually holds, so the file is built around the **projection** `toModel` and the commutation facts that make
 "the implementation does what the model does" a theorem rather than an intention.
 
-The ring is `LeanIn.Data.Ring` (M2b) rather than a `List`, because the model's `ring` is *bounded* and a
-`List` would turn the capacity into a claim. `Ring.toList` is the ghost view the projection reads — the live
-elements, oldest first — so `push` is the back-append and `pop` the front-take.
+The ring is `OwnerRing` — a bounded FIFO over the two-list `LeanIn.Data.Deque` — rather than a `List`,
+because the model's `ring` is *bounded* and a `List` would turn the capacity into a claim. `OwnerRing.toList`
+is the ghost view the projection reads — the live elements, oldest first — so `push` is the back-append and
+`pop` the front-take. Its ordinary push is O(1) and its ordinary pop is amortised O(1), with a possible
+linear reversal when the read side runs out and is refilled from the write side; that is amortised, not a
+worst-case bound.
 
 **The inject is not a field here.** It is shared by every carrier, so its store is one cell in
 `LeanIn.Sched.Executor` and this pool is inject-free: the placement rule *returns* what overflows, and the
@@ -26,23 +28,26 @@ shared list through instead. `Deque.lean` is the container the shared list is ke
 
 Two things are deliberately not here. The wake protocol lives in the executor, and the script driver that
 produces the executor's records lives with the client. What *is* here, unconditionally, is the overflow's
-commutation: `Ring.keepFirst` sheds the newer half by index — the live count moves and nothing is copied — so
-the halves this implementation keeps and evicts are the model's `take` and `drop` of its list.
+commutation: `OwnerRing.keepFirst` rebuilds the kept prefix from a materialized list view — `r.store.toList`
+is taken, then its kept half becomes the new store — so the halves this implementation keeps and evicts are
+the model's `take` and `drop` of its list. That full-ring overflow is linear in the ring, which is the
+separately covered path: the ordinary push is O(1), and the ordinary pop is amortised O(1) even though one
+take may reverse the write side and be linear.
 `toModel_toRing` states that, and `toModel_submit` and `toModel_spawn` apply it to the two operations that
 place work.
 -/
 
 namespace LeanIn.Sched
 
--- `Ring`'s operations need `Inhabited α` (`toList` falls back to `default`), and this pool is built on
--- them, so the instance travels with the type rather than being repeated at every mention of `Pool`.
-variable {α : Type} [Inhabited α]
+-- The owner ring needs nothing from `α` for its ghost view, so the pool's operations carry no `Inhabited α`
+-- requirement; only `Pool`'s own derived instances ask for what their fields need.
+variable {α : Type}
 
 /-- The implementation's pool. Same fields as `LeanIn.Model.Pool`, with the ring as a container rather
 than a list, and no inject: the shared queue is the executor's cell, not a worker's. -/
 structure Pool (α : Type) (cap : Nat) where
   /-- The bounded FIFO ring: submitted at the back, taken from the front. -/
-  ring      : Ring α cap
+  ring      : OwnerRing α cap
   /-- The one-slot LIFO buffer. Owner-local, never stolen. -/
   lifo      : Option α := none
   /-- LIFO polls used in the current tick: the *consecutive* slot polls since the allowance was last
@@ -56,19 +61,19 @@ structure Pool (α : Type) (cap : Nat) where
   lifoCap   : Nat := 3
 deriving Inhabited, Repr
 
-/-- A fresh pool: an empty ring of `cap` slots and nothing held. -/
+/-- A fresh pool: the ring is an empty bounded queue backed by `LeanIn.Data.Deque`, its capacity is `cap`,
+and nothing is held. Ordinary pushes are O(1); pops are amortised O(1), though a pop may reverse the
+backlog in linear time. -/
 @[expose] def emptyPool (α : Type) (cap : Nat) : Pool α cap :=
-  { ring := emptyRing α cap }
+  { ring := OwnerRing.empty α cap }
 
 /-- The LIFO slot's contribution to a worker's own count: one when the slot is occupied. A named quantity
 rather than a `Bool`-valued `if` at each use, both because the model's list says the same thing and because
 two `if`s that print identically are two different terms when their `Decidable` instances differ. -/
 @[expose] def Pool.slotCount (o : Option α) : Nat := if o.isSome then 1 else 0
 
-omit [Inhabited α] in
 theorem Pool.slotCount_none : Pool.slotCount (none : Option α) = 0 := rfl
 
-omit [Inhabited α] in
 theorem Pool.slotCount_some (x : α) : Pool.slotCount (some x) = 1 := rfl
 
 /-- Work held in this pool's own queue: the ring and the LIFO slot. The inject is not part of a worker's
@@ -206,10 +211,10 @@ does not count: the task was counted when it entered the pool. -/
   if p.ring.size < cap then
     ([], { p with ring := p.ring.push x })
   else
-    -- The newer half leaves by *moving the live count*, not by reading the ring out and rebuilding it: the
-    -- shed elements are at the back of the live range, and `WF` says only the live range is read, so nothing
-    -- is copied and nothing is refilled. The one read of `toList` is over what is still held, and the list it
-    -- produces is exactly the list the specification moves to `inject`.
+    -- The overflow path materializes `live` for the shed suffix, while `keepFirst` separately traverses
+    -- the deque's `toList` to rebuild the kept prefix; both are ring-size proportional. Ordinary pushes
+    -- are O(1), and pops are O(1) amortized, though a single Deque `pop` may reverse `back` into `front`
+    -- and be linear.
     let half := p.ring.size / 2
     let live := p.ring.toList
     (live.drop half, { p with ring := (p.ring.keepFirst half).push x })
@@ -231,16 +236,17 @@ the same rule a submit uses, overflow included, so displacing it cannot silently
 
 The obligations of `interface.md` §6 that this file owns, stated against `toModel`: the accounting, a tick,
 and the two operations that place work — each for the full ring as much as for one with room, and each read
-with the overflow the shared inject receives. What makes the full cases go through is `keepFirst_toList`: the
-eviction is the model's halving of the ghost view rather than a rearrangement free to disagree with it. -/
+with the overflow the shared inject receives. What makes the full cases go through is
+`OwnerRing.keepFirst_toList`: the eviction is the model's halving of the ghost view rather than a
+rearrangement free to disagree with it. -/
 
 /-- **The accounting agrees.** `inFlight` reads the container's `size` plus the slot; the model reads the
-length of its contents. `toList_length` is what makes the ring's two the same quantity, and the slot is one
-case each because the model's list and the implementation's flag are the same fact written two ways. -/
+length of its contents. `OwnerRing.toList_length` is what makes the ring's two the same quantity, and the slot
+is one case each because the model's list and the implementation's flag are the same fact written two ways. -/
 theorem toModel_inFlight (p : Pool α cap) : p.inFlight = p.toModel.inFlight := by
   cases hl : p.lifo <;>
     simp [hl, Pool.inFlight, Pool.slotCount, Pool.toModel, Model.Pool.inFlight, Model.Pool.contents,
-      toList_length]
+      OwnerRing.toList_length]
 
 /-- A tick refreshes the allowance on both sides. -/
 theorem toModel_tick (p : Pool α cap) : (p.tick).toModel = (p.toModel).tick := by
@@ -267,16 +273,18 @@ when full the newer half leaves for the shared list and the new task stays, so t
 holds exactly one more than the pool did. -/
 theorem toRing_inFlight (p : Pool α cap) (x : α) (_hw : p.ring.WF) (_hcap : 0 < cap) :
     (p.toRing x).2.inFlight + (p.toRing x).1.length = p.inFlight + 1 := by
-  have hlen := toList_length p.ring
+  have hlen := OwnerRing.toList_length p.ring
   by_cases hroom : p.ring.size < cap
-  · simp only [Pool.toRing, ite_eq_left hroom, Pool.inFlight, Ring.push, List.length_nil]
+  · simp only [Pool.toRing, ite_eq_left hroom, Pool.inFlight, OwnerRing.push_size,
+      List.length_nil]
     omega
   · have hhalf_le : p.ring.size / 2 ≤ p.ring.size := Nat.div_le_self _ _
     have hmin : min (p.ring.size / 2) p.ring.size = p.ring.size / 2 :=
       Nat.min_eq_left hhalf_le
     have hdrop : (p.ring.toList.drop (p.ring.size / 2)).length = p.ring.size - p.ring.size / 2 := by
-      rw [List.length_drop, toList_length]
-    simp only [Pool.toRing, ite_eq_right hroom, Pool.inFlight, Ring.keepFirst, Ring.push]
+      rw [List.length_drop, OwnerRing.toList_length]
+    simp only [Pool.toRing, ite_eq_right hroom, Pool.inFlight, OwnerRing.keepFirst_size,
+      OwnerRing.push_size]
     rw [hmin, hdrop]
     omega
 
@@ -288,7 +296,7 @@ theorem submit_inFlight (p : Pool α cap) (x : α) (_hw : p.ring.WF) (hcap : 0 <
 
 /-- **A take off the ring holds one fewer item.** The count companion of `takeFromRing`: a successful take
 removes exactly one, and the failure arm is the one that had nothing to remove. -/
-theorem takeFromRing_inFlight (p : Pool α cap) (hw : p.ring.WF)
+theorem takeFromRing_inFlight (p : Pool α cap) (_hw : p.ring.WF)
     (h : (p.takeFromRing).1.isSome) : (p.takeFromRing).2.inFlight + 1 = p.inFlight := by
   unfold Pool.takeFromRing at h ⊢
   cases hp : p.ring.pop with
@@ -297,9 +305,9 @@ theorem takeFromRing_inFlight (p : Pool α cap) (hw : p.ring.WF)
     | some x =>
       have hpos : 0 < p.ring.size := by
         have hsome : (p.ring.pop).1.isSome := by rw [hp]; rfl
-        exact pop_isSome_size hsome
+        exact OwnerRing.pop_isSome_size hsome
       have hps : b.size + 1 = p.ring.size := by
-        have h := pop_size p.ring hw hpos
+        have h := OwnerRing.pop_size p.ring hpos
         rw [hp] at h
         exact h
       simp only [Pool.inFlight]
@@ -314,7 +322,6 @@ theorem flushSlot_inFlight {α : Type} {cap : Nat} {p : Pool α cap} {x : α} (h
     ({ p with lifo := none } : Pool α cap).inFlight + 1 = p.inFlight := by
   simp [Pool.inFlight, Pool.slotCount, hl]
 
-omit [Inhabited α] in
 /-- A tick changes only the allowance, so the pool's own count is untouched: the refresh in a take's
 transaction moves no item. -/
 theorem tick_inFlight (p : Pool α cap) : (p.tick).inFlight = p.inFlight := rfl
@@ -348,7 +355,6 @@ theorem takeReport_inFlight (p : Pool α cap) (hw : p.ring.WF) (h : (p.takeRepor
       have h' : (p.takeFromRing).1.isSome := by simpa [Pool.takeReport, hpolls, hl] using h
       simpa [Pool.takeReport, Pool.tick, Pool.inFlight, hpolls, hl] using takeFromRing_inFlight p hw h'
 
-omit [Inhabited α] in
 /-- **The allowance's own law.** A take the slot served spends the allowance; any other decision — a flush or
 a ring take — refreshes it. So `lifoPolls` counts *consecutive* slot polls, and the count is per carrier
 because the pool is. -/
@@ -362,7 +368,6 @@ theorem takeReport_lifoPolls (p : Pool α cap) :
     | some x => simp [Pool.takeReport, Pool.tick, hpolls, hl]
     | none => simp [Pool.takeReport, Pool.tick, hpolls, hl]
 
-omit [Inhabited α] in
 /-- **A spent allowance with the slot occupied flushes rather than polling again**, and reports the occupant
 as the decision observed it: the flush is the bound taking effect, and its item is the one it cleared for the
 shared inject. -/
@@ -372,7 +377,6 @@ theorem takeReport_flushes_when_spent (p : Pool α cap) (h : ¬ p.lifoPolls < p.
   | none => simp [hsome] at hl
   | some x => simp [Pool.takeReport, h, hsome]
 
-omit [Inhabited α] in
 /-- **The allowance stays bounded by its cap**: a slot serve increments toward the cap, and every other
 decision refreshes to zero. -/
 theorem takeReport_bounded (p : Pool α cap) :
@@ -413,16 +417,16 @@ the specification's placement. The count companions above are a different statem
 neither replaces the other: the pair form is what ties the container's *contents* to the model's `ring`, and it
 is the proof half of the refinement table.
 
-What makes the full cases go through is `keepFirst_toList` (the eviction is the model's `take` of the ghost
-view) and `push_toList` (the append), with `toList_length` tying the container's `size` to the ghost view's
-length, so the two `if`s split on the same condition. -/
+What makes the full cases go through is `OwnerRing.keepFirst_toList` (the eviction is the model's `take` of
+the ghost view) and `OwnerRing.push_toList` (the append), with `OwnerRing.toList_length` tying the
+container's `size` to the ghost view's length, so the two `if`s split on the same condition. -/
 
 /-- **Placement commutes with the projection.** The implementation's `toRing` returns the overflow for the
 caller to append; threading it through the shared list gives the specification's `toRing`, whose `.1` is the
 whole shared list after the append and whose `.2` is the projected pool. -/
-theorem toModel_toRing (p : Pool α cap) (inj : List α) (x : α) (hw : p.ring.WF) (hcap : 0 < cap) :
+theorem toModel_toRing (p : Pool α cap) (inj : List α) (x : α) (_hw : p.ring.WF) (_hcap : 0 < cap) :
     p.toModel.toRing inj x = (inj ++ (p.toRing x).1, (p.toRing x).2.toModel) := by
-  have hlen := toList_length p.ring
+  have hlen := OwnerRing.toList_length p.ring
   unfold Model.Pool.toRing Pool.toRing
   by_cases hroom : p.ring.size < cap
   · have hroom' : p.toModel.ring.length < p.toModel.cap := by simp only [Pool.toModel]; omega
@@ -430,19 +434,16 @@ theorem toModel_toRing (p : Pool α cap) (inj : List α) (x : α) (hw : p.ring.W
     simp only [List.append_nil]
     refine Prod.ext rfl ?_
     simp only [Pool.toModel]
-    rw [push_toList p.ring x hw hroom]
+    rw [OwnerRing.push_toList p.ring x]
   · have hfull : ¬ (p.toModel.ring.length < p.toModel.cap) := by simp only [Pool.toModel]; omega
     rw [ite_eq_right hfull, ite_eq_right hroom]
     refine Prod.ext ?_ ?_
     · simp only [Pool.toModel, hlen]
     · have hmin : min (p.ring.size / 2) p.ring.size = p.ring.size / 2 :=
         Nat.min_eq_left (Nat.div_le_self _ _)
-      have hle : p.ring.size ≤ cap := hw.2.1
-      have hw' : (p.ring.keepFirst (p.ring.size / 2)).WF := keepFirst_wf p.ring _ hw
-      have hroom' : (p.ring.keepFirst (p.ring.size / 2)).size < cap := by
-        simp only [Ring.keepFirst, hmin]; omega
       simp only [Pool.toModel]
-      rw [push_toList (p.ring.keepFirst (p.ring.size / 2)) x hw' hroom', keepFirst_toList, hmin, hlen]
+      rw [OwnerRing.push_toList (p.ring.keepFirst (p.ring.size / 2)) x,
+        OwnerRing.keepFirst_toList, hmin, hlen]
 
 /-- **Submission commutes with the projection.** `Model.Pool.submit` is `toRing` plus the count; the count is
 `toModel`'s own `pushed`, so the pair theorem above carries it. -/
