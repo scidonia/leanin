@@ -239,11 +239,14 @@ The release is cut after the slate lands and the full gate is green; the final p
       "ownedPaths": [
         "LeanIn/Sched/Pool.lean",
         "LeanIn/Data/Ring.lean",
+        "LeanIn/Sched/Executor.lean",
         "LeanIn/Sched/Basic.lean",
         "tests/ring-capacity.sh",
         "tests/queue-scaling.sh"
       ],
-      "order": 9,
+      "overlap": "serialize",
+      "overlapNote": "LeanIn/Sched/Executor.lean is a comment-only correction shared with S1/L1/L2; L3 lands first on that file",
+      "order": 1,
       "commit": "runtime: remove the owner ring's capacity-scaled copy",
       "evidence": [
         "tests/ring-capacity.sh: paired owner ring pair at several capacities, commit/command/load recorded",
