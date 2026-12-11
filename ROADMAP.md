@@ -90,6 +90,7 @@ finalizer-control (#89) and raw-vm fixture (#110) evidence closures. Built-in CP
       "workflow": "scidonia-build-first-review",
       "dependsOn": [],
       "ownedPaths": [
+        "LeanIn.lean",
         "LeanIn/Task/Registry.lean",
         "LeanIn/Task/Set.lean",
         "LeanIn/Test/Control.lean",
