@@ -3,6 +3,7 @@ module
 public import Std
 public import LeanIn.Task.Basic
 public import LeanIn.Task.Error
+public import LeanIn.Runtime.AtomicUInt64
 
 
 public import Std.Net.Addr

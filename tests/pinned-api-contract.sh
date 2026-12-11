@@ -762,6 +762,7 @@ keep = (
     "LeanIn/Runtime/Multi.c.o.export",
     "LeanIn/Runtime/VM.c.o.export",
     "LeanIn/Runtime/Scope.c.o.export",
+    "LeanIn/Runtime/AtomicUInt64.c.o.export",
     "LeanIn/Task/Basic.c.o.export",
     "LeanIn/Task/Send.c.o.export",
     "LeanIn/Task/Error.c.o.export",
@@ -831,6 +832,7 @@ prepare_link() {
   fi
   local name
   for name in Runtime/Basic Runtime/Io Runtime/Net Runtime/Leaf Runtime/Time \
+              Runtime/AtomicUInt64 \
               Task/Basic Task/Error Task/Registry Task/Sync Task/Send \
               Sched/Basic Sched/Executor Sched/Pool Sched/Scheduler \
               Data/Deque Data/Ring Data/Slots \
