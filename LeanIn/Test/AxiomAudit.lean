@@ -205,4 +205,7 @@ elab_rules : command
   LeanIn.Model.Ordering.losing_claimant_witness
   LeanIn.Model.Ordering.release_acquire_field_witness
   LeanIn.Model.Ordering.routed_foreign_push_live_reader_witness
+  LeanIn.Model.Ordering.owner_push_take_fifo_step
+  LeanIn.Model.Ordering.Pinned.foreign_push_take_fifo_step
+  LeanIn.Model.Ordering.Pinned.cross_producer_reordering_witness
 -- END axiom-audit manifest

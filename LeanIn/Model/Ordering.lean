@@ -2,20 +2,27 @@ module
 
 public import Std
 public import LeanIn.Model.Cell
+public import LeanIn.Model.Multi
 
 
 public section
 /-!
-# The one-ticket foreign wake, and release/acquire ordering
+# The one-ticket foreign wake, release/acquire ordering, and the pinned order contract
 
-Two independent models live here. The first is the wake protocol for a single
+Three independent models live here. The first is the wake protocol for a single
 delivery ticket: a completion claimant claims the wake, the owner or a foreign
 thread pushes the ticket into the queue, a parked target is notified, and the
 owner takes the ticket or the claim is given up or lost. The second is the
 event-level release/acquire argument for one publication with several fields:
 a field write is ordered before its read exactly when the publication's release
 is matched by a read-from-the-same-publication acquire, or some separately
-justified cross-thread edge supplies the ordering.
+justified cross-thread edge supplies the ordering. The third is the pinned order
+contract: an owner's push into its own carrier lane retains owner-push order,
+and a foreign producer's submissions retain that producer's submission order,
+while no global cross-producer oldest-first order is promised. The owner lane is
+`Multi.pinned`, whose transitions `LeanIn.Model.Multi` defines; the foreign side
+is the `Pinned.ForeignQueues` order abstraction, an order-only model of one lane
+per producer, not the cell's shared foreign FIFO and not a C/FFI refinement.
 
 ## The wake property
 
@@ -199,6 +206,39 @@ def FieldOutcome (m : Mode) (field : Nat) (initialized : Bool) : Prop :=
     (HB m (.fieldWrite field) .fieldRead → initialized = true)
 
 end Order
+
+namespace Pinned
+
+/-- One foreign producer's submission lane: an order abstraction that keeps each producer's submitted
+items in submission order. It is not the pinned cell's physical layout, where every foreign producer
+appends to one shared FIFO. -/
+structure ForeignQueues (α : Type) (n : Nat) where
+  /-- The submitted items of each producer, oldest first. -/
+  lanes : Fin n → List α
+
+namespace ForeignQueues
+
+/-- No producer has submitted anything. -/
+def empty (α : Type) (n : Nat) : Pinned.ForeignQueues α n := { lanes := fun _ => [] }
+
+/-- Append an item to the submitting producer's own lane. -/
+def push {α : Type} {n : Nat} (queues : Pinned.ForeignQueues α n) (producer : Fin n) (item : α) :
+    Pinned.ForeignQueues α n :=
+  { queues with
+      lanes := fun j => if j = producer then queues.lanes j ++ [item] else queues.lanes j }
+
+/-- Remove the chosen producer's oldest pending item, returning it with the queues that remain. -/
+def take {α : Type} {n : Nat} (queues : Pinned.ForeignQueues α n) (producer : Fin n) :
+    Option (α × Pinned.ForeignQueues α n) :=
+  match queues.lanes producer with
+  | [] => none
+  | x :: rest =>
+      some (x, { queues with
+        lanes := fun j => if j = producer then rest else queues.lanes j })
+
+end ForeignQueues
+
+end Pinned
 
 /-- A successful foreign push is not lost: after it, every finite state either
 resolves the exact ticket, or still holds that ticket queued and ready, with a
@@ -489,5 +529,60 @@ theorem routed_foreign_push_live_reader_witness :
     routed_foreign_push_keeps_descriptor_credit (ops := []) routeInv live push
   exact ⟨route, wake, next, cellTrace, countOne, live, wakeTrace, push,
     routed.1, routed.2.1, routed.2.2⟩
+
+/-- An owner push appends to the target carrier's owner-only lane, and its next owner take removes the
+previous head: the owner lane returns owner-pushed items in owner-push order. -/
+theorem owner_push_take_fifo_step {α : Type} {cap : Nat} {m m₁ m₂ : Multi α cap} {i : Nat} {x : α} {lane : List α} (laneAt : m.pinned[i]? = some lane) (pushed : m.pushPinned i x = some m₁) (taken : m₁.takePinned i = some m₂) : m₂.pinned[i]? = some ((lane ++ [x]).drop 1) := by
+  obtain ⟨lane', hp, hm₁⟩ := pushPinned_spec pushed
+  have hlane : lane' = lane := by
+    rw [laneAt] at hp
+    exact Option.some.inj hp.symm
+  have hlen : i < m.pinned.length := length_of_getElem? laneAt
+  have hm₁pinned : m₁.pinned = setAt m.pinned i (lane ++ [x]) := by
+    rw [hm₁, hlane]
+  have hpinned : m₁.pinned[i]? = some (lane ++ [x]) := by
+    rw [hm₁pinned]
+    exact getElem?_setAt_self hlen
+  obtain ⟨y, rest, hhead, hm₂⟩ := takePinned_spec taken
+  have hyrest : y :: rest = lane ++ [x] := by
+    rw [hpinned] at hhead
+    exact Option.some.inj hhead.symm
+  have hrest : (lane ++ [x]).drop 1 = rest := by
+    rw [← hyrest]
+    rfl
+  have hlen₁ : i < m₁.pinned.length := length_of_getElem? hpinned
+  have hm₂pinned : m₂.pinned = setAt m₁.pinned i rest := by
+    rw [hm₂]
+  calc
+    m₂.pinned[i]? = (setAt m₁.pinned i rest)[i]? := by rw [hm₂pinned]
+    _ = some rest := getElem?_setAt_self hlen₁
+    _ = some ((lane ++ [x]).drop 1) := by rw [hrest]
+
+/-- After a producer's submission is appended to that producer's foreign lane, taking that producer's lane
+returns the lane's head: a producer's submissions are taken in submission order. -/
+theorem Pinned.foreign_push_take_fifo_step {α : Type} {n : Nat} (queues : Pinned.ForeignQueues α n) (producer : Fin n) (item : α) : (Pinned.ForeignQueues.take (Pinned.ForeignQueues.push queues producer item) producer).map Prod.fst = (queues.lanes producer ++ [item]).head? := by
+  cases queues with
+  | mk lane =>
+    cases h : lane producer with
+    | nil => simp [Pinned.ForeignQueues.push, Pinned.ForeignQueues.take, h]
+    | cons x rest => simp [Pinned.ForeignQueues.push, Pinned.ForeignQueues.take, h]
+
+/-- Producer 1 submits 21, then 22, then 23 through the push transition; taking that producer's lane
+returns 21, its earliest submission. -/
+example :
+    (Pinned.ForeignQueues.take
+      (Pinned.ForeignQueues.push
+        (Pinned.ForeignQueues.push
+          (Pinned.ForeignQueues.push (Pinned.ForeignQueues.empty Nat 2) 1 21) 1 22)
+        1 23) 1).map Prod.fst = some 21 := by
+  rw [Pinned.foreign_push_take_fifo_step]
+  simp [Pinned.ForeignQueues.push, Pinned.ForeignQueues.empty]
+
+/-- A later producer's item can be taken while an earlier different producer's item is still queued: the
+foreign order abstraction promises each producer's own order and no global cross-producer oldest-first
+order. -/
+theorem Pinned.cross_producer_reordering_witness : ∃ (first later : Fin 2), first ≠ later ∧ let taken := Pinned.ForeignQueues.take (Pinned.ForeignQueues.push (Pinned.ForeignQueues.push (Pinned.ForeignQueues.empty Nat 2) first 11) later 22) later; taken.map Prod.fst = some 22 ∧ taken.map (fun result => result.2.lanes first) = some [11] := by
+  refine ⟨0, 1, by decide, ?_⟩
+  constructor <;> rfl
 
 end LeanIn.Model.Ordering

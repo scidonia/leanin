@@ -24,10 +24,12 @@ is the sum of every carrier's `inFlight`, its pinned lane, plus the shared list.
 are `LeanIn.Model.Inject`'s; the **global conservation law over the composition is `Multi.Consistent`**, and
 `Pool.Consistent` is one carrier's own part of it.
 
-The pinned lane is `Multi.pinned`, one FIFO per carrier. A push is owner-made and clears the target's park
-flag, so pinned work makes its carrier live rather than sitting behind a parked one; a take is owner-only and
-a thief cannot see the lane. `Multi.PinnedAligned` keeps one lane per carrier and `Multi.PinnedZero` keeps a
-parked carrier's lane empty.
+The pinned lane is `Multi.pinned`, one owner-only FIFO per carrier. A push is owner-made and clears the
+target's park flag, so pinned work makes its carrier live rather than sitting behind a parked one; a take is
+owner-only and a thief cannot see the lane. `Multi.PinnedAligned` keeps one lane per carrier and
+`Multi.PinnedZero` keeps a parked carrier's lane empty. Only the owner's lane is modelled here: a foreign
+producer's submission to a carrier's pinned cell is outside this accounting, so nothing here states an order
+across foreign producers.
 
 The park flags are why this structure exists rather than a count: a *carrier-level* wake is about which
 carrier parked, not only how many. `Multi.Live` states the obligation as a count, because that is what
@@ -61,12 +63,14 @@ namespace LeanIn
 
 namespace Model
 
-/-- The model at P carriers: one pool per carrier, the shared inject, and one park flag per carrier. -/
+/-- The model at P carriers: one pool per carrier, the shared inject, one owner-only pinned lane per
+carrier, and one park flag per carrier. -/
 structure Multi (α : Type) (cap : Nat) where
   /-- One pool per carrier; inject-free, because the inject is shared. -/
   workers  : List (Pool α) := []
-  /-- Per-worker pinned FIFO lanes: work a carrier enqueued for itself and that only it takes. An entry here
-  never enters the shared list, a ring, or a steal. Aligned with `workers` in a reachable state. -/
+  /-- Per-worker owner-only pinned FIFO lanes: work a carrier enqueued for itself and that only it takes. An
+  entry here never enters the shared list, a ring, or a steal, and a foreign producer's submission to the
+  carrier's pinned cell is not represented here. Aligned with `workers` in a reachable state. -/
   pinned   : List (List α) := []
   /-- The shared list: external wakes, and every carrier's overflow and flush. -/
   inject   : Inject α := { items := [] }
@@ -315,11 +319,11 @@ def Multi.Consistent (m : Multi α cap) : Prop := m.held + m.taken = m.pushed
 def Multi.ZeroParked (m : Multi α cap) : Prop :=
   ∀ i p, m.workers[i]? = some p → m.parkedAt i = true → p.inFlight = 0
 
-/-- The pinned lanes are one per carrier, so a lane index names the carrier that owns it. -/
+/-- The owner-only pinned lanes are one per carrier, so a lane index names the carrier that owns it. -/
 def Multi.PinnedAligned (m : Multi α cap) : Prop := m.pinned.length = m.workers.length
 
-/-- A parked carrier's pinned lane is empty: pinned work is a reason to be unparked, not work a parked
-carrier holds. The pinned push clears the target's flag, and `park` requires the lane to be empty. -/
+/-- A parked carrier's owner-only pinned lane is empty: pinned work is a reason to be unparked, not work a
+parked carrier holds. The pinned push clears the target's flag, and `park` requires the lane to be empty. -/
 def Multi.PinnedZero (m : Multi α cap) : Prop :=
   ∀ i, m.parkedAt i = true → (m.pinned[i]?).getD [] = []
 
@@ -466,9 +470,9 @@ not separable: a notification has no memory, so one that lands before the carrie
 def Multi.pushShared (m : Multi α cap) (x : α) : Multi α cap :=
   { m with inject := m.inject.push x, parked := unparkOne m.parked, pushed := m.pushed + 1 }
 
-/-- **A pinned push by carrier `i`.** The item joins `i`'s own lane, which only it takes; the step also
-clears `i`'s park flag, because a carrier makes this push on its own thread and a parked target must not be
-left holding pinned work. -/
+/-- **An owner pinned push by carrier `i`.** The item joins `i`'s owner-only lane, which only it takes; the
+step also clears `i`'s park flag, because a carrier makes this push on its own thread and a parked target
+must not be left holding pinned work. A foreign producer's submission does not use this operation. -/
 def Multi.pushPinned (m : Multi α cap) (i : Nat) (x : α) : Option (Multi α cap) :=
   match m.pinned[i]? with
   | none => none
@@ -477,8 +481,8 @@ def Multi.pushPinned (m : Multi α cap) (i : Nat) (x : α) : Option (Multi α ca
                     parked := setAt m.parked i false,
                     pushed := m.pushed + 1 }
 
-/-- **A pinned take by carrier `i`**, from its own lane only: first-in, first-out. No other carrier can reach
-this lane, and a steal cannot see it. -/
+/-- **An owner pinned take by carrier `i`**, from its own owner-only lane only: first-in, first-out. No other
+carrier can reach this lane, and a steal cannot see it. -/
 def Multi.takePinned (m : Multi α cap) (i : Nat) : Option (Multi α cap) :=
   match m.pinned[i]? with
   | some lane =>
@@ -487,6 +491,21 @@ def Multi.takePinned (m : Multi α cap) (i : Nat) : Option (Multi α cap) :=
       | x :: rest =>
           some { m with pinned := setAt m.pinned i rest, taken := m.taken + 1 }
   | none => none
+
+/-- The transition witness for the owner lane: from the empty single-carrier composition, three
+owner pushes of `11`, `12` and `13` leave the lane `[11, 12, 13]`, and one owner take leaves
+`[12, 13]`, the tail of `[11, 12] ++ [13]`. -/
+example :
+    ∃ (m₁ m₂ m₃ m₄ : Multi Nat 1),
+      (Multi.initial Nat 1 1).pushPinned 0 11 = some m₁ ∧
+      m₁.pinned[0]? = some [11] ∧
+      m₁.pushPinned 0 12 = some m₂ ∧
+      m₂.pinned[0]? = some [11, 12] ∧
+      m₂.pushPinned 0 13 = some m₃ ∧
+      m₃.takePinned 0 = some m₄ ∧
+      m₄.pinned[0]? = some (([11, 12] ++ [13]).drop 1) ∧
+      m₄.pinned[0]? = some [12, 13] := by
+  refine ⟨_, _, _, _, rfl, by decide, rfl, by decide, rfl, rfl, by decide, by decide⟩
 
 /-- **A carrier's own take**, from its own queue: the slot while the tick's allowance lasts, else the
 ring. The shared list is the layer's fallback, not this pool's, so the carrier's whole step is
