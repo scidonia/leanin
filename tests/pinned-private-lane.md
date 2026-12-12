@@ -1,18 +1,20 @@
 # The private pinned lane — carrier-local lifecycle and scalar diagnostic shape
 
-This contract pins two public promises of the executor's pinned lane. The first is the lane's lifetime: an
+This contract pins three public promises of the executor's pinned lane. The first is the lane's lifetime: an
 application that schedules pinned work, stops its carriers and lets the executor go must have every accepted
 payload served exactly once, must not see a post-close payload delivered, and must reach teardown cleanly on each
 of the failure states a carrier can start into. The second is the diagnostic shape: a downstream module sees one
 scalar depth per worker in `Snapshot.pinned`, and `Snapshot.toModel` projects a snapshot onto the model only when
-that projection is exact.
+that projection is exact. The third is the order of owner-lane pushes: the items one producer pushes through
+worker 0's public owner push are retrieved in the order it submitted them.
 
-Both scenarios act only at public boundaries. `PPL1` drives the public runtime lifecycle — `Runtime.startCarriers`,
+All three scenarios act only at public boundaries. `PPL1` drives the public runtime lifecycle — `Runtime.startCarriers`,
 `Runtime.startCarriersWith`, `Sched.Executor.tryPushPinnedRaw`, `Sched.Executor.stop`, `Carriers.join` and the
 executor's own release — and never names a cell, a destroy operation or any private route. `PPL2` imports
 `LeanIn.Sched.Executor`, elaborates a consumer of the public diagnostic fields, and drives public snapshots
-through one accepted push, the public carrier close and join, and a refused post-close push. Neither scenario
-reads source text, a native handle or a thread id as a worker index.
+through one accepted push, the public carrier close and join, and a refused post-close push. `PPL3` submits one
+producer through worker 0's public runtime driver and records the order in which its owner-lane pushes are
+retrieved. No scenario reads source text, a native handle or a thread id as a worker index.
 
 ## Command
 
@@ -22,9 +24,10 @@ shim, and compiles and links each caller the selected scenario uses:
 ```bash
 nix develop -c bash tests/pinned-private-lane.sh PPL1
 nix develop -c bash tests/pinned-private-lane.sh PPL2
+nix develop -c bash tests/pinned-private-lane.sh PPL3
 ```
 
-`PPL1` and `PPL2` select the two scenarios. `--lifecycle` and `--lifecycle-fallback` are the public subsets:
+`PPL1`, `PPL2` and `PPL3` select the three scenarios. `--lifecycle` and `--lifecycle-fallback` are the public subsets:
 the owner-exit lifetime, and the two failure-state lifetimes. These run against the tree they sit in, because the
 public lifecycle they drive is already there.
 
@@ -36,7 +39,7 @@ the declared diagnostic shape and run the partial projection, and need the chang
 The selectors that need the lane's instrument are `--native-marking`, `--native-lifecycle`,
 `--native-lifecycle-fallback`, `--owner-lock`, `--stress` and `--measure`, dispatching to `lake exe pinnedPrivateBench
 --marking|--lifecycle|--lifecycle-fallback|--owner-lock|--stress|--measure`. `--measure` is the PPL1 performance
-subcase, not a third behavior contract: it invokes that executable once from the repository root, forwards that
+subcase, not a behavior contract of its own: it invokes that executable once from the repository root, forwards that
 invocation's complete output — the interleaved raw pairs for every workload — on its own stdout, and asserts no
 timing threshold. On a tree whose implementation does not carry the scalar field, the partial projection, the
 candidate cell source or that executable there is no subject to observe; such a selector then reports the absent
@@ -52,8 +55,8 @@ archive, is what selects the candidate route: a present source whose target or l
 `2`), never the base's absent-prerequisite result. A Lake-built executable such as `pinnedPrivateBench` includes
 the package's extern archives itself and needs no extra link argument.
 
-Every selector runs one caller, one probe or the measurement harness once; no selector runs both scenarios, and
-none runs the repository's wider suite.
+Every selector runs one caller, one probe or the measurement harness once; no selector runs more than one
+scenario, and none runs the repository's wider suite.
 
 Exit status: `0` the selected scenario's own relations hold; `1` one of the selected scenario's own relations does
 not hold; `2` a setup failure or an absent prerequisite before those relations — the library, a caller, a probe or
@@ -246,9 +249,57 @@ its own probe, so the aggregate's public type is a compile-time observation befo
 elaborate for an unrelated reason — a missing import, an unknown identifier — is likewise a setup failure, which
 the `control-bad` probe's own expected rejection and the two positive probes keep distinct.
 
+## PPL3 — worker 0's owner lane serves a producer's pushes in submission order
+
+**Actor.** A LeanIn application client that submits work through worker 0's public runtime driver.
+
+**Boundary.** Public `Runtime.spawn` and `Runtime.blockOnIo` for the driver, `Sched.Executor.pushPinnedOwnerRaw`
+for the owner push, `Sched.Executor.ownerStop` with `Sched.Executor.OwnerStop.firesOnRegisteredLane?` for the
+producer's own registered lane, and `Task.Item.ofAction` for each pushed step. The record binds the list the
+producer iterated to what the pushed items' own actions observed; the scenario names no cell, no private queue,
+no socket and no thread id.
+
+**Given.** One metered `LeanIn.Task.Item` executor with capacity `256` and one worker, an in-memory observed list,
+and mutex-held records of the producer's own lane answer, whether its step completed without pushing, the list it
+submitted and the pushes it issued.
+
+**When.** `Runtime.spawn e .normal` schedules one task and `Runtime.blockOnIo e (pure 0) finished` drives worker
+`0` with a constant clock. In that task's one `Task.Async.ofIO` step the producer creates
+`e.ownerStop (e.workerId 0)` and reads `OwnerStop.firesOnRegisteredLane?`. When the answer is `some true` it calls
+`Sched.Executor.pushPinnedOwnerRaw e 0 item` once per ID: first for `[11,12,13]`, then in the same run for
+`[23,22,21]`. Each item is a `Task.Item.ofAction` whose action appends the ID it captured to the observed list
+when the lane item actually fires. The producer records the exact list its push loop iterates — so the submitted
+sequence is that list rather than a retyped constant — and counts the six pushes it issued. No owner dequeue can
+interleave with the synchronous producer step, and `blockOnIo` then drives worker `0` until all six item actions
+have been observed.
+
+Any other answer takes the no-push branch: the step records the origin, pushes nothing, and completes, so
+`blockOnIo` returns on that completed step instead of waiting for entries that were never pushed. The caller then
+emits its one record with `ownerLaneOrigin = 0`, `ownerPushCount = 0` and empty sequences.
+
+**Staged premises.** `ownerLaneOrigin = 1` is the producer step's own `firesOnRegisteredLane?` reading: `some
+true` says the step fired on worker 0's registered lane, so the push is owner-made rather than foreign. The origin
+and `ownerPushCount = 6`, which counts the pushes that returned, are checked before either sequence is parsed, so
+the no-push branch reports the missing owner provenance rather than an empty sequence, and it never waits on the
+host watchdog. `ownerSubmitted = 11,12,13,23,22,21` is the exact list the push loop consumed, rendered from the
+same binding the pushes consume. A staged premise that does not hold is a setup failure (exit `2`).
+
+**Then.** Parse the one record and assert, in this order (each of these exits `1`):
+
+- `ownerRetrievedCount` is `6`: the lane served every pushed item.
+- `ownerRetrieved` equals `ownerSubmitted` at every position: the owner retrieved `11`, `12`, `13`, then `23`,
+  `22`, `21`, so the same-run reverse batch is retrieved reversed rather than sorted or set-matched.
+
+Each comparison is positional over the parsed sequences, so a token-presence check, a sorted set or a
+concatenated string would not satisfy it. This is one producer's own retrieval order; the scenario claims no
+cross-producer order.
+
+**Mock shape.** Only an in-memory ordered log, the driver's own constant clock supplied as `pure 0`, and local
+`Task.Item` actions. No socket, remote service, live clock or model participates.
+
 ## Expected result on the unchanged tree
 
-Neither scenario is staged to fail first: each is written against public behavior the private lane keeps plus
+No scenario is staged to fail first: each is written against public behavior the private lane keeps plus
 the diagnostic shape it introduces.
 
 `PPL1`'s public promises are the relations its `Then` asserts: each lifetime's carriers join through their own
@@ -273,6 +324,10 @@ this scenario pins belongs to the change that introduces the scalar field. The c
 either, so no depth reading and no join or refusal relation is observed on that tree. Once the field is scalar,
 the probes elaborate, the two negative probes are refused, and the record's relations hold.
 
+`PPL3` binds worker `0`'s owner lane to the submission order of one producer's public owner pushes: the owner
+lane retrieves this producer's six owner-pushed IDs as `11,12,13,23,22,21`, and the scenario makes no
+cross-producer order promise.
+
 ## Records
 
 One `|`-separated record per case; every numeric field is decimal.
@@ -293,6 +348,10 @@ ppl|scenario=PPL1|case=unstarted|preAdmission=<accepted|refused>|stopping=<0|1>|
 ppl|scenario=PPL2|workerCount=<n>|depthCount=<n>|zeroDepthSum=<n>|zeroHeld=<n>|zeroProjection=<some|none>|zeroModelPinnedLanes=<n>|zeroModelPinnedItems=<n>|pushAdmission=<accepted|refused>|depth0AfterPush=<n>|depth1AfterPush=<n>|depthSumAfterPush=<n>|heldAfterPush=<n>|nonzeroProjection=<some|none>|ownerJoin=<ok|error>|deliveredCount=<n>|depth0AfterJoin=<n>|postAdmission=<accepted|refused>|depth0AfterRefusal=<n>|done=1
 ```
 
+```
+ppl|scenario=PPL3|ownerLaneOrigin=<0|1>|ownerPushCount=<n>|ownerRetrievedCount=<n>|ownerSubmitted=<ids>|ownerRetrieved=<ids>|done=1
+```
+
 `deliveredIds` is the payload identities the payloads' own actions appended, comma separated in delivery order; an
 empty list is the empty string. `depthCount` is `Snapshot.pinned`'s own length, `zeroDepthSum` the sum of its
 depths before any push, and `depth0AfterPush`/`depth1AfterPush` the two workers' depths after the accepted push.
@@ -301,6 +360,12 @@ the payload's own action performed. `depth0AfterRefusal` is that same detector's
 post-close push, and `postAdmission` that push's public result. `zeroModelPinnedLanes` and
 `zeroModelPinnedItems` count the projected model's pinned lanes and the entries in them; they are written `0` for
 lanes and items only when the projection did not produce a model.
+
+`ownerLaneOrigin` is `1` when the producer's step read `OwnerStop.firesOnRegisteredLane?` as `some true` for
+worker `0`, and `0` for any other answer; `ownerPushCount` counts the owner pushes the producer issued, and
+`ownerRetrievedCount` is the length of its observed sequence. `ownerSubmitted` and `ownerRetrieved` are
+comma-separated ID lists: the first is rendered from the exact list the push loop iterated, the second from the
+pushed items' own actions in firing order.
 
 A missing, repeated, extra, reordered or non-decimal field, an unexpected value in an enumerated field, a record
 for a case the selector did not run, or a second record for a case is a setup failure (exit `2`), as is a caller
@@ -505,9 +570,11 @@ marking obligations above.
   adopts its loop; `Carriers.join` raises the first such failure after awaiting every thread. The scenario pins
   the error's kind and the accounting, not the order in which the threads ended.
 - **Ordering.** `PPL1` asserts an exact multiset of deliveries, never an inter-payload order; `PPL2` asserts pure
-  value relations over public snapshots. Neither reads a clock, a network service or a model, and neither depends
-  on which thread wins a race: the deliveries it counts all happen inside a drain the client waits for, and the
-  snapshot readings are taken with no carrier running.
+  value relations over public snapshots; `PPL3` asserts one producer's own retrieval order and claims no
+  cross-producer order. None of them reads a live clock, a network service or a model, and none depends on which
+  thread wins a race: the deliveries `PPL1` counts all happen inside a drain the client waits for, `PPL2`'s snapshot
+  readings are taken with no carrier running, and `PPL3`'s order is observed inside the single driver run the
+  client itself drives.
 - **No model edit.** The post-scalar model relation is not this contract's subject: `PPL2` binds
   `Snapshot.toModel`'s public type and its `some`/`none` behavior, and does not claim that any model invariant
   holds of the snapshot.

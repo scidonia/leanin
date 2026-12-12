@@ -9,7 +9,9 @@
 # Sched.Executor.tryPushPinnedRaw, Sched.Executor.stop, Carriers.join and the executor's own release) and counts
 # payload deliveries, so it never reaches a cell, a destroy operation or a readiness word. PPL2 elaborates consumer
 # probes of the public diagnostic fields and reads the public Snapshot.pinned depths, and Snapshot.toModel, around
-# one accepted push, the public carrier close and join, and one refused post-close push.
+# one accepted push, the public carrier close and join, and one refused post-close push. PPL3 submits one producer
+# through worker 0's public runtime driver with a constant clock and counts the order in which its owner-lane
+# pushes are retrieved.
 #
 # A failure before a scenario's own relations - the library, a caller or a probe did not build or link, a record is
 # absent, repeated or malformed, or a staged premise was not reached - is a setup error with exit 2. Only a
@@ -19,6 +21,7 @@
 # Usage, from the repository root:
 #   nix develop -c bash tests/pinned-private-lane.sh PPL1
 #   nix develop -c bash tests/pinned-private-lane.sh PPL2
+#   nix develop -c bash tests/pinned-private-lane.sh PPL3
 #   nix develop -c bash tests/pinned-private-lane.sh --lifecycle | --lifecycle-fallback
 #   nix develop -c bash tests/pinned-private-lane.sh --snapshot-type | --snapshot-model | --snapshot-held
 #   nix develop -c bash tests/pinned-private-lane.sh --native-marking
@@ -58,6 +61,9 @@ PPL1 | --lifecycle | --lifecycle-fallback)
 PPL2 | --snapshot-type | --snapshot-model)
   mode="snapshot"
   ;;
+PPL3)
+  mode="pinned3"
+  ;;
 --snapshot-held)
   mode="snapshot-held"
   ;;
@@ -85,7 +91,7 @@ PPL2 | --snapshot-type | --snapshot-model)
   mode="measure"
   ;;
 *)
-  printf 'setup error: usage: %s PPL1|PPL2|--lifecycle|--lifecycle-fallback|--snapshot-type|--snapshot-model|--snapshot-held|--native-marking|--native-lifecycle|--native-lifecycle-fallback|--owner-lock|--stress|--measure\n' "$0" >&2
+  printf 'setup error: usage: %s PPL1|PPL2|PPL3|--lifecycle|--lifecycle-fallback|--snapshot-type|--snapshot-model|--snapshot-held|--native-marking|--native-lifecycle|--native-lifecycle-fallback|--owner-lock|--stress|--measure\n' "$0" >&2
   exit 2
   ;;
 esac
@@ -824,6 +830,197 @@ run_snapshot() {
   done
 }
 
+# --- the owner-route order scenario (PPL3) -------------------------------------------------------------
+# One application client schedules one producer on worker 0 through the public runtime driver. That producer's
+# own step reads the public owner-stop capability's registered-lane answer for worker 0. When the answer is
+# affirmative it pushes six `Task.Item` steps onto worker 0's owner-only lane through the public owner push;
+# each step's own action appends the identity it captured, so the record's retrieved sequence is the items' own
+# firing order. Any other answer is recorded and the step completes without pushing, so the driver returns on
+# the completed step instead of waiting for items that were never pushed.
+#
+# seq_field <record> <key> - the field's comma-separated decimal members, space separated. A missing, repeated,
+# empty or non-decimal member set fails, so a sequence is parsed before any relation is compared.
+seq_field() {
+  local rec="$1" key="$2" v p out="" parts
+  v="$(field "$rec" "$key")" || return 1
+  IFS=, read -r -a parts <<<"$v"
+  [ "${#parts[@]}" -ge 1 ] || return 1
+  for p in "${parts[@]}"; do
+    is_nat "$p" || return 1
+    out="$out $p"
+  done
+  printf '%s' "${out# }"
+}
+
+# seq_len <sequence> - the number of members in a space-separated sequence.
+seq_len() {
+  local -a parts
+  read -r -a parts <<<"$1"
+  printf '%s' "${#parts[@]}"
+}
+
+# ids_equal <left sequence> <right sequence> - the two parsed sequences hold the same member in each position,
+# so the comparison is positional rather than a sorted set, a token-presence check or a rendered string.
+ids_equal() {
+  local left="$1" right="$2" i
+  local -a la ra
+  read -r -a la <<<"$left"
+  read -r -a ra <<<"$right"
+  [ "${#la[@]}" -eq "${#ra[@]}" ] || return 1
+  for i in "${!la[@]}"; do
+    [ "${la[$i]}" = "${ra[$i]}" ] || return 1
+  done
+}
+
+pinned3_source() {
+  cat >"$tmp/PinnedPrivateOwnerFifo.lean" <<'LEAN'
+module
+
+import LeanIn
+
+open LeanIn
+
+/-! The temporary caller for tests/pinned-private-lane.sh's owner-route order scenario. One application client
+schedules one producer on worker `0` through the public runtime driver. That producer's own step asks the public
+owner-stop capability whether it is firing on worker `0`'s registered lane; on an affirmative answer it pushes
+six `Task.Item` steps onto worker `0`'s owner-only lane through the public owner push, and otherwise it completes
+without pushing. Each step's own action appends the identity it captured, so the record's retrieved sequence is
+the items' own firing order. -/
+
+private def say (line : String) : IO Unit := do
+  IO.println line
+  (← IO.getStdout).flush
+
+private def idsText (ids : List Nat) : String :=
+  String.intercalate "," (ids.map toString)
+
+private def originText : Option Bool → String
+  | some true => "1"
+  | _         => "0"
+
+private def mark (cell : Std.Mutex (List Nat)) (id : Nat) : IO Unit :=
+  cell.atomically do modify (fun ids => ids ++ [id])
+
+private def readIds (cell : Std.Mutex (List Nat)) : IO (List Nat) :=
+  cell.atomically do pure (← get)
+
+private structure Counts where
+  pushes : Nat
+
+public def main (_args : List String) : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
+  let origin ← Std.Mutex.new (none : Option Bool)
+  let submitted ← Std.Mutex.new ([] : List Nat)
+  let observed ← Std.Mutex.new ([] : List Nat)
+  let counts ← Std.Mutex.new (⟨0⟩ : Counts)
+  let offLane ← Std.Mutex.new false
+  -- The producer's one `Task.Async.ofIO` step, fired by the public runtime driver on worker `0`. It asks the
+  -- public owner-stop capability for its own registered lane, records the exact list the push loop iterates,
+  -- then pushes one `Task.Item.ofAction` per ID; each action records the ID it captured when the lane item fires.
+  -- A step that did not fire on the owner lane records that and completes without pushing anything.
+  let producer : LeanIn.Task.Async Unit := LeanIn.Task.Async.ofIO do
+    let stop := Sched.Executor.ownerStop e (e.workerId 0)
+    let here ← Sched.Executor.OwnerStop.firesOnRegisteredLane? stop
+    origin.atomically do set here
+    match here with
+    | some true =>
+      let forward := [11, 12, 13]
+      let reversed := [23, 22, 21]
+      let ids := forward ++ reversed
+      submitted.atomically do set ids
+      for id in ids do
+        Sched.Executor.pushPinnedOwnerRaw e 0 (LeanIn.Task.Item.ofAction (mark observed id))
+        counts.atomically do modify (fun c => { c with pushes := c.pushes + 1 })
+    | _ => offLane.atomically do set true
+  let _ ← Runtime.spawn e Runtime.Priority.normal producer
+  -- A constant clock: the driver reads it for metering only, and the scenario asserts nothing about time. On the
+  -- owner branch it waits for the six item actions; on the non-owner branch it returns as soon as the step has
+  -- completed, because no item will ever be pushed.
+  let finished : IO Bool := do
+    let off ← offLane.atomically do pure (← get)
+    if off then
+      return true
+    let seen ← readIds observed
+    pure (6 ≤ seen.length)
+  Runtime.blockOnIo e (pure 0) finished
+  let here ← origin.atomically do pure (← get)
+  let sub ← readIds submitted
+  let ret ← readIds observed
+  let c ← counts.atomically do pure (← get)
+  say (s!"ppl|scenario=PPL3|ownerLaneOrigin={originText here}" ++
+    s!"|ownerPushCount={c.pushes}|ownerRetrievedCount={ret.length}" ++
+    s!"|ownerSubmitted={idsText sub}|ownerRetrieved={idsText ret}|done=1")
+  return 0
+LEAN
+}
+
+check_pinned3_record() {
+  local rec="$1" sub ret retCount origin pushes
+  require_fields "$rec" \
+    "scenario ownerLaneOrigin ownerPushCount ownerRetrievedCount ownerSubmitted ownerRetrieved done"
+  require_value "$rec" done 1
+  require_nats "$rec" ownerLaneOrigin ownerPushCount ownerRetrievedCount
+
+  # Staged premises: the producer's step ran on worker 0's registered lane, so its push is owner-made rather
+  # than foreign, and it issued exactly six pushes. Both are read before either sequence is parsed, so a step
+  # that never fired on the owner lane is reported as that missing provenance rather than as an empty sequence.
+  # A premise that does not hold is never read as an order relation.
+  origin="$(field "$rec" ownerLaneOrigin)"
+  [ "$origin" = "1" ] ||
+    setup_error "the producer's step did not observe worker 0's registered lane, so the owner-origin premise was not staged" \
+      "record: $rec"
+  pushes="$(field "$rec" ownerPushCount)"
+  [ "$pushes" = "6" ] ||
+    setup_error "the producer did not issue six owner pushes, so the six-item premise was not staged" \
+      "record: $rec"
+
+  sub="$(seq_field "$rec" ownerSubmitted)" ||
+    setup_error "the PPL3 record's ownerSubmitted is not a decimal ID sequence" "record: $rec"
+  ret="$(seq_field "$rec" ownerRetrieved)" ||
+    setup_error "the PPL3 record's ownerRetrieved is not a decimal ID sequence" "record: $rec"
+  retCount="$(field "$rec" ownerRetrievedCount)"
+
+  # The iterated list is the declared forward-then-reverse batches, and the reported count matches that sequence.
+  ids_equal "$sub" "11 12 13 23 22 21" ||
+    setup_error "the producer did not submit [11,12,13] then [23,22,21]" \
+      "ownerSubmitted=$sub" "record: $rec"
+  [ "$(seq_len "$ret")" = "$retCount" ] ||
+    setup_error "the record's ownerRetrievedCount does not match the retrieved sequence it reports" \
+      "ownerRetrievedCount=$retCount" "ownerRetrieved=$ret" "record: $rec"
+
+  # Then: the lane served all six pushes, and each retrieved position holds the ID the producer submitted in that
+  # position. The reverse batch is submitted in descending order, so matching it is an order relation rather than
+  # a sorted-set comparison.
+  [ "$retCount" = "6" ] ||
+    assertion_failed "the owner lane did not retrieve every pushed item" \
+      "ownerRetrievedCount=$retCount" "ownerRetrieved=$ret" "record: $rec"
+  ids_equal "$sub" "$ret" ||
+    assertion_failed "the owner lane retrieved the pushed items in a different order than the producer submitted them" \
+      "ownerSubmitted=$sub" "ownerRetrieved=$ret" "record: $rec"
+  printf 'pinned-private-lane|PPL3|ownerLaneOrigin=1|ownerPushCount=6|submitted=%s|retrieved=%s\n' "$sub" "$ret"
+}
+
+run_pinned3() {
+  local log rc count rec
+  pinned3_source
+  build_caller PinnedPrivateOwnerFifo "$tmp/pinnedPrivateOwnerFifo"
+  log="$tmp/ppl3.log"
+  : >"$log"
+  timeout "$watchdog" "$tmp/pinnedPrivateOwnerFifo" >"$log" 2>&1 &
+  caller_pid=$!
+  wait "$caller_pid"
+  rc=$?
+  caller_pid=""
+  [ "$rc" -ne 124 ] ||
+    setup_error "PPL3 did not finish before the host watchdog" "log: $(tail -n 40 "$log")"
+  [ "$rc" -eq 0 ] || setup_error "PPL3 exited $rc" "$(tail -n 40 "$log")"
+  count="$(grep -c '^ppl|scenario=PPL3|' "$log" || true)"
+  [ "$count" -eq 1 ] ||
+    setup_error "PPL3 produced no single record" "found $count record(s)" "log: $(tail -n 40 "$log")"
+  rec="$(grep '^ppl|scenario=PPL3|' "$log" | head -1)"
+  check_pinned3_record "$rec"
+}
+
 # --- the native probe (selectors that need the instrument) ---------------------------------------------
 # The records these selectors assert come from the lane's own instrument, not from a public client: a payload's
 # MT flag, a reference count, a tombstone and a finalizer's reclamation are native properties of the cell.
@@ -1214,6 +1411,7 @@ snapshot-held)
   check_held_record "$(grep '^ppl|scenario=PPL2|case=held|' "$tmp/held.log" | head -1)"
   ;;
 snapshot) run_snapshot ;;
+pinned3) run_pinned3 ;;
 owner-lock)
   run_probe "$native_mode" "ppllock|"
   check_owner_lock "$probe_log"
