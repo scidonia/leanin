@@ -251,6 +251,7 @@ keep = (
     "LeanIn/Sched/Basic.c.o.export",
     "LeanIn/Sched/LaneProvenance.c.o.export",
     "LeanIn/Sched/Executor.c.o.export",
+    "LeanIn/Sched/OwnerCell.c.o.export",
     "LeanIn/Sched/Pool.c.o.export",
     "LeanIn/Sched/Scheduler.c.o.export",
     "LeanIn/Data/Deque.c.o.export",

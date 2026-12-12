@@ -299,6 +299,28 @@ The release is cut after the slate lands and the full gate is green; the final p
         "tests/queue-scaling.sh: depth independence preserved or the rejection recorded",
         "the adopted representation's contract or the recorded rejection"
       ]
+    },
+    {
+      "id": "M1",
+      "title": "model: narrow the pinned FIFO order promise (#138 follow-up)",
+      "outcome": "The model and its documentation state the post-L2 order contract - owner pushes preserve owner-push order, each foreign producer's submissions preserve submission order, and global cross-producer oldest-first is not promised - and any model statement or theorem asserting the old one-FIFO-per-carrier order is narrowed or removed, with the kernel check and the axiom audit green and no sorry.",
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "dependsOn": ["L2"],
+      "ownedPaths": [
+        "LeanIn/Model/Multi.lean",
+        "LeanIn/Model/Ordering.lean",
+        "docs/proof-strategy.md"
+      ],
+      "order": 10,
+      "commit": "model: narrow the pinned FIFO order promise",
+      "evidence": [
+        "the narrowed model definitions/statements in LeanIn/Model/Multi.lean (and Ordering if the FIFO order lives there)",
+        "the model/theory build with the affected proof targets green",
+        "the axiom audit and #print axioms on the narrowed theorems, with no sorry",
+        "docs/proof-strategy.md and the design-series wording matching the narrowed contract",
+        "SC1/SC2 and PLA/PLB unchanged (they do not observe the cross-producer order)"
+      ]
     }
   ]
 }
