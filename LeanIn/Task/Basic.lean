@@ -779,6 +779,18 @@ structure Local where
   /-- A tracing context: the one string a log line quotes. -/
   trace : String := ""
 
+/-- **The identity state a context fires under**, keyed by firing index. Opaque: the type name is public only
+because the context's public field and default name it, while its constructor and both fields are private — so a
+context stores the current worker identity and the lookup without exposing either, and no settlement operation is
+reachable through it. The only readers on a context are `Ctx.matchesCurrentOwnerStop` and
+`Ctx.currentOwnerLane?`. `Ctx.at` builds it from the runtime's worker-identity lookup. -/
+structure Ctx.OwnerState where
+  private mk ::
+  /-- The worker-identity lookup for each firing index; never projected out of this structure. -/
+  private lookup : Nat → Option Sched.Executor.WorkerId
+  /-- The worker identity of the lane currently firing; never projected out of this structure. -/
+  private current : Option Sched.Executor.WorkerId
+
 /-- **What a step is given**: its own cancellation token, and how to schedule an item — never a route that was
 resolved before the step ran.
 
@@ -809,16 +821,21 @@ leaf await attribute its registration to the computation that is waiting, which 
 registry that can be retired and one that can only grow.
 
 No route field has a default, so every construction site states all of them and the route rule is a reviewed
-line rather than a silent omission. The worker fields do have defaults — `worker := 0`, `workerKnown := false` —
-because synthetic contexts exist outside the runtime; a default index is explicitly *not* an identity, so such a
-context reads as unknown and every delivery from it takes the foreign path. The executor token has no default:
-`Ctx.at` requires the minted token and stores `some`, `Ctx.rebind` preserves it while moving the worker, and
-`Ctx.unbound` plus synthetic contexts explicitly store `none`, so an owner check that needs a stable identity
-refuses rather than falling back to an index. Runtime code populates and rebinds an identity through `Ctx.at`
-and `Ctx.rebind`, but `worker` and `workerKnown` are public writable fields: what they hold is scheduling
-metadata a caller can forge, not proof of the caller's identity. `executorToken` is the opaque identity beside
-them — a caller can put a token it holds into a context, but cannot derive one from a worker index — so an
-owner-only operation reads the token and the index together rather than treating the index as a capability. -/
+line rather than a silent omission. The worker fields and the identity-state field have defaults —
+`worker := 0`, `workerKnown := false`, `ownerState := none` — because synthetic contexts exist outside the
+runtime; a default index is explicitly *not* an identity, so such a context reads as unknown and every delivery
+from it takes the foreign path. The executor token has no default: `Ctx.at` requires the minted token and stores
+`some`, `Ctx.rebind` keeps it while the firing lane moves, and `Ctx.unbound` plus synthetic contexts explicitly
+store `none`, so an owner check that needs a stable identity refuses rather than falling back to an index.
+Runtime code populates and rebinds an identity through `Ctx.at` and `Ctx.rebind`, but `worker` and `workerKnown`
+are public writable fields: what they hold is scheduling metadata a caller can forge, not proof of the caller's
+identity. `executorToken` is the opaque executor identity beside them and `ownerState` is the opaque identity
+state built from it through `Ctx.at`'s identity-only lookup at the firing index; the state holds the current
+lane's identity and the lookup a rebind reads. Its type has a private constructor and no projections, and the
+identity is kept *separate* from the optional settlement `ownerStop` and carries no register/commit, so it is
+never an alternate settlement route. A caller can put a token it holds into a context, but cannot derive one
+from a worker index, so an owner-only operation compares the identity state through
+`Ctx.matchesCurrentOwnerStop` rather than treating the index as a capability. -/
 structure Ctx where
   /-- The token of the computation this step belongs to. -/
   cancel : Cancel
@@ -839,14 +856,26 @@ structure Ctx where
   route whose producers only hold the outcome-discarding `resumeShared`. -/
   resumeSharedAdmission : Option (Item → BaseIO Sched.Executor.PinnedAdmission) := none
   /-- **The owner-keyed close hook for a delivery that must settle on its owner's carrier after the close**,
-  when the runtime built this context. The capability is the whole arbitration and it reports typed outcomes:
-  `register` answers the settlement's retirement number while the close is open and `none` once the stop has
-  taken its registrations; `commit` answers `accepted` when it retired that registration and queued the item on
-  the owner's lane in the same transition, and `refused` once the stop owns the settlement; `cancel` retires a
-  live registration that settled another way. Each caller decides its own public settlement from those answers -
-  the capability neither raises an error nor appends after the close. `none` for a context built outside the
-  runtime. -/
+  when the runtime built this context. This is the *settlement* capability and it stays optional, separate from
+  the identity state `ownerState`: a capability-less runtime context still names the lane it fires on but cannot
+  install a stop settlement. The capability is the whole arbitration and it reports typed
+  outcomes: `register` answers the settlement's retirement number while the close is open and `none` once the
+  stop has taken its registrations; `commit` answers `accepted` when it retired that registration and queued the
+  item on the owner's lane in the same transition, and `refused` once the stop owns the settlement; `cancel`
+  retires a live registration that settled another way. Each caller decides its own public settlement from those
+  answers - the capability neither raises an error nor appends after the close. `Ctx.at` stores the capability it
+  was given; `Ctx.rebind` re-derives it for the worker that fires the step only when it was supplied, from
+  `executorToken` and the carried capability, so a step delivered to another worker of the same executor carries
+  that worker's capability and a registration on the worker it came from then compares as foreign. `none` for a
+  context built outside the runtime, and for one whose recorded token names another executor than the
+  capability's. -/
   ownerStop : Option (Sched.Executor.OwnerStop Item) := none
+  /-- **The opaque firing identity state**: the identity of the lane currently firing plus the lookup `Ctx.rebind`
+  reads at the next firing index, built by `Ctx.at` from the runtime's worker-identity lookup. Its constructor and
+  both fields are private, so nothing here exposes an identity value or a settlement operation; read it only
+  through `Ctx.currentOwnerLane?` and `Ctx.matchesCurrentOwnerStop`. Public with a default so record literals and
+  updates may omit or preserve it; `none` for a context built outside the runtime. -/
+  ownerState : Option Ctx.OwnerState := none
   /-- The **recorded-owner route table**: `ownerWake i` is worker `i`'s foreign-safe pinned-lane push, the
   route a delivery takes when it must wake the recorded owner from a thread that may not own it. Indexed by
   the target so `Ctx.rebind` keeps the table and the firing index selects the lane. `none` for a context built
@@ -855,15 +884,16 @@ structure Ctx where
   producing for that owner instead of assuming the wake it asked for ran. -/
   ownerWake : Option (Nat → Item → BaseIO Sched.Executor.PinnedAdmission)
   /-- **The stable identity of the executor this context runs on.** `Ctx.at` requires the minted token and
-  stores `some`; `Ctx.rebind` keeps it while moving the worker; `Ctx.unbound` and synthetic contexts store
-  `none`. Required, with no default: an owner check reads it beside the worker index, because worker `0` of one
-  executor is not worker `0` of another. The token's representation is opaque, so a caller can pass one on but
-  cannot derive one from the worker index. -/
+  stores `some`; `Ctx.rebind` keeps it while the firing worker changes; `Ctx.unbound` and synthetic contexts
+  store `none`. Required, with no default: `ownerState` is built from this token through the runtime's `Ctx.at`
+  lookup at the firing index, because worker `0` of one executor is not worker `0` of another. The token's
+  representation is opaque, so a caller can pass one on but cannot derive one from the worker index. -/
   executorToken : Option LeanIn.Sched.Executor.OwnerToken
-  /-- The worker index this context claims, read as a carrier index only when `workerKnown` is true.
-  The `PinnedClient` owner check compares this value *and* `executorToken` with the stored owner key: `Ctx.at` sets it at the firing
-  index and `Ctx.rebind` moves it to the worker that fires the step, so a computation's identity follows the
-  worker that ran it rather than the worker that created it. -/
+  /-- The worker index this context claims, read as a carrier index only when `workerKnown` is true. `Ctx.at`
+  sets it at the firing index and `Ctx.rebind` moves it to the worker that fires the step, so a computation's
+  scheduling identity follows the worker that ran it rather than the worker that created it. It is scheduling
+  metadata, not proof of the caller: an owner-only operation compares the identity state through
+  `Ctx.matchesCurrentOwnerStop`, for this same firing worker and the token's runtime lookup. -/
   worker : Nat := 0
   /-- Whether this context claims a carrier identity. `Ctx.at` sets it and `Ctx.rebind` keeps it; a synthetic
   context built outside the runtime leaves it `false`, which a delivery path reads as "unknown caller" and
@@ -891,20 +921,51 @@ def Ctx.ownerWake? (c : Ctx) : Option (Item → BaseIO Sched.Executor.PinnedAdmi
   | some i => c.ownerWake.map (fun route => route i)
   | none   => none
 
+/-- **The settlement capability for the worker a context fires on**, re-derived from the capability the context
+carries and the executor token it records. `none` when no capability was supplied, or when the token does not
+name the executor the capability was minted by: a context is never handed a settlement capability for an
+executor it does not run on, and a context carrying none stays without one. The firing index is normalized by
+the capability (`OwnerStop.atWorker`), so it names the same lane `Executor.workerId` names. `Ctx.rebind` is the
+only user, so a delivered step settles through the lane that actually fires it. -/
+private def settlementOwnerStopAt (token : Option Sched.Executor.OwnerToken)
+    (cap : Option (Sched.Executor.OwnerStop Item)) (i : Nat) :
+    Option (Sched.Executor.OwnerStop Item) :=
+  match token, cap with
+  | some t, some c => Sched.Executor.OwnerStop.atWorker c t i
+  | _, _ => none
+
 /-- **The context a step runs under when worker `i` fires it**: that worker's own route as the local route, the
 runtime's route table beside it, the runtime's foreign-safe owner-wake table, the stable identity of the executor
 firing it, and the computation's token and ambient context. The one place the invariant `resume = routeAt i` is
 stated for a runtime-built context; it also names worker `i` and the executor token as this step's identity,
-which is what an owner-only delivery compares against, and names worker `i` as the owner a waiter asks for its
-lane when it registers. The token has no default: a caller that builds a runtime context states which executor
-fires it, and a context built outside the runtime uses `Ctx.unbound` instead. -/
+builds the opaque `ownerState` from the identity-only lookup it was given (`Runtime.ownerIdentities` in the
+runtime), checking that each identity names this context's executor *and* that its normalized worker index is the
+key it was looked up under — a forged entry naming another lane is refused, and the check is independent of the
+optional settlement capability, so a capability-less context still names the lane it fires on — and records the
+current lane's identity beside the lookup a rebind reads. A later `Ctx.rebind` recomputes the current identity
+from that lookup for the worker that actually fires the step. It names worker `i` as the owner a waiter asks for
+its lane when it registers. The token has no default: a caller that builds a runtime context states which executor
+fires it. The settlement capability and the identity lookup are optional; a context built outside the runtime
+uses `Ctx.unbound` instead. -/
 def Ctx.at (cancel : Cancel) (table : Nat → Item → BaseIO Unit) (shared : Item → BaseIO Unit)
     (ownerWake : Nat → Item → BaseIO Sched.Executor.PinnedAdmission)
     (executorToken : Sched.Executor.OwnerToken) (l : Local) (i : Nat)
     (resumeSharedAdmission : Option (Item → BaseIO Sched.Executor.PinnedAdmission) := none)
-    (ownerStop : Option (Sched.Executor.OwnerStop Item) := none) : Ctx :=
+    (ownerStop : Option (Sched.Executor.OwnerStop Item) := none)
+    (ownerIdentities : Nat → Option Sched.Executor.WorkerId := fun _ => none) : Ctx :=
+  -- The input is worker identities, not capabilities, so no settlement method is reachable through it. An entry
+  -- is accepted only when it names this context's executor *and* its normalized worker index is the firing key it
+  -- was looked up under; a forged entry naming another lane leaves that key without an identity. No capability is
+  -- minted or re-keyed here, and the state is opaque to consumers.
+  let ids : Nat → Option Sched.Executor.WorkerId := fun j =>
+    match ownerIdentities j with
+    | some w =>
+        if Sched.Executor.OwnerToken.same w.token executorToken && w.index == j then some w else none
+    | none => none
+  let state : Ctx.OwnerState := { lookup := ids, current := ids i }
   { cancel := cancel, resume := table i, routeAt := table, resumeShared := shared,
     resumeSharedAdmission := resumeSharedAdmission, ownerStop := ownerStop,
+    ownerState := some state,
     ownerWake := some ownerWake, executorToken := some executorToken, «local» := l, worker := i,
     workerKnown := true }
 
@@ -913,16 +974,92 @@ what makes a route fire-time: the context travels — its token, its ambient con
 owner-wake table and the executor's identity — and the route is read here, at the index the item is fired with.
 The owner-wake table travels unresolved for the same reason: its index is the firing worker, so a step delivered
 to another carrier wakes the owner there. The identity travels the same way: the firing worker becomes the
-context's `worker`, a context a runtime built stays known, and the executor token is kept unchanged, so a step
-delivered to another carrier is the owner there rather than where it was created and still names the executor it
-runs on. -/
-def Ctx.rebind (c : Ctx) (i : Nat) : Ctx := { c with resume := c.routeAt i, worker := i }
+context's `worker`, a context a runtime built stays known, and the executor token is kept unchanged. The firing
+identity is not carried stale: its current identity is recomputed from the stored identity state's lookup at the
+actual firing index (`i`), not from `worker`, so the step names the lane it runs on even when the settlement
+`ownerStop` is `none`. That settlement capability is re-derived for the firing worker only when it was supplied,
+from `executorToken` and the carried capability via `OwnerStop.atWorker`, so a step rebound to another worker of
+the same executor carries that worker's capability and an `OwnerStop.same` comparison with a registration on the
+original worker reports foreign. A context with no identity state derives no identity. -/
+def Ctx.rebind (c : Ctx) (i : Nat) : Ctx :=
+  let current : Option Sched.Executor.WorkerId :=
+    match c.executorToken with
+    | some _ =>
+        match c.ownerState with
+        | some st => st.lookup i
+        | none    => none
+    | none => none
+  let state : Option Ctx.OwnerState :=
+    match c.ownerState with
+    | some st => some ⟨st.lookup, current⟩
+    | none    => none
+  { c with
+    resume := c.routeAt i
+    worker := i
+    ownerState := state
+    ownerStop := settlementOwnerStopAt c.executorToken c.ownerStop i }
+
+/-- **Whether this context is currently firing on the lane `routeCap` names.** `some true` only when the opaque
+current identity belongs to the context's recorded executor, the capability names that same executor and worker,
+and the calling thread is registered by the runtime as exactly that lane: an owner origin is a fact about where
+the step fires, not about what the context says. `some false` when a current identity exists and any of those
+fails — a different or absent executor token, a capability naming another lane, or a calling thread the runtime
+did not register as the capability's lane, including a thread outside every driver. `none` when the context
+carries no current identity at all; every settlement caller treats `none` as foreign too. The stable token check
+prevents a stale identity from overriding a changed or removed executor token. The identity comparison is
+`OwnerStop.identifies` against the identity's `WorkerId`, so no settlement capability is projected; the
+firing-lane check is `OwnerStop.firesOnRegisteredLane?`, which reads the registration the runtime made for the
+calling thread when it entered a lane. A caller-supplied `Ctx.at` identity map therefore cannot forge an owner
+origin: it cannot name the thread, and an unregistered thread answers `some false` even when identity and
+capability agree. This is the only identity comparison the task boundary exposes: the identity carries no
+register/commit, and the settlement route stays `ctx.ownerStop`. A caller may read the optional settlement
+`ownerStop` only on `none`, so a known foreign current identity is never overridden by a stale settlement
+capability. -/
+def Ctx.matchesCurrentOwnerStop (c : Ctx) (routeCap : Sched.Executor.OwnerStop Item) :
+    BaseIO (Option Bool) := do
+  match c.ownerState with
+  | some st =>
+      match st.current with
+      | some id =>
+          match c.executorToken with
+          | some token =>
+              if Sched.Executor.OwnerToken.same id.token token then
+                if Sched.Executor.OwnerStop.identifies routeCap id then
+                  -- The identity names the capability's lane, so the runtime's registration for the calling
+                  -- thread decides whether this firing really is that lane. A runtime capability used from a
+                  -- thread the runtime did not register is foreign: the identity map in the context cannot
+                  -- establish the firing thread, so it is never an owner origin.
+                  match ← Sched.Executor.OwnerStop.firesOnRegisteredLane? routeCap with
+                  | some laneOwned => pure (some laneOwned)
+                  | none           => pure (some false)
+                else pure (some false)
+              else pure (some false)
+          | none => pure (some false)
+      | none => pure (none)
+  | none => pure (none)
+
+/-- **The lane this context is currently firing on**, as the current identity's executor token and normalized
+worker index, when the context records an identity whose token is its own recorded executor. `none` when there is
+no current identity (a synthetic context, or one built without the lookup) or when the identity names another
+executor; a caller may use its own trusted fallback only on `none`, so a writable `worker` index never selects a
+native loop while an identity exists. This is the identity alone; an owner-origin settlement asks
+`Ctx.matchesCurrentOwnerStop`, which also checks the runtime's registration for the calling thread. The result is
+read-only data: it exposes no settlement capability, and it cannot be used to construct an identity. -/
+def Ctx.currentOwnerLane? (c : Ctx) : Option (Sched.Executor.OwnerToken × Nat) :=
+  match c.ownerState, c.executorToken with
+  | some st, some token =>
+      match st.current with
+      | some w =>
+          if Sched.Executor.OwnerToken.same w.token token then some (w.token, w.index) else none
+      | none => none
+  | _, _ => none
 
 /-- **A context for a thread that owns no worker**: the same push for every route, no owner-wake route, no
-executor identity, and no worker identity. A callback that registers a continuation on behalf of no carrier step
-uses this, so a delivery path that reads `Ctx.worker?` gets `none` and takes the foreign verb, an owner check
-that needs a stable identity refuses, and a waiter that reads `Ctx.ownerWake?` gets `none` and keeps its
-caller/shared fallback, rather than trusting a worker index no thread supplied. -/
+executor token, no firing identity state, and no worker identity. A callback that registers
+a continuation on behalf of no carrier step uses this, so a delivery path that reads `Ctx.worker?` gets `none`
+and takes the foreign verb, an owner check that needs a stable identity refuses, and a waiter that reads
+`Ctx.ownerWake?` gets `none` and keeps its caller/shared fallback, rather than trusting a worker index no thread
+supplied. -/
 def Ctx.unbound (cancel : Cancel) (push : Item → BaseIO Unit) : Ctx :=
   { cancel := cancel, resume := push, routeAt := fun _ => push, resumeShared := push, ownerWake := none,
     executorToken := none, «local» := {}, workerKnown := false }

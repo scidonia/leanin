@@ -156,6 +156,12 @@ private structure PinnedEnv where
   transition (`Executor.commitStopItem`). Refused once the close has published: the stop section has taken the
   registration and places the closed settlement itself, so the caller queues nothing. -/
   commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- The owner-origin spelling of `commitStop`: retire the same registration and place the item on the owner's
+  lane with no readiness word, broadcast or wake. A delivery the owner's own carrier-loop callback made takes
+  this; the settlement target is the same capability/id. A deferred join delivery does not: its origin is the
+  resolver's, and the context it is dispatched under names the waiter's lane at the firing index rather than the
+  executor that fired it, so it takes `commitStop` and its central wake instead. -/
+  commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
   /-- Retire one registration whose settlement will never be delivered — a sleep cancelled before its timer
   armed never parks, so its pre-registered closed item must not wait for the close. -/
   cancelStop : Nat → IO Unit
@@ -400,10 +406,33 @@ the executor/worker identity that owns it — is the private spec's, so no opera
 the only producer. -/
 def PinnedTask (α : Type) : Type := (PinnedTask.spec α).ty
 
-/-- **The step's own worker identity**, read at the step that is running. A pinned operation compares it with a
-connection's owner, so a step whose worker is unknown is treated as foreign. -/
-private def stepWorker? : Task.Async (Option Nat) :=
-  ⟨fun k ctx => k ctx.worker? ctx⟩
+/-- **Whether a step's firing lane is the owner lane `token` at `worker`.** Both halves are compared, so the same
+numeric index on another executor is not ownership; an absent lane is not ownership either. Only the opaque
+current identity is read — never the writable `worker`/`workerKnown` pair, which is scheduling metadata rather
+than proof of the caller. -/
+private def laneOwns (lane? : Option (Sched.Executor.OwnerToken × Nat))
+    (token : Sched.Executor.OwnerToken) (worker : Nat) : Bool :=
+  match lane? with
+  | some (t, w) => Sched.Executor.OwnerToken.same t token && w == worker
+  | none        => false
+
+/-- **The step's own firing lane**, read at the step that is running: the executor token plus normalized worker
+index the opaque current identity names. A pinned operation compares it with a connection's/child's owner, so a
+step with no current identity is treated as foreign rather than falling back to a writable worker field. -/
+private def stepOwnerLane? : Task.Async (Option (Sched.Executor.OwnerToken × Nat)) :=
+  ⟨fun k ctx => k ctx.currentOwnerLane? ctx⟩
+
+/-- The refusal a pinned guard reports when the step's firing lane is absent or names another lane. The opaque
+token is not printed; the message distinguishes an absent identity from a different worker. -/
+private def laneRefusal (what : String) (lane? : Option (Sched.Executor.OwnerToken × Nat))
+    (owner : Nat) : IO.Error :=
+  match lane? with
+  | none =>
+      .userError
+        s!"{what}: the step carries no current firing identity, so the owner lane cannot be checked"
+  | some (_, w) =>
+      .userError
+        s!"{what}: the step is firing on worker {w}, not the owner worker {owner} (or it is on another executor)"
 
 namespace PinnedConn
 
@@ -412,8 +441,21 @@ in this file constructs one only after installing that worker's delivery route o
 private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.OwnerToken)
     (cleanupPush ownerPush : Task.Item → BaseIO Unit)
     (admissionPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission) (routeLive : IO Bool)
+    (onStopItem : Task.Item → BaseIO (Option Nat))
+    (commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
+    (commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
     (cancelStop : Nat → IO Unit) : PinnedConn :=
-  (PinnedConn.spec).ofImpl
+  (PinnedConn.spec).ofImpl ⟨c, {
+    owner := owner
+    executorToken := executorToken
+    cleanupPush := cleanupPush
+    ownerPush := ownerPush
+    admissionPush := admissionPush
+    routeLive := routeLive
+    onStopItem := onStopItem
+    commitStop := commitStop
+    commitStopOwner := commitStopOwner
+    cancelStop := cancelStop }⟩
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -457,6 +499,10 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
             resumeShared := ctx.resumeShared
             resumeSharedAdmission := ctx.resumeSharedAdmission
             ownerStop := ctx.ownerStop
+            -- The finalizer's guard reads the opaque firing identity: preserve the lookup so `rebind` derives
+            -- the current lane at the index the cleanup item actually fires on, instead of a manual context
+            -- that would fall back to writable worker metadata (or refuse because it has no identity).
+            ownerState := ctx.ownerState
             ownerWake := some fun _ => env.admissionPush
             executorToken := some env.executorToken
             worker := env.owner
@@ -508,8 +554,8 @@ fire runs on whichever thread drives the clock's timer, not as a step of this co
 committed through the environment's owner-keyed close registration (`env.commitStop`): the commit retires the
 registration and places the sole result item on the connection owner's pinned lane, while a refusal means the
 stop section already placed the closed item. Nothing is published on the timer's thread, so the cell is written
-only by the item that won that arbitration; an accepted settlement then ends every carrier loop's native park
-(`Io.wakeCarrierLoops`), the wake a carrier parked in its loop's poll needs to see the lane item.
+only by the item that won that arbitration. An accepted settlement's wake is the executor's own: the foreign
+commit releases the installed owner wake after it publishes the item, so this route adds none.
 
 A cancelled sleep retires its timer. The step registers the timer's retirement as a cancellation observer of its
 own token before it arms, so a cancellation that wins while the deadline is still queued or wheeled takes the
@@ -541,9 +587,10 @@ def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
         Task.Item.ofIndexed none (fun i => do
           let _ ← Task.Join.resolveFirst? cell (ctx.routeAt i) o
           pure ())
-      match ← env.commitStop stopId item with
-      | .accepted => Io.wakeCarrierLoops
-      | .refused  => pure ()
+      -- The accepted commit's own publication runs the executor's installed carrier-loop wake; a refusal
+      -- means the stop section already owns the settlement. Neither origin wakes from here.
+      let _ ← env.commitStop stopId item
+      pure ()
     let fire : IO Unit := settle (.ok ())
     let onCancel : IO Unit := settle (.error cancelledError)
     -- The timer's retirement, written once the arm returns and taken by whichever route applies it, so the
@@ -586,38 +633,40 @@ def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
 
 /-- **Start a pinned computation as a child of the connection's carrier.** The child's first step is enqueued
 through the spawning step's own route, which is the owner's own queue, so the child starts on that carrier; its
-later steps follow the route table at the worker that fires them. The handle records the owner. A step that is
-not the connection's owner is refused rather than allowed to start work on the wrong carrier. -/
+later steps follow the route table at the worker that fires them. The handle records the owner. The guard reads
+the step's opaque firing-lane identity (executor token plus normalized worker index) through
+`Ctx.currentOwnerLane?` and refuses unless it names this connection's owner lane; an absent identity refuses,
+and the writable `worker`/`workerKnown` pair is never consulted. -/
 def spawn {α : Type} (a : Pinned α) : Pinned (PinnedTask α) :=
   Pinned.ofRun fun env => do
-    let w? ← Task.EAsync.ofAsync stepWorker?
-    match w? with
-    | none =>
-        throw (.userError "Pinned.spawn: the step has no known worker, so the child's carrier is unknown")
-    | some w =>
-        if w == env.owner then
-          let h ← Task.MonadAsync.spawn (Pinned.run a env)
-          pure (PinnedTask.ofHandle h env.owner env.executorToken env.admissionPush env.routeLive)
-        else
-          throw (.userError s!"Pinned.spawn: worker {w} is not the connection's owner {env.owner}")
+    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+    if laneOwns lane? env.executorToken env.owner then
+      let h ← Task.MonadAsync.spawn (Pinned.run a env)
+      pure (PinnedTask.ofHandle h env.owner env.executorToken env.admissionPush env.routeLive)
+    else
+      throw (laneRefusal "Pinned.spawn" lane? env.owner)
 
-/-- **Await a child this connection started.** The guard runs before any await: the step must know its worker,
-must be on the child's executor, and that worker must be both this connection's owner and the child's owner, or
-the await is refused through the pinned error channel. A same-number caller from another executor is not
-ownership. Only an admitted, same-owner step reaches the raw await. A pending child's result commits through
+/-- **Await a child this connection started.** The guard runs before any await: the step's opaque firing-lane
+identity (executor token plus normalized worker index, from `Ctx.currentOwnerLane?`) must name both this
+connection's owner lane and the child's owner lane, or the await is refused through the pinned error channel.
+A same-number caller from another executor is not ownership, an absent identity refuses, and the writable
+`worker`/`workerKnown` pair is never consulted. Only an admitted, same-owner step reaches the raw await. A pending child's result commits through
 the connection owner's close registration, so it reaches that owner's carrier exactly once and the stop's
-closed settlement competes with it in one transition rather than racing it. -/
+closed settlement competes with it in one transition rather than racing it. That commit carries a *deferred*
+join delivery, and its origin is the resolver's rather than this step's: whichever computation drains the
+cell pushes the item, and the context a deferred item is rebound to names the waiter's own lane at the firing
+index, not the executor that fired it. A foreign requester's shared inject rebinds this owner context at the
+same worker index, so the callback's context cannot establish an owner origin and the deferred delivery takes
+the foreign-safe commit — readiness, broadcast and the central wake. The lane-only spelling belongs to a
+continuation the owner's own carrier runs directly, never to a join callback. Both spellings retire the same
+registration and place the same item; the capability/id stays the settlement target. -/
 def await {α : Type} (t : PinnedTask α) : Pinned α :=
   Pinned.ofRun fun env => do
     let impl := PinnedTask.toImpl t
-    let w? ← Task.EAsync.ofAsync stepWorker?
-    match w? with
-    | none =>
-        throw (.userError "Pinned.await: the step has no known worker, so same-owner awaits cannot be checked")
-    | some w =>
-        if Sched.Executor.OwnerToken.same env.executorToken impl.executorToken &&
-            w == env.owner && w == impl.owner then
-          ⟨fun k ctx => do
+    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+    if laneOwns lane? env.executorToken env.owner &&
+        laneOwns lane? impl.executorToken impl.owner then
+      ⟨fun k ctx => do
             match ← impl.handle.cell.value? with
             | some v => k v ctx
             | none =>
@@ -634,7 +683,16 @@ def await {α : Type} (t : PinnedTask α) : Pinned α :=
                 match ← env.onStopItem closedItem with
                 | some id =>
                     Task.Join.onReady impl.handle.cell ctx fun r _ => do
-                      match ← env.commitStop id (resultItem r) with
+                      -- A join delivery is made by whichever resolver drains the cell, on whatever thread fires
+                      -- the rebound item: its origin is the resolver's, not this step's. The rebound context
+                      -- names the waiter's own lane at the firing index, never the executor that fired it, so a
+                      -- foreign requester's shared inject rebinds this owner context at the same worker index
+                      -- and can read as the owner lane. The deferred delivery therefore takes the foreign-safe
+                      -- commit: readiness, broadcast and the central wake. The lane-only spelling belongs to a
+                      -- continuation the owner's own carrier runs directly, which a join callback is not. The
+                      -- registration/id remains the settlement target either way.
+                      let admission ← env.commitStop id (resultItem r)
+                      match admission with
                       | .accepted => pure ()
                       | .refused  => pure ()
                 | none =>
@@ -643,13 +701,12 @@ def await {α : Type} (t : PinnedTask α) : Pinned α :=
                     -- through the step's own continuation, where an enclosing `Pinned.handle` recovers it,
                     -- rather than as a thrown IO exception that would end the carrier before its final drain.
                     k (.error closedError) ctx⟩
-        else
-          throw (.userError
-            s!"Pinned.await: worker {w} is not the owner {env.owner} of the connection and its child \
-              {impl.owner}, or this step is on a different executor")
+    else
+      throw (laneRefusal "Pinned.await" lane? env.owner)
 
-/-- **Cancel a child on its owner.** The current step must match both the connection/child owner worker and the
-executor that owns the child; equal worker numbers from different executors are not ownership. The cancellation
+/-- **Cancel a child on its owner.** The current step's opaque firing-lane identity must name both the
+connection's owner lane and the child's owner lane, comparing the executor token and the normalized worker
+index; equal worker numbers from different executors are not ownership, and an absent identity refuses. The cancellation
 is enqueued on the owner's route rather than written to owner-local state from the cancelling step; the item's
 action runs on the child's carrier and begins cancellation. Enqueuing is not settlement: if this request wins,
 the handle's cell is resolved with `e` only after registered cleanup reaches terminal; a losing request does not
@@ -657,21 +714,15 @@ replace the winner's result. The step that enqueues the item returns first. -/
 def cancel {α : Type} (t : PinnedTask α) (e : IO.Error) : Pinned Unit :=
   Pinned.ofRun fun env => do
     let impl := PinnedTask.toImpl t
-    let w? ← Task.EAsync.ofAsync stepWorker?
-    match w? with
-    | none =>
-        throw (.userError "Pinned.cancel: the step has no known worker, so the child's carrier is unknown")
-    | some w =>
-        if Sched.Executor.OwnerToken.same env.executorToken impl.executorToken &&
-            w == env.owner && w == impl.owner then
-          let push ← Task.EAsync.ofAsync Task.Async.push
-          let settle ← Task.EAsync.ofAsync Task.Async.resumeShared
-          monadLift (push (Task.Item.ofAction
-            (Task.Task.cancel impl.handle settle (Except.error e))))
-        else
-          throw (.userError
-            s!"Pinned.cancel: worker {w} is not the owner {env.owner} of the connection and its child \
-              {impl.owner}, or this step is on a different executor")
+    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+    if laneOwns lane? env.executorToken env.owner &&
+        laneOwns lane? impl.executorToken impl.owner then
+      let push ← Task.EAsync.ofAsync Task.Async.push
+      let settle ← Task.EAsync.ofAsync Task.Async.resumeShared
+      monadLift (push (Task.Item.ofAction
+        (Task.Task.cancel impl.handle settle (Except.error e))))
+    else
+      throw (laneRefusal "Pinned.cancel" lane? env.owner)
 
 /-- **Request cancellation of a pinned task through its owner route.** A pending target's request is enqueued on
 the captured target-owner lane, including when the requester is on another executor; the caller does not write
@@ -729,16 +780,16 @@ private def raw (pc : PinnedConn) : Conn := (PinnedConn.toImpl pc).conn
 /-- The environment the handler runs with, which names the connection's owner. -/
 private def envOf (pc : PinnedConn) : PinnedEnv := (PinnedConn.toImpl pc).env
 
-/-- **Refuse unless this step is the connection's owner.** The step must know its worker, and that worker must
-be the owner the connection's serving route named. Every connection-bound operation checks this before it
-touches the socket, so a stray continuation cannot start a read, a send or a close on the wrong carrier. -/
+/-- **Refuse unless this step is the connection's owner.** The step's opaque firing-lane identity must name the
+owner lane the connection's serving route recorded — executor token and normalized worker index together — and
+an absent identity refuses. The writable `worker`/`workerKnown` pair is never consulted. Every connection-bound
+operation checks this before it touches the socket, so a stray continuation cannot start a read, a send or a
+close on the wrong carrier. -/
 private def requireOwner (pc : PinnedConn) (what : String) : Task.EAsync IO.Error Unit := do
-  match ← Task.EAsync.ofAsync stepWorker? with
-  | none =>
-      throw (.userError s!"{what}: the step has no known worker, so the connection's owner cannot be checked")
-  | some w =>
-      if w == (PinnedConn.envOf pc).owner then pure ()
-      else throw (.userError s!"{what}: worker {w} is not the connection's owner {(PinnedConn.envOf pc).owner}")
+  let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+  let env := PinnedConn.envOf pc
+  if laneOwns lane? env.executorToken env.owner then pure ()
+  else throw (laneRefusal what lane? env.owner)
 
 /-- Receive up to `size` bytes on the connection, pinned. `none` is end of stream, which is not a failure. -/
 def recv (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) :=
@@ -853,9 +904,10 @@ def awaitLeaf {α : Type} (pc : PinnedConn)
             firstOnly do
               produced.atomically do set (some outcome)
               let item : Task.Item := Task.Item.ofDeferred ctx fun ctx' => k (.ok outcome) ctx'
-              match ← env.commitStop stopId item with
-              | .accepted => Io.wakeCarrierLoops
-              | .refused  => pure ()
+              -- The accepted commit publishes the item and then runs the executor's installed carrier-loop
+              -- wake; a refusal means the stop section owns the settlement. This route adds no wake.
+              let _ ← env.commitStop stopId item
+              pure ()
           -- A registration that throws before it produces an outcome leaves the stop hook behind otherwise;
           -- retire it so the stop places no settlement for a step that has already failed.
           try
@@ -904,52 +956,409 @@ def serveNJoin (hooks : Hooks) (l : Listener) (n : Nat) (body : Conn → Task.EA
     monadLift (Task.Registry.add reg h)
   Task.EAsync.ofAsync (Task.Registry.joinAll reg)
 
+/-- One parked drain waiter: the waiting context, the continuation the delivery claim runs exactly once, and
+the cancellation observer registration that retires it if the token is set while it is parked. -/
+private structure DrainWaiter where
+  /-- The waiting step's context. -/
+  ctx   : Task.Ctx
+  /-- The continuation, run by the delivery claim (the offered item, or the wait entry consuming an owed
+  delivery) and never by the cancellation side. -/
+  run   : Unit → Task.Ctx → IO Unit
+  /-- The `watchCancel` registration that must be removed on the normal release. -/
+  watch : Nat
+
+/-- **The one-shot state of a drain's parked waiter**, shared by the queued release item and the cancellation
+observer. Exactly one transition out of `waiting` can win, so a cancellation that wins can never be followed by
+the user continuation, and a delivery that wins runs it exactly once; neither decision rests on a token read
+outside this lock. -/
+private inductive DrainPhase where
+  /-- No delivery or cancellation claim yet; this is the only state a claim may leave. -/
+  | waiting
+  /-- A release claimed delivery: the continuation runs exactly once, or the later `wait` entry consumes it. -/
+  | delivering
+  /-- The cancellation observer claimed retirement; the continuation must never run. -/
+  | abandoned
+  /-- The session and its waiter are retired; no later transition is possible. -/
+  | retired
+
+/-- What a wait entry's phase read decided, so no path can fall through without accounting for an owed delivery.
+-/
+private inductive WaitOutcome where
+  /-- A release claimed delivery before this entry; run the stored continuation now, exactly once. -/
+  | consume
+  /-- No claim yet: the continuation was registered and the step may park. -/
+  | parked
+  /-- This entry claimed `retired` in the same section and must run the committed cleanup, with no continuation.
+  -/
+  | retireCommitted
+  /-- A cancellation claim or an existing retirement owns the outcome; run no continuation. -/
+  | closed
+
+/-- The drain's one-shot promise: sealed once by the accept loop, and one phase for the single waiter. -/
+private structure DrainPromise where
+  /-- Whether the accept loop committed to stopping, which is what makes `children` final. No release may happen
+  before this: an interval sleep lets an early child settle while later children are still to be admitted. -/
+  sealed  : Bool := false
+  /-- The one-shot waiter claim, taken under this same lock by `release` or the cancellation observer. -/
+  phase   : DrainPhase := .waiting
+  /-- The serving program's continuation, offered to the owner poll once a release claimed delivery. -/
+  waiters : List DrainWaiter := []
+
+/-- **The terminal observation a stop drain owns.**
+
+A drain does not await the accepted children through a generic join. Its owner task awaits this private
+promise, and every prompt it receives only makes the owner re-read the children's actual terminal cells:
+`children` is the membership the close's cancellation snapshot and every recheck read, and `promise` holds the
+serving program's continuation until the membership is sealed and the last child's cell is settled — never
+until a cancellation request merely returned. -/
+private structure StopDrain where
+  /-- The owner poll session key this drain retires, once. -/
+  session  : Nat
+  /-- The one-shot waiter phase shared by the release item and the cancellation observer. -/
+  promise  : Std.Mutex DrainPromise
+  /-- The accepted children whose actual terminal cells the drain re-reads. -/
+  children : Std.Mutex (List (Task.Task (Except IO.Error Unit)))
+  /-- The stop branch's deadline disarmer, once it armed one. The cancellation cleanup runs it so a cancelled
+  serving task leaves no timer behind; the normal continuation runs it too, which is idempotent. -/
+  disarm   : Std.Mutex (Option (IO Unit))
+
+/-- **End one owner poll session, firing the items the executor drained out of the sink.** The executor removes
+only this session's entries and applies the close in one section; the returned batch is retained here, and each
+item is fired exactly once on the owner step, where its own re-check gates it (no prompt releases a waiter on its
+own). A failure while firing one item is collected and the remaining items are still fired, then the first
+failure is rethrown, so a throw cannot discard the rest of the batch. -/
+private def finishOwnerPollIO (e : Executor cap) (session : Nat) : IO Unit := do
+  let drained ← (Sched.Executor.endOwnerPoll e session : BaseIO (List Task.Item))
+  let mut failure := (none : Option IO.Error)
+  for it in drained do
+    try it.fire catch err => if failure.isNone then failure := some err
+  match failure with
+  | some err => throw err
+  | none     => pure ()
+
+/-- The step spelling of `finishOwnerPollIO`, for the serving routes. A key already retired by the cancellation
+cleanup answers nothing to drain, so the second close of one session changes no state. -/
+private def closeOwnerPollSession (e : Executor cap) (session : Nat) : Task.EAsync IO.Error Unit :=
+  monadLift (finishOwnerPollIO e session)
+
+/-- Record the stop branch's deadline disarmer once it armed the timer. -/
+private def StopDrain.setDisarm (d : StopDrain) (a : IO Unit) : IO Unit :=
+  d.disarm.atomically do set (some a)
+
+/-- **Run one committed retirement**: take the armed deadline's disarmer once and close the session once. Only
+the path that moved the phase to `retired` under the promise lock calls this, so the cancellation side never
+runs the serving continuation and never retires a session whose delivery is still owed. -/
+private def StopDrain.retireCommitted (d : StopDrain) (e : Executor cap) : IO Unit := do
+  let armed ← d.disarm.atomically do
+    let a? ← get
+    set (none : Option (IO Unit))
+    return a?
+  match armed with
+  | some a => a
+  | none   => pure ()
+  finishOwnerPollIO e d.session
+
+/-- **Retire a `waiting` or `abandoned` phase exactly once.** A `delivering` phase is never retired here: its
+continuation is already owed and the wait entry consumes it, so a cancellation that arrives after the release
+claim cannot drop it. A second call finds `retired` (or a delivery it must not touch) and does nothing. -/
+private def StopDrain.retire (d : StopDrain) (e : Executor cap) : IO Unit := do
+  let first ← d.promise.atomically do
+    let p ← (get : Std.AtomicT DrainPromise IO DrainPromise)
+    match p.phase with
+    | .waiting | .abandoned =>
+        set ({ p with phase := .retired, waiters := [] } : DrainPromise)
+        return true
+    | .delivering | .retired => return false
+  if first then d.retireCommitted e else pure ()
+
+/-- **Release the drain's waiter: claim delivery under the promise lock, then deliver.** The claim is the one
+`waiting → delivering` transition, and it is taken only after the membership closed and every child cell is
+settled; the cancellation observer racing it either wins (`waiting → abandoned`, no delivery) or loses. The
+winner is the only path that decides, so no token read outside this lock can be interleaved with the observer's
+claim. When the release had a parked waiter, the continuation is offered to the owner poll and runs exactly once;
+when it had none, the phase stays `delivering` and a later `wait` entry consumes the owed delivery in its own
+step. The item carries the drain's session key, so a retired key appends nothing. -/
+private def StopDrain.release (d : StopDrain) (e : Executor cap) : IO Unit := do
+  let ws ← d.promise.atomically do
+    let p ← (get : Std.AtomicT DrainPromise IO DrainPromise)
+    match p.phase with
+    | .waiting =>
+        if p.sealed then
+          set ({ p with phase := .delivering, waiters := [] } : DrainPromise)
+          return p.waiters
+        else return ([] : List DrainWaiter)
+    | _ => return ([] : List DrainWaiter)
+  for w in ws do
+    let item : Task.Item := Task.Item.ofIndexed none (fun i => do
+      -- Delivery was claimed before this item was offered, so the continuation runs exactly once. The observer
+      -- may still be registered only until it runs and loses the claim; removing it here keeps that tidy.
+      unwatchCancel w.ctx.cancel w.watch
+      w.run () (w.ctx.rebind i))
+    let _ ← Sched.Executor.offerOwnerItem e d.session item
+    pure ()
+
+/-- **Close the drain's membership.** Called when the accept loop has committed to stopping: no child will be
+added behind the scan that follows, so a release from here covers the whole membership. -/
+private def StopDrain.seal (d : StopDrain) : IO Unit :=
+  d.promise.atomically do
+    let p ← (get : Std.AtomicT DrainPromise IO DrainPromise)
+    set ({ p with sealed := true } : DrainPromise)
+
+/-- **Re-read every child's actual terminal cell, and release the drain only when all are settled.** This runs
+only as an item the owner loop fired, and `release` itself refuses until the membership is sealed and no other
+claim has won. A losing cancellation's prompt that arrives before the winning claim writes its cell therefore
+finds that child still pending and releases nothing; the winner's own prompt — which runs after its cell is
+settled — is the one that releases. A prompt fired after its session retired can only re-scan and reach a
+`release` whose keyed offer appends nothing, so it delivers no continuation. -/
+private def StopDrain.recheck (d : StopDrain) (e : Executor cap) : IO Unit := do
+  let hs ← d.children.atomically do return (← get)
+  let mut allSettled := true
+  for h in hs do
+    if allSettled then
+      match ← h.cell.value? with
+      | some _ => pure ()
+      | none   => allSettled := false
+  if allSettled then d.release e
+
+/-- **The drain's await step under the one-shot waiter phase, with the parked waiter's cancellation observer.**
+
+The observer is registered before the promise is read, so it is active from the moment the step can park. The
+phase read under the promise lock is the only arbitration, and every phase has exactly one outcome:
+
+* `waiting` with an observer registration — the continuation is registered and the step parks; a later release
+  claims `delivering`, while the cancellation observer claims `abandoned` from the same state, exactly one
+  winning. A token already set while the observer runs is handled by that observer, not by a lock-holding token
+  read;
+* `waiting` with no registration (`watchCancel` answered `none`, so cancellation was already observed) — this
+  entry itself claims `retired` in the same section and runs the committed cleanup; no continuation is
+  registered;
+* `delivering` — a release claimed before this entry, with no waiter to hand an item to: this entry consumes the
+  owed delivery and runs `k` exactly once, even if the token is now set, because the delivery claim precedes the
+  cancellation; the observer cannot win (it claims only `waiting`) and is removed first;
+* `abandoned` / `retired` — the cancellation side won (or the session retired): the observer is removed and `k`
+  is not run.
+
+This holds whether `watchCancel` returned a registration or `none` (the observer already ran): the phase read is
+what decides, so a delivering phase is never dropped by an early retirement or an empty `none` branch. The
+observer transitions `waiting → abandoned`, clears the parked waiters, and offers one unstamped retire item under
+the drain's key; the owner's take retires `abandoned → retired`, disarms once and closes the session once. -/
+private def StopDrain.wait (d : StopDrain) (e : Executor cap) : Task.Async Unit :=
+  ⟨fun k ctx => do
+    let observer : IO Unit := do
+      let claimed ← d.promise.atomically do
+        let p ← (get : Std.AtomicT DrainPromise IO DrainPromise)
+        match p.phase with
+        | .waiting =>
+            set ({ p with phase := .abandoned, waiters := [] } : DrainPromise)
+            return true
+        | _ => return false
+      if claimed then
+        let _ ← Sched.Executor.offerOwnerItem e d.session (Task.Item.ofAction (d.retire e))
+        pure ()
+    let registration? ← watchCancel ctx.cancel observer
+    let outcome ← d.promise.atomically do
+      let p ← (get : Std.AtomicT DrainPromise IO DrainPromise)
+      match p.phase with
+      | .delivering => return WaitOutcome.consume
+      | .abandoned => return WaitOutcome.closed
+      | .retired => return WaitOutcome.closed
+      | .waiting =>
+          match registration? with
+          | some registration =>
+              set ({ p with waiters :=
+                (⟨ctx, k, registration⟩ : DrainWaiter) :: p.waiters } : DrainPromise)
+              return WaitOutcome.parked
+          | none =>
+              -- No observer and no cancellation is not a state this entry can park in; retire rather than
+              -- leave a phase that nobody can consume.
+              set ({ p with phase := .retired, waiters := [] } : DrainPromise)
+              return WaitOutcome.retireCommitted
+    match outcome with
+    | .parked => pure ()
+    | .closed =>
+        match registration? with
+        | some registration => unwatchCancel ctx.cancel registration
+        | none => pure ()
+    | .consume =>
+        match registration? with
+        | some registration => unwatchCancel ctx.cancel registration
+        | none => pure ()
+        k () ctx
+    | .retireCommitted =>
+        match registration? with
+        | some registration => unwatchCancel ctx.cancel registration
+        | none => pure ()
+        d.retireCommitted e⟩
+
+/-- **Signal one child completion into the owner poll.** Under the promise lock, a `waiting` phase offers
+exactly one keyed item whose action re-checks every child cell; `delivering`, `abandoned` and `retired` need no
+prompt, so they enqueue nothing. This is the callback's only act: it never runs the re-check on the resolver's
+thread (an already-settled cell invokes `Join.onReady` inline), so the observation always executes on the owner
+lane that fires the offered item. It is `BaseIO` so the cancellation push can call it directly, which is what
+keeps a cancelled child to the same single item instead of delivering a waiter item that would enqueue a second.
+-/
+private def StopDrain.signal (d : StopDrain) (e : Executor cap) : BaseIO Unit := do
+  d.promise.atomically do
+    let p ← (get : Std.AtomicT DrainPromise BaseIO DrainPromise)
+    match p.phase with
+    | .waiting =>
+        let _ ← Sched.Executor.offerOwnerItem e d.session (Task.Item.ofAction (d.recheck e))
+        pure ()
+    | _ => pure ()
+
+/-- **Add one accepted child to the drain.** The `Join` waiter registered here atomically signals the completion
+through `StopDrain.signal`, which enqueues exactly one keyed owner-poll item whose action re-checks the cells.
+
+The callback itself runs wherever the cell settles — inline on the resolver's thread for an already-settled cell,
+or delivered through the resolver's push — so it must not run the re-check; the offered item is what moves that
+work to the owner lane. An early settled cell may signal before the membership is sealed; `recheck`/`release`
+refuse until `seal`, and the seal's own inline re-check covers that membership. The cancellation route in
+`beginStop` calls the same signal directly as the cell's push, so a cancelled child produces the one item here
+and not a waiter item plus a second signal item. -/
+private def StopDrain.add (d : StopDrain) (e : Executor cap)
+    (h : Task.Task (Except IO.Error Unit)) : IO Unit := do
+  let sealed ← d.promise.atomically do
+    return (← (get : Std.AtomicT DrainPromise IO DrainPromise)).sealed
+  if sealed then
+    throw (IO.userError
+      "Runtime.serveUntilStopped: a drain child was added after the membership closed")
+  d.children.atomically do set (h :: (← get))
+  let ctx := Task.Ctx.unbound (← Task.Cancel.new) (fun _ => d.signal e)
+  Task.Join.onReady h.cell ctx (fun _ _ => liftM (d.signal e))
+
+/-- A drain over the accepted handles a serving route already held. -/
+private def StopDrain.new (e : Executor cap) (session : Nat)
+    (hs : List (Task.Task (Except IO.Error Unit))) : IO StopDrain := do
+  let promise ← Std.Mutex.new ({} : DrainPromise)
+  let children ← Std.Mutex.new ([] : List (Task.Task (Except IO.Error Unit)))
+  let disarm ← Std.Mutex.new (none : Option (IO Unit))
+  let d : StopDrain := { session, promise, children, disarm }
+  for h in hs do d.add e h
+  return d
+
 /-- The accept-until-stop loop of `serveUntilStopped` and `serveUntilStoppedWithClock`: one attempt per
-iteration, with the accepted connection's handle registered in a `Registry`, until `Executor.isStopping` — then
-`Registry.drain` awaits everything still registered, so the stop is a drain *operation* rather than a `List.forM`
-in the loop. Every interval sleep is awaited on the caller's `clock`: the live one from `serveUntilStopped`, the
+iteration, with the accepted connection's handle added to the drain's own membership, until
+`Executor.isStopping` — then the drain awaits its private promise, which the owner poll releases only after the
+membership is sealed and every child's actual terminal cell is settled, so the stop is a drain *operation*
+rather than a `List.forM` in the loop. Every interval sleep is awaited on the caller's `clock`: the live one from `serveUntilStopped`, the
 supplied one from the `WithClock` entries. -/
 private partial def serveUntilStoppedLoop (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener)
     (clock : Clock) (interval : Std.Time.Millisecond.Offset) (body : Conn → Task.EAsync IO.Error Unit)
-    (beginStop : Task.Registry (Except IO.Error Unit) → IO (IO Unit))
-    (reg : Task.Registry (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
+    (beginStop : StopDrain → IO (IO Unit))
+    (drain : StopDrain) : Task.EAsync IO.Error Unit := do
   if ← monadLift (e.isStopping : IO Bool) then
-    let disarm ← monadLift (beginStop reg)
-    Task.EAsync.ofAsync (do
-      Task.Registry.drain reg
-      disarm)
+    -- The membership is final now. The re-check before parking covers an empty membership and one whose
+    -- children already settled during an interval sleep; the release item is the only path that resumes this
+    -- step afterwards, and a child that settles later offers its own prompt.
+    monadLift (drain.seal)
+    let disarm ← monadLift (beginStop drain)
+    monadLift (drain.setDisarm disarm)
+    monadLift (drain.recheck e)
+    let _ ← Task.EAsync.ofAsync (drain.wait e)
+    monadLift disarm
   else
     match ← monadLift (Listener.tryAccept l : IO (Option Conn)) with
     | some client =>
-      let h ← Task.MonadAsync.spawn (Conn.serveBody body client)
-      monadLift (Task.Registry.add reg h)
-      serveUntilStoppedLoop hooks e l clock interval body beginStop reg
+      -- The root goes through the caller-lane spawn so a closed admission is a typed IO refusal before any
+      -- handle exists. `Async.spawn` would push through the refusal-blind local route and start the body
+      -- anyway; the refused connection would then leak with no refusal to clean it up on.
+      let spawned : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
+        monadLift (show IO (Except IO.Error (Task.Task (Except IO.Error Unit))) from
+          try
+            pure (.ok (← spawnCallerLane e (Conn.serveBody body client)))
+          catch spawnError => pure (.error spawnError))
+      match spawned with
+      | .ok h =>
+          monadLift (drain.add e h)
+          serveUntilStoppedLoop hooks e l clock interval body beginStop drain
+      | .error refusal =>
+          -- The admitted connection has no body: close it, stop this listener's accept side, drain the bodies
+          -- already admitted through the drain's own terminal observation, and only then report the refusal.
+          -- The listener is stopped before the terminal travels, so the caller never observes the failure while
+          -- this route can still accept. Either cleanup failure is context after the refusal, which stays the
+          -- primary failure.
+          let closeFailure? : Option IO.Error ←
+            monadLift (show IO (Option IO.Error) from
+              try
+                Io.close client
+                pure none
+              catch closeError => pure (some closeError))
+          let abortFailure? : Option IO.Error ←
+            monadLift (show IO (Option IO.Error) from
+              try
+                l.abortAccept
+                pure none
+              catch abortError => pure (some abortError))
+          let terminal : IO.Error :=
+            match closeFailure?, abortFailure? with
+            | some closeError, some abortError =>
+                .userError
+                  s!"{refusal}; closing the accepted connection also failed: {closeError}; \
+                     stopping the listener also failed: {abortError}"
+            | some closeError, none =>
+                .userError s!"{refusal}; closing the accepted connection also failed: {closeError}"
+            | none, some abortError =>
+                .userError s!"{refusal}; stopping the listener also failed: {abortError}"
+            | none, none => refusal
+          monadLift (drain.seal)
+          -- The refused root is a stop: arm the caller's grace deadline exactly as the ordinary stop branch
+          -- does, so the prior bodies drain under it and `Io.abortAll` still fires if they hang. The refusal
+          -- stays the terminal.
+          let disarm ← monadLift (beginStop drain)
+          monadLift (drain.setDisarm disarm)
+          monadLift (drain.recheck e)
+          let _ ← Task.EAsync.ofAsync (drain.wait e)
+          monadLift disarm
+          throw terminal
     | none =>
       Task.EAsync.ofAsync (do
         sleep clock interval)
-      serveUntilStoppedLoop hooks e l clock interval body beginStop reg
+      serveUntilStoppedLoop hooks e l clock interval body beginStop drain
 
 /-- **`serveUntilStopped` on the caller's clock.** The same accept loop and drain, with the poll interval
 awaited on `clock`; nothing on this path selects the live clock, so a driver holding a harness clock decides the
-instant the next attempt runs. The production entry `serveUntilStopped` passes `Clock.live hooks` instead. -/
+instant the next attempt runs. The production entry `serveUntilStopped` passes `Clock.live hooks` instead. The
+body-await stop-safety limit stated at `serveUntilStopped` applies here unchanged: a completion that relies only
+on generic `Join` or the Unit `resumeShared` push is not stop-safe after admission closes. -/
 def serveUntilStoppedWithClock (hooks : Hooks) (clock : Clock) (e : Sched.Executor Task.Item cap)
     (l : Listener) (interval : Std.Time.Millisecond.Offset) (body : Conn → Task.EAsync IO.Error Unit)
     (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit := do
-  let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
-  monadLift (hs.forM (fun h => Task.Registry.add reg h))
-  let noDeadline : Task.Registry (Except IO.Error Unit) → IO (IO Unit) := fun _ => pure (pure ())
-  serveUntilStoppedLoop hooks e l clock interval body noDeadline reg
+  -- The session opens before the accept loop can park: an accepted body's prompt and a post-stop outcome both
+  -- need an owner that will still be polling, and the close is what lets a stop drain leave.
+  let session ← monadLift (Sched.Executor.beginOwnerPoll e)
+  let drain ← monadLift (StopDrain.new e session hs)
+  let noDeadline : StopDrain → IO (IO Unit) := fun _ => pure (pure ())
+  let _ ←
+    try
+      serveUntilStoppedLoop hooks e l clock interval body noDeadline drain
+    catch err =>
+      closeOwnerPollSession e session
+      throw err
+  closeOwnerPollSession e session
 
-/-- **Accept until the executor is stopping, then finish what is in flight and return.**
+/-- **Accept until the executor is stopping, then await joined drain members and return.**
 
-A drain in the shape W5 asks for: stop accepting, let the connections already accepted run to completion, and
-return only *after* awaiting them — so a driver returns with nothing held rather than with work it will never
-run. It takes the executor because the decision it makes is the executor's own flag; `Executor.isStopping` is the
-reading, and there is no second copy of it here. The outstanding handles are a `Registry`; the stop is
-`Registry.drain`, which takes the membership, clears it, and awaits each handle *outside* the lock.
+The route stops accepting and awaits each body that has joined the drain membership until it reaches terminal.
+A listener-accepted connection whose body has not joined that membership is outside this guarantee; no order or
+completion promise is made for it. It takes the executor because the decision it makes is the executor's own
+flag; `Executor.isStopping` is the reading, and there is no second copy of it here. The outstanding handles are the
+drain's own membership, and the stop awaits that drain's private promise: every offered prompt makes the owner
+re-read each child's actual terminal cell, and the promise is released only when all of them are settled. A
+cancellation request returning is never the release condition — a losing claim's `after` may run before the
+winning claim writes its cell.
 
 The trailing `hs` parameter is the loop's initial membership, kept so the signature is unchanged; callers pass
-`[]`, and it is seeded into the registry once, at entry, before the loop runs.
+`[]`, and `StopDrain.new` adds each handle's terminal observation once, at entry, before the loop runs.
+
+**What this drain does not make stop-safe.** The guarantee above is about *observing the cell* of each body that
+has joined the drain membership: a member that reaches terminal after admission closes is still awaited and its
+error reported. It says nothing about how a member's own awaits are delivered. A completion that relies only on
+a generic `Join` await, or on the
+refusal-blind Unit `Ctx.resumeShared` route, is **not stop-safe**: once worker `0`'s admission has closed that
+push enqueues nothing, so the body may never reach its terminal and this drain cannot observe an outcome that
+never arrives. A body await that must survive a stop has to settle through an owner-settled/value-slot route —
+the `OwnerStop` capability, the typed admission sidecar, or a private owner-published slot — rather than through
+generic `Join` or the Unit `resumeShared` push. Generic `Join` is unchanged and is not advertised as stop-safe.
 
 **It is exercised, and by a scenario rather than a diagnostic.** The first version of the diagnostic for this loop
 — connect, send, stop, read — hung, and the hang was the driver's rather than the loop's: `blockOn` ended as
@@ -972,34 +1381,53 @@ def serveUntilStopped (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Li
 /-- **`serveUntilStoppedWithDeadline` on the caller's clock.** Both runtime-managed instants are `clock`: each
 poll interval is awaited on it, and the grace timer is armed with `clock.schedule`. Nothing on this path selects
 the live clock, so a driver holding a harness clock decides when the next attempt runs and when the drain
-deadline expires. The production entry passes `Clock.live hooks` instead. -/
+deadline expires. The production entry passes `Clock.live hooks` instead. The body-await stop-safety limit
+stated at `serveUntilStopped` applies unchanged: only owner-settled/value-slot completion is stop-safe, and the
+grace deadline cancels and aborts, it does not turn a dropped generic-`Join` delivery into a terminal. -/
 def serveUntilStoppedWithDeadlineWithClock (hooks : Hooks) (clock : Clock)
     (e : Sched.Executor Task.Item cap) (l : Listener)
     (interval : Std.Time.Millisecond.Offset) (grace : Std.Time.Millisecond.Offset)
     (body : Conn → Task.EAsync IO.Error Unit)
     (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit := do
-  let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
-  monadLift (hs.forM (fun h => Task.Registry.add reg h))
-  let beginStop (reg : Task.Registry (Except IO.Error Unit)) : IO (IO Unit) := do
-    -- Capture the membership here, before the caller's `Registry.drain` takes and clears it: the grace
-    -- callback runs after the drain has started, so re-reading `reg.state` at that point would cancel
-    -- nothing. The snapshot is what the deadline cancels.
-    let inFlight ← reg.state.atomically (do return (← get))
+  -- The session opens before the accept loop can park, so the deadline's prompt and the drain's own release
+  -- both find an owner that is still polling; the close below is what lets a stop drain leave.
+  let session ← monadLift (Sched.Executor.beginOwnerPoll e)
+  let drain ← monadLift (StopDrain.new e session hs)
+  let beginStop (drain : StopDrain) : IO (IO Unit) := do
+    -- Capture the membership here: the grace callback runs while the drain is already awaiting its promise,
+    -- and this snapshot is the set the deadline cancels.
+    let inFlight ← drain.children.atomically (do return (← get))
     let cancel ← Task.Cancel.new
     let atDeadline : IO Unit := do
-      -- The deadline's job is to end the drain, not to promise a delivery: a shared push the closed
-      -- admission refuses means the executor is stopping already, and the loop abort below must still run.
-      -- The typed answer is therefore discarded at this best-effort cancellation seam.
+      -- The deadline cancels each accepted child through the drain's own route: the cell's push is the
+      -- `waiting`-gated signal itself, so the settle enqueues the one keyed owner-poll item whose action
+      -- re-checks the cells on the owner lane. That item is the same single observation the child's `Join`
+      -- waiter would have produced; passing the signal as the push avoids delivering a waiter item that would
+      -- then enqueue a second item for the same completion. `Task.cancelCore`'s `after` enqueues nothing.
+      let mut failure := (none : Option IO.Error)
       for h in inFlight do
-        LeanIn.Task.Task.cancel h (fun it => do let _ ← e.pushInjectRaw it)
-          (.error (.userError "the drain deadline expired"))
+        try
+          let after : IO Unit := pure ()
+          LeanIn.Task.Task.cancelCore h (fun _ => drain.signal e)
+            (.error (.userError "the drain deadline expired")) after
+        catch e =>
+          if failure.isNone then failure := some e
       Io.abortAll
+      match failure with
+      | some e => throw e
+      | none   => pure ()
     clock.schedule grace cancel atDeadline
     return (Task.Cancel.set cancel : IO Unit)
-  serveUntilStoppedLoop hooks e l clock interval body beginStop reg
+  let _ ←
+    try
+      serveUntilStoppedLoop hooks e l clock interval body beginStop drain
+    catch err =>
+      closeOwnerPollSession e session
+      throw err
+  closeOwnerPollSession e session
 
 /-- **`serveUntilStopped` with a grace deadline.** Once the executor is stopping, the loop arms a
-one-shot timer for `grace`: if the drain of in-flight connections has not returned by then, `Io.stop`
+one-shot timer for `grace`: if the drain members have not all settled by then, `Io.stop`
 retires the loop, which fails parked operations and aborts parked timers, so a handler that would sleep
 forever cannot hold shutdown. The timer is disarmed when the drain returns first, so a completed drain
 is not followed by an unrelated loop stop.
@@ -1661,7 +2089,7 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
     (worker : Nat) (c : Conn) : Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
   let routeLive : IO Bool := do return !(← e.isStopping)
   let cap := e.ownerStop (e.workerId worker)
-  monadLift (Conn.setDelivery c worker (pinnedOwnerPush e worker) (pinnedForeignPush e worker)
+  monadLift (Conn.setDelivery c (pinnedOwnerPush e worker) (pinnedForeignPush e worker)
     (some (pinnedForeignAdmissionPush e worker))
     (some fun item => do
       match ← Sched.Executor.OwnerStop.register cap item with
@@ -1676,6 +2104,7 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
           (pinnedForeignAdmissionPush e worker) routeLive
           (Sched.Executor.OwnerStop.register cap)
           (Sched.Executor.OwnerStop.commit cap)
+          (Sched.Executor.OwnerStop.commitOwner cap)
           (fun id => Sched.Executor.OwnerStop.cancel cap id)))
       { owner := worker
         executorToken := Sched.Executor.ownerToken e
@@ -1685,6 +2114,7 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
         routeLive := routeLive
         onStopItem := Sched.Executor.OwnerStop.register cap
         commitStop := Sched.Executor.OwnerStop.commit cap
+        commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
         cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id }))
 
 /-- The shared body launch for the group route: spawn the handler on the shared inject and install no delivery
@@ -1819,7 +2249,10 @@ of loops the route creates. It binds on that loop, accepts on it and launches ea
 `spawnCallerLane`, on worker `0`'s pinned lane with `callerRootPush` as its shared route, so the accepted
 connection's completion follows that lane too; the group-shared route keeps its independent launch on the shared
 inject, while the pinned group route installs its accepting carrier's delivery before the body's first step.
-The loop's lifetime, its registration and its driver are the caller's, through `Runtime.withCarrierLoop` and
+Each admitted body's own completion is settled to that lane through a private one-shot registration with the
+serving owner's `OwnerStop` capability, not through the launch handle's generic delivery, so a close that has
+published admission still hands the serving program a terminal instead of dropping the delivery. The loop's
+lifetime, its registration and its driver are the caller's, through `Runtime.withCarrierLoop` and
 `Runtime.runOn`.
 -/
 
@@ -1836,22 +2269,225 @@ private def closeListenerOnce (attempted : IO.Ref Bool) (l : Listener) : IO Unit
   unless already do
     Listener.close l
 
+/-- The serving program's continuation on one body slot: the context of its awaiting step, and the continuation
+the settling owner-lane item runs with that context re-bound at the lane's own index. -/
+private structure ServeBodyWaiter where
+  /-- The context of the serving program's awaiting step. -/
+  ctx : Task.Ctx
+  /-- The continuation, run on the owner lane that settles the slot. -/
+  run : Except IO.Error Unit → Task.Ctx → IO Unit
+
+/-- The guarded state of one body slot: the body's actual outcome once it arrived, the serving program's
+continuations while it has not, and the close's own mark. Named so the `Mutex.atomically` blocks state their
+state type rather than leaving `MonadStateOf`'s semi-out-parameter to instance search. -/
+private structure ServeBodyState where
+  /-- The body's actual outcome, once its terminal reached the slot. -/
+  outcome : Option (Except IO.Error Unit) := none
+  /-- The serving program's continuations registered before the outcome arrived. -/
+  waiters : List ServeBodyWaiter := []
+  /-- The close's own mark: the stop section took this body's registration and placed the stop item. -/
+  stopped : Bool := false
+
+/-- **One admitted body's private settlement slot.** The state is the body's actual outcome, the serving
+program's continuations while it has not arrived, and the close's own mark. One mutex covers all three, so the
+serving program's check-then-register and the settling item cannot both decide the slot is empty: either the
+outcome is already there and the serving program continues in its own step, or the continuation is registered
+and the item runs it on the serving owner's lane. The slot is the worker-`0` cell the private waiter publishes
+into; it is not a task handle and has no generic delivery route behind it. -/
+private structure ServeBodySlot where
+  /-- The body's outcome, the continuations registered before it arrived, and the close's mark. -/
+  state : Std.Mutex ServeBodyState
+
+/-- An empty slot: no outcome, no waiter, no close mark. -/
+private def ServeBodySlot.new : IO ServeBodySlot :=
+  return ⟨← Std.Mutex.new ({} : ServeBodyState)⟩
+
+/-- **The close's mark on one body slot.** It records that the stop section won this body's registration and
+placed its stop item; it settles nothing and runs no continuation, so the serving drain keeps waiting for the
+body's actual terminal. -/
+private def ServeBodySlot.markStopped (slot : ServeBodySlot) : IO Unit :=
+  slot.state.atomically do
+    let s ← (get : Std.AtomicT ServeBodyState IO ServeBodyState)
+    set ({ s with stopped := true } : ServeBodyState)
+
+/-- **Publish one body outcome and run the serving waiter, if one is registered.** The outcome item is the only
+caller — the accepted `OwnerStop.commit`'s lane item, or the executor's owner poll when the close took the
+registration and the commit was refused — and the close's own stop item settles nothing, so one-shot
+arbitration has already happened: a second publication is an invariant failure rather than a race to tolerate.
+The waiters are taken under the slot's lock and run after it is released — running a continuation while holding
+the slot would make the next body's check a re-entrant wait on the same lock. -/
+private def ServeBodySlot.settle (slot : ServeBodySlot) (i : Nat) (r : Except IO.Error Unit) : IO Unit := do
+  let (published, waiters) ← slot.state.atomically do
+    -- The state type is stated on `get`: `MonadStateOf`'s state parameter is a semi-out-parameter, which a
+    -- pattern bind does not propagate an expected type to.
+    let s ← (get : Std.AtomicT ServeBodyState IO ServeBodyState)
+    if s.outcome.isSome then
+      return (false, ([] : List ServeBodyWaiter))
+    else
+      set ({ s with outcome := some r, waiters := [] } : ServeBodyState)
+      return (true, s.waiters)
+  unless published do
+    throw (.userError "Runtime.serveShared: a served body settled twice")
+  for w in waiters do
+    w.run r (w.ctx.rebind i)
+
+/-- **Register the serving program's continuation, or continue now when the body already settled.** The check
+and the registration are one critical section, so an outcome that lands between a caller's own read and this
+call is seen here instead of missed. A settled slot runs the continuation in the current step, which is the
+case this exists for: a body may finish before the serving program reaches its drain. The close's mark does not
+enter this decision: it neither settles the slot nor releases a registered continuation. -/
+private def ServeBodySlot.onReady (slot : ServeBodySlot) (ctx : Task.Ctx)
+    (k : Except IO.Error Unit → Task.Ctx → IO Unit) : IO Unit := do
+  let settled? ← slot.state.atomically do
+    let s ← (get : Std.AtomicT ServeBodyState IO ServeBodyState)
+    match s.outcome with
+    | some r => return some r
+    | none   =>
+        set ({ s with waiters := (⟨ctx, k⟩ : ServeBodyWaiter) :: s.waiters } : ServeBodyState)
+        return none
+  match settled? with
+  | some r => k r ctx
+  | none   => pure ()
+
+/-- One body outcome awaited on the serving program's step: already settled continues in this step, otherwise
+the slot's registered continuation is run by the item that settles it. -/
+private def awaitServeBody (slot : ServeBodySlot) : Task.Async (Except IO.Error Unit) :=
+  ⟨fun k ctx => slot.onReady ctx k⟩
+
+/-- Drain every admitted body's slot, reporting the first failure the outcomes carry. Every slot is awaited,
+so the return still means every admitted body reached its settlement; the reported error is the first one found
+in the list's order, which is the one `joinAllFirstError` would report for the same registry. -/
+private def drainServeBodies (bodies : List ServeBodySlot) : Task.EAsync IO.Error (Option IO.Error) :=
+  bodies.foldlM (fun first slot => do
+    match ← Task.EAsync.ofAsync (awaitServeBody slot) with
+    | .ok _ => pure first
+    | .error bodyError => pure (if first.isNone then some bodyError else first))
+    (none : Option IO.Error)
+
+/-- **Commit one served body's outcome through the serving owner's one-shot registration.** The retirement and
+the lane placement are `OwnerStop.commit`'s one transition: while the close is unpublished the registration is
+retired and the outcome item is queued on worker `0`'s lane, where it publishes the slot and runs the serving
+waiter. The commit's origin is the firing identity's: a positive `Ctx.matchesCurrentOwnerStop` match for the
+route capability selects the owner's no-wake spelling, while a definite mismatch, a firing thread that is not the
+route capability's registered lane (another lane's, or none at all), or no identity at all selects the foreign
+spelling, whose accepted publication runs the executor's installed owner wake. The optional settlement
+capability is never consulted for the origin.
+
+Once the close has published, the commit is refused: the stop section placed its own stop item instead, and that
+item only marks the slot. The body's actual terminal still has to reach the serving program, so the refused
+branch offers the outcome item to the executor's owner poll under this serving session's key — the live-key test
+and the append are one section, so a completion whose session already retired appends nothing, while the owner's
+own take fires what a live key accepted before the drain returns. Nothing runs a continuation on the delivering
+thread. -/
+private def serveBodyCommit (e : Executor cap) (session : Nat) (cap : Sched.Executor.OwnerStop Task.Item)
+    (ctx : Task.Ctx) (id : Nat) (slot : ServeBodySlot) (r : Except IO.Error Unit) : BaseIO Unit := do
+  let item : Task.Item := Task.Item.ofIndexed none (fun i => slot.settle i r)
+  let laneOwned ← Task.Ctx.matchesCurrentOwnerStop ctx cap
+  let ownerOrigin : Bool :=
+    match laneOwned with
+    | some true => true
+    | _         => false
+
+  let admission ←
+    if ownerOrigin then Sched.Executor.OwnerStop.commitOwner cap id item
+    else Sched.Executor.OwnerStop.commit cap id item
+  match admission with
+  | .accepted => pure ()
+  | .refused  => Sched.Executor.offerOwnerItem e session item
+
+/-- **A served body whose outcome is committed through the private waiter.** The body's own `Except` value is
+committed before the launch's handle is settled, so it reaches the serving program through the one registration
+the close arbitrates rather than through the handle's generic delivery. The firing context `ctx'` is passed on:
+it is the only origin evidence the commit has, and it is never inferred from the settlement capability. The
+handle's cell is still resolved (the launch's own completion), but nothing awaits it: no queue push stands
+between a body's outcome and the serving program.
+
+**Error ordering and source.** `callbackStarted` separates the two failure sources. A raw `IO.Error` thrown by
+the body's `a.step` *before* it invokes this wrapper's callback is the body's own terminal refusal (for example
+the serving wrapper's close refusal): the slot would otherwise have no terminal and the serving drain would
+wait forever, so the error is committed to the slot as `.error err` and the launch is settled with the same
+value. An exception thrown *after* the callback started — from the commit path or the launch continuation —
+is a defect of the settlement, not a body terminal; it is rethrown unchanged and never overwrites or duplicates
+the slot's outcome. The commit therefore always precedes the launch settlement on both paths. -/
+private def serveSharedBodyLaunched (e : Executor cap) (session : Nat)
+    (cap : Sched.Executor.OwnerStop Task.Item) (id : Nat)
+    (slot : ServeBodySlot) (a : Task.Async (Except IO.Error Unit)) :
+    Task.Async (Except IO.Error Unit) :=
+  ⟨fun k ctx => do
+    let callbackStarted ← IO.mkRef false
+    try
+      a.step (fun r ctx' => do
+        callbackStarted.set true
+        serveBodyCommit e session cap ctx' id slot r
+        k r ctx') ctx
+    catch err =>
+      if ← callbackStarted.get then
+        -- Post-callback: the body already handed its terminal to the commit path; this failure belongs to that
+        -- path, so it rethrows unchanged and the slot is not touched again.
+        throw err
+      else
+        -- Pre-callback: the body threw before producing a terminal. Commit that actual error so the accepted
+        -- slot always reaches one, then settle the launch with the same value rather than letting the raw
+        -- exception escape the carrier.
+        serveBodyCommit e session cap ctx id slot (.error err)
+        k (.error err) ctx⟩
+
+/-- The refusal an accept step records when the serving owner's close has already taken its settlements: the
+just-accepted connection has no body that could be settled, so the step retires it instead of launching
+one. -/
+private def serveBodyUnregisteredError : IO.Error :=
+  .userError "Runtime.serveShared: the serving owner's executor closed admission before the accepted body could be registered"
+
+/-- Retire a just-accepted connection that no serving body owns: close it, append a refused close to the
+refusal that stopped accepting, record the result as the group's terminal error, and stop every listener's
+accept side. A close the shim refuses is context after the refusal, and a refused accept stop is appended as
+context by `serveSharedProgram`'s selection; neither replaces the refusal. -/
+private def serveSharedRefusedConn (e : Executor cap) (group : GroupListeners) (c : Conn)
+    (refusal : IO.Error) : Task.EAsync IO.Error Unit := do
+  let closeFailure? : Option IO.Error ←
+    monadLift (show IO (Option IO.Error) from
+      try
+        Io.close c
+        pure none
+      catch closeError => pure (some closeError))
+  let recorded : IO.Error :=
+    match closeFailure? with
+    | none => refusal
+    | some closeError =>
+        .userError s!"{refusal}; closing the accepted connection also failed: {closeError}"
+  monadLift (group.recordTerminalError recorded)
+  monadLift (group.abortAccepts e none)
+
 /-- The accept loop `serveShared` drives on the caller's loop. `count? = some n` stops after `n` admissions; the
 unbounded form stops only when the accept side does, which a handler failure or an accept failure causes. A
 stopped accept is a deliberate end and is not the call's failure; any other accept failure is recorded on the
-group and stops accepting, so the caller learns it from the result instead of a thrown step. Each body is launched
-with `spawnCallerLane` on worker `0`'s pinned lane, with the connection's published delivery route on
-`callerRootPush`, through the group's shared failure report, so the first handler failure stops accepting before
-`Conn.serveBody` closes that connection. -/
+group and stops accepting, so the caller learns it from the result instead of a thrown step.
+
+Each accepted connection gets a private body slot before its body can be visible: the close's settlement is
+registered with the serving owner's `OwnerStop` capability first, then the body is launched with
+`spawnCallerLane` on worker `0`'s pinned lane and wrapped so its own `Except` outcome commits through that
+registration — never through the launch handle's generic delivery. The group's shared failure report still
+wraps the handler, so the first handler failure stops accepting before `Conn.serveBody` closes that connection.
+A registration the close has already taken, or a launch the lane refuses, leaves no body to settle the
+connection: the loop closes that just-accepted `Conn` itself, retires a registration the launch never used,
+records the refusal as the group's terminal error, stops every listener's accept side, and ends with the slots
+it already holds. A close the shim refuses is reported as context after the refusal, which stays the primary
+failure.
+
+The returned list is the admitted bodies' slots, newest first, for the program's private drain. A body may finish
+before the program joins it: its slot holds the outcome, so the drain reads it from there instead of losing it,
+and a body that finishes after the close publishes reaches it through the owner poll under this serving
+session's key. -/
 private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l : Listener)
     (count? : Option Nat) (served : Nat) (group : GroupListeners)
     (body : Conn → Shared (Except IO.Error Unit))
-    (reg : Task.Registry (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
+    (cap : Sched.Executor.OwnerStop Task.Item) (session : Nat)
+    (bodies : List ServeBodySlot) : Task.EAsync IO.Error (List ServeBodySlot) := do
   let finished : Bool := match count? with
     | none => false
     | some n => served >= n
   if finished then
-    pure ()
+    pure bodies
   else
     let accepted : Except IO.Error Conn ←
       try
@@ -1860,31 +2496,76 @@ private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l 
     match accepted with
     | .error acceptError =>
         if ← monadLift (Io.Listener.acceptWasStopped l) then
-          pure ()
+          pure bodies
         else
           monadLift (group.recordTerminalError acceptError)
           monadLift (group.abortAccepts e none)
+          pure bodies
     | .ok c =>
-        let h ← monadLift (spawnCallerLane e
-          (serveSharedBody (fun c' => groupReportShared e group (body c')) c))
-        monadLift (Task.Registry.add reg h)
-        serveSharedAcceptLoop e hooks l count? (served + 1) group body reg
+        let slot ← (monadLift ServeBodySlot.new : Task.EAsync IO.Error ServeBodySlot)
+        -- The registered item is the close's own mark: `stop` places it on the owner's lane in the section that
+        -- publishes the close, and firing it only records the stop. It must not settle the slot or release the
+        -- serving drain — the body's actual terminal still arrives through the commit, or through the owner
+        -- poll once the commit is refused.
+        let closed : Task.Item :=
+          Task.Item.ofIndexed none (fun _ => slot.markStopped)
+        let registration ←
+          (monadLift (Sched.Executor.OwnerStop.register cap closed) :
+            Task.EAsync IO.Error (Option Nat))
+        match registration with
+        | none =>
+            -- The close already took its registrations, so no body could be settled: retire the connection
+            -- rather than launch a body whose completion has no terminal.
+            serveSharedRefusedConn e group c serveBodyUnregisteredError
+            pure bodies
+        | some id =>
+            let launched : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
+              monadLift (show IO (Except IO.Error (Task.Task (Except IO.Error Unit))) from
+                try
+                  pure (.ok (← spawnCallerLane e
+                    (serveSharedBodyLaunched e session cap id slot
+                      (serveSharedBody (fun c' => groupReportShared e group (body c')) c))))
+                catch spawnError =>
+                  -- The root was refused, so no body will commit this registration: retire it here rather
+                  -- than leave a stop hook for a body that never started.
+                  Sched.Executor.OwnerStop.cancel cap id
+                  pure (.error spawnError))
+            match launched with
+            | .ok _ =>
+                serveSharedAcceptLoop e hooks l count? (served + 1) group body cap session (slot :: bodies)
+            | .error spawnError =>
+                serveSharedRefusedConn e group c spawnError
+                pure bodies
 
-/-- `serveShared`'s program on the caller's loop: admit connections, drain every admitted body, and close the
-listener it was given through the route's single close attempt. The result carries the first failure the serving
-observed — a refused accept stop first, then the group's recorded handler or accept failure, then a drained body's
-own error. The close is attempted before that result is selected, so the driver's final loop pass applies it, and
-its failure is captured rather than thrown: a serving failure already observed stays the result, with the close
-failure appended to it, and the close failure is the result only when none was observed. -/
+/-- `serveShared`'s program on the caller's loop: admit connections, drain every admitted body's private slot,
+and close the listener it was given through the route's single close attempt. The result carries the group's
+recorded handler, accept or launch failure first — a refused root or accepted connection is the terminal that
+started the cleanup — with any refused accept-stop appended as context, then a drained body's own error. An
+abort failure therefore cannot replace the terminal that caused it. The close is attempted before that result is
+selected, so the driver's
+final loop pass applies it, and its failure is captured rather than thrown: a serving failure already observed
+stays the result, with the close failure appended to it, and the close failure is the result only when none was
+observed. -/
 private def serveSharedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
     (closeAttempt : IO.Ref Bool)
     (count? : Option Nat) (body : Conn → Shared (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
   let group ← monadLift (GroupListeners.new : IO GroupListeners)
   monadLift (group.add l)
-  let reg : Task.Registry (Except IO.Error Unit) ←
-    monadLift (Task.Registry.new (α := Except IO.Error Unit))
-  serveSharedAcceptLoop e hooks l count? 0 group body reg
-  let bodyError? ← Task.EAsync.ofAsync (Task.Registry.joinAllFirstError reg)
+  -- The serving owner's lane is worker `0`'s, the lane the calling driver drains; every admitted body's
+  -- settlement is registered under this capability before its first step.
+  let cap := e.ownerStop (e.workerId 0)
+  -- The session opens before the accept loop, so a post-stop body outcome offered while the loop is still
+  -- accepting finds an owner that is polling; it closes after the drain, which is what lets a stop drain leave.
+  let session ← monadLift (Sched.Executor.beginOwnerPoll e)
+  let bodyError? ←
+    try
+      let bodies ← serveSharedAcceptLoop e hooks l count? 0 group body cap session []
+      let bodyError? ← drainServeBodies bodies
+      closeOwnerPollSession e session
+      pure bodyError?
+    catch err =>
+      closeOwnerPollSession e session
+      throw err
   let abortError? : Option IO.Error ← monadLift group.abortError?
   let terminalError? : Option IO.Error ← monadLift group.terminalError?
   -- A close can queue part of its work and then fail; capturing the failure keeps it from ending the computation
@@ -1896,12 +2577,14 @@ private def serveSharedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
         pure none
       catch closeError => pure (some closeError))
   let servingError? : Option IO.Error :=
-    match abortError? with
-    | some abortError => some abortError
-    | none =>
-        match terminalError? with
-        | some terminalError => some terminalError
-        | none => bodyError?
+    -- The recorded terminal is primary: it is the refusal or failure that started the cleanup. A refused
+    -- accept stop is cleanup context appended after it, never a replacement.
+    match terminalError?, abortError? with
+    | some terminalError, some abortError =>
+        some (.userError s!"{terminalError}; stopping the listeners also failed: {abortError}")
+    | some terminalError, none => some terminalError
+    | none, some abortError => some abortError
+    | none, none => bodyError?
   match servingError?, closeFailure? with
   | some servingError, some closeError =>
       throw (.userError s!"{servingError}; the listener close also failed: {closeError}")
@@ -1921,6 +2604,29 @@ The group-shared route keeps its own launch on the shared inject and the pinned 
 accepting carrier's lane; this route's bodies and their `Conn` completion are on the caller's lane instead.
 The connection is closed when the body is done with it, by `Conn.serveBody`'s lifetime rule.
 
+Each admitted body is settled through its own private slot rather than through the `spawnCallerLane` handle. A
+stop item is registered under worker `0`'s `OwnerStop` capability before the root is pushed, so a body that
+finishes first finds its registration live and a close that arrives first places that stop item; the item only
+marks the slot and never releases the drain. The body's `Except` outcome is then committed through the same
+registration in one transition that retires it and queues the outcome item on the serving owner's lane, whose
+origin is the firing identity: a same-owner completion takes the no-wake owner commit and a foreign one takes
+the commit whose publication runs the carrier-loop wake. When the close has already published the commit is
+refused and the outcome is offered to the executor's owner poll instead, which the serving owner fires before
+the drain returns. Exactly one outcome reaches the slot, and the serving program reads it from there (a body
+may have settled before the program joined it) or is resumed by that item. Nothing awaits the launch handle, so
+no generic `Join` delivery stands between a body's outcome and the serving program, and the drain waits for the
+body's actual terminal rather than for its own stop mark. That is an observation guarantee on the supported
+settlement path described here, not a claim that a body's own generic `Join`/Unit `resumeShared` awaits become
+stop-safe: a body that stalls on a refused delivery after admission closes has no terminal for this drain to
+observe. A user-supplied body whose await must survive a stop therefore has to settle through an
+owner-settled/value-slot route (`OwnerStop`, the typed admission sidecar, or the private body slot above), not
+through generic `Join`; generic `Join` itself is unchanged.
+
+A raw `IO.Error` the body's own step throws before it produces its terminal — for example the serving
+wrapper's close refusal — is committed to the body's private slot as that body's `.error`, so the drain still
+observes exactly one terminal for an accepted body. An exception from the settlement path itself, after the
+body handed its terminal to the commit, is rethrown unchanged and never overwrites or duplicates the slot.
+
 **Supported shape: a caller-owned `lp` on the calling thread, with the caller at worker `0` and any carriers at
 indices `1+`.** Admitted bodies and their accepted `Conn` completion are placed on the caller's own lane, so they
 reach the thread inside `runOn` whether or not carriers are active. A handler's `IO` — a pool client included —
@@ -1933,13 +2639,22 @@ loop is refused rather than bound on the default context.
 An `sc-http-lean` handler can construct its `TransportLeanin.Pool` with this same `lp` and `e`; its client
 operations enter that loop through `Runtime.runOn lp e` and follow the nested placement above.
 
+A refused `spawnCallerLane` launch leaves no body to own the accepted connection: the loop retires that launch's
+newly registered settlement, closes the connection and records the refusal, so the connection is retired rather
+than abandoned and no stop hook outlives the body that never started. A registration the close has already taken
+is the same case one step earlier: no body is launched, the connection is closed, and the refusal is recorded.
+
 `count? = some n` admits up to `n` connections and returns once it has admitted `n` or a failure stopped
 accepting. `count? = none` keeps accepting until a handler failure or an accept failure stops it. Both forms then
-drain every admitted body and report the first failure in this order: a refused accept stop, then the first
-handler or accept failure, then a drained body's own error. After that drain the serving program attempts the
-listener's close, and a close failure never replaces a serving failure the call already observed: with both, the
-serving failure is the error and the close failure is appended as context; with no serving failure, the close
-failure is the error. Startup — the bind, the address and route queries, and
+drain every admitted body's private slot and report the first failure in this order: the first recorded handler,
+accept, launch or refused-root failure, with a refused accept stop appended as context after it, then a drained
+body's own error. A close that published
+before a body settled does not turn that body into a closed result: its stop item only marks the slot, and its
+actual terminal is published through the executor's owner poll, so the drain waits for it and reports whatever
+failure it carries. After that drain the serving program attempts the listener's close, and a close failure
+never replaces a serving failure the call already observed:
+with both, the serving failure is the error and the close failure is appended as context; with no serving
+failure, the close failure is the error. Startup — the bind, the address and route queries, and
 `announce` — is an IO exception, as it is for the group routes. Any failure after the bind — a query or `announce`
 exception, or an exception thrown by `runOn`'s driver — best-effort rolls the bound listener back: the call
 attempts the listener's close at most once, in the serving program or in this rollback, and pumps the caller's

@@ -1651,8 +1651,8 @@ def executorPinnedTake : IO UInt32 := do
 /-- **SC22, the route clause's arm — where a step's deferred enqueue lands.**
 
 One executor with two workers, and the two roles kept apart so that the arrival is a reading rather than a
-race. Worker `1` is a genuinely started carrier — a dedicated thread of its own running
-`Executor.workerLoop`, its tid recorded in the carrier counters as it entered the loop — and worker `0` has
+race. Worker `1` is a genuinely started carrier through `Runtime.startCarriersFrom` — a dedicated thread running
+the runtime carrier shift, its tid recorded in the carrier counters by that loop — and worker `0` has
 **no** loop of its own: the invocation's thread stands in for it, placing the creator's step on worker `0`'s
 queue and firing it with index `0`, which is the driver's own convention (`Runtime.blockOn` drives worker `0`
 on the calling thread).
@@ -1689,10 +1689,9 @@ def executorRoute (bound : Nat) : IO UInt32 := do
   let creatorIdx : Nat := 0
   let firerIdx : Nat := 1
   let er ← Sched.Executor.newMetered Task.Item 256 2
-  -- worker 0's loop is this thread, playing the driver's part; worker 1 gets a thread of its own
+  -- worker 0's loop is this thread, playing the driver's part; worker 1 is a runtime-owned carrier
   let creatorTid ← IO.getTID
-  let peer ← IO.asTask (er.workerLoop (fun idx it => it.fireWith idx) firerIdx)
-    _root_.Task.Priority.dedicated
+  let carriers ← Runtime.startCarriersFrom er firerIdx 1
   -- the firing worker's identity, from the carrier counters' own tid, recorded as its loop began
   let mut firerTid : UInt64 := 0
   let mut tidRounds : Nat := 0
@@ -1746,9 +1745,9 @@ def executorRoute (bound : Nat) : IO UInt32 := do
   | .ok () => pure ()
   | .error _ =>
       -- A refused stimulus would leave the resolver never fired and this arm waiting on it, so retire the
-      -- staged executor and its peer thread before reporting the setup failure.
+      -- staged executor and its carrier before reporting the setup failure.
       er.stop
-      let _ ← IO.wait peer
+      try carriers.join catch _ => pure ()
       throw (IO.userError "controls: the route arm's shared push was refused")
   let mut resolverRounds : Nat := 0
   let mut resolvedNow := false
@@ -1767,9 +1766,7 @@ def executorRoute (bound : Nat) : IO UInt32 := do
     if !contNow then contRounds := contRounds + 1
   let routeUs := ((← IO.monoNanosNow) - runStart) / 1000
   er.stop
-  match ← IO.wait peer with
-  | .ok _    => pure ()
-  | .error _ => pure ()
+  try carriers.join catch _ => pure ()
   IO.println s!"sc22cfg|bound={bound}|p=2|creator={creatorIdx}|firer={firerIdx}"
   IO.println (s!"route|creator={creatorIdx}|firer={firerIdx}|p=2"
     ++ s!"|creatorPoolBefore={creatorPoolBefore}|creatorPoolAfter={← creatorPoolAfter.get}"
@@ -6304,10 +6301,17 @@ the awaited handle from the driver's thread through the shared route, fenced beh
 waits for the continuation's entry acknowledgement before releasing the held carrier, or onto the held carrier
 itself, where it releases first and lets the continuation follow. Either way it waits for the hold item's own
 completion acknowledgement before it awaits the continuation. Each submission is observed to completion before the
-next is made. -/
+next is made.
+
+`refusedWorker` selects the refused-fence case and names the carrier it pins and holds: the accept is pushed on
+that worker's pinned lane, so the handler's first step is dispatched from that carrier; admission is closed through
+the public executor stop before the fence push, and the refusal record names that worker. The accepted path leaves
+it unset, holds the handler's carrier, and is otherwise unchanged. The refused path also reads the ordinary
+service's own outstanding count after the stop and join, which is the accepted entry's settlement evidence. -/
 private def runArm (e : Ex) (carriers : LeanIn.Runtime.Carriers 256) (label : String)
     (sharedContinuation : Bool)
-    (build : Arm → LeanIn.Task.Task Unit → IO Shell) : IO Unit := do
+    (build : Arm → LeanIn.Task.Task Unit → IO Shell)
+    (refusedWorker : Option Nat := none) : IO Unit := do
   let arm ← Arm.new
   let gateCell ← LeanIn.Task.Join.new (α := Unit)
   let gate : LeanIn.Task.Task Unit := ⟨gateCell, ← LeanIn.Task.Cancel.new⟩
@@ -6326,10 +6330,20 @@ private def runArm (e : Ex) (carriers : LeanIn.Runtime.Carriers 256) (label : St
     LeanIn.Task.Async.ofIO do
       accepted.set (some text)
       Event.signal acceptedEvent
-  match ← e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofIndexed (some acceptCancel)
-    (fun i => LeanIn.Runtime.fired acceptCancel e acceptComp (fun _ _ => pure ()) i))) with
-  | .ok () => pure ()
-  | .error _ => throw (IO.userError "service-affinity: the driver's accept push was refused")
+  let acceptItem := LeanIn.Task.Item.ofIndexed (some acceptCancel)
+    (fun i => LeanIn.Runtime.fired acceptCancel e acceptComp (fun _ _ => pure ()) i)
+  match refusedWorker with
+  | some worker =>
+      -- Pin the accept to the worker the refused arm holds, so the handler's first step is dispatched from
+      -- that carrier and the refusal record names the same worker deterministically.
+      match ← e.tryPushPinnedRaw worker (LeanIn.Task.Item.sendable acceptItem).val with
+      | .accepted => pure ()
+      | .refused =>
+          throw (IO.userError "service-affinity: the refused-fence accept push was refused")
+  | none =>
+      match ← e.pushInject (LeanIn.Task.Item.sendable acceptItem) with
+      | .ok () => pure ()
+      | .error _ => throw (IO.userError "service-affinity: the driver's accept push was refused")
   Event.wait acceptedEvent
   match ← accepted.get with
   | some "accepted" => pure ()
@@ -6339,7 +6353,9 @@ private def runArm (e : Ex) (carriers : LeanIn.Runtime.Carriers 256) (label : St
   Event.wait arm.beforeReady
   let some beforeTid ← arm.before.get
     | throw (IO.userError "service-affinity: the handler's first step recorded no carrier")
-  let carrierA ← workerOf carriers beforeTid
+  let carrierA ← match refusedWorker with
+    | some worker => pure worker
+    | none => workerOf carriers beforeTid
   let blockerReady ← Event.new
   let blockerRelease ← Event.new
   e.pushPinnedRaw carrierA (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction
@@ -6350,14 +6366,38 @@ private def runArm (e : Ex) (carriers : LeanIn.Runtime.Carriers 256) (label : St
   -- the held carrier is released.
   LeanIn.Task.Join.resolve gateCell (LeanIn.Runtime.sharedPush e) ()
   let fenceDone ← Event.new
+  let refuseFence := refusedWorker.isSome
+  if refuseFence then
+    -- Close admission through the public stop before the fence push, so the push's admission decision is
+    -- made against the published close rather than raced with it.
+    e.stop
   match ← e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction (Event.signal fenceDone))) with
-  | .ok () => pure ()
+  | .ok () =>
+      if refuseFence then
+        -- The stop was published first, so an accepted fence contradicts the public admission. Release the
+        -- held item before failing so the carrier is not left parked in `Event.wait` when the fixture joins.
+        Event.signal blockerRelease
+        throw (IO.userError "service-affinity: the fence push was accepted after the executor stopped")
+      Event.wait fenceDone
   | .error _ =>
-      -- A refused fence would leave the hold item on A waiting for a release that never comes while the
-      -- fixture's `finally` joins the carriers, so release it before reporting the setup failure.
+      -- Signal the held carrier's release and the driver-side fence gate before the carriers stop: a refused
+      -- fence leaves the hold item waiting otherwise, and no fence item will signal `fenceDone`. In the
+      -- accepted path this is a setup failure; in the refused path it is the expected outcome.
       Event.signal blockerRelease
-      throw (IO.userError "service-affinity: the driver's fence push was refused")
-  Event.wait fenceDone
+      Event.signal fenceDone
+      if refuseFence then
+        -- The hold item signals `blockerDone` from the held lane once the release has returned to it, so this
+        -- acknowledgement is the fixture's evidence that the release precedes the stop and join.
+        Event.wait arm.blockerDone
+        carriers.stop
+        carriers.join
+        IO.println s!"serviceAffinityRefusedFence|worker={carrierA}|fence=refused|released=1|joined=1"
+        -- The accepted entry is settled: read the ordinary service's own outstanding count after the join.
+        let outstanding ← shell.outstanding
+        IO.println s!"serviceAffinityFenceOutstanding|outstanding={outstanding}"
+        return ()
+      else
+        throw (IO.userError "service-affinity: the driver's fence push was refused")
   -- The fence proves the waiter was processed; the continuation is a later item. In a shared-route arm the free
   -- carrier takes that item, so acknowledging it before the release settles which carrier runs the continuation
   -- instead of leaving the choice to whoever wins after the held carrier is freed. In the affine arm the
@@ -6388,13 +6428,358 @@ private def runArm (e : Ex) (carriers : LeanIn.Runtime.Carriers 256) (label : St
   let outstanding ← shell.outstanding
   IO.println s!"serviceAffinity|arm={label}|beforeTid={beforeTid}|afterTid={afterTid}|beforeWorker={carrierA}|afterWorker={carrierAfter}|continuationOnHandlerCarrier={carrierAfter == carrierA}|published={published}|faults={faults}|outstanding={outstanding}"
 
+/-- The closed `IO.Error`s the service reports through `Fault.handler`, labelled by the message that names the
+closure rather than by the fault's phase: `runEntry`'s missing-capability refusal, the publishing entry's
+owner-stop closure, and a refused local continuation. Any other failure stays its own kind. -/
+private def serviceFaultKind (fault : LeanIn.Async.Service.Fault Unit) : String :=
+  match fault with
+  | .publish _ => "other"
+  | .handler err =>
+    match err with
+    | .userError msg =>
+        if msg.startsWith "Service.runEntry:" || msg.startsWith "Service.finishOk:" ||
+            msg.startsWith "Service.Local.onOwner:" then "closed"
+        else "userError"
+    | _ => "other"
+
+/-- **A genuinely synthetic publication.** The entry is dispatched from a context built outside the runtime
+(`Ctx.unbound`: no executor token and no owner-stop capability), so `runEntry` takes its supported synthetic
+branch and `finishOk` publishes on the shared route. The handler returns without awaiting, so the answer is
+published inside the entry's first step. `drain` is the acknowledgement that the accepted unit — handler and
+publication — has done-counted, which is what makes the read record the settled count rather than a race. -/
+private def syntheticPublication (e : Ex) : IO Unit := do
+  let published ← IO.mkRef ([] : List Nat)
+  let faults ← IO.mkRef (0 : Nat)
+  let drained ← Event.new
+  let svc ← LeanIn.Async.Service.new
+    (LeanIn.Async.Service.Handler.machine fun _ _ done => done.done 7)
+    (fun res => LeanIn.Task.EAsync.ofAsync (ε := Unit)
+      (LeanIn.Task.Async.ofIO (published.modify (fun xs => xs ++ [res]))))
+    (fun _ => faults.modify (· + 1))
+    (LeanIn.Runtime.sharedPush e) 4
+  let cancel ← LeanIn.Task.Cancel.new
+  let ctx := LeanIn.Task.Ctx.unbound cancel (LeanIn.Runtime.sharedPush e)
+  (LeanIn.Async.Service.accept svc ()).step (fun _ _ => pure ()) ctx
+  (LeanIn.Async.Service.drain svc).step (fun _ _ => Event.signal drained) ctx
+  Event.wait drained
+  let publishedValues ← published.get
+  let faultCount ← faults.get
+  let outstandingCount ← LeanIn.Async.Service.outstanding svc
+  IO.println s!"serviceAffinitySynthetic|published={publishedValues}|faults={faultCount}|outstanding={outstandingCount}"
+
+/-- **The missing-capability refusal, staged on its own route.** The accept computation is stepped in a
+runtime-shaped context built without the settlement capability: `executorToken` and the runtime's identity lookup
+name the firing lane, while `ownerStop` is `none`. `runEntry` refuses that step before either launcher runs a
+handler body, so the fault arrives through the existing completion channel and the handler's first step is never
+taken. `affine` chooses the `LocalService` route; the refusal precedes both launchers, so the two records differ
+only in the route they name. -/
+private def noCapabilityPublication (e : Ex) (route : String) (affine : Bool) : IO Unit := do
+  let starts ← IO.mkRef (0 : Nat)
+  let faults ← IO.mkRef (0 : Nat)
+  let kind ← IO.mkRef ""
+  let finished ← Event.new
+  let recordFault : LeanIn.Async.Service.Fault Unit → IO Unit := fun f => do
+    faults.modify (· + 1)
+    kind.set (serviceFaultKind f)
+    Event.signal finished
+  let publish : Nat → LeanIn.Task.EAsync Unit Unit := fun _ => (pure () : LeanIn.Task.EAsync Unit Unit)
+  let (acceptComp, outstanding) ←
+    if affine then (do
+      let svc ← LeanIn.Async.Service.newLocal
+        (LeanIn.Async.Service.Handler.machineLocal fun _ _ _ done => do
+          starts.modify (· + 1)
+          Event.signal finished
+          done.done 7)
+        publish recordFault (LeanIn.Runtime.sharedPush e) 4
+      return (LeanIn.Async.Service.LocalService.accept svc (),
+              LeanIn.Async.Service.LocalService.outstanding svc))
+    else (do
+      let svc ← LeanIn.Async.Service.new
+        (LeanIn.Async.Service.Handler.machine fun _ _ done => do
+          starts.modify (· + 1)
+          Event.signal finished
+          done.done 7)
+        publish recordFault (LeanIn.Runtime.sharedPush e) 4
+      return (LeanIn.Async.Service.accept svc (),
+              LeanIn.Async.Service.outstanding svc))
+  let cancel ← LeanIn.Task.Cancel.new
+  -- A runtime-shaped context whose settlement capability is absent: the executor token and the runtime's
+  -- identity lookup name the firing lane, while `ownerStop = none` is exactly what `runEntry` refuses.
+  let ctx := LeanIn.Task.Ctx.at cancel
+    (fun _ it => LeanIn.Runtime.sharedPush e it) (LeanIn.Runtime.sharedPush e)
+    (fun n it => LeanIn.Sched.Executor.tryPushPinnedRaw e n it)
+    (LeanIn.Sched.Executor.ownerToken e) {} 0 none none (LeanIn.Runtime.ownerIdentities e)
+  acceptComp.step (fun _ _ => pure ()) ctx
+  -- Either the refusal settles the entry before any handler body, or a defect that started the handler settles
+  -- the wait so the record reports that instead of hanging.
+  Event.wait finished
+  let startCount ← starts.get
+  let faultKind ← kind.get
+  let faultCount ← faults.get
+  let outstandingCount ← outstanding
+  IO.println s!"serviceAffinityNoCap|route={route}|handlerStarts={startCount}|faultKind={faultKind}|faults={faultCount}|outstanding={outstandingCount}"
+
+/-- **A live publication, then a publication held across the owner's close.** The first entry runs with its
+handle already resolved, so the same `published` ref and publication callback complete, append 7, and drain: the
+record carries a live value before the held case. The second entry is accepted under a typed owner-stop context;
+its handler completes and `finishOk` claims `.publishing` and registers the closed settlement, while the
+publication parks on the unresolved handle. The accepted unit is read at 1 while it is held; the close then takes
+the registration and its closed item is the entry's one settlement — `.publishing -> .done`, one fault,
+`outstanding` 0, and no second published value. The late-delivery closure is exercised once while admission is
+open, so its acceptance count has a live baseline; resolving the held cell through the same closure after the
+close must leave that count unchanged. -/
+private def heldPublication : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← LeanIn.Runtime.startCarriers e 1
+  try
+    awaitCarriers e 1
+    let handlerDone ← IO.mkRef (0 : Nat)
+    let published ← IO.mkRef ([] : List Nat)
+    let faults ← IO.mkRef (0 : Nat)
+    let kind ← IO.mkRef ""
+    let lateAccepted ← Std.Mutex.new (0 : Nat)
+    let publishStarted ← Event.new
+    let faulted ← Event.new
+    let liveCell ← LeanIn.Task.Join.resolved (α := Unit) ()
+    let liveToken ← LeanIn.Task.Cancel.new
+    let liveHeld : LeanIn.Task.Task Unit := ⟨liveCell, liveToken⟩
+    let heldCell ← LeanIn.Task.Join.new (α := Unit)
+    let heldToken ← LeanIn.Task.Cancel.new
+    let held : LeanIn.Task.Task Unit := ⟨heldCell, heldToken⟩
+    -- One publication callback for both phases: it awaits the handle currently in the slot, appends the answer
+    -- through the shared `published` ref, and reports a pending publication only in the held phase.
+    let slot ← IO.mkRef liveHeld
+    let heldMode ← IO.mkRef false
+    let publish : Nat → LeanIn.Task.EAsync Unit Unit := fun res =>
+      LeanIn.Task.EAsync.ofAsync (ε := Unit) ⟨fun k ctx => do
+        let task ← slot.get
+        (LeanIn.Task.Async.await task).step (fun _ ctx' => do
+          published.modify (fun xs => xs ++ [res])
+          k () ctx') ctx
+        if ← heldMode.get then Event.signal publishStarted⟩
+    let onFault : LeanIn.Async.Service.Fault Unit → IO Unit := fun f => do
+      faults.modify (· + 1)
+      kind.set (serviceFaultKind f)
+      Event.signal faulted
+    -- Live control: the handle is already resolved, so the same callback appends its answer and completes in the
+    -- entry's first step. The recorded value is a live publication, not an assumption about the ref.
+    let liveSvc ← LeanIn.Async.Service.new
+      (LeanIn.Async.Service.Handler.machine fun _ _ done => done.done 7)
+      publish onFault (LeanIn.Runtime.sharedPush e) 4
+    let liveCancel ← LeanIn.Task.Cancel.new
+    let liveCtx := LeanIn.Task.Ctx.unbound liveCancel (LeanIn.Runtime.sharedPush e)
+    (LeanIn.Async.Service.accept liveSvc ()).step (fun _ _ => pure ()) liveCtx
+    let liveDrained ← Event.new
+    (LeanIn.Async.Service.drain liveSvc).step (fun _ _ => Event.signal liveDrained) liveCtx
+    Event.wait liveDrained
+    let livePublished ← published.get
+    -- Held phase: the same callback now awaits the unresolved handle, so the publication is pending when
+    -- admission closes.
+    slot.set held
+    heldMode.set true
+    let svc ← LeanIn.Async.Service.new
+      (LeanIn.Async.Service.Handler.machine fun _ _ done => do
+        handlerDone.set 1
+        done.done 7)
+      publish onFault (LeanIn.Runtime.sharedPush e) 4
+    -- The typed context routes its spawned steps through the inject, so a parked carrier is woken; the entry's
+    -- own settlement capability is the executor's for its firing worker.
+    let cap := LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 0)
+    let cancel ← LeanIn.Task.Cancel.new
+    let heldCtx := LeanIn.Task.Ctx.at cancel (fun _ it => LeanIn.Runtime.sharedPush e it)
+      (LeanIn.Runtime.sharedPush e)
+      (fun n it => LeanIn.Sched.Executor.tryPushPinnedRaw e n it)
+      (LeanIn.Sched.Executor.ownerToken e) {} 0 none (some cap) (LeanIn.Runtime.ownerIdentities e)
+    (LeanIn.Async.Service.accept svc ()).step (fun _ _ => pure ()) heldCtx
+    Event.wait publishStarted
+    -- The accepted unit is counted while its publication is held; the close then settles it.
+    let outstandingDuring ← LeanIn.Async.Service.outstanding svc
+    -- The late-delivery closure is exercised once while admission is open: its acceptance count must rise, so
+    -- the post-close reading has a live baseline rather than an absolute-zero expectation.
+    let latePush : LeanIn.Task.Item → BaseIO Unit := fun it => do
+      match ← e.pushInject (LeanIn.Task.Item.sendable it) with
+      | .ok () => lateAccepted.atomically do set ((← get) + 1)
+      | .error _ => pure ()
+    latePush (LeanIn.Task.Item.ofAction (pure ()))
+    let lateAcceptedBefore ← lateAccepted.atomically do return (← get)
+    e.stop
+    Event.wait faulted
+    let outstandingAfter ← LeanIn.Async.Service.outstanding svc
+    -- The same closure resolves the held cell after the close; its acceptance count must not move.
+    LeanIn.Task.Join.resolve heldCell latePush ()
+    let lateAcceptedAfter ← lateAccepted.atomically do return (← get)
+    carriers.stop
+    carriers.join
+    let doneCount ← handlerDone.get
+    let publishedValues ← published.get
+    let faultKind ← kind.get
+    let faultCount ← faults.get
+    IO.println s!"serviceAffinityHeldPublication|handlerDone={doneCount}|livePublished={livePublished}|published={publishedValues}|outstandingDuring={outstandingDuring}|faultKind={faultKind}|faults={faultCount}|lateAcceptedBefore={lateAcceptedBefore}|lateAcceptedAfter={lateAcceptedAfter}|outstanding={outstandingAfter}"
+  finally
+    carriers.stop
+    carriers.join
+
+/-- Fire queued service steps on this thread until the queue is empty or a step throws, returning that throw. -/
+private partial def fireQueuedSteps (queue : Std.Mutex (List LeanIn.Task.Item)) : IO (Option IO.Error) := do
+  let item? ← queue.atomically do
+    let xs : List LeanIn.Task.Item ← get
+    match xs with
+    | [] => return none
+    | it :: rest => set rest; return (some it)
+  match item? with
+  | none => return none
+  | some it =>
+      try
+        it.fire
+        fireQueuedSteps queue
+      catch err => return (some err)
+
+/-- **The entry rethrow guard's record.** A genuinely synthetic context steps a service whose handler completes
+normally and whose publication fails synchronously: `finishPublish` done-counts the entry and then calls
+`onFault`, which throws the sentinel. That throw starts after `Completion.done`, so `finishOk` rethrows it and
+`runEntry`'s guard rethrows it again instead of converting it into a second terminal. The steps run on this
+thread through a caller-owned push, so the throw is caught at its own boundary; the record carries the caught
+error and the settled count. -/
+private def rethrowGuardRecord : IO Unit := do
+  let sentinel := "SA1_RETHROW_GUARD_SENTINEL"
+  let faults ← IO.mkRef (0 : Nat)
+  let kind ← IO.mkRef ""
+  let queue ← Std.Mutex.new ([] : List LeanIn.Task.Item)
+  let push : LeanIn.Task.Item → BaseIO Unit := fun it =>
+    queue.atomically do set ((← get) ++ [it])
+  let svc ← LeanIn.Async.Service.new
+    (LeanIn.Async.Service.Handler.machine fun _ _ done => done.done 7)
+    (fun _ => (LeanIn.Task.EAsync.fail () : LeanIn.Task.EAsync Unit Unit))
+    (fun f => do
+      faults.modify (· + 1)
+      kind.set (match f with
+        | .publish _ => "publish"
+        | .handler _ => "handler")
+      throw (IO.userError sentinel))
+    push 4
+  let cancel ← LeanIn.Task.Cancel.new
+  let ctx := LeanIn.Task.Ctx.unbound cancel push
+  (LeanIn.Async.Service.accept svc ()).step (fun _ _ => pure ()) ctx
+  let caught ← fireQueuedSteps queue
+  let propagated := match caught with
+    | some (.userError msg) => if msg == sentinel then 1 else 0
+    | _ => 0
+  let errorText := match caught with
+    | some err => toString err
+    | none => "<none>"
+  let faultKind ← kind.get
+  let faultCount ← faults.get
+  let outstandingCount ← LeanIn.Async.Service.outstanding svc
+  IO.println s!"serviceAffinityRethrowGuard|propagated={propagated}|error={errorText}|faultKind={faultKind}|faults={faultCount}|outstanding={outstandingCount}"
+
+/-- **The typed `finishOk` catch's record, with a same-reporter Fault control.** Two entries on one service,
+one reporter and one `faults` ref. The first entry's publication reports a known application fault through
+`onFault`, so the positive control increments the counter. The second entry's publication calls its result
+continuation synchronously — the commit queues the accepted result item on the owner's lane — and then throws the
+sentinel; `finishOk`'s callback-started guard and `runEntry`'s guard rethrow it, so the sentinel reaches this
+thread. The queued result item is then taken and fired: it claims the publishing phase once, settles the entry,
+and reports no fault. The record carries the sentinel, the counter immediately before the second entry and after
+it, the delta, and the settled count. -/
+private def commitRethrowRecord : IO Unit := do
+  let sentinel := "SA1_COMMIT_RETHROW_SENTINEL"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let cap := LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 0)
+  let faults ← IO.mkRef (0 : Nat)
+  let publishCalls ← IO.mkRef (0 : Nat)
+  let queue ← Std.Mutex.new ([] : List LeanIn.Task.Item)
+  let push : LeanIn.Task.Item → BaseIO Unit := fun it =>
+    queue.atomically do set ((← get) ++ [it])
+  -- Publication call 0 is the positive Fault (an application publication error); call 1 is the
+  -- commit-then-throw case; later calls are the committed continuation's normal publication.
+  let publish : Nat → LeanIn.Task.EAsync Unit Unit := fun _ =>
+    ⟨fun k ctx => do
+      let n ← publishCalls.modifyGet fun n => (n, n + 1)
+      if n == 0 then
+        k (.error ()) ctx
+      else if n == 1 then
+        k (.ok ()) ctx
+        throw (IO.userError sentinel)
+      else
+        k (.ok ()) ctx⟩
+  let svc ← LeanIn.Async.Service.new
+    (LeanIn.Async.Service.Handler.machine fun _ _ done => done.done 7)
+    publish
+    (fun _ => faults.modify (· + 1))
+    push 4
+  let cancel ← LeanIn.Task.Cancel.new
+  -- A caller-built context naming the executor, with the typed owner-stop capability for its firing worker and
+  -- the runtime's identity-only lookup for the firing lane (never an OwnerStop-derived identity).
+  let ctx := LeanIn.Task.Ctx.at cancel (fun _ it => push it) push
+    (fun n it => LeanIn.Sched.Executor.tryPushPinnedRaw e n it)
+    (LeanIn.Sched.Executor.ownerToken e) {} 0 none (some cap) (LeanIn.Runtime.ownerIdentities e)
+  -- Fire queued service steps, alternating with the owner lane until a step throws or both are empty.
+  let drive : IO (Option IO.Error) := do
+    let caught ← IO.mkRef (none : Option IO.Error)
+    let mut go := true
+    while go do
+      let queued ← fireQueuedSteps queue
+      match queued with
+      | some err =>
+          caught.set (some err)
+          go := false
+      | none =>
+          match ← e.takeFor 0 with
+          | some it => it.fire
+          | none => go := false
+    caught.get
+  let serveLane : IO Unit := do
+    let mut drained := false
+    while !drained do
+      match ← e.takeFor 0 with
+      | some it => it.fire
+      | none => drained := true
+  -- Positive control: the same service, handler and reporter; the publication fails, so the reporter increments.
+  (LeanIn.Async.Service.accept svc ()).step (fun _ _ => pure ()) ctx
+  let _ ← drive
+  serveLane
+  let faultsBefore ← faults.get
+  -- The commit-then-throw case on the same service and reporter.
+  (LeanIn.Async.Service.accept svc ()).step (fun _ _ => pure ()) ctx
+  let caught ← drive
+  serveLane
+  let faultsAfter ← faults.get
+  let propagated := match caught with
+    | some (.userError msg) => if msg == sentinel then 1 else 0
+    | _ => 0
+  let errorText := match caught with
+    | some err => toString err
+    | none => "<none>"
+  let commitFaultDelta := faultsAfter - faultsBefore
+  let outstandingCount ← LeanIn.Async.Service.outstanding svc
+  IO.println s!"serviceAffinityCommitRethrow|propagated={propagated}|error={errorText}|faultsBefore={faultsBefore}|faultsAfter={faultsAfter}|commitFaultDelta={commitFaultDelta}|outstanding={outstandingCount}"
+
 /-- **S1 — a service handler's post-await continuation stays on its carrier.** Actor: the `controls`
 executable on two runtime carriers. Boundary: `lake exe controls --service-affinity-contract SA1`. The three arms
 run in one process on one executor: the affine service's `LocalHandler` resuming through the capability it was
 handed, the ordinary service's `Handler.machine` with no local hop, and the affine service's handler resuming
 through the shared inject instead. The shell fixture asserts the relation between `beforeWorker` and
 `afterWorker` per arm and that every arm published the handler's answer, reported no fault, and drained with
-nothing outstanding. -/
+nothing outstanding.
+
+Four accepted-entry controls follow the arms, each printing its own one-line record: a genuinely synthetic
+publication (`Ctx.unbound`, so `runEntry`'s supported synthetic branch and `finishOk`'s shared publish run), the
+missing-capability refusal on the ordinary and the affine route (a runtime context with `executorToken` set and
+`ownerStop` removed, so the refusal precedes either handler body), and a held publication (a live publication
+first completes through the same `published` ref and callback, then a second entry holds its publication while
+`outstanding` reads 1; the close takes the publishing registration, settles the entry once, leaves `outstanding`
+0 and adds no second value, and the late-delivery closure keeps the same acceptance count it reached while
+admission was open). A fifth record steps the synthetic publication path with a publication that
+fails and an `onFault` that throws the sentinel: the entry done-counts before the reporter runs, and the
+reporter's error reaches the stepping caller unchanged through `finishOk` and `runEntry`'s guard. A sixth runs a
+typed owner-stop context whose publication commits its result and then throws: the catch rethrows, and the
+committed result item is served and settles the entry once with no fault.
+
+After those controls, a refused-fence arm pins and holds the second started carrier, resolves the awaited handle,
+then closes admission through the public executor stop before its fence push. The push must answer the typed
+refusal; the held item's release is acknowledged on the held lane before the carriers are stopped and joined, and
+the fixture prints `serviceAffinityRefusedFence|worker=1|fence=refused|released=1|joined=1` followed by the
+accepted entry's `serviceAffinityFenceOutstanding` count. An accepted fence after the stop, or a refused-fence arm
+that does not observe a refusal, fails the selector. -/
 def serviceAffinityContract : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
   let carriers ← LeanIn.Runtime.startCarriers e 2
@@ -6434,28 +6819,31 @@ def serviceAffinityContract : IO UInt32 := do
         return { accept := LeanIn.Async.Service.LocalService.accept svc ()
                  drain := LeanIn.Async.Service.LocalService.drain svc
                  outstanding := LeanIn.Async.Service.LocalService.outstanding svc })
-      -- **Refused fence, cleanup only.** The refusal is staged at the public boundary: hold one carrier behind
-      -- an event, close the executor through `Executor.stop`, and observe that the next shared push answers the
-      -- closed error. The held carrier must be released before the carriers are stopped and joined, and the join
-      -- must return, so no worker is left parked by the failed setup.
-      let fenceReady ← Event.new
-      let fenceRelease ← Event.new
-      let fenceDone ← Event.new
-      e.pushPinnedRaw w1 (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction
-        (do Event.signal fenceReady; Event.wait fenceRelease; Event.signal fenceDone))).val
-      Event.wait fenceReady
-      e.stop
-      let refused ← match ← e.pushInject
-          (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction (pure ()))) with
-        | .ok () => pure false
-        | .error _ => pure true
-      Event.signal fenceRelease
-      Event.wait fenceDone
-      carriers.stop
-      carriers.join
-      IO.println s!"serviceAffinityRefusedFence|worker={w1}|fence={if refused then "refused" else "accepted"}|released=1|joined=1"
-      if !refused then
-        throw (IO.userError "service-affinity: the fence push was accepted after the executor stopped")
+      -- The accepted-entry controls staged on the public surface: a genuinely synthetic publication, the
+      -- missing-capability refusal on both routes, and a publication held across the owner's close. The
+      -- synthetic and no-capability arms use this executor; the held-publication arm builds its own one-carrier
+      -- executor so its close is not this run's stop.
+      syntheticPublication e
+      noCapabilityPublication e "ordinary" false
+      noCapabilityPublication e "affine" true
+      heldPublication
+      rethrowGuardRecord
+      commitRethrowRecord
+      -- **Refused fence after a public stop.** The same two-carrier arm setup as the accepted arms, but the
+      -- second started carrier is pinned and held: its accept item is pushed on that worker's lane so the
+      -- handler's first step is dispatched from that carrier, the hold is staged, and the awaited handle is
+      -- resolved before admission is closed through the public stop; only then is the fence push attempted. The
+      -- push must answer the typed refusal; the `.error` branch releases the hold item and waits for the held
+      -- lane's own completion acknowledgement, so the caller can stop and join without a parked worker and record
+      -- the refusal with the release-before-join ordering.
+      runArm e carriers "refused" false (fun arm gate => do
+        let svc ← LeanIn.Async.Service.new
+          (LeanIn.Async.Service.Handler.machine fun push _acc done =>
+            affinityHandler.run () push id gate arm done)
+          (publishInto arm) (faultInto arm) (LeanIn.Runtime.sharedPush e) 4
+        return { accept := LeanIn.Async.Service.accept svc ()
+                 drain := LeanIn.Async.Service.drain svc
+                 outstanding := LeanIn.Async.Service.outstanding svc }) (some w1)
       return 0
     | _ => throw (IO.userError "service-affinity: fewer than two carriers started")
   finally
@@ -6463,6 +6851,986 @@ def serviceAffinityContract : IO UInt32 := do
     carriers.join
 
 end ServiceAffinity
+
+/-! ### Stop-drain `Local.onOwner` records — `tests/stop-drain-contract.sh` SD28/SD29/SD30.
+
+Selected as `controls --stop-drain-contract SD28`, `SD29` or `SD30`. They are not part of the
+service-affinity selector and print no `serviceAffinity` record. -/
+
+namespace StopDrain
+
+/-- A typed context whose spawned steps take the shared inject, so a parked carrier is woken; the entry's
+settlement capability is the executor's for its firing worker. -/
+private def typedInjectCtx (e : LeanIn.Sched.Executor LeanIn.Task.Item 256)
+    (cap : LeanIn.Sched.Executor.OwnerStop LeanIn.Task.Item)
+    (cancel : LeanIn.Task.Cancel) : LeanIn.Task.Ctx :=
+  LeanIn.Task.Ctx.at cancel (fun _ it => LeanIn.Runtime.sharedPush e it)
+    (LeanIn.Runtime.sharedPush e)
+    (fun n it => LeanIn.Sched.Executor.tryPushPinnedRaw e n it)
+    (LeanIn.Sched.Executor.ownerToken e) {} 0 none (some cap) (LeanIn.Runtime.ownerIdentities e)
+
+/-- Serve every item the executor's lanes hold. -/
+private def serveLane (e : LeanIn.Sched.Executor LeanIn.Task.Item 256) : IO Unit := do
+  let mut drained := false
+  while !drained do
+    match ← e.takeFor 0 with
+    | some it => it.fire
+    | none => drained := true
+
+/-- **SD30 — a deferred callback-then-throw on a second `Local.onOwner`.** Two entries on one LocalService and
+reporter. The first entry fails its handler, calibrating the fault counter. The second entry's first successful
+`Local.onOwner` (an immediate operation) commits its continuation, which is the deferred resume. In that resumed
+step a second `Local.onOwner` invokes its callback — committing the continuation item while admission is still
+open — and then throws. No stop is involved and no local catch is taken: the shell's resumed-step report surfaces
+the sentinel once through `onFault`, and the second committed continuation publishes once. The record carries the
+continuation and publication counts, the fault counter before and after the case, the case's delta, whether the
+exact sentinel was reported, and the settled count. -/
+private def localCallbackThrow : IO Unit := do
+  let sentinel := "SD30_CALLBACK_SENTINEL"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← LeanIn.Runtime.startCarriers e 1
+  try
+    ServiceAffinity.awaitCarriers e 1
+    let cap := LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 0)
+    let mode ← IO.mkRef (0 : Nat)
+    let continuations ← IO.mkRef (0 : Nat)
+    let publications ← IO.mkRef (0 : Nat)
+    let faults ← IO.mkRef (0 : Nat)
+    let sawSentinel ← IO.mkRef false
+    let faulted ← ServiceAffinity.Event.new
+    -- First of: the committed continuation (candidate) or the public carrier join result (d2bc, where the
+    -- escaping op sentinel ends the carrier and no continuation runs). Neither path waits on a lost continuation.
+    let outcome ← Std.Mutex.new (none : Option Unit)
+    let outcomeCv ← Std.Condvar.new
+    let mark : IO Unit := outcome.atomically do
+      if (← get).isNone then
+        set (some ())
+        outcomeCv.notifyAll
+    let onFault : LeanIn.Async.Service.Fault Unit → IO Unit := fun f => do
+      faults.modify (· + 1)
+      match f with
+      | .handler err => if toString err == sentinel then sawSentinel.set true
+      | .publish _ => pure ()
+      ServiceAffinity.Event.signal faulted
+    let svc ← LeanIn.Async.Service.newLocal
+      (LeanIn.Async.Service.Handler.machineLocal fun cap push _acc done => do
+        let m ← mode.modifyGet fun n => (n, n + 1)
+        if m == 0 then
+          done.fail (IO.userError "SD30_POSITIVE_FAULT")
+        else
+          -- The first onOwner commits a continuation; the deferred resume invokes a second onOwner whose
+          -- callback commits and then throws.
+          let firstOp : LeanIn.Task.Async Unit := ⟨fun k ctx => k () ctx⟩
+          let throwOp : LeanIn.Task.Async Unit := ⟨fun k ctx => do
+            k () ctx
+            throw (IO.userError sentinel)⟩
+          LeanIn.Async.awaitOp push (LeanIn.Async.Service.Local.onOwner cap firstOp)
+            (fun (_ : Unit) => do
+              LeanIn.Async.awaitOp push (LeanIn.Async.Service.Local.onOwner cap throwOp)
+                (fun (_ : Unit) => do
+                  continuations.modify (· + 1)
+                  done.done 7
+                  mark)))
+      (fun _ => ⟨fun k ctx => do
+        publications.modify (· + 1)
+        k (.ok ()) ctx⟩)
+      onFault (LeanIn.Runtime.sharedPush e) 4
+    -- Positive calibration on the same service and reporter.
+    let positiveCancel ← LeanIn.Task.Cancel.new
+    (LeanIn.Async.Service.LocalService.accept svc ()).step (fun _ _ => pure ())
+      (typedInjectCtx e cap positiveCancel)
+    ServiceAffinity.Event.wait faulted
+    let faultsBefore ← faults.get
+    -- The callback-then-throw case: the commit is accepted, the throw is reported once, the continuation
+    -- publishes. Admission stays open throughout. The join watcher races the continuation so the d2bc path
+    -- emits a record from the carrier's escaping exception instead of timing out.
+    let escaped ← IO.mkRef (none : Option String)
+    let runCase : IO Unit := do
+      let _ ← IO.asTask (do
+        try
+          carriers.join
+          mark
+        catch _ => mark)
+      let caseCancel ← LeanIn.Task.Cancel.new
+      (LeanIn.Async.Service.LocalService.accept svc ()).step (fun _ _ => pure ())
+        (typedInjectCtx e cap caseCancel)
+      outcome.atomicallyOnce outcomeCv (pred := do return (← get).isSome) (k := pure ())
+      carriers.stop
+      try carriers.join catch _ => pure ()
+    try
+      runCase
+    catch err =>
+      escaped.set (some (toString err))
+    let continuationsRan ← continuations.get
+    let publicationsRan ← publications.get
+    let faultsAfter ← faults.get
+    let sentinelSeen ← sawSentinel.get
+    let sentinelReported := if sentinelSeen then 1 else 0
+    let caseFaults := faultsAfter - faultsBefore
+    let outstandingCount ← LeanIn.Async.Service.LocalService.outstanding svc
+    carriers.stop
+    try carriers.join catch _ => pure ()
+    match ← escaped.get with
+    | some e => IO.eprintln s!"SD30 escaped carrier error: {e}"
+    | none => pure ()
+    IO.println s!"sd|scenario=SD30|continuationsRan={continuationsRan}|publicationsRan={publicationsRan}|faultsBefore={faultsBefore}|faultsAfter={faultsAfter}|caseFaults={caseFaults}|sentinelReported={sentinelReported}|outstanding={outstandingCount}|done=1"
+  finally
+    carriers.stop
+    try carriers.join catch _ => pure ()
+
+/-- **SD29 commit-wins — the pre-callback error is the queued terminal.** The operation throws before it invokes
+its callback. `Local.onOwner` commits the exact error as the entry's terminal item through the same registration
+and records the terminal claim; `runEntry` returns silently, so the queued item is the sole report. The caller
+fires the service's steps itself, then serves the queued item: its failure channel reports the exact error once
+and the entry settles. -/
+private def localOwnerThrowCommitWins : IO Unit := do
+  let sentinel := "SD29_OP_STEP_SENTINEL"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let cap := LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 0)
+  let faults ← IO.mkRef (0 : Nat)
+  let kind ← IO.mkRef ""
+  let faultErr ← IO.mkRef (none : Option IO.Error)
+  let queue ← Std.Mutex.new ([] : List LeanIn.Task.Item)
+  let push : LeanIn.Task.Item → BaseIO Unit := fun it =>
+    queue.atomically do set ((← get) ++ [it])
+  let holdCell ← LeanIn.Task.Join.new (α := Unit)
+  let holdToken ← LeanIn.Task.Cancel.new
+  let hold : LeanIn.Task.Task Unit := ⟨holdCell, holdToken⟩
+  let svc ← LeanIn.Async.Service.newLocal
+    (LeanIn.Async.Service.Handler.machineLocal fun cap push _acc done => do
+      let op : LeanIn.Task.Async Unit := ⟨fun _ _ => throw (IO.userError sentinel)⟩
+      -- The caller catches the onOwner rethrow and stays parked, so only the committed terminal can settle.
+      try
+        LeanIn.Async.awaitOp push (LeanIn.Async.Service.Local.onOwner cap op)
+          (fun (_ : Unit) => done.done 7)
+      catch _ =>
+        LeanIn.Async.awaitOp push (LeanIn.Task.Async.await hold)
+          (fun (_ : Unit) => done.done 7))
+    (fun _ => (pure () : LeanIn.Task.EAsync Unit Unit))
+    (fun f => do
+      faults.modify (· + 1)
+      kind.set (ServiceAffinity.serviceFaultKind f)
+      match f with
+      | .handler err => faultErr.set (some err)
+      | .publish _ => pure ())
+    push 4
+  let cancel ← LeanIn.Task.Cancel.new
+  let ctx := LeanIn.Task.Ctx.at cancel (fun _ it => push it) push
+    (fun n it => LeanIn.Sched.Executor.tryPushPinnedRaw e n it)
+    (LeanIn.Sched.Executor.ownerToken e) {} 0 none (some cap) (LeanIn.Runtime.ownerIdentities e)
+  (LeanIn.Async.Service.LocalService.accept svc ()).step (fun _ _ => pure ()) ctx
+  let _ ← ServiceAffinity.fireQueuedSteps queue
+  serveLane e
+  let faultCount ← faults.get
+  let faultKind ← kind.get
+  let caught ← faultErr.get
+  let errorText := match caught with
+    | some err => toString err
+    | none => "<none>"
+  let outstandingCount ← LeanIn.Async.Service.LocalService.outstanding svc
+  IO.println s!"sd|scenario=SD29|arm=commitWins|faultKind={faultKind}|error={errorText}|faults={faultCount}|outstanding={outstandingCount}|done=1"
+
+/-- **SD29 stop-wins — the close's queued item is the sole terminal.** The gated operation signals, waits, and
+throws after the controller closes admission. `Local.onOwner`'s error commit is refused by the retired
+registration; the close's queued closed item is the only terminal. `runEntry` returns silently, and the item's
+failure channel reports the closed error once. -/
+private def localOwnerThrowStopWins : IO Unit := do
+  let sentinel := "SD29_OP_STEP_SENTINEL"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← LeanIn.Runtime.startCarriers e 1
+  try
+    ServiceAffinity.awaitCarriers e 1
+    let cap := LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 0)
+    let faults ← IO.mkRef (0 : Nat)
+    let kind ← IO.mkRef ""
+    let terminalSeen ← ServiceAffinity.Event.new
+    let started ← ServiceAffinity.Event.new
+    let release ← ServiceAffinity.Event.new
+    let holdCell ← LeanIn.Task.Join.new (α := Unit)
+    let holdToken ← LeanIn.Task.Cancel.new
+    let hold : LeanIn.Task.Task Unit := ⟨holdCell, holdToken⟩
+    let svc ← LeanIn.Async.Service.newLocal
+      (LeanIn.Async.Service.Handler.machineLocal fun cap push _acc done => do
+        let op : LeanIn.Task.Async Unit := ⟨fun _ _ => do
+          ServiceAffinity.Event.signal started
+          ServiceAffinity.Event.wait release
+          throw (IO.userError sentinel)⟩
+        -- The caller catches the onOwner rethrow, signals the terminal observation on the inject (served after
+        -- any pinned closed item), and stays parked, so only a queued terminal can settle the entry.
+        try
+          LeanIn.Async.awaitOp push (LeanIn.Async.Service.Local.onOwner cap op)
+            (fun (_ : Unit) => done.done 7)
+        catch _ =>
+          -- Signalled directly so the d2bc caught path (no OwnerStop terminal) is still observed after the
+          -- close; the candidate's fault path signals the same event.
+          ServiceAffinity.Event.signal terminalSeen
+          LeanIn.Async.awaitOp push (LeanIn.Task.Async.await hold)
+            (fun (_ : Unit) => done.done 7))
+      (fun _ => (pure () : LeanIn.Task.EAsync Unit Unit))
+      (fun f => do
+        faults.modify (· + 1)
+        kind.set (ServiceAffinity.serviceFaultKind f)
+        ServiceAffinity.Event.signal terminalSeen)
+      (LeanIn.Runtime.sharedPush e) 4
+    let cancel ← LeanIn.Task.Cancel.new
+    (LeanIn.Async.Service.LocalService.accept svc ()).step (fun _ _ => pure ())
+      (typedInjectCtx e cap cancel)
+    ServiceAffinity.Event.wait started
+    e.stop
+    ServiceAffinity.Event.signal release
+    ServiceAffinity.Event.wait terminalSeen
+    carriers.stop
+    carriers.join
+    let faultCount ← faults.get
+    let faultKind ← kind.get
+    let outstandingCount ← LeanIn.Async.Service.LocalService.outstanding svc
+    carriers.stop
+    carriers.join
+    IO.println s!"sd|scenario=SD29|arm=stopWins|faultKind={faultKind}|faults={faultCount}|outstanding={outstandingCount}|done=1"
+  finally
+    carriers.stop
+    carriers.join
+
+/-- **SD28 — the held accepted `Local.onOwner` across the stop, with a same-counter positive control.** The
+affine entry awaits through `Local.onOwner` an operation that parks on a held handle. The close takes the
+registered local settlement while the callback is held: its closed item fails the accepted entry through the
+local closure error, exactly once. Releasing the held handle afterwards runs the result callback, whose commit is
+refused, so the handler's continuation is not queued. The positive control runs a normal `Local.onOwner` through
+the same continuation counter before the held phase. -/
+private def localOwnerStop : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← LeanIn.Runtime.startCarriers e 1
+  try
+    ServiceAffinity.awaitCarriers e 1
+    let cap := LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 0)
+    let continuations ← IO.mkRef (0 : Nat)
+    let faults ← IO.mkRef (0 : Nat)
+    let kind ← IO.mkRef ""
+    let faulted ← ServiceAffinity.Event.new
+    let onFault : LeanIn.Async.Service.Fault Unit → IO Unit := fun f => do
+      faults.modify (· + 1)
+      kind.set (ServiceAffinity.serviceFaultKind f)
+      ServiceAffinity.Event.signal faulted
+    let publish : Nat → LeanIn.Task.EAsync Unit Unit := fun _ =>
+      (pure () : LeanIn.Task.EAsync Unit Unit)
+    let positiveContinued ← ServiceAffinity.Event.new
+    let positiveSvc ← LeanIn.Async.Service.newLocal
+      (LeanIn.Async.Service.Handler.machineLocal fun cap push _acc done => do
+        let op : LeanIn.Task.Async Unit := ⟨fun k ctx => k () ctx⟩
+        LeanIn.Async.awaitOp push (LeanIn.Async.Service.Local.onOwner cap op) (fun (_ : Unit) => do
+          continuations.modify (· + 1)
+          ServiceAffinity.Event.signal positiveContinued
+          done.done 7))
+      publish onFault (LeanIn.Runtime.sharedPush e) 4
+    let positiveCancel ← LeanIn.Task.Cancel.new
+    (LeanIn.Async.Service.LocalService.accept positiveSvc ()).step (fun _ _ => pure ())
+      (typedInjectCtx e cap positiveCancel)
+    ServiceAffinity.Event.wait positiveContinued
+    let positiveDrained ← ServiceAffinity.Event.new
+    let positiveDrainCancel ← LeanIn.Task.Cancel.new
+    let positiveDrainCtx := LeanIn.Task.Ctx.unbound positiveDrainCancel (LeanIn.Runtime.sharedPush e)
+    (LeanIn.Async.Service.LocalService.drain positiveSvc).step
+      (fun _ _ => ServiceAffinity.Event.signal positiveDrained) positiveDrainCtx
+    ServiceAffinity.Event.wait positiveDrained
+    let continuationsBefore ← continuations.get
+    let heldCell ← LeanIn.Task.Join.new (α := Unit)
+    let heldToken ← LeanIn.Task.Cancel.new
+    let held : LeanIn.Task.Task Unit := ⟨heldCell, heldToken⟩
+    let opRegistered ← ServiceAffinity.Event.new
+    let heldSvc ← LeanIn.Async.Service.newLocal
+      (LeanIn.Async.Service.Handler.machineLocal fun cap push _acc done => do
+        let op : LeanIn.Task.Async Unit := ⟨fun k ctx => do
+          (LeanIn.Task.Async.await held).step k ctx
+          ServiceAffinity.Event.signal opRegistered⟩
+        LeanIn.Async.awaitOp push (LeanIn.Async.Service.Local.onOwner cap op) (fun (_ : Unit) => do
+          continuations.modify (· + 1)
+          done.done 7))
+      publish onFault (LeanIn.Runtime.sharedPush e) 4
+    let heldCancel ← LeanIn.Task.Cancel.new
+    (LeanIn.Async.Service.LocalService.accept heldSvc ()).step (fun _ _ => pure ())
+      (typedInjectCtx e cap heldCancel)
+    ServiceAffinity.Event.wait opRegistered
+    e.stop
+    -- Quiesce the carrier: the candidate's queued closed terminal settles here; the d2bc shell has none.
+    carriers.stop
+    carriers.join
+    let liveQ ← Std.Mutex.new ([] : List LeanIn.Task.Item)
+    let livePush : LeanIn.Task.Item → BaseIO Unit := fun it =>
+      liveQ.atomically do set ((← get) ++ [it])
+    LeanIn.Task.Join.resolve heldCell livePush ()
+    let _ ← ServiceAffinity.fireQueuedSteps liveQ
+    let continuationsAfter ← continuations.get
+    let faultKind ← kind.get
+    let faultCount ← faults.get
+    let outstandingCount ← LeanIn.Async.Service.LocalService.outstanding heldSvc
+    IO.println s!"sd|scenario=SD28|faultKind={faultKind}|faults={faultCount}|continuationsBefore={continuationsBefore}|continuationsAfter={continuationsAfter}|outstanding={outstandingCount}|done=1"
+  finally
+    carriers.stop
+    carriers.join
+
+private class OwnerStopMatchResult (α : Type) where
+  toBaseIO : α → BaseIO (Option Bool)
+
+private instance : OwnerStopMatchResult (Option Bool) where
+  toBaseIO value := pure value
+
+private instance : OwnerStopMatchResult (BaseIO (Option Bool)) where
+  toBaseIO value := value
+
+private def ownerStopMatchIO {α : Type} [OwnerStopMatchResult α] (value : α) : BaseIO (Option Bool) :=
+  OwnerStopMatchResult.toBaseIO value
+
+/-- **SD31 — the `Ctx.at` identity map is validated per firing key and owner origin.** The identity-map
+readings retain their executor-token and firing-index checks. A real worker-1 carrier supplies the registered
+positive control; the same runtime capability on the unregistered caller must not claim its lane. A separate
+context with no settlement capability observes only the retained identity. -/
+private def forgedWorkerRecord : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let e2 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let cancel ← LeanIn.Task.Cancel.new
+  let noop : LeanIn.Task.Item → BaseIO Unit := fun _ => pure ()
+  let ownerCap := LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 1)
+  let mk (ownerStop : Option (LeanIn.Sched.Executor.OwnerStop LeanIn.Task.Item))
+      (identities : Nat → Option LeanIn.Sched.Executor.WorkerId) : LeanIn.Task.Ctx :=
+    LeanIn.Task.Ctx.at cancel (fun _ it => noop it) noop
+      (fun n it => LeanIn.Sched.Executor.tryPushPinnedRaw e n it)
+      (LeanIn.Sched.Executor.ownerToken e) {} 1 none ownerStop identities
+  let validIds := fun j => if j == 1 then some (LeanIn.Sched.Executor.workerId e 1) else none
+  let valid := mk (some ownerCap) validIds
+  let wrongIndex := mk (some ownerCap)
+    (fun j => if j == 1 then some (LeanIn.Sched.Executor.workerId e 0) else none)
+  let wrongToken := mk (some ownerCap)
+    (fun j => if j == 1 then some (LeanIn.Sched.Executor.workerId e2 1) else none)
+  let identityOnly := mk none validIds
+  let laneText (c : LeanIn.Task.Ctx) : String :=
+    match c.currentOwnerLane? with
+    | some (_, i) => s!"some:{i}"
+    | none => "none"
+  let validToken := match valid.currentOwnerLane? with
+    | some (t, _) =>
+        if LeanIn.Sched.Executor.OwnerToken.same t (LeanIn.Sched.Executor.ownerToken e) then 1 else 0
+    | none => 0
+  let stopMatchText : Option Bool → String
+    | some true => "some:true"
+    | some false => "some:false"
+    | none => "none"
+  let matchLock ← Std.BaseMutex.new
+  let matchCv ← Std.Condvar.new
+  let registeredResult ← IO.mkRef (none : Option (Option Bool))
+  let registeredStep : LeanIn.Task.Async Unit := ⟨fun k ctx => do
+    let value ← ownerStopMatchIO (ctx.matchesCurrentOwnerStop ownerCap)
+    Std.BaseMutex.lock matchLock
+    registeredResult.set (some value)
+    Std.Condvar.notifyAll matchCv
+    Std.BaseMutex.unlock matchLock
+    k () ctx⟩
+  let carriers ← LeanIn.Runtime.startCarriersFrom e 1 1
+  try
+    let handle := LeanIn.Runtime.handle e
+    let _ ← LeanIn.Runtime.Handle.spawn handle LeanIn.Runtime.Priority.normal registeredStep
+    Std.BaseMutex.lock matchLock
+    Std.Condvar.waitUntil matchCv matchLock (do return (← registeredResult.get).isSome)
+    let registeredValue ← registeredResult.get
+    Std.BaseMutex.unlock matchLock
+    let validStopMatch ← match registeredValue with
+      | some value => pure (stopMatchText value)
+      | none => throw (IO.userError "SD31 setup: the worker-1 match control produced no value")
+    let unregisteredCapMatch ← ownerStopMatchIO (valid.matchesCurrentOwnerStop ownerCap)
+    let identityOnlyMatch :=
+      match identityOnly.currentOwnerLane? with
+      | some (token, lane) =>
+          if LeanIn.Sched.Executor.OwnerToken.same token (LeanIn.Sched.Executor.ownerToken e) &&
+              lane == 1 then "some:true" else "some:false"
+      | none => "none"
+    let alteredToken := { valid with executorToken := some (LeanIn.Sched.Executor.ownerToken e2) }
+    let clearedToken := { valid with executorToken := none }
+    let alteredTokenMatch ← ownerStopMatchIO (alteredToken.matchesCurrentOwnerStop ownerCap)
+    let clearedTokenMatch ← ownerStopMatchIO (clearedToken.matchesCurrentOwnerStop ownerCap)
+    IO.println s!"sd|scenario=SD31|worker={valid.worker}|validLane={laneText valid}|wrongIndexLane={laneText wrongIndex}|wrongTokenLane={laneText wrongToken}|validToken={validToken}|validStopMatch={validStopMatch}|unregisteredCapMatch={stopMatchText unregisteredCapMatch}|identityOnlyMatch={identityOnlyMatch}|alteredTokenMatch={stopMatchText alteredTokenMatch}|clearedTokenMatch={stopMatchText clearedTokenMatch}|done=1"
+  finally
+    carriers.stop
+    carriers.join
+
+/-- **SD32 — a resumed LocalService `Local.onOwner` reports through a throwing reporter.** The first successful
+`Local.onOwner` commits a continuation; its deferred resume invokes a second `Local.onOwner` whose operation calls
+its callback (committing the continuation) and then throws. The shell's resumed-step report invokes `onFault`,
+which increments once and throws `SD32_REPORTER_THROW_SENTINEL`. The throw leaves the resumed step and ends the
+carrier, so the public `Carriers.join` boundary surfaces that exact exception. The entry is fatal
+(`outstanding = 1`): the carrier dies at the reporter throw before the committed continuation item runs. The
+record carries the reporter's invocation count, the exact boundary error, and the observed outstanding count. -/
+private def reporterThrowRecord : IO Unit := do
+  let reporterSentinel := "SD32_REPORTER_THROW_SENTINEL"
+  let opSentinel := "SD32_OP_STEP_SENTINEL"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← LeanIn.Runtime.startCarriers e 1
+  try
+    ServiceAffinity.awaitCarriers e 1
+    let cap := LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 0)
+    let calls ← IO.mkRef (0 : Nat)
+    let svc ← LeanIn.Async.Service.newLocal
+      (LeanIn.Async.Service.Handler.machineLocal fun cap push _acc done => do
+        let firstOp : LeanIn.Task.Async Unit := ⟨fun k ctx => k () ctx⟩
+        let throwOp : LeanIn.Task.Async Unit := ⟨fun k ctx => do
+          k () ctx
+          throw (IO.userError opSentinel)⟩
+        LeanIn.Async.awaitOp push (LeanIn.Async.Service.Local.onOwner cap firstOp)
+          (fun (_ : Unit) => do
+            LeanIn.Async.awaitOp push (LeanIn.Async.Service.Local.onOwner cap throwOp)
+              (fun (_ : Unit) => done.done 7)))
+      (fun _ => (pure () : LeanIn.Task.EAsync Unit Unit))
+      (fun _ => do
+        calls.modify (· + 1)
+        throw (IO.userError reporterSentinel))
+      (LeanIn.Runtime.sharedPush e) 4
+    let cancel ← LeanIn.Task.Cancel.new
+    (LeanIn.Async.Service.LocalService.accept svc ()).step (fun _ _ => pure ())
+      (typedInjectCtx e cap cancel)
+    let observed ← IO.mkRef (none : Option IO.Error)
+    try
+      carriers.join
+    catch err => observed.set (some err)
+    let callCount ← calls.get
+    let caught ← observed.get
+    let errorText := match caught with
+      | some err => toString err
+      | none => "<none>"
+    let outstandingCount ← LeanIn.Async.Service.LocalService.outstanding svc
+    IO.println s!"sd|scenario=SD32|onFaultCalls={callCount}|error={errorText}|outstanding={outstandingCount}|done=1"
+  finally
+    carriers.stop
+    try carriers.join catch _ => pure ()
+
+/-- **SD35 - two same-entry `Local.onOwner` registrations pending before either callback.** The handler starts
+both registrations, then blocks on the release gate; only then does the driver resolve both held cells and fire
+their callback attempts on its own route. Both callbacks run before the carrier is released, so the first
+deferred continuation item cannot be scheduled before the second callback - the shared-claim bug cannot be
+masked by a scheduling race. The delivery of each attempt is recorded, then the carrier is released and the
+entry settles through the handler's own completion; the record carries the two attempt outcomes, both
+continuation counters, and the settled count. -/
+private def twoOwnerPendingRecord : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← LeanIn.Runtime.startCarriers e 1
+  try
+    ServiceAffinity.awaitCarriers e 1
+    let cap := LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 0)
+    let h1Cell ← LeanIn.Task.Join.new (α := Nat)
+    let h1Token ← LeanIn.Task.Cancel.new
+    let h1 : LeanIn.Task.Task Nat := ⟨h1Cell, h1Token⟩
+    let h2Cell ← LeanIn.Task.Join.new (α := Nat)
+    let h2Token ← LeanIn.Task.Cancel.new
+    let h2 : LeanIn.Task.Task Nat := ⟨h2Cell, h2Token⟩
+    let registered1 ← ServiceAffinity.Event.new
+    let registered2 ← ServiceAffinity.Event.new
+    let delivered1 ← ServiceAffinity.Event.new
+    let delivered2 ← ServiceAffinity.Event.new
+    let release ← ServiceAffinity.Event.new
+    let firstRuns ← IO.mkRef (0 : Nat)
+    let secondRuns ← IO.mkRef (0 : Nat)
+    let firstValue ← IO.mkRef (none : Option Nat)
+    let secondValue ← IO.mkRef (none : Option Nat)
+    let liveQ ← Std.Mutex.new ([] : List LeanIn.Task.Item)
+    let livePush : LeanIn.Task.Item → BaseIO Unit := fun it =>
+      liveQ.atomically do set ((← get) ++ [it])
+    let mkOp (h : LeanIn.Task.Task Nat) (registered delivered : ServiceAffinity.Event) :
+        LeanIn.Task.Async Nat :=
+      ⟨fun k ctx => do
+        ServiceAffinity.Event.signal registered
+        let wrapped : Nat → LeanIn.Task.Ctx → IO Unit := fun v ctx' => do
+          k v ctx'
+          ServiceAffinity.Event.signal delivered
+        (LeanIn.Task.Async.await h).step wrapped ctx⟩
+    let svc ← LeanIn.Async.Service.newLocal
+      (LeanIn.Async.Service.Handler.machineLocal fun cap push _acc done => do
+        LeanIn.Async.awaitOp push (LeanIn.Async.Service.Local.onOwner cap (mkOp h1 registered1 delivered1))
+          (fun (v : Nat) => do
+            firstValue.set (some v)
+            firstRuns.modify (· + 1))
+        LeanIn.Async.awaitOp push (LeanIn.Async.Service.Local.onOwner cap (mkOp h2 registered2 delivered2))
+          (fun (v : Nat) => do
+            secondValue.set (some v)
+            secondRuns.modify (· + 1))
+        ServiceAffinity.Event.wait release
+        done.done 7)
+      (fun _ => (pure () : LeanIn.Task.EAsync Unit Unit))
+      (fun _ => pure ())
+      (LeanIn.Runtime.sharedPush e) 4
+    let cancel ← LeanIn.Task.Cancel.new
+    (LeanIn.Async.Service.LocalService.accept svc ()).step (fun _ _ => pure ())
+      (typedInjectCtx e cap cancel)
+    ServiceAffinity.Event.wait registered1
+    ServiceAffinity.Event.wait registered2
+    LeanIn.Task.Join.resolve h1Cell livePush 11
+    LeanIn.Task.Join.resolve h2Cell livePush 22
+    let _ ← ServiceAffinity.fireQueuedSteps liveQ
+    ServiceAffinity.Event.wait delivered1
+    ServiceAffinity.Event.wait delivered2
+    ServiceAffinity.Event.signal release
+    let drained ← ServiceAffinity.Event.new
+    let drainCancel ← LeanIn.Task.Cancel.new
+    let drainCtx := LeanIn.Task.Ctx.unbound drainCancel (LeanIn.Runtime.sharedPush e)
+    (LeanIn.Async.Service.LocalService.drain svc).step
+      (fun _ _ => ServiceAffinity.Event.signal drained) drainCtx
+    ServiceAffinity.Event.wait drained
+    let r1 ← firstRuns.get
+    let r2 ← secondRuns.get
+    let v1 ← firstValue.get
+    let v2 ← secondValue.get
+    let firstText := match v1 with | some v => toString v | none => ""
+    let secondText := match v2 with | some v => toString v | none => ""
+    let outst ← LeanIn.Async.Service.LocalService.outstanding svc
+    carriers.stop
+    carriers.join
+    IO.println s!"sd|scenario=SD35|firstValue={firstText}|secondValue={secondText}|firstRuns={r1}|secondRuns={r2}|outstanding={outst}|done=1"
+  finally
+    carriers.stop
+    carriers.join
+
+/-- **SD36 - a blocked A reporter and an independent B pre-callback escape on one entry.** A's sentinel comes
+from the second deferred `Local.onOwner` continuation; the shell reports it through `onFault`, where the fixture
+records A and blocks on A's gate. While that reporter is active the driver steps B's independent `Local.onOwner`
+with a prefix-shaped error before its callback. The onFault fields are attribution only: the entry's settlement
+is witnessed separately by the public `LocalService.drain` completion (`drainDone`) and
+`LocalService.outstanding`, with no per-sentinel terminal label. -/
+private def blockedReporterRecord : IO Unit := do
+  let aSentinel := "SD36_A_SENTINEL"
+  let bSentinel := "LeanIn.Service.escape:" ++ "SD36_B_SENTINEL"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← LeanIn.Runtime.startCarriers e 1
+  try
+    ServiceAffinity.awaitCarriers e 1
+    let capRef ← IO.mkRef (none : Option LeanIn.Async.Service.Local)
+    let aReports ← IO.mkRef (0 : Nat)
+    let aContinued ← IO.mkRef (0 : Nat)
+    let bReports ← IO.mkRef (0 : Nat)
+    let bLabel ← IO.mkRef (none : Option String)
+    let setupFailure ← IO.mkRef (none : Option String)
+    let drainDone ← IO.mkRef (0 : Nat)
+    let aActive ← ServiceAffinity.Event.new
+    let gateA ← ServiceAffinity.Event.new
+    let onFault : LeanIn.Async.Service.Fault Unit → IO Unit := fun f => do
+      match f with
+      | .handler err =>
+          let s := toString err
+          if s == aSentinel then
+            aReports.modify (· + 1)
+            ServiceAffinity.Event.signal aActive
+            ServiceAffinity.Event.wait gateA
+          else
+            bReports.modify (· + 1)
+            let exact := match err with
+              | .userError m => m == bSentinel
+              | _ => false
+            bLabel.set (some (if exact then "SD36_B_SENTINEL" else "other"))
+      | .publish _ => pure ()
+    let svc ← LeanIn.Async.Service.newLocal
+      (LeanIn.Async.Service.Handler.machineLocal (Res := Nat) fun cap push _acc _done => do
+        capRef.set (some cap)
+        -- D75 shape: two normal onOwner callbacks. The first onOwner's deferred continuation awaits the
+        -- second; the second's deferred continuation throws A, which the shell's resumed-step catch reports
+        -- and returns from. aContinued is set in the enclosing resumed continuation after the inner await
+        -- returns; no op.step performs a callback-then-throw.
+        let opStart : LeanIn.Task.Async Unit := ⟨fun k ctx => k () ctx⟩
+        LeanIn.Async.awaitOp push (LeanIn.Async.Service.Local.onOwner cap opStart)
+          (fun (_ : Unit) => do
+            let opInner : LeanIn.Task.Async Unit := ⟨fun k ctx => k () ctx⟩
+            LeanIn.Async.awaitOp push (LeanIn.Async.Service.Local.onOwner cap opInner)
+              (fun (_ : Unit) => throw (IO.userError aSentinel))
+            aContinued.set 1))
+      (fun _ => (pure () : LeanIn.Task.EAsync Unit Unit))
+      onFault (LeanIn.Runtime.sharedPush e) 4
+    let cancel ← LeanIn.Task.Cancel.new
+    (LeanIn.Async.Service.LocalService.accept svc ()).step (fun _ _ => pure ())
+      (typedInjectCtx e (LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 0)) cancel)
+    let _ ← IO.asTask (try carriers.join catch _ => ServiceAffinity.Event.signal aActive)
+    ServiceAffinity.Event.wait aActive
+    let cap? ← capRef.get
+    match cap? with
+    | none => setupFailure.set (some "the entry did not expose its Local capability")
+    | some capB =>
+        let opB : LeanIn.Task.Async Unit := ⟨fun _ _ => throw (IO.userError bSentinel)⟩
+        let bCancel ← LeanIn.Task.Cancel.new
+        let bCtx := LeanIn.Task.Ctx.unbound bCancel (LeanIn.Runtime.sharedPush e)
+        -- The step's own escape is not a record field: the settlement this scenario asserts is the public
+        -- drain completion below, and the catch exists only so stop/drain cleanup still runs. B's reported
+        -- value is judged only by onFault's equality.
+        try
+          (LeanIn.Async.Service.Local.onOwner capB opB).step (fun _ _ => pure ()) bCtx
+        catch _ => pure ()
+    ServiceAffinity.Event.signal gateA
+    -- Approved order: close admission first; let the stop's drains settle, surfacing any main-path join
+    -- failure; then await the public drain.
+    carriers.stop
+    let joinErr ← IO.mkRef (none : Option String)
+    try carriers.join catch err => joinErr.set (some (toString err))
+    let drained ← ServiceAffinity.Event.new
+    let drainCancel ← LeanIn.Task.Cancel.new
+    let drainCtx := LeanIn.Task.Ctx.unbound drainCancel (LeanIn.Runtime.sharedPush e)
+    (LeanIn.Async.Service.LocalService.drain svc).step
+      (fun _ _ => do
+        drainDone.set 1
+        ServiceAffinity.Event.signal drained) drainCtx
+    ServiceAffinity.Event.wait drained
+    let ar ← aReports.get
+    let ac ← aContinued.get
+    let br ← bReports.get
+    let dd ← drainDone.get
+    let aText := if ar > 0 then aSentinel else ""
+    let bText := match <- bLabel.get with | some v => v | none => ""
+    let outst ← LeanIn.Async.Service.LocalService.outstanding svc
+    IO.println s!"sd|scenario=SD36|aReport={aText}|aReports={ar}|bReport={bText}|bReports={br}|drainDone={dd}|outstanding={outst}|aContinued={ac}|done=1"
+    match <- setupFailure.get with
+    | some e => throw (IO.userError ("SD36: setup failure after cleanup: " ++ e))
+    | none => pure ()
+    match <- joinErr.get with
+    | some e => throw (IO.userError ("SD36: main-path carriers.join failed after cleanup: " ++ e))
+    | none => pure ()
+  finally
+    carriers.stop
+    try carriers.join catch _ => pure ()
+
+/-- **SD37 - a reporter-thrown sentinel crossing a nested foreign boundary.** B's public `Local.onOwner` commits
+its callback and returns; its deferred resumed continuation starts nested A. A's `op.step` commits its callback
+and then throws `SD37_A_OP_SENTINEL` before the step returns, so A's resumed continuation stays pure and the
+report comes from that throwing step; A's `onFault` then records the report once and throws the distinct
+`SD37_A_REPORTER_SENTINEL`, so the error carries a live A-origin tag while B's resumed item is executing. B
+classifies the tag foreign and propagates it unchanged; the public outer join unwraps the exact
+reporter sentinel, and the fatal reporter leaves the entry outstanding. A calibrated positive control first
+drives a B-owned trigger through the same shared live `onFault`, which writes `bUnexpected` from that trigger and
+increments `bReportsControl` before throwing `SD37_B_CONTROL_SENTINEL`; the public outer join captures the
+sentinel, and `bUnexpectedControl` names it only when both that caught sentinel and the shared `bUnexpected` ref
+holding the exact trigger agree. The control then resets `bUnexpected` and `bReports` before the live phase. The
+record carries `aReports`, `bReports`, `bUnexpected`,
+`bUnexpectedControl`, `bReportsControl`, `bBoundary`, the exact `outerError` and `outstanding`. A successful
+outer join is recorded as `outerError=none`, so the expected sentinel can only come from the join itself.
+Distinct from SD36's unregistered prefix-shaped case. -/
+private def foreignReporterRecord : IO Unit := do
+  let aOp := "SD37_A_OP_SENTINEL"
+  let rep := "SD37_A_REPORTER_SENTINEL"
+  let controlTrigger := "SD37_B_CONTROL_TRIGGER"
+  let controlSentinel := "SD37_B_CONTROL_SENTINEL"
+  let aReports ← IO.mkRef (0 : Nat)
+  let bReports ← IO.mkRef (0 : Nat)
+  let bUnexpected ← IO.mkRef (none : Option String)
+  let bUnexpectedControl ← IO.mkRef (none : Option String)
+  let bReportsControl ← IO.mkRef (0 : Nat)
+  let bBoundary ← IO.mkRef (none : Option String)
+  -- The one live reporter shared by the control and target services. Every B-owned handler error writes the
+  -- shared unexpected marker from that error, so the control trigger is observable in the same ref the target
+  -- leaves untouched.
+  let onFault : LeanIn.Async.Service.Fault Unit -> IO Unit := fun f => do
+    match f with
+    | .handler err =>
+        let s := toString err
+        if s == controlTrigger then
+          bReportsControl.modify (· + 1)
+          bUnexpected.set (some s)
+          throw (IO.userError controlSentinel)
+        else if s == aOp then
+          aReports.modify (· + 1)
+          throw (IO.userError rep)
+        else
+          bReports.modify (· + 1)
+          bUnexpected.set (some s)
+    | .publish _ => pure ()
+  -- Control service: distinct executor/carrier, shared reporter, captured at the public outer join.
+  let ce ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let ccarriers ← LeanIn.Runtime.startCarriers ce 1
+  let controlJoin ← IO.mkRef (none : Option String)
+  let runControl : IO Unit := do
+    ServiceAffinity.awaitCarriers ce 1
+    let ccap := LeanIn.Sched.Executor.ownerStop ce (LeanIn.Sched.Executor.workerId ce 0)
+    let cSvc ← LeanIn.Async.Service.newLocal
+      (LeanIn.Async.Service.Handler.machineLocal (Res := Nat) fun cap _push _acc _done => do
+        let ctlOp : LeanIn.Task.Async Unit := ⟨fun k ctx => do
+          k () ctx
+          throw (IO.userError controlTrigger)⟩
+        LeanIn.Async.awaitOp _push (LeanIn.Async.Service.Local.onOwner cap ctlOp)
+          (fun (_ : Unit) => pure ()))
+      (fun _ => (pure () : LeanIn.Task.EAsync Unit Unit))
+      onFault (LeanIn.Runtime.sharedPush ce) 4
+    let cCancel ← LeanIn.Task.Cancel.new
+    (LeanIn.Async.Service.LocalService.accept cSvc ()).step (fun _ _ => pure ())
+      (typedInjectCtx ce ccap cCancel)
+    try ccarriers.join catch err => controlJoin.set (some (toString err))
+  try
+    runControl
+  finally
+    ccarriers.stop
+    try ccarriers.join catch _ => pure ()
+  -- The control witness is relational: the shared reporter must hold the exact B-owned trigger input, and the
+  -- public outer join must have surfaced the reporter's own sentinel. Only that pair emits the sentinel; any
+  -- other pair emits `other`. Both refs are read before the live phase resets them.
+  let controlMark ← bUnexpected.get
+  let controlCaught ← controlJoin.get
+  let controlOK := controlCaught == some controlSentinel && controlMark == some controlTrigger
+  bUnexpectedControl.set (some (if controlOK then controlSentinel else "other"))
+  bReports.set 0
+  bUnexpected.set none
+  -- Target service: nested B->A live arm; bBoundary observed in the nested B resumed continuation.
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← LeanIn.Runtime.startCarriers e 1
+  let runTarget : IO Unit := do
+    ServiceAffinity.awaitCarriers e 1
+    let cap := LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 0)
+    let svc ← LeanIn.Async.Service.newLocal
+      (LeanIn.Async.Service.Handler.machineLocal (Res := Nat) fun cap _push _acc _done => do
+        let opB : LeanIn.Task.Async Unit := ⟨fun k ctx => k () ctx⟩
+        LeanIn.Async.awaitOp _push (LeanIn.Async.Service.Local.onOwner cap opB)
+          (fun (_ : Unit) => do
+            let opA : LeanIn.Task.Async Unit := ⟨fun k ctx => do
+              k () ctx
+              throw (IO.userError aOp)⟩
+            try
+              LeanIn.Async.awaitOp _push (LeanIn.Async.Service.Local.onOwner cap opA)
+                (fun (_ : Unit) => pure ())
+            catch err =>
+              let ar <- aReports.get
+              bBoundary.set (some (if ar == 1 && toString err != rep then "foreign" else "not-foreign"))
+              throw err))
+      (fun _ => (pure () : LeanIn.Task.EAsync Unit Unit))
+      onFault (LeanIn.Runtime.sharedPush e) 4
+    let cancel ← LeanIn.Task.Cancel.new
+    (LeanIn.Async.Service.LocalService.accept svc ()).step (fun _ _ => pure ())
+      (typedInjectCtx e cap cancel)
+    let outer? ← IO.mkRef (none : Option IO.Error)
+    try carriers.join catch err => outer?.set (some err)
+    -- A successful join is recorded as an explicit missing marker; the expected reporter sentinel is
+    -- never fabricated here, so only a join that actually returns it can satisfy the exact comparison.
+    let oe := match <- outer?.get with
+      | some err => toString err
+      | none => "none"
+    let rc ← aReports.get
+    let br ← bReports.get
+    let bu ← bUnexpected.get
+    let bc ← bUnexpectedControl.get
+    let brc ← bReportsControl.get
+    let bd ← bBoundary.get
+    let buText := match bu with | some v => v | none => "none"
+    let bcText := match bc with | some v => v | none => "none"
+    let bdText := match bd with | some v => v | none => "none"
+    let outst ← LeanIn.Async.Service.LocalService.outstanding svc
+    IO.println s!"sd|scenario=SD37|aReports={rc}|bReports={br}|bUnexpected={buText}|bUnexpectedControl={bcText}|bReportsControl={brc}|bBoundary={bdText}|outerError={oe}|outstanding={outst}|done=1"
+  try
+    runTarget
+  finally
+    carriers.stop
+    try carriers.join catch _ => pure ()
+
+/-- The close-refusal error the public stall read raises when its cleanup close is refused. -/
+private def recvStallErrorTag (err : IO.Error) : String :=
+  match err with
+  | .userError message =>
+      if message.startsWith "Io: the shim refused the cleanup close of connection " &&
+          message.endsWith " after a refused read submission" then
+        "cleanup-close-refused"
+      else
+        "other"
+  | _ => "other"
+
+/-- A full submission queue makes the public stall read's cleanup close fail. A committed owner-lane item
+calibrates the public snapshot before the read; the same lane shows whether the refused read left another item
+when the executor stops. -/
+private def recvStallCancelRecord : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let submissionRefused ← IO.mkRef (0 : Nat)
+  let recvError ← IO.mkRef "not-run"
+  let calibrationHook ← IO.mkRef (0 : Nat)
+  let setupFailure ← IO.mkRef (none : Option String)
+  let ownerLaneItems ← IO.mkRef 0
+  Runtime.withCarrierLoop fun lp => do
+    let listener ← Runtime.Listener.bind (Runtime.loopback 0) 511
+    let bound ← Runtime.Listener.sockName listener
+    let port ← match bound with
+      | .v4 address => pure address.port
+      | .v6 _ => throw (IO.userError "SD39: the loopback listener did not bind IPv4")
+    let calibrationRan ← IO.mkRef false
+    let connection ← IO.mkRef (none : Option LeanIn.Runtime.Conn)
+    let connectProgram : LeanIn.Task.Async Unit := ⟨fun finish ctx => do
+      (Runtime.Io.connect (Runtime.loopback port) 5000).step (fun connected ctx' => do
+        match connected with
+        | .error err =>
+            setupFailure.set (some ("loopback connect failed: " ++ toString err))
+            finish () ctx'
+        | .ok conn =>
+            connection.set (some conn)
+            finish () ctx') ctx⟩
+    let driverError ←
+      try
+        Runtime.runOn lp e connectProgram
+        match ← connection.get with
+        | none => pure ()
+        | some conn =>
+            let operationProgram : LeanIn.Task.Async Unit := ⟨fun finish ctx => do
+              let owner := LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 0)
+              let calibration := LeanIn.Task.Item.ofAction (calibrationRan.set true)
+              match ← LeanIn.Sched.Executor.OwnerStop.register owner calibration with
+              | none =>
+                  setupFailure.set (some "the lane-0 calibration registration was refused")
+                  finish () ctx
+              | some id =>
+                  match ← LeanIn.Sched.Executor.OwnerStop.commitOwner owner id calibration with
+                  | .refused =>
+                      setupFailure.set (some "the lane-0 calibration commit was refused")
+                      finish () ctx
+                  | .accepted =>
+                      let before ← e.snapshot
+                      let lane := match before.pinned with
+                        | items :: _ => items
+                        | [] => []
+                      let alreadyRan ← calibrationRan.get
+                      let calibrated := lane.length == 1 && !alreadyRan
+                      calibrationHook.set (if calibrated then 1 else 0)
+                      let callerOwnsLoop ← Runtime.Io.ownsCarrierLoop
+                      if !calibrated then
+                        setupFailure.set (some "the public snapshot did not contain the known lane-0 item")
+                        finish () ctx
+                      else if !callerOwnsLoop then
+                        setupFailure.set (some "the operation step did not run on the caller-owned loop thread")
+                        finish () ctx
+                      else
+                        let mut refused := false
+                        for _ in [:9000] do
+                          if !refused then
+                            refused := (← LeanIn.Runtime.npUvConnect
+                              (0x7F000001 : UInt32) port.toUInt32 (0xFFFFFFF0 : UInt32) 0) == 0
+                        submissionRefused.set (if refused then 1 else 0)
+                        if refused then
+                          try
+                            (Runtime.Io.recvStall conn 60000 64).step (fun result ctx' => do
+                              let tag := match result with
+                                | .error err => recvStallErrorTag err
+                                | .ok _ => "ok"
+                              recvError.set tag
+                              finish () ctx') ctx
+                          catch err =>
+                            recvError.set (recvStallErrorTag err)
+                            finish () ctx
+                        else
+                          setupFailure.set (some "the loopback submission queue did not refuse within 9000 attempts")
+                          finish () ctx⟩
+            Runtime.runOn lp e operationProgram
+        pure none
+      catch err =>
+        pure (some (toString err))
+    e.stop
+    let after ← e.snapshot
+    let lane := match after.pinned with
+      | items :: _ => items
+      | [] => []
+    ownerLaneItems.set lane.length
+    match ← setupFailure.get with
+    | some message => throw (IO.userError ("SD39 setup: " ++ message))
+    | none =>
+        match driverError with
+        | some message => throw (IO.userError ("SD39 driver: " ++ message))
+        | none => pure ()
+  let submitted ← submissionRefused.get
+  let readResult ← recvError.get
+  let calibrated ← calibrationHook.get
+  let laneItems ← ownerLaneItems.get
+  IO.println s!"sd|scenario=SD39|submissionRefused={submitted}|recvError={readResult}|calibrationHook={calibrated}|ownerLaneItems={laneItems}|done=1"
+/-- **SD40 — a context for another lane does not prove that this thread owns it.** A channel receiver parks
+on worker 1. The caller drives worker 0 and sends through the public channel API using a same-executor context
+that names worker 1; the public snapshot's broadcast count records the settlement route. -/
+private def forgedOwnerSettlementRecord : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let channel ← LeanIn.Task.Sync.Channel.new Nat 1
+  let ownerCap := LeanIn.Sched.Executor.ownerStop e (LeanIn.Sched.Executor.workerId e 1)
+  let control ← IO.mkRef (none : Option String)
+  let forgedMatch ← IO.mkRef (none : Option String)
+  let beforeWake ← IO.mkRef (none : Option Nat)
+  let afterWake ← IO.mkRef (none : Option Nat)
+  let wakeDelta ← IO.mkRef (none : Option Nat)
+  let route ← IO.mkRef (none : Option String)
+  let stopMatchText : Option Bool → String
+    | some true => "some:true"
+    | some false => "some:false"
+    | none => "none"
+  let carriers ← LeanIn.Runtime.startCarriersFrom e 1 1
+  try
+    let receiver : LeanIn.Task.Async Unit := ⟨fun k ctx => do
+      match ctx.currentOwnerLane? with
+      | some (_, 1) => pure ()
+      | _ => throw (IO.userError "SD40 setup: the channel receiver did not run on worker 1")
+      let controlMatch ← ownerStopMatchIO (ctx.matchesCurrentOwnerStop ownerCap)
+      let controlValue := stopMatchText controlMatch
+      (LeanIn.Task.Sync.Channel.recv channel).step (fun _ ctx' => k () ctx') ctx
+      control.set (some controlValue)⟩
+    let _ ← LeanIn.Runtime.Handle.spawn (LeanIn.Runtime.handle e) LeanIn.Runtime.Priority.normal receiver
+    let driver : LeanIn.Task.Async Unit := ⟨fun finish callerCtx => do
+      match callerCtx.currentOwnerLane? with
+      | some (_, 0) => pure ()
+      | _ => throw (IO.userError "SD40 setup: the public runFresh root did not run on worker 0")
+      let forgedCancel ← LeanIn.Task.Cancel.new
+      let forgedCtx := LeanIn.Task.Ctx.at forgedCancel
+        (fun _ it => LeanIn.Runtime.sharedPush e it)
+        (LeanIn.Runtime.sharedPush e)
+        (fun n it => LeanIn.Sched.Executor.tryPushPinnedRaw e n it)
+        (LeanIn.Sched.Executor.ownerToken e) {} 1 none (some ownerCap)
+        (LeanIn.Runtime.ownerIdentities e)
+      let forgedMatchValue ← ownerStopMatchIO (forgedCtx.matchesCurrentOwnerStop ownerCap)
+      forgedMatch.set (some (stopMatchText forgedMatchValue))
+      let mut ownerParked := false
+      for _ in [:4096] do
+        unless ownerParked do
+          let snapshot ← e.snapshot
+          let receiverRegistered ← control.get
+          ownerParked := snapshot.parked > 0 && receiverRegistered.isSome
+      unless ownerParked do
+        throw (IO.userError "SD40 setup: the bounded public snapshot reads did not observe the registered parked receiver")
+      let before ← e.snapshot
+      beforeWake.set (some before.pinnedBroadcasts)
+      (LeanIn.Task.Sync.Channel.send channel 41).step (fun result _ => do
+        match result with
+        | .sent =>
+            let after ← e.snapshot
+            afterWake.set (some after.pinnedBroadcasts)
+            if after.pinnedBroadcasts < before.pinnedBroadcasts then
+              throw (IO.userError "SD40 setup: the public wake counter moved backwards")
+            let delta := after.pinnedBroadcasts - before.pinnedBroadcasts
+            wakeDelta.set (some delta)
+            route.set (some (if delta == 1 then "commitStop" else if delta == 0 then "commitStopOwner" else "other"))
+            finish () callerCtx
+        | .closed =>
+            throw (IO.userError "SD40 setup: the public channel refused the single send")
+        | .full =>
+            throw (IO.userError "SD40 setup: the public channel reported full despite one free slot")) forgedCtx⟩
+    LeanIn.Runtime.runFresh e driver
+  finally
+    carriers.stop
+    carriers.join
+  let some forgedMatchText := ← forgedMatch.get |
+    throw (IO.userError "SD40 setup: the caller context was not sampled")
+  let some controlText := ← control.get |
+    throw (IO.userError "SD40 setup: the receiver context was not sampled")
+  let some before := ← beforeWake.get |
+    throw (IO.userError "SD40 setup: the before-wake snapshot was not sampled")
+  let some after := ← afterWake.get |
+    throw (IO.userError "SD40 setup: the after-wake snapshot was not sampled")
+  let some delta := ← wakeDelta.get |
+    throw (IO.userError "SD40 setup: the wake delta was not sampled")
+  let some routeText := ← route.get |
+    throw (IO.userError "SD40 setup: the wake-counter route was not classified")
+  IO.println s!"sd|scenario=SD40|forgedMatch={forgedMatchText}|control={controlText}|route={routeText}|beforeWake={before}|afterWake={after}|wakeDelta={delta}|done=1"
+
+/-- The `--stop-drain-contract` entry: run `SD28`, `SD29`, `SD30`, `SD31`, `SD32`, `SD35`, `SD36`, `SD37`, `SD39` or `SD40`. -/
+def stopDrainContract (scenario : String) : IO UInt32 := do
+  match scenario with
+  | "SD28" => localOwnerStop; return 0
+  | "SD29" => localOwnerThrowCommitWins; localOwnerThrowStopWins; return 0
+  | "SD30" => localCallbackThrow; return 0
+  | "SD31" => forgedWorkerRecord; return 0
+  | "SD32" => reporterThrowRecord; return 0
+  | "SD35" => twoOwnerPendingRecord; return 0
+  | "SD36" => blockedReporterRecord; return 0
+  | "SD37" => foreignReporterRecord; return 0
+  | "SD39" => recvStallCancelRecord; return 0
+  | "SD40" => forgedOwnerSettlementRecord; return 0
+  | _ =>
+    IO.eprintln "controls --stop-drain-contract takes SD28, SD29, SD30, SD31, SD32, SD35, SD36, SD37, SD39 or SD40"
+    return 2
+
+end StopDrain
 
 /-! **Test-only native owner-safety harness.** The five `--native-owner-safety` selectors exercise only
 public `CarrierLoop`/`npUvRunNowait`/native-free entry points; the local peer and the connect/drive
@@ -8820,6 +10188,8 @@ def runMode (args : List String) : IO UInt32 := do
     | _ =>
       IO.eprintln "controls --service-affinity-contract takes SA1"
       return 2
+  | "--stop-drain-contract" :: rest =>
+    return ← StopDrain.stopDrainContract (rest.head?.getD "")
   | "--carrier-start-hook" :: rest =>
     return ← ServiceAffinity.carrierStartHookContract (rest.head?.getD "")
   | "--runtime-connect" :: _ => return ← runtimeConnect

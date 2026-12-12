@@ -19,8 +19,9 @@ same value. Nothing downstream can fabricate an accepted request or substitute a
 
 **Counting.** `accept` adds one unit to the `WaitGroup` *before* handing the request to the dispatch channel, so a
 queued request is outstanding work even before its handler starts. The unit is done exactly once: after the
-publication completes, after a handler failure, or at the moment the entry is cancelled. `drain` closes the
-accepted channel — refused sends report `closed` to their caller, never a silent drop — and waits for the group.
+publication completes, after the publication can no longer be delivered, after a handler failure, or at the
+moment the entry is cancelled. `drain` closes the accepted channel — refused sends report `closed` to their
+caller, never a silent drop — and waits for the group.
 A queued request is still processed: the dispatcher drains the channel before it observes the close.
 
 **Cancellation.** Every entry carries a stop handle (`Task.Task Unit`), visible to the handler on its accepted
@@ -32,8 +33,11 @@ stand.
 
 **Publication.** A handler's result is not published by the handler: the shell starts the supplied `publish`
 computation and done-counts the entry only after that computation completes. A publish failure goes to the
-fault channel and still done-counts. A handler failure goes to the fault channel and done-counts without
-publishing an answer.
+fault channel and still done-counts. The publication's result is committed through the same owner-stop
+registration the entry's local continuations use, so a carrier that closes admission before the result is
+delivered settles the entry — once — through a closed terminal instead of leaving it outstanding, and a
+publication completion that arrives after that settlement is ignored. A handler failure goes to the fault
+channel and done-counts without publishing an answer.
 
 **Initial entry placement is best effort.** The dispatcher starts each accepted request's handler machine with
 `LeanIn.Task.Async.spawn`, which enqueues the child's first step through the *receiving step's* local route: the
@@ -45,9 +49,13 @@ whole guarantee: no round-robin, no fairness, no N-on-N distribution (one entry 
 per-subscription order, and a caller that needs an entry on a particular carrier must build that policy itself.
 
 **The entry's carrier capability.** When an entry's handler first fires, the shell mints that entry's `Local`
-from the firing step's recorded-owner route (`Ctx.ownerWake?`): the entry carrier's foreign-safe pinned-lane
-push. A compiled handler that resumes through `Local.onOwner` keeps its own continuations on the entry's
-carrier, even when a shared serving push completes the pending computation on another carrier. The capability
+from the firing step's recorded-owner route (`Ctx.ownerWake?`) and, for a step the runtime built, from that
+step's owner-stop capability (`Ctx.ownerStop`) together with the runner's `Completion.fail`. A compiled handler
+that resumes through `Local.onOwner` keeps its own continuations on the entry's carrier, even when a shared
+serving push completes the pending computation on another carrier: `Local.onOwner` registers a closed
+settlement under the entry's owner-stop capability before an awaited operation starts and commits the
+continuation through the same registration, so a carrier that closes admission before the continuation is
+delivered settles the accepted entry through its failure channel instead of dropping it. The capability
 follows the carrier that actually fires the entry, not a worker selected for it: it is continuation affinity,
 and it neither pins the entry's first step nor repairs the best-effort placement above.
 
@@ -91,11 +99,16 @@ structure Accepted (α : Type) where
   /-- The accepted value. -/
   payload : α
 
-/-- The shell's fault channel: a handler failure and a publication failure are distinct causes. -/
+/-- The shell's fault channel: an `IO.Error` failure and an application publication error are distinct
+causes. -/
 inductive Fault (ε : Type) where
-  /-- The handler's completion delivered an `IO.Error`. -/
+  /-- An `IO.Error`: a handler failure, a synchronous publication setup failure, or an accepted entry's local
+  continuation or publication result that could not be delivered because its owner executor closed admission.
+  These are runtime or handler failures and are reported here; an application publication error stays
+  `publish`. -/
   | handler (error : IO.Error)
-  /-- The publication computation failed. -/
+  /-- The publication computation delivered an application error in its `Except ε` result, never a runtime
+  closure or setup `IO.Error`. -/
   | publish (error : ε)
 
 /-- The lifecycle of one accepted entry. `running` admits cancellation; `publishing` does not. -/
@@ -110,6 +123,34 @@ inductive EntryPhase where
 structure EntryState where
   phase : EntryPhase := .running
   settled : Bool := false
+
+/-- What one `Local.onOwner` invocation has claimed, decided by that invocation's one-shot registration and
+recorded so a throw can be reported once without duplicating the queued terminal. The claim belongs to the
+invocation, so concurrent awaits on the same entry settle independently. -/
+private inductive LocalClaim where
+  /-- No local terminal is involved: a throw is the shell's handler failure to settle. -/
+  | none
+  /-- The result callback's commit queued the continuation, and the entry continues through it. -/
+  | continuation
+  /-- A terminal owns the settlement: the step's exact error item, or the close's queued closed item. -/
+  | terminal
+  /-- The fault reporter was started for the current throw; an exception it throws is surfaced unchanged rather
+  than reported again. -/
+  | reporting
+  /-- An `OwnerStop.commit` (or its wake) is in flight for this entry; a throw from it is surfaced unchanged
+  rather than reported or settled as a declared terminal. -/
+  | committing
+
+/-- The invocation's once-only continuation report: atomically move `.continuation → .reporting` and answer
+`true`; any other state answers `false`. Shared by the synchronous `op.step` catch and the resumed-item catch so
+the fault reporter runs at most once for this invocation. -/
+private def claimReport (claim : Std.Mutex LocalClaim) : IO Bool :=
+  claim.atomically do
+    match ← get with
+    | .continuation =>
+        set LocalClaim.reporting
+        return true
+    | _ => return false
 
 /-- One accepted request's handle. `cancel` is its public operation; the fields exist so the shell can settle
 and cancel it. -/
@@ -128,10 +169,168 @@ structure Handoff (Req : Type) where
   entry : Entry
   accepted : Accepted (Request Req)
 
-/-- The capability's private implementation: the entry carrier's foreign-safe pinned-lane push. -/
+/-- The failure an accepted entry reports when its owner executor closed admission before its local
+continuation was delivered: the registration was answered `none`, so there is no owner lane left to resume on
+and the entry is settled through its own failure channel instead of being left waiting for a delivery no
+carrier will make. -/
+private def localClosedError : IO.Error :=
+  IO.userError "Service.Local.onOwner: the owner executor closed admission before the local continuation was \
+    delivered, so the accepted entry is failed instead of resumed"
+
+/-- The failure an accepted entry reports when its firing step names an executor but carries no owner-stop
+capability: no registration can be made, so closure of that executor could not settle the entry, and `runEntry`
+fails it before either launcher runs a handler body rather than run one with a continuation no close can settle. -/
+private def entryNoCapabilityError : IO.Error :=
+  IO.userError "Service.runEntry: the entry's step names an executor but carries no owner-stop capability, so \
+    owner-executor closure could not settle its accepted entry; the entry is failed instead of started"
+
+/-- The failure a publishing entry reports when its owner executor closed admission before the publication's
+result could be delivered: the registration for the result was refused or taken by the close, so the entry is
+settled as a publish-phase closure instead of being left counted until drain. -/
+private def publishClosedError : IO.Error :=
+  IO.userError "Service.finishOk: the owner executor closed admission before the publication's result was \
+    delivered, so the accepted entry is settled as a publish failure instead of left outstanding"
+
+/-- A fresh opaque identity: 128 bits from the process random source, hex-rendered. It is not a counter or
+derived from error text, so a user error cannot guess a live identity. -/
+private def randomToken : IO String := do
+  let bytes ← IO.getRandomBytes 16
+  let digit (n : Nat) : Char := "0123456789abcdef".toList.getD n '0'
+  return String.ofList (bytes.toList.flatMap fun b =>
+    let n := b.toNat
+    [digit (n / 16), digit (n % 16)])
+
+/-- One invocation's escaped reporter or commit/wake exception: its opaque origin identity and the exact
+original error. The tag message carries only `(origin, key)`; this record is the authoritative payload. -/
+private structure EscapeRecord where
+  origin : String
+  key : String
+  error : IO.Error
+
+/-- The per-entry escape table. Origins and keys are opaque and unique, and only this file inserts records, so
+recognition is table membership rather than a message prefix a user error could imitate. -/
+private structure EscapeTable where
+  entries : Std.Mutex (List EscapeRecord)
+
+private def EscapeTable.new : IO EscapeTable := do
+  return { entries := ← Std.Mutex.new [] }
+
+/-- The `(origin, key)` a tag-shaped error carries; the table decides whether it is a real escape. -/
+private def escapeTagOf (err : IO.Error) : Option (String × String) :=
+  match err with
+  | .userError msg =>
+      match msg.splitOn ":" with
+      | [origin, key] => if origin.isEmpty || key.isEmpty then none else some (origin, key)
+      | _ => none
+  | _ => none
+
+/-- What a caught error is relative to the catching invocation. -/
+private inductive EscapeKind where
+  /-- Not a registered escape: an ordinary error, handled by the local claim path. -/
+  | opaque
+  /-- A registered escape whose origin is another invocation: propagate it unchanged. -/
+  | foreign
+  /-- A registered escape whose origin is this invocation: no catch produces one; propagate unchanged. -/
+  | same
+
+/-- Classify a caught error against `myOrigin`. Only a record inserted by this file with a matching opaque
+origin and key counts, so a prefix-shaped user error answers `opaque` and keeps its own local claim. -/
+private def EscapeTable.classify (t : EscapeTable) (myOrigin : String) (err : IO.Error) : IO EscapeKind :=
+  match escapeTagOf err with
+  | none => return .opaque
+  | some (origin, key) =>
+      t.entries.atomically do
+        match (← get).find? (fun r => r.origin == origin && r.key == key) with
+        | none => return .opaque
+        | some r => return (if r.origin == myOrigin then .same else .foreign)
+
+/-- Escalate an error from a local invocation with one of the two opaque keys it reserved before user code ran
+(`keyStep` for the synchronous step path, `keyItem` for the resumed-item path). An authentic tag is propagated
+unchanged, so a nested invocation's tag is never rewritten under the catching invocation's origin; an opaque
+error becomes this invocation's escape, carrying the exact original error. Each reserved key is one-use, so the
+step and resumed-item reports cannot collide or drop each other's record; classify-first propagates any later
+authentic tag. No random source is called here; the insertion is a mutex get/set of a pure record, and any
+runtime failure surfaces loudly rather than returning an unregistered error. -/
+private def EscapeTable.tagWith (t : EscapeTable) (origin : String) (key : String) (err : IO.Error) :
+    IO IO.Error := do
+  match ← t.classify origin err with
+  | .opaque =>
+      t.entries.atomically do set ({ origin, key, error := err } :: (← get))
+      return IO.userError (origin ++ ":" ++ key)
+  | _ => return err
+
+/-- **The invocation item's boundary.** Remove the record only when the escaped exception names this
+invocation's own origin; a foreign-origin tag is left in the table and keeps propagating, so an inner catch
+that correctly classified it as foreign cannot unwrap it at the wrong boundary. A tag-shaped user error
+answers `none`. -/
+private def EscapeTable.takeFor (t : EscapeTable) (myOrigin : String) (err : IO.Error) :
+    IO (Option IO.Error) :=
+  match escapeTagOf err with
+  | none => return none
+  | some (origin, key) =>
+      if origin != myOrigin then return none
+      else
+        t.entries.atomically do
+          let entries ← get
+          match entries.find? (fun r => r.origin == myOrigin && r.key == key) with
+          | some r =>
+              set (entries.filter fun entry => entry.origin != myOrigin || entry.key != key)
+              return (some r.error)
+          | none => return none
+
+/-- **The entry-level final boundary.** Remove any authentic table record a tagged escape names and answer the
+exact original error; `runEntry` does not have a nested invocation's origin, so this final unwrap is by table
+membership only. A tag-shaped user error answers `none`. -/
+private def EscapeTable.takeAny (t : EscapeTable) (err : IO.Error) : IO (Option IO.Error) :=
+  match escapeTagOf err with
+  | none => return none
+  | some (origin, key) =>
+      t.entries.atomically do
+        let entries ← get
+        match entries.find? (fun r => r.origin == origin && r.key == key) with
+        | some r =>
+            set (entries.filter fun entry => entry.origin != origin || entry.key != key)
+            return (some r.error)
+        | none => return none
+
+/-- **A committed deferred item's per-entry outer boundary.** Run the item's action; an authentic table escape
+that reaches here (an invocation's `takeFor` left a foreign-origin tag untouched) is restored to the exact
+original error, and a non-table error is rethrown unchanged. The wrapper sits inside the item's action, so the
+item's context, cancellation token and firing index are preserved. -/
+private def EscapeTable.guardItem (t : EscapeTable) (act : IO Unit) : IO Unit := do
+  try
+    act
+  catch err =>
+    match ← t.takeAny err with
+    | some original => throw original
+    | none => throw err
+
+/-- The affine entry's owner-stop terminal: the capability a `Local.onOwner` registration and terminal commit
+act through, the entry's own failure channel, and the fault reporter for a throw a committed continuation
+owns. -/
+private structure LocalOwner where
+  /-- The capability the registration and terminal commit act through. -/
+  cap : LeanIn.Sched.Executor.OwnerStop LeanIn.Task.Item
+  /-- The entry's own failure channel; a close that takes the registration runs its closed item through it. -/
+  fail : IO.Error → IO Unit
+  /-- Report a step's throw on the service's fault channel, used once when the committed continuation owns the
+  entry. -/
+  reportFault : IO.Error → IO Unit
+  /-- The entry's escape table: the authoritative identities an escaping local exception may carry. -/
+  escapes : EscapeTable
+  /-- The per-entry outer boundary of a committed deferred item: `takeAny` restores an authentic table escape
+  to its exact original error. -/
+  guardItem : IO Unit → IO Unit
+
+/-- The capability's private implementation: the entry carrier's foreign-safe pinned-lane push, and, for a
+`Local` the shell minted for an affine entry, that entry's owner-stop terminal. -/
 private structure LocalImpl where
-  /-- Deliver one item to the entry's carrier, through the carrier's foreign-safe pinned lane. -/
+  /-- Deliver one item to the entry's carrier, through the carrier's foreign-safe pinned lane. A capability
+  carrying an owner-stop terminal settles its `Local.onOwner` delivery through that terminal instead. -/
   push : LeanIn.Task.Item → BaseIO Unit
+  /-- The affine entry's owner-stop terminal; `none` for the synthetic/shared capability, which keeps the plain
+  push above. -/
+  owner : Option LocalOwner := none
 
 namespace Local
 
@@ -155,23 +354,43 @@ private opaque spec : Spec := specImpl
 end Local
 
 /-- **An entry's carrier capability.** Minted by the shell when the entry's handler first fires, from that
-step's recorded-owner route (`Ctx.ownerWake?`): the entry carrier's foreign-safe pinned-lane push. A completion
-another carrier delivers can therefore put the handler's own continuation back on the entry's carrier. It
-records the carrier that actually fired the entry, not one chosen for it — the first step's carrier is the local
-spawn's best-effort placement — so this is continuation affinity and no placement promise.
+step's recorded-owner route (`Ctx.ownerWake?`) — the entry carrier's foreign-safe pinned-lane push — and, for a
+step the runtime built, from that step's owner-stop capability (`Ctx.ownerStop`) together with the runner's
+`Completion.fail`. A completion another carrier delivers can therefore put the handler's own continuation back
+on the entry's carrier. It records the carrier that actually fired the entry, not one chosen for it — the first
+step's carrier is the local spawn's best-effort placement — so this is continuation affinity and no placement
+promise.
+
+The owner-stop terminal keeps an accepted entry from being dropped when that carrier closes admission before a
+local continuation is delivered: `Local.onOwner` registers a closed settlement under it before an awaited
+operation starts and commits the continuation through the same registration, so a close takes exactly one of
+the two — the continuation is queued on the entry's carrier, or the closed settlement fails the accepted entry
+through its own failure channel.
 
 The type is the private spec's, so it has no public eliminator: a `cases` or recursor over a `Local` reaches
 neither the push behind it nor any other way to deliver an item, and `Local.onOwner` is the only operation this
 file exposes on one. A `LocalHandler` receives the capability and hands it to `Local.onOwner`, the supported
-resume route. A context built outside the runtime records no owner, and the capability then falls back to the
-service's shared inject — the item is still delivered, but that context promises no carrier. -/
+resume route. A context built outside the runtime records no owner and no owner-stop capability: the
+synthetic/shared capability falls back to the service's shared inject — the item is still delivered, but that
+context promises no carrier and no close settlement. -/
 def Local : Type := (Local.spec).ty
 
 namespace Local
 
-/-- The capability minted from a carrier's foreign-safe pinned-lane push. Private: only this file mints one. -/
+/-- The synthetic/shared capability: the plain push, with no owner-stop terminal, so `Local.onOwner` delivers
+through it as it always has. Private: only this file mints one. -/
 private def ofPush (push : LeanIn.Task.Item → BaseIO Unit) : Local :=
-  (Local.spec).ofImpl ⟨push⟩
+  (Local.spec).ofImpl ⟨push, none⟩
+
+/-- The capability minted for one affine entry: the entry's owner-stop capability, its own failure channel,
+and the fault reporter a committed continuation's throw is reported on, so `Local.onOwner` can settle the
+accepted entry when the owner executor closes admission before the terminal is delivered and handle a step's
+throw in every step instead of letting it leave the firing item. The push is the entry's recorded-owner route;
+a capability with a terminal settles through the terminal instead. Private: only this file mints one. -/
+private def ofOwner (push : LeanIn.Task.Item → BaseIO Unit)
+    (stop : LeanIn.Sched.Executor.OwnerStop LeanIn.Task.Item) (failEntry : IO.Error → IO Unit)
+    (reportFault : IO.Error → IO Unit) (escapes : EscapeTable) (guardItem : IO Unit → IO Unit) : Local :=
+  (Local.spec).ofImpl ⟨push, some ⟨stop, failEntry, reportFault, escapes, guardItem⟩⟩
 
 /-- **Await a pending computation and resume on the handler's carrier.** The capability delivers the awaited
 computation's result to its carrier rather than running the continuation on whichever thread completed the
@@ -183,12 +402,185 @@ let answer : ByteArray := await (LeanIn.Async.awaitOp push (Local.onOwner l op))
 
 The outer `LeanIn.Async.awaitOp` is the form the `async` generator classifies; `Local.onOwner` is ordinary
 elaboration of that call's second argument. It routes the continuation, not the waiter: the pending
-computation's own registration and wake path is unchanged. -/
+computation's own registration and wake path is unchanged.
+
+A capability the shell minted for an affine entry also carries that entry's owner-stop terminal. Before the
+operation starts, `Local.onOwner` registers a closed item — stamped with the current context and addressed to
+the entry's own failure channel — under that terminal; the operation is not started otherwise. The claim and the
+`(cap, id)` registration belong to this invocation, so concurrent awaits on the same entry settle independently.
+When the result callback runs it commits the continuation item through the same registration at once and records
+this invocation's claim as continuing through it, so a concurrent close is decided by that commit. A step that
+throws `claimTerminal`s the invocation and consumes the throw here — in the entry's first step and in every later
+step alike: a continuation that already committed keeps the entry, gets the one fault report, and runs; a
+terminal-owned settlement is left to the queued error or closed item, which reports when it runs. Each commit's
+origin follows the firing context it is delivered from — the callback's own `ctx'`, and for a pre-callback error
+the `op.step` that threw — through `Ctx.matchesCurrentOwnerStop` against this capability: the owner's lane takes
+the lane-only `commitOwner`, and a different lane or no current identity takes the foreign `commit` with its
+wake; the writable worker index never selects. The committed continuation item runs the resumed continuation
+under this invocation's claim-aware catch, so its throw is reported once unless a nested terminal owns the
+settlement. A fault reporter's start and an `OwnerStop.commit` (or its wake) in progress are recorded on the
+claim before they run, and such an exception is tagged with the invocation's escape, so every enclosing catch
+propagates it unchanged and only the boundary restores the exact original, rather than reporting or settling it
+again. Nothing is duplicated and no throw escapes
+past the firing item. An accepted commit retires the hook and queues exactly one item on the entry's carrier,
+and a refused commit means the close already took the registration and its queued closed item is the entry's
+sole terminal. A registration refused before the operation starts means the close has already taken its
+registrations: the entry is failed immediately rather than left waiting for a continuation no carrier will
+deliver. A capability minted for the synthetic/shared path has no such terminal and keeps the plain push. -/
 def onOwner {α : Type} (l : Local) (op : LeanIn.Task.Async α) : LeanIn.Task.Async α :=
   ⟨fun resume ctx =>
     let impl := (Local.spec).toImpl l
-    op.step (fun v ctx' =>
-      impl.push (LeanIn.Task.Item.ofDeferred ctx' (fun ctx'' => resume v ctx''))) ctx⟩
+    let deliver : α → LeanIn.Task.Ctx → IO Unit :=
+      fun v ctx' =>
+        impl.push (LeanIn.Task.Item.ofDeferred ctx' (fun ctx'' => resume v ctx''))
+    match impl.owner with
+    | none => op.step deliver ctx
+    | some owner => do
+        -- The origin identifies this invocation: an escaped exception carries it, and only the boundary that
+        -- validates it against the entry's escape table unwraps the original.
+        let origin ← randomToken
+        -- Reserve this invocation's two escape keys before any user code or reporter runs, so escaping never
+        -- calls the random source and the synchronous step report and the resumed-item report cannot collide.
+        let keyStep ← randomToken
+        let keyItem ← randomToken
+        -- The entry's closed settlement, built from this step's context and addressed to the entry's own
+        -- failure channel: when the close takes the registration it runs on the entry's carrier and settles
+        -- the accepted unit instead of resuming a continuation no carrier can deliver.
+        let closed : LeanIn.Task.Item :=
+          LeanIn.Task.Item.ofDeferred ctx (fun _ => owner.fail localClosedError)
+        match ← LeanIn.Sched.Executor.OwnerStop.register owner.cap closed with
+        | none =>
+            -- The close already took its registrations: there is no owner lane left to resume on, so settle
+            -- the accepted entry now and never start an operation with no settlement. A reporter exception it
+            -- throws is tagged with this invocation's escape, so an enclosing catch propagates it unchanged
+            -- and the boundary restores the original instead of reporting it again.
+            try
+              owner.fail localClosedError
+            catch err =>
+              throw (← owner.escapes.tagWith origin keyStep err)
+        | some id =>
+            -- The claim belongs to this invocation, so a concurrent or later await on the same entry settles
+            -- independently of this one.
+            let claim ← Std.Mutex.new LocalClaim.none
+            -- The commit's origin follows the firing lane the item is delivered from: the owner's own lane
+            -- takes the lane-only `commitOwner` (no readiness word, no wake, because that carrier is running
+            -- our step), while a different lane, a thread the runtime did not register as this owner's lane, or
+            -- no current identity takes the foreign `commit`, which makes the lane ready and wakes a parked
+            -- owner. The registration target stays `(owner.cap, id)` either way, and the comparison is the
+            -- opaque firing identity together with the runtime registration, never the writable worker index.
+
+            let commitFor (c : LeanIn.Task.Ctx) (item : LeanIn.Task.Item) :
+                BaseIO LeanIn.Sched.Executor.PinnedAdmission := do
+              match ← c.matchesCurrentOwnerStop owner.cap with
+              | some true => LeanIn.Sched.Executor.OwnerStop.commitOwner owner.cap id item
+              | _ => LeanIn.Sched.Executor.OwnerStop.commit owner.cap id item
+            -- The result callback commits at invocation inside this claim's critical section, so the one-shot
+            -- registration and the recorded claim cannot disagree: accepted means the entry continues through
+            -- the queued continuation, refused means the close's closed item already owns the settlement.
+            let commitContinuation (ctx' : LeanIn.Task.Ctx) (item : LeanIn.Task.Item) : IO Unit :=
+              claim.atomically do
+                match ← get with
+                | .none =>
+                    -- Record the commit in progress before the runtime call: a throw from the commit or its
+                    -- wake is surfaced unchanged, never taken for a declared terminal, and an accepted commit
+                    -- keeps its queued continuation because nothing here retracts it.
+                    set LocalClaim.committing
+                    let admission ← commitFor ctx' item
+                    set (match admission with
+                      | .accepted => LocalClaim.continuation
+                      | .refused  => LocalClaim.terminal)
+                | _ => pure ()
+            -- Without a callback the exact error is committed as this entry's terminal item through the same
+            -- registration, in the same section that records the terminal claim: accepted queues the error
+            -- item, refused leaves the close's closed item as the sole terminal. The origin is the firing
+            -- lane of the `op.step` that threw, which is this step's own context. The claim it leaves is
+            -- returned so the throw's handling can be decided without a second read.
+            let claimTerminal (err : IO.Error) : IO LocalClaim :=
+              claim.atomically do
+                match ← get with
+                | .none =>
+                    -- The error item's commit is recorded in progress first: its own throw is surfaced
+                    -- unchanged rather than reported or settled as a terminal.
+                    set LocalClaim.committing
+                    let _ ← commitFor ctx (LeanIn.Task.Item.ofAction (owner.fail err))
+                    set LocalClaim.terminal
+                    return LocalClaim.terminal
+                | claim => return claim
+            try
+              op.step (fun v ctx' => do
+                -- The committed item runs the resumed continuation under this invocation's claim, so a throw
+                -- from that continuation is reported once unless a nested terminal owns the settlement.
+                let item : LeanIn.Task.Item :=
+                  LeanIn.Task.Item.ofDeferred ctx' (fun ctx'' => do
+                    try
+                      (do
+                        try
+                          resume v ctx''
+                        catch err => do
+                          match ← owner.escapes.classify origin err with
+                          | .opaque =>
+                              -- An ordinary or user error: this invocation's claim decides its handling.
+                              match ← claim.atomically do return (← get) with
+                              | .terminal => pure ()
+                              | .committing => throw (← owner.escapes.tagWith origin keyItem err)
+                              | .reporting => throw (← owner.escapes.tagWith origin keyItem err)
+                              | _ =>
+                                  if ← claimReport claim then
+                                    try
+                                      owner.reportFault err
+                                    catch reporterErr =>
+                                      throw (← owner.escapes.tagWith origin keyItem reporterErr)
+                                  else do
+                                    -- The invocation's one report belongs to the other catch; this distinct
+                                    -- error still surfaces, tagged under the resumed-item key, with no second
+                                    -- report.
+                                    match ← claim.atomically do return (← get) with
+                                    | .reporting => throw (← owner.escapes.tagWith origin keyItem err)
+                                    | _ => pure ()
+                          | _ =>
+                              -- A registered escape from another invocation: propagate it unchanged.
+                              throw err)
+                    catch err =>
+                      -- The invocation's own-origin escape is taken first; a foreign-origin tag it rethrows is
+                      -- restored by the per-entry outer boundary of this deferred item.
+                      owner.guardItem (do
+                        match ← owner.escapes.takeFor origin err with
+                        | some original => throw original
+                        | none => throw err))
+                commitContinuation ctx' item) ctx
+            catch err => do
+              -- The step threw and is consumed here, in whatever step it ran: a continuation that already
+              -- committed keeps the entry and gets this one fault report; a terminal-owned settlement stays
+              -- silent because the queued error item or the close's closed item reports when it runs.
+              match ← owner.escapes.classify origin err with
+              | .opaque =>
+                  let claimState ←
+                    try claimTerminal err
+                    catch termErr => throw (← owner.escapes.tagWith origin keyStep termErr)
+                  match claimState with
+                  | .committing =>
+                      -- This invocation's commit or its wake threw: tag it so enclosing catches propagate it
+                      -- and the boundary restores the original, without reporting or settling.
+                      throw (← owner.escapes.tagWith origin keyStep err)
+                  | .continuation =>
+                      -- The continuation-owner reports exactly once; the resumed item's catch shares this
+                      -- claim. A reporter exception is tagged so it is surfaced unchanged.
+                      if ← claimReport claim then
+                        try
+                          owner.reportFault err
+                        catch reporterErr => throw (← owner.escapes.tagWith origin keyStep reporterErr)
+                      else do
+                        -- The invocation's one report belongs to the other catch; this distinct error still
+                        -- surfaces, tagged under the step key, with no second report.
+                        match ← claim.atomically do return (← get) with
+                        | .reporting => throw (← owner.escapes.tagWith origin keyStep err)
+                        | _ => pure ()
+                  | .reporting =>
+                      throw (← owner.escapes.tagWith origin keyStep err)
+                  | _ => pure ()
+              | _ =>
+                  -- A registered escape from another invocation: propagate it unchanged.
+                  throw err⟩
 
 end Local
 
@@ -298,35 +690,149 @@ private def finishFail {Req Res ε : Type} (s : Service Req Res ε) (e : Entry) 
   let _ ← settle s e
   s.onFault (.handler err)
 
-/-- A handler result: start the publication computation, and settle only after it completes. A publish failure
-is reported on the fault channel and settles too; a result for a cancelled entry is dropped. -/
-private def finishOk {Req Res ε : Type} (s : Service Req Res ε) (e : Entry) (res : Res) : IO Unit := do
+/-- A publication completion: claim the publishing phase exactly once, settle the accepted unit, and report a
+publication failure. A completion that arrives after the entry was settled another way — the owner executor's
+closed terminal — is ignored. -/
+private def finishPublish {Req Res ε : Type} (s : Service Req Res ε) (e : Entry)
+    (r : Except ε Unit) : IO Unit := do
+  let claim ← e.state.modifyGet fun st =>
+    match st.phase with
+    | .publishing => (true, { st with phase := .done })
+    | _ => (false, st)
+  if !claim then return
+  let _ ← settle s e
+  match r with
+  | .ok () => pure ()
+  | .error err => s.onFault (.publish err)
+
+/-- **The owner executor's closed terminal for a publishing entry.** Claims the publishing phase exactly once,
+settles the accepted unit, and reports the closure on the fault channel; a publication completion that still
+arrives later is ignored. This is the one settlement of a result the stopped carrier can no longer deliver, so
+drain stops waiting for it. -/
+private def finishPublishFail {Req Res ε : Type} (s : Service Req Res ε) (e : Entry)
+    (err : IO.Error) : IO Unit := do
+  let claim ← e.state.modifyGet fun st =>
+    match st.phase with
+    | .publishing => (true, { st with phase := .done })
+    | _ => (false, st)
+  if !claim then return
+  let _ ← settle s e
+  s.onFault (.handler err)
+
+/-- A handler result: claim the publishing phase, then route the publication's result through the entry's
+owner-stop registration. `stop` is the firing step's capability, captured when the dispatcher started the
+entry. With a capability, a close either queues the result on the owner's lane or leaves the stop section's
+closed terminal as the entry's one settlement, and the publication's own internal awaits keep the shared route
+they have always had while only its result is routed through the registration. A step without a capability is
+genuinely synthetic here: `runEntry` refuses one that names an executor before any handler body runs, and the
+synthetic context keeps the shared publication route. A synchronous failure there settles through the same
+terminal when the completion has not run yet — its phase is already `.publishing` — while a throw from the
+completion's own reporting after it started is surfaced to its caller rather than replaced by a second
+terminal. A result for a cancelled entry is dropped. On the capability path, a synchronous failure before the
+result callback runs retires the registration and settles the entry as a publish-phase failure, while a throw
+after the callback has started is surfaced to its caller rather than replaced by a second terminal. -/
+private def finishOk {Req Res ε : Type} (s : Service Req Res ε) (e : Entry)
+    (stop : Option (LeanIn.Sched.Executor.OwnerStop LeanIn.Task.Item)) (res : Res) : IO Unit := do
   let claim ← e.state.modifyGet fun st =>
     match st.phase with
     | .running => (true, { st with phase := .publishing })
     | _ => (false, st)
   if !claim then return
-  LeanIn.Async.awaitOp s.push (s.publish res) (fun r => do
-    e.state.modify fun st => { st with phase := .done }
-    let _ ← settle s e
-    match r with
-    | .ok () => pure ()
-    | .error err => s.onFault (.publish err))
+  match stop with
+  | none =>
+      -- No capability: `runEntry` has already refused a step that names an executor, so this is a context
+      -- built outside the runtime. Keep the shared publication route, with the result still claimed once by
+      -- `finishPublish`. A synchronous setup failure has no registration to retire and no shared route that
+      -- could observe its result, so it settles through the same terminal the capability path uses; the phase
+      -- is already `.publishing`, so this terminal — not a later completion — done-counts the unit.
+      let callbackStarted ← IO.mkRef false
+      try
+        LeanIn.Async.awaitOp s.push (s.publish res) (fun r => do
+          -- Mark before `finishPublish` claims the phase: a throw from the completion's own reporting after
+          -- that claim belongs to its caller, not to a second terminal here. An asynchronous completion runs
+          -- after this section and is not caught by it.
+          callbackStarted.set true
+          finishPublish s e r)
+      catch err =>
+        if ← callbackStarted.get then
+          -- The completion already ran; its terminal is not ours to replace, so surface the throw.
+          throw err
+        else
+          finishPublishFail s e err
+  | some stop =>
+      -- The closed settlement, placed by the stop section if it takes the registration before the result is
+      -- committed: it claims the publishing phase, settles the unit, and reports the closure.
+      let closed : LeanIn.Task.Item :=
+        LeanIn.Task.Item.ofAction (finishPublishFail s e publishClosedError)
+      match ← LeanIn.Sched.Executor.OwnerStop.register stop closed with
+      | none =>
+          -- The close already took its registrations: no owner lane is left for the result, so settle the
+          -- entry now and do not start the publication.
+          finishPublishFail s e publishClosedError
+      | some id =>
+          -- The publication's own step context: a mixed computation has no carrier, so its internal awaits
+          -- keep the shared route the service has always given them. Its result is ours, committed through
+          -- the registration above; the closed item is the other settlement the runtime may select.
+          let cancel ← LeanIn.Task.Cancel.new
+          let ctx : LeanIn.Task.Ctx :=
+            { cancel := cancel
+              resume := s.push
+              routeAt := fun _ => s.push
+              resumeShared := s.push
+              ownerWake := none
+              executorToken := none
+              «local» := {} }
+          let callbackStarted ← IO.mkRef false
+          try
+            (s.publish res).step (fun r _ => do
+              -- Mark before the callback body runs: once the result is being committed, a throw belongs to its
+              -- caller, not to a setup-failure terminal that would retire the registration under it.
+              callbackStarted.set true
+              -- One arbitration: an accepted commit retires the hook and queues the publication's completion;
+              -- a refused commit means the close already took the registration and its closed item settles
+              -- this entry, so nothing is appended here.
+              let item : LeanIn.Task.Item :=
+                LeanIn.Task.Item.ofAction (finishPublish s e r)
+              let _ ← LeanIn.Sched.Executor.OwnerStop.commit stop id item
+              pure ()) ctx
+          catch err =>
+            if ← callbackStarted.get then
+              -- The result callback already ran; the commit's arbitration is its terminal, so surface the throw
+              -- without cancelling the registration or queueing a second one.
+              throw err
+            else do
+              -- The publication failed its own setup before settling: retire the registration, then settle the
+              -- entry as a publish-phase failure. The phase is already `.publishing`, so this terminal — not a
+              -- later completion — is what done-counts the unit.
+              LeanIn.Sched.Executor.OwnerStop.cancel stop id
+              finishPublishFail s e err
 
 /-- The ordinary launcher: the handler's own runner, which ignores the firing context. -/
 private def legacyLaunch {Req Res ε : Type} (s : Service Req Res ε) :
-    LeanIn.Task.Ctx → Runner Req Res :=
-  fun _ => s.handler.run
+    LeanIn.Task.Ctx → EscapeTable → Runner Req Res :=
+  fun _ _ => s.handler.run
 
 /-- The affine launcher: the entry's `Local` is minted from the firing step's recorded owner
-(`Ctx.ownerWake?`), the carrier's foreign-safe pinned-lane push, and never from the shared inject. A context
-built outside the runtime records no owner, so the capability falls back to the service's inject, which still
-delivers the item but promises no carrier. A recorded owner whose executor has closed admission refuses the
-push: the entry's next unit is not enqueued, there is no fallback route to take in its place — the delivery was
-for that carrier — and the unit stops at the refusal, which is the same stop the executor is making. -/
+(`Ctx.ownerWake?`) — the carrier's foreign-safe pinned-lane push — and, for a step the runtime built, from that
+step's owner-stop capability (`Ctx.ownerStop`) together with the runner's `Completion.fail`. `Local.onOwner`
+registers a closed item under that capability before an awaited operation starts and commits the continuation
+through the same registration, so an owner executor that closes admission before the continuation is delivered
+fails the accepted entry through its own failure channel and settles its unit: there is no fallback route once
+the close has taken the registration — the delivery was for that carrier — and the operation is never started
+without that settlement.
+
+A runtime-shaped step is guaranteed to carry the capability: `runEntry` refuses one that names an executor but
+carries none before either launcher runs a handler body. Only a context built outside the runtime records no
+owner and no executor identity, and it keeps the synthetic/shared capability: the plain push, which still
+delivers the item but promises no carrier and no close settlement.
+
+An exception thrown by a fault reporter or by an `OwnerStop.commit`/wake is tagged at its invocation, so every
+enclosing catch propagates it unchanged and only the boundary restores the exact original instead of reporting
+or settling it again. -/
 private def localLaunch {Req Res ε : Type} (s : Service Req Res ε) (h : LocalHandler Req Res) :
-    LeanIn.Task.Ctx → Runner Req Res :=
-  fun ctx =>
+    LeanIn.Task.Ctx → EscapeTable → Runner Req Res :=
+  fun ctx escapes =>
+    let guardItem : IO Unit → IO Unit := fun act => escapes.guardItem act
     let push : LeanIn.Task.Item → BaseIO Unit :=
       match ctx.ownerWake? with
       | some wake =>
@@ -335,27 +841,69 @@ private def localLaunch {Req Res ε : Type} (s : Service Req Res ε) (h : LocalH
             | .accepted => pure ()
             | .refused  => pure ()
       | none => s.push
-    h.run (Local.ofPush push)
+    fun inject acc completion =>
+      match ctx.ownerStop with
+      | some stop =>
+          h.run (Local.ofOwner push stop completion.fail (fun err => s.onFault (.handler err)) escapes
+            guardItem) inject acc completion
+      | none => h.run (Local.ofPush push) inject acc completion
 
 /-- One handler machine on the carrier that fires this entry's first step — best effort, never a chosen worker.
 Initial placement is the dispatcher's carrier, but the entry can leave it before firing: a later spawn displaces
 the occupied LIFO slot into that worker's ring, where a thief may steal it, or the slot's LIFO allowance is spent
 and flushes it to the shared inject, where another carrier's ordinary take may pick it up. `launch` starts the
-handler body, and the machine may suspend while its completion callbacks settle the entry. -/
+handler body, and the machine may suspend while its completion callbacks settle the entry.
+
+A step that names an executor (`Ctx.executorToken`) but carries no owner-stop capability is refused here,
+before either launcher runs a handler body: no registration could settle the accepted entry when that executor
+closes, so the entry is failed through its existing completion channel. A synthetic context that records neither
+is supported and keeps its launcher's shared path.
+
+`Local.onOwner` consumes a step's throw inside the step itself, and a committed continuation item consumes a
+throw from the resumed continuation, so this catch is the fallback for a non-local exception. With no
+completion started and no local exception in flight, the entry is settled here as a handler failure; a tagged
+escape raised by a local fault reporter or `OwnerStop.commit`/wake is unwrapped here and its exact original
+surfaced instead of being reported or settled again. -/
 private def runEntry {Req Res ε : Type} (s : Service Req Res ε)
-    (launch : LeanIn.Task.Ctx → Runner Req Res) (acc : Accepted (Request Req))
+    (launch : LeanIn.Task.Ctx → EscapeTable → Runner Req Res) (acc : Accepted (Request Req))
     (e : Entry) : LeanIn.Task.Async Unit :=
   ⟨fun k ctx => do
+    let escapes ← EscapeTable.new
+    -- Whether the handler has reached its completion channel. A throw before that point is the handler's own
+    -- setup failure and the shell settles it; a throw after the completion started (a reporter or a post-done
+    -- handler throw) belongs to its caller and is surfaced rather than replaced by a second terminal.
+    let completionStarted ← IO.mkRef false
     let completion : LeanIn.Async.Completion Res :=
-      { done := fun res => finishOk s e res
-        fail := fun err => finishFail s e err }
-    -- A handler's own runner can throw before it registers a completion (an `IO` leaf in its first step, a
-    -- malformed machine). The shell is the boundary: settle the entry and report it rather than leaving the
-    -- accepted unit stranded and the failure observed by nobody.
-    try
-      launch ctx s.push acc completion
-    catch err =>
-      finishFail s e err
+      { done := fun res => do
+          completionStarted.set true
+          finishOk s e ctx.ownerStop res
+        fail := fun err => do
+          completionStarted.set true
+          finishFail s e err }
+    if ctx.executorToken.isSome && ctx.ownerStop.isNone then
+      -- A step the runtime built names an executor but carries no owner-stop capability: no registration could
+      -- settle the accepted entry when that executor closes, so fail it here, before either launcher runs a
+      -- handler body. A synthetic context that records neither keeps its launcher's shared path.
+      completion.fail entryNoCapabilityError
+    else
+      -- A handler's own runner can throw before it registers a completion (an `IO` leaf in its first step, a
+      -- malformed machine). The shell is the boundary: settle the entry and report it rather than leaving the
+      -- accepted unit stranded and the failure observed by nobody. A local step's own throw is consumed in
+      -- `Local.onOwner` or its committed continuation item, so what reaches here is a non-local exception,
+      -- unless a local reporter or commit/wake exception is already propagating.
+      try
+        launch ctx escapes s.push acc completion
+      catch err =>
+        match ← escapes.takeAny err with
+        | some original =>
+          -- A local reporter or commit/wake escape reached the entry-level final boundary: expose its exact
+          -- original.
+          throw original
+        | none =>
+            if ← completionStarted.get then
+              throw err
+            else
+              finishFail s e err
     k () ctx⟩
 
 /-- The dispatcher: one handler machine per accepted request, until the channel is closed and drained. Each entry
@@ -365,7 +913,7 @@ may take it. A later spawn may instead displace it into the ring for a thief to 
 never a worker choice. `launch` is the route the owning service dispatches through, so both services share this
 loop. -/
 private partial def loop {Req Res ε : Type} (s : Service Req Res ε)
-    (launch : LeanIn.Task.Ctx → Runner Req Res) : LeanIn.Task.Async Unit := do
+    (launch : LeanIn.Task.Ctx → EscapeTable → Runner Req Res) : LeanIn.Task.Async Unit := do
   match ← LeanIn.Task.Sync.Channel.recv s.accepted with
   | .value h =>
       let _ ← LeanIn.Task.Async.spawn (runEntry s launch h.accepted h.entry)
@@ -380,7 +928,7 @@ private partial def loop {Req Res ε : Type} (s : Service Req Res ε)
 /-- The lifecycle body of `start`, parameterized by the route the dispatcher dispatches through: the
 dispatcher is spawned exactly once, and a later call reports that it is already running. -/
 private def startWith {Req Res ε : Type} (s : Service Req Res ε)
-    (launch : LeanIn.Task.Ctx → Runner Req Res) :
+    (launch : LeanIn.Task.Ctx → EscapeTable → Runner Req Res) :
     LeanIn.Task.Async (Option (LeanIn.Task.Task Unit)) := do
   let first ← LeanIn.Task.Async.ofIO
     (s.started.modifyGet fun b => if b then (false, b) else (true, true))
@@ -398,7 +946,7 @@ inductive AcceptResult where
 
 /-- The lifecycle body of `accept`, parameterized by the route the dispatcher dispatches through. -/
 private def acceptWith {Req Res ε : Type} (s : Service Req Res ε)
-    (launch : LeanIn.Task.Ctx → Runner Req Res) (req : Req) : LeanIn.Task.Async AcceptResult := do
+    (launch : LeanIn.Task.Ctx → EscapeTable → Runner Req Res) (req : Req) : LeanIn.Task.Async AcceptResult := do
   let built ← LeanIn.Task.Async.ofIO do
     let id ← s.ids.modifyGet fun n => (n, n + 1)
     let cell ← LeanIn.Task.Join.new (α := Unit)

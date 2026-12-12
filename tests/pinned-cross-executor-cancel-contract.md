@@ -100,10 +100,8 @@ The close-before-stop order is the source-backed one: `PinnedConn.serve` closes 
 **Then.** Parse one structured record and assert, in this order:
 
 - *Setup prerequisites (exit `2`, not this scenario's red):* `separateExecutors = 1`, `targetOwnerWorker = 0` and `requestWorker = 0`, so the two routes are distinct executor instances and both steps are worker `0`; the owner control `ownerAwaitResult = ok` with `ownerAwaitValue = 42`; and both route outcomes are `ok`.
-- `foreignAwaitResult = error`: the same-number foreign caller's direct `Pinned.await` is refused. This is the scenario's own `Then` and its sole expected pre-fix failure.
-- `foreignAwaitKind = userError` and `foreignAwaitText = "Pinned.await: worker 0 is not the owner 0 of the connection and its child 0, or this step is on a different executor"`: the refusal is the defined pinned user error, and its text names the same worker values a worker-number-only guard would accept.
-
-**Expected own-Then failure.** On the unchanged item base (`Pinned.await`'s guard compares only the worker numbers, `LeanIn/Runtime/Net.lean:551-576`), B's worker `0` equals both its connection's owner and the completed target's owner, and the target is already settled, so the call takes the value path and returns `42`. `foreignAwaitResult` is therefore `ok`, and the scenario's first own assertion, `foreignAwaitResult = error`, fails. The owner control and the identity prerequisites pass on the base, because the owner's await is a same-executor, same-worker call and the two routes are distinct. A setup failure, a missing or malformed record, a link error or a hang is not this red.
+- `foreignAwaitResult = error`: the same-number foreign caller's direct `Pinned.await` is refused.
+- `foreignAwaitKind = userError` and `foreignAwaitText = "Pinned.await: the step is firing on worker 0, not the owner worker 0 (or it is on another executor)"`: the refusal is the defined pinned user error, and its text names the same worker values a worker-number-only guard would accept.
 
 **Limitations.** PCX3 does not test pending waiter delivery. PCX2 remains the one shape that measures the deferred continuation of an admitted owner await, and a foreign direct `Pinned.await` is not a supported route.
 

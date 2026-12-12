@@ -18,13 +18,14 @@
 #   nix develop -c bash tests/stop-drain-contract.sh SD24|SD26   (local loopback client peer)
 #   nix develop -c bash tests/stop-drain-contract.sh SD11|SD12|SD15|SD17   (local loopback peer)
 #   nix develop -c bash tests/stop-drain-contract.sh SD41   (public API boundary; compiles probe modules)
+#   nix develop -c bash tests/stop-drain-contract.sh SD42   (public owner-stop provenance; runs the worker-1 carrier)
 #
 # The shell compiles a temporary public Lean caller from the heredoc below and links it against this checkout's
 # objects. The caller drives only public surfaces — `Sched.Executor.newMetered`, `pushPinnedRaw`,
-# `pushInjectRaw`, `stop`, `workerLoop`, `snapshot`, and for the TCP selectors `Runtime.withCarrierLoop`/
-# `runOn`, `PinnedClient.connect`/`close`, `Task.Ctx.at` and the executor's spawn — and prints one
-# `sd|scenario=...` record. Nothing edits a source file, adds a `LeanIn/Test/Control.lean` mode, or installs a
-# test-only route.
+# `pushInjectRaw`, `stop`, `Runtime.startCarriers`/`Carriers.join`, `snapshot`, and for the TCP selectors
+# `Runtime.withCarrierLoop`/`runOn`, `PinnedClient.connect`/`close`, `Task.Ctx.at` and the executor's spawn —
+# and prints one `sd|scenario=...` record. Nothing edits a source file, adds a `LeanIn/Test/Control.lean` mode,
+# or installs a test-only route.
 #
 # SD1: a foreign pinned enqueue after the owner has stopped must leave no entry on the owner's lane and must not
 # be delivered. The same public lane detector reads the pre-close item first, and that accepted item is
@@ -72,10 +73,24 @@
 # settlement capability or public Ctx factory is used for identity. Without that identity the checker answers a
 # setup error rather than treating the missing identity as a result.
 #
+# SD42: the public `OwnerStop.commitOwner` operation decides its own origin from the calling thread's live
+# runtime registration. A same-owner control runs from a real worker-`1` `Task.Item` on the sole started carrier:
+# it must read `some true`, commit its own registration as `accepted`, and leave the public broadcast counter
+# unchanged. From the unregistered caller thread, the ordinary `commit` is the affirmative control for that
+# counter (accepted, one broadcast, action consumed, carrier parks again), and a direct `commitOwner` must read
+# `none`, return `accepted`, and raise the same public counter exactly once. No context is built and no identity
+# is forged; the carrier is started through `Runtime.startCarriersFrom` and the capability through
+# `Executor.ownerStop`. Both measured calls are staged only after finite no-sleep public `snapshot.parked` reads
+# show the sole carrier parked; an exhausted read bound is setup error `2`, never the scenario's own Then.
+#
 # SD41: the boundary is a downstream library consumer compiling its own module against the supported public
 # imports — `LeanIn`, `LeanIn.Sched.Executor` and `LeanIn.Runtime.Basic` — and never the internal
-# `LeanIn.Runtime.Driver`. The two thread-lane entry helpers are not part of that surface: a consumer compiling
-# `withFiringLane` or `workerLoop` against any of the three must be refused as an unknown identifier. The safe
+# `LeanIn.Runtime.Driver`. The three caller-controlled lane/TID helper names are not part of that surface: a
+# consumer compiling `withFiringLane`, `workerLoop` or `noteTid` against any of the three must be refused as an
+# unknown identifier. The two lane-entry helpers claim a worker's lane on the calling thread; `noteTid` records a
+# caller-chosen metric TID/index and does not itself register owner provenance. The runtime still populates its
+# own TID metrics (`Carriers.tids` and the per-carrier counter entries). A public no-arg carrier-TID recorder,
+# `Executor.recordCarrierTid`, is an authorized exception outside this exact-name probe set. The safe
 # `OwnerStop.firesOnRegisteredLane?` is the same-run control: it must resolve, and the signature the compiled
 # module reports for it must be exactly `BaseIO (Option Bool)`. Each name is probed in its own module so an
 # absence cannot mask a second failure; a probe that fails for a reason other than the named unknown identifier
@@ -117,6 +132,7 @@ undemonstrable_reason() {
 case "$scenario" in
   SD1 | SD8 | SD8S | SD9 | SD8T | SD11 | SD12 | SD13 | SD14 | SD15 | SD17 | SD18 | SD18T | SD18TO | SD21 | SD25E | SD27 | SD28 | SD29 | SD30 | SD31 | SD32 | SD35 | SD36 | SD37 | SD39 | SD40) ;;
   SD41) ;;
+  SD42) ;;
   SD4N | SD23 | SD24 | SD26)
     # The public channel, stopped-`Handle.spawn` and stopped-`serveShared` cases run on the base caller.
     label="$scenario" ;;
@@ -133,7 +149,7 @@ case "$scenario" in
     exit 2
     ;;
   *)
-    printf 'setup error: usage: %s SD1|SD8|SD8S|SD9|SD8T|SD11|SD12|SD13|SD14|SD15|SD17|SD18|SD18T|SD18TN|SD18TO|SD20|SD21|SD23|SD24|SD25E|SD26|SD27|SD4N|SD2|SD3|SD4|SD4C|SD4M|SD6|SD7|SD10|SD12N|SD16|SD18TC|SD19|SD25|SD28|SD29|SD30|SD31|SD32|SD35|SD36|SD37|SD39|SD40|SD41\n' "$0" >&2
+    printf 'setup error: usage: %s SD1|SD8|SD8S|SD9|SD8T|SD11|SD12|SD13|SD14|SD15|SD17|SD18|SD18T|SD18TN|SD18TO|SD20|SD21|SD23|SD24|SD25E|SD26|SD27|SD4N|SD2|SD3|SD4|SD4C|SD4M|SD6|SD7|SD10|SD12N|SD16|SD18TC|SD19|SD25|SD28|SD29|SD30|SD31|SD32|SD35|SD36|SD37|SD39|SD40|SD41|SD42\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -217,6 +233,7 @@ import sys
 rsp, root, out = sys.argv[1], sys.argv[2], sys.argv[3]
 keep = (
     "LeanIn/Runtime/Basic.c.o.export",
+    "LeanIn/Runtime/Driver.c.o.export",
     "LeanIn/Runtime/Io.c.o.export",
     "LeanIn/Runtime/Leaf.c.o.export",
     "LeanIn/Runtime/Clock.c.o.export",
@@ -232,6 +249,7 @@ keep = (
     "LeanIn/Task/Registry.c.o.export",
     "LeanIn/Task/Sync.c.o.export",
     "LeanIn/Sched/Basic.c.o.export",
+    "LeanIn/Sched/LaneProvenance.c.o.export",
     "LeanIn/Sched/Executor.c.o.export",
     "LeanIn/Sched/Pool.c.o.export",
     "LeanIn/Sched/Scheduler.c.o.export",
@@ -306,13 +324,16 @@ caller_source() {
 module
 
 import LeanIn.Sched.Executor
+import LeanIn.Runtime.Basic
 
 open LeanIn
 
 /-! The temporary public caller for tests/stop-drain-contract.sh. It creates one metered executor with a single
-carrier numbered 0, drives the public foreign admission verbs and `stop`, runs the public `workerLoop` on its own
-thread, and prints one record per scenario. Its observations are the public `Snapshot` lanes and inject list, the
-fire callback's own list, and `Snapshot.stopping`; no private route, readiness word or queue internal is read. -/
+carrier numbered 0, drives the public foreign admission verbs and `stop`, starts the worker-`0` carrier with
+`Runtime.startCarriers` and joins it with `Carriers.join`, and prints one record per scenario. Its observations
+are the public `Snapshot` lanes and
+inject list, the fire callback's own list, and `Snapshot.stopping`; no private route, readiness word or queue
+internal is read. -/
 
 private def errorKind : IO.Error → String
   | .userError _ => "userError"
@@ -321,7 +342,7 @@ private def errorKind : IO.Error → String
 private def idsText (ids : List Nat) : String :=
   String.intercalate "," (ids.map toString)
 
-private def laneLen (s : Sched.Snapshot Nat 256) (i : Nat) : Nat :=
+private def laneLen (s : Sched.Snapshot LeanIn.Task.Item 256) (i : Nat) : Nat :=
   match s.pinned[i]? with
   | some lane => lane.length
   | none      => 0
@@ -331,33 +352,32 @@ private def stopText (b : Bool) : String := if b then "1" else "0"
 private def mark (cell : Std.Mutex (List Nat)) (x : Nat) : IO Unit :=
   cell.atomically do modify (fun ids => ids ++ [x])
 
-private def awaitLoop (loop : Task (Except IO.Error Unit)) : IO Bool := do
-  match ← IO.wait loop with
-  | .ok ()     => return true
-  | .error err =>
-      IO.println s!"sd|error|{labelOf err}"
-      return false
-where
-  labelOf (err : IO.Error) : String := errorKind err
+private def awaitCarriers (c : Runtime.Carriers cap) : IO Bool := do
+  try
+    c.join
+    return true
+  catch err =>
+    IO.println s!"sd|error|{errorKind err}"
+    return false
 
 /-- SD1 — a post-close foreign pinned enqueue leaves no owner-lane entry and is never delivered. -/
 private def runSD1 : IO UInt32 := do
-  let e ← Sched.Executor.newMetered Nat 256 1
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
   let fired ← Std.Mutex.new ([] : List Nat)
   let fire : Nat → Nat → IO Unit := fun _ x => mark fired x
   -- The affirmative control: the same public lane detector is read with an accepted pre-close push queued, and
   -- that item is delivered exactly once before the post-close push is made.
-  e.pushPinnedRaw 0 11
+  e.pushPinnedRaw 0 (LeanIn.Task.Item.ofIndexed none (fun i => fire i 11))
   let laneAfterPrePush := laneLen (← e.snapshot) 0
-  let loop ← IO.asTask (e.workerLoop fire 0) _root_.Task.Priority.dedicated
+  let carriers ← Runtime.startCarriers e 1
   e.stop
-  unless ← awaitLoop loop do return 2
+  unless ← awaitCarriers carriers do return 2
   let s1 ← e.snapshot
   let idsAfterLoop ← fired.atomically do pure (← get)
   let laneAfterLoop := laneLen s1 0
   -- The measured boundary: the executor has stopped and its owner loop has left. A foreign pinned enqueue here
   -- is a post-close admission; nothing is left to take it, so an accepted entry would be stranded.
-  e.pushPinnedRaw 0 22
+  e.pushPinnedRaw 0 (LeanIn.Task.Item.ofIndexed none (fun i => fire i 22))
   let s2 ← e.snapshot
   let idsAfterPost ← fired.atomically do pure (← get)
   IO.println
@@ -371,24 +391,24 @@ private def runSD1 : IO UInt32 := do
 
 /-- SD8 — a post-close foreign shared inject reports the closed admission error and appends nothing. -/
 private def runSD8 : IO UInt32 := do
-  let e ← Sched.Executor.newMetered Nat 256 1
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
   let fired ← Std.Mutex.new ([] : List Nat)
   let fire : Nat → Nat → IO Unit := fun _ x => mark fired x
   -- The affirmative control: a pre-close push is seen by the same public `Snapshot.inject` detector, and the
   -- owner loop takes and fires it. The push is issued as a statement, which is the best-effort caller's allowed
   -- discard: the contract's own assertion is the public effect, and the typed admission is pinned by a caller
   -- that observes it.
-  let _ ← e.pushInjectRaw 11
+  let _ ← e.pushInjectRaw (LeanIn.Task.Item.ofIndexed none (fun i => fire i 11))
   let injectAfterPrePush := (← e.snapshot).inject.length
-  let loop ← IO.asTask (e.workerLoop fire 0) _root_.Task.Priority.dedicated
+  let carriers ← Runtime.startCarriers e 1
   e.stop
-  unless ← awaitLoop loop do return 2
+  unless ← awaitCarriers carriers do return 2
   let s1 ← e.snapshot
   let idsAfterLoop ← fired.atomically do pure (← get)
   let injectAfterLoop := s1.inject.length
   -- The measured boundary: a foreign shared push after the close leaves nothing for a drain that has already
   -- passed. Issued as a statement, which is the best-effort caller's discard of the admission value.
-  let _ ← e.pushInjectRaw 22
+  let _ ← e.pushInjectRaw (LeanIn.Task.Item.ofIndexed none (fun i => fire i 22))
   let s2 ← e.snapshot
   let idsAfterPost ← fired.atomically do pure (← get)
   IO.println
@@ -402,18 +422,18 @@ private def runSD8 : IO UInt32 := do
 /-- SD9 — the drain-owned shared sink stays open after the close: already-accepted local work is appended and
 drained exactly once, and a post-stop transfer is neither refused nor delivered by a drain that has passed. -/
 private def runSD9 : IO UInt32 := do
-  let e ← Sched.Executor.newMetered Nat 256 1
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
   let fired ← Std.Mutex.new ([] : List Nat)
   let fire : Nat → Nat → IO Unit := fun _ x => mark fired x
-  e.pushItems [11]
+  e.pushItems [LeanIn.Task.Item.ofIndexed none (fun i => fire i 11)]
   let injectAfterPre := (← e.snapshot).inject.length
-  let loop ← IO.asTask (e.workerLoop fire 0) _root_.Task.Priority.dedicated
+  let carriers ← Runtime.startCarriers e 1
   e.stop
-  unless ← awaitLoop loop do return 2
+  unless ← awaitCarriers carriers do return 2
   let s1 ← e.snapshot
   let idsAfterLoop ← fired.atomically do pure (← get)
   -- The sink is open after the close: a transfer of work already accepted in a local queue appends.
-  e.pushItems [22]
+  e.pushItems [LeanIn.Task.Item.ofIndexed none (fun i => fire i 22)]
   let s2 ← e.snapshot
   let idsAfterPost ← fired.atomically do pure (← get)
   IO.println
@@ -630,6 +650,7 @@ module
 
 import LeanIn.Sched.Executor
 import LeanIn.Task.Send
+import LeanIn.Runtime.Basic
 
 open LeanIn
 
@@ -668,6 +689,14 @@ private def errorKind : IO.Error → String
   | .userError _ => "userError"
   | _            => "other"
 
+private def awaitCarriers (c : Runtime.Carriers cap) : IO Bool := do
+  try
+    c.join
+    return true
+  catch err =>
+    IO.println s!"sd|error|{errorKind err}"
+    return false
+
 private def runGuarded (act : IO UInt32) : IO UInt32 := do
   try
     act
@@ -682,21 +711,17 @@ private def admissionText : Sched.Executor.PinnedAdmission → String
 /-- SD8T — the acceptance caller observes the raw shared push's typed admission: accepted before the close,
 refused after it, with nothing appended on the refusal. -/
 private def runSD8T : IO UInt32 := do
-  let e ← Sched.Executor.newMetered Nat 256 1
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
   let fired ← Std.Mutex.new ([] : List Nat)
   let fire : Nat → Nat → IO Unit := fun _ x => fired.atomically do modify (fun ids => ids ++ [x])
-  let pre ← e.pushInjectRaw 11
+  let pre ← e.pushInjectRaw (LeanIn.Task.Item.ofIndexed none (fun i => fire i 11))
   let injectAfterPrePush := (← e.snapshot).inject.length
-  let loop ← IO.asTask (e.workerLoop fire 0) _root_.Task.Priority.dedicated
+  let carriers ← Runtime.startCarriers e 1
   e.stop
-  match ← IO.wait loop with
-  | .ok () => pure ()
-  | .error _ =>
-      IO.println "sd|error|SD8T"
-      return 2
+  unless ← awaitCarriers carriers do return 2
   let idsAfterLoop ← fired.atomically do pure (← get)
   let injectAfterLoop := (← e.snapshot).inject.length
-  let post ← e.pushInjectRaw 22
+  let post ← e.pushInjectRaw (LeanIn.Task.Item.ofIndexed none (fun i => fire i 22))
   let s2 ← e.snapshot
   let idsAfterPost ← fired.atomically do pure (← get)
   IO.println
@@ -753,21 +778,16 @@ private def runSD14 : IO UInt32 := do
 private def runSD8S : IO UInt32 := do
   let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
   let fired ← Std.Mutex.new (0 : Nat)
-  let fire : Nat → LeanIn.Task.Item → IO Unit := fun _ _ =>
-    fired.atomically do modify (fun n => n + 1)
-  let pre ← e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction (pure ())))
+  let count : IO Unit := fired.atomically do modify (fun n => n + 1)
+  let pre ← e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction count))
   let injectAfterPrePush := (← e.snapshot).inject.length
   let deliveredAfterPre ← fired.atomically do pure (← get)
-  let loop ← IO.asTask (e.workerLoop fire 0) _root_.Task.Priority.dedicated
+  let carriers ← Runtime.startCarriers e 1
   e.stop
-  match ← IO.wait loop with
-  | .ok () => pure ()
-  | .error _ =>
-      IO.println "sd|error|SD8S"
-      return 2
+  unless ← awaitCarriers carriers do return 2
   let injectAfterLoop := (← e.snapshot).inject.length
   let deliveredAfterLoop ← fired.atomically do pure (← get)
-  let post ← e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction (pure ())))
+  let post ← e.pushInject (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction count))
   let s2 ← e.snapshot
   let deliveredAfterPost ← fired.atomically do pure (← get)
   IO.println
@@ -1992,6 +2012,224 @@ public def main (args : List String) : IO UInt32 := do
 LEAN
 }
 
+# SD42 compiles its own public caller: it imports only `LeanIn.Sched.Executor` and `LeanIn.Runtime.Basic`, mints
+# the worker-`1` `OwnerStop` capability through `Executor.ownerStop`, starts the sole worker-`1` carrier through
+# `Runtime.startCarriersFrom`, and runs the owner-control item on that carrier. The two foreign calls are made on
+# this unregistered caller thread. The caller remains live on the same thread while the carrier runs, so a
+# `Task.Ctx` wrapper, a forged identity map and a private route are all absent; every observation is a public
+# snapshot field or the capability's own returned value. It prints one record and leaves the verdict to the
+# checker.
+sd42_source() {
+  cat >"$tmp/StopDrainOwnerProvenance.lean" <<'LEAN'
+module
+
+import LeanIn.Sched.Executor
+import LeanIn.Runtime.Basic
+
+open LeanIn
+
+/-! The temporary public caller for SD42. It creates one metered executor with two worker identities but starts
+only the real worker-`1` carrier. Three one-shot registrations carry ordinary public `Task.Item` actions: the
+owner-lane control, the foreign-broadcast detector control, and the measured direct commit. The owner-control
+item runs on the carrier and commits its own registration from its genuine firing lane. The unregistered caller
+then observes the parked carrier through public snapshots, commits the detector control with the ordinary
+`commit`, waits for its action and a renewed park, and finally commits the measured registration with a direct
+`commitOwner`. -/
+
+private def errorKind : IO.Error → String
+  | .userError _ => "userError"
+  | _            => "other"
+
+private def matchText : Option Bool → String
+  | some true  => "some:true"
+  | some false => "some:false"
+  | none       => "none"
+
+private def admissionText : Sched.Executor.PinnedAdmission → String
+  | .accepted => "accepted"
+  | .refused  => "refused"
+
+private def requireCell {α : Type} (name : String) (cell : Std.Mutex (Option α)) : IO α := do
+  match ← cell.atomically do pure (← get) with
+  | some value => pure value
+  | none => throw (IO.userError s!"SD42 setup: the {name} reading was not sampled")
+
+private def runSD42 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let cap := Sched.Executor.ownerStop e (Sched.Executor.workerId e 1)
+  let ownerMatch    ← Std.Mutex.new (none : Option String)
+  let ownerAdmission ← Std.Mutex.new (none : Option String)
+  let ownerBefore   ← Std.Mutex.new (none : Option Nat)
+  let ownerAfter    ← Std.Mutex.new (none : Option Nat)
+  let ownerGate     ← Std.Mutex.new false
+  let ownerFailure  ← Std.Mutex.new (none : Option String)
+  let detectorParked ← Std.Mutex.new (none : Option Nat)
+  let detectorAdmission ← Std.Mutex.new (none : Option String)
+  let detectorBefore ← Std.Mutex.new (none : Option Nat)
+  let detectorAfter  ← Std.Mutex.new (none : Option Nat)
+  let detectorRan    ← Std.Mutex.new (0 : Nat)
+  let directParked   ← Std.Mutex.new (none : Option Nat)
+  let directMatch    ← Std.Mutex.new (none : Option String)
+  let directAdmission ← Std.Mutex.new (none : Option String)
+  let directBefore   ← Std.Mutex.new (none : Option Nat)
+  let directAfter    ← Std.Mutex.new (none : Option Nat)
+  let firstFiring    ← Std.Mutex.new true
+  let ownerSlot      ← Std.Mutex.new (LeanIn.Task.Item.ofAction (pure ()))
+  let ownerIdCell    ← Std.Mutex.new (none : Option Nat)
+
+  -- The owner-lane control item: it is pushed as ordinary work on worker `1`'s lane, so its first firing runs
+  -- on the actual registered carrier lane. It reads that lane's own classifier and commits its own one-shot
+  -- registration from there. The commit places the same item on the lane once more; the second firing is
+  -- ordinary work for the same registration and performs no measurement.
+  let ownerItem : LeanIn.Task.Item := LeanIn.Task.Item.ofIndexed none (fun _ => do
+    let first ← firstFiring.atomically do
+      let f ← get
+      set false
+      pure f
+    if first then
+      match ← ownerIdCell.atomically do pure (← get) with
+      | none => ownerFailure.atomically do set (some "the owner-control registration number was not staged")
+      | some id =>
+          let m ← Sched.Executor.OwnerStop.firesOnRegisteredLane? cap
+          let before ← e.snapshot
+          let item ← ownerSlot.atomically do pure (← get)
+          let admission ← Sched.Executor.OwnerStop.commitOwner cap id item
+          let after ← e.snapshot
+          ownerMatch.atomically do set (some (matchText m))
+          ownerBefore.atomically do set (some before.pinnedBroadcasts)
+          ownerAfter.atomically do set (some after.pinnedBroadcasts)
+          ownerAdmission.atomically do set (some (admissionText admission))
+          ownerGate.atomically do set true)
+
+  let detectorItem : LeanIn.Task.Item := LeanIn.Task.Item.ofIndexed none (fun _ =>
+    detectorRan.atomically do set 1)
+
+  let measuredItem : LeanIn.Task.Item := LeanIn.Task.Item.ofIndexed none (fun _ => pure ())
+
+  let ownerId ←
+    match ← Sched.Executor.OwnerStop.register cap ownerItem with
+    | none => throw (IO.userError "SD42 setup: the owner-control registration was refused")
+    | some id => pure id
+  let detectorId ←
+    match ← Sched.Executor.OwnerStop.register cap detectorItem with
+    | none => throw (IO.userError "SD42 setup: the detector-control registration was refused")
+    | some id => pure id
+  let measuredId ←
+    match ← Sched.Executor.OwnerStop.register cap measuredItem with
+    | none => throw (IO.userError "SD42 setup: the measured registration was refused")
+    | some id => pure id
+  ownerIdCell.atomically do set (some ownerId)
+  ownerSlot.atomically do set ownerItem
+
+  -- The ordinary work that carries the owner-control item to the real lane is pushed while the executor is
+  -- live and no waiter is parked, so this push is not a broadcast reading.
+  e.pushPinnedRaw 1 ownerItem
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  try
+    -- The owner control must be staged from the sole carrier's own genuine lane, and that carrier must be
+    -- parked before either foreign call. Exhausting either finite read is setup, not an outcome.
+    let mut ownerParked := false
+    for _ in [:8192] do
+      unless ownerParked do
+        let s ← e.snapshot
+        let gated ← ownerGate.atomically do pure (← get)
+        ownerParked := s.parked > 0 && gated
+    match ← ownerFailure.atomically do pure (← get) with
+    | some why => throw (IO.userError s!"SD42 setup: {why}")
+    | none => pure ()
+    unless ownerParked do
+      throw (IO.userError "SD42 setup: the bounded public snapshot reads did not observe the parked worker after the owner control")
+
+    -- The ordinary foreign `commit` is the affirmative control for the broadcast counter: it runs only after
+    -- the public snapshot shows the worker parked and must leave the action consumed and the worker parked.
+    let mut detectorParkedValue : Option Nat := none
+    for _ in [:8192] do
+      if detectorParkedValue.isNone then
+        let s ← e.snapshot
+        if s.parked > 0 then
+          detectorParkedValue := some s.parked
+    match detectorParkedValue with
+    | none =>
+        throw (IO.userError "SD42 setup: the bounded public snapshot reads did not observe the parked worker before the detector control")
+    | some parked =>
+        detectorParked.atomically do set (some parked)
+        let before ← e.snapshot
+        let admission ← Sched.Executor.OwnerStop.commit cap detectorId detectorItem
+        let after ← e.snapshot
+        detectorBefore.atomically do set (some before.pinnedBroadcasts)
+        detectorAfter.atomically do set (some after.pinnedBroadcasts)
+        detectorAdmission.atomically do set (some (admissionText admission))
+
+    let mut directParkedValue : Option Nat := none
+    for _ in [:8192] do
+      if directParkedValue.isNone then
+        let s ← e.snapshot
+        let ran ← detectorRan.atomically do pure (← get)
+        if ran == 1 && s.parked > 0 then
+          directParkedValue := some s.parked
+    match directParkedValue with
+    | none =>
+        throw (IO.userError "SD42 setup: the detector control was not consumed with the worker parked again")
+    | some parked =>
+        directParked.atomically do set (some parked)
+        -- The measured boundary: this thread carries no runtime lane registration, and the direct operation is
+        -- issued from it without any context or forged identity.
+        let m ← Sched.Executor.OwnerStop.firesOnRegisteredLane? cap
+        directMatch.atomically do set (some (matchText m))
+        let before ← e.snapshot
+        let admission ← Sched.Executor.OwnerStop.commitOwner cap measuredId measuredItem
+        let after ← e.snapshot
+        directBefore.atomically do set (some before.pinnedBroadcasts)
+        directAfter.atomically do set (some after.pinnedBroadcasts)
+        directAdmission.atomically do set (some (admissionText admission))
+  finally
+    e.stop
+    carriers.join
+
+  let ownerMatchText ← requireCell "ownerMatch" ownerMatch
+  let ownerAdmissionText ← requireCell "ownerAdmission" ownerAdmission
+  let ownerBeforeValue ← requireCell "ownerBefore" ownerBefore
+  let ownerAfterValue ← requireCell "ownerAfter" ownerAfter
+  let detectorParkedValue ← requireCell "detectorParked" detectorParked
+  let detectorAdmissionText ← requireCell "detectorAdmission" detectorAdmission
+  let detectorBeforeValue ← requireCell "detectorBefore" detectorBefore
+  let detectorAfterValue ← requireCell "detectorAfter" detectorAfter
+  let directParkedValue ← requireCell "directParked" directParked
+  let directMatchText ← requireCell "directMatch" directMatch
+  let directAdmissionText ← requireCell "directAdmission" directAdmission
+  let directBeforeValue ← requireCell "directBefore" directBefore
+  let directAfterValue ← requireCell "directAfter" directAfter
+  let detectorConsumed := ← detectorRan.atomically do pure (← get)
+  IO.println
+    (s!"sd|scenario=SD42|ownerMatch={ownerMatchText}|ownerAdmission={ownerAdmissionText}" ++
+     s!"|ownerBefore={ownerBeforeValue}|ownerAfter={ownerAfterValue}" ++
+     s!"|ownerWakeDelta={ownerAfterValue - ownerBeforeValue}" ++
+     s!"|detectorParked={detectorParkedValue}|detectorAdmission={detectorAdmissionText}" ++
+     s!"|detectorBefore={detectorBeforeValue}|detectorAfter={detectorAfterValue}" ++
+     s!"|detectorWakeDelta={detectorAfterValue - detectorBeforeValue}" ++
+     s!"|detectorConsumed={detectorConsumed}" ++
+     s!"|directParked={directParkedValue}|directMatch={directMatchText}" ++
+     s!"|directAdmission={directAdmissionText}" ++
+     s!"|directBefore={directBeforeValue}|directAfter={directAfterValue}" ++
+     s!"|foreignWakeDelta={directAfterValue - directBeforeValue}|done=1")
+  return 0
+
+private def runGuarded (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch err =>
+    IO.println s!"sd|error|{errorKind err}"
+    return 2
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "SD42" :: _ => runGuarded runSD42
+  | _ =>
+      IO.println "sd|usage=SD42"
+      return 2
+LEAN
+}
+
 # SD41 compiles each probe with `lake env lean`, which resolves the probed imports from this checkout's
 # `.olean` files rather than from the sources beside them. A `.lake/build` left from another revision, or one
 # whose objects predate the current source, would answer the probes about a tree that no longer exists, so the
@@ -2058,6 +2296,10 @@ build_driver() {
       tcp_source
       source="$tmp/StopDrainTcp.lean"
       cfile="$tmp/StopDrainTcp.c" ;;
+    SD42)
+      sd42_source
+      source="$tmp/StopDrainOwnerProvenance.lean"
+      cfile="$tmp/StopDrainOwnerProvenance.c" ;;
     *)
       caller_source ;;
   esac
@@ -3453,14 +3695,16 @@ PY
   [ "$signature" = "BaseIO (Option Bool)" ] && printf 'OptionBool\n' || printf '%s\n' "$signature"
 }
 
-# `run_sd41` prints the scenario record. Both lane-entry helpers must be unknown identifiers on every one of
-# the three supported public imports; a name that resolves through any of them is recorded as available, and
-# the checker's absent-assertion is what fails. The positive control runs in the same invocation, so a record
-# whose helpers are absent still proves the consumer boundary is live.
+# `run_sd41` prints the scenario record. The three caller-controlled lane/TID helper names — the two lane-entry
+# helpers and the `noteTid` metric TID/index setter — must be unknown identifiers on every one of the three
+# supported public imports; a name that resolves through any of them is recorded as available, and the
+# checker's absent-assertion is what fails. The positive control runs in the same invocation, so a record whose
+# names are absent still proves the consumer boundary is live.
 run_sd41() {
-  local with_firing worker_loop owner
+  local with_firing worker_loop note_tid owner
   with_firing="$(sd41_name_status "LeanIn.Sched.Executor.withFiringLane")" || exit 2
   worker_loop="$(sd41_name_status "LeanIn.Sched.Executor.workerLoop")" || exit 2
+  note_tid="$(sd41_name_status "LeanIn.Sched.Executor.noteTid")" || exit 2
   sd41_classifier_control || exit 2
   owner="$(sd41_control)" || exit 2
   if [ "$owner" != "OptionBool" ]; then
@@ -3468,14 +3712,14 @@ run_sd41() {
       "$owner" >&2
     exit 2
   fi
-  printf 'sd|scenario=SD41|withFiringLane=%s|workerLoop=%s|ownerRead=%s|done=1\n' \
-    "$with_firing" "$worker_loop" "$owner"
+  printf 'sd|scenario=SD41|withFiringLane=%s|workerLoop=%s|noteTid=%s|ownerRead=%s|done=1\n' \
+    "$with_firing" "$worker_loop" "$note_tid" "$owner"
 }
 
 check_sd41() {
-  local rec="$1" fields with_firing worker_loop
+  local rec="$1" fields with_firing worker_loop note_tid
   fields="$(record_fields "${rec#sd|}")"
-  [ "$fields" = "scenario withFiringLane workerLoop ownerRead done" ] ||
+  [ "$fields" = "scenario withFiringLane workerLoop noteTid ownerRead done" ] ||
     setup_error "SD41 record fields are [$fields], not the staged order" "record: $rec"
   # The positive control: the safe public classifier resolved in the same invocation, so the probe surface is
   # live and the absence below is a reading about exported names rather than a broken consumer.
@@ -3484,13 +3728,15 @@ check_sd41() {
       "ownerRead=$(field "$rec" ownerRead)" "record: $rec"
   with_firing="$(field "$rec" withFiringLane)"
   worker_loop="$(field "$rec" workerLoop)"
-  if [ "$with_firing" = "available" ] || [ "$worker_loop" = "available" ]; then
+  note_tid="$(field "$rec" noteTid)"
+  if [ "$with_firing" = "available" ] || [ "$worker_loop" = "available" ] ||
+     [ "$note_tid" = "available" ]; then
     # The scenario's own Then. The record is printed before this failure so the observed availability is
     # visible beside the assertion.
     printf '%s\n' "$rec" >&2
-    assertion_failed "the thread-lane entry helpers are still resolvable from the supported public imports" \
-      "withFiringLane=$with_firing" "workerLoop=$worker_loop" \
-      "note: a consumer importing LeanIn, LeanIn.Sched.Executor and LeanIn.Runtime.Basic must not resolve a helper that claims a worker's firing lane on its own thread" \
+    assertion_failed "a caller-selected lane/TID helper remains resolvable from the supported public imports" \
+      "withFiringLane=$with_firing" "workerLoop=$worker_loop" "noteTid=$note_tid" \
+      "note: a consumer importing LeanIn, LeanIn.Sched.Executor and LeanIn.Runtime.Basic must not resolve the two lane-entry helpers or the noteTid metric TID/index setter" \
       "record: $rec"
   fi
   [ "$with_firing" = "unavailable" ] ||
@@ -3499,8 +3745,69 @@ check_sd41() {
   [ "$worker_loop" = "unavailable" ] ||
     setup_error "workerLoop carries an unrecognised classification" \
       "workerLoop=$worker_loop" "record: $rec"
+  [ "$note_tid" = "unavailable" ] ||
+    setup_error "noteTid carries an unrecognised classification" \
+      "noteTid=$note_tid" "record: $rec"
   printf '%s\n' "$rec"
-  printf 'SD41 Then holds — withFiringLane=unavailable|workerLoop=unavailable|ownerRead=OptionBool\n'
+  printf 'SD41 Then holds — withFiringLane=unavailable|workerLoop=unavailable|noteTid=unavailable|ownerRead=OptionBool\n'
+}
+
+# --- SD42 ------------------------------------------------------------------------------------------
+# The measured registration's direct `OwnerStop.commitOwner` is issued from the unregistered caller thread; its
+# public `Snapshot.pinnedBroadcasts` delta is SD42's own Then. The owner-lane control and the ordinary foreign
+# `commit` are the same-run positive controls for the classifier and for the counter detector.
+check_sd42() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario ownerMatch ownerAdmission ownerBefore ownerAfter ownerWakeDelta detectorParked detectorAdmission detectorBefore detectorAfter detectorWakeDelta detectorConsumed directParked directMatch directAdmission directBefore directAfter foreignWakeDelta done" ] ||
+    setup_error "SD42 record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" ownerBefore ownerAfter ownerWakeDelta detectorParked detectorBefore \
+    detectorAfter detectorWakeDelta detectorConsumed directParked directBefore directAfter foreignWakeDelta
+  # The staged state both foreign calls were made in: the sole carrier was parked at each call, and the detector
+  # control's action was consumed before the measured one was issued. An absent park is setup, never the Then.
+  [ "$(field "$rec" detectorParked)" -gt 0 ] && [ "$(field "$rec" directParked)" -gt 0 ] ||
+    setup_error "a foreign control was issued without the public snapshot showing the carrier parked" "record: $rec"
+  [ "$(field "$rec" detectorConsumed)" -eq 1 ] ||
+    setup_error "the detector control's action was not consumed before the measured call" "record: $rec"
+  # The deltas are the observed differences of the public readings; a record that disagrees with its own
+  # numbers is malformed rather than an outcome.
+  [ "$(field "$rec" ownerWakeDelta)" -eq "$(( $(field "$rec" ownerAfter) - $(field "$rec" ownerBefore) ))" ] ||
+    setup_error "ownerWakeDelta is not the observed difference of the public readings" "record: $rec"
+  [ "$(field "$rec" detectorWakeDelta)" -eq "$(( $(field "$rec" detectorAfter) - $(field "$rec" detectorBefore) ))" ] ||
+    setup_error "detectorWakeDelta is not the observed difference of the public readings" "record: $rec"
+  [ "$(field "$rec" foreignWakeDelta)" -eq "$(( $(field "$rec" directAfter) - $(field "$rec" directBefore) ))" ] ||
+    setup_error "foreignWakeDelta is not the observed difference of the public readings" "record: $rec"
+  # The owner-lane positive control: the item ran on worker 1's genuine registered firing lane, committed its
+  # own registration as accepted, and left the broadcast counter alone.
+  [ "$(field "$rec" ownerMatch)" = "some:true" ] ||
+    assertion_failed "the owner-control item did not run on worker 1's registered firing lane" \
+      "ownerMatch=$(field "$rec" ownerMatch)" "record: $rec"
+  [ "$(field "$rec" ownerAdmission)" = "accepted" ] ||
+    assertion_failed "the owner-control commit was not accepted" \
+      "ownerAdmission=$(field "$rec" ownerAdmission)" "record: $rec"
+  [ "$(field "$rec" ownerWakeDelta)" = "0" ] ||
+    assertion_failed "the owner-lane commit raised the public broadcast counter" \
+      "ownerWakeDelta=$(field "$rec" ownerWakeDelta)" "record: $rec"
+  # The ordinary foreign `commit` is the affirmative control for the same counter detector.
+  [ "$(field "$rec" detectorAdmission)" = "accepted" ] ||
+    assertion_failed "the ordinary foreign commit was not accepted" \
+      "detectorAdmission=$(field "$rec" detectorAdmission)" "record: $rec"
+  [ "$(field "$rec" detectorWakeDelta)" = "1" ] ||
+    assertion_failed "the ordinary foreign commit did not raise the public broadcast counter exactly once" \
+      "detectorWakeDelta=$(field "$rec" detectorWakeDelta)" "record: $rec"
+  # The measured boundary. The unregistered caller carries no runtime lane, so the classifier must answer none,
+  # and the direct operation must still take the broadcast-safe route.
+  [ "$(field "$rec" directMatch)" = "none" ] ||
+    assertion_failed "the unregistered caller thread read as a registered owner lane" \
+      "directMatch=$(field "$rec" directMatch)" "record: $rec"
+  [ "$(field "$rec" directAdmission)" = "accepted" ] ||
+    assertion_failed "the direct commitOwner from the unregistered caller was not accepted" \
+      "directAdmission=$(field "$rec" directAdmission)" "record: $rec"
+  [ "$(field "$rec" foreignWakeDelta)" = "1" ] ||
+    assertion_failed "the direct commitOwner from the unregistered caller did not raise the public broadcast counter exactly once" \
+      "directBefore=$(field "$rec" directBefore)" "directAfter=$(field "$rec" directAfter)" \
+      "foreignWakeDelta=$(field "$rec" foreignWakeDelta)" "record: $rec"
+  printf 'SD42 Then holds — ownerMatch=some:true|ownerAdmission=accepted|ownerWakeDelta=0|detectorAdmission=accepted|detectorWakeDelta=1|directMatch=none|directAdmission=accepted|foreignWakeDelta=1\n'
 }
 
 # --- SD25E -----------------------------------------------------------------------------------------
@@ -4031,4 +4338,5 @@ case "$label" in
   SD30) check_sd30 "$rec" ;;
   SD27) check_sd27 "$rec" ;;
   SD41) check_sd41 "$rec" ;;
+  SD42) check_sd42 "$rec" ;;
 esac

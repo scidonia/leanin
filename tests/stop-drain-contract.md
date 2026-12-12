@@ -13,9 +13,12 @@ The actors are foreign clients of a public executor: a producer thread that hold
 capability holder for one worker, a channel caller holding a context it built itself, an off-carrier caller
 using the runtime's `Handle`, a caller owning its carrier loop that awaits one stall read on a live loopback
 connection, and a serving caller driving `Runtime.serveShared` on its own carrier loop. The boundary is the
-public surface — the executor's `newMetered`, `pushPinnedRaw`, `pushInjectRaw`, `stop`, `workerLoop`, `snapshot`,
-`ownerStop` and the capability's `register`/`cancel`/`commit`; the `Channel` operations stepped under a public
-`Task.Ctx`; `Runtime.handle`/`Handle.spawn`; and `Runtime.withCarrierLoop`/`Runtime.serveShared`/
+public surface — the executor's `newMetered`, `pushPinnedRaw`, `pushInjectRaw`, `stop`,
+`Runtime.startCarriers`/`Carriers.join`, `snapshot`, `ownerStop` and the capability's
+`register`/`cancel`/`commit`; the `Channel` operations stepped under a public `Task.Ctx`;
+`Runtime.handle`/`Handle.spawn`; the public `OwnerStop` capability's
+`register`/`firesOnRegisteredLane?`/`commit`/`commitOwner` on the real worker-`1` carrier (SD42); and
+`Runtime.withCarrierLoop`/`Runtime.serveShared`/
 `Runtime.Io.recvStall` with the `Runtime.npUvConnect` submission fill — with the snapshot's `pinned`, `inject`
 and `stopping`, the operations' returned results, the fill's same-run refusal, the raised `IO.Error`, and the
 serving call's result as the observable outcome. No scenario reads a private lane, readiness word, queue
@@ -54,6 +57,7 @@ nix develop -c bash tests/stop-drain-contract.sh SD17
 nix develop -c bash tests/stop-drain-contract.sh SD39
 nix develop -c bash tests/stop-drain-contract.sh SD40
 nix develop -c bash tests/stop-drain-contract.sh SD41
+nix develop -c bash tests/stop-drain-contract.sh SD42
 ```
 
 The pinned settlement scenarios (SD11, SD12, SD15, SD17) serve one real local loopback peer through the public
@@ -74,7 +78,9 @@ drives the public `Channel.send` from the caller root on worker `0` under a call
 that claims lane `1`, so the settlement classifies as the foreign-safe one and the public broadcast counter is
 read once before and once after it. SD41 is a compile-time boundary: it builds a consumer module per name
 against each supported public import and reads the compiler's own answer, so it runs no caller driver and reads
-no runtime state.
+no runtime state. SD42 runs the public owner-stop provenance route on one real worker-`1` carrier: a
+same-owner `commitOwner` from the carrier's genuine firing lane and a direct `commitOwner` from the
+unregistered caller thread, each measured by the public broadcast counter against its own before/after readings.
 
 Exit status: `0` the selected scenario's `Then` and its staged prerequisites hold; `1` the selected scenario's
 own `Then` does not hold; `2` a setup error before the assertion (the fixture's `controls` link inputs did not
@@ -156,14 +162,26 @@ sd|scenario=SD40|forgedMatch=<some:true|some:false|none>|control=<some:true|some
 ```
 
 ```
-sd|scenario=SD41|withFiringLane=<available|unavailable>|workerLoop=<available|unavailable>|ownerRead=<OptionBool>|done=1
+sd|scenario=SD41|withFiringLane=<available|unavailable>|workerLoop=<available|unavailable>|noteTid=<available|unavailable>|ownerRead=<OptionBool>|done=1
 ```
 
-`withFiringLane` and `workerLoop` are `available` only when the name compiles against at least one supported
-public import, and `unavailable` only when every one of them refuses it with the unknown-identifier error that
-names it. `ownerRead` is `OptionBool` only when the safe classifier resolves and the signature the compiled
-module reports is exactly `BaseIO (Option Bool)`; another return type is reported as its own text and makes the
-record a setup error, never an assertion result.
+```
+sd|scenario=SD42|ownerMatch=<some:true|some:false|none>|ownerAdmission=<accepted|refused>|ownerBefore=<n>|ownerAfter=<n>|ownerWakeDelta=<n>|detectorParked=<n>|detectorAdmission=<accepted|refused>|detectorBefore=<n>|detectorAfter=<n>|detectorWakeDelta=<n>|detectorConsumed=<0|1>|directParked=<n>|directMatch=<some:true|some:false|none>|directAdmission=<accepted|refused>|directBefore=<n>|directAfter=<n>|foreignWakeDelta=<n>|done=1
+```
+
+`withFiringLane`, `workerLoop` and `noteTid` are `available` only when the name compiles against at least one
+supported public import, and `unavailable` only when every one of them refuses it with the unknown-identifier
+error that names it. The absence is about these three exact caller-controlled lane/TID helper names only: the
+runtime still records and publishes its own TID metrics (`Carriers.tids` and the per-carrier counter entries),
+which are runtime-populated readings rather than a caller-facing registration call. `ownerRead` is `OptionBool`
+only when the safe classifier resolves and the signature the compiled module reports is exactly
+`BaseIO (Option Bool)`; another return type is reported as its own text and makes the record a setup error, never
+an assertion result.
+
+`ownerMatch` and `directMatch` are `OwnerStop.firesOnRegisteredLane?` readings; `detectorParked` and
+`directParked` are the public `Snapshot.parked` readings at the two staged foreign calls; each `*WakeDelta` is
+its own `after - before` public `Snapshot.pinnedBroadcasts` difference; and `detectorConsumed = 1` is the
+detector action's own consumption before the measured call.
 
 `forgedMatch` and `control` are `Ctx.matchesCurrentOwnerStop` readings against the owner lane's capability, on
 the caller-built context that evaluates the send on worker `0` and on the owner-issued control. `beforeWake` and
@@ -239,18 +257,19 @@ rather than absences of a detector that cannot fire.
 **Actor.** A foreign producer thread using the public executor's raw pinned enqueue; the executor's owner is the
 worker `0` carrier.
 
-**Boundary.** The scenario creates one metered executor with one carrier (`Sched.Executor.newMetered Nat 256 1`),
-calls the public `pushPinnedRaw` on worker `0`, calls the public `stop`, runs the public `workerLoop` on a
-dedicated thread, and reads the public `Snapshot.pinned[0]` and `Snapshot.stopping`.
+**Boundary.** The scenario creates one metered executor over `Task.Item` with one carrier
+(`Sched.Executor.newMetered LeanIn.Task.Item 256 1`), calls the public `pushPinnedRaw` on worker `0`, calls the
+public `stop`, starts the worker-`0` carrier with `Runtime.startCarriers` and joins it with `Carriers.join`, and
+reads the public `Snapshot.pinned[0]` and `Snapshot.stopping`.
 
 **Given.** One accepted pre-close pinned item (`11`, the affirmative control) queued before the loop is started,
 and a fire callback that appends every fired identity to a caller-owned list.
 
 **When.** In order:
 
-1. `pushPinnedRaw 0 11` — accepted, because no close has been published. The caller samples `Snapshot.pinned[0]`
-   (`laneAfterPrePush`, the same detector's positive reading) and starts `workerLoop fire 0` on a dedicated
-   thread.
+1. `pushPinnedRaw 0 11` — accepted, because no close has been published. The item is a `Task.Item.ofIndexed`
+   action that invokes the caller's recorder. The caller samples `Snapshot.pinned[0]` (`laneAfterPrePush`, the
+   same detector's positive reading) and starts the worker-`0` carrier with `Runtime.startCarriers e 1`.
 1. `stop` — publishes the close. The owner loop takes and fires `11` exactly once, sees `isStopping`, and
    returns; the caller joins it and samples the lane again (`laneAfterLoop`) and the fired list
    (`deliveredIds`).
@@ -280,15 +299,16 @@ registrations.
 and discards the admission result, which the raw push's spelling allows.
 
 **Boundary.** One metered executor with one carrier; the public `pushInjectRaw` issued as a statement, `stop`,
-`workerLoop`, and the public `Snapshot.inject` and `Snapshot.stopping`.
+`Runtime.startCarriers`/`Carriers.join`, and the public `Snapshot.inject` and `Snapshot.stopping`.
 
 **Given.** The item identities `11` (the affirmative control) and `22` (the measured push), and a fire callback
 recording every fired identity.
 
 **When.** In order:
 
-1. `pushInjectRaw 11` through the public push — the result is discarded. The caller samples `Snapshot.inject`
-   (`injectAfterPrePush`, the detector's positive reading), then starts `workerLoop fire 0`.
+1. `pushInjectRaw 11` through the public push — the result is discarded. The item is a `Task.Item.ofIndexed`
+   action that invokes the caller's recorder. The caller samples `Snapshot.inject` (`injectAfterPrePush`, the
+   detector's positive reading), then starts the worker-`0` carrier with `Runtime.startCarriers e 1`.
 1. `stop` — the owner loop takes and fires `11` exactly once, sees `isStopping`, and returns. The caller joins it
    and samples `Snapshot.inject` (`injectAfterLoop`) and the fired list (`deliveredIds`).
 1. `pushInjectRaw 22` through the public push, its result discarded, and then samples `Snapshot.inject` and the
@@ -309,15 +329,15 @@ admission is pinned by SD8T. It does not cover a synthetic or unbound context th
 
 **Actor.** A producer using the cross-carrier send route.
 
-**Boundary.** `Sched.Executor.pushInject` (the `Task.Send` route), the executor's `stop`, `workerLoop`,
-`Snapshot.inject` and `Snapshot.stopping`. The route's current return is `BaseIO (Except IO.Error Unit)`: an
-accepted admission is `.ok ()` and a refused one is `.error e`, with the refusal carried as the designated typed
-`IO.Error` in the value rather than raised outside it. The `BaseIO Unit` route that consumes the send maps
-`.error` into its own `IO.Error` channel; it does not widen its signature and never turns a refusal into a
-best-effort no-op.
+**Boundary.** `Sched.Executor.pushInject` (the `Task.Send` route), the executor's `stop`,
+`Runtime.startCarriers`/`Carriers.join`, `Snapshot.inject` and `Snapshot.stopping`. The route's current return is
+`BaseIO (Except IO.Error Unit)`: an accepted admission is `.ok ()` and a refused one is `.error e`, with the
+refusal carried as the designated typed `IO.Error` in the value rather than raised outside it. The `BaseIO Unit`
+route that consumes the send maps `.error` into its own `IO.Error` channel; it does not widen its signature and
+never turns a refusal into a best-effort no-op.
 
-**Given.** One metered executor over `Task.Item`, a fire callback counting deliveries, and a pre-close send that
-the owner loop drains.
+**Given.** One metered executor over `Task.Item`, a `Task.Item` action that increments the caller's fired
+counter, and a pre-close send that the owner loop drains.
 
 **When.** The pre-close send runs and its `Except` value is recorded; the owner loop starts; the executor is
 stopped; the loop returns; a second send is issued after the close and its `Except` value is recorded.
@@ -337,14 +357,15 @@ scenario's own `Then`.
 admission the raw push answers.
 
 **Boundary.** One metered executor with one carrier; the public `pushInjectRaw`'s typed result, `stop`,
-`workerLoop`, and `Snapshot.inject`, `Snapshot.stopping`.
+`Runtime.startCarriers`/`Carriers.join`, and `Snapshot.inject`, `Snapshot.stopping`.
 
 **Given.** The item identities `11` (the affirmative control) and `22` (the measured push).
 
 **When.** In order:
 
-1. `pre ← pushInjectRaw 11`; the caller samples `Snapshot.inject` (`injectAfterPrePush`) and starts
-   `workerLoop fire 0`.
+1. `pre ← pushInjectRaw 11`, the item being a `Task.Item.ofIndexed` action that invokes the caller's recorder;
+   the caller samples `Snapshot.inject` (`injectAfterPrePush`) and starts the worker-`0` carrier with
+   `Runtime.startCarriers e 1`.
 1. `stop`; the owner loop fires `11` exactly once and returns. The caller joins it and samples `deliveredIds` and
    `Snapshot.inject` (`injectAfterLoop`).
 1. `post ← pushInjectRaw 22`; the caller samples `Snapshot.inject` and the fired list.
@@ -413,7 +434,7 @@ committed-but-unresumed connection await, whose delivery runs through the connec
 
 **Actor.** A foreign producer transferring work that was already accepted in a local queue.
 
-**Boundary.** The public `pushItems`, `stop`, `workerLoop` and `Snapshot.inject`.
+**Boundary.** The public `pushItems`, `stop`, `Runtime.startCarriers`/`Carriers.join` and `Snapshot.inject`.
 
 **Given.** A transfer of `11` queued before the close, and a transfer of `22` issued after the owner loop has
 returned.
@@ -432,7 +453,7 @@ rather than as a changed-behaviour observation.
 
 ## SD2 / SD3 — the runtime carrier's final drain
 
-The carrier loops (`Executor.workerLoop` and the runtime's carrier shift) take before they consult `stopping`, so
+The runtime's carrier shift takes before it consults `stopping`, so
 work visible to `takeFor` is served by the ordinary take; the accepted item that only the final drain can serve
 appears after the loop's own empty take and before its stopping check, or is placed on the lane by the stop
 section itself. The fixture cannot place an item inside that window from a public boundary, so the selector
@@ -1236,7 +1257,7 @@ branch, and a zero or other delta classifies differently. It does not inspect th
 registry, a route cell or a thread id. The owner-issued context is a same-run control, so a detector that cannot
 report a genuine match cannot present the forged reading as evidence.
 
-## SD41 — the consumer boundary does not export the thread-lane entry helpers
+## SD41 — the consumer boundary does not export the caller-controlled lane/TID helpers
 
 **Actor.** A downstream library consumer compiling its own module against the supported public imports. It
 imports `LeanIn`, `LeanIn.Sched.Executor` or `LeanIn.Runtime.Basic`, never the internal `LeanIn.Runtime.Driver`.
@@ -1245,28 +1266,87 @@ imports `LeanIn`, `LeanIn.Sched.Executor` or `LeanIn.Runtime.Basic`, never the i
 module against one surface at a time, so a name's absence cannot conceal a second failure in the same module.
 The compared observation is the compiler's resolution of the name, not a value the fixture wrote down.
 
-**Given.** Three public surfaces, a candidate identifier for each thread-lane entry helper, the safe
-`OwnerStop.firesOnRegisteredLane?` as the same-run control, and a deliberately non-resolving spelling so the
-probe's own classifier is exercised on a name that cannot exist.
+**Given.** Three public surfaces and three caller-controlled lane/TID helper names: the two lane-entry helpers,
+which claim a lane on the calling thread, and the `noteTid` metric TID/index setter, which records a
+caller-chosen measurement rather than owner provenance. Also given are the safe `OwnerStop.firesOnRegisteredLane?`
+as the same-run control and a deliberately non-resolving spelling, so the probe's own classifier is exercised on
+a name that cannot exist.
 
-**When.** For each helper and each of the three surfaces, compile one module whose only reference is the helper
-and read the result: a successful compile is `available`, and the unknown-identifier error naming that helper is
-`unavailable`. A stage that does not reach the assertion — a compile that fails for any other reason, a build
-watchdog, a malformed record — is a setup error (exit `2`), never the scenario's own `Then`. Then compile the
-control module against the umbrella import and read the signature it prints for the safe classifier.
+**When.** For each of the three helper names and each of the three surfaces, compile one module whose only
+reference is that name and read the result: a successful compile is `available`, and the unknown-identifier
+error naming that name is `unavailable`. A stage that does not reach the assertion — a compile that fails for
+any other reason, a build watchdog, a malformed record — is a setup error (exit `2`), never the scenario's own
+`Then`. Then compile the control module against the umbrella import and read the signature it prints for the
+safe classifier.
 
 **Then.** Parse one structured record and assert, in this order:
 
 - *Staged prerequisite (exit `2`):* `ownerRead = OptionBool` — the safe classifier resolved under the public
   import in this same invocation, so the probe surface is live and a consumer can resolve that name.
-- `withFiringLane = unavailable` and `workerLoop = unavailable`: neither thread-lane entry helper is exported by
-  any of the three supported public imports. This is the scenario's own `Then`.
+- `withFiringLane = unavailable`, `workerLoop = unavailable` and `noteTid = unavailable`: none of the three
+  caller-controlled lane/TID helper names is exported by any of the three supported public imports — the two
+  lane-entry helpers claim a lane on the calling thread, and the `noteTid` metric TID/index setter records a
+  caller-chosen measurement, not owner provenance. This is the scenario's own `Then`.
 
-**Limitations.** The check resolves three exact names; it does not search for a differently spelled replacement
-registration entry point, and it makes no claim about a name reachable only through the internal
-`LeanIn.Runtime.Driver`, which the consumer boundary excludes. The `available` reading is recorded in the same
-record shape, so an exported helper is observed as a failure of the required absence rather than as a broken
-probe.
+**Limitations.** The check resolves four exact names; its exact-name probes are not a search for every
+replacement lane-entry helper or metric-TID setter — that inventory belongs to the focused surface check — and it
+makes no claim about a name reachable only through the internal `LeanIn.Runtime.Driver`, which the consumer
+boundary excludes. The `available` reading is recorded in the same record shape, so an exported name is observed
+as a failure of the required absence rather than as a broken probe. Removing the public `noteTid` call does not
+remove the runtime's own TID metrics: `Carriers.tids` and the per-carrier counter entries stay populated by the
+carrier launch, so a consumer that needs a carrier's thread identity still reads them rather than claiming a lane
+or naming its own metric TID. A public no-arg carrier-TID recorder, `Executor.recordCarrierTid`, is an authorized
+exception outside this exact-name probe set: the check neither requires nor rejects its presence.
+
+## SD42 — a direct `commitOwner` from an unregistered caller takes the broadcast-safe route
+
+**Actor.** A caller holding the public worker-`1` `OwnerStop` capability, plus the real runtime carrier that owns
+worker `1`'s lane.
+
+**Boundary.** Public `Executor.ownerStop`, `OwnerStop.register`, `OwnerStop.firesOnRegisteredLane?`,
+`OwnerStop.commitOwner`, `OwnerStop.commit`, the public runtime-carrier entry and exit
+(`Runtime.startCarriersFrom`, `Carriers.stop`/`Carriers.join`), and public `Executor.snapshot` readings of
+`parked` and `pinnedBroadcasts`. No `Task.Ctx` wrapper is built, no identity is forged, and no provenance
+registry, private queue or route cell is read.
+
+**Given.** One metered executor with two worker identities, of which only the actual worker-`1` carrier is
+started. Three distinct one-shot registrations carry ordinary public `Task.Item` actions: a same-owner control,
+a known foreign-broadcast detector control, and the measured direct commit. The owner-control item is delivered
+as ordinary work on worker `1`'s lane.
+
+**Parked precondition.** The detector and measured calls are staged only after a finite no-sleep sequence of
+public snapshots reports `parked > 0`: the detector control after the owner-control gate, and the measured call
+after the detector action has been consumed and the carrier is parked again. An exhausted read bound is a setup
+error (exit `2`) before the assertion, never the scenario's own `Then`.
+
+**When.** In order:
+
+1. The owner-control item's first firing runs on the carrier's genuine worker-`1` lane; it reads
+   `firesOnRegisteredLane?` and commits its own registration with `commitOwner`. Its second firing is the
+   committed item itself and performs no measurement.
+2. From the unregistered caller thread, the ordinary `OwnerStop.commit` settles the detector control; the
+   caller reads `pinnedBroadcasts` before and after, and waits for that action and a renewed park.
+3. From the same thread, `firesOnRegisteredLane?` and a direct `OwnerStop.commitOwner` settle the measured
+   registration, with `pinnedBroadcasts` read before and after.
+
+**Then.** Parse one structured record and assert, in this order:
+
+- *Staged prerequisites (exit `2`):* the field order above; every numeric field decimal; `detectorParked > 0`
+  and `directParked > 0`; `detectorConsumed = 1`; and each `*WakeDelta` equal to its own `after - before`.
+- `ownerMatch = some:true`, `ownerAdmission = accepted`, `ownerWakeDelta = 0`: the item ran on worker `1`'s
+  registered owner lane, its commit was accepted, and the owner-origin commit left the broadcast counter
+  unchanged. Positive control.
+- `detectorAdmission = accepted` and `detectorWakeDelta = 1`: the ordinary `commit` raised the public counter
+  exactly once while the carrier was parked. This is the affirmative control for the same counter detector.
+- `directMatch = none`: the unregistered caller thread carries no runtime lane registration. SD42's own `Then`.
+- `directAdmission = accepted`: the direct commit was admitted. SD42's own `Then`.
+- `foreignWakeDelta = 1`: the direct `commitOwner` from the unregistered caller took the broadcast-safe route,
+  not the owner-only one. This is SD42's own `Then`.
+
+**Limitations.** The record reads the classifier and the public broadcast counter only; it does not inspect the
+provenance registry, a commit branch, the lane's readiness word or a thread id. The same-run owner-lane and
+ordinary-foreign controls are what make a zero delta on the measured call a route observation rather than an
+unestablished detector.
 
 ## SD27 — a no-route awaited completion refuses before parking
 
