@@ -1160,15 +1160,14 @@ def Executor.submitLocalRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Un
 rule a submit uses. Owner-made, so no wake (see `submitLocalRaw`). -/
 @[inline]
 def Executor.spawnLocalRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit :=
-  (e.cell i).atomically do
-    let p ← get
-    let r := p.spawn x
-    set r.2
-    if !r.1.isEmpty then e.pushItems r.1
+  (e.cell i).atomicallyThen
+    (fun p => do
+      let r := p.spawn x
+      pure (r.1, r.2))
+    (fun overflow => if !overflow.isEmpty then e.pushItems overflow else pure ())
 /-- **T4, the tick**: worker `i`'s allowance refreshes, and only worker `i`'s. -/
 def Executor.tickFor (e : Executor α cap) (i : Nat) : IO Unit :=
-  (e.cell i).atomically do
-    set (Pool.tick (← get))
+  (e.cell i).atomically fun p => pure ((), Pool.tick p)
 
 /-- **T5, the steal**: one element out of one other worker's queue.
 
@@ -1178,12 +1177,10 @@ discipline D4 records: under a lock, batching lengthens the critical section and
 inversion is not worth the amortisation. The victim's **LIFO slot is never stolen**: `takeFromRing` cannot see
 it, so the ring is the thief's only reach — which is also why a chain, whose links live in the slot, does not
 cross carriers. -/
-def Executor.stealInto (e : Executor α cap) (_i j : Nat) : IO (Option α) := do
-  (e.cell j).atomically do
-    let p ← get
+def Executor.stealInto (e : Executor α cap) (_i j : Nat) : IO (Option α) :=
+  (e.cell j).atomically fun p =>
     let r := p.takeFromRing
-    set r.2
-    return r.1
+    pure (r.1, r.2)
 
 /-- **The ordinary take's record for worker `i`**: its own pool's decision, with what that decision flushed
 appended to the shared list inside the same pool section.
@@ -1273,7 +1270,7 @@ an index past the carrier count reads the word of the lane that index aliases ra
 The park is recorded in the shared cell, which is what makes `parked` readable — and what a push tests before it
 notifies. -/
 def Executor.park (e : Executor α cap) (i : Nat) : IO Bool := do
-  let empty ← (e.cell i).atomically do return (← get).inFlight == 0
+  let empty ← (e.cell i).inspect fun p => pure (p.inFlight == 0)
   if !empty then return false
   else
     let recorded ← IO.mkRef false
@@ -1576,7 +1573,7 @@ def Executor.tick (e : Executor α cap) : IO Unit := e.tickFor 0
 pool is read as it stands: the pinned take did not touch it, which is why a read after the pop is still the
 pool after the take. `observed` is empty because no slot was consulted, and `served` names the lane. -/
 private def Executor.pinnedReport (e : Executor α cap) (x : α) : IO (TakeReport α cap) := do
-  let p ← (e.cell 0).atomically do return (← get)
+  let p ← (e.cell 0).inspect pure
   return { observed := none, served := .pinned, item := some x, pool := p, flushed := [] }
 
 /-- **The driver's ordinary take, with the record**: worker `0`'s pool decision (slot, flush, ring) and then
@@ -1661,7 +1658,7 @@ def Executor.snapshot (e : Executor α cap) : IO (Snapshot α cap) := do
   let mut pins : List (List α) := []
   let mut pinTakes : List Nat := []
   for i in List.range e.workers.size do
-    let p ← (e.cell i).atomically do return (← get)
+    let p ← (e.cell i).inspect pure
     ps := ps ++ [p]
     let lane ← (e.pinnedCell i).atomically do return (← get)
     pins := pins ++ [lane.toList]

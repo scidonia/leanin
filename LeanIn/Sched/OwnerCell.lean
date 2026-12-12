@@ -1,5 +1,5 @@
 module
-public import Std.Sync.Basic
+import Std.Sync.Basic
 public import Std.Sync.Mutex
 public section
 
@@ -33,6 +33,15 @@ private def OwnerCell.ofImpl {α : Type} (impl : OwnerCellImpl α) : OwnerCell �
 private def OwnerCell.toImpl {α : Type} (cell : OwnerCell α) : OwnerCellImpl α :=
   (ownerCellSpec α).toImpl cell
 
+private def OwnerCell.withLock {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] [MonadFinally m]
+    (cell : OwnerCell α) (action : OwnerCellImpl α → m β) : m β := do
+  let impl := OwnerCell.toImpl cell
+  try
+    (MonadLiftT.monadLift (m := BaseIO) (n := m) impl.mutex.lock : m Unit)
+    action impl
+  finally
+    (MonadLiftT.monadLift (m := BaseIO) (n := m) impl.mutex.unlock : m Unit)
+
 namespace OwnerCell
 
 /-- Create one locked cell with the given state. -/
@@ -41,15 +50,30 @@ def new (value : α) : IO (OwnerCell α) := do
   let state ← IO.mkRef value
   return OwnerCell.ofImpl ⟨mutex, state⟩
 
-/-- Run a shared access under the cell's lock, releasing it even when the action fails. -/
-def atomically [Monad m] [MonadLiftT BaseIO m] [MonadFinally m]
-    (cell : OwnerCell α) (action : Std.AtomicT α m β) : m β := do
-  let impl := OwnerCell.toImpl cell
-  try
-    liftM impl.mutex.lock
-    action impl.state
-  finally
-    liftM impl.mutex.unlock
+/-- Apply a state-value transition under the cell's lock and store its replacement. -/
+def atomically {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] [MonadFinally m]
+    (cell : OwnerCell α) (transition : α → m (β × α)) : m β :=
+  OwnerCell.withLock (m := m) cell fun impl => do
+    let state ← (MonadLiftT.monadLift (m := BaseIO) (n := m) impl.state.get : m α)
+    let (result, nextState) ← transition state
+    (MonadLiftT.monadLift (m := BaseIO) (n := m) (impl.state.set nextState) : m Unit)
+    pure result
+
+/-- Apply a state-value transition, store its replacement, then run a result action under the same lock. -/
+def atomicallyThen {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] [MonadFinally m]
+    (cell : OwnerCell α) (transition : α → m (β × α)) (afterSet : β → m γ) : m γ :=
+  OwnerCell.withLock (m := m) cell fun impl => do
+    let state ← (MonadLiftT.monadLift (m := BaseIO) (n := m) impl.state.get : m α)
+    let (result, nextState) ← transition state
+    (MonadLiftT.monadLift (m := BaseIO) (n := m) (impl.state.set nextState) : m Unit)
+    afterSet result
+
+/-- Inspect the state value under lock without exposing or changing its reference. -/
+def inspect {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] [MonadFinally m]
+    (cell : OwnerCell α) (action : α → m β) : m β :=
+  OwnerCell.withLock (m := m) cell fun impl => do
+    let state ← (MonadLiftT.monadLift (m := BaseIO) (n := m) impl.state.get : m α)
+    action state
 
 /-- The direct owner path acquires the same non-reentrant lock used by `atomically`. -/
 @[inline]

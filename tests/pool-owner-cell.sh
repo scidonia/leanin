@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Paired mechanism measurement for the ordinary pool's owner submit/take cell.
+# Also pins the public cell boundary: a client action that returns the raw reference must not typecheck,
+# while a value transition and a read-only inspection do.
 # Run as: nix develop -c bash tests/pool-owner-cell.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -130,7 +132,54 @@ def main : IO Unit := do
     IO.println s!"pair={pair}|order={order}|mutex_ns={mutexNs}|owner_ns={ownerNs}"
 LEAN
 
+cat >"$tmp/OwnerCellBoundary.lean" <<'LEAN'
+import LeanIn.Sched.Executor
+import Std.Sync.Mutex
+
+open LeanIn.Sched
+
+/-- Positive control: `fun ref => pure ref` really is a reference-returning action, and
+`Std.Mutex.atomically` hands its callback the raw reference, so it compiles. -/
+def controlCapture (cell : Std.Mutex Nat) : BaseIO (IO.Ref Nat) :=
+  cell.atomically (m := BaseIO) (fun (ref : IO.Ref Nat) => pure ref)
+
+#check controlCapture
+
+/- The public cell must not hand a client the raw reference: the identical action above has to be
+rejected here. -/
+#check_failure
+  (fun (cell : OwnerCell Nat) =>
+    OwnerCell.atomically (m := BaseIO) cell (fun (ref : IO.Ref Nat) => pure ref))
+LEAN
+
+cat >"$tmp/OwnerCellValueClient.lean" <<'LEAN'
+import LeanIn.Sched.Executor
+
+open LeanIn.Sched
+
+/- Clients that work with state values are supported: a value transition and a read-only inspection. -/
+#check (fun (cell : OwnerCell Nat) =>
+  OwnerCell.atomically (m := BaseIO) cell (fun (state : Nat) => pure (state, state + 1)))
+#check (fun (cell : OwnerCell Nat) =>
+  OwnerCell.inspect (m := BaseIO) cell (fun (state : Nat) => pure (state + 1)))
+LEAN
+
 cd "$tmp"
+if ! lake env lean OwnerCellBoundary.lean >"$tmp/boundary.log" 2>&1; then
+  cat "$tmp/boundary.log" >&2
+  if grep -q 'controlCapture (cell : Std.Mutex Nat) : BaseIO (IO.Ref Nat)' "$tmp/boundary.log" &&
+      grep -q 'unexpected success' "$tmp/boundary.log"; then
+    echo "pool-owner-cell: boundary: OwnerCell.atomically accepted a raw IO.Ref capture" >&2
+    exit 1
+  fi
+  echo "pool-owner-cell: setup: boundary client did not elaborate" >&2
+  exit 2
+fi
+if ! lake env lean OwnerCellValueClient.lean >"$tmp/value-client.log" 2>&1; then
+  cat "$tmp/value-client.log" >&2
+  echo "pool-owner-cell: boundary: value transition or read-only inspect was rejected" >&2
+  exit 1
+fi
 if ! lake build poolOwnerCell; then
   echo "pool-owner-cell: setup: temporary native harness build failed" >&2
   exit 2
