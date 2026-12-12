@@ -472,6 +472,12 @@ private structure Parked where
   registrations of the computation it cancels, so a resolution it abandoned cannot leave a cell for a later
   completion to resolve. Operations whose owner is not recorded carry `none`. -/
   owner : Option Task.Cancel := none
+  /-- Publish the cell inside the delivery item, on the carrier that fires it, instead of on the thread the
+  completion arrives on. Set for an owner-keyed route, whose commit is the settlement's arbitration. -/
+  deferred : Bool := false
+  /-- The route a deferred resolution item hands the cell's waiters to, read at the index the owner's carrier
+  fires it with: that worker's own queue. Unused by an ordinary (non-deferred) entry. -/
+  route : Nat → Task.Item → BaseIO Unit
 
 /-- The loop's table: the operations parked for it, and the connections it accepted with no accept parked to
 receive them. One lock, because the loop thread and the carriers both touch it — and the `stopped` flag lives
@@ -538,28 +544,46 @@ private structure ListenerImpl where
   context. A connection copies it from the listener that accepted it, so a body can report the loop a
   connection belongs to without consulting a process-global driver reading. -/
   loopId : Option Nat
-  /-- The executor worker that owns this listener's loop. It is the index the group wrapper names when it
-  installs a connection's delivery route, kept beside `loopId` because the owner check is a `Nat` compare and
-  the OS thread id is a diagnostic rather than an identity. `0` for a listener no carrier group bound. -/
+  /-- The executor worker assigned to this listener by the group wrapper. It is listener metadata only; a
+  connection's awaited-delivery origin is checked by comparing full `OwnerStop` capabilities, not this index.
+  `0` for a listener with no carrier group bound. -/
   ownerWorker : Nat := 0
 
-/-- **Where a connection's asynchronous completions go.** The owner worker is the index the accepting carrier
-was started with; the two pushes are the pinned lane's two verbs — lane only for a delivery the owner makes,
-lane plus readiness bit and broadcast for one that may arrive from another thread. A route installed by an
-exclusive connection uses the shared push for both, so its completions are unchanged.
-
-Which verb a delivery takes is decided by the caller's identity: `ConnImpl.joinPush` compares the step's
-`Ctx.worker?` with `ownerWorker`, and a raw completion states at its call site whether the delivering thread is
-the owning loop (owner) or something else (foreign): a timer callback, and equally a synchronous refusal the
-submitting caller reports when the loop takes no submission or has no live loop, which cannot be attributed to
-the owner. The OS thread id is never the check. -/
+/-- **Where a connection's asynchronous completions go.** `Delivery` carries the owner-only and foreign-safe
+pushes plus the route's stop capability when available. Raw completions state their origin at the call site.
+For an awaited completion, the context's current firing identity is compared with the route's `stopCap` via
+`Ctx.matchesCurrentOwnerStop`: only the same lane, on a thread the runtime registered as that lane, may use
+`commitOwner`, while a known different lane, a thread the runtime did not register as that lane, or an absent
+identity takes the foreign `commit`. An exclusive connection without a pinned route keeps the shared push for both
+verbs. No bare worker index establishes owner identity; the runtime's registration for the calling thread is the
+only thread fact consulted. -/
 private structure Delivery where
-  /-- The executor worker that owns the accepting loop. -/
-  ownerWorker : Nat
+
   /-- The owner's pinned verb: the lane only. -/
   ownerPush   : Task.Item → BaseIO Unit
   /-- The foreign verb: the lane, the readiness bit and the broadcast. -/
   foreignPush : Task.Item → BaseIO Unit
+  /-- The foreign verb in its reporting form, when the installing route can supply it. It is what tells a
+  delivery that the owner's executor refused the enqueue: the item was not admitted, so the owning loop is not
+  woken for it. `none` for a route whose producers carry only the outcome-discarding verb. -/
+  admissionPush : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none
+  /-- The owner-keyed close hook for a refused completion, in its reporting form. While the executor admits, the
+  item is registered by the owner's identity and the stop section places it on that owner's lane (`accepted`);
+  once the close is published the route answers `refused`, so the producer settles the closed outcome and
+  nothing is appended after the final drain. `none` when no route capability is available; selected callers
+  settle through their operation's error path before parking or submitting. -/
+  stopPush : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none
+  /-- The capability behind `stopPush`, when the installer had one: an awaited completion registers its closed
+  settlement and commits its result through the same registry, so the route needs no late registration and no
+  raw lane append for a refused admission. -/
+  stopCap : Option (Sched.Executor.OwnerStop Task.Item) := none
+
+/-- Adapt a route that reports the executor's admission decision to the `Unit` shape a delivery cell carries.
+The refusal is not claimed as a delivery: nothing was appended, and the executor that refused is stopping. -/
+private def discardAdmission (route : Task.Item → BaseIO Sched.Executor.PinnedAdmission) :
+    Task.Item → BaseIO Unit :=
+  fun it => do
+    let _ ← route it
 
 /-- **The cell a connection's delivery route is published into.** It holds at most one `Delivery`: empty
 until the writer that installs the route fills it, and that value never changes afterwards. A reader takes its
@@ -687,11 +711,12 @@ private def connOf (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0)
 /-- **Deliver an asynchronous completion to the connection.** When a route is installed, the continuation is
 enqueued through it; otherwise it runs inline on the delivering thread.
 
-The caller states its identity. A raw completion the owning loop drains is owner-made (`Conn.deliver`), so it
-takes the lane alone; one the owning loop did not make takes the lane, the readiness bit and the broadcast
-(`Conn.deliverForeign`) — a timer callback, and equally a synchronous refusal the submitting caller reports,
-whose worker is not known to be the owner. `ownerWorker` is recorded on the delivery, so the choice is made
-against this connection's worker and never against an OS thread id.
+The caller states the origin of a raw completion. One the owning loop drains is owner-made (`Conn.deliver`) and
+uses the lane-only push; one delivered off-loop uses typed foreign admission (`Conn.deliverForeign`) and reports
+refusal. An awaited completion selects owner origin only when the caller's full `OwnerStop` capability matches
+the route's `stopCap` through `Ctx.matchesCurrentOwnerStop`; otherwise it uses the foreign commit. No writable
+worker index decides the origin: the runtime's lane registration for the calling thread is the only thread fact
+the match reads.
 
 The enqueue alone reaches a carrier parked on the executor's condition variable, but not one parked in its
 native loop poll; for a pinned connection the owning loop is woken through its own context after the enqueue.
@@ -701,8 +726,31 @@ private def Conn.deliverOn (c : Conn) (foreign : Bool) (act : IO Unit) : IO Unit
   let ci := c.toImpl
   match ← routeCellAcquire ci.route with
   | some d =>
-      (if foreign then d.foreignPush else d.ownerPush) (Task.Item.ofAction act)
-      if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
+      let item := Task.Item.ofAction act
+      if foreign then
+        match d.admissionPush with
+        | some admission =>
+            match ← admission item with
+            | .accepted =>
+                if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
+            | .refused  =>
+                -- The owner's executor has closed admission, so the completion cannot be enqueued through the
+                -- gated verb. The owner-keyed close hook settles it on the owner's lane while registration is
+                -- still open; once the close is published the hook answers `refused`, and the refusal is
+                -- surfaced here rather than appended to a lane no drain will reach. A route with no hook leaves
+                -- the completion dropped; its published cell stays readable.
+                match d.stopPush with
+                | some push =>
+                    match ← push item with
+                    | .accepted => pure ()
+                    | .refused  => throw Sched.Executor.closedSharedError
+                | none => pure ()
+        | none =>
+            d.foreignPush item
+            if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
+      else
+        d.ownerPush item
+        if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
   | none => act
 
 /-- Deliver a completion made by the connection's own loop. -/
@@ -711,39 +759,227 @@ private def Conn.deliver (c : Conn) (act : IO Unit) : IO Unit := c.deliverOn fal
 /-- Deliver a completion made off the owning loop — a timer callback is the standing case. -/
 private def Conn.deliverForeign (c : Conn) (act : IO Unit) : IO Unit := c.deliverOn true act
 
-/-- **Install the route a connection's raw and awaited completions are delivered through.** A connection's
-registering owner passes the two pinned verbs and the worker index that owns them: for an accepted connection,
-the accepting carrier before the body's first step starts; for a pinned outbound connect, the connecting step's
-owner before the handle is returned. Every later completion — including one the timer delivers from another
-thread — is then enqueued for that carrier instead of running where it arrived. `Conn.deliverOn` wakes the owning
-loop after the enqueue; a route installed from a connect passes its single captured `Ctx.ownerWake?` verb as
-both pushes, because that verb is already foreign-safe.
+/-- **Install the route a connection's raw and awaited completions are delivered through.** The route carries
+the owner-only and foreign-safe pushes, plus the route's `OwnerStop` capability when available. A raw completion
+states its origin at the call site; an awaited completion compares the context's current firing identity with
+this route capability through `Ctx.matchesCurrentOwnerStop`, so owner origin requires the identity's full
+executor token and worker index *and* the calling thread to be registered by the runtime as that lane.
+No bare worker number is stored in `Delivery`. A pinned outbound connect passes
+the captured foreign-safe `Ctx.ownerWake?` route as both pushes because that route already selects the owner lane
+from the caller context.
 
 A connection installs its route exactly once: a second call is an invariant failure reported as an I/O error
 rather than a replacement, because a route that changed under a parked delivery would deliver it to the wrong
 carrier. -/
-def Conn.setDelivery (c : Conn) (ownerWorker : Nat)
-    (ownerPush foreignPush : Task.Item → BaseIO Unit) : IO Unit :=
+def Conn.setDelivery (c : Conn)
+    (ownerPush foreignPush : Task.Item → BaseIO Unit)
+    (admissionPush : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none)
+    (stopPush : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none)
+    (stopCap : Option (Sched.Executor.OwnerStop Task.Item) := none) : IO Unit :=
   routeCellPublish (c.toImpl).route
-    { ownerWorker := ownerWorker, ownerPush := ownerPush, foreignPush := foreignPush }
+    { ownerPush := ownerPush, foreignPush := foreignPush,
+      admissionPush := admissionPush, stopPush := stopPush, stopCap := stopCap }
 
-/-- **The push an awaited completion of a connection delivers through.** A pinned connection uses the owner
-route installed on the connection (`Conn.setDelivery`), wrapped so the native owning loop is woken after the
-enqueue; the verb is the caller's: the registering step's `Ctx.worker?` against the connection's recorded
-owner worker picks the lane-only owner push, and an unknown or different worker takes the foreign push. An
-ordinary connection, and a pinned one whose route is not installed yet, keep the registering step's shared
-route. This is what keeps a multi-step handler on its carrier across awaited reads, sends, shutdowns and closes,
-not only across the raw callbacks. -/
-private def ConnImpl.joinPush (c : ConnImpl) (ctx : Task.Ctx) : IO (Task.Item → BaseIO Unit) := do
-  if !c.pinned || c.ctx == 0 then return ctx.resumeShared
-  match ← routeCellAcquire c.route with
-  | some d =>
-      return fun it => do
-        match ctx.worker? with
-        | some w => (if w == d.ownerWorker then d.ownerPush else d.foreignPush) it
-        | none   => d.foreignPush it
-        npUvCtxWheelWake c.ctx
-  | none => return ctx.resumeShared
+/-- **The item that publishes a parked cell's outcome and hands its waiters to the owner's own queue.**
+
+One step, on the owner's lane: the value is published and each registered waiter is enqueued on worker `i`'s
+own queue through `route i`, so the continuation runs on that carrier exactly as an ordinary delivery does. A
+stop's registered closed item resolves the same cell through the same shape, so the cell's one-shot publication
+— not the foreign thread's timing — decides which settlement reaches the parked caller. `route` is `BaseIO`
+(the runtime's route table), because a wait is scheduling: the waiter still runs as an item, with its own
+cancellation token, not inline here. -/
+private def resolveItem {α : Type} (route : Nat → Task.Item → BaseIO Unit)
+    (cell : Task.Join α) (value : α) : Task.Item :=
+  Task.Item.ofIndexed none (fun i => do
+    let _ ← Task.Join.resolveFirst? cell (route i) value
+    pure ())
+
+/-- **Deliver one parked operation's outcome through its push.** The ordinary route publishes the cell where
+the completion arrived and hands the waiters to that route, exactly as before. An owner-keyed route instead
+hands the resolution item to the push, whose `OwnerStop.commit` (the origin the registration selected) is the
+sole arbitration: the cell is not written until the owner's lane wins the registration, and its waiters go to
+`route`. -/
+private def deliverResult {α : Type} (push : Task.Item → BaseIO Unit) (deferred : Bool)
+    (route : Nat → Task.Item → BaseIO Unit) (cell : Task.Join α) (value : α) : IO Unit :=
+  if deferred then push (resolveItem route cell value)
+  else Task.Join.resolveFirst cell push value
+
+/-- **Where an awaited completion of a connection is delivered, and whether its cell is published there.**
+
+`push` is the verb the loop's completion hands the delivery item to. `deferred` says the item publishes the
+parked cell and resumes its waiter on the carrier that fires it, which is what lets the owner-keyed stop
+settlement be the only other settlement. A route with no capability keeps the ordinary non-deferred shape.
+`cancel` retires the close registration this delivery made, when the operation's setup fails before it can
+park; it is a no-op for a delivery that registered none. -/
+private structure JoinDelivery where
+  push : Task.Item → BaseIO Unit
+  deferred : Bool := false
+  cancel : IO Unit
+
+/-- **The commit a parked awaited completion uses for this capability.** An owner-made delivery — one the
+connection's native owner loop makes — may take the lane alone, because its carrier is running and takes the
+lane itself; any other delivery can reach a carrier that is parking, so it makes the lane ready and wakes one.
+
+The origin comes from the context's **current firing identity**, not from a worker number:
+`Ctx.matchesCurrentOwnerStop` compares the opaque identity the step is firing on with `d.stopCap`, the
+capability the accepting or connecting carrier installed with `Conn.setDelivery` for the loop it owns. `some
+true` is that same lane and takes the owner origin; `some false` names a different lane and takes the foreign
+one, and a calling thread that is not the capability's registered lane — another lane's, or none at all —
+answers `some false` for the same reason even when the context's identity names the capability's lane. A context
+with no current identity at all (`none`) is foreign as well: the comparison is the only origin rule, and the
+settlement capability is never an origin
+reference. The registration and the commit always go through the caller's settlement capability — the current
+identity exposes no register or commit — and neither the route's bare owner index nor the writable
+`Ctx.worker`/`workerKnown` pair takes part: the match's other operand is the runtime's registration for the
+calling thread, not a bare thread id.
+
+This helper is only for a caller that carries its own capability. A caller with none cannot compare anything
+meaningful with the route's capability — the two operands would be the same value — so that path commits foreign
+directly instead of asking here; a connection with no carrier-owned pinned route also takes the foreign commit. -/
+private def ConnImpl.settlementCommit (c : ConnImpl) (ctx : Task.Ctx)
+    (cap : Sched.Executor.OwnerStop Task.Item) :
+    IO (Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission) := do
+  let ownerOrigin ←
+    if c.ctx == 0 || !c.pinned then pure false
+    else
+      match ← routeCellAcquire c.route with
+      | some d =>
+          match d.stopCap with
+          | some routeCap =>
+              match ← ctx.matchesCurrentOwnerStop routeCap with
+              | some laneOwned => pure laneOwned
+              | none =>
+                  -- No current firing identity is foreign, like a known different lane. The settlement
+                  -- capability remains the registration target; it is never an origin reference.
+                  pure false
+          | none => pure false
+      | none => pure false
+  if ownerOrigin then
+    return fun id it => Sched.Executor.OwnerStop.commitOwner cap id it
+  else
+    return fun id it => Sched.Executor.OwnerStop.commit cap id it
+
+/-- **How an awaited connection completion is settled.** When the caller carries an `OwnerStop` capability, the
+origin is read from the context's current firing identity (`Ctx.matchesCurrentOwnerStop`) against the route's
+installed capability: the same lane uses `commitOwner`, a different lane uses the foreign `commit`, and a context
+with no current identity is foreign too. The registration itself stays on that settlement capability. A caller
+without a settlement capability registers and commits through the route's capability, and its origin still comes
+from the current firing identity compared with that capability the same way — no self-comparison as a fallback.
+A pinned connect with neither capability is refused before parking or native submission. An ordinary connection,
+or a carrier-owned route whose capability is not installed, keeps the shared Unit route only for a synthetic
+context with no executor token; a runtime-built context in that position is answered `none` so the operation
+settles through its pre-park error, because no capability arbitrates its close. This is what keeps a multi-step
+handler on its carrier across awaited reads, sends, shutdowns and closes, not only across raw callbacks.
+
+With an owner-stop capability — every runtime-built context carries one — the waiter's closed settlement is
+registered **before the operation can park** (`closedItem`, built from the operation's own cell by the caller).
+The returned push then commits the resolution item: it retires the registration and queues the item on the
+owner's lane, or — once the stop section has published the close — refuses, in which case that section has
+already placed the registered closed item. Exactly one of the two items reaches the cell, and the connection's
+own delivery route is not consulted while that capability is live. A registration refused by an already
+published close answers `none`, so the caller settles closed instead of parking on a lane no drain will reach.
+A caller whose operation then fails its own setup — a refused table entry, an absent carrier loop, or a refused
+native submission — retires that registration through `cancel` before it reports the failure, because no push
+will commit for an operation that never parked; a stop section that already took the registration makes that
+retirement a no-op and its closed item stays the one settlement.
+
+**The commit's origin follows the delivery.** When the waited-on completion is delivered by the connection's
+native owner loop, the push commits with `OwnerStop.commitOwner`: the lane alone, with no readiness word,
+broadcast or wake, because the owning carrier is the thread making the delivery and will take its own lane. The
+test is the context's current firing identity against the capability the connection's route installed for its
+loop owner (`d.stopCap`), through `Ctx.matchesCurrentOwnerStop`: the opaque identity carries the executor token
+and the normalized worker index, so a same-numbered worker of another executor is foreign, and a context with no
+current identity at all is foreign as well. The registration and the commit still go through the settlement
+capability, never the identity; no bare OS thread id and neither writable `Ctx.worker`/`workerKnown` field is
+read — the runtime's registration for the calling thread is the only thread fact the match consults. Any other
+delivery commits with the foreign `OwnerStop.commit`, which
+makes the lane ready and counts one broadcast only when it wakes a parked carrier; that is the shape for a
+completion that can arrive off the loop, including a timer fire and a teardown's abort.
+
+A context with no capability uses the capability the connection installed on its route: the closed item is
+registered before the operation parks and the resolution item is committed through the same registry as the sole
+arbitration, so a refused wake never loses a waiter a published cell has already taken. That route exists only
+on a carrier-owned pinned connection. The caller records no step capability, so the route's capability is the
+settlement target; its origin still comes from the context's current firing identity compared with that
+capability through `Ctx.matchesCurrentOwnerStop` — the same lane, on a thread the runtime registered as it, takes
+`commitOwner`, while a known different lane, a thread not registered as the waiter's lane, or no identity takes
+the foreign `commit`, and nothing is compared with itself as a fallback. A runtime-built
+context that carries neither a step capability nor an installed route capability — including the ordinary
+connection and missing-route cases — is answered `none`, so the operation settles through its own error path
+before anything is registered or submitted rather than appending to a lane after the close; only a token-less
+synthetic context keeps the shared route. -/
+private def ConnImpl.joinPush (c : ConnImpl) (ctx : Task.Ctx) (closedItem : Task.Item) :
+    IO (Option JoinDelivery) := do
+  match ctx.ownerStop with
+  | some cap =>
+      let commit ← c.settlementCommit ctx cap
+      match ← Sched.Executor.OwnerStop.register cap closedItem with
+      | some id =>
+          return some
+            { deferred := true
+              cancel := Sched.Executor.OwnerStop.cancel cap id
+              push := fun it => do
+                match ← commit id it with
+                | .accepted =>
+                    -- The accepted commit issues the wake a foreign delivery needs and the owner origin issues
+                    -- none, so this producer adds nothing after it.
+                    pure ()
+                | .refused  =>
+                    -- The stop section took the registration and has placed the closed item; this delivery
+                    -- appended nothing, so there is no completion for a wake to release.
+                    pure () }
+      | none => return none
+  | none =>
+      -- A context without its own settlement capability has only the connection's route capability to
+      -- arbitrate the close. A runtime-built (token-bearing) context that finds none must settle through its
+      -- pre-park error instead: handing it the shared Unit route would ignore the typed settlement whole. Only
+      -- a synthetic context with no executor token keeps the shared route.
+      let sharedOnly : Option JoinDelivery :=
+        if ctx.executorToken.isSome then none
+        else some { push := ctx.resumeShared, deferred := false, cancel := pure () }
+      if !c.pinned || c.ctx == 0 then
+        return sharedOnly
+      match ← routeCellAcquire c.route with
+      | some d =>
+          match d.stopCap with
+          | some cap => do
+              -- The connection installed the owner-keyed close capability on this route: register the closed
+              -- settlement before the operation parks and commit the result item through the same registry.
+              -- A refused registration means the close already took its registrations, so the caller settles
+              -- closed instead of parking; no late registration and no raw lane append is used anywhere. The
+              -- caller carries no step capability, so the route's capability is the settlement target; the
+              -- origin still comes from the current firing identity compared with it — same lane owner, known
+              -- different lane or no identity foreign.
+              let laneOwned ← ctx.matchesCurrentOwnerStop cap
+              let commit : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+                match laneOwned with
+                | some true  => fun id it => Sched.Executor.OwnerStop.commitOwner cap id it
+                | some false => fun id it => Sched.Executor.OwnerStop.commit cap id it
+                | none       => fun id it => Sched.Executor.OwnerStop.commit cap id it
+              match ← Sched.Executor.OwnerStop.register cap closedItem with
+              | some id =>
+                  return some
+                    { deferred := true
+                      cancel := Sched.Executor.OwnerStop.cancel cap id
+                      push := fun it => do
+                        -- An accepted owner-origin commit takes the lane alone; an accepted foreign commit
+                        -- issues its own carrier wake. Either way nothing is added here.
+                        let _ ← commit id it
+                        pure () }
+              | none => return none
+          | none =>
+              -- No step capability and no pre-registered owner settlement on this route: no route can settle
+              -- a refused admission, so the operation settles through its own error path before it registers
+              -- or submits any work.
+              return none
+      | none =>
+          return sharedOnly
+
+/-- **Settle one parked operation.** A deferred entry hands the resolution item to its push; an ordinary one
+publishes here, as before. The deferred item's own publication is what makes the owner-keyed arbitration
+decide the parked caller's outcome. -/
+private def Parked.settle (p : Parked) (value : Except IO.Error Result) : IO Unit :=
+  deliverResult p.push p.deferred p.route p.cell value
 
 
 /-- The pump thread for the default-context loop, when no driver owns it. A single-carrier driver (`Runtime.run`)
@@ -1352,7 +1588,8 @@ def isLoopGone (e : IO.Error) : Bool :=
 notifies the executor's own park but cannot reach a carrier that is parked in its loop's bounded poll, and that
 carrier may be the one that will run the pushed item one loop-iteration earlier. The registry's lock is held
 across the wakes, and a carrier removes itself under the same lock before it frees its context, so no wake can
-name a context that has already gone. -/
+name a context that has already gone. The default context is not in this registry: a caller that must reach it
+too composes this with `npUvWheelWake` (`Runtime.wakeOwnerLoops`). -/
 def wakeCarrierLoops : BaseIO Unit :=
   carrierLoops.atomically do
     for p in (← get) do
@@ -1477,8 +1714,7 @@ def CarrierLoop.abortAll (l : CarrierLoop) : IO Unit := do
         return ps
       for p in parked do
         recordTeardownFailure failures
-          (Task.Join.resolveFirst p.cell p.push
-            (.error (.userError "Io: the loop aborted an operation that was parked")))
+          (p.settle (.error (.userError "Io: the loop aborted an operation that was parked")))
   -- A signal waiter still armed at teardown was never delivered, so its `Task.Join` would otherwise be left
   -- stranded. The shared resolver takes it out under its lock and settles it outside every loop lock with the
   -- typed teardown result `.ok 0`, recording the refusal on this loop when its attempt wins the cell.
@@ -1534,20 +1770,25 @@ private def CarrierLoop.admitRead (l : CarrierLoop) (admit : IO (Except IO.Error
 /-- **Park an operation for the loop to complete**, or refuse it with `refusal` when the loop has been stopped.
 The refusal is what keeps a retired listener's operation from parking until the process ends. -/
 private def parkUnlessStopped (refusal : IO.Error) (loop : Std.Mutex Table) (conn : UInt32) (op : Op)
-    (ticket : UInt64) (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit) :
-    IO (Except IO.Error Unit) :=
+    (ticket : UInt64) (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit)
+    (deferred : Bool := false)
+    (route : Nat → Task.Item → BaseIO Unit := fun _ it => push it) : IO (Except IO.Error Unit) :=
   loop.atomically do
     let t : Table ← get
     if t.stopped then return .error refusal
-    let entry : Parked := { conn := conn, op := op, ticket := ticket, cell := cell, push := push }
+    let entry : Parked :=
+      { conn := conn, op := op, ticket := ticket, cell := cell, push := push, deferred := deferred,
+        route := route }
     set { t with parked := t.parked ++ [entry] }
     return .ok ()
 
 /-- **Park an operation for the loop to complete**, or refuse it because the loop has been stopped. -/
 private def register (loop : Std.Mutex Table) (conn : UInt32) (op : Op) (ticket : UInt64)
-    (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit) :
+    (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit)
+    (deferred : Bool := false) (route : Nat → Task.Item → BaseIO Unit := fun _ it => push it) :
     IO (Except IO.Error Unit) :=
   parkUnlessStopped (.userError "Io: the libuv loop has been stopped") loop conn op ticket cell push
+    deferred route
 
 /-- **Park a connection operation on the loop the handle names, or refuse it with `refusal`.** A connection with
 no owning context parks on the default loop's table exactly as before and keeps that table's established
@@ -1557,15 +1798,16 @@ the handle behaves as a closed one, so an operation that finds no registered loo
 refuses because that loop has stopped, reports `refusal`. A refusal of the native submission itself is the
 caller's to report; this decides only whether the operation can be parked at all. -/
 private def registerOwned (refusal : IO.Error) (ci : ConnImpl) (op : Op) (ticket : UInt64)
-    (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit) :
+    (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit)
+    (deferred : Bool := false) (route : Nat → Task.Item → BaseIO Unit := fun _ it => push it) :
     IO (Except IO.Error Unit) := do
   if ci.ctx == 0 then
-    register ci.loop ci.id op ticket cell push
+    register ci.loop ci.id op ticket cell push deferred route
   else
     let registered? ← carrierLoopForCtx? ci.ctx
     match registered? with
     | none => pure (.error refusal)
-    | some _ => parkUnlessStopped refusal ci.loop ci.id op ticket cell push
+    | some _ => parkUnlessStopped refusal ci.loop ci.id op ticket cell push deferred route
 
 /-- Drop the entry a refused submission left behind, so a later event cannot resolve a cell nothing owns.
 Only the exact ticket may be withdrawn. -/
@@ -1776,7 +2018,7 @@ private def arrive (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) : IO Un
     pure ()
   else
     match taken? with
-    | some p => Task.Join.resolveFirst p.cell p.push (.ok (.accepted id))
+    | some p => p.settle (.ok (.accepted id))
     | none   => pure ()
 
 /-- Fail the oldest parked accept: there is no free connection slot for the connection that arrived. With no
@@ -1797,7 +2039,7 @@ private def noSlot (loop : Std.Mutex Table) : IO Unit := do
       set { t' with acceptError := some slotError }
       pure none
   match taken? with
-  | some p => Task.Join.resolveFirst p.cell p.push (.error slotError)
+  | some p => p.settle (.error slotError)
   | none => pure ()
 
 /-- Fail the oldest parked accept: an accepted socket could not be handed to this loop's context. With no
@@ -1817,7 +2059,7 @@ private def acceptFailed (loop : Std.Mutex Table) (status : Int) : IO Unit := do
       set { t' with acceptError := some e }
       pure none
   match taken? with
-  | some p => Task.Join.resolveFirst p.cell p.push (.error e)
+  | some p => p.settle (.error e)
   | none => pure ()
 
 /-- **Register an accept**, taking a connection the loop has already accepted if there is one. Three outcomes:
@@ -1838,7 +2080,9 @@ private def claim (l : Listener) (cell : Task.Join (Except IO.Error Result))
       match t.arrived with
       | idx :: rest => set { t with arrived := rest }; return .ok (some idx)
       | [] =>
-        let entry : Parked := { conn := 0, op := .accept, ticket := ticket, cell := cell, push := push }
+        let entry : Parked :=
+          { conn := 0, op := .accept, ticket := ticket, cell := cell, push := push,
+            route := fun _ it => push it }
         set { t with parked := t.parked ++ [entry] }
         return .ok none
 
@@ -1862,7 +2106,7 @@ private def readDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (tick
   if n < 0 then
     let e ← libuvError "a socket read failed" n
     match taken? with
-    | some p => Task.Join.resolveFirst p.cell p.push (.error e)
+    | some p => p.settle (.error e)
     | none   => rawResume ctx id .read ticket (.error e)
     if (← npUvCtxCloseT ctx id 0) == 0 then
       throw (IO.userError "Io: the shim refused to close a read-broken connection")
@@ -1882,8 +2126,8 @@ private def readDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (tick
     match taken? with
     | some p =>
       match ← payloadOf ticket with
-      | .error e    => Task.Join.resolveFirst p.cell p.push (.error e)
-      | .ok payload => Task.Join.resolveFirst p.cell p.push (.ok (.read payload))
+      | .error e    => p.settle (.error e)
+      | .ok payload => p.settle (.ok (.read payload))
     | none =>
       if ticket == 0 then
         match ← npRawCtxTake0 ctx id (opIdx .read) with
@@ -1920,7 +2164,7 @@ private def resolveDone (ctx : UInt64) (loop : Std.Mutex Table) (token count : U
     pure ()
   | some p =>
     if bytes.size != count.toNat * 17 then
-      Task.Join.resolveFirst p.cell p.push
+      p.settle
         (.error (.userError s!"Io.resolveHost: resolution payload had {bytes.size} bytes, expected {count.toNat * 17}"))
     else
       let addrs := Id.run do
@@ -1936,7 +2180,7 @@ private def resolveDone (ctx : UInt64) (loop : Std.Mutex Table) (token count : U
             out := out.push (.v6 ⟨⟨#v[seg 0, seg 1, seg 2, seg 3, seg 4, seg 5, seg 6, seg 7]⟩, 0⟩)
           | _ => pure ()
         return out
-      Task.Join.resolveFirst p.cell p.push (.ok (.resolved addrs))
+      p.settle (.ok (.resolved addrs))
 
 /-- **A name resolution failed**, with the libuv status that caused it. -/
 private def resolveFailed (loop : Std.Mutex Table) (status token : UInt32) (ticket : UInt64) : IO Unit := do
@@ -1946,7 +2190,7 @@ private def resolveFailed (loop : Std.Mutex Table) (status token : UInt32) (tick
     set t'
     return found
   if let some p := taken? then
-    Task.Join.resolveFirst p.cell p.push (.ok (.resolveFailure (signed status)))
+    p.settle (.ok (.resolveFailure (signed status)))
   -- With no registration left, the failure is dropped; a post-cancellation callback is counted by the shim's
   -- late counter, not here.
 
@@ -1959,7 +2203,7 @@ private def connectDone (loop : Std.Mutex Table) (id token : UInt32) (ticket : U
     set t'
     return found
   match taken? with
-  | some p => Task.Join.resolveFirst p.cell p.push (.ok (.accepted id))
+  | some p => p.settle (.ok (.accepted id))
   | none   => pure ()
 
 /-- **An outbound connect failed.** The shim has already closed the slot; the waiter is resolved with the
@@ -1971,7 +2215,7 @@ private def connectFailed (loop : Std.Mutex Table) (status token : UInt32) (tick
     set t'
     return found
   if let some p := taken? then
-    Task.Join.resolveFirst p.cell p.push (.ok (.connectFailure (signed status)))
+    p.settle (.ok (.connectFailure (signed status)))
 
 /-- **A close completed.** The close callback is the only acknowledgement that the native slot has been
 released, so a caller that reports a close has to await this event. -/
@@ -1982,7 +2226,7 @@ private def closeDone (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64) :
     set t'
     return found
   match taken? with
-  | some p => Task.Join.resolveFirst p.cell p.push (.ok .done)
+  | some p => p.settle (.ok .done)
   | none   => pure ()
 
 /-- **A write or a shutdown completed.** A failed write closes the connection for the same reason a failed read
@@ -1996,13 +2240,13 @@ private def opDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (ticket
     return found
   if status == 0 then
     match taken? with
-    | some p => Task.Join.resolveFirst p.cell p.push (.ok .done)
+    | some p => p.settle (.ok .done)
     | none   => rawResume ctx id op ticket (.ok .done)
   else
     let e ← libuvError
       (if op == .write then "a socket write failed" else "shutting a socket's write side down failed") status
     match taken? with
-    | some p => Task.Join.resolveFirst p.cell p.push (.error e)
+    | some p => p.settle (.error e)
     | none   => rawResume ctx id op ticket (.error e)
     if op == .write then
       unless (← npUvCtxCloseT ctx id 0) == 1 do
@@ -2842,8 +3086,7 @@ def abortAll : IO Unit := do
         set { t with parked := [], arrived := [], stopped := true }
         return ps
       for p in parked do
-        Task.Join.resolveFirst p.cell p.push
-          (.error (.userError "Io: the loop aborted an operation that was parked"))
+        p.settle (.error (.userError "Io: the loop aborted an operation that was parked"))
 
 /-- **Stop the running loop**: abort parked work and timers (`abortAll`), ask the shim to stop,
 and drain the loop. The abort is separate so a deadline can settle waiters while the loop is still
@@ -3057,30 +3300,68 @@ private def captureConnect {α : Type} (a : Task.EAsync IO.Error α) :
     | .ok v => .ok (.ok v)
     | .error e => .ok (.error e)) ctx') ctx⟩
 
-/-- **One pinned outbound connect attempt on either address family.** Registers the connect waiter on the
-connecting step's own owner route before submitting: the live `Ctx.ownerWake?` verb enqueues on that worker's
-lane, `npUvCtxWheelWake` wakes its native loop, and the submission names that same native context. The returned
-connection records the native context, has its delivery route published with the same lane verb before this
-returns, and travels beside the owner identity its handle's operations compare against — the executor's opaque
-token and the worker index, both read from the same `Task.Ctx` as the wake verb. A step that records no owner
-identity, or that owns no carrier loop, is refused rather than falling back to shared delivery. The libuv status
-is a value (`Except Int (Conn × Sched.Executor.OwnerToken × Nat)`) so the typed wrapper can classify it. -/
+/-- **One pinned outbound connect attempt on either address family.**
+
+With an owner-stop capability the caller's continuation is settled through one registration made before the
+operation can park: the closed/error item is registered before the parked entry and the native submission, the
+completion commits the result item through that same registration as the sole arbitration, and the stop section
+places the closed item if the close wins first. A registration refused at that point means the close already
+took its registrations, so the attempt settles closed on its own (owner) thread. A local submission refusal also
+settles on the owner thread and retires the registration; no await has registered a waiter yet, so the closed
+item cannot call the continuation a second time.
+
+The capability is part of the preflight: a step without `Ctx.ownerStop` is refused with the established
+owning-carrier error before any loop, ticket or native submission, and no fallback route is consulted.
+
+The returned connection records the native context, has its delivery route published before this returns, and
+travels beside the owner identity its handle's operations compare against — the executor's opaque token and the
+normalized worker index, taken from the context's **current firing identity** (`Ctx.currentOwnerLane?`) rather
+than from the writable worker field. A step that records no settlement capability, no resolvable current lane
+identity, a recorded identity on a different lane than the settlement capability, or no carrier loop, is refused
+rather than falling back; the writable token and worker fields are never consulted for a pinned connect. The
+libuv status is a value
+(`Except Int (Conn × Sched.Executor.OwnerToken × Nat)`) so the typed wrapper can classify it. -/
 private def connectPinnedAttempt (addr : Std.Net.SocketAddress) (timeoutMs : UInt32) :
     Task.EAsync IO.Error (Except Int (Conn × Sched.Executor.OwnerToken × Nat)) :=
   ⟨fun k ctx => do
-    let (execToken, owner, wake) ←
-      match ctx.executorToken, ctx.worker?, ctx.ownerWake? with
-      | some execToken, some owner, some wake => pure (execToken, owner, wake)
-      | _, _, _ =>
+    -- The lane comes from the opaque current identity: its token and normalized worker index authorize the
+    -- attempt, and become the recorded owner of the connection and of its delivery route. A step that records
+    -- no resolvable current identity, or whose identity names a different lane than the settlement capability,
+    -- is refused; the writable worker index is never read. The settlement capability stays the caller's
+    -- `ctx.ownerStop` and is both the registration target and the lane the committed item lands on.
+    let (execToken, owner, wake, stopCap) ←
+      match ctx.ownerWake?, ctx.ownerStop with
+      | some wake, some stopCap =>
+          -- The identity compared with the settlement capability decides the case; `currentOwnerLane?` is read
+          -- only to obtain the token/index of a lane the identity has already confirmed.
+          let laneMatch ← ctx.matchesCurrentOwnerStop stopCap
+          match laneMatch, ctx.currentOwnerLane? with
+          | some true, some (token, index) => pure (token, index, wake, stopCap)
+          | some false, _ =>
+              -- A recorded identity names a lane other than the settlement capability: refuse.
+              k (.error (.userError
+                "Io.connect: the recorded current identity names a different lane than the settlement capability")) ctx
+              return
+          | _, _ =>
+              -- No recorded current identity (or an identity/lane pair that cannot both be true): a pinned
+              -- connect requires the identity to name its lane, and the writable worker index is never read as
+              -- a substitute.
+              k (.error (.userError
+                "Io.connect: a pinned connect requires a recorded current lane identity")) ctx
+              return
+      | _, _ =>
+          -- A pinned connect is settled and delivered through the connecting step's owner lane. A step without
+          -- that capability (synthetic or unbound) is refused here, before any loop, ticket or native
+          -- submission, rather than falling back to a route that cannot settle the attempt.
           k (.error (.userError "Io.connect: a pinned connect requires an owning carrier")) ctx
           return
+    -- The native loop is the calling thread's own carrier loop, so with an identity present that thread is the
+    -- lane the identity names and the selector itself reads no writable worker index; a thread with no loop is
+    -- refused below and the default context is never used for a pinned connect.
     let (table, loopCtx) ← clientLoopForCaller
     if loopCtx == 0 then
       k (.error (.userError "Io.connect: a pinned connect requires an owning carrier loop")) ctx
       return
-    let push : Task.Item → BaseIO Unit := fun it => do
-      wake it
-      npUvCtxWheelWake loopCtx
     let token ← connectNext.modifyGet fun n => (n, n + 1)
     if token == 0 then
       k (.error (.userError "Io.connect: the connect-token space is exhausted")) ctx
@@ -3091,8 +3372,36 @@ private def connectPinnedAttempt (addr : Std.Net.SocketAddress) (timeoutMs : UIn
           k (.error (.userError "Io.connect: the registration-ticket space is exhausted")) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    match ← register table token .connect ticket cell push with
-    | .error e => k (.error e) ctx
+    -- The one-shot owner settlement is registered before the parked entry or the native submission exists:
+    -- the stop section places the closed item on the owner's lane, and the completion commits the result
+    -- through the same registration. A refused registration means the close already took its registrations,
+    -- so this attempt settles closed now, on its own (owner) thread.
+    let some stopId ← Sched.Executor.OwnerStop.register stopCap
+        (resolveItem ctx.routeAt cell (.error loopGoneError)) | k (.error loopGoneError) ctx
+    -- The completion's origin is the current firing identity's comparison: the same lane as the settlement
+    -- capability, on a thread the runtime registered as that lane, commits owner-origin and needs no wake, while
+    -- a known different lane, a thread the runtime registered as another lane or did not register at all, or no
+    -- recorded identity at all commits foreign, whose accepted branch issues the executor's carrier wake itself.
+    -- The writable worker index takes no part, and the settlement capability stays both the registration target
+    -- and the lane the item lands on.
+
+    let laneOwned ← ctx.matchesCurrentOwnerStop stopCap
+
+    let commit : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+      match laneOwned with
+      | some false => fun id it => Sched.Executor.OwnerStop.commit stopCap id it
+      | some true  => fun id it => Sched.Executor.OwnerStop.commitOwner stopCap id it
+      | none       => fun id it => Sched.Executor.OwnerStop.commit stopCap id it
+
+    -- A refused commit means the stop section has already placed the closed item, so this delivery appends
+    -- nothing; the accepted foreign branch issues its own carrier wake, so this push adds none.
+    let push : Task.Item → BaseIO Unit := fun it => do
+      let _ ← commit stopId it
+      pure ()
+    match ← register table token .connect ticket cell push (deferred := true) (route := ctx.routeAt) with
+    | .error e =>
+        Sched.Executor.OwnerStop.cancel stopCap stopId
+        k (.error e) ctx
     | .ok () =>
       let submitted ← match addr with
         | .v4 a =>
@@ -3105,6 +3414,10 @@ private def connectPinnedAttempt (addr : Std.Net.SocketAddress) (timeoutMs : UIn
           npUvCtxConnect6T loopCtx bytes a.port.toUInt32 token timeoutMs ticket
       if submitted == 0 then
         withdraw table token .connect ticket
+        -- A local submission refusal is this step's own (owner) thread. No await has registered a waiter
+        -- yet, so the closed item can never call the continuation; retiring the registration and reporting
+        -- here settles it exactly once.
+        Sched.Executor.OwnerStop.cancel stopCap stopId
         k (.error (.userError "Io.connect: the loop refused a connect submission")) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
@@ -3112,7 +3425,16 @@ private def connectPinnedAttempt (addr : Std.Net.SocketAddress) (timeoutMs : UIn
             let out ← match r with
               | .ok (.accepted id)        => do
                   let c ← connOf id table loopCtx (pinned := true)
-                  Conn.setDelivery c owner wake wake
+                  let route := discardAdmission wake
+                  Conn.setDelivery c route route (some wake)
+                    (match ctx.ownerStop with
+                     | some cap =>
+                         some fun it => do
+                           match ← Sched.Executor.OwnerStop.register cap it with
+                           | some _ => return .accepted
+                           | none   => return .refused
+                     | none => none)
+                    (some stopCap)
                   pure (.ok (.ok (c, execToken, owner)))
               | .ok (.connectFailure st)  => pure (.ok (.error st))
               | .ok _                     => pure (.error (.userError "Io.connect: the loop delivered a mismatched completion"))
@@ -3195,7 +3517,8 @@ private def submitResolve (ctx : UInt64) (loop : Std.Mutex Table) (token : UInt3
     if t.stopped then return .refused (.userError "Io: the libuv loop has been stopped")
     if ← owner.isSet then return .cancelled
     let entry : Parked :=
-      { conn := token, op := .resolve, ticket := ticket, cell := cell, push := push, owner := some owner }
+      { conn := token, op := .resolve, ticket := ticket, cell := cell, push := push, owner := some owner,
+        route := fun _ it => push it }
     set { t with parked := t.parked ++ [entry] }
     let submitted ← if ctx == 0 then npUvResolveT host token ticket
                     else npUvCtxResolveT ctx host token ticket
@@ -3436,7 +3759,7 @@ def abortRead (c : Conn) : IO Bool := do
     return found
   match taken? with
   | some p =>
-      Task.Join.resolveFirst p.cell p.push
+      p.settle
         (.error (.userError "Io: the connection was closed while a read was parked"))
       return true
   | none => return false
@@ -3619,7 +3942,7 @@ private def Listener.abortAcceptUsing (l : Listener)
         | some foreignPush => fun it => do
             foreignPush it
             if li.route != .exclusive && li.ctx != 0 then npUvCtxWheelWake li.ctx
-      Task.Join.resolveFirst p.cell push
+      deliverResult push p.deferred p.route p.cell
         (.error (.userError "Io: the listener's accept loop was stopped"))
   | none => pure ()
   unless status == 1 do
@@ -3750,34 +4073,38 @@ private def recvCore (c : ConnImpl) (size : UInt64) (onRegistered : IO Unit) :
           k (.error (.userError "Io.Conn.recv: the registration-ticket space is exhausted")) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    let push ← c.joinPush ctx
-    let admitted : Except IO.Error Unit ←
-      if c.ctx == 0 then
-        (do
-          match ← register c.loop c.id .read ticket cell push with
-          | .error e => pure (.error e)
-          | .ok () =>
-            if (← npUvReadT c.id size ticket) == 0 then
-              withdraw c.loop c.id .read ticket
-              pure (.error (.userError "Io.Conn.recv: the loop refused a read submission"))
-            else pure (.ok ()))
-      else
-        (do
-          match ← carrierLoopForCtx? c.ctx with
-          | none =>
-              pure (.error loopGoneError)
-          | some l =>
-              l.admitRead (register c.loop c.id .read ticket cell push)
-                (npUvCtxReadT c.ctx c.id size ticket) (withdraw c.loop c.id .read ticket))
-    match admitted with
-    | .error e => k (.error e) ctx
-    | .ok () =>
-      onRegistered
-      (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
-        (fun r ctx' => k (match r with
-          | .ok (.read d) => .ok d
-          | .ok _         => .error (.userError "Io.Conn.recv: the loop delivered a mismatched completion")
-          | .error e      => .error e) ctx') ctx⟩
+    match ← c.joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
+    | none => k (.error loopGoneError) ctx
+    | some jp =>
+      let admitted : Except IO.Error Unit ←
+        if c.ctx == 0 then
+          (do
+            match ← register c.loop c.id .read ticket cell jp.push (deferred := jp.deferred) (route := ctx.routeAt) with
+            | .error e => pure (.error e)
+            | .ok () =>
+              if (← npUvReadT c.id size ticket) == 0 then
+                withdraw c.loop c.id .read ticket
+                pure (.error (.userError "Io.Conn.recv: the loop refused a read submission"))
+              else pure (.ok ()))
+        else
+          (do
+            match ← carrierLoopForCtx? c.ctx with
+            | none =>
+                pure (.error loopGoneError)
+            | some l =>
+                l.admitRead (register c.loop c.id .read ticket cell jp.push (deferred := jp.deferred) (route := ctx.routeAt))
+                  (npUvCtxReadT c.ctx c.id size ticket) (withdraw c.loop c.id .read ticket))
+      match admitted with
+      | .error e =>
+          jp.cancel
+          k (.error e) ctx
+      | .ok () =>
+        onRegistered
+        (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+          (fun r ctx' => k (match r with
+            | .ok (.read d) => .ok d
+            | .ok _         => .error (.userError "Io.Conn.recv: the loop delivered a mismatched completion")
+            | .error e      => .error e) ctx') ctx⟩
 
 def recv (c : Conn) (size : UInt64) : Task.EAsync IO.Error (Option ByteArray) :=
   recvCore c.toImpl size (pure ())
@@ -3909,17 +4236,23 @@ def recvStall (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64) :
     Task.EAsync IO.Error (Option (Option ByteArray)) :=
   ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error (Option (Option ByteArray)))))
-    let push ← (c.toImpl).joinPush ctx
-    monadLift (recvStallRaw c d size fun r =>
-      let out : Except IO.Error (Option (Option ByteArray)) :=
-        match r with
-        | none             => .ok none
-        | some (.ok d)     => .ok (some d)
-        | some (.error e)  => .error e
-      Task.Join.resolveFirst cell push out)
-    (Task.Async.await
-      (show Task.Task (Except IO.Error (Option (Option ByteArray))) from ⟨cell, ctx.cancel⟩)).step
-      (fun r ctx' => k r ctx') ctx⟩
+    match ← (c.toImpl).joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
+    | none => k (.error loopGoneError) ctx
+    | some jp =>
+      monadLift (try
+        recvStallRaw c d size fun r =>
+          let out : Except IO.Error (Option (Option ByteArray)) :=
+            match r with
+            | none             => .ok none
+            | some (.ok d)     => .ok (some d)
+            | some (.error e)  => .error e
+          deliverResult jp.push jp.deferred ctx.routeAt cell out
+      catch e =>
+        jp.cancel
+        throw e)
+      (Task.Async.await
+        (show Task.Task (Except IO.Error (Option (Option ByteArray))) from ⟨cell, ctx.cancel⟩)).step
+        (fun r ctx' => k r ctx') ctx⟩
 
 /-- **Send, raw**: like `send`, without the `Join` cell. The completion follows the connection's recorded shared
 route when it has one, so it runs on a carrier; otherwise it runs inline on the loop thread. A refused
@@ -4027,19 +4360,24 @@ def send (c : Conn) (data : ByteArray) : Task.EAsync IO.Error Unit :=
           k (.error (.userError "Io.Conn.send: the registration-ticket space is exhausted")) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    let push ← ci.joinPush ctx
-    match ← register ci.loop ci.id .write ticket cell push with
-    | .error e => k (.error e) ctx
-    | .ok () =>
-      if (← npUvCtxWriteT ci.ctx ci.id data ticket) == 0 then
-        withdraw ci.loop ci.id .write ticket
-        k (.error (.userError "Io.Conn.send: the loop refused a write submission")) ctx
-      else
-        (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
-          (fun r ctx' => k (match r with
-            | .ok .done => .ok ()
-            | .ok _     => .error (.userError "Io.Conn.send: the loop delivered a mismatched completion")
-            | .error e  => .error e) ctx') ctx⟩
+    match ← ci.joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
+    | none => k (.error loopGoneError) ctx
+    | some jp =>
+      match ← register ci.loop ci.id .write ticket cell jp.push (deferred := jp.deferred) (route := ctx.routeAt) with
+      | .error e =>
+          jp.cancel
+          k (.error e) ctx
+      | .ok () =>
+        if (← npUvCtxWriteT ci.ctx ci.id data ticket) == 0 then
+          withdraw ci.loop ci.id .write ticket
+          jp.cancel
+          k (.error (.userError "Io.Conn.send: the loop refused a write submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => k (match r with
+              | .ok .done => .ok ()
+              | .ok _     => .error (.userError "Io.Conn.send: the loop delivered a mismatched completion")
+              | .error e  => .error e) ctx') ctx⟩
 
 /-- **Send several buffers as one write.** One submission carrying every buffer, in order, so the peer reads one
 segment: the buffers are written back to back inside one `uv_write`, which is both what the operation means and
@@ -4058,19 +4396,24 @@ def sendAllWithRefusal (c : Conn) (chunks : Array ByteArray) (refusal : IO.Error
           k (.error (.userError "Io.Conn.sendAll: the registration-ticket space is exhausted")) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    let push ← ci.joinPush ctx
-    match ← registerOwned refusal ci .write ticket cell push with
-    | .error e => k (.error e) ctx
-    | .ok () =>
-      if (← npUvCtxWritevT ci.ctx ci.id chunks ticket) == 0 then
-        withdraw ci.loop ci.id .write ticket
-        k (.error (.userError "Io.Conn.sendAll: the loop refused a write submission")) ctx
-      else
-        (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
-          (fun r ctx' => k (match r with
-            | .ok .done => .ok ()
-            | .ok _     => .error (.userError "Io.Conn.sendAll: the loop delivered a mismatched completion")
-            | .error e  => .error e) ctx') ctx⟩
+    match ← ci.joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
+    | none => k (.error loopGoneError) ctx
+    | some jp =>
+      match ← registerOwned refusal ci .write ticket cell jp.push (deferred := jp.deferred) (route := ctx.routeAt) with
+      | .error e =>
+          jp.cancel
+          k (.error e) ctx
+      | .ok () =>
+        if (← npUvCtxWritevT ci.ctx ci.id chunks ticket) == 0 then
+          withdraw ci.loop ci.id .write ticket
+          jp.cancel
+          k (.error (.userError "Io.Conn.sendAll: the loop refused a write submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => k (match r with
+              | .ok .done => .ok ()
+              | .ok _     => .error (.userError "Io.Conn.sendAll: the loop delivered a mismatched completion")
+              | .error e  => .error e) ctx') ctx⟩
 
 /-- **Send several buffers as one write.** One submission carrying every buffer, in order, so the peer reads one
 segment: the buffers are written back to back inside one `uv_write`, which is both what the operation means and
@@ -4091,19 +4434,24 @@ def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
           k (.error (.userError "Io.Conn.shutdown: the registration-ticket space is exhausted")) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    let push ← ci.joinPush ctx
-    match ← register ci.loop ci.id .shutdown ticket cell push with
-    | .error e => k (.error e) ctx
-    | .ok () =>
-      if (← npUvCtxShutdownT ci.ctx ci.id ticket) == 0 then
-        withdraw ci.loop ci.id .shutdown ticket
-        k (.error (.userError "Io.Conn.shutdown: the loop refused a shutdown submission")) ctx
-      else
-        (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
-          (fun r ctx' => k (match r with
-            | .ok .done => .ok ()
-            | .ok _     => .error (.userError "Io.Conn.shutdown: the loop delivered a mismatched completion")
-            | .error e  => .error e) ctx') ctx⟩
+    match ← ci.joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
+    | none => k (.error loopGoneError) ctx
+    | some jp =>
+      match ← register ci.loop ci.id .shutdown ticket cell jp.push (deferred := jp.deferred) (route := ctx.routeAt) with
+      | .error e =>
+          jp.cancel
+          k (.error e) ctx
+      | .ok () =>
+        if (← npUvCtxShutdownT ci.ctx ci.id ticket) == 0 then
+          withdraw ci.loop ci.id .shutdown ticket
+          jp.cancel
+          k (.error (.userError "Io.Conn.shutdown: the loop refused a shutdown submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => k (match r with
+              | .ok .done => .ok ()
+              | .ok _     => .error (.userError "Io.Conn.shutdown: the loop delivered a mismatched completion")
+              | .error e  => .error e) ctx') ctx⟩
 
 /-- **Close and await the native close acknowledgement.** The shim's close callback is the point at which the
 slot is released, so this distinction matters for a caller that reuses a slot or reports a clean close.
@@ -4120,19 +4468,24 @@ def closeWaitWithRefusal (c : Conn) (refusal : IO.Error) :
           k (.error (.userError "Io.Conn.closeWait: the registration-ticket space is exhausted")) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    let push ← ci.joinPush ctx
-    match ← registerOwned refusal ci .close ticket cell push with
-    | .error e => k (.error e) ctx
-    | .ok () =>
-      if (← npUvCtxCloseT ci.ctx ci.id ticket) == 0 then
-        withdraw ci.loop ci.id .close ticket
-        k (.error (.userError "Io.Conn.closeWait: the loop refused a close submission")) ctx
-      else
-        (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
-          (fun r ctx' => k (match r with
-            | .ok .done => .ok ()
-            | .ok _     => .error (.userError "Io.Conn.closeWait: the loop delivered a mismatched completion")
-            | .error e  => .error e) ctx') ctx⟩
+    match ← ci.joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
+    | none => k (.error loopGoneError) ctx
+    | some jp =>
+      match ← registerOwned refusal ci .close ticket cell jp.push (deferred := jp.deferred) (route := ctx.routeAt) with
+      | .error e =>
+          jp.cancel
+          k (.error e) ctx
+      | .ok () =>
+        if (← npUvCtxCloseT ci.ctx ci.id ticket) == 0 then
+          withdraw ci.loop ci.id .close ticket
+          jp.cancel
+          k (.error (.userError "Io.Conn.closeWait: the loop refused a close submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => k (match r with
+              | .ok .done => .ok ()
+              | .ok _     => .error (.userError "Io.Conn.closeWait: the loop delivered a mismatched completion")
+              | .error e  => .error e) ctx') ctx⟩
 
 /-- **Close and await the native close acknowledgement.** The shim's close callback is the point at which the
 slot is released, so this distinction matters for a caller that reuses a slot or reports a clean close. A
@@ -4255,7 +4608,8 @@ loop delivers enqueues the body's continuation for a carrier instead of running 
 connection on the default context publishes no route and keeps that inline delivery. A connection a group
 listener accepted (`pinned`) already has the accepting worker's two pinned verbs installed by `Conn.setDelivery`
 before its first step, so this wrapper leaves that route alone: an owner-made completion takes the lane alone,
-a foreign one wakes the owner, and `joinPush` picks between them by the step's recorded worker.
+a foreign one wakes the owner, and an awaited completion on a step without an owner-stop capability picks
+between those two by the step's recorded worker.
 
 A handler reports failure through its `Task.EAsync IO.Error Unit` error rather than by throwing from that
 body. The group-serving routes resolve a carrier's raw-exit failure as the existing inner `.error` after
@@ -4266,7 +4620,7 @@ def Conn.serveBody (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : Task
     let ci := c.toImpl
     if ci.ctx != 0 && !ci.pinned then
       routeCellPublish ci.route
-        { ownerWorker := 0, ownerPush := ctx.resumeShared, foreignPush := ctx.resumeShared }
+        { ownerPush := ctx.resumeShared, foreignPush := ctx.resumeShared }
     (Conn.serve body c).step k ctx⟩
 
 /-- The non-blocking loop pass, routed to the calling thread's own carrier loop when it has one and to the

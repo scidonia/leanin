@@ -33,9 +33,8 @@
 # the owner-only lane push, which sets no readiness bit and broadcasts nothing.
 #
 # PCX3: B (worker 0 of executor B) calls the public `Pinned.await` on an already-completed public pinned child
-# of executor A (owner worker 0). The expected own-Then red at the unchanged base is `foreignAwaitResult=error`:
-# the current guard compares only worker numbers, so the foreign call returns the child's value. The A owner's
-# own `Pinned.await` on the same completed handle returns `42` first, as a setup control.
+# of executor A (owner worker 0). The A owner's own `Pinned.await` on the same completed handle returns `42`
+# first, as a setup control.
 #
 # Exit status: 0 the selected scenario's Then holds; 1 the selected scenario's own Then does not hold; 2 a setup
 # error before the assertion (build, compile, link, route start/return, a local client, an absent/repeated/
@@ -143,6 +142,7 @@ keep = (
     "LeanIn/Runtime/VM.c.o.export",
     "LeanIn/Runtime/Scope.c.o.export",
     "LeanIn/Runtime/AtomicUInt64.c.o.export",
+    "LeanIn/Runtime/Driver.c.o.export",
     "LeanIn/Task/Basic.c.o.export",
     "LeanIn/Task/Send.c.o.export",
     "LeanIn/Task/Error.c.o.export",
@@ -152,6 +152,7 @@ keep = (
     "LeanIn/Sched/Executor.c.o.export",
     "LeanIn/Sched/Pool.c.o.export",
     "LeanIn/Sched/Scheduler.c.o.export",
+    "LeanIn/Sched/LaneProvenance.c.o.export",
     "LeanIn/Data/Deque.c.o.export",
     "LeanIn/Data/Ring.c.o.export",
     "LeanIn/Data/Slots.c.o.export",
@@ -211,9 +212,9 @@ prepare_link() {
   fi
   local name
   for name in Runtime/Basic Runtime/Io Runtime/Net Runtime/Leaf Runtime/Time \
-              Runtime/AtomicUInt64 \
+              Runtime/AtomicUInt64 Runtime/Driver \
               Task/Basic Task/Error Task/Registry Task/Sync Task/Send \
-              Sched/Basic Sched/Executor Sched/Pool Sched/Scheduler \
+              Sched/Basic Sched/Executor Sched/Pool Sched/Scheduler Sched/LaneProvenance \
               Data/Deque Data/Ring Data/Slots \
               Model/Pool Model/Scheduler Model/Inject Model/Multi; do
     grep -q "LeanIn/$name.c.o.export" "$tmp/link.base" ||
@@ -1452,7 +1453,7 @@ check_pcx3() {
     assertion_failed "the foreign Pinned.await refusal is not the defined user error" \
       "foreignAwaitKind=$(field "$rec" foreignAwaitKind)" \
       "foreignAwaitText=$(field "$rec" foreignAwaitText)" "record: $rec"
-  [ "$(field "$rec" foreignAwaitText)" = "Pinned.await: worker 0 is not the owner 0 of the connection and its child 0, or this step is on a different executor" ] ||
+  [ "$(field "$rec" foreignAwaitText)" = "Pinned.await: the step is firing on worker 0, not the owner worker 0 (or it is on another executor)" ] ||
     assertion_failed "the foreign Pinned.await refusal text is not the defined one" \
       "foreignAwaitText=$(field "$rec" foreignAwaitText)" "record: $rec"
   printf 'PCX3 Then holds — ownerAwaitResult=ok|ownerAwaitValue=42|foreignAwaitResult=error|foreignAwaitKind=userError\n'

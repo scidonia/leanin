@@ -2303,19 +2303,42 @@ def withClient (addr : Std.Net.SocketAddress)
 /-! ## The owner-only pinned client
 
 A distinct client-side handle over the same ticketed runtime connection. It is pinned where its connect ran: the
-connect captures the registering step's owner route, native loop and executor identity, registers on that loop,
+connect captures the registering step's owner route, native loop and owner-stop capability, registers on that loop,
 submits there, and publishes the connection's delivery route before returning. Every operation must come from that
-owner; a foreign or unbound step — a different worker, or the same worker index of another executor — is refused
-before any socket work, on the existing `LeanIn.Net.Error.io` channel. The handle keeps a minimal locked duplex
-lifecycle: one read and one write may be active together, a second operation in an occupied direction is `.busy`,
-one close is elected and moves the handle from open through closing to terminal, a new operation while that close
-awaits native release is also `.busy`, and a released handle refuses new operations as `.closed`. A receive's
-native read is parked on the connection until it completes, and its completed outcome is stored in a one-slot
-buffer; the selectable read races only a non-consuming readiness wait against the caller's stop and deadline, so
-bytes that arrive after a lost wait stay for the next receive. TLS, a shared client and per-write cancellation are
-not part of this surface. -/
+owner; a step whose firing lane carries a different capability — another worker, or the same worker index of
+another executor — is refused before any socket work, on the existing `LeanIn.Net.Error.io` channel. The handle
+keeps a minimal locked duplex lifecycle: one read and one write may be active together, a second operation in an
+occupied direction is `.busy`, one close is elected and moves the handle from open through closing to terminal, a
+new operation while that close awaits native release is also `.busy`, and a released handle refuses new
+operations as `.closed`. A receive's native read is parked on the connection until it completes, and its completed
+outcome is stored in a one-slot buffer; the selectable read races only a non-consuming readiness wait against the
+caller's stop and deadline, so bytes that arrive after a lost wait stay for the next receive. TLS, a shared
+client and per-write cancellation are not part of this surface. -/
 
 namespace PinnedClient
+
+/-- One caller waiting on the elected close. A step that carries the owner-stop capability parks on its
+one-shot registration and retains the capability it registered with; a step without one parks on the typed
+shared-admission route it recorded, and the leader delivers the result there — settling it closed when that
+route reports the executor's closed admission. A step that carries neither is not parked at all: it is refused
+before this structure is built, because a Unit-only route cannot report that refusal. Either kind also keeps
+the context it parked with, and the settlement is built from it, so the item carries the follower's own token
+rather than the leader's. -/
+private structure CloseWaiter where
+  /-- The registration's capability and retirement number, when the waiting step carried the capability. The
+  capability is the one `register` was called on, so the settlement commits through that same full worker
+  identity rather than the leader's context. -/
+  stop : Option (Sched.Executor.OwnerStop Task.Item × Nat) := none
+  /-- The typed shared route of a step that carried no capability, answering the executor's admission decision
+  so a refused delivery is never reported as delivered. `none` for a step that parked on its registration. -/
+  admission : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none
+  /-- The waiting step's own context, captured where it parked. The result item and the closed fallback are
+  built from this context, so the follower's own token and ambient context travel with the settlement: the
+  leader's token is not the follower's, and cancelling it after the commit retires the registration must not
+  skip a follower that is still live. -/
+  ctx : Task.Ctx
+  /-- The joining caller's continuation; the item the arbitration selects resumes it. -/
+  run : Except LeanIn.Net.Error Unit → Task.Ctx → IO Unit
 
 /-- The handle's lifecycle, behind one lock: the two directional admissions, the close election, the terminal
 bit, and the read-path bookkeeping that keeps one native read and one buffered outcome at a time. -/
@@ -2328,22 +2351,25 @@ private structure State where
   closing : Bool := false
   /-- The handle has been released; new operations refuse as `.closed`. -/
   closed : Bool := false
-  /-- Calls waiting on the elected close, each with the route its continuation resumes through. -/
-  closeWaiters : List (Task.Join (Except IO.Error Unit) × (Task.Item → BaseIO Unit)) := []
+  /-- Calls waiting on the elected close. Each carries either its owner-stop registration or the ordinary
+  route it recorded, so a joined caller whose executor has closed admission is settled rather than assumed
+  resumed. -/
+  closeWaiters : List CloseWaiter := []
   /-- One native read is outstanding; no second native read starts until its outcome has been published. -/
   inflight : Bool := false
   /-- A completed read outcome waits in the slot and has not been taken. -/
   buffered : Bool := false
 
-/-- The representation: the connection, the executor-and-worker owner identity its connect captured, the
-lifecycle lock, and the one-slot read path that retains a completed read across a lost caller wait. -/
+/-- The representation: the connection, the owner-stop capability of the lane its connect ran on, the lifecycle
+lock, and the one-slot read path that retains a completed read across a lost caller wait. -/
 private structure Impl where
   conn : LeanIn.Runtime.Conn
-  /-- The stable identity of the executor the connect ran on. Paired with `ownerWorker`, because another
-  executor's worker `0` is a different owner. -/
-  ownerToken : Sched.Executor.OwnerToken
-  /-- The worker index that ran the connect, read as the executor indexes carriers. -/
-  ownerWorker : Nat
+  /-- The route/settlement capability the connect captured: the full worker identity — the executor's minted
+  token and the normalized worker index — every operation's firing lane must name, and the operation's thread to
+  be registered by the runtime as that lane. It is the reference
+  `Ctx.matchesCurrentOwnerStop` compares against (and the fallback `OwnerStop.same` operand for a context with
+  no current identity), so the gate never trusts the writable `Ctx.worker`/`workerKnown` pair. -/
+  ownerStop : Sched.Executor.OwnerStop Task.Item
   state : Std.Mutex State
   /-- The one-slot read path: a native read publishes its completed outcome here, and a caller takes it only
   after the non-consuming readiness wait has won. -/
@@ -2386,22 +2412,41 @@ private def toImpl (pc : PinnedClient) : Impl := (PinnedClient.spec).toImpl pc
 private def ownerRefusal : LeanIn.Net.Error :=
   .io "PinnedClient: operation is not on its owning carrier"
 
-/-- The owner identity of the step that is running, read at that step: the executor's opaque token and the
-worker index, taken together from one context so neither can be paired with the other's origin. -/
-private def stepOwner? : Task.Async (Option (Sched.Executor.OwnerToken × Nat)) :=
-  withCtx fun ctx =>
-    pure (match ctx.executorToken, ctx.worker? with
-      | some token, some worker => some (token, worker)
-      | _, _ => none)
+/-- The optional settlement/route capability the step's context carries, read at that step. It is only the
+connection's captured owner here: the owner gate compares the firing lane's current identity through
+`Ctx.matchesCurrentOwnerStop` and keeps this capability as the fallback comparison for a context that carries
+no current identity. `Ctx.at` stores it for settlement routing alone. -/
+private def stepOwner? : Task.Async (Option (Sched.Executor.OwnerStop Task.Item)) :=
+  withCtx fun ctx => pure ctx.ownerStop
 
-/-- Refuse unless this step is the handle's owner: the same executor identity and the same worker index the
-connect captured. A foreign executor's worker `0` and an unbound step both count as foreign. -/
+/-- Whether the step's firing lane is the lane `routeCap` names. `Ctx.matchesCurrentOwnerStop` answers `some true`
+or `some false` when a current identity exists; a missing or mismatched executor token is a known non-match, and
+so is a firing thread the runtime did not register as that lane — another lane's thread or an unregistered one.
+It answers `none` only when the context carries no current identity. A token-bearing context with no current
+identity is foreign and cannot use its settlement capability as a substitute; only a context with no executor
+token and no current identity falls back to comparing the optional settlement `ctx.ownerStop` with `routeCap`.
+The writable `Ctx.worker`/`workerKnown` pair is never read. -/
+private def ownerHere? (c : Task.Ctx) (routeCap : Sched.Executor.OwnerStop Task.Item) : IO Bool := do
+  match ← c.matchesCurrentOwnerStop routeCap with
+  | some b => pure b
+  | none =>
+      if c.executorToken.isNone then
+        match c.ownerStop with
+        | some own => pure (Sched.Executor.OwnerStop.same own routeCap)
+        | none     => pure false
+      else pure false
+
+/-- Refuse unless this step is the handle's owner: the firing lane's current identity names the capability the
+connect captured, compared through `Ctx.matchesCurrentOwnerStop`. A current identity whose executor token is
+absent or differs from the context's recorded token is refused, as is a token-bearing context with no current
+identity, even if it carries a settlement capability. The `ctx.ownerStop` fallback is taken only for a context
+with no executor token and no current identity (one built outside the runtime). A foreign executor's worker `0`,
+a different worker of the same executor, and an unbound step therefore all fail. The trusted-runtime
+precondition is that the step runs under a runtime-built `Task.Ctx`, whose identity-only lookup names the lane it
+fires on. Writable worker metadata is never read. -/
 private def requireOwner (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit := do
-  match ← Task.EAsync.ofAsync stepOwner? with
-  | some (token, worker) =>
-      if token.same (toImpl pc).ownerToken && worker == (toImpl pc).ownerWorker then pure ()
-      else throw ownerRefusal
-  | none => throw ownerRefusal
+  let ok ← Task.EAsync.ofAsync (withCtx fun ctx => ownerHere? ctx (toImpl pc).ownerStop)
+  if ok then pure () else throw ownerRefusal
 
 /-- What a directional admission decided. -/
 private inductive Direction where
@@ -2443,18 +2488,24 @@ private def withDirection {α : Type} (pc : PinnedClient) (reading : Bool)
 
 /-- **Open a pinned client** to a caller-resolved address. The connect registers on the caller's own carrier: its
 waiter is submitted on that native context, its completion is enqueued on the owner lane and woken there, and the
-connection's delivery route is published before this returns. The handle's owner is the executor identity and the
-worker that ran the connect; a step that owns no carrier is refused by the runtime rather than falling back to
-shared delivery. -/
+connection's delivery route is published before this returns. The handle's owner is the route capability of the
+lane that ran the connect, captured here and compared by every later operation's firing identity; the runtime
+refuses a step without that capability before native submission rather than falling back to shared delivery. -/
 def connect (addr : Std.Net.SocketAddress)
     (timeout : Std.Time.Millisecond.Offset := 10000) :
     Task.EAsync LeanIn.Net.Error PinnedClient := do
-  let (conn, token, owner) ← mapConnect (Runtime.Io.connectPinnedChecked addr (timeoutMs timeout))
+  -- Capture the settlement/route capability the pinned connect validates (`ctx.ownerStop`) from the same step,
+  -- so the stored owner is exactly the lane the native route will run on; every later operation compares its
+  -- current firing identity against it. The runtime's own preflight refuses a step without this capability
+  -- before any native submission, so this local refusal states the same precondition.
+  let some ownerStop ← Task.EAsync.ofAsync stepOwner?
+    | throw (.io "PinnedClient.connect: the owning step carried no owner-stop capability")
+  let (conn, _, _) ← mapConnect (Runtime.Io.connectPinnedChecked addr (timeoutMs timeout))
   let state ← liftIO (Std.Mutex.new ({} : State))
   let slot ← liftIO (ReadSlot.new : IO ReadSlot)
   let hooks ← liftIO Runtime.Hooks.new
   let suffix ← liftIO (Std.Mutex.new ByteArray.empty)
-  return PinnedClient.ofImpl ⟨conn, token, owner, state, slot, hooks, suffix⟩
+  return PinnedClient.ofImpl ⟨conn, ownerStop, state, slot, hooks, suffix⟩
 
 /-- The bytes a previous sized take left from one slot outcome, in order, bounded by `limit`; a zero limit takes
 the whole suffix. -/
@@ -2580,58 +2631,197 @@ def sendAll (pc : PinnedClient) (data : Array ByteArray) : Task.EAsync LeanIn.Ne
   requireOwner pc
   withDirection pc false (fun conn => Runtime.Io.sendAll conn data)
 
-/-- The role one close call took: nothing left to do, joining the elected attempt, or leading it. -/
+/-- The role one close call took: nothing left to do, joining the elected attempt, leading it, or failing
+before a settlement could be installed. -/
 private inductive CloseRole where
   | done
   | follower
+  /-- The close already took its registrations: no settlement can be installed, so settle the caller closed. -/
+  | refused
+  /-- The step carries neither the owner-stop capability nor the typed shared-admission route, so no route of
+  its own can observe the executor's stop refusal. Nothing was registered or parked; the call is failed
+  locally rather than settled as if the executor had closed. -/
+  | unroutable
   | leader
+
+/-- The error a joining close reports when its step has neither the owner-stop capability nor the typed
+shared-admission route: its parked result would have no route that could observe the executor's stop refusal.
+This is a local route failure, not the executor's closed admission. -/
+private def unroutableCloseError : LeanIn.Net.Error :=
+  .io "PinnedClient.close: the joining step carries neither an owner-stop registration nor a typed \
+    shared-admission route, so the close result cannot observe the executor's refusal"
 
 /-- **Close the connection.** Owner-only. The first call leads; calls that arrive while it is in flight join its
 result, and a call on a released handle is a no-op. A failed attempt leaves the handle unreleased, so a later call
-leads a fresh attempt rather than reporting success for a socket that is still open. -/
-def close (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit := do
-  requireOwner pc
-  let cell ← Task.EAsync.ofAsync
-    (Task.Async.ofIO (Task.Join.new : IO (Task.Join (Except IO.Error Unit))))
-  let token ← Task.EAsync.ofAsync (Task.Async.ofIO Task.Cancel.new)
-  let role ← Task.EAsync.ofAsync (withCtx fun ctx =>
-    (toImpl pc).state.atomically do
-      let s ← get
-      if s.closed then return CloseRole.done
-      else if s.closing then
-        set { s with closeWaiters :=
-          (cell, ctx.ownerWake?.getD ctx.resumeShared) :: s.closeWaiters }
-        return CloseRole.follower
-      else
-        set { s with closing := true }
-        return CloseRole.leader)
-  match role with
-  | .done => pure ()
-  | .follower =>
-      let r ← Task.EAsync.ofAsync (Task.Async.await
-        (show Task.Task (Except IO.Error Unit) from ⟨cell, token⟩))
+leads a fresh attempt rather than reporting success for a socket that is still open.
+
+A joining call is classified first and installs its closed settlement in the same state section that makes it a
+joiner, before its step ends without resuming: a leader or a released handle never leaves a registration behind,
+and `OwnerStop.cancel` is never relied on to retract a hook the stop section may already have drained.
+`OwnerStop.commit` is the single arbitration, made through the capability the registration retained so it acts on
+the registering step's own worker identity. The leader chooses the no-wake `commitOwner` when its current firing
+identity names that same lane, and the foreign `commit` (which makes the lane ready and wakes a parked carrier)
+otherwise; the item it commits still carries the follower's saved context. If the leader's commit wins it
+retires the registration and queues the exact result item on the owner's lane; if the stop wins, the stop section
+places the registered closed item instead. Either way exactly one item runs, and it calls the joining caller's own
+continuation - with the committed result or with the closed error.
+
+A joining step whose context carries no capability cannot install a stop settlement; it parks only when its
+context also carries the typed shared-admission route, and the leader then delivers the result on that route.
+When the route reports the executor's closed admission, the leader settles the follower closed by firing a
+closed fallback item through the item's own token gate on the read-only lane the follower's context records
+(`Ctx.currentOwnerLane?`) — not by calling its continuation directly, not by queueing on the stopped lane, and
+never from the writable `worker` field — so a follower whose token was cancelled meanwhile is skipped and a live
+one gets exactly `.error .closed` under its own rebound context. A follower context that records no current lane
+does not fabricate one: its own token gate still decides, so a cancelled follower takes its local cancellation
+terminal without its continuation running, and a live one gets `.error .closed` under its saved context. A
+context with neither the capability nor that sidecar is refused before any registration or waiter is installed:
+a Unit-only route cannot observe a refused delivery, so parking on it would silently strand the caller, and
+reporting it closed would fabricate the executor's admission. The refusal is a local `.io` route error. A
+capability whose `register` already answers `none` means the close took its registrations, so that call settles
+closed at once instead of parking on nothing. A parked follower's registered item and closed fallback are built
+from the context that step parked with, so cancelling the leader's token after the commit retires the
+registration does not skip the follower. -/
+def close (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit :=
+  ⟨fun k ctx =>
+    (requireOwner pc).step (fun r ctx1 =>
       match r with
-      | .ok ()   => pure ()
-      | .error e => throw (ofCarrierIO e)
-  | .leader =>
-      -- Close the slot before the native release: a caller parked on readiness is woken with `.closed`, and a
-      -- read that completes after this point publishes nothing.
-      liftIO (ReadSlot.close (toImpl pc).slot)
-      let result ← captureIO
-        (Runtime.Io.closeWaitWithRefusal (toImpl pc).conn Runtime.Io.loopGoneError)
-      let waiters ← liftIO ((toImpl pc).state.atomically do
-        let s ← get
-        let closed := match result with
-          | .ok ()   => true
-          | .error _ => s.closed
-        let waiters := s.closeWaiters
-        set { s with closing := false, closed := closed, closeWaiters := [] }
-        return waiters)
-      for (cell, push) in waiters do
-        liftIO (Task.Join.resolveFirst cell push result)
-      match result with
-      | .ok ()   => pure ()
-      | .error e => throw (ofCarrierIO e)
+      | .error e => k (.error e) ctx1
+      | .ok () => do
+          -- The joining caller's settlement is built from this step's own continuation, so the item the
+          -- arbitration selects is what resumes it.
+          let closedItem : Task.Item :=
+            Task.Item.ofDeferred ctx1 fun ctx' => k (.error .closed) ctx'
+          -- Classify and, for a joiner, install its closed settlement in the same state section: a leader or
+          -- a released handle therefore never leaves a registration for the stop section to drain, and a
+          -- joiner cannot be missed by a leader that drains `closeWaiters` first. The registration is not
+          -- made speculatively, because `OwnerStop.cancel` cannot retract a hook the stop section has taken.
+          let role ← (toImpl pc).state.atomically do
+            let s ← get
+            if s.closed then return CloseRole.done
+            else if s.closing then
+              match ctx1.ownerStop with
+              | some cap =>
+                  match ← Sched.Executor.OwnerStop.register cap closedItem with
+                  | some id =>
+                      set { s with closeWaiters :=
+                        { stop := some (cap, id), ctx := ctx1, run := k } :: s.closeWaiters }
+                      return CloseRole.follower
+                  | none =>
+                      -- The close already took its registrations: no settlement can be installed and no
+                      -- route outlives the closed admission, so settle this caller closed now.
+                      return CloseRole.refused
+              | none =>
+                  -- No capability: the typed shared-admission sidecar is the only route that reports the
+                  -- executor's stop refusal. A context that records no executor identity was refused by the
+                  -- owner check above, so what reaches here is an owner-bearing `Task.Ctx.at`, which may
+                  -- default `ownerStop` to none. Without the sidecar its Unit-only `resumeShared` cannot
+                  -- observe that refusal, so refuse the call locally before any registration or waiter is
+                  -- installed rather than park it and silently report it delivered.
+                  match ctx1.resumeSharedAdmission with
+                  | some admission =>
+                      set { s with closeWaiters :=
+                        { admission := some admission, ctx := ctx1, run := k } :: s.closeWaiters }
+                      return CloseRole.follower
+                  | none =>
+                      return CloseRole.unroutable
+            else
+              set { s with closing := true }
+              return CloseRole.leader
+          match role with
+          | .done => k (.ok ()) ctx1
+          | .refused => k (.error .closed) ctx1
+          | .unroutable => k (.error unroutableCloseError) ctx1
+          | .follower => pure ()
+          | .leader =>
+              ReadSlot.close (toImpl pc).slot
+              (captureIO (Runtime.Io.closeWaitWithRefusal (toImpl pc).conn Runtime.Io.loopGoneError)).step
+                (fun r ctx2 => do
+                  -- `captureIO` wraps the operation's own outcome: the outer error channel is the Net error
+                  -- (always `ok` for it), the inner is `closeWaitWithRefusal`'s `IO.Error` result. Unwrap both
+                  -- into the one leader outcome the joiners must observe.
+                  let result : Except LeanIn.Net.Error Unit :=
+                    match r with
+                    | .error e => .error e
+                    | .ok inner =>
+                        match inner with
+                        | .ok ()   => .ok ()
+                        | .error e => .error (ofCarrierIO e)
+                  -- The attempt is terminal on either outcome, so the election and every joiner are detached
+                  -- under the one state lock before any of them is resumed: a later `close` leads a fresh
+                  -- attempt (a failure leaves the handle unreleased), and no joined caller is left on a stop
+                  -- hook. The leader's own outcome is the joiners' committed result; when the stop section
+                  -- already took a registration its closed item is that joiner's settlement instead.
+                  let waiters ← (toImpl pc).state.atomically do
+                    let s ← get
+                    let closed := match result with
+                      | .ok ()   => true
+                      | .error _ => s.closed
+                    let ws := s.closeWaiters
+                    set { s with closing := false, closed := closed, closeWaiters := [] }
+                    return ws
+                  for w in waiters do
+                    -- Each waiter's settlement is built from the context it parked with: its own token and
+                    -- ambient context, with only the route read at the worker that fires it. Building the
+                    -- item from the leader's context here would stamp it with the leader's token, and a
+                    -- cancellation of that token after the commit above retired the registration would
+                    -- skip the still-live follower entirely.
+                    let item : Task.Item :=
+                      Task.Item.ofDeferred w.ctx fun ctx' => w.run result ctx'
+                    match w.stop with
+                    | some (cap, stopId) =>
+                        -- The delivery origin is the leader's current firing lane alone: a current identity
+                        -- that names the follower's route cap is owner-made and takes the lane without a
+                        -- wake; a different identity, or no current identity at all, is foreign and makes
+                        -- the lane ready and wakes the parked owner. The settlement target stays this
+                        -- waiter's `cap`/`stopId`, and the item stays stamped with `w.ctx`, so it still runs
+                        -- under the follower's own context.
+                        let laneOwned ← ctx2.matchesCurrentOwnerStop cap
+                        match laneOwned with
+                        | some true =>
+                            let _ ← Sched.Executor.OwnerStop.commitOwner cap stopId item
+                            pure ()
+
+                        | some false =>
+                            let _ ← Sched.Executor.OwnerStop.commit cap stopId item
+                            pure ()
+                        | none =>
+                            let _ ← Sched.Executor.OwnerStop.commit cap stopId item
+                            pure ()
+                    | none =>
+                        -- A caller with no capability parked on its typed shared-admission route, and the
+                        -- item and the closed fallback both carry its own stored context: a live delivery
+                        -- succeeds on that route, and a refused delivery settles the follower closed.
+                        match w.admission with
+                        | some typed =>
+                            match ← typed item with
+                            | .accepted => pure ()
+                            | .refused  =>
+                                -- The route refused: the executor's pinned admission is closed, so nothing
+                                -- is queued on the stopped owner lane. The follower's own deferred item is
+                                -- fired through its token gate on the read-only lane its context records;
+                                -- the writable `worker` field selects no lane here.
+                                let fallback : Task.Item :=
+                                  Task.Item.ofDeferred w.ctx fun ctx' => w.run (.error .closed) ctx'
+                                match w.ctx.currentOwnerLane? with
+                                | some (_, lane) =>
+                                    fallback.fireWith lane
+                                | none =>
+                                    -- No current identity: no lane can be selected without the writable
+                                    -- worker field, so there is no `fireWith` target. The follower's own
+                                    -- token still gates its terminal: a cancelled follower takes its
+                                    -- local cancellation terminal and its continuation is not invoked, and
+                                    -- a live one gets exactly `.error .closed` under its own saved
+                                    -- context.
+                                    unless ← fallback.cancelled do
+                                      w.run (.error .closed) w.ctx
+                        | none =>
+                            -- No waiter is installed without a registration or the typed route, so this
+                            -- cannot arise; fail loudly rather than claim a delivery no route made.
+                            w.run (.error unroutableCloseError) w.ctx
+                  match result with
+                  | .ok ()   => k (.ok ()) ctx2
+                  | .error e => k (.error e) ctx2) ctx1) ctx⟩
 
 /-- **The `Transport` dictionary for a pinned client.** The selectable read is the slot-backed `recv?`: a stop
 returns outer `none`, an expired deadline `.error .deadline`, and neither consumes the read's outcome. A carrier
