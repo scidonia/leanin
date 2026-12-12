@@ -1672,12 +1672,12 @@ the shared list — and the link holds until the creator's carrier is **parked**
 `parked` count, so the completion arrives at a wait that the wake has to reach. The link's completion resolves
 the creator's cell, and the creator's continuation runs wherever that resolution's route sends it.
 
-Both arms' waits are **round counts**, never clocks: a round is a locked read of a cell the composition owns
-(`Join.value?`, `Executor.observe`), so an expiry is a reading — `resolverRounds` and `completionRounds` at the
-bound — and not a hang, and the shell's watchdog stays only a hang bound. The bound is larger than the
-dispatch-only modes' 20000 because these arms wait for a dedicated thread's *first shift* and for an item to be
-taken and run on it: thousands of lock acquisitions' worth of work rather than one wake, which is what the
-record's round fields let a reader see.
+Both arms' waits are **round counts**, never clocks: a round is one read of a cell the composition owns
+(`Join.value?`'s acquire load of the published value, or `Executor.observe`'s locked observation), so an
+expiry is a reading — `resolverRounds` and `completionRounds` at the bound — and not a hang, and the shell's
+watchdog stays only a hang bound. The bound is larger than the dispatch-only modes' 20000 because these arms
+wait for a dedicated thread's *first shift* and for an item to be taken and run on it: thousands of rounds'
+worth of work rather than one wake, which is what the record's round fields let a reader see.
 
 Diagnostic: `lake exe controls --executor-route [--bound N]`. -/
 def executorRoute (bound : Nat) : IO UInt32 := do
@@ -1708,8 +1708,8 @@ def executorRoute (bound : Nat) : IO UInt32 := do
   let continuationTid ← IO.mkRef (0 : UInt64)
   let continuationRuns ← IO.mkRef (0 : Nat)
   -- The mode's own two gates, as cells rather than bare flags: every wait below reads them through the
-  -- cell's lock, so a round is a lock acquisition — the shape `--runtime-carriers`' round counts have — and a
-  -- write by the peer is visible to the reader rather than left to a spin over an unsynchronised field.
+  -- cell's acquire load, so a round is one atomic read — the shape `--runtime-carriers`' round counts have — and
+  -- a write by the peer is visible to the reader rather than left to a spin over an unsynchronised field.
   let resolvedCell ← Task.Join.new (α := Unit)
   let continuationCell ← Task.Join.new (α := Unit)
   let before ← er.snapshot
