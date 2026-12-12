@@ -44,7 +44,7 @@ This section tests a question specific to a value-bearing wakeup: `trySend` enqu
 
 ### From the systems side
 
-Read cancellation as a token check at dispatch plus a first-wins terminal write, not as thread interruption. A pinned cancel is a message to the owner; the Service's own stop-handle accounting is [07 — Service](07-service.md).
+Read cancellation as a token check at dispatch plus a first-wins terminal write, not as thread interruption. A pinned cancel is a message to the owner; the Service's own stop-handle accounting is [08 — Service](08-service.md).
 
 ### From the Lean side
 
