@@ -3,6 +3,7 @@ module
 public import Std
 public import LeanIn.Data.Deque
 public import LeanIn.Sched.Pool
+public import LeanIn.Sched.OwnerCell
 public import LeanIn.Model.Multi
 public import LeanIn.Sched.Scheduler
 public import LeanIn.Runtime.AtomicUInt64
@@ -21,8 +22,9 @@ set_option linter.unusedSectionVars false
 
 `Sched.Pool` is one worker's queue and `Sched.Scheduler` is the wake protocol's abstract state; this file is
 where a *set* of them is held together, and the shape follows from one decision: **a worker's queue is its
-own, and the inject is shared**. So there is one `Std.Mutex` per worker's pool and one for the shared cell
-holding the inject's items *and* the idle bookkeeping — the parked count, the carrier count and the stopping
+own, and the inject is shared**. So each worker's pool has one `OwnerCell` (a `BaseMutex` and one state reference),
+while the shared cell has one `Std.Mutex` holding the inject's items *and* the idle bookkeeping — the parked count,
+the carrier count and the stopping
 flag. The parked count lives with the inject's contents because a push that must unpark and a park that must
 re-check the inject are then the *same* critical section: that is what makes a cross-carrier wake impossible
 to lose between the check and the wait. A carrier's pinned lane adds its own mutex and one atomic readiness
@@ -38,7 +40,7 @@ accepted item from one the close left out.
 
 | queue | lock | transactions |
 |---|---|---|
-| worker `i`'s pool | that pool's own mutex | take slot/flush/ring; a local submit into the ring; a local spawn into the slot; the tick; one thief's steal; a metrics read |
+| worker `i`'s pool | its `OwnerCell` lock | take slot/flush/ring; a local submit into the ring; a local spawn into the slot; the tick; one thief's steal; a metrics read |
 | the shared inject and its idle counters | the inject's own mutex | push one and unpark one parked worker; pop one; park (re-check the inject, record the park, wait); stop (set the flag, notify all); append or pop one owner-poll prompt; a metrics read |
 
 **Lock order: pool → inject, everywhere.** The paths that take both are a local push whose placement
@@ -451,7 +453,7 @@ private def pop (lane : PinnedLane α) : Option (α × PinnedLane α) :=
 end PinnedLane
 
 
-/-- An executor: one mutex per worker's pool, one per worker's pinned lane, one readiness word per lane outside
+/-- An executor: one `OwnerCell` per worker's pool, one mutex per worker's pinned lane, one readiness word per lane outside
 every lock, one admission word for every foreign pinned push, one mutex over the shared cell, and one condvar
 every park waits on. -/
 structure Executor (α : Type) (cap : Nat) where
@@ -460,7 +462,7 @@ structure Executor (α : Type) (cap : Nat) where
   `LeanIn.Data.Deque`: the capacity is the model's bound rather than an in-place `Array`'s, and the store is
   never written in place, so a transaction stores only the value it computed and pays no placeholder cell or
   cap-sized copy. -/
-  private workers           : Array (Std.Mutex (Pool α cap))
+  private workers           : Array (OwnerCell (Pool α cap))
   /-- One pinned FIFO per carrier, behind its own lock. Only that carrier takes from it; it is not a pool
   lane, so no placement rule, flush or steal can move an entry. -/
   private pinned            : Array (Std.Mutex (PinnedLane α))
@@ -548,7 +550,7 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
   -- A pool and a pinned lane per carrier, and never zero: every transaction resolves its worker index modulo
   -- these counts, and the proof each array carries is what makes that index land inside one of them.
   let n := max 1 workers
-  let ⟨ws, hws⟩ ← buildCells n (Std.Mutex.new (emptyPool α cap))
+  let ⟨ws, hws⟩ ← buildCells n (OwnerCell.new (emptyPool α cap))
   let ⟨ps, hps⟩ ← buildCells n (Std.Mutex.new ({} : PinnedLane α))
   let ⟨rs, hrs⟩ ← buildCells n (LeanIn.Runtime.AtomicUInt64.new 0)
   have hn : 0 < n := Nat.lt_of_lt_of_le Nat.zero_lt_one (Nat.le_max_left 1 workers)
@@ -606,9 +608,9 @@ def Executor.newMetered (α : Type) (cap : Nat) (workers : Nat) : IO (Executor �
   let e ← Executor.new α cap workers
   return { e with metered := true }
 
-/-- Worker `i`'s lock, taken modulo the carrier count. The executor carries the proof that its worker array is
-nonempty, so the modulo index is always in range and there is no fallback cell. -/
-def Executor.cell (e : Executor α cap) (i : Nat) : Std.Mutex (Pool α cap) :=
+/-- Worker `i`'s pool cell, taken modulo the carrier count. The executor carries the proof that its worker array
+is nonempty, so the modulo index is always in range and there is no fallback cell. -/
+def Executor.cell (e : Executor α cap) (i : Nat) : OwnerCell (Pool α cap) :=
   e.workers[i % e.workers.size]'(Nat.mod_lt _ e.sizePos.1)
 
 /-- Worker `i`'s pinned lane, resolved the same way as its pool. -/
@@ -1142,13 +1144,17 @@ The push is owner-made — a step's own re-enqueue takes the route of the worker
 and takes no second section; the overflow, if any, unparks through `pushItems` as every shared push does.
 
 `@[inline]`: a per-item hot path, like `takeFor` — the body is one pool transaction. -/
+-- the owner section is total BaseIO, so lock/set/unlock needs no unwind path; if any throwing or partial operation is ever added here, the design must change.
 @[inline]
-def Executor.submitLocalRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit :=
-  (e.cell i).atomically do
-    let p ← get
-    let r := p.submit x
-    set r.2
-    if !r.1.isEmpty then e.pushItems r.1
+def Executor.submitLocalRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
+  let cell := e.cell i
+  cell.lockOwner
+  let p ← cell.getOwner
+  let r := p.submit x
+  cell.setOwner r.2
+  -- Keep the overflow append inside the pool lock to preserve the existing pool → inject accounting window.
+  if !r.1.isEmpty then e.pushItems r.1
+  cell.unlockOwner
 
 /-- **T2, the local spawn**: worker `i`'s LIFO slot, displacing its occupant through the same placement
 rule a submit uses. Owner-made, so no wake (see `submitLocalRaw`). -/
@@ -1190,13 +1196,17 @@ the allowance.
 
 The record stops at the pool because what the caller adds differs: `takeOrdinary` adds one steal attempt and
 the shared list, and the driver's `takeReport` adds the shared list alone. -/
+-- the owner section is total BaseIO, so lock/set/unlock needs no unwind path; if any throwing or partial operation is ever added here, the design must change.
 private def Executor.takeOrdinaryReport (e : Executor α cap) (i : Nat) : IO (TakeReport α cap) := do
-  (e.cell i).atomically do
-    let p ← get
-    let rep := p.takeReport
-    set rep.pool
-    if !rep.flushed.isEmpty then e.pushItems rep.flushed
-    return rep
+  let cell := e.cell i
+  cell.lockOwner
+  let p ← cell.getOwner
+  let rep := p.takeReport
+  cell.setOwner rep.pool
+  -- Keep the flush append inside the pool lock to preserve the existing pool → inject accounting window.
+  if !rep.flushed.isEmpty then e.pushItems rep.flushed
+  cell.unlockOwner
+  return rep
 
 /-- **The ordinary take for worker `i`**: its own queue first — the slot while the allowance lasts, else the
 slot cleared for the shared list and then the ring — then one steal attempt against one other worker,
