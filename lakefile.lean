@@ -34,9 +34,36 @@ extern_lib netuv pkg := do
     #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
   buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "netuv") #[oJob]
 
+/-- The private pinned lane's cell: `c/pinned_cell.c` compiled and archived the same way, into
+`.lake/build/lib/libpinned_cell.a`. A Lake-built executable includes the package's extern archives itself, so it
+needs no `-lpinned_cell`; a manual `leanc` link adds `-lpinned_cell` after `-lleanin_LeanIn`. -/
+extern_lib pinned_cell pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "pinned_cell.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "pinned_cell.o") srcJob
+    #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "pinned_cell") #[oJob]
+
+/-- The benchmark's variant object: the same C source compiled with the bench-only guard, so it carries a second
+copy of the cell under `np_pinned_bench_cell_*` plus the `np_pinned_probe_*` helpers, including the MT sample
+between the mark and the append. The production archive above contains no probe and no bench symbol. A Lake-built
+executable links both package archives; the bench object is pulled only by an executable that references one of
+its symbols, so the other executables carry none of it. -/
+extern_lib pinned_cell_bench pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "pinned_cell.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "pinned_cell_bench.o") srcJob
+    #["-fPIC", "-DPINNED_CELL_BENCH_ONLY", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "pinned_cell_bench") #[oJob]
+
 /-- Link arguments for the socket layer: the shim Lake builds above (at the package's own build directory), and
 the `libuv` it wraps, which stays a system dependency -- `uv.h` and `-luv` are needed to link it at all. -/
 def netuvLinkArgs : Array String := #["-L", ".lake/build/lib", "-lnetuv", "-luv"]
+
+/-- The private pinned lane's instrument, driven by `tests/pinned-private-lane.sh`'s native selectors. It links
+the socket shim (the cell uses libuv's mutex) and Lake includes the package's extern archives, so the cell's
+archive comes with it. -/
+lean_exe pinnedPrivateBench where
+  root := `LeanIn.Exe.PinnedPrivateBench
+  moreLinkArgs := netuvLinkArgs
 
 /- The library is the only default target, and that is deliberate. Every executable of this package links the
 socket shim, so building **any** of them needs `libuv` -- a bare `lake build` is what a registry and a

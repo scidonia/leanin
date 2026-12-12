@@ -82,6 +82,8 @@ Its own docstring is explicit: the projection is "a diagnostic reading, not a cl
 1. **The conservation law is tautological on it.** `toModel` defines `pushed := s.held + s.taken` (`:270`), and `Multi.Consistent` is `held + taken = pushed` (`Multi.lean:312`). Every snapshot therefore projects to a `Consistent` state by construction. A projection that defines one quantity from the two it should constrain cannot witness a conservation failure, which is precisely what the composition's second obligation is about.
 1. **There is no commutation theorem.** Nothing says `(snapshot after op).toModel = Model.op (snapshot before).toModel`. The pool theorems (`toModel_submit` etc.) take the inject list explicitly and say nothing about the executor's cells, its locks or its parked state. `Snapshot` also drops `pinnedReady`, `wakes`, `finished`, the `PinnedLane`'s internal state and all lock/condvar state, so the wake protocol's obligations cannot even be stated over it.
 
+**This list describes the pre-L2 payload-valued snapshot: `Snapshot.pinned` is now one scalar depth per worker and `Snapshot.toModel` is partial, the pinned lane's internals are a private C cell, and the full correction stays with the M1 follow-up.**
+
 A function with a lossy, non-atomic domain and a derived counter is a diagnostic. Using it as the refinement relation would prove a statement about the projection and leave the executor unmentioned.
 
 ## 5. Why an assumption-conditioned theorem is not a substitute
@@ -146,6 +148,8 @@ lane i non-empty  ⇒  pinnedReady[i] = true
 ```
 
 must hold. An owner-made push does not set the bit; it happens while the owner is running, and the carrier loop calls `takeFor` before `park`, so the owner's own entries are consumed or visible. A foreign push sets the bit under the inject lock and notifies under the same lock, so it either precedes the predicate (bit set) or follows the recorded park (wake). That is the "no lost wakeup" argument in `Executor.park`'s comment; turning it into the invariant above is a missing lemma, not a missing insight.
+
+**This argument describes the pre-L2 lane: the owner push now takes no lane mutex and foreign submissions use the cell's submission mutex, so the readiness and wake handshake must be re-derived, and the full correction stays with the M1 follow-up.**
 
 **5. The relation and the simulation.** Define `R : ExecState → Multi α cap → Prop` at the points the simulation is checked. At an operation boundary the flush interval is internal to the step; at a transaction boundary it needs part 4's pending-flush clause or its atomicity proof.
 

@@ -7674,11 +7674,11 @@ private def recvStallCancelRecord : IO Unit := do
                       finish () ctx
                   | .accepted =>
                       let before ← e.snapshot
-                      let lane := match before.pinned with
-                        | items :: _ => items
-                        | [] => []
+                      let laneDepth := match before.pinned with
+                        | depth :: _ => depth
+                        | [] => 0
                       let alreadyRan ← calibrationRan.get
-                      let calibrated := lane.length == 1 && !alreadyRan
+                      let calibrated := laneDepth == 1 && !alreadyRan
                       calibrationHook.set (if calibrated then 1 else 0)
                       let callerOwnsLoop ← Runtime.Io.ownsCarrierLoop
                       if !calibrated then
@@ -7714,10 +7714,10 @@ private def recvStallCancelRecord : IO Unit := do
         pure (some (toString err))
     e.stop
     let after ← e.snapshot
-    let lane := match after.pinned with
-      | items :: _ => items
-      | [] => []
-    ownerLaneItems.set lane.length
+    let laneDepth := match after.pinned with
+      | depth :: _ => depth
+      | [] => 0
+    ownerLaneItems.set laneDepth
     match ← setupFailure.get with
     | some message => throw (IO.userError ("SD39 setup: " ++ message))
     | none =>

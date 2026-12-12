@@ -1155,10 +1155,10 @@ check_native_owner_destroy() {
   native_order "$log" "owner-destroy"
   rec="$(native_line "$log" owner-destroy)"
   require_fields_from "$rec" "pplnative|" \
-    "case admission payloadMt destroyed tombstone secondDestroy payloadRefDrop finalizersAfterDestroy finalizersAfterShellFinalizer done"
+    "case admission payloadMt destroyed tombstone secondDestroy payloadRefDrop payloadFinalizersAfterDestroy payloadFinalizersAfterShellFinalizer cellFinalizerCalls done"
   require_value "$rec" done 1
-  require_nats "$rec" payloadMt destroyed tombstone payloadRefDrop finalizersAfterDestroy \
-    finalizersAfterShellFinalizer
+  require_nats "$rec" payloadMt destroyed tombstone payloadRefDrop payloadFinalizersAfterDestroy \
+    payloadFinalizersAfterShellFinalizer cellFinalizerCalls
   [ "$(field "$rec" admission)" = "accepted" ] ||
     setup_error "the owner-destroy case did not admit its payload" "record: $rec"
   [ "$(field "$rec" payloadMt)" = "1" ] ||
@@ -1172,12 +1172,15 @@ check_native_owner_destroy() {
       "secondDestroy=$(field "$rec" secondDestroy)" "record: $rec"
   [ "$(field "$rec" payloadRefDrop)" = "1" ] ||
     assertion_failed "the destroyed cell did not release its payload reference exactly once" "record: $rec"
-  [ "$(field "$rec" finalizersAfterDestroy)" = "1" ] ||
+  [ "$(field "$rec" payloadFinalizersAfterDestroy)" = "1" ] ||
     assertion_failed "the payload's finalizer did not see exactly one release at destruction" "record: $rec"
-  [ "$(field "$rec" finalizersAfterShellFinalizer)" = "1" ] ||
+  [ "$(field "$rec" payloadFinalizersAfterShellFinalizer)" = "1" ] ||
     assertion_failed "the shell finalizer released the payload after destruction" \
-      "finalizersAfterDestroy=$(field "$rec" finalizersAfterDestroy)" \
-      "finalizersAfterShellFinalizer=$(field "$rec" finalizersAfterShellFinalizer)" "record: $rec"
+      "payloadFinalizersAfterDestroy=$(field "$rec" payloadFinalizersAfterDestroy)" \
+      "payloadFinalizersAfterShellFinalizer=$(field "$rec" payloadFinalizersAfterShellFinalizer)" "record: $rec"
+  [ "$(field "$rec" cellFinalizerCalls)" = "1" ] ||
+    assertion_failed "the bench cell's shell finalizer did not run exactly once" \
+      "cellFinalizerCalls=$(field "$rec" cellFinalizerCalls)" "record: $rec"
   printf 'pinned-private-lane|native-lifecycle|owner-destroy|payloadMt=1|destroyed=1|tombstone=1|secondDestroy=noop\n'
 }
 
@@ -1186,13 +1189,12 @@ check_native_fallback() {
   native_order "$log" "fallback-start-hook fallback-unstarted-stopped fallback-unreached-owner-teardown"
 
   # A throwing start hook: the carrier fails before it adopts its loop, so no owner teardown can run and only the
-  # external finalizer can reclaim the cell.
+  # external finalizer can reclaim the cell, observed through the queued payload reference it releases.
   rec="$(native_line "$log" fallback-start-hook)"
   require_fields_from "$rec" "pplnative|" \
-    "case admission payloadMt hookOutcome ownerLoopEntered ownerTeardownReached explicitDestroy shellReleased shellFinalizer payloadRefDrop payloadFinalizers done"
+    "case admission payloadMt hookOutcome ownerLoopEntered ownerTeardownReached explicitDestroy payloadRefDrop payloadFinalizers done"
   require_value "$rec" done 1
-  require_nats "$rec" payloadMt ownerLoopEntered ownerTeardownReached explicitDestroy shellReleased \
-    shellFinalizer payloadRefDrop payloadFinalizers
+  require_nats "$rec" payloadMt ownerLoopEntered ownerTeardownReached explicitDestroy payloadRefDrop payloadFinalizers
   [ "$(field "$rec" admission)" = "accepted" ] ||
     setup_error "the start-hook case did not admit its payload" "record: $rec"
   [ "$(field "$rec" hookOutcome)" = "userError" ] && [ "$(field "$rec" ownerLoopEntered)" = "0" ] ||
@@ -1204,10 +1206,6 @@ check_native_fallback() {
   [ "$(field "$rec" ownerTeardownReached)" = "0" ] && [ "$(field "$rec" explicitDestroy)" = "0" ] ||
     assertion_failed "the start-hook path reached an owner destroy, so it never needed the fallback" \
       "record: $rec"
-  [ "$(field "$rec" shellReleased)" = "1" ] ||
-    assertion_failed "the start-hook shell was not released" "record: $rec"
-  [ "$(field "$rec" shellFinalizer)" = "1" ] ||
-    assertion_failed "the start-hook shell finalizer did not run" "record: $rec"
   [ "$(field "$rec" payloadRefDrop)" = "1" ] ||
     assertion_failed "the start-hook path did not release its payload reference exactly once" "record: $rec"
   [ "$(field "$rec" payloadFinalizers)" = "1" ] ||
@@ -1217,10 +1215,10 @@ check_native_fallback() {
   # A never-started worker that the caller stops: the stop is published, but no owner loop exists to run a drain.
   rec="$(native_line "$log" fallback-unstarted-stopped)"
   require_fields_from "$rec" "pplnative|" \
-    "case admission payloadMt workerStarted stopRequested ownerTeardownReached explicitDestroy shellReleased shellFinalizer payloadRefDrop payloadFinalizers done"
+    "case admission payloadMt workerStarted stopRequested ownerTeardownReached explicitDestroy payloadRefDrop payloadFinalizers done"
   require_value "$rec" done 1
   require_nats "$rec" payloadMt workerStarted stopRequested ownerTeardownReached explicitDestroy \
-    shellReleased shellFinalizer payloadRefDrop payloadFinalizers
+    payloadRefDrop payloadFinalizers
   [ "$(field "$rec" admission)" = "accepted" ] ||
     setup_error "the unstarted case did not admit its payload" "record: $rec"
   [ "$(field "$rec" workerStarted)" = "0" ] && [ "$(field "$rec" stopRequested)" = "1" ] ||
@@ -1231,10 +1229,6 @@ check_native_fallback() {
   [ "$(field "$rec" ownerTeardownReached)" = "0" ] && [ "$(field "$rec" explicitDestroy)" = "0" ] ||
     assertion_failed "the unstarted path reached an owner destroy, so it never needed the fallback" \
       "record: $rec"
-  [ "$(field "$rec" shellReleased)" = "1" ] ||
-    assertion_failed "the unstarted shell was not released" "record: $rec"
-  [ "$(field "$rec" shellFinalizer)" = "1" ] ||
-    assertion_failed "the unstarted shell finalizer did not run" "record: $rec"
   [ "$(field "$rec" payloadRefDrop)" = "1" ] ||
     assertion_failed "the unstarted path did not release its payload reference exactly once" "record: $rec"
   [ "$(field "$rec" payloadFinalizers)" = "1" ] ||
@@ -1245,12 +1239,11 @@ check_native_fallback() {
   # to the cell's external finalizer.
   rec="$(native_line "$log" fallback-unreached-owner-teardown)"
   require_fields_from "$rec" "pplnative|" \
-    "case trigger firstAdmission pendingAdmission firstPayloadMt pendingPayloadMt firstTaken firstAction joinOutcome stopRequested ownerLoopEntered ownerTeardownReached explicitDestroy shellReleased shellFinalizer pendingCountAfterThrow pendingRefDrop pendingPayloadFinalizers done"
+    "case trigger firstAdmission pendingAdmission firstPayloadMt pendingPayloadMt firstTaken firstAction joinOutcome stopRequested ownerLoopEntered ownerTeardownReached explicitDestroy pendingCountAfterThrow pendingRefDrop pendingPayloadFinalizers done"
   require_value "$rec" done 1
   require_value "$rec" trigger work-item-throw
   require_nats "$rec" firstPayloadMt pendingPayloadMt firstTaken stopRequested ownerLoopEntered \
-    ownerTeardownReached explicitDestroy shellReleased shellFinalizer pendingCountAfterThrow pendingRefDrop \
-    pendingPayloadFinalizers
+    ownerTeardownReached explicitDestroy pendingCountAfterThrow pendingRefDrop pendingPayloadFinalizers
   [ "$(field "$rec" firstAdmission)" = "accepted" ] && [ "$(field "$rec" pendingAdmission)" = "accepted" ] ||
     setup_error "the unreached-teardown case did not admit both staged items" "record: $rec"
   [ "$(field "$rec" firstPayloadMt)" = "1" ] && [ "$(field "$rec" pendingPayloadMt)" = "1" ] ||
@@ -1269,10 +1262,6 @@ check_native_fallback() {
       "record: $rec"
   [ "$(field "$rec" pendingCountAfterThrow)" = "1" ] ||
     assertion_failed "the pending item was consumed by the throwing step" "record: $rec"
-  [ "$(field "$rec" shellReleased)" = "1" ] ||
-    assertion_failed "the shell of the abandoned cell was not released" "record: $rec"
-  [ "$(field "$rec" shellFinalizer)" = "1" ] ||
-    assertion_failed "the abandoned cell's shell finalizer did not run" "record: $rec"
   [ "$(field "$rec" pendingRefDrop)" = "1" ] ||
     assertion_failed "the pending reference was not released exactly once by the fallback" "record: $rec"
   [ "$(field "$rec" pendingPayloadFinalizers)" = "1" ] ||

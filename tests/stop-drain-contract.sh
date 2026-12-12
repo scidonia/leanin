@@ -252,6 +252,7 @@ keep = (
     "LeanIn/Sched/LaneProvenance.c.o.export",
     "LeanIn/Sched/Executor.c.o.export",
     "LeanIn/Sched/OwnerCell.c.o.export",
+    "LeanIn/Runtime/PinnedCell.c.o.export",
     "LeanIn/Sched/Pool.c.o.export",
     "LeanIn/Sched/Scheduler.c.o.export",
     "LeanIn/Data/Deque.c.o.export",
@@ -679,13 +680,15 @@ private def tagged (id : Nat) (seen : Std.Mutex (List (Nat × Nat))) : LeanIn.Ta
 /-- Deliver every entry of worker `i`'s pinned lane through the public take, firing each on the lane's own
 worker, and answer how many entries it held. -/
 private def deliverLane (e : Sched.Executor LeanIn.Task.Item 256) (i : Nat) : IO Nat := do
-  let rec go (n : Nat) : IO Nat := do
+  let mut n : Nat := 0
+  let mut more := true
+  while more do
     match ← e.takePinned i with
-    | none    => pure n
+    | none    => more := false
     | some it => do
         it.fireWith i
-        go (n + 1)
-  go 0
+        n := n + 1
+  return n
 
 private def pairsText (seen : List (Nat × Nat)) : String :=
   if seen.isEmpty then "-"

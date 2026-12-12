@@ -433,36 +433,44 @@ refused post-close push.
 ### Lifecycle (`--native-lifecycle`, `--native-lifecycle-fallback`)
 
 ```
-pplnative|case=owner-destroy|admission=accepted|payloadMt=1|destroyed=1|tombstone=1|secondDestroy=noop|payloadRefDrop=1|finalizersAfterDestroy=1|finalizersAfterShellFinalizer=1|done=1
+pplnative|case=owner-destroy|admission=accepted|payloadMt=1|destroyed=1|tombstone=1|secondDestroy=noop|payloadRefDrop=1|payloadFinalizersAfterDestroy=1|payloadFinalizersAfterShellFinalizer=1|cellFinalizerCalls=1|done=1
 ```
 
 - `owner-destroy`: with `admission = accepted` as the premise, the owner exit must report `destroyed = 1`,
   `tombstone = 1` and `secondDestroy = noop`, and must release the payload reference exactly once
-  (`payloadRefDrop = 1`, `finalizersAfterDestroy = 1`). `finalizersAfterShellFinalizer = 1` then says the shell
-  finalizer released nothing a second time: the tombstone made it a no-op. `payloadMt` is sampled at the same
-  point as in the marking cases: after `lean_mark_mt`, before the append that hands the reference to the cell.
+  (`payloadRefDrop = 1`, `payloadFinalizersAfterDestroy = 1`). `payloadFinalizersAfterShellFinalizer = 1` then
+  says the shell finalizer released nothing a second time: the tombstone made it a no-op. `payloadMt` is sampled
+  at the same point as in the marking cases: after `lean_mark_mt`, before the append that hands the reference to
+  the cell.
+- `cellFinalizerCalls` is the one direct cell-shell finalizer count in this contract. It belongs to the bench
+  build's own cell class, whose finalizer increments it; the case reads zero before the cell's last reference is
+  dropped and one after, so that zero-to-one transition is the witness that the shell finalizer ran exactly once.
+  Production compiles neither the counter nor its reader, and the payload counters remain payload evidence:
+  `payloadRefDrop`, `payloadFinalizersAfterDestroy` and `payloadFinalizersAfterShellFinalizer` count probe-payload
+  releases and are never read as shell counters.
 
 `--lifecycle-fallback` emits three ordered rows, each from a fresh cell with its own counters:
 
 ```
-pplnative|case=fallback-start-hook|admission=accepted|payloadMt=1|hookOutcome=userError|ownerLoopEntered=0|ownerTeardownReached=0|explicitDestroy=0|shellReleased=1|shellFinalizer=1|payloadRefDrop=1|payloadFinalizers=1|done=1
+pplnative|case=fallback-start-hook|admission=accepted|payloadMt=1|hookOutcome=userError|ownerLoopEntered=0|ownerTeardownReached=0|explicitDestroy=0|payloadRefDrop=1|payloadFinalizers=1|done=1
 ```
 
 ```
-pplnative|case=fallback-unstarted-stopped|admission=accepted|payloadMt=1|workerStarted=0|stopRequested=1|ownerTeardownReached=0|explicitDestroy=0|shellReleased=1|shellFinalizer=1|payloadRefDrop=1|payloadFinalizers=1|done=1
+pplnative|case=fallback-unstarted-stopped|admission=accepted|payloadMt=1|workerStarted=0|stopRequested=1|ownerTeardownReached=0|explicitDestroy=0|payloadRefDrop=1|payloadFinalizers=1|done=1
 ```
 
 ```
-pplnative|case=fallback-unreached-owner-teardown|trigger=work-item-throw|firstAdmission=accepted|pendingAdmission=accepted|firstPayloadMt=1|pendingPayloadMt=1|firstTaken=1|firstAction=userError|joinOutcome=error|stopRequested=0|ownerLoopEntered=1|ownerTeardownReached=0|explicitDestroy=0|shellReleased=1|shellFinalizer=1|pendingCountAfterThrow=1|pendingRefDrop=1|pendingPayloadFinalizers=1|done=1
+pplnative|case=fallback-unreached-owner-teardown|trigger=work-item-throw|firstAdmission=accepted|pendingAdmission=accepted|firstPayloadMt=1|pendingPayloadMt=1|firstTaken=1|firstAction=userError|joinOutcome=error|stopRequested=0|ownerLoopEntered=1|ownerTeardownReached=0|explicitDestroy=0|pendingCountAfterThrow=1|pendingRefDrop=1|pendingPayloadFinalizers=1|done=1
 ```
 
 - `fallback-start-hook`: `admission = accepted`, `hookOutcome = userError` and `ownerLoopEntered = 0` are the
   staged path — a start hook that fails before its carrier adopts the loop. Then no owner teardown can happen
-  (`ownerTeardownReached = 0`, `explicitDestroy = 0`), and the external finalizer reclaims the cell:
-  `shellReleased = 1`, `shellFinalizer = 1`, `payloadRefDrop = 1`, `payloadFinalizers = 1`.
+  (`ownerTeardownReached = 0`, `explicitDestroy = 0`), and the external finalizer that reclaims the cell is
+  observed through its release of the queued probe payload: `payloadRefDrop = 1` and `payloadFinalizers = 1`.
 - `fallback-unstarted-stopped`: `workerStarted = 0` and `stopRequested = 1` are the staged path — a worker that
-  never ran, with the close published. As above, there is no owner teardown to run the drain, and the finalizer
-  releases the shell and the payload reference exactly once.
+  never ran, with the close published. As above, there is no owner teardown to run the drain, and the external
+  finalizer's release of the queued payload is observed exactly once: `payloadRefDrop = 1` and
+  `payloadFinalizers = 1`.
 - `fallback-unreached-owner-teardown`: this is a public owner loop, not a synthetic cell. The probe pushes a
   throwing first item and a counted second item before starting one public carrier; it observes the first item
   taken, its action failing with the staged user error, `Carriers.join` raising that worker error, and — with no
@@ -470,8 +478,15 @@ pplnative|case=fallback-unreached-owner-teardown|trigger=work-item-throw|firstAd
   accepted` and the two `*PayloadMt = 1` readings are the staged path; then `firstTaken = 1`,
   `firstAction = userError`, `joinOutcome = error`, `stopRequested = 0`, `ownerLoopEntered = 1` and
   `ownerTeardownReached = 0` bind what happened, `pendingCountAfterThrow = 1` says the throw did not consume the
-  pending item, and `pendingRefDrop = 1` with `pendingPayloadFinalizers = 1` say the abandoned cell's finalizer
-  released it exactly once.
+  pending item, and `pendingRefDrop = 1` with `pendingPayloadFinalizers = 1` say the abandoned cell's external
+  finalizer released it exactly once.
+
+The three fallback rows report payload-reference evidence only. They carry no `shellReleased`, `shellFinalizer` or
+`cellFinalizerCalls` field: on these paths the external finalizer's release of the queued payload is the
+observable trace of the shell finalizer's run, so it is indirect evidence for the shell's cleanup rather than a
+direct cell-finalizer count. The direct count is the bench cell's own `cellFinalizerCalls` in `owner-destroy`, and
+production carries no finalizer hook. Native allocation and free safety is the separate Valgrind Memcheck
+instrument described below.
 
 ### Owner hot-path lock (`--owner-lock`)
 
@@ -523,6 +538,31 @@ the whole capture on its own stdout before reporting completion. Every raw pair 
 workload is therefore preserved in the invocation's stdout, in the harness's own order and with nothing selected,
 parsed, filtered or thresholded. No timing threshold is an assertion, and the raw pairs belong to the measurement
 record rather than to a behavior relation here.
+
+The four workloads are fixed: 10,000 owner-continuation deliveries; 10,000 foreign deliveries from four producers
+of 2,500 each, with a producer-delivery and a bulk-completion span; 100 parked handoff cycles; and 100 timer
+handoff cycles. Each workload is warmed once per side and then measured in 30 interleaved pairs, alternating
+which side runs first; every raw pair is printed. A ratio row is the median of the 30 same-workload per-pair
+candidate ns/item ÷ reference ns/item values, in multiplier units. No threshold is asserted.
+
+Each handoff batch is 100 distinct park→single-push→wake→take cycles, not a loop of pushes against a running
+owner. The owner takes, finds nothing, and parks; the producer waits for the executor's actual parked reading (or
+the replica's park counter), performs exactly one push, and waits for that cycle's take acknowledgement before
+starting the next. A batch emits its measurement row only when the exact structural witnesses hold: the
+candidate's `pinnedBroadcasts` delta and the replica's broadcast count are both exactly 100, the corresponding
+take deltas are exactly 100, `parkedAfter = 0`, the lane is drained, the delivered identity set is complete, and
+every cycle's pre-park take found nothing. A batch that misses any witness is a setup failure (exit `2`) and
+emits no row; a non-exact broadcast count is a failed batch, not a sample.
+
+`timer-handoff` arms one actual `Io.liveSchedule` fire per timer item, after the owner has parked. The arming
+thread owns no carrier loop, and each fire callback runs on the default pump thread that `Io.pumpTid?` names,
+which also owns no carrier loop; the callback sets `t0` and performs exactly one pinned push. Timer pairs
+therefore carry `armedOffCarrier=1` and `pumpCallback=1`, and the candidate route is `route=fire-to-push` against
+the reference's `route=base-replica`; the direct parked workload's candidate route is
+`route=native-pinned-park`. The timer comparison is scoped to the fire, the single push, the parked owner's wake
+and the take: it excludes the common `resumeShared -> carrier continuation` hop both sides would pay, so it is
+not a whole-revision timer comparison. No numeric threshold applies to any of these rows, and the raw pairs are
+the measurement record rather than a behavior relation.
 
 On the unchanged tree there is neither `c/pinned_cell.c` nor that executable, so the selector reports the absent
 candidate instrument as a named prerequisite and exits `2` without invoking `lake exe`, taking no measurement,
