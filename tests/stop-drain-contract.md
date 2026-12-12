@@ -115,7 +115,7 @@ sd|scenario=SD8T|preItem=<n>|postItem=<n>|preAdmission=<accepted|refused>|inject
 ```
 
 ```
-sd|scenario=SD18|workers=<n>|ownerCancel=<ok|none>|wrongOwnerCancel=<ok|none>|wrongOwnerCommit=<accepted|refused>|ownerCommit=<accepted|refused>|repeatCommit=<accepted|refused>|laneAfterWrongOwnerCommit=<n>|laneAfterOwnerCommit=<n>|laneAfterRepeatCommit=<n>|postStopRegister=<some|none>|postStopCommit=<accepted|refused>|laneAfterStop=<n>|laneItems=<ids>|laneWorker1AfterStop=<n>|stopping=<0|1>|laneAfterPostCommit=<n>|done=1
+sd|scenario=SD18|workers=<n>|ownerCancel=<ok|none>|wrongOwnerCancel=<ok|none>|wrongOwnerCommit=<accepted|refused>|ownerCommit=<accepted|refused>|repeatCommit=<accepted|refused>|laneAfterWrongOwnerCommit=<n>|laneAfterOwnerCommit=<n>|laneAfterRepeatCommit=<n>|postStopRegister=<some|none>|postStopCommit=<accepted|refused>|laneAfterStop=<n>|laneWorker1AfterStop=<n>|delivered0=<n>|delivered1=<n>|pairs=<id@worker,...|->|stopping=<0|1>|laneAfterPostCommit=<n>|done=1
 ```
 
 ```
@@ -127,7 +127,7 @@ sd|scenario=SD13|preRegister=<some|none>|laneBeforeStop=<n>|laneAfterStop=<n>|po
 ```
 
 ```
-sd|scenario=SD14|workers=<n>|register0=<some|none>|register1=<some|none>|lane0=<ids>|lane1=<ids>|stopping=<0|1>|done=1
+sd|scenario=SD14|workers=<n>|register0=<some|none>|register1=<some|none>|lane0=<n>|lane1=<n>|delivered0=<n>|delivered1=<n>|pairs=<id@worker,...|->|stopping=<0|1>|done=1
 ```
 
 ```
@@ -239,8 +239,10 @@ the carrier index that ran the settled continuation (from the executor's own car
 `laneResidue` is the owner's lane length after the route returned (and, for SD17, after the recorded foreign
 completion was fired).
 
-`laneItems` is the owner's public `Snapshot.pinned[0]` list, oldest first, comma separated; `laneWorker1AfterStop`
-is the length of the second worker's lane.
+Every `lane`-named field is a scalar depth read from the public `Snapshot.pinned`: one `Nat` per worker, with no
+payloads, so a lane's contents are not recoverable from a snapshot. A depth of `0` is an empty lane; a payload's
+own identity is observable only through delivery, which the scenarios that run a carrier record as
+`deliveredIds`.
 
 `deliveredIds` and `deliveredAfterPost` are the fire callback's own list of item identities, comma separated in
 fire order; an empty list is written as the empty string. The shell requires exactly one complete record for the
@@ -418,10 +420,13 @@ cross-executor equal-index case is SD21, not this scenario.
   one item.
 - `repeatCommit = refused` and `laneAfterRepeatCommit = 1`: the registration is retired by the first commit, so a
   repeat places no duplicate.
-- `laneAfterStop = 2`, `laneItems` contains `22` and `33` and not `11`, and `laneWorker1AfterStop = 0`: the
-  owner-cancelled registration is not placed, the wrong-owner cancel left its registration live so the stop
-  places it, the committed item is already on the owning lane, and every placement is on the registered owner's
-  own lane.
+- `laneAfterStop = 2` and `laneWorker1AfterStop = 0`: the stop leaves exactly the two still-live registrations on
+  worker `0`'s lane and nothing on worker `1`'s.
+- `delivered0 = 2`, `delivered1 = 0` and `pairs` holding `22@0` and `33@0` in either order: delivering each lane
+  through the public take makes every surviving settlement report its own identity and the worker it fired on.
+  The two survivors are `22` — the registration the wrong-owner cancel left live — and `33` — the accepted
+  commit — both on worker `0`. The owner-cancelled `11` and a `44` placed by the refused post-close commit are
+  absent, so the arbitration is pinned by identity, and the depths above are its depth evidence.
 - `postStopRegister = none`, `postStopCommit = refused`, and `laneAfterPostCommit = laneAfterStop`: after the
   close, registration is answered `none`, a commit with a retired id is refused, and neither mutates a lane.
 
@@ -733,8 +738,12 @@ answered `none` and mutates no lane; the commit with the taken id is refused and
 
 ## SD14 — a settlement lands only on its registered owner's lane
 
-Two registrations, one for each of two workers, are placed by the close: worker `0`'s lane holds exactly `11`
-and worker `1`'s lane holds exactly `22`, so neither lane receives the other's settlement.
+Two registrations, one for each of two workers, are placed by the close, and each is then delivered: the public
+snapshot reports a scalar depth per lane, so the placement reads as `lane0 = 1` and `lane1 = 1` — a settlement
+delivered to the wrong worker's lane would read as `2` and `0`. Each payload is a step that records its own
+identity beside the worker it fires on, so taking a lane's entries through the public `takePinned` and firing
+them yields one `id@worker` pair per entry: `11@0` and `22@1`. That pair, not the depth, is what binds a
+registration to the worker that named it.
 
 ## SD15 — an ordinary child resolution and a close-race settlement
 
@@ -823,13 +832,20 @@ made through `cap1`; executor 1 is stopped; both lanes are sampled.
 
 **Then.** `sameIndex = 1` but `sameOwner = 0`: equal numeric indices are not the same owner. The foreign commit
 is `refused` with no lane mutation (`laneAfterForeign = 0`), while the owning commit is `accepted` and places one
-item; after the stop the owner's lane holds the committed item and the still-registered one (`laneAfterStop = 2`)
-and the other executor's lane is empty. What the capability-level case shows is exactly this: an equal-index
-capability from another executor is a different owner (`same = false`), and a commit through it is refused with
-no lane mutation or retirement. It does not observe which internal commit path the implementation takes.
+item; after the stop the owner's lane's scalar depth counts the committed item and the still-registered one
+(`laneAfterStop = 2`), and the other executor's lane is empty (`laneOtherExecutor = 0`). Delivering each lane
+through the public take then binds the identities: the registering executor's lane yields `deliveredOwner = 2`
+entries and `pairs` holding `11@0` and `22@0` in either order — the committed settlement and the one the stop
+placed, both on the owner that named them — while the other executor yields `deliveredOther = 0`, so the refused
+equal-index commit left nothing to deliver there. What the capability-level case shows is exactly this: an
+equal-index capability from another executor is a different owner (`same = false`), and a commit through it is
+refused with no lane mutation or retirement. It does not observe which internal commit path the implementation
+takes.
 
 **Availability.** This is capability-level identity and lane coverage: capability identities, the `same`
-comparison, admits/refusals and lane contents are all public. It is **not** an exercise of
+comparison, admits/refusals, the per-lane scalar depth and each settlement's own delivery identity are all read
+through public operations — the depth from `Snapshot.pinned`, the identities from the payloads' own actions when
+their lane is delivered. Neither reading claims anything about lane storage. It is **not** an exercise of
 `ConnImpl.settlementCommit`'s private route-selection branch: that choice has no public staging seam, because a
 foreign completion cannot be injected into a live connection from the public surface. On a tree without the
 opaque capability or `same`, this scenario is a setup failure, never an assertion result.
@@ -1107,20 +1123,20 @@ the loopback `Conn`. No carrier loop serves the executor.
 **When.** A second `runOn` root step first checks the public `Runtime.Io.ownsCarrierLoop` diagnostic witness; it
 must be true, and a false result prevents the queue test. The step then performs, in order: register the known
 no-op hook for worker `0` through the public capability and `commitOwner` it to lane `0`; take the public
-`Executor.snapshot` (`calibrationHook` is `1` only when the known lane item is present in `pinned[0]`); fill the
-calling carrier's native submission queue with the public `Runtime.npUvConnect` submissions, which then target the
-caller context, until one returns `0` (`submissionRefused` is `1` only when that refusal was observed in the same
-run); call public `Runtime.Io.recvStall` on the connection synchronously, with no
+`Executor.snapshot` (`calibrationHook` is `1` only when worker `0`'s pinned depth counts the known lane item);
+fill the calling carrier's native submission queue with the public `Runtime.npUvConnect` submissions, which then
+target the caller context, until one returns `0` (`submissionRefused` is `1` only when that refusal was observed in
+the same run); call public `Runtime.Io.recvStall` on the connection synchronously, with no
 loop pump between the fill and the read, and catch the public `IO.Error` before returning control, so the stop
 precedes lane service. The caught error is classified as `cleanup-close-refused` exactly when the refused read
 submission's cleanup close refused, `ok` when the call raised nothing, `userError` for any other user error, and
 `other` for any other error. The step then stops the executor and takes the public post-stop `Executor.snapshot`;
-`ownerLaneItems` is the length of `pinned[0]` after the stop.
+`ownerLaneItems` is worker `0`'s pinned-lane scalar depth after the stop: a count, not the lane's contents.
 
 **Then.** Parse one structured record and assert, in this order:
 
 - *Prerequisites (exit `2`, a setup error before the Then):* `submissionRefused = 1` - the fill's own same-run
-  refusal; `calibrationHook = 1` - the public snapshot reports the known lane item in `pinned[0]`.
+  refusal; `calibrationHook = 1` - the public snapshot reports the known lane item as worker `0`'s pinned depth.
 - `recvError = cleanup-close-refused`: a refused stall read reports the cleanup-close refusal, exactly, rather
   than a stall result or another error.
 - `ownerLaneItems = 1`: the stopped owner's lane holds exactly the one known lane item and nothing the refused
