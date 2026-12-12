@@ -174,14 +174,14 @@ theorem take_wf {s s' : Sched} (h : s.WF) (hs : s.take = some s') : s'.WF := by
 state with work and every worker parked is well-formed and would be a lost wakeup — only of states the
 protocol can actually produce. -/
 
-inductive Reachable : Sched → Prop where
-  | init (n : Nat) (h : 0 < n) : Reachable (Sched.initial n)
-  | enqueue {s : Sched} : Reachable s → Reachable s.enqueue
-  | park {s s' : Sched} : Reachable s → s.park = some s' → Reachable s'
-  | take {s s' : Sched} : Reachable s → s.take = some s' → Reachable s'
-  | stop {s : Sched} : Reachable s → Reachable s.stop
+inductive Scheduler.Reachable : Sched → Prop where
+  | init (n : Nat) (h : 0 < n) : Scheduler.Reachable (Sched.initial n)
+  | enqueue {s : Sched} : Scheduler.Reachable s → Scheduler.Reachable s.enqueue
+  | park {s s' : Sched} : Scheduler.Reachable s → s.park = some s' → Scheduler.Reachable s'
+  | take {s s' : Sched} : Scheduler.Reachable s → s.take = some s' → Scheduler.Reachable s'
+  | stop {s : Sched} : Scheduler.Reachable s → Scheduler.Reachable s.stop
 
-theorem reachable_wf_live {s : Sched} (h : Reachable s) : s.WF ∧ s.Live := by
+theorem reachable_wf_live {s : Sched} (h : Scheduler.Reachable s) : s.WF ∧ s.Live := by
   induction h with
   | init n hn =>
     exact ⟨by simp only [Sched.initial, Sched.WF]; omega,
@@ -191,10 +191,10 @@ theorem reachable_wf_live {s : Sched} (h : Reachable s) : s.WF ∧ s.Live := by
   | take hrec hs ih => exact ⟨take_wf ih.1 hs, take_live ih.2 hs⟩
   | stop hrec ih => exact ih
 
-theorem reachable_wf {s : Sched} (h : Reachable s) : s.WF := (reachable_wf_live h).1
+theorem reachable_wf {s : Sched} (h : Scheduler.Reachable s) : s.WF := (reachable_wf_live h).1
 
 /-- **No lost wakeup.** Every reachable state has either no work, or a worker that is not parked. -/
-theorem reachable_live {s : Sched} (h : Reachable s) : s.Live := (reachable_wf_live h).2
+theorem reachable_live {s : Sched} (h : Scheduler.Reachable s) : s.Live := (reachable_wf_live h).2
 
 /-! ### Vacuity and the control
 
