@@ -10,12 +10,21 @@
 #   nix develop -c bash tests/stop-drain-contract.sh SD13
 #   nix develop -c bash tests/stop-drain-contract.sh SD14
 #   nix develop -c bash tests/stop-drain-contract.sh SD18
+#   nix develop -c bash tests/stop-drain-contract.sh SD18T
+#   nix develop -c bash tests/stop-drain-contract.sh SD18TN
+#   nix develop -c bash tests/stop-drain-contract.sh SD18TO
+#   nix develop -c bash tests/stop-drain-contract.sh SD4N
+#   nix develop -c bash tests/stop-drain-contract.sh SD23
+#   nix develop -c bash tests/stop-drain-contract.sh SD24|SD26   (local loopback client peer)
 #   nix develop -c bash tests/stop-drain-contract.sh SD11|SD12|SD15|SD17   (local loopback peer)
+#   nix develop -c bash tests/stop-drain-contract.sh SD41   (public API boundary; compiles probe modules)
 #
 # The shell compiles a temporary public Lean caller from the heredoc below and links it against this checkout's
-# objects. The caller drives only the public executor surface — `Sched.Executor.newMetered`, `pushPinnedRaw`,
-# `pushInjectRaw`, `stop`, `workerLoop` and `snapshot` — and prints one `sd|scenario=...` record. Nothing edits a
-# source file, adds a `LeanIn/Test/Control.lean` mode, or installs a test-only route.
+# objects. The caller drives only public surfaces — `Sched.Executor.newMetered`, `pushPinnedRaw`,
+# `pushInjectRaw`, `stop`, `workerLoop`, `snapshot`, and for the TCP selectors `Runtime.withCarrierLoop`/
+# `runOn`, `PinnedClient.connect`/`close`, `Task.Ctx.at` and the executor's spawn — and prints one
+# `sd|scenario=...` record. Nothing edits a source file, adds a `LeanIn/Test/Control.lean` mode, or installs a
+# test-only route.
 #
 # SD1: a foreign pinned enqueue after the owner has stopped must leave no entry on the owner's lane and must not
 # be delivered. The same public lane detector reads the pre-close item first, and that accepted item is
@@ -48,6 +57,30 @@
 # not exist on every revision this contract runs against, and the base caller is kept free of it so the two
 # admission scenarios still compile there.
 #
+# SD18TN: the same loopback `PinnedClient` fixture runs the leader close under a public `Task.Ctx.at` context
+# that carries the executor's live token, route table, typed shared admission, owner-wake table and local
+# context but no owner-stop capability. A capability-bearing follower close parks on its own registration and
+# must receive that leader's exact result exactly once. A second owner-bearing context with neither the
+# capability nor the typed admission must return the local `.io` refusal at its call instant, before the leader
+# result; that synchronous refusal is the public distinction from a parked follower later receiving the leader
+# result. Compiled only when selected, like SD18.
+#
+# SD18TO: a client connected on worker 0's lane, then a close step built for worker 1 with only the writable
+# `worker` field forged to 0. Where the owner check reads only that writable pair the close is accepted; where
+# ownership is the current firing lane it is refused and the same client still closes
+# for its owner. Its identity path passes the runtime's identity-only `Runtime.ownerIdentities` helper; no
+# settlement capability or public Ctx factory is used for identity. Without that identity the checker answers a
+# setup error rather than treating the missing identity as a result.
+#
+# SD41: the boundary is a downstream library consumer compiling its own module against the supported public
+# imports — `LeanIn`, `LeanIn.Sched.Executor` and `LeanIn.Runtime.Basic` — and never the internal
+# `LeanIn.Runtime.Driver`. The two thread-lane entry helpers are not part of that surface: a consumer compiling
+# `withFiringLane` or `workerLoop` against any of the three must be refused as an unknown identifier. The safe
+# `OwnerStop.firesOnRegisteredLane?` is the same-run control: it must resolve, and the signature the compiled
+# module reports for it must be exactly `BaseIO (Option Bool)`. Each name is probed in its own module so an
+# absence cannot mask a second failure; a probe that fails for a reason other than the named unknown identifier
+# is a setup error, never the scenario's own Then.
+#
 # Exit status: 0 the selected scenario's Then holds; 1 the selected scenario's own Then does not hold; 2 a setup
 # error before the assertion (the module, caller or link did not build, the caller did not run or exit, or a
 # record is absent, repeated or malformed, or a staged public state — the pre-close detector reading, exactly-once
@@ -67,33 +100,47 @@ readonly scenario="${1:-}"
 undemonstrable_reason() {
   case "$1" in
     SD2 | SD3) printf '%s' "the runtime carrier's final drain needs a gate between the loop's empty take and its stopping check; an item visible to takeFor is served by the ordinary take" ;;
-    SD4) printf '%s' "a channel waiter stranded on a stopped carrier is observable only as an unresolved public result" ;;
+    SD4) printf '%s' "staging a channel waiter already parked before the wake is not observable through this public boundary, so the stop-versus-operation ordering cannot be staged deterministically; no assertion result or timeout is claimed" ;;
+    SD4M) printf '%s' "both the mixed send and the mixed receive need the relevant waiters parked before the operation, but their public registration instant is unobservable, so the operation can race the registration and the mixed result is not deterministically schedulable; the no-capability subcase is setup-blocked too, because its fixed outcome is the closed continuation at the operation's step while the contrasted behavior is a parked waiter, and a park is only a missing result here, so the witness would be the watchdog rather than an assertion; a bounded wait would not be an assertion result; and the same-executor cross-worker served-waiter order needs the owner carrier observably parked before the delivering step so that an owner-only commit is distinguished from the foreign wake it must take, which no public gate exposes: a busy carrier serves either commit, and a parked one turns the wrong commit into a watchdog" ;;
+    SD4C) printf '%s' "a Channel waiter's stored owner-stop registration and its prune/cancel instant relative to the stop are internal, so cancel-before-stop retirement and its same-run live-hook control cannot be placed deterministically from the public boundary" ;;
+    SD18TC) printf '%s' "the leader's token and the firing instant of the committed result item are internal; no public gate sits between the leader's commit and the item firing, so cancelling the leader token before the item fires while the follower token stays live cannot be staged deterministically" ;;
     SD6) printf '%s' "a TCP follower's committed close result needs two racing closes on one pinned client, with a leader/follower role this fixture cannot separate publicly" ;;
     SD7) printf '%s' "a native connect completion arriving after the owner's admission closes cannot be scheduled from a public fixture (a loopback connect completes or refuses immediately); the captured k settles once on the owner's lane through its one-shot registration, distinct from the connection's delivery route" ;;
     SD10) printf '%s' "a committed-but-unresumed connection await needs a live native completion" ;;
     SD16) printf '%s' "a refused connect close with a never-polled owner result needs a live refused connect completion" ;;
     SD12N) printf '%s' "no public operation pre-sets a pinned child's cancel token before its first step (Pinned.cancel enqueues after the child's own first item, and the handle exposes no token)" ;;
+    SD25) printf '%s' "the lost-claim order the grace-drain decision names cannot be observed at this public boundary: the deadline's losing Task.cancel runs its after before the child's cell settles, but the public Registry.drain discards the awaited child's outcome and the private drain-owned waiter is not public, so no public gate sits between the losing claim and the child's terminal publication; a run that stays pending is only the watchdog, which is never the scenario's own Then" ;;
     SD19) printf '%s' "a resolve issued after the owner's admission closes races the carrier's exit drain, and no public gate sits between admission closure and that drain; an unsettled waiter is only a bounded observation" ;;
     *) printf '%s' "not staged" ;;
   esac
 }
 case "$scenario" in
-  SD1 | SD8 | SD8S | SD9 | SD8T | SD11 | SD12 | SD13 | SD14 | SD15 | SD17 | SD18 | SD18T | SD21) ;;
+  SD1 | SD8 | SD8S | SD9 | SD8T | SD11 | SD12 | SD13 | SD14 | SD15 | SD17 | SD18 | SD18T | SD18TO | SD21 | SD25E | SD27 | SD28 | SD29 | SD30 | SD31 | SD32 | SD35 | SD36 | SD37 | SD39 | SD40) ;;
+  SD41) ;;
+  SD4N | SD23 | SD24 | SD26)
+    # The public channel, stopped-`Handle.spawn` and stopped-`serveShared` cases run on the base caller.
+    label="$scenario" ;;
+  SD18TN)
+    # The capability-less leader context case runs on the existing loopback PinnedClient fixture.
+    label="$scenario" ;;
   SD20)
     # The focused selector for this case lives in the service-affinity contract; this runner cites and runs it.
     exec bash tests/service-affinity-contract.sh SA1
     ;;
-  SD2 | SD3 | SD4 | SD6 | SD7 | SD10 | SD12N | SD16 | SD19)
+  SD2 | SD3 | SD4 | SD4C | SD4M | SD6 | SD7 | SD10 | SD12N | SD16 | SD18TC | SD19 | SD25)
     printf 'stop-drain-contract: SETUP ERROR: %s is not schedulable from this fixture'"'"'s public boundary: %s\n' \
       "$scenario" "$(undemonstrable_reason "$scenario")" >&2
     exit 2
     ;;
   *)
-    printf 'setup error: usage: %s SD1|SD8|SD8S|SD9|SD8T|SD11|SD12|SD13|SD14|SD15|SD17|SD18|SD18T|SD20|SD2|SD3|SD4|SD6|SD7|SD10|SD12N|SD16|SD19\n' "$0" >&2
+    printf 'setup error: usage: %s SD1|SD8|SD8S|SD9|SD8T|SD11|SD12|SD13|SD14|SD15|SD17|SD18|SD18T|SD18TN|SD18TO|SD20|SD21|SD23|SD24|SD25E|SD26|SD27|SD4N|SD2|SD3|SD4|SD4C|SD4M|SD6|SD7|SD10|SD12N|SD16|SD18TC|SD19|SD25|SD28|SD29|SD30|SD31|SD32|SD35|SD36|SD37|SD39|SD40|SD41\n' "$0" >&2
     exit 2
     ;;
 esac
 label="$scenario"
+
+out=""
+client_record=""
 
 readonly build_watchdog="${LEANIN_SDC_BUILD_WATCHDOG:-1800}"
 readonly watchdog="${LEANIN_SDC_WATCHDOG:-120}"
@@ -394,6 +441,186 @@ public def main (args : List String) : IO UInt32 := do
 LEAN
 }
 
+# The no-capability stopping distinction is a `Channel`-boundary case with no executor in it: the caller steps one
+# public `Channel` operation under a context it built itself, and the observable is the result that operation's own
+# continuation receives at that step (or does not), plus the state the next public channel operation reads. A
+# `Ctx.unbound` context — no executor token, no owner-stop registration — is the live control: it may still park
+# and is woken on the route the caller supplied. `Ctx.at` and the `Channel` operations exist on both revisions, so
+# this caller is kept free of the typed admission and the owner-stop capability.
+channel_source() {
+  cat >"$tmp/StopDrainChannel.lean" <<'LEAN'
+module
+
+import LeanIn.Task.Sync
+
+open LeanIn
+
+/-! The temporary public caller for the no-capability channel case. It builds two contexts with the public
+`Ctx.unbound` constructor: one is a genuinely synthetic context (no executor token, no registration), and the other
+is the same context with only the executor's minted token filled in, which is the stoppable shape a `Task.Ctx.at`
+context can have. Each channel operation is stepped directly with that context, so the result the operation's own
+continuation receives — or the fact that it has not run at the step's return — is a synchronous observation. A
+parked synthetic waiter is woken by the next public channel operation through the caller's own push, and the
+queued retry is fired by the caller. -/
+
+private def sendText : Task.Sync.SendResult → String
+  | .sent   => "sent"
+  | .full   => "full"
+  | .closed => "closed"
+
+private def recvText : Task.Sync.RecvResult Nat → String
+  | .value v => s!"value:{v}"
+  | .empty   => "empty"
+  | .closed  => "closed"
+
+private def sendOpt : Option Task.Sync.SendResult → String
+  | some r => sendText r
+  | none   => "none"
+
+private def recvOpt : Option (Task.Sync.RecvResult Nat) → String
+  | some r => recvText r
+  | none   => "none"
+
+private def tokenText (ctx : Task.Ctx) : String :=
+  match ctx.executorToken with
+  | some _ => "some"
+  | none   => "none"
+
+private def readCell {α : Type} (cell : Std.Mutex (Option α)) : IO (Option α) :=
+  cell.atomically do pure (← get)
+
+private def runSendStep (ch : Task.Sync.Channel Nat) (v : Nat) (ctx : Task.Ctx)
+    (cell : Std.Mutex (Option Task.Sync.SendResult)) : IO Unit :=
+  (Task.Sync.Channel.send ch v).step (fun r _ => cell.atomically do set (some r)) ctx
+
+private def runRecvStep (ch : Task.Sync.Channel Nat) (ctx : Task.Ctx)
+    (cell : Std.Mutex (Option (Task.Sync.RecvResult Nat))) : IO Unit :=
+  (Task.Sync.Channel.recv ch).step (fun r _ => cell.atomically do set (some r)) ctx
+
+/-- Fire every retry the caller's push received, until none is left. A parked synthetic waiter's retry may itself
+wake another waiter on the same caller push, so this drains to quiescence rather than one batch. -/
+private partial def drainRetries (cell : Std.Mutex (List Task.Item)) : IO Unit := do
+  let items ← cell.atomically do
+    let xs : List Task.Item ← get
+    set ([] : List Task.Item)
+    pure xs
+  unless items.isEmpty do
+    for it in items do it.fire
+    drainRetries cell
+
+private def cancelNow (c : Task.Cancel) : IO Unit := BaseIO.toIO (Task.Cancel.set c)
+
+private def runSD4N : IO UInt32 := do
+  let e ← Sched.Executor.newMetered Task.Item 256 1
+  let retries ← Std.Mutex.new ([] : List Task.Item)
+  let parkPush : Task.Item → BaseIO Unit := fun it =>
+    retries.atomically do set ((← get) ++ [it])
+  -- The synthetic control the stopping distinction preserves: no executor identity, no close hook, so the step
+  -- may serve directly or park on the caller's own route.
+  let syntheticCancel ← Task.Cancel.new
+  let synthetic : Task.Ctx := Task.Ctx.unbound syntheticCancel parkPush
+  -- The stoppable no-capability shape: the same unbound context with only the executor's minted token present.
+  let stoppableCancel ← Task.Cancel.new
+  let stoppable : Task.Ctx :=
+    { (Task.Ctx.unbound stoppableCancel parkPush) with
+        executorToken := some (Sched.Executor.ownerToken e) }
+
+  -- Ready and already-closed fast outcomes under the stoppable no-capability context.
+  let readyCh ← Task.Sync.Channel.new Nat 2
+  let readySendCell ← Std.Mutex.new (none : Option Task.Sync.SendResult)
+  runSendStep readyCh 5 stoppable readySendCell
+  drainRetries retries
+  let readySend ← readCell readySendCell
+  let readyRecvCell ← Std.Mutex.new (none : Option (Task.Sync.RecvResult Nat))
+  runRecvStep readyCh stoppable readyRecvCell
+  drainRetries retries
+  let readyRecv ← readCell readyRecvCell
+  let closedCh ← Task.Sync.Channel.new Nat 1
+  Task.Sync.Channel.close closedCh
+  let closedSendCell ← Std.Mutex.new (none : Option Task.Sync.SendResult)
+  runSendStep closedCh 7 stoppable closedSendCell
+  drainRetries retries
+  let closedSend ← readCell closedSendCell
+  let closedRecvCell ← Std.Mutex.new (none : Option (Task.Sync.RecvResult Nat))
+  runRecvStep closedCh stoppable closedRecvCell
+  drainRetries retries
+  let closedRecv ← readCell closedRecvCell
+
+  -- A send that would park on a full open channel: the stoppable no-capability step reports closed before any
+  -- waiter is installed. The next two receives read the channel the refusal left behind.
+  let fullCh ← Task.Sync.Channel.new Nat 1
+  let _ ← Task.Sync.Channel.trySend fullCh 11 parkPush
+  drainRetries retries
+  let stopSendCell ← Std.Mutex.new (none : Option Task.Sync.SendResult)
+  runSendStep fullCh 22 stoppable stopSendCell
+  drainRetries retries
+  let stopSend ← readCell stopSendCell
+  let sendDrained ← Task.Sync.Channel.tryRecv fullCh parkPush
+  drainRetries retries
+  let sendResidue ← Task.Sync.Channel.tryRecv fullCh parkPush
+  drainRetries retries
+
+  -- A receive that would park on an empty open channel: the same refusal, and the queued value remains for the
+  -- next public receive instead of being consumed by a parked waiter.
+  let emptyCh ← Task.Sync.Channel.new Nat 1
+  let stopRecvCell ← Std.Mutex.new (none : Option (Task.Sync.RecvResult Nat))
+  runRecvStep emptyCh stoppable stopRecvCell
+  drainRetries retries
+  let stopRecv ← readCell stopRecvCell
+  let _ ← Task.Sync.Channel.trySend emptyCh 33 parkPush
+  drainRetries retries
+  let recvQueued ← Task.Sync.Channel.tryRecv emptyCh parkPush
+  drainRetries retries
+
+  -- The synthetic live controls: both operations park at the step, and the next public operation wakes them on
+  -- the caller's push, so their own continuation reports the committed or dequeued result.
+  let synSendCh ← Task.Sync.Channel.new Nat 1
+  let _ ← Task.Sync.Channel.trySend synSendCh 11 parkPush
+  drainRetries retries
+  let synSendCell ← Std.Mutex.new (none : Option Task.Sync.SendResult)
+  runSendStep synSendCh 22 synthetic synSendCell
+  let synSendBefore ← readCell synSendCell
+  let _ ← Task.Sync.Channel.tryRecv synSendCh parkPush
+  drainRetries retries
+  let synSendLater ← readCell synSendCell
+  let synSendQueued ← Task.Sync.Channel.tryRecv synSendCh parkPush
+  drainRetries retries
+  let synRecvCh ← Task.Sync.Channel.new Nat 1
+  let synRecvCell ← Std.Mutex.new (none : Option (Task.Sync.RecvResult Nat))
+  runRecvStep synRecvCh synthetic synRecvCell
+  let synRecvBefore ← readCell synRecvCell
+  let _ ← Task.Sync.Channel.trySend synRecvCh 44 parkPush
+  drainRetries retries
+  let synRecvLater ← readCell synRecvCell
+  let _ ← cancelNow syntheticCancel
+  let _ ← cancelNow stoppableCancel
+  IO.println
+    (s!"sd|scenario=SD4N|stoppableToken={tokenText stoppable}|syntheticToken={tokenText synthetic}" ++
+     s!"|readySend={sendOpt readySend}|readyRecv={recvOpt readyRecv}" ++
+     s!"|closedSend={sendOpt closedSend}|closedRecv={recvOpt closedRecv}" ++
+     s!"|stoppableSend={sendOpt stopSend}|sendDrained={recvText sendDrained}" ++
+     s!"|sendResidue={recvText sendResidue}|stoppableRecv={recvOpt stopRecv}" ++
+     s!"|recvQueued={recvText recvQueued}|syntheticSendBefore={sendOpt synSendBefore}" ++
+     s!"|syntheticSendLater={sendOpt synSendLater}|syntheticSendQueued={recvText synSendQueued}" ++
+     s!"|syntheticRecvBefore={recvOpt synRecvBefore}|syntheticRecvLater={recvOpt synRecvLater}|done=1")
+  return 0
+
+private def runGuarded (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch _ =>
+    IO.println "sd|error|SD4N"
+    return 2
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "SD4N" :: _ => runGuarded runSD4N
+  | _ =>
+      IO.println "sd|usage=SD4N"
+      return 2
+LEAN
+}
+
 # The capability caller is its own module: `OwnerStop` does not exist on every revision this contract is run
 # against, so keeping it out of the base caller is what lets the pinned and shared admission scenarios compile
 # there. The capability scenario is compiled only when it is selected.
@@ -653,6 +880,742 @@ public def main (args : List String) : IO UInt32 := do
 LEAN
 }
 
+# The stopped `Handle.spawn` case: the handle is the public off-carrier route, so its refusal is the executor's
+# typed closed admission on the IO channel. The caller spawns once while the executor is live (the affirmative
+# control, awaited through the public task handle) and once after `e.stop`, where the expected outcome is the
+# closed error before any handle is returned. No carrier loop is bound, so `Runtime.run` drives worker 0 itself.
+spawn_source() {
+  cat >"$tmp/StopDrainSpawn.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.Basic
+
+open LeanIn
+
+private def closedRefusal : IO.Error → String
+  | .userError message =>
+      if message == "Executor.pushInjectRaw: the shared list has closed admission" then "closed" else "userError"
+  | _ => "other"
+
+private def stopText (b : Bool) : String := if b then "1" else "0"
+
+private def runSD23 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
+  let h : Runtime.Handle LeanIn.Task.Item 256 := Runtime.handle e
+  let runs ← Std.Mutex.new (0 : Nat)
+  let liveBody : LeanIn.Task.Async Unit :=
+    LeanIn.Task.Async.ofIO (runs.atomically do modify (fun n => n + 1))
+  let prog : LeanIn.Task.Async Unit := do
+    let job ← LeanIn.Task.Async.ofIO (h.spawn .normal liveBody)
+    LeanIn.Task.Async.await (show LeanIn.Task.Task Unit from job)
+  let _ ← Runtime.run e prog
+  let liveRuns ← runs.atomically do pure (← get)
+  e.stop
+  let stopping ← e.isStopping
+  -- The measured boundary: the same public handle spawn after the close. A returned handle is the failure the
+  -- assertion names; the exact closed error is the expected outcome.
+  let stopped ← try
+      let _ ← h.spawn .normal (LeanIn.Task.Async.ofIO (pure ()))
+      pure "handle"
+    catch err => pure (closedRefusal err)
+  IO.println
+    (s!"sd|scenario=SD23|liveSpawn=handle|liveRuns={liveRuns}" ++
+     s!"|stopping={stopText stopping}|stoppedSpawn={stopped}|done=1")
+  return 0
+
+private def runGuarded (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch _ =>
+    IO.println "sd|error|SD23"
+    return 2
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "SD23" :: _ => runGuarded runSD23
+  | _ =>
+      IO.println "sd|usage=SD23"
+      return 2
+LEAN
+}
+
+# The stopped-root `serveShared` cases: a real loopback client peer opens the accepted connection(s), ordered by
+# two contract-owned flag files, and records in a result file whether the server closed each connection and whether
+# the listener refused a later connect. The serving caller drives `Runtime.serveShared` on a caller-owned loop and
+# stops the executor from a steward thread after the accepted body has entered. SD24's prior body completes before
+# the stop (its trigger item is queued before its completion item), so the refused root is a later accepted
+# connection. SD26's single body parks at a gate and finishes after the stop. Nothing here reads a registry, a
+# listener field or a private serving function.
+serve_source() {
+  cat >"$tmp/StopDrainServe.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.Basic
+import LeanIn.Sched.Executor
+
+open LeanIn
+
+private abbrev Item := LeanIn.Task.Item
+
+private structure Event where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def Event.new : IO Event := do
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def Event.signal (ev : Event) : IO Unit := do
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def Event.wait (ev : Event) : IO Unit := do
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+/-- Two one-shot flags under one lock: the steward leaves when either the clock polls or the serve call has
+returned, so a fixture whose gate is never reached is a setup error rather than a watchdog. -/
+private structure Gate where
+  state : Std.Mutex (Bool × Bool)
+  cv    : Std.Condvar
+
+private def Gate.new : IO Gate := do
+  return { state := ← Std.Mutex.new (false, false), cv := ← Std.Condvar.new }
+
+private def Gate.polled (g : Gate) : IO Unit := do
+  g.state.atomically do
+    let (_, done) ← get
+    set (true, done)
+    g.cv.notifyAll
+
+private def Gate.served (g : Gate) : IO Unit := do
+  g.state.atomically do
+    let (polled, _) ← get
+    set (polled, true)
+    g.cv.notifyAll
+
+private def Gate.waitPollOrServed (g : Gate) : IO Bool := do
+  g.state.atomicallyOnce g.cv (pred := do let (p, d) ← get; return p || d) (k := pure ())
+  g.state.atomically do
+    let (polled, _) ← get
+    pure polled
+
+private def oneLine (text : String) : String := (text.replace "|" "/").replace "\n" "/"
+
+private def errorText : IO.Error → String
+  | .userError message => oneLine message
+  | other              => oneLine (toString other)
+
+private def errorKind : IO.Error → String
+  | .userError _ => "userError"
+  | _            => "other"
+
+private def stopText (b : Bool) : String := if b then "1" else "0"
+
+private def addrText : Std.Net.SocketAddress → String
+  | .v4 a => s!"127.0.0.1:{a.port}"
+  | .v6 _ => "127.0.0.1:0"
+
+private def bump (cell : Std.Mutex Nat) : IO Unit := cell.atomically do modify (fun n => n + 1)
+
+private def runServe (mode stopFlag servedFlag : String) : IO UInt32 := do
+  let e ← Sched.Executor.newMetered Item 256 1
+  let hooks ← Runtime.Hooks.new
+  let bodyRuns ← Std.Mutex.new (0 : Nat)
+  let stoppingAtReturn ← Std.Mutex.new false
+  let releasedBeforeServed ← Std.Mutex.new false
+  let entered ← Event.new
+  let release ← Event.new
+  let stewardFailure ← Std.Mutex.new (none : Option String)
+  let steward ← IO.asTask (do
+    try
+      Event.wait entered
+      e.stop
+      IO.FS.writeFile ⟨stopFlag⟩ ""
+      if mode == "SD26" then
+        -- The only release this fixture performs itself: the body is gated, so the served marker cannot exist
+        -- yet; record that reading, then release the gated body after the stop. The body has not reached its
+        -- commit, so its prompt is not in the owner-poll sink yet; the affirmative pre-release prompt control is
+        -- SD25E's already-settled child, not this gate.
+        let servedAlready ← BaseIO.toIO (System.FilePath.pathExists (⟨servedFlag⟩ : System.FilePath))
+        releasedBeforeServed.atomically do set (!servedAlready)
+        Event.signal release
+    catch err =>
+      stewardFailure.atomically do set (some (oneLine (toString err)))) _root_.Task.Priority.dedicated
+  let body : Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+    Runtime.Shared.ofEAsync (show LeanIn.Task.EAsync IO.Error Unit from do
+      monadLift (show IO Unit from bump bodyRuns)
+      monadLift (show IO Unit from Event.signal entered)
+      if mode == "SD24" then
+        -- The prior accepted body is held by the peer's own I/O: it returns only after the loopback client
+        -- writes on this accepted connection, which the client does only after the refused root's connection has
+        -- closed. So this body is still pending while the refused root is recorded, and its terminal arrives after
+        -- the stop.
+        let _ ← LeanIn.Runtime.Conn.recv c hooks 4096
+        monadLift (show IO Unit from do
+          let stopping ← e.isStopping
+          stoppingAtReturn.atomically do set stopping)
+        pure ()
+      else
+        -- SD26: the accepted body parks at a deterministic in-process gate the steward releases after the stop.
+        monadLift (show IO Unit from Event.wait release)
+        monadLift (show IO Unit from do
+          let stopping ← e.isStopping
+          stoppingAtReturn.atomically do set stopping)
+        pure ())
+  let addrCell ← Std.Mutex.new (none : Option String)
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+    addrCell.atomically do set (some (addrText addr))
+    IO.println s!"sd|ready|addr={addrText addr}"
+    (← IO.getStdout).flush
+  let accepted := if mode == "SD24" then 2 else 1
+  let serve : Except IO.Error Unit ← Runtime.withCarrierLoop fun lp => do
+    let r ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some accepted) announce body
+    IO.FS.writeFile ⟨servedFlag⟩ ""
+    pure r
+  match ← IO.wait steward with
+  | .ok () => pure ()
+  | .error _ => pure ()
+  let runs ← bodyRuns.atomically do pure (← get)
+  let stopping ← e.isStopping
+  let atReturn ← stoppingAtReturn.atomically do pure (← get)
+  let released ← releasedBeforeServed.atomically do pure (← get)
+  let stewardErr ← stewardFailure.atomically do pure ((← get).getD "-")
+  let serveWord := match serve with
+    | .ok () => "ok"
+    | .error _ => "error"
+  let serveKind := match serve with
+    | .ok () => "-"
+    | .error err => errorKind err
+  let serveText := match serve with
+    | .ok () => "-"
+    | .error err => errorText err
+  let releaseField := if mode == "SD26" then
+    s!"|releasedBeforeServed={stopText released}"
+  else ""
+  IO.println
+    (s!"sd|scenario={mode}|serve={serveWord}|serveKind={serveKind}|serveText={serveText}" ++
+     s!"|bodyRuns={runs}|stopping={stopText stopping}" ++
+     s!"|stoppingAtBodyReturn={stopText atReturn}{releaseField}|steward={stewardErr}|done=1")
+  return 0
+
+private def runGuarded (name : String) (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch _ =>
+    IO.println s!"sd|error|{name}"
+    return 2
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | mode :: stopFlag :: servedFlag :: _ =>
+      if mode == "SD24" || mode == "SD26" then
+        runGuarded mode (runServe mode stopFlag servedFlag)
+      else
+        IO.println "sd|usage=SD24|SD26"
+        return 2
+  | _ =>
+      IO.println "sd|usage=SD24|SD26 <stop-flag> <served-flag>"
+      return 2
+LEAN
+}
+
+# SD31 (C3): the public Ctx identity map. A runtime identity map read inside a genuine worker-1 driver is the
+# registered control; a same-executor WorkerId minted for index 0 supplied under lookup key 1, another executor's
+# WorkerId supplied under key 1, and the same runtime OwnerStop capability evaluated from an unregistered caller
+# thread must all leave the context without a current owner stop. Pinned/PinnedConn constructors are private, so
+# their spawn/await/cancel guard is source-only evidence; this caller binds the public identity-map values only.
+
+# SD18TO is its own generated caller. On a revision whose owner check reads the writable `worker` metadata the
+# forged close is accepted. The identity variant passes the runtime's identity-only helper,
+# `Runtime.ownerIdentities`, at both manual contexts; a probe selects it by that helper, and no `OwnerStop`
+# capability is minted for identity.
+ctx_has_identity_helper() {
+  cat >"$repo_root/.lake/sdc-owner-probe.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.Basic
+
+open LeanIn
+
+private def sdcProbe (e : Sched.Executor Task.Item 256) : Nat → Option Sched.Executor.WorkerId :=
+  LeanIn.Runtime.ownerIdentities e
+LEAN
+  bounded_build lake env lean -o "$repo_root/.lake/sdc-owner-probe.olean" \
+    "$repo_root/.lake/sdc-owner-probe.lean" >/dev/null 2>&1
+  local rc=$?
+  rm -f "$repo_root/.lake/sdc-owner-probe.lean" "$repo_root/.lake/sdc-owner-probe.olean"
+  return "$rc"
+}
+# The pre-change variant: the old public `Ctx.at` arity, a context built for worker 1, and only the writable
+# `worker` forged to worker 0. Its owner check reads that pair, so the close is accepted; that acceptance is the
+# red this selector is for. The same client's owner close still succeeds.
+to_source_old() {
+  cat >"$tmp/StopDrainTo.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.Basic
+import LeanIn.Sched.Executor
+import LeanIn.Net.Tcp
+
+open LeanIn
+
+private abbrev Item := LeanIn.Task.Item
+
+private def kindWord : LeanIn.Net.Error → String
+  | .connect _ => "connect"
+  | .dns _     => "dns"
+  | .deadline  => "deadline"
+  | .cancelled => "cancelled"
+  | .busy      => "busy"
+  | .closed    => "closed"
+  | .io _      => "io"
+
+private def words : Except LeanIn.Net.Error Unit → String
+  | .ok _    => "ok"
+  | .error e => "error:" ++ kindWord e
+
+private def runSD18TO (port : UInt16) : IO UInt32 := do
+  let e ← Sched.Executor.newMetered Item 256 2
+  let addr := LeanIn.Runtime.loopback port
+  let line ← LeanIn.Runtime.withCarrierLoop fun lp => do
+    match ← LeanIn.Runtime.runOn lp e (LeanIn.Net.Tcp.PinnedClient.connect addr) with
+    | .error err => return s!"connect=error:{kindWord err}"
+    | .ok pc =>
+      let forgedCell ← Std.Mutex.new (none : Option String)
+      let ownerCell ← Std.Mutex.new (none : Option String)
+      let sig ← LeanIn.Task.Join.new (α := Unit)
+      let sigToken ← LeanIn.Task.Cancel.new
+      let table : Nat → Item → BaseIO Unit := fun i it => (e.route i).enqueue it
+      let prog : LeanIn.Task.Async Unit := do
+        let forgedCancel ← LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new
+        let forged : LeanIn.Task.Ctx :=
+          { (LeanIn.Task.Ctx.at forgedCancel table (LeanIn.Runtime.sharedPush e) table
+              (Sched.Executor.ownerToken e) ({} : LeanIn.Task.Local) 1)
+            with worker := 0 }
+        LeanIn.Task.Async.ofIO ((LeanIn.Net.Tcp.PinnedClient.close pc).step
+          (fun r (_ : LeanIn.Task.Ctx) => forgedCell.atomically do set (some (words r))) forged)
+        let ownerCancel ← LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new
+        let ownerCtx : LeanIn.Task.Ctx :=
+          LeanIn.Task.Ctx.at ownerCancel table (LeanIn.Runtime.sharedPush e) table
+            (Sched.Executor.ownerToken e) ({} : LeanIn.Task.Local) 0
+        LeanIn.Task.Async.ofIO ((LeanIn.Net.Tcp.PinnedClient.close pc).step
+          (fun r (_ : LeanIn.Task.Ctx) => do
+            ownerCell.atomically do set (some (words r))
+            let _ ← LeanIn.Task.Join.resolveFirst? sig (LeanIn.Runtime.sharedPush e) ()
+            pure ()) ownerCtx)
+        let _ ← LeanIn.Task.Async.await (show LeanIn.Task.Task Unit from ⟨sig, sigToken⟩)
+        pure ()
+      let _ ← LeanIn.Runtime.runOn lp e prog
+      let f ← forgedCell.atomically do pure ((← get).getD "none")
+      let o ← ownerCell.atomically do pure ((← get).getD "none")
+      return s!"variant=old|connect=ok|toForgedClose={f}|toOwnerClose={o}"
+  IO.println s!"sd|scenario=SD18TO|{line}|done=1"
+  return 0
+
+private def runGuarded (name : String) (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch _ =>
+    IO.println s!"sd|error|{name}"
+    return 2
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "SD18TO" :: port :: _ =>
+      match port.toNat? with
+      | some n => runGuarded "SD18TO" (runSD18TO (UInt16.ofNat n))
+      | none =>
+          IO.println "sd|error|bad-port"
+          return 2
+  | _ =>
+      IO.println "sd|usage=SD18TO <port>"
+      return 2
+LEAN
+}
+
+# The identity variant: the same construction with the runtime's identity-only worker lookup, so the current
+# firing identity is worker 1's for the forged context and worker 0's for the owner context even though the
+# writable `worker` is forged to 0. No settlement capability is supplied on either context, and no `OwnerStop`
+# capability is minted for identity.
+to_source_new() {
+  cat >"$tmp/StopDrainTo.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.Basic
+import LeanIn.Sched.Executor
+import LeanIn.Net.Tcp
+
+open LeanIn
+
+private abbrev Item := LeanIn.Task.Item
+
+private def kindWord : LeanIn.Net.Error → String
+  | .connect _ => "connect"
+  | .dns _     => "dns"
+  | .deadline  => "deadline"
+  | .cancelled => "cancelled"
+  | .busy      => "busy"
+  | .closed    => "closed"
+  | .io _      => "io"
+
+private def words : Except LeanIn.Net.Error Unit → String
+  | .ok _    => "ok"
+  | .error e => "error:" ++ kindWord e
+
+private def laneText (ctx : LeanIn.Task.Ctx) : String :=
+  match ctx.currentOwnerLane? with
+  | some (_, j) => s!"some:{j}"
+  | none        => "none"
+
+private def runSD18TO (port : UInt16) : IO UInt32 := do
+  let e ← Sched.Executor.newMetered Item 256 2
+  let addr := LeanIn.Runtime.loopback port
+  let line ← LeanIn.Runtime.withCarrierLoop fun lp => do
+    match ← LeanIn.Runtime.runOn lp e (LeanIn.Net.Tcp.PinnedClient.connect addr) with
+    | .error err => return s!"connect=error:{kindWord err}"
+    | .ok pc =>
+      let forgedCell ← Std.Mutex.new (none : Option String)
+      let invalidCell ← Std.Mutex.new (none : Option String)
+      let liveCell ← Std.Mutex.new (none : Option String)
+      let invalidLaneCell ← Std.Mutex.new (none : Option String)
+      let liveLaneCell ← Std.Mutex.new (none : Option String)
+      let invalidStopCell ← Std.Mutex.new (none : Option Bool)
+      let liveStopCell ← Std.Mutex.new (none : Option Bool)
+      let invalidTokenCell ← Std.Mutex.new (none : Option Bool)
+      let sig ← LeanIn.Task.Join.new (α := Unit)
+      let sigToken ← LeanIn.Task.Cancel.new
+      let table : Nat → Item → BaseIO Unit := fun i it => (e.route i).enqueue it
+      let ownerWake : Nat → Item → BaseIO Sched.Executor.PinnedAdmission :=
+        fun i it => Sched.Executor.tryPushPinnedRaw e i it
+      let prog : LeanIn.Task.Async Unit := do
+        let forgedCancel ← LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new
+        let forged : LeanIn.Task.Ctx :=
+          { (LeanIn.Task.Ctx.at forgedCancel table (LeanIn.Runtime.sharedPush e) ownerWake
+              (Sched.Executor.ownerToken e) ({} : LeanIn.Task.Local) 1 (none) (none)
+              (LeanIn.Runtime.ownerIdentities e))
+            with worker := 0 }
+        LeanIn.Task.Async.ofIO ((LeanIn.Net.Tcp.PinnedClient.close pc).step
+          (fun r (_ : LeanIn.Task.Ctx) => forgedCell.atomically do set (some (words r))) forged)
+        -- A runtime-built context retains the executor token and a settlement capability, but its identity
+        -- state is cleared and only the writable worker is forged to the saved owner. A token-bearing step
+        -- must not fall back to the settlement capability, so the close is refused.
+        let capture : LeanIn.Task.Async LeanIn.Task.Ctx := ⟨fun k ctx => k ctx ctx⟩
+        let rt ← capture
+        let invalid : LeanIn.Task.Ctx :=
+          { rt with ownerState := none, worker := 0, workerKnown := true }
+        LeanIn.Task.Async.ofIO (invalidLaneCell.atomically do set (some (laneText invalid)))
+        LeanIn.Task.Async.ofIO (invalidStopCell.atomically do set (some invalid.ownerStop.isSome))
+        LeanIn.Task.Async.ofIO (invalidTokenCell.atomically do set (some invalid.executorToken.isSome))
+        LeanIn.Task.Async.ofIO (liveLaneCell.atomically do set (some (laneText rt)))
+        LeanIn.Task.Async.ofIO (liveStopCell.atomically do set (some rt.ownerStop.isSome))
+        LeanIn.Task.Async.ofIO ((LeanIn.Net.Tcp.PinnedClient.close pc).step
+          (fun r (_ : LeanIn.Task.Ctx) => invalidCell.atomically do set (some (words r))) invalid)
+        -- The same runtime context, identity intact, is the live control and owns the client.
+        LeanIn.Task.Async.ofIO ((LeanIn.Net.Tcp.PinnedClient.close pc).step
+          (fun r (_ : LeanIn.Task.Ctx) => do
+            liveCell.atomically do set (some (words r))
+            let _ ← LeanIn.Task.Join.resolveFirst? sig (LeanIn.Runtime.sharedPush e) ()
+            pure ()) rt)
+        let _ ← LeanIn.Task.Async.await (show LeanIn.Task.Task Unit from ⟨sig, sigToken⟩)
+        pure ()
+      let _ ← LeanIn.Runtime.runOn lp e prog
+      let f ← forgedCell.atomically do pure ((← get).getD "none")
+      let i ← invalidCell.atomically do pure ((← get).getD "none")
+      let l ← liveCell.atomically do pure ((← get).getD "none")
+      let il ← invalidLaneCell.atomically do pure ((← get).getD "none")
+      let ll ← liveLaneCell.atomically do pure ((← get).getD "none")
+      let invStopB ← invalidStopCell.atomically do pure ((← get).getD false)
+      let liveStopB ← liveStopCell.atomically do pure ((← get).getD false)
+      let invTokB ← invalidTokenCell.atomically do pure ((← get).getD false)
+      let invStop := if invStopB then 1 else 0
+      let liveStop := if liveStopB then 1 else 0
+      let invTok := if invTokB then 1 else 0
+      return s!"variant=new|connect=ok|toForgedClose={f}|toInvalidClose={i}|toLiveClose={l}" ++
+        s!"|invalidLane={il}|invalidOwnerStop={invStop}|invalidToken={invTok}" ++
+        s!"|liveLane={ll}|liveOwnerStop={liveStop}"
+  IO.println s!"sd|scenario=SD18TO|{line}|done=1"
+  return 0
+
+private def runGuarded (name : String) (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch _ =>
+    IO.println s!"sd|error|{name}"
+    return 2
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "SD18TO" :: port :: _ =>
+      match port.toNat? with
+      | some n => runGuarded "SD18TO" (runSD18TO (UInt16.ofNat n))
+      | none =>
+          IO.println "sd|error|bad-port"
+          return 2
+  | _ =>
+      IO.println "sd|usage=SD18TO <port>"
+      return 2
+LEAN
+}
+
+# SD27: the connection's awaited-completion admission on an ordinary, non-pinned route. The body owns a
+# public accepted `Conn` from `serveShared`; it steps `Conn.recv` under two caller-built contexts: a stoppable
+# no-capability shape (`executorToken = some`, no settlement capability) and a token-less synthetic shape. On the
+# contracted tree the stoppable step settles through the operation's pre-park error (no route can arbitrate its
+# close) and only the synthetic step keeps the shared Unit route and completes from the peer's byte. No private
+# route cell or parked list is read.
+join_source() {
+  cat >"$tmp/StopDrainJoin.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.Basic
+import LeanIn.Sched.Executor
+
+open LeanIn
+
+private abbrev Item := LeanIn.Task.Item
+
+private def errorKind : IO.Error → String
+  | .userError _ => "userError"
+  | _            => "other"
+
+private def recvText : Except IO.Error (Option ByteArray) → String
+  | .ok none          => "ok:none"
+  | .ok (some bytes)  => s!"ok:bytes{bytes.size}"
+  | .error err        => "error:" ++ errorKind err
+
+private def addrText : Std.Net.SocketAddress → String
+  | .v4 a => s!"127.0.0.1:{a.port}"
+  | .v6 _ => "127.0.0.1:0"
+
+private def runSD27 (_stopFlag servedFlag : String) : IO UInt32 := do
+  let e ← Sched.Executor.newMetered Item 256 1
+  let hooks ← Runtime.Hooks.new
+  let stoppableCell ← Std.Mutex.new (none : Option String)
+  let syntheticCell ← Std.Mutex.new (none : Option String)
+  let sig ← LeanIn.Task.Join.new (α := Unit)
+  let sigToken ← LeanIn.Task.Cancel.new
+  let body : Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+    Runtime.Shared.ofEAsync (show LeanIn.Task.EAsync IO.Error Unit from do
+      let shared := LeanIn.Runtime.sharedPush e
+      -- The stoppable no-capability shape: an executor token, no settlement capability.
+      let cancel1 ← monadLift (show IO LeanIn.Task.Cancel from LeanIn.Task.Cancel.new)
+      let stoppable : LeanIn.Task.Ctx :=
+        { (LeanIn.Task.Ctx.unbound cancel1 shared) with
+            executorToken := some (Sched.Executor.ownerToken e) }
+      monadLift (show IO Unit from
+        (LeanIn.Runtime.Conn.recv c hooks 4096).step
+          (fun r _ => stoppableCell.atomically do set (some (recvText r))) stoppable)
+      -- The synthetic control: no executor token, so the shared Unit route is kept.
+      let cancel2 ← monadLift (show IO LeanIn.Task.Cancel from LeanIn.Task.Cancel.new)
+      let synthetic : LeanIn.Task.Ctx := LeanIn.Task.Ctx.unbound cancel2 shared
+      monadLift (show IO Unit from
+        (LeanIn.Runtime.Conn.recv c hooks 4096).step
+          (fun r _ => do
+            syntheticCell.atomically do set (some (recvText r))
+            let _ ← LeanIn.Task.Join.resolveFirst? sig shared ()
+            pure ()) synthetic)
+      let _ ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.await (show LeanIn.Task.Task Unit from ⟨sig, sigToken⟩))
+      pure ())
+  let addrCell ← Std.Mutex.new (none : Option String)
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+    addrCell.atomically do set (some (addrText addr))
+    IO.println s!"sd|ready|addr={addrText addr}"
+    (← IO.getStdout).flush
+  let serve : Except IO.Error Unit ← Runtime.withCarrierLoop fun lp => do
+    let r ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some 1) announce body
+    IO.FS.writeFile ⟨servedFlag⟩ ""
+    pure r
+  let stoppable ← stoppableCell.atomically do pure ((← get).getD "none")
+  let synthetic ← syntheticCell.atomically do pure ((← get).getD "none")
+  let serveWord := match serve with
+    | .ok () => "ok"
+    | .error _ => "error"
+  IO.println
+    (s!"sd|scenario=SD27|stoppable={stoppable}|synthetic={synthetic}" ++
+     s!"|serve={serveWord}|done=1")
+  return 0
+
+private def runGuarded (name : String) (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch _ =>
+    IO.println s!"sd|error|{name}"
+    return 2
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "SD27" :: stopFlag :: servedFlag :: _ =>
+      runGuarded "SD27" (runSD27 stopFlag servedFlag)
+  | _ =>
+      IO.println "sd|usage=SD27 <stop-flag> <served-flag>"
+      return 2
+LEAN
+}
+
+# SD25E: the drain's all-settled release. A live `serveUntilStoppedWithClock` polls on a harness
+# clock; the steward stops the executor at the poll event and releases the clock. Membership is one already-settled
+# child, so the stop's membership is final and the drain's re-check releases at once: the serve call returns
+# cleanly without any parked body. Event-gated; no elapsed-time outcome.
+drain_control_source() {
+  cat >"$tmp/StopDrainDrain.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.Basic
+import LeanIn.Sched.Executor
+
+open LeanIn
+
+private abbrev Item := LeanIn.Task.Item
+
+private structure Event where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def Event.new : IO Event := do
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def Event.signal (ev : Event) : IO Unit := do
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def Event.wait (ev : Event) : IO Unit := do
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+/-- Two one-shot flags under one lock: the steward leaves when either the clock polls or the serve call has
+returned, so a fixture whose gate is never reached is a setup error rather than a watchdog. -/
+private structure Gate where
+  state : Std.Mutex (Bool × Bool)
+  cv    : Std.Condvar
+
+private def Gate.new : IO Gate := do
+  return { state := ← Std.Mutex.new (false, false), cv := ← Std.Condvar.new }
+
+private def Gate.polled (g : Gate) : IO Unit := do
+  g.state.atomically do
+    let (_, done) ← get
+    set (true, done)
+    g.cv.notifyAll
+
+private def Gate.served (g : Gate) : IO Unit := do
+  g.state.atomically do
+    let (polled, _) ← get
+    set (polled, true)
+    g.cv.notifyAll
+
+private def Gate.waitPollOrServed (g : Gate) : IO Bool := do
+  g.state.atomicallyOnce g.cv (pred := do let (p, d) ← get; return p || d) (k := pure ())
+  g.state.atomically do
+    let (polled, _) ← get
+    pure polled
+
+private def errorKind : IO.Error → String
+  | .userError _ => "userError"
+  | _            => "other"
+
+private def runSD25E : IO UInt32 := do
+  let e ← Sched.Executor.newMetered Item 256 1
+  let hooks ← Runtime.Hooks.new
+  -- One child already settled before the stop: the drain's re-check covers the all-settled membership.
+  let cell ← LeanIn.Task.Join.new (α := Except IO.Error Unit)
+  let token ← LeanIn.Task.Cancel.new
+  LeanIn.Task.Join.resolve cell (LeanIn.Runtime.sharedPush e) (.ok ())
+  let child : LeanIn.Task.Task (Except IO.Error Unit) := ⟨cell, token⟩
+  let body : Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit := fun _ => pure ()
+  let preOwnerPoll ← Std.Mutex.new (0 : Nat)
+  let preHeld ← Std.Mutex.new (0 : Nat)
+  let preReady ← Std.Mutex.new (0 : Nat)
+  let polled ← Std.Mutex.new false
+  -- The injected public clock boundary: on the driver's own thread, after the settled child's prompt offer,
+  -- the sleep takes the same-sample readings, closes admission, and only then resumes the loop.
+  let clock : Runtime.Clock :=
+    { now := pure 0
+      sleep := fun _ => ⟨fun k ctx => do
+        let s ← e.snapshot
+        preOwnerPoll.atomically do set s.ownerPoll.length
+        preHeld.atomically do set s.held
+        let metrics ← (LeanIn.Runtime.handle e).metrics
+        preReady.atomically do set metrics.ready
+        e.stop
+        polled.atomically do set true
+        k () ctx⟩
+      schedule := fun _ _ _ => pure ()
+      scheduleCancel := fun _ _ _ _ => pure (pure ())
+      swept := false }
+  let serve : Except IO.Error Unit ← LeanIn.Runtime.withCarrierLoop fun lp => do
+    let l ← Runtime.Listener.bind (Runtime.loopback 0)
+    let r ← LeanIn.Runtime.runOn lp e
+      (LeanIn.Runtime.serveUntilStoppedWithClock hooks clock e l
+        (10 : Std.Time.Millisecond.Offset) body [child])
+    Runtime.Listener.close l
+    pure r
+  let after ← e.snapshot
+  let postMetrics ← (LeanIn.Runtime.handle e).metrics
+  let preP ← preOwnerPoll.atomically do pure (← get)
+  let preH ← preHeld.atomically do pure (← get)
+  let preR ← preReady.atomically do pure (← get)
+  let polledVal ← polled.atomically do pure (← get)
+  let serveText := match serve with
+    | .ok () => "ok"
+    | .error err => "error:" ++ errorKind err
+  -- Second phase: a distinct fresh executor with an empty membership (`hs = []`), the same gate/stop and no
+  -- child sample.
+  let e2 ← Sched.Executor.newMetered Item 256 1
+  let polled2 ← Std.Mutex.new false
+  let body2 : Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit := fun _ => pure ()
+  let clock2 : Runtime.Clock :=
+    { now := pure 0
+      sleep := fun _ => ⟨fun k ctx => do
+        e2.stop
+        polled2.atomically do set true
+        k () ctx⟩
+      schedule := fun _ _ _ => pure ()
+      scheduleCancel := fun _ _ _ _ => pure (pure ())
+      swept := false }
+  let serve2 : Except IO.Error Unit ← LeanIn.Runtime.withCarrierLoop fun lp => do
+    let l2 ← Runtime.Listener.bind (Runtime.loopback 0)
+    let r ← LeanIn.Runtime.runOn lp e2
+      (LeanIn.Runtime.serveUntilStoppedWithClock hooks clock2 e2 l2
+        (10 : Std.Time.Millisecond.Offset) body2 [])
+    Runtime.Listener.close l2
+    pure r
+  let emptyAfter ← e2.snapshot
+  let polled2Val ← polled2.atomically do pure (← get)
+  let serve2Text := match serve2 with
+    | .ok () => "ok"
+    | .error err => "error:" ++ errorKind err
+  IO.println
+    (s!"sd|scenario=SD25E|serve={serveText}|child=settled" ++
+     s!"|clockPolled={if polledVal then "1" else "0"}" ++
+     s!"|preOwnerPoll={preP}|preHeld={preH}|preReady={preR}" ++
+     s!"|postOwnerPoll={after.ownerPoll.length}|postHeld={after.held}" ++
+     s!"|postReady={postMetrics.ready}" ++
+     s!"|emptyServe={serve2Text}|emptyClockPolled={if polled2Val then "1" else "0"}" ++
+     s!"|emptyOwnerPoll={emptyAfter.ownerPoll.length}|done=1")
+  return 0
+
+private def runGuarded (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch _ =>
+    IO.println "sd|error|SD25E"
+    return 2
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "SD25E" :: _ => runGuarded runSD25E
+  | _ =>
+      IO.println "sd|usage=SD25E"
+      return 2
+LEAN
+}
+
 # The pinned settlement caller serves one real loopback connection through the public
 # `Runtime.serveGroupCarriers` route and stops the owning executor from the caller once the body has reached its
 # staged point. The body records its public outcome; the route's own return is what synchronises the sample with
@@ -686,11 +1649,48 @@ private def Event.signal (ev : Event) : IO Unit := do
 private def Event.wait (ev : Event) : IO Unit := do
   ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
 
+/-- Two one-shot flags under one lock: the steward leaves when either the clock polls or the serve call has
+returned, so a fixture whose gate is never reached is a setup error rather than a watchdog. -/
+private structure Gate where
+  state : Std.Mutex (Bool × Bool)
+  cv    : Std.Condvar
+
+private def Gate.new : IO Gate := do
+  return { state := ← Std.Mutex.new (false, false), cv := ← Std.Condvar.new }
+
+private def Gate.polled (g : Gate) : IO Unit := do
+  g.state.atomically do
+    let (_, done) ← get
+    set (true, done)
+    g.cv.notifyAll
+
+private def Gate.served (g : Gate) : IO Unit := do
+  g.state.atomically do
+    let (polled, _) ← get
+    set (polled, true)
+    g.cv.notifyAll
+
+private def Gate.waitPollOrServed (g : Gate) : IO Bool := do
+  g.state.atomicallyOnce g.cv (pred := do let (p, d) ← get; return p || d) (k := pure ())
+  g.state.atomically do
+    let (polled, _) ← get
+    pure polled
+
 private def oneLine (text : String) : String := (text.replace "|" "/").replace "\n" " "
 
 private def errorKind : IO.Error → String
   | .userError _ => "userError"
   | _            => "otherError"
+
+/-- The settlement label for a recorded pinned settlement error: only the contract's exact designated closed
+message is `closed`; every other user error stays `userError`, and a non-user error is `otherError`. -/
+private def settlementKind (e : IO.Error) : String :=
+  match e with
+  | .userError message =>
+      if message == "Pinned: the connection owner's executor closed before the awaited work settled" then
+        "closed"
+      else "userError"
+  | _ => "otherError"
 
 private def errorText : IO.Error → String
   | .userError message => oneLine message
@@ -783,7 +1783,7 @@ private def recordOutcome (pc : Runtime.PinnedConn) (c : Cells) (label : String)
     c.settles.atomically do modify (fun n => n + 1)
     c.outcome.atomically do set (some label)
     c.contTid.atomically do set (some tid)
-    c.kind.atomically do set (some (match err with | some e => errorKind e | none => "-")))
+    c.kind.atomically do set (some (match err with | some e => settlementKind e | none => "-")))
 
 /-- A pending `Pinned.await` on a never-completing child; the stop must settle the parent closed once. -/
 private def bodyAwait (armed : Event) (c : Cells) (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
@@ -864,7 +1864,7 @@ private def runSD12 : IO UInt32 := do
           twSettles.atomically do modify (fun n => n + 1)
           Event.signal resumed))
       (fun err => ownerIO pc (do
-        tw.atomically do set (some (errorKind err))
+        tw.atomically do set (some (settlementKind err))
         twSettles.atomically do modify (fun n => n + 1)
         Event.signal resumed))
     Runtime.Pinned.handle
@@ -874,7 +1874,7 @@ private def runSD12 : IO UInt32 := do
           sw.atomically do set (some "value")
           swSettles.atomically do modify (fun n => n + 1)))
       (fun err => ownerIO pc (do
-        sw.atomically do set (some (errorKind err))
+        sw.atomically do set (some (settlementKind err))
         swSettles.atomically do modify (fun n => n + 1)))
   let routeTask ← startRoute e hooks announce body routeOutcome
   Event.wait addrEv
@@ -992,10 +1992,60 @@ public def main (args : List String) : IO UInt32 := do
 LEAN
 }
 
+# SD41 compiles each probe with `lake env lean`, which resolves the probed imports from this checkout's
+# `.olean` files rather than from the sources beside them. A `.lake/build` left from another revision, or one
+# whose objects predate the current source, would answer the probes about a tree that no longer exists, so the
+# three supported public surfaces are built from the current source before the first probe. A build failure, a
+# module target the tree does not have, an object the build did not produce, or a timeout is a setup error
+# before any probe, never the scenario's own Then.
+sd41_build_public_modules() {
+  local log="$tmp/sd41.build.log" module
+  bounded_build lake build LeanIn.Sched.Executor LeanIn.Runtime.Basic LeanIn >"$log" 2>&1 ||
+    setup_error "the SD41 public surfaces did not build from this source tree" "$(tail -n 30 "$log")"
+  for module in LeanIn/Sched/Executor LeanIn/Runtime/Basic LeanIn; do
+    [ -s "$repo_root/.lake/build/lib/lean/$module.olean" ] ||
+      setup_error "the SD41 build produced no object for $module" "$(tail -n 30 "$log")"
+  done
+}
+
 build_driver() {
+  case "$label" in
+    SD28 | SD29 | SD30) return 0 ;;
+    SD41)
+      sd41_build_public_modules
+      return 0 ;;
+  esac
   prepare_link
   local source="$tmp/StopDrainContract.lean" cfile="$tmp/StopDrainContract.c"
   case "$label" in
+    SD4N)
+      channel_source
+      source="$tmp/StopDrainChannel.lean"
+      cfile="$tmp/StopDrainChannel.c" ;;
+    SD23)
+      spawn_source
+      source="$tmp/StopDrainSpawn.lean"
+      cfile="$tmp/StopDrainSpawn.c" ;;
+    SD24 | SD26)
+      serve_source
+      source="$tmp/StopDrainServe.lean"
+      cfile="$tmp/StopDrainServe.c" ;;
+    SD27)
+      join_source
+      source="$tmp/StopDrainJoin.lean"
+      cfile="$tmp/StopDrainJoin.c" ;;
+    SD25E)
+      drain_control_source
+      source="$tmp/StopDrainDrain.lean"
+      cfile="$tmp/StopDrainDrain.c" ;;
+    SD18TO)
+      if ctx_has_identity_helper; then
+        to_source_new
+      else
+        to_source_old
+      fi
+      source="$tmp/StopDrainTo.lean"
+      cfile="$tmp/StopDrainTo.c" ;;
     SD8S | SD8T | SD13 | SD14 | SD18 | SD21)
       capability_source
       source="$tmp/StopDrainCapability.lean"
@@ -1004,7 +2054,7 @@ build_driver() {
       pinned_source
       source="$tmp/StopDrainPinned.lean"
       cfile="$tmp/StopDrainPinned.c" ;;
-    SD18T)
+    SD18T | SD18TN)
       tcp_source
       source="$tmp/StopDrainTcp.lean"
       cfile="$tmp/StopDrainTcp.c" ;;
@@ -1027,7 +2077,10 @@ build_driver() {
 # `PinnedClient` connections, and three items queued on worker 0 so the documented slot/ring order runs
 # closeB (slot), closeA (ring), then the gate (ring). The ungated run is the both-`ok` control; the gated run's
 # gate calls `Executor.stop` while both closes are parked, after which the two closes must settle with the
-# closed result rather than `ok`.
+# closed result rather than `ok`. Each pair records its own completion count when its run returns, so the two
+# distinct closes must finish exactly once each. The common prelude is emitted for either selector; each
+# scenario's own declarations and entry point are emitted only for its selector, so SD18T's caller names only
+# public interfaces that a revision without the owner-stop capability and the typed admission already provides.
 tcp_source() {
   cat >"$tmp/StopDrainTcp.lean" <<'LEAN'
 module
@@ -1057,6 +2110,14 @@ private def kindWord : LeanIn.Net.Error → String
 private def words : Except LeanIn.Net.Error Unit → String
   | .ok _    => "ok"
   | .error e => "error:" ++ kindWord e
+LEAN
+
+  case "$label" in
+    SD18T)
+      # The close-arbitration caller needs only the public carrier loop, the pinned client and the executor,
+      # so it is kept free of the capability and typed-admission declarations that a revision predating the
+      # owner-stop capability does not have.
+      cat >>"$tmp/StopDrainTcp.lean" <<'LEAN'
 
 private structure Obs where
   a     : Std.Mutex (Option String)
@@ -1115,32 +2176,36 @@ private def runSD18T (port : UInt16) : IO UInt32 := do
     | .ok pc1 =>
       let u ← LeanIn.Runtime.runOn lp e
         (closeStep e pc1 (LeanIn.Task.Item.ofAction (pure ())))
+      -- Each close's completion increments this counter once; it is read as soon as the run returns so the
+      -- count belongs to the same observation point as the outcome cells beside it.
+      let un ← u.n.atomically do pure (← get)
       let c2 ← LeanIn.Runtime.runOn lp e (LeanIn.Net.Tcp.PinnedClient.connect addr)
       match c2 with
       | .error err => return s!"connect1=ok|connect2=error:{kindWord err}"
       | .ok pc2 =>
         let g ← LeanIn.Runtime.runOn lp e
           (closeStep e pc2 (LeanIn.Task.Item.ofAction e.stop))
+        let gn ← g.n.atomically do pure (← get)
         let ua ← u.a.atomically do pure ((← get).getD "none")
         let ub ← u.b.atomically do pure ((← get).getD "none")
         let ga ← g.a.atomically do pure ((← get).getD "none")
         let gb ← g.b.atomically do pure ((← get).getD "none")
-        return s!"connect1=ok|connect2=ok|ungatedA={ua}|ungatedB={ub}|gatedA={ga}|gatedB={gb}"
+        return s!"connect1=ok|connect2=ok|ungatedA={ua}|ungatedB={ub}|ungatedSettles={un}|gatedA={ga}|gatedB={gb}|gatedSettles={gn}"
   IO.println s!"sd|scenario=SD18T|{line}|done=1"
   return 0
 
-private def runGuarded (act : IO UInt32) : IO UInt32 := do
+private def runGuarded (name : String) (act : IO UInt32) : IO UInt32 := do
   try
     act
   catch _ =>
-    IO.println "sd|error|SD18T"
+    IO.println s!"sd|error|{name}"
     return 2
 
 public def main (args : List String) : IO UInt32 := do
   match args with
   | "SD18T" :: port :: _ =>
       match port.toNat? with
-      | some n => runGuarded (runSD18T (UInt16.ofNat n))
+      | some n => runGuarded "SD18T" (runSD18T (UInt16.ofNat n))
       | none =>
           IO.println "sd|error|bad-port"
           return 2
@@ -1148,6 +2213,192 @@ public def main (args : List String) : IO UInt32 := do
       IO.println "sd|usage=SD18T <port>"
       return 2
 LEAN
+      ;;
+    SD18TN)
+      # This caller needs the extended `Ctx.at` and the typed admission, so it is compiled on its own and is
+      # prerequisite-blocked on a revision that has neither.
+      cat >>"$tmp/StopDrainTcp.lean" <<'LEAN'
+
+/-- SD18TN — a follower that registered with its own capability must receive the leader's exact result even
+when the leader's otherwise-valid context carries `ownerStop := none`. -/
+private def runSD18TN (port : UInt16) : IO UInt32 := do
+  let e ← Sched.Executor.newMetered Item 256 1
+  let addr := LeanIn.Runtime.loopback port
+  let line ← LeanIn.Runtime.withCarrierLoop fun lp => do
+    match ← LeanIn.Runtime.runOn lp e (LeanIn.Net.Tcp.PinnedClient.connect addr) with
+    | .error err => return s!"connect=error:{kindWord err}"
+    | .ok pc =>
+      let leaderCell ← Std.Mutex.new (none : Option (Except LeanIn.Net.Error Unit))
+      let followerCell ← Std.Mutex.new (none : Option (Except LeanIn.Net.Error Unit))
+      let secondCell ← Std.Mutex.new (none : Option (Except LeanIn.Net.Error Unit))
+      let secondNowCell ← Std.Mutex.new (none : Option String)
+      let leaderAtSecondCell ← Std.Mutex.new (none : Option String)
+      let stopAtSecondCell ← Std.Mutex.new false
+      let settles ← Std.Mutex.new (0 : Nat)
+      let added ← Std.Mutex.new (0 : Nat)
+      let prog : LeanIn.Task.Async Unit := do
+        let sig ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+        let sigToken ← LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new
+        let followerDone (r : Except LeanIn.Net.Error Unit) (_ : LeanIn.Task.Ctx) : IO Unit := do
+          followerCell.atomically do set (some r)
+          settles.atomically do modify (fun n => n + 1)
+          let _ ← LeanIn.Task.Join.resolveFirst? sig (LeanIn.Runtime.sharedPush e) ()
+          pure ()
+        -- One follower close with the runtime context: it carries this executor's owner-stop capability, so it
+        -- parks on its own registration while the leader's native close is in flight.
+        let fCancel ← LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new
+        let fItem ← LeanIn.Task.Async.ofIO (pure (LeanIn.Task.Item.ofIndexed (some fCancel)
+          (fun i => LeanIn.Runtime.fired fCancel e (LeanIn.Net.Tcp.PinnedClient.close pc) followerDone i)))
+        LeanIn.Task.Async.ofIO (e.spawn fItem)
+        -- The leader's context: the live executor token, the live worker route table, the live shared route
+        -- with its typed admission, the live foreign-safe owner-wake table and the local context, with only the
+        -- owner-stop capability absent.
+        let cancel ← LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new
+        let table : Nat → Item → BaseIO Unit := fun i it => (e.route i).enqueue it
+        let ownerWake : Nat → Item → BaseIO Sched.Executor.PinnedAdmission :=
+          fun i it => Sched.Executor.tryPushPinnedRaw e i it
+        let admitted : Item → BaseIO Sched.Executor.PinnedAdmission :=
+          fun it => Sched.Executor.tryPushInjectRaw e it
+        let ctx : LeanIn.Task.Ctx :=
+          LeanIn.Task.Ctx.at cancel table (LeanIn.Runtime.sharedPush e) ownerWake
+            (Sched.Executor.ownerToken e) ({} : LeanIn.Task.Local) 0 (some admitted) (none)
+            (LeanIn.Runtime.ownerIdentities e)
+        let leaderDone (r : Except LeanIn.Net.Error Unit) (_ : LeanIn.Task.Ctx) : IO Unit :=
+          leaderCell.atomically do set (some r)
+        -- Start the leader close under the capability-less context and let it run in flight.
+        LeanIn.Task.Async.ofIO ((LeanIn.Net.Tcp.PinnedClient.close pc).step leaderDone ctx)
+        -- A second owner-bearing close with neither a capability nor the typed admission, while the leader is in
+        -- flight: it must be refused locally before it inserts or parks a close waiter, so its Unit route is
+        -- never given a settlement.
+        let cancel2 ← monadLift (show IO LeanIn.Task.Cancel from LeanIn.Task.Cancel.new)
+        let ctx2 : LeanIn.Task.Ctx :=
+          LeanIn.Task.Ctx.at cancel2 table (LeanIn.Runtime.sharedPush e) ownerWake
+            (Sched.Executor.ownerToken e) ({} : LeanIn.Task.Local) 0 (none) (none)
+            (LeanIn.Runtime.ownerIdentities e)
+        let secondDone (r : Except LeanIn.Net.Error Unit) (_ : LeanIn.Task.Ctx) : IO Unit :=
+          secondCell.atomically do set (some r)
+        LeanIn.Task.Async.ofIO ((LeanIn.Net.Tcp.PinnedClient.close pc).step secondDone ctx2)
+        -- The public state at the instant the second close returned: a local refusal settles synchronously,
+        -- before the leader's native completion can produce its result.
+        LeanIn.Task.Async.ofIO (do
+          let now ← secondCell.atomically do pure ((← get).map words)
+          let atLeader ← leaderCell.atomically do pure ((← get).map words)
+          let stopNow ← e.isStopping
+          secondNowCell.atomically do set (some (now.getD "none"))
+          leaderAtSecondCell.atomically do set (some (atLeader.getD "none"))
+          stopAtSecondCell.atomically do set stopNow)
+        let _ ← LeanIn.Task.Async.await (show LeanIn.Task.Task Unit from ⟨sig, sigToken⟩)
+        LeanIn.Task.Async.ofIO (added.atomically do modify (fun n => n + 1))
+      let _ ← LeanIn.Runtime.runOn lp e prog
+      let l ← leaderCell.atomically do pure ((← get).map words)
+      let f ← followerCell.atomically do pure ((← get).map words)
+      let sec ← secondCell.atomically do pure ((← get).map words)
+      let secNow ← secondNowCell.atomically do pure ((← get).getD "none")
+      let atLeader ← leaderAtSecondCell.atomically do pure ((← get).getD "none")
+      let stopAtSecond ← stopAtSecondCell.atomically do pure (← get)
+      let n ← settles.atomically do pure (← get)
+      let a ← added.atomically do pure (← get)
+      let stopText := if stopAtSecond then "1" else "0"
+      let phaseOne :=
+        s!"connect=ok|leader={l.getD "none"}|follower={f.getD "none"}|followerSettles={n}" ++
+        s!"|second={sec.getD "none"}|secondNow={secNow}|leaderAtSecond={atLeader}" ++
+        s!"|stoppingAtSecond={stopText}|programRuns={a}"
+      -- **SD18TNC**, inside the same selector: the typed-sidecar, capability-less follower that parked is
+      -- cancelled before the leader's otherwise-identical live follower is refused. A second connection carries a
+      -- typed-sidecar leader with two typed-sidecar followers; the leader's result delivery answers `refused` once
+      -- admission closes, and the refused route's fallback is fired through the item's own token gate at the
+      -- follower's worker. The cancelled follower must run no continuation; the live control must receive exactly
+      -- `.error .closed`. Neither follower settles at its own step, which is the staged park.
+      match ← LeanIn.Runtime.runOn lp e (LeanIn.Net.Tcp.PinnedClient.connect addr) with
+      | .error err =>
+          return phaseOne ++
+            s!"|ncConnect=error:{kindWord err}|ncLeader=none|ncCanceledTerminal=none" ++
+            s!"|ncCanceledContinuations=0|ncLiveTerminal=none|ncLiveContinuations=0" ++
+            s!"|ncParkedBeforeStop=0|ncStopping=0"
+      | .ok pc2 =>
+        let ncLeaderCell ← Std.Mutex.new (none : Option (Except LeanIn.Net.Error Unit))
+        let ncCanceledCell ← Std.Mutex.new (none : Option (Except LeanIn.Net.Error Unit))
+        let ncLiveCell ← Std.Mutex.new (none : Option (Except LeanIn.Net.Error Unit))
+        let ncCanceledCount ← Std.Mutex.new (0 : Nat)
+        let ncLiveCount ← Std.Mutex.new (0 : Nat)
+        let ncParked ← Std.Mutex.new false
+        let ncSignal ← LeanIn.Task.Join.new (α := Unit)
+        let ncSignalToken ← LeanIn.Task.Cancel.new
+        let table : Nat → Item → BaseIO Unit := fun i it => (e.route i).enqueue it
+        let ownerWake : Nat → Item → BaseIO Sched.Executor.PinnedAdmission :=
+          fun i it => Sched.Executor.tryPushPinnedRaw e i it
+        let admitted : Item → BaseIO Sched.Executor.PinnedAdmission :=
+          fun it => Sched.Executor.tryPushInjectRaw e it
+        let typedCtx (cancel : LeanIn.Task.Cancel) : LeanIn.Task.Ctx :=
+          LeanIn.Task.Ctx.at cancel table (LeanIn.Runtime.sharedPush e) ownerWake
+            (Sched.Executor.ownerToken e) ({} : LeanIn.Task.Local) 0 (some admitted) (none)
+            (LeanIn.Runtime.ownerIdentities e)
+        let ncWake : Item → BaseIO Unit := fun it =>
+          Sched.Executor.pushPinnedRaw e 0 (LeanIn.Task.Item.sendable it).val
+        let follower (cancel : LeanIn.Task.Cancel)
+            (cell : Std.Mutex (Option (Except LeanIn.Net.Error Unit)))
+            (count : Std.Mutex Nat) : IO Unit :=
+          (LeanIn.Net.Tcp.PinnedClient.close pc2).step
+            (fun r (_ : LeanIn.Task.Ctx) => do
+              cell.atomically do set (some r)
+              count.atomically do modify (fun k => k + 1)
+              let _ ← LeanIn.Task.Join.resolveFirst? ncSignal ncWake ()
+              pure ())
+            (typedCtx cancel)
+        let ncProg : LeanIn.Task.Async Unit := do
+          let leaderCancel ← LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new
+          LeanIn.Task.Async.ofIO ((LeanIn.Net.Tcp.PinnedClient.close pc2).step
+            (fun r (_ : LeanIn.Task.Ctx) => ncLeaderCell.atomically do set (some r))
+            (typedCtx leaderCancel))
+          let canceledCancel ← LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new
+          let liveCancel ← LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new
+          LeanIn.Task.Async.ofIO (follower canceledCancel ncCanceledCell ncCanceledCount)
+          LeanIn.Task.Async.ofIO (follower liveCancel ncLiveCell ncLiveCount)
+          LeanIn.Task.Async.ofIO do
+            let c ← ncCanceledCount.atomically do pure (← get)
+            let l ← ncLiveCount.atomically do pure (← get)
+            ncParked.atomically do set (c == 0 && l == 0)
+          LeanIn.Task.Async.ofIO (BaseIO.toIO (LeanIn.Task.Cancel.set canceledCancel))
+          LeanIn.Task.Async.ofIO e.stop
+          let _ ← LeanIn.Task.Async.await (show LeanIn.Task.Task Unit from ⟨ncSignal, ncSignalToken⟩)
+          pure ()
+        let _ ← LeanIn.Runtime.runOn lp e ncProg
+        let ncL ← ncLeaderCell.atomically do pure ((← get).map words)
+        let ncC ← ncCanceledCell.atomically do pure ((← get).map words)
+        let ncLv ← ncLiveCell.atomically do pure ((← get).map words)
+        let ncCC ← ncCanceledCount.atomically do pure (← get)
+        let ncLC ← ncLiveCount.atomically do pure (← get)
+        let ncPk ← ncParked.atomically do pure (← get)
+        let ncSt ← e.isStopping
+        return phaseOne ++
+          s!"|ncConnect=ok|ncLeader={ncL.getD "none"}|ncCanceledTerminal={ncC.getD "none"}" ++
+          s!"|ncCanceledContinuations={ncCC}|ncLiveTerminal={ncLv.getD "none"}" ++
+          s!"|ncLiveContinuations={ncLC}|ncParkedBeforeStop={if ncPk then "1" else "0"}" ++
+          s!"|ncStopping={if ncSt then "1" else "0"}"
+  IO.println s!"sd|scenario=SD18TN|{line}|done=1"
+  return 0
+
+private def runGuarded (name : String) (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch _ =>
+    IO.println s!"sd|error|{name}"
+    return 2
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "SD18TN" :: port :: _ =>
+      match port.toNat? with
+      | some n => runGuarded "SD18TN" (runSD18TN (UInt16.ofNat n))
+      | none =>
+          IO.println "sd|error|bad-port"
+          return 2
+  | _ =>
+      IO.println "sd|usage=SD18TN <port>"
+      return 2
+LEAN
+      ;;
+  esac
 }
 
 # One real loopback peer for the pinned scenarios: it connects and holds the connection open, reading to EOF.
@@ -1213,7 +2464,8 @@ run_pinned_scenario() {
 
 
 # One real loopback listener for the TCP follower scenario: it publishes its port, accepts two connections,
-# and holds them open until this invocation ends.
+# and holds them open until this invocation ends. SD18TN makes two (phase 1, SD18TNC) and SD18TO one; a selector that
+# makes fewer leaves the peer waiting on the next accept and the runner retires it.
 peer_listener_source() {
   cat >"$tmp/sdc-listener.py" <<'PY'
 import socket
@@ -1227,7 +2479,7 @@ sys.stdout.flush()
 conns = []
 srv.settimeout(60)
 try:
-    while len(conns) < 2:
+    while len(conns) < 3:
         c, _ = srv.accept()
         c.settimeout(120)
         conns.append(c)
@@ -1277,12 +2529,170 @@ run_tcp_scenario() {
   scenario_record "$log"
 }
 
+# The loopback client peer for the stopped-root `serveShared` cases. It opens the accepted connection, reads it to
+# the server's close, waits for the fixture's stop flag (SD24 only) before opening the refused connection, waits
+# for the serving call's return flag, and then attempts one more connect to read whether the route closed its
+# listener. Both flag waits are handshakes with the caller, not outcome measurements; a missing flag is a nonzero
+# exit the runner reports as a setup error.
+serve_client_source() {
+  cat >"$tmp/sdc-serve-client.py" <<'PY'
+import os
+import socket
+import sys
+import time
+
+mode, port, stop_flag, served_flag, result_path = sys.argv[1:6]
+port = int(port)
+
+
+def connect():
+    s = socket.create_connection(("127.0.0.1", port), timeout=30)
+    s.settimeout(30)
+    return s
+
+
+def read_to_close(s):
+    try:
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                return "closed"
+    except socket.timeout:
+        return "timeout"
+    except OSError:
+        return "closed"
+
+
+def wait_flag(path):
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if os.path.exists(path):
+            return True
+        time.sleep(0.01)
+    return False
+
+
+first = "none"
+second = "none"
+third = "none"
+released = 1
+c1 = connect()
+if mode == "SD27":
+    # The peer's byte is what the synthetic shared-route read completes on; the stoppable step must not consume it.
+    try:
+        c1.sendall(b"x")
+    except OSError:
+        pass
+    first = read_to_close(c1)
+if mode == "SD26":
+    first = read_to_close(c1)
+if mode != "SD27" and not wait_flag(stop_flag):
+    sys.exit(3)
+if mode == "SD24":
+    c2 = connect()
+    # The accepted connection's peer I/O: on a tree that accepts this root, the byte lets that body finish; on the
+    # contracted tree the root is refused and the byte is sent to a closing socket, so its failure is ignored.
+    try:
+        c2.sendall(b"x")
+    except OSError:
+        pass
+    second = read_to_close(c2)
+    # The serve-return marker, read at the release instant: the serving call must still be pending on the prior
+    # accepted body, which this byte releases through its accepted connection.
+    released = 0 if os.path.exists(served_flag) else 1
+    try:
+        c1.sendall(b"r")
+    except OSError:
+        pass
+if not wait_flag(served_flag):
+    sys.exit(4)
+if mode == "SD24":
+    first = read_to_close(c1)
+try:
+    c3 = connect()
+    third = "open"
+    c3.close()
+except ConnectionRefusedError:
+    third = "refused"
+except OSError:
+    third = "error"
+if mode == "SD24":
+    line = "client|first=%s|second=%s|third=%s|releasedBeforeServed=%d\n" % (first, second, third, released)
+else:
+    line = "client|first=%s|second=%s|third=%s\n" % (first, second, third)
+with open(result_path, "w") as f:
+    f.write(line)
+PY
+}
+
 scenario_record() {
   local log="$1" n
   n="$(grep -c "^sd|scenario=$label|.*|done=1$" "$log" || true)"
   [ "$n" -eq 1 ] ||
     setup_error "$label produced $n complete records, not exactly one" "$(tail -n 30 "$log")"
   grep "^sd|scenario=$label|.*|done=1$" "$log" | head -n 1
+}
+
+run_serve_scenario() {
+  local log="$tmp/$label.log" client_log="$tmp/$label.client.log" stop="$tmp/$label.stop" \
+    served="$tmp/$label.served" result="$tmp/$label.client" port rc crc ready
+  rm -f "$stop" "$served" "$result"
+  timeout "$watchdog" "$driver" "$label" "$stop" "$served" >"$log" 2>&1 &
+  driver_pid=$!
+  ready="$(wait_for_ready "$log")"
+  case "$?" in
+    0) ;;
+    1) setup_error "the caller exited before announcing its route address" "$(tail -n 30 "$log")" ;;
+    *) setup_error "the caller did not announce its route address" "$(tail -n 30 "$log")" ;;
+  esac
+  port="$(printf '%s' "$ready" | sed -n 's/^.*addr=127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p')"
+  is_nat "$port" || setup_error "the announced route address is malformed" "$ready"
+  serve_client_source
+  python3 "$tmp/sdc-serve-client.py" "$label" "$port" "$stop" "$served" "$result" \
+    >"$client_log" 2>&1 &
+  peer_pid=$!
+  wait "$driver_pid"
+  rc=$?
+  driver_pid=""
+  wait "$peer_pid"
+  crc=$?
+  peer_pid=""
+  if [ "$rc" -eq 124 ]; then
+    printf 'stop-drain-contract: SETUP ERROR: %s: the serving route did not return within %ss — a bounded invocation, never the scenario'"'"'s own Then\n' \
+      "$label" "$watchdog" >&2
+    exit 2
+  fi
+  [ "$rc" -eq 0 ] || setup_error "the caller exited $rc before producing a record" "$(tail -n 30 "$log")"
+  grep -q '^sd|error|' "$log" && setup_error "the caller reported an error" "$(grep '^sd|error|' "$log")"
+  [ "$crc" -eq 0 ] ||
+    setup_error "the loopback client peer exited $crc" "$(tail -n 20 "$client_log")"
+  [ -s "$result" ] ||
+    setup_error "the loopback client peer recorded no connection outcomes" "$(tail -n 20 "$client_log")"
+  client_record="$(head -n 1 "$result")"
+  scenario_record "$log"
+}
+
+run_stop_drain_control() {
+  local log="$tmp/$label.log" rc
+  lake build controls >/dev/null 2>&1 ||
+    setup_error "the stop-drain control fixture did not build" "invocation: lake build controls"
+  timeout "$watchdog" ./.lake/build/bin/controls --stop-drain-contract "$label" >"$log" 2>&1
+  rc=$?
+  [ "$rc" -ne 124 ] ||
+    setup_error "the stop-drain control did not finish within ${watchdog}s — a bounded wait, not a Then result" \
+      "$(tail -n 20 "$log")"
+  [ "$rc" -eq 0 ] ||
+    setup_error "the stop-drain control exited $rc" "$(tail -n 20 "$log")"
+  case "$label" in
+    SD29)
+      local n
+      n="$(grep -c "^sd|scenario=SD29|.*|done=1$" "$log" || true)"
+      [ "$n" -eq 2 ] ||
+        setup_error "SD29 produced $n records, expected the commitWins and stopWins arms" "$(tail -n 30 "$log")"
+      grep "^sd|scenario=SD29|.*|done=1$" "$log"
+      ;;
+    *) scenario_record "$log" ;;
+  esac
 }
 
 require_nats() {
@@ -1467,12 +2877,770 @@ check_sd14() {
 }
 
 
+# --- SD4N ------------------------------------------------------------------------------------------
+check_sd4n() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario stoppableToken syntheticToken readySend readyRecv closedSend closedRecv stoppableSend sendDrained sendResidue stoppableRecv recvQueued syntheticSendBefore syntheticSendLater syntheticSendQueued syntheticRecvBefore syntheticRecvLater done" ] ||
+    setup_error "SD4N record fields are [$fields], not the staged order" "record: $rec"
+
+  # Staged contexts and the fast outcomes the refusal must not disturb: the stoppable shape carries only an
+  # executor token, the control carries none, and a ready or already-closed channel still answers its fast result.
+  [ "$(field "$rec" stoppableToken)" = "some" ] ||
+    setup_error "the stoppable context did not carry an executor token" "record: $rec"
+  [ "$(field "$rec" syntheticToken)" = "none" ] ||
+    setup_error "the control context carried an executor token" "record: $rec"
+  [ "$(field "$rec" readySend)" = "sent" ] ||
+    setup_error "a ready send under the stoppable no-capability context did not commit" "record: $rec"
+  [ "$(field "$rec" readyRecv)" = "value:5" ] ||
+    setup_error "a ready receive under the stoppable no-capability context did not dequeue" "record: $rec"
+  [ "$(field "$rec" closedSend)" = "closed" ] ||
+    setup_error "a send on a closed channel under the stoppable no-capability context did not report closed" \
+      "record: $rec"
+  [ "$(field "$rec" closedRecv)" = "closed" ] ||
+    setup_error "a receive on a closed channel under the stoppable no-capability context did not report closed" \
+      "record: $rec"
+  [ "$(field "$rec" syntheticSendBefore)" = "none" ] ||
+    setup_error "the synthetic control's would-park send did not park" "record: $rec"
+  [ "$(field "$rec" syntheticRecvBefore)" = "none" ] ||
+    setup_error "the synthetic control's would-park receive did not park" "record: $rec"
+
+  # The scenario's own Then: a would-park step under the stoppable no-capability context reports closed at its own
+  # step, before installing a waiter, and leaves the channel exactly as it found it.
+  [ "$(field "$rec" stoppableSend)" = "closed" ] ||
+    assertion_failed "the stoppable no-capability send did not report closed before parking" \
+      "stoppableSend=$(field "$rec" stoppableSend)" \
+      "note: a parked sender would leave no result here until a later wake" "record: $rec"
+  [ "$(field "$rec" sendDrained)" = "value:11" ] ||
+    assertion_failed "the refused send mutated the full channel's queue" \
+      "sendDrained=$(field "$rec" sendDrained)" "record: $rec"
+  [ "$(field "$rec" sendResidue)" = "empty" ] ||
+    assertion_failed "the refused send installed a waiter that later enqueued its value" \
+      "sendResidue=$(field "$rec" sendResidue)" "record: $rec"
+  [ "$(field "$rec" stoppableRecv)" = "closed" ] ||
+    assertion_failed "the stoppable no-capability receive did not report closed before parking" \
+      "stoppableRecv=$(field "$rec" stoppableRecv)" "record: $rec"
+  [ "$(field "$rec" recvQueued)" = "value:33" ] ||
+    assertion_failed "the refused receive installed a waiter that consumed the next value" \
+      "recvQueued=$(field "$rec" recvQueued)" "record: $rec"
+  [ "$(field "$rec" syntheticSendLater)" = "sent" ] ||
+    assertion_failed "the synthetic control's parked send did not commit on its own route" \
+      "syntheticSendLater=$(field "$rec" syntheticSendLater)" "record: $rec"
+  [ "$(field "$rec" syntheticSendQueued)" = "value:22" ] ||
+    assertion_failed "the synthetic control's parked send did not enqueue its value after waking" \
+      "syntheticSendQueued=$(field "$rec" syntheticSendQueued)" "record: $rec"
+  [ "$(field "$rec" syntheticRecvLater)" = "value:44" ] ||
+    assertion_failed "the synthetic control's parked receive did not dequeue on its own route" \
+      "syntheticRecvLater=$(field "$rec" syntheticRecvLater)" "record: $rec"
+  printf 'SD4N Then holds — stoppableSend=closed|sendDrained=value:11|sendResidue=empty|stoppableRecv=closed|recvQueued=value:33|syntheticSendLater=sent|syntheticRecvLater=value:44\n'
+}
+
+# --- SD23 ------------------------------------------------------------------------------------------
+check_sd23() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario liveSpawn liveRuns stopping stoppedSpawn done" ] ||
+    setup_error "SD23 record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" liveRuns stopping
+  [ "$(field "$rec" liveSpawn)" = "handle" ] ||
+    setup_error "the live handle spawn did not return a handle" "record: $rec"
+  [ "$(field "$rec" liveRuns)" = "1" ] ||
+    setup_error "the live handle's body did not run" "liveRuns=$(field "$rec" liveRuns)" "record: $rec"
+  [ "$(field "$rec" stopping)" = "1" ] ||
+    setup_error "the executor was not stopping at the refused handle spawn" "record: $rec"
+
+  [ "$(field "$rec" stoppedSpawn)" = "closed" ] ||
+    assertion_failed "Handle.spawn against a stopped executor did not raise the exact closed IO error before returning a handle" \
+      "stoppedSpawn=$(field "$rec" stoppedSpawn)" \
+      "note: \`handle\` means a handle was returned after the refusal was ignored; another kind means a different error" \
+      "record: $rec"
+  printf 'SD23 Then holds — liveSpawn=handle|liveRuns=1|stoppedSpawn=closed\n'
+}
+
+# --- SD24 / SD26 -----------------------------------------------------------------------------------
+serve_client_fields() {
+  printf '%s\n' "$client_record" | tr '|' '\n' | sed -n 's/^\([A-Za-z][A-Za-z0-9_]*\)=.*$/\1/p' | paste -sd' ' -
+}
+
+check_sd24() {
+  local rec="$1" fields
+  client_record="$(head -n 1 "$tmp/$label.client" 2>/dev/null || true)"
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario serve serveKind serveText bodyRuns stopping stoppingAtBodyReturn steward done" ] ||
+    setup_error "SD24 record fields are [$fields], not the staged order" "record: $rec"
+  [ "$(serve_client_fields)" = "first second third releasedBeforeServed" ] ||
+    setup_error "SD24 client record fields are [$(serve_client_fields)], not the staged order" \
+      "record: $client_record"
+  require_nats "$rec" bodyRuns stopping stoppingAtBodyReturn
+  [ "$(field "$rec" steward)" = "-" ] ||
+    setup_error "the contract steward failed before closing admission" "steward=$(field "$rec" steward)"
+  [ "$(field "$rec" stopping)" = "1" ] ||
+    setup_error "admission was not closed for the refused root" "record: $rec"
+  [ "$(field "$rec" bodyRuns)" -ge 1 ] ||
+    setup_error "the accepted prior body never ran" "bodyRuns=$(field "$rec" bodyRuns)" "record: $rec"
+  [ "$(field "$rec" stoppingAtBodyReturn)" = "1" ] ||
+    setup_error "the prior accepted body returned before admission closed" "record: $rec"
+
+  # The scenario's own Then: the refused root returns the spawn refusal as the serving terminal error, accepts no
+  # body for its connection, joins the prior accepted body, closes that connection, and the listener refuses a
+  # later connect. No private registry, listener field or serving function is read.
+  [ "$(field "$client_record" releasedBeforeServed)" = "1" ] ||
+    assertion_failed "serveShared returned before the pending prior body was released" \
+      "releasedBeforeServed=$(field "$client_record" releasedBeforeServed)" \
+      "note: the serving call must remain pending on the accepted body while the refused root is recorded" \
+      "client: $client_record" "record: $rec"
+  [ "$(field "$client_record" first)" = "closed" ] ||
+    assertion_failed "the pending prior connection was not closed after its release" \
+      "client: $client_record"
+  [ "$(field "$rec" serve)" = "error" ] ||
+    assertion_failed "serveShared returned a clean result after a refused root" \
+      "serve=$(field "$rec" serve)" "bodyRuns=$(field "$rec" bodyRuns)" \
+      "note: an accepted root after the stop means the refusal was ignored" "record: $rec"
+  [ "$(field "$rec" serveKind)" = "userError" ] ||
+    assertion_failed "the refused root's terminal error is not the spawn refusal" \
+      "serveKind=$(field "$rec" serveKind)" "serveText=$(field "$rec" serveText)" "record: $rec"
+  [ "$(field "$rec" serveText)" = "Runtime.spawnCallerLane: worker 0's pinned lane has closed admission" ] ||
+    assertion_failed "the serving terminal error is not exactly the spawn refusal" \
+      "serveText=$(field "$rec" serveText)" "record: $rec"
+  [ "$(field "$rec" bodyRuns)" = "1" ] ||
+    assertion_failed "the refused root started a body" \
+      "bodyRuns=$(field "$rec" bodyRuns)" "record: $rec"
+  [ "$(field "$client_record" second)" = "closed" ] ||
+    assertion_failed "the connection whose root was refused was not closed" \
+      "client: $client_record"
+  [ "$(field "$client_record" third)" = "refused" ] ||
+    assertion_failed "the serving route's listener still accepted a connect after it returned" \
+      "client: $client_record" \
+      "note: the close is attempted once by the serving program's single-close route; a later connect is the public reading that it ran" \
+      "record: $rec"
+  printf 'SD24 Then holds — serve=error|serveKind=userError|bodyRuns=1|priorBodyJoined=1|refusedConnClosed=1|listenerClosed=1\n'
+}
+
+check_sd26() {
+  local rec="$1" fields
+  client_record="$(head -n 1 "$tmp/$label.client" 2>/dev/null || true)"
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario serve serveKind serveText bodyRuns stopping stoppingAtBodyReturn releasedBeforeServed steward done" ] ||
+    setup_error "SD26 record fields are [$fields], not the staged order" "record: $rec"
+  [ "$(serve_client_fields)" = "first second third" ] ||
+    setup_error "SD26 client record fields are [$(serve_client_fields)], not the staged order" \
+      "record: $client_record"
+  require_nats "$rec" bodyRuns stopping stoppingAtBodyReturn
+  [ "$(field "$rec" steward)" = "-" ] ||
+    setup_error "the contract steward failed before closing admission" "steward=$(field "$rec" steward)"
+  [ "$(field "$rec" stopping)" = "1" ] ||
+    setup_error "admission was not closed while the accepted body was pending" "record: $rec"
+  [ "$(field "$rec" bodyRuns)" = "1" ] ||
+    setup_error "the accepted body did not run exactly once" "bodyRuns=$(field "$rec" bodyRuns)" "record: $rec"
+  [ "$(field "$rec" stoppingAtBodyReturn)" = "1" ] ||
+    setup_error "the accepted body returned before admission closed" "record: $rec"
+  [ "$(field "$rec" releasedBeforeServed)" = "1" ] ||
+    setup_error "the serving call returned before the gated body was released" "record: $rec"
+  [ "$(field "$client_record" first)" = "closed" ] ||
+    setup_error "the accepted connection was not closed after its body finished" "client: $client_record"
+
+  # The scenario's own Then: the accepted body finished after the stop, its outcome was observed by the serving
+  # drain (the call returns cleanly rather than losing the wake), and the listener cleanup ran. The public record
+  # carries one serving result; it does not count private settlements, so exactly-once is stated as the single
+  # observed return, not as a callback count.
+  [ "$(field "$rec" serve)" = "ok" ] ||
+    assertion_failed "serveShared did not observe its accepted body's result after the stop" \
+      "serve=$(field "$rec" serve)" "serveText=$(field "$rec" serveText)" "record: $rec"
+  [ "$(field "$client_record" third)" = "refused" ] ||
+    assertion_failed "the serving route's listener cleanup did not run after the body completed" \
+      "client: $client_record" "record: $rec"
+  printf 'SD26 Then holds — serve=ok|bodyRuns=1|stoppingAtBodyReturn=1|listenerClosed=1\n'
+}
+
+# --- SD31 ------------------------------------------------------------------------------------------
+check_sd28() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario faultKind faults continuationsBefore continuationsAfter outstanding done" ] ||
+    setup_error "SD28 record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" faults continuationsBefore continuationsAfter outstanding
+  [ "$(field "$rec" continuationsBefore)" = "1" ] ||
+    setup_error "the same-counter live control did not run before the held phase" "record: $rec"
+  [ "$(field "$rec" faultKind)" = "closed" ] ||
+    assertion_failed "the Local.onOwner stop-before-callback terminal is not the exact closed fault" \
+      "faultKind=$(field "$rec" faultKind)" "record: $rec"
+  [ "$(field "$rec" faults)" = "1" ] ||
+    assertion_failed "the held Local entry did not settle with exactly one fault" "record: $rec"
+  [ "$(field "$rec" continuationsAfter)" = "$(field "$rec" continuationsBefore)" ] ||
+    assertion_failed "the held Local continuation was not suppressed" \
+      "continuationsBefore=$(field "$rec" continuationsBefore)" \
+      "continuationsAfter=$(field "$rec" continuationsAfter)" "record: $rec"
+  [ "$(field "$rec" outstanding)" = "0" ] ||
+    assertion_failed "the held Local entry was left outstanding" "record: $rec"
+  printf 'SD28 Then holds — faultKind=closed|faults=1|continuationsBefore=1|continuationsAfter=1|outstanding=0\n'
+}
+
+check_sd29() {
+  local rec="$1" commit stop cf sf
+  commit="$(printf '%s\n' "$rec" | grep '^sd|scenario=SD29|arm=commitWins|' || true)"
+  stop="$(printf '%s\n' "$rec" | grep '^sd|scenario=SD29|arm=stopWins|' || true)"
+  [ -n "$commit" ] && [ -n "$stop" ] ||
+    setup_error "SD29 did not emit both the commitWins and stopWins arms" "records: $rec"
+  cf="$(record_fields "${commit#sd|}")"; sf="$(record_fields "${stop#sd|}")"
+  [ "$cf" = "scenario arm faultKind error faults outstanding done" ] ||
+    setup_error "SD29 commitWins fields are [$cf], not the staged order" "record: $commit"
+  [ "$sf" = "scenario arm faultKind faults outstanding done" ] ||
+    setup_error "SD29 stopWins fields are [$sf], not the staged order" "record: $stop"
+  require_nats "$commit" faults outstanding
+  require_nats "$stop" faults outstanding
+  # Actor: the handler catches the Local.onOwner error locally, so runEntry's shell fallback cannot settle the
+  # entry; only the OwnerStop error/closed item can settle it. The classifier reports the raw op.step user error
+  # as `userError`.
+  [ "$(field "$commit" faultKind)" = "userError" ] ||
+    assertion_failed "the commit-wins arm did not report the raw op.step user error" \
+      "faultKind=$(field "$commit" faultKind)" "record: $commit"
+  [ "$(field "$commit" error)" = "SD29_OP_STEP_SENTINEL" ] ||
+    assertion_failed "the commit-wins arm did not propagate the exact op.step error" \
+      "error=$(field "$commit" error)" "record: $commit"
+  [ "$(field "$commit" faults)" = "1" ] ||
+    assertion_failed "the commit-wins arm did not settle exactly one fault" "record: $commit"
+  [ "$(field "$commit" outstanding)" = "0" ] ||
+    assertion_failed "the commit-wins arm left accepted work outstanding" "record: $commit"
+  [ "$(field "$stop" faultKind)" = "closed" ] ||
+    assertion_failed "the stop-wins arm's sole terminal is not the exact closed fault" \
+      "faultKind=$(field "$stop" faultKind)" "record: $stop"
+  [ "$(field "$stop" faults)" = "1" ] ||
+    assertion_failed "the stop-wins arm did not settle exactly one terminal" "record: $stop"
+  [ "$(field "$stop" outstanding)" = "0" ] ||
+    assertion_failed "the stop-wins arm left accepted work outstanding" "record: $stop"
+  printf 'SD29 Then holds — commitWins=userError|SD29_OP_STEP_SENTINEL|faults=1|outstanding=0; stopWins=closed|faults=1|outstanding=0\n'
+}
+
+check_sd30() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario continuationsRan publicationsRan faultsBefore faultsAfter caseFaults sentinelReported outstanding done" ] ||
+    setup_error "SD30 record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" continuationsRan publicationsRan faultsBefore faultsAfter caseFaults sentinelReported outstanding
+  [ "$(field "$rec" faultsBefore)" -ge 1 ] ||
+    setup_error "the same-run positive-Fault control did not increment the reporter" "record: $rec"
+  # A first successful Local.onOwner, then the deferred resume (the second Local.onOwner) whose callback throws;
+  # no stop, close or drain step participates. The calibrated delta is one, sentinelReported is the public onFault
+  # observation, and the committed continuation/publication each run once. No exact sentinel text is carried by
+  # the record; that identity is a documented limitation.
+  [ "$(field "$rec" continuationsRan)" = "1" ] ||
+    assertion_failed "the committed continuation did not run exactly once" "record: $rec"
+  [ "$(field "$rec" publicationsRan)" = "1" ] ||
+    assertion_failed "the committed publication did not run exactly once" "record: $rec"
+  [ "$(field "$rec" caseFaults)" -eq "$(( $(field "$rec" faultsAfter) - $(field "$rec" faultsBefore) ))" ] ||
+    setup_error "the caseFaults field does not bind to the before/after operands" "record: $rec"
+  [ "$(field "$rec" caseFaults)" = "1" ] ||
+    assertion_failed "the deferred-resume throw did not settle exactly one Fault" "record: $rec"
+  [ "$(field "$rec" sentinelReported)" = "1" ] ||
+    assertion_failed "the public onFault callback did not report the deferred-resume sentinel" "record: $rec"
+  [ "$(field "$rec" outstanding)" = "0" ] ||
+    assertion_failed "the callback-then-throw left the entry outstanding" "record: $rec"
+  printf 'SD30 Then holds — continuationsRan=1|publicationsRan=1|caseFaults=1|sentinelReported=1|outstanding=0\n'
+}
+
+check_sd31() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario worker validLane wrongIndexLane wrongTokenLane validToken validStopMatch unregisteredCapMatch identityOnlyMatch alteredTokenMatch clearedTokenMatch done" ] ||
+    setup_error "SD31 record fields are [$fields], not the expected field order" "record: $rec"
+  [ "$(field "$rec" worker)" = "1" ] ||
+    setup_error "the SD31 contexts were not built at writable worker 1" "record: $rec"
+  # Fixture controls: the registered worker-1 driver's runtime capability reports the current owner stop, and the
+  # capability-less context's identity observation names worker 1's lane. A detector that cannot report either
+  # cannot distinguish the mutated readings below, so both are fixture requirements rather than the scenario's
+  # own Then.
+  [ "$(field "$rec" validStopMatch)" = "some:true" ] ||
+    setup_error "the registered worker-1 runtime capability did not report the current owner stop" "record: $rec"
+  [ "$(field "$rec" identityOnlyMatch)" = "some:true" ] ||
+    setup_error "the identity-only observation did not name worker 1's lane" "record: $rec"
+  # The scenario's own Then, first: the same runtime capability evaluated from an unregistered caller thread is
+  # not the current owner stop, even though the retained identity and the capability agree. A caller thread the
+  # runtime did not register as that lane is not its owner.
+  [ "$(field "$rec" unregisteredCapMatch)" = "some:false" ] ||
+    assertion_failed "a runtime OwnerStop capability used from a thread the runtime did not register as its lane was treated as the current owner stop" \
+      "unregisteredCapMatch=$(field "$rec" unregisteredCapMatch)" "record: $rec"
+  [ "$(field "$rec" validLane)" = "some:1" ] && [ "$(field "$rec" validToken)" = "1" ] ||
+    assertion_failed "the valid runtime identity map did not expose worker 1's full lane" "record: $rec"
+  [ "$(field "$rec" wrongIndexLane)" = "none" ] ||
+    assertion_failed "a same-executor WorkerId under the wrong key was accepted as a firing lane" "record: $rec"
+  [ "$(field "$rec" wrongTokenLane)" = "none" ] ||
+    assertion_failed "another executor's WorkerId was accepted as a firing lane" "record: $rec"
+  # The retained identity outlives the writable token: a token belonging to another executor, and an absent
+  # token, are not the current owner stop.
+  [ "$(field "$rec" alteredTokenMatch)" = "some:false" ] ||
+    assertion_failed "a retained identity under another executor's token was treated as the current owner stop" \
+      "alteredTokenMatch=$(field "$rec" alteredTokenMatch)" "record: $rec"
+  [ "$(field "$rec" clearedTokenMatch)" = "some:false" ] ||
+    assertion_failed "a retained identity with no current token was treated as the current owner stop" \
+      "clearedTokenMatch=$(field "$rec" clearedTokenMatch)" "record: $rec"
+  printf 'SD31 Then holds — validLane=some:1|wrongIndexLane=none|wrongTokenLane=none|validToken=1|validStopMatch=some:true|unregisteredCapMatch=some:false|identityOnlyMatch=some:true|alteredTokenMatch=some:false|clearedTokenMatch=some:false\n'
+}
+
+check_sd32() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario onFaultCalls error outstanding done" ] ||
+    setup_error "SD32 record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" onFaultCalls outstanding
+  # The reporter's one report and its throw reach the public carrier boundary unchanged. `onFaultCalls` is the
+  # emitted reporter-invocation count (one).
+  [ "$(field "$rec" onFaultCalls)" = "1" ] ||
+    assertion_failed "the reporter was not called exactly once" \
+      "onFaultCalls=$(field "$rec" onFaultCalls)" "record: $rec"
+  [ "$(field "$rec" error)" = "SD32_REPORTER_THROW_SENTINEL" ] ||
+    assertion_failed "the reporter's exact exception did not reach the public carrier boundary" \
+      "error=$(field "$rec" error)" "record: $rec"
+  # Fatal-reporter outcome: the owner carrier dies at the reporter's throw before the resumed item executes,
+  # so the entry remains outstanding. `outstanding = 1` is the expected public reading, not a defect.
+  [ "$(field "$rec" outstanding)" = "1" ] ||
+    assertion_failed "the fatal reporter outcome did not leave the expected single outstanding entry" \
+      "outstanding=$(field "$rec" outstanding)" "record: $rec"
+  printf 'SD32 Then holds — onFaultCalls=1|error=SD32_REPORTER_THROW_SENTINEL|outstanding=1 (carrier dies before the resumed item)\n'
+}
+
+# --- SD35 ------------------------------------------------------------------------------------------
+check_sd35() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario firstValue secondValue firstRuns secondRuns outstanding done" ] ||
+    setup_error "SD35 record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" firstRuns secondRuns outstanding
+  [ "$(field "$rec" firstRuns)" = "1" ] && [ "$(field "$rec" secondRuns)" = "1" ] ||
+    assertion_failed "the two overlapping Local.onOwner continuations did not each run exactly once" \
+      "firstRuns=$(field "$rec" firstRuns)" "secondRuns=$(field "$rec" secondRuns)" "record: $rec"
+  # The two invocation-value fields carry the distinct Nat results of their own continuations (not markers).
+  [ "$(field "$rec" firstValue)" = "11" ] && [ "$(field "$rec" secondValue)" = "22" ] ||
+    assertion_failed "the two invocations did not carry their distinct Nat results (11 in the first, 22 in the second)" \
+      "firstValue=$(field "$rec" firstValue)" "secondValue=$(field "$rec" secondValue)" "record: $rec"
+  [ "$(field "$rec" outstanding)" = "0" ] ||
+    assertion_failed "the overlapping invocations left accepted work outstanding" "record: $rec"
+  printf 'SD35 Then holds — firstRuns=1|secondRuns=1|outstanding=0\n'
+}
+
+# --- SD36 ------------------------------------------------------------------------------------------
+# Checks that the onFault reports are attribution only and the drain completion is the settlement.
+check_sd36() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario aReport aReports bReport bReports drainDone outstanding aContinued done" ] ||
+    setup_error "SD36 record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" aReports bReports aContinued drainDone outstanding
+  [ "$(field "$rec" aReport)" = "SD36_A_SENTINEL" ] && [ "$(field "$rec" aReports)" = "1" ] ||
+    assertion_failed "A's report was not observed exactly once through onFault" "record: $rec"
+  [ "$(field "$rec" bReport)" = "SD36_B_SENTINEL" ] && [ "$(field "$rec" bReports)" = "1" ] ||
+    assertion_failed "B's report was not bound exactly once to B" "record: $rec"
+  [ "$(field "$rec" aContinued)" = "1" ] ||
+    assertion_failed "A's accepted continuation did not run" "record: $rec"
+  # The drain completion is the entry's terminal witness; the onFault fields are attribution only.
+  [ "$(field "$rec" drainDone)" = "1" ] ||
+    assertion_failed "the accepted entry's drain did not complete" "record: $rec"
+  [ "$(field "$rec" outstanding)" = "0" ] ||
+    assertion_failed "the two-invocation reporter/terminal case left accepted work outstanding" "record: $rec"
+  printf 'SD36 Then holds — aReport=SD36_A_SENTINEL|aReports=1|bReport=SD36_B_SENTINEL|bReports=1|aContinued=1|drainDone=1|outstanding=0\n'
+}
+
+# --- SD37 ------------------------------------------------------------------------------------------
+# Checks that a live reporter error from A crosses the nested B boundary unchanged, classified as foreign rather
+# than taken as B's own report.
+check_sd37() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario aReports bReports bUnexpected bUnexpectedControl bReportsControl bBoundary outerError outstanding done" ] ||
+    setup_error "SD37 record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" aReports bReports bReportsControl outstanding
+  [ "$(field "$rec" aReports)" = "1" ] ||
+    assertion_failed "A's report was not observed exactly once" "record: $rec"
+  [ "$(field "$rec" bReports)" = "0" ] ||
+    assertion_failed "the nested B boundary took A's reporter error as its own report" "record: $rec"
+  [ "$(field "$rec" bUnexpected)" = "none" ] ||
+    assertion_failed "a B-owned unexpected report/terminal was recorded" "record: $rec"
+  [ "$(field "$rec" bUnexpectedControl)" = "SD37_B_CONTROL_SENTINEL" ] ||
+    assertion_failed "the public control arm did not capture its exact sentinel through the shared reporter" "record: $rec"
+  [ "$(field "$rec" bReportsControl)" = "1" ] ||
+    assertion_failed "the public control arm did not record its report count through the shared reporter" "record: $rec"
+  [ "$(field "$rec" bBoundary)" = "foreign" ] ||
+    assertion_failed "the non-B-owned reporter error did not cross the B boundary as foreign" "record: $rec"
+  [ "$(field "$rec" outerError)" = "SD37_A_REPORTER_SENTINEL" ] ||
+    assertion_failed "the public carrier join did not surface the exact original A reporter sentinel" \
+      "outerError=$(field "$rec" outerError)" "record: $rec"
+  [ "$(field "$rec" outstanding)" = "1" ] ||
+    assertion_failed "the fatal reporter outcome did not leave one outstanding target entry" "record: $rec"
+  printf 'SD37 Then holds — aReports=1|bReports=0|bUnexpected=none|bUnexpectedControl=SD37_B_CONTROL_SENTINEL|bReportsControl=1|bBoundary=foreign|outerError=SD37_A_REPORTER_SENTINEL|outstanding=1\n'
+}
+
+# --- SD39 ------------------------------------------------------------------------------------------
+# A refused stall read on the caller's own carrier loop reports the cleanup-close refusal, and the stopped
+# owner's lane holds only the one known hook. The fill's own refusal and the pre-operation lane reading are the
+# same-run controls for the two public Then outcomes.
+check_sd39() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario submissionRefused recvError calibrationHook ownerLaneItems done" ] ||
+    setup_error "SD39 record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" submissionRefused calibrationHook ownerLaneItems
+  [ "$(field "$rec" calibrationHook)" = "1" ] ||
+    setup_error "the public snapshot does not show the known committed lane-0 item in pinned[0]" "record: $rec"
+  [ "$(field "$rec" submissionRefused)" = "1" ] ||
+    setup_error "the carrier's native submission queue never refused a fill submission" "record: $rec"
+
+  [ "$(field "$rec" recvError)" = "cleanup-close-refused" ] ||
+    assertion_failed "the refused stall read did not report the cleanup-close refusal" \
+      "recvError=$(field "$rec" recvError)" "record: $rec"
+  [ "$(field "$rec" ownerLaneItems)" = "1" ] ||
+    assertion_failed "the stopped owner's lane holds more than the one known hook: the refused stall read left a delivery behind" \
+      "ownerLaneItems=$(field "$rec" ownerLaneItems)" "record: $rec"
+  printf 'SD39 Then holds — submissionRefused=1|recvError=cleanup-close-refused|calibrationHook=1|ownerLaneItems=1\n'
+}
+
+# --- SD40 ------------------------------------------------------------------------------------------
+# The actor parks a public `Channel.recv` on the owner carrier at worker 1 and drives the public `Channel.send`
+# from the caller root on worker 0 under a caller-built `Task.Ctx.at` claiming lane 1. The settlement must
+# classify as the foreign-safe one: exactly one public `pinnedBroadcasts` increment. The owner-issued context is
+# the same-run control. The receiver is parked before the measurement: the actor polls the public
+# `Executor.snapshot` under a finite no-sleep bound, and an exhausted bound is a setup error before this checker,
+# never a Then result. `route` is the recorded classifier of the public delta alone, never a caller-owned marker,
+# a delivery-timing reading or a private commit branch.
+check_sd40() {
+  local rec="$1" fields derived_route
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario forgedMatch control route beforeWake afterWake wakeDelta done" ] ||
+    setup_error "SD40 record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" beforeWake afterWake wakeDelta
+  # The same-run control: the owner-issued context's identity names the settlement lane, so the detector can
+  # report a match at all. A detector that cannot report this cannot distinguish the forged reading below.
+  [ "$(field "$rec" control)" = "some:true" ] ||
+    setup_error "the owner-issued control context did not report the settlement lane's owner stop" "record: $rec"
+  # `route` is the recorded classifier of the public wake delta: one increment is the foreign-safe commit,
+  # none is the owner-only commit, and any other delta is `other`. A label that disagrees is a malformed record.
+  case "$(field "$rec" wakeDelta)" in
+    0) derived_route="commitStopOwner" ;;
+    1) derived_route="commitStop" ;;
+    *) derived_route="other" ;;
+  esac
+  [ "$(field "$rec" route)" = "$derived_route" ] ||
+    setup_error "the route classifier does not match the public wake delta" \
+      "route=$(field "$rec" route)" "wakeDelta=$(field "$rec" wakeDelta)" "record: $rec"
+  # The caller-built lane-1 claim is evaluated on worker 0, so it is not owner provenance; the public delta
+  # classifies the settlement as the foreign-safe one.
+  [ "$(field "$rec" forgedMatch)" = "some:false" ] ||
+    assertion_failed "the caller-built identity map carrying the owner lane's claim read as owner provenance" \
+      "forgedMatch=$(field "$rec" forgedMatch)" "record: $rec"
+  [ "$(field "$rec" route)" = "commitStop" ] ||
+    assertion_failed "the public wake observation did not classify the forged settlement as the foreign-safe commit" \
+      "route=$(field "$rec" route)" "record: $rec"
+  [ "$(field "$rec" wakeDelta)" -eq "$(( $(field "$rec" afterWake) - $(field "$rec" beforeWake) ))" ] ||
+    assertion_failed "the wakeDelta field is not the observed difference of the two public readings" \
+      "beforeWake=$(field "$rec" beforeWake)" "afterWake=$(field "$rec" afterWake)" \
+      "wakeDelta=$(field "$rec" wakeDelta)" "record: $rec"
+  [ "$(field "$rec" wakeDelta)" = "1" ] ||
+    assertion_failed "the foreign-safe settlement did not raise the public wake counter exactly once" \
+      "beforeWake=$(field "$rec" beforeWake)" "afterWake=$(field "$rec" afterWake)" \
+      "wakeDelta=$(field "$rec" wakeDelta)" "record: $rec"
+  [ "$(field "$rec" afterWake)" = "$(( $(field "$rec" beforeWake) + 1 ))" ] ||
+    assertion_failed "afterWake is not beforeWake plus one" \
+      "beforeWake=$(field "$rec" beforeWake)" "afterWake=$(field "$rec" afterWake)" "record: $rec"
+  printf 'SD40 Then holds — forgedMatch=some:false|control=some:true|route=commitStop|wakeDelta=1\n'
+}
+
+# --- SD41 ------------------------------------------------------------------------------------------
+# The boundary is a downstream consumer compiling its own module against the supported public imports. The
+# three surfaces are imported one at a time, never through an internal module, and each name is probed in its
+# own module so an absence cannot conceal a second failure. Every helper returns 0 with its observation on
+# stdout, or a non-zero status carrying a diagnostic, because a scenario runner's `exit` would otherwise end
+# only the subshell the probe runs in.
+sd41_probe_module() {
+  local id="$1" surface="$2" file="$3"
+  cat >"$file" <<LEAN
+module
+
+import $surface
+
+#check $id
+LEAN
+}
+
+# `sd41_name_available <identifier> <surface>` compiles one module that names `identifier` under the public
+# `surface` and prints `available` or `unavailable`. Absence is exactly the unknown-identifier error naming the
+# probed identifier; any other compile failure is a setup error (status 2) whose diagnostic is printed here,
+# so a library that did not build, a malformed import or a second error is never read as absence. A probe that
+# outlives the build watchdog is likewise a setup error, never a result.
+sd41_name_available() {
+  local id="$1" surface="$2" name log rc
+  rc=0
+  name="sd41_$(printf '%s' "$id" | tr -c 'A-Za-z0-9\n' '_')_$(printf '%s' "$surface" | tr -c 'A-Za-z0-9\n' '_')"
+  sd41_probe_module "$id" "$surface" "$tmp/$name.lean" || exit 2
+  log="$tmp/$name.log"
+  bounded_build lake env lean "$tmp/$name.lean" >"$log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf 'available\n'
+    return 0
+  fi
+  if [ "$rc" -eq 124 ]; then
+    printf 'probing `%s` against %s did not finish within %ss\n' "$id" "$surface" "$build_watchdog" >&2
+    exit 2
+  fi
+  if grep -q "error(lean.unknownIdentifier)" "$log" &&
+     { grep -Fq "Unknown identifier \`$id\`" "$log" ||
+       grep -Fq "Unknown constant \`$id\`" "$log"; }; then
+    printf 'unavailable\n'
+    return 0
+  fi
+  printf 'probing `%s` against %s failed for a reason other than its absence:\n%s\n' \
+    "$id" "$surface" "$(sed -n '1,12p' "$log")" >&2
+  exit 2
+}
+
+# `sd41_name_status <identifier>` reports whether the name resolves through any supported public import. On
+# success it prints `available` or `unavailable`. A setup error is propagated to the caller as status 2.
+sd41_name_status() {
+  local id="$1" surface status
+  for surface in "LeanIn" "LeanIn.Sched.Executor" "LeanIn.Runtime.Basic"; do
+    status="$(sd41_name_available "$id" "$surface")" || exit 2
+    [ "$status" != "available" ] || { printf 'available\n'; return 0; }
+  done
+  printf 'unavailable\n'
+}
+
+# The classifier's own control: a spelling that cannot exist must come back `unavailable`, so a resolver that
+# reports every failure as a setup error (or every compile as available) is caught before the real names are read.
+sd41_classifier_control() {
+  local status rc
+  rc=0
+  status="$(sd41_name_available "LeanIn.Sched.Executor.sd41NoSuchEntryPoint" "LeanIn")" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'the classifier did not report a deliberately non-resolving spelling as unavailable (status %s)\n' \
+      "$rc" >&2
+    exit 2
+  fi
+  [ "$status" = "unavailable" ] || {
+    printf 'the deliberately non-resolving spelling did not classify as unavailable: %s\n' "$status" >&2
+    exit 2
+  }
+}
+
+# The control: the safe classifier must resolve under the umbrella public import, and the type the compiled
+# module records for it must be exactly `BaseIO (Option Bool)`. The signature is read from the module's own
+# `#check` output, so the record carries the type the public module declares rather than a value written here.
+# A misspelt control spelling is a setup error, so a broken probe cannot be mistaken for a changed signature.
+sd41_control() {
+  local file="$tmp/SD41OwnerRead.lean" log signature
+  rc=0
+  sd41_probe_module "LeanIn.Sched.Executor.OwnerStop.firesOnRegisteredLane?" "LeanIn" "$file" || exit 2
+  log="$tmp/SD41OwnerRead.log"
+  bounded_build lake env lean "$file" >"$log" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'the safe owner classifier did not resolve under the public import:\n%s\n' \
+      "$(sed -n '1,12p' "$log")" >&2
+    exit 2
+  fi
+  [ -s "$log" ] || { printf 'the safe owner classifier probe printed no signature\n' >&2; exit 2; }
+  signature="$(python3 - "$log" <<'PY'
+import re, sys
+
+# The `#check` output is a source location, then the declaration, then its type. Join the continued lines,
+# take the text after the declaration's final `:`, and report the return type, or the whole text when it has
+# no such split, so the caller can report what was seen.
+lines = [l.rstrip("\n") for l in open(sys.argv[1]) if l.strip()]
+decl = next((l for l in lines if "firesOnRegisteredLane?" in l), "")
+text = " ".join(lines[lines.index(decl):]) if decl else ""
+text = re.sub(r"\s+", " ", text).strip()
+if ":" in text:
+    print(text.rsplit(":", 1)[-1].strip())
+else:
+    print(text)
+PY
+)"
+  [ "$signature" = "BaseIO (Option Bool)" ] && printf 'OptionBool\n' || printf '%s\n' "$signature"
+}
+
+# `run_sd41` prints the scenario record. Both lane-entry helpers must be unknown identifiers on every one of
+# the three supported public imports; a name that resolves through any of them is recorded as available, and
+# the checker's absent-assertion is what fails. The positive control runs in the same invocation, so a record
+# whose helpers are absent still proves the consumer boundary is live.
+run_sd41() {
+  local with_firing worker_loop owner
+  with_firing="$(sd41_name_status "LeanIn.Sched.Executor.withFiringLane")" || exit 2
+  worker_loop="$(sd41_name_status "LeanIn.Sched.Executor.workerLoop")" || exit 2
+  sd41_classifier_control || exit 2
+  owner="$(sd41_control)" || exit 2
+  if [ "$owner" != "OptionBool" ]; then
+    printf 'the safe owner classifier resolved with a return type other than BaseIO (Option Bool): %s\n' \
+      "$owner" >&2
+    exit 2
+  fi
+  printf 'sd|scenario=SD41|withFiringLane=%s|workerLoop=%s|ownerRead=%s|done=1\n' \
+    "$with_firing" "$worker_loop" "$owner"
+}
+
+check_sd41() {
+  local rec="$1" fields with_firing worker_loop
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario withFiringLane workerLoop ownerRead done" ] ||
+    setup_error "SD41 record fields are [$fields], not the staged order" "record: $rec"
+  # The positive control: the safe public classifier resolved in the same invocation, so the probe surface is
+  # live and the absence below is a reading about exported names rather than a broken consumer.
+  [ "$(field "$rec" ownerRead)" = "OptionBool" ] ||
+    setup_error "the safe owner classifier did not resolve as BaseIO (Option Bool) under the public import" \
+      "ownerRead=$(field "$rec" ownerRead)" "record: $rec"
+  with_firing="$(field "$rec" withFiringLane)"
+  worker_loop="$(field "$rec" workerLoop)"
+  if [ "$with_firing" = "available" ] || [ "$worker_loop" = "available" ]; then
+    # The scenario's own Then. The record is printed before this failure so the observed availability is
+    # visible beside the assertion.
+    printf '%s\n' "$rec" >&2
+    assertion_failed "the thread-lane entry helpers are still resolvable from the supported public imports" \
+      "withFiringLane=$with_firing" "workerLoop=$worker_loop" \
+      "note: a consumer importing LeanIn, LeanIn.Sched.Executor and LeanIn.Runtime.Basic must not resolve a helper that claims a worker's firing lane on its own thread" \
+      "record: $rec"
+  fi
+  [ "$with_firing" = "unavailable" ] ||
+    setup_error "withFiringLane carries an unrecognised classification" \
+      "withFiringLane=$with_firing" "record: $rec"
+  [ "$worker_loop" = "unavailable" ] ||
+    setup_error "workerLoop carries an unrecognised classification" \
+      "workerLoop=$worker_loop" "record: $rec"
+  printf '%s\n' "$rec"
+  printf 'SD41 Then holds — withFiringLane=unavailable|workerLoop=unavailable|ownerRead=OptionBool\n'
+}
+
+# --- SD25E -----------------------------------------------------------------------------------------
+check_sd25e() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario serve child clockPolled preOwnerPoll preHeld preReady postOwnerPoll postHeld postReady emptyServe emptyClockPolled emptyOwnerPoll done" ] ||
+    setup_error "SD25E record fields are [$fields], not the staged order" "record: $rec"
+  [ "$(field "$rec" child)" = "settled" ] ||
+    setup_error "the SD25E child was not the staged already-settled handle" "record: $rec"
+  [ "$(field "$rec" clockPolled)" = "1" ] ||
+    setup_error "the harness clock's poll gate was never reached; the stop order was not staged" "record: $rec"
+  [ "$(field "$rec" emptyClockPolled)" = "1" ] ||
+    setup_error "the empty-membership phase never reached a poll before the stop" "record: $rec"
+  require_nats "$rec" preOwnerPoll preHeld preReady postOwnerPoll postHeld postReady emptyOwnerPoll
+  # Exactly one owner-poll prompt per child completion: the scenario stages one already-settled child, so the
+  # sink holds exactly one prompt before the stop.
+  [ "$(field "$rec" preOwnerPoll)" = "1" ] ||
+    assertion_failed "the owner-poll sink did not hold exactly one prompt for the one settled child" \
+      "preOwnerPoll=$(field "$rec" preOwnerPoll)" "preHeld=$(field "$rec" preHeld)" "record: $rec"
+  [ "$(field "$rec" preHeld)" -ge "$(field "$rec" preOwnerPoll)" ] ||
+    assertion_failed "held did not include the pending owner-poll prompt in the same sample" \
+      "preOwnerPoll=$(field "$rec" preOwnerPoll)" "preHeld=$(field "$rec" preHeld)" "record: $rec"
+  [ "$(field "$rec" preReady)" -ge "$(field "$rec" preOwnerPoll)" ] ||
+    assertion_failed "ready did not include the pending owner-poll prompt in the same sample" \
+      "preOwnerPoll=$(field "$rec" preOwnerPoll)" "preReady=$(field "$rec" preReady)" "record: $rec"
+  [ "$(field "$rec" serve)" = "ok" ] ||
+    assertion_failed "the all-settled drain did not release cleanly after the stop" \
+      "serve=$(field "$rec" serve)" "record: $rec"
+  [ "$(field "$rec" postOwnerPoll)" = "0" ] ||
+    assertion_failed "the post-drain owner-poll sink still held an item" \
+      "postOwnerPoll=$(field "$rec" postOwnerPoll)" "record: $rec"
+  [ "$(field "$rec" postHeld)" = "0" ] ||
+    assertion_failed "the post-drain executor still held work" \
+      "postHeld=$(field "$rec" postHeld)" "record: $rec"
+  [ "$(field "$rec" postReady)" = "0" ] ||
+    assertion_failed "the post-drain executor still reported ready work" \
+      "postReady=$(field "$rec" postReady)" "record: $rec"
+  # The empty-membership phase completes with an empty membership, so its own executor's owner-poll sink holds
+  # zero prompts.
+  [ "$(field "$rec" emptyOwnerPoll)" = "0" ] ||
+    assertion_failed "the empty-membership phase left an owner-poll prompt in its sink" \
+      "emptyOwnerPoll=$(field "$rec" emptyOwnerPoll)" "record: $rec"
+  [ "$(field "$rec" emptyServe)" = "ok" ] ||
+    assertion_failed "the empty-membership drain did not release cleanly after the stop" \
+      "emptyServe=$(field "$rec" emptyServe)" "record: $rec"
+  printf 'SD25E holds — preOwnerPoll=%s|preHeld=%s|preReady=%s|serve=ok|postOwnerPoll=0|postHeld=0|postReady=0|emptyServe=ok|emptyOwnerPoll=0\n' \
+    "$(field "$rec" preOwnerPoll)" "$(field "$rec" preHeld)" "$(field "$rec" preReady)"
+}
+
+# --- SD27 ------------------------------------------------------------------------------------------
+check_sd27() {
+  local rec="$1" fields
+  client_record="$(head -n 1 "$tmp/$label.client" 2>/dev/null || true)"
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario stoppable synthetic serve done" ] ||
+    setup_error "SD27 record fields are [$fields], not the staged order" "record: $rec"
+  [ "$(serve_client_fields)" = "first second third" ] ||
+    setup_error "SD27 client record fields are [$(serve_client_fields)], not the staged order" \
+      "record: $client_record"
+  [ "$(field "$rec" serve)" = "ok" ] ||
+    setup_error "the SD27 serving route did not return cleanly" "record: $rec"
+  [ "$(field "$client_record" first)" = "closed" ] ||
+    setup_error "the SD27 accepted connection was not closed" "client: $client_record"
+
+  # The scenario's own Then: the stoppable no-capability awaited completion settles through the operation's
+  # pre-park error, while the token-less synthetic context keeps the shared route and completes from the peer's
+  # byte. A parked stoppable step reads `none` here.
+  [ "$(field "$rec" stoppable)" = "error:userError" ] ||
+    assertion_failed "the stoppable no-capability awaited completion did not settle through its pre-park error" \
+      "stoppable=$(field "$rec" stoppable)" \
+      "note: a parked step leaves no result at the step's own return; the no-route path must refuse before parking" \
+      "record: $rec"
+  [ "$(field "$rec" synthetic)" = "ok:bytes1" ] ||
+    assertion_failed "the synthetic token-less context did not keep the shared route" \
+      "synthetic=$(field "$rec" synthetic)" "record: $rec"
+  printf 'SD27 Then holds — stoppable=error:userError|synthetic=ok:bytes1\n'
+}
+
+# --- SD18TO ----------------------------------------------------------------------------------------
+check_sd18to() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$(field "$rec" connect)" = "ok" ] ||
+    setup_error "the SD18TO loopback connect did not succeed" \
+      "connect=$(field "$rec" connect)" "record: $rec"
+  case "$(field "$rec" variant)" in
+    old)
+      [ "$fields" = "scenario variant connect toForgedClose toOwnerClose done" ] ||
+        setup_error "SD18TO old-variant record fields are [$fields], not the staged order" "record: $rec"
+      if [ "$(field "$rec" toForgedClose)" = "error:io" ] && [ "$(field "$rec" toOwnerClose)" = "error:io" ]; then
+        setup_error "SD18TO: the identity helper is not present; both closes carry no current identity, so the owner close cannot be distinguished" "record: $rec"
+      fi
+      [ "$(field "$rec" toForgedClose)" = "error:io" ] ||
+        assertion_failed "a close under a context forged to worker 0 but identified as worker 1 was not refused as not the owner" \
+          "toForgedClose=$(field "$rec" toForgedClose)" "record: $rec"
+      [ "$(field "$rec" toOwnerClose)" = "ok" ] ||
+        assertion_failed "the same client no longer closed under its owner lane's context" \
+          "toOwnerClose=$(field "$rec" toOwnerClose)" "record: $rec"
+      printf 'SD18TO Then holds (old variant) — toForgedClose=error:io|toOwnerClose=ok\n'
+      ;;
+    new)
+      [ "$fields" = "scenario variant connect toForgedClose toInvalidClose toLiveClose invalidLane invalidOwnerStop invalidToken liveLane liveOwnerStop done" ] ||
+        setup_error "SD18TO record fields are [$fields], not the staged order" "record: $rec"
+      [ "$(field "$rec" invalidOwnerStop)" = "1" ] && [ "$(field "$rec" invalidToken)" = "1" ] &&
+        [ "$(field "$rec" liveOwnerStop)" = "1" ] ||
+        setup_error "the runtime-built contexts did not retain the executor token and settlement capability" "record: $rec"
+      if [ "$(field "$rec" toLiveClose)" = "error:io" ]; then
+        setup_error "SD18TO: the identity helper is not present; the live identity control was refused too" "record: $rec"
+      fi
+      [ "$(field "$rec" toForgedClose)" = "error:io" ] ||
+        assertion_failed "a close under a context forged to worker 0 but identified as worker 1 was not refused as not the owner" \
+          "toForgedClose=$(field "$rec" toForgedClose)" "record: $rec"
+      [ "$(field "$rec" invalidLane)" = "none" ] ||
+        assertion_failed "the invalid identity context still exposed a firing lane" \
+          "invalidLane=$(field "$rec" invalidLane)" "record: $rec"
+      [ "$(field "$rec" toInvalidClose)" = "error:io" ] ||
+        assertion_failed "a token-bearing context with no current identity and a settlement capability was not refused" \
+          "toInvalidClose=$(field "$rec" toInvalidClose)" \
+          "note: the token-bearing step must not fall back to ownerStop; the fallback is synthetic-only" "record: $rec"
+      [ "$(field "$rec" liveLane)" = "some:0" ] ||
+        setup_error "the live identity control did not expose worker 0's lane" "liveLane=$(field "$rec" liveLane)" "record: $rec"
+      [ "$(field "$rec" toLiveClose)" = "ok" ] ||
+        assertion_failed "the live identity control could not close under the runtime context" \
+          "toLiveClose=$(field "$rec" toLiveClose)" "record: $rec"
+      printf 'SD18TO Then holds — toForgedClose=error:io|toInvalidClose=error:io|toLiveClose=ok|invalidLane=none|liveLane=some:0\n'
+      ;;
+    *)
+      setup_error "SD18TO record carried no recognised variant" "record: $rec"
+      ;;
+  esac
+}
+
 # --- SD18T -----------------------------------------------------------------------------------------
 check_sd18t() {
   local rec="$1" fields
   fields="$(record_fields "${rec#sd|}")"
-  [ "$fields" = "scenario connect1 connect2 ungatedA ungatedB gatedA gatedB done" ] ||
+  [ "$fields" = "scenario connect1 connect2 ungatedA ungatedB ungatedSettles gatedA gatedB gatedSettles done" ] ||
     setup_error "SD18T record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" ungatedSettles gatedSettles
   [ "$(field "$rec" connect1)" = "ok" ] && [ "$(field "$rec" connect2)" = "ok" ] ||
     setup_error "a loopback pinned connect did not succeed" \
       "connect1=$(field "$rec" connect1)" "connect2=$(field "$rec" connect2)" "record: $rec"
@@ -1480,20 +3648,101 @@ check_sd18t() {
     setup_error "the ungated both-ok control did not hold" \
       "ungatedA=$(field "$rec" ungatedA)" "ungatedB=$(field "$rec" ungatedB)" "record: $rec"
 
-  case "$(field "$rec" gatedA)" in
-    error:*) ;;
-    *) assertion_failed "the follower close did not settle with an error after the stop" \
-         "gatedA=$(field "$rec" gatedA)" "gatedB=$(field "$rec" gatedB)" \
-         "note: a close that returns ok after the stop has not been settled by the close arbitration" \
-         "record: $rec" ;;
-  esac
-  case "$(field "$rec" gatedB)" in
-    error:*) ;;
-    *) assertion_failed "the leader close did not settle with an error after the stop" \
-         "gatedA=$(field "$rec" gatedA)" "gatedB=$(field "$rec" gatedB)" "record: $rec" ;;
-  esac
-  printf 'SD18T Then holds — gatedA=%s|gatedB=%s|ungatedA=ok|ungatedB=ok\n' \
-    "$(field "$rec" gatedA)" "$(field "$rec" gatedB)"
+  [ "$(field "$rec" gatedA)" = "error:closed" ] ||
+    assertion_failed "the follower close did not settle with the designated closed error after the stop" \
+      "gatedA=$(field "$rec" gatedA)" "gatedB=$(field "$rec" gatedB)" \
+      "note: only the close arbitration's designated closed result labels \`error:closed\`; another error kind means the close failed for a different reason, and \`ok\` means it was not settled by the close arbitration" \
+      "record: $rec"
+  [ "$(field "$rec" gatedB)" = "error:closed" ] ||
+    assertion_failed "the leader close did not settle with the designated closed error after the stop" \
+      "gatedA=$(field "$rec" gatedA)" "gatedB=$(field "$rec" gatedB)" "record: $rec"
+  [ "$(field "$rec" ungatedSettles)" = "2" ] ||
+    assertion_failed "the ungated pair did not finish exactly once per close" \
+      "ungatedSettles=$(field "$rec" ungatedSettles)" \
+      "note: the two distinct ungated outcome cells were populated, so the shared completion counter must show one finish for closeA and one for closeB" \
+      "record: $rec"
+  [ "$(field "$rec" gatedSettles)" = "2" ] ||
+    assertion_failed "the gated pair did not finish exactly once per close" \
+      "gatedSettles=$(field "$rec" gatedSettles)" \
+      "note: the two distinct gated outcome cells were populated, so the shared completion counter must show one finish for closeA and one for closeB" \
+      "record: $rec"
+  printf 'SD18T Then holds — gatedA=%s|gatedB=%s|ungatedA=ok|ungatedB=ok|ungatedSettles=%s|gatedSettles=%s\n' \
+    "$(field "$rec" gatedA)" "$(field "$rec" gatedB)" \
+    "$(field "$rec" ungatedSettles)" "$(field "$rec" gatedSettles)"
+}
+
+# --- SD18TN ----------------------------------------------------------------------------------------
+check_sd18tn() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario connect leader follower followerSettles second secondNow leaderAtSecond stoppingAtSecond programRuns ncConnect ncLeader ncCanceledTerminal ncCanceledContinuations ncLiveTerminal ncLiveContinuations ncParkedBeforeStop ncStopping done" ] ||
+    setup_error "SD18TN record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" followerSettles stoppingAtSecond programRuns ncCanceledContinuations \
+    ncLiveContinuations ncParkedBeforeStop ncStopping
+  [ "$(field "$rec" connect)" = "ok" ] ||
+    setup_error "the loopback pinned connect did not succeed" \
+      "connect=$(field "$rec" connect)" "record: $rec"
+  [ "$(field "$rec" leader)" = "ok" ] ||
+    setup_error "the capability-less leader close did not produce its live result" \
+      "leader=$(field "$rec" leader)" "record: $rec"
+  [ "$(field "$rec" programRuns)" = "1" ] ||
+    setup_error "the caller did not reach the follower's settlement" "record: $rec"
+  [ "$(field "$rec" stoppingAtSecond)" = "0" ] ||
+    setup_error "the executor was already stopping when the second close ran" "record: $rec"
+  [ "$(field "$rec" leaderAtSecond)" = "none" ] ||
+    setup_error "the leader had already produced its result when the second close ran" \
+      "leaderAtSecond=$(field "$rec" leaderAtSecond)" "record: $rec"
+
+  # The scenario's own Then, in this order: the no-capability/no-admission close returns the local `.io`
+  # refusal at that call instant (before the leader result), and the registered follower later receives the
+  # leader's exact result exactly once.
+  [ "$(field "$rec" secondNow)" = "error:io" ] ||
+    assertion_failed "the no-capability/no-admission close did not return the local .io refusal before the leader result" \
+      "secondNow=$(field "$rec" secondNow)" "leaderAtSecond=$(field "$rec" leaderAtSecond)" \
+      "note: a parked follower would show none here and would later receive the leader result" \
+      "record: $rec"
+  [ "$(field "$rec" second)" = "error:io" ] ||
+    assertion_failed "the no-capability/no-admission close did not settle with the local .io refusal" \
+      "second=$(field "$rec" second)" "record: $rec"
+  [ "$(field "$rec" follower)" = "$(field "$rec" leader)" ] ||
+    assertion_failed "the capability-bearing follower did not receive the leader's exact result" \
+      "leader=$(field "$rec" leader)" "follower=$(field "$rec" follower)" "record: $rec"
+  [ "$(field "$rec" followerSettles)" = "1" ] ||
+    assertion_failed "the follower's continuation did not run exactly once" \
+      "followerSettles=$(field "$rec" followerSettles)" "record: $rec"
+
+  # SD18TNC's staged prerequisites: the second close stage ran on a fresh live connection, both typed-sidecar
+  # followers had parked at their own step (neither continuation ran synchronously), and admission was closed.
+  [ "$(field "$rec" ncConnect)" = "ok" ] ||
+    setup_error "the SD18TNC second loopback connect did not succeed" \
+      "ncConnect=$(field "$rec" ncConnect)" "record: $rec"
+  [ "$(field "$rec" ncParkedBeforeStop)" = "1" ] ||
+    setup_error "a typed-sidecar follower did not park at its close step before the stop" \
+      "ncCanceledContinuations=$(field "$rec" ncCanceledContinuations)" \
+      "ncLiveContinuations=$(field "$rec" ncLiveContinuations)" "record: $rec"
+  [ "$(field "$rec" ncStopping)" = "1" ] ||
+    setup_error "admission was not closed for the SD18TNC refusal" "record: $rec"
+
+  # SD18TNC's own Then: the cancelled follower's local terminal is the cancellation gate — no user continuation
+  # and no fabricated result — while the identical live-token control receives exactly the designated closed error
+  # once. The public record does not read the close-waiter list or any OwnerStop registry.
+  [ "$(field "$rec" ncCanceledContinuations)" = "0" ] ||
+    assertion_failed "the cancelled typed-sidecar follower ran its user continuation" \
+      "ncCanceledTerminal=$(field "$rec" ncCanceledTerminal)" \
+      "ncCanceledContinuations=$(field "$rec" ncCanceledContinuations)" "record: $rec"
+  [ "$(field "$rec" ncCanceledTerminal)" = "none" ] ||
+    assertion_failed "the cancelled typed-sidecar follower reported a result" \
+      "ncCanceledTerminal=$(field "$rec" ncCanceledTerminal)" "record: $rec"
+  [ "$(field "$rec" ncLiveTerminal)" = "error:closed" ] ||
+    assertion_failed "the live typed-sidecar control did not receive the exact closed error" \
+      "ncLiveTerminal=$(field "$rec" ncLiveTerminal)" \
+      "note: the live follower must receive exactly the designated closed Net error from the refused delivery" \
+      "record: $rec"
+  [ "$(field "$rec" ncLiveContinuations)" = "1" ] ||
+    assertion_failed "the live typed-sidecar control did not run exactly once" \
+      "ncLiveContinuations=$(field "$rec" ncLiveContinuations)" "record: $rec"
+  printf 'SD18TN Then holds — secondNow=error:io before leader|follower=%s|followerSettles=1|ncCanceledContinuations=0|ncLiveTerminal=error:closed|ncLiveContinuations=1\n' \
+    "$(field "$rec" follower)"
 }
 
 # --- SD12 ------------------------------------------------------------------------------------------
@@ -1515,10 +3764,11 @@ check_sd12() {
       "routeOutcome=$(field "$rec" routeOutcome)" \
       "note: the finishing carrier's done must resolve the group result through its own ctx.resume, not a shared or owner-only pinned push" \
       "record: $rec"
-  [ "$(field "$rec" stopWins)" = "error" ] ||
-    assertion_failed "the pending sleep did not settle closed when the STOP won" \
+  [ "$(field "$rec" stopWins)" = "closed" ] ||
+    assertion_failed "the pending sleep did not settle with the designated closed error when the STOP won" \
       "stopWins=$(field "$rec" stopWins)" "routeOutcome=$(field "$rec" routeOutcome)" \
-      "note: only the closed settlement from the stop may reach the owner's lane" "record: $rec"
+      "note: only the exact designated closed message labels `closed`; a plain userError means the stop's settlement did not reach the sleep" \
+      "record: $rec"
   [ "$(field "$rec" stopWinsSettles)" = "1" ] ||
     assertion_failed "the stop-wins order did not settle the sleep exactly once" \
       "stopWinsSettles=$(field "$rec" stopWinsSettles)" "record: $rec"
@@ -1528,7 +3778,7 @@ check_sd12() {
   [ "$(field "$rec" laneResidue)" = "0" ] ||
     assertion_failed "the late timer left an entry on the owner's lane" \
       "laneResidue=$(field "$rec" laneResidue)" "record: $rec"
-  printf 'SD12 Then holds — timerWins=value|stopWins=error|lateAdds=1|laneResidue=0\n'
+  printf 'SD12 Then holds — timerWins=value|stopWins=closed|lateAdds=1|laneResidue=0\n'
 }
 
 # --- SD15/SD17 -------------------------------------------------------------------------------------
@@ -1550,9 +3800,10 @@ check_pinned() {
     assertion_failed "the parked computation did not settle with an error at the close" \
       "outcome=$(field "$rec" outcome)" "routeOutcome=$(field "$rec" routeOutcome)" \
       "note: an unsettled body leaves the route with no result" "record: $rec"
-  [ "$(field "$rec" outcomeKind)" = "userError" ] ||
-    assertion_failed "the settlement is not the designated closed user error" \
-      "outcomeKind=$(field "$rec" outcomeKind)" "record: $rec"
+  [ "$(field "$rec" outcomeKind)" = "closed" ] ||
+    assertion_failed "the settlement is not the designated closed error" \
+      "outcomeKind=$(field "$rec" outcomeKind)" "record: $rec" \
+      "note: only the exact designated closed message labels `closed`; a plain userError means the stop's settlement did not reach the parked computation"
   [ "$(field "$rec" settles)" = "1" ] ||
     assertion_failed "the parked computation's settlement did not run exactly once" \
       "settles=$(field "$rec" settles)" "record: $rec"
@@ -1567,7 +3818,7 @@ check_pinned() {
       "routeOutcome=$(field "$rec" routeOutcome)" \
       "note: a stop-settled body's outcome must reach the group result cell through the finishing carrier's ctx.resume (wait, wake, re-check, drain)" \
       "record: $rec"
-  printf '%s Then holds — outcome=error|settles=1|contWorker=0|laneResidue=0\n' "$label"
+  printf '%s Then holds — outcome=error|outcomeKind=closed|settles=1|contWorker=0|laneResidue=0\n' "$label"
 }
 
 # --- SD8S ------------------------------------------------------------------------------------------
@@ -1742,11 +3993,15 @@ build_driver
 peer_source
 case "$label" in
   SD11 | SD12 | SD15 | SD17) rec="$(run_pinned_scenario)" ;;
-  SD18T) rec="$(run_tcp_scenario)" ;;
+  SD18T | SD18TN | SD18TO) rec="$(run_tcp_scenario)" ;;
+  SD24 | SD26 | SD27) rec="$(run_serve_scenario)" ;;
+  SD28 | SD29 | SD30 | SD31 | SD32 | SD35 | SD36 | SD37 | SD39 | SD40) rec="$(run_stop_drain_control)" ;;
+  SD41) rec="$(run_sd41)" ;;
   *) rec="$(run_scenario)" ;;
 esac
 case "$label" in
   SD1) check_sd1 "$rec" ;;
+  SD4N) check_sd4n "$rec" ;;
   SD8) check_sd8 "$rec" ;;
   SD8S) check_sd8s "$rec" ;;
   SD8T) check_sd8t "$rec" ;;
@@ -1755,7 +4010,25 @@ case "$label" in
   SD14) check_sd14 "$rec" ;;
   SD18) check_sd18 "$rec" ;;
   SD21) check_sd21 "$rec" ;;
+  SD23) check_sd23 "$rec" ;;
+  SD24) check_sd24 "$rec" ;;
+  SD26) check_sd26 "$rec" ;;
   SD11 | SD15 | SD17) check_pinned "$rec" ;;
   SD12) check_sd12 "$rec" ;;
   SD18T) check_sd18t "$rec" ;;
+  SD18TN) check_sd18tn "$rec" ;;
+  SD18TO) check_sd18to "$rec" ;;
+  SD25E) check_sd25e "$rec" ;;
+  SD31) check_sd31 "$rec" ;;
+  SD32) check_sd32 "$rec" ;;
+  SD35) check_sd35 "$rec" ;;
+  SD37) check_sd37 "$rec" ;;
+  SD36) check_sd36 "$rec" ;;
+  SD39) check_sd39 "$rec" ;;
+  SD40) check_sd40 "$rec" ;;
+  SD28) check_sd28 "$rec" ;;
+  SD29) check_sd29 "$rec" ;;
+  SD30) check_sd30 "$rec" ;;
+  SD27) check_sd27 "$rec" ;;
+  SD41) check_sd41 "$rec" ;;
 esac
