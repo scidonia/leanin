@@ -30,10 +30,18 @@ The release is cut after the slate lands and the full gate is green; the final p
       "id": "T1",
       "name": "pinned-lane stop/admission contract",
       "owner": "S1",
-      "surface": ["LeanIn/Sched/Executor.lean"]
+      "surface": [
+        "LeanIn/Sched/Executor.lean"
+      ]
     }
   ],
-  "settlements": [],
+  "settlements": [
+    {
+      "interface": "T1",
+      "commit": "081abb5",
+      "reason": "S1 landed as partial (C1/C2/C4/C6/C9 unresolved evidence gaps); the T1 pinned-lane stop/admission surface is implemented in the landing and its SD39/SD42 behavior contracts are green"
+    }
+  ],
   "items": [
     {
       "id": "A1",
@@ -165,8 +173,12 @@ The release is cut after the slate lands and the full gate is green; the final p
       "outcome": "The pinned lane's owner push and take use a carrier-local C/FFI cell outside Lean's marking traversal; foreign producers hand off through a mutex submission queue and the readiness word, and the owner alone drains it. The owner path no longer takes the lane mutex; the foreign interface is unchanged in kind. Per-producer FIFO is explicit; global cross-producer oldest-first is not promised. The owner cell's lifetime is tied to the executor/worker with an explicit destroy; items are RC-managed, never stored in a Lean container. The stop path includes S1's final drain and enforceable owner identity. PL1/PL2, PCX1-PCX3, the stop/drain contract and the existing executor contracts stay green, the private container is not marked, and the stress check shows no RC leaks.",
       "profile": "Assurance",
       "workflow": "plan-first",
-      "dependsOn": ["S1"],
-      "consumes": ["T1"],
+      "dependsOn": [
+        "S1"
+      ],
+      "consumes": [
+        "T1"
+      ],
       "ownedPaths": [
         "LeanIn/Sched/Executor.lean",
         "LeanIn/Runtime/PinnedCell.lean",
@@ -197,7 +209,9 @@ The release is cut after the slate lands and the full gate is green; the final p
       "outcome": "Join.value? on an already-resolved cell becomes an acquire load of an atomically published value instead of a mutex acquisition, so every Async.await of a finished handle stops paying a lock; the lock remains only for waiter registration and delivery. resolve stays loud on a second writer and resolveFirst? keeps first-wins semantics. Scheduled behind A2 because both items add to the same atomic extern family in c/netuv.c.",
       "profile": "Standard",
       "workflow": "build-first",
-      "dependsOn": ["A2"],
+      "dependsOn": [
+        "A2"
+      ],
       "ownedPaths": [
         "LeanIn/Task/Basic.lean",
         "c/netuv.c",
@@ -220,7 +234,10 @@ The release is cut after the slate lands and the full gate is green; the final p
       "outcome": "The global Std.Mutex counter that hands out task ids on every spawn is replaced by an atomic fetch-add in the same extern family; id uniqueness at one moment is argued and a control observes distinct ids across carriers. Depends on A3 because both edit LeanIn/Task/Basic.lean and c/netuv.c.",
       "profile": "Standard",
       "workflow": "build-first",
-      "dependsOn": ["A2", "A3"],
+      "dependsOn": [
+        "A2",
+        "A3"
+      ],
       "ownedPaths": [
         "LeanIn/Task/Basic.lean",
         "c/netuv.c",
