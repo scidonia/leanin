@@ -10,31 +10,43 @@
 #
 # Both arms run from the candidate binary. The legacy `LeanIn.Ring` source is unchanged from revision
 # 71bc2fd36d5f45c8d635957464074ea5f172324a, which is the comparison baseline; the candidate revision is identified
-# by the record's `candidate_commit` field.
+# by the record's `candidate_commit` field. The record also names the machine that produced the readings — its
+# host name and, where the kernel reports it, its processor — so a reading is tied to the host it was taken on.
 #
 # The boundary is this invocation: it builds the library's static artifact, compiles and links the standalone
 # driver below, and reads its records. The driver fills and drains both rings without overflow through one
 # `Std.Mutex` cell each, with the cell marked by a second thread first, at capacities 64, 256, 1024 and 4096.
+# Each timed mutation performs the same three writes in both arms — read the cell, store the placeholder,
+# store the computed value — so the transaction shape is fixed and the representation is the only difference.
+# This is the ordinary no-overflow push-and-take path; the full-ring overflow is the SC5 contract's, not this
+# probe's.
 # Every reading starts from an empty cell, pushed exactly `cap` times and then taken exactly `cap` times. Push
-# and take are timed as separate phases, and three interleaved rounds per arm and capacity alternate the arm
-# order. Within a phase the best (smallest) reading of its three rounds is kept; the push and the take bests
-# are selected separately, so they need not come from the same round.
+# and take are timed as separate phases.
 #
-# The predeclared rule, fixed before the measurement, applies to the push and the take phase alike. For each
-# arm and phase the four capacities give four ns-per-operation points, each point being that capacity's best
-# elapsed time divided by the capacity; a raw elapsed time is never compared across capacities:
-#   * the retained Array ring's largest/smallest ns per operation across the four points must rise at least
-#     5x; if either phase does not, the detector is blind and the run is a setup failure rather than a pass;
-#   * the owner ring's largest/smallest ns per operation across the four points must stay below 2x in both
-#     phases.
-# The per-capacity ratio-to-64 rows are diagnostics only; the decision uses the max/min spread. Every ratio
-# record states its unit as a multiplier and names the ns-per-operation terms it divides, so each number on
-# the row is bound to its numerator and denominator rather than to a rule label.
+# **The readings are paired.** Each round reads both arms at every capacity, one immediately after the other,
+# so a pair record holds the retained ring's and the owner ring's push and take for one `(capacity, round)`.
+# The arm order alternates with the round's parity, so neither arm is always read first. The capacities are read
+# in ascending order — 64, 256, 1024, 4096 — on every round; only the arm order alternates.
+#
+# **The predeclared statistic is the median of the round spreads.** Within one round, one arm and one phase,
+# the four capacities give four ns-per-operation terms and that round's spread is their largest over their
+# smallest; the decision statistic for that arm and phase is the median of the three round spreads. Every
+# decision input compares capacities inside a single round, against the host state that round saw, and no
+# ratio divides a single raw reading. The paired owner/legacy rows — one per (round, capacity, phase), both
+# arms' ns/op taken from the same pair reading and divided owner over legacy — are diagnostics only and never
+# enter the decision.
+#
+# The predeclared rule, fixed before the measurement, applies to the push and the take phase alike:
+#   * the retained Array ring's median round spread must reach at least 5x in both phases; if either phase
+#     does not, the detector is blind and the run is a setup failure rather than a pass;
+#   * the owner ring's median round spread must stay below 2x in both phases.
+# Every spread record states its unit as a multiplier and names the ns-per-operation terms it divides, so
+# each number on the row is bound to its numerator, denominator and capacities rather than to a rule label.
 # Finite readings can falsify scaling; they cannot prove asymptotic independence. The claim is limited to the
 # measured workload and range, and the owner ring's reversal is amortised, not a worst-case bound.
 #
-# Exit 2 is a setup failure (the build, the repository inspection, or the control arm not exercising the
-# detector). Exit 1 is a sweep that does not meet the rule. Exit 0 is a sweep that does.
+# Exit 2 is a setup failure (the build, a failed or malformed run-context field, or the control arm not
+# exercising the detector). Exit 1 is a sweep that does not meet the rule. Exit 0 is a sweep that does.
 #
 # Usage, from the repository root:
 #   nix develop -c bash tests/ring-capacity.sh
@@ -77,13 +89,17 @@ import LeanIn
 
 The retained `LeanIn.Ring` and the new `LeanIn.OwnerRing` see the same fill-and-drain mix through equivalent
 `Std.Mutex` cells, each already marked by a second thread. Every reading is a fresh cell: exactly `cap` pushes
-from empty, then exactly `cap` takes, with the fill and the drain timed separately and reported in ns/op. The
-arm order alternates across the interleaved rounds, so both arms see the same host state in turn. Within a
-phase the best of `rounds` readings is kept, and the push and take bests are selected separately: they need
-not come from the same round, so a reported push and take never form a paired sample. The decision compares
-each phase's per-operation times across capacities by largest/smallest. The reversal a drain pays is
-amortised over its takes, which is the claim this probe measures; one reversing take alone is linear, not a
-worst-case bound. -/
+from empty, then exactly `cap` takes, with the fill and the drain timed separately and reported in ns/op.
+Each timed mutation reads the cell, writes the placeholder and writes the computed value, in both arms, so
+the transaction shape is fixed and the representation is the only variable. The sweep is the ordinary
+no-overflow path; the full-ring overflow is the SC5 contract's, not this probe's. Both arms are read at
+every capacity in the same round, one immediately after the other, and the round's parity swaps the arm
+order, so the two arms share each round's host state. The capacities are read in ascending order on every
+round; only the arm order alternates. A round spread is that round's largest ns/op over its smallest across
+the four capacities for one arm and phase; the decision statistic is the median of the three round spreads.
+The paired owner/legacy ratio taken within one pair reading is a diagnostic, not a decision input. The
+reversal a drain pays is amortised over its takes, which is the claim this probe measures; one reversing take
+alone is linear, not a worst-case bound. -/
 
 open LeanIn
 
@@ -94,7 +110,8 @@ def item : It := LeanIn.Task.Item.ofAction (pure ())
 /-- The capacities the sweep compares, smallest first. -/
 def caps : List Nat := [64, 256, 1024, 4096]
 
-/-- Three readings per arm and capacity; each phase keeps its own best reading. -/
+/-- Three paired readings per arm and capacity; the decision statistic is the median of the three round
+spreads. -/
 def rounds : Nat := 3
 
 /-- The revision whose unchanged `LeanIn.Ring` is the comparison baseline. -/
@@ -158,39 +175,50 @@ def benchOwnerRing (cap : Nat) : IO PhaseNs := do
   let t1 ← IO.monoNanosNow
   return { pushNs := p1 - p0, takeNs := t1 - p1 }
 
-/-- The best (smallest) of one phase's round readings. -/
-def best (readings : Array Nat) : Nat :=
-  readings.foldl (fun acc x => if acc == 0 then x else min acc x) 0
+/-- **One matched pair**: both arms read in one round at one capacity, in that round's arm order. -/
+structure RoundPair where
+  round : Nat
+  cap : Nat
+  oldPush : Nat
+  oldTake : Nat
+  ownerPush : Nat
+  ownerTake : Nat
+deriving Inhabited
 
-/-- The largest of a nonempty array of per-operation times. -/
-def largestOf (xs : Array Float) : Float :=
-  xs.foldl (fun acc x => if x > acc then x else acc) xs[0]!
+/-- The widest and narrowest ns-per-operation among one round's capacities, with the capacities at which
+they occurred. Every round records one pair per capacity, so the set is nonempty. -/
+def extremes (ps : Array RoundPair) (f : RoundPair → Float) : (Nat × Float) × (Nat × Float) :=
+  let init : Nat × Float := ((ps[0]!).cap, f (ps[0]!))
+  let step : ((Nat × Float) × (Nat × Float)) → RoundPair → (Nat × Float) × (Nat × Float) :=
+    fun acc q =>
+      let v := f q
+      let hi : Nat × Float := acc.1
+      let lo : Nat × Float := acc.2
+      ((if v > hi.2 then (q.cap, v) else hi), (if v < lo.2 then (q.cap, v) else lo))
+  ps.toList.foldl step (init, init)
 
-/-- The smallest of a nonempty array of per-operation times. -/
-def smallestOf (xs : Array Float) : Float :=
-  xs.foldl (fun acc x => if x < acc then x else acc) xs[0]!
+/-- Insert one spread into an ascending list. -/
+def insertAscFloat (x : Float) : List Float → List Float
+  | [] => [x]
+  | y :: ys => if x < y then x :: y :: ys else y :: insertAscFloat x ys
+
+/-- The predeclared decision statistic: the median of the round spreads. -/
+def medianFloat (readings : Array Float) : Float :=
+  let sorted :=
+    (readings.toList.foldl (fun (acc : List Float) x => insertAscFloat x acc) ([] : List Float)).toArray
+  sorted[sorted.size / 2]!
 
 def main (_args : List String) : IO UInt32 := do
-  let capsArr := caps.toArray
   IO.println s!"ringCapacity|baseline_commit={baseline}|legacy=LeanIn.Ring|candidate=LeanIn.OwnerRing"
   IO.println "ringCapacity|arms=both from the candidate binary; the legacy LeanIn.Ring is unchanged from the baseline revision"
-  IO.println s!"ringCapacity|workload=push=cap,take=cap,no_overflow=true|phases=push,take timed separately|capacities={String.intercalate "," (caps.map toString)}|rounds={rounds}"
-  let mut oldPushBests : Array Nat := #[]
-  let mut oldTakeBests : Array Nat := #[]
-  let mut ownerPushBests : Array Nat := #[]
-  let mut ownerTakeBests : Array Nat := #[]
-  let mut oldPushPerOp : Array Float := #[]
-  let mut oldTakePerOp : Array Float := #[]
-  let mut ownerPushPerOp : Array Float := #[]
-  let mut ownerTakePerOp : Array Float := #[]
-  for cap in caps do
-    let mut oldPushReadings : Array Nat := #[]
-    let mut oldTakeReadings : Array Nat := #[]
-    let mut ownerPushReadings : Array Nat := #[]
-    let mut ownerTakeReadings : Array Nat := #[]
-    for round in [0:rounds] do
+  IO.println s!"ringCapacity|workload=push=cap,take=cap,no_overflow=true|scope=ordinary push and take below capacity; the full-ring overflow is the SC5 contract|phases=push,take timed separately|transactionShape=read+placeholderWrite+computedWrite in both arms|capacities={String.intercalate "," (caps.map toString)}|rounds={rounds}"
+  let mut pairs : Array RoundPair := #[]
+  for round in [0:rounds] do
+    let oldFirst := round % 2 == 0
+    let armOrder := if oldFirst then "oldFirst" else "ownerFirst"
+    for cap in caps do
       let (old, owner) ←
-        if round % 2 == 0 then do
+        if oldFirst then do
           let old ← benchRing cap
           let owner ← benchOwnerRing cap
           pure (old, owner)
@@ -198,66 +226,56 @@ def main (_args : List String) : IO UInt32 := do
           let owner ← benchOwnerRing cap
           let old ← benchRing cap
           pure (old, owner)
-      oldPushReadings := oldPushReadings.push old.pushNs
-      oldTakeReadings := oldTakeReadings.push old.takeNs
-      ownerPushReadings := ownerPushReadings.push owner.pushNs
-      ownerTakeReadings := ownerTakeReadings.push owner.takeNs
-      IO.println s!"ringCapacity|arm=old|capacity={cap}|round={round}|pushNs={old.pushNs}|takeNs={old.takeNs}"
-      IO.println s!"ringCapacity|arm=owner|capacity={cap}|round={round}|pushNs={owner.pushNs}|takeNs={owner.takeNs}"
-    let oldPushBest := best oldPushReadings
-    let oldTakeBest := best oldTakeReadings
-    let ownerPushBest := best ownerPushReadings
-    let ownerTakeBest := best ownerTakeReadings
-    oldPushBests := oldPushBests.push oldPushBest
-    oldTakeBests := oldTakeBests.push oldTakeBest
-    ownerPushBests := ownerPushBests.push ownerPushBest
-    ownerTakeBests := ownerTakeBests.push ownerTakeBest
-    oldPushPerOp := oldPushPerOp.push (nsPerOp oldPushBest cap)
-    oldTakePerOp := oldTakePerOp.push (nsPerOp oldTakeBest cap)
-    ownerPushPerOp := ownerPushPerOp.push (nsPerOp ownerPushBest cap)
-    ownerTakePerOp := ownerTakePerOp.push (nsPerOp ownerTakeBest cap)
-    IO.println s!"ringCapacity|arm=old|capacity={cap}|phase=push|bestNs={oldPushBest}|nsPerOp={nsPerOp oldPushBest cap}"
-    IO.println s!"ringCapacity|arm=old|capacity={cap}|phase=take|bestNs={oldTakeBest}|nsPerOp={nsPerOp oldTakeBest cap}"
-    IO.println s!"ringCapacity|arm=owner|capacity={cap}|phase=push|bestNs={ownerPushBest}|nsPerOp={nsPerOp ownerPushBest cap}"
-    IO.println s!"ringCapacity|arm=owner|capacity={cap}|phase=take|bestNs={ownerTakeBest}|nsPerOp={nsPerOp ownerTakeBest cap}"
-  let oldPushBase := oldPushPerOp[0]!
-  let oldTakeBase := oldTakePerOp[0]!
-  let ownerPushBase := ownerPushPerOp[0]!
-  let ownerTakeBase := ownerTakePerOp[0]!
-  let mut idx := 0
-  while idx < capsArr.size do
-    let cap := capsArr[idx]!
-    IO.println s!"ringCapacity|ratioTo64|arm=old|capacity={cap}|phase=push|ratio={oldPushPerOp[idx]! / oldPushBase}|unit=multiplier|numeratorNsPerOp={oldPushPerOp[idx]!}|numeratorCapacity={cap}|denominatorNsPerOp={oldPushBase}|denominatorCapacity=64|basis=thisCapacityNsPerOp/capacity64NsPerOp"
-    IO.println s!"ringCapacity|ratioTo64|arm=old|capacity={cap}|phase=take|ratio={oldTakePerOp[idx]! / oldTakeBase}|unit=multiplier|numeratorNsPerOp={oldTakePerOp[idx]!}|numeratorCapacity={cap}|denominatorNsPerOp={oldTakeBase}|denominatorCapacity=64|basis=thisCapacityNsPerOp/capacity64NsPerOp"
-    IO.println s!"ringCapacity|ratioTo64|arm=owner|capacity={cap}|phase=push|ratio={ownerPushPerOp[idx]! / ownerPushBase}|unit=multiplier|numeratorNsPerOp={ownerPushPerOp[idx]!}|numeratorCapacity={cap}|denominatorNsPerOp={ownerPushBase}|denominatorCapacity=64|basis=thisCapacityNsPerOp/capacity64NsPerOp"
-    IO.println s!"ringCapacity|ratioTo64|arm=owner|capacity={cap}|phase=take|ratio={ownerTakePerOp[idx]! / ownerTakeBase}|unit=multiplier|numeratorNsPerOp={ownerTakePerOp[idx]!}|numeratorCapacity={cap}|denominatorNsPerOp={ownerTakeBase}|denominatorCapacity=64|basis=thisCapacityNsPerOp/capacity64NsPerOp"
-    idx := idx + 1
-  let oldPushMax := largestOf oldPushPerOp
-  let oldPushMin := smallestOf oldPushPerOp
-  let oldTakeMax := largestOf oldTakePerOp
-  let oldTakeMin := smallestOf oldTakePerOp
-  let ownerPushMax := largestOf ownerPushPerOp
-  let ownerPushMin := smallestOf ownerPushPerOp
-  let ownerTakeMax := largestOf ownerTakePerOp
-  let ownerTakeMin := smallestOf ownerTakePerOp
-  let oldPushSpread := oldPushMax / oldPushMin
-  let oldTakeSpread := oldTakeMax / oldTakeMin
-  let ownerPushSpread := ownerPushMax / ownerPushMin
-  let ownerTakeSpread := ownerTakeMax / ownerTakeMin
-  IO.println s!"ringCapacity|spread|arm=old|phase=push|maxNsPerOp={oldPushMax}|minNsPerOp={oldPushMin}|spread={oldPushSpread}|unit=multiplier|numeratorNsPerOp={oldPushMax}|denominatorNsPerOp={oldPushMin}|basis=largestNsPerOpOverSmallestNsPerOp|capacities=64,256,1024,4096"
-  IO.println s!"ringCapacity|spread|arm=old|phase=take|maxNsPerOp={oldTakeMax}|minNsPerOp={oldTakeMin}|spread={oldTakeSpread}|unit=multiplier|numeratorNsPerOp={oldTakeMax}|denominatorNsPerOp={oldTakeMin}|basis=largestNsPerOpOverSmallestNsPerOp|capacities=64,256,1024,4096"
-  IO.println s!"ringCapacity|spread|arm=owner|phase=push|maxNsPerOp={ownerPushMax}|minNsPerOp={ownerPushMin}|spread={ownerPushSpread}|unit=multiplier|numeratorNsPerOp={ownerPushMax}|denominatorNsPerOp={ownerPushMin}|basis=largestNsPerOpOverSmallestNsPerOp|capacities=64,256,1024,4096"
-  IO.println s!"ringCapacity|spread|arm=owner|phase=take|maxNsPerOp={ownerTakeMax}|minNsPerOp={ownerTakeMin}|spread={ownerTakeSpread}|unit=multiplier|numeratorNsPerOp={ownerTakeMax}|denominatorNsPerOp={ownerTakeMin}|basis=largestNsPerOpOverSmallestNsPerOp|capacities=64,256,1024,4096"
+      pairs := pairs.push
+        { round := round, cap := cap, oldPush := old.pushNs, oldTake := old.takeNs,
+          ownerPush := owner.pushNs, ownerTake := owner.takeNs }
+      let oldPushOp := nsPerOp old.pushNs cap
+      let oldTakeOp := nsPerOp old.takeNs cap
+      let ownerPushOp := nsPerOp owner.pushNs cap
+      let ownerTakeOp := nsPerOp owner.takeNs cap
+      IO.println s!"ringCapacity|pair|round={round}|capacity={cap}|armOrder={armOrder}|oldPushNs={old.pushNs}|oldTakeNs={old.takeNs}|ownerPushNs={owner.pushNs}|ownerTakeNs={owner.takeNs}"
+      IO.println s!"ringCapacity|pairRatio|round={round}|capacity={cap}|phase=push|numeratorArm=owner|numeratorNsPerOp={ownerPushOp}|denominatorArm=old|denominatorNsPerOp={oldPushOp}|ratio={ownerPushOp / oldPushOp}|unit=multiplier|decision=no|basis=ownerNsPerOpOverLegacyNsPerOpWithinTheSameRoundAndCapacity"
+      IO.println s!"ringCapacity|pairRatio|round={round}|capacity={cap}|phase=take|numeratorArm=owner|numeratorNsPerOp={ownerTakeOp}|denominatorArm=old|denominatorNsPerOp={oldTakeOp}|ratio={ownerTakeOp / oldTakeOp}|unit=multiplier|decision=no|basis=ownerNsPerOpOverLegacyNsPerOpWithinTheSameRoundAndCapacity"
+  let mut oldPushRoundSpreads : Array Float := #[]
+  let mut oldTakeRoundSpreads : Array Float := #[]
+  let mut ownerPushRoundSpreads : Array Float := #[]
+  let mut ownerTakeRoundSpreads : Array Float := #[]
+  for round in [0:rounds] do
+    let ps := pairs.filter (fun q => q.round == round)
+    let (oldPushHi, oldPushLo) := extremes ps (fun q => nsPerOp q.oldPush q.cap)
+    let (oldTakeHi, oldTakeLo) := extremes ps (fun q => nsPerOp q.oldTake q.cap)
+    let (ownerPushHi, ownerPushLo) := extremes ps (fun q => nsPerOp q.ownerPush q.cap)
+    let (ownerTakeHi, ownerTakeLo) := extremes ps (fun q => nsPerOp q.ownerTake q.cap)
+    let oldPushRoundSpread := oldPushHi.2 / oldPushLo.2
+    let oldTakeRoundSpread := oldTakeHi.2 / oldTakeLo.2
+    let ownerPushRoundSpread := ownerPushHi.2 / ownerPushLo.2
+    let ownerTakeRoundSpread := ownerTakeHi.2 / ownerTakeLo.2
+    IO.println s!"ringCapacity|roundSpread|arm=old|phase=push|round={round}|numeratorNsPerOp={oldPushHi.2}|numeratorCapacity={oldPushHi.1}|denominatorNsPerOp={oldPushLo.2}|denominatorCapacity={oldPushLo.1}|spread={oldPushRoundSpread}|unit=multiplier|basis=thisRoundLargestNsPerOpOverThisRoundSmallestNsPerOpAcrossCapacities"
+    IO.println s!"ringCapacity|roundSpread|arm=old|phase=take|round={round}|numeratorNsPerOp={oldTakeHi.2}|numeratorCapacity={oldTakeHi.1}|denominatorNsPerOp={oldTakeLo.2}|denominatorCapacity={oldTakeLo.1}|spread={oldTakeRoundSpread}|unit=multiplier|basis=thisRoundLargestNsPerOpOverThisRoundSmallestNsPerOpAcrossCapacities"
+    IO.println s!"ringCapacity|roundSpread|arm=owner|phase=push|round={round}|numeratorNsPerOp={ownerPushHi.2}|numeratorCapacity={ownerPushHi.1}|denominatorNsPerOp={ownerPushLo.2}|denominatorCapacity={ownerPushLo.1}|spread={ownerPushRoundSpread}|unit=multiplier|basis=thisRoundLargestNsPerOpOverThisRoundSmallestNsPerOpAcrossCapacities"
+    IO.println s!"ringCapacity|roundSpread|arm=owner|phase=take|round={round}|numeratorNsPerOp={ownerTakeHi.2}|numeratorCapacity={ownerTakeHi.1}|denominatorNsPerOp={ownerTakeLo.2}|denominatorCapacity={ownerTakeLo.1}|spread={ownerTakeRoundSpread}|unit=multiplier|basis=thisRoundLargestNsPerOpOverThisRoundSmallestNsPerOpAcrossCapacities"
+    oldPushRoundSpreads := oldPushRoundSpreads.push oldPushRoundSpread
+    oldTakeRoundSpreads := oldTakeRoundSpreads.push oldTakeRoundSpread
+    ownerPushRoundSpreads := ownerPushRoundSpreads.push ownerPushRoundSpread
+    ownerTakeRoundSpreads := ownerTakeRoundSpreads.push ownerTakeRoundSpread
+  let oldPushSpread := medianFloat oldPushRoundSpreads
+  let oldTakeSpread := medianFloat oldTakeRoundSpreads
+  let ownerPushSpread := medianFloat ownerPushRoundSpreads
+  let ownerTakeSpread := medianFloat ownerTakeRoundSpreads
+  IO.println s!"ringCapacity|spread|arm=old|phase=push|statistic=median|sampleCount={rounds}|roundSpreads={String.intercalate "," (oldPushRoundSpreads.toList.map toString)}|medianSpread={oldPushSpread}|unit=multiplier|decision=yes|basis=medianOfRoundMaxOverMinNsPerOpSpreadsPerArmPhase|capacities=64,256,1024,4096"
+  IO.println s!"ringCapacity|spread|arm=old|phase=take|statistic=median|sampleCount={rounds}|roundSpreads={String.intercalate "," (oldTakeRoundSpreads.toList.map toString)}|medianSpread={oldTakeSpread}|unit=multiplier|decision=yes|basis=medianOfRoundMaxOverMinNsPerOpSpreadsPerArmPhase|capacities=64,256,1024,4096"
+  IO.println s!"ringCapacity|spread|arm=owner|phase=push|statistic=median|sampleCount={rounds}|roundSpreads={String.intercalate "," (ownerPushRoundSpreads.toList.map toString)}|medianSpread={ownerPushSpread}|unit=multiplier|decision=yes|basis=medianOfRoundMaxOverMinNsPerOpSpreadsPerArmPhase|capacities=64,256,1024,4096"
+  IO.println s!"ringCapacity|spread|arm=owner|phase=take|statistic=median|sampleCount={rounds}|roundSpreads={String.intercalate "," (ownerTakeRoundSpreads.toList.map toString)}|medianSpread={ownerTakeSpread}|unit=multiplier|decision=yes|basis=medianOfRoundMaxOverMinNsPerOpSpreadsPerArmPhase|capacities=64,256,1024,4096"
   let oldRaises := decide (oldPushSpread >= limitOld ∧ oldTakeSpread >= limitOld)
   let ownerFlat := decide (ownerPushSpread < limitOwner ∧ ownerTakeSpread < limitOwner)
-  IO.println s!"ringCapacity|verdict|rule=maxOverMinNsPerOpAcrossCapacities|oldPushSpread={oldPushSpread}|oldTakeSpread={oldTakeSpread}|ownerPushSpread={ownerPushSpread}|ownerTakeSpread={ownerTakeSpread}|limitOld={limitOld}|limitOwner={limitOwner}|oldRaises={oldRaises}|ownerFlat={ownerFlat}|unit=multiplier|thresholdUnit=multiplier|oldPushSpreadMaxNsPerOp={oldPushMax}|oldPushSpreadMinNsPerOp={oldPushMin}|oldTakeSpreadMaxNsPerOp={oldTakeMax}|oldTakeSpreadMinNsPerOp={oldTakeMin}|ownerPushSpreadMaxNsPerOp={ownerPushMax}|ownerPushSpreadMinNsPerOp={ownerPushMin}|ownerTakeSpreadMaxNsPerOp={ownerTakeMax}|ownerTakeSpreadMinNsPerOp={ownerTakeMin}|basis=eachSpreadIsLargestNsPerOpOverSmallestNsPerOpForItsArmAndPhase|capacities=64,256,1024,4096"
+  IO.println s!"ringCapacity|verdict|rule=medianOverRoundsOfRoundMaxOverMinNsPerOpAcrossCapacities|oldPushSpread={oldPushSpread}|oldTakeSpread={oldTakeSpread}|ownerPushSpread={ownerPushSpread}|ownerTakeSpread={ownerTakeSpread}|limitOld={limitOld}|limitOwner={limitOwner}|oldRaises={oldRaises}|ownerFlat={ownerFlat}|unit=multiplier|thresholdUnit=multiplier|sampleCount={rounds}|basis=eachArmPhaseDecisionIsTheMedianOfItsRoundSpreadsAcrossCapacities|capacities=64,256,1024,4096"
   if !oldRaises then
-    IO.println "ringCapacity|note=the retained Array ring did not rise 5x in both phases: the detector is blind, so the run is inconclusive rather than a pass"
+    IO.println "ringCapacity|note=the retained Array ring did not reach 5x in both phases on the median round spread: the detector is blind, so the run is inconclusive rather than a pass"
     return 2
   else if ownerFlat then
     return 0
   else
-    IO.println "ringCapacity|note=the owner ring reached 2x in at least one phase: the capacity limit is not met, so the run is a reject"
+    IO.println "ringCapacity|note=the owner ring reached 2x in at least one phase on the median round spread: the capacity limit is not met, so the run is a reject"
     return 1
 LEAN
 
@@ -272,10 +290,11 @@ bounded_build lake env leanc -o "$tmp/ring-capacity" "$tmp/RingCapacity.c" \
 [ -x "$tmp/ring-capacity" ] || setup_error "the capacity driver was not produced"
 
 # The record's context. A dirty tree makes the run exploratory: the final sweep belongs to the clean commit.
-# The tree, the candidate commit, the UTC timestamp and the host load are all read and validated before any
-# record is printed. A failed or malformed read is a setup failure: a value that did not measure anything says
-# nothing about the run, so it is never recorded as a clean tree, an unknown candidate, an empty stamp or an
-# unknown load, and the driver is not run.
+# The tree, the candidate commit, the UTC timestamp, the host load and the host name are all read and validated
+# before any record is printed; the processor is recorded as the kernel reports it and may be empty. A failed or
+# malformed read of a validated field is a setup failure: a value that did not measure anything says nothing
+# about the run, so it is never recorded as a clean tree, an unknown candidate, an empty stamp, an unknown load
+# or an unnamed host, and the driver is not run.
 tree_state="$(git status --porcelain)" ||
   setup_error "the working tree could not be inspected" \
     "git status --porcelain failed in $repo_root: the record cannot say whether the tree is clean"
@@ -299,9 +318,22 @@ load="$(cut -d' ' -f1-3 /proc/loadavg)" ||
 [[ "$load" =~ ^[0-9]+(\.[0-9]+)?[[:space:]][0-9]+(\.[0-9]+)?[[:space:]][0-9]+(\.[0-9]+)?$ ]] ||
   setup_error "the load average is malformed" \
     "/proc/loadavg gave '$load', which is not exactly three numeric fields: load is a required measurement field, so no record is emitted and the driver is not run"
+host="$(uname -n)" ||
+  setup_error "the host name could not be read" \
+    "uname -n failed: host is a required measurement field, so no record is emitted and the driver is not run"
+[ -n "$host" ] ||
+  setup_error "the host name is empty" \
+    "uname -n printed nothing: host is a required measurement field, so no record is emitted and the driver is not run"
+# The processor is the CPU model the kernel names, or the machine's architecture where /proc/cpuinfo does not
+# name one. An empty value is recorded as read: it identifies nothing, but it does not fail the run.
+cpu="$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n 1)"
+if [ -z "$cpu" ]; then
+  cpu="$(uname -m)"
+fi
 
 printf 'ringCapacity|command=%s\n' "nix develop -c bash tests/ring-capacity.sh"
-printf 'ringCapacity|candidate_commit=%s|tree=%s|utc=%s|load=%s\n' "$candidate_commit" "$tree" "$utc" "$load"
+printf 'ringCapacity|candidate_commit=%s|tree=%s|utc=%s|load=%s|host=%s|cpu=%s\n' \
+  "$candidate_commit" "$tree" "$utc" "$load" "$host" "$cpu"
 if [ "$tree" != clean ]; then
   printf 'ringCapacity|note=uncommitted tree: this run is exploratory, not final evidence; rerun on the clean committed tree\n'
 fi
@@ -313,7 +345,7 @@ printf '%s\n' "$out"
 case "$status" in
   0) ;;
   1) printf 'ring-capacity: the predeclared rule was not met (see the verdict record)\n' >&2; exit 1 ;;
-  2) printf 'ring-capacity: setup failure: the control arm did not exercise the detector\n' >&2; exit 2 ;;
+  2) printf 'ring-capacity: setup failure (the control arm did not exercise the detector)\n' >&2; exit 2 ;;
   *) printf 'ring-capacity: setup failure (driver status %s)\n' "$status" >&2; exit 2 ;;
 esac
 
