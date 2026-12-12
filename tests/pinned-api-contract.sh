@@ -1340,10 +1340,9 @@ private def tidNow : IO Nat := do return (← IO.getTID).toNat
 private def setOptNat (cell : Std.Mutex (Option Nat)) (v : Option Nat) : IO Unit := do
   cell.atomically do set v
 
+/-- Worker `i`'s public pinned-lane depth: the snapshot carries one scalar depth per worker and no payloads. -/
 private def pinnedLen (s : Sched.Snapshot LeanIn.Task.Item 256) (i : Nat) : Nat :=
-  match s.pinned[i]? with
-  | some l => l.length
-  | none => 0
+  (s.pinned[i]?).getD 0
 
 private def ownerIO (pc : Runtime.PinnedConn) (act : IO α) : Runtime.Pinned α := do
   match ← Runtime.PinnedConn.awaitLeaf pc (fun resume => do

@@ -252,6 +252,7 @@ keep = (
     "LeanIn/Sched/LaneProvenance.c.o.export",
     "LeanIn/Sched/Executor.c.o.export",
     "LeanIn/Sched/OwnerCell.c.o.export",
+    "LeanIn/Runtime/PinnedCell.c.o.export",
     "LeanIn/Sched/Pool.c.o.export",
     "LeanIn/Sched/Scheduler.c.o.export",
     "LeanIn/Data/Deque.c.o.export",
@@ -343,10 +344,9 @@ private def errorKind : IO.Error → String
 private def idsText (ids : List Nat) : String :=
   String.intercalate "," (ids.map toString)
 
+/-- Worker `i`'s public pinned-lane depth: the snapshot carries one scalar depth per worker and no payloads. -/
 private def laneLen (s : Sched.Snapshot LeanIn.Task.Item 256) (i : Nat) : Nat :=
-  match s.pinned[i]? with
-  | some lane => lane.length
-  | none      => 0
+  (s.pinned[i]?).getD 0
 
 private def stopText (b : Bool) : String := if b then "1" else "0"
 
@@ -664,14 +664,35 @@ private def stopText (b : Bool) : String := if b then "1" else "0"
 private def idsText (ids : List Nat) : String :=
   String.intercalate "," (ids.map toString)
 
-private def laneOfNat (s : Sched.Snapshot Nat 256) (i : Nat) : List Nat :=
-  match s.pinned[i]? with
-  | some lane => lane
-  | none      => []
+/-- Worker `i`'s public pinned-lane depth: the snapshot carries one scalar depth per worker and no payloads. -/
+private def laneLenOf (s : Sched.Snapshot Nat 256) (i : Nat) : Nat :=
+  (s.pinned[i]?).getD 0
 
-private def laneLenOf (s : Sched.Snapshot Nat 256) (i : Nat) : Nat := (laneOfNat s i).length
+/-- Worker `i`'s public pinned-lane depth on an executor over steps. -/
+private def laneDepth (s : Sched.Snapshot LeanIn.Task.Item 256) (i : Nat) : Nat :=
+  (s.pinned[i]?).getD 0
 
-private def laneText (ids : List Nat) : String := String.intercalate "," (ids.map toString)
+/-- A payload that records its own identity together with the worker index it fires on. A settlement's
+identity is therefore observed by delivering it, not by reading it back out of a snapshot. -/
+private def tagged (id : Nat) (seen : Std.Mutex (List (Nat × Nat))) : LeanIn.Task.Item :=
+  LeanIn.Task.Item.ofIndexed none (fun w => seen.atomically do modify (fun s => s ++ [(id, w)]))
+
+/-- Deliver every entry of worker `i`'s pinned lane through the public take, firing each on the lane's own
+worker, and answer how many entries it held. -/
+private def deliverLane (e : Sched.Executor LeanIn.Task.Item 256) (i : Nat) : IO Nat := do
+  let mut n : Nat := 0
+  let mut more := true
+  while more do
+    match ← e.takePinned i with
+    | none    => more := false
+    | some it => do
+        it.fireWith i
+        n := n + 1
+  return n
+
+private def pairsText (seen : List (Nat × Nat)) : String :=
+  if seen.isEmpty then "-"
+  else String.intercalate "," (seen.map fun (id, w) => s!"{id}@{w}")
 
 private def admissionTextOf : Sched.Executor.PinnedAdmission → String
   | .accepted => "accepted"
@@ -760,17 +781,22 @@ private def runSD13 : IO UInt32 := do
 /-- SD14 — every settlement is placed on the lane of the worker its registration names, never another
 worker's lane. -/
 private def runSD14 : IO UInt32 := do
-  let e ← Sched.Executor.newMetered Nat 256 2
+  let seen ← Std.Mutex.new ([] : List (Nat × Nat))
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
   let cap0 := Sched.Executor.ownerStop e (e.workerId 0)
   let cap1 := Sched.Executor.ownerStop e (e.workerId 1)
-  let r0 ← Sched.Executor.OwnerStop.register cap0 11
-  let r1 ← Sched.Executor.OwnerStop.register cap1 22
+  let r0 ← Sched.Executor.OwnerStop.register cap0 (tagged 11 seen)
+  let r1 ← Sched.Executor.OwnerStop.register cap1 (tagged 22 seen)
   e.stop
   let s ← e.snapshot
+  let delivered0 ← deliverLane e 0
+  let delivered1 ← deliverLane e 1
+  let pairs ← seen.atomically do pure (← get)
   IO.println
     (s!"sd|scenario=SD14|workers={e.workerCount}|register0={match r0 with | some _ => "some" | none => "none"}" ++
      s!"|register1={match r1 with | some _ => "some" | none => "none"}" ++
-     s!"|lane0={laneText (laneOfNat s 0)}|lane1={laneText (laneOfNat s 1)}" ++
+     s!"|lane0={laneDepth s 0}|lane1={laneDepth s 1}" ++
+     s!"|delivered0={delivered0}|delivered1={delivered1}|pairs={pairsText pairs}" ++
      s!"|stopping={stopText s.stopping}|done=1")
   return 0
 
@@ -803,88 +829,99 @@ private def runSD8S : IO UInt32 := do
 false for the two capabilities, and a commit through the other executor's capability is refused with no lane
 mutation, while the registering executor's own commit and stop behave normally. -/
 private def runSD21 : IO UInt32 := do
-  let e1 ← Sched.Executor.newMetered Nat 256 1
-  let e2 ← Sched.Executor.newMetered Nat 256 1
+  let seen ← Std.Mutex.new ([] : List (Nat × Nat))
+  let e1 ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
+  let e2 ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
   let cap1 := Sched.Executor.ownerStop e1 (e1.workerId 0)
   let cap2 := Sched.Executor.ownerStop e2 (e2.workerId 0)
   let sameIndex : Bool := (e1.workerId 0).index == (e2.workerId 0).index
   let sameOwner : Bool := Sched.Executor.OwnerStop.same cap1 cap2
-  let id1 ← Sched.Executor.OwnerStop.register cap1 11
+  let id1 ← Sched.Executor.OwnerStop.register cap1 (tagged 11 seen)
   let foreignCommit ← match id1 with
-    | some id => Sched.Executor.OwnerStop.commit cap2 id 11
+    | some id => Sched.Executor.OwnerStop.commit cap2 id (tagged 11 seen)
     | none    => pure .refused
-  let laneAfterForeign := laneLenOf (← e1.snapshot) 0
+  let laneAfterForeign := laneDepth (← e1.snapshot) 0
   let ownerCommit ← match id1 with
-    | some id => Sched.Executor.OwnerStop.commit cap1 id 11
+    | some id => Sched.Executor.OwnerStop.commit cap1 id (tagged 11 seen)
     | none    => pure .refused
-  let laneAfterOwner := laneLenOf (← e1.snapshot) 0
-  let id2 ← Sched.Executor.OwnerStop.register cap1 22
+  let laneAfterOwner := laneDepth (← e1.snapshot) 0
+  let id2 ← Sched.Executor.OwnerStop.register cap1 (tagged 22 seen)
   e1.stop
   let sA ← e1.snapshot
   let sB ← e2.snapshot
+  let deliveredOwner ← deliverLane e1 0
+  let deliveredOther ← deliverLane e2 0
+  let pairs ← seen.atomically do pure (← get)
   IO.println
     (s!"sd|scenario=SD21|sameIndex={stopText sameIndex}|sameOwner={stopText sameOwner}" ++
      s!"|foreignCommit={admissionTextOf foreignCommit}|laneAfterForeign={laneAfterForeign}" ++
      s!"|ownerCommit={admissionTextOf ownerCommit}|laneAfterOwner={laneAfterOwner}" ++
      s!"|secondRegister={match id2 with | some _ => "some" | none => "none"}" ++
-     s!"|laneAfterStop={laneLenOf sA 0}|laneOtherExecutor={laneLenOf sB 0}" ++
-     s!"|laneItems={laneText (laneOfNat sA 0)}|stopping={stopText sA.stopping}|done=1")
+     s!"|laneAfterStop={laneDepth sA 0}|laneOtherExecutor={laneDepth sB 0}" ++
+     s!"|deliveredOwner={deliveredOwner}|deliveredOther={deliveredOther}" ++
+     s!"|pairs={pairsText pairs}" ++
+     s!"|stopping={stopText sA.stopping}|done=1")
   return 0
 
 private def runSD18 : IO UInt32 := do
-  let e ← Sched.Executor.newMetered Nat 256 2
+  let seen ← Std.Mutex.new ([] : List (Nat × Nat))
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
   let cap0 := Sched.Executor.ownerStop e (e.workerId 0)
   let cap1 := Sched.Executor.ownerStop e (e.workerId 1)
-  let laneOf (s : Sched.Snapshot Nat 256) (i : Nat) : List Nat :=
-    match s.pinned[i]? with
-    | some lane => lane
-    | none      => []
+  -- The snapshot's lane reading is a scalar depth; a payload's identity is observed by delivering it at the
+  -- end of the sequence (`pairs`), so the depth evidence and the identity evidence are separate readings.
+  let laneOf (s : Sched.Snapshot LeanIn.Task.Item 256) (i : Nat) : Nat := (s.pinned[i]?).getD 0
   -- A cancelled registration is not placed by the stop: the owner capability retires it.
-  let idCancel ← Sched.Executor.OwnerStop.register cap0 11
+  let idCancel ← Sched.Executor.OwnerStop.register cap0 (tagged 11 seen)
   let ownerCancel ← match idCancel with
     | some id => do Sched.Executor.OwnerStop.cancel cap0 id; pure "ok"
     | none    => pure "none"
   -- A cancel through a capability minted for another worker must not retire this registration.
-  let idWrong ← Sched.Executor.OwnerStop.register cap0 22
+  let idWrong ← Sched.Executor.OwnerStop.register cap0 (tagged 22 seen)
   let wrongOwnerCancel ← match idWrong with
     | some id => do Sched.Executor.OwnerStop.cancel cap1 id; pure "ok"
     | none    => pure "none"
   -- A commit through the wrong owner is refused with no lane mutation; the owning capability commits once.
-  let idCommit ← Sched.Executor.OwnerStop.register cap0 33
+  let idCommit ← Sched.Executor.OwnerStop.register cap0 (tagged 33 seen)
   let wrongOwnerCommit ← match idCommit with
-    | some id => Sched.Executor.OwnerStop.commit cap1 id 33
+    | some id => Sched.Executor.OwnerStop.commit cap1 id (tagged 33 seen)
     | none    => pure .refused
-  let laneAfterWrongOwner := (laneOf (← e.snapshot) 0).length
+  let laneAfterWrongOwner := laneOf (← e.snapshot) 0
   let ownerCommit ← match idCommit with
-    | some id => Sched.Executor.OwnerStop.commit cap0 id 33
+    | some id => Sched.Executor.OwnerStop.commit cap0 id (tagged 33 seen)
     | none    => pure .refused
   let laneAfterOwner := laneOf (← e.snapshot) 0
   let repeatCommit ← match idCommit with
-    | some id => Sched.Executor.OwnerStop.commit cap0 id 33
+    | some id => Sched.Executor.OwnerStop.commit cap0 id (tagged 33 seen)
     | none    => pure .refused
-  let laneAfterRepeat := (laneOf (← e.snapshot) 0).length
+  let laneAfterRepeat := laneOf (← e.snapshot) 0
   -- Stop places the still-registered items on their owner's lane and publishes the close.
   e.stop
   let s1 ← e.snapshot
   let lanesAfterStop := laneOf s1 0
-  let laneWorker1 := (laneOf s1 1).length
+  let laneWorker1 := laneOf s1 1
   -- After the close, registration answers none and a commit is refused with no lane mutation.
-  let postStopRegister ← Sched.Executor.OwnerStop.register cap0 44
+  let postStopRegister ← Sched.Executor.OwnerStop.register cap0 (tagged 44 seen)
   let postStopCommit ← match idCommit with
-    | some id => Sched.Executor.OwnerStop.commit cap0 id 44
+    | some id => Sched.Executor.OwnerStop.commit cap0 id (tagged 44 seen)
     | none    => pure .refused
   let s2 ← e.snapshot
+  -- Deliver what the lanes hold, so every surviving settlement reports its own identity and its worker.
+  let delivered0 ← deliverLane e 0
+  let delivered1 ← deliverLane e 1
+  let pairs ← seen.atomically do pure (← get)
   IO.println
     (s!"sd|scenario=SD18|workers={e.workerCount}|ownerCancel={ownerCancel}" ++
      s!"|wrongOwnerCancel={wrongOwnerCancel}|wrongOwnerCommit={admissionText wrongOwnerCommit}" ++
      s!"|ownerCommit={admissionText ownerCommit}|repeatCommit={admissionText repeatCommit}" ++
      s!"|laneAfterWrongOwnerCommit={laneAfterWrongOwner}" ++
-     s!"|laneAfterOwnerCommit={laneAfterOwner.length}|laneAfterRepeatCommit={laneAfterRepeat}" ++
+     s!"|laneAfterOwnerCommit={laneAfterOwner}|laneAfterRepeatCommit={laneAfterRepeat}" ++
      s!"|postStopRegister={match postStopRegister with | some _ => "some" | none => "none"}" ++
      s!"|postStopCommit={admissionText postStopCommit}" ++
-     s!"|laneAfterStop={lanesAfterStop.length}" ++
-     s!"|laneItems={idsText lanesAfterStop}|laneWorker1AfterStop={laneWorker1}" ++
-     s!"|stopping={stopText s2.stopping}|laneAfterPostCommit={laneOf s2 0 |>.length}|done=1")
+     s!"|laneAfterStop={lanesAfterStop}" ++
+     s!"|laneWorker1AfterStop={laneWorker1}" ++
+     s!"|delivered0={delivered0}|delivered1={delivered1}|pairs={pairsText pairs}" ++
+     s!"|stopping={stopText s2.stopping}|laneAfterPostCommit={laneOf s2 0}|done=1")
   return 0
 
 public def main (args : List String) : IO UInt32 := do
@@ -1749,10 +1786,9 @@ private def listAt? {α : Type} : List α → Nat → Option α
   | a :: _, 0 => some a
   | _ :: rest, n + 1 => listAt? rest n
 
+/-- Worker `i`'s public pinned-lane depth: the snapshot carries one scalar depth per worker and no payloads. -/
 private def laneLen (s : Sched.Snapshot LeanIn.Task.Item 256) (i : Nat) : Nat :=
-  match listAt? s.pinned i with
-  | some lane => lane.length
-  | none      => 0
+  (listAt? s.pinned i).getD 0
 
 /-- A clock whose timer never fires: the parked computation waits with no retirement. -/
 private def idleClock : Runtime.Clock :=
@@ -3100,9 +3136,9 @@ check_sd13() {
 }
 
 check_sd14() {
-  local rec="$1" fields
+  local rec="$1" fields sorted
   fields="$(record_fields "${rec#sd|}")"
-  [ "$fields" = "scenario workers register0 register1 lane0 lane1 stopping done" ] ||
+  [ "$fields" = "scenario workers register0 register1 lane0 lane1 delivered0 delivered1 pairs stopping done" ] ||
     setup_error "SD14 record fields are [$fields], not the staged order" "record: $rec"
   require_nats "$rec" workers stopping
   [ "$(field "$rec" workers)" = "2" ] || setup_error "the executor does not have the staged two workers" "record: $rec"
@@ -3110,13 +3146,23 @@ check_sd14() {
     setup_error "a staged registration was answered none" "record: $rec"
   [ "$(field "$rec" stopping)" = "1" ] || setup_error "the executor was not stopping" "record: $rec"
 
-  [ "$(field "$rec" lane0)" = "11" ] ||
-    assertion_failed "worker 0's registration was not placed on worker 0's own lane" \
+  # Depth evidence: each lane holds its own worker's single settlement.
+  [ "$(field "$rec" lane0)" = "1" ] ||
+    assertion_failed "worker 0's lane does not hold worker 0's single settlement" \
       "lane0=$(field "$rec" lane0)" "lane1=$(field "$rec" lane1)" "record: $rec"
-  [ "$(field "$rec" lane1)" = "22" ] ||
-    assertion_failed "worker 1's registration was not placed on worker 1's own lane" \
+  [ "$(field "$rec" lane1)" = "1" ] ||
+    assertion_failed "worker 1's lane does not hold worker 1's single settlement" \
       "lane0=$(field "$rec" lane0)" "lane1=$(field "$rec" lane1)" "record: $rec"
-  printf 'SD14 Then holds — lane0=11|lane1=22\n'
+  # Identity evidence: every entry of a lane is delivered through the public take and reports its own
+  # identity with the worker it fired on. `11` must come from worker 0's lane and `22` from worker 1's.
+  [ "$(field "$rec" delivered0)" = "1" ] && [ "$(field "$rec" delivered1)" = "1" ] ||
+    setup_error "a lane did not yield exactly one entry to deliver" "record: $rec"
+  sorted="$(printf '%s\n' "$(field "$rec" pairs)" | tr ',' '\n' | sort | paste -sd, -)"
+  [ "$sorted" = "11@0,22@1" ] ||
+    assertion_failed "a registration was delivered on a worker other than the one it named" \
+      "pairs=$(field "$rec" pairs)" "sorted=$sorted" \
+      "lane0=$(field "$rec" lane0)" "lane1=$(field "$rec" lane1)" "record: $rec"
+  printf 'SD14 Then holds — lane0=1|lane1=1|pairs=%s\n' "$(field "$rec" pairs)"
 }
 
 
@@ -4193,9 +4239,9 @@ check_sd8t() {
 
 # --- SD21 ------------------------------------------------------------------------------------------
 check_sd21() {
-  local rec="$1" fields
+  local rec="$1" fields sorted
   fields="$(record_fields "${rec#sd|}")"
-  [ "$fields" = "scenario sameIndex sameOwner foreignCommit laneAfterForeign ownerCommit laneAfterOwner secondRegister laneAfterStop laneOtherExecutor laneItems stopping done" ] ||
+  [ "$fields" = "scenario sameIndex sameOwner foreignCommit laneAfterForeign ownerCommit laneAfterOwner secondRegister laneAfterStop laneOtherExecutor deliveredOwner deliveredOther pairs stopping done" ] ||
     setup_error "SD21 record fields are [$fields], not the staged order" "record: $rec"
   require_nats "$rec" sameIndex sameOwner laneAfterForeign laneAfterOwner laneAfterStop laneOtherExecutor stopping
   [ "$(field "$rec" sameIndex)" = "1" ] ||
@@ -4221,22 +4267,30 @@ check_sd21() {
       "laneAfterStop=$(field "$rec" laneAfterStop)" "record: $rec"
   [ "$(field "$rec" laneOtherExecutor)" = "0" ] ||
     assertion_failed "the other executor's lane received a settlement" "record: $rec"
-  case ",$(field "$rec" laneItems)," in
-    *,11,*) ;;
-    *) assertion_failed "the committed item is missing from the owner's lane" "record: $rec" ;;
-  esac
-  case ",$(field "$rec" laneItems)," in
-    *,22,*) ;;
-    *) assertion_failed "the stop-placed item is missing from the owner's lane" "record: $rec" ;;
-  esac
-  printf 'SD21 Then holds — sameOwner=0|foreignCommit=refused|ownerCommit=accepted|laneAfterStop=2\n'
+  # Depth evidence: the registering executor's lane holds the committed settlement and the still-registered
+  # one; the other executor's lane holds nothing.
+  [ "$(field "$rec" deliveredOther)" = "0" ] ||
+    assertion_failed "the other executor's lane delivered a settlement" \
+      "deliveredOther=$(field "$rec" deliveredOther)" "record: $rec"
+  [ "$(field "$rec" deliveredOwner)" = "2" ] ||
+    setup_error "the registering executor's lane did not yield the two staged settlements" "record: $rec"
+  # Identity evidence: both deliveries report their own identity and worker 0, the owner that named them; the
+  # refused foreign commit contributed no third entry.
+  sorted="$(printf '%s\n' "$(field "$rec" pairs)" | tr ',' '\n' | sort | paste -sd, -)"
+  [ "$sorted" = "11@0,22@0" ] ||
+    assertion_failed "a settlement was delivered on a worker other than the owner that named it" \
+      "pairs=$(field "$rec" pairs)" "sorted=$sorted" \
+      "laneAfterStop=$(field "$rec" laneAfterStop)" \
+      "laneOtherExecutor=$(field "$rec" laneOtherExecutor)" "record: $rec"
+  printf 'SD21 Then holds — sameOwner=0|foreignCommit=refused|ownerCommit=accepted|laneAfterStop=2|pairs=%s\n' \
+    "$(field "$rec" pairs)"
 }
 
 # --- SD18 ------------------------------------------------------------------------------------------
 check_sd18() {
-  local rec="$1" fields
+  local rec="$1" fields sorted
   fields="$(record_fields "${rec#sd|}")"
-  [ "$fields" = "scenario workers ownerCancel wrongOwnerCancel wrongOwnerCommit ownerCommit repeatCommit laneAfterWrongOwnerCommit laneAfterOwnerCommit laneAfterRepeatCommit postStopRegister postStopCommit laneAfterStop laneItems laneWorker1AfterStop stopping laneAfterPostCommit done" ] ||
+  [ "$fields" = "scenario workers ownerCancel wrongOwnerCancel wrongOwnerCommit ownerCommit repeatCommit laneAfterWrongOwnerCommit laneAfterOwnerCommit laneAfterRepeatCommit postStopRegister postStopCommit laneAfterStop laneWorker1AfterStop delivered0 delivered1 pairs stopping laneAfterPostCommit done" ] ||
     setup_error "SD18 record fields are [$fields], not the staged order" "record: $rec"
   require_nats "$rec" workers laneAfterWrongOwnerCommit laneAfterOwnerCommit laneAfterRepeatCommit \
     laneAfterStop laneWorker1AfterStop stopping laneAfterPostCommit
@@ -4264,24 +4318,27 @@ check_sd18() {
   [ "$(field "$rec" laneAfterRepeatCommit)" = "1" ] ||
     assertion_failed "the repeated commit placed a duplicate item on the owner's lane" \
       "laneAfterRepeatCommit=$(field "$rec" laneAfterRepeatCommit)" "record: $rec"
-  # The wrong-owner cancel left its registration live: the stop placed 22, while the owner cancel retired 11.
+  # Depth evidence: the stop left exactly the two registrations that were still live.
   [ "$(field "$rec" laneAfterStop)" = "2" ] ||
     assertion_failed "the stop did not place exactly the two still-registered settlements on the owner's lane" \
-      "laneAfterStop=$(field "$rec" laneAfterStop)" "laneItems=$(field "$rec" laneItems)" "record: $rec"
-  case ",$(field "$rec" laneItems)," in
-    *,11,*) assertion_failed "the owner-cancelled settlement was placed by the stop" \
-      "laneItems=$(field "$rec" laneItems)" "record: $rec" ;;
-  esac
-  case ",$(field "$rec" laneItems)," in
-    *,22,*) ;;
-    *) assertion_failed "the wrong-owner cancel retired a registration the stop had to place" \
-      "laneItems=$(field "$rec" laneItems)" "record: $rec" ;;
-  esac
-  case ",$(field "$rec" laneItems)," in
-    *,33,*) ;;
-    *) assertion_failed "the accepted commit's item is not on the owner's lane after the stop" \
-      "laneItems=$(field "$rec" laneItems)" "record: $rec" ;;
-  esac
+      "laneAfterStop=$(field "$rec" laneAfterStop)" \
+      "laneAfterRepeatCommit=$(field "$rec" laneAfterRepeatCommit)" "record: $rec"
+  # Identity evidence: the surviving entries are delivered through the public take on worker 0's lane and
+  # report their own identities. `11` is retired by the owner's cancel, so it must not appear; `22` (left live
+  # by the wrong-owner cancel) and `33` (the accepted commit) must, both on worker 0; nothing may be delivered
+  # on worker 1, and the refused post-close `44` must not appear either.
+  [ "$(field "$rec" delivered1)" = "0" ] ||
+    assertion_failed "worker 1's lane delivered a settlement it was never registered for" \
+      "delivered1=$(field "$rec" delivered1)" "record: $rec"
+  [ "$(field "$rec" delivered0)" = "2" ] ||
+    setup_error "worker 0's lane did not yield the two staged settlements" \
+      "delivered0=$(field "$rec" delivered0)" "record: $rec"
+  sorted="$(printf '%s\n' "$(field "$rec" pairs)" | tr ',' '\n' | sort | paste -sd, -)"
+  [ "$sorted" = "22@0,33@0" ] ||
+    assertion_failed "the delivered settlements are not the retired/retained arbitration the stop performed" \
+      "pairs=$(field "$rec" pairs)" "sorted=$sorted" \
+      "laneAfterStop=$(field "$rec" laneAfterStop)" \
+      "laneAfterPostCommit=$(field "$rec" laneAfterPostCommit)" "record: $rec"
   [ "$(field "$rec" laneWorker1AfterStop)" = "0" ] ||
     assertion_failed "the stop placed a settlement on a lane other than its registered owner's" \
       "laneWorker1AfterStop=$(field "$rec" laneWorker1AfterStop)" "record: $rec"
@@ -4293,8 +4350,8 @@ check_sd18() {
     assertion_failed "a post-close commit or registration mutated the owner's lane" \
       "laneAfterStop=$(field "$rec" laneAfterStop)" \
       "laneAfterPostCommit=$(field "$rec" laneAfterPostCommit)" "record: $rec"
-  printf 'SD18 Then holds — wrongOwnerCommit=refused|ownerCommit=accepted|repeatCommit=refused|laneItems=%s|postStopRegister=none|postStopCommit=refused\n' \
-    "$(field "$rec" laneItems)"
+  printf 'SD18 Then holds — wrongOwnerCommit=refused|ownerCommit=accepted|repeatCommit=refused|laneAfterStop=%s|pairs=%s|postStopRegister=none|postStopCommit=refused\n' \
+    "$(field "$rec" laneAfterStop)" "$(field "$rec" pairs)"
 }
 
 build_driver

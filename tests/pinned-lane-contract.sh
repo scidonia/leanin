@@ -163,10 +163,9 @@ private def listAt? {α : Type} : List α → Nat → Option α
   | a :: _, 0 => some a
   | _ :: rest, n + 1 => listAt? rest n
 
+/-- Worker `i`'s public pinned-lane depth: the snapshot carries one scalar depth per worker and no payloads. -/
 private def laneLen (s : Sched.Snapshot LeanIn.Task.Item 256) (i : Nat) : Nat :=
-  match listAt? s.pinned i with
-  | some lane => lane.length
-  | none      => 0
+  (listAt? s.pinned i).getD 0
 
 private def takenAt (s : Sched.Snapshot LeanIn.Task.Item 256) (i : Nat) : Nat :=
   (listAt? s.pinnedTaken i).getD 0
