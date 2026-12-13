@@ -1,0 +1,656 @@
+# The accepted-connection rehome contract
+
+An accepted connection can be moved to a chosen carrier loop before any read or write. The connection's
+descriptor is duplicated on the loop that owns it and adopted by the target, whose loop then owns and
+services the socket; a successful move consumes the original handle and returns the moved `Conn`. An
+already-used connection, a stopped or gone source or target loop, an unbound target loop, a target that
+cannot admit the descriptor, and a descriptor that cannot be duplicated are reported as the step's
+`IO.Error`. Success is reported only after the target's loop has applied the adoption.
+
+**Pinned union.** The contract is RH1-RH6, RH7, RH8-RH16, RH18 and RH19: nineteen scenario records,
+RH10a included. RH10a is a same-mode control over the public accept path; it is not part of the new
+move surface. No scenario exercises the forwarding of a negative listener-callback status through
+`EV_ACCEPT_FAIL`; on linked Linux libuv the accept callback reports status 0 for `EMFILE`, and that
+negative-status path is not claimed as linked-Linux public behavior.
+
+The actor in every scenario is a runtime client holding a fresh accepted `Conn` and invoking the public
+`Conn.rehome` route (RH1-RH14 and RH19), or holding a live listener whose carrier-thread registry entry was
+replaced (RH15/RH16), or two public accepts admitted in a known order (RH18). The boundary is one
+`lake exe rehomeTest RH<N>` process driven by
+`nix develop -c bash tests/rehome.sh RH<N>`. Each case uses real same-host loopback peers, real per-loop
+executors, and in-process gates and latches; no scenario reaches an external network, a model, a live
+clock, or a filesystem outside the process. A watchdog bounds a hang during setup.
+
+The executable prints the values the public operations produced and exits 0 once its record is printed.
+It asserts no relation itself; the shell fixture is what asserts the relations.
+
+## Records
+
+Each scenario prints exactly one `rh|scenario=RH<N>|...` record. Numeric fields are decimal, hex fields
+are lower-case hexadecimal, and every hex byte field is paired with a decimal length. RH19's required
+parsed fields are listed in its section. `-` is an absent thread identity or absent value, `none` is a
+value that was not recorded, and `failure` is the scenario's own staging failure.
+
+```
+rh|scenario=RH1|sourceTid=<tid>|targetTid=<tid>|sourceParked=<0|1>|targetParked=<0|1>|sourceWakes=<n>|targetWakes=<n>|movedLoop=<tid|->|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH2|sourceTid=<tid>|callerTid=<tid>|movedLoop=<tid|->|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|movedRecvHex=<hex>|movedRecvLen=<n>|requestLen=<n>|oldRecv=<ok|refused|none>|oldRecvKind=<kind>|oldRecvText=<text>|oldSend=<ok|refused|none>|oldSendKind=<kind>|oldSendText=<text>|closeFailure=<none|kind:text>|clientRecvHex=<hex>|clientEof=<0|1>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH3|targetTid=<tid>|firstReadHex=<hex>|firstReadLen=<n>|secondReadHex=<hex>|secondReadLen=<n>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|closeFailure=<none|kind:text>|clientSentLen=<n>|clientEof=<0|1>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH4|targetTid=<tid>|targetStopped=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH5|targetTid=<tid>|acceptsStopped=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH6|targetTid=<tid>|maxSubmitExpected=<n>|fillSubmitted=<n>|targetQueueFull=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH7|targetTid=<tid>|fdLimit=<n>|finalConnectError=<EMFILE|text|ok>|finalConnectText=<text>|pendingAcceptsAtFail=<n>|guardBindCount=<0|1>|guardBindError=<EMFILE|text>|guardHeldAtRehome=<n>|guardWorkersStarted=<n>|guardWorkersFinished=<n>|guardWorkerFailures=<n>|guardListenersBound=<n>|guardListenersClosed=<n>|terminalGuardClosedCount=<n>|baseConnected=<n>|baseAccepted=<n>|baseRetained=<n>|probeConnected=<n>|probeAccepted=<n>|probeRetained=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|fillersHeldAtRehome=<n>|targetHeldAtRehome=<n>|allClientConnected=<n>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|fillersClosed=<n>|targetConnsClosed=<n>|targetReleased=<0|1>|fillResourcesReleased=<0|1>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH8|sourceTid=<tid>|sourceOwner=<tid|->|targetArgOwner=<tid|->|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH9|targetTid=<tid>|written=<0|1>|writtenLen=<n>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|closeFailure=<none|kind:text>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH10|targetTid=<tid>|maxConnExpected=<n>|filledSlots=<n>|targetQueueIdle=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH10a|targetTid=<tid>|maxConnExpected=<n>|filledSlots=<n>|acceptedAfterSlotReject=<n>|targetQueueIdle=<0|1>|slotAcceptOutcome=<ok|refused|none>|slotAcceptKind=<kind>|slotAcceptText=<text>|slotAcceptDone=<0|1>|slotAcceptReturnedConn=<0|1>|extraPeerConnected=<0|1>|slotPeerClosed=<0|1>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH11|sourceTid=<tid>|targetTid=<tid>|maxSubmitExpected=<n>|fillSubmitted=<n>|sourceParked=<0|1>|fillAfterParked=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH12|sourceTid=<tid>|targetTid=<tid>|sourceGone=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH13|sourceTid=<tid>|targetTid=<tid>|movedLoop=<tid|->|close=<ok|refused|none>|closeKind=<kind>|closeText=<text>|closeMoveFirst=<ok|refused|none>|closeMoveFirstKind=<kind>|closeMoveFirstDone=1|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|rehomeMoveFirst=<ok|refused|none>|rehomeMoveFirstDone=1|admissionPending=<0|1>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|oldRecv=<ok|refused|none>|oldRecvKind=<kind>|oldRecvText=<text>|closeFirstClose=<ok|refused|none>|closeFirstCloseKind=<kind>|closeFirstDone=1|closeFirstRehome=<ok|refused|none>|closeFirstRehomeKind=<kind>|closeFirstRehomeText=<text>|closeFirstRehomeDone=1|client2RecvLen=<n>|client2Eof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|source2Failure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH14|sourceTid=<tid>|targetOwner=<tid|->|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH15|ownerTid=<tid>|acceptOutcome=<ok|refused|none>|acceptKind=<kind>|acceptText=<text>|acceptDone=<0|1>|acceptReturnedConn=<0|1>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH16|ownerTid=<tid>|acceptRawOutcome=<ok|refused|none>|acceptRawKind=<kind>|acceptRawText=<text>|acceptRawDone=<0|1>|acceptRawReturnedConn=<0|1>|acceptRawFailure=<none|kind:text>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH18|targetTid=<tid>|firstAcceptPeerTag=<text>|secondAcceptPeerTag=<text>|firstAcceptHex=<hex>|secondAcceptHex=<hex>|firstAcceptOutcome=<ok|refused|none>|secondAcceptOutcome=<ok|refused|none>|peerSentAHex=<hex>|peerSentBHex=<hex>|clientFailureA=<none|kind:text>|clientFailureB=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+```
+
+`sourceTid`, `targetTid` and `callerTid` are the loop workers' and the caller's `IO.getTID` readings.
+`movedLoop` is `Conn.acceptedLoopId?` read on the moved connection. `sourceOwner` and `targetArgOwner`
+are read independently: the accepted connection's recorded loop owner and the owner of the exact loop
+value passed as the target argument. `maxConnExpected` and `maxSubmitExpected` are the capacities the
+shell derived from `c/netuv.c`; the fixture never carries a Lean copy. RH10's `filledSlots` is the
+number of live accepted `Conn`s the target's public listener returned and the fixture retained;
+`targetQueueIdle` is the observation that the target owner has parked with no queued work left after
+those accepts. RH6's `fillSubmitted` is the number of submissions the target owner queued before its
+submission call refused more, and `targetQueueFull` records that refusal. RH11's `sourceParked` is
+published by the source worker itself from inside the blocking gate it holds, before the separate
+caller fills anything; `fillAfterParked` records that the caller filled the source context to
+`MAX_SUBMIT - 1` only after awaiting that acknowledgement. RH13's `admissionPending` records that the
+public move's completion cell was still unresolved after its launch barrier while the source owner was
+gated; `closeMoveFirst*` and `rehomeMoveFirst*` are the rehome-admitted-first subcase, `closeFirst*` is
+the close-admitted-first subcase, and `client2RecvLen`/`client2Eof` are the no-data peer's stream.
+
+RH7's `fdLimit` is the process's soft descriptor limit, which the shell lowers to 256. `base*` and
+`probe*` are the two held cohorts of completed public `Io.connect`/`Listener.accept` pairs; the record
+reports each cohort so the aggregate relations are checkable rather than hidden in one total.
+`finalConnectError` is `EMFILE` when the final public connect failed with that errno (its full text is
+`finalConnectText`). `pendingAcceptsAtFail` is the number of public accept tasks still outstanding when
+that connect was attempted. `fillersHeldAtRehome` and `targetHeldAtRehome` are the clients and accepted
+`Conn`s still open at the move attempt; `allClientConnected` is every client the fill's connects
+produced. `fillersClosed` and `targetConnsClosed` count the explicit closes after the refusal;
+`targetReleased` records that the target owner finished, and `fillResourcesReleased` that both counts
+equal the sets that were held.
+
+RH10a's `extraPeerConnected` records that the extra public peer's connect completed, and
+`acceptedAfterSlotReject` is the retained count plus any connection the fresh accept returned.
+RH14's `targetOwner` is `-` for the never-bound target, which is the public observation that the loop
+has no owner. RH15's and RH16's `acceptReturnedConn`/`acceptRawReturnedConn` record whether a refusal
+nevertheless produced a `Conn`; `abortFailure` records only the abort control itself failing.
+
+## Limits
+
+Thread identities are thread ids, not worker indexes, and are compared only by equality. A refusal is
+asserted as `rehome=refused` with `rehomeKind=userError`: the public route reports every refusal as
+`IO.Error.userError`. RH10 additionally requires the refusal text to name the missing connection slot
+rather than the submission queue, because the two capacity boundaries are otherwise indistinguishable
+from the record. RH10 does not inspect native occupancy: its fullness comes from the accepted `Conn`s
+the public listener returned and retained, and the record carries no native probe. RH6 and RH11 fill
+the target and source submission queues through the runtime's submission calls as fixture setup, never
+as the scenario action.
+
+RH5, RH6 and RH10 assert the exact request and reply bytes in both directions; they make no end-of-stream
+claim about the peer, and `clientEof` in their records is informational only. The source connection's
+continued usability is the round trip itself, bound operand by operand to its literal and length.
+
+RH13's `admissionPending` is the public EAsync suspension barrier, not a post-handoff close race: a
+launch barrier is queued after the move's first step and the move's completion cell is still unresolved
+while the source owner is gated, so the close is attempted after source admission and before handoff.
+The two orders are deterministic gate-and-barrier cases, not a scheduler race.
+
+RH15 and RH16 replace the listener's registry entry from the same carrier thread while the first
+listener stays live and unstopped. `registerCarrierLoop` documents one loop per thread and replaces by
+thread id, so this is a reachable stale-registry state, not a claim that two loops per thread are
+supported. No peer is used: the public accept is started first, a caller-side FIFO barrier follows its
+initial step, and the actor then aborts the listener.
+
+RH18 holds the target owner outside native polling while two public accepts are admitted in order, then
+connects uniquely tagged peers A and B, releases the owner, and reads the tag each accepted connection
+received. It preserves the existing admission order for the current owner queue; it is not a broader
+new ordering promise. The peers' connects are awaited before release, so the connection order is known
+and the assertion does not depend on which thread wins.
+
+## RH1 — an idle-but-live target loop applies the move and names itself
+
+**Actor.** A runtime client holding a fresh accepted `Conn`, with a source loop worker and a distinct
+target loop worker.
+
+**Boundary.** `lake exe rehomeTest RH1`, then public `Conn.rehome` to the target loop.
+
+**Given.** The connection is accepted on the source worker's loop. Both owners are parked in their
+executor condition variables before the call; both loops are live.
+
+**When.** The client calls `Conn.rehome` with the target loop and waits for its completion.
+
+**Then.** `sourceParked = targetParked = 1`, `sourceWakes` and `targetWakes` are positive deltas for
+the call, `sourceTid` differs from `targetTid`, `rehome = ok`, and `movedLoop = targetTid`: the move
+reached both owners and the target loop owns the moved connection. The peer and worker failure fields
+and the staging failure are `none`.
+
+**Why.** Table registration or a native wake alone does not reach an owner already parked in its
+executor; the move must wake both owners and report success only for the ownership it observed.
+
+## RH2 — a successful move consumes the original handle
+
+**Actor.** The same client, moving a fresh accepted connection to the caller's own loop.
+
+**Boundary.** `lake exe rehomeTest RH2`, then public `Conn.rehome` to the caller-owned loop, followed by
+reads and a write on the returned connection and the original handle.
+
+**Given.** The connection is accepted on a source worker; the peer sends a fixed request after the
+client's gate and reads to the end of stream.
+
+**When.** The client rehomes to its own loop, reads the request from the moved connection, then tries a
+read and a write on the original handle.
+
+**Then.** `rehome = ok`, `movedLoop = callerTid`, and the moved connection read exactly the peer's
+request: `movedRecvHex` and `movedRecvLen` are the fixed request bytes and `requestLen`. Both
+`oldRecv` and `oldSend` are `refused` with `userError`. The close, peer, source-worker and staging
+failure fields are `none`.
+
+**Why.** A successful move that leaves the old handle usable would publish two live paths to one
+connection; the target loop must be the only owner of the moved socket.
+
+## RH3 — a connection that has already read is refused and stays usable
+
+**Actor.** The same client, with a phased loopback peer.
+
+**Boundary.** `lake exe rehomeTest RH3`, then public `Conn.rehome` after one read.
+
+**Given.** The peer sends the first payload immediately and the second after a gate; the client accepts
+the connection and reads exactly the first payload.
+
+**When.** The client attempts to rehome the connection to a live target loop.
+
+**Then.** The move is `refused` with `userError`; `firstReadHex` and `firstReadLen` are the first
+payload, and after the refusal `secondReadHex` and `secondReadLen` are the distinct second payload.
+The close, peer, target-worker and staging failure fields are `none`.
+
+**Why.** Moving a connection after I/O would carry a partially consumed stream to a new owner; the
+refusal must leave the original connection readable.
+
+## RH4 — a stopped target loop refuses the move
+
+**Actor.** The same client, with a target loop stopped through its own owner.
+
+**Boundary.** `lake exe rehomeTest RH4`, then public `Conn.rehome` to the stopped loop.
+
+**Given.** The target worker stops its loop and resolves the fixture's stop control before the attempt;
+the source connection and its peer are live.
+
+**When.** The client calls `Conn.rehome` with that target.
+
+**Then.** `targetStopped = 1` and the move is `refused` with `userError`. The cleanup, peer, target
+worker and staging failure fields are `none`.
+
+**Why.** A stopped loop cannot adopt or service the descriptor; reporting success or waiting would
+strand the connection.
+
+## RH5 — a stopped accept side refuses loudly and the source still serves both directions
+
+**Actor.** The same client, with a live target whose accept side has been stopped.
+
+**Boundary.** `lake exe rehomeTest RH5`, then public `Conn.rehome`, then the original connection's
+receive and send.
+
+**Given.** The target loop binds a listener and aborts its accept before the attempt, resolving
+`acceptsStopped = 1`. The source connection's peer sends a fixed request after the client's gate, then
+reads the connection's reply.
+
+**When.** The client rehomes to the target; on refusal it reads the request and replies on the original
+connection.
+
+**Then.** `acceptsStopped = 1` and the move is `refused` with `userError`. `clientSentHex` equals
+`serverReadHex` and both are the request literal, with matching lengths; `serverSentHex` equals
+`clientRecvHex` and both are the reply literal, with matching lengths. No end-of-stream behavior is
+claimed. The cleanup, peer, target-worker and staging failure fields are `none`.
+
+**Why.** A target whose accept side is stopped must not silently discard the descriptor while the
+caller sees success; the refused move must leave the original connection usable in both directions.
+
+## RH6 — a target whose submission queue is full refuses the move
+
+**Actor.** The same client, with a target loop whose submission queue is saturated.
+
+**Boundary.** `lake exe rehomeTest RH6`, then public `Conn.rehome`.
+
+**Given.** The target owner queues public runtime submissions until the next submission is refused:
+`fillSubmitted = maxSubmitExpected = MAX_SUBMIT` and `targetQueueFull = 1`. The source connection's
+peer sends a fixed request and reads the connection's reply.
+
+**When.** The client attempts to transfer a fresh connection to that target.
+
+**Then.** The move is `refused` with `userError`. The original connection then carries the round trip:
+`clientSentHex` equals `serverReadHex` and both are the request literal, with matching lengths;
+`serverSentHex` equals `clientRecvHex` and both are the reply literal, with matching lengths. No
+end-of-stream behavior is claimed. The cleanup, peer, target-worker and staging failure fields are
+`none`.
+
+**Why.** A target that cannot admit the transfer must refuse before it loses the descriptor, and the
+source connection must remain usable.
+
+## RH7 — the parity guard makes duplication fail while every pair is held
+
+**Actor.** A runtime client holding a fresh accepted source `Conn` and its peer, under a lowered
+descriptor limit, after consuming the process's descriptors with completed public connect/accept pairs.
+
+**Boundary.** `lake exe rehomeTest RH7` under `ulimit -n 256`, with the shell passing
+`REHOME_FD_LIMIT=256`, then public `Conn.rehome` while every filler pair and every started guard worker
+is still held.
+
+**Given.** For each prospective pair, two distinct guard `LoopWorker`s with driven carrier loops bind
+one throwaway public `Listener` each at loopback port zero. If both binds succeed, finish and await both
+workers before completing and retaining one public target connect/accept pair; worker shutdown, not
+`Listener.close` queue admission, proves descriptor release. If the first bind fails with `EMFILE`,
+`guardBindCount = 0`: no descriptor is free. If the first succeeds and the second fails with `EMFILE`,
+retain the first Listener and its worker and set `guardBindCount = 1`. In either terminal case
+`guardBindError = EMFILE`; any other bind error is a setup failure. Every
+successful public `Io.connect` is paired with a completed target `Listener.accept`, both returned
+`Conn`s are retained, and no accept is started after the final pair. One unpaired final public
+`Io.connect` then fails with the actual `EMFILE`. The source connection and its peer stay open through
+the fill.
+
+**When.** While every client `Conn`, every accepted target `Conn`, every started guard worker and the
+source connection remain open, the client invokes public `Conn.rehome` on the source connection. Only
+after the refusal does it explicitly close the retained clients and accepted connections, release the
+target, and finish and await every started guard worker; `terminalGuardClosedCount = guardBindCount`
+before the source is used again.
+
+**Then.** `fdLimit = 256` and `finalConnectError = EMFILE`; `pendingAcceptsAtFail = 0`, so no accept was
+outstanding for the failed connect. The duplicate-specific text below is the move's refusal, not the
+connect's error. The cohorts account for every completed pair:
+`baseConnected = baseAccepted = baseRetained`, `probeConnected = probeAccepted = probeRetained`,
+`fillConnected = baseConnected + probeConnected`, `targetAccepted = baseAccepted + probeAccepted`,
+`targetRetained = baseRetained + probeRetained`, and
+`fillConnected = targetAccepted = targetRetained > 0`. At the attempt,
+`fillersHeldAtRehome = fillConnected`, `targetHeldAtRehome = targetRetained`, and
+`allClientConnected = fillConnected`. The guard is terminal and explicit:
+`guardBindError = EMFILE`, `guardHeldAtRehome = guardBindCount`,
+`guardWorkersFinished = guardWorkersStarted`, `guardWorkerFailures = 0`,
+`guardListenersClosed = guardListenersBound`, and `terminalGuardClosedCount = guardBindCount`. The move
+reports the duplicate-specific refusal `rehome = refused`, `rehomeKind = userError`, and
+`rehomeText = "Io.rehome: the connection's descriptor could not be duplicated"`. Afterward
+`fillersClosed = fillConnected`, `targetConnsClosed = targetRetained`, `targetReleased = 1` and
+`fillResourcesReleased = 1`; only then the original connection carries the round trip:
+`clientSentHex` equals `serverReadHex` and both are the request literal, with matching lengths;
+`serverSentHex` equals `clientRecvHex` and both are the reply literal, with matching lengths. The
+cleanup, peer, target-worker and staging failure fields are `none`.
+
+**Why.** A descriptor duplication failure must be observed while every filler descriptor is still held,
+with no pending accept that could consume the connection instead. The release must be the fixture's
+explicit close of the client and accepted `Conn`s, followed by the guard workers' own shutdown and
+join — never a finalizer, a raw socket, a dropped value, or an awaited `Listener.close`. The scenario
+reads no `/proc` and uses no unbounded dynamic connect→accept loop; the pair count comes from the
+public connect/accept results.
+
+## RH8 — a move to the connection's own loop is refused
+
+**Actor.** The same client, with the accepted connection's source loop offered as the target.
+
+**Boundary.** `lake exe rehomeTest RH8`, then public `Conn.rehome` whose target argument is the source
+loop value.
+
+**Given.** The connection is accepted on a loop worker. `sourceOwner` is captured from the accepted
+connection's recorded loop, and `targetArgOwner` is captured separately from the exact loop value
+passed as the target argument.
+
+**When.** The client calls `Conn.rehome` with that same loop.
+
+**Then.** Both owners are present and `sourceOwner = targetArgOwner`, and the move is `refused` with
+`userError` rather than reported as a move. The peer, source-worker and staging failure fields are
+`none`.
+
+**Why.** A same-loop request is invalid input, not a transfer; accepting it would report a move that did
+not happen.
+
+## RH9 — a connection that has already written is refused
+
+**Actor.** The same client, with a connection that has sent bytes to its peer.
+
+**Boundary.** `lake exe rehomeTest RH9`, then public `Conn.rehome`.
+
+**Given.** The client writes a fixed payload on the fresh accepted connection before the attempt; the
+peer reads to the end of stream after the client's gate.
+
+**When.** The client attempts to rehome the connection to a live target loop.
+
+**Then.** `written = 1`, `writtenLen` is the payload length, and the move is `refused` with
+`userError`. The peer received exactly the written bytes: `clientRecvHex` and `clientRecvLen` are that
+payload. The cleanup, peer, target-worker and staging failure fields are `none`.
+
+**Why.** A written connection may hold a partially acknowledged output stream; the refusal must not
+lose or duplicate the bytes the peer already read.
+
+## RH10 — a target with no free connection slot refuses the move
+
+**Actor.** The same client, with a target whose connection-slot table is full.
+
+**Boundary.** `lake exe rehomeTest RH10`, then public `Conn.rehome`.
+
+**Given.** The target binds a public listener and keeps one parked accept registered until it has
+returned `MAX_CONN` live loopback `Conn`s; the fixture retains every returned `Conn`, so
+`filledSlots = maxConnExpected = MAX_CONN` is the count of public listener returns. After those
+accepts the target owner is parked with no queued work left (`targetQueueIdle = 1`). The source
+connection's peer sends a fixed request and reads the connection's reply.
+
+**When.** The client attempts to rehome a fresh source connection to that target.
+
+**Then.** The move is `refused` with `userError`, and the error text names the missing connection slot
+rather than a full submission queue. The original connection then carries the round trip:
+`clientSentHex` equals `serverReadHex` and both are the request literal, with matching lengths;
+`serverSentHex` equals `clientRecvHex` and both are the reply literal, with matching lengths. No
+end-of-stream behavior is claimed. The cleanup, peer, target-worker and staging failure fields are
+`none`.
+
+**Why.** Slot exhaustion is a distinct admission boundary from queue exhaustion; both must refuse
+loudly, and the refusal must be identifiable at the public boundary without reading native state.
+
+## RH10a — a full slot table refuses one fresh public accept
+
+**Actor.** A runtime client holding a target `Listener` that has already returned and retained
+`MAX_CONN` live connections.
+
+**Boundary.** `lake exe rehomeTest RH10a`, then one fresh public `Net.Listener.accept` on that target
+and one extra public `Io.connect` peer. No move is involved.
+
+**Given.** The target's public accept pump has filled the table to `MAX_CONN` and handed every
+returned `Conn` to the fixture, which retains them; the target owner has parked with no queued work
+(`targetQueueIdle = 1`). A fresh public accept is then parked on the full listener.
+
+**When.** One extra public peer connects.
+
+**Then.** The extra peer's connect completes (`extraPeerConnected = 1`). The parked accept settles with
+`slotAcceptOutcome = refused`, `slotAcceptKind = userError`, the exact text
+`slotAcceptText = "Io: no free connection slot (the shim's slot table is full)"`, and
+`slotAcceptDone = 1`, returning no `Conn` (`slotAcceptReturnedConn = 0`). The table is unchanged:
+`acceptedAfterSlotReject = filledSlots = maxConnExpected = MAX_CONN`. The target-worker and staging
+failure fields are `none`.
+
+**Why.** This is the reachable status-0 `EV_NO_SLOT` refusal on a full table: an affirmative same-mode
+control for the public accept path, and the public outcome above is its distinction from the move
+surface.
+
+## RH11 — a source with no room to reserve the commit refuses before handoff
+
+**Actor.** The same client, with a source loop worker that has accepted the connection, and a separate
+caller.
+
+**Boundary.** `lake exe rehomeTest RH11`, then public `Conn.rehome` from the caller while the source
+owner is parked.
+
+**Given.** The source worker enters a blocking gate on its own shift. Inside the gate the worker itself
+publishes `sourceParked = 1` and acknowledges, and it cannot return to native polling while the gate is
+held. Only after the separate caller awaits that acknowledgement does the caller fill exactly
+`MAX_SUBMIT - 1` records on the explicit source context, recording `fillAfterParked = 1` and
+`fillSubmitted + 1 = maxSubmitExpected = MAX_SUBMIT`. The source connection's peer sends a fixed
+request and reads to the end of stream.
+
+**When.** The caller invokes public `Conn.rehome` while the owner remains gated with exactly one source
+queue slot left.
+
+**Then.** `sourceParked = 1`, `fillAfterParked = 1`, and
+`fillSubmitted + 1 = maxSubmitExpected = MAX_SUBMIT`; the move is `refused` with `userError` before
+any target success is reported. After the caller releases the gate and the source queue drains, the
+original connection reads the peer's payload and the peer reads the reply: `clientSentHex` equals
+`serverReadHex` and `clientSentLen` equals `serverReadLen`, `serverSentHex` equals `clientRecvHex` and
+`serverSentLen` equals `clientRecvLen`, both directions are non-empty, and `clientEof = 1`. The
+cleanup, peer, source-worker, target-worker and staging failure fields are `none`.
+
+**Why.** Admission must reserve room for both the initial rehome submission and its future commit
+before it enqueues either; with one slot left it must refuse before the target adopts, leaving the
+source connection usable.
+
+## RH12 — a connection whose source owner is gone refuses without hanging
+
+**Actor.** The same client, retaining a connection after releasing its source owner.
+
+**Boundary.** `lake exe rehomeTest RH12`, then public `Conn.rehome` to a live distinct target.
+
+**Given.** The connection is accepted on a source loop worker; the client then stops and waits for that
+owner, recording `sourceGone = 1`, while the retained `Conn` still names the released source.
+
+**When.** The client calls `Conn.rehome` with a live distinct target.
+
+**Then.** `sourceGone = 1`, the move is `refused` with `userError`, and `done = 1`; the API reports
+neither success nor an indefinite wait for an owner that no longer exists. The peer, source-worker,
+target-worker and staging failure fields are `none`.
+
+**Why.** A retained handle whose owner is gone must fail loudly at the public boundary rather than
+hang or report a move the dead loop cannot apply.
+
+## RH13 — explicit close and rehome arbitrate source admission in both orders
+
+**Actor.** A runtime client holding two fresh accepted source `Conn`s and two live loopback peers.
+
+**Boundary.** `lake exe rehomeTest RH13`, then public `Conn.rehome` to the caller's loop and public
+`Io.closeWait` on the original handle, in two controlled subcases.
+
+**Given.** Each source owner is held in a non-polling fixture gate, and the target is the caller's live
+loop. Source admission atomically publishes the in-flight mark and reservation, so a gated source owner
+cannot apply the submission or hand the descriptor to the target; the close is therefore attempted
+after move admission and before handoff, never as a post-handoff race.
+
+**When — rehome admitted first.** The client starts `Conn.rehome` and waits for a deterministic harness
+barrier: a launch barrier is queued after the move's first step, and the move's completion cell is
+still unresolved with the source owner gated, so the public EAsync has received source admission and is
+suspended awaiting completion (`admissionPending = 1`). While the owner is still gated, the client calls
+`Io.closeWait` on the original handle, then releases the owner.
+
+**Then — rehome admitted first.** The close returns an ordinary refusal (`closeMoveFirst = refused`,
+`closeMoveFirstKind = userError`, `closeMoveFirstDone = 1`) and completes. The released move then
+succeeds (`rehomeMoveFirst = ok`, `rehomeMoveFirstDone = 1`) with `movedLoop = targetTid`, and the
+returned connection carries the peer round trip: `clientSentHex` equals `serverReadHex` and both are
+the request literal, with matching lengths; `serverSentHex` equals `clientRecvHex` and both are the
+reply literal, with matching lengths.
+
+**When — close admitted first.** With the second source owner gated, the client starts `Io.closeWait`
+and waits for the close-launch barrier, then starts `Conn.rehome` on the same handle and waits for its
+launch barrier before releasing the owner.
+
+**Then — close admitted first.** `closeFirstClose = ok`. The queued move returns an ordinary refusal
+(`closeFirstRehome = refused`, `closeFirstRehomeKind = userError`) with the exact text
+`closeFirstRehomeText = "Io.rehome: the connection is already closed or closing"`, not the text that
+says a read or write already occurred. Both waiters complete (`closeFirstDone = 1`,
+`closeFirstRehomeDone = 1`). The no-data peer receives no bytes (`client2RecvLen = 0`) and reaches EOF
+(`client2Eof = 1`), the affirmative control that no duplicated or adopted connection remains live. The
+cleanup, peer, both source-worker and staging failure fields are `none`.
+
+**Why.** Explicit close and rehome contend for the same source-slot admission. Each order must produce
+its own ordinary error and leave no second live path; the controlled gates make the two orders
+deterministic, and no post-handoff close race is claimed.
+
+## RH14 — an unbound target refuses before the source owner is released
+
+**Actor.** A runtime client holding a fresh source `Conn` and a source-owner gate.
+
+**Boundary.** `lake exe rehomeTest RH14`, then public `Conn.rehome` whose target is a distinct loop from
+public `CarrierLoop.newUnbound` that no thread ever bound.
+
+**Given.** The source owner is held in a non-polling gate, so it cannot drive or poll. `targetOwner` is
+read from the target through `CarrierLoop.ownerTid?` and is absent, the public observation that the
+loop has no bound owner.
+
+**When.** The client invokes public `Conn.rehome` with the unbound target before releasing the source
+owner.
+
+**Then.** The move completes with `refused`, `rehomeKind = userError`, the exact text
+`rehomeText = "Io.rehome: the target carrier loop has no bound owner"`, and `done = 1`, before the gate
+is released. After release, the original source connection completes the round trip:
+`clientSentHex` equals `serverReadHex` and both are the request literal, with matching lengths;
+`serverSentHex` equals `clientRecvHex` and both are the reply literal, with matching lengths. The
+cleanup, peer, source-worker and staging failure fields are `none`. `targetOwner` is `-`.
+
+**Why.** A target with no owner will never apply the adoption. The move must refuse from its own check
+instead of registering work that no thread will drive and waiting for it.
+
+## RH15 — a displaced registry owner refuses a foreign public accept
+
+**Actor.** A foreign caller holding a `Listener` bound on a carrier thread whose registry entry was
+replaced by a second loop registered from that same thread.
+
+**Boundary.** `lake exe rehomeTest RH15`, then public `Net.Listener.accept` on the displaced listener,
+followed by public `L1.abortAccept`.
+
+**Given.** Listener L1 is bound on carrier thread T. A second loop L2 is bound and registered on the
+same thread, which replaces L1's entry in the thread registry while L1 stays live and unstopped. A
+foreign caller starts the public accept; a caller-side FIFO barrier follows its initial step, so the
+claim has been admitted (or refused) before the abort. No peer is used.
+
+**When.** After the barrier, the actor invokes public `L1.abortAccept`.
+
+**Then.** The accept settles with `acceptOutcome = refused`, `acceptKind = userError`, the exact text
+`acceptText = "Io: the listener's carrier loop is no longer registered"`, and `acceptDone = 1`,
+returning no `Conn` (`acceptReturnedConn = 0`). The abort control and the worker and staging failure
+fields are `none` (`abortFailure = none`).
+
+**Why.** With no resolvable owner, a foreign accept must not direct-claim or park work that no owner
+will drive. It must refuse immediately with the missing-owner error.
+
+## RH16 — the same displaced registry refuses a foreign raw accept callback
+
+**Actor.** The same foreign caller, using the raw accept callback form.
+
+**Boundary.** `lake exe rehomeTest RH16`, then public `Io.acceptRaw` on the displaced listener, followed
+by public `L1.abortAccept`.
+
+**Given.** A fresh L1/L2 registry-replacement setup on carrier thread T, exactly as RH15. The foreign
+caller invokes `Io.acceptRaw` with its callback; a caller-side FIFO barrier follows the call, then the
+actor aborts the listener. No peer is used.
+
+**When.** After the barrier, the actor invokes public `L1.abortAccept`.
+
+**Then.** The callback settles with `acceptRawOutcome = refused`,
+`acceptRawKind = userError`, the exact text
+`acceptRawText = "Io: the listener's carrier loop is no longer registered"`, and
+`acceptRawDone = 1`, returning no `Conn` (`acceptRawReturnedConn = 0`). The call's own failure field,
+the abort control, and the worker and staging failure fields are `none` (`acceptRawFailure = none`,
+`abortFailure = none`).
+
+**Why.** The callback form reaches the same admission decision. It must refuse with the same typed
+missing-owner error rather than accept a direct claim whose outcome only an abort can settle.
+
+## RH18 — two admitted accepts keep their admission order
+
+**Actor.** A runtime client holding a target `Listener` whose owner is held outside native polling, and
+two uniquely tagged loopback peers.
+
+**Boundary.** `lake exe rehomeTest RH18`, then two public `Net.Listener.accept` calls and two public
+peer connects.
+
+**Given.** The target owner binds its listener and then blocks in a fixture gate, so it cannot drain
+registrations or poll natively. A caller starts the first public accept and a caller-side FIFO launch
+barrier after its initial step, then the second public accept and its own launch barrier. Both
+registrations are therefore admitted in that order while the owner is held. Peers A and B then connect
+in that order, each connect awaited before the next step.
+
+**When.** The owner is released and both accepts settle.
+
+**Then.** `firstAcceptPeerTag = "A"` and `secondAcceptPeerTag = "B"`: each accept is bound to the peer
+whose tag it read. `firstAcceptOutcome` and `secondAcceptOutcome` are `ok`;
+`firstAcceptHex` and `secondAcceptHex` are the tag bytes actually read, `peerSentAHex` and
+`peerSentBHex` are the bytes the peers sent, and each accepted connection's bytes equal its peer's.
+The peer, target-worker and staging failure fields are `none` (`clientFailureA = none`,
+`clientFailureB = none`, `targetFailure = none`, `failure = none`).
+
+**Why.** The owner queue is the admission order for foreign accepts. Draining it in a different order
+would hand the first admitted accept the second connection, which the peer-tag binding detects without
+depending on a thread race.
+
+## RH19 — cancellation across the commit boundary and the default source driver (new-surface no-red)
+
+**Actor.** A client holding fresh accepted source `Conn`s and local loopback peers.
+
+**Boundary.** Public `Conn.rehome`, public `Task.Task.cancel`, public `Listener.accept`, and the
+subsequent connection I/O.
+
+**Given — admitted, not applied.** The source owner is held in a non-polling gate, so the queued move
+cannot be applied. The client spawns `Conn.rehome` and passes a caller-side launch barrier after the
+task's first step; `Task.Join.value? rehomeTask.cell = none` with the owner gated establishes that the
+move is admitted and still unapplied, and the fixture records `preApplyPending = 1`. No sleep, native
+probe or fixture acknowledgement is used.
+
+**When — before commit.** The client sets the sentinel
+`.error (.userError "RH19 cancellation sentinel")`, calls `Task.Task.cancel` on the rehome task, awaits
+the same cell as the cleanup barrier, and only then releases the source owner. It then uses the
+original source connection.
+
+**Then — before commit.** The task result is the sentinel (`preCancelKind = userError`,
+`preCancelText = "RH19 cancellation sentinel"`), and the source round-trips:
+`clientSentHex = sourceReadHex = hex("rh19-request\n")` and
+`sourceSentHex = clientRecvHex = hex("rh19-reply\n")`, with matching lengths. The target is then filled
+with retained public `Io.connect` clients and public `Listener.accept` `Conn`s until
+`fillConnected = targetAccepted = targetRetained = maxConn`, where the shell derives `maxConn` from
+`MAX_CONN` in `c/netuv.c` and passes it as `REHOME_MAX_CONN`; no Lean capacity literal is used. This
+rules out a surviving late moved connection or slot leak, not a transient target adoption.
+
+**When — after commit.** On a second fresh `Conn`, the client awaits public rehome success — the source
+commit and the moved `Conn` have been delivered — and then calls `Task.Task.cancel` on the moved task
+with the same sentinel.
+
+**Then — after commit.** The post-cancel task cell reads `postCancelResult = ok`; the `Conn` read back
+from that result reports `postCancelMovedLoop = targetTid`, and that Conn carries the target round trip:
+`movedSentHex = movedReadHex = hex("rh19-moved-request\n")` and
+`movedReplyHex = clientReplyHex = hex("rh19-moved-reply\n")`, with matching lengths. This checks that
+completion is not overwritten or double-cleaned after delivery; it is explicitly not a pre-delivery
+cancellation race.
+
+**Given — default source.** The client binds and accepts on context zero, observes
+`Io.pumpTid? = some tid`, closes the listener, and waits until the same observation is `none`
+(`pumpBefore = some tid`, `pumpAfterClose = none`).
+
+**Then — default source.** The default source restarts and rehomes successfully to the target:
+`defaultMovedLoop = targetTid`, and the target round trip binds
+`defaultClientSentHex = defaultMovedReadHex = hex("rh19-default-request\n")` and
+`defaultMovedSentHex = defaultClientRecvHex = hex("rh19-default-reply\n")`. A typed
+source-driver-unavailable refusal before submission is the permitted fallback only if source review
+cannot prove safe restart; that fallback would have to be selected and this contract updated before
+drafting. The current decision is the successful restart.
+
+**Public boundaries.** The API exposes no deterministic signal for target-adopted/source-commit-pending
+or source-commit-queued/pre-delivery; this scenario claims neither. Independent source review verifies
+the cancellation/commit linearization and adopted-target cleanup, including the reserved target close.
+No assertion is made on registration or reservation flags, native identifiers, or file descriptors;
+those retirements are owner-side and source-reviewed.
+
+**Expected pre-fix result.** The base revision
+`6e1e3e6cce0d90c14ebdf1aa9d44145863b86ccf` has no public `Conn.rehome`, so RH19 is new-surface no-red:
+no pre-fix assertion red is claimed and no staged cut is used.
+
+**Focused command.** `nix develop -c lake build rehomeTest`, then
+`nix develop -c bash tests/rehome.sh RH19`.
+
+## Dispatch-mode accept-error boundary
+
+No deterministic public loopback trigger is known for a dispatch-mode `on_conn_dispatch` `uv_accept`
+failure. No scenario exercises that path, and this file makes no Linux EMFILE forwarding
+claim. Forwarding a nonzero `on_conn_dispatch` `uv_accept` result through `EV_ACCEPT_FAIL` with its
+actual status, `conn=0` and no ticket is covered by focused source review plus
+`nix develop -c lake build netuv`, as recorded in the plan; the standard `on_conn` behavior and the
+status-0 public no-slot path are separate paths. Event 13 may carry a callback status, a
+standard/dispatch `uv_accept` result, or a shim reason; a comment names its source, and accept errors
+use `conn=0`/no ticket.
+
+## Command
+
+Build the executable once, then run the selected scenarios:
+
+```bash
+nix develop -c lake build rehomeTest
+nix develop -c bash tests/rehome.sh RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19
+```
+
+Omitting the ids runs the full union; the shell applies `ulimit -n 256` only
+when RH7 is selected. RH7 can be run on its own with `nix develop -c bash tests/rehome.sh RH7`.
+
+The shell requires the built binary, reads `MAX_CONN` and `MAX_SUBMIT` from the `#define` lines in
+`c/netuv.c`, and exports `REHOME_MAX_CONN` and `REHOME_MAX_SUBMIT`, so no capacity is copied into the
+contract or the fixture. Exit 0 means every selected scenario's record holds; exit 1 is a scenario's own
+`Then`; exit 2 is a setup error — a missing binary, an unreadable capacity, a scenario that does not
+complete, or an absent, repeated or malformed record.
