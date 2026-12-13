@@ -3,14 +3,18 @@
 #
 #   nix develop -c bash tests/pipe.sh C1
 #   nix develop -c bash tests/pipe.sh C2
+#   nix develop -c bash tests/pipe.sh C3
 #
 # The fixture is local only: it drives the test-only `pipeTest` executable, which creates one unbound local
 # AF_UNIX socket pair and adopts one end on each of two carrier loops running on two dedicated threads. C2 also
 # writes a fixed payload through one adopted end's connected-stream adapter and reads it back through the other.
+# C3 writes the same payload, shuts down only that end's sending direction, and reads the opposite end through the
+# same adapter until it reports end of stream.
 # The fixture reaches no external network, service, model or live clock. Its exit statuses classify a run exactly:
 #   0   the scenario passed
-#   1   the scenario's own Then failed (an adoption refusal, or the subject's missing, repeated, malformed or
-#       empty record or field, or a reported endpoint/loop relation that does not hold)
+#   1   the scenario's own Then failed (an adoption, write, shutdown or read refusal, a read error, or the
+#       subject's missing, repeated, malformed or empty record or field, or a reported endpoint/loop,
+#       source/read or end-of-stream relation that does not hold)
 #   2   setup only (a missing executable, the subject's own indistinct-loop premise, or GNU timeout failing to
 #       run the subject, statuses 125-127)
 #   124 the subject outlived the bounded invocation (subject watchdog expiry; neither Then nor setup)
@@ -83,7 +87,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/pipe.sh <C1|C2>"
+    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build pipeTest"
@@ -372,10 +376,105 @@ c2() {
   note "C2|ok|$rec_source|reads=$n_reads|joined=$joined"
 }
 
+# --- C3 ------------------------------------------------------------------------------------------
+
+# c3 — the peer end writes the fixed 32-byte payload through `Pipe.connectedStream` and then shuts down only its
+# sending direction; the opposite adopted end reads through the same adapter until it reports end of stream. The
+# source record's payload and accepted count are bound to the concatenated read chunks, the end-of-stream summary
+# must be the final record, and its after/chunks counts must equal the delivered byte total and the number of read
+# records, so end of stream follows delivery rather than replacing it.
+c3() {
+  local rc rec_source payload accepted n_reads idx chunk joined line rec_eof after n_chunks
+  local declared expected_bytes n_eof past_eof
+  local -a lines=()
+  declared="00017c7fff8081fe0123456789abcdef00017c7fff8081fe0123456789abcdef"
+  expected_bytes=$((${#declared} / 2))
+
+  bounded "$EXE" c3 >"$tmp/c3.out" 2>"$tmp/c3.err"
+  rc=$?
+  subject_status C3 "$rc" "$tmp/c3.out" "$tmp/c3.err"
+
+  mapfile -t lines < "$tmp/c3.out"
+  [ "${#lines[@]}" -ge 2 ] ||
+    then_failed "C3: expected a source record and a final end-of-stream summary, got ${#lines[@]} line(s) (stdout: [$(cat "$tmp/c3.out")])"
+
+  rec_source="$(single_line "$tmp/c3.out" "pipe|write|" C3)"
+  record_is "$(fields_of "$rec_source")" bytes accepted ||
+    then_failed "C3: source record does not have the declared bytes/accepted shape: $rec_source"
+  bound_field payload bytes "$rec_source" "C3 source record"
+  bound_field accepted accepted "$rec_source" "C3 source record"
+
+  n_reads=0
+  joined=""
+  rec_eof=""
+  n_eof=0
+  past_eof=0
+  for line in "${lines[@]}"; do
+    [ -n "$line" ] || then_failed "C3 printed a blank record line (stdout: [$(cat "$tmp/c3.out")])"
+    [ "$past_eof" -eq 0 ] ||
+      then_failed "C3: a record follows the final end-of-stream summary: $line"
+    case "$line" in
+    "pipe|write|"*)
+      [ "$line" = "$rec_source" ] ||
+        then_failed "C3: more than one source record (stdout: [$(cat "$tmp/c3.out")])"
+      ;;
+    "pipe|read|"*)
+      record_is "$(fields_of "$line")" index bytes ||
+        then_failed "C3: read record does not have the declared index/bytes shape: $line"
+      bound_field idx index "$line" "C3 read record"
+      bound_field chunk bytes "$line" "C3 read record"
+      [ "$idx" = "$n_reads" ] ||
+        then_failed "C3: read index [$idx] is not the successive read position [$n_reads] (record: $line)"
+      case "$chunk" in
+      *[!0-9a-f]*) then_failed "C3: read chunk [$chunk] is not lowercase hex (record: $line)" ;;
+      esac
+      [ $((${#chunk} % 2)) -eq 0 ] ||
+        then_failed "C3: read chunk [$chunk] has an odd number of hex digits (record: $line)"
+      joined+="$chunk"
+      n_reads=$((n_reads + 1))
+      ;;
+    "pipe|eof|"*)
+      n_eof=$((n_eof + 1))
+      [ "$n_eof" -eq 1 ] ||
+        then_failed "C3: more than one end-of-stream summary (stdout: [$(cat "$tmp/c3.out")])"
+      record_is "$(fields_of "$line")" after chunks ||
+        then_failed "C3: end-of-stream summary does not have the declared after/chunks shape: $line"
+      bound_field after after "$line" "C3 end-of-stream summary"
+      bound_field n_chunks chunks "$line" "C3 end-of-stream summary"
+      rec_eof="$line"
+      past_eof=1
+      ;;
+    *)
+      then_failed "C3: unexpected record line: $line"
+      ;;
+    esac
+  done
+
+  [ "$payload" = "$declared" ] ||
+    then_failed "C3: source payload [$payload] is not the declared 32-byte payload [$declared]"
+  [ "$accepted" = "$expected_bytes" ] ||
+    then_failed "C3: source accepted count [$accepted] does not equal the $expected_bytes-byte payload (record: $rec_source)"
+  [ "$n_eof" -eq 1 ] ||
+    then_failed "C3: expected exactly one final end-of-stream summary, found $n_eof (stdout: [$(cat "$tmp/c3.out")])"
+  require_decimal "$after" "C3 end-of-stream bytes-after count"
+  require_decimal "$n_chunks" "C3 end-of-stream chunk count"
+  [ "$after" -eq "$expected_bytes" ] ||
+    then_failed "C3: end-of-stream after count [$after] does not equal the $expected_bytes-byte source payload"
+  [ "$after" -eq $((${#joined} / 2)) ] ||
+    then_failed "C3: end-of-stream after count [$after] does not equal the ${#joined}-hex-digit received total"
+  [ "$n_chunks" -eq "$n_reads" ] ||
+    then_failed "C3: end-of-stream chunks count [$n_chunks] does not equal the $n_reads preceding read records"
+  [ "$joined" = "$payload" ] ||
+    then_failed "C3: the read chunks [$joined] do not reconstruct the peer-written payload [$payload]"
+
+  note "C3|ok|$rec_source|reads=$n_reads|joined=$joined|$rec_eof"
+}
+
 case "$scenario" in
 C1) c1 ;;
 C2) c2 ;;
-*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2>" ;;
+C3) c3 ;;
+*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3>" ;;
 esac
 
 exit 0
