@@ -4,12 +4,16 @@
 #   nix develop -c bash tests/pipe.sh C1
 #   nix develop -c bash tests/pipe.sh C2
 #   nix develop -c bash tests/pipe.sh C3
+#   nix develop -c bash tests/pipe.sh C4
 #
 # The fixture is local only: it drives the test-only `pipeTest` executable, which creates one unbound local
 # AF_UNIX socket pair and adopts one end on each of two carrier loops running on two dedicated threads. C2 also
 # writes a fixed payload through one adopted end's connected-stream adapter and reads it back through the other.
 # C3 writes the same payload, shuts down only that end's sending direction, and reads the opposite end through the
 # same adapter until it reports end of stream.
+# C4 writes the forward payload from the caller end, shuts down only that end's sending direction, reads it on the
+# peer, writes the distinct reverse payload back, and reads it on the caller end through its still-open receiving
+# direction.
 # The fixture reaches no external network, service, model or live clock. Its exit statuses classify a run exactly:
 #   0   the scenario passed
 #   1   the scenario's own Then failed (an adoption, write, shutdown or read refusal, a read error, or the
@@ -87,7 +91,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3>"
+    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build pipeTest"
@@ -215,6 +219,19 @@ require_decimal() {
   case "$value" in
   '' | *[!0-9]*) then_failed "$what is not a decimal observation: [$value]" ;;
   esac
+}
+
+# require_hex_chunk <chunk> <what> <record> — one nonempty, even-length lowercase-hex chunk. An empty chunk, an
+# odd digit count or any other character fails the scenario's own Then, so a read that returned nothing or a
+# value that is not a byte chunk is never bound as delivered payload.
+require_hex_chunk() {
+  local chunk="$1" what="$2" record="$3"
+  [ -n "$chunk" ] || then_failed "$what is empty (record: $record)"
+  case "$chunk" in
+  *[!0-9a-f]*) then_failed "$what [$chunk] is not lowercase hex (record: $record)" ;;
+  esac
+  [ $((${#chunk} % 2)) -eq 0 ] ||
+    then_failed "$what [$chunk] has an odd number of hex digits (record: $record)"
 }
 
 # --- scenarios -----------------------------------------------------------------------------------
@@ -470,11 +487,158 @@ c3() {
   note "C3|ok|$rec_source|reads=$n_reads|joined=$joined|$rec_eof"
 }
 
+# --- C4 ------------------------------------------------------------------------------------------
+
+# c4 — the caller end writes the fixed 32-byte forward payload through `Pipe.connectedStream`, then shuts down only
+# its own sending direction through `Runtime.Io.shutdown`; the peer end reads the forward payload, writes the
+# distinct fixed 32-byte reverse payload through its own adapter, and the caller end reads the reverse payload
+# through the same adapter whose sending direction it shut down. Each source record's payload and accepted count
+# are bound to the reads of its direction, and the shutdown marker must sit between the forward source and the
+# forward reads, so an end that lost its receiving direction together with its sending direction cannot pass.
+c4() {
+  local rc rec_forward rec_shutdown rec_reverse line field_dir idx chunk
+  local forward_payload forward_accepted reverse_payload reverse_accepted
+  local n_fwd n_rev phase joined_fwd joined_rev
+  local forward_declared reverse_declared forward_bytes reverse_bytes
+  local -a lines=()
+  forward_declared="00017c7fff8081fe0123456789abcdef00017c7fff8081fe0123456789abcdef"
+  reverse_declared="0123456789abcdeffedcba98765432100123456789abcdeffedcba9876543210"
+  forward_bytes=$((${#forward_declared} / 2))
+  reverse_bytes=$((${#reverse_declared} / 2))
+
+  bounded "$EXE" c4 >"$tmp/c4.out" 2>"$tmp/c4.err"
+  rc=$?
+  subject_status C4 "$rc" "$tmp/c4.out" "$tmp/c4.err"
+
+  mapfile -t lines < "$tmp/c4.out"
+  [ "${#lines[@]}" -ge 5 ] ||
+    then_failed "C4: expected both source records, one shutdown marker and one or more reads per direction, got ${#lines[@]} line(s) (stdout: [$(cat "$tmp/c4.out")])"
+
+  rec_forward=""
+  rec_shutdown=""
+  rec_reverse=""
+  n_fwd=0
+  n_rev=0
+  phase=0
+  joined_fwd=""
+  joined_rev=""
+  for line in "${lines[@]}"; do
+    [ -n "$line" ] || then_failed "C4 printed a blank record line (stdout: [$(cat "$tmp/c4.out")])"
+    case "$phase" in
+    0)
+      case "$line" in
+      "pipe|write|dir=forward|"*)
+        rec_forward="$line"
+        record_is "$(fields_of "$line")" dir bytes accepted ||
+          then_failed "C4: forward source record does not have the declared dir/bytes/accepted shape: $line"
+        bound_field field_dir dir "$line" "C4 forward source record"
+        [ "$field_dir" = "forward" ] ||
+          then_failed "C4: forward source record reports dir=[$field_dir] (record: $line)"
+        bound_field forward_payload bytes "$line" "C4 forward source record"
+        bound_field forward_accepted accepted "$line" "C4 forward source record"
+        phase=1
+        ;;
+      *)
+        then_failed "C4: expected the forward source record first, got: $line"
+        ;;
+      esac
+      ;;
+    1)
+      [ "$line" = "pipe|shutdown|end=caller|dir=send" ] ||
+        then_failed "C4: expected the caller send shutdown marker after the forward source, got: $line"
+      rec_shutdown="$line"
+      phase=2
+      ;;
+    2)
+      case "$line" in
+      "pipe|read|dir=forward|"*)
+        record_is "$(fields_of "$line")" dir index bytes ||
+          then_failed "C4: forward read record does not have the declared dir/index/bytes shape: $line"
+        bound_field field_dir dir "$line" "C4 forward read record"
+        [ "$field_dir" = "forward" ] ||
+          then_failed "C4: forward read record reports dir=[$field_dir] (record: $line)"
+        bound_field idx index "$line" "C4 forward read record"
+        bound_field chunk bytes "$line" "C4 forward read record"
+        [ "$idx" = "$n_fwd" ] ||
+          then_failed "C4: forward read index [$idx] is not the successive read position [$n_fwd] (record: $line)"
+        require_hex_chunk "$chunk" "C4 forward read chunk" "$line"
+        joined_fwd+="$chunk"
+        n_fwd=$((n_fwd + 1))
+        ;;
+      "pipe|write|dir=reverse|"*)
+        [ "$n_fwd" -ge 1 ] ||
+          then_failed "C4: the reverse source record precedes every forward read (stdout: [$(cat "$tmp/c4.out")])"
+        rec_reverse="$line"
+        record_is "$(fields_of "$line")" dir bytes accepted ||
+          then_failed "C4: reverse source record does not have the declared dir/bytes/accepted shape: $line"
+        bound_field field_dir dir "$line" "C4 reverse source record"
+        [ "$field_dir" = "reverse" ] ||
+          then_failed "C4: reverse source record reports dir=[$field_dir] (record: $line)"
+        bound_field reverse_payload bytes "$line" "C4 reverse source record"
+        bound_field reverse_accepted accepted "$line" "C4 reverse source record"
+        phase=3
+        ;;
+      *)
+        then_failed "C4: expected a forward read or the reverse source record, got: $line"
+        ;;
+      esac
+      ;;
+    3)
+      case "$line" in
+      "pipe|read|dir=reverse|"*)
+        record_is "$(fields_of "$line")" dir index bytes ||
+          then_failed "C4: reverse read record does not have the declared dir/index/bytes shape: $line"
+        bound_field field_dir dir "$line" "C4 reverse read record"
+        [ "$field_dir" = "reverse" ] ||
+          then_failed "C4: reverse read record reports dir=[$field_dir] (record: $line)"
+        bound_field idx index "$line" "C4 reverse read record"
+        bound_field chunk bytes "$line" "C4 reverse read record"
+        [ "$idx" = "$n_rev" ] ||
+          then_failed "C4: reverse read index [$idx] is not the successive read position [$n_rev] (record: $line)"
+        require_hex_chunk "$chunk" "C4 reverse read chunk" "$line"
+        joined_rev+="$chunk"
+        n_rev=$((n_rev + 1))
+        ;;
+      *)
+        then_failed "C4: expected a reverse read after the reverse source record, got: $line"
+        ;;
+      esac
+      ;;
+    esac
+  done
+
+  [ "$phase" -eq 3 ] ||
+    then_failed "C4: the record set ended before the reverse reads began (stdout: [$(cat "$tmp/c4.out")])"
+  [ "$n_rev" -ge 1 ] ||
+    then_failed "C4: expected at least one reverse read record (stdout: [$(cat "$tmp/c4.out")])"
+  [ "$forward_payload" = "$forward_declared" ] ||
+    then_failed "C4: forward source payload [$forward_payload] is not the declared 32-byte forward payload [$forward_declared]"
+  require_decimal "$forward_accepted" "C4 forward source accepted count"
+  [ "$forward_accepted" = "$forward_bytes" ] ||
+    then_failed "C4: forward source accepted count [$forward_accepted] does not equal the $forward_bytes-byte payload (record: $rec_forward)"
+  [ "$reverse_payload" = "$reverse_declared" ] ||
+    then_failed "C4: reverse source payload [$reverse_payload] is not the declared 32-byte reverse payload [$reverse_declared]"
+  require_decimal "$reverse_accepted" "C4 reverse source accepted count"
+  [ "$reverse_accepted" = "$reverse_bytes" ] ||
+    then_failed "C4: reverse source accepted count [$reverse_accepted] does not equal the $reverse_bytes-byte payload (record: $rec_reverse)"
+  [ "$forward_accepted" -eq $((${#joined_fwd} / 2)) ] ||
+    then_failed "C4: forward source accepted count [$forward_accepted] does not equal the ${#joined_fwd}-hex-digit forward received total"
+  [ "$reverse_accepted" -eq $((${#joined_rev} / 2)) ] ||
+    then_failed "C4: reverse source accepted count [$reverse_accepted] does not equal the ${#joined_rev}-hex-digit reverse received total"
+  [ "$joined_fwd" = "$forward_payload" ] ||
+    then_failed "C4: the forward read chunks [$joined_fwd] do not reconstruct the caller-written payload [$forward_payload]"
+  [ "$joined_rev" = "$reverse_payload" ] ||
+    then_failed "C4: the reverse read chunks [$joined_rev] do not reconstruct the peer-written payload [$reverse_payload]"
+
+  note "C4|ok|$rec_forward|$rec_shutdown|reads_fwd=$n_fwd|joined_fwd=$joined_fwd|$rec_reverse|reads_rev=$n_rev|joined_rev=$joined_rev"
+}
+
 case "$scenario" in
 C1) c1 ;;
 C2) c2 ;;
 C3) c3 ;;
-*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3>" ;;
+C4) c4 ;;
+*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4>" ;;
 esac
 
 exit 0

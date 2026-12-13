@@ -11,13 +11,13 @@ and `tests/pipe.sh` parses the named fields and owns the assertions.
 On a fresh checkout, build the test executable before running any scenario:
 `nix develop -c lake build pipeTest`.
 
-Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2` or `C3` from the repository root. The script's
-exit status classifies the run exactly:
+Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3` or `C4` from the repository root. The
+script's exit status classifies the run exactly:
 
 | status | classification |
 | --- | --- |
 | `0` | the scenario passed |
-| `1` | the scenario's own `Then` failed: an adoption, write, shutdown or read refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read or end-of-stream relation that does not hold |
+| `1` | the scenario's own `Then` failed: an adoption, write, shutdown or read refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream or direction relation that does not hold |
 | `2` | setup failed: the build executable is missing, the subject could not establish its premise (an absent scenario mode, or two selected loops that did not report distinct native contexts and owner threads), or GNU `timeout` could not run the subject (its own statuses `125`-`127`) |
 | `124` | the subject outlived the bounded invocation: the subject watchdog expired |
 | `137` | the subject was terminated by `SIGKILL` |
@@ -75,6 +75,31 @@ A refusal before the payload is written, the sending direction is shut down, or 
 `pipeTest|c3|error=<text>` on stderr and exits 1. An empty read chunk, a chunk beyond the requested cap, end of
 stream before the accepted bytes arrived, or no end of stream within the bounded read budget is likewise reported
 there and exits 1; that budget is a driver bound rather than a clock.
+
+`pipeTest c4` creates one fresh pair, adopts both ends on their selected loops, writes the fixed 32-byte forward
+payload through the caller end's `Pipe.connectedStream` adapter, shuts down only that end's sending direction
+through `Runtime.Io.shutdown`, reads the forward payload on the peer end through its adapter, writes the distinct
+fixed 32-byte reverse payload through the peer end's adapter, and reads the reverse payload on the caller end
+through the same adapter whose sending direction it shut down. It reports both writes, the shutdown, and every
+read on each direction:
+
+* `pipe|write|dir=forward|bytes=<hex>|accepted=<decimal>` — the exact forward payload the caller end wrote,
+  hex-encoded, and the decimal cumulative total accepted across the completed write-all operation that supplied
+  the full payload through the caller's public stream adapter.
+* `pipe|shutdown|end=caller|dir=send` — the caller end's sending direction was shut down through
+  `Runtime.Io.shutdown` and its completion awaited.
+* `pipe|read|dir=forward|index=<decimal>|bytes=<hex>` — one successive read from the peer end, in call order, with
+  its zero-based decimal index and the hex of the chunk it returned.
+* `pipe|write|dir=reverse|bytes=<hex>|accepted=<decimal>` — the exact reverse payload the peer end wrote,
+  hex-encoded, and the decimal cumulative total accepted across the completed write-all operation that supplied
+  the full payload through the peer's public stream adapter.
+* `pipe|read|dir=reverse|index=<decimal>|bytes=<hex>` — one successive read from the caller end, in call order,
+  with its zero-based decimal index and the hex of the chunk it returned.
+
+A refusal before the forward payload is written, the caller's sending direction is shut down, the forward payload
+is read back, the reverse payload is written, or the reverse payload is read — an adoption, write, shutdown or
+read failure, or an early end of stream where bytes were expected — prints `pipeTest|c4|error=<text>` on stderr
+and exits 1. An empty read chunk or a chunk beyond the requested cap is likewise reported there and exits 1.
 
 ## C1 — a pair has two independently adoptable ends, each owned by the loop selected for it
 
@@ -206,3 +231,63 @@ them. It does not inspect a native read buffer, prove a particular per-read chun
 shutdown reaches the peer below the public adapter; those remain implementation properties. The fixture reaches
 no external network, service, model, or live clock, and uses only the local pair and the executable's staged
 records.
+
+## C4 — shutting down one end's sending direction leaves its receiving direction usable
+
+**Actor:** a downstream Lean application caller using the test-only `pipeTest` executable, which creates one
+fresh local pair, adopts both ends, writes on the caller end through the public `Pipe.connectedStream` adapter,
+shuts down only that end's sending direction through `Runtime.Io.shutdown`, reads on the peer end, writes on the
+peer end, and reads the reverse payload on the caller end through the same adapter.
+
+**Boundary:** the supported shell contract command, which launches the executable's `c4` mode; the scenario does
+not call `Pipe.pair`, `Pipe.End.adopt`, `Pipe.connectedStream`, `Runtime.Io.shutdown`, or any record function
+itself.
+
+**Given:** one fresh local pipe pair; both ends adopted on their selected loops; the caller's end used through the
+public `LeanIn.Net.Pipe.connectedStream : ConnectedStream IO.Error Runtime.Conn` adapter to write the fixed
+32-byte forward payload `00017c7fff8081fe0123456789abcdef00017c7fff8081fe0123456789abcdef` and then shut down only
+its sending direction through `Runtime.Io.shutdown`, leaving that same end open to receive; the peer's end used
+through its own adapter to read the forward payload and to write the distinct fixed 32-byte reverse payload
+`0123456789abcdeffedcba98765432100123456789abcdeffedcba9876543210`; and the caller's end used through the same
+adapter to read with successive calls capped at five bytes. No external network, service, model, or live clock.
+
+**When:** the caller runs `nix develop -c bash tests/pipe.sh C4`.
+
+**Then:** the executable's complete stdout is, in printed order, exactly one forward
+`pipe|write|dir=forward|bytes=<hex>|accepted=<decimal>` source record, exactly one
+`pipe|shutdown|end=caller|dir=send` marker, one or more forward
+`pipe|read|dir=forward|index=<decimal>|bytes=<hex>` records, exactly one reverse
+`pipe|write|dir=reverse|bytes=<hex>|accepted=<decimal>` source record, and one or more reverse
+`pipe|read|dir=reverse|index=<decimal>|bytes=<hex>` records, each with its declared field shape, and these
+relations hold:
+
+* the forward source record's `bytes` field is the exact 32-byte forward payload, hex-encoded, and its `accepted`
+  field equals that payload's 32 bytes; the reverse source record's `bytes` field is the exact distinct 32-byte
+  reverse payload, hex-encoded, and its `accepted` field equals that payload's 32 bytes;
+* each read record's `index` field is its zero-based successive read position within its direction and its `bytes`
+  field is a nonempty, even-length lowercase hex chunk, and, per direction, the indices are exactly `0..n-1` in
+  stdout order with no gap, repeat, or reordering;
+* the shutdown marker appears exactly once, between the forward source record and the first forward read record,
+  and the forward reads precede the reverse source record, which precedes every reverse read;
+* concatenating the forward read chunks in record order yields exactly the forward source record's payload, and
+  concatenating the reverse read chunks in record order yields exactly the reverse source record's payload, so
+  the caller's still-open receiving direction delivered the peer's bytes after the caller's sending direction was
+  shut down; and
+* the forward source record's `accepted` count equals the total bytes the forward read chunks delivered, and the
+  reverse source record's `accepted` count equals the total bytes the reverse read chunks delivered.
+
+The fixture parses these fields structurally and binds each source record's payload and accepted count to that
+direction's concatenated read result; a missing, repeated, malformed, empty or out-of-order record or field fails
+the `Then`, as does a source payload other than that direction's declared value, an accepted count other than the
+payload's 32 bytes, a non-contiguous read index, a chunk that is not nonempty even-length lowercase hex, read
+chunks that do not reconstruct their direction's payload, a shutdown marker that is absent, repeated or not
+between the forward source and the forward reads, or a source or read record that appears outside its printed
+position. A read, write or shutdown refusal is the scenario's `Then` failure, reported by the subject's nonzero
+exit. The fixture prescribes neither a particular read chunk size nor a particular read count.
+
+**Limits:** the scenario observes the bytes each public adapter returned, the peer's read of the forward payload
+after the caller's sending direction closed, and the caller's still-open receiving direction delivering the
+peer's bytes. It does not inspect a native read buffer, prove a particular per-read chunk length, or establish
+how the shutdown reaches the shim below the public adapter; those remain implementation properties. The fixture
+reaches no external network, service, model, or live clock, and uses only the local pair and the executable's
+staged records.
