@@ -2279,6 +2279,18 @@ def transport : Transport Client where
   close := fun c => mapCarrierIO (closeWith c Runtime.Io.loopGoneError)
   recvSized? := some (fun hooks clock c size stop deadline => recvSized? c size hooks clock stop deadline)
 
+/-- **The `ConnectedStream` dictionary for a TCP client.** The carrier keeps its own `IO.Error` channel: `read`
+is the bounded receive, `write` sends the whole buffer and reports its length because native TCP writes are
+unbuffered, `flush` succeeds without native work, and `close` is the idempotent teardown that reports a refusal.
+The legacy `Tcp.transport` dictionary above is unchanged. -/
+def connectedStream : ConnectedStream IO.Error Client where
+  read := fun c size => recv c size
+  write := fun c bytes => do
+    send c bytes
+    return bytes.size
+  flush := fun _ => pure ()
+  close := fun c => close c
+
 /-- **Whether the last close's recovery aborted a still-parked native read.** Diagnostic for the
 close-recovery scenario, like `ReadSlot.readyCount`; it is not carrier surface and no carrier branches on it. -/
 def abortedRead (c : Client) : IO Bool :=
@@ -2831,6 +2843,18 @@ def transport : Transport PinnedClient where
   recv := fun pc size => recv pc size
   sendAll := fun pc chunks => sendAll pc chunks
   recv? := fun hooks clock pc stop deadline => recv? pc hooks clock stop deadline
+  close := fun pc => close pc
+
+/-- **The `ConnectedStream` dictionary for a pinned client.** The handle stays owner-only and keeps its
+`LeanIn.Net.Error` channel: `read` and `write` run through the owner-checked receive and send, `write` reports
+the whole buffer because native TCP writes are unbuffered, `flush` succeeds without native work, and `close`
+reports a refusal. The legacy `PinnedClient.transport` dictionary above is unchanged. -/
+def connectedStream : ConnectedStream LeanIn.Net.Error PinnedClient where
+  read := fun pc size => recv pc size
+  write := fun pc bytes => do
+    send pc bytes
+    return bytes.size
+  flush := fun _ => pure ()
   close := fun pc => close pc
 
 end PinnedClient

@@ -133,4 +133,8 @@ lean_exe pinAcceptTest where
   root := `LeanIn.Exe.PinAcceptTest
   moreLinkArgs := netuvLinkArgs
 
+lean_exe streamContract where
+  root := `LeanIn.Exe.StreamContract
+  moreLinkArgs := netuvLinkArgs
+
 

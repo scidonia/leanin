@@ -24,6 +24,8 @@ The native read can stay armed and read ahead into the connection's own buffer; 
 
 `Tcp.Client.recv?` is the concrete client method; it takes the stop handle and optional deadline and returns the client outcome ([Tcp:764-780](../../LeanIn/Net/Tcp.lean#L764-L780)). `Transport.recv?` is the typeclass's generic contract, not the concrete method; it fixes the stop/deadline shape and the rule that a stop or deadline cancels only the non-consuming readiness wait, never the reader ([docs/transport:20-32](../transport.md#L20-L32)).
 
+The connected-stream interface is a second, error-parameterized view of the same handles: `LeanIn.Net.ConnectedStream ε α` carries a bounded `read`, a `write` that returns the count it accepted, `flush` and `close`, and `Tcp.connectedStream`/`Tcp.PinnedClient.connectedStream` adapt `Tcp.Client` and the pinned client to it ([Transport:109](../../LeanIn/Net/Transport.lean#L109), [Tcp:2286](../../LeanIn/Net/Tcp.lean#L2286), [Tcp:2852](../../LeanIn/Net/Tcp.lean#L2852)). It is separate from the `Transport` dictionaries, which keep their signatures; its contract is [`tests/stream-contract.md`](../../tests/stream-contract.md).
+
 ## Why pin a connection?
 
 A client-side connection is not always pinned. `Tcp.Client` is the ordinary outbound surface; `Tcp.PinnedClient` is a separate, additive option for an outgoing connection pinned to the carrier that opened it ([docs/interface.md:174](../interface.md#L174); [04 — Pinning, "The outbound pinned client"](04-pinning.md#the-outbound-pinned-client)).
