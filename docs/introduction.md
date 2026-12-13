@@ -33,7 +33,7 @@ This introduction opens a twelve-page series. The chapters build on each other, 
 1. [04 — Pinning](design/04-pinning.md): owner-bound connections and `PinnedConn`.
 1. [05 — Cancellation](design/05-cancellation.md): tokens and the read's stop and deadline.
 1. [06 — I/O and timers](design/06-io-and-timers.md): the per-carrier loop and the timing wheel.
-1. [07 — Compiled machines](design/07-compiled-machines.md): how a `do` body becomes a state machine, and the raw delivery and VM under it.
+1. [07 — Compiled machines](design/07-compiled-machines.md): why a `do` body is compiled to a state machine, and how you write one with `async def`.
 1. [08 — Service](design/08-service.md): accept, handler, publish and drain.
 1. [09 — Proofs](design/09-proofs.md): the model, the bridge and the current proof status.
 1. [10 — Using](design/10-using.md): the caller-owned serving entry point.

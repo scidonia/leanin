@@ -1,32 +1,34 @@
 # 07 — Compiled machines
 
-`async def` is the authored surface; an accepted body is compiled to a per-function state machine ([Async:16–25](../../LeanIn/Async.lean#L16-L25)). Chapter 01 already distinguished that machine from runtime `Async α` ([01:53–59](01-mental-model.md#L53-L59)). This chapter traces the lowering, its raw I/O path, and the measured motivation.
+A connection-driven program can be pictured as a loop: a connection arrives, the program reads a request, decides what it means, writes the answer, and reads again. This chapter is about the way that loop is written here — an `async def` body in ordinary `do` notation — and about what the compiler turns it into. In the body, `await` marks the supported runtime effects; the code between those markers is ordinary `do` code. The compiler lowers the body into a per-function state machine: a state type whose values say where the computation got to, and a generated `step` function that resumes it there ([Async:16–25](../../LeanIn/Async.lean#L16-L25), [1016–1035](../../LeanIn/Async.lean#L1016-L1035)).
 
-## Three pieces, bottom-up
+## The bill for chaining continuations
 
-Read the mechanism bottom-up. Raw delivery gives an I/O completion a `resume` callback without a `Join` cell ([Io:3798–3800](../../LeanIn/Runtime/Io.lean#L3798-L3800), [3923–3926](../../LeanIn/Runtime/Io.lean#L3923-L3926)); `VM` represents effects as constructors and its `runK` interpreter dispatches over them ([VM:150–180](../../LeanIn/Runtime/VM.lean#L150-L180), [192–211](../../LeanIn/Runtime/VM.lean#L192-L211)). The `async` command separately compiles a `do` body into a state inductive and a generated `step` that matches on it ([Async:993–1008](../../LeanIn/Async.lean#L993-L1008), [1016–1033](../../LeanIn/Async.lean#L1016-L1033)). These are distinct representations: `runK` matches on VM constructors, while generated `step` matches on machine states ([VM:192–211](../../LeanIn/Runtime/VM.lean#L192-L211), [Async:1025–1033](../../LeanIn/Async.lean#L1025-L1033)).
+Written in the runtime `Async` that [01 — Mental model](01-mental-model.md) describes, that loop is a chain: each read is a computation that finishes with its bytes, and the code after the read is a continuation the completion runs. The `hooks` argument is `Runtime.Hooks`, the registry for registrations made by `Std.Async` leaves; these `Conn` operations carry it but do not read it ([Net:49–55](../../LeanIn/Runtime/Net.lean#L49-L55)). `DefuncEcho` carries that form beside its compiled one:
 
-### Raw delivery
+```lean
+partial def cpsEcho (hooks : Runtime.Hooks) (c : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  try
+    match ← Runtime.Conn.recv c hooks with
+    | none    => Runtime.Conn.shutdown c hooks
+    | some bs => Runtime.Conn.send c hooks bs; cpsEcho hooks c
+  catch _ => pure ()
+```
 
-`Io.recvRaw` and `Io.sendRaw` take a `resume` callback; their normal completion paths register and invoke it ([Io:3804–3809](../../LeanIn/Runtime/Io.lean#L3804-L3809), [3819–3820](../../LeanIn/Runtime/Io.lean#L3819-L3820), [3827–3831](../../LeanIn/Runtime/Io.lean#L3827-L3831), [3927–3936](../../LeanIn/Runtime/Io.lean#L3927-L3936)). A refused submission resumes with an error ([Io:3810–3813](../../LeanIn/Runtime/Io.lean#L3810-L3813), [3937–3940](../../LeanIn/Runtime/Io.lean#L3937-L3940)). Their docstrings contrast the raw forms with awaited `recv` and `send`: the raw forms use no `Join` cell ([Io:3798–3800](../../LeanIn/Runtime/Io.lean#L3798-L3800), [3923–3926](../../LeanIn/Runtime/Io.lean#L3923-L3926)). `sendAllRaw` has the same no-`Join` callback shape ([Io:4000–4002](../../LeanIn/Runtime/Io.lean#L4000-L4002), [4010–4012](../../LeanIn/Runtime/Io.lean#L4010-L4012)).
+Every `←` in that body is a `bind`: `let x ← a; rest` becomes `bind a (fun x => rest)`, and that `fun` is a freshly allocated closure holding the rest of the body ([Task/Basic:1279–1286](../../LeanIn/Task/Basic.lean#L1279-L1286)). A read that actually has to wait costs more: it creates a `Join` cell, registers a waiter on it, and suspends; when the bytes arrive, delivery can push the waiter as an executor item, `Item.ofDeferred`, whose action rebinds the waiter's context at the worker that fires it ([Io:4075–4076,4103](../../LeanIn/Runtime/Io.lean#L4075-L4076), [Task/Basic:1070–1071,1183–1184,1224–1260](../../LeanIn/Task/Basic.lean#L1070-L1071)).
 
-### The VM monad
+That is the pending case. Awaiting a handle whose value is already there is a fast path: the value is read and the continuation runs at once, with no registration and no queue ([Task/Basic:1432–1435](../../LeanIn/Task/Basic.lean#L1432-L1435)). The cell-and-item machinery is what a wait costs when the wait must actually happen, not a fixed price on every `await`.
 
-`VM α` is an inductive with constructors for `pure`, socket and timer effects, ordinary `IO` (`ioLeaf`), raises and catches, aborts, and scopes ([VM:150–180](../../LeanIn/Runtime/VM.lean#L150-L180)). A client writes ordinary `do`; the `Monad` instance uses `partial` bind to rebuild continuations through the constructors ([VM:253–285](../../LeanIn/Runtime/VM.lean#L253-L285)). `runK` interprets the data; its socket cases call raw operations and pass `runK` as the resume ([VM:192–211](../../LeanIn/Runtime/VM.lean#L192-L211)).
+The historical record describes the removed server's suspension path in exactly those terms — a `Join` cell, a waiter, an `Item`, an `Item.ofDeferred` closure, and the trip through the inject and back to a carrier — and separately describes the freshly allocated continuation closure for each client-side `←` ([async-vm:22–23](../async-vm.md#L22-L23)). Those are mechanism categories, not a breakdown of the profile below by individual allocation.
 
-`runAsync` provides the monad’s concurrency step: `.pure` resumes directly; otherwise it runs the computation to a raw result cell and passes the caller’s continuation to `RawCell.await` ([VM:425–431](../../LeanIn/Runtime/VM.lean#L425-L431)). `RawCell` is a first-wins result slot with waiters ([VM:80–83](../../LeanIn/Runtime/VM.lean#L80-L83), [94–105](../../LeanIn/Runtime/VM.lean#L94-L105)).
+That profile is of the removed HTTP server's per-connection drive: about 47% of instructions in memory management, about 9% in closure application, and under 2% in the HTTP parse and write ([async-vm:15–18](../async-vm.md#L15-L18)). It belongs to that server and the code as it then stood — the server is gone — and the chapter uses it as the reason the compiled form exists, not as a property of the tree in front of you ([async-vm:3](../async-vm.md#L3-L3)).
 
-### The compiler
+The way out is to make the suspended computation data. Instead of a closure that only the heap knows how to resume, a body becomes an inductive of states: a state carries the values the rest of the body still needs, and resuming is a call to `step` with that state. The continuation is then a constructor the compiler can see and the runtime can dispatch on — defunctionalization, a function replaced by a value that names what to run next ([async-vm:27–29](../async-vm.md#L27-L29), [Async:18–22](../../LeanIn/Async.lean#L18-L22)).
 
-`async def` is a command elaborator: it parses the `do` sequence into items and emits the inductive and its functions with `elabCommand` ([Async:993–1008](../../LeanIn/Async.lean#L993-L1008), [1016–1045](../../LeanIn/Async.lean#L1016-L1045)). Its generated `step` matches on the machine states; the VM interpreter instead dispatches on VM constructors ([Async:1025–1033](../../LeanIn/Async.lean#L1025-L1033), [VM:192–211](../../LeanIn/Runtime/VM.lean#L192-L211)).
+## The same echo, both ways
 
-## Splitting a body at its awaits
-
-Pure statements stay in the current state’s body. At an `await`, the current state suspends: the continuation becomes a new state if it suspends again, and is inlined if it consists only of pure statements ending in `recurse` or a terminal ([Async:939–951](../../LeanIn/Async.lean#L939-L951), [16–21](../../LeanIn/Async.lean#L16-L21)). A control-flow item becomes a transition; if its arms rejoin, the code after it is hoisted into one shared continuation state, so both arms jump to the same place ([Async:33–35](../../LeanIn/Async.lean#L33-L35), [953–962](../../LeanIn/Async.lean#L953-L962)). `recurse` jumps to state 0 ([Async:37–38](../../LeanIn/Async.lean#L37-L38)).
-
-Liveness decides state fields: an in-scope variable used later is carried, and threaded parameters are always carried so any state can return to state 0 ([Async:964–982](../../LeanIn/Async.lean#L964-L982)). The first authored parameter — the connection in the example — is the value every state shares, and it is passed as a constant step argument rather than stored as a field: each jump hands it to `step` beside the state ([Async:21–24](../../LeanIn/Async.lean#L21-L24), [564–569](../../LeanIn/Async.lean#L564-L569), [1030–1032](../../LeanIn/Async.lean#L1030-L1032)). Each further authored parameter is a threaded field: state 0 carries it, and `recurse` passes its current value back ([Async:980–982](../../LeanIn/Async.lean#L980-L982), [572–573](../../LeanIn/Async.lean#L572-L573), [1001–1004](../../LeanIn/Async.lean#L1001-L1004), [1009–1013](../../LeanIn/Async.lean#L1009-L1013)).
-
-`DefuncEcho` shows an echo machine with one read, one write, and `recurse` ([DefuncEcho:23–26](../../LeanIn/Exe/DefuncEcho.lean#L23-L26)):
+The echo is small enough to hold in both forms. Here is the compiled one (`recurse` loops back to the start of the body):
 
 ```lean
 async def amEcho (c : LeanIn.Runtime.Conn) : Unit := do
@@ -35,77 +37,216 @@ async def amEcho (c : LeanIn.Runtime.Conn) : Unit := do
   recurse
 ```
 
-The entry state runs until the read suspends; the continuation state carries `req`, issues the write, and then `recurse` jumps to state 0. The exchange ends when the peer stops: the generated read arm treats end of stream as a close, raises if the close is refused, and does not resume the continuation ([Async:613–616](../../LeanIn/Async.lean#L613-L616), [Io:3964–3967](../../LeanIn/Runtime/Io.lean#L3964-L3967), [async-guide:243](../async-guide.md#L243-L243)). A raw-read failure takes the raw callback path: the loop reports `.error` through the operation’s `resume` and then closes the connection, while the generated `.error` arm is `pure ()` and ends the step ([Async:598–604](../../LeanIn/Async.lean#L598-L604), [617](../../LeanIn/Async.lean#L617-L617), [Io:1861–1867](../../LeanIn/Runtime/Io.lean#L1861-L1867), [async-guide:240–243](../async-guide.md#L240-L243)). An uncaught `throw` is a separate failure path: the public `EAsync` reports it as `.error` ([Async:1042–1044](../../LeanIn/Async.lean#L1042-L1044), [async-guide:30](../async-guide.md#L30-L30)). The repeated exchange is the `recurse` transition rather than a source-level `while` ([Async:964–982](../../LeanIn/Async.lean#L964-L982), [37–38](../../LeanIn/Async.lean#L37-L38)).
+In this body, each `await` marks a supported runtime effect. Some of those finish in the same step: `closeRaw` submits the close and returns a `Bool`, a spawn hands back its handle without waiting, and awaiting a handle that already holds its value runs the continuation immediately ([Io:4288–4290](../../LeanIn/Runtime/Io.lean#L4288-L4290), [Async:664–677](../../LeanIn/Async.lean#L664-L677), [VM:107–115](../../LeanIn/Runtime/VM.lean#L107-L115)). A read, a deadline read or a sleep suspends instead, and its completion resumes the machine.
 
-## The machine is data
+When the read's bytes arrive, the code after that `await` runs — the write — and `recurse` ends the path and re-enters state 0 with the current values of the parameters ([Async:37–38](../../LeanIn/Async.lean#L37-L38)). The body makes no source-level recursive call: `recurse` transitions through `step` back to state 0.
 
-`name.St` is an inductive with one constructor per state; each constructor’s parameters are that state’s fields ([Async:1016–1024](../../LeanIn/Async.lean#L1016-L1024)). `name.step` is a `partial def` taking the connection and a `name.St` state and returning `IO Unit` ([Async:1030–1033](../../LeanIn/Async.lean#L1030-L1033)). `name.run` starts `step` at state 0 and takes a `Completion T` after the connection and authored parameters ([Async:1037–1039](../../LeanIn/Async.lean#L1037-L1039)). A `Completion T` is the two terminal channels of a machine, exposed as callbacks: `done : T → IO Unit` delivers a result and `fail : IO.Error → IO Unit` an ordinary failure ([Machine:27–34](../../LeanIn/Async/Machine.lean#L27-L34), [async-guide:17](../async-guide.md#L17)). The public entry is the `EAsync` built from that pair ([Async:1042–1045](../../LeanIn/Async.lean#L1042-L1045)). `name.spawn` allocates a `RawCell`, pushes the first step, and returns the cell ([Async:1050–1068](../../LeanIn/Async.lean#L1050-L1068)).
+The hand-written chain above is the same logic resumed through the cell-and-item path. A second representation in the tree, which a compiled body does not run on, is the `VM`, a monad whose socket effects are constructors — `recvE`, `sendE`, `closeE` — interpreted by `runK`, with each socket effect resumed by the raw operations ([VM:8–30](../../LeanIn/Runtime/VM.lean#L8-L30), [151–180](../../LeanIn/Runtime/VM.lean#L151-L180), [192–233](../../LeanIn/Runtime/VM.lean#L192-L233)). The echo written that way stays ordinary `do`:
 
-The public `name` is a `Task.EAsync IO.Error T`: its step calls `run` with a completion whose `done` maps to `k (.ok v)` and whose `fail` maps to `k (.error e)` ([Async:1042–1045](../../LeanIn/Async.lean#L1042-L1045)).
+```lean
+partial def vmEcho (c : Runtime.Conn) : Runtime.VM Unit := do
+  match ← Runtime.VM.recv c with
+  | some bs => Runtime.VM.send c bs; vmEcho c
+  | none    => Runtime.VM.close c
+```
 
-The generated `run`, `spawn`, and `step` names are public; the `name.St` type is public, but its constructors and fields are internal. No layout is promised from one release to the next; the guide states the same limit for its “cuts” ([async-guide:75](../async-guide.md#L75-L75), [99](../async-guide.md#L99-L99)).
+The `VM` is a separate representation, not the engine a compiled body runs on; it appears below as a distinct historical benchmark form ([async-vm:35](../async-vm.md#L35-L35), [41](../async-vm.md#L41-L41), [65–71](../async-vm.md#L65-L71)). A compiled body can still await one with `await (VM.runAsync m)`, at the cost of that interpreter step ([VM:419–431](../../LeanIn/Runtime/VM.lean#L419-L431), [async-guide:264](../async-guide.md#L264-L264)).
 
-An await on a result-bearing generated `Foo.run ...` is classified as a machine call; its final argument is a `Completion T`, not a bare `k`, with the caller’s continuation in `done` and failure forwarded through `fail` ([Async:381–398](../../LeanIn/Async.lean#L381-L398), [655–662](../../LeanIn/Async.lean#L655-L662), [1037–1039](../../LeanIn/Async.lean#L1037-L1039)). That no-cell, no-hop boundary belongs to the machine call: by contrast, for a connection accepted by a group listener, raw completions are enqueued for that carrier ([Io:17–18](../../LeanIn/Runtime/Io.lean#L17-L18)); the lowering performs neither — it calls the callee’s `run` directly, passing the continuation as its final argument for a plain machine or in `Completion.done` for a result-bearing one; both machines’ layouts stay in that call, and neither form consults a delivery route ([async-guide:63](../async-guide.md#L63-L63), [Async:650–662](../../LeanIn/Async.lean#L650-L662)). A raw I/O completion still takes its connection’s delivery path — an `Item` through the owner or foreign push when a route is installed, and inline when there is none ([Io:701–703](../../LeanIn/Runtime/Io.lean#L701-L703), [705](../../LeanIn/Runtime/Io.lean#L705-L705), [3798–3800](../../LeanIn/Runtime/Io.lean#L3798-L3800)). A spawn uses the generated spawner and yields a `RawCell`, whose await is the join ([Async:663–673](../../LeanIn/Async.lean#L663-L673), [1050–1068](../../LeanIn/Async.lean#L1050-L1068), [async-guide:63](../async-guide.md#L63-L63)). Where the suspended continuation goes differs by form: a raw I/O suspension supplies it as the operation’s `resume` callback ([Async:611–617](../../LeanIn/Async.lean#L611-L617)); a machine call appends it as the callee’s last argument — bare for a plain machine, inside a `Completion` for a result-bearing one ([Async:650–662](../../LeanIn/Async.lean#L650-L662)); and an unresolved `RawCell.await` parks it in the cell’s waiter list. A later resolution runs that waiter on the resolving thread, while an already-resolved cell runs the continuation immediately ([VM:94–105](../../LeanIn/Runtime/VM.lean#L94-L105), [107–118](../../LeanIn/Runtime/VM.lean#L107-L118), [Async:674–677](../../LeanIn/Async.lean#L674-L677)).
+## What the compiler emits
 
-## What compiles
+A `Completion α` is a pair of callbacks: `done : α → IO Unit` reports the result, and `fail : IO.Error → IO Unit` reports a failure ([Machine:30–34](../../LeanIn/Async/Machine.lean#L30-L34)). A `RawCell α` is a one-slot, first-wins result cell whose waiters are callbacks run directly on the resolving thread ([VM:80–84](../../LeanIn/Runtime/VM.lean#L80-L84), [94–115](../../LeanIn/Runtime/VM.lean#L94-L115)). Compiling the echo yields four declarations and one inductive. A scratch module containing only that declaration, compiled on this tree, prints:
 
-The classifier reads the awaited expression’s form: it strips parentheses and matches the syntax against a fixed list — `recvRaw`, `recvStallRaw`, `recvTimeoutRaw`, `sendRaw`/`sendAllRaw`, `closeRaw`, `sleepRaw`, `acceptRaw`, `RawCell.new`/`await`/`resolve`, `selectRaw`, `VM.runAsync`, the neutral `Async.Op` operations, `awaitOp`, and generated `Foo.run`/`Foo.spawn`; a different form that matches none of those patterns falls through to `.unknown`, even if it reaches the same operation ([Async:338–340](../../LeanIn/Async.lean#L338-L340), [342–421](../../LeanIn/Async.lean#L342-L421)). The neutral operations take an `Interface` value, so the body can name the effect without naming a backend-specific runtime operation ([Op:12–28](../../LeanIn/Async/Op.lean#L12-L28), [Async:344–356](../../LeanIn/Async.lean#L344-L356)).
+```text
+amEcho : Runtime.Conn → Task.EAsync IO.Error Unit
+amEcho.run : Runtime.Conn → Async.Completion Unit → IO Unit
+amEcho.spawn : (Task.Item → BaseIO Unit) → Runtime.Conn → IO (Runtime.RawCell (Except IO.Error Unit))
+amEcho.step : Runtime.Conn → amEcho.St → IO Unit
+inductive amEcho.St : Type
+number of parameters: 0
+constructors:
+amEcho.St.s1 : Async.Completion Unit → ByteArray → amEcho.St
+amEcho.St.s0 : Async.Completion Unit → amEcho.St
+```
 
-Anything else is rejected at elaboration with `async: unsupported effect in await` ([Async:856](../../LeanIn/Async.lean#L856-L856)). The set is closed except for the two public extensions: a pending computation through `awaitOp` and another compiled machine ([async-guide:264](../async-guide.md#L264-L264)).
+State 0 is where the body starts. Its one field, `Async.Completion Unit`, carries the callbacks that report the machine's end. It submits the read, and the read's resume jumps to state 1 carrying the bytes that arrived. State 1 submits the write, and the write's completion jumps back to state 0. The fields come from a liveness analysis over the body: a variable bound before a suspension and used after it becomes a field, and one that is dead at the suspension is dropped ([Async:20–22](../../LeanIn/Async.lean#L20-L22), [966–988](../../LeanIn/Async.lean#L966-L988)).
 
-Machine calls are checked by provenance: a hand-written `Foo.run` is rejected even if a `Foo.St` exists, because the generated `run` is tagged ([Async:381–384](../../LeanIn/Async.lean#L381-L384)); the generator writes both tags ([Async:1070–1072](../../LeanIn/Async.lean#L1070-L1072)).
+Two parts of the shape are worth naming. The connection is not a field: it is the first argument of `step` and `run`, passed along on each jump, and the compiler refuses to make it a state field ([Async:263](../../LeanIn/Async.lean#L263-L263), [551](../../LeanIn/Async.lean#L551-L551), [563–570](../../LeanIn/Async.lean#L563-L570)). The completion is a field in every state, including state 0, so a body that loops forever simply keeps it unused; `return` and `throw` are what call it ([Async:1002–1010](../../LeanIn/Async.lean#L1002-L1010), [800–810](../../LeanIn/Async.lean#L800-L810)). And `step` itself is an ordinary `IO` function — the state is passed in and a resume callback calls `step` again — which is why a suspension needs no cell (where that callback runs is the subject of "Where a continuation resumes" below) ([Async:1030–1035](../../LeanIn/Async.lean#L1030-L1035), [610–617](../../LeanIn/Async.lean#L610-L617)).
+
+A machine that returns a value shows the result type in the same two places. `amChunk` reads one request, echoes it, and returns the bytes:
+
+```lean
+async def amChunk (c : LeanIn.Runtime.Conn) : ByteArray := do
+  let bs := await (LeanIn.Runtime.Io.recvRaw c 65536)
+  await (LeanIn.Runtime.Io.sendAllRaw c #[bs])
+  return bs
+```
+
+```text
+amChunk.run : Runtime.Conn → Async.Completion ByteArray → IO Unit
+amChunk.St.s1 : Async.Completion ByteArray → ByteArray → amChunk.St
+amChunk.St.s0 : Async.Completion ByteArray → amChunk.St
+```
+
+The generated `run` takes the connection, the authored parameters and the completion; the public `name` wraps it as a `Task.EAsync IO.Error T` whose step builds a completion from the caller's continuation; `spawn` allocates a `RawCell`, pushes the machine's first step through the given push, and returns the cell ([Async:1037–1045](../../LeanIn/Async.lean#L1037-L1045), [1050–1068](../../LeanIn/Async.lean#L1050-L1068)). `run`, `spawn`, `step` and the state type `name.St` are public surface; the constructors and fields are internal, and no layout is promised from one release to the next ([async-guide:75](../async-guide.md#L75-L75), [99](../async-guide.md#L99-L99)). Code that calls `run` or `spawn`, or awaits a machine, never names a constructor.
+
+The `RawCell` returned by `spawn` is the raw counterpart of the `Join` cell from [01 — Mental model](01-mental-model.md). Unlike a task handle, its waiters are callbacks run directly by the resolving thread; task-handle waiters are delivered as executor items ([VM:80–84](../../LeanIn/Runtime/VM.lean#L80-L84), [94–115](../../LeanIn/Runtime/VM.lean#L94-L115), [Task/Basic:1183–1184](../../LeanIn/Task/Basic.lean#L1183-L1184)).
+
+## Writing a body
+
+Every declaration has the same shape: one carried parameter, then the threaded ones, then a result type. In `async def amEcho (c : LeanIn.Runtime.Conn) : Unit := do`, the first parameter is the value the machine is about — a connection for a connection loop, a listener for an accept loop — and its type is the type `step` and `run` take. Each later parameter is threaded: it is a field of state 0 and of every later state that needs it, and `recurse` passes its current value back to state 0. A parameter the body never rebinds keeps its value across iterations; one it rebinds advances ([Async:18–25](../../LeanIn/Async.lean#L18-L25), [async-guide:19–20](../async-guide.md#L19-L20)). `amDelayed`, below, has one carried connection and two threaded parameters: `c` is the carried connection, while `clock` and `d` are threaded through every state so they can be passed back to state 0 through `recurse` ([Async:18–25](../../LeanIn/Async.lean#L18-L25), [966–988](../../LeanIn/Async.lean#L966-L988)). A body can instead take `LeanIn.Async.Op.Interface` as its carried type: an interface containing read, send, send-all and close operations, so the same machine can name those effects without taking a concrete `Conn` ([Op:11–29](../../LeanIn/Async/Op.lean#L11-L29), [Machine:39](../../LeanIn/Async/Machine.lean#L39-L39)).
+
+Inside the body, a `let` without an `await` is inlined into the current state, a bare statement is an action sequenced with `>>=`, and `if`, `match`, `while`, `for`, `break` and `continue` become transitions between states ([Async:27–37](../../LeanIn/Async.lean#L27-L37), [818–830](../../LeanIn/Async.lean#L818-L830), [862–887](../../LeanIn/Async.lean#L862-L887)).
+
+A binding from a classified effect — one of the fixed list of awaited forms in "What you can await" below — takes that effect's result type: bytes for a read, `Except IO.Error Unit` for a write. So most bindings need no annotation. If a live state field's type cannot be inferred from the effect or its uses, compilation reports the field and asks for an ascription (`async: cannot determine the type of state field …`); `let first : ByteArray := await (amChunk.run c)` shows the form ([Async:544–549](../../LeanIn/Async.lean#L544-L549), [558–561](../../LeanIn/Async.lean#L558-L561), [576–584](../../LeanIn/Async.lean#L576-L584)). An ascription is checked against the bound value, not merely recorded ([Async:586–595](../../LeanIn/Async.lean#L586-L595)).
+
+A loop is a small graph of states. `while` compiles to a head state that tests the condition and an exit state that holds the code after the loop; the body jumps back to the head, `break` jumps to the exit, and `continue` jumps to the head, which is why both must end their path ([Async:885–906](../../LeanIn/Async.lean#L885-L906), [925–934](../../LeanIn/Async.lean#L925-L934)). The counter in this machine is a field: it is bound before a suspension and read after it, so each iteration's state carries its current value.
+
+```lean
+async def amLoop (c : LeanIn.Runtime.Conn) : Unit := do
+  let i : Nat := 0
+  while i < 3 do
+    await (LeanIn.Runtime.Io.sendAllRaw c #[s!"msg{i}\n".toUTF8])
+    let i := i + 1
+  await (LeanIn.Runtime.Io.closeRaw c)
+```
+
+When the code after an `if` or `match` suspends again, it is compiled once into a shared state both arms jump to; a tail that does not suspend is inlined into each arm instead ([Async:862–884](../../LeanIn/Async.lean#L862-L884), [954–962](../../LeanIn/Async.lean#L954-L962)).
+
+Every path ends in one of a few ways: `recurse` for another round, `return e` for the result, `throw e` for the error, `halt` to stop the machine, or `break`/`continue` inside a loop. A close is different: it is a tail effect, the last effect on a path, and only pure statements or a completion may follow ([Async:767–791](../../LeanIn/Async.lean#L767-L791), [833–844](../../LeanIn/Async.lean#L833-L844)). A bound close hands its `Bool` to that pure tail, which may branch on the result before the path finishes; `amDelayed` uses it to return or throw ([Async:37–40](../../LeanIn/Async.lean#L37-L40), [833–844](../../LeanIn/Async.lean#L833-L844)). An unbound close is made loud: the generated code throws if the loop refused the submission ([Async:833–844](../../LeanIn/Async.lean#L833-L844)). A path that simply runs out is rejected — `async: a path does not end in recurse, a close, or halt` — and so is a `return` or `throw` with items after it ([Async:796–816](../../LeanIn/Async.lean#L796-L816)).
+
+A machine can wait on a clock it is given. The read in `amDelayed` is untimed; its ordinary `clock` parameter supplies only the following `sleepRaw`, so a virtual clock can advance that wait ([Clock:14–23](../../LeanIn/Runtime/Clock.lean#L14-L23), [Io:4276–4283](../../LeanIn/Runtime/Io.lean#L4276-L4283)). This one-shot machine reads, sleeps on the injected clock, writes, and closes:
+
+```lean
+async def amDelayed (c : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
+    (d : Std.Time.Millisecond.Offset) : Unit := do
+  let bs := await (LeanIn.Runtime.Io.recvRaw c 65536)
+  await (LeanIn.Runtime.Io.sleepRaw clock.schedule d)
+  await (LeanIn.Runtime.Io.sendAllRaw c #[bs])
+  let closed := await (LeanIn.Runtime.Io.closeRaw c)
+  if closed then return () else throw (IO.userError "amDelayed: the loop refused the close")
+```
+
+`amStall`, in the same module, races the read instead: `recvTimeoutRaw` resumes with `none` for a stalled read, `some (.ok none)` for end of stream, `some (.ok (some bytes))` for data, and `some (.error e)` for a transport failure, and the body decides which of those closes and which raises ([Machines:32–50](../../LeanIn/Test/Machines.lean#L32-L50), [Io:4303–4335](../../LeanIn/Runtime/Io.lean#L4303-L4335)).
+
+## What you can await
+
+The classifier accepts a closed set of syntax forms. It knows the built-in socket, timer, cell, machine and interface cases; `awaitOp` takes its result type from the selected `Awaitable`, so a bound value live across a suspension needs an ascription ([Async:342–370](../../LeanIn/Async.lean#L342-L370), [374–421](../../LeanIn/Async.lean#L374-L421), [544–561](../../LeanIn/Async.lean#L544-L561), [576–595](../../LeanIn/Async.lean#L576-L595)). The everyday forms are the socket and timer operations:
+
+| form                                                           | resumes with                                     |
+| -------------------------------------------------------------- | ------------------------------------------------ |
+| `Io.recvRaw c size`                                            | `ByteArray`; end of stream closes the connection |
+| `Io.recvTimeoutRaw c sched d size`, `Io.recvStallRaw c d size` | `Option (Except IO.Error (Option ByteArray))`    |
+| `Io.sendRaw c bs`, `Io.sendAllRaw c chunks`                    | `Except IO.Error Unit`                           |
+| `Io.closeRaw c`                                                | `Bool`                                           |
+| `Io.sleepRaw sched d`                                          | `Unit`                                           |
+| `Io.acceptRaw l push`                                          | `Except IO.Error Conn`                           |
+
+The rest are for composing machines and for extension:
+
+| form                                                                             | resumes with                     |
+| -------------------------------------------------------------------------------- | -------------------------------- |
+| `Foo.run c …`                                                                    | the callee's result              |
+| `Foo.spawn push c …`                                                             | `RawCell (Except IO.Error T)`    |
+| `RawCell.new`, `RawCell.await h`, `RawCell.resolve cell v`                       | `RawCell α`, `α`, `Unit`         |
+| `Runtime.selectRaw h0 h1` ([VM:127–138](../../LeanIn/Runtime/VM.lean#L127-L138)) | `Nat × α`                        |
+| `VM.runAsync m`                                                                  | the interpreted machine's result |
+| `Op.read`/`send`/`sendAll`/`close` on an `Op.Interface`                          | the interface's result types     |
+| `Machine.awaitOp push op`                                                        | the selected `Awaitable` result  |
+
+Anything else in `await` position is rejected with `async: unsupported effect in await` ([Async:856](../../LeanIn/Async.lean#L856-L856)). Two extensions are part of the surface: `awaitOp`, which hands a pending computation to a backend-selected `Awaitable` instance, and another compiled machine, through its generated `run` or `spawn` ([Machine:46–63](../../LeanIn/Async/Machine.lean#L46-L63), [async-guide:264](../async-guide.md#L264-L264)). A machine call is checked by provenance, not by shape: the generator tags the `run` and `spawn` it writes, and a hand-written function named `run` is refused even when a matching state type exists, because accepting anything shaped like `run` would let a function with no completion contract suspend the machine ([async-guide:83](../async-guide.md#L83-L83), [Async:381–398](../../LeanIn/Async.lean#L381-L398), [408–421](../../LeanIn/Async.lean#L408-L421), [1070–1072](../../LeanIn/Async.lean#L1070-L1072)).
+
+## Machines calling machines
+
+A machine calls another by awaiting its `run`. The classifier fills the callee's last parameter — the completion — with the caller's continuation: the callee's `done` is the caller's next state, and its `fail` is the caller's failure channel. No cell and no delivery item sit between them, so the callee's completion runs the caller's continuation directly ([Async:653–662](../../LeanIn/Async.lean#L653-L662), [async-guide:63](../async-guide.md#L63-L63)). `amParent` reads two answers by calling the `amChunk` defined above twice:
+
+```lean
+async def amParent (c : LeanIn.Runtime.Conn) : Unit := do
+  let first : ByteArray := await (amChunk.run c)
+  let second : ByteArray := await (amChunk.run c)
+  await (LeanIn.Runtime.Io.sendAllRaw c #[first, second])
+  recurse
+```
+
+A spawn is the other composition: it lets the parent submit two child computations before awaiting either result. `Foo.spawn push c …` allocates a `RawCell`, pushes the machine's first step through `push`, and returns the cell without waiting for the child; `await (RawCell.await h)` is the join ([Async:1050–1068](../../LeanIn/Async.lean#L1050-L1068), [664–677](../../LeanIn/Async.lean#L664-L677)). Here each child sleeps on the clock and returns a payload, and the parent spawns two of them before it joins either:
+
+```lean
+async def amAfter (c : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
+    (d : Std.Time.Millisecond.Offset) (payload : ByteArray) : ByteArray := do
+  await (LeanIn.Runtime.Io.sleepRaw clock.schedule d)
+  return payload
+
+async def amBoth (c : LeanIn.Runtime.Conn) (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock) : ByteArray := do
+  let slow : LeanIn.Runtime.RawCell (Except IO.Error ByteArray) :=
+    await (amAfter.spawn push c clock 25 "slow".toUTF8)
+  let fast : LeanIn.Runtime.RawCell (Except IO.Error ByteArray) :=
+    await (amAfter.spawn push c clock 1 "fast".toUTF8)
+  let first : Except IO.Error ByteArray := await (LeanIn.Runtime.RawCell.await fast)
+  let second : Except IO.Error ByteArray := await (LeanIn.Runtime.RawCell.await slow)
+  match first with
+  | .error e => throw e
+  | .ok a =>
+    match second with
+    | .error e => throw e
+    | .ok b => return a ++ b
+```
+
+Both children are submitted through `push` before the parent waits on either; their timer waits can overlap if the supplied `push` runs both first steps while those timers are pending. A child's failure arrives as `.error` in its cell, and this parent rethrows it instead of discarding it.
+
+`selectRaw` races two cells of one type: the first to resolve resumes the waiter with its index and value, and the other's resolution is ignored — the selector does not cancel the other producer ([VM:119–138](../../LeanIn/Runtime/VM.lean#L119-L138)). The guide's timer example is a case where the loser's timer still fires ([async-guide:196](../async-guide.md#L196-L196)); the code does not promise more than that for an arbitrary producer, and a producer that must stop needs its own cancellation, which [05 — Cancellation](05-cancellation.md) covers.
+
+## Results, failure, and running it
+
+A declaration's result type is what `return` delivers and what an uncaught `throw` reports as `.error`. The public `name` is a `Task.EAsync IO.Error T`, so a caller gets `Except IO.Error T`; a body that ends in `recurse` or `halt` may never call its completion at all, which is the right shape for a connection loop started for its side effects and never awaited ([Async:1042–1045](../../LeanIn/Async.lean#L1042-L1045), [800–810](../../LeanIn/Async.lean#L800-L810), [async-guide:99](../async-guide.md#L99-L99)). There is no `try` in this compiled subset: a `throw` ends the path and arrives as `.error` on the public computation and on the awaiting machine's failure channel ([async-guide:268](../async-guide.md#L268-L268)).
+
+There are three ways to start one. `Runtime.run e (name args)` drives the public computation on an executor and returns its `Except` ([Runtime/Basic:807–811](../../LeanIn/Runtime/Basic.lean#L807-L811)). `name.run c completion` runs the machine from state 0 on the calling step and hands you the terminal callbacks. `name.spawn push …` passes its first step to the supplied push function and gives you the `RawCell` ([Async:1050–1068](../../LeanIn/Async.lean#L1050-L1068)). `DefuncEcho` uses the second: the accept loop starts one machine per connection with a completion that reports a failure and otherwise does nothing ([DefuncEcho:127–134](../../LeanIn/Exe/DefuncEcho.lean#L127-L134)).
+
+```lean
+def detached : LeanIn.Async.Completion Unit :=
+  { done := fun _ => pure (), fail := fun e => IO.eprintln s!"defuncEcho: {e}" }
+```
+
+Inside a compiled body, a machine is awaited through `run`; awaiting the public `name` is not a classified effect ([async-guide:267](../async-guide.md#L267-L267)).
+
+A failure has exactly one cleanup owner, which keeps a connection from being closed twice or left open. A completion the loop reports as failed is closed by the loop, which raises if the shim refuses the close; a submission the loop refuses immediately is closed by the primitive that made it, because no completion will ever arrive; an end of stream is closed by the machine, which also raises on a refused close ([async-guide:237–245](../async-guide.md#L237-L245), [Io:2099–2112](../../LeanIn/Runtime/Io.lean#L2099-L2112), [4118–4125](../../LeanIn/Runtime/Io.lean#L4118-L4125), [4292–4301](../../LeanIn/Runtime/Io.lean#L4292-L4301)). The generated read arm follows that split: its end-of-stream branch closes, and its error branch does nothing because the loop has already closed ([Async:600–617](../../LeanIn/Async.lean#L600-L617)).
 
 ## Where a continuation resumes
 
-At a receive suspension, generated code passes the lowered continuation in the callback; if that continuation suspends again, it enters a generated next state ([Async:610–617](../../LeanIn/Async.lean#L610-L617), [939–950](../../LeanIn/Async.lean#L939-L950)). That is the raw path the VM interpreter also uses ([VM:203–210](../../LeanIn/Runtime/VM.lean#L203-L210)).
+A raw operation takes a callback and calls it with the result; there is no cell to resolve ([Io:4126–4128](../../LeanIn/Runtime/Io.lean#L4126-L4128), [4155](../../LeanIn/Runtime/Io.lean#L4155)). Where that callback runs depends on the connection. With a delivery route installed, the raw completion is wrapped in an executor item and pushed through it, so it runs as a step on a carrier; with none, it runs inline on the loop thread that completed the operation ([Io:711–712](../../LeanIn/Runtime/Io.lean#L711-L712), [727–729,751–755](../../LeanIn/Runtime/Io.lean#L727-L729), [4257–4264](../../LeanIn/Runtime/Io.lean#L4257-L4264)). The group listener's serving wrapper installs such a route before the body's first step; the plain accept operations do not ([Io:3978–3982](../../LeanIn/Runtime/Io.lean#L3978-L3982), [4014–4018](../../LeanIn/Runtime/Io.lean#L4014-L4018), [774–782](../../LeanIn/Runtime/Io.lean#L774-L782), [Net:2092](../../LeanIn/Runtime/Net.lean#L2092)).
 
-Raw is direct because there is no cell to resolve, not because a resume always runs on one thread. `Conn.deliverOn` checks the connection’s route: with a route installed it pushes an `Item` through the owner or foreign push, and with no route it runs the action inline ([Io:686–705](../../LeanIn/Runtime/Io.lean#L686-L705)). The `recvRaw` docstring says a recorded route enqueues the resume for a carrier, while a connection without one resumes inline on the loop thread, the legacy and client shape ([Io:3798–3800](../../LeanIn/Runtime/Io.lean#L3798-L3800)); `sendRaw` and `sendAllRaw` document the same route/no-route distinction ([Io:3923–3926](../../LeanIn/Runtime/Io.lean#L3923-L3926), [4000–4002](../../LeanIn/Runtime/Io.lean#L4000-L4002)).
+`DefuncEcho` is the no-route example. Its accept loop uses `Runtime.Listener.accept`, whose plain accept path does not install a delivery route ([DefuncEcho:130–134](../../LeanIn/Exe/DefuncEcho.lean#L130-L134), [Net:49–55](../../LeanIn/Runtime/Net.lean#L49-L55), [Io:3978–3982](../../LeanIn/Runtime/Io.lean#L3978-L3982)). In this single-carrier example, the accept loop, the connection's effects and the raw resumes run on the driver thread ([async-guide:270](../async-guide.md#L270-L270)). The thread-ID check records, in this tested scenario, each child's completion thread equal to its parent's resume thread, with both equal to the driver's ([executor-contract:4263–4269](../../tests/executor-contract.sh#L4263-L4269)). This loop-thread behaviour belongs to a connection with no delivery route installed, not to raw delivery as such.
 
-An accepted connection can have that route installed by its accepting carrier before the body’s first step ([Io:713–719](../../LeanIn/Runtime/Io.lean#L713-L719)). SC23 asserts that each parent-resume thread ID equals its child’s completion thread ID, and that both equal the single-carrier driver thread ([executor-contract:4262–4269](../../tests/executor-contract.sh#L4262-L4269)). The loop-thread behavior therefore applies when no delivery route is installed, not as a global guarantee.
+## What the measurements show
 
-## Why: the allocation bill
+The measurements that motivated the work were taken in stages, on the server that has since been removed ([async-vm:3](../async-vm.md#L3-L3)). Each row measures the delivery mechanism or the `VM` interpreter; none of them measures a machine the `async` compiler emitted. Here `C` is the number of connections and `p50` is median latency; an instructions/request figure is the instruction-count profile for one request.
 
-The transformation was built against a measured bill. In the single-carrier design the I/O model and scheduler were no longer the gap; per-request heap churn in the async machinery was ([async-vm:15–16](../async-vm.md#L15-L16)). Profiling the connection drive found about 47% of instructions in memory management, about 9% in closure application, and under 2% in the actual HTTP parse and write ([async-vm:17–19](../async-vm.md#L17-L19)).
+| what was measured                     | construction                                                                                           | result                                                                                                                                               |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| raw delivery against the chained echo | plain TCP echo, comparing the continuation-passing echo with raw delivery                              | 67.4k → 29.7k instructions/request (−56%); C=32 throughput +27% ([async-vm:35](../async-vm.md#L35-L35))                                              |
+| the echo in the `VM` monad            | the same echo written as `do` in `VM`                                                                  | 30.9k instructions/request, within about 6% of the hand-written raw echo; C=32 +22% over the chained echo ([async-vm:41](../async-vm.md#L41-L41))    |
+| the connection loop in the `VM`       | the removed HTTP/1.1 server's `serveConn` connection loop against its `VM` form, on the HTTP benchmark | 200,794 → 106,749 instructions/request (−47%); C=32 25,210 → 44,140 req/s (+75%); C=32 p50 1,223 → 658 µs ([async-vm:65–71](../async-vm.md#L65-L71)) |
 
-The churn had two sources: each completion delivery allocated a `Join` cell, a waiter, an `Item`, and an `Item.ofDeferred` closure plus the inject and carrier round trip; each `←` in a client’s `do` body allocated a fresh bind continuation ([async-vm:20–23](../async-vm.md#L20-L23)). Defunctionalization addresses both by making the suspended computation data and resuming it directly ([async-vm:25–27](../async-vm.md#L25-L27)).
+Read them for what they are. The first two rows compare delivery mechanisms on an echo with two suspensions and no request protocol; the third includes the removed server's request layer, which is why its percentage is smaller ([async-vm:81](../async-vm.md#L81-L81)). The compiler was validated at the time for correctness — the echo first, keep-alive, then that server's actual connection drive — but no row measures a machine the compiler emitted, so the instruction counts say what the mechanism and the interpreter cost, not what a compiled body costs ([async-vm:49](../async-vm.md#L49-L49)). The historical page offers a rough attribution of the −47%: about 23 points from removing the stall timeout and about 30 from the delivery VM, with the no-timeout spike at ~154k → 107k instructions/request ([async-vm:73](../async-vm.md#L73-L73)). The historical page labels these results experiment-quality, and the HTTP server used for the connection-drive measurement has since been removed ([async-vm:3](../async-vm.md#L3-L3), [84](../async-vm.md#L84-L84)).
 
-| measurement                                      | result                                                                                                                                          |
-| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| CPS (continuation-passing-style) echo → raw echo | 67.4k → 29.7k instructions/request (−56%); C=32 throughput +27% ([async-vm:35](../async-vm.md#L35))                                             |
-| echo written in the `VM` monad                   | 30.9k instructions/request (−54% vs CPS), within ~6% of the hand-written raw echo; C=32 +22% ([async-vm:41](../async-vm.md#L41))                |
-| `serveConn` in the `VM`                          | 200,794 → 106,749 instructions/request (−47%); C=32 25,210 → 44,140 req/s (+75%); p50 1,223 → 658 µs ([async-vm:67–71](../async-vm.md#L67-L71)) |
+## When to use it
 
-The row labels follow the source page’s own shorthand: `instructions/request` is the reported `callgrind` instruction count per request; throughput comparisons retain the source’s `C=32` label, and the `C=32 p50` entry reports latency in microseconds ([async-vm:15](../async-vm.md#L15-L15), [35](../async-vm.md#L35-L35), [41](../async-vm.md#L41-L41), [69–71](../async-vm.md#L69-L71)).
+Write an `async def` when the body is a connection, request or handler loop over the classified effects; that is the shape the compiler is designed for, and the examples in this chapter are the shapes such a loop takes ([Async:16–25](../../LeanIn/Async.lean#L16-L25)). Use the runtime `Async` when you need an effect outside the set: `Async.ofIO` lifts an `IO` action, but it runs the action inline, so a blocking action blocks the carrier that fires the step ([Task/Basic:1288–1291](../../LeanIn/Task/Basic.lean#L1288-L1291)). A dynamic effect can stay inside a compiled body through `await (VM.runAsync m)`, at the cost of that interpreter step ([async-guide:264](../async-guide.md#L264-L264), [VM:419–431](../../LeanIn/Runtime/VM.lean#L419-L431)).
 
-The three rows above measure the delivery mechanism, not the compiler: the first is the raw echo against the CPS echo, the second the `VM` echo against it, and the third is `serveConn`’s connection loop written in the `VM` ([async-vm:35](../async-vm.md#L35-L35), [41](../async-vm.md#L41-L41), [65–69](../async-vm.md#L65-L69)). None of these three rows measures a machine generated by the `async` compiler; that page records compiler validation on the echo (keep-alive) and then on `serveConn`’s actual connection drive ([async-vm:49](../async-vm.md#L49-L49)). These are experiment measurements from an implementation the source labels experiment-quality ([async-vm:84](../async-vm.md#L84-L84)). The echo is a minimal loop with two suspensions and no HTTP parser or handler; `serveConn` carried that work on top, so its percentage win was smaller even though the per-suspension machinery was identical ([async-vm:82](../async-vm.md#L82)). The connection measurements were taken on the HTTP layer removed in 0.11.0, so that workload no longer exists in the tree ([async-vm:3](../async-vm.md#L3)).
+The limits are the ones stated above, collected: the effect set is closed; the state layout and constructor names are internal and not promised; the implementation is experiment-quality — the historical page marks the `VM`, the raw delivery path and the `DefuncEcho` example that way, validated at the time on an echo and on the actual connection drive of the HTTP server since removed, so read them as a working engine, not a hardened one; the loop-thread behaviour of a raw resume holds only where no delivery route is installed; and the `VM` interpreter runs its client on the loop thread, which suits the single-carrier driver and needs thought for more than one carrier ([async-guide:264](../async-guide.md#L264-L264), [75](../async-guide.md#L75-L75), [async-vm:3](../async-vm.md#L3-L3), [49](../async-vm.md#L49-L49), [83–84](../async-vm.md#L83-L84), [Io:4126–4128](../../LeanIn/Runtime/Io.lean#L4126-L4128)).
 
-`serveConn`’s −47% also decomposes into two successive reductions, not two additive slices of the 200,794 baseline: removing the stall timeout took the count from 200,794 to ~154k, a reduction of roughly 23%; the delivery VM then took it from ~154k to ~107k, a further reduction of roughly 30% from that intermediate baseline. Together they compound to an overall reduction of roughly 47%, rather than adding as though both percentages used 200,794 as their baseline ([async-vm:67–69](../async-vm.md#L67-L69), [73](../async-vm.md#L73-L73)). The VM interpreter runs the client on the loop thread, which is right for the single-carrier driver and needs thought for multi-carrier; raw delivery parks the loop per operation ([async-vm:83](../async-vm.md#L83)). The source labels the implementation experiment-quality ([async-vm:84](../async-vm.md#L84)).
-
-Live witnesses in the tree: `DefuncEcho` compiles echo, parent/child composition, and loop shapes ([DefuncEcho:15–69](../../LeanIn/Exe/DefuncEcho.lean#L15-L69)); SC27 starts the compiled raw-TCP echo and runs two connections byte-exactly ([executor-contract:4464](../../tests/executor-contract.sh#L4464), [4476–4481](../../tests/executor-contract.sh#L4476-L4481), [4502–4507](../../tests/executor-contract.sh#L4502-L4507)). These cancellation checks exercise the runtime’s cancellation machinery, not a compiled machine’s own semantics: a user-triggered scope cancellation aborts a parked sleep and confirms cleanup remains exactly once ([scope-cancel:7–13](../../tests/scope-cancel.sh#L7-L13), [ScopeCancel:20–29](../../LeanIn/Exe/ScopeCancel.lean#L20-L29)), and the drain and stop deadline checks show long sleeps aborted at their deadlines ([drain-deadline:8–12](../../tests/drain-deadline.sh#L8-L12), [DrainDeadline:22–31](../../LeanIn/Exe/DrainDeadline.lean#L22-L31), [stop-deadline:7–9](../../tests/stop-deadline.sh#L7-L9), [StopDeadline:17–28](../../LeanIn/Exe/StopDeadline.lean#L17-L28)). The neutral await form adds no cancellation of its own; cancelling an enclosing request remains the service shell’s job ([async-guide:87](../async-guide.md#L87-L87)).
-
-## What a user should know
-
-The surface begins with one declaration form. `async def name ... := do ...` gives a public `name` of type `Task.EAsync IO.Error T`; it generates a public `name.run` taking a `Completion T` and a `name.spawn` action that returns an `IO` result containing a `RawCell` ([async-guide:9](../async-guide.md#L9-L9), [75](../async-guide.md#L75-L75), [99](../async-guide.md#L99-L99), [Async:1037–1039](../../LeanIn/Async.lean#L1037-L1039), [1064–1068](../../LeanIn/Async.lean#L1064-L1068)). Cross-machine calls use `name.run` in await position; a spawned child is joined with `RawCell.await` ([async-guide:63](../async-guide.md#L63-L63)).
-
-Write a machine when the body is a connection or request loop over the classified effects, which is the shape the compiler is designed for ([Async:16–25](../../LeanIn/Async.lean#L16-L25)). Use a runtime `Async` when a body needs an effect outside the compiled set or a shape the lowering does not express; `Async.ofIO` runs its action inline, so an action that blocks blocks the carrier ([Async:856](../../LeanIn/Async.lean#L856-L856), [Task/Basic:999–1011](../../LeanIn/Task/Basic.lean#L999-L1011)).
-
-A body that needs a dynamic effect can stay compiled by awaiting `VM.runAsync m`, at the cost of one interpreter step ([async-guide:264](../async-guide.md#L264-L264)).
-
-Limits to keep in view: the effect set is closed ([async-guide:264](../async-guide.md#L264-L264)); the state layout and constructors are internal and not promised across releases ([async-guide:75](../async-guide.md#L75-L75)); the VM interpreter runs its client on the loop thread, and multi-carrier use needs thought ([async-vm:83](../async-vm.md#L83-L83)); the compiled example is deliberately single-carrier ([async-guide:270](../async-guide.md#L270-L270)); and the implementation is experiment-quality ([async-vm:84](../async-vm.md#L84-L84)). The raw registration function calls itself the experiment path ([Io:1672](../../LeanIn/Runtime/Io.lean#L1672)).
-
-The next chapter, [08 — Service](08-service.md), puts a handler around one of these machines: `Handler.machine` takes a generated `run` and supplies the executor’s inject ([Service:54–56](../../LeanIn/Async/Service.lean#L54-L56)).
+[08 — Service](08-service.md) shows `Handler.machine` taking a service `Runner`: the shell calls it with the executor push, an accepted request and a `Completion`, and its body calls the generated `run` with the request's `Conn` and that completion ([Service:588–589](../../LeanIn/Async/Service.lean#L588-L589), [609–613](../../LeanIn/Async/Service.lean#L609-L613)).
 
 ### From the systems side
 
-Read a compiled machine as a coroutine lowered to a tagged state and a switch: `step` is the switch; an I/O completion invokes the lowered continuation through the callback, and `run` starts at state 0 ([Async:610–617](../../LeanIn/Async.lean#L610-L617), [1016–1033](../../LeanIn/Async.lean#L1016-L1033), [1037–1039](../../LeanIn/Async.lean#L1037-L1039)). The saved frame is a constructor carrying live values ([Async:964–982](../../LeanIn/Async.lean#L964-L982), [1016–1024](../../LeanIn/Async.lean#L1016-L1024)); a machine-to-machine call passes a completion instead of allocating a cell ([Async:655–662](../../LeanIn/Async.lean#L655-L662), [async-guide:63](../async-guide.md#L63-L63)). The route remains the runtime’s: whether a completion runs inline or is enqueued depends on the connection ([Io:686–705](../../LeanIn/Runtime/Io.lean#L686-L705)).
+Read a compiled machine as a coroutine lowered to a tagged state: `step` switches on the tag, and `run` starts it at state 0. A raw I/O callback resumes the generated continuation, which calls `step` with the saved state; a connection route can enqueue that callback as an executor item, while a connection without one runs it inline on the loop thread ([Async:1016–1045](../../LeanIn/Async.lean#L1016-L1045), [Io:711–712](../../LeanIn/Runtime/Io.lean#L711-L712), [727–729,751–755](../../LeanIn/Runtime/Io.lean#L727-L729)). The saved frame is a constructor carrying the live values, and a machine-to-machine call passes the caller's continuation as the callee's completion, so composing two machines allocates no cell ([Async:653–662](../../LeanIn/Async.lean#L653-L662)).
 
 ### From the Lean side
 
-`name.St` is an inductive, `name.step` a `partial def` returning `IO Unit`, `name.run` a function taking `Completion T`, and the public `name` an `EAsync` ([Async:1016–1024](../../LeanIn/Async.lean#L1016-L1024), [1030–1033](../../LeanIn/Async.lean#L1030-L1033), [1037–1039](../../LeanIn/Async.lean#L1037-L1039), [1042–1045](../../LeanIn/Async.lean#L1042-L1045)). The compiler is a command elaborator that emits those declarations and tags `run` and `spawn` for provenance checks ([Async:993–1008](../../LeanIn/Async.lean#L993-L1008), [1016–1045](../../LeanIn/Async.lean#L1016-L1045), [1070–1072](../../LeanIn/Async.lean#L1070-L1072)).
+`name.St` is an inductive, `name.step` a `partial def` taking the connection and a state and returning `IO Unit`, `name.run` a function ending in a `Completion`, and the public `name` an `EAsync`. The compiler is a command elaborator that emits these declarations and tags the `run` and `spawn` it writes for the provenance check ([Async:996–1068](../../LeanIn/Async.lean#L996-L1068), [1070–1072](../../LeanIn/Async.lean#L1070-L1072)).
 
 ## References
 
-- [06 — I/O and timers](06-io-and-timers.md): the loop boundary and completion path this chapter resumes through.
-- [`docs/async-guide.md`](../async-guide.md): the authoring surface, the effect table, and the stated limits.
+- [06 — I/O and timers](06-io-and-timers.md): the loop, the clocks and the completion path a machine resumes through.
+- [`docs/async-guide.md`](../async-guide.md): the compiled surface and the stated limits.
 - [`docs/async-vm.md`](../async-vm.md): the defunctionalization record and the measurements.
-- [`docs/interface.md`](../interface.md): the task layer, cancellation, and the service boundary.
+- [`LeanIn/Async.lean`](../../LeanIn/Async.lean): the compiler and the declarations it generates.
