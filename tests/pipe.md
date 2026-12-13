@@ -11,13 +11,13 @@ and `tests/pipe.sh` parses the named fields and owns the assertions.
 On a fresh checkout, build the test executable before running any scenario:
 `nix develop -c lake build pipeTest`.
 
-Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4`, `C5`, `C6`, `C7`, `C8` or `C9`
-from the repository root. The script's exit status classifies the run exactly:
+Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4`, `C5`, `C6`, `C7`, `C8`, `C9`
+or `C10` from the repository root. The script's exit status classifies the run exactly:
 
 | status | classification |
 | --- | --- |
 | `0` | the scenario passed |
-| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read, close or unused-end disposal refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal, unused-end disposal/end-of-stream, spent-end disposal/repeat or close-error/descriptor relation that does not hold |
+| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read, flush, close or unused-end disposal refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal, unused-end disposal/end-of-stream, spent-end disposal/repeat, flush refusal/result-context or close-error/descriptor relation that does not hold |
 | `2` | setup failed: the build executable is missing, the subject could not establish its premise (an absent scenario mode, or two selected loops that did not report distinct native contexts and owner threads), or GNU `timeout` could not run the subject (its own statuses `125`-`127`) |
 | `124` | the subject outlived the bounded invocation: the subject watchdog expired |
 | `137` | the subject was terminated by `SIGKILL` |
@@ -641,3 +641,65 @@ observed end of stream; those remain implementation properties, and the unused-e
 C8. The scenario asserts nothing about the spare pair's cleanup end, which has no record. The fixture reaches no
 external network, service, model, or live clock, and uses only the local pairs and the executable's staged
 records.
+
+## C10 — flushing an adopted pipe connection through its adapter succeeds
+
+**Actor:** a downstream Lean application caller using the test-only `pipeTest` executable, which creates one
+fresh local pair, adopts one end on each of two selected loops, writes through the writer end's
+`Pipe.connectedStream` adapter, reads the result on the peer end through the same adapter, and then calls and
+awaits that same writer adapter's `flush`.
+
+**Boundary:** the supported shell contract command, which launches the executable's `c10` mode; the scenario does
+not call `Pipe.pair`, `Pipe.End.adopt`, `Pipe.connectedStream`, `flush`, or any record function itself.
+
+**Given:** one fresh local pipe pair; the writer end and the peer end adopted on two selected, distinct carrier
+loops with distinct native contexts and owner threads; the writer end used through the public
+`LeanIn.Net.Pipe.connectedStream : ConnectedStream IO.Error Runtime.Conn` adapter to write the fixed 32-byte
+payload `00017c7fff8081fe0123456789abcdef00017c7fff8081fe0123456789abcdef`; and the peer end used through the same
+adapter to read that payload with successive calls capped at five bytes. No external network, service, model, or
+live clock.
+
+**When:** the caller runs `nix develop -c bash tests/pipe.sh C10`. The mode adopts both ends, writes the payload
+through the writer's adapter, reads it back through the peer's adapter, calls `flush` on the writer's connection
+through the same adapter dictionary, awaits it, and reads the writer connection's live-slot context again after
+the call returned.
+
+**Then:** the executable's complete stdout is, in printed order, exactly one
+`pipe|adopt|name=writer|ctx=<decimal>` record, exactly one `pipe|adopt|name=peer|ctx=<decimal>` record, exactly
+one `pipe|write|bytes=<hex>|accepted=<decimal>` source record, one or more
+`pipe|read|index=<decimal>|bytes=<hex>` records, and exactly one final
+`pipe|flush|name=writer|ctx=<decimal>|result=ok` record, each appearing once with its declared field shape, and
+these relations hold:
+
+* each adoption record's `ctx` field is one decimal native context, and the writer's context differs from the
+  peer's, so the two adopted connections are reported in distinct contexts;
+* the source record's `bytes` field is the exact 32-byte payload, hex-encoded, and its `accepted` field is the
+  decimal `32`;
+* each read record's `index` field is its zero-based successive read position and its `bytes` field is a nonempty,
+  even-length lowercase hex chunk, and the indices are exactly `0..n-1` in stdout order with no gap, repeat, or
+  reordering; concatenating the read chunks in record order yields exactly the source record's payload, so the
+  peer adapter observed the bytes the writer adapter reported writing;
+* the final flush record reports `name=writer`, a decimal `ctx` equal to the writer adoption record's `ctx`, and
+  `result=ok`, so the successful flush returned on the same adopted live slot the writer's write crossed; and
+* the flush record is the last record on stdout, after every read record, and no other flush record appears, so
+  the success is observed after the exchange and is not restated by a later observation.
+
+The fixture parses these fields structurally and binds the flush record's context to the writer's adoption
+context, the peer's read chunks to the parsed writer payload, and the source accepted count to that payload's
+bytes. A missing, repeated, malformed, empty, extra or out-of-order record or field fails the `Then`, as does a
+flush reported as anything other than `ok`, a flush context other than the writer's adoption context, writer and
+peer adoption contexts that are equal or non-numeric, a source payload other than the declared value, an accepted
+count other than the payload's 32 bytes, a non-contiguous read index, a chunk that is not nonempty even-length
+lowercase hex, or read chunks that do not reconstruct the writer's payload. A non-`ok` flush result, an adoption
+failure, or a write, read or slot-lookup failure is the scenario's `Then` failure, reported by the subject's
+nonzero exit. The executable reports its own indistinct-loop premise as a setup failure and exits 2. The fixture
+prescribes neither a particular read chunk size nor a particular read count.
+
+**Limits:** the scenario observes that the public adapter's `flush` returned successfully on the connection the
+writer's adoption produced, and that this connection still named the writer's adopted live slot afterwards. It
+does not claim that flush drains, blocks on, or guarantees delivery of pending bytes: the peer reads the payload
+before `flush` is called, so that exchange identifies the route rather than acting as a flush barrier. The record
+set binds the flush to the adopted writer slot instead of a separately constructed connection; which adapter
+supplied the read, write and flush dictionaries is a property of the executable's own source, not something the
+record labels alone establish. The fixture reaches no external network, service, model, or live clock, and uses
+only the local pair and the executable's staged records.

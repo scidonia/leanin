@@ -10,6 +10,7 @@
 #   nix develop -c bash tests/pipe.sh C7
 #   nix develop -c bash tests/pipe.sh C8
 #   nix develop -c bash tests/pipe.sh C9
+#   nix develop -c bash tests/pipe.sh C10
 #
 # The fixture is local only: it drives the test-only `pipeTest` executable, which creates one unbound local
 # AF_UNIX socket pair and adopts one end on each of two carrier loops running on two dedicated threads. C2 also
@@ -36,13 +37,17 @@
 # C9 adopts one end and disposes that spent token twice, disposes an unadopted end twice, then binds the fixed
 # forward and reverse payloads exchanged on the twice-disposed token's adopted connection through
 # `Pipe.connectedStream`, so the disposals are shown to leave that connection usable in both directions.
+# C10 adopts one end per selected loop, writes the fixed payload through the writer's `Pipe.connectedStream`
+# adapter, reads it on the peer through the same adapter, then calls and awaits that writer adapter's `flush` and
+# binds its reported context to the writer's adoption context; the peer's read identifies the route and is not a
+# flush barrier.
 # The fixture reaches no external network, service, model or live clock. Its exit statuses classify a run exactly:
 #   0   the scenario passed
-#   1   the scenario's own Then failed (an adoption, write, shutdown, read or close refusal, a read error, or the
-#       subject's missing, repeated, malformed or empty record or field, or a reported endpoint/loop,
+#   1   the scenario's own Then failed (an adoption, write, shutdown, read, flush or close refusal, a read error,
+#       or the subject's missing, repeated, malformed or empty record or field, or a reported endpoint/loop,
 #       source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal,
-#       unused-end disposal/end-of-stream, spent-end disposal/repeat, or close-error/descriptor relation that does
-#       not hold)
+#       unused-end disposal/end-of-stream, spent-end disposal/repeat, flush refusal/result-context, or
+#       close-error/descriptor relation that does not hold)
 #   2   setup only (a missing executable, the subject's own indistinct-loop premise, or GNU timeout failing to
 #       run the subject, statuses 125-127)
 #   124 the subject outlived the bounded invocation (subject watchdog expiry; neither Then nor setup)
@@ -115,7 +120,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9>"
+    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9|C10>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build pipeTest"
@@ -1471,6 +1476,146 @@ c9() {
   note "C9|ok|$rec_adopt|$rec_first_after_adopt|$rec_first_after_dispose|$rec_spare_after_unused|$rec_spare_after_dispose|$rec_forward|reads_fwd=$n_fwd|joined_fwd=$joined_fwd|$rec_reverse|reads_rev=$n_rev|joined_rev=$joined_rev"
 }
 
+# --- C10 ------------------------------------------------------------------------------------------
+
+# c10 — one fresh pair is adopted one end per selected loop; the writer sends the fixed 32-byte payload through
+# `Pipe.connectedStream`, the peer reads it through the same adapter, and the writer's own adapter `flush` is then
+# called and awaited. The two adoption records' contexts must be distinct, and the final flush record's context
+# must equal the writer's own adoption context, so the successful flush is bound to the same adopted live slot the
+# writer's write crossed rather than to a separately constructed connection. The peer's read chunks are bound to
+# the parsed writer payload, so the exchange that identifies the route is a real observation; it is not claimed as
+# a flush barrier, and the fixture asserts nothing about flush draining or awaiting pending bytes.
+c10() {
+  local rc line field_name idx chunk
+  local rec_adopt_writer rec_adopt_peer rec_write rec_flush
+  local writer_ctx peer_ctx flush_ctx flush_result
+  local declared payload accepted accepted_bytes payload_bytes
+  local n_reads=0 phase=0 joined=""
+  local -a lines=()
+  declared="00017c7fff8081fe0123456789abcdef00017c7fff8081fe0123456789abcdef"
+  payload_bytes=$((${#declared} / 2))
+
+  bounded "$EXE" c10 >"$tmp/c10.out" 2>"$tmp/c10.err"
+  rc=$?
+  subject_status C10 "$rc" "$tmp/c10.out" "$tmp/c10.err"
+
+  mapfile -t lines < "$tmp/c10.out"
+  [ "${#lines[@]}" -ge 5 ] ||
+    then_failed "C10: expected two adoption records, one source record, one or more read records and one flush record, got ${#lines[@]} line(s) (stdout: [$(cat "$tmp/c10.out")])"
+
+  for line in "${lines[@]}"; do
+    [ -n "$line" ] || then_failed "C10 printed a blank record line (stdout: [$(cat "$tmp/c10.out")])"
+    case "$phase" in
+    0)
+      case "$line" in
+      "pipe|adopt|name=writer|"*)
+        record_is "$(fields_of "$line")" name ctx ||
+          then_failed "C10: writer adoption record does not have the declared name/ctx shape: $line"
+        bound_field field_name name "$line" "C10 writer adoption record"
+        [ "$field_name" = "writer" ] ||
+          then_failed "C10: first adoption record reports name=[$field_name], expected writer (record: $line)"
+        bound_field writer_ctx ctx "$line" "C10 writer adoption record"
+        require_decimal "$writer_ctx" "C10 writer adoption context"
+        rec_adopt_writer="$line"
+        phase=1
+        ;;
+      *)
+        then_failed "C10: expected the writer adoption record first, got: $line"
+        ;;
+      esac
+      ;;
+    1)
+      case "$line" in
+      "pipe|adopt|name=peer|"*)
+        record_is "$(fields_of "$line")" name ctx ||
+          then_failed "C10: peer adoption record does not have the declared name/ctx shape: $line"
+        bound_field field_name name "$line" "C10 peer adoption record"
+        [ "$field_name" = "peer" ] ||
+          then_failed "C10: second adoption record reports name=[$field_name], expected peer (record: $line)"
+        bound_field peer_ctx ctx "$line" "C10 peer adoption record"
+        require_decimal "$peer_ctx" "C10 peer adoption context"
+        [ "$writer_ctx" != "$peer_ctx" ] ||
+          then_failed "C10: the writer and peer adoption records report the same context [$writer_ctx]"
+        rec_adopt_peer="$line"
+        phase=2
+        ;;
+      *)
+        then_failed "C10: expected the peer adoption record after the writer's, got: $line"
+        ;;
+      esac
+      ;;
+    2)
+      case "$line" in
+      "pipe|write|bytes="*)
+        record_is "$(fields_of "$line")" bytes accepted ||
+          then_failed "C10: source record does not have the declared bytes/accepted shape: $line"
+        bound_field payload bytes "$line" "C10 source record"
+        bound_field accepted accepted "$line" "C10 source record"
+        require_hex_chunk "$payload" "C10 source payload" "$line"
+        [ "$payload" = "$declared" ] ||
+          then_failed "C10: source payload [$payload] is not the declared $payload_bytes-byte payload [$declared]"
+        require_decimal "$accepted" "C10 source accepted count"
+        accepted_bytes=$((${#payload} / 2))
+        [ "$accepted" = "$accepted_bytes" ] ||
+          then_failed "C10: source accepted count [$accepted] does not equal the $accepted_bytes-byte payload (record: $line)"
+        rec_write="$line"
+        phase=3
+        ;;
+      *)
+        then_failed "C10: expected the source record after the two adoptions, got: $line"
+        ;;
+      esac
+      ;;
+    3)
+      case "$line" in
+      "pipe|read|index="*)
+        record_is "$(fields_of "$line")" index bytes ||
+          then_failed "C10: read record does not have the declared index/bytes shape: $line"
+        bound_field idx index "$line" "C10 read record"
+        bound_field chunk bytes "$line" "C10 read record"
+        [ "$idx" = "$n_reads" ] ||
+          then_failed "C10: read index [$idx] is not the successive read position [$n_reads] (record: $line)"
+        require_hex_chunk "$chunk" "C10 read chunk" "$line"
+        joined+="$chunk"
+        n_reads=$((n_reads + 1))
+        ;;
+      "pipe|flush|name=writer|"*)
+        [ "$n_reads" -ge 1 ] ||
+          then_failed "C10: the flush record precedes every read record (stdout: [$(cat "$tmp/c10.out")])"
+        record_is "$(fields_of "$line")" name ctx result ||
+          then_failed "C10: flush record does not have the declared name/ctx/result shape: $line"
+        bound_field field_name name "$line" "C10 flush record"
+        [ "$field_name" = "writer" ] ||
+          then_failed "C10: flush record reports name=[$field_name], expected writer (record: $line)"
+        bound_field flush_ctx ctx "$line" "C10 flush record"
+        bound_field flush_result result "$line" "C10 flush record"
+        require_decimal "$flush_ctx" "C10 flush context"
+        [ "$flush_result" = "ok" ] ||
+          then_failed "C10: flush record reports result=[$flush_result], expected ok (record: $line)"
+        rec_flush="$line"
+        phase=4
+        ;;
+      *)
+        then_failed "C10: expected a read record or the flush record, got: $line"
+        ;;
+      esac
+      ;;
+    4)
+      then_failed "C10: unexpected record after the flush record: $line"
+      ;;
+    esac
+  done
+
+  [ "$phase" -eq 4 ] ||
+    then_failed "C10: the record set ended before the flush record was observed (stdout: [$(cat "$tmp/c10.out")])"
+  [ "$flush_ctx" = "$writer_ctx" ] ||
+    then_failed "C10: the flush record's context [$flush_ctx] is not the writer's adoption context [$writer_ctx]"
+  [ "$joined" = "$payload" ] ||
+    then_failed "C10: the read chunks [$joined] do not reconstruct the writer's payload [$payload]"
+
+  note "C10|ok|$rec_adopt_writer|$rec_adopt_peer|$rec_write|reads=$n_reads|joined=$joined|$rec_flush"
+}
+
 case "$scenario" in
 C1) c1 ;;
 C2) c2 ;;
@@ -1481,7 +1626,8 @@ C6) c6 ;;
 C7) c7 ;;
 C8) c8 ;;
 C9) c9 ;;
-*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9>" ;;
+C10) c10 ;;
+*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9|C10>" ;;
 esac
 
 exit 0
