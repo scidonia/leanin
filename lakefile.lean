@@ -137,4 +137,8 @@ lean_exe streamContract where
   root := `LeanIn.Exe.StreamContract
   moreLinkArgs := netuvLinkArgs
 
+lean_exe bufReaderTest where
+  root := `LeanIn.Exe.BufReaderTest
+  moreLinkArgs := netuvLinkArgs
+
 

@@ -67,6 +67,34 @@ Framing, codecs, TLS, datagrams, Windows, and post-I/O migration remain downstre
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#steering:2026-12-13T16:30:00Z",
+      "reason": "The new public BufReader must be reachable through the LeanIn.Net umbrella; Main authorized the single append-only import in LeanIn/Net.lean for N2.",
+      "changes": [
+        {
+          "item": "N2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Net/BufReader.lean",
+            "LeanIn/Exe/BufReaderTest.lean",
+            "tests/buf-reader.md",
+            "tests/buf-reader.sh",
+            "lakefile.lean"
+          ],
+          "to": [
+            "LeanIn/Net/BufReader.lean",
+            "LeanIn/Net.lean",
+            "LeanIn/Exe/BufReaderTest.lean",
+            "tests/buf-reader.md",
+            "tests/buf-reader.sh",
+            "lakefile.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0.14",
