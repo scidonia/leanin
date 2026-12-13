@@ -3863,6 +3863,12 @@ listener at accept time, so it names the connection's own accept loop rather tha
 reading. `none` for a connection produced by `connect`. -/
 def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := return (c.toImpl).acceptedLoop
 
+/-- **Whether this connection was constructed on a pinned owner route.** The construction-time marker only:
+`true` for a connection a group listener accepted and for a pinned outbound connect, `false` for an
+ordinary/exclusive accepted connection and a plain `connect`. It does not report whether a delivery route has
+been published; a caller that needs that observes `Conn.setDelivery`'s one-shot refusal. -/
+def Conn.pinsOwner? (c : Conn) : IO Bool := return (c.toImpl).pinned
+
 /-- **Deliver a continuation on the connection's owner.** The value is handed to `k` by the connection's
 installed delivery route — the foreign verb, which enqueues on the owner's lane, sets its readiness and wakes
 the owning loop — so a completion that arrives on a timer thread or another carrier resumes its step on the
@@ -4651,6 +4657,9 @@ def Listener.ownerWorker (l : Listener) : Nat := Io.Listener.ownerWorker l
 
 /-- The loop that accepted this connection, copied from its accepting listener. -/
 def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := Io.Conn.acceptedLoopId? c
+
+/-- Whether this connection was constructed on a pinned owner route (see `Io.Conn.pinsOwner?`). -/
+def Conn.pinsOwner? (c : Conn) : IO Bool := Io.Conn.pinsOwner? c
 
 /-- Deliver a continuation on the connection's owner through its installed route (see
 `Io.Conn.deliverOnOwner`). -/

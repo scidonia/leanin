@@ -129,4 +129,8 @@ lean_exe tcpClaim where
   root := `LeanIn.Exe.TcpClaim
   moreLinkArgs := netuvLinkArgs
 
+lean_exe pinAcceptTest where
+  root := `LeanIn.Exe.PinAcceptTest
+  moreLinkArgs := netuvLinkArgs
+
 
