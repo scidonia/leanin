@@ -770,6 +770,14 @@ with an error before the public free call returned `1`, and that both records na
 setup drives the public async value's step directly with `Task.Ctx.unbound` and fires its delivered continuation
 inline through `Task.Item.fire`; that is the test-only inline continuation path, not the executor's normal
 timing, and it is what makes the parked task's settlement observable without inspecting the join cell or
-polling. The scenario does not assert which native teardown branch ran, does not claim that every free path
-settles every waiter, makes no claim about the error message, and does not test an off-owner or refused free.
-The fixture reaches no external network, service, model, or live clock.
+polling. The fixture creates its loop with `CarrierLoop.new`, so that loop's owner is bound; `Task.Ctx.unbound`
+is only the test delivery context, and it is that context whose push fires `Task.Item.fire` inline. The fixture
+therefore does not hold `l.owner` during this inline delivery. Production `resumeShared` enqueues rather than
+running the continuation inline, and the bound-owner free branch releases `l.owner` before `CarrierLoop.stop`
+and the settlement that follows it. A separate free on a still-unbound loop instead holds the owner mutex
+across the settlement and the native release; an inline continuation on that branch that re-entered
+`npUvCtxFree` for the same unbound loop could deadlock on that mutex. C11 makes no executor-timing or
+reentrant-free claim and does not test the still-unbound-loop branch. The scenario does not assert which native
+teardown branch ran, does not claim that every free path settles every waiter, makes no claim about the error
+message, and does not test an off-owner or refused free. The fixture reaches no external network, service,
+model, or live clock.
