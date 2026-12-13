@@ -491,7 +491,24 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
     ⟨fun k ctx => do
       let finAsync := Pinned.run fin env
       let start : (Except IO.Error Unit → IO Unit) → IO Unit := fun complete => do
-        let fresh ← Task.Cancel.new
+        -- The finalizer's steps share one terminal state: `none` is open, `some false` records a pre-handoff
+        -- failure, and `some true` records that the finalizer handed its outcome over. One critical section
+        -- makes the first state transition win, so a losing failure cannot account the slot twice; a throw after
+        -- handoff — the publication's, not the finalizer's — is rethrown unchanged. These closures are built
+        -- first because the token's step-failure handler captures them.
+        let terminal ← Std.Mutex.new (none : Option Bool)
+        let decided : IO (Option Bool) := terminal.atomically do return (← get)
+        let decide : Bool → IO Bool := fun outcome =>
+          terminal.atomically do
+            match ← get with
+            | none => set (some outcome); return true
+            | some _ => return false
+        -- The finalizer's token carries the step-failure handler, so a throw on its first firing **or** on the
+        -- firing that resumes it after a suspension — the deferral a `Pinned.sleep` timer introduces — reports
+        -- to the counted slot this start claimed instead of escaping whichever carrier ran that step.
+        let fresh ← Task.Cancel.freshCleanup (fun e => do
+          if ← decide false then complete (.error e)
+          else if (← decided) == some true then throw e)
         let cleanupCtx : Task.Ctx :=
           { cancel := fresh
             resume := env.ownerPush
@@ -508,19 +525,11 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
             worker := env.owner
             workerKnown := true
             «local» := ctx.«local» }
-        let item := Task.Item.ofDeferred cleanupCtx (fun c' => do
-          -- The finalizer's completion accounts the slot before it can throw the terminal publication's
-          -- first failure. Once the finalizer's own outcome has been handed to it, that throw is the
-          -- publication failure and must travel; only a throw from the finalizer's own step, before it
-          -- produced an outcome, is accounted as that step's failure.
-          let handedOff ← IO.mkRef false
-          try
-            finAsync.step (fun r _ => do
-              handedOff.set true
-              complete r) c'
-          catch e =>
-            if ← handedOff.get then throw e
-            else complete (.error e))
+        let item := Task.Item.ofDeferred cleanupCtx (fun c' =>
+          finAsync.step (fun r _ => do
+            -- The handoff accounts the slot before it publishes; a throw out of `complete` is the terminal
+            -- publication's failure, so its handler rethrows rather than reclassifying the outcome.
+            if ← decide true then complete r) c')
         match ← env.admissionPush item with
         | .accepted => pure ()
         | .refused  =>
@@ -1261,11 +1270,13 @@ private partial def serveUntilStoppedLoop (hooks : Hooks) (e : Sched.Executor Ta
     | some client =>
       -- The root goes through the caller-lane spawn so a closed admission is a typed IO refusal before any
       -- handle exists. `Async.spawn` would push through the refusal-blind local route and start the body
-      -- anyway; the refused connection would then leak with no refusal to clean it up on.
+      -- anyway; the refused connection would then leak with no refusal to clean it up on. The launch carries
+      -- this drain's session key: when worker `0`'s lane refuses the body's own completion during the drain,
+      -- that item is offered to the session's sink, so the terminal the drain is waiting on is never dropped.
       let spawned : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
         monadLift (show IO (Except IO.Error (Task.Task (Except IO.Error Unit))) from
           try
-            pure (.ok (← spawnCallerLane e (Conn.serveBody body client)))
+            pure (.ok (← spawnCallerLaneOn e (some drain.session) (Conn.serveBody body client)))
           catch spawnError => pure (.error spawnError))
       match spawned with
       | .ok h =>
@@ -1318,8 +1329,9 @@ private partial def serveUntilStoppedLoop (hooks : Hooks) (e : Sched.Executor Ta
 /-- **`serveUntilStopped` on the caller's clock.** The same accept loop and drain, with the poll interval
 awaited on `clock`; nothing on this path selects the live clock, so a driver holding a harness clock decides the
 instant the next attempt runs. The production entry `serveUntilStopped` passes `Clock.live hooks` instead. The
-body-await stop-safety limit stated at `serveUntilStopped` applies here unchanged: a completion that relies only
-on generic `Join` or the Unit `resumeShared` push is not stop-safe after admission closes. -/
+body-await stop-safety limit stated at `serveUntilStopped` applies here unchanged: the session fallback and the
+admitted-lane settlement are the two post-close deliveries that survive, and any other completion is not
+stop-safe after admission closes. -/
 def serveUntilStoppedWithClock (hooks : Hooks) (clock : Clock) (e : Sched.Executor Task.Item cap)
     (l : Listener) (interval : Std.Time.Millisecond.Offset) (body : Conn → Task.EAsync IO.Error Unit)
     (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit := do
@@ -1350,15 +1362,27 @@ winning claim writes its cell.
 The trailing `hs` parameter is the loop's initial membership, kept so the signature is unchanged; callers pass
 `[]`, and `StopDrain.new` adds each handle's terminal observation once, at entry, before the loop runs.
 
-**What this drain does not make stop-safe.** The guarantee above is about *observing the cell* of each body that
-has joined the drain membership: a member that reaches terminal after admission closes is still awaited and its
-error reported. It says nothing about how a member's own awaits are delivered. A completion that relies only on
-a generic `Join` await, or on the
-refusal-blind Unit `Ctx.resumeShared` route, is **not stop-safe**: once worker `0`'s admission has closed that
-push enqueues nothing, so the body may never reach its terminal and this drain cannot observe an outcome that
-never arrives. A body await that must survive a stop has to settle through an owner-settled/value-slot route —
-the `OwnerStop` capability, the typed admission sidecar, or a private owner-published slot — rather than through
-generic `Join` or the Unit `resumeShared` push. Generic `Join` is unchanged and is not advertised as stop-safe.
+**What stops being admitted, and what keeps draining.** The guarantee above is about *observing the cell* of each
+body that has joined the drain membership: a member that reaches terminal after admission closes is still awaited
+and its error reported. A stop closes admission to work that has not started, not to a chain already running, so
+two kinds of delivery still land while the drain runs, and each has its own rule.
+
+The **session fallback** is the serving route's, and it does not check the producer's lane. A body launched with
+this session's key produces its root completion at worker `0`'s lane; when that lane refuses the push,
+`callerRootPush` offers the item to the session's owner-poll sink instead of dropping it, and the owner drain
+fires it. What admits it is a live session the route opened before the body could park — not who the producer is.
+
+The **admitted-lane** rule is the executor's, and it is what an awaited operation relies on: when a registration
+or a commit arrives from a step still running on one of this executor's lanes, it is retained or accepted after
+the close (the admitted-lane check), and the completion — delivered by the loop the driver is still pumping —
+retires that registration and settles the waiter on the owner's lane.
+
+Every other post-close delivery is **refused**, with nothing appended and no terminal invented. That covers a
+completion that reaches the executor from a thread on none of its lanes, a commit whose registration the close
+already took (the stop section's closed settlement is the one that reaches the cell), and a chain no serving
+session launched. A body await that has to survive that has to settle through an owner-settled/value-slot route
+— the `OwnerStop` capability, the typed admission sidecar, or a private owner-published slot — rather than
+through generic `Join`. Generic `Join` itself is unchanged.
 
 **It is exercised, and by a scenario rather than a diagnostic.** The first version of the diagnostic for this loop
 — connect, send, stop, read — hung, and the hang was the driver's rather than the loop's: `blockOn` ended as
@@ -1382,8 +1406,9 @@ def serveUntilStopped (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Li
 poll interval is awaited on it, and the grace timer is armed with `clock.schedule`. Nothing on this path selects
 the live clock, so a driver holding a harness clock decides when the next attempt runs and when the drain
 deadline expires. The production entry passes `Clock.live hooks` instead. The body-await stop-safety limit
-stated at `serveUntilStopped` applies unchanged: only owner-settled/value-slot completion is stop-safe, and the
-grace deadline cancels and aborts, it does not turn a dropped generic-`Join` delivery into a terminal. -/
+stated at `serveUntilStopped` applies unchanged: the session fallback and the admitted-lane settlement are the
+two post-close deliveries that survive, any other completion is not stop-safe, and the grace deadline cancels and
+aborts — it does not turn such a refused delivery into a terminal. -/
 def serveUntilStoppedWithDeadlineWithClock (hooks : Hooks) (clock : Clock)
     (e : Sched.Executor Task.Item cap) (l : Listener)
     (interval : Std.Time.Millisecond.Offset) (grace : Std.Time.Millisecond.Offset)
@@ -2522,7 +2547,7 @@ private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l 
             let launched : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
               monadLift (show IO (Except IO.Error (Task.Task (Except IO.Error Unit))) from
                 try
-                  pure (.ok (← spawnCallerLane e
+                  pure (.ok (← spawnCallerLaneOn e (some session)
                     (serveSharedBodyLaunched e session cap id slot
                       (serveSharedBody (fun c' => groupReportShared e group (body c')) c))))
                 catch spawnError =>
@@ -2615,12 +2640,18 @@ refused and the outcome is offered to the executor's owner poll instead, which t
 the drain returns. Exactly one outcome reaches the slot, and the serving program reads it from there (a body
 may have settled before the program joined it) or is resumed by that item. Nothing awaits the launch handle, so
 no generic `Join` delivery stands between a body's outcome and the serving program, and the drain waits for the
-body's actual terminal rather than for its own stop mark. That is an observation guarantee on the supported
-settlement path described here, not a claim that a body's own generic `Join`/Unit `resumeShared` awaits become
-stop-safe: a body that stalls on a refused delivery after admission closes has no terminal for this drain to
-observe. A user-supplied body whose await must survive a stop therefore has to settle through an
-owner-settled/value-slot route (`OwnerStop`, the typed admission sidecar, or the private body slot above), not
-through generic `Join`; generic `Join` itself is unchanged.
+body's actual terminal rather than for its own stop mark. A member's own deliveries are not dropped behind that
+stop either, by one of two rules. The **session fallback** does not check the producer's lane: the body is
+launched with this session's key, so worker `0`'s lane refusing its completion offers the item to the session's
+sink (`callerRootPush`), and the owner drain fires it because the route opened a live session before the body
+could park. The **admitted-lane** rule is the executor's: an awaited connection operation whose registration or
+commit arrives from a step on one of this executor's lanes is retained or accepted after the close (the
+admitted-lane check) and settled when the loop the driver is still pumping delivers it. Every other post-close
+delivery is refused with nothing appended: a completion that reaches the executor from a thread on none of its
+lanes, a commit whose registration the close already took, or one that belongs to a chain no serving session
+launched. A user-supplied body whose await must survive *that* has to settle through an owner-settled/value-slot
+route (`OwnerStop`, the typed admission sidecar, or the private body slot above), not through generic `Join`;
+generic `Join` itself is unchanged.
 
 A raw `IO.Error` the body's own step throws before it produces its terminal — for example the serving
 wrapper's close refusal — is committed to the body's private slot as that body's `.error`, so the drain still

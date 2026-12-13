@@ -158,10 +158,15 @@ def blockOnIo (e : Sched.Executor Task.Item cap) (now : IO Nat) (finished : IO B
             -- Always pump when the queues are empty, stopping or not: a stop is a *drain*, and the in-flight
             -- completions that finish it arrive only if the loop is still being driven. Parking on the condvar
             -- here instead is the hang the two-thread shape avoided by keeping its loop thread alive through the
-            -- drain. Only when the pump reports the loop stopped or nothing to drive do we fall back to the
-            -- executor's own park.
+            -- drain. Only when the pump reports the loop stopped or nothing to drive does the driver re-read the
+            -- drain at the bounded interval below.
             let drove ← Io.driveOnce true
-            if !drove then e.waitForWork
+            if !drove then
+              -- **The drain's completion is level-triggered, so its wait is bounded.** `waitForWork` releases on
+              -- a published close, and a wake it would otherwise have consumed may have been taken by another
+              -- waiter; re-reading after a 1 ms sleep is what keeps a stolen wake from stranding this driver
+              -- for the rest of the run. Before the close the park is the ordinary unbounded wait.
+              if ← e.isStopping then IO.sleep 1 else e.waitForWork
     finally
       Io.releaseDriver
 
@@ -189,7 +194,10 @@ def blockOnCarrierLoop (e : Sched.Executor Task.Item cap) (lp : Io.CarrierLoop) 
         | some it => fireAt e now it
         | none   =>
           let drove ← lp.driveOnce true
-          if !drove then e.waitForWork
+          if !drove then
+            -- The same bounded drain wait as `blockOnIo`: a published close releases the park, and the caller's
+            -- re-read at a 1 ms interval is the wake that cannot be stolen by another waiter.
+            if ← e.isStopping then IO.sleep 1 else e.waitForWork
 
 end Driver
 end LeanIn.Runtime

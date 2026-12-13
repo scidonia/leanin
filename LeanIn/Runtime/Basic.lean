@@ -158,16 +158,24 @@ the one that takes the completion. The push is the lane's **foreign** verb — t
 own loop or another thread — so it sets the lane's readiness bit and broadcasts, which releases a caller parked
 in `Executor.waitForWork`. The two wake calls are the shared route's, so a driver parked in a loop's own poll is
 released too: the default wheel for a listener that stays on the default context, and every registered carrier
-loop for the fresh loop this call owns. -/
-private def callerRootPush (e : Executor cap) : Task.Item → BaseIO Unit :=
+loop for the fresh loop this call owns.
+
+**A refused delivery is offered to the serving session that owns it, when this route carries one.** Worker `0`'s
+lane closes with the stop, but the stop is a drain and the chain this verb delivers for was admitted before the
+close: its completion is exactly what the drain is waiting on, so discarding it strands the serving program.
+`session` is the owner-poll key a serving route opened before any body it launched could park; the refusal hands
+the item to that session's sink instead, which stays open while the session is live and is fired by the owner
+drain. Without a session — `runFresh`'s own loop, and any chain no serving route launched — a refusal has no
+drain to hand the item to, and there is nothing for a wake to release. -/
+private def callerRootPush (e : Executor cap) (session : Option Nat) : Task.Item → BaseIO Unit :=
   fun it => do
     match ← Sched.Executor.tryPushPinnedRaw e 0 (Task.Item.sendable it).val with
     | .accepted =>
         wakeOwnerLoops
     | .refused =>
-        -- Worker `0`'s lane is closed, so the item the wakes exist to publish was not enqueued: the driver this
-        -- verb wakes has a stop to observe instead, and there is nothing for a wake to release it for.
-        pure ()
+        match session with
+        | some key => Sched.Executor.offerOwnerItem e key (Task.Item.sendable it).val
+        | none     => pure ()
 
 /-- **Spawn from the calling thread**: the placement `prio` asks for, on worker `0` — `.high` puts the step in
 the LIFO slot and `.normal` in the ring — so the lane keeps the mechanism `SC16` asserts. A `.high` task is
@@ -190,20 +198,28 @@ def spawn (e : Executor cap) (prio : Priority) (a : Task.Async α) : IO (Task.Ta
 `0`'s pinned lane rather than the shared list, so no carrier takes it, and the root `Ctx`'s shared-route verb
 is `callerRootPush`, so a delivery the chain makes from another thread wakes the driver draining that lane.
 The completion is the generic `Join` settlement on `ctx.resumeShared` — the Unit push, carrying no admission
-answer and no closed result — so a handle awaiter parked on it is not stop-safe: once worker `0`'s admission
-has closed, a refused shared push enqueues nothing and the awaiter is not settled closed. `serveShared` does
-not await this handle for an admitted body; that settlement is its own private body waiter, and no helper or
-API is added for direct handle awaits: a caller that needs a stop-safe terminal must use an owner-settled route
-rather than this handle's generic `Join`. The push is the
+answer and no closed result. With a `session` a refusal during the drain still reaches the cell, through the
+session's sink rather than a lane append (`callerRootPush`), so the delivery is not lost; with `none` a refused
+shared push enqueues nothing and the waiter is left unsettled. Neither is a *closed* settlement, so this
+handle's generic `Join` is not the stop-safe terminal a caller may await: `serveShared` awaits its own private
+body slot instead, and no helper or API is added for direct handle awaits. A caller that needs a stop-safe
+terminal must use an owner-settled route. The push is the
 lane's foreign verb because the step that spawns may itself have resumed on another carrier; it is safe on
 the owner's thread too. If worker `0`'s lane has closed admission the root push is refused, and that refusal
-is thrown before a task handle is returned: nothing was enqueued, so the wakes have nothing to publish. -/
-def spawnCallerLane (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) := do
+is thrown before a task handle is returned: nothing was enqueued, so the wakes have nothing to publish.
+
+`session` is the serving route's owner-poll key, when the launch belongs to one. It is *not* an admission for
+the root: the root push below is still refused loudly once worker `0`'s lane has closed, because a body that
+has not started is new work. The key only tells the chain's own completion deliveries where to go when the lane
+refuses them during the drain (`callerRootPush`); `none` leaves that refusal empty-handed, for `runFresh` and
+for a chain no serving route launched. -/
+def spawnCallerLaneOn (e : Executor cap) (session : Option Nat) (a : Task.Async α) :
+    IO (Task.Task α) := do
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new
   let it := Task.Item.ofIndexed (some cancel)
     (firedWithShared cancel e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resumeShared v)
-      (callerRootPush e)
+      (callerRootPush e session)
       (some fun item => Sched.Executor.tryPushPinnedRaw e 0 (Task.Item.sendable item).val))
   match ← Sched.Executor.tryPushPinnedRaw e 0 (Task.Item.sendable it).val with
   | .accepted =>
@@ -212,6 +228,11 @@ def spawnCallerLane (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) :
       throw (IO.userError
         "Runtime.spawnCallerLane: worker 0's pinned lane has closed admission")
   return ⟨cell, cancel⟩
+
+/-- **Spawn a computation whose root belongs to the calling driver's lane**, for a chain no serving session owns.
+The `session = none` spelling of `spawnCallerLaneOn`; see that entry for what the key buys a serving route. -/
+def spawnCallerLane (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) :=
+  spawnCallerLaneOn e none a
 
 /-- **The counters a handle reports.**
 
@@ -772,7 +793,7 @@ def runFresh (e : Executor cap) (a : Task.Async α) : IO α := do
     -- list any carrier could take from.
     -- The root is fired through the driver's own worker-`0` entry, and the loop it drives binds worker `0`
     -- itself; no caller-supplied binding exists on this route.
-    runDriving e a (callerRootPush e) (fun it => Driver.fireRoot e it)
+    runDriving e a (callerRootPush e none) (fun it => Driver.fireRoot e it)
       (fun finished => Driver.blockOnCarrierLoop e lp IO.monoNanosNow finished)
   finally
     lp.shutdownAndFree

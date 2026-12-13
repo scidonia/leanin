@@ -229,7 +229,7 @@ private def signalNumber : Std.Async.Signal → Nat
 
 /-- **Wait for a process signal**, registered for `signum` and awaited through the seam.
 
-The watcher is a `uv_signal_t` on *our* loop (`Io.signalWatch`), whose callback records a shim event the loop
+The watcher is a `uv_signal_t` on *our* loop (`Io.signalWatchWith`), whose callback records a shim event the loop
 thread dispatches — not a promise on a second libuv instance's loop, which is where a signal waited through the
 standard library's own reactor comes from. The awaited cell is resolved with the typed result by the loop's
 dispatch, exactly as a socket completion resolves its parked operation, so the delivery travels the same path
@@ -243,12 +243,17 @@ one has resolved. One watcher per loop is supported and the caller serializes th
 not supported and carry no concurrency or reclamation claim. A failed `uv_signal_init` leaves no initialized
 watcher and closes nothing, while a failed `uv_signal_start` closes the initialized handle once and balances its
 reference; after a start failure the same loop must not be asked to watch again, and is torn down for a fresh
-loop instead, because the failed handle is closing rather than reusable. -/
+loop instead, because the failed handle is closing rather than reusable.
+
+A waiter still armed when the executor closes is settled with `.ok 0` through the settlement route this step's
+context carries: when it has an owner-keyed close capability the registration is made before the watch can park,
+so the stop section places the closed item on that owner's lane and the parked continuation resumes there. Only
+a route with no such capability falls back to the step's shared push. -/
 def awaitSignal (_hooks : Hooks) (signum : Std.Async.Signal) (repeating : Bool) :
     Task.Async (Except IO.Error Int) :=
   ⟨fun k ctx => do
     let cell ← LeanIn.Task.Join.new
-    Io.signalWatch (signalNumber signum) repeating cell ctx.resumeShared
+    Io.signalWatchWith ctx (signalNumber signum) repeating cell
     (LeanIn.Task.Async.await
       (show LeanIn.Task.Task (Except IO.Error Int) from ⟨cell, ← LeanIn.Task.Cancel.new⟩)).step k ctx⟩
 

@@ -304,11 +304,12 @@ def new : IO Cancel := mint false none
 /-- A token for a direct root: its settlement observers are the root's cleanup and terminal callbacks. -/
 def newRoot : IO Cancel := mint true none
 
-/-- **A finalizer's own token**, carrying the step-failure handler that reports a failing finalizer step to the
-counted slot it was started for. Only `Async.«finally»` mints one, and it does so before scheduling the
-finalizer's first item: the handler is fixed at that point, so a token that carries none allocates no handler
-state and its steps rethrow to their carrier as before. -/
-private def freshCleanup (handler : IO.Error → IO Unit) : IO Cancel := mint false (some handler)
+/-- **The step-failure-aware mint the finally combinators use for a finalizer's own token.** It carries the
+handler that reports a failing finalizer step to the counted slot it was started for. `Async.«finally»` and the
+runtime's `Pinned.«finally»` mint one before scheduling the finalizer's first item: the handler is fixed at that
+point, so a token that carries none allocates no handler state and its steps rethrow to their carrier as
+before. -/
+def freshCleanup (handler : IO.Error → IO Unit) : IO Cancel := mint false (some handler)
 
 /-- Whether this token is a direct root's. -/
 def isRoot (c : Cancel) : Bool := (Cancel.toImpl c).root

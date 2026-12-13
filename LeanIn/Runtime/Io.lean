@@ -1031,16 +1031,31 @@ private initialize wheelRef : Std.Mutex (Std.TreeMap Nat (Array WheelTimer)) ←
 /-- The next wheel entry's identity, for retiring one timer without touching its neighbours. -/
 private initialize timerNextId : IO.Ref Nat ← IO.mkRef 0
 
-/-- A signal waiter: the signum it is for, the cell resolved with the watcher's typed result (`.ok signum` when
-it fires, `.ok 0` at teardown, `.error` for an accepted setup failure), and the route the waiter was registered
-on.
+/-- **One registered signal waiter.** `cell` is resolved with the watcher's typed result (`.ok signum` when it
+fires, `.ok 0` at teardown, `.error` for an accepted setup failure), and `deliver` is the route a settlement
+hands its resolution item to.
+
+`deliver` is the `push` route the registering entry supplied when that step carries no executor close
+capability — the step's shared route for `signalWatchWith`, and the released caller's own argument for the
+`signalWatch` compatibility entry — or the owner-keyed commit when it does. With a capability `deferred` is set:
+the settlement item is committed to the owner's lane and publishes the cell there, while a stop that took the
+registration settles through the closed item it placed. `route` is the registering step's route table, read at
+the firing index by that deferred item, and `cancel` retires the close registration once a settlement has used it
+(a no-op on the route with none).
 
 **One watcher per loop, and the caller serializes it.** A loop holds a single waiter: the next wait is submitted
 after the previous one has resolved, and a submission that overlaps a still-armed watch replaces the recorded
 waiter without settling the earlier one. Overlapping submissions are not supported and carry no concurrency or
 reclamation claim; the registering watch, the signal-driven drain and the teardown resolver are the only writers. -/
-private initialize signalWaiterRef :
-    Std.Mutex (Option (Nat × Task.Join (Except IO.Error Int) × (Task.Item → BaseIO Unit))) ←
+private structure SignalWaiter where
+  signum   : Nat
+  cell     : Task.Join (Except IO.Error Int)
+  deliver  : Task.Item → BaseIO Unit
+  deferred : Bool
+  route    : Nat → Task.Item → BaseIO Unit
+  cancel   : IO Unit
+
+private initialize signalWaiterRef : Std.Mutex (Option SignalWaiter) ←
   Std.Mutex.new none
 
 /-- **The default context's driver lease.** The default context's loop state — its `uv_run` iteration, its
@@ -1320,33 +1335,60 @@ structure SignalWaiterObservation where
   resolutionCount : Nat
 deriving Repr
 
+/-- Record the terminal observation of one winning settlement. -/
+private def recordSignalWaiter (outcome? : Option (Std.Mutex (Option SignalWaiterObservation)))
+    (signum : Nat) (disposition : SignalWaitDisposition) : IO Unit := do
+  match outcome? with
+  | some outcome =>
+      outcome.atomically do
+        set (some ({ signum := signum, disposition := disposition, resolutionCount := 1 } :
+          SignalWaiterObservation))
+  | none => pure ()
+
+/-- **Publish one signal waiter's terminal outcome on the lane its settlement item fires on.** The one-shot
+join cell is the arbitration: this call reports whether it won, and only the winner retires the close
+registration it consumed and records the observation. The route is read at the firing index, because the item
+runs on the owner's carrier and its own queue is where the parked awaiter must resume. -/
+private def publishSignalWaiter (signum : Nat) (cell : Task.Join (Except IO.Error Int))
+    (route : Nat → Task.Item → BaseIO Unit) (retire : IO Unit)
+    (outcome? : Option (Std.Mutex (Option SignalWaiterObservation)))
+    (disposition : SignalWaitDisposition) (value : Except IO.Error Int) (i : Nat) : IO Unit := do
+  if ← Task.Join.resolveFirst? cell (route i) value then
+    retire
+    recordSignalWaiter outcome? signum disposition
+
 /-- **Settle the signal waiter of one route with a typed outcome.** Both the default context
 (`signalWaiterRef`) and a carrier loop (`l.signalWaiter`) register exactly one waiter, so one resolver serves
-both routes: it takes the waiter out under its own lock, then settles the join exactly once outside every loop
-lock, and records the terminal observation when this attempt won the cell. `value` is the watcher's terminal
-typed result — `.ok signum` when it fired, `.error` for an accepted setup failure — or `.ok 0` for teardown;
-`disposition` says which. -/
+both routes: it takes the waiter out of its slot under that slot's lock and settles the join exactly once
+outside every loop lock. Taking it out is the one-shot point — the slot no longer reports an armed waiter, so
+a one-shot native watch that has delivered cannot keep the loop polling for one it will never receive again.
+
+With an owner-keyed registration the settlement is *deferred*: the item this call commits — or, when that close
+refuses the commit, the closed item the close has already placed — publishes the cell on the owner's lane, so
+clearing the slot at the take strands nothing: the cell's settlement is already committed to a lane the drain
+reaches. Without a capability the join is published here, as the single completing thread always did, and its
+attempt records the observation only when it wins. `value` is the watcher's terminal typed result — `.ok signum`
+when it fired, `.error` for an accepted setup failure — or `.ok 0` for teardown; `disposition` says which. -/
 private def resolveSignalWaiterOf
-    (waiter : Std.Mutex (Option (Nat × Task.Join (Except IO.Error Int) × (Task.Item → BaseIO Unit))))
+    (waiter : Std.Mutex (Option SignalWaiter))
     (outcome? : Option (Std.Mutex (Option SignalWaiterObservation)))
     (disposition : SignalWaitDisposition)
     (value : Except IO.Error Int) : IO Unit := do
-  let w ← waiter.atomically do
+  let taken ← waiter.atomically do
     let cur ← get
-    set (none : Option (Nat × Task.Join (Except IO.Error Int) × (Task.Item → BaseIO Unit)))
-    return cur
-  match w with
-  | some (waitSignum, cell, push) =>
-      if ← Task.Join.resolveFirst? cell push value then
-        match outcome? with
-        | some outcome =>
-            outcome.atomically do
-              set (some ({ signum := waitSignum, disposition := disposition, resolutionCount := 1 } :
-                SignalWaiterObservation))
-        | none => pure ()
-      else
-        pure ()
+    set (none : Option SignalWaiter)
+    pure cur
+  match taken with
   | none => pure ()
+  | some w =>
+      if w.deferred then
+        let item := Task.Item.ofIndexed none (fun i =>
+          publishSignalWaiter w.signum w.cell w.route w.cancel outcome? disposition value i)
+        w.deliver item
+      else
+        if ← Task.Join.resolveFirst? w.cell w.deliver value then
+          w.cancel
+          recordSignalWaiter outcome? w.signum disposition
 
 /-- Decode one `EV_SIGNAL` record into the waiter's typed outcome. The established `(kind, conn, arg)` prefix
 carries the result: `arg = 0` is a fired signal with the signum in `conn` (positive), `arg = 1` a failed
@@ -1406,8 +1448,7 @@ structure CarrierLoop where
   private timerNextId : IO.Ref Nat
   /-- The signal waiter registered on this loop's watcher. One watcher per loop; the caller serializes
   submissions. -/
-  private signalWaiter :
-    Std.Mutex (Option (Nat × Task.Join (Except IO.Error Int) × (Task.Item → BaseIO Unit)))
+  private signalWaiter : Std.Mutex (Option SignalWaiter)
   /-- The last terminal resolution/refusal of a signal waiter on this loop, read by the read-only observation
   after teardown. -/
   private signalWaiterOutcome : Std.Mutex (Option SignalWaiterObservation)
@@ -1434,8 +1475,7 @@ private def CarrierLoop.create (handle : UInt64) (owner : Option Nat) : IO Carri
   let timerPending ← Std.Mutex.new ([] : List WheelTimer)
   let wheel ← Std.Mutex.new (Std.TreeMap.empty : Std.TreeMap Nat (Array WheelTimer))
   let timerNextId ← IO.mkRef (0 : Nat)
-  let signalWaiter ← Std.Mutex.new
-    (none : Option (Nat × Task.Join (Except IO.Error Int) × (Task.Item → BaseIO Unit)))
+  let signalWaiter ← Std.Mutex.new (none : Option SignalWaiter)
   let signalWaiterOutcome ← Std.Mutex.new (none : Option SignalWaiterObservation)
   let connectNext ← IO.mkRef (1 : UInt32)
   let polls ← Std.Mutex.new (0 : Nat)
@@ -1614,17 +1654,49 @@ def CarrierLoop.nextToken (l : CarrierLoop) : IO UInt32 := do
 /-- **Watch a signal on this loop**, resolving `cell` through the loop's own waiter when the watcher reports its
 result. One watcher per loop: the caller submits the next watch after the earlier one has resolved, and an
 overlapping submission is not supported. A submission the shim refuses is a setup error here, and the recorded
-waiter is withdrawn so a later teardown cannot settle a cell whose watch was never queued. -/
-private def CarrierLoop.signalWatch (l : CarrierLoop) (signum : Nat) (repeating : Bool)
-    (cell : Task.Join (Except IO.Error Int)) (push : Task.Item → BaseIO Unit) : IO Unit := do
-  l.signalWaiter.atomically do
-    set (some (signum, cell, push) :
-      Option (Nat × Task.Join (Except IO.Error Int) × (Task.Item → BaseIO Unit)))
-  let ok ← npUvCtxSignalWatch l.handle signum.toUInt32 (if repeating then 1 else 0)
-  unless ok == 1 do
-    l.signalWaiter.atomically do
-      set (none : Option (Nat × Task.Join (Except IO.Error Int) × (Task.Item → BaseIO Unit)))
-    throw (.userError "Io.CarrierLoop.signalWatch: the shim refused the signal watch")
+waiter is withdrawn so a later teardown cannot settle a cell whose watch was never queued.
+
+A step that carries an owner-keyed close capability registers that settlement before the watch can park: the
+stop section places the closed item on the owner's lane, so a waiter still armed when the executor closes keeps
+its typed teardown result and its continuation instead of losing it to a push the close refuses. A close that
+already took its registrations settles this wait immediately, on the registering step, rather than parking on a
+lane no drain will reach. A step without that capability resolves through `push`, the route the calling entry
+supplied. -/
+private def CarrierLoop.signalWatch (l : CarrierLoop) (ctx : Task.Ctx) (signum : Nat)
+    (repeating : Bool) (cell : Task.Join (Except IO.Error Int))
+    (push : Task.Item → BaseIO Unit) : IO Unit := do
+  let outcome? := some l.signalWaiterOutcome
+  match ctx.ownerStop with
+  | some cap =>
+      let closedItem : Task.Item :=
+        Task.Item.ofIndexed none (fun i =>
+          publishSignalWaiter signum cell ctx.routeAt (pure ()) outcome? .refused (.ok 0) i)
+      match ← Sched.Executor.OwnerStop.register cap closedItem with
+      | some id =>
+          let entry : SignalWaiter :=
+            { signum := signum, cell := cell, deferred := true, route := ctx.routeAt
+              deliver := fun it => do
+                let _ ← Sched.Executor.OwnerStop.commit cap id it
+                pure ()
+              cancel := Sched.Executor.OwnerStop.cancel cap id }
+          l.signalWaiter.atomically do set (some entry)
+          let ok ← npUvCtxSignalWatch l.handle signum.toUInt32 (if repeating then 1 else 0)
+          unless ok == 1 do
+            l.signalWaiter.atomically do set (none : Option SignalWaiter)
+            Sched.Executor.OwnerStop.cancel cap id
+            throw (.userError "Io.CarrierLoop.signalWatch: the shim refused the signal watch")
+      | none =>
+          if ← Task.Join.resolveFirst? cell ctx.resumeShared (.ok 0) then
+            recordSignalWaiter outcome? signum .refused
+  | none =>
+      let entry : SignalWaiter :=
+        { signum := signum, cell := cell, deferred := false, route := ctx.routeAt
+          deliver := push, cancel := pure () }
+      l.signalWaiter.atomically do set (some entry)
+      let ok ← npUvCtxSignalWatch l.handle signum.toUInt32 (if repeating then 1 else 0)
+      unless ok == 1 do
+        l.signalWaiter.atomically do set (none : Option SignalWaiter)
+        throw (.userError "Io.CarrierLoop.signalWatch: the shim refused the signal watch")
 
 /-- Retire one timer of this loop by identity. Used by the scheduler that armed it.
 
@@ -2258,7 +2330,7 @@ socket completion's would. The cell is a parameter because each loop keeps its o
 `signalWaiterRef`. A malformed record throws from `decodeSignalEvent` rather than inventing a result, and the
 waiter then stays armed for teardown to refuse. -/
 private def signalEventOf
-    (waiter : Std.Mutex (Option (Nat × Task.Join (Except IO.Error Int) × (Task.Item → BaseIO Unit))))
+    (waiter : Std.Mutex (Option SignalWaiter))
     (outcome? : Option (Std.Mutex (Option SignalWaiterObservation)))
     (conn arg : UInt32) (ticket : UInt64) : IO Unit := do
   let value ← decodeSignalEvent conn arg ticket
@@ -2266,21 +2338,23 @@ private def signalEventOf
 
 /-- **Watch a signal on the default context** from a thread that owns no carrier loop. The same one-watcher
 serialization applies as on a carrier loop, and a submission the shim refuses withdraws the recorded waiter. -/
-private def signalWatchDefault (signum : Nat) (repeating : Bool) (cell : Task.Join (Except IO.Error Int))
-    (push : Task.Item → BaseIO Unit) : IO Unit := do
-  signalWaiterRef.atomically do
-    set (some (signum, cell, push) :
-      Option (Nat × Task.Join (Except IO.Error Int) × (Task.Item → BaseIO Unit)))
+private def signalWatchDefault (ctx : Task.Ctx) (signum : Nat) (repeating : Bool)
+    (cell : Task.Join (Except IO.Error Int)) (push : Task.Item → BaseIO Unit) : IO Unit := do
+  let entry : SignalWaiter :=
+    { signum := signum, cell := cell, deferred := false, route := ctx.routeAt
+      deliver := push, cancel := pure () }
+  signalWaiterRef.atomically do set (some entry)
   let ok ← npUvSignalWatch signum.toUInt32 (if repeating then 1 else 0)
   unless ok == 1 do
-    signalWaiterRef.atomically do
-      set (none : Option (Nat × Task.Join (Except IO.Error Int) × (Task.Item → BaseIO Unit)))
+    signalWaiterRef.atomically do set (none : Option SignalWaiter)
     throw (IO.userError "Io.signalWatch: the shim refused the signal watch")
 
-/-- **Watch a signal**: submit a one-shot or repeating watch to the loop and register the cell the shim's
-`EV_SIGNAL` resolves with the typed result. The watch is a submission the loop applies on its own thread, like
-every other operation on it; the signal itself ends the loop's park, so no separate wake is needed. The watch
-goes to the loop of the carrier the step runs on, so its completion is delivered by that loop's own driver.
+/-- **Watch a signal with the awaiting step's context**: submit a one-shot or repeating watch to the loop and
+register the cell the shim's `EV_SIGNAL` resolves with the typed result. This is the entry `Runtime.awaitSignal`
+uses; the released `signalWatch` name below keeps the 0.12 signature. The watch is a submission the loop applies
+on its own thread, like every other operation on it; the signal itself ends the loop's park, so no separate wake
+is needed. The watch goes to the loop of the carrier the step runs on, so its completion is delivered by that
+loop's own driver.
 
 `repeating` false stops the native watcher after the first delivery; true leaves it armed. Either way this call
 registers exactly one waiter for the next delivery, so a caller that wants a second wait submits it after the
@@ -2292,11 +2366,24 @@ signed status: a failed `uv_signal_init` publishes no initialized watcher and cl
 at the queue is thrown here instead, because no watcher was queued. After a start failure the same context must
 not be asked to watch again; it is torn down and a fresh loop used instead, because the failed handle is
 closing rather than reusable. -/
+def signalWatchWith (ctx : Task.Ctx) (signum : Nat) (repeating : Bool)
+    (cell : Task.Join (Except IO.Error Int)) : IO Unit := do
+  match ← currentCarrierLoop? with
+  | some l => l.signalWatch ctx signum repeating cell ctx.resumeShared
+  | none   => signalWatchDefault ctx signum repeating cell ctx.resumeShared
+
+/-- **Watch a signal (the released 0.12 entry).** The released signature names no step context, so the caller's
+`push` is installed as the shared route of an unbound context — one carrying no owner-stop capability — and the
+ownered form registers the waiter through it. The settlement is therefore exactly the released no-capability
+publish; no stop registration is made, because the released caller had no step context to settle on. The
+reported type and the route behaviour are the released ones; `Runtime.awaitSignal` uses `signalWatchWith`
+directly. -/
 def signalWatch (signum : Nat) (repeating : Bool) (cell : Task.Join (Except IO.Error Int))
     (push : Task.Item → BaseIO Unit) : IO Unit := do
+  let ctx := Task.Ctx.unbound (← Task.Cancel.new) push
   match ← currentCarrierLoop? with
-  | some l => l.signalWatch signum repeating cell push
-  | none   => signalWatchDefault signum repeating cell push
+  | some l => l.signalWatch ctx signum repeating cell push
+  | none   => signalWatchDefault ctx signum repeating cell push
 
 /-- **Deliver one batch of shim events**, in the order the shim recorded them. Each record is the established
 `(kind, conn, arg)` prefix followed by the private registration ticket as two words, low then high. An
@@ -2304,7 +2391,7 @@ unrecognised kind, or an overflowed queue, is a defect in this file's contract w
 connection's behaviour, so it throws and the loop thread dies loudly instead of continuing with a queue it
 cannot read. `ctx` names the context the events came from, and `signal` the waiter its watcher registered. -/
 private def dispatch (ctx : UInt64) (loop : Std.Mutex Table)
-    (signal : Std.Mutex (Option (Nat × Task.Join (Except IO.Error Int) × (Task.Item → BaseIO Unit))))
+    (signal : Std.Mutex (Option SignalWaiter))
     (outcome? : Option (Std.Mutex (Option SignalWaiterObservation)))
     (evs : Array UInt32) : IO Unit := do
   let mut i := 0

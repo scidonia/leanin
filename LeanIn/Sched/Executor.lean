@@ -592,6 +592,18 @@ def Executor.pushItems (e : Executor α cap) (xs : List α) : BaseIO Unit :=
     set { st with items := xs.foldl (fun d x => d.push x) st.items }
     if 0 < st.parked then e.cv.notifyOne
 
+/-- **Whether the calling thread is running one of this executor's lanes.** The runtime's lane registration is
+the only thread fact this reads, and it names both the executor instance and the worker index, so a same-numbered
+lane of another executor is not this one. A thread on such a lane is mid-step: it is executing work this executor
+admitted before the close, and its own lane takes whatever it enqueues when that step returns. A thread outside
+every lane — a caller, an off-carrier producer, a teardown thread — is not admitted. This is the predicate the
+post-close gates answer with: a chain already in flight may keep producing for the drain that is waiting on it,
+while a source that never was admitted is refused. -/
+private def Executor.callerIsAdmitted (e : Executor α cap) : BaseIO Bool := do
+  match ← LeanIn.Sched.LaneProvenance.currentLane? with
+  | some (inst, _) => pure (inst == e.instanceId)
+  | none           => pure false
+
 /-- **Push one item into the shared list across a carrier boundary, reporting whether the executor admitted it.**
 
 The check and the append are the same `e.inject` section that `stop` publishes `stopping` in, so the two orders
@@ -599,11 +611,19 @@ are the whole protocol: the push's section first appends and answers `accepted`,
 owners' final drain deliver it; `stop`'s section first, and the push answers `refused` without appending
 anything, without setting a readiness word and without waking a waiter. A refused item is therefore never left in
 the list for a drain that has already passed, and an accepted one is always visible to the drain that follows the
-close. -/
+close.
+
+**A push from an admitted working lane is the exception.** `stop` closes admission to work that has not started,
+not to a chain already running: a step firing on one of this executor's lanes is mid-computation, and what it
+enqueues belongs to the drain that is waiting on that very chain. Such a push is accepted after the close and
+appends to the **shared list**, not to the pusher's lane: any live worker, including the carrier that owns the
+step's own lane and the drain, may take it, and the drain this executor is running is what guarantees a consumer
+for a chain it admitted. A thread that is on no lane of this executor is not admitted, so its post-close push is
+refused exactly as before. -/
 def Executor.tryPushInjectRaw (e : Executor α cap) (x : α) : BaseIO Executor.PinnedAdmission :=
   e.inject.atomically do
     let st ← get
-    if st.stopping then
+    if st.stopping && !(← e.callerIsAdmitted) then
       return .refused
     else
       -- `items.push x` appends this one item to the shared list, inside the section that published `stopping`.
@@ -892,9 +912,17 @@ def Executor.isStopping (e : Executor α cap) : IO Bool :=
 when `stopping` is already published.
 
 Registration and the close are the shared cell's own section: a registration that arrives first is taken by
-`stop` exactly once; one that arrives after reads `stopping` and is answered `none`, is never retained, and its
-caller settles immediately instead. The identity is checked before anything is stored: `who` must name this
-executor's worker whose lane the item will be placed on, so another executor's worker cannot seed this list.
+`stop` exactly once; one that arrives later from a thread that is not on this executor's lanes reads `stopping`,
+is answered `none`, is never retained, and its caller settles immediately instead.
+
+**A registration from an admitted working lane is accepted after the close.** `stop` does not close admission to
+a chain already in flight; a step firing on one of this executor's lanes may still park on an operation whose
+completion can arrive while the drain runs, and refusing its registration would settle it closed and lose the
+delivery. The registration is therefore retained, and the completion's commit retires it as usual. That remains
+one-shot: a pre-close registration was taken by `stop`'s section and is gone from the list, so its later commit
+finds nothing and is refused — exactly one settlement reaches the owner either way. The identity is checked
+before anything is stored: `who` must name this executor's worker whose lane the item will be placed on, so
+another executor's worker cannot seed this list.
 
 `stop` places every registered item on its owner's lane inside that section — the lane push and its readiness
 word only, with no second entry into the shared cell — before it publishes `stopping`. The item is therefore
@@ -904,9 +932,12 @@ that called `stop`. The registrant must remain idempotent with its waiter's own 
 settlement of the same cell. -/
 private def Executor.onStopItem (e : Executor α cap) (who : Executor.WorkerId) (x : α) : BaseIO (Option Nat) := do
   if e.identifies who who.index then
+    -- The lane provenance is read before the shared cell: an admitted caller may register after the close, and
+    -- a caller on no lane of this executor may not.
+    let admitted ← e.callerIsAdmitted
     e.inject.atomically do
       let st ← get
-      if st.stopping then
+      if st.stopping && !admitted then
         return none
       else
         let id := st.stopHookNext
@@ -933,10 +964,13 @@ private def Executor.cancelStop (e : Executor α cap) (who : Executor.WorkerId) 
 /-- **Commit one settlement for one owner, retiring its stop registration in the same transition.**
 
 The shared cell's section is the arbitration between a waiter's own completion and the close: the registration
-`id` is removed and the item is placed on owner `who`'s pinned lane (`accepted`) only while `stopping` is false;
-once that section has published the close, the answer is `refused` and nothing is placed. The caller's own
-completion and the stop drain therefore cannot both queue a settlement: whichever section runs first wins, the
-loser's item never exists, and exactly one item reaches the owner's carrier. The identity is checked first.
+`id` is removed and the item is placed on owner `who`'s pinned lane (`accepted`) only while `stopping` is false,
+or after it for an admitted working lane (the same exception `onStopItem` states: a chain already in flight keeps
+its delivery, and `stop` has already taken every pre-close registration, so a pre-close id finds nothing and is
+`refused` — one settlement either way). Once that section has published the close, a caller that is on no lane
+of this executor is answered `refused` and nothing is placed. The caller's own completion and the stop drain
+therefore cannot both queue a settlement: whichever section runs first wins, the loser's item never exists, and
+exactly one item reaches the owner's carrier. The identity is checked first.
 
 The **origin** says which thread makes the delivery, and it is the caller's to state rather than something this
 core reads from an OS thread id; a runtime caller derives it from `Ctx.matchesCurrentOwnerStop`, which the
@@ -966,9 +1000,12 @@ exactly once — so a repeated or retired id is refused without a queue mutation
 private def Executor.commitStopItemCore (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α)
     (ownerOrigin : Bool) : BaseIO Executor.PinnedAdmission := do
   let ownerOk := e.identifies who who.index
+  -- Read outside the shared cell: an admitted working lane may still commit after the close, a thread on no
+  -- lane of this executor may not.
+  let admitted ← if ownerOk then e.callerIsAdmitted else pure false
   let accepted ← e.inject.atomically do
     let st ← get
-    if !ownerOk || st.stopping then
+    if !ownerOk || (st.stopping && !admitted) then
       return false
     else
       -- One-shot: the registration must be live and name this very owner. A retired, absent or mismatched id is
@@ -1052,8 +1089,9 @@ def Executor.stop (e : Executor α cap) : IO Unit := do
   -- owner's pinned lane inside this section — the lane push and its readiness word, with no second entry into
   -- the shared cell — before `stopping` is published, so no owner can observe the close before its settlement
   -- is queued. The section's own `notifyAll` releases a parked owner, and the take or final drain serves the
-  -- item on that owner's carrier. A registration arriving after this section reads `stopping` and settles
-  -- immediately instead of being retained.
+  -- item on that owner's carrier. A registration arriving after this section is retained only when the caller
+  -- is a step on one of this executor's lanes (the admitted-lane exception); a registration from a thread on
+  -- no lane reads `stopping`, is answered `none`, and settles immediately instead.
   e.inject.atomically do
     let st ← get
     for (_, who, x) in st.stopHooks do
@@ -1243,9 +1281,12 @@ enqueue for that lane releases the wait exactly as a shared push does. An owner-
 this wait needs — its caller is the driver itself, running a step — so it sets no word. The owner-poll sink's
 pending items release it too, because the driver is the consumer that has to fire them.
 
-It does *not* treat `stopping` as a reason to proceed, because a stop is a drain and the driver is the thread
-that keeps draining it: a continuation registered on a leaf is not in any queue, and abandoning the wait
-abandons it. It does read `wakes`, because the program's last step may run on a carrier while the driver waits
+It **does** treat `stopping` as a reason to proceed: a stop is a drain, and the driver is the thread that keeps
+draining it, but a drain's completion is level-triggered rather than one notification. A published close releases
+the wait so the caller re-reads what the drain still owes — the program's own completion, a carrier's delivery,
+an item the sink accepted — instead of parking on a wake that a later event might never repeat; a continuation
+registered on a leaf is not in any queue, and the caller's next read (a bounded poll, or `takeFor`) is what
+serves it. It does read `wakes`, because the program's last step may run on a carrier while the driver waits
 here: a token recorded before this park is still seen, and the one this park consumes is dropped so an
 unfinished driver cannot spin on a completion that was not its own. -/
 def Executor.waitForWork (e : Executor α cap) : IO Unit := do
@@ -1254,7 +1295,7 @@ def Executor.waitForWork (e : Executor α cap) : IO Unit := do
     (pred := do
       let st ← get
       let ready ← e.pinnedReady 0
-      if st.items.size ≠ 0 ∨ st.wakes ≠ 0 ∨ ready ≠ 0 ∨ st.pollItems.size ≠ 0 then
+      if st.items.size ≠ 0 ∨ st.wakes ≠ 0 ∨ ready ≠ 0 ∨ st.pollItems.size ≠ 0 ∨ st.stopping then
         return true
       else
         -- Every waiter records itself, once per wait, the driver included: a wait that did not record itself
@@ -1483,7 +1524,12 @@ def Executor.drainAfterStop (e : Executor α cap) (who : Executor.WorkerId) (i :
     | none   =>
         if i = 0 then
           if ← e.ownerPollClosed then go := false
-          else e.waitForWork
+          else
+            -- **A bounded re-read, not a park on one notification.** The sink's close is level-triggered: an
+            -- offer that lands after this read is served by the next take, so the owner only has to look again,
+            -- and a wake that was consumed by someone else cannot strand the drain here.
+            e.waitForWork
+            IO.sleep 1
         else go := false
   -- The owner's exit, after its final drain: release what is left once, free the native queue and tombstone the
   -- shell. Idempotent, so a repeated drain cannot release anything twice.
