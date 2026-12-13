@@ -368,20 +368,30 @@ clock, and uses only the local pair and the executable's staged records.
 
 **Actor:** a downstream Lean application caller using the test-only `pipeTest` executable, which creates one fresh
 local pair, adopts each end on its selected loop, submits the producer's whole 2 MiB byte-cycle payload as one
-write through `Runtime.Io.sendRaw` without waiting for it, submits a zero-length write on the same connection as
-an ordered completion barrier, reads one initial slice on the receiver end through `Pipe.connectedStream`, waits
-for the barrier, reads the producer completion's one-shot cell without waiting, then resumes draining the rest of
-the payload through the same adapter.
+write through `Runtime.Io.sendRaw` without waiting for it, submits a zero-length write on the same connection only
+to wake the loop rather than as a completion barrier, reads one initial slice on the receiver end through
+`Pipe.connectedStream`, takes the owner thread's post-`driveOnce` snapshot after event dispatch to observe the
+producer completion's one-shot cell still unset because the bounded pair keeps the write pending until reads
+resume, then resumes draining the rest of the payload through the same adapter.
 
 **Boundary:** the supported shell contract command, which launches the executable's `c6` mode; the scenario does
 not call `Pipe.pair`, `Pipe.End.adopt`, `Pipe.connectedStream`, `Runtime.Io.sendRaw`, or any record function
 itself.
 
-**Given:** one fresh local pipe pair; each end adopted on a distinct selected loop with a distinct native context
-and owner thread; a 2 MiB payload whose byte at absolute offset `i` is `i mod 256`; the producer's whole payload
-submitted as one write and not awaited; a zero-length write submitted after it on the same connection as a
-completion barrier; and the receiver end's adapter, which reads one initial slice and then submits no further
-read until the pending observation is taken. No external network, service, model, or live clock is used.
+**Given:** one fresh local AF_UNIX socket pair, and C6 configures only the next pair it creates: a private test
+helper arms a one-shot setting immediately before that pair, requests `SO_SNDBUF` and `SO_RCVBUF` of 4096 bytes
+on both descriptors, and reads each effective value back; pair creation fails and closes both descriptors rather
+than falling back to host defaults when any set or query operation errors or an effective value exceeds 65536
+bytes. Each end is adopted on a distinct selected loop with a distinct native context and owner thread. The
+payload is 2 MiB and its byte at absolute offset `i` is `i mod 256`; the producer submits the whole payload as one
+write and does not await it. A zero-length write is submitted after it on the same connection only to wake the
+loop: it is not a completion barrier for the earlier write, and the pending observation is the owner thread's
+post-`driveOnce` snapshot after event dispatch. The receiver end's adapter reads one initial slice and then
+submits no further read until that snapshot is taken. The bounded send and receive buffers hold at most 131072
+bytes, and with the shim's 256 KiB native read-ahead and the initial 4096-byte slice at most 397312 payload bytes
+are buffered or consumed before user reads resume, strictly below the 2 MiB write, so the write remains
+outstanding. That bound is the deterministic premise the scenario tests; the scenario does not claim a portable
+exact capacity. No external network, service, model, or live clock is used.
 
 **When:** the caller runs `nix develop -c bash tests/pipe.sh C6`.
 
@@ -420,18 +430,22 @@ field fails the `Then`, as does a nonpositive or over-cap read size, a non-conti
 that is not the paused total or not strictly between zero and the payload size, a resumed total other than the
 remainder, a completion that is not the full payload, a digest that is not 16 lowercase hex digits or that
 differs between the payload and received records, or a total that does not match the reads. A write, read or
-barrier failure is the scenario's `Then` failure, reported by the subject's nonzero exit; the executable reports
+wake-write failure is the scenario's `Then` failure, reported by the subject's nonzero exit; the executable reports
 its own indistinct-loop premise as a setup failure. The fixture prescribes neither a particular paused read count
 nor a particular resumed read count.
 
 **Limits:** the scenario observes the records the executable emitted at the shell boundary: the pending
-observation is the producer completion's one-shot cell still unset after the ordered barrier, not an elapsed
-interval or a portable measured buffer capacity; the digests summarise the payload and the received sequence,
-while the executable's own byte-by-byte cycle check is the direct order and content check, and a digest is not a
-mathematical proof against collisions; and the scenario observes the same native full-buffer write and completion
-path that `Pipe.connectedStream.write` awaits, rather than the adapter's accepted-count return, which C2 and C4
-already exercise. The fixture reaches no external network, service, model, or live clock, and uses only the local
-pair and the executable's staged records.
+observation is the owner thread's post-`driveOnce` snapshot of the producer completion's one-shot cell still
+unset after dispatch, not the zero-length write's delivery and not an elapsed interval; the zero-length write
+only wakes the loop, and its completion is not by itself evidence about the earlier write. The bounded-pair
+setup is deterministic for this pair because the helper applies the requested 4096-byte limits, reads each
+effective value back, and refuses pair creation rather than defaulting on an error or an effective value above
+65536; it is not a claim of a portable exact capacity or a timing bound. The digests summarise the payload and
+the received sequence, while the executable's own byte-by-byte cycle check is the direct order and content check,
+and a digest is not a mathematical proof against collisions. The scenario observes the same native full-buffer
+write and completion path that `Pipe.connectedStream.write` awaits, rather than the adapter's accepted-count
+return, which C2 and C4 already exercise. The fixture reaches no external network, service, model, or live clock,
+and uses only the local pair and the executable's staged records.
 
 ## C7 — a repeated adoption of the same end is refused and leaves the first connection usable
 

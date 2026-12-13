@@ -23,9 +23,10 @@
 # C5 closes the caller end through its connected-stream adapter, observes that only the caller's slot was released
 # and that the peer's slot still names its own loop's context, then closes the peer end and observes its slot
 # released.
-# C6 submits the whole 2 MiB payload as one unawaited producer write, stops the receiver after an initial slice,
-# observes the producer's completion still pending after an ordered barrier, then resumes the drain and binds the
-# received sequence to the payload by size and digest.
+# C6 bounds only the pair it creates, submits the whole 2 MiB payload as one unawaited producer write, stops the
+# receiver after an initial slice, wakes the loop with a zero-length write, observes the producer's completion
+# still pending in the owner thread's post-driveOnce snapshot, then resumes the drain and binds the received
+# sequence to the payload by size and digest.
 # C7 adopts the left end on loop A, offers that same opaque end to `End.adopt` on its loop again, and parses the
 # recorded refusal; it then binds the first connection's forward write and the peer's reads, and the peer's reverse
 # write and the first connection's reads, so the first adopted connection is shown to keep working in both
@@ -819,15 +820,17 @@ c5() {
 
 # --- C6 ------------------------------------------------------------------------------------------
 
-# c6 — the producer submits the whole 2 MiB payload as one unawaited write, then a zero-length write as an
-# ordered completion barrier; the receiver drains one initial slice and stops. After the barrier, the driver reads
-# the producer's one-shot completion cell without waiting and requires it unset; the receiver then resumes
-# draining, the driver awaits completion, and the chunks are scanned against the payload's own byte cycle. The
-# records are parsed in their declared order — paused reads, the pending observation, resumed reads, the
-# completion, the payload and received digests, and the final total — with the pending received count bound to
-# the paused reads, the completion to the full payload, the resumed total to the remainder, and the received
-# digest to the payload digest, so a write that already completed while the receiver was paused, a resumed drain
-# that did not deliver the rest, or an out-of-order sequence cannot pass.
+# c6 — a one-shot setting bounds only the next pair C6 creates: the helper requests 4096-byte send and receive
+# buffers, reads each effective value back, and fails pair creation rather than defaulting on any error or a
+# value above 65536. The producer submits the whole 2 MiB payload as one unawaited write; the receiver drains one
+# initial slice and stops. A zero-length write only wakes the loop after the payload. The driver then takes the
+# owner thread's post-driveOnce snapshot and requires the producer's one-shot completion cell still unset; the
+# receiver resumes draining, the driver awaits completion, and the chunks are scanned against the payload's own
+# byte cycle. The records are parsed in their declared order — paused reads, the pending observation, resumed
+# reads, the completion, the payload and received digests, and the final total — with the pending received count
+# bound to the paused reads, the completion to the full payload, the resumed total to the remainder, and the
+# received digest to the payload digest, so a write that already completed while the receiver was paused, a
+# resumed drain that did not deliver the rest, or an out-of-order sequence cannot pass.
 c6() {
   local rc line rec_phase
   local payload_size=2097152
