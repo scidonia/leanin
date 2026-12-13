@@ -732,13 +732,13 @@ task at its return.
 **Given:** one fresh carrier loop that the owning client creates, bootstraps and registers on its own thread,
 with no driver thread ever servicing it; one fresh local pipe pair from `Pipe.pair`; and the pair's left end
 submitted as `Pipe.End.adopt` on that loop, with the client driving the public adoption's step only to the point
-where the queued adoption is parked on the task's own cell. The client's step context is `Task.Ctx.unbound` with
-a push that fires the delivered continuation inline on the resolving thread. No network, live clock, filesystem,
-model, or mock is used.
+where the queued adoption is parked on the task's own cell. The same calling thread then completes one second
+public `LeanIn.Runtime.runFresh` call whose root finishes immediately, leaving the original loop still live with
+its adoption still pending. The client's step context is `Task.Ctx.unbound` with a push that fires the delivered
+continuation inline on the resolving thread. No network, live clock, filesystem, model, or mock is used.
 
-**When:** the caller runs `nix develop -c bash tests/pipe.sh C11`. The mode submits the adoption, confirms that
-the same task's continuation has not run — so the queued submission was accepted — and then calls
-`LeanIn.Runtime.npUvCtxFree` on the loop handle once, without awaiting the adoption task.
+**When:** the caller runs `nix develop -c bash tests/pipe.sh C11`; after that setup, the mode's contract action is
+one public `LeanIn.Runtime.npUvCtxFree` call on the original loop's handle, without awaiting the adoption task.
 
 **Then:** the executable's complete stdout is, in printed order, exactly two records, each appearing once with
 its declared field shape:
@@ -767,7 +767,11 @@ prescribes no error message, no timing, and no native event count.
 
 **Limits:** the scenario observes that this one accepted, queued adoption on this client-owned loop was settled
 with an error before the public free call returned `1`, and that both records name the same native context. The
-setup drives the public async value's step directly with `Task.Ctx.unbound` and fires its delivered continuation
+second `Runtime.runFresh` call is prior public setup on the same owner thread, with its own immediate no-op root;
+the scenario makes no assertion about registry internals or lookups, about which native teardown branch runs, or
+about how the release path is chosen. It observes only that the original loop's accepted adoption settled at the
+free-call boundary. The setup drives the public async value's step directly with `Task.Ctx.unbound` and fires its
+delivered continuation
 inline through `Task.Item.fire`; that is the test-only inline continuation path, not the executor's normal
 timing, and it is what makes the parked task's settlement observable without inspecting the join cell or
 polling. The fixture creates its loop with `CarrierLoop.new`, so that loop's owner is bound; `Task.Ctx.unbound`
