@@ -27,7 +27,7 @@ It asserts no relation itself; the shell fixture is what asserts the relations.
 ## Records
 
 Each scenario prints exactly one `rh|scenario=RH<N>|...` record. Numeric fields are decimal, hex fields
-are lower-case hexadecimal, and every hex byte field is paired with a decimal length; RH19's four round
+are lower-case hexadecimal, and every hex byte field is paired with a decimal length; RH19's five round
 trips each carry `sent`/`read` and `reply`/`recv` hex fields with the matching decimal length fields, all
 listed in its section. `-` is an absent thread identity or absent value, `none` is a value that was not
 recorded, and `failure` is the scenario's own staging failure.
@@ -51,6 +51,7 @@ rh|scenario=RH14|sourceTid=<tid>|targetOwner=<tid|->|rehome=<ok|refused|none>|re
 rh|scenario=RH15|ownerTid=<tid>|acceptOutcome=<ok|refused|none>|acceptKind=<kind>|acceptText=<text>|acceptDone=<0|1>|acceptReturnedConn=<0|1>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH16|ownerTid=<tid>|acceptRawOutcome=<ok|refused|none>|acceptRawKind=<kind>|acceptRawText=<text>|acceptRawDone=<0|1>|acceptRawReturnedConn=<0|1>|acceptRawFailure=<none|kind:text>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH18|targetTid=<tid>|firstAcceptPeerTag=<text>|secondAcceptPeerTag=<text>|firstAcceptHex=<hex>|secondAcceptHex=<hex>|firstAcceptOutcome=<ok|refused|none>|secondAcceptOutcome=<ok|refused|none>|peerSentAHex=<hex>|peerSentBHex=<hex>|clientFailureA=<none|kind:text>|clientFailureB=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
 ```
 
 `sourceTid`, `targetTid` and `callerTid` are the loop workers' and the caller's `IO.getTID` readings.
@@ -85,6 +86,16 @@ RH10a's `extraPeerConnected` records that the extra public peer's connect comple
 RH14's `targetOwner` is `-` for the never-bound target, which is the public observation that the loop
 has no owner. RH15's and RH16's `acceptReturnedConn`/`acceptRawReturnedConn` record whether a refusal
 nevertheless produced a `Conn`; `abortFailure` records only the abort control itself failing.
+
+RH19's `teardown*` fields are its source-worker-teardown subcase. `teardownSourceDrove` and
+`teardownTargetDrove` record the same ordered source-then-target drive gate as `postCommitSourceDrove`
+and `postCommitTargetDrove`, and `teardownTaskPending` records that the public task cell was still
+unresolved immediately before the source worker's stop was requested. `teardownSourceFinished` records
+the worker's own exit and `teardownWorkerFailure` the failure that exit reported. `teardownResult` is the
+cell's selected outcome, `teardownMovedLoop` the moved connection's `Conn.acceptedLoopId?`, the
+`teardown*SentHex`/`ReadHex`/`ReplyHex`/`RecvHex` and `*Len` fields its target round trip, and
+`teardownCloseFailure` only the moved connection's close. None of these is reused by the post-commit
+cancellation case, whose fields are `postCommit*`.
 
 ## Limits
 
@@ -570,12 +581,13 @@ The peer, target-worker and staging failure fields are `none` (`clientFailureA =
 would hand the first admitted accept the second connection, which the peer-tag binding detects without
 depending on a thread race.
 
-## RH19 — cancellation across the commit boundary and the default source driver (new-surface no-red)
+## RH19 — cancellation, source teardown and the default source driver (new-surface no-red)
 
 **Actor.** A client holding fresh accepted source `Conn`s and local loopback peers.
 
-**Boundary.** Public `Conn.rehome`, public `Task.Task.cancel`, public `Listener.accept`, and the
-subsequent connection I/O.
+**Boundary.** Public `Conn.rehome`, public `Task.Task.cancel`, public `Listener.accept`, the source
+worker's own stop and exit through the fixture's `LoopWorker.finish` control, and the subsequent
+connection I/O.
 
 **Given — admitted, not applied.** The source owner is held in a non-polling gate, so the queued move
 cannot be applied. The client spawns `Conn.rehome` and passes a caller-side launch barrier after the
@@ -624,6 +636,37 @@ the target round trip: `postCommitSentHex = postCommitReadHex = hex("rh19-post-c
 lengths from the literals. A refusal, a sentinel result or a rollback here fails this `Then`;
 completion wins once the source commit is admitted.
 
+**Given — commit admitted, source teardown pending.** A fresh source `Conn`, accepted on a distinct source
+worker loop and rehomed to the caller's own live loop, follows the same ordered gate as the
+cancellation case. The source owner is held outside native polling before the move starts, and the
+client spawns public `Conn.rehome` and passes a caller-side launch barrier with the public task cell
+still unresolved. The source owner then drives once, applying `SUB_REHOME` and queuing the duplicated
+descriptor, and the fixture records `teardownSourceDrove = 1` before gating the owner ahead of another
+drive. The target owner then drives once: `SUB_REHOME_FD` is applied and the commit admitted, and it
+acknowledges after the drive returns with `teardownTargetDrove = 1`. The caller's task cell is still
+unresolved, and the fixture records `teardownTaskPending = 1` immediately before the teardown. No sleep,
+native-state read or new public seam is used; `commit_owned` is constructed by this ordered public gate
+sequence, not observed.
+
+**When — source-worker teardown, before delivery.** While the cell is still unresolved, the client
+requests the source worker's stop and releases the gated item, then waits for the worker's own exit
+through `LoopWorker.finish`. The stop is requested before the gate is released, so the worker's next
+iteration observes it instead of driving the admitted commit; the worker exits and its
+`CarrierLoop.shutdownAndFree` runs `CarrierLoop.stop`/`abortAll` teardown on the source loop.
+`teardownSourceFinished = 1` records that worker exit and `teardownWorkerFailure = none` that the
+teardown recorded no failure.
+
+**Then — source-worker teardown, before delivery.** Teardown neither refuses nor rolls back the admitted
+commit: the cell resolves `.ok moved` (`teardownResult = ok`), and `teardownMovedLoop = targetTid`. The
+moved Conn carries the target round trip: `teardownSentHex = teardownReadHex =
+hex("rh19-post-teardown-request\n")` with `teardownSentLen = teardownReadLen` equal to that literal's
+decimal byte length, and `teardownReplyHex = teardownRecvHex = hex("rh19-post-teardown-reply\n")` with
+`teardownReplyLen = teardownRecvLen` equal to its decimal byte length, the shell deriving both lengths
+from the literals. That Conn's own close completes (`teardownCloseFailure = none`), so the target loop
+still owns and services the adopted connection after the source loop is gone. A refusal, a sentinel
+result, an abort error, or an orphaned adopted target fails this `Then`; the commit-owned outcome is the
+only one this subcase selects.
+
 **When — after delivery (supplementary).** On a second fresh `Conn`, the client awaits public rehome
 success — the source commit and the moved `Conn` have been delivered — and then calls `Task.Task.cancel`
 on the moved task with the same sentinel.
@@ -661,10 +704,14 @@ drafting. The current decision is the successful restart.
 admitted/pre-delivery subcase constructs that phase with the ordered public gates above — gated target,
 one source drive that applies `SUB_REHOME` and queues before the source gates, one acknowledged target
 drive that admits the commit — with the caller's task cell still pending at the cancellation. It claims
-no direct admission observation and adds no seam. Independent source review verifies the
-cancellation/commit linearization and adopted-target cleanup, including the reserved target close. No
-assertion is made on registration or reservation flags, native identifiers, or file descriptors; those
-retirements are owner-side and source-reviewed.
+no direct admission observation and adds no seam. The target teardown owns closing an adopted target,
+and independent source review verifies the cancellation/commit linearization and that defensive
+close-before-refusal path. No assertion is made on registration or reservation flags, native
+identifiers, or file descriptors; those retirements are owner-side and source-reviewed. The
+source-worker-teardown subcase reuses that same ordered gate sequence and replaces the caller
+cancellation with the worker's own stop and exit, asserting the commit-wins `.ok moved` result and the
+target round trip; the commit-owned reserved completion must still deliver the moved Conn after the
+source loop is torn down.
 
 **Expected pre-fix result.** The base revision
 `6e1e3e6cce0d90c14ebdf1aa9d44145863b86ccf` has no public `Conn.rehome`, so RH19 is new-surface no-red:

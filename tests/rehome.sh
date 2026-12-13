@@ -44,10 +44,11 @@
 # RH18: two public accepts admitted in order while the owner is held receive peers A and B in that order.
 # RH19: cancellation before source apply settles with the sentinel and leaves the source usable; the
 # target is then filled to the C-derived capacity; a move cancelled after the target admitted the source
-# commit but before delivery still yields ok with the moved loop and a usable moved Conn, while the
-# post-delivery cancel stays supplementary; the default-context pump is present before listener close and
-# is retired through the public takeover/releaseDriver handoff until pumpTid? reports none, after which
-# the default source restarts and serves the exact default operands.
+# commit but before delivery still yields ok with the moved loop and a usable moved Conn; the same ordered
+# drive gate followed by the source worker's own stop and exit also yields the single ok outcome with a
+# usable moved target Conn, while the post-delivery cancel stays supplementary; the default-context pump
+# is present before listener close and is retired through the public takeover/releaseDriver handoff until
+# pumpTid? reports none, after which the default source restarts and serves the exact default operands.
 #
 # The shell derives MAX_CONN and MAX_SUBMIT from c/netuv.c and passes them as REHOME_MAX_CONN and
 # REHOME_MAX_SUBMIT; no capacity is copied into the fixture. Exit 0 when every selected record holds, 1
@@ -135,6 +136,8 @@ readonly lit_rh19_moved_request=$'rh19-moved-request\n'
 readonly lit_rh19_moved_reply=$'rh19-moved-reply\n'
 readonly lit_rh19_post_commit_request=$'rh19-post-commit-request\n'
 readonly lit_rh19_post_commit_reply=$'rh19-post-commit-reply\n'
+readonly lit_rh19_post_teardown_request=$'rh19-post-teardown-request\n'
+readonly lit_rh19_post_teardown_reply=$'rh19-post-teardown-reply\n'
 readonly lit_rh19_default_request=$'rh19-default-request\n'
 readonly lit_rh19_default_reply=$'rh19-default-reply\n'
 readonly lit_tag_a='A'
@@ -162,6 +165,8 @@ hex_rh19_moved_request="$(hex_of "$lit_rh19_moved_request")"
 hex_rh19_moved_reply="$(hex_of "$lit_rh19_moved_reply")"
 hex_rh19_post_commit_request="$(hex_of "$lit_rh19_post_commit_request")"
 hex_rh19_post_commit_reply="$(hex_of "$lit_rh19_post_commit_reply")"
+hex_rh19_post_teardown_request="$(hex_of "$lit_rh19_post_teardown_request")"
+hex_rh19_post_teardown_reply="$(hex_of "$lit_rh19_post_teardown_reply")"
 hex_rh19_default_request="$(hex_of "$lit_rh19_default_request")"
 hex_rh19_default_reply="$(hex_of "$lit_rh19_default_reply")"
 hex_tag_a="$(hex_of "$lit_tag_a")"
@@ -189,6 +194,8 @@ len_rh19_moved_request="$(byte_len "$lit_rh19_moved_request")"
 len_rh19_moved_reply="$(byte_len "$lit_rh19_moved_reply")"
 len_rh19_post_commit_request="$(byte_len "$lit_rh19_post_commit_request")"
 len_rh19_post_commit_reply="$(byte_len "$lit_rh19_post_commit_reply")"
+len_rh19_post_teardown_request="$(byte_len "$lit_rh19_post_teardown_request")"
+len_rh19_post_teardown_reply="$(byte_len "$lit_rh19_post_teardown_reply")"
 len_rh19_default_request="$(byte_len "$lit_rh19_default_request")"
 len_rh19_default_reply="$(byte_len "$lit_rh19_default_reply")"
 
@@ -670,10 +677,11 @@ check_RH18() {
 
 # RH19: cancellation before source apply settles with the sentinel and leaves the source usable; the
 # target is then filled to the C-derived capacity; cancellation after the target admits the source commit
-# but before delivery still resolves ok with the moved Conn; cancellation after delivery does not
-# overwrite the moved Conn; the default pump is present before listener close and is retired through the
-# public takeover/releaseDriver handoff until pumpTid? reports none, with the default source restarting
-# and serving the exact default operands.
+# but before delivery still resolves ok with the moved Conn; the same ordered gate followed by the source
+# worker's own stop and exit selects the single ok outcome with the moved Conn on the target loop serving
+# the teardown operands; cancellation after delivery does not overwrite the moved Conn; the default pump
+# is present before listener close and is retired through the public takeover/releaseDriver handoff until
+# pumpTid? reports none, with the default source restarting and serving the exact default operands.
 check_RH19() {
   local line="$1" before tid
   expect_field "$line" preApplyPending 1
@@ -705,6 +713,26 @@ check_RH19() {
   expect_field "$line" postCommitReadLen "$len_rh19_post_commit_request"
   expect_field "$line" postCommitReplyLen "$len_rh19_post_commit_reply"
   expect_field "$line" postCommitRecvLen "$len_rh19_post_commit_reply"
+  # Source-worker teardown after commit admission, before delivery: the same ordered source-then-target
+  # drive gate, then the worker's own stop and exit. The committed move must still be the single ok
+  # outcome on the target loop, with its target round trip bound to the teardown literals.
+  expect_field "$line" teardownSourceDrove 1
+  expect_field "$line" teardownTargetDrove 1
+  expect_field "$line" teardownTaskPending 1
+  expect_field "$line" teardownSourceFinished 1
+  expect_field "$line" teardownResult ok
+  expect_nat "$line" teardownMovedLoop
+  expect_same "$line" teardownMovedLoop targetTid
+  expect_field "$line" teardownSentHex "$hex_rh19_post_teardown_request"
+  expect_field "$line" teardownReadHex "$hex_rh19_post_teardown_request"
+  expect_field "$line" teardownReplyHex "$hex_rh19_post_teardown_reply"
+  expect_field "$line" teardownRecvHex "$hex_rh19_post_teardown_reply"
+  expect_field "$line" teardownSentLen "$len_rh19_post_teardown_request"
+  expect_field "$line" teardownReadLen "$len_rh19_post_teardown_request"
+  expect_field "$line" teardownReplyLen "$len_rh19_post_teardown_reply"
+  expect_field "$line" teardownRecvLen "$len_rh19_post_teardown_reply"
+  expect_field "$line" teardownWorkerFailure none
+  expect_field "$line" teardownCloseFailure none
   expect_field "$line" postCancelResult ok
   expect_nat "$line" postCancelMovedLoop
   expect_same "$line" postCancelMovedLoop targetTid
