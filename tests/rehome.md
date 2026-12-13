@@ -16,8 +16,9 @@ standard `on_conn` path.
 The actor in every scenario is a runtime client holding a fresh accepted `Conn` and invoking the public
 `Conn.rehome` route (RH1-RH14 and RH19), or holding a live listener whose carrier-thread registry entry was
 replaced (RH15/RH16), or two public accepts admitted in a known order (RH18), or a distinct foreign thread
-invoking the private runtime-module test-only alias to the stop path of an owner-held loop (RH20). The
-alias is a test seam, not a public route. The boundary is one
+invoking the private fixture-local test-only alias in `LeanIn/Exe/RehomeTest.lean`, which wraps the existing
+public `CarrierLoop.stop`, to reach the stop path of an owner-held loop (RH20). The alias is a test seam,
+not a public route. The boundary is one
 `lake exe rehomeTest RH<N>` process driven by
 `nix develop -c bash tests/rehome.sh RH<N>`. Each case uses real same-host loopback peers, real per-loop
 executors, and in-process gates and latches; no scenario reaches an external network, a model, a live
@@ -780,9 +781,10 @@ reserved completion must still deliver the moved Conn after the source loop is t
 
 **Actor.** A scenario driver thread and a distinct owner thread holding one live, bound carrier loop.
 
-**Boundary.** `lake exe rehomeTest RH20`, then the private runtime-module test-only alias to the loop's
-stop path, invoked from the driver thread while a different thread owns the loop. The alias is a test
-seam; no public `CarrierLoop.stop` route is advertised.
+**Boundary.** `lake exe rehomeTest RH20`, then the private fixture-local test-only alias in
+`LeanIn/Exe/RehomeTest.lean`, which wraps the existing public `CarrierLoop.stop`, invoked from the driver
+thread while a different thread owns the loop. The alias is a test seam; no public `CarrierLoop.stop` route
+is advertised.
 
 **Given.** The owner thread creates, binds, bootstraps and registers its carrier loop, records its
 thread id, and waits on a one-shot latch. The driver thread is not the owner. While the owner is gated

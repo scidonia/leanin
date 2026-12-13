@@ -53,9 +53,10 @@
 # unchanged; the default-context pump is present before listener close and is retired through the public
 # takeover/releaseDriver handoff until pumpTid? reports none, after which the default source restarts and
 # serves the exact default operands.
-# RH20: a foreign thread invokes the private test-only alias to the loop's stop path while the loop's owner
-# is a different thread; the call returns the typed owner-required refusal before any stop effect, the owner
-# then stops and releases the loop normally, and its executor holds no work or parked waiter afterwards.
+# RH20: a foreign thread invokes the private fixture-local alias in LeanIn/Exe/RehomeTest.lean, which wraps
+# the existing public CarrierLoop.stop, to reach the loop's stop path while the loop's owner is a different
+# thread; the call returns the typed owner-required refusal before any stop effect, then the owner stops and
+# releases the loop normally, and its executor holds no work or parked waiter afterwards.
 #
 # The shell derives MAX_CONN and MAX_SUBMIT from c/netuv.c and passes them as REHOME_MAX_CONN and
 # REHOME_MAX_SUBMIT; no capacity is copied into the fixture. Exit 0 when every selected record holds, 1
@@ -801,9 +802,10 @@ check_RH19() {
 
 # RH20: the owner thread holds a live, bound loop and the driver thread is not the owner. In the same run
 # the owner executor first reports held work and then a parked waiter as positive controls; the private
-# test-only stop alias must refuse before any stop effect with the typed owner-required error; the owner
-# then stops and releases the loop normally, exits, and leaves no held work or parked waiter behind. The
-# scenario creates no connection, so no adopted handle is involved.
+# fixture-local alias in LeanIn/Exe/RehomeTest.lean, which wraps the existing public CarrierLoop.stop, must
+# refuse before any stop effect with the typed owner-required error; the owner then stops and releases the
+# loop normally, exits, and leaves no held work or parked waiter behind. The scenario creates no connection,
+# so no adopted handle is involved.
 check_RH20() {
   local line="$1" text owner
   expect_nat "$line" ownerTid
