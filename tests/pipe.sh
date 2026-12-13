@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# Pipe-pair contract checks: see tests/pipe.md.
+#
+#   nix develop -c bash tests/pipe.sh C1
+#
+# The fixture is local only: it drives the test-only `pipeTest` executable, which creates one unbound local
+# AF_UNIX socket pair and adopts one end on each of two carrier loops running on two dedicated threads. It reaches
+# no external network, service, model or live clock. Its exit statuses classify a run exactly:
+#   0   the scenario passed
+#   1   the scenario's own Then failed (an adoption refusal, or the subject's missing, repeated, malformed or
+#       empty record or field, or a reported endpoint/loop relation that does not hold)
+#   2   setup only (a missing executable, the subject's own indistinct-loop premise, or GNU timeout failing to
+#       run the subject, statuses 125-127)
+#   124 the subject outlived the bounded invocation (subject watchdog expiry; neither Then nor setup)
+#   137 the subject was terminated by SIGKILL (neither Then nor setup)
+set -u -o pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root" || {
+  printf 'pipe-contract: SETUP ERROR: cannot enter %s\n' "$repo_root" >&2
+  exit 2
+}
+
+readonly WATCHDOG="${LEANIN_WATCHDOG:-60}"
+readonly EXE=".lake/build/bin/pipeTest"
+
+setup_error() {
+  printf 'pipe-contract: SETUP ERROR: %s\n' "$1" >&2
+  shift
+  local detail
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 2
+}
+
+note() { printf '%s\n' "$*"; }
+bounded() { timeout "$WATCHDOG" "$@"; }
+then_failed() { printf '%s\n' "$1"; exit 1; }
+
+watchdog_expired() { # <scenario> <detail>...
+  printf 'pipe-contract: WATCHDOG EXPIRED: %s: the subject did not finish within %ss; this is neither a Then nor a setup failure\n' "$1" "$WATCHDOG" >&2
+  shift
+  local detail
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 124
+}
+
+sigkill_terminated() { # <scenario> <detail>...
+  printf 'pipe-contract: TERMINATED: %s: the subject was terminated by SIGKILL; this is neither a Then nor a setup failure\n' "$1" >&2
+  shift
+  local detail
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 137
+}
+
+# subject_status <scenario> <rc> <stdout file> <stderr file> — a zero subject exit proceeds to the scenario's own
+# Then. The subject reports its own indistinct-loop premise as exit 2, which is setup. A nonzero one otherwise is
+# classified: 124 is the subject outliving the watchdog, 137 is a SIGKILL termination, and GNU timeout's own
+# execution errors (125-127) are setup failures. Every other nonzero exit, notably a refused adoption at 1, is the
+# subject's observable outcome and fails the scenario's own Then. The stdout file is read only to report it; the
+# scenario parses that file directly so trailing newlines are not stripped.
+subject_status() {
+  local id="$1" rc="$2" outfile="$3" errfile="$4" err out
+  out="$(cat "$outfile" 2>/dev/null || true)"
+  err="$(cat "$errfile" 2>/dev/null || true)"
+  case "$rc" in
+  0) return 0 ;;
+  124) watchdog_expired "$id" "stdout: [$out]" "stderr: [$err]" ;;
+  137) sigkill_terminated "$id" "stdout: [$out]" "stderr: [$err]" ;;
+  2)
+    setup_error "$id: the subject could not establish its setup premise (exit 2)" \
+      "stdout: [$out]" "stderr: [$err]"
+    ;;
+  125 | 126 | 127)
+    setup_error "$id: GNU timeout could not run the subject (exit $rc)" "stdout: [$out]" "stderr: [$err]"
+    ;;
+  *)
+    then_failed "$id: the subject exited $rc: stdout=[$out] stderr=[$err]"
+    ;;
+  esac
+}
+
+[ "$#" -eq 1 ] ||
+  setup_error "expected one scenario id" \
+    "usage: nix develop -c bash tests/pipe.sh <C1>"
+scenario="$1"
+
+[ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build pipeTest"
+
+tmp="$(mktemp -d)"
+cleanup() { rm -rf "$tmp"; }
+trap cleanup EXIT
+
+# --- record reading ------------------------------------------------------------------------------
+
+# tokens <record> — the |-separated fields of a record, one per line.
+tokens() { printf '%s\n' "$1" | tr '|' '\n'; }
+
+# field <key> <record> — the record's single nonempty `key=` value. Absent, repeated or empty fails, so a value
+# is never bound from a neighbouring field or a repeat of the key.
+field() {
+  local key="$1" rec="$2" tok n=0 val=""
+  while IFS= read -r tok; do
+    case "$tok" in
+    "$key="*)
+      n=$((n + 1))
+      val="${tok#"$key="}"
+      ;;
+    esac
+  done < <(tokens "$rec")
+  [ "$n" -eq 1 ] && [ -n "$val" ] || return 1
+  printf '%s' "$val"
+}
+
+# bound_field <variable> <key> <record> <what> — bind the subject record's single nonempty `key` value. A
+# missing, repeated or empty subject field is an observable outcome, so it fails the scenario's own Then.
+bound_field() {
+  local var="$1" key="$2" rec="$3" what="$4" val
+  val="$(field "$key" "$rec")" ||
+    then_failed "$what has no single nonempty $key field (record: [$rec])"
+  printf -v "$var" '%s' "$val"
+}
+
+# fields_of <record> — the record with its id and label fields removed.
+fields_of() {
+  local rec="$1"
+  case "$rec" in
+  *'|'*'|'*) printf '%s' "${rec#*|*|}" ;;
+  *) printf '%s' "$rec" ;;
+  esac
+}
+
+# record_is <fields> <key>... — true when `fields_of` output splits into exactly the named `key=value` fields, in
+# that order, each nonempty and appearing once. A near miss that keeps the expected tokens cannot pass.
+record_is() {
+  local rec="$1"
+  shift
+  local -a want=("$@")
+  local tok n=0 k
+  while IFS= read -r tok; do
+    k="${want[$n]:-}"
+    [ -n "$k" ] || return 1
+    case "$tok" in
+    "$k="?*) : ;;
+    *) return 1 ;;
+    esac
+    n=$((n + 1))
+  done < <(tokens "$rec")
+  [ "$n" -eq "${#want[@]}" ]
+}
+
+# line_count_is <file> <count> <what> — the subject's stdout file holds exactly that many record lines and no
+# blank line, including a trailing one. `mapfile` reads the file byte-preserving, so a final empty line is an
+# extra record and fails; a missing, extra or blank line is the subject's observable outcome.
+line_count_is() {
+  local file="$1" want="$2" what="$3"
+  local -a lines=()
+  mapfile -t lines < "$file"
+  [ "${#lines[@]}" -eq "$want" ] ||
+    then_failed "$what: expected $want record lines, got ${#lines[@]} (stdout: [$(cat "$file")])"
+  local line
+  for line in "${lines[@]}"; do
+    [ -n "$line" ] || then_failed "$what printed a blank record line (stdout: [$(cat "$file")])"
+  done
+}
+
+# single_line <file> <prefix> <what> — the one nonempty stdout line beginning with <prefix>. None or more than
+# one is the subject's observable outcome, so it fails the scenario's own Then.
+single_line() {
+  local file="$1" prefix="$2" what="$3" line found="" n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    case "$line" in
+    "$prefix"*)
+      n=$((n + 1))
+      found="$line"
+      ;;
+    esac
+  done < "$file"
+  [ "$n" -eq 1 ] ||
+    then_failed "$what: expected exactly one $prefix line, found $n (stdout: [$(cat "$file")])"
+  printf '%s' "$found"
+}
+
+# named_line <file> <prefix> <key> <value> <what> — the one nonempty stdout line beginning with <prefix> whose
+# single nonempty <key> field equals <value>. None or more than one is the subject's observable outcome.
+named_line() {
+  local file="$1" prefix="$2" key="$3" value="$4" what="$5" line val found="" n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    case "$line" in
+    "$prefix"*)
+      val="$(field "$key" "$line")" || continue
+      if [ "$val" = "$value" ]; then
+        n=$((n + 1))
+        found="$line"
+      fi
+      ;;
+    esac
+  done < "$file"
+  [ "$n" -eq 1 ] ||
+    then_failed "$what: expected exactly one $prefix line with $key=$value, found $n (stdout: [$(cat "$file")])"
+  printf '%s' "$found"
+}
+
+# require_decimal <value> <what> — a thread id or native context handle the subject reports as one decimal
+# number. A missing value or the executable's `-` placeholder fails the scenario's own Then.
+require_decimal() {
+  local value="$1" what="$2"
+  case "$value" in
+  '' | *[!0-9]*) then_failed "$what is not a decimal observation: [$value]" ;;
+  esac
+}
+
+# --- scenarios -----------------------------------------------------------------------------------
+
+c1() {
+  local out rc rec_pair rec_adopt rec_loop_a rec_loop_b rec_end_a rec_end_b
+  local ends caller first second
+  local loop_a_tid loop_a_ctx loop_b_tid loop_b_ctx
+  local end_a_ctx end_b_ctx
+
+  bounded "$EXE" c1 >"$tmp/c1.out" 2>"$tmp/c1.err"
+  rc=$?
+  subject_status C1 "$rc" "$tmp/c1.out" "$tmp/c1.err"
+
+  line_count_is "$tmp/c1.out" 6 C1
+
+  rec_pair="$(single_line "$tmp/c1.out" "pipe|pair|" C1)"
+  record_is "$(fields_of "$rec_pair")" ends ||
+    then_failed "C1: pair record does not have the declared ends shape: $rec_pair"
+  bound_field ends ends "$rec_pair" "C1 pair record"
+
+  rec_adopt="$(single_line "$tmp/c1.out" "pipe|adopt|" C1)"
+  record_is "$(fields_of "$rec_adopt")" caller first second ||
+    then_failed "C1: adoption record does not have the declared caller/first/second shape: $rec_adopt"
+  bound_field caller caller "$rec_adopt" "C1 adoption record"
+  bound_field first first "$rec_adopt" "C1 adoption record"
+  bound_field second second "$rec_adopt" "C1 adoption record"
+
+  rec_loop_a="$(named_line "$tmp/c1.out" "pipe|loop|" name a C1)"
+  record_is "$(fields_of "$rec_loop_a")" name tid ctx ||
+    then_failed "C1: loop a record does not have the declared name/tid/ctx shape: $rec_loop_a"
+  bound_field loop_a_tid tid "$rec_loop_a" "C1 loop a record"
+  bound_field loop_a_ctx ctx "$rec_loop_a" "C1 loop a record"
+
+  rec_loop_b="$(named_line "$tmp/c1.out" "pipe|loop|" name b C1)"
+  record_is "$(fields_of "$rec_loop_b")" name tid ctx ||
+    then_failed "C1: loop b record does not have the declared name/tid/ctx shape: $rec_loop_b"
+  bound_field loop_b_tid tid "$rec_loop_b" "C1 loop b record"
+  bound_field loop_b_ctx ctx "$rec_loop_b" "C1 loop b record"
+
+  rec_end_a="$(named_line "$tmp/c1.out" "pipe|end|" name a C1)"
+  record_is "$(fields_of "$rec_end_a")" name ctx ||
+    then_failed "C1: end a record does not have the declared name/ctx shape: $rec_end_a"
+  bound_field end_a_ctx ctx "$rec_end_a" "C1 end a record"
+
+  rec_end_b="$(named_line "$tmp/c1.out" "pipe|end|" name b C1)"
+  record_is "$(fields_of "$rec_end_b")" name ctx ||
+    then_failed "C1: end b record does not have the declared name/ctx shape: $rec_end_b"
+  bound_field end_b_ctx ctx "$rec_end_b" "C1 end b record"
+
+  [ "$ends" = "2" ] ||
+    then_failed "C1: pair ends=[$ends] expected 2 (record: $rec_pair)"
+  [ "$first" = "a" ] ||
+    then_failed "C1: first adopted end=[$first] expected a (record: $rec_adopt)"
+  [ "$second" = "b" ] ||
+    then_failed "C1: second adopted end=[$second] expected b (record: $rec_adopt)"
+
+  require_decimal "$caller" "C1 adoption caller thread id"
+  require_decimal "$loop_a_tid" "C1 loop a owner thread id"
+  require_decimal "$loop_b_tid" "C1 loop b owner thread id"
+  require_decimal "$loop_a_ctx" "C1 loop a native context"
+  require_decimal "$loop_b_ctx" "C1 loop b native context"
+
+  [ "$loop_a_ctx" != "$loop_b_ctx" ] ||
+    then_failed "C1: the two selected loops report the same native context [$loop_a_ctx]"
+  [ "$loop_a_tid" != "$loop_b_tid" ] ||
+    then_failed "C1: the two selected loops report the same owner thread [$loop_a_tid]"
+  [ "$caller" != "$loop_a_tid" ] ||
+    then_failed "C1: the adoption caller thread [$caller] is loop a's owner"
+  [ "$caller" != "$loop_b_tid" ] ||
+    then_failed "C1: the adoption caller thread [$caller] is loop b's owner"
+
+  case "$end_a_ctx" in
+  -) then_failed "C1: end a reported no live native context (record: $rec_end_a)" ;;
+  esac
+  case "$end_b_ctx" in
+  -) then_failed "C1: end b reported no live native context (record: $rec_end_b)" ;;
+  esac
+  require_decimal "$end_a_ctx" "C1 end a native context"
+  require_decimal "$end_b_ctx" "C1 end b native context"
+
+  [ "$end_a_ctx" = "$loop_a_ctx" ] ||
+    then_failed "C1: end a's actual native context [$end_a_ctx] is not the selected loop a handle [$loop_a_ctx]"
+  [ "$end_b_ctx" = "$loop_b_ctx" ] ||
+    then_failed "C1: end b's actual native context [$end_b_ctx] is not the selected loop b handle [$loop_b_ctx]"
+  [ "$end_a_ctx" != "$end_b_ctx" ] ||
+    then_failed "C1: both adopted ends report the same native context [$end_a_ctx]"
+
+  note "C1|ok|$rec_pair|$rec_adopt|$rec_loop_a|$rec_loop_b|$rec_end_a|$rec_end_b"
+}
+
+case "$scenario" in
+C1) c1 ;;
+*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1>" ;;
+esac
+
+exit 0
