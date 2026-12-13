@@ -11,6 +11,7 @@
 #   nix develop -c bash tests/pipe.sh C8
 #   nix develop -c bash tests/pipe.sh C9
 #   nix develop -c bash tests/pipe.sh C10
+#   nix develop -c bash tests/pipe.sh C11
 #
 # The fixture is local only: it drives the test-only `pipeTest` executable, which creates one unbound local
 # AF_UNIX socket pair and adopts one end on each of two carrier loops running on two dedicated threads. C2 also
@@ -42,15 +43,20 @@
 # adapter, reads it on the peer through the same adapter, then calls and awaits that writer adapter's `flush` and
 # binds its reported context to the writer's adoption context; the peer's read identifies the route and is not a
 # flush barrier.
+# C11 owns one fresh carrier loop on the client's own thread with no driver, submits one public `Pipe.End.adopt`
+# on it, and calls the public `LeanIn.Runtime.npUvCtxFree` while that adoption is pending. It requires the same
+# adoption task's settlement marker, with an `IO.Error` outcome, to precede the free-return marker and binds both
+# to one native context, so the task was settled before the free call's complete-teardown result returned; a
+# still-pending task fails the Then instead of timing out.
 # The fixture reaches no external network, service, model or live clock. Its exit statuses classify a run exactly:
 #   0   the scenario passed
 #   1   the scenario's own Then failed (an adoption, write, shutdown, read, flush or close refusal, a read error,
 #       or the subject's missing, repeated, malformed or empty record or field, or a reported endpoint/loop,
 #       source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal,
-#       unused-end disposal/end-of-stream, spent-end disposal/repeat, flush refusal/result-context, or
-#       close-error/descriptor relation that does not hold)
-#   2   setup only (a missing executable, the subject's own indistinct-loop premise, or GNU timeout failing to
-#       run the subject, statuses 125-127)
+#       unused-end disposal/end-of-stream, spent-end disposal/repeat, flush refusal/result-context,
+#       context-free/adoption-settlement, or close-error/descriptor relation that does not hold)
+#   2   setup only (a missing executable, the subject's own indistinct-loop premise, a C11 adoption that had
+#       already settled before the free call, or GNU timeout failing to run the subject, statuses 125-127)
 #   124 the subject outlived the bounded invocation (subject watchdog expiry; neither Then nor setup)
 #   137 the subject was terminated by SIGKILL (neither Then nor setup)
 set -u -o pipefail
@@ -121,7 +127,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9|C10>"
+    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9|C10|C11>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build pipeTest"
@@ -1619,6 +1625,80 @@ c10() {
   note "C10|ok|$rec_adopt_writer|$rec_adopt_peer|$rec_write|reads=$n_reads|joined=$joined|$rec_flush"
 }
 
+# --- C11 ------------------------------------------------------------------------------------------
+
+# c11 — one runtime client owns a fresh carrier loop on the calling thread, bootstraps and registers it, and
+# submits one public `Pipe.End.adopt` on it, driving the adoption's step only as far as the park. No thread
+# drives the loop, so the queued submission cannot complete. The client then calls the public
+# `LeanIn.Runtime.npUvCtxFree` on that loop's handle once. The subject prints the same adoption task's state at
+# that boundary first and the free call's result second, so a settlement marker can only precede the
+# free-return marker when that task recorded it during the call. The fixture binds both records to one context
+# and requires free result 1 and settlement with result=error; a pending task fails the Then.
+c11() {
+  local rc adopt_line free_line adopt_ctx adopt_after adopt_state adopt_result free_ctx free_result
+  local -a lines=()
+  bounded "$EXE" c11 >"$tmp/c11.out" 2>"$tmp/c11.err"
+  rc=$?
+  subject_status C11 "$rc" "$tmp/c11.out" "$tmp/c11.err"
+
+  mapfile -t lines < "$tmp/c11.out"
+  [ "${#lines[@]}" -eq 2 ] ||
+    then_failed "C11: expected the adoption-boundary record and the free-return record, got ${#lines[@]} line(s) (stdout: [$(cat "$tmp/c11.out")])"
+  adopt_line="${lines[0]}"
+  free_line="${lines[1]}"
+  [ -n "$adopt_line" ] || then_failed "C11 printed a blank first record line (stdout: [$(cat "$tmp/c11.out")])"
+  [ -n "$free_line" ] || then_failed "C11 printed a blank second record line (stdout: [$(cat "$tmp/c11.out")])"
+
+  case "$adopt_line" in
+  "pipe|adopt|"*) : ;;
+  *) then_failed "C11: the free-return record precedes any adoption-settlement record (stdout: [$(cat "$tmp/c11.out")])" ;;
+  esac
+  bound_field adopt_ctx ctx "$adopt_line" "C11 adoption record"
+  require_decimal "$adopt_ctx" "C11 adoption record context"
+  bound_field adopt_after after "$adopt_line" "C11 adoption record"
+  [ "$adopt_after" = "free" ] ||
+    then_failed "C11: the adoption record reports after=[$adopt_after], expected free (record: $adopt_line)"
+  bound_field adopt_state state "$adopt_line" "C11 adoption record"
+  case "$adopt_state" in
+  pending)
+    record_is "$(fields_of "$adopt_line")" ctx after state ||
+      then_failed "C11: the pending adoption record does not have the declared ctx/after/state shape: $adopt_line"
+    ;;
+  settled)
+    record_is "$(fields_of "$adopt_line")" ctx after state result ||
+      then_failed "C11: the settled adoption record does not have the declared ctx/after/state/result shape: $adopt_line"
+    bound_field adopt_result result "$adopt_line" "C11 adoption record"
+    ;;
+  *)
+    then_failed "C11: the adoption record reports state=[$adopt_state], expected pending or settled (record: $adopt_line)"
+    ;;
+  esac
+
+  case "$free_line" in
+  "pipe|free|"*) : ;;
+  *) then_failed "C11: the second record is not the free-return record: $free_line" ;;
+  esac
+  record_is "$(fields_of "$free_line")" ctx result ||
+    then_failed "C11: the free-return record does not have the declared ctx/result shape: $free_line"
+  bound_field free_ctx ctx "$free_line" "C11 free-return record"
+  require_decimal "$free_ctx" "C11 free-return record context"
+  [ "$free_ctx" = "$adopt_ctx" ] ||
+    then_failed "C11: the free-return context [$free_ctx] is not the adoption context [$adopt_ctx]"
+  bound_field free_result result "$free_line" "C11 free-return record"
+  require_decimal "$free_result" "C11 free-return result"
+  [ "$free_result" = "1" ] ||
+    then_failed "C11: the public free call returned [$free_result], expected 1 (record: $free_line)"
+
+  # The Then: with the free call's complete-teardown result and context already bound above, the same adoption
+  # task must have settled with an error at this boundary.
+  [ "$adopt_state" = "settled" ] ||
+    then_failed "C11: the same adoption task had not settled before the free call returned (records: [$adopt_line] [$free_line])"
+  [ "$adopt_result" = "error" ] ||
+    then_failed "C11: the settled adoption task reports result=[$adopt_result], expected error (record: $adopt_line)"
+
+  note "C11|ok|$adopt_line|$free_line"
+}
+
 case "$scenario" in
 C1) c1 ;;
 C2) c2 ;;
@@ -1630,7 +1710,8 @@ C7) c7 ;;
 C8) c8 ;;
 C9) c9 ;;
 C10) c10 ;;
-*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9|C10>" ;;
+C11) c11 ;;
+*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9|C10|C11>" ;;
 esac
 
 exit 0

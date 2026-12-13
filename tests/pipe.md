@@ -11,14 +11,14 @@ and `tests/pipe.sh` parses the named fields and owns the assertions.
 On a fresh checkout, build the test executable before running any scenario:
 `nix develop -c lake build pipeTest`.
 
-Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4`, `C5`, `C6`, `C7`, `C8`, `C9`
-or `C10` from the repository root. The script's exit status classifies the run exactly:
+Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4`, `C5`, `C6`, `C7`, `C8`, `C9`,
+`C10` or `C11` from the repository root. The script's exit status classifies the run exactly:
 
 | status | classification |
 | --- | --- |
 | `0` | the scenario passed |
-| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read, flush, close or unused-end disposal refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal, unused-end disposal/end-of-stream, spent-end disposal/repeat, flush refusal/result-context or close-error/descriptor relation that does not hold |
-| `2` | setup failed: the build executable is missing, the subject could not establish its premise (an absent scenario mode, or two selected loops that did not report distinct native contexts and owner threads), or GNU `timeout` could not run the subject (its own statuses `125`-`127`) |
+| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read, flush, close or unused-end disposal refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal, unused-end disposal/end-of-stream, spent-end disposal/repeat, flush refusal/result-context, context-free/adoption-settlement or close-error/descriptor relation that does not hold |
+| `2` | setup failed: the build executable is missing, the subject could not establish its premise (an absent scenario mode, two selected loops that did not report distinct native contexts and owner threads, or a C11 adoption that had already settled before the free call), or GNU `timeout` could not run the subject (its own statuses `125`-`127`) |
 | `124` | the subject outlived the bounded invocation: the subject watchdog expired |
 | `137` | the subject was terminated by `SIGKILL` |
 
@@ -717,3 +717,59 @@ set binds the flush to the adopted writer slot instead of a separately construct
 supplied the read, write and flush dictionaries is a property of the executable's own source, not something the
 record labels alone establish. The fixture reaches no external network, service, model, or live clock, and uses
 only the local pair and the executable's staged records.
+
+## C11 — a pending accepted adoption is settled with an error before the context-free call returns
+
+**Actor:** a runtime client that owns a `CarrierLoop` context on its own calling thread, has a pending accepted
+`Pipe.End.adopt` on that loop, and calls the public `LeanIn.Runtime.npUvCtxFree` on the loop's native handle
+while that adoption is pending.
+
+**Boundary:** the supported shell contract command, which launches the executable's `c11` mode; the scenario
+does not create the loop, adopt the end, call the free API, or emit a record itself. The subject's single `When`
+is the public context-free call; its `Then` reads what that call returned and the state of that same adoption
+task at its return.
+
+**Given:** one fresh carrier loop that the owning client creates, bootstraps and registers on its own thread,
+with no driver thread ever servicing it; one fresh local pipe pair from `Pipe.pair`; and the pair's left end
+submitted as `Pipe.End.adopt` on that loop, with the client driving the public adoption's step only to the point
+where the queued adoption is parked on the task's own cell. The client's step context is `Task.Ctx.unbound` with
+a push that fires the delivered continuation inline on the resolving thread. No network, live clock, filesystem,
+model, or mock is used.
+
+**When:** the caller runs `nix develop -c bash tests/pipe.sh C11`. The mode submits the adoption, confirms that
+the same task's continuation has not run — so the queued submission was accepted — and then calls
+`LeanIn.Runtime.npUvCtxFree` on the loop handle once, without awaiting the adoption task.
+
+**Then:** the executable's complete stdout is, in printed order, exactly two records, each appearing once with
+its declared field shape:
+
+* `pipe|adopt|ctx=<decimal>|after=free|state=settled|result=error` — the adoption task's own continuation
+  recorded an `IO.Error` settlement during the free call — or `pipe|adopt|ctx=<decimal>|after=free|state=pending`
+  if it recorded none; followed by
+* `pipe|free|ctx=<decimal>|result=<decimal>` — the free call's own result.
+
+and these relations hold:
+
+* the adoption record precedes the free-return marker, so a settlement cannot be attributed to a later
+  observation, poll, or watchdog expiry;
+* both records name the same decimal native context handle, binding the adoption that settled to the loop the
+  free call was made on;
+* the free-return record reports `result=1`, the documented complete-teardown result for a successful release;
+* the adoption record reports `state=settled` and `result=error`, from the outcome that same accepted adoption
+  task's own continuation recorded during the free call, so the task was settled with an `IO.Error` before the
+  free call returned; a pending task fails this `Then` and is never treated as a timeout or a pass; and
+* no extra, repeated, blank or out-of-order record or required field appears. The rendered error text is not
+  part of this contract: only that the settlement's outcome was an error.
+
+The executable's own setup premise — the adoption's continuation had already run before the free call — is a
+setup failure and exits 2, so the `Then` never treats a refused submission as an unsettled task. The fixture
+prescribes no error message, no timing, and no native event count.
+
+**Limits:** the scenario observes that this one accepted, queued adoption on this client-owned loop was settled
+with an error before the public free call returned `1`, and that both records name the same native context. The
+setup drives the public async value's step directly with `Task.Ctx.unbound` and fires its delivered continuation
+inline through `Task.Item.fire`; that is the test-only inline continuation path, not the executor's normal
+timing, and it is what makes the parked task's settlement observable without inspecting the join cell or
+polling. The scenario does not assert which native teardown branch ran, does not claim that every free path
+settles every waiter, makes no claim about the error message, and does not test an off-owner or refused free.
+The fixture reaches no external network, service, model, or live clock.
