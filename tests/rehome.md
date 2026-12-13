@@ -38,7 +38,7 @@ rh|scenario=RH3|targetTid=<tid>|firstReadHex=<hex>|firstReadLen=<n>|secondReadHe
 rh|scenario=RH4|targetTid=<tid>|targetStopped=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH5|targetTid=<tid>|acceptsStopped=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH6|targetTid=<tid>|maxSubmitExpected=<n>|fillSubmitted=<n>|targetQueueFull=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
-rh|scenario=RH7|targetTid=<tid>|fdLimit=<n>|finalConnectError=<EMFILE|text|ok>|finalConnectText=<text>|pendingAcceptsAtFail=<n>|guardBindCount=<0|1>|guardBindError=<EMFILE|text>|guardHeldAtRehome=<n>|guardWorkersStarted=<n>|guardWorkersFinished=<n>|guardWorkerFailures=<n>|guardListenersBound=<n>|guardListenersClosed=<n>|terminalGuardClosedCount=<n>|baseConnected=<n>|baseAccepted=<n>|baseRetained=<n>|probeConnected=<n>|probeAccepted=<n>|probeRetained=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|fillersHeldAtRehome=<n>|targetHeldAtRehome=<n>|allClientConnected=<n>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|fillersClosed=<n>|targetConnsClosed=<n>|targetReleased=<0|1>|fillResourcesReleased=<0|1>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH7|targetTid=<tid>|fdLimit=<n>|finalConnectError=<EMFILE|text|ok>|finalConnectText=<text>|pendingAcceptsAtFail=<n>|guardBindCount=<1>|guardListenerCreated=<0>|guardBindText=<text>|guardHeldAtRehome=<n>|guardWorkersStarted=<n>|guardWorkersFinished=<n>|guardWorkerFailures=<n>|guardListenersBound=<n>|guardListenersClosed=<n>|terminalGuardClosedCount=<n>|baseConnected=<n>|baseAccepted=<n>|baseRetained=<n>|probeConnected=<n>|probeAccepted=<n>|probeRetained=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|fillersHeldAtRehome=<n>|targetHeldAtRehome=<n>|allClientConnected=<n>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|fillersClosed=<n>|targetConnsClosed=<n>|targetReleased=<0|1>|fillResourcesReleased=<0|1>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH8|sourceTid=<tid>|sourceOwner=<tid|->|targetArgOwner=<tid|->|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH9|targetTid=<tid>|written=<0|1>|writtenLen=<n>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|closeFailure=<none|kind:text>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH10|targetTid=<tid>|maxConnExpected=<n>|filledSlots=<n>|targetQueueIdle=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
@@ -242,23 +242,27 @@ source connection must remain usable.
 descriptor limit, after consuming the process's descriptors with completed public connect/accept pairs.
 
 **Boundary.** `lake exe rehomeTest RH7` under `ulimit -n 256`, with the shell passing
-`REHOME_FD_LIMIT=256`, then public `Conn.rehome` while every filler pair and every started guard worker
-is still held.
+`REHOME_FD_LIMIT=256`, then public `Conn.rehome` while every filler pair is still held and only the
+successful first guard Listener and its worker remain held through the final connect and rehome; the
+failed second worker may complete its own teardown.
 
 **Given.** For each prospective pair, two distinct guard `LoopWorker`s with driven carrier loops bind
 one throwaway public `Listener` each at loopback port zero. If both binds succeed, finish and await both
 workers before completing and retaining one public target connect/accept pair; worker shutdown, not
-`Listener.close` queue admission, proves descriptor release. If the first bind fails with `EMFILE`,
-`guardBindCount = 0`: no descriptor is free. If the first succeeds and the second fails with `EMFILE`,
-retain the first Listener and its worker and set `guardBindCount = 1`. In either terminal case
-`guardBindError = EMFILE`; any other bind error is a setup failure. Every
-successful public `Io.connect` is paired with a completed target `Listener.accept`, both returned
-`Conn`s are retained, and no accept is started after the final pair. One unpaired final public
-`Io.connect` then fails with the actual `EMFILE`. The source connection and its peer stay open through
-the fill.
+`Listener.close` queue admission, proves descriptor release. The terminal branch is exactly one
+successful bind: the first Listener is created, the second bind is refused by the generic
+`Io.startListener` error (`guardListenerCreated = 0`,
+`guardBindText = "Io.startListener: the shim could not bind the requested address on the carrier loop"`),
+so `guardBindCount = 1`; no native bind errno is claimed. A refused first bind is a setup failure, not a
+terminal guard. Only the first Listener and its worker stay held through the final connect and rehome;
+the failed second worker may finish. Every successful public `Io.connect` is paired with a completed
+target `Listener.accept`, both returned `Conn`s are retained, and no accept is started after the final
+pair. One unpaired final public `Io.connect` must then fail with the actual `EMFILE`; any other outcome
+fails the scenario. The source connection and its peer stay open through the fill.
 
-**When.** While every client `Conn`, every accepted target `Conn`, every started guard worker and the
-source connection remain open, the client invokes public `Conn.rehome` on the source connection. Only
+**When.** While every client `Conn`, every accepted target `Conn`, the held first guard worker and its
+Listener, and the source connection remain open, the client invokes public `Conn.rehome` on the source
+connection. Only
 after the refusal does it explicitly close the retained clients and accepted connections, release the
 target, and finish and await every started guard worker; `terminalGuardClosedCount = guardBindCount`
 before the source is used again.
@@ -272,7 +276,9 @@ connect's error. The cohorts account for every completed pair:
 `fillConnected = targetAccepted = targetRetained > 0`. At the attempt,
 `fillersHeldAtRehome = fillConnected`, `targetHeldAtRehome = targetRetained`, and
 `allClientConnected = fillConnected`. The guard is terminal and explicit:
-`guardBindError = EMFILE`, `guardHeldAtRehome = guardBindCount`,
+`guardBindCount = 1`, `guardListenerCreated = 0`, and
+`guardBindText = "Io.startListener: the shim could not bind the requested address on the carrier loop"`
+(no native bind errno is claimed); `guardHeldAtRehome = guardBindCount`,
 `guardWorkersFinished = guardWorkersStarted`, `guardWorkerFailures = 0`,
 `guardListenersClosed = guardListenersBound`, and `terminalGuardClosedCount = guardBindCount`. The move
 reports the duplicate-specific refusal `rehome = refused`, `rehomeKind = userError`, and

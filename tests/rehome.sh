@@ -18,11 +18,12 @@
 # RH6: a target whose submission queue is filled to the production MAX_SUBMIT refuses the move, and the
 # original connection still carries one round trip.
 # RH7: under ulimit -n 256 two driven guard workers bind throwaway public listeners per prospective pair;
-# both-bind success finishes both before the pair, a second-bind EMFILE holds the first through the final
-# connect/rehome, and a first-bind EMFILE is zero free. Every successful public pair is retained, the
-# unpaired final connect returns EMFILE with no accept pending, the move fails at descriptor duplication
-# while every pair is held, and all cohorts, guard workers and the target are released before the source
-# round trip.
+# both-bind success finishes both before the pair; the terminal branch has one successful bind and a
+# second bind refused by the generic Io.startListener error (guardListenerCreated=0, no errno claim),
+# holding only the first listener/worker through the final connect/rehome while the failed second worker
+# may finish. Every successful public pair is retained, the unpaired final connect must return actual
+# EMFILE with no accept pending, the move fails at descriptor duplication while every pair is held, and
+# all cohorts, guard workers and the target are released before the source round trip.
 # RH8: a move to the connection's own loop is refused, and the independently captured loop owners agree.
 # RH9: a connection that has already written is refused, and the peer receives exactly the written bytes.
 # RH10: a target whose public listener has accepted and retained MAX_CONN live connections refuses the move
@@ -419,14 +420,11 @@ check_RH7() {
   expect_field "$line" fdLimit "$rh7_fd_limit"
   expect_field "$line" finalConnectError EMFILE
   expect_field "$line" pendingAcceptsAtFail 0
-  # The parity guard is terminal: 0 or 1 bound Listener, EMFILE, and its workers are finished and counted.
-  expect_nat "$line" guardBindCount
-  record_field "$line" guardBindCount || return 0
-  case "$field_value" in
-    0 | 1) ;;
-    *) add_problem "guardBindCount='$field_value' is not 0 or 1" ;;
-  esac
-  expect_field "$line" guardBindError EMFILE
+  # The parity guard is terminal: exactly one bound Listener, the generic second-bind refusal, and its
+  # workers are finished and counted.
+  expect_field "$line" guardBindCount 1
+  expect_field "$line" guardListenerCreated 0
+  expect_field "$line" guardBindText "Io.startListener: the shim could not bind the requested address on the carrier loop"
   expect_nat "$line" guardHeldAtRehome
   expect_same "$line" guardHeldAtRehome guardBindCount
   expect_nat "$line" guardWorkersStarted
