@@ -11,13 +11,13 @@ and `tests/pipe.sh` parses the named fields and owns the assertions.
 On a fresh checkout, build the test executable before running any scenario:
 `nix develop -c lake build pipeTest`.
 
-Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4` or `C5` from the repository root. The
-script's exit status classifies the run exactly:
+Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4`, `C5` or `C6` from the repository
+root. The script's exit status classifies the run exactly:
 
 | status | classification |
 | --- | --- |
 | `0` | the scenario passed |
-| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read or close refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release or direction relation that does not hold |
+| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read or close refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release, direction, backpressure/pending/resumed or payload/received relation that does not hold |
 | `2` | setup failed: the build executable is missing, the subject could not establish its premise (an absent scenario mode, or two selected loops that did not report distinct native contexts and owner threads), or GNU `timeout` could not run the subject (its own statuses `125`-`127`) |
 | `124` | the subject outlived the bounded invocation: the subject watchdog expired |
 | `137` | the subject was terminated by `SIGKILL` |
@@ -363,3 +363,72 @@ the public adapter awaited. It does not inspect the shim's descriptor table, pro
 callback thread's stack, or establish native buffer lifetime or how the close reaches the peer below the public
 adapter; those remain implementation properties. The fixture reaches no external network, service, model, or live
 clock, and uses only the local pair and the executable's staged records.
+
+## C6 — a producer backpressures while the receiver stops draining, then completes in order once it resumes
+
+**Actor:** a downstream Lean application caller using the test-only `pipeTest` executable, which creates one fresh
+local pair, adopts each end on its selected loop, submits the producer's whole 2 MiB byte-cycle payload as one
+write through `Runtime.Io.sendRaw` without waiting for it, submits a zero-length write on the same connection as
+an ordered completion barrier, reads one initial slice on the receiver end through `Pipe.connectedStream`, waits
+for the barrier, reads the producer completion's one-shot cell without waiting, then resumes draining the rest of
+the payload through the same adapter.
+
+**Boundary:** the supported shell contract command, which launches the executable's `c6` mode; the scenario does
+not call `Pipe.pair`, `Pipe.End.adopt`, `Pipe.connectedStream`, `Runtime.Io.sendRaw`, or any record function
+itself.
+
+**Given:** one fresh local pipe pair; each end adopted on a distinct selected loop with a distinct native context
+and owner thread; a 2 MiB payload whose byte at absolute offset `i` is `i mod 256`; the producer's whole payload
+submitted as one write and not awaited; a zero-length write submitted after it on the same connection as a
+completion barrier; and the receiver end's adapter, which reads one initial slice and then submits no further
+read until the pending observation is taken. No external network, service, model, or live clock is used.
+
+**When:** the caller runs `nix develop -c bash tests/pipe.sh C6`.
+
+**Then:** the executable's complete stdout is, in printed order, one or more
+`pipe|read|phase=paused|index=<decimal>|size=<decimal>` records, exactly one
+`pipe|pending|size=<decimal>|received=<decimal>` record, one or more
+`pipe|read|phase=resumed|index=<decimal>|size=<decimal>` records, exactly one
+`pipe|complete|size=<decimal>|accepted=<decimal>` record, exactly one
+`pipe|payload|size=<decimal>|digest=<16 lowercase hex>` record, exactly one
+`pipe|received|size=<decimal>|digest=<16 lowercase hex>` record, and exactly one final
+`pipe|total|received=<decimal>|reads=<decimal>` record, each with its declared field shape, and these relations
+hold:
+
+* every read `size` is a positive decimal; a paused read is at most 4096 bytes and a resumed read at most 65536
+  bytes; the global read indices, across both phases, are exactly `0..n-1` in stdout order with no gap, repeat,
+  or reordering; and every paused read precedes the pending record while every resumed read follows it and
+  precedes the completion record;
+* `pending.size`, `complete.size`, `complete.accepted`, `payload.size`, `received.size` and `total.received` all
+  equal the same 2 MiB payload size;
+* `pending.received` equals the sum of the paused read sizes and satisfies `0 < pending.received < payload.size`,
+  the resumed read sizes sum to `payload.size - pending.received`, and the paused and resumed sizes together sum
+  to the payload size, so the receiver took a nonempty slice while the producer was held and the resumed drain
+  delivered exactly the remainder;
+* `total.reads` equals the number of paused and resumed read records, so the final count names the reads the
+  receiver actually made;
+* the payload digest and the received digest are each one 16-digit lowercase hexadecimal field, and they are
+  equal, so the sequence the receiver scanned is the sequence the producer wrote; and
+* the single completion record, which reports the full payload size and accepted count, follows the pending
+  record and every resumed read, so completion is observed after the resumed drain rather than while the
+  receiver was paused.
+
+The fixture parses these fields structurally and binds the pending received count to the paused reads, the
+completion to the full payload, the resumed total to the remainder, the total read count to the records, and the
+received digest to the payload digest. A missing, repeated, malformed, empty, extra or out-of-order record or
+field fails the `Then`, as does a nonpositive or over-cap read size, a non-contiguous read index, a pending count
+that is not the paused total or not strictly between zero and the payload size, a resumed total other than the
+remainder, a completion that is not the full payload, a digest that is not 16 lowercase hex digits or that
+differs between the payload and received records, or a total that does not match the reads. A write, read or
+barrier failure is the scenario's `Then` failure, reported by the subject's nonzero exit; the executable reports
+its own indistinct-loop premise as a setup failure. The fixture prescribes neither a particular paused read count
+nor a particular resumed read count.
+
+**Limits:** the scenario observes the records the executable emitted at the shell boundary: the pending
+observation is the producer completion's one-shot cell still unset after the ordered barrier, not an elapsed
+interval or a portable measured buffer capacity; the digests summarise the payload and the received sequence,
+while the executable's own byte-by-byte cycle check is the direct order and content check, and a digest is not a
+mathematical proof against collisions; and the scenario observes the same native full-buffer write and completion
+path that `Pipe.connectedStream.write` awaits, rather than the adapter's accepted-count return, which C2 and C4
+already exercise. The fixture reaches no external network, service, model, or live clock, and uses only the local
+pair and the executable's staged records.

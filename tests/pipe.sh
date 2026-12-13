@@ -6,6 +6,7 @@
 #   nix develop -c bash tests/pipe.sh C3
 #   nix develop -c bash tests/pipe.sh C4
 #   nix develop -c bash tests/pipe.sh C5
+#   nix develop -c bash tests/pipe.sh C6
 #
 # The fixture is local only: it drives the test-only `pipeTest` executable, which creates one unbound local
 # AF_UNIX socket pair and adopts one end on each of two carrier loops running on two dedicated threads. C2 also
@@ -18,11 +19,15 @@
 # C5 closes the caller end through its connected-stream adapter, observes that only the caller's slot was released
 # and that the peer's slot still names its own loop's context, then closes the peer end and observes its slot
 # released.
+# C6 submits the whole 2 MiB payload as one unawaited producer write, stops the receiver after an initial slice,
+# observes the producer's completion still pending after an ordered barrier, then resumes the drain and binds the
+# received sequence to the payload by size and digest.
 # The fixture reaches no external network, service, model or live clock. Its exit statuses classify a run exactly:
 #   0   the scenario passed
 #   1   the scenario's own Then failed (an adoption, write, shutdown, read or close refusal, a read error, or the
 #       subject's missing, repeated, malformed or empty record or field, or a reported endpoint/loop,
-#       source/read, end-of-stream, close/release or direction relation that does not hold)
+#       source/read, end-of-stream, close/release, direction, backpressure/pending/resumed or payload/received
+#       relation that does not hold)
 #   2   setup only (a missing executable, the subject's own indistinct-loop premise, or GNU timeout failing to
 #       run the subject, statuses 125-127)
 #   124 the subject outlived the bounded invocation (subject watchdog expiry; neither Then nor setup)
@@ -95,7 +100,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5>"
+    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build pipeTest"
@@ -792,13 +797,208 @@ c5() {
   note "C5|ok|$rec_loop_caller|$rec_loop_peer|$rec_end_caller|$rec_end_peer|$rec_close_caller|$rec_released_caller|$rec_live_peer|$rec_close_peer|$rec_released_peer"
 }
 
+# --- C6 ------------------------------------------------------------------------------------------
+
+# c6 — the producer submits the whole 2 MiB payload as one unawaited write, then a zero-length write as an
+# ordered completion barrier; the receiver drains one initial slice and stops. After the barrier, the driver reads
+# the producer's one-shot completion cell without waiting and requires it unset; the receiver then resumes
+# draining, the driver awaits completion, and the chunks are scanned against the payload's own byte cycle. The
+# records are parsed in their declared order — paused reads, the pending observation, resumed reads, the
+# completion, the payload and received digests, and the final total — with the pending received count bound to
+# the paused reads, the completion to the full payload, the resumed total to the remainder, and the received
+# digest to the payload digest, so a write that already completed while the receiver was paused, a resumed drain
+# that did not deliver the rest, or an out-of-order sequence cannot pass.
+c6() {
+  local rc line rec_phase
+  local payload_size=2097152
+  local -a lines=()
+  local phase=0 n_reads=0 n_paused=0 n_resumed=0 paused_total=0 resumed_total=0 idx size
+  local rec_pending="" rec_complete="" rec_payload="" rec_received="" rec_total=""
+  local pending_size pending_received complete_size complete_accepted
+  local payload_size_field payload_digest received_size_field received_digest
+  local total_received total_reads
+
+  bounded "$EXE" c6 >"$tmp/c6.out" 2>"$tmp/c6.err"
+  rc=$?
+  subject_status C6 "$rc" "$tmp/c6.out" "$tmp/c6.err"
+
+  mapfile -t lines < "$tmp/c6.out"
+  [ "${#lines[@]}" -ge 7 ] ||
+    then_failed "C6: expected at least seven records (a paused read, pending, a resumed read, complete, payload, received and total), got ${#lines[@]} line(s) (stdout: [$(cat "$tmp/c6.out")])"
+
+  for line in "${lines[@]}"; do
+    [ -n "$line" ] || then_failed "C6 printed a blank record line (stdout: [$(cat "$tmp/c6.out")])"
+    [ "$phase" -le 5 ] ||
+      then_failed "C6: a record follows the final total record: $line"
+    case "$line" in
+    "pipe|read|"*)
+      record_is "$(fields_of "$line")" phase index size ||
+        then_failed "C6: read record does not have the declared phase/index/size shape: $line"
+      bound_field rec_phase phase "$line" "C6 read record"
+      bound_field idx index "$line" "C6 read record"
+      bound_field size size "$line" "C6 read record"
+      require_decimal "$idx" "C6 read index"
+      require_decimal "$size" "C6 read size"
+      [ "$size" -gt 0 ] ||
+        then_failed "C6: a $rec_phase read returned no bytes (record: $line)"
+      [ "$idx" -eq "$n_reads" ] ||
+        then_failed "C6: read index [$idx] is not the successive read position [$n_reads] (record: $line)"
+      case "$rec_phase" in
+      paused)
+        [ "$phase" -eq 0 ] ||
+          then_failed "C6: a paused read appears outside the paused phase (record: $line)"
+        [ "$size" -le 4096 ] ||
+          then_failed "C6: a paused read returned $size bytes, above the 4096-byte initial slice (record: $line)"
+        paused_total=$((paused_total + size))
+        n_paused=$((n_paused + 1))
+        ;;
+      resumed)
+        [ "$phase" -eq 2 ] || {
+          if [ "$phase" -eq 0 ]; then
+            then_failed "C6: a resumed read appears before the pending record (record: $line)"
+          else
+            then_failed "C6: a resumed read appears outside the resumed phase (record: $line)"
+          fi
+        }
+        [ "$size" -le 65536 ] ||
+          then_failed "C6: a resumed read returned $size bytes, above the 65536-byte drain cap (record: $line)"
+        resumed_total=$((resumed_total + size))
+        n_resumed=$((n_resumed + 1))
+        ;;
+      *)
+        then_failed "C6: read record names phase=[$rec_phase], expected paused or resumed (record: $line)"
+        ;;
+      esac
+      n_reads=$((n_reads + 1))
+      ;;
+    "pipe|pending|"*)
+      [ "$phase" -eq 0 ] || {
+        if [ "$phase" -eq 2 ]; then
+          then_failed "C6: more than one pending record (stdout: [$(cat "$tmp/c6.out")])"
+        else
+          then_failed "C6: the pending record appears out of order: $line"
+        fi
+      }
+      [ "$n_paused" -ge 1 ] ||
+        then_failed "C6: the pending record precedes every paused read (stdout: [$(cat "$tmp/c6.out")])"
+      record_is "$(fields_of "$line")" size received ||
+        then_failed "C6: pending record does not have the declared size/received shape: $line"
+      bound_field pending_size size "$line" "C6 pending record"
+      bound_field pending_received received "$line" "C6 pending record"
+      require_decimal "$pending_size" "C6 pending payload size"
+      require_decimal "$pending_received" "C6 pending received count"
+      rec_pending="$line"
+      phase=2
+      ;;
+    "pipe|complete|"*)
+      [ "$phase" -eq 2 ] ||
+        then_failed "C6: the complete record appears out of order: $line"
+      [ "$n_resumed" -ge 1 ] ||
+        then_failed "C6: the complete record precedes every resumed read (stdout: [$(cat "$tmp/c6.out")])"
+      record_is "$(fields_of "$line")" size accepted ||
+        then_failed "C6: complete record does not have the declared size/accepted shape: $line"
+      bound_field complete_size size "$line" "C6 complete record"
+      bound_field complete_accepted accepted "$line" "C6 complete record"
+      require_decimal "$complete_size" "C6 complete payload size"
+      require_decimal "$complete_accepted" "C6 complete accepted count"
+      rec_complete="$line"
+      phase=3
+      ;;
+    "pipe|payload|"*)
+      [ "$phase" -eq 3 ] ||
+        then_failed "C6: the payload record appears out of order: $line"
+      record_is "$(fields_of "$line")" size digest ||
+        then_failed "C6: payload record does not have the declared size/digest shape: $line"
+      bound_field payload_size_field size "$line" "C6 payload record"
+      bound_field payload_digest digest "$line" "C6 payload record"
+      require_decimal "$payload_size_field" "C6 payload size"
+      rec_payload="$line"
+      phase=4
+      ;;
+    "pipe|received|"*)
+      [ "$phase" -eq 4 ] ||
+        then_failed "C6: the received record appears out of order: $line"
+      record_is "$(fields_of "$line")" size digest ||
+        then_failed "C6: received record does not have the declared size/digest shape: $line"
+      bound_field received_size_field size "$line" "C6 received record"
+      bound_field received_digest digest "$line" "C6 received record"
+      require_decimal "$received_size_field" "C6 received size"
+      rec_received="$line"
+      phase=5
+      ;;
+    "pipe|total|"*)
+      [ "$phase" -eq 5 ] ||
+        then_failed "C6: the total record appears out of order: $line"
+      record_is "$(fields_of "$line")" received reads ||
+        then_failed "C6: total record does not have the declared received/reads shape: $line"
+      bound_field total_received received "$line" "C6 total record"
+      bound_field total_reads reads "$line" "C6 total record"
+      require_decimal "$total_received" "C6 total received count"
+      require_decimal "$total_reads" "C6 total read count"
+      rec_total="$line"
+      phase=6
+      ;;
+    *)
+      then_failed "C6: unexpected record line: $line"
+      ;;
+    esac
+  done
+
+  [ "$phase" -eq 6 ] ||
+    then_failed "C6: the record set does not end with exactly one total record (stdout: [$(cat "$tmp/c6.out")])"
+  [ "$n_paused" -ge 1 ] ||
+    then_failed "C6: no paused read record (stdout: [$(cat "$tmp/c6.out")])"
+  [ "$n_resumed" -ge 1 ] ||
+    then_failed "C6: no resumed read record (stdout: [$(cat "$tmp/c6.out")])"
+
+  [ "$pending_size" -eq "$payload_size" ] ||
+    then_failed "C6: pending payload size [$pending_size] is not the $payload_size-byte payload (record: $rec_pending)"
+  [ "$pending_received" -eq "$paused_total" ] ||
+    then_failed "C6: pending received count [$pending_received] is not the $paused_total paused bytes (record: $rec_pending)"
+  [ "$pending_received" -gt 0 ] ||
+    then_failed "C6: pending received count [$pending_received] is not positive (record: $rec_pending)"
+  [ "$pending_received" -lt "$payload_size" ] ||
+    then_failed "C6: pending received count [$pending_received] is not less than the $payload_size-byte payload (record: $rec_pending)"
+  [ "$resumed_total" -eq $((payload_size - pending_received)) ] ||
+    then_failed "C6: the resumed reads total [$resumed_total] is not the $((payload_size - pending_received)) remaining payload bytes"
+  [ $((paused_total + resumed_total)) -eq "$payload_size" ] ||
+    then_failed "C6: the read sizes total $((paused_total + resumed_total)), not the $payload_size-byte payload"
+
+  [ "$complete_size" -eq "$payload_size" ] ||
+    then_failed "C6: complete payload size [$complete_size] is not the $payload_size-byte payload (record: $rec_complete)"
+  [ "$complete_accepted" -eq "$payload_size" ] ||
+    then_failed "C6: complete accepted count [$complete_accepted] is not the $payload_size-byte payload (record: $rec_complete)"
+
+  [ "$payload_size_field" -eq "$payload_size" ] ||
+    then_failed "C6: payload record size [$payload_size_field] is not the $payload_size-byte payload (record: $rec_payload)"
+  require_hex_chunk "$payload_digest" "C6 payload digest" "$rec_payload"
+  [ "${#payload_digest}" -eq 16 ] ||
+    then_failed "C6: payload digest [$payload_digest] is not a 16-digit digest (record: $rec_payload)"
+
+  [ "$received_size_field" -eq "$payload_size" ] ||
+    then_failed "C6: received record size [$received_size_field] is not the $payload_size-byte payload (record: $rec_received)"
+  require_hex_chunk "$received_digest" "C6 received digest" "$rec_received"
+  [ "${#received_digest}" -eq 16 ] ||
+    then_failed "C6: received digest [$received_digest] is not a 16-digit digest (record: $rec_received)"
+  [ "$received_digest" = "$payload_digest" ] ||
+    then_failed "C6: the received digest [$received_digest] is not the payload digest [$payload_digest]"
+
+  [ "$total_received" -eq "$payload_size" ] ||
+    then_failed "C6: total received count [$total_received] is not the $payload_size-byte payload (record: $rec_total)"
+  [ "$total_reads" -eq "$n_reads" ] ||
+    then_failed "C6: total reads count [$total_reads] is not the $n_reads read records (record: $rec_total)"
+
+  note "C6|ok|$rec_pending|paused=$n_paused|resumed=$n_resumed|$rec_complete|$rec_payload|$rec_received|$rec_total"
+}
+
 case "$scenario" in
 C1) c1 ;;
 C2) c2 ;;
 C3) c3 ;;
 C4) c4 ;;
 C5) c5 ;;
-*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5>" ;;
+C6) c6 ;;
+*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6>" ;;
 esac
 
 exit 0
