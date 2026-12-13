@@ -2,10 +2,12 @@
 # Pipe-pair contract checks: see tests/pipe.md.
 #
 #   nix develop -c bash tests/pipe.sh C1
+#   nix develop -c bash tests/pipe.sh C2
 #
 # The fixture is local only: it drives the test-only `pipeTest` executable, which creates one unbound local
-# AF_UNIX socket pair and adopts one end on each of two carrier loops running on two dedicated threads. It reaches
-# no external network, service, model or live clock. Its exit statuses classify a run exactly:
+# AF_UNIX socket pair and adopts one end on each of two carrier loops running on two dedicated threads. C2 also
+# writes a fixed payload through one adopted end's connected-stream adapter and reads it back through the other.
+# The fixture reaches no external network, service, model or live clock. Its exit statuses classify a run exactly:
 #   0   the scenario passed
 #   1   the scenario's own Then failed (an adoption refusal, or the subject's missing, repeated, malformed or
 #       empty record or field, or a reported endpoint/loop relation that does not hold)
@@ -81,7 +83,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/pipe.sh <C1>"
+    "usage: nix develop -c bash tests/pipe.sh <C1|C2>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build pipeTest"
@@ -300,9 +302,80 @@ c1() {
   note "C1|ok|$rec_pair|$rec_adopt|$rec_loop_a|$rec_loop_b|$rec_end_a|$rec_end_b"
 }
 
+# --- C2 ------------------------------------------------------------------------------------------
+
+# c2 — the peer end writes the fixed 32-byte payload through `Pipe.connectedStream`, and the opposite adopted end
+# reads it back through the same adapter in successive calls capped at five bytes. The source record's payload
+# and accepted count are bound to the concatenated read chunks; read indices must be the successive positions,
+# so a lost, duplicated or reordered chunk cannot reconstruct the payload.
+c2() {
+  local rc rec_source payload accepted n_reads idx chunk joined line declared expected_bytes
+  local -a lines=()
+  declared="00017c7fff8081fe0123456789abcdef00017c7fff8081fe0123456789abcdef"
+  expected_bytes=$((${#declared} / 2))
+
+  bounded "$EXE" c2 >"$tmp/c2.out" 2>"$tmp/c2.err"
+  rc=$?
+  subject_status C2 "$rc" "$tmp/c2.out" "$tmp/c2.err"
+
+  mapfile -t lines < "$tmp/c2.out"
+  [ "${#lines[@]}" -ge 3 ] ||
+    then_failed "C2: expected one source record and at least two read records, got ${#lines[@]} line(s) (stdout: [$(cat "$tmp/c2.out")])"
+
+  rec_source="$(single_line "$tmp/c2.out" "pipe|write|" C2)"
+  record_is "$(fields_of "$rec_source")" bytes accepted ||
+    then_failed "C2: source record does not have the declared bytes/accepted shape: $rec_source"
+  bound_field payload bytes "$rec_source" "C2 source record"
+  bound_field accepted accepted "$rec_source" "C2 source record"
+
+  n_reads=0
+  joined=""
+  for line in "${lines[@]}"; do
+    [ -n "$line" ] || then_failed "C2 printed a blank record line (stdout: [$(cat "$tmp/c2.out")])"
+    case "$line" in
+    "pipe|write|"*)
+      [ "$line" = "$rec_source" ] ||
+        then_failed "C2: more than one source record (stdout: [$(cat "$tmp/c2.out")])"
+      ;;
+    "pipe|read|"*)
+      record_is "$(fields_of "$line")" index bytes ||
+        then_failed "C2: read record does not have the declared index/bytes shape: $line"
+      bound_field idx index "$line" "C2 read record"
+      bound_field chunk bytes "$line" "C2 read record"
+      [ "$idx" = "$n_reads" ] ||
+        then_failed "C2: read index [$idx] is not the successive read position [$n_reads] (record: $line)"
+      [ "${#chunk}" -le 10 ] ||
+        then_failed "C2: read chunk [$chunk] is ${#chunk} hex digits, larger than the five-byte read cap (record: $line)"
+      case "$chunk" in
+      *[!0-9a-f]*) then_failed "C2: read chunk [$chunk] is not lowercase hex (record: $line)" ;;
+      esac
+      [ $((${#chunk} % 2)) -eq 0 ] ||
+        then_failed "C2: read chunk [$chunk] has an odd number of hex digits (record: $line)"
+      joined+="$chunk"
+      n_reads=$((n_reads + 1))
+      ;;
+    *)
+      then_failed "C2: unexpected record line: $line"
+      ;;
+    esac
+  done
+
+  [ "$payload" = "$declared" ] ||
+    then_failed "C2: source payload [$payload] is not the declared 32-byte payload [$declared]"
+  [ "$accepted" = "$expected_bytes" ] ||
+    then_failed "C2: source accepted count [$accepted] does not equal the $expected_bytes-byte payload (record: $rec_source)"
+  [ "$n_reads" -ge 2 ] ||
+    then_failed "C2: expected at least two successive read records, got $n_reads (stdout: [$(cat "$tmp/c2.out")])"
+  [ "$joined" = "$payload" ] ||
+    then_failed "C2: the read chunks [$joined] do not reconstruct the peer-written payload [$payload]"
+
+  note "C2|ok|$rec_source|reads=$n_reads|joined=$joined"
+}
+
 case "$scenario" in
 C1) c1 ;;
-*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1>" ;;
+C2) c2 ;;
+*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2>" ;;
 esac
 
 exit 0

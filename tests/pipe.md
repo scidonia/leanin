@@ -2,21 +2,23 @@
 
 The subject is `LeanIn.Net.Pipe`, the local pipe-pair surface built on `socketpair(AF_UNIX, SOCK_STREAM)`:
 `Pipe.pair` creates one pair whose two ends are returned unadopted, and `Pipe.End.adopt` gives one end to the
-carrier loop selected for it, returning a `Runtime.Conn` that lives in that loop's native context. The test-only
-`pipeTest` executable is the downstream consumer these scenarios drive. It prints one structured stdout
-`pipe|...` record per observation, and `tests/pipe.sh` parses the named fields and owns the assertions.
+carrier loop selected for it, returning a `Runtime.Conn` that lives in that loop's native context.
+`Pipe.connectedStream` is the public `ConnectedStream IO.Error Runtime.Conn` adapter over an adopted end, so the
+caller reads or writes that endpoint as an ordinary connected stream. The test-only `pipeTest` executable is the
+downstream consumer these scenarios drive. It prints one structured stdout `pipe|...` record per observation,
+and `tests/pipe.sh` parses the named fields and owns the assertions.
 
 On a fresh checkout, build the test executable before running any scenario:
 `nix develop -c lake build pipeTest`.
 
-Run one scenario with `nix develop -c bash tests/pipe.sh C1` from the repository root. The script's exit status
-classifies the run exactly:
+Run one scenario with `nix develop -c bash tests/pipe.sh C1` (or `C2`) from the repository root. The script's
+exit status classifies the run exactly:
 
 | status | classification |
 | --- | --- |
 | `0` | the scenario passed |
-| `1` | the scenario's own `Then` failed: an adoption refusal, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop relation that does not hold |
-| `2` | setup failed: the build executable is missing, the subject could not establish its premise (the two selected loops did not report distinct native contexts and owner threads), or GNU `timeout` could not run the subject (its own statuses `125`-`127`) |
+| `1` | the scenario's own `Then` failed: an adoption or write refusal, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop or source/read relation that does not hold |
+| `2` | setup failed: the build executable is missing, the subject could not establish its premise (an absent scenario mode, or two selected loops that did not report distinct native contexts and owner threads), or GNU `timeout` could not run the subject (its own statuses `125`-`127`) |
 | `124` | the subject outlived the bounded invocation: the subject watchdog expired |
 | `137` | the subject was terminated by `SIGKILL` |
 
@@ -42,6 +44,18 @@ identity in the live connection table and answers with the context that owns tha
 the endpoint was opened, not a loop argument a caller stored beside it. A refusal before both ends are adopted
 prints `pipeTest|c1|error=<text>` on stderr and exits 1. A premise the scenario cannot express — the two selected
 loops sharing a native context or an owner thread — is a setup failure and exits 2.
+
+`pipeTest c2` creates one fresh pair, adopts both ends on their selected loops, writes the fixed 32-byte payload
+through the peer end's `Pipe.connectedStream` adapter, and then reads the opposite adopted end through the same
+adapter with successive calls capped at five bytes. It reports the write and each read:
+
+* `pipe|write|bytes=<hex>|accepted=<decimal>` — the exact payload the peer end wrote, hex-encoded, and the decimal
+  cumulative total accepted across the completed write-all operation that supplied the full payload through the
+  peer's public stream adapter.
+* `pipe|read|index=<decimal>|bytes=<hex>` — one successive read from the receiving end, in call order, with its
+  zero-based decimal index and the hex of the chunk it returned.
+
+A refusal before the payload is written or read prints `pipeTest|c2|error=<text>` on stderr and exits 1.
 
 ## C1 — a pair has two independently adoptable ends, each owned by the loop selected for it
 
@@ -79,3 +93,43 @@ fails the `Then`.
 connection. It does not inspect the shim's descriptor table, prove descriptor ownership, or establish native
 buffer lifetime; those remain implementation properties. The fixture reaches no external network, service, model,
 or live clock, and uses only the local pair and the executable's staged records.
+
+## C2 — partial reads preserve the peer-written byte sequence
+
+**Actor:** a downstream Lean application caller using the test-only `pipeTest` executable, which creates one
+fresh local pair, adopts both ends, writes on the peer end through the public `Pipe.connectedStream` adapter, and
+reads on the opposite adopted end through the same adapter.
+
+**Boundary:** the supported shell contract command, which launches the executable's `c2` mode; the scenario does
+not call `Pipe.pair`, `Pipe.End.adopt`, `Pipe.connectedStream`, or any record function itself.
+
+**Given:** one fresh local pipe pair; both ends adopted on their selected loops; the peer's end used through the
+public `LeanIn.Net.Pipe.connectedStream : ConnectedStream IO.Error Runtime.Conn` adapter to write the fixed
+32-byte payload `00017c7fff8081fe0123456789abcdef00017c7fff8081fe0123456789abcdef`; and the opposite adopted end
+used through the same adapter to read with successive calls capped at five bytes. No external network, service,
+model, or live clock.
+
+**When:** the caller runs `nix develop -c bash tests/pipe.sh C2`.
+
+**Then:** the executable's complete stdout is one `pipe|write|bytes=<hex>|accepted=<decimal>` source record and
+the ordered `pipe|read|index=<decimal>|bytes=<hex>` records, each appearing exactly once with its declared field
+shape, and these relations hold:
+
+* the source record's `bytes` field is the exact 32-byte peer-write payload, hex-encoded, and its `accepted` field
+  equals that payload's 32 bytes;
+* each read record's `index` field is its zero-based successive read position and its `bytes` field is a nonempty,
+  even-length lowercase hex chunk of at most five bytes, and the indices are exactly `0..n-1` in stdout order with
+  no gap, repeat, or reordering;
+* at least two read records are present, so the observation contains more than one successive read; and
+* concatenating the read chunks in record order yields exactly the source record's payload, so the peer-written
+  bytes are neither lost, duplicated nor reordered.
+
+The fixture parses these fields structurally and binds the source record's payload and accepted count to the
+concatenated read result; a missing, repeated, malformed or empty record or field fails the `Then`, as does a
+source payload other than the declared value, an accepted count other than the payload's 32 bytes, a chunk larger
+than the five-byte read cap, or fewer than two read records.
+
+**Limits:** the scenario observes the bytes the public adapter's write reported and the bytes successive reads on
+the opposite adopted end returned. It does not inspect a native read buffer, prove a particular per-read chunk
+length, or establish backpressure or EOF behaviour; those are separate outcomes. The fixture reaches no external
+network, service, model, or live clock, and uses only the local pair and the executable's staged records.
