@@ -32,11 +32,43 @@ the listener unless the caller explicitly re-homes it.
 9. **Rehome before first I/O.** An accepted connection can move to a chosen target loop by duplicate-and-adopt.
 10. **Timer-wheel wake fix.** The two wake wrappers stop returning an `IO` envelope where `Unit` is bound.
 
+R1 also adds a minimal `Io.Conn.pinsOwner?` accessor so its wrapper can refuse a directly group-accepted connection; `LeanIn/Runtime/Io.lean` is consequently part of R1 and shared with the pipe and rehome work.
+
 Framing, codecs, TLS, datagrams, Windows, and post-I/O migration remain downstream or out of scope.
 
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#user",
+      "reason": "PA5 needs the Conn pinned marker to refuse a direct group-accepted Conn; user authorized a minimal Io.Conn.pinsOwner? accessor and R1 ownership of LeanIn/Runtime/Io.lean.",
+      "changes": [
+        {
+          "item": "R1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Exe/PinAcceptTest.lean",
+            "tests/pin-accept.md",
+            "tests/pin-accept.sh",
+            "lakefile.lean"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Exe/PinAcceptTest.lean",
+            "tests/pin-accept.md",
+            "tests/pin-accept.sh",
+            "lakefile.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    }
+  ],
   "collector": "dag/0.14",
   "base": "origin/main",
   "merge": "squash",
@@ -48,25 +80,33 @@ Framing, codecs, TLS, datagrams, Windows, and post-I/O migration remain downstre
       "id": "STREAM",
       "name": "connected stream",
       "owner": "N1",
-      "surface": ["LeanIn/Net/Transport.lean"]
+      "surface": [
+        "LeanIn/Net/Transport.lean"
+      ]
     },
     {
       "id": "CAPS",
       "name": "listener and connector capabilities",
       "owner": "N4",
-      "surface": ["LeanIn/Net/Capability.lean"]
+      "surface": [
+        "LeanIn/Net/Capability.lean"
+      ]
     },
     {
       "id": "PIPE",
       "name": "pipe streams",
       "owner": "N5",
-      "surface": ["LeanIn/Net/Pipe.lean"]
+      "surface": [
+        "LeanIn/Net/Pipe.lean"
+      ]
     },
     {
       "id": "PIN",
       "name": "accept-boundary pinning",
       "owner": "R1",
-      "surface": ["LeanIn/Runtime/Net.lean"]
+      "surface": [
+        "LeanIn/Runtime/Net.lean"
+      ]
     }
   ],
   "settlements": [],
@@ -98,8 +138,12 @@ Framing, codecs, TLS, datagrams, Windows, and post-I/O migration remain downstre
       "id": "N2",
       "title": "Buffered read",
       "outcome": "A buffered reader over the stream contract returns the requested bytes and retains the over-delivered suffix for the next read, with one retention implementation.",
-      "dependsOn": ["N1"],
-      "consumes": ["STREAM"],
+      "dependsOn": [
+        "N1"
+      ],
+      "consumes": [
+        "STREAM"
+      ],
       "ownedPaths": [
         "LeanIn/Net/BufReader.lean",
         "LeanIn/Exe/BufReaderTest.lean",
@@ -121,8 +165,12 @@ Framing, codecs, TLS, datagrams, Windows, and post-I/O migration remain downstre
       "id": "N3",
       "title": "Buffered write",
       "outcome": "A buffered writer over the stream contract accumulates writes and submits them on a size threshold or an explicit flush; close flushes or fails loudly.",
-      "dependsOn": ["N1"],
-      "consumes": ["STREAM"],
+      "dependsOn": [
+        "N1"
+      ],
+      "consumes": [
+        "STREAM"
+      ],
       "ownedPaths": [
         "LeanIn/Net/BufWriter.lean",
         "LeanIn/Exe/BufWriterTest.lean",
@@ -144,8 +192,12 @@ Framing, codecs, TLS, datagrams, Windows, and post-I/O migration remain downstre
       "id": "N4",
       "title": "Listener and connector capabilities",
       "outcome": "A connected stream, a listener and a connector are separate capabilities; a transport may implement some or all, and a stream-only transport still satisfies the connected-stream contract.",
-      "dependsOn": ["N1"],
-      "consumes": ["STREAM"],
+      "dependsOn": [
+        "N1"
+      ],
+      "consumes": [
+        "STREAM"
+      ],
       "ownedPaths": [
         "LeanIn/Net/Capability.lean",
         "LeanIn/Net/Tcp.lean",
@@ -168,8 +220,12 @@ Framing, codecs, TLS, datagrams, Windows, and post-I/O migration remain downstre
       "id": "N5",
       "title": "Pipe streams and pair adoption",
       "outcome": "A pipe stream implements the connected-stream contract, and a pair of pipe ends can be created and each adopted on a chosen loop, with EOF, half-close, close ownership and backpressure defined.",
-      "dependsOn": ["N1"],
-      "consumes": ["STREAM"],
+      "dependsOn": [
+        "N1"
+      ],
+      "consumes": [
+        "STREAM"
+      ],
       "ownedPaths": [
         "c/netuv.c",
         "LeanIn/Net/Pipe.lean",
@@ -193,8 +249,14 @@ Framing, codecs, TLS, datagrams, Windows, and post-I/O migration remain downstre
       "id": "N6",
       "title": "Unix-socket listener and client",
       "outcome": "A Unix-domain listener and client use the pipe stream and the listener/connector capabilities, with accept and connect completing on the loop that owns the socket.",
-      "dependsOn": ["N4", "N5"],
-      "consumes": ["CAPS", "PIPE"],
+      "dependsOn": [
+        "N4",
+        "N5"
+      ],
+      "consumes": [
+        "CAPS",
+        "PIPE"
+      ],
       "ownedPaths": [
         "c/netuv.c",
         "LeanIn/Net/Pipe.lean",
@@ -217,8 +279,12 @@ Framing, codecs, TLS, datagrams, Windows, and post-I/O migration remain downstre
       "id": "N7",
       "title": "Subprocess and stdio",
       "outcome": "A child process can be spawned, observed through its exit status or signal, killed and reaped, with stdin, stdout and stderr exposed as pipe streams.",
-      "dependsOn": ["N5"],
-      "consumes": ["PIPE"],
+      "dependsOn": [
+        "N5"
+      ],
+      "consumes": [
+        "PIPE"
+      ],
       "ownedPaths": [
         "c/netuv.c",
         "LeanIn/Net/Process.lean",
@@ -244,6 +310,7 @@ Framing, codecs, TLS, datagrams, Windows, and post-I/O migration remain downstre
       "dependsOn": [],
       "ownedPaths": [
         "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Io.lean",
         "LeanIn/Exe/PinAcceptTest.lean",
         "tests/pin-accept.md",
         "tests/pin-accept.sh",
@@ -263,8 +330,12 @@ Framing, codecs, TLS, datagrams, Windows, and post-I/O migration remain downstre
       "id": "R2",
       "title": "Rehome before first I/O",
       "outcome": "An accepted connection can be moved to a chosen target loop before any read or write by duplicating its descriptor and adopting it on the target, with the old handle consumed and loud refusals on a stopped or full target.",
-      "dependsOn": ["R1"],
-      "consumes": ["PIN"],
+      "dependsOn": [
+        "R1"
+      ],
+      "consumes": [
+        "PIN"
+      ],
       "ownedPaths": [
         "c/netuv.c",
         "LeanIn/Runtime/Io.lean",
