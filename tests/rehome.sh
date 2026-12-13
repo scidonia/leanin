@@ -5,7 +5,7 @@
 # Build the executable once in a clean checkout, then run one or more scenarios:
 #
 #   nix develop -c lake build rehomeTest
-#   nix develop -c bash tests/rehome.sh RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19
+#   nix develop -c bash tests/rehome.sh RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20
 #
 # RH1: idle-but-live source and target loops; both owners are parked in their executors before the move,
 # the move wakes both, and it reports the target as the moved connection's loop.
@@ -47,11 +47,15 @@
 # commit but before delivery still yields ok with the moved loop and a usable moved Conn; the same ordered
 # drive gate followed by the source worker's own stop and exit also yields the single ok outcome with a
 # usable moved target Conn; the same gate followed by the target worker's own finish before the source is
-# released yields a typed refusal with peer EOF and no orphaned adopted target, whose in-drive conn=0 race
-# is source-review-only with no public seam; the post-delivery cancel stays supplementary; the
-# default-context pump is present before listener close and is retired through the public
+# released yields a typed refusal after the target native free closed the adopted handle, the peer then
+# seeing end of stream; the in-drive conn=0 path has no deterministic public trigger or phase seam; a
+# later cancel of the settled delivered task is ordinary cancellation and leaves the moved Conn
+# unchanged; the default-context pump is present before listener close and is retired through the public
 # takeover/releaseDriver handoff until pumpTid? reports none, after which the default source restarts and
 # serves the exact default operands.
+# RH20: a foreign thread invokes the private test-only alias to the loop's stop path while the loop's owner
+# is a different thread; the call returns the typed owner-required refusal before any stop effect, the owner
+# then stops and releases the loop normally, and its executor holds no work or parked waiter afterwards.
 #
 # The shell derives MAX_CONN and MAX_SUBMIT from c/netuv.c and passes them as REHOME_MAX_CONN and
 # REHOME_MAX_SUBMIT; no capacity is copied into the fixture. Exit 0 when every selected record holds, 1
@@ -66,7 +70,7 @@ cd "$repo_root" || {
   exit 2
 }
 
-readonly scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19)
+readonly scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20)
 readonly binary="$repo_root/.lake/build/bin/rehomeTest"
 readonly watchdog="${LEANIN_REHOME_WATCHDOG:-600}"
 readonly rh7_fd_limit=256
@@ -682,10 +686,11 @@ check_RH18() {
 # target is then filled to the C-derived capacity; cancellation after the target admits the source commit
 # but before delivery still resolves ok with the moved Conn; the same ordered gate followed by the source
 # worker's own stop and exit selects the single ok outcome with the moved Conn on the target loop serving
-# the teardown operands; the same ordered gate followed by the target worker's own finish before the
-# source release selects a typed refusal with peer EOF and no orphaned adopted target, whose in-drive
-# conn=0 race is source-review-only with no public seam; cancellation after delivery does not overwrite
-# the moved Conn; the default pump is present before listener close and is retired through the public
+# teardown operands; the same ordered gate followed by the target worker's own finish before the
+# source release selects a typed refusal after the target native free closed the adopted handle, the peer
+# then seeing end of stream; the in-drive conn=0 path has no deterministic public trigger or phase seam;
+# a later cancellation of the settled delivered task is ordinary cancellation and leaves the moved Conn
+# unchanged; the default pump is present before listener close and is retired through the public
 # takeover/releaseDriver handoff until pumpTid? reports none, with the default source restarting and
 # serving the exact default operands.
 check_RH19() {
@@ -741,9 +746,11 @@ check_RH19() {
   expect_field "$line" teardownCloseFailure none
   # Target-worker teardown after adoption, before delivery: source admits and the target applies and
   # acknowledges while the caller result is still pending on source completion. The target worker is
-  # finished and joined before the source is released, and the adopted target is torn down before the
-  # typed refusal, with the peer observing EOF and no worker, peer or close failure. The in-drive
-  # conn=0 target-abortAll race that remains inside one public driveOnce is source-review-only.
+  # finished and joined before the source is released, and the target native free closes the adopted
+  # handle before the typed refusal; the peer's end-of-stream read follows, with no worker, peer or close
+  # failure. The in-drive conn=0 target-abortAll path inside one public driveOnce has no deterministic
+  # public trigger or phase seam: the adopted id is unavailable there, the caller's join failure resolves
+  # without it, and the target native free closes the adopted handle before loop destruction.
   expect_field "$line" targetAbortSourceDrove 1
   expect_field "$line" targetAbortTargetDrove 1
   expect_field "$line" targetAbortTaskPendingAtTeardown 1
@@ -789,6 +796,42 @@ check_RH19() {
   expect_field "$line" defaultMovedSentLen "$len_rh19_default_reply"
   expect_field "$line" defaultClientRecvLen "$len_rh19_default_reply"
   expect_field "$line" failure none
+  expect_field "$line" done 1
+}
+
+# RH20: the owner thread holds a live, bound loop and the driver thread is not the owner. In the same run
+# the owner executor first reports held work and then a parked waiter as positive controls; the private
+# test-only stop alias must refuse before any stop effect with the typed owner-required error; the owner
+# then stops and releases the loop normally, exits, and leaves no held work or parked waiter behind. The
+# scenario creates no connection, so no adopted handle is involved.
+check_RH20() {
+  local line="$1" text owner
+  expect_nat "$line" ownerTid
+  expect_nat "$line" callerTid
+  expect_distinct "$line" ownerTid callerTid
+  expect_positive "$line" heldBefore
+  expect_positive "$line" parkedBefore
+  expect_field "$line" stopOutcome refused
+  expect_field "$line" stopKind userError
+  record_field "$line" stopText || return 0
+  text="$field_value"
+  case "$text" in
+    "Io.CarrierLoop: a loop is driven only by its owning carrier thread ("*) ;;
+    *) add_problem "stopText='$text' is not the typed owner-required refusal" ;;
+  esac
+  record_field "$line" ownerTid || return 0
+  owner="$field_value"
+  case "$text" in
+    *"($owner)"*) ;;
+    *) add_problem "stopText='$text' does not name the owner thread $owner" ;;
+  esac
+  expect_field "$line" ownerCleanup ok
+  expect_field "$line" ownerCleanupKind ok
+  expect_field "$line" ownerCleanupText -
+  expect_field "$line" ownerFinished 1
+  expect_field "$line" heldAfter 0
+  expect_field "$line" parkedAfter 0
+  expect_clean "$line" failure
   expect_field "$line" done 1
 }
 

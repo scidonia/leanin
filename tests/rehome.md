@@ -7,15 +7,17 @@ already-used connection, a stopped or gone source or target loop, an unbound tar
 cannot admit the descriptor, and a descriptor that cannot be duplicated are reported as the step's
 `IO.Error`. Success is reported only after the target's loop has applied the adoption.
 
-**Pinned union.** The contract is RH1-RH6, RH7, RH8-RH16, RH18 and RH19: nineteen scenario records,
-RH10a included. RH10a is a same-mode control over the public accept path; it is not part of the new
-move surface. No scenario exercises the forwarding of a negative listener-callback status through
-`EV_ACCEPT_FAIL`; on linked Linux libuv the accept callback reports status 0 for `EMFILE`, and that
-negative-status path is not claimed as linked-Linux public behavior.
+**Pinned union.** The contract is RH1-RH16, RH18, RH19 and RH20: twenty scenario records, RH10a
+included. RH10a is a same-mode control over the public accept path; it is not part of the move
+surface. No scenario exercises a negative `on_conn_dispatch` `uv_accept` status; on linked Linux libuv
+the accept callback reports status 0 for `EMFILE`, and no Linux EMFILE forwarding is claimed for the
+standard `on_conn` path.
 
 The actor in every scenario is a runtime client holding a fresh accepted `Conn` and invoking the public
 `Conn.rehome` route (RH1-RH14 and RH19), or holding a live listener whose carrier-thread registry entry was
-replaced (RH15/RH16), or two public accepts admitted in a known order (RH18). The boundary is one
+replaced (RH15/RH16), or two public accepts admitted in a known order (RH18), or a distinct foreign thread
+invoking the private runtime-module test-only alias to the stop path of an owner-held loop (RH20). The
+alias is a test seam, not a public route. The boundary is one
 `lake exe rehomeTest RH<N>` process driven by
 `nix develop -c bash tests/rehome.sh RH<N>`. Each case uses real same-host loopback peers, real per-loop
 executors, and in-process gates and latches; no scenario reaches an external network, a model, a live
@@ -52,6 +54,7 @@ rh|scenario=RH15|ownerTid=<tid>|acceptOutcome=<ok|refused|none>|acceptKind=<kind
 rh|scenario=RH16|ownerTid=<tid>|acceptRawOutcome=<ok|refused|none>|acceptRawKind=<kind>|acceptRawText=<text>|acceptRawDone=<0|1>|acceptRawReturnedConn=<0|1>|acceptRawFailure=<none|kind:text>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH18|targetTid=<tid>|firstAcceptPeerTag=<text>|secondAcceptPeerTag=<text>|firstAcceptHex=<hex>|secondAcceptHex=<hex>|firstAcceptOutcome=<ok|refused|none>|secondAcceptOutcome=<ok|refused|none>|peerSentAHex=<hex>|peerSentBHex=<hex>|clientFailureA=<none|kind:text>|clientFailureB=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|targetAbortSourceDrove=<0|1>|targetAbortTargetDrove=<0|1>|targetAbortTaskPendingAtTeardown=<0|1>|targetAbortWorkerFinished=<0|1>|targetAbortTaskPendingAfterTargetFinish=<0|1>|targetAbortWorkerFinishedBeforeResult=<0|1>|targetAbortResult=<none|ok|refused>|targetAbortKind=<kind>|targetAbortText=<text>|targetAbortPeerEof=<0|1>|targetAbortWorkerFailure=<none|kind:text>|targetAbortPeerFailure=<none|kind:text>|targetAbortCloseFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
+rh|scenario=RH20|ownerTid=<tid>|callerTid=<tid>|heldBefore=<n>|parkedBefore=<n>|stopOutcome=<ok|refused|none>|stopKind=<kind>|stopText=<text>|ownerCleanup=<ok|refused|none>|ownerCleanupKind=<kind>|ownerCleanupText=<text>|ownerFinished=<0|1>|heldAfter=<n>|parkedAfter=<n>|failure=<none|kind:text>|done=1
 ```
 
 `sourceTid`, `targetTid` and `callerTid` are the loop workers' and the caller's `IO.getTID` readings.
@@ -109,6 +112,18 @@ records that the worker's finish was observed before the source was released and
 refusal, `targetAbortPeerEof` the peer's end-of-stream read after the source commit,
 `targetAbortPeerFailure` that read's failure, and `targetAbortCloseFailure` only the fixture peer
 connection's own close.
+
+RH20's `heldBefore` and `parkedBefore` are the same executor's held-work and parked-waiter readings in
+the same run before cleanup: `heldBefore` is read while one queued no-op item is held, and `parkedBefore`
+once that item has completed and the owner executor is parked. Both are positive controls for the two
+counters the scenario later reads at zero, so their exact positive values are not asserted. `stopOutcome`,
+`stopKind` and `stopText` are the foreign thread's stop result; a refusal is `stopOutcome = refused` with
+`stopKind = userError` and the owner-required text. `ownerCleanup` is the owner thread's own stop and
+release outcome after it is released; success is `ownerCleanup = ok` with `ownerCleanupKind = ok` and
+`ownerCleanupText = -`, while a failure is `ownerCleanup = refused` with its kind and text.
+`ownerFinished` records that the owner thread was joined. `heldAfter` and `parkedAfter` are the same
+executor's held-work and parked-waiter readings after that join. The scenario creates no listener and no
+connection, so no adopted handle is held.
 
 ## Limits
 
@@ -594,7 +609,7 @@ The peer, target-worker and staging failure fields are `none` (`clientFailureA =
 would hand the first admitted accept the second connection, which the peer-tag binding detects without
 depending on a thread race.
 
-## RH19 — cancellation, source and target teardown and the default source driver (new-surface no-red)
+## RH19 — cancellation, source and target teardown and the default source driver
 
 **Actor.** A client holding fresh accepted source `Conn`s and local loopback peers.
 
@@ -698,28 +713,31 @@ still gated, the client requests the target worker's stop, releases the gated it
 worker's own exit through `LoopWorker.finish`; only after that exit does it record
 `targetAbortWorkerFinished = 1` and `targetAbortTaskPendingAfterTargetFinish = 1`, then release the
 source owner and read the public result. The target worker's `CarrierLoop.shutdownAndFree` runs
-`CarrierLoop.stop`/`abortAll` teardown on the target loop, whose source-entry handling closes the
-adopted target before settling the public refusal.
+`CarrierLoop.stop`/`abortAll` teardown on the target loop, whose native free closes the adopted handle
+before the public refusal settles.
 
 **Then — target-worker teardown, before delivery.** The worker's exit precedes any result
 (`targetAbortWorkerFinishedBeforeResult = 1`), and the cell resolves a typed refusal, never `.ok moved`:
-`targetAbortResult = refused` with `targetAbortKind = userError`. The peer's `recv` after the source is
-released reads end of stream (`targetAbortPeerEof = 1`), so no adopted target handle survives the
-teardown. `targetAbortWorkerFailure`, `targetAbortPeerFailure` and `targetAbortCloseFailure` are `none`.
-Success, an untyped error, a live peer after teardown, or a worker failure fails this `Then`.
+`targetAbortResult = refused` with `targetAbortKind = userError`. The target's native free closes the
+adopted handle before the loop is destroyed, and the peer's `recv` after the source is released reads end
+of stream (`targetAbortPeerEof = 1`); that read is the peer-side consequence of the teardown, not proof of
+which native descriptor closed. `targetAbortWorkerFailure`, `targetAbortPeerFailure` and
+`targetAbortCloseFailure` are `none`. Success, an untyped error, or a worker failure fails this `Then`.
 
 **When — after delivery (supplementary).** On a second fresh `Conn`, the client awaits public rehome
-success — the source commit and the moved `Conn` have been delivered — and then calls `Task.Task.cancel`
-on the moved task with the same sentinel.
+success — the source commit and the moved `Conn` have been delivered and the delivery's reservation
+released — and then calls `Task.Task.cancel` on the settled moved task with the same sentinel.
 
-**Then — after delivery (supplementary).** The post-cancel task cell reads `postCancelResult = ok`; the
-`Conn` read back from that result reports `postCancelMovedLoop = targetTid`, and that Conn carries the
-target round trip: `movedSentHex = movedReadHex = hex("rh19-moved-request\n")` with
+**Then — after delivery (supplementary).** A later cancellation of a task whose result is already settled
+and whose reservation is released is ordinary cancellation: it sets the cancellation flag and leaves the
+settled cell unchanged. The post-cancel task cell still reads `postCancelResult = ok`; the `Conn` read
+back from that result reports `postCancelMovedLoop = targetTid`, and that Conn still carries the target
+round trip: `movedSentHex = movedReadHex = hex("rh19-moved-request\n")` with
 `movedSentLen = movedReadLen` equal to that literal's decimal byte length, and
 `movedReplyHex = clientReplyHex = hex("rh19-moved-reply\n")` with
-`movedReplyLen = clientReplyLen` equal to its decimal byte length. This checks that completion is not
-overwritten or double-cleaned after delivery; it is supplementary coverage, not the pre-delivery race,
-which the subcase above asserts.
+`movedReplyLen = clientReplyLen` equal to that literal's decimal byte length. This records that ordinary
+cancellation after delivery leaves the settled result and the moved connection unchanged; it makes no
+pre-delivery race claim, which the admitted and pending subcase above asserts.
 
 **Given — default source.** The client binds and accepts on context zero and observes
 `Io.pumpTid? = some tid` before the listener closes (`pumpBefore = some tid`). `Listener.close` alone
@@ -727,19 +745,15 @@ does not retire the default pump: its `loopRef` stays set and the pump keeps pol
 listener is not driver retirement. The fixture therefore uses the public `Io.takeover` and
 `Io.releaseDriver` handoff — the control that retires the default driver — and then waits on
 `Io.pumpTid?` until it returns `none` (`pumpAfterClose = none`), which only the pump's own exit
-produces. This is fixture control with no runtime change. No `Conn.rehome` and no restart begins before
-`none` is observed; a pump still present at the RH19 watchdog is a setup timeout, recorded by the shell
-as a setup error, not as a scenario red or green.
+produces. No `Conn.rehome` and no restart begins before `none` is observed; a pump still present at the
+RH19 watchdog is a setup failure.
 
 **Then — default source.** The default source restarts and rehomes successfully to the target:
 `defaultMovedLoop = targetTid`, and the target round trip binds
 `defaultClientSentHex = defaultMovedReadHex = hex("rh19-default-request\n")` with
 `defaultClientSentLen = defaultMovedReadLen` equal to that literal's decimal byte length, and
 `defaultMovedSentHex = defaultClientRecvHex = hex("rh19-default-reply\n")` with
-`defaultMovedSentLen = defaultClientRecvLen` equal to its decimal byte length. A typed
-source-driver-unavailable refusal before submission is the permitted fallback only if source review
-cannot prove safe restart; that fallback would have to be selected and this contract updated before
-drafting. The current decision is the successful restart.
+`defaultMovedSentLen = defaultClientRecvLen` equal to its decimal byte length.
 
 **Public boundaries.** The API exposes no query for `commit_owned` or the commit-applied phase, so the
 admitted/pre-delivery subcase constructs that phase with the ordered public gates above — gated target,
@@ -749,36 +763,64 @@ no direct admission observation and adds no seam. The target-worker-teardown sub
 ordered gate sequence and replaces the caller cancellation or the source-worker stop with the target
 worker's own finish before the source is released, asserting a typed refusal and the peer's end of
 stream; the worker-finish-before-result order and that end-of-stream bit are the public observables,
-not proof of which native descriptor closed first. The in-drive target-abortAll `conn=0` race —
+not proof of which native descriptor closed first. The in-drive target-abortAll `conn=0` path —
 adoption, commit, `EV_REHOME` dispatch and target-registration removal all inside one target
-`driveOnce` — cannot be deterministically triggered by the public API: its close-before-refusal
-invariant is source-review-only, with no public phase seam, no public API addition and no scenario
-coverage claimed for it. Independent source review verifies the cancellation/commit linearization, the
-adopted-target close-before-refusal path, and that no adopted target handle survives teardown. No
-assertion is made on registration or reservation flags, native
-identifiers, or file descriptors; those retirements are owner-side and source-reviewed. The
-source-worker-teardown subcase reuses that same ordered gate sequence and replaces the caller
-cancellation with the worker's own stop and exit, asserting the commit-wins `.ok moved` result and the
-target round trip; the commit-owned reserved completion must still deliver the moved Conn after the
-source loop is torn down.
+`driveOnce` — has no deterministic public trigger and no public phase seam. The adopted connection id is
+unavailable to the abort at that point: the caller's `Task.Join` failure resolves without waiting for
+that id, and the target's native free closes the adopted handle before the loop is destroyed. The peer's
+end-of-stream observation after the target-worker teardown is the public consequence of that teardown; it
+does not by itself establish which native descriptor closed. No assertion is made on registration or
+reservation flags, native identifiers, or file descriptors; those retirements are owner-side. The
+source-worker-teardown subcase
+reuses that same ordered gate sequence and replaces the caller cancellation with the worker's own stop
+and exit, asserting the commit-wins `.ok moved` result and the target round trip; the commit-owned
+reserved completion must still deliver the moved Conn after the source loop is torn down.
 
-**Expected pre-fix result.** The base revision
-`6e1e3e6cce0d90c14ebdf1aa9d44145863b86ccf` has no public `Conn.rehome`, so RH19 is new-surface no-red:
-no pre-fix assertion red is claimed and no staged cut is used.
+## RH20 — an off-owner stop is refused and the owner still tears the loop down
 
-**Focused command.** `nix develop -c lake build rehomeTest`, then
-`nix develop -c bash tests/rehome.sh RH19`.
+**Actor.** A scenario driver thread and a distinct owner thread holding one live, bound carrier loop.
+
+**Boundary.** `lake exe rehomeTest RH20`, then the private runtime-module test-only alias to the loop's
+stop path, invoked from the driver thread while a different thread owns the loop. The alias is a test
+seam; no public `CarrierLoop.stop` route is advertised.
+
+**Given.** The owner thread creates, binds, bootstraps and registers its carrier loop, records its
+thread id, and waits on a one-shot latch. The driver thread is not the owner. While the owner is gated
+on that latch, the driver queues one no-op executor item on the owner's executor and reads its held-work
+count as `heldBefore`; the queued item makes that reading positive. The driver then releases the latch,
+awaits the item's completion, and waits until the owner executor is parked, reading the parked-waiter
+count as `parkedBefore`; that reading is positive too. Both readings come from the same executor in the
+same run, so they are positive controls for the two counters the cleanup assertion later reads at zero.
+No listener and no connection exists, so the scenario holds no adopted handle.
+
+**When.** While the owner is parked, the driver thread invokes the alias, which reaches the stop path
+from a thread other than the loop's owner and returns its refusal. The driver then requests the owner's
+own stop; the owner wakes, performs its own stop and release, and the driver joins its exit.
+
+**Then.** The foreign stop returns the typed owner-required refusal: `stopOutcome = refused`,
+`stopKind = userError`, and `stopText` begins
+`Io.CarrierLoop: a loop is driven only by its owning carrier thread` and names the owner's thread id.
+Before cleanup the same executor reported `heldBefore > 0` and `parkedBefore > 0`. After the owner's own
+stop and release complete (`ownerCleanup = ok`, `ownerCleanupText = -`) and the driver joins the owner
+thread (`ownerFinished = 1`), that executor holds no work and no parked waiter
+(`heldAfter = parkedAfter = 0`). The scenario holds no adopted handle throughout, and no parked entry is
+stranded. The staging failure field is `none`.
+
+**Why.** A second thread driving or stopping the loop would race the owner instead of widening it. The
+refusal must happen before any stop effect, so the owner can still stop and free the loop normally
+instead of leaving an adopted handle or a parked entry stranded. The positive readings establish that the
+zero readings after cleanup come from an executor that first observed real held work and a real parked
+waiter, not from an executor that was never exercised.
 
 ## Dispatch-mode accept-error boundary
 
 No deterministic public loopback trigger is known for a dispatch-mode `on_conn_dispatch` `uv_accept`
-failure. No scenario exercises that path, and this file makes no Linux EMFILE forwarding
-claim. Forwarding a nonzero `on_conn_dispatch` `uv_accept` result through `EV_ACCEPT_FAIL` with its
-actual status, `conn=0` and no ticket is covered by focused source review plus
-`nix develop -c lake build netuv`, as recorded in the plan; the standard `on_conn` behavior and the
-status-0 public no-slot path are separate paths. Event 13 may carry a callback status, a
-standard/dispatch `uv_accept` result, or a shim reason; a comment names its source, and accept errors
-use `conn=0`/no ticket.
+failure, so no scenario exercises that path. When that callback reports a negative status, the dispatch
+route forwards the actual status through `EV_ACCEPT_FAIL` with `conn=0` and no ticket. The standard
+`on_conn` callback is unchanged and makes no negative-status forwarding claim. On linked Linux libuv the
+accept callback reports status 0 for `EMFILE`, and the status-0 public no-slot path is separate. Event 13
+may carry a callback status, a standard/dispatch `uv_accept` result, or a shim reason; a comment names its
+source, and accept errors use `conn=0`/no ticket.
 
 ## Command
 
@@ -786,7 +828,7 @@ Build the executable once, then run the selected scenarios:
 
 ```bash
 nix develop -c lake build rehomeTest
-nix develop -c bash tests/rehome.sh RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19
+nix develop -c bash tests/rehome.sh RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20
 ```
 
 Omitting the ids runs the full union; the shell applies `ulimit -n 256` only
