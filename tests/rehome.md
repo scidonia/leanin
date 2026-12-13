@@ -51,7 +51,7 @@ rh|scenario=RH14|sourceTid=<tid>|targetOwner=<tid|->|rehome=<ok|refused|none>|re
 rh|scenario=RH15|ownerTid=<tid>|acceptOutcome=<ok|refused|none>|acceptKind=<kind>|acceptText=<text>|acceptDone=<0|1>|acceptReturnedConn=<0|1>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH16|ownerTid=<tid>|acceptRawOutcome=<ok|refused|none>|acceptRawKind=<kind>|acceptRawText=<text>|acceptRawDone=<0|1>|acceptRawReturnedConn=<0|1>|acceptRawFailure=<none|kind:text>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH18|targetTid=<tid>|firstAcceptPeerTag=<text>|secondAcceptPeerTag=<text>|firstAcceptHex=<hex>|secondAcceptHex=<hex>|firstAcceptOutcome=<ok|refused|none>|secondAcceptOutcome=<ok|refused|none>|peerSentAHex=<hex>|peerSentBHex=<hex>|clientFailureA=<none|kind:text>|clientFailureB=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
-rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
+rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|targetAbortSourceDrove=<0|1>|targetAbortTargetDrove=<0|1>|targetAbortTaskPendingAtTeardown=<0|1>|targetAbortWorkerFinished=<0|1>|targetAbortTaskPendingAfterTargetFinish=<0|1>|targetAbortWorkerFinishedBeforeResult=<0|1>|targetAbortResult=<none|ok|refused>|targetAbortKind=<kind>|targetAbortText=<text>|targetAbortPeerEof=<0|1>|targetAbortWorkerFailure=<none|kind:text>|targetAbortPeerFailure=<none|kind:text>|targetAbortCloseFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
 ```
 
 `sourceTid`, `targetTid` and `callerTid` are the loop workers' and the caller's `IO.getTID` readings.
@@ -96,6 +96,19 @@ cell's selected outcome, `teardownMovedLoop` the moved connection's `Conn.accept
 `teardown*SentHex`/`ReadHex`/`ReplyHex`/`RecvHex` and `*Len` fields its target round trip, and
 `teardownCloseFailure` only the moved connection's close. None of these is reused by the post-commit
 cancellation case, whose fields are `postCommit*`.
+
+RH19's `targetAbort*` fields are its target-worker-teardown subcase, distinct from both `postCommit*`
+and `teardown*`. `targetAbortSourceDrove` and `targetAbortTargetDrove` record the same ordered
+source-then-target drive gate as the other two subcases. `targetAbortTaskPendingAtTeardown` records that
+the public task cell was still unresolved immediately before the target worker's finish was requested,
+and `targetAbortTaskPendingAfterTargetFinish` that it was still unresolved once that worker had finished
+and been joined. `targetAbortWorkerFinished` records the target worker's own exit and
+`targetAbortWorkerFailure` the failure that exit reported; `targetAbortWorkerFinishedBeforeResult`
+records that the worker's finish was observed before the source was released and the public result read.
+`targetAbortResult` is the cell's selected outcome, with `targetAbortKind`/`targetAbortText` its typed
+refusal, `targetAbortPeerEof` the peer's end-of-stream read after the source commit,
+`targetAbortPeerFailure` that read's failure, and `targetAbortCloseFailure` only the fixture peer
+connection's own close.
 
 ## Limits
 
@@ -581,12 +594,13 @@ The peer, target-worker and staging failure fields are `none` (`clientFailureA =
 would hand the first admitted accept the second connection, which the peer-tag binding detects without
 depending on a thread race.
 
-## RH19 — cancellation, source teardown and the default source driver (new-surface no-red)
+## RH19 — cancellation, source and target teardown and the default source driver (new-surface no-red)
 
 **Actor.** A client holding fresh accepted source `Conn`s and local loopback peers.
 
 **Boundary.** Public `Conn.rehome`, public `Task.Task.cancel`, public `Listener.accept`, the source
-worker's own stop and exit through the fixture's `LoopWorker.finish` control, and the subsequent
+worker's own stop and exit through the fixture's `LoopWorker.finish` control, the target worker's own
+finish through the same control, the peer's `Conn.recv` end-of-stream read, and the subsequent
 connection I/O.
 
 **Given — admitted, not applied.** The source owner is held in a non-polling gate, so the queued move
@@ -667,6 +681,33 @@ still owns and services the adopted connection after the source loop is gone. A 
 result, an abort error, or an orphaned adopted target fails this `Then`; the commit-owned outcome is the
 only one this subcase selects.
 
+**Given — commit admitted, target teardown pending.** A fresh source `Conn`, accepted on a distinct
+source worker loop, and a distinct target `LoopWorker` follow the same ordered gate as the
+source-teardown case. The target owner is gated before it can apply the adoption; the client spawns
+public `Conn.rehome` and passes a caller-side launch barrier with the public task cell still unresolved.
+The source owner drives once, applying `SUB_REHOME` and queuing the duplicated descriptor, and records
+`targetAbortSourceDrove = 1` before gating the owner ahead of another drive. The target owner drives
+once: `SUB_REHOME_FD` is applied and the commit admitted, and it records `targetAbortTargetDrove = 1`
+after the drive returns. The source has not finished, so the caller's task cell is still unresolved and
+the fixture records `targetAbortTaskPendingAtTeardown = 1` immediately before it requests the target
+worker's finish. No sleep, native-state read or new public seam is used; `commit_owned` is constructed
+by this ordered public gate sequence, not observed.
+
+**When — target-worker teardown, before delivery.** While the cell is still unresolved and the source
+still gated, the client requests the target worker's stop, releases the gated item, and waits for the
+worker's own exit through `LoopWorker.finish`; only after that exit does it record
+`targetAbortWorkerFinished = 1` and `targetAbortTaskPendingAfterTargetFinish = 1`, then release the
+source owner and read the public result. The target worker's `CarrierLoop.shutdownAndFree` runs
+`CarrierLoop.stop`/`abortAll` teardown on the target loop, whose source-entry handling closes the
+adopted target before settling the public refusal.
+
+**Then — target-worker teardown, before delivery.** The worker's exit precedes any result
+(`targetAbortWorkerFinishedBeforeResult = 1`), and the cell resolves a typed refusal, never `.ok moved`:
+`targetAbortResult = refused` with `targetAbortKind = userError`. The peer's `recv` after the source is
+released reads end of stream (`targetAbortPeerEof = 1`), so no adopted target handle survives the
+teardown. `targetAbortWorkerFailure`, `targetAbortPeerFailure` and `targetAbortCloseFailure` are `none`.
+Success, an untyped error, a live peer after teardown, or a worker failure fails this `Then`.
+
 **When — after delivery (supplementary).** On a second fresh `Conn`, the client awaits public rehome
 success — the source commit and the moved `Conn` have been delivered — and then calls `Task.Task.cancel`
 on the moved task with the same sentinel.
@@ -704,9 +745,17 @@ drafting. The current decision is the successful restart.
 admitted/pre-delivery subcase constructs that phase with the ordered public gates above — gated target,
 one source drive that applies `SUB_REHOME` and queues before the source gates, one acknowledged target
 drive that admits the commit — with the caller's task cell still pending at the cancellation. It claims
-no direct admission observation and adds no seam. The target teardown owns closing an adopted target,
-and independent source review verifies the cancellation/commit linearization and that defensive
-close-before-refusal path. No assertion is made on registration or reservation flags, native
+no direct admission observation and adds no seam. The target-worker-teardown subcase reuses the same
+ordered gate sequence and replaces the caller cancellation or the source-worker stop with the target
+worker's own finish before the source is released, asserting a typed refusal and the peer's end of
+stream; the worker-finish-before-result order and that end-of-stream bit are the public observables,
+not proof of which native descriptor closed first. The in-drive target-abortAll `conn=0` race —
+adoption, commit, `EV_REHOME` dispatch and target-registration removal all inside one target
+`driveOnce` — cannot be deterministically triggered by the public API: its close-before-refusal
+invariant is source-review-only, with no public phase seam, no public API addition and no scenario
+coverage claimed for it. Independent source review verifies the cancellation/commit linearization, the
+adopted-target close-before-refusal path, and that no adopted target handle survives teardown. No
+assertion is made on registration or reservation flags, native
 identifiers, or file descriptors; those retirements are owner-side and source-reviewed. The
 source-worker-teardown subcase reuses that same ordered gate sequence and replaces the caller
 cancellation with the worker's own stop and exit, asserting the commit-wins `.ok moved` result and the

@@ -46,9 +46,12 @@
 # target is then filled to the C-derived capacity; a move cancelled after the target admitted the source
 # commit but before delivery still yields ok with the moved loop and a usable moved Conn; the same ordered
 # drive gate followed by the source worker's own stop and exit also yields the single ok outcome with a
-# usable moved target Conn, while the post-delivery cancel stays supplementary; the default-context pump
-# is present before listener close and is retired through the public takeover/releaseDriver handoff until
-# pumpTid? reports none, after which the default source restarts and serves the exact default operands.
+# usable moved target Conn; the same gate followed by the target worker's own finish before the source is
+# released yields a typed refusal with peer EOF and no orphaned adopted target, whose in-drive conn=0 race
+# is source-review-only with no public seam; the post-delivery cancel stays supplementary; the
+# default-context pump is present before listener close and is retired through the public
+# takeover/releaseDriver handoff until pumpTid? reports none, after which the default source restarts and
+# serves the exact default operands.
 #
 # The shell derives MAX_CONN and MAX_SUBMIT from c/netuv.c and passes them as REHOME_MAX_CONN and
 # REHOME_MAX_SUBMIT; no capacity is copied into the fixture. Exit 0 when every selected record holds, 1
@@ -679,9 +682,12 @@ check_RH18() {
 # target is then filled to the C-derived capacity; cancellation after the target admits the source commit
 # but before delivery still resolves ok with the moved Conn; the same ordered gate followed by the source
 # worker's own stop and exit selects the single ok outcome with the moved Conn on the target loop serving
-# the teardown operands; cancellation after delivery does not overwrite the moved Conn; the default pump
-# is present before listener close and is retired through the public takeover/releaseDriver handoff until
-# pumpTid? reports none, with the default source restarting and serving the exact default operands.
+# the teardown operands; the same ordered gate followed by the target worker's own finish before the
+# source release selects a typed refusal with peer EOF and no orphaned adopted target, whose in-drive
+# conn=0 race is source-review-only with no public seam; cancellation after delivery does not overwrite
+# the moved Conn; the default pump is present before listener close and is retired through the public
+# takeover/releaseDriver handoff until pumpTid? reports none, with the default source restarting and
+# serving the exact default operands.
 check_RH19() {
   local line="$1" before tid
   expect_field "$line" preApplyPending 1
@@ -733,6 +739,21 @@ check_RH19() {
   expect_field "$line" teardownRecvLen "$len_rh19_post_teardown_reply"
   expect_field "$line" teardownWorkerFailure none
   expect_field "$line" teardownCloseFailure none
+  # Target-worker teardown after adoption, before delivery: source admits and the target applies and
+  # acknowledges while the caller result is still pending on source completion. The target worker is
+  # finished and joined before the source is released, and the adopted target is torn down before the
+  # typed refusal, with the peer observing EOF and no worker, peer or close failure. The in-drive
+  # conn=0 target-abortAll race that remains inside one public driveOnce is source-review-only.
+  expect_field "$line" targetAbortSourceDrove 1
+  expect_field "$line" targetAbortTargetDrove 1
+  expect_field "$line" targetAbortTaskPendingAtTeardown 1
+  expect_field "$line" targetAbortWorkerFinished 1
+  expect_field "$line" targetAbortTaskPendingAfterTargetFinish 1
+  expect_field "$line" targetAbortWorkerFinishedBeforeResult 1
+  expect_field "$line" targetAbortResult refused
+  expect_field "$line" targetAbortKind userError
+  expect_field "$line" targetAbortPeerEof 1
+  expect_clean "$line" targetAbortWorkerFailure targetAbortPeerFailure targetAbortCloseFailure
   expect_field "$line" postCancelResult ok
   expect_nat "$line" postCancelMovedLoop
   expect_same "$line" postCancelMovedLoop targetTid
