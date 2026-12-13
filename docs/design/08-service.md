@@ -1,4 +1,4 @@
-# 07 — Service
+# 08 — Service
 
 A `Service` is a request/response boundary. It accepts `Req` values, a `Handler` transforms an accepted request into `Res`, and `publish` sends the result. That is the boundary: request payloads and responses, not a TCP connection body ([Service:195-205](../../LeanIn/Async/Service.lean#L195-L205), [433-434](../../LeanIn/Async/Service.lean#L433-L434), [436-452](../../LeanIn/Async/Service.lean#L436-L452)). See "The TCP serving entry point" below; there is no adapter between it and a Service. `Service.new` builds one from a handler, a publication, a fault sink (`onFault : Fault ε → IO Unit`, called once with which of the two causes — a handler failure or a publication failure — produced it), the executor's inject and the dispatch channel's capacity; `accept` submits one request and returns the accepted entry or a refusal; `drain` stops accepting and waits for every outstanding unit. The sections below take those in turn.
 

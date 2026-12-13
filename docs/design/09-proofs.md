@@ -1,4 +1,4 @@
-# 08 — Proofs
+# 09 — Proofs
 
 A theorem in `LeanIn.Model` is a theorem about the pure model. It is not by itself a theorem about the runtime. `LeanIn/Theory/Bridge.lean` is the bridge between them: the layer that connects the model's theorems to the native runtime operations they're meant to describe, by axiomatizing nine operation contracts (`clock_spec`, `lock_spec`, `unlock_spec`, `wait_spec`, `notifyOne_spec`, `notifyAll_spec`, and three more) rather than proving them from the native code. The ledger below keeps the statuses apart: proved in the model, still conditional, argued/open on the runtime side, assumed by the bridge, audited, and tested.
 

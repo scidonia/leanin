@@ -1,4 +1,4 @@
-# 09 — Using
+# 10 — Using
 
 This chapter follows one composition, not a compiled program: a caller owns a carrier loop, serves one listener on it with `Runtime.serveShared`, and composes a downstream pool against the same loop and executor.
 

@@ -46,7 +46,7 @@ Our client code reads like a monadic async similar to what ships with Lean — `
 
 `async` (`LeanIn/Async.lean`) lowers a `do` block to a **flat state machine**: one constructor per suspension point, carrying the variables which live across invocations as *data* (after a liveness analysis); a `step` function the driver matches on; pure code inlined into the current state; and `if`, `while`, `for`, `break` and `continue` lowered to transitions between states. Suspensions are marked `await`. Parameters are **threaded fields of state 0**: a parameter the body does not rebind keeps its value across `recurse` (the clock, the handler), and one it rebinds advances. The connection is the `step` function's own argument.
 
-The lowering changes what a suspension is: control state becomes data the driver matches on rather than a chain of closures. [01 — Mental model](docs/design/01-mental-model.md) works that distinction through, and [06 — I/O and timers](docs/design/06-io-and-timers.md) covers how a completion reaches the loop and resumes a step.
+The lowering changes what a suspension is: control state becomes data the driver matches on rather than a chain of closures. [01 — Mental model](docs/design/01-mental-model.md) works that distinction through, [07 — Compiled machines](docs/design/07-compiled-machines.md) follows the transformation itself, and [06 — I/O and timers](docs/design/06-io-and-timers.md) covers how a completion reaches the loop and resumes a step.
 
 Details are in [`docs/async-vm.md`](docs/async-vm.md).
 

@@ -18,13 +18,13 @@ The scheduler's closest comparison is Tokio's multi-thread flavour: a per-worker
 
 ### From the Lean side
 
-`select` and `join` are ordinary combinators over handles, and `select` detects readiness without cancelling anything ([interface:268–278](interface.md#L268-L278)). `LeanIn/Theory/Bridge.lean` — the bridge — is the layer connecting the pure model's theorems to the native runtime operations, by axiomatizing their contracts rather than proving them from the native code ([08 — Proofs](design/08-proofs.md) covers it in full). `#print axioms` lists axiom dependencies only, while explicit hypotheses remain separate ([Bridge:19–23](../LeanIn/Theory/Bridge.lean#L19-L23), [465–467](../LeanIn/Theory/Bridge.lean#L465-L467)).
+`select` and `join` are ordinary combinators over handles, and `select` detects readiness without cancelling anything ([interface:268–278](interface.md#L268-L278)). `LeanIn/Theory/Bridge.lean` — the bridge — is the layer connecting the pure model's theorems to the native runtime operations, by axiomatizing their contracts rather than proving them from the native code ([09 — Proofs](design/09-proofs.md) covers it in full). `#print axioms` lists axiom dependencies only, while explicit hypotheses remain separate ([Bridge:19–23](../LeanIn/Theory/Bridge.lean#L19-L23), [465–467](../LeanIn/Theory/Bridge.lean#L465-L467)).
 
 The one explicit hypothesis this section names is `Rep.NonAliasing`: the bridge's hypothesis that two *represented* mutexes a theorem relates map to two *distinct* model locks, `r.lockOf m₁ ≠ r.lockOf m₂` ([Bridge:142](../LeanIn/Theory/Bridge.lean#L142)). It is a hypothesis rather than a proved, globally-true law because the native representation can't give a global one: distinctness is only known for objects that are simultaneously live, and a freed mutex's address can be reused by a later allocation, so a theorem needs only that *the two mutexes it actually relates* are distinct — not that every mutex is distinct from every other mutex everywhere. Per-operation refinement is argued, gated on the missing serializability lemma ([interface:675–678](interface.md#L675-L678)).
 
 ## Reading path
 
-This introduction opens an eleven-page series. The chapters build on each other, but each one explains the terms it introduces in its own prose — you do not need to have memorized the glossary first. Chapter 00 is a lookup table: skim it if you like, or skip it and come back when a chapter uses a name you want the exact declaration for.
+This introduction opens a twelve-page series. The chapters build on each other, but each one explains the terms it introduces in its own prose — you do not need to have memorized the glossary first. Chapter 00 is a lookup table: skim it if you like, or skip it and come back when a chapter uses a name you want the exact declaration for.
 
 1. [00 — Glossary](design/00-glossary.md): a lookup table, not required reading — come back to it when you want a term's exact declaration.
 1. [01 — Mental model](design/01-mental-model.md): the executor and the task layer.
@@ -33,9 +33,10 @@ This introduction opens an eleven-page series. The chapters build on each other,
 1. [04 — Pinning](design/04-pinning.md): owner-bound connections and `PinnedConn`.
 1. [05 — Cancellation](design/05-cancellation.md): tokens and the read's stop and deadline.
 1. [06 — I/O and timers](design/06-io-and-timers.md): the per-carrier loop and the timing wheel.
-1. [07 — Service](design/07-service.md): accept, handler, publish and drain.
-1. [08 — Proofs](design/08-proofs.md): the model, the bridge and the current proof status.
-1. [09 — Using](design/09-using.md): the caller-owned serving entry point.
+1. [07 — Compiled machines](design/07-compiled-machines.md): how a `do` body becomes a state machine, and the raw delivery and VM under it.
+1. [08 — Service](design/08-service.md): accept, handler, publish and drain.
+1. [09 — Proofs](design/09-proofs.md): the model, the bridge and the current proof status.
+1. [10 — Using](design/10-using.md): the caller-owned serving entry point.
 
 ## Where the detail lives
 
