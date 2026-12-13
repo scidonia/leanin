@@ -1,3 +1,5 @@
+module
+
 import LeanIn
 import LeanIn.Net.Tcp
 
@@ -157,4 +159,4 @@ def RF1 (args : List String) : IO UInt32 := do
 
 end RunFreshContract
 
-def main (args : List String) : IO UInt32 := RunFreshContract.RF1 args
+public def main (args : List String) : IO UInt32 := RunFreshContract.RF1 args

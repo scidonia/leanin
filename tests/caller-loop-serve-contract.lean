@@ -1,3 +1,5 @@
+module
+
 import LeanIn
 import LeanIn.Net.Tcp
 
@@ -328,7 +330,7 @@ private def runCase (peerPort : UInt16) (announcePath : String) : IO UInt32 := d
 end CallerLoopServeContract
 
 /-- `caller-loop-serve-contract <peer-port> <announce-file>`. -/
-def main (args : List String) : IO UInt32 :=
+public def main (args : List String) : IO UInt32 :=
   match args with
   | peer :: announcePath :: _ =>
       match peer.toNat? with

@@ -35,21 +35,27 @@ setup_error() {
 }
 
 # Test-only import support: the interpreter runs imported module initializers while it elaborates a probe or
-# caller, and `Task.Basic` creates its atomic cell through a native extern. Load the built interpreter
-# implementation of `AtomicUInt64` (plus the shim providing its C symbol) for every compile step below.
+# caller, and needs the native wrapper of every `@[extern]`/`opaque` declaration the imported code reaches.
+# The wrappers cross module boundaries (`Task.Basic` reaches the executor's owner-stop capability, `Executor`
+# allocates `PinnedCell`s), so the support object is the package's whole static library rather than a
+# hand-picked object set, plus the shims providing the C symbols. Rebuilt with the library below.
 mkdir -p "$repo_root/.lake" || setup_error "cannot create the package build directory"
 a4_loader_so="$repo_root/.lake/a4-loader-pinned-api.so"
-a4_atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+a4_leanin_lib="$repo_root/.lake/build/lib/libleanin_LeanIn.a"
 a4_netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
-if ! timeout 1800 lake build LeanIn.Runtime.AtomicUInt64:c.o.export netuv >"$repo_root/.lake/a4-loader-pinned-api.build.log" 2>&1; then
+a4_pinned_lib="$repo_root/.lake/build/lib/libpinned_cell.a"
+if ! timeout 1800 lake build LeanIn:static netuv pinned_cell >"$repo_root/.lake/a4-loader-pinned-api.build.log" 2>&1; then
   setup_error "the loader's native dependencies did not build" \
     "$(tail -n 20 "$repo_root/.lake/a4-loader-pinned-api.build.log")"
 fi
-[ -f "$a4_atomic_obj" ] ||
-  setup_error "missing interpreter object: $a4_atomic_obj" "run: lake build LeanIn.Runtime.AtomicUInt64"
+[ -f "$a4_leanin_lib" ] ||
+  setup_error "missing library archive: $a4_leanin_lib" "run: lake build LeanIn:static"
 [ -f "$a4_netuv_lib" ] ||
   setup_error "missing socket shim archive: $a4_netuv_lib" "run: lake build netuv"
-if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" "$a4_atomic_obj" "$a4_netuv_lib" -luv \
+[ -f "$a4_pinned_lib" ] ||
+  setup_error "missing pinned-cell shim archive: $a4_pinned_lib" "run: lake build pinned_cell"
+if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" \
+    -Wl,--whole-archive "$a4_leanin_lib" -Wl,--no-whole-archive "$a4_netuv_lib" "$a4_pinned_lib" -luv \
     >"$repo_root/.lake/a4-loader-pinned-api.log" 2>&1; then
   setup_error "the fixture's interpreter library did not build" \
     "$(tail -n 20 "$repo_root/.lake/a4-loader-pinned-api.log")"
@@ -767,45 +773,19 @@ LEAN
 # --- build and link helpers for the native callers ------------------------------------------------
 # The caller is compiled from the scratch module and linked against this checkout's objects. A link
 # response generated in another worktree is rewritten onto this tree; an absent response is built
-# from `controls`, as tests/pinned-lane-contract.sh does.
+# from `controls`, as tests/pinned-lane-contract.sh does. The response's module objects are dropped:
+# the caller links this tree's whole static library instead (the same support object the loader above
+# uses), so a module added to the library arrives without a hand-maintained object list here.
 
 rewrite_link() {
   python3 - "$1" "$repo_root" "$2" <<'PY'
 import sys
 
 rsp, root, out = sys.argv[1], sys.argv[2], sys.argv[3]
-keep = (
-    "LeanIn/Runtime/Basic.c.o.export",
-    "LeanIn/Runtime/Io.c.o.export",
-    "LeanIn/Runtime/Leaf.c.o.export",
-    "LeanIn/Runtime/Clock.c.o.export",
-    "LeanIn/Runtime/Time.c.o.export",
-    "LeanIn/Runtime/Net.c.o.export",
-    "LeanIn/Runtime/Multi.c.o.export",
-    "LeanIn/Runtime/VM.c.o.export",
-    "LeanIn/Runtime/Scope.c.o.export",
-    "LeanIn/Runtime/AtomicUInt64.c.o.export",
-    "LeanIn/Task/Basic.c.o.export",
-    "LeanIn/Task/Send.c.o.export",
-    "LeanIn/Task/Error.c.o.export",
-    "LeanIn/Task/Registry.c.o.export",
-    "LeanIn/Task/Sync.c.o.export",
-    "LeanIn/Sched/Basic.c.o.export",
-    "LeanIn/Sched/Executor.c.o.export",
-    "LeanIn/Sched/Pool.c.o.export",
-    "LeanIn/Sched/Scheduler.c.o.export",
-    "LeanIn/Data/Deque.c.o.export",
-    "LeanIn/Data/Ring.c.o.export",
-    "LeanIn/Data/Slots.c.o.export",
-    "LeanIn/Model/Pool.c.o.export",
-    "LeanIn/Model/Scheduler.c.o.export",
-    "LeanIn/Model/Inject.c.o.export",
-    "LeanIn/Model/Multi.c.o.export",
-)
 lines = []
 for raw in open(rsp, "r"):
     s = raw.strip()
-    if ".c.o.export" in s and not any(k in s for k in keep):
+    if ".c.o.export" in s:
         continue
     if s.startswith('"') and s.endswith('"'):
         p = s[1:-1]
@@ -846,26 +826,18 @@ prepare_link() {
   [ -f "$rsp" ] || setup_error "missing link response: .lake/build/bin/controls.rsp"
   rewrite_link "$rsp" "$tmp/link.base"
   if ! check_link_paths "$tmp/link.base" >/dev/null 2>&1; then
-    timeout "$build_watchdog" lake build LeanIn.Runtime.Net >"$tmp/net.build" 2>&1 ||
+    timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell >"$tmp/net.build" 2>&1 ||
       setup_error "the runtime fixture's objects did not build" "$(tail -n 30 "$tmp/net.build")"
     rewrite_link "$rsp" "$tmp/link.base"
     check_link_paths "$tmp/link.base" >/dev/null ||
-      setup_error "the runtime fixture's objects are still absent after building LeanIn.Runtime.Net"
+      setup_error "the runtime fixture's libraries are still absent after building them"
   fi
-  local name
-  for name in Runtime/Basic Runtime/Io Runtime/Net Runtime/Leaf Runtime/Time \
-              Runtime/AtomicUInt64 \
-              Task/Basic Task/Error Task/Registry Task/Sync Task/Send \
-              Sched/Basic Sched/Executor Sched/Pool Sched/Scheduler \
-              Data/Deque Data/Ring Data/Slots \
-              Model/Pool Model/Scheduler Model/Inject Model/Multi; do
-    grep -q "LeanIn/$name.c.o.export" "$tmp/link.base" ||
-      setup_error "the link response omits LeanIn/$name" \
-        "the response was generated for a different module set"
-  done
-  [ -f "$repo_root/.lake/build/ir/LeanIn/Runtime/Net.c.o.export" ] ||
-    setup_error "this checkout has no LeanIn.Runtime.Net object" \
-      "the link response must describe this tree, not another worktree"
+  [ -f "$a4_leanin_lib" ] ||
+    setup_error "missing the whole-library support object: $a4_leanin_lib" \
+      "run: lake build LeanIn:static"
+  grep -q -- '-lleanrt' "$tmp/link.base" ||
+    setup_error "the link response omits the Lean runtime flags" \
+      "the response was generated for a different toolchain"
   if [ ! -f "$repo_root/.lake/build/lib/libnetuv.a" ]; then
     timeout "$build_watchdog" lake build netuv >"$tmp/netuv.build" 2>&1 ||
       setup_error "the socket shim did not build" "$(tail -n 30 "$tmp/netuv.build")"
@@ -879,7 +851,8 @@ build_stock_probe() {
     setup_error "the PA2–PA7 caller did not compile" "$(tail -n 40 "$tmp/probe-stock.lean.log")"
   [ -s "$tmp/probe-stock.c" ] ||
     setup_error "the PA2–PA7 caller produced no C output"
-  lake env leanc -o "$probe_stock" "$tmp/probe-stock.c" "@$tmp/link.base" \
+  lake env leanc -o "$probe_stock" "$tmp/probe-stock.c" \
+    -Wl,--whole-archive "$a4_leanin_lib" -Wl,--no-whole-archive "@$tmp/link.base" \
     >"$tmp/probe-stock.link.log" 2>&1 ||
     setup_error "the PA2–PA7 caller did not link" "$(tail -n 40 "$tmp/probe-stock.link.log")"
   [ -x "$probe_stock" ] || setup_error "the PA2–PA7 caller was not produced"
@@ -1719,7 +1692,8 @@ build_pa10_probe() {
     setup_error "the PA10 caller did not compile" "$(tail -n 40 "$tmp/probe-pa10.lean.log")"
   [ -s "$tmp/probe-pa10.c" ] ||
     setup_error "the PA10 caller produced no C output"
-  lake env leanc -o "$probe_pa10" "$tmp/probe-pa10.c" "@$tmp/link.base" \
+  lake env leanc -o "$probe_pa10" "$tmp/probe-pa10.c" \
+    -Wl,--whole-archive "$a4_leanin_lib" -Wl,--no-whole-archive "@$tmp/link.base" \
     >"$tmp/probe-pa10.link.log" 2>&1 ||
     setup_error "the PA10 caller did not link" "$(tail -n 40 "$tmp/probe-pa10.link.log")"
   [ -x "$probe_pa10" ] || setup_error "the PA10 caller was not produced"

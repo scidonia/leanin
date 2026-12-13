@@ -106,6 +106,8 @@ LAKE
 case "$scenario" in
   IL1)
     cat >"$driver" <<'LEAN'
+module
+
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
@@ -142,7 +144,7 @@ private def serveOne (hooks : Runtime.Hooks) (l : Runtime.Listener) : Task.EAsyn
   Runtime.Conn.shutdown c hooks
   pure received.size
 
-def main : IO UInt32 := do
+public def main : IO UInt32 := do
   let hooks ← Runtime.Hooks.new
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
   let bound ←
@@ -184,6 +186,8 @@ LEAN
     ;;
   IL2)
     cat >"$driver" <<'LEAN'
+module
+
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
@@ -220,7 +224,7 @@ private def echoTwo (hooks : Runtime.Hooks) (l : Runtime.Listener) : Task.EAsync
   let second ← echoOne hooks l
   pure (first, second)
 
-def main : IO UInt32 := do
+public def main : IO UInt32 := do
   let hooks ← Runtime.Hooks.new
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
   let default ←
@@ -283,6 +287,8 @@ LEAN
     ;;
   IL3)
     cat >"$driver" <<'LEAN'
+module
+
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
@@ -322,7 +328,7 @@ private def serveOne (hooks : Runtime.Hooks) (l : Runtime.Listener) : Task.EAsyn
   Runtime.Conn.shutdown c hooks
   pure received.size
 
-def main : IO UInt32 := do
+public def main : IO UInt32 := do
   let hooks ← Runtime.Hooks.new
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
   let bound ←
