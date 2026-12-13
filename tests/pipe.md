@@ -11,13 +11,13 @@ and `tests/pipe.sh` parses the named fields and owns the assertions.
 On a fresh checkout, build the test executable before running any scenario:
 `nix develop -c lake build pipeTest`.
 
-Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4`, `C5`, `C6` or `C7` from the
+Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4`, `C5`, `C6`, `C7` or `C8` from the
 repository root. The script's exit status classifies the run exactly:
 
 | status | classification |
 | --- | --- |
 | `0` | the scenario passed |
-| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read or close refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal or payload/received relation that does not hold |
+| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read, close or unused-end disposal refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal, unused-end disposal/end-of-stream or close-error/descriptor relation that does not hold |
 | `2` | setup failed: the build executable is missing, the subject could not establish its premise (an absent scenario mode, or two selected loops that did not report distinct native contexts and owner threads), or GNU `timeout` could not run the subject (its own statuses `125`-`127`) |
 | `124` | the subject outlived the bounded invocation: the subject watchdog expired |
 | `137` | the subject was terminated by `SIGKILL` |
@@ -495,3 +495,68 @@ returned on the first adoption's connections. It does not inspect the end token'
 refused adoption submitted nothing to loop A, or establish which thread a later operation ran on; those remain
 implementation properties. The fixture reaches no external network, service, model, or live clock, and uses only
 the local pair and the executable's staged records.
+
+## C8 — disposing an unused opaque end leaves its adopted pair peer at end of stream
+
+**Actor:** a downstream Lean application caller using the test-only `pipeTest` executable, which creates one
+fresh local pair, adopts the left end on the selected loop as the receiving connection, leaves the right end an
+opaque unadopted `Pipe.End`, disposes that unused end through `Pipe.End.dispose`, and then reads the adopted
+connection through the public `Pipe.connectedStream` adapter until it reports end of stream.
+
+**Boundary:** the supported shell contract command, which launches the executable's `c8` mode; the scenario does
+not call `Pipe.pair`, `Pipe.End.adopt`, `Pipe.End.dispose`, `Pipe.connectedStream`, or any record function
+itself.
+
+**Given:** one fresh local pipe pair; the left end adopted as the receiving connection on its selected loop; the
+right end left opaque and unadopted, so its descriptor is still the pair's native peer; neither end has written a
+byte; and the subject's lower-level close-error control, which hands the private test-only binding the invalid
+descriptor `2147483647`. No external network, service, model, or live clock.
+
+**When:** the caller runs `nix develop -c bash tests/pipe.sh C8`.
+
+**Then:** the executable's complete stdout is, in printed order, exactly four records — the adoption, the
+disposal, the end-of-stream summary, and the lower-level close-error control — each appearing exactly once with
+its declared field shape, and these relations hold:
+
+* the adoption record reports `name=first` with `result=ok`, so the receiving connection the reads use exists;
+* the disposal record reports `name=unused` with `result=ok` and follows the adoption, so the public
+  `End.dispose` of the still-unadopted end succeeded; a disposal that raised fails the scenario and is never
+  treated as the expected lower-level control;
+* no `pipe|read` record is present. The fixture's detector validates any such record's declared `index`/`bytes`
+  shape, its decimal index and its nonempty even-length lowercase hex chunk, and it is first run against one
+  fixture-local, well-formed positive-control read record that it must count exactly once; only then is the same
+  detector applied to the subject's captured stdout, where it must count zero. The control lives in its own file
+  and is never counted as an observed read or as an observed summary;
+* exactly one end-of-stream summary appears, after the disposal; its `after` and `chunks` fields are decimal and
+  are bound to the byte total and to the count of the actual `pipe|read` records, both zero, so the summary
+  reports the adapter's own end-of-stream observation after the disposal rather than an empty-data read, a
+  synthesized record, or an echoed expectation; and
+* exactly one final `pipe|close-error` record follows the summary and reports `source=raw` with the exact decimal
+  `fd=2147483647`, `result=error`, and exactly one present, nonempty `error` field. The rendered error text is
+  not part of this contract: the fixture requires that the subject reported a failure with an error, not a
+  particular message. This lower-level control exercises the native-to-Lean close-error mapping of the private
+  test-only binding; it is never handed a pair end and is not evidence that a failed public `End.dispose`
+  propagates.
+
+The end-of-stream observation is grounded in the subject's own read path rather than in an expected token: the
+driver reads through the public `Pipe.connectedStream` adapter with successive calls capped at five bytes, and its
+read-until-end-of-stream helper returns only on the branch where the adapter's read answers `none`; it expects the
+adopted peer to have delivered zero bytes, rejects an empty chunk or one beyond the request cap, and returns the
+chunks and cumulative byte count it actually received. The driver prints those chunks first and then the
+`pipe|eof|after=<decimal>|chunks=<decimal>` summary from the result it just received, so a summary cannot be
+printed on a path where the adapter had not reported end of stream.
+
+The fixture parses these fields structurally and binds the summary's counts to the actual read records. A
+missing, repeated, malformed, empty or out-of-order record or field fails the `Then`, as does a disposal reported
+as anything other than `ok`, a read record of any kind, a summary whose `after` or `chunks` is not the actual read
+total or count, or a close-error record whose `source`, `fd` or `result` differs from its declared value or whose
+`error` field is absent or empty. A read error or a failed disposal is reported by the subject's nonzero exit and
+is likewise the scenario's `Then` failure. The executable reports its own indistinct-loop premise as a setup
+failure and exits 2.
+
+**Limits:** the scenario observes that the public disposal of an unused end succeeded and that the adopted peer's
+public adapter then reported end of stream with no preceding data. It does not inspect the end token's descriptor,
+prove which native close path the disposal took, establish when the peer's descriptor became closed, or assert
+anything about a failed public `End.dispose`; the final close-error record reports only the lower-level mapping of
+an invalid descriptor through the private test-only binding. The fixture reaches no external network, service,
+model, or live clock, and uses only the local pair and the executable's staged records.

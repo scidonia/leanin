@@ -8,6 +8,7 @@
 #   nix develop -c bash tests/pipe.sh C5
 #   nix develop -c bash tests/pipe.sh C6
 #   nix develop -c bash tests/pipe.sh C7
+#   nix develop -c bash tests/pipe.sh C8
 #
 # The fixture is local only: it drives the test-only `pipeTest` executable, which creates one unbound local
 # AF_UNIX socket pair and adopts one end on each of two carrier loops running on two dedicated threads. C2 also
@@ -27,12 +28,16 @@
 # recorded refusal; it then binds the first connection's forward write and the peer's reads, and the peer's reverse
 # write and the first connection's reads, so the first adopted connection is shown to keep working in both
 # directions after the repeated adoption was refused.
+# C8 adopts the left end as the receiving connection, leaves the right end an opaque unadopted `Pipe.End`, disposes
+# that unused end, and reads the adopted peer through its connected-stream adapter until it reports end of stream;
+# the fixture requires that no read record was printed, and carries the subject's lower-level close-error control
+# (an invalid descriptor through the private test-only binding) as a supporting record.
 # The fixture reaches no external network, service, model or live clock. Its exit statuses classify a run exactly:
 #   0   the scenario passed
 #   1   the scenario's own Then failed (an adoption, write, shutdown, read or close refusal, a read error, or the
 #       subject's missing, repeated, malformed or empty record or field, or a reported endpoint/loop,
-#       source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal
-#       or payload/received relation that does not hold)
+#       source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal,
+#       unused-end disposal/end-of-stream, or close-error/descriptor relation that does not hold)
 #   2   setup only (a missing executable, the subject's own indistinct-loop premise, or GNU timeout failing to
 #       run the subject, statuses 125-127)
 #   124 the subject outlived the bounded invocation (subject watchdog expiry; neither Then nor setup)
@@ -105,7 +110,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7>"
+    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build pipeTest"
@@ -1158,6 +1163,144 @@ c7() {
   note "C7|ok|$rec_first|$rec_repeat|$rec_forward|reads_fwd=$n_fwd|joined_fwd=$joined_fwd|$rec_reverse|reads_rev=$n_rev|joined_rev=$joined_rev"
 }
 
+# --- C8 ------------------------------------------------------------------------------------------
+
+# read_tally <file> — bind `tally_records` and `tally_bytes` to the file's `pipe|read|...` records, each validated
+# through the same structural check a present read record must satisfy: the declared index/bytes field shape, a
+# decimal index and a nonempty even-length lowercase hex chunk. A malformed read record fails the scenario's own
+# Then instead of being skipped, so a zero tally cannot be produced by records the detector did not recognise.
+# The function runs in the calling shell so a failure report is not captured with its count.
+read_tally() {
+  local file="$1" line idx chunk
+  tally_records=0
+  tally_bytes=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+    "pipe|read|"*) ;;
+    *) continue ;;
+    esac
+    record_is "$(fields_of "$line")" index bytes ||
+      then_failed "C8: a pipe|read record does not have the declared index/bytes shape: $line"
+    bound_field idx index "$line" "C8 read record"
+    bound_field chunk bytes "$line" "C8 read record"
+    require_decimal "$idx" "C8 read index"
+    require_hex_chunk "$chunk" "C8 read chunk" "$line"
+    tally_records=$((tally_records + 1))
+    tally_bytes=$((tally_bytes + ${#chunk} / 2))
+  done < "$file"
+}
+
+# c8 — one end is adopted as the receiving connection and the other stays an opaque, unadopted `Pipe.End`; that
+# unused end is disposed, and the adopted peer then reads through `Pipe.connectedStream` until the adapter reports
+# end of stream, with nothing ever written on the pair. The fixture parses the complete record set in order and
+# binds the end-of-stream summary's after/chunks counts to the bytes and number of the actual read records, which
+# must be none: an empty-data read, a synthesized or echoed summary, or an out-of-order record cannot pass. The
+# no-read detector first counts one fixture-local, well-formed positive-control read record, so a zero result is
+# an observation of the subject's stdout rather than a detector that never matches. The final record is the
+# subject's lower-level native close-error control; it is parsed and required but is not held as evidence about
+# `Pipe.End.dispose`, whose failure stays the subject's own nonzero exit.
+c8() {
+  local rc line rec_adopt rec_dispose rec_eof rec_close
+  local adopt_name adopt_result dispose_name dispose_result
+  local after chunks control_records control_bytes subject_records subject_bytes
+  local close_source close_fd close_result close_error
+  local control_chunk="00"
+  local -a lines=()
+
+  bounded "$EXE" c8 >"$tmp/c8.out" 2>"$tmp/c8.err"
+  rc=$?
+  subject_status C8 "$rc" "$tmp/c8.out" "$tmp/c8.err"
+
+  # The absence detector's same-run affirmative control: one fixture-local, well-formed read record must be counted
+  # through the identical detector before that detector is trusted to report the subject's zero. The control line
+  # lives in its own file and is never part of the subject's captured stdout, nor counted as an observed read.
+  printf 'pipe|read|index=0|bytes=%s\n' "$control_chunk" > "$tmp/c8.read-control"
+  read_tally "$tmp/c8.read-control"
+  control_records="$tally_records"
+  control_bytes="$tally_bytes"
+  [ "$control_records" -eq 1 ] ||
+    then_failed "C8: the no-read detector counted its positive control $control_records time(s), expected exactly one (control: [$(cat "$tmp/c8.read-control")])"
+  [ "$control_bytes" -eq $((${#control_chunk} / 2)) ] ||
+    then_failed "C8: the no-read detector bound $control_bytes byte(s) to its positive control, expected $((${#control_chunk} / 2))"
+
+  read_tally "$tmp/c8.out"
+  subject_records="$tally_records"
+  subject_bytes="$tally_bytes"
+  [ "$subject_records" -eq 0 ] ||
+    then_failed "C8: the subject printed $subject_records pipe|read record(s) although nothing was written to the pair; end of stream must be observed without a data read (stdout: [$(cat "$tmp/c8.out")])"
+  [ "$subject_bytes" -eq 0 ] ||
+    then_failed "C8: the subject's pipe|read records total $subject_bytes byte(s); nothing was written to the pair (stdout: [$(cat "$tmp/c8.out")])"
+
+  line_count_is "$tmp/c8.out" 4 C8
+  mapfile -t lines < "$tmp/c8.out"
+
+  rec_adopt="${lines[0]}"
+  rec_dispose="${lines[1]}"
+  rec_eof="${lines[2]}"
+  rec_close="${lines[3]}"
+
+  case "$rec_adopt" in
+  "pipe|adopt|"*) : ;;
+  *) then_failed "C8: expected the adoption record first, got: $rec_adopt" ;;
+  esac
+  record_is "$(fields_of "$rec_adopt")" name result ||
+    then_failed "C8: adoption record does not have the declared name/result shape: $rec_adopt"
+  bound_field adopt_name name "$rec_adopt" "C8 adoption record"
+  bound_field adopt_result result "$rec_adopt" "C8 adoption record"
+  [ "$adopt_name" = "first" ] ||
+    then_failed "C8: adoption record names the end [$adopt_name], expected first (record: $rec_adopt)"
+  [ "$adopt_result" = "ok" ] ||
+    then_failed "C8: the first end's adoption result is [$adopt_result], expected ok (record: $rec_adopt)"
+
+  case "$rec_dispose" in
+  "pipe|dispose|"*) : ;;
+  *) then_failed "C8: expected the unused-end disposal record second, after the adoption, got: $rec_dispose" ;;
+  esac
+  record_is "$(fields_of "$rec_dispose")" name result ||
+    then_failed "C8: disposal record does not have the declared name/result shape: $rec_dispose"
+  bound_field dispose_name name "$rec_dispose" "C8 disposal record"
+  bound_field dispose_result result "$rec_dispose" "C8 disposal record"
+  [ "$dispose_name" = "unused" ] ||
+    then_failed "C8: disposal record names the end [$dispose_name], expected unused (record: $rec_dispose)"
+  [ "$dispose_result" = "ok" ] ||
+    then_failed "C8: the unused end's disposal result is [$dispose_result], expected ok (record: $rec_dispose)"
+
+  case "$rec_eof" in
+  "pipe|eof|"*) : ;;
+  *) then_failed "C8: expected the end-of-stream summary third, after the disposal, got: $rec_eof" ;;
+  esac
+  record_is "$(fields_of "$rec_eof")" after chunks ||
+    then_failed "C8: end-of-stream summary does not have the declared after/chunks shape: $rec_eof"
+  bound_field after after "$rec_eof" "C8 end-of-stream summary"
+  bound_field chunks chunks "$rec_eof" "C8 end-of-stream summary"
+  require_decimal "$after" "C8 end-of-stream bytes-after count"
+  require_decimal "$chunks" "C8 end-of-stream chunk count"
+
+  case "$rec_close" in
+  "pipe|close-error|"*) : ;;
+  *) then_failed "C8: expected the lower-level close-error record last, got: $rec_close" ;;
+  esac
+  record_is "$(fields_of "$rec_close")" source fd result error ||
+    then_failed "C8: close-error record does not have the declared source/fd/result/error shape: $rec_close"
+  bound_field close_source source "$rec_close" "C8 close-error record"
+  bound_field close_fd fd "$rec_close" "C8 close-error record"
+  bound_field close_result result "$rec_close" "C8 close-error record"
+  bound_field close_error error "$rec_close" "C8 close-error record"
+  [ "$close_source" = "raw" ] ||
+    then_failed "C8: close-error record reports source=[$close_source], expected raw (record: $rec_close)"
+  [ "$close_fd" = "2147483647" ] ||
+    then_failed "C8: close-error record reports fd=[$close_fd], expected the invalid descriptor 2147483647 (record: $rec_close)"
+  [ "$close_result" = "error" ] ||
+    then_failed "C8: close-error record reports result=[$close_result], expected error (record: $rec_close)"
+
+  [ "$after" -eq "$subject_bytes" ] ||
+    then_failed "C8: end-of-stream after count [$after] is not the $subject_bytes byte(s) the actual read records delivered"
+  [ "$chunks" -eq "$subject_records" ] ||
+    then_failed "C8: end-of-stream chunks count [$chunks] is not the $subject_records actual read record(s)"
+
+  note "C8|ok|$rec_adopt|$rec_dispose|$rec_eof|$rec_close|detector-control=$control_records"
+}
+
 case "$scenario" in
 C1) c1 ;;
 C2) c2 ;;
@@ -1166,7 +1309,8 @@ C4) c4 ;;
 C5) c5 ;;
 C6) c6 ;;
 C7) c7 ;;
-*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7>" ;;
+C8) c8 ;;
+*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8>" ;;
 esac
 
 exit 0
