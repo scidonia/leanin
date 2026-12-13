@@ -27,9 +27,10 @@ It asserts no relation itself; the shell fixture is what asserts the relations.
 ## Records
 
 Each scenario prints exactly one `rh|scenario=RH<N>|...` record. Numeric fields are decimal, hex fields
-are lower-case hexadecimal, and every hex byte field is paired with a decimal length. RH19's required
-parsed fields are listed in its section. `-` is an absent thread identity or absent value, `none` is a
-value that was not recorded, and `failure` is the scenario's own staging failure.
+are lower-case hexadecimal, and every hex byte field is paired with a decimal length; RH19's four round
+trips each carry `sent`/`read` and `reply`/`recv` hex fields with the matching decimal length fields, all
+listed in its section. `-` is an absent thread identity or absent value, `none` is a value that was not
+recorded, and `failure` is the scenario's own staging failure.
 
 ```
 rh|scenario=RH1|sourceTid=<tid>|targetTid=<tid>|sourceParked=<0|1>|targetParked=<0|1>|sourceWakes=<n>|targetWakes=<n>|movedLoop=<tid|->|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
@@ -589,41 +590,81 @@ original source connection.
 
 **Then — before commit.** The task result is the sentinel (`preCancelKind = userError`,
 `preCancelText = "RH19 cancellation sentinel"`), and the source round-trips:
-`clientSentHex = sourceReadHex = hex("rh19-request\n")` and
-`sourceSentHex = clientRecvHex = hex("rh19-reply\n")`, with matching lengths. The target is then filled
+`clientSentHex = sourceReadHex = hex("rh19-request\n")` with
+`clientSentLen = sourceReadLen` equal to that literal's decimal byte length, and
+`sourceSentHex = clientRecvHex = hex("rh19-reply\n")` with
+`sourceSentLen = clientRecvLen` equal to its decimal byte length; the shell derives both lengths from
+the literals, so no length is retyped. The target is then filled
 with retained public `Io.connect` clients and public `Listener.accept` `Conn`s until
 `fillConnected = targetAccepted = targetRetained = maxConn`, where the shell derives `maxConn` from
 `MAX_CONN` in `c/netuv.c` and passes it as `REHOME_MAX_CONN`; no Lean capacity literal is used. This
 rules out a surviving late moved connection or slot leak, not a transient target adoption.
 
-**When — after commit.** On a second fresh `Conn`, the client awaits public rehome success — the source
-commit and the moved `Conn` have been delivered — and then calls `Task.Task.cancel` on the moved task
-with the same sentinel.
+**Given — commit admitted, delivery pending.** The target owner is gated before it can apply the
+adoption, and the client then spawns public `Conn.rehome` and confirms after its first step that the
+public task cell is still unresolved. The source owner calls `CarrierLoop.driveOnce` once: the move's
+`SUB_REHOME` is applied and the duplicated descriptor queued, and the fixture records
+`postCommitSourceDrove = 1` before gating the owner ahead of another drive. The target owner then calls
+`driveOnce` once: `SUB_REHOME_FD` is applied and the commit admitted, and it acknowledges after return
+with `postCommitTargetDrove = 1`. The source has not finished, so the caller's task cell is still
+unresolved and the fixture records `taskPendingAtCancel = 1` immediately before the cancellation. No
+sleep, native-state read or new public seam is used; `commit_owned` is constructed by this ordered public
+gate sequence, not observed.
 
-**Then — after commit.** The post-cancel task cell reads `postCancelResult = ok`; the `Conn` read back
-from that result reports `postCancelMovedLoop = targetTid`, and that Conn carries the target round trip:
-`movedSentHex = movedReadHex = hex("rh19-moved-request\n")` and
-`movedReplyHex = clientReplyHex = hex("rh19-moved-reply\n")`, with matching lengths. This checks that
-completion is not overwritten or double-cleaned after delivery; it is explicitly not a pre-delivery
-cancellation race.
+**When — after admission, before delivery.** The client calls `Task.Task.cancel` on the rehome task with
+the same sentinel while the task cell is still pending, and only then releases the source owner and lets
+it finish.
 
-**Given — default source.** The client binds and accepts on context zero, observes
-`Io.pumpTid? = some tid`, closes the listener, and waits until the same observation is `none`
-(`pumpBefore = some tid`, `pumpAfterClose = none`).
+**Then — after admission, before delivery.** Cancellation loses: `postCommitCancelResult = ok`, the cell
+yields the moved `Conn`, and that Conn reports `postCommitMovedLoop = targetTid`. The moved Conn carries
+the target round trip: `postCommitSentHex = postCommitReadHex = hex("rh19-post-commit-request\n")` with
+`postCommitSentLen = postCommitReadLen` equal to that literal's decimal byte length, and
+`postCommitReplyHex = postCommitRecvHex = hex("rh19-post-commit-reply\n")` with
+`postCommitReplyLen = postCommitRecvLen` equal to its decimal byte length, the shell deriving both
+lengths from the literals. A refusal, a sentinel result or a rollback here fails this `Then`;
+completion wins once the source commit is admitted.
+
+**When — after delivery (supplementary).** On a second fresh `Conn`, the client awaits public rehome
+success — the source commit and the moved `Conn` have been delivered — and then calls `Task.Task.cancel`
+on the moved task with the same sentinel.
+
+**Then — after delivery (supplementary).** The post-cancel task cell reads `postCancelResult = ok`; the
+`Conn` read back from that result reports `postCancelMovedLoop = targetTid`, and that Conn carries the
+target round trip: `movedSentHex = movedReadHex = hex("rh19-moved-request\n")` with
+`movedSentLen = movedReadLen` equal to that literal's decimal byte length, and
+`movedReplyHex = clientReplyHex = hex("rh19-moved-reply\n")` with
+`movedReplyLen = clientReplyLen` equal to its decimal byte length. This checks that completion is not
+overwritten or double-cleaned after delivery; it is supplementary coverage, not the pre-delivery race,
+which the subcase above asserts.
+
+**Given — default source.** The client binds and accepts on context zero and observes
+`Io.pumpTid? = some tid` before the listener closes (`pumpBefore = some tid`). `Listener.close` alone
+does not retire the default pump: its `loopRef` stays set and the pump keeps polling, so closing the
+listener is not driver retirement. The fixture therefore uses the public `Io.takeover` and
+`Io.releaseDriver` handoff — the control that retires the default driver — and then waits on
+`Io.pumpTid?` until it returns `none` (`pumpAfterClose = none`), which only the pump's own exit
+produces. This is fixture control with no runtime change. No `Conn.rehome` and no restart begins before
+`none` is observed; a pump still present at the RH19 watchdog is a setup timeout, recorded by the shell
+as a setup error, not as a scenario red or green.
 
 **Then — default source.** The default source restarts and rehomes successfully to the target:
 `defaultMovedLoop = targetTid`, and the target round trip binds
-`defaultClientSentHex = defaultMovedReadHex = hex("rh19-default-request\n")` and
-`defaultMovedSentHex = defaultClientRecvHex = hex("rh19-default-reply\n")`. A typed
+`defaultClientSentHex = defaultMovedReadHex = hex("rh19-default-request\n")` with
+`defaultClientSentLen = defaultMovedReadLen` equal to that literal's decimal byte length, and
+`defaultMovedSentHex = defaultClientRecvHex = hex("rh19-default-reply\n")` with
+`defaultMovedSentLen = defaultClientRecvLen` equal to its decimal byte length. A typed
 source-driver-unavailable refusal before submission is the permitted fallback only if source review
 cannot prove safe restart; that fallback would have to be selected and this contract updated before
 drafting. The current decision is the successful restart.
 
-**Public boundaries.** The API exposes no deterministic signal for target-adopted/source-commit-pending
-or source-commit-queued/pre-delivery; this scenario claims neither. Independent source review verifies
-the cancellation/commit linearization and adopted-target cleanup, including the reserved target close.
-No assertion is made on registration or reservation flags, native identifiers, or file descriptors;
-those retirements are owner-side and source-reviewed.
+**Public boundaries.** The API exposes no query for `commit_owned` or the commit-applied phase, so the
+admitted/pre-delivery subcase constructs that phase with the ordered public gates above — gated target,
+one source drive that applies `SUB_REHOME` and queues before the source gates, one acknowledged target
+drive that admits the commit — with the caller's task cell still pending at the cancellation. It claims
+no direct admission observation and adds no seam. Independent source review verifies the
+cancellation/commit linearization and adopted-target cleanup, including the reserved target close. No
+assertion is made on registration or reservation flags, native identifiers, or file descriptors; those
+retirements are owner-side and source-reviewed.
 
 **Expected pre-fix result.** The base revision
 `6e1e3e6cce0d90c14ebdf1aa9d44145863b86ccf` has no public `Conn.rehome`, so RH19 is new-surface no-red:

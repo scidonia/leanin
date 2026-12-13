@@ -43,8 +43,10 @@
 # raw callback form) with the exact missing-owner error, no Conn, and a completed record.
 # RH18: two public accepts admitted in order while the owner is held receive peers A and B in that order.
 # RH19: cancellation before source apply settles with the sentinel and leaves the source usable; the
-# target is then filled to the C-derived capacity; the post-cancel cell still yields ok with the moved loop
-# and a usable moved Conn; the default-context pump is present before listener close and absent after, and
+# target is then filled to the C-derived capacity; a move cancelled after the target admitted the source
+# commit but before delivery still yields ok with the moved loop and a usable moved Conn, while the
+# post-delivery cancel stays supplementary; the default-context pump is present before listener close and
+# is retired through the public takeover/releaseDriver handoff until pumpTid? reports none, after which
 # the default source restarts and serves the exact default operands.
 #
 # The shell derives MAX_CONN and MAX_SUBMIT from c/netuv.c and passes them as REHOME_MAX_CONN and
@@ -131,6 +133,8 @@ readonly lit_rh19_request=$'rh19-request\n'
 readonly lit_rh19_reply=$'rh19-reply\n'
 readonly lit_rh19_moved_request=$'rh19-moved-request\n'
 readonly lit_rh19_moved_reply=$'rh19-moved-reply\n'
+readonly lit_rh19_post_commit_request=$'rh19-post-commit-request\n'
+readonly lit_rh19_post_commit_reply=$'rh19-post-commit-reply\n'
 readonly lit_rh19_default_request=$'rh19-default-request\n'
 readonly lit_rh19_default_reply=$'rh19-default-reply\n'
 readonly lit_tag_a='A'
@@ -156,6 +160,8 @@ hex_rh19_request="$(hex_of "$lit_rh19_request")"
 hex_rh19_reply="$(hex_of "$lit_rh19_reply")"
 hex_rh19_moved_request="$(hex_of "$lit_rh19_moved_request")"
 hex_rh19_moved_reply="$(hex_of "$lit_rh19_moved_reply")"
+hex_rh19_post_commit_request="$(hex_of "$lit_rh19_post_commit_request")"
+hex_rh19_post_commit_reply="$(hex_of "$lit_rh19_post_commit_reply")"
 hex_rh19_default_request="$(hex_of "$lit_rh19_default_request")"
 hex_rh19_default_reply="$(hex_of "$lit_rh19_default_reply")"
 hex_tag_a="$(hex_of "$lit_tag_a")"
@@ -177,6 +183,14 @@ len_rh13_request="$(byte_len "$lit_rh13_request")"
 len_rh13_reply="$(byte_len "$lit_rh13_reply")"
 len_rh14_request="$(byte_len "$lit_rh14_request")"
 len_rh14_reply="$(byte_len "$lit_rh14_reply")"
+len_rh19_request="$(byte_len "$lit_rh19_request")"
+len_rh19_reply="$(byte_len "$lit_rh19_reply")"
+len_rh19_moved_request="$(byte_len "$lit_rh19_moved_request")"
+len_rh19_moved_reply="$(byte_len "$lit_rh19_moved_reply")"
+len_rh19_post_commit_request="$(byte_len "$lit_rh19_post_commit_request")"
+len_rh19_post_commit_reply="$(byte_len "$lit_rh19_post_commit_reply")"
+len_rh19_default_request="$(byte_len "$lit_rh19_default_request")"
+len_rh19_default_reply="$(byte_len "$lit_rh19_default_reply")"
 
 selected=("$@")
 if [ "${#selected[@]}" -eq 0 ]; then
@@ -655,9 +669,11 @@ check_RH18() {
 }
 
 # RH19: cancellation before source apply settles with the sentinel and leaves the source usable; the
-# target is then filled to the C-derived capacity; cancellation after delivery does not overwrite the
-# moved Conn; the default pump is observed present before listener close and absent after, with the
-# default source restarting and serving the exact default operands.
+# target is then filled to the C-derived capacity; cancellation after the target admits the source commit
+# but before delivery still resolves ok with the moved Conn; cancellation after delivery does not
+# overwrite the moved Conn; the default pump is present before listener close and is retired through the
+# public takeover/releaseDriver handoff until pumpTid? reports none, with the default source restarting
+# and serving the exact default operands.
 check_RH19() {
   local line="$1" before tid
   expect_field "$line" preApplyPending 1
@@ -667,10 +683,28 @@ check_RH19() {
   expect_field "$line" sourceReadHex "$hex_rh19_request"
   expect_field "$line" sourceSentHex "$hex_rh19_reply"
   expect_field "$line" clientRecvHex "$hex_rh19_reply"
+  expect_field "$line" clientSentLen "$len_rh19_request"
+  expect_field "$line" sourceReadLen "$len_rh19_request"
+  expect_field "$line" sourceSentLen "$len_rh19_reply"
+  expect_field "$line" clientRecvLen "$len_rh19_reply"
   expect_field "$line" maxConn "$max_conn"
   expect_field "$line" fillConnected "$max_conn"
   expect_field "$line" targetAccepted "$max_conn"
   expect_field "$line" targetRetained "$max_conn"
+  expect_field "$line" postCommitSourceDrove 1
+  expect_field "$line" postCommitTargetDrove 1
+  expect_field "$line" taskPendingAtCancel 1
+  expect_field "$line" postCommitCancelResult ok
+  expect_nat "$line" postCommitMovedLoop
+  expect_same "$line" postCommitMovedLoop targetTid
+  expect_field "$line" postCommitSentHex "$hex_rh19_post_commit_request"
+  expect_field "$line" postCommitReadHex "$hex_rh19_post_commit_request"
+  expect_field "$line" postCommitReplyHex "$hex_rh19_post_commit_reply"
+  expect_field "$line" postCommitRecvHex "$hex_rh19_post_commit_reply"
+  expect_field "$line" postCommitSentLen "$len_rh19_post_commit_request"
+  expect_field "$line" postCommitReadLen "$len_rh19_post_commit_request"
+  expect_field "$line" postCommitReplyLen "$len_rh19_post_commit_reply"
+  expect_field "$line" postCommitRecvLen "$len_rh19_post_commit_reply"
   expect_field "$line" postCancelResult ok
   expect_nat "$line" postCancelMovedLoop
   expect_same "$line" postCancelMovedLoop targetTid
@@ -678,6 +712,10 @@ check_RH19() {
   expect_field "$line" movedReadHex "$hex_rh19_moved_request"
   expect_field "$line" movedReplyHex "$hex_rh19_moved_reply"
   expect_field "$line" clientReplyHex "$hex_rh19_moved_reply"
+  expect_field "$line" movedSentLen "$len_rh19_moved_request"
+  expect_field "$line" movedReadLen "$len_rh19_moved_request"
+  expect_field "$line" movedReplyLen "$len_rh19_moved_reply"
+  expect_field "$line" clientReplyLen "$len_rh19_moved_reply"
   expect_field "$line" pumpAfterClose none
   record_field "$line" pumpBefore || return 0
   before="$field_value"
@@ -697,6 +735,10 @@ check_RH19() {
   expect_field "$line" defaultMovedReadHex "$hex_rh19_default_request"
   expect_field "$line" defaultMovedSentHex "$hex_rh19_default_reply"
   expect_field "$line" defaultClientRecvHex "$hex_rh19_default_reply"
+  expect_field "$line" defaultClientSentLen "$len_rh19_default_request"
+  expect_field "$line" defaultMovedReadLen "$len_rh19_default_request"
+  expect_field "$line" defaultMovedSentLen "$len_rh19_default_reply"
+  expect_field "$line" defaultClientRecvLen "$len_rh19_default_reply"
   expect_field "$line" failure none
   expect_field "$line" done 1
 }
