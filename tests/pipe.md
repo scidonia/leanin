@@ -11,13 +11,13 @@ and `tests/pipe.sh` parses the named fields and owns the assertions.
 On a fresh checkout, build the test executable before running any scenario:
 `nix develop -c lake build pipeTest`.
 
-Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4`, `C5` or `C6` from the repository
-root. The script's exit status classifies the run exactly:
+Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4`, `C5`, `C6` or `C7` from the
+repository root. The script's exit status classifies the run exactly:
 
 | status | classification |
 | --- | --- |
 | `0` | the scenario passed |
-| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read or close refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release, direction, backpressure/pending/resumed or payload/received relation that does not hold |
+| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read or close refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal or payload/received relation that does not hold |
 | `2` | setup failed: the build executable is missing, the subject could not establish its premise (an absent scenario mode, or two selected loops that did not report distinct native contexts and owner threads), or GNU `timeout` could not run the subject (its own statuses `125`-`127`) |
 | `124` | the subject outlived the bounded invocation: the subject watchdog expired |
 | `137` | the subject was terminated by `SIGKILL` |
@@ -432,3 +432,66 @@ mathematical proof against collisions; and the scenario observes the same native
 path that `Pipe.connectedStream.write` awaits, rather than the adapter's accepted-count return, which C2 and C4
 already exercise. The fixture reaches no external network, service, model, or live clock, and uses only the local
 pair and the executable's staged records.
+
+## C7 — a repeated adoption of the same end is refused and leaves the first connection usable
+
+**Actor:** a downstream Lean application caller using the test-only `pipeTest` executable, which creates one
+fresh local pair, adopts the left end on caller-selected loop A, offers that same opaque end to `End.adopt` on
+loop A a second time, and then exchanges bytes with the peer connection in both directions through the public
+`Pipe.connectedStream` adapter.
+
+**Boundary:** the supported shell contract command, which launches the executable's `c7` mode; the scenario does
+not call `Pipe.pair`, `Pipe.End.adopt`, `Pipe.connectedStream`, or any record function itself.
+
+**Given:** one fresh local pipe pair; the left end adopted once on loop A, the pair's other end adopted on loop B
+as the peer, with distinct native contexts and owner threads; the first connection's forward payload the fixed
+32-byte hex sequence `00017c7fff8081fe0123456789abcdef00017c7fff8081fe0123456789abcdef`; the distinct reverse
+payload `0123456789abcdeffedcba98765432100123456789abcdeffedcba9876543210`; and a second `End.adopt` of that same
+already-adopted left end on loop A, whose refusal the executable records rather than throws. No external network,
+service, model, or live clock.
+
+**When:** the caller runs `nix develop -c bash tests/pipe.sh C7`.
+
+**Then:** the executable's complete stdout is, in printed order, exactly one
+`pipe|adopt|name=first|result=ok` record, exactly one
+`pipe|adopt|name=first|repeat|result=refused|error=<text>` record, exactly one forward
+`pipe|write|dir=forward|bytes=<hex>|accepted=<decimal>` source record, one or more forward
+`pipe|read|dir=forward|index=<decimal>|bytes=<hex>` records, exactly one reverse
+`pipe|write|dir=reverse|bytes=<hex>|accepted=<decimal>` source record, and one or more reverse
+`pipe|read|dir=reverse|index=<decimal>|bytes=<hex>` records, each with its declared field shape, and these
+relations hold:
+
+* the first adoption reports `result=ok`, so the left end was adopted once and returned a connection;
+* the repeat record follows it and reports `result=refused`; a repeat reported as `result=accepted` fails the
+  `Then`, as does a missing or duplicate repeat record, and the record has exactly one present, nonempty `error`
+  field. The refusal's rendered error text is not part of this contract: the fixture requires that the subject
+  reported a refusal with an error, not a particular message;
+* the forward source record's `bytes` field is the exact 32-byte forward payload, hex-encoded, and its `accepted`
+  field equals that payload's 32 bytes; the reverse source record's `bytes` field is the exact distinct 32-byte
+  reverse payload and its `accepted` field equals that payload's 32 bytes;
+* each read record's `index` field is its zero-based successive read position within its direction and its `bytes`
+  field is a nonempty, even-length lowercase hex chunk, and, per direction, the indices are exactly `0..n-1` in
+  stdout order with no gap, repeat, or reordering;
+* the refusal record precedes the forward source record, so both directions are exercised after the second
+  adoption was refused;
+* concatenating the forward read chunks in record order yields exactly the forward source record's payload, and
+  concatenating the reverse read chunks in record order yields exactly the reverse source record's payload, so
+  the connection the first adoption returned still sends and receives after the refusal. The forward reads are
+  the peer connection's actual reads of what the first connection wrote and the reverse reads are the first
+  connection's actual reads of what the peer connection wrote, so neither direction is bound to a command
+  argument or to the executable's own summary.
+
+The fixture parses these fields structurally and binds each source record's payload and accepted count to that
+direction's concatenated read result; a missing, repeated, malformed, empty or out-of-order record or field
+fails the `Then`, as does a repeat adoption reported as accepted, a refusal whose single `error` field is absent
+or empty, a source payload other than that direction's declared value, an accepted count
+other than 32 bytes, a non-contiguous read index, a chunk that is not nonempty even-length lowercase hex, read
+chunks that do not reconstruct their direction's payload, or a data record before the refusal. A failed first
+adoption, or a write, read or close failure, is the scenario's `Then` failure, reported by the subject's nonzero
+exit. The fixture prescribes neither a particular read chunk size nor a particular read count.
+
+**Limits:** the executable reports the refusal the second `End.adopt` raised and the bytes the public adapters
+returned on the first adoption's connections. It does not inspect the end token's descriptor, prove that the
+refused adoption submitted nothing to loop A, or establish which thread a later operation ran on; those remain
+implementation properties. The fixture reaches no external network, service, model, or live clock, and uses only
+the local pair and the executable's staged records.

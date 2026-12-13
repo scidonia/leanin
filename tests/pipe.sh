@@ -7,6 +7,7 @@
 #   nix develop -c bash tests/pipe.sh C4
 #   nix develop -c bash tests/pipe.sh C5
 #   nix develop -c bash tests/pipe.sh C6
+#   nix develop -c bash tests/pipe.sh C7
 #
 # The fixture is local only: it drives the test-only `pipeTest` executable, which creates one unbound local
 # AF_UNIX socket pair and adopts one end on each of two carrier loops running on two dedicated threads. C2 also
@@ -22,12 +23,16 @@
 # C6 submits the whole 2 MiB payload as one unawaited producer write, stops the receiver after an initial slice,
 # observes the producer's completion still pending after an ordered barrier, then resumes the drain and binds the
 # received sequence to the payload by size and digest.
+# C7 adopts the left end on loop A, offers that same opaque end to `End.adopt` on its loop again, and parses the
+# recorded refusal; it then binds the first connection's forward write and the peer's reads, and the peer's reverse
+# write and the first connection's reads, so the first adopted connection is shown to keep working in both
+# directions after the repeated adoption was refused.
 # The fixture reaches no external network, service, model or live clock. Its exit statuses classify a run exactly:
 #   0   the scenario passed
 #   1   the scenario's own Then failed (an adoption, write, shutdown, read or close refusal, a read error, or the
 #       subject's missing, repeated, malformed or empty record or field, or a reported endpoint/loop,
-#       source/read, end-of-stream, close/release, direction, backpressure/pending/resumed or payload/received
-#       relation that does not hold)
+#       source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal
+#       or payload/received relation that does not hold)
 #   2   setup only (a missing executable, the subject's own indistinct-loop premise, or GNU timeout failing to
 #       run the subject, statuses 125-127)
 #   124 the subject outlived the bounded invocation (subject watchdog expiry; neither Then nor setup)
@@ -100,7 +105,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6>"
+    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build pipeTest"
@@ -991,6 +996,168 @@ c6() {
   note "C6|ok|$rec_pending|paused=$n_paused|resumed=$n_resumed|$rec_complete|$rec_payload|$rec_received|$rec_total"
 }
 
+# --- C7 ------------------------------------------------------------------------------------------
+
+# c7 — the left end is adopted on loop A, then offered to `End.adopt` again on the same loop. Exactly one ordered
+# refusal record must carry a present, nonempty error field (its rendered text is not compared), and a repeat
+# reported as accepted fails the Then. The first connection's forward write and the peer's forward reads, then the
+# peer's reverse write and the first connection's reverse reads, are bound by parsing each source record's payload
+# and accepted count against that direction's concatenated read chunks, so the connection the first adoption
+# returned is shown to send and receive after the refusal.
+c7() {
+  local rc line field_dir idx chunk
+  local rec_first rec_repeat rec_forward rec_reverse
+  local forward_payload forward_accepted reverse_payload reverse_accepted
+  local n_fwd=0 n_rev=0 phase=0 joined_fwd="" joined_rev=""
+  local forward_declared reverse_declared forward_bytes reverse_bytes
+  local -a lines=() toks=()
+  forward_declared="00017c7fff8081fe0123456789abcdef00017c7fff8081fe0123456789abcdef"
+  reverse_declared="0123456789abcdeffedcba98765432100123456789abcdeffedcba9876543210"
+  forward_bytes=$((${#forward_declared} / 2))
+  reverse_bytes=$((${#reverse_declared} / 2))
+
+  bounded "$EXE" c7 >"$tmp/c7.out" 2>"$tmp/c7.err"
+  rc=$?
+  subject_status C7 "$rc" "$tmp/c7.out" "$tmp/c7.err"
+
+  mapfile -t lines < "$tmp/c7.out"
+  [ "${#lines[@]}" -ge 6 ] ||
+    then_failed "C7: expected two adoption records, both sources and one or more reads per direction, got ${#lines[@]} line(s) (stdout: [$(cat "$tmp/c7.out")])"
+
+  for line in "${lines[@]}"; do
+    [ -n "$line" ] || then_failed "C7 printed a blank record line (stdout: [$(cat "$tmp/c7.out")])"
+    case "$phase" in
+    0)
+      [ "$line" = "pipe|adopt|name=first|result=ok" ] ||
+        then_failed "C7: expected the first adoption to succeed, got: $line"
+      rec_first="$line"
+      phase=1
+      ;;
+    1)
+      case "$line" in
+      "pipe|adopt|name=first|repeat|result=accepted")
+        then_failed "C7: the second adoption of the same end was accepted instead of refused: $line"
+        ;;
+      "pipe|adopt|name=first|repeat|result=refused|error="*)
+        mapfile -t toks < <(tokens "$line")
+        [ "${#toks[@]}" -eq 6 ] && [ "${toks[0]}" = "pipe" ] && [ "${toks[1]}" = "adopt" ] &&
+          [ "${toks[2]}" = "name=first" ] && [ "${toks[3]}" = "repeat" ] &&
+          [ "${toks[4]}" = "result=refused" ] ||
+          then_failed "C7: refusal record does not have the declared name/repeat/result/error shape: $line"
+        case "${toks[5]}" in
+        error=*) : ;;
+        *) then_failed "C7: refusal record does not have the declared name/repeat/result/error shape: $line" ;;
+        esac
+        field error "$line" >/dev/null ||
+          then_failed "C7: refusal record has no single present nonempty error field (record: $line)"
+        rec_repeat="$line"
+        phase=2
+        ;;
+      *)
+        then_failed "C7: expected the repeat adoption record after the first success, got: $line"
+        ;;
+      esac
+      ;;
+    2)
+      case "$line" in
+      "pipe|write|dir=forward|"*)
+        record_is "$(fields_of "$line")" dir bytes accepted ||
+          then_failed "C7: forward source record does not have the declared dir/bytes/accepted shape: $line"
+        bound_field field_dir dir "$line" "C7 forward source record"
+        [ "$field_dir" = "forward" ] ||
+          then_failed "C7: forward source record reports dir=[$field_dir] (record: $line)"
+        bound_field forward_payload bytes "$line" "C7 forward source record"
+        bound_field forward_accepted accepted "$line" "C7 forward source record"
+        rec_forward="$line"
+        phase=3
+        ;;
+      *)
+        then_failed "C7: expected the forward source record after the refusal, got: $line"
+        ;;
+      esac
+      ;;
+    3)
+      case "$line" in
+      "pipe|read|dir=forward|"*)
+        record_is "$(fields_of "$line")" dir index bytes ||
+          then_failed "C7: forward read record does not have the declared dir/index/bytes shape: $line"
+        bound_field field_dir dir "$line" "C7 forward read record"
+        [ "$field_dir" = "forward" ] ||
+          then_failed "C7: forward read record reports dir=[$field_dir] (record: $line)"
+        bound_field idx index "$line" "C7 forward read record"
+        bound_field chunk bytes "$line" "C7 forward read record"
+        [ "$idx" = "$n_fwd" ] ||
+          then_failed "C7: forward read index [$idx] is not the successive read position [$n_fwd] (record: $line)"
+        require_hex_chunk "$chunk" "C7 forward read chunk" "$line"
+        joined_fwd+="$chunk"
+        n_fwd=$((n_fwd + 1))
+        ;;
+      "pipe|write|dir=reverse|"*)
+        [ "$n_fwd" -ge 1 ] ||
+          then_failed "C7: the reverse source record precedes every forward read (stdout: [$(cat "$tmp/c7.out")])"
+        record_is "$(fields_of "$line")" dir bytes accepted ||
+          then_failed "C7: reverse source record does not have the declared dir/bytes/accepted shape: $line"
+        bound_field field_dir dir "$line" "C7 reverse source record"
+        [ "$field_dir" = "reverse" ] ||
+          then_failed "C7: reverse source record reports dir=[$field_dir] (record: $line)"
+        bound_field reverse_payload bytes "$line" "C7 reverse source record"
+        bound_field reverse_accepted accepted "$line" "C7 reverse source record"
+        rec_reverse="$line"
+        phase=4
+        ;;
+      *)
+        then_failed "C7: expected a forward read or the reverse source record, got: $line"
+        ;;
+      esac
+      ;;
+    4)
+      case "$line" in
+      "pipe|read|dir=reverse|"*)
+        record_is "$(fields_of "$line")" dir index bytes ||
+          then_failed "C7: reverse read record does not have the declared dir/index/bytes shape: $line"
+        bound_field field_dir dir "$line" "C7 reverse read record"
+        [ "$field_dir" = "reverse" ] ||
+          then_failed "C7: reverse read record reports dir=[$field_dir] (record: $line)"
+        bound_field idx index "$line" "C7 reverse read record"
+        bound_field chunk bytes "$line" "C7 reverse read record"
+        [ "$idx" = "$n_rev" ] ||
+          then_failed "C7: reverse read index [$idx] is not the successive read position [$n_rev] (record: $line)"
+        require_hex_chunk "$chunk" "C7 reverse read chunk" "$line"
+        joined_rev+="$chunk"
+        n_rev=$((n_rev + 1))
+        ;;
+      *)
+        then_failed "C7: expected a reverse read after the reverse source record, got: $line"
+        ;;
+      esac
+      ;;
+    esac
+  done
+
+  [ "$phase" -eq 4 ] ||
+    then_failed "C7: the record set ended before the reverse reads began (stdout: [$(cat "$tmp/c7.out")])"
+  [ "$n_fwd" -ge 1 ] ||
+    then_failed "C7: expected at least one forward read record (stdout: [$(cat "$tmp/c7.out")])"
+  [ "$n_rev" -ge 1 ] ||
+    then_failed "C7: expected at least one reverse read record (stdout: [$(cat "$tmp/c7.out")])"
+  [ "$forward_payload" = "$forward_declared" ] ||
+    then_failed "C7: forward source payload [$forward_payload] is not the declared 32-byte forward payload [$forward_declared]"
+  require_decimal "$forward_accepted" "C7 forward source accepted count"
+  [ "$forward_accepted" = "$forward_bytes" ] ||
+    then_failed "C7: forward source accepted count [$forward_accepted] does not equal the $forward_bytes-byte payload (record: $rec_forward)"
+  [ "$reverse_payload" = "$reverse_declared" ] ||
+    then_failed "C7: reverse source payload [$reverse_payload] is not the declared 32-byte reverse payload [$reverse_declared]"
+  require_decimal "$reverse_accepted" "C7 reverse source accepted count"
+  [ "$reverse_accepted" = "$reverse_bytes" ] ||
+    then_failed "C7: reverse source accepted count [$reverse_accepted] does not equal the $reverse_bytes-byte payload (record: $rec_reverse)"
+  [ "$joined_fwd" = "$forward_payload" ] ||
+    then_failed "C7: the forward read chunks [$joined_fwd] do not reconstruct the first connection's written payload [$forward_payload]"
+  [ "$joined_rev" = "$reverse_payload" ] ||
+    then_failed "C7: the reverse read chunks [$joined_rev] do not reconstruct the peer-written payload [$reverse_payload]"
+
+  note "C7|ok|$rec_first|$rec_repeat|$rec_forward|reads_fwd=$n_fwd|joined_fwd=$joined_fwd|$rec_reverse|reads_rev=$n_rev|joined_rev=$joined_rev"
+}
+
 case "$scenario" in
 C1) c1 ;;
 C2) c2 ;;
@@ -998,7 +1165,8 @@ C3) c3 ;;
 C4) c4 ;;
 C5) c5 ;;
 C6) c6 ;;
-*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6>" ;;
+C7) c7 ;;
+*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7>" ;;
 esac
 
 exit 0
