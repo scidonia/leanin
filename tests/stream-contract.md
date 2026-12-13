@@ -121,6 +121,10 @@ at least two client read calls.
 forced only by the consumer-side four-byte capping wrapper. The adapter's `flush` succeeds as a no-op because
 native TCP has no buffering; the scenario asserts its successful public outcome, not buffered output.
 
+At the interface, a `write` or `flush` error is terminal for the stream: the accepted count of the failed call
+is unspecified (the TCP adapter accepts zero and reports all-or-error), and the caller must abandon the stream
+rather than retry or flush it. A short write is not an error.
+
 ## CS5 — the pinned client exchanges bytes on its owner, flushes, closes, and refuses a later read
 
 **Actor:** a downstream application caller running on the pinned client's owning carrier loop.
