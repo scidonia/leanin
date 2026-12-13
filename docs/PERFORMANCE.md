@@ -630,3 +630,30 @@ dedicat    : 10000 dedicated tasks, one thread each, ran in 476336us
 - **Not evidence about correctness.** That is SC1–SC6 at the executor boundary, the model's obligations, and the controls in `docs/evidence.md`.
 - **Not a comparison with Tokio.** None runs here; the Rust reference copy is for the algorithms.
 - **Not a claim about a different machine.** Same toolchain, same box, `nice -n 19`.
+
+## 8. The 0.13.0 lock slate
+
+Three mechanism measurements were taken during the lock work, each on the commit named beside it. They are not end-to-end server rows: each isolates one change against a reference of the previous mechanism in the same invocation, and the run-to-run drift this page describes applies as it does everywhere here.
+
+**The private pinned lane, measured on `d991e2a` (the item commit).** Command `nix develop -c bash tests/pinned-private-lane.sh --measure`; 30 interleaved pairs per workload, alternating order; 100 handoffs per batch for the handoff routes, 10 000 deliveries for the bulk route. Host: AMD Ryzen 9 7950X3D (16 cores), load average 1.13 / 1.24 / 1.19 at the run. The ratio is the median of the 30 within-pair candidate/reference per-item times, so below 1 means the new cell is faster than the previous lane:
+
+| route                     | ratio (candidate / previous lane) |
+| ------------------------- | --------------------------------- |
+| owner continuation        | **0.401**                         |
+| foreign producer delivery | **0.223**                         |
+| bulk completion           | **0.243**                         |
+| parked handoff            | 1.005                             |
+| timer handoff             | 1.051                             |
+
+The reference is an in-process reconstruction of the lane the item replaced, because the production tree no longer contains it. The timer row times the live timer callback to the pinned push and omits the continuation hop both sides share; the accepted plan states no numeric threshold for the timer route (its C18 gate is functional correctness only), so the two rows at or just above 1.0 are recorded, not gated.
+
+**The owner ring, measured on `0a537ff5`.** Command `nix develop -c bash tests/ring-capacity.sh`; UTC 2026-12-12T22:28:12Z; host `guanyin`, AMD Ryzen 9 7950X3D, load average 1.15 / 1.11 / 1.02; capacities 64, 256, 1024 and 4096, ordinary no-overflow push/drain. The spread is the per-round maximum/minimum ns-per-op across capacities, medianed over three rounds, so the capacity-scaled copy reads clearly and a capacity-independent representation reads near 1:
+
+| arm                            | push spread    | take spread    |
+| ------------------------------ | -------------- | -------------- |
+| legacy capacity-scaled control | **24.298619x** | **23.625964x** |
+| Deque-backed owner ring        | **1.119750x**  | **1.100311x**  |
+
+Decision: keep the new representation for this workload. The row is a measurement of the mechanism under the fixed workload and capacities, not an asymptotic independence claim, and overflow is covered by SC5 rather than by this sweep.
+
+**The Join fast path, measured on `f0d45ef`.** Command `nix develop -c bash tests/join-fast-path.sh` (JP1-JP3). The fast-path minima beat the locked-path minima 30.8M vs 32.1M ns in the recorded run. The row is host-specific and is a mechanism comparison for the tested read shape, not a claim about every waiter path.
