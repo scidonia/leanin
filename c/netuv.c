@@ -3154,7 +3154,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_run_nowait(uint64_t handle) {
    on a parked flag, so a wake raised between the loop's timeout selection and its poll cannot be lost. The async
    send is level-triggered and coalesced, so an extra wake costs nothing of consequence. */
 LEAN_EXPORT lean_object *np_uv_ctx_wheel_wake(uint64_t handle) {
-  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box(0));
+  CTX_ADMIT(handle) return lean_box(0);
   /* The loop, stop and readiness checks, and the send, share the lifecycle lock with stop/close/teardown, so a
      wake neither targets a torn-down loop nor races the async handle's close. */
   ensure_ctx_locks(ctx);
@@ -3163,7 +3163,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_wheel_wake(uint64_t handle) {
     if (ctx->loop != NULL && !ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
     uv_mutex_unlock(&ctx->sub_lock);
   }
-  CTX_RETURN(lean_io_result_mk_ok(lean_box(0)));
+  CTX_RETURN(lean_box(0));
 }
 
 /* Watch a signal, as a submission the loop applies on its own thread (the only place a libuv handle may be
