@@ -5,6 +5,7 @@
 #   nix develop -c bash tests/pipe.sh C2
 #   nix develop -c bash tests/pipe.sh C3
 #   nix develop -c bash tests/pipe.sh C4
+#   nix develop -c bash tests/pipe.sh C5
 #
 # The fixture is local only: it drives the test-only `pipeTest` executable, which creates one unbound local
 # AF_UNIX socket pair and adopts one end on each of two carrier loops running on two dedicated threads. C2 also
@@ -14,11 +15,14 @@
 # C4 writes the forward payload from the caller end, shuts down only that end's sending direction, reads it on the
 # peer, writes the distinct reverse payload back, and reads it on the caller end through its still-open receiving
 # direction.
+# C5 closes the caller end through its connected-stream adapter, observes that only the caller's slot was released
+# and that the peer's slot still names its own loop's context, then closes the peer end and observes its slot
+# released.
 # The fixture reaches no external network, service, model or live clock. Its exit statuses classify a run exactly:
 #   0   the scenario passed
-#   1   the scenario's own Then failed (an adoption, write, shutdown or read refusal, a read error, or the
+#   1   the scenario's own Then failed (an adoption, write, shutdown, read or close refusal, a read error, or the
 #       subject's missing, repeated, malformed or empty record or field, or a reported endpoint/loop,
-#       source/read or end-of-stream relation that does not hold)
+#       source/read, end-of-stream, close/release or direction relation that does not hold)
 #   2   setup only (a missing executable, the subject's own indistinct-loop premise, or GNU timeout failing to
 #       run the subject, statuses 125-127)
 #   124 the subject outlived the bounded invocation (subject watchdog expiry; neither Then nor setup)
@@ -91,7 +95,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4>"
+    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build pipeTest"
@@ -633,12 +637,168 @@ c4() {
   note "C4|ok|$rec_forward|$rec_shutdown|reads_fwd=$n_fwd|joined_fwd=$joined_fwd|$rec_reverse|reads_rev=$n_rev|joined_rev=$joined_rev"
 }
 
+# --- C5 ------------------------------------------------------------------------------------------
+
+# c5 — each adopted end is closed through its own `Pipe.connectedStream` adapter in turn, and the shim's slot
+# lookup is read back after each close completion. The caller's close must release only the caller's slot; the
+# peer's slot must still name the peer loop's context between the two closes; and the peer's own close must then
+# release it. Each record's context binds to the endpoint's live context, and each endpoint's live context binds
+# to the loop selected for it, so a close routed to the wrong loop or one that released both endpoints fails.
+c5() {
+  local rc
+  local rec_loop_caller rec_loop_peer rec_end_caller rec_end_peer
+  local rec_close_caller rec_released_caller rec_live_peer rec_close_peer rec_released_peer
+  local loop_caller_tid loop_caller_ctx loop_peer_tid loop_peer_ctx
+  local end_caller_ctx end_peer_ctx close_caller_ctx released_caller_ctx released_caller_slot
+  local live_peer_ctx live_peer_slot close_peer_ctx released_peer_ctx released_peer_slot
+  local -a lines=()
+
+  bounded "$EXE" c5 >"$tmp/c5.out" 2>"$tmp/c5.err"
+  rc=$?
+  subject_status C5 "$rc" "$tmp/c5.out" "$tmp/c5.err"
+
+  line_count_is "$tmp/c5.out" 9 C5
+  mapfile -t lines < "$tmp/c5.out"
+
+  rec_loop_caller="${lines[0]}"
+  rec_loop_peer="${lines[1]}"
+  rec_end_caller="${lines[2]}"
+  rec_end_peer="${lines[3]}"
+  rec_close_caller="${lines[4]}"
+  rec_released_caller="${lines[5]}"
+  rec_live_peer="${lines[6]}"
+  rec_close_peer="${lines[7]}"
+  rec_released_peer="${lines[8]}"
+
+  case "$rec_loop_caller" in
+  "pipe|loop|name=caller|"*) : ;;
+  *) then_failed "C5: expected the caller loop record first, got: $rec_loop_caller" ;;
+  esac
+  record_is "$(fields_of "$rec_loop_caller")" name tid ctx ||
+    then_failed "C5: caller loop record does not have the declared name/tid/ctx shape: $rec_loop_caller"
+  bound_field loop_caller_tid tid "$rec_loop_caller" "C5 caller loop record"
+  bound_field loop_caller_ctx ctx "$rec_loop_caller" "C5 caller loop record"
+
+  case "$rec_loop_peer" in
+  "pipe|loop|name=peer|"*) : ;;
+  *) then_failed "C5: expected the peer loop record second, got: $rec_loop_peer" ;;
+  esac
+  record_is "$(fields_of "$rec_loop_peer")" name tid ctx ||
+    then_failed "C5: peer loop record does not have the declared name/tid/ctx shape: $rec_loop_peer"
+  bound_field loop_peer_tid tid "$rec_loop_peer" "C5 peer loop record"
+  bound_field loop_peer_ctx ctx "$rec_loop_peer" "C5 peer loop record"
+
+  case "$rec_end_caller" in
+  "pipe|end|name=caller|"*) : ;;
+  *) then_failed "C5: expected the caller end record third, got: $rec_end_caller" ;;
+  esac
+  record_is "$(fields_of "$rec_end_caller")" name ctx ||
+    then_failed "C5: caller end record does not have the declared name/ctx shape: $rec_end_caller"
+  bound_field end_caller_ctx ctx "$rec_end_caller" "C5 caller end record"
+
+  case "$rec_end_peer" in
+  "pipe|end|name=peer|"*) : ;;
+  *) then_failed "C5: expected the peer end record fourth, got: $rec_end_peer" ;;
+  esac
+  record_is "$(fields_of "$rec_end_peer")" name ctx ||
+    then_failed "C5: peer end record does not have the declared name/ctx shape: $rec_end_peer"
+  bound_field end_peer_ctx ctx "$rec_end_peer" "C5 peer end record"
+
+  case "$rec_close_caller" in
+  "pipe|close|name=caller|"*) : ;;
+  *) then_failed "C5: expected the caller close record fifth, got: $rec_close_caller" ;;
+  esac
+  record_is "$(fields_of "$rec_close_caller")" name ctx ||
+    then_failed "C5: caller close record does not have the declared name/ctx shape: $rec_close_caller"
+  bound_field close_caller_ctx ctx "$rec_close_caller" "C5 caller close record"
+
+  case "$rec_released_caller" in
+  "pipe|released|name=caller|"*) : ;;
+  *) then_failed "C5: expected the caller released record sixth, got: $rec_released_caller" ;;
+  esac
+  record_is "$(fields_of "$rec_released_caller")" name ctx slot ||
+    then_failed "C5: caller released record does not have the declared name/ctx/slot shape: $rec_released_caller"
+  bound_field released_caller_ctx ctx "$rec_released_caller" "C5 caller released record"
+  bound_field released_caller_slot slot "$rec_released_caller" "C5 caller released record"
+
+  case "$rec_live_peer" in
+  "pipe|live|name=peer|"*) : ;;
+  *) then_failed "C5: expected the peer live record seventh, got: $rec_live_peer" ;;
+  esac
+  record_is "$(fields_of "$rec_live_peer")" name ctx slot ||
+    then_failed "C5: peer live record does not have the declared name/ctx/slot shape: $rec_live_peer"
+  bound_field live_peer_ctx ctx "$rec_live_peer" "C5 peer live record"
+  bound_field live_peer_slot slot "$rec_live_peer" "C5 peer live record"
+
+  case "$rec_close_peer" in
+  "pipe|close|name=peer|"*) : ;;
+  *) then_failed "C5: expected the peer close record eighth, got: $rec_close_peer" ;;
+  esac
+  record_is "$(fields_of "$rec_close_peer")" name ctx ||
+    then_failed "C5: peer close record does not have the declared name/ctx shape: $rec_close_peer"
+  bound_field close_peer_ctx ctx "$rec_close_peer" "C5 peer close record"
+
+  case "$rec_released_peer" in
+  "pipe|released|name=peer|"*) : ;;
+  *) then_failed "C5: expected the peer released record ninth, got: $rec_released_peer" ;;
+  esac
+  record_is "$(fields_of "$rec_released_peer")" name ctx slot ||
+    then_failed "C5: peer released record does not have the declared name/ctx/slot shape: $rec_released_peer"
+  bound_field released_peer_ctx ctx "$rec_released_peer" "C5 peer released record"
+  bound_field released_peer_slot slot "$rec_released_peer" "C5 peer released record"
+
+  require_decimal "$loop_caller_tid" "C5 caller loop owner thread id"
+  require_decimal "$loop_caller_ctx" "C5 caller loop native context"
+  require_decimal "$loop_peer_tid" "C5 peer loop owner thread id"
+  require_decimal "$loop_peer_ctx" "C5 peer loop native context"
+  [ "$loop_caller_tid" != "$loop_peer_tid" ] ||
+    then_failed "C5: the two selected loops report the same owner thread [$loop_caller_tid]"
+  [ "$loop_caller_ctx" != "$loop_peer_ctx" ] ||
+    then_failed "C5: the two selected loops report the same native context [$loop_caller_ctx]"
+
+  require_decimal "$end_caller_ctx" "C5 caller end native context"
+  require_decimal "$end_peer_ctx" "C5 peer end native context"
+  [ "$end_caller_ctx" = "$loop_caller_ctx" ] ||
+    then_failed "C5: the caller end's live context [$end_caller_ctx] is not the selected caller loop handle [$loop_caller_ctx]"
+  [ "$end_peer_ctx" = "$loop_peer_ctx" ] ||
+    then_failed "C5: the peer end's live context [$end_peer_ctx] is not the selected peer loop handle [$loop_peer_ctx]"
+  [ "$end_caller_ctx" != "$end_peer_ctx" ] ||
+    then_failed "C5: both adopted ends report the same live context [$end_caller_ctx]"
+
+  require_decimal "$close_caller_ctx" "C5 caller close context"
+  [ "$close_caller_ctx" = "$end_caller_ctx" ] ||
+    then_failed "C5: the caller close record reports ctx=[$close_caller_ctx], not the caller end's context [$end_caller_ctx]"
+  require_decimal "$released_caller_ctx" "C5 caller released context"
+  [ "$released_caller_ctx" = "$end_caller_ctx" ] ||
+    then_failed "C5: the caller released record reports ctx=[$released_caller_ctx], not the caller end's context [$end_caller_ctx]"
+  [ "$released_caller_slot" = "none" ] ||
+    then_failed "C5: the caller end's slot is [$released_caller_slot] after its close completed, expected none"
+
+  require_decimal "$live_peer_ctx" "C5 peer live context"
+  [ "$live_peer_ctx" = "$end_peer_ctx" ] ||
+    then_failed "C5: the peer live record reports ctx=[$live_peer_ctx], not the peer end's context [$end_peer_ctx]"
+  [ "$live_peer_slot" = "ctx=$end_peer_ctx" ] ||
+    then_failed "C5: after the caller's close the peer end's slot is [$live_peer_slot], expected ctx=$end_peer_ctx"
+
+  require_decimal "$close_peer_ctx" "C5 peer close context"
+  [ "$close_peer_ctx" = "$end_peer_ctx" ] ||
+    then_failed "C5: the peer close record reports ctx=[$close_peer_ctx], not the peer end's context [$end_peer_ctx]"
+  require_decimal "$released_peer_ctx" "C5 peer released context"
+  [ "$released_peer_ctx" = "$end_peer_ctx" ] ||
+    then_failed "C5: the peer released record reports ctx=[$released_peer_ctx], not the peer end's context [$end_peer_ctx]"
+  [ "$released_peer_slot" = "none" ] ||
+    then_failed "C5: the peer end's slot is [$released_peer_slot] after its close completed, expected none"
+
+  note "C5|ok|$rec_loop_caller|$rec_loop_peer|$rec_end_caller|$rec_end_peer|$rec_close_caller|$rec_released_caller|$rec_live_peer|$rec_close_peer|$rec_released_peer"
+}
+
 case "$scenario" in
 C1) c1 ;;
 C2) c2 ;;
 C3) c3 ;;
 C4) c4 ;;
-*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4>" ;;
+C5) c5 ;;
+*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5>" ;;
 esac
 
 exit 0

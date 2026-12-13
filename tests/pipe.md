@@ -11,13 +11,13 @@ and `tests/pipe.sh` parses the named fields and owns the assertions.
 On a fresh checkout, build the test executable before running any scenario:
 `nix develop -c lake build pipeTest`.
 
-Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3` or `C4` from the repository root. The
+Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4` or `C5` from the repository root. The
 script's exit status classifies the run exactly:
 
 | status | classification |
 | --- | --- |
 | `0` | the scenario passed |
-| `1` | the scenario's own `Then` failed: an adoption, write, shutdown or read refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream or direction relation that does not hold |
+| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read or close refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release or direction relation that does not hold |
 | `2` | setup failed: the build executable is missing, the subject could not establish its premise (an absent scenario mode, or two selected loops that did not report distinct native contexts and owner threads), or GNU `timeout` could not run the subject (its own statuses `125`-`127`) |
 | `124` | the subject outlived the bounded invocation: the subject watchdog expired |
 | `137` | the subject was terminated by `SIGKILL` |
@@ -100,6 +100,28 @@ A refusal before the forward payload is written, the caller's sending direction 
 is read back, the reverse payload is written, or the reverse payload is read — an adoption, write, shutdown or
 read failure, or an early end of stream where bytes were expected — prints `pipeTest|c4|error=<text>` on stderr
 and exits 1. An empty read chunk or a chunk beyond the requested cap is likewise reported there and exits 1.
+
+`pipeTest c5` creates one fresh pair, adopts the caller end and the peer end on their selected loops, and reads
+each adopted end's live-slot context through `Runtime.Conn.nativeContext?` before closing anything. It then closes
+the caller end through `Pipe.connectedStream.close` (which delegates to `Runtime.Io.closeWait`), awaits that close
+completion, and reads the shim's slot lookup for both ends; it next closes the peer end the same way and reads the
+peer's slot lookup again. It reports the two selected loops, each end's actual live-slot context, and each close
+and release:
+
+* `pipe|loop|name=<caller|peer>|tid=<n>|ctx=<n>` — each selected loop's owner thread and native context handle.
+* `pipe|end|name=<caller|peer>|ctx=<n>` — the native context each adopted end's slot actually lives in, read
+  before that end's close.
+* `pipe|close|name=<caller|peer>|ctx=<n>` — the end whose close completed, and the context its slot named.
+* `pipe|released|name=<caller|peer>|ctx=<n>|slot=<none|ctx=<n>>` — after that end's close completion, the slot
+  the shim's lookup answered for the same end identity: `none` once the slot is no longer found, or the context
+  a still-live slot names.
+* `pipe|live|name=peer|ctx=<n>|slot=ctx=<n>` — the peer end's slot lookup between the caller's close and the
+  peer's own close.
+
+A refusal before either end is adopted, either live context is read, or either close completes — an adoption
+failure, a close refusal, a slot that still names a context after its own close completed, or a peer slot
+released or moved by the caller's close — prints `pipeTest|c5|error=<text>` on stderr and exits 1. An
+indistinct-loop premise is a setup failure and exits 2.
 
 ## C1 — a pair has two independently adoptable ends, each owned by the loop selected for it
 
@@ -291,3 +313,53 @@ peer's bytes. It does not inspect a native read buffer, prove a particular per-r
 how the shutdown reaches the shim below the public adapter; those remain implementation properties. The fixture
 reaches no external network, service, model, or live clock, and uses only the local pair and the executable's
 staged records.
+
+## C5 — each adopted end is closed by the loop that owns it, and closing one end does not close the other
+
+**Actor:** a downstream Lean application caller using the test-only `pipeTest` executable, which creates one fresh
+local pair, adopts each end on its selected loop, reads each end's live-slot context, closes the caller end
+through the public `Pipe.connectedStream` adapter (whose `close` delegates to `Runtime.Io.closeWait`), then closes
+the peer end the same way.
+
+**Boundary:** the supported shell contract command, which launches the executable's `c5` mode; the scenario does
+not call `Pipe.pair`, `Pipe.End.adopt`, `Pipe.connectedStream`, `Runtime.Io.closeWait`, or any record function
+itself.
+
+**Given:** one fresh local pipe pair; the caller end and the peer end adopted on distinct selected loops with
+distinct native contexts and distinct owner thread ids; each adopted end's live-slot context read through
+`Runtime.Conn.nativeContext?` while both ends are open. No external network, service, model, or live clock.
+
+**When:** the caller runs `nix develop -c bash tests/pipe.sh C5`.
+
+**Then:** the executable's complete stdout is, in printed order, exactly the nine declared records — caller loop,
+peer loop, caller end, peer end, caller close, caller released, peer live, peer close, peer released — each
+appearing exactly once with its declared field shape, and these relations hold:
+
+* loop caller and loop peer each report one decimal owner thread id and one decimal native context; the two
+  thread ids differ and the two contexts differ;
+* the caller end's reported context equals loop caller's native handle and the peer end's reported context equals
+  loop peer's native handle, so each adopted end's actual live-slot context is the loop selected for it, and the
+  two endpoint contexts differ;
+* the caller close record's `ctx` equals the caller end's context, and the caller released record's `ctx` equals
+  that same context with `slot=none`, so the caller's own close released the caller's slot;
+* the peer live record sits between the caller's release and the peer's close, its `ctx` equals the peer end's
+  context, and its `slot` is exactly `ctx=<peer end context>`, so closing the caller left the peer's slot live in
+  its own original context;
+* the peer close record's `ctx` equals the peer end's context, and the peer released record's `ctx` equals that
+  same context with `slot=none`, so the peer's own close then released the peer's slot; and
+* every `ctx` field the records expose is one decimal native context, so no placeholder or non-numeric value is
+  bound as a context.
+
+The fixture parses these fields structurally and binds each endpoint's live context to the loop selected for it,
+each close and release record's context to that endpoint's own context, and the peer's intervening live slot to
+that same context; a missing, repeated, malformed, empty or out-of-order record or field fails the `Then`, as
+does a caller release whose slot is not `none`, a peer live slot that is absent or names a different context, a
+peer released slot that is not `none`, an endpoint context other than its selected loop's handle, or caller and
+peer loops whose owner threads or contexts are not distinct. A close refusal is the scenario's `Then` failure,
+reported by the subject's nonzero exit. No thread id or context value is prescribed.
+
+**Limits:** the scenario observes the native contexts the shim's slot lookup reports and the close completions
+the public adapter awaited. It does not inspect the shim's descriptor table, prove descriptor ownership, assert a
+callback thread's stack, or establish native buffer lifetime or how the close reaches the peer below the public
+adapter; those remain implementation properties. The fixture reaches no external network, service, model, or live
+clock, and uses only the local pair and the executable's staged records.
