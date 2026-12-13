@@ -11,13 +11,13 @@ and `tests/pipe.sh` parses the named fields and owns the assertions.
 On a fresh checkout, build the test executable before running any scenario:
 `nix develop -c lake build pipeTest`.
 
-Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4`, `C5`, `C6`, `C7` or `C8` from the
-repository root. The script's exit status classifies the run exactly:
+Run one scenario with `nix develop -c bash tests/pipe.sh C1`, `C2`, `C3`, `C4`, `C5`, `C6`, `C7`, `C8` or `C9`
+from the repository root. The script's exit status classifies the run exactly:
 
 | status | classification |
 | --- | --- |
 | `0` | the scenario passed |
-| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read, close or unused-end disposal refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal, unused-end disposal/end-of-stream or close-error/descriptor relation that does not hold |
+| `1` | the scenario's own `Then` failed: an adoption, write, shutdown, read, close or unused-end disposal refusal, a read error, or a missing, repeated, malformed or empty `pipe` record or required field, or a reported endpoint/loop, source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal, unused-end disposal/end-of-stream, spent-end disposal/repeat or close-error/descriptor relation that does not hold |
 | `2` | setup failed: the build executable is missing, the subject could not establish its premise (an absent scenario mode, or two selected loops that did not report distinct native contexts and owner threads), or GNU `timeout` could not run the subject (its own statuses `125`-`127`) |
 | `124` | the subject outlived the bounded invocation: the subject watchdog expired |
 | `137` | the subject was terminated by `SIGKILL` |
@@ -560,3 +560,84 @@ prove which native close path the disposal took, establish when the peer's descr
 anything about a failed public `End.dispose`; the final close-error record reports only the lower-level mapping of
 an invalid descriptor through the private test-only binding. The fixture reaches no external network, service,
 model, or live clock, and uses only the local pair and the executable's staged records.
+
+## C9 — disposing a spent end is harmless and leaves its adopted connection usable
+
+**Actor:** a downstream Lean application caller using the test-only `pipeTest` executable, which creates two fresh
+local pairs, adopts the first pair's `first` end on the selected loop, disposes that spent token twice through the
+public `Pipe.End.dispose`, disposes the second pair's unadopted `spare` end twice, and then exchanges the fixed
+forward and reverse payloads between the adopted `first` connection, its adopted peer, and the public
+`Pipe.connectedStream` adapter.
+
+**Boundary:** the supported shell contract command, which launches the executable's `c9` mode; the scenario does
+not call `Pipe.pair`, `Pipe.End.adopt`, `Pipe.End.dispose`, `Pipe.connectedStream`, or any record function
+itself.
+
+**Given:** two fresh local pipe pairs; the first pair's `first` end adopted on the selected loop, and its `peer`
+end adopted as the connection that exchanges bytes; the second pair's `spare` end never adopted, with that pair's
+other end cleanup only and therefore absent from the record set; the fixed 32-byte forward payload
+`00017c7fff8081fe0123456789abcdef00017c7fff8081fe0123456789abcdef` written by the peer; and the distinct 32-byte
+reverse payload `0123456789abcdeffedcba98765432100123456789abcdeffedcba9876543210` written by the adopted `first`
+connection. No external network, service, model, or live clock.
+
+**When:** the caller runs `nix develop -c bash tests/pipe.sh C9`. The mode adopts `first`, calls public
+`End.dispose first` twice, calls public `End.dispose spare` once while that token is unused and once after that
+first disposal, and only then writes the forward payload through the peer connection's adapter and reads it on the
+connection adopting `first` returned, and writes the reverse payload through that same adopted `first`
+connection's adapter and reads it on the peer. The driver's forward binding is a write on the peer and a read on
+the adopted `first`; its reverse binding is a write on the adopted `first` and a read on the peer.
+
+**Then:** the executable's complete stdout is, in printed order, exactly these records, each appearing once with
+its declared field shape:
+
+* `pipe|adopt|name=first|result=ok`;
+* `pipe|dispose|name=first|after=adopt|result=ok`;
+* `pipe|dispose|name=first|after=dispose|result=ok`;
+* `pipe|dispose|name=spare|after=unused|result=ok`;
+* `pipe|dispose|name=spare|after=dispose|result=ok`;
+* one `pipe|write|dir=forward|bytes=<hex>|accepted=<decimal>` source record;
+* one or more `pipe|read|dir=forward|index=<decimal>|bytes=<hex>` records;
+* one `pipe|write|dir=reverse|bytes=<hex>|accepted=<decimal>` source record; and
+* one or more `pipe|read|dir=reverse|index=<decimal>|bytes=<hex>` records;
+
+and these relations hold:
+
+* the adoption record reports `result=ok`, so the token the disposal records name is the one `End.adopt`
+  consumed;
+* the two `name=first` disposal records follow the adoption in the order `after=adopt` then `after=dispose`, so
+  the end already consumed by adoption was disposed, and disposed again after that prior disposal, and each
+  returned; a disposal refusal fails the scenario and is reported by the subject's nonzero exit;
+* the two `name=spare` disposal records follow the first pair's records with `after=unused` then `after=dispose`,
+  so an end that was never adopted returned from its first disposal and its second disposal was harmless. The
+  fixture asserts only that both returned; it does not assert that the first disposal closed that end's
+  descriptor or that its peer observed end of stream, which C8 owns;
+* the forward source record's `bytes` field is the exact 32-byte forward payload, hex-encoded, and its `accepted`
+  field is the decimal `32`; the reverse source record's `bytes` field is the exact distinct 32-byte reverse
+  payload, hex-encoded, and its `accepted` field is the decimal `32`;
+* each read record's `index` field is its zero-based successive read position within its direction and its
+  `bytes` field is a nonempty, even-length lowercase hex chunk, and, per direction, the indices are exactly
+  `0..n-1` in stdout order with no gap, repeat, or reordering;
+* concatenating the forward read chunks in record order yields exactly the forward source record's payload, so
+  the connection produced by adopting the twice-disposed token received the peer's bytes after both disposals;
+  concatenating the reverse read chunks in record order yields exactly the reverse source record's payload, so
+  that same connection also sent bytes after both disposals and the peer read them; and
+* the disposal records precede both source records, so both directions are exercised after every disposal and
+  its repeat.
+
+The fixture parses these fields structurally and binds each source record's payload and accepted count to that
+direction's concatenated read result. A missing, repeated, malformed, empty, extra or out-of-order record or
+field fails the `Then`, as does an adoption or disposal result other than `ok`, a source payload other than that
+direction's declared value, an accepted count other than 32 bytes, a non-contiguous read index, a chunk that is
+not nonempty even-length lowercase hex, or read chunks that do not reconstruct their direction's payload. A
+failed adoption, disposal, write or read is the scenario's `Then` failure, reported by the subject's nonzero
+exit. The fixture prescribes neither a particular read chunk size nor a particular read count. The executable
+reports its own unpublished carrier loop as a setup failure and exits 2.
+
+**Limits:** the scenario observes that both public disposals of a pre-adoption end token returned, including the
+second after the first, and the bytes the public adapters exchanged on the connection the twice-disposed token
+was adopted into. It does not inspect the token's descriptor, prove which native close path a disposal took,
+prove that the disposal of the unadopted end closed its descriptor, or establish that the spare pair's peer
+observed end of stream; those remain implementation properties, and the unused-end close/EOF outcome belongs to
+C8. The scenario asserts nothing about the spare pair's cleanup end, which has no record. The fixture reaches no
+external network, service, model, or live clock, and uses only the local pairs and the executable's staged
+records.

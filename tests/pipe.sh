@@ -9,6 +9,7 @@
 #   nix develop -c bash tests/pipe.sh C6
 #   nix develop -c bash tests/pipe.sh C7
 #   nix develop -c bash tests/pipe.sh C8
+#   nix develop -c bash tests/pipe.sh C9
 #
 # The fixture is local only: it drives the test-only `pipeTest` executable, which creates one unbound local
 # AF_UNIX socket pair and adopts one end on each of two carrier loops running on two dedicated threads. C2 also
@@ -32,12 +33,16 @@
 # that unused end, and reads the adopted peer through its connected-stream adapter until it reports end of stream;
 # the fixture requires that no read record was printed, and carries the subject's lower-level close-error control
 # (an invalid descriptor through the private test-only binding) as a supporting record.
+# C9 adopts one end and disposes that spent token twice, disposes an unadopted end twice, then binds the fixed
+# forward and reverse payloads exchanged on the twice-disposed token's adopted connection through
+# `Pipe.connectedStream`, so the disposals are shown to leave that connection usable in both directions.
 # The fixture reaches no external network, service, model or live clock. Its exit statuses classify a run exactly:
 #   0   the scenario passed
 #   1   the scenario's own Then failed (an adoption, write, shutdown, read or close refusal, a read error, or the
 #       subject's missing, repeated, malformed or empty record or field, or a reported endpoint/loop,
 #       source/read, end-of-stream, close/release, direction, backpressure/pending/resumed, repeat-adoption/refusal,
-#       unused-end disposal/end-of-stream, or close-error/descriptor relation that does not hold)
+#       unused-end disposal/end-of-stream, spent-end disposal/repeat, or close-error/descriptor relation that does
+#       not hold)
 #   2   setup only (a missing executable, the subject's own indistinct-loop premise, or GNU timeout failing to
 #       run the subject, statuses 125-127)
 #   124 the subject outlived the bounded invocation (subject watchdog expiry; neither Then nor setup)
@@ -110,7 +115,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8>"
+    "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build pipeTest"
@@ -1301,6 +1306,171 @@ c8() {
   note "C8|ok|$rec_adopt|$rec_dispose|$rec_eof|$rec_close|detector-control=$control_records"
 }
 
+# --- C9 ------------------------------------------------------------------------------------------
+
+# c9 — the end whose token `End.adopt` consumed is disposed twice through the public `End.dispose`, and an
+# unadopted end is disposed twice, all before the adopted connection exchanges the fixed forward and reverse
+# payloads through `Pipe.connectedStream`. The five adoption/disposal receipts are required in the order the
+# program performed them, then the forward source and its reads and the reverse source and its reads are parsed in
+# order, each source payload and accepted count bound to its direction's concatenated read chunks. The
+# twice-disposed token's connection is the one that reads the forward payload and writes the reverse payload, so a
+# disposal that closed the adopted descriptor, or a second disposal that disturbed it, cannot carry both
+# directions. The unadopted end's disposal is asserted only to return and to repeat harmlessly; whether it closed
+# that descriptor and left its peer at end of stream is C8's outcome, not this scenario's.
+c9() {
+  local rc line field_dir idx chunk
+  local rec_adopt rec_first_after_adopt rec_first_after_dispose
+  local rec_spare_after_unused rec_spare_after_dispose rec_forward rec_reverse
+  local forward_payload forward_accepted reverse_payload reverse_accepted
+  local n_fwd=0 n_rev=0 phase=0 joined_fwd="" joined_rev=""
+  local forward_declared reverse_declared forward_bytes reverse_bytes
+  local -a lines=()
+  forward_declared="00017c7fff8081fe0123456789abcdef00017c7fff8081fe0123456789abcdef"
+  reverse_declared="0123456789abcdeffedcba98765432100123456789abcdeffedcba9876543210"
+  forward_bytes=$((${#forward_declared} / 2))
+  reverse_bytes=$((${#reverse_declared} / 2))
+
+  bounded "$EXE" c9 >"$tmp/c9.out" 2>"$tmp/c9.err"
+  rc=$?
+  subject_status C9 "$rc" "$tmp/c9.out" "$tmp/c9.err"
+
+  mapfile -t lines < "$tmp/c9.out"
+  [ "${#lines[@]}" -ge 9 ] ||
+    then_failed "C9: expected five adoption/disposal receipts, both sources and one or more reads per direction, got ${#lines[@]} line(s) (stdout: [$(cat "$tmp/c9.out")])"
+
+  for line in "${lines[@]}"; do
+    [ -n "$line" ] || then_failed "C9 printed a blank record line (stdout: [$(cat "$tmp/c9.out")])"
+    case "$phase" in
+    0)
+      [ "$line" = "pipe|adopt|name=first|result=ok" ] ||
+        then_failed "C9: expected the adoption of first to succeed first, got: $line"
+      rec_adopt="$line"
+      phase=1
+      ;;
+    1)
+      [ "$line" = "pipe|dispose|name=first|after=adopt|result=ok" ] ||
+        then_failed "C9: expected the end spent by adoption to be disposed next, got: $line"
+      rec_first_after_adopt="$line"
+      phase=2
+      ;;
+    2)
+      [ "$line" = "pipe|dispose|name=first|after=dispose|result=ok" ] ||
+        then_failed "C9: expected the second disposal of the spent adopted end, got: $line"
+      rec_first_after_dispose="$line"
+      phase=3
+      ;;
+    3)
+      [ "$line" = "pipe|dispose|name=spare|after=unused|result=ok" ] ||
+        then_failed "C9: expected the unused end's first disposal next, got: $line"
+      rec_spare_after_unused="$line"
+      phase=4
+      ;;
+    4)
+      [ "$line" = "pipe|dispose|name=spare|after=dispose|result=ok" ] ||
+        then_failed "C9: expected the unused end's second disposal next, got: $line"
+      rec_spare_after_dispose="$line"
+      phase=5
+      ;;
+    5)
+      case "$line" in
+      "pipe|write|dir=forward|"*)
+        record_is "$(fields_of "$line")" dir bytes accepted ||
+          then_failed "C9: forward source record does not have the declared dir/bytes/accepted shape: $line"
+        bound_field field_dir dir "$line" "C9 forward source record"
+        [ "$field_dir" = "forward" ] ||
+          then_failed "C9: forward source record reports dir=[$field_dir] (record: $line)"
+        bound_field forward_payload bytes "$line" "C9 forward source record"
+        bound_field forward_accepted accepted "$line" "C9 forward source record"
+        rec_forward="$line"
+        phase=6
+        ;;
+      *)
+        then_failed "C9: expected the forward source record after the disposals, got: $line"
+        ;;
+      esac
+      ;;
+    6)
+      case "$line" in
+      "pipe|read|dir=forward|"*)
+        record_is "$(fields_of "$line")" dir index bytes ||
+          then_failed "C9: forward read record does not have the declared dir/index/bytes shape: $line"
+        bound_field field_dir dir "$line" "C9 forward read record"
+        [ "$field_dir" = "forward" ] ||
+          then_failed "C9: forward read record reports dir=[$field_dir] (record: $line)"
+        bound_field idx index "$line" "C9 forward read record"
+        bound_field chunk bytes "$line" "C9 forward read record"
+        [ "$idx" = "$n_fwd" ] ||
+          then_failed "C9: forward read index [$idx] is not the successive read position [$n_fwd] (record: $line)"
+        require_hex_chunk "$chunk" "C9 forward read chunk" "$line"
+        joined_fwd+="$chunk"
+        n_fwd=$((n_fwd + 1))
+        ;;
+      "pipe|write|dir=reverse|"*)
+        [ "$n_fwd" -ge 1 ] ||
+          then_failed "C9: the reverse source record precedes every forward read (stdout: [$(cat "$tmp/c9.out")])"
+        record_is "$(fields_of "$line")" dir bytes accepted ||
+          then_failed "C9: reverse source record does not have the declared dir/bytes/accepted shape: $line"
+        bound_field field_dir dir "$line" "C9 reverse source record"
+        [ "$field_dir" = "reverse" ] ||
+          then_failed "C9: reverse source record reports dir=[$field_dir] (record: $line)"
+        bound_field reverse_payload bytes "$line" "C9 reverse source record"
+        bound_field reverse_accepted accepted "$line" "C9 reverse source record"
+        rec_reverse="$line"
+        phase=7
+        ;;
+      *)
+        then_failed "C9: expected a forward read or the reverse source record, got: $line"
+        ;;
+      esac
+      ;;
+    7)
+      case "$line" in
+      "pipe|read|dir=reverse|"*)
+        record_is "$(fields_of "$line")" dir index bytes ||
+          then_failed "C9: reverse read record does not have the declared dir/index/bytes shape: $line"
+        bound_field field_dir dir "$line" "C9 reverse read record"
+        [ "$field_dir" = "reverse" ] ||
+          then_failed "C9: reverse read record reports dir=[$field_dir] (record: $line)"
+        bound_field idx index "$line" "C9 reverse read record"
+        bound_field chunk bytes "$line" "C9 reverse read record"
+        [ "$idx" = "$n_rev" ] ||
+          then_failed "C9: reverse read index [$idx] is not the successive read position [$n_rev] (record: $line)"
+        require_hex_chunk "$chunk" "C9 reverse read chunk" "$line"
+        joined_rev+="$chunk"
+        n_rev=$((n_rev + 1))
+        ;;
+      *)
+        then_failed "C9: expected a reverse read after the reverse source record, got: $line"
+        ;;
+      esac
+      ;;
+    esac
+  done
+
+  [ "$phase" -eq 7 ] ||
+    then_failed "C9: the record set ended before the reverse reads began (stdout: [$(cat "$tmp/c9.out")])"
+  [ "$n_fwd" -ge 1 ] ||
+    then_failed "C9: expected at least one forward read record (stdout: [$(cat "$tmp/c9.out")])"
+  [ "$n_rev" -ge 1 ] ||
+    then_failed "C9: expected at least one reverse read record (stdout: [$(cat "$tmp/c9.out")])"
+  [ "$forward_payload" = "$forward_declared" ] ||
+    then_failed "C9: forward source payload [$forward_payload] is not the declared 32-byte forward payload [$forward_declared]"
+  require_decimal "$forward_accepted" "C9 forward source accepted count"
+  [ "$forward_accepted" = "$forward_bytes" ] ||
+    then_failed "C9: forward source accepted count [$forward_accepted] does not equal the $forward_bytes-byte payload (record: $rec_forward)"
+  [ "$reverse_payload" = "$reverse_declared" ] ||
+    then_failed "C9: reverse source payload [$reverse_payload] is not the declared 32-byte reverse payload [$reverse_declared]"
+  require_decimal "$reverse_accepted" "C9 reverse source accepted count"
+  [ "$reverse_accepted" = "$reverse_bytes" ] ||
+    then_failed "C9: reverse source accepted count [$reverse_accepted] does not equal the $reverse_bytes-byte payload (record: $rec_reverse)"
+  [ "$joined_fwd" = "$forward_payload" ] ||
+    then_failed "C9: the forward read chunks [$joined_fwd] do not reconstruct the peer-written payload [$forward_payload]"
+  [ "$joined_rev" = "$reverse_payload" ] ||
+    then_failed "C9: the reverse read chunks [$joined_rev] do not reconstruct the spent adopted end's written payload [$reverse_payload]"
+
+  note "C9|ok|$rec_adopt|$rec_first_after_adopt|$rec_first_after_dispose|$rec_spare_after_unused|$rec_spare_after_dispose|$rec_forward|reads_fwd=$n_fwd|joined_fwd=$joined_fwd|$rec_reverse|reads_rev=$n_rev|joined_rev=$joined_rev"
+}
+
 case "$scenario" in
 C1) c1 ;;
 C2) c2 ;;
@@ -1310,7 +1480,8 @@ C5) c5 ;;
 C6) c6 ;;
 C7) c7 ;;
 C8) c8 ;;
-*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8>" ;;
+C9) c9 ;;
+*) setup_error "unknown scenario: $scenario" "usage: nix develop -c bash tests/pipe.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9>" ;;
 esac
 
 exit 0
