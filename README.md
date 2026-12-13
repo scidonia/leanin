@@ -82,6 +82,7 @@ nix develop -c lake exe controls        # runtime controls: the primitive bridge
 nix develop -c lake exe dynamics        # the model probe: is each contract's hypothesis reachable?
 nix develop -c lake exe defuncEcho      # the same echo: CPS closures against the compiled state machine
 nix develop -c lake build tcpClient     # the native TCP client, built for its fixture-backed contract
+nix develop -c lake build capabilityTest  # the listener/connector capability fixture: CAP1 binds/accepts, CAP2 uses the stream-only surface
 
 nix develop -c bash tests/executor-contract.sh SC1    # one scenario (SC1–SC18, SC21–SC27)
 nix develop -c bash tests/bridge-contract.sh BT1      # one native trace scenario (BT1..BT3)

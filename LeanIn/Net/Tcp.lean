@@ -2,10 +2,12 @@ module
 
 public import LeanIn.Runtime.Basic
 public import LeanIn.Runtime.Io
+public import LeanIn.Runtime.Net
 public import LeanIn.Task.Error
 public import LeanIn.Net.Error
 public import LeanIn.Net.Resolver
 public import LeanIn.Net.Transport
+public import LeanIn.Net.Capability
 
 public section
 /-!
@@ -2858,6 +2860,30 @@ def connectedStream : ConnectedStream LeanIn.Net.Error PinnedClient where
   close := fun pc => close pc
 
 end PinnedClient
+
+/-! ## The TCP capabilities
+
+`Tcp` itself is a transport with all three roles: a `ConnectedStream` over its `Client`, a `Connector` that
+reaches an address, and a `Listener` over the runtime listener. The roles are separate values, so a consumer that
+only needs one names only that one. Both the connector and the listener hand back the same `Client` handle, and
+that handle is used through `Tcp.connectedStream`. -/
+
+/-- **The connector capability.** `connect` is the established `Tcp.connect` with its default timeout, so the
+reached handle is the same `Client` the stream dictionary serves. -/
+def connector : Connector IO.Error Client where
+  connect := fun addr => connect addr
+
+/-- **The listener capability** over `Runtime.Listener` with the runtime's defaults (backlog 1024, no
+dual-stack). Each accept gets its own `Runtime.Hooks`, accepts the runtime connection, and wraps it in the
+`Client` that `Tcp.connectedStream` serves, with that same hooks value and its live clock. -/
+def listener : Listener IO.Error Runtime.Listener Client where
+  bind := fun addr => Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.Listener.bind addr))
+  sockName := fun l => Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.Listener.sockName l))
+  accept := fun l => do
+    let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
+    let conn ← Runtime.Listener.accept l hooks
+    makeClient hooks (Runtime.Clock.live hooks) conn
+  close := fun l => Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.Listener.close l))
 
 end LeanIn.Net.Tcp
 

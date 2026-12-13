@@ -141,4 +141,8 @@ lean_exe bufReaderTest where
   root := `LeanIn.Exe.BufReaderTest
   moreLinkArgs := netuvLinkArgs
 
+lean_exe capabilityTest where
+  root := `LeanIn.Exe.CapabilityTest
+  moreLinkArgs := netuvLinkArgs
+
 
