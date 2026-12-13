@@ -147,4 +147,6 @@ client's `read` field equals that peer record's `response`, which is `pong`.
 
 The close covered here is the unbuffered close result. A refused close is reported on both output channels
 rather than hidden as success (CS3); a successful close is followed by refusal of a further operation (CS2, CS4,
-CS5). No buffered-plaintext flush at close is covered, because these connected handles buffer no writes.
+CS5). No buffered-plaintext flush at close is covered by this contract, because these connected handles buffer
+no writes; the buffered writer's close-time drain/flush is covered in `tests/buf-writer.md` (its close-order and
+close-failure modes).
