@@ -1882,6 +1882,89 @@ def Conn.servePinned (e : Executor cap) (c : Conn) (body : PinnedConn → Pinned
   let _ ← Task.Async.await handle
   pure ()
 
+/-- Close a connection whose pinned installation was refused, keeping the typed refusal as the reported error
+and appending any close failure as context rather than replacing it. -/
+private def servePinnedJoinCloseRefusal (c : Conn) (refusal : IO.Error) :
+    Task.EAsync IO.Error IO.Error := do
+  let closeFailure? : Option IO.Error ←
+    monadLift (show IO (Option IO.Error) from
+      try
+        Io.close c
+        pure none
+      catch closeError => pure (some closeError))
+  match closeFailure? with
+  | none => pure refusal
+  | some closeError =>
+      pure (.userError s!"{refusal}; closing the refused connection also failed: {closeError}")
+
+/-- One accept of `servePinnedJoin`'s loop: accept from the listener, install the accepting carrier's pinned
+delivery route on the connection through `servePinnedAccepted`, and launch its body without awaiting it, so a
+long body never delays the next accept. A refused installation closes the accepted connection and ends the loop
+with the typed refusal; every body already launched still reaches the join before the serve returns. -/
+private partial def servePinnedJoinAccept (e : Executor cap) (hooks : Hooks) (l : Listener)
+    (remaining : Nat) (body : PinnedConn → Pinned Unit)
+    (reg : Task.Registry (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
+  match remaining with
+  | 0 => pure ()
+  | n + 1 =>
+      let c ← Listener.accept l hooks
+      let launched : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
+        try pure (.ok (← servePinnedAccepted e c body))
+        catch refusal => pure (.error refusal)
+      match launched with
+      | .ok h =>
+          monadLift (Task.Registry.add reg h)
+          servePinnedJoinAccept e hooks l n body reg
+      | .error refusal =>
+          let reported ← servePinnedJoinCloseRefusal c refusal
+          throw reported
+
+/-- The serving program `servePinnedJoin` launches on the caller's lane: accept all `n` connections, launch
+each body, and then await every launched handle. An accept failure, a refused installation or a body failure
+is reported only after every body already launched has been awaited, so no body outlives the call's return; the
+first serving failure stays primary, with a body failure appended as context after it. -/
+private def servePinnedJoinProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
+    (n : Nat) (body : PinnedConn → Pinned Unit) : Task.EAsync IO.Error Unit := do
+  let reg : Task.Registry (Except IO.Error Unit) ←
+    monadLift (Task.Registry.new (α := Except IO.Error Unit))
+  let servingFailure? ←
+    try
+      servePinnedJoinAccept e hooks l n body reg
+      pure (none : Option IO.Error)
+    catch err => pure (some err)
+  let bodyFailure? ← Task.EAsync.ofAsync (Task.Registry.joinAllFirstError reg)
+  match servingFailure?, bodyFailure? with
+  | some failure, some bodyError =>
+      throw (.userError s!"{failure}; a served body also failed: {bodyError}")
+  | some failure, none => throw failure
+  | none, some bodyError => throw bodyError
+  | none, none => pure ()
+
+/-- **Serve `n` connections from one listener, each body pinned on the calling driver's carrier.** The accept
+chain runs on worker `0`'s pinned lane through `spawnCallerLaneOn`, whose `callerRootPush` keeps a parked
+`Listener.accept` resume on that lane, so the thread that accepted a connection and the thread that installs its
+pinned delivery route are the same. Each accepted connection is handed to `servePinnedAccepted`, which verifies
+ownership, refuses a connection constructed on a pinned owner route or already served, installs worker `0`'s
+pinned delivery route before the body's first step, and spawns the `PinnedConn → Pinned Unit` body on that
+carrier. Bodies are launched as connections are accepted, not awaited between accepts: the loop accepts all `n`
+connections, then awaits every body handle before returning, and reports the first failure after every launched
+body has finished. A body runs through `PinnedConn.serve`'s lifetime rule, so its connection is closed when the
+body returns or fails.
+
+The route's precondition: the listener is bound on the calling driver's own carrier loop — the loop whose owner
+thread drains worker `0`'s lane. `servePinnedAccepted` requires the calling thread to be the connection's
+accepted loop owner, so a listener bound on another loop is refused with its typed refusal rather than
+misdelivered; the refusal closes that accepted connection and stops the serve after every already launched body
+has been awaited.
+
+The listener is not closed by this route: like `serveNJoin`, it accepts `n` connections and returns, and the
+caller owns the listener's close. -/
+def servePinnedJoin (e : Executor cap) (hooks : Hooks) (l : Listener) (n : Nat)
+    (body : PinnedConn → Pinned Unit) : Task.EAsync IO.Error Unit := do
+  let handle ← monadLift (spawnCallerLaneOn e none (servePinnedJoinProgram e hooks l n body))
+  let _ ← Task.Async.await handle
+  pure ()
+
 /-- The refusal a pinned filesystem-path connect's owner checks report. A local failure of the producer rather
 than a libuv cause: the calling step or the connection's returned identity could not be verified against the
 supplied executor and worker. -/

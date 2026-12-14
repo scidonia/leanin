@@ -128,6 +128,18 @@ def connectPinned (e : Runtime.Executor cap) (path : ByteArray) (timeoutMs : UIn
     Task.EAsync Runtime.Io.ConnectFailure Runtime.PinnedConn :=
   Runtime.connectPipePinned e path timeoutMs
 
+/-- **Serve `n` connections from a path listener, each body pinned on the accepting carrier.** The
+single-listener pinned serve for path endpoints beside `listener`: the listener is unwrapped to the runtime
+listener and handed to `Runtime.servePinnedJoin`, which accepts the connections on worker `0`'s lane, installs
+the accepting carrier's pinned delivery route before each body's first step, and runs each body as
+`Runtime.PinnedConn → Runtime.Pinned Unit` on that carrier. Every body is awaited before the call returns, and a
+body's connection is closed when the body finishes or fails. The listener must be bound on the calling driver's
+own carrier loop; a connection constructed on a pinned owner route is refused by the same guards, and this route
+does not close the listener. -/
+def servePinned (e : Runtime.Executor cap) (hooks : Runtime.Hooks) (l : Listener) (n : Nat)
+    (body : Runtime.PinnedConn → Runtime.Pinned Unit) : Task.EAsync IO.Error Unit :=
+  Runtime.servePinnedJoin e hooks (Listener.toImpl l).inner n body
+
 end LeanIn.Net.Unix
 
 end
