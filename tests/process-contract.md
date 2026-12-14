@@ -215,3 +215,330 @@ and it makes no timing claim. The fixture invokes the absolute `$SELF` path, so 
 for a relative executable under either inherited or supplied child environment. The sentinel check depends on the harness exporting
 `LEANIN_PROC_SENTINEL=parent-sentinel` for this invocation: the driver only reads it through `IO.getEnv`, and
 `env := none` inherits the parent process environment as it stands.
+
+## PP1 — a born-pinned launch runs on the caller's carrier and its stdio ends deliver from birth
+
+**Actor:** three actors in one driver run: the owner-lane launching step carrying the owner-stop capability and
+firing on the carrier loop bound to its own worker's thread; a plain shared step with no owner-stop capability;
+and a pinned-lane step on the other worker, whose thread has no registered carrier loop.
+
+**Boundary:** `processTest p1 <report-dir> <self>`; the scenario never calls the native process bindings itself.
+
+**Given:** the local `child echo` and `child exit 0` fixture modes, the fixed 32-byte payload and stderr banner,
+and the absolute `self` executable path.
+
+**When:** the owner-lane step spawns the `child echo` fixture through `Process.spawnPinned` on its own lane and,
+still on that lane, writes the payload to the child's stdin through `Pipe.connectedStream`, reads the stdout
+echo and the stderr banner, closes the child's stdin, and awaits termination; the step without the owner-stop
+capability and the pinned-lane step on the loop-less worker each attempt `Process.spawnPinned` of `child exit
+0`; the owner lane also attempts a pinned spawn whose executable path contains a NUL byte; after the
+loop-less refusal the driver reads `Runtime.Io.pumpTid?`, then performs one default-route spawn of `child exit
+0` pumped with `Runtime.Io.driveOnce` as C9 does, reads the same accessor again, and releases the default
+context with `Runtime.Io.stop`.
+
+**Then:** the stdout records show, in order:
+
+* `process|spawn|route=pinned|case=owner|result=ok|pid=<decimal>|lane=<owner worker index>`;
+* `process|stdio|route=pinned|case=owner-roundtrip|op=write|channel=stdin|bytes=<payload hex>|accepted=32`;
+* `process|stdio|route=pinned|case=owner-roundtrip|op=bytes|channel=stdout|bytes=<payload hex>`;
+* `process|stdio|route=pinned|case=owner-roundtrip|op=bytes|channel=stderr|bytes=<banner hex>`;
+* `process|stdio|route=pinned|case=owner-roundtrip|op=close|channel=stdin|result=ok`;
+* `process|wait|route=pinned|case=owner|result=exited|status=0`;
+* `process|spawn|route=pinned|case=no-capability|result=refused|message=Process.spawnPinned: a pinned spawn
+  requires an owning carrier` with no `pid` field;
+* `process|spawn|route=pinned|case=no-carrier-loop|result=refused|message=Process.spawnPinned: a pinned spawn
+  requires an owning carrier loop` with no `pid` field;
+* `process|pump|case=no-carrier-loop|present=0|tid=none`, establishing that the loop-less refusal started no
+  default-context pump;
+* `process|spawn|route=default|case=pump-control|result=ok|pid=<decimal>` and
+  `process|wait|route=default|case=pump-control|result=exited|status=0`, the affirmative control's default-route
+  spawn;
+* `process|pump|case=pump-control|present=1|tid=<decimal>`, the same accessor reporting a pump thread after the
+  control spawn;
+* `process|spawn|route=pinned|case=nul-file|result=refused|message=Process.spawnPinned: the executable path
+  contains a NUL byte` with no `pid` field.
+
+The stdout bytes field equals the stdin write's bytes field (both the payload), and the stderr bytes field equals
+the banner's hex, a different channel's value, so neither is a combined-output token search. Each refusal's
+`message` field equals the production wording exactly and its record carries only the route, case, result and
+message fields. The record set is parsed structurally; a missing, repeated, malformed, empty or out-of-order
+record or field, a `.spawnFailed`, a produced process, a refusal with different wording or with a `pid`, or a
+pump observation whose presence disagrees with the accessor's control fails the `Then`.
+
+**Limits:** the scenario observes the records the driver prints from the public operations and the public
+`Runtime.Io.pumpTid?` accessor. It does not inspect the native spawn path, the loop table, or a thread listing,
+and it makes no timing claim. The fixture invokes the absolute `$SELF` path, so it does not test PATH search.
+The owner-capability and loop-less refusals are local preflights, so those two actors need no fixture child.
+
+## PP1B — a born-pinned stdio end refuses an awaited operation attempted off its owner lane
+
+**Actor:** the owner-lane step that spawned the born-pinned stdio end, and a second step pushed to the other
+worker's lane.
+
+**Boundary:** `processTest p1b <report-dir> <self>` on a two-worker executor; the attempted operation goes
+through the public `Pipe.connectedStream` adapter.
+
+**Given:** the `child echo` fixture mode, the fixed 32-byte payload, and an executor whose owner lane is worker
+0 and whose off-owner lane is worker 1.
+
+**When:** the owner lane spawns the `child echo` fixture pinned; the driver pushes an item on the other
+worker's lane that attempts a `send` on the child's stdin end; then the owner lane performs the same `send`
+itself, closes the child's stdin, and awaits termination.
+
+**Then:** the stdout records show, in order:
+
+* `process|spawn|route=pinned|case=owner|result=ok|pid=<decimal>|lane=<owner worker index>`;
+* `process|stdio|route=pinned|case=off-owner-send|op=write|channel=stdin|result=refused|message=Io.Conn.send:
+  the step is firing on worker 1, not the owner worker <owner> (or it is on another executor)`, where the worker
+  named after `worker` is the off-owner worker the driver pushed the item to and `<owner>` equals that same
+  run's spawn record's `lane` value, bound from the record rather than matched as a token;
+* after the refusal, the owner-side control `process|stdio|route=pinned|case=owner-send|op=write|channel=stdin|bytes=<payload
+  hex>|accepted=32` accepted the payload on the same end, proving the refusal consumed nothing;
+* `process|stdio|route=pinned|case=owner-send|op=close|channel=stdin|result=ok`;
+* `process|wait|route=pinned|case=owner|result=exited|status=0`.
+
+The off-owner refusal carries the refusal form's `result` and `message` fields rather than the accepted bytes
+form. The parser binds the refusal's named worker to the driver's off-owner worker and its owner-worker number
+to the spawn record's `lane`; a missing, repeated, malformed, empty or out-of-order record or field, a refusal
+with different wording or worker numbers, or a successful off-owner write fails the `Then`.
+
+**Limits:** the scenario observes the public adapter's refused and accepted operations and the bytes relation.
+It does not inspect the connection's internal owner record or the scheduling of the off-owner step beyond the
+worker it was pushed to. Connections with no owner record are not asserted here; their unchanged behavior is
+exercised by the unpinned round-trip scenarios.
+
+## PP1C — a pinned process's termination wake resumes on the owner lane, even when the waiter fires on another lane
+
+**Actor:** the owner-lane step on worker 0 of a two-worker executor as spawner and first waiter; a waiter step
+on worker 1 as the second waiter; and the driver holding both children's FIFO writers and the synchronization
+cells.
+
+**Boundary:** `processTest p1c <report-dir> <self>`; the scenario acts through the public `Process.spawnPinned`
+and `Process.wait` only.
+
+**Given:** the FIFO-blocked `child block` fixture, whose writer the driver holds so the child cannot exit before
+release; a two-worker executor with started carriers whose owner lane is worker 0; the fixed `child exit 5`
+unpinned control; and the absolute `self` executable path.
+
+**When:** in three phases: (1) owner-lane item A spawns the `child block` fixture pinned and records its lane
+index, starts the FIFO writer, queues release item B on worker 0's lane behind itself, then calls
+`Process.wait` and parks, so B releases the writer strictly after A's registration and the wake resumes A on
+the owner lane, recording its firing lane identity and the lane it called `wait` from; (2) the waiter step W
+runs on worker 1 and receives the second pinned `child block` child's handle on worker 1's lane, calls
+`Process.wait` and parks, while probes on the same lane prove W parked before owner-lane item C spawns the child
+and before release item D closes that child's FIFO writer; the wake lands on the launch owner lane 0 although W
+fired on worker 1, and W's continuation records its firing lane identity and the lane it called `wait` from;
+(3) the owner lane spawns and waits for the unpinned `child exit 5` control on the carrier route.
+
+**Then:** the stdout records show, in order:
+
+* `process|spawn|route=pinned|case=owner-lane|result=ok|pid=<decimal>|lane=0`;
+* `process|wait|route=pinned|case=owner-lane|result=exited|status=0|lane=0|waiter=0`;
+* `process|spawn|route=pinned|case=off-owner-waiter|result=ok|pid=<decimal>|lane=0`;
+* `process|wait|route=pinned|case=off-owner-waiter|result=exited|status=0|lane=0|waiter=1` — the asserted
+  relation: `lane=0` (the continuation carries the owner lane's firing identity) while `waiter=1` (the lane
+  whose step called `wait`), so the wake reaches the cross-lane parked waiter with owner-lane identity; the
+  registration provably precedes the child's exit (the child cannot exit while the driver holds the FIFO
+  writer, and the writer closes only after W registers), so there is no inline resume. This relation does
+  not discriminate the delivery route; the route-level fact — that the termination wake takes the pinned
+  admission push — is established by PP4's prerequisite-blocked pair (the pre-fix hang at `38b9beb` where the
+  empty `.refused` branch drops the waiter, plus the post-fix resolution of the same choreography; a
+  shared-routed wake would have delivered at the base because the waiter's shared route lives on the
+  still-live E2);
+* `process|spawn|route=carrier|case=unpinned-control|result=ok|pid=<decimal>`;
+* `process|wait|route=carrier|case=unpinned-control|result=exited|status=5`, with no `lane` field.
+
+Each pinned wait record's `lane` equals that phase's spawn record's `lane` (0), and its `waiter` is the lane
+that called `wait` (0 in phase 1, 1 in phase 2); the status is the FIFO-EOF exit status 0 for the two
+`child block` children and 5 for the control. The record set is parsed structurally; a wait record missing
+`waiter`, a `lane` that is not the spawn record's `lane`, a phase-2 `waiter` that is not 1, a pinned wait record
+without `lane`, an unpinned record with `lane`, a status mismatch, or a missing, repeated, malformed, empty or
+out-of-order record or field fails the `Then`.
+
+**Limits:** the scenario observes the firing lane identity in the wait's continuation and the typed termination
+statuses. It does not inspect the wake's internal route, the executor's lane queues, or elapsed time; the
+watchdog bounds a hang only, never the `Then`. It does not assert `kill`; the documented shared-route `kill`
+choice is observed by PP2B.
+
+## PP2 — cancelling a pinned launch before handle delivery leaves a cleanup-only child
+
+**Actor:** the owner-lane launching step whose pinned launch is cancelled before handle delivery, the
+owner-lane release items, and the driver observing from its own lane. No public handle of the cancelled child
+ever exists.
+
+**Boundary:** `processTest p2 <report-dir> <self>` on a two-worker executor with the carrier loop bound to
+worker 0's thread.
+
+**Given:** the FIFO-blocked `child block` fixture with the driver holding the FIFO's writer through the
+sequence; lane synchronization through the driver's deterministic lane pushes and `CarrierLoop.driveOnce`
+pumps from the owning carrier's own thread.
+
+**When:** item A on worker 0 binds the carrier loop on its own thread, queues item B on the same lane first,
+then calls `Process.spawnPinned` with `child block` and parks, with the native spawn queued on an unpumped
+loop; item B cancels A's cancel token while the lane queue is non-empty, drives the loop once so the launch
+result is dispatched and adopted as cleanup-only, and queues item C on the same lane; item C calls
+`CarrierLoop.shutdownAndFree` before any idle pump reaps the child and records the refusal; the worker idles
+and pumps so the cleanup SIGKILL reaps the child; item D pumps and retries the release in a bounded loop of at
+most 64 pump-and-attempt rounds until it succeeds and records it; the kill-control phase then spawns a second
+pinned `child block` child, kills it with signal `9`, waits, and releases.
+
+**Then:** the stdout records show, in order:
+
+* `process|spawn|route=pinned|case=cancel|result=submitted` with no `pid` field, the launch having been
+  cancelled before delivery;
+* `process|release|route=pinned|case=cancel|attempt=1|result=refused|pid=<decimal>|message=<text>` where the
+  message contains that `pid` field's decimal and matches the cleanup-only production wording `Io: child
+  process cleanup for pid <pid> is in progress; retry after reap`; the caller-owned wording `Io: the loop
+  still owns live child process ...` and the awaiting-delivery wording `Io: child process ... has not been
+  delivered ...` are near-misses that fail the `Then`;
+* `process|release|route=pinned|case=cancel|attempt=2|result=ok`, the retry after reap succeeding with no
+  driver-side kill or wait of that child;
+* `process|kill|route=pinned|case=kill-control|signal=9|result=ok`, the affirmative control's kill record;
+* `process|wait|route=pinned|case=kill-control|result=signalled|signal=9`, the control's wait record;
+* `process|release|route=pinned|case=kill-control|attempt=1|result=ok`, the control's release record.
+
+No `result=ok` release with `case=cancel` appears before attempt 2, and no `process|kill|` or `process|wait|`
+record carrying `case=cancel` exists in the run; the kill-control records in the same run are the affirmative
+control that the same parser finds kill, wait and release records, so their absence in the cancellation phase
+is a real absence. The record set is parsed structurally throughout; a missing, repeated, malformed, empty or
+out-of-order record or field, a refusal naming a different pid or wording, or a cancellation-phase kill or
+wait record fails the `Then`.
+
+**Limits:** the scenario observes the public release outcomes and the wording the runtime reported, and the
+bounded retry's eventual success. It does not inspect native signal delivery or the reap path beyond the
+release refusal turning to success, and the watchdog bounds a hang only, never a `Then`.
+
+## PP2B — cancelling a returned handle's wait never signals the child
+
+**Actor:** the driver step holding a delivered born-pinned handle, its cancelled `wait`, and the owner-lane
+kill, wait and release items.
+
+**Boundary:** `processTest p2b <report-dir> <self>`.
+
+**Given:** the FIFO-blocked `child block` fixture with the driver holding the FIFO's writer, so the child
+cannot exit; an owner carrier bound to its worker's thread; the handle published to the driver through a
+`Join` cell after normal delivery.
+
+**When:** an owner-lane item spawns the `child block` fixture pinned and publishes the handle to the driver
+through the `Join` cell; the driver starts `Process.wait` in a task and cancels that task while it is parked;
+the owner lane then attempts the release; the driver issues `Process.kill` with signal `9` from its own
+context, not the owner lane, waits from a fresh `Process.wait`, and the owner lane retries the release.
+
+**Then:** the stdout records show, in order:
+
+* `process|spawn|route=pinned|case=handle-cancel|result=ok|pid=<decimal>|lane=<n>`;
+* `process|wait|route=pinned|case=wait-cancelled|result=cancelled`, the driver's annotation of cancelling the
+  parked wait, with no termination value;
+* `process|release|route=pinned|case=live-after-cancel|attempt=1|result=refused|pid=<decimal>|message=<text>`,
+  whose `pid` equals the spawn record's `pid` and whose message names that pid and matches the caller-owned
+  wording `Io: the loop still owns live child process <pid>; kill it and await its termination (reaping)
+  before releasing the loop`; the cleanup-only wording is the near-miss that fails, because a cancelled wait
+  that had signalled the child would produce it;
+* `process|kill|route=pinned|case=explicit|signal=9|result=ok`, the deliberate kill from the driver's own
+  context succeeding;
+* `process|wait|route=pinned|case=after-kill|result=signalled|signal=9`, the fresh wait still receiving the
+  termination the cancelled waiter neither caused nor consumed;
+* `process|release|route=pinned|case=live-after-cancel|attempt=2|result=ok`.
+
+The record set is parsed structurally; a missing, repeated, malformed, empty or out-of-order record or field,
+a refusal naming another pid or the cleanup-only near-miss wording, or a termination value on the cancelled
+wait record fails the `Then`.
+
+**Limits:** the scenario observes the public wait cancellation's annotation record, the release refusals and
+their wording, and the kill-and-wait termination. It does not inspect the parked wait's internal cell or
+elapsed time, and the kill is observed succeeding from the driver's context as the documented shared-route
+choice.
+
+## PP3 — a spawn-created stdio end promotes before first I/O, a born-pinned end refuses, and the default route stays unpromoted
+
+**Actor:** an owner-lane step on the two-worker executor's worker 0 (the carrier loop's owner thread) as the
+spawner and the serve caller; the pinned body (`PinnedConn → Pinned Unit`) as the promoted end's I/O actor; the
+driver's own loop-less thread as the default-route spawner.
+
+**Boundary:** `processTest pp3 <report-dir> <self>`; the scenario acts through the public
+`Process.spawn`/`Process.spawnPinned` and `Conn.servePinned` surfaces and never calls the native bindings
+itself.
+
+**Given:** the `child echo` fixture mode, the fixed 32-byte payload, the absolute `self` executable path, and a
+two-worker executor whose owner lane is worker 0.
+
+**When:** in three phases in order: (1) the owner-lane step spawns the `child echo` fixture through
+`Process.spawn` on the carrier route and then calls `Conn.servePinned` on the child's stdout end before any I/O
+on that end, with a pinned body that writes the payload to the child's stdin through the ordinary
+`Pipe.connectedStream` adapter, reads the echo from the promoted stdout end through the pinned wrapper, and
+reports the bytes; the owner lane then closes the child's stdin through the ordinary adapter and awaits
+termination; (2) the owner-lane step spawns the `child echo` fixture through `Process.spawnPinned` and attempts
+`Conn.servePinned` on its stdout end from the same lane, then closes that child's stdin through the born-pinned
+end and awaits termination; (3) the driver's own loop-less thread spawns the `child echo` fixture through
+`Process.spawn` on the default route, pumped with `Runtime.Io.driveOnce` as C9 does, the owner lane attempts
+`Conn.servePinned` on that child's stdout end, and the default route awaits the child.
+
+**Then:** the stdout records show, in order:
+
+* `process|spawn|route=carrier|case=promote|result=ok|pid=<decimal>`;
+* `process|serve|route=carrier|case=promote|result=ok`;
+* `process|stdio|route=carrier|case=promote|op=write|channel=stdin|bytes=<payload hex>|accepted=32`;
+* `process|stdio|route=carrier|case=promote|op=bytes|channel=stdout|bytes=<payload hex>`;
+* `process|stdio|route=carrier|case=promote|op=close|channel=stdin|result=ok`;
+* `process|wait|route=carrier|case=promote|result=exited|status=0`;
+* `process|spawn|route=pinned|case=pinned-refusal|result=ok|pid=<decimal>|lane=<n>`;
+* `process|serve|route=pinned|case=pinned-refusal|result=refused|message=Conn.servePinned: the connection was
+  constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio
+  end), so this wrapper does not install its owner route`;
+* `process|stdio|route=pinned|case=pinned-refusal|op=close|channel=stdin|result=ok`;
+* `process|wait|route=pinned|case=pinned-refusal|result=exited|status=0`;
+* `process|spawn|route=default|case=default-unpromoted|result=ok|pid=<decimal>`;
+* `process|serve|route=default|case=default-unpromoted|result=refused|message=Conn.servePinned: the connection
+  was not accepted on a carrier loop, so there is no current owner loop to pin it to`;
+* `process|wait|route=default|case=default-unpromoted|result=exited|status=0`.
+
+The promoted body's stdout bytes field equals the stdin write's bytes field, both the payload's hex. Each
+refusal's `message` field equals the production wording exactly, and no stdin-write or stdout-byte record
+follows a refused serve for that case; the born-pinned end stays usable after the refused serve, as its close
+and wait records show. The record set is parsed structurally; a serve that succeeds where a refusal is
+asserted, a refusal with different wording, a body byte record after a refused serve, a missing, repeated,
+malformed, empty or out-of-order record or field, or a `.spawnFailed` fails the `Then`.
+
+**Limits:** the scenario observes the public serve outcomes, the body's bytes and the children's termination.
+It does not inspect the native accept or connection state, prove which route the promoted end delivers on
+internally, or make any timing claim. The fixture invokes the absolute `$SELF` path, so it does not test PATH
+search. The born-pinned and default-route refusals exercise the same serve-record detector as the promotion's
+`result=ok` assertion, and the promotion's body records exercise the same stdio detector the refusal phases
+must not produce.
+
+## PP4 — a pinned wait parked across an owner-executor stop still resolves
+
+**Actor:** the owner-lane step of executor E1 (which owns the child's carrier loop) as spawner; a waiter step
+on a still-live executor E2; and the driver holding the FIFO writer and calling `Executor.stop E1`.
+
+**Boundary:** `processTest pp4 <report-dir> <self>`; the scenario acts through the public
+`Process.spawnPinned`, `Process.wait`, and `Executor.stop` only.
+
+**Given:** the FIFO-blocked `child block` fixture with the driver holding its writer while E1's owner lane
+spawns it pinned and E2's lane waits; a one-worker executor E1 burning the child's carrier loop, a separate
+still-live one-worker executor E2 whose lane 0 runs the waiter, and the absolute `self` executable path.
+
+**When:** E1's owner lane spawns the pinned `child block` child on E1's carrier loop and publishes the handle;
+the driver starts the FIFO writer; the waiter step W runs on E2's lane 0 and calls `Process.wait`, and a probe
+queued behind W on the same lane proves W parked before the driver calls `Executor.stop E1`; the driver then
+releases the FIFO writer so the child exits and the termination settles on E1's loop; the wake's pinned
+admission on the stopped owner executor is refused and the fallback delivers the wait through the waiter's own
+shared route on E2.
+
+**Then:** the stdout records show exactly one record:
+
+* `process|wait|route=pinned|case=stop-recovery|result=exited|status=0|lane=0|waiter=0`.
+
+The wait record resolves only after the stop, because the probe queued behind the parked wait runs before the
+stop and the FIFO writer is released only after it; its `status` is the FIFO-EOF exit status 0, `lane=0` is
+the waiter continuation's firing lane identity on E2, and `waiter=0` is E2's lane that called `wait`. The
+record set is parsed structurally: a missing or malformed wait record, extra or repeated records, or a
+termination variant or status other than the fixture's normal exit fails the `Then`; a hang reaches the
+watchdog bound (neither a pass nor a `Then`). Near-miss controls: the same wait-record detector is exercised by
+the process family's PP1C-amended pinned waits through the accepted route, and a wait record with a wrong field
+shape, missing `waiter`, or wrong status fails here.
+
+**Limits:** the scenario observes the resolved termination after the owner-executor stop and the waiter's
+recorded firing lane. It does not inspect the executor's admission fields, the fallback push, or elapsed time;
+the watchdog bounds a hang only, never the `Then`. It does not assert which route delivered the wake
+internally.

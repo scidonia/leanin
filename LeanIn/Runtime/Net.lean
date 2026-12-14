@@ -1748,7 +1748,7 @@ a connection that has not been moved and the target loop after `Conn.rehome`.
 The owner is taken from the runtime, never from caller-supplied worker metadata. The caller's opaque firing
 identity must name the executor it was given, and the runtime's own registration for the calling thread must
 agree that it runs that executor's lane (so a synthetic or unbound context cannot borrow an identity). A
-connection constructed on a pinned owner route (a group listener's accept or a pinned connect) is refused before
+connection constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end) is refused before
 anything is installed, and the ownership proof is the connection's current loop id — the calling thread must be
 the thread that `Conn.acceptedLoopId?` names: the accepting thread before a move, the target thread after one.
 An absent identity, another executor's lane at the same worker index, another worker's thread, a connection
@@ -1766,8 +1766,7 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
   -- so a direct group-accepted connection is refused before any owner check or route installation.
   if ← monadLift (Conn.pinsOwner? c) then
     throw (servePinnedRefusal
-      "the connection was constructed on a pinned owner route (a group listener or a pinned connect), so this \
-       wrapper does not install its owner route")
+      "the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route")
   -- The caller's lane must name the supplied executor; an equal worker index of another executor is not
   -- ownership.
   let lane? ← Task.EAsync.ofAsync stepOwnerLane?
@@ -1861,7 +1860,7 @@ was given, the runtime's registration must agree that the calling thread runs th
 connection's current loop id (`Conn.acceptedLoopId?`) must name the calling thread — the accepting thread for a
 connection that has not been moved, the target thread after `Conn.rehome`. A foreign worker (even at the same
 index of the same executor), a caller from another executor, an absent firing identity, a connection
-constructed on a pinned owner route (a group listener's accept or a pinned connect), and a connection that
+constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), and a connection that
 already has a delivery route installed — served before — are refused with a typed error before the body or any
 socket work.
 
