@@ -223,7 +223,7 @@ require_hex_chunk() {
     then_failed "$what [$chunk] has an odd number of hex digits (record: $record)"
 }
 
-hex_of() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+hex_of() { printf '%s' "$1" | od -An -tx1 -v | tr -d ' \n'; }
 
 PAYLOAD="0123456789abcdef0123456789abcdef"
 BANNER=$'process-test-stderr-banner\n'

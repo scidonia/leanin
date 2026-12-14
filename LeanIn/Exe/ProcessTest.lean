@@ -253,7 +253,7 @@ private def childEcho : IO UInt32 := do
   let out ← IO.getStdout
   let mut go := true
   while go do
-    let chunk ← inp.read 4096
+    let chunk ← inp.read stdioPayload.size.toUSize
     if chunk.isEmpty then
       go := false
     else
@@ -654,7 +654,12 @@ private def c9Program (self tmp : String) : IO (Except ScenarioFailure Unit) := 
   | .ok (some msg) => do
       try LeanIn.Runtime.Io.stop catch _err => pure ()
       pure (.error (.scenario msg))
-  | .ok none => withBlockWriter "default" "signal" self tmp runDefault
+  | .ok none => do
+      match ← withBlockWriter "default" "signal" self tmp runDefault with
+      | .ok () => do
+          try LeanIn.Runtime.Io.stop catch _err => pure ()
+          pure (.ok ())
+      | .error f => pure (.error f)
 
 end ProcessTest
 
