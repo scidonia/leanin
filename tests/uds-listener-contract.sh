@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Unix-domain listener and client contract: see tests/uds-listener-contract.md.
 #
-#   nix develop -c bash tests/uds-listener-contract.sh UDS1   # ... UDS8
+#   nix develop -c bash tests/uds-listener-contract.sh UDS1   # ... UDS8, UA2, UA2b
 #
 # The fixture builds the link objects it consumes — the `:o` facet of the Unix-domain module and of the pipe
 # module, which building the modules themselves does not produce — together with the tcpClient target, compiles a
@@ -90,7 +90,7 @@ driver_status() {
 }
 
 [ "$#" -eq 1 ] ||
-  setup_error "expected one scenario id" "usage: nix develop -c bash tests/uds-listener-contract.sh <UDS1..UDS8>"
+  setup_error "expected one scenario id" "usage: nix develop -c bash tests/uds-listener-contract.sh <UDS1..UDS8|UA2|UA2b>"
 scenario="$1"
 
 tmp="$(mktemp -d)"
@@ -770,6 +770,79 @@ private def uds8 (path : ByteArray) : IO UInt32 := do
   LeanIn.Runtime.withCarrierLoop fun lp => runProgram lp e fields (uds8Program path fields)
   finish "UDS8" fields
 
+/-! ## UA2 — an accept after the listener's close reports a typed error -/
+
+private def ua2 (path : ByteArray) (marker : String) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let fields ← IO.mkRef ([] : List String)
+  LeanIn.Runtime.withCarrierLoop fun lp => do
+    match ← runAttempt lp e fields "bind" (LeanIn.Net.Unix.listener.bind path) with
+    | none => pure ()
+    | some l =>
+      match ← runAttempt lp e fields "close" (LeanIn.Net.Unix.listener.close l) with
+      | none => pure ()
+      | some () =>
+        IO.FS.writeFile marker "closed"
+        match ← runAttempt lp e fields "accept" (LeanIn.Net.Unix.listener.accept l) with
+        | some c =>
+          let _ ← runAttempt lp e fields "acceptedClose" (LeanIn.Runtime.Io.closeWait c)
+          pure ()
+        | none => pure ()
+  finish "UA2" fields
+
+/-! ## UA2b — close resolves an accept already parked on the listener -/
+
+private def ua2bAcceptor (path : ByteArray) (bound : Latch)
+    (holder : IO.Ref (Option LeanIn.Net.Unix.Listener)) (fields : IO.Ref (List String)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  match ← attempt fields "bind" (LeanIn.Net.Unix.listener.bind path) with
+  | none => liftIO bound.signal
+  | some l =>
+    liftIO (do
+      holder.set (some l)
+      bound.signal)
+    let _ ←
+      (try
+        let c ← LeanIn.Net.Unix.listener.accept l
+        liftIO (addField fields "accept=ok")
+        let _ ← attempt fields "acceptedClose" (LeanIn.Runtime.Io.closeWait c)
+        pure ()
+      catch err => do
+        liftIO (addField fields "accept=error")
+        liftIO (addField fields s!"acceptKind={errorKind err}")
+        liftIO (addField fields s!"acceptText={errorText err}"))
+    pure ()
+
+private def ua2bCloser (bound : Latch) (marker : String)
+    (holder : IO.Ref (Option LeanIn.Net.Unix.Listener)) (fields : IO.Ref (List String)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  liftIO bound.wait
+  let held ← liftIO holder.get
+  match held with
+  | none => liftIO (addField fields "failure=closer: no listener was bound")
+  | some l =>
+    let _ ← attempt fields "close" (LeanIn.Net.Unix.listener.close l)
+    liftIO (IO.FS.writeFile marker "closed")
+    pure ()
+
+private def ua2b (path : ByteArray) (marker : String) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let c ← LeanIn.Runtime.startCarriers e 1
+  let fields ← IO.mkRef ([] : List String)
+  let bound ← Latch.new
+  let acceptorDone ← Latch.new
+  let closerDone ← Latch.new
+  let holder ← IO.mkRef (none : Option LeanIn.Net.Unix.Listener)
+  let _ ← LeanIn.Runtime.spawnCallerLane e
+    (guarded fields acceptorDone (ua2bAcceptor path bound holder fields))
+  bound.wait
+  let _ ← LeanIn.Runtime.spawnCallerLane e
+    (guarded fields closerDone (ua2bCloser bound marker holder fields))
+  closerDone.wait
+  acceptorDone.wait
+  stopJoin fields c
+  finish "UA2b" fields
+
 end UdsContract
 
 public def main (args : List String) : IO UInt32 :=
@@ -783,8 +856,10 @@ public def main (args : List String) : IO UInt32 :=
   | ["UDS6", path] => UdsContract.uds6 (bytes path)
   | ["UDS7", path] => UdsContract.uds7 (bytes path)
   | ["UDS8", path] => UdsContract.uds8 (bytes path)
+  | ["UA2", path, marker] => UdsContract.ua2 (bytes path) marker
+  | ["UA2b", path, marker] => UdsContract.ua2b (bytes path) marker
   | _ => do
-      IO.eprintln "usage: udsContract <UDS1..UDS8> <argument>"
+      IO.eprintln "usage: udsContract <UDS1..UDS8|UA2|UA2b> <argument>"
       return 2
 LEAN
 }
@@ -1212,9 +1287,66 @@ print("udsPeer|UDS8|receivedHex=%s|receivedLen=%d|sentHex=%s|sentLen=%d"
   note "UDS8|ok|$rec|$peer_out"
 }
 
+ua2() {
+  local sock="$tmp/ua2.sock" out rc rec bind close accept kind
+  local marker="$sock.closed"
+  [ -e "$sock" ] && setup_error "the UA2 fixture path $sock already exists"
+  [ -e "$marker" ] && setup_error "the UA2 close marker $marker already exists"
+  out="$(bounded "$driver" UA2 "$sock" "$marker" 2>"$tmp/ua2.err")"
+  rc=$?
+  if [ "$rc" -eq 124 ] && [ -e "$marker" ]; then
+    then_failed "UA2: the listener close returned but the accept issued after it never resolved within the watchdog"
+  fi
+  driver_status "the UA2 driver" "$rc" "$out" "$tmp/ua2.err"
+  rec="$(only_record "$out" "uds|UA2|" "the UA2 driver")"
+  parse_record "$rec" "uds|UA2|" "the UA2 driver record"
+  require_no_failure "the UA2 driver record"
+  bound_field bind bind "the UA2 driver record"
+  bound_field close close "the UA2 driver record"
+  [ "$bind" = ok ] || then_failed "UA2: the listener bind reported [$bind], not ok (record: $rec)"
+  [ "$close" = ok ] || then_failed "UA2: the listener close reported [$close], not ok (record: $rec)"
+  bound_field accept accept "the UA2 driver record"
+  [ "$accept" = error ] ||
+    then_failed "UA2: accept after the listener's close reported [$accept], not an error (record: $rec)"
+  bound_field kind acceptKind "the UA2 driver record"
+  [ "$kind" = userError ] ||
+    then_failed "UA2: accept after the listener's close reported error kind [$kind], not userError (record: $rec)"
+  note "UA2|ok|$rec"
+}
+
+ua2b() {
+  local sock="$tmp/ua2b.sock" out rc rec bind close accept kind accept_text
+  local marker="$sock.closed"
+  [ -e "$sock" ] && setup_error "the UA2b fixture path $sock already exists"
+  [ -e "$marker" ] && setup_error "the UA2b close marker $marker already exists"
+  out="$(bounded "$driver" UA2b "$sock" "$marker" 2>"$tmp/ua2b.err")"
+  rc=$?
+  if [ "$rc" -eq 124 ] && [ -e "$marker" ]; then
+    then_failed "UA2b: the listener close returned (its marker exists) but the accept parked on the listener never resolved within the watchdog"
+  fi
+  driver_status "the UA2b driver" "$rc" "$out" "$tmp/ua2b.err"
+  rec="$(only_record "$out" "uds|UA2b|" "the UA2b driver")"
+  parse_record "$rec" "uds|UA2b|" "the UA2b driver record"
+  require_no_failure "the UA2b driver record"
+  bound_field bind bind "the UA2b driver record"
+  bound_field close close "the UA2b driver record"
+  bound_field accept accept "the UA2b driver record"
+  bound_field kind acceptKind "the UA2b driver record"
+  bound_field accept_text acceptText "the UA2b driver record"
+  [ "$bind" = ok ] || then_failed "UA2b: the listener bind reported [$bind], not ok (record: $rec)"
+  [ "$close" = ok ] || then_failed "UA2b: the listener close reported [$close], not ok (record: $rec)"
+  [ "$accept" = error ] ||
+    then_failed "UA2b: the accept parked on the listener reported [$accept], not an error (record: $rec)"
+  [ "$kind" = userError ] ||
+    then_failed "UA2b: the accept parked on the listener reported error kind [$kind], not userError (record: $rec)"
+  [ "$accept_text" = "Io: the listener's accept loop was stopped" ] ||
+    then_failed "UA2b: the accept parked on the listener reported text [$accept_text], not the abort path's refusal (record: $rec)"
+  note "UA2b|ok|$rec"
+}
+
 case "$scenario" in
-UDS1 | UDS2 | UDS3 | UDS4 | UDS5 | UDS6 | UDS7 | UDS8) : ;;
-*) setup_error "unknown scenario '$scenario'" "known: UDS1..UDS8" ;;
+UDS1 | UDS2 | UDS3 | UDS4 | UDS5 | UDS6 | UDS7 | UDS8 | UA2 | UA2b) : ;;
+*) setup_error "unknown scenario '$scenario'" "known: UDS1..UDS8, UA2, UA2b" ;;
 esac
 
 build_and_link
@@ -1227,4 +1359,6 @@ UDS5) uds5 ;;
 UDS6) uds6 ;;
 UDS7) uds7 ;;
 UDS8) uds8 ;;
+UA2) ua2 ;;
+UA2b) ua2b ;;
 esac
