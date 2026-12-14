@@ -2,7 +2,7 @@
 
 The public executable is `tcpClient`. These checks use local Python fixtures; no external network is involved. The executable is built separately with `nix develop -c lake build tcpClient`.
 
-Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8` for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. `PH1`–`PH4` are the pinned-host scenarios, driven like `TC1`–`TC8` and numbered outside the `T` series. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that completed.
+Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8` for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. `PH1`–`PH4` are the pinned-host scenarios, driven like `TC1`–`TC8` and numbered outside the `T` series. `PS1` is the pinned transport's `recvSized?` scenario. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that completed.
 
 ## TC1 — T1: a client exchange crosses the native connect path
 
@@ -208,6 +208,31 @@ and exits 0. The detail binds the unpinned `connectHost` family's message shape 
 
 **Limits:** the resolver returns the empty result directly and no address is attempted, so no fixture is needed.
 
+## PS1 — the pinned transport advertises a sized read with prefix, retained suffix, stop and deadline
+
+**Actor:** the `tcpClient` executable in its `ps1` mode, on its own scheduler (`Sched.Executor.new LeanIn.Task.Item 256 2`, one carrier started via `Runtime.startCarriers e 1`), driving `Tcp.PinnedClient.transport` through public `Transport.recv?`, `Transport.recvSized?` and `Transport.recv` over three fresh pinned connections, and driving `Tcp.transport` through the same operations over one fresh unpinned connection opened with `Tcp.connectAddr`, to the local Python fixture. The fixture sends the fixed 12-byte payload `ABCDEFGHIJKL` as one small write on branches 1, 2 and 4, and stays silent on branch 3.
+
+**When:** before the branches, the mode reads `Transport.recvSized?` at its declared type over `Tcp.PinnedClient.transport` and over `Tcp.transport` and records whether each field is `some` as `pinnedSizedSome` and `unpinnedSizedSome`. It then runs four branches in order:
+
+1. On the first pinned connection, the mode starts a plain `Transport.recv?` read inside a `signalBefore`/`awaitSignal` wrapper so it is parked before the mode resolves its `Task.Join` stop; the read reports outer `none`. The mode then sends the trigger line `b1-stop-resolved`, which is the first time the fixture sends the 12-byte payload, as one write. The stopped read's inflight native read publishes that payload into the slot as one oversized chunk; the mode performs `Transport.recvSized?` with explicit size 4, then a plain `Transport.recv`.
+2. On a second fresh pinned connection, the mode starts a `Transport.recvSized?` read (explicit size 64) inside the same wrapper, resolves its stop while parked, asserts outer `none`, and sends the trigger line `b2-stop-resolved`; the fixture sends its payload only after that trigger, and the mode performs a plain `Transport.recv`.
+3. On a third fresh pinned connection the fixture stays silent; the mode performs a `Transport.recvSized?` read with `neverStop` and a 100 ms deadline on `Runtime.Clock.live hooks`.
+4. On a fourth fresh unpinned connection opened with `Tcp.connectAddr` to the same fixture, the mode mirrors branch 1 on `Tcp.transport`: it starts a plain `Transport.recv?` inside the same `signalBefore`/`awaitSignal` wrapper so it is parked before its `Task.Join` stop resolves, asserts outer `none`, and sends the trigger line `ctl-stop-resolved`, which is when the fixture sends the 12-byte payload; the stopped read's inflight native read publishes that payload into the unpinned slot as one oversized chunk, the mode performs `Transport.recvSized?` with explicit size 4 over `Tcp.transport`, then a plain `Transport.recv` over `Tcp.transport`.
+
+**Then:** the mode prints exactly
+
+```
+tcpClient|PS1|pinnedSizedSome=yes|unpinnedSizedSome=yes|b1Stop=none|b1Prefix=ABCD|b1Suffix=EFGHIJKL|b2Stop=none|b2Payload=ABCDEFGHIJKL|b3Deadline=deadline|ctlPrefix=ABCD|ctlSuffix=EFGHIJKL
+```
+
+and exits 0. The shell parses the `tcpClient|PS1|` record into named fields and binds each against the fixture's recorded payload: `pinnedSizedSome=yes` and `unpinnedSizedSome=yes` are the two declared-type field inspections; `b1Stop=none` and `b2Stop=none` are the parked reads' outer-`none` outcomes; `b1Prefix` is the first 4 bytes the size-4 sized read returned through the pinned dictionary lambda's split, and `b1Suffix` is the remaining 8 bytes observed by the next plain `Transport.recv` from the pinned retention slot; `b2Payload` is the full payload observed by the plain read after the stopped sized read, showing nothing was consumed; `b3Deadline=deadline` is the typed `.deadline` error name; `ctlPrefix` and `ctlSuffix` are the first 4 and remaining 8 bytes returned through the unpinned dictionary's sized read and suffix slot in the control branch.
+
+**Base observation and affirmative control:** at `ee5be57`, `Transport.recvSized? (Tcp.PinnedClient.transport)` reads `none` at the declared type (`Transport.lean`'s field default), so the intended boundary is absent under any name: the pinned dictionary's docstring at that revision states that no sized selectable read is advertised, `PinnedClient.recv` does not race a stop or a deadline, and `PinnedClient.recv?` takes no size. The live unpinned control in the same run is the affirmative control for that reading, under `AGENTS.md`'s same-run rule: the same declared-type inspection over `Tcp.transport` reads `some`, and the same choreography on that dictionary returns the bounded prefix and the retained suffix from its slot, showing the detector and the fixture synchronization work while branch 1 exercises the pinned path. Every invocation of this scenario re-runs that live control, so the absence/affirmative pairing is carried by the repository's own contract rather than only a one-time observation.
+
+**Why:** the pinned client's `Transport` dictionary must honor an explicit read size and keep the unreturned suffix for the next read, while a stop or deadline winner consumes nothing and reports its own typed outcome — the consumer's cancelable read loop depends on all three.
+
+**Limits:** the shell observes the executable's stdout and exit status; it does not inspect either slot's internals. The 12-byte payload exceeds the size-4 read, so `b1Suffix` and `ctlSuffix` are non-empty by construction and a run where either sized read returned the whole chunk cannot pass; the fixture sends only after the trigger line that follows each stop's result, so no branch depends on thread scheduling. The deadline branch asserts the typed error name, not elapsed time, and the fixture stays silent; the watchdog bounds a hang and is not an assertion.
+
 ## Running
 
 ```
@@ -217,6 +242,7 @@ nix develop -c bash tests/tcp-client-contract.sh PH1
 nix develop -c bash tests/tcp-client-contract.sh PH2
 nix develop -c bash tests/tcp-client-contract.sh PH3
 nix develop -c bash tests/tcp-client-contract.sh PH4
+nix develop -c bash tests/tcp-client-contract.sh PS1
 ```
 
 The checks run on Linux loopback. They observe the public executable's stdout and exit status; they do not observe libuv internals, and they do not establish behavior under a real network partition or an OS-level connect timeout.
