@@ -29,7 +29,7 @@ It asserts no relation itself; the shell fixture is what asserts the relations.
 ## Records
 
 Each scenario prints exactly one `rh|scenario=RH<N>|...` record. Numeric fields are decimal, hex fields
-are lower-case hexadecimal, and every hex byte field is paired with a decimal length; RH19's eight round
+are lower-case hexadecimal, and every hex byte field is paired with a decimal length; RH19's seven round
 trips each carry `sent`/`read` and `reply`/`recv` hex fields with the matching decimal length fields, all
 listed in its section. `-` is an absent thread identity or absent value, `none` is a value that was not
 recorded, and `failure` is the scenario's own staging failure.
@@ -53,7 +53,7 @@ rh|scenario=RH14|sourceTid=<tid>|targetOwner=<tid|->|rehome=<ok|refused|none>|re
 rh|scenario=RH15|ownerTid=<tid>|acceptOutcome=<ok|refused|none>|acceptKind=<kind>|acceptText=<text>|acceptDone=<0|1>|acceptReturnedConn=<0|1>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH16|ownerTid=<tid>|acceptRawOutcome=<ok|refused|none>|acceptRawKind=<kind>|acceptRawText=<text>|acceptRawDone=<0|1>|acceptRawReturnedConn=<0|1>|acceptRawFailure=<none|kind:text>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH18|targetTid=<tid>|firstAcceptPeerTag=<text>|secondAcceptPeerTag=<text>|firstAcceptHex=<hex>|secondAcceptHex=<hex>|firstAcceptOutcome=<ok|refused|none>|secondAcceptOutcome=<ok|refused|none>|peerSentAHex=<hex>|peerSentBHex=<hex>|clientFailureA=<none|kind:text>|clientFailureB=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
-rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|reuseSourceTid=<tid>|reuseTargetTid=<tid>|reuseSourceDrove=<0|1>|reuseTargetDrove=<0|1>|reuseCommitDrove=<0|1>|reuseAcceptDrove=<0|1>|reuseTaskPendingAtCancel=<0|1>|reuseAcceptOutcome=<ok|refused|none>|reuseAcceptKind=<kind>|reuseAcceptText=<text>|reuseAcceptDone=<0|1>|reuseAcceptReturnedConn=<0|1>|reuseAcceptLoop=<tid|->|reuseCancelResult=<none|ok|kind>|reuseMovedLoop=<tid|->|reuseSentHex=<hex>|reuseReadHex=<hex>|reuseReplyHex=<hex>|reuseRecvHex=<hex>|reuseSentLen=<n>|reuseReadLen=<n>|reuseReplyLen=<n>|reuseRecvLen=<n>|reuseAcceptCloseFailure=<none|kind:text>|reuseCloseFailure=<none|kind:text>|reuseFailure=<none|kind:text>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|targetAbortSourceDrove=<0|1>|targetAbortTargetDrove=<0|1>|targetAbortTaskPendingAtTeardown=<0|1>|targetAbortWorkerFinished=<0|1>|targetAbortTaskPendingAfterTargetFinish=<0|1>|targetAbortWorkerFinishedBeforeResult=<0|1>|targetAbortResult=<none|ok|refused>|targetAbortKind=<kind>|targetAbortText=<text>|targetAbortPeerEof=<0|1>|targetAbortWorkerFailure=<none|kind:text>|targetAbortPeerFailure=<none|kind:text>|targetAbortCloseFailure=<none|kind:text>|pinnedSourceTid=<tid>|pinnedTargetTid=<tid>|pinnedPinsBefore=<0|1>|pinnedPinsAfter=<0|1>|pinnedRouteBeforeTid=<tid|->|pinnedRouteAfterTid=<tid|->|pinnedRouteFailure=<none|kind:text>|pinnedResult=<none|ok|kind>|pinnedMovedLoop=<tid|->|pinnedSentHex=<hex>|pinnedReadHex=<hex>|pinnedReplyHex=<hex>|pinnedRecvHex=<hex>|pinnedSentLen=<n>|pinnedReadLen=<n>|pinnedReplyLen=<n>|pinnedRecvLen=<n>|pinnedCloseFailure=<none|kind:text>|pinnedPeerFailure=<none|kind:text>|stopSourceTid=<tid>|stopTargetTid=<tid>|stopTaskPendingAtRequest=<0|1>|stopHeldAtRequest=<0|1>|stopRequestIssued=<0|1>|stopResult=<none|ok|kind>|stopMovedLoop=<tid|->|stopRouteTid=<tid|->|stopRouteFailure=<none|kind:text>|stopSentHex=<hex>|stopReadHex=<hex>|stopReplyHex=<hex>|stopRecvHex=<hex>|stopSentLen=<n>|stopReadLen=<n>|stopReplyLen=<n>|stopRecvLen=<n>|stopRoundTripBeforeJoin=<0|1>|stopWorkerFinished=<0|1>|stopWorkerFailure=<none|kind:text>|stopCloseFailure=<none|kind:text>|stopPeerFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
+rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|reuseSourceTid=<tid>|reuseTargetTid=<tid>|reuseSourceDrove=<0|1>|reuseTargetDrove=<0|1>|reuseCommitDrove=<0|1>|reuseAcceptDrove=<0|1>|reuseTaskPendingAtCancel=<0|1>|reuseAcceptOutcome=<ok|refused|none>|reuseAcceptKind=<kind>|reuseAcceptText=<text>|reuseAcceptDone=<0|1>|reuseAcceptReturnedConn=<0|1>|reuseAcceptLoop=<tid|->|reuseCancelResult=<none|ok|kind>|reuseMovedLoop=<tid|->|reuseSentHex=<hex>|reuseReadHex=<hex>|reuseReplyHex=<hex>|reuseRecvHex=<hex>|reuseSentLen=<n>|reuseReadLen=<n>|reuseReplyLen=<n>|reuseRecvLen=<n>|reuseAcceptCloseFailure=<none|kind:text>|reuseCloseFailure=<none|kind:text>|reuseFailure=<none|kind:text>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|targetAbortSourceDrove=<0|1>|targetAbortTargetDrove=<0|1>|targetAbortTaskPendingAtTeardown=<0|1>|targetAbortWorkerFinished=<0|1>|targetAbortTaskPendingAfterTargetFinish=<0|1>|targetAbortWorkerFinishedBeforeResult=<0|1>|targetAbortResult=<none|ok|refused>|targetAbortKind=<kind>|targetAbortText=<text>|targetAbortPeerEof=<0|1>|targetAbortWorkerFailure=<none|kind:text>|targetAbortPeerFailure=<none|kind:text>|targetAbortCloseFailure=<none|kind:text>|pinnedSourceTid=<tid>|pinnedTargetTid=<tid>|pinnedPinsBefore=<0|1>|pinnedPinsAfter=<0|1>|pinnedRouteBeforeTid=<tid|->|pinnedRouteAfterTid=<tid|->|pinnedRouteFailure=<none|kind:text>|pinnedResult=<none|ok|kind>|pinnedMovedLoop=<tid|->|pinnedSentHex=<hex>|pinnedReadHex=<hex>|pinnedReplyHex=<hex>|pinnedRecvHex=<hex>|pinnedSentLen=<n>|pinnedReadLen=<n>|pinnedReplyLen=<n>|pinnedRecvLen=<n>|pinnedCloseFailure=<none|kind:text>|pinnedPeerFailure=<none|kind:text>|stopSourceTid=<tid>|stopTargetTid=<tid>|stopTaskPendingAtRequest=<0|1>|stopHeldAtRequest=<0|1>|stopRequestIssued=<0|1>|stopResult=<none|ok|kind>|stopMovedLoop=<tid|->|stopRouteTid=<tid|->|stopRouteFailure=<none|kind:text>|stopWorkerFinished=<0|1>|stopWorkerFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
 rh|scenario=RH20|ownerTid=<tid>|callerTid=<tid>|heldBefore=<n>|parkedBefore=<n>|stopOutcome=<ok|refused|none>|stopKind=<kind>|stopText=<text>|ownerCleanup=<ok|refused|none>|ownerCleanupKind=<kind>|ownerCleanupText=<text>|ownerFinished=<0|1>|heldAfter=<n>|parkedAfter=<n>|failure=<none|kind:text>|done=1
 ```
 
@@ -130,15 +130,16 @@ RH19's `stop*` fields are its delivery-stop subcase, whose source is likewise a 
 on a distinct source loop's owner lane (`stopSourceTid`) and whose target is a distinct loop worker
 (`stopTargetTid`). `stopTaskPendingAtRequest` records that the public task cell was unresolved when the stop
 request was made, `stopHeldAtRequest` that the held caller continuation was still unreleased at that moment,
-and `stopRequestIssued` that the fixture's `LoopWorker.finish` request had then been issued. `stopResult`,
-`stopMovedLoop`, the `stopSentHex`/`stopReadHex`/`stopReplyHex`/`stopRecvHex` and `*Len` fields and
-`stopCloseFailure` are the same held continuation's outcome, the moved connection's
-`Conn.acceptedLoopId?`, its target round trip and its close; `stopRouteTid` is the thread id the public
-`Conn.deliverOnOwner` callback ran on after the release (`-` when it did not run), `stopRouteFailure` only
-that delivery's failure, `stopPeerFailure` the peer's exchange failure, `stopRoundTripBeforeJoin` that the
-delivery and round trip were complete before the worker's join was observed, `stopWorkerFinished` that the
-worker had exited, and `stopWorkerFailure` the failure that exit reported. None of these is shared with the
-source- or target-teardown subcases.
+and `stopRequestIssued` that the fixture's `LoopWorker.finish` request had then been issued. `stopResult`
+and `stopMovedLoop` are that same continuation's selected outcome and the moved connection's
+`Conn.acceptedLoopId?`; `stopRouteTid` is the thread id the public `Conn.deliverOnOwner` callback ran on
+after the held-continuation latch is released and before the reservation is released (`-` when it did not
+run), and `stopRouteFailure` only that delivery's failure.
+`stopWorkerFinished` records the worker's own exit and `stopWorkerFailure` the failure that exit reported.
+The subcase asserts no round trip after the stop: public I/O parks while the drain owns the target gate, so
+its record carries no I/O hex or length field. The stopped-target observable is the target-worker-teardown
+subcase's `targetAbortResult = refused` with `targetAbortPeerEof = 1`, not a post-stop I/O probe. None of
+these is shared with the source- or target-teardown subcases.
 
 RH19's `targetAbort*` fields are its target-worker-teardown subcase, distinct from both `postCommit*`
 and `teardown*`. `targetAbortSourceDrove` and `targetAbortTargetDrove` record the same ordered
@@ -868,32 +869,38 @@ target would deliver completions to the wrong lane.
 **Given — delivery held, stop requested.** A fresh pinned outbound `Conn`, pinned to a distinct source
 loop's owner lane (`stopSourceTid`), is rehomed to a distinct target loop worker (`stopTargetTid`) through
 the ordered owner gates: the source owner applies `SUB_REHOME` and queues the duplicate, and the target owner
-applies `SUB_REHOME_FD` and admits the commit, so the move is past its irreversible commit with the delivery
-pending. The caller's continuation is held at a plain latch item, so the reserved delivery cannot run, and
-the public task cell is unresolved when the fixture records `stopTaskPendingAtRequest = 1`. While that latch
-is still held, the caller issues the target worker's stop through the fixture's `LoopWorker.finish` control;
-`stopRequestIssued = 1` records that the request was made and `stopHeldAtRequest = 1` that the held
-continuation still had not run at that moment.
+applies `SUB_REHOME_FD` and admits the commit, so the move is past its irreversible commit and the `.ok`
+handoff reservation is held. The caller's continuation is held at a plain latch item, so the reserved
+delivery cannot run, and the public task cell is unresolved when the fixture records
+`stopTaskPendingAtRequest = 1`. While that latch is still held, the caller issues the target worker's stop
+through the fixture's `LoopWorker.finish` control; `stopRequestIssued = 1` records that the request was made
+and `stopHeldAtRequest = 1` that the held continuation still had not run at that moment. The reservation's
+acquisition point is not a public observation: the ordered gate and the held continuation construct it.
 
 **When.** The caller releases the held continuation and waits for the same public cell. The continuation that
 resumes runs public `Conn.deliverOnOwner` on the moved `Conn`, recording the thread id its callback runs on as
-`stopRouteTid`, then performs the target round trip, and only after those outcomes are in hand does the
-fixture await the worker's join.
+`stopRouteTid`; that delivery precedes the reservation's release, after which the stop proceeds and the
+fixture observes the worker's own exit. No connection I/O follows the stop: a public I/O step parks while
+the drain owns the target gate, so no public ordering holds a round trip through that gate.
 
 **Then.** The stop request does not beat the reserved delivery: `stopResult = ok` and
 `stopMovedLoop = stopTargetTid`, so the same continuation that was held at the delivery point receives the
 moved `Conn`. `stopRouteTid = stopSourceTid`, with `stopSourceTid` distinct from `stopTargetTid`: the
-preserved delivery route is still the pinned source-owner route after the target began stopping. The moved
-`Conn` carries the target round trip: `stopSentHex = stopReadHex = hex("rh19-stop-request\n")` with
-`stopSentLen = stopReadLen` equal to that literal's decimal byte length, and
-`stopReplyHex = stopRecvHex = hex("rh19-stop-reply\n")` with `stopReplyLen = stopRecvLen` equal to its
-decimal byte length. `stopRoundTripBeforeJoin = 1` records that those outcomes preceded the worker's join and
-`stopWorkerFinished = 1` that the worker then exited. `stopRouteFailure`, `stopWorkerFailure`,
-`stopCloseFailure`, `stopPeerFailure` and the staging `failure` are `none`.
+retained delivery route is still the pinned source-owner route after the target's public stop request and
+before the reservation is released. `stopWorkerFinished = 1` records the worker's own exit.
+`stopRouteFailure`, `stopWorkerFailure` and the staging `failure` are `none`. No target round trip is
+asserted after the stop: public I/O parks while the drain owns the target gate, so the stopped-target
+behavior claimed here is the target-worker-teardown subcase's existing typed refusal and peer end of stream
+(`targetAbortResult = refused`, `targetAbortPeerEof = 1`), not a post-stop I/O probe; the
+reservation/stop arbitration and the owner-driving drain are owner-side and not publicly observed.
 
-**Why.** A target that begins stopping while a committed move's result is still being delivered must finish
-that delivery: the reservation keeps the adopted connection and its owner driven until the caller's
-continuation has the moved `Conn` and its target round trip completes, and only then may the worker exit.
+**Why.** A public stop request while a committed move's result is still reserved must finish
+delivering that result: the reservation keeps the owner driving until the held continuation has the moved
+`Conn`, and only then does the stop proceed to abort and native stop. A round trip after the stop is neither
+required nor observable — with the drain owning the target gate, public I/O parks instead of completing —
+so the subcase asserts the delivery, the retained route and the worker's exit, and leaves post-stop
+servicing to the target-worker-teardown subcase's existing typed refusal and peer end of stream
+(`targetAbortResult = refused`, `targetAbortPeerEof = 1`), not a post-stop I/O probe.
 
 **Public boundaries.** The API exposes no query for `commit_owned` or the commit-applied phase, so the
 admitted/pre-delivery subcase constructs that phase with the ordered public gates above — gated target,
@@ -909,8 +916,8 @@ adoption, commit, `EV_REHOME` dispatch and target-registration removal all insid
 unavailable to the abort at that point: the caller's `Task.Join` failure resolves without waiting for
 that id, and the target's native free closes the adopted handle before the loop is destroyed. The peer's
 end-of-stream observation after the target-worker teardown is the public consequence of that teardown; it
-does not by itself establish which native descriptor closed. No assertion is made on registration or
-reservation flags, native identifiers, or file descriptors; those retirements are owner-side. The
+does not by itself establish which native descriptor closed. Registration/reservation flags, native
+identifiers, and file descriptors are owner-side state and are not public properties. The
 source-worker-teardown subcase
 reuses that same ordered gate sequence and replaces the caller cancellation with the worker's own stop
 and exit, asserting the commit-wins `.ok moved` result and the target round trip; the commit-owned
@@ -919,17 +926,17 @@ reserved completion must still deliver the moved Conn after the source loop is t
 The pinned outbound path is the only public input that carries a delivery route into a move:
 `Io.connectPinnedChecked` builds a `Conn` whose `Conn.pinsOwner?` and `Conn.deliverOnOwner` expose the
 published route, while a group-accepted `PinnedConn` is opaque and `Runtime.serveGroupCarriers` yields only
-the serving function, so the group-accepted direct route has no public extractor and no scenario exercises
-it, and its behavior is inspection-only; neither subcase adds a public API. The preserved route is observed
-through the thread a `deliverOnOwner` callback runs on, not through the private route cell. No public query
-reports entry into the stop path's delivery gate: the delivery-stop subcase observes the public stop request
-while the held continuation is unreleased, then the same cell's `.ok moved`, the preserved-route callback and
-the target round trip before the worker's join; a pending
-finish or join does not prove gate entry, and the reservation/stop arbitration and the owner-driving drain
-are owner-side. No public cleanup API injects a throwing cancellation `after`:
-`Task.Cancel.registerCleanup` accepts only a `start` callback, `Task.Async.withCleanup` is a finalizer, and
-public `Task.cancel` passes `pure ()`, so the captured-after and `finalK` error preservation have no
-scenario and are established by inspecting that internal error path, not by an assertion here.
+the serving function, so the group-accepted direct route has no public extractor into `Conn.rehome`. The
+preserved route is observed through the thread a `deliverOnOwner` callback runs on, not through the private
+route cell. No public query reports entry into the stop path's delivery gate: the delivery-stop subcase
+observes the public stop request while the held continuation is unreleased, then the same cell's `.ok moved`
+and the retained-route callback; a pending finish or join does not prove gate entry. The reservation is
+acquired at the `.ok` handoff, not at the rehome submission; that delivery precedes the reservation's
+release, the reservation/stop arbitration and the owner-driving drain are owner-side and not publicly
+observed. No target round trip is asserted after the stop: public I/O parks while the drain owns the target
+gate, so no public ordering holds a continuation through a round trip there. No public cleanup API injects a
+throwing cancellation `after`: `Task.Cancel.registerCleanup` accepts only a `start` callback,
+`Task.Async.withCleanup` is a finalizer, and public `Task.cancel` passes `pure ()`.
 
 The source-slot-reuse subcase drives only public operations: public `Listener.accept`, public
 `Conn.rehome`, public `CarrierLoop.driveOnce`, public `Task.Task.cancel` and connection I/O. A fresh source
@@ -985,13 +992,12 @@ waiter, not from an executor that was never exercised.
 
 ## Dispatch-mode accept-error boundary
 
-No deterministic public loopback trigger is known for a dispatch-mode `on_conn_dispatch` `uv_accept`
-failure, so no scenario exercises that path. When that callback reports a negative status, the dispatch
-route forwards the actual status through `EV_ACCEPT_FAIL` with `conn=0` and no ticket. The standard
-`on_conn` callback is unchanged and makes no negative-status forwarding claim. On linked Linux libuv the
-accept callback reports status 0 for `EMFILE`, and the status-0 public no-slot path is separate. Event 13
-may carry a callback status, a standard/dispatch `uv_accept` result, or a shim reason; a comment names its
-source, and accept errors use `conn=0`/no ticket.
+The public loopback API does not provide a deterministic way to trigger a dispatch-mode `on_conn_dispatch`
+`uv_accept` failure. When that callback reports a negative status, the dispatch route forwards the actual
+status through `EV_ACCEPT_FAIL` with `conn=0` and no ticket. The standard `on_conn` callback is unchanged
+and makes no negative-status forwarding claim. On linked Linux libuv the accept callback reports status 0
+for `EMFILE`, and the status-0 public no-slot path is separate. Event 13 may carry a callback status, a
+standard/dispatch `uv_accept` result, or a shim reason; accept errors use `conn=0`/no ticket.
 
 ## Command
 

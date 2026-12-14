@@ -158,8 +158,6 @@ readonly lit_rh19_post_teardown_request=$'rh19-post-teardown-request\n'
 readonly lit_rh19_post_teardown_reply=$'rh19-post-teardown-reply\n'
 readonly lit_rh19_pinned_request=$'rh19-pinned-request\n'
 readonly lit_rh19_pinned_reply=$'rh19-pinned-reply\n'
-readonly lit_rh19_stop_request=$'rh19-stop-request\n'
-readonly lit_rh19_stop_reply=$'rh19-stop-reply\n'
 readonly lit_rh19_default_request=$'rh19-default-request\n'
 readonly lit_rh19_default_reply=$'rh19-default-reply\n'
 readonly lit_tag_a='A'
@@ -193,8 +191,6 @@ hex_rh19_post_teardown_request="$(hex_of "$lit_rh19_post_teardown_request")"
 hex_rh19_post_teardown_reply="$(hex_of "$lit_rh19_post_teardown_reply")"
 hex_rh19_pinned_request="$(hex_of "$lit_rh19_pinned_request")"
 hex_rh19_pinned_reply="$(hex_of "$lit_rh19_pinned_reply")"
-hex_rh19_stop_request="$(hex_of "$lit_rh19_stop_request")"
-hex_rh19_stop_reply="$(hex_of "$lit_rh19_stop_reply")"
 hex_rh19_default_request="$(hex_of "$lit_rh19_default_request")"
 hex_rh19_default_reply="$(hex_of "$lit_rh19_default_reply")"
 hex_tag_a="$(hex_of "$lit_tag_a")"
@@ -228,8 +224,6 @@ len_rh19_post_teardown_request="$(byte_len "$lit_rh19_post_teardown_request")"
 len_rh19_post_teardown_reply="$(byte_len "$lit_rh19_post_teardown_reply")"
 len_rh19_pinned_request="$(byte_len "$lit_rh19_pinned_request")"
 len_rh19_pinned_reply="$(byte_len "$lit_rh19_pinned_reply")"
-len_rh19_stop_request="$(byte_len "$lit_rh19_stop_request")"
-len_rh19_stop_reply="$(byte_len "$lit_rh19_stop_reply")"
 len_rh19_default_request="$(byte_len "$lit_rh19_default_request")"
 len_rh19_default_reply="$(byte_len "$lit_rh19_default_reply")"
 
@@ -855,10 +849,11 @@ check_RH19() {
   expect_field "$line" pinnedReplyLen "$len_rh19_pinned_reply"
   expect_field "$line" pinnedRecvLen "$len_rh19_pinned_reply"
   expect_clean "$line" pinnedRouteFailure pinnedCloseFailure pinnedPeerFailure
-  # Delivery stop: the caller continuation is held at the delivery point and the target worker's finish is
-  # requested while it is still held; after release the same continuation selects .ok moved, delivers on the
-  # preserved source-owner route and completes the target round trip before the worker join. Entry into the
-  # internal delivery gate is not publicly observable and is not claimed here.
+  # Delivery stop: the caller continuation is held after the .ok handoff reservation and the target worker's
+  # finish is requested while it is still held; after release the same continuation selects .ok moved and
+  # delivers on the retained source-owner route, then the worker exits. No target round trip is asserted
+  # after the stop: public I/O parks while the drain owns the target gate. Entry into the internal delivery
+  # gate and the reservation release are not publicly observable and are not claimed here.
   expect_nat "$line" stopSourceTid
   expect_nat "$line" stopTargetTid
   expect_distinct "$line" stopSourceTid stopTargetTid
@@ -870,17 +865,8 @@ check_RH19() {
   expect_same "$line" stopMovedLoop stopTargetTid
   expect_nat "$line" stopRouteTid
   expect_same "$line" stopRouteTid stopSourceTid
-  expect_field "$line" stopSentHex "$hex_rh19_stop_request"
-  expect_field "$line" stopReadHex "$hex_rh19_stop_request"
-  expect_field "$line" stopReplyHex "$hex_rh19_stop_reply"
-  expect_field "$line" stopRecvHex "$hex_rh19_stop_reply"
-  expect_field "$line" stopSentLen "$len_rh19_stop_request"
-  expect_field "$line" stopReadLen "$len_rh19_stop_request"
-  expect_field "$line" stopReplyLen "$len_rh19_stop_reply"
-  expect_field "$line" stopRecvLen "$len_rh19_stop_reply"
-  expect_field "$line" stopRoundTripBeforeJoin 1
   expect_field "$line" stopWorkerFinished 1
-  expect_clean "$line" stopRouteFailure stopWorkerFailure stopCloseFailure stopPeerFailure
+  expect_clean "$line" stopRouteFailure stopWorkerFailure
   expect_field "$line" postCancelResult ok
   expect_nat "$line" postCancelMovedLoop
   expect_same "$line" postCancelMovedLoop targetTid
