@@ -13,7 +13,7 @@ nix develop -c bash tests/group-listener-lifetime-contract.sh F5G3
 nix develop -c bash tests/group-listener-lifetime-contract.sh F5G4
 ```
 
-Exit status: `0` the selected scenario's `Then` holds; `1` the selected scenario's own `Then` does not hold; `2` a setup error before the assertion (the controls executable did not build, the caller did not compile or link, the caller exited without one complete record, the route published no address for the caller to act on, the handler marker is absent, the observed outer error is not the raw-exit scenario's own sentinel, or the caller did not finish within the watchdog). A watchdog expiry is a setup error, never evidence.
+Exit status: `0` the selected scenario's `Then` holds; `1` the selected scenario's own `Then` does not hold — in the no-result scenarios F5G3/F5G4, a caller that dies before printing its `gl|scenario=` record (as on the recorded teardown panic) fails the scenario's own `Then`, which reads that record; `2` a setup error before the assertion (the controls executable did not build, the caller did not compile or link, a raw-exit caller or a caller that exited `0` left no complete record, the route published no address for the caller to act on, the handler marker is absent, the observed outer error is not the raw-exit scenario's own sentinel, or the caller did not finish within the watchdog). A watchdog expiry is a setup error, never evidence.
 
 ## Records
 
