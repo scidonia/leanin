@@ -1882,6 +1882,75 @@ def Conn.servePinned (e : Executor cap) (c : Conn) (body : PinnedConn → Pinned
   let _ ← Task.Async.await handle
   pure ()
 
+/-- The refusal a pinned filesystem-path connect's owner checks report. A local failure of the producer rather
+than a libuv cause: the calling step or the connection's returned identity could not be verified against the
+supplied executor and worker. -/
+private def connectPipePinnedRefusal (detail : String) : Io.ConnectFailure :=
+  .local s!"Runtime.connectPipePinned: {detail}"
+
+/-- Run one `BaseIO` action inside the producer's `ConnectFailure` channel, reporting a raised error as the local
+cause it is. -/
+private def liftConnectBaseIO {α : Type} (act : BaseIO α) : Task.EAsync Io.ConnectFailure α :=
+  ⟨fun k ctx => do
+    let r ← try pure (.ok (← (liftM act : IO α)))
+      catch err => pure (.error (connectPipePinnedRefusal (toString err)))
+    k r ctx⟩
+
+/-- **Connect to a filesystem-path socket, born pinned on the calling step's own carrier.** The path-endpoint
+counterpart of the TCP pinned connect's producer surface: the connect registers on the calling thread's carrier
+loop, the connection's delivery route is published before this returns, and the handle's owner is the route
+capability of the lane that ran the connect — the executor's opaque token and the normalized worker index, taken
+from the calling step's own firing identity. Every operation on the returned `PinnedConn` requires that owner, so
+an operation attempted on another carrier is refused with the owner error. This is the only public `PinnedConn`
+producer for a UDS connection.
+
+The caller supplies the executor because the connection's liveness check reads it (`e.isStopping`) and the
+owner's stop capability is that executor's worker capability. Ownership is verified, not assumed: the calling
+step's opaque identity must name `e`'s executor, the runtime's registration for the calling thread must agree that
+it runs that executor's lane, and the `(token, owner)` the pinned connect returns must equal `(ownerToken e,
+worker)`. An absent identity, another executor's lane at the same worker index, a thread not registered as the
+executor's lane, and a mismatched returned identity are each refused as a local `ConnectFailure` before a
+`PinnedConn` is constructed; the opaque token is never printed. The connect's own failures — validation, loop,
+deadline and libuv causes — pass through from `Io.connectPipePinnedChecked` unchanged. -/
+def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 := 10000) :
+    Task.EAsync Io.ConnectFailure PinnedConn := do
+  -- The caller's lane must name the supplied executor; an equal worker index of another executor is not
+  -- ownership.
+  let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+  let token := Sched.Executor.ownerToken e
+  let worker ←
+    match lane? with
+    | none =>
+        throw (connectPipePinnedRefusal
+          "the calling step carries no current firing identity, so the connect's owner cannot be checked")
+    | some (laneToken, laneWorker) =>
+        if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
+        else throw (connectPipePinnedRefusal
+          "the calling step fires on a different executor than the one given; an equal worker index is not \
+           ownership")
+  let cap := e.ownerStop (e.workerId worker)
+  -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
+  -- context that claims this executor's lane but is not running on it is refused.
+  match ← liftConnectBaseIO (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
+  | some true => pure ()
+  | _ =>
+      throw (connectPipePinnedRefusal
+        "the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be \
+         verified")
+  let (c, ownerToken, owner) ← Io.connectPipePinnedChecked path timeoutMs
+  unless Sched.Executor.OwnerToken.same ownerToken token && owner == worker do
+    throw (connectPipePinnedRefusal
+      "the returned connection identity does not name the calling step's executor and worker; an equal worker \
+       index is not ownership")
+  let routeLive : IO Bool := do return !(← e.isStopping)
+  pure (PinnedConn.ofConn c worker token
+    (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
+    (pinnedForeignAdmissionPush e worker) routeLive
+    (Sched.Executor.OwnerStop.register cap)
+    (Sched.Executor.OwnerStop.commit cap)
+    (Sched.Executor.OwnerStop.commitOwner cap)
+    (fun id => Sched.Executor.OwnerStop.cancel cap id))
+
 /-- **Run a shared handler on its connection**, keeping the close-on-exit lifetime rule. The launch supplies the
 route: `Conn.serveBody` publishes the first step's shared-route verb on an exclusive connection, so the
 group-shared route's launch on the shared inject enqueues a raw completion for a carrier rather than running it on

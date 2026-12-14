@@ -3,6 +3,7 @@ module
 public import LeanIn.Net.Capability
 public import LeanIn.Net.Pipe
 public import LeanIn.Runtime.Io
+public import LeanIn.Runtime.Net
 
 public section
 /-!
@@ -111,6 +112,21 @@ on the calling thread's carrier loop (or the default context when the thread own
 existing `Runtime.Conn`; a missing or refused path is reported as an `IO.Error` carrying libuv's status. -/
 def connector : LeanIn.Net.Connector IO.Error Runtime.Conn ByteArray where
   connect := fun path => Runtime.Io.connectPipe path
+
+/-- **Connect to a filesystem-path socket, born pinned on the calling thread's carrier.** The path-endpoint
+pinned client beside `connector`: the path is validated before submission by `Runtime.connectPipePinned` with the
+same empty-path, NUL-byte and 107-byte-cap refusals the route applies everywhere, and a thread that owns no
+carrier loop is refused rather than falling back to the default context. The handle is the established
+`Runtime.PinnedConn`, whose `recv`, `send`, `sendAll`, `shutdown`, `close`, `peerAddr` and `awaitLeaf`
+operations all require the owner lane, so an operation attempted on another carrier is refused with the owner
+error. The connection's delivery route is published before the connect returns, and a connection born pinned
+refuses `Conn.servePinned` with the already-pinned refusal. The supplied executor names the owner lane the
+connect is verified against and supplies the connection's liveness check. Failures are the runtime's typed
+`ConnectFailure`: a deadline is `.timedOut`, a local validation, ownership or submission refusal is `.local`, and
+a libuv cause is `.failed`. -/
+def connectPinned (e : Runtime.Executor cap) (path : ByteArray) (timeoutMs : UInt32 := 10000) :
+    Task.EAsync Runtime.Io.ConnectFailure Runtime.PinnedConn :=
+  Runtime.connectPipePinned e path timeoutMs
 
 end LeanIn.Net.Unix
 
