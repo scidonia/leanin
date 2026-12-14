@@ -7,8 +7,8 @@ already-used connection, a stopped or gone source or target loop, an unbound tar
 cannot admit the descriptor, and a descriptor that cannot be duplicated are reported as the step's
 `IO.Error`. Success is reported only after the target's loop has applied the adoption.
 
-This contract specifies twenty-two scenario records: RH1-RH16, RH18, RH19, RH20, RH21 and RP2, with RH10a
-included. RH10a is a same-mode control over the public accept path; it is not part of the move surface.
+This contract specifies twenty-three scenario records: RH1-RH16, RH18, RH19, RH20, RH21, RP2 and RP3, with
+RH10a included. RH10a is a same-mode control over the public accept path; it is not part of the move surface.
 
 The actor in every scenario is a runtime client holding a fresh accepted `Conn` and invoking the public
 `Conn.rehome` route (RH1-RH14 and RH19), or, for RH19's pinned-route and delivery-stop subcases, a caller
@@ -23,7 +23,9 @@ public `CarrierLoop.stop`, to reach the stop path of an owner-held loop (RH20), 
 that accepts a fresh `Conn` from a plain listener and rehomes it before any I/O to a distinct target loop,
 then calls public `Conn.servePinned` on the target owner's registered lane (RH21), or, for RP2, a runtime
 client holding a plain listener bound on the default context, staging a default-pump failure through the
-public test seam and invoking public `Conn.rehome` twice with default-context sources. The alias is a test seam,
+public test seam and invoking public `Conn.rehome` twice with default-context sources, or, for RP3, a runtime
+client with a plain default-context listener, a gated target loop worker, two fresh default-source connections
+for two moves, and a fresh default-source connection for the restart echo. The alias is a test seam,
 not a public route. The boundary is one
 `lake exe rehomeTest RH<N>` process driven by
 `nix develop -c bash tests/rehome.sh RH<N>`. Each case uses real same-host loopback peers, real per-loop
@@ -64,6 +66,7 @@ rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind
 rh|scenario=RH20|ownerTid=<tid>|callerTid=<tid>|heldBefore=<n>|parkedBefore=<n>|stopOutcome=<ok|refused|none>|stopKind=<kind>|stopText=<text>|ownerCleanup=<ok|refused|none>|ownerCleanupKind=<kind>|ownerCleanupText=<text>|ownerFinished=<0|1>|heldAfter=<n>|parkedAfter=<n>|failure=<none|kind:text>|done=1
 rh|scenario=RH21|sourceTid=<tid>|targetTid=<tid>|listenerLoop=<tid|->|acceptedBefore=<tid|->|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|movedLoop=<tid|->|serve=<ok|refused|none>|serveKind=<kind>|serveText=<text>|pinnedLoop=<tid|->|bodyEntries=<n>|bodyEntryTid=<tid|->|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientSentHex=<hex>|clientSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|clientFailure=<none|kind:text>|closeFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RP2|targetTid=<tid>|pumpBefore=<none|some tid>|pumpAfterFault=<none|some tid>|echoRound=<0|1>|echoFailure=<none|kind:text>|rehome1Cell=<resolved|pending>|rehome1=<ok|refused|none>|rehome1Kind=<kind>|rehome1Text=<text>|rehome2Cell=<resolved|pending>|rehome2=<ok|refused|none>|rehome2Kind=<kind>|rehome2Text=<text>|movedLoop=<tid|->|movedReadHex=<hex>|movedReadLen=<n>|movedReplyHex=<hex>|movedReplyLen=<n>|movedPeerSentHex=<hex>|movedPeerSentLen=<n>|movedPeerRecvHex=<hex>|movedPeerRecvLen=<n>|oldProbed=<0|1>|oldReadHex=<hex>|oldReadLen=<n>|oldReplyHex=<hex>|oldReplyLen=<n>|oldPeerSentHex=<hex>|oldPeerSentLen=<n>|oldPeerRecvHex=<hex>|oldPeerRecvLen=<n>|movedCloseFailure=<none|kind:text>|oldCloseFailure=<none|kind:text>|movedPeerFailure=<none|kind:text>|oldPeerFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RP3|targetTid=<tid>|callerTid=<tid>|pumpBefore=<none|some tid>|pumpAfterFault=<none|some tid>|echoRound=<0|1>|echoFailure=<none|kind:text>|rehome1Cell=<resolved|pending>|rehome1=<ok|refused|none>|rehome1Kind=<kind>|rehome1Text=<text>|rehome2Cell=<resolved|pending>|rehome2=<ok|refused|none>|rehome2Kind=<kind>|rehome2Text=<text>|restartCell=<resolved|pending>|restartEcho=<ok|refused|none>|restartEchoKind=<kind>|restartEchoText=<text>|restartMovedLoop=<tid|->|restartReadHex=<hex>|restartReadLen=<n>|restartReplyHex=<hex>|restartReplyLen=<n>|restartPeerSentHex=<hex>|restartPeerSentLen=<n>|restartPeerRecvHex=<hex>|restartPeerRecvLen=<n>|restartPeerEof=<0|1>|restartPeerFailure=<none|kind:text>|restartCloseFailure=<none|kind:text>|targetLive=<0|1>|peerCell=<resolved|pending>|peerEof=<0|1>|peerFailure=<none|kind:text>|peerCloseFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 ```
 
 `sourceTid`, `targetTid` and `callerTid` are the loop workers' and the caller's `IO.getTID` readings.
@@ -239,6 +242,24 @@ cell resolved and the original connection was probed; the `old*` fields are that
 request/reply round trip after the rollback, bound on both sides the same way. `movedCloseFailure`,
 `oldCloseFailure`, `movedPeerFailure`, `oldPeerFailure`, `targetFailure` and `failure` are `none` when the
 scenario completes cleanly.
+
+RP3's `targetTid` is the target loop worker's thread id and `callerTid` is the caller's `IO.getTID` reading,
+which is also the caller-owned carrier loop's owner named by `restartMovedLoop = Conn.acceptedLoopId?` on the
+restart-moved connection. `pumpBefore` and `pumpAfterFault` are the public `Io.pumpTid?` readings before the
+fault and after the pump's exit (`some <tid>` then `none`). `echoRound` and `echoFailure` record the default
+pump's sync echo round trip. `rehome1Cell` and `rehome2Cell` are the same non-blocking `Task.Join.value?`
+detector read after the pump exits, and `rehome1`/`rehome2` with their kind and text fields are the cells'
+outcomes, each carrying the typed `Io.rehome: the default loop's pump failed before the move settled:`
+prefix. `restartCell` is that same detector read on the restart rehome's public task cell, which settles on
+both the fixed and cut trees; `restartEcho` is the restart move plus its echo round trip outcome, and its
+`restartEchoKind`/`restartEchoText` carry the `Io.rehome: the default loop's driver could not be restarted:`
+rethrow on the cut tree. The `restartRead*`/`restartReply*`/`restartPeerSent*`/`restartPeerRecv*` fields bind
+the restart round trip on both sides to the peer's own record and the shell-derived literals, with
+`restartPeerEof`, `restartPeerFailure` and `restartCloseFailure` for the peer and moved close. `targetLive`
+records that the target loop still has its bound owner after the gated close drive; `peerCell` and `peerEof`
+are the first connection's peer read detector and end-of-stream observation, non-blocking so the scenario
+completes on both trees, with `peerFailure` and `peerCloseFailure` for that peer. `targetFailure` and
+`failure` are stale fixture or target-worker failures.
 
 ## Limits
 
@@ -1256,6 +1277,56 @@ entry must not block the next move from starting a fresh pump and carrying its o
 target. Reading both cells with the same `Join.value?` detector shows that a pending reading comes from an
 exercised detector, not from an unexercised one.
 
+## RP3 — a default-pump failure after the target admitted a move's commit
+
+**Actor.** A runtime client with a plain listener bound on the default context (the default pump parked
+after a completed echo round trip), a target loop worker with ordered drive gates, two fresh default-source
+connections each with a loopback peer parked at a gate, and a fresh default-source connection for the restart
+echo.
+
+**Boundary.** `lake exe rehomeTest RP3`, driven at the two public `Conn.rehome` completion cells for the
+parked moves, the first moved connection's peer end-of-stream observed while the target loop stays live, and
+a subsequent public `Conn.rehome` on a fresh default-source connection with its echo round trip. The pump
+failure is staged through the public test-support seam `Io.stageDefaultPumpFault`.
+
+**Given.** A plain listener is bound on the default context, so the default pump is running, and one echo
+round trip completes with both directions matching fixed literals as the sync point. A target loop worker is
+gated on its own drive latch. Two fresh default-source connections are accepted, each with a peer parked at
+a gate; a third fresh default-source connection waits with a peer that carries the restart echo.
+
+**When.** The client spawns public `Conn.rehome` for the first fresh connection to the target loop and waits
+on a launch barrier behind its first step. Accepting the second fresh connection requires a default-pump
+iteration after the move was queued, syncing that the pump applied `SUB_REHOME` and queued the target
+handoff. The client then holds the default loop in a public `Io.takeover` driver session, drives the target
+owner once at its gate so it applies `SUB_REHOME_FD`, admits the commit and dispatches the adoption
+acknowledgement, leaving move #1's waiting step parked at its finish await with the delivery reservation
+taken and the commit still queued. The client stages `Io.stageDefaultPumpFault (.userError "rp3 staged pump
+fault")`, releases the session, and spawns public `Conn.rehome` for the second fresh connection: its first
+step queues the source move and starts a fresh pump, whose next iteration takes the staged fault at its top
+and dies before applying anything. The client observes the pump's exit (`Io.pumpTid? = none`), reads both
+public task cells non-blockingly with `Join.value?`, and spawns a restart `Conn.rehome` of the third fresh
+default-source connection to the caller's live loop, performing its request/reply echo when the move
+succeeds. Finally one gated target-owner drive services the settlement's queued `SUB_CLOSE`, and the first
+connection's peer reads end of stream non-blockingly.
+
+**Then.** On the fixed tree both `rehome1Cell = resolved` and `rehome2Cell = resolved`, each outcome refused
+with `userError` and the typed prefix `Io.rehome: the default loop's pump failed before the move settled: `.
+The restart rehome's `restartCell = resolved` and `restartEcho = ok`: `restartMovedLoop = callerTid`, and
+`restartReadHex = restartPeerSentHex` is the fixed restart request literal while
+`restartReplyHex = restartPeerRecvHex` is the fixed reply literal, with matching shell-derived lengths,
+`restartPeerEof = 1` and clean restart failures. The first peer's `peerCell = resolved` and `peerEof = 1`
+with `targetLive = 1` and clean target/peer failures. `pumpBefore = some <tid>`, `pumpAfterFault = none`,
+`echoRound = 1`. On the unfixed cut tree both move cells stay pending, the restart cell resolves refused with
+`Io.rehome: the default loop's driver could not be restarted:`, and the first peer's EOF stays pending. A
+resolved `.ok` move, a pending first move, a wrong prefix, a non-matching restart byte or a false restart
+cell fails this `Then`.
+
+**Why.** A default pump that fails after a target adopted a move's commit must settle the waiting finish
+registration with the typed failure and close the adopted handle, while a concurrently parked move must roll
+back pre-commit rather than strand its cell; the pump must remain restartable so a later default-source move
+succeeds, and the peer's end of stream while the target loop is live proves the settlement's close serviced
+by the target drive closed the adopted handle.
+
 ## Close-refusal ownership boundary
 
 When the target loop has adopted the rehomed descriptor but refuses the delivery reservation, the move is in
@@ -1292,12 +1363,13 @@ nix develop -c lake build rehomeTest
 nix develop -c bash tests/rehome.sh RH1 RH2 RH3 RH4 RH5 RH6 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20
 nix develop -c bash tests/rehome.sh RH21
 nix develop -c bash tests/rehome.sh RP2
+nix develop -c bash tests/rehome.sh RP3
 ```
 
 Omitting ids runs the command's supported selection. RH7 remains individually selectable with
 `nix develop -c bash tests/rehome.sh RH7`; the shell applies `ulimit -n 256` only when RH7 is selected.
-RH21 and RP2 are selected explicitly, as their focused checks; the shell's supported default union above
-remains the nineteen scenarios that exclude RH7 and RP2.
+RH21, RP2 and RP3 are selected explicitly, as their focused checks; the shell's supported default union above
+remains the nineteen scenarios that exclude RH7, RP2 and RP3.
 
 The shell requires the built binary, reads `MAX_CONN` and `MAX_SUBMIT` from the `#define` lines in
 `c/netuv.c`, and exports `REHOME_MAX_CONN` and `REHOME_MAX_SUBMIT`, so no capacity is copied into the

@@ -7,6 +7,7 @@
 #   nix develop -c lake build rehomeTest
 #   nix develop -c bash tests/rehome.sh RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20
 #   nix develop -c bash tests/rehome.sh RP2
+#   nix develop -c bash tests/rehome.sh RP3
 #
 # RH1: idle-but-live source and target loops; both owners are parked in their executors before the move,
 # the move wakes both, and it reports the target as the moved connection's loop.
@@ -76,6 +77,11 @@
 # the next move starts a fresh pump, reaches the target loop with its target round trip, and the settled
 # second move's cell read by the same Join.value? detector is the affirmative control for the pending-cell
 # detector on the first move.
+# RP3: a default-context pump failure after a move's target adoption was admitted settles the waiting finish
+# registration and a second parked move with the typed settlement prefix; the first connection's peer reads
+# end of stream once the fresh pump drains the queued commit and the target drive services the settlement's
+# queued close while the target loop stays live, and a restart rehome plus echo round trip on a fresh
+# default-source connection is the settled-cell affirmative control.
 #
 # The shell derives MAX_CONN and MAX_SUBMIT from c/netuv.c and passes them as REHOME_MAX_CONN and
 # REHOME_MAX_SUBMIT; no capacity is copied into the fixture. Exit 0 when every selected record holds, 1
@@ -90,7 +96,7 @@ cd "$repo_root" || {
   exit 2
 }
 
-readonly scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20 RH21 RP2)
+readonly scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20 RH21 RP2 RP3)
 readonly default_scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20)
 readonly binary="$repo_root/.lake/build/bin/rehomeTest"
 readonly watchdog="${LEANIN_REHOME_WATCHDOG:-600}"
@@ -180,6 +186,8 @@ readonly lit_rp2_old_request=$'rp2-old-request\n'
 readonly lit_rp2_old_reply=$'rp2-old-reply\n'
 readonly lit_rp2_moved_request=$'rp2-moved-request\n'
 readonly lit_rp2_moved_reply=$'rp2-moved-reply\n'
+readonly lit_rp3_restart_request=$'rp3-restart-request\n'
+readonly lit_rp3_restart_reply=$'rp3-restart-reply\n'
 readonly lit_tag_a='A'
 readonly lit_tag_b='B'
 
@@ -221,6 +229,8 @@ hex_rp2_old_request="$(hex_of "$lit_rp2_old_request")"
 hex_rp2_old_reply="$(hex_of "$lit_rp2_old_reply")"
 hex_rp2_moved_request="$(hex_of "$lit_rp2_moved_request")"
 hex_rp2_moved_reply="$(hex_of "$lit_rp2_moved_reply")"
+hex_rp3_restart_request="$(hex_of "$lit_rp3_restart_request")"
+hex_rp3_restart_reply="$(hex_of "$lit_rp3_restart_reply")"
 hex_tag_a="$(hex_of "$lit_tag_a")"
 hex_tag_b="$(hex_of "$lit_tag_b")"
 
@@ -262,6 +272,8 @@ len_rp2_old_request="$(byte_len "$lit_rp2_old_request")"
 len_rp2_old_reply="$(byte_len "$lit_rp2_old_reply")"
 len_rp2_moved_request="$(byte_len "$lit_rp2_moved_request")"
 len_rp2_moved_reply="$(byte_len "$lit_rp2_moved_reply")"
+len_rp3_restart_request="$(byte_len "$lit_rp3_restart_request")"
+len_rp3_restart_reply="$(byte_len "$lit_rp3_restart_reply")"
 
 selected=("$@")
 if [ "${#selected[@]}" -eq 0 ]; then
@@ -1103,6 +1115,74 @@ check_RP2() {
   expect_same "$line" oldReadHex oldPeerSentHex
   expect_same "$line" oldReplyHex oldPeerRecvHex
   expect_clean "$line" movedCloseFailure oldCloseFailure movedPeerFailure oldPeerFailure targetFailure failure
+  expect_field "$line" done 1
+}
+
+# RP3: a default-context pump failure after move #1's target adoption admitted its commit settles the waiting
+# finish registration and a second parked move with the typed prefix; the restart rehome's cell settles on both
+# trees (ok on a fresh pump, driver-could-not-be-restarted on the cut tree) as the pending-cell affirmative
+# control, its echo round trip binds both directions to the peer's own fields, the first peer reads end of
+# stream while the target loop is still live, and the target close drive is what closed the adopted handle.
+check_RP3() {
+  local line="$1" before tid text
+  expect_nat "$line" targetTid
+  expect_nat "$line" callerTid
+  expect_distinct "$line" targetTid callerTid
+  record_field "$line" pumpBefore || return 0
+  before="$field_value"
+  case "$before" in
+    "some "*)
+      tid="${before#some }"
+      if ! is_nat "$tid"; then
+        add_problem "pumpBefore='$before' does not carry a decimal thread id"
+      fi
+      ;;
+    *) add_problem "pumpBefore='$before' is not 'some <tid>'" ;;
+  esac
+  expect_field "$line" pumpAfterFault none
+  expect_field "$line" echoRound 1
+  expect_field "$line" echoFailure none
+  expect_field "$line" rehome1Cell resolved
+  expect_field "$line" rehome1 refused
+  expect_field "$line" rehome1Kind userError
+  record_field "$line" rehome1Text || return 0
+  text="$field_value"
+  case "$text" in
+    "Io.rehome: the default loop's pump failed before the move settled: "*) ;;
+    *) add_problem "rehome1Text='$text' does not carry the typed default-pump settlement prefix" ;;
+  esac
+  expect_field "$line" rehome2Cell resolved
+  expect_field "$line" rehome2 refused
+  expect_field "$line" rehome2Kind userError
+  record_field "$line" rehome2Text || return 0
+  text="$field_value"
+  case "$text" in
+    "Io.rehome: the default loop's pump failed before the move settled: "*) ;;
+    *) add_problem "rehome2Text='$text' does not carry the typed default-pump settlement prefix" ;;
+  esac
+  # The restart rehome cell settles on both trees: ok with a fresh pump, refused with the recorded failed
+  # pump entry's driver-could-not-be-restarted rethrow on the cut tree.
+  expect_field "$line" restartCell resolved
+  expect_field "$line" restartEcho ok
+  expect_field "$line" restartEchoKind ok
+  expect_field "$line" restartEchoText -
+  expect_same "$line" restartMovedLoop callerTid
+  expect_field "$line" restartReadHex "$hex_rp3_restart_request"
+  expect_field "$line" restartReadLen "$len_rp3_restart_request"
+  expect_field "$line" restartReplyHex "$hex_rp3_restart_reply"
+  expect_field "$line" restartReplyLen "$len_rp3_restart_reply"
+  expect_field "$line" restartPeerSentHex "$hex_rp3_restart_request"
+  expect_field "$line" restartPeerSentLen "$len_rp3_restart_request"
+  expect_field "$line" restartPeerRecvHex "$hex_rp3_restart_reply"
+  expect_field "$line" restartPeerRecvLen "$len_rp3_restart_reply"
+  expect_same "$line" restartReadHex restartPeerSentHex
+  expect_same "$line" restartReplyHex restartPeerRecvHex
+  expect_field "$line" restartPeerEof 1
+  expect_clean "$line" restartPeerFailure restartCloseFailure
+  expect_field "$line" targetLive 1
+  expect_field "$line" peerCell resolved
+  expect_field "$line" peerEof 1
+  expect_clean "$line" peerFailure peerCloseFailure targetFailure failure
   expect_field "$line" done 1
 }
 
