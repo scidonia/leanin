@@ -130,23 +130,28 @@ the connecting client.
 
 **Boundary:** the public invocation `nix develop -c bash tests/uds-pinned-contract.sh UP2`. The temporary driver
 runs its main program on worker `0`'s pinned lane of an executor with two workers, binds the path listener on
-that carrier loop, launches a foreign-attempt helper, serves one connection through `Unix.servePinned` with a
-pinned body that echoes the peer's line and then waits on the done gate, and has the helper serve an owned
-accepted connection on worker `1` and attempt a send on the accepted handle from that body; the fixture observes
-the driver's record and the echo peer's record.
+that carrier loop, launches a foreign-attempt helper and spawns the pinned serve task for one connection through
+`Unix.servePinned`, awaits the helper's done-gate release, and then awaits the serve task's result; the pinned
+body echoes the peer's line, waits on the done gate, and then fails with the join-probe error, while the helper
+serves an owned accepted connection on worker `1` and attempts a send on the accepted handle from that body; the
+fixture observes the driver's record and the echo peer's record.
 
 **Given:** a fresh path for the subject listener inside the fixture's temporary directory, with a Python client
 peer that connects to it, sends one fixed line and records what it sent and received; a fresh path for the
 foreign attempt's listener, fed by an accept-socket peer; one executor with two workers and two bound carrier
 loops.
 
-**When:** the caller invokes the scenario once; the driver binds its listener, calls `Unix.servePinned` for one
-connection, and its body receives the peer's line, sends it back through the same pinned handle, records the
-carrier worker, the accepting loop id and the echoed bytes, stores the handle, resolves the helper's ready cell
-and parks on the done gate; the helper then serves the second connection pinned on worker `1` and fires an
-off-owner `PinnedConn.send` on the stored accepted handle before releasing the gate.
+**When:** the caller invokes the scenario once; the driver binds its listener, spawns the foreign-attempt helper
+and the `Unix.servePinned` task for one connection, and its body receives the peer's line, sends it back through
+the same pinned handle, records the carrier worker, the accepting loop id and the echoed bytes, stores the
+handle, resolves the helper's ready cell and parks on the done gate; the helper serves the second connection
+pinned on worker `1` and fires an off-owner `PinnedConn.send` on the stored accepted handle before releasing the
+gate; the body then fails with the join-probe error, and the driver awaits the helper and then the serve task's
+result.
 
-**Then:** `serve` reports `ok` — `servePinnedJoin` completed with `n = 1` and the body joined; `ownerWorker` is
+**Then:** `serveJoined` reports `ok` and `serveFailureText` is the body's typed join-probe failure `up2 join
+probe: the body completed its pinned echo` — the serve's result carries the body's typed join-probe failure,
+binding that the serve awaited every launched body before returning; `ownerWorker` is
 `0` — the driver's declaration of the accepting carrier's worker; `replyHex` is nonempty and equals the echo
 peer's `sentHex` byte-for-byte with `replyLen` derived from `replyHex` — the accepted connection completed I/O
 in its pinned body through `PinnedConn.recv`/`send`; `acceptedLoopId` is a numeric value (a digit string) — the
@@ -154,10 +159,12 @@ body's `PinnedConn.acceptedLoopId?` observation naming the accepting carrier's l
 whose value the outcome does not assert beyond being numeric); and the foreign attempt on worker `1` reports
 `foreignAttempt=refused` with a refusal text that parses as the whole `PinnedConn.send` owner-refusal sentence
 whose attempt lane equals `foreignLane` (`1`) and differs from `ownerWorker`, and whose owner index equals
-`ownerWorker` (`0`) and binds `foreignRefusalOwner`. A record carrying a `failure` field, a successful foreign
-send, a refusal text that is not the owner-refusal voice, or a parsed index that does not bind the declared lanes
-fails. The echo peer's own record shows the same hexadecimal payload it sent and received, with matching derived
-lengths, and the foreign attempt's own serve completes on the connection it owns.
+`ownerWorker` (`0`) and binds `foreignRefusalOwner`. A record carrying a `failure` field, missing `serveJoined`
+or `serveFailureText`, a `serveJoined` value other than `ok`, a `serveFailureText` that is not the body's
+join-probe failure text, a successful foreign send, a refusal text that is not the owner-refusal voice, or a
+parsed index that does not bind the declared lanes fails. The echo peer's own record shows the same hexadecimal
+payload it sent and received, with matching derived lengths, and the foreign attempt's own serve completes on the
+connection it owns.
 
 **Why:** a path listener served through one pinned entry must install the accepting carrier's pinned delivery
 route before the body's first step, run the body as a `PinnedConn → Pinned Unit` on that carrier, join every
@@ -168,7 +175,9 @@ refused with the owner error rather than performing socket work.
 foreign attempt fired from worker `1` on the stored handle while the subject body stays open. It does not
 exercise a second accept, a refused installation, connection movement, or the install-refused refusal path; the
 foreign attempt's own serve is an immediately-returning control on a connection the calling step owns. The
-accept-socket peer for that control exists only to complete the accept and carries no asserted payload.
+accept-socket peer for that control exists only to complete the accept and carries no asserted payload. The
+echo completed before the body parked on the done gate; the marker failure after the gate releases is the join
+evidence carried by the serve's result, not an I/O failure of the echo.
 
 ## UP3 — a born-pinned connection refuses `Conn.servePinned` while unpinned connections serve
 

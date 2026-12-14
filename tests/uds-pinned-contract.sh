@@ -172,6 +172,56 @@ require_no_failure() {
     then_failed "$what carries failure=[${FIELDS[failure]}]"
 }
 
+# serve_joined_ok — the UP2 join detector over the currently parsed FIELDS: no `failure` field, `serveJoined=ok`
+# and a `serveFailureText` equal to the body's typed join-probe failure. Returns nonzero rather than exiting so
+# its own control reuses the same predicate.
+serve_joined_ok() {
+  local joined text
+  [ -z "${FIELDS[failure]+present}" ] || return 1
+  joined="${FIELDS[serveJoined]-}"
+  [ -n "$joined" ] || return 1
+  [ "$joined" = ok ] || return 1
+  text="${FIELDS[serveFailureText]-}"
+  [ -n "$text" ] || return 1
+  [ "$text" = "up2 join probe: the body completed its pinned echo" ]
+}
+
+# serve_joined_control — the detector's own control in the same invocation: a well-formed record is accepted, and
+# synthetic defective records (missing fields, and `serveJoined=ok` with a non-marker failure text) are rejected
+# by the same predicate. A detector that fails to fire is a false control, so it is setup (2), not the scenario's
+# Then.
+serve_joined_control() {
+  local good='uds|UP2|serveJoined=ok|serveFailureText=up2 join probe: the body completed its pinned echo' near rc
+  if ! ( parse_record "$good" 'uds|UP2|' 'the UP2 serveJoined control record' >/dev/null 2>&1 ); then
+    setup_error "the UP2 serveJoined detector control's well-formed record did not parse"
+  fi
+  (
+    parse_record "$good" 'uds|UP2|' 'the UP2 serveJoined control record'
+    serve_joined_ok
+  ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] ||
+    setup_error "the UP2 serveJoined detector rejected a well-formed record" \
+      "detector exit: [$rc]" \
+      "a detector that rejects a conforming record is a false control, not the scenario's Then"
+  for near in \
+    'uds|UP2|ownerWorker=0|foreignLane=1' \
+    'uds|UP2|serveJoined=ok|serveFailureText=Conn.servePinned: some other failure'; do
+    if ! ( parse_record "$near" 'uds|UP2|' 'the UP2 serveJoined control record' >/dev/null 2>&1 ); then
+      setup_error "the UP2 serveJoined detector control's synthetic record did not parse" "record: [$near]"
+    fi
+    (
+      parse_record "$near" 'uds|UP2|' 'the UP2 serveJoined control record'
+      serve_joined_ok
+    ) >/dev/null 2>&1
+    rc=$?
+    [ "$rc" -eq 1 ] ||
+      setup_error "the UP2 serveJoined detector did not reject a synthetic defective record" \
+        "record: [$near] detector exit: [$rc]" \
+        "a detector that fails to fire on a defective record is a false control, not the scenario's Then"
+  done
+}
+
 # assert_hex_len <hex> <len> <what> — the length field is the byte count of that same record's hex payload, so a
 # count cannot be satisfied by a retyped number or by the other direction.
 assert_hex_len() {
@@ -446,6 +496,12 @@ private def awaitUnitCell (cell : LeanIn.Task.Join (Except IO.Error Unit)) :
   let t : LeanIn.Task.Task (Except IO.Error Unit) := ⟨cell, cancel⟩
   let _ ← LeanIn.Task.Async.await t
   pure ()
+
+/-- Await a spawned task's value as a value of the error-channel computation rather than throwing it, so the
+caller can bind an expected `.error` result's fields. -/
+private def awaitTaskResult {α : Type} (t : LeanIn.Task.Task α) :
+    LeanIn.Task.EAsync IO.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await t)
 
 /-- Run one computation as an item on `worker`'s pinned lane and await it. The item's completion is resolved
 onto the same lane, so the caller's continuation resumes there too. -/
@@ -749,14 +805,15 @@ private def runUp3 (pathPinned pathEcho pathAccept : ByteArray) : IO UInt32 := d
 
 /-! ## UP2 — pinned accept -/
 
-/-- UP2 pinned body on the accepting carrier: echo one line through the accepted pinned handle, record the
-accepting carrier's worker, the connection's accepting loop id and the echoed bytes, store the handle, and stay
-parked until the foreign attempt has completed. -/
+/-- UP2 pinned body on the accepting carrier: store the accepted handle, echo one line through it, record the
+accepting carrier's worker, the connection's accepting loop id and the echoed bytes, park on the done gate, then
+fail with the typed join-probe error so the serve's joined-body failure is observable from its result. -/
 private def up2Body {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (pcRef : IO.Ref (Option LeanIn.Runtime.PinnedConn))
     (fields : IO.Ref (List String))
     (readyCell : LeanIn.Task.Join (Except IO.Error Unit))
     (doneGate : DoneGate) : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
+  ownerIO pc (pcRef.set (some pc))
   let data ← readPinnedLine pc ByteArray.empty
   LeanIn.Runtime.PinnedConn.send pc data
   let loop? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
@@ -765,10 +822,9 @@ private def up2Body {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     addField fields ("acceptedLoopId=" ++ natText loop?)
     addField fields ("replyHex=" ++ hexBytes data)
     addField fields ("replyLen=" ++ toString data.size)
-    pcRef.set (some pc)
   ownerIO pc (LeanIn.Task.Join.resolveFirst readyCell (lanePush e 0) (.ok ()))
   let _ ← LeanIn.Runtime.PinnedConn.awaitLeaf pc (fun resume => doneGate.register resume)
-  pure ()
+  LeanIn.Runtime.Pinned.fail (IO.userError "up2 join probe: the body completed its pinned echo")
 
 /-- UP2 foreign-attempt helper: wait for the body's echo to finish, serve an owned accepted connection on
 worker 1 through `Conn.servePinned` and fire the off-owner send on the stored accepted handle from that body,
@@ -789,8 +845,9 @@ private def up2ForeignHelper {cap : Nat} (e : LeanIn.Runtime.Executor cap) (path
     liftIO (addFailure fields ("foreignHelper:" ++ errorKind err ++ ":" ++ errorText err))
   liftIO doneGate.signal
 
-/-- UP2 main program on worker 0: bind the path listener on the calling carrier, launch the foreign-attempt
-helper, serve one connection pinned through `Unix.servePinned`, and await the helper. -/
+/-- UP2 main program on worker 0: bind the path listener on the calling carrier, spawn the foreign-attempt
+helper and the pinned serve task, await the helper's gate release, then await the serve task's result and bind
+its joined-body failure. -/
 private def up2Program {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (path0 path1 : ByteArray) (fields : IO.Ref (List String)) :
     LeanIn.Task.EAsync IO.Error Unit := do
@@ -802,18 +859,23 @@ private def up2Program {cap : Nat} (e : LeanIn.Runtime.Executor cap)
   let hooks ← liftIO LeanIn.Runtime.Hooks.new
   let helperTask ← liftIO (LeanIn.Runtime.spawnCallerLane e
     (up2ForeignHelper e path1 pcRef fields readyCell doneGate))
-  try
-    LeanIn.Net.Unix.servePinned e hooks l 1 (up2Body e pcRef fields readyCell doneGate)
-    liftIO (addField fields "serve=ok")
-  catch err =>
-    liftIO do
-      LeanIn.Task.Join.resolveFirst readyCell (lanePush e 0) (.error err)
-      addFailure fields ("serve:" ++ errorKind err ++ ":" ++ errorText err)
+  let serveTask ← liftIO (LeanIn.Runtime.spawnCallerLane e
+    (LeanIn.Net.Unix.servePinned e hooks l 1 (up2Body e pcRef fields readyCell doneGate)))
   try
     let _ ← LeanIn.Task.Async.await helperTask
     pure ()
   catch err =>
     liftIO (addFailure fields ("foreignHelper:" ++ errorKind err ++ ":" ++ errorText err))
+  let serveResult ← awaitTaskResult serveTask
+  match serveResult with
+  | .error err =>
+      liftIO do
+        addField fields "serveJoined=ok"
+        addField fields ("serveFailureText=" ++ errorText err)
+  | .ok () =>
+      liftIO do
+        addField fields "serveJoined=early"
+        addFailure fields "the pinned serve returned ok without the body's join-probe failure"
   let _ ← LeanIn.Net.Unix.listener.close l
   pure ()
 
@@ -1221,12 +1283,13 @@ print("udsPeer|UP3|sentHex=%s|sentLen=%d|receivedHex=%s|receivedLen=%d"
 up2() {
   local path0="$tmp/up2-echo.sock" path1="$tmp/up2-accept.sock"
   local out rc rec peer_out peer_rc
-  local serve owner_worker reply_hex reply_len accepted_loop
+  local owner_worker reply_hex reply_len accepted_loop
   local foreign_lane foreign_attempt foreign_text foreign_owner
   local parsed_lane parsed_owner
   local peer_sent peer_sent_len peer_received peer_received_len
   local echo_pid accept_pid
 
+  serve_joined_control
   start_echo_client "$path0" "$tmp/up2.peer" "$tmp/up2.peer.err"
   echo_pid="${peer_pids[${#peer_pids[@]}-1]}"
   start_accept_client "$path1" "$tmp/up2-accept.peer" "$tmp/up2-accept.peer.err"
@@ -1238,9 +1301,8 @@ up2() {
   rec="$(only_record "$out" "uds|UP2|" "the UP2 driver")"
   parse_record "$rec" "uds|UP2|" "the UP2 driver record"
   require_no_failure "the UP2 driver record"
-  bound_field serve serve "the UP2 driver record"
-  [ "$serve" = ok ] ||
-    then_failed "UP2: the pinned serve reported [$serve], not ok (record: $rec)"
+  serve_joined_ok ||
+    then_failed "UP2: the record does not bind serveJoined=ok with the body's join-probe failure text (record: $rec)"
   bound_field owner_worker ownerWorker "the UP2 driver record"
   [ "$owner_worker" = 0 ] ||
     then_failed "UP2: the record declares ownerWorker=[$owner_worker], not the accepting carrier worker 0 (record: $rec)"
