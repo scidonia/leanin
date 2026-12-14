@@ -1019,8 +1019,10 @@ names; they are not supported consumer-facing API, carry no downstream stability
 for downstream use. The fixture reaches `Io.wakeCarrierLoop` only through its private test-local
 `wakeOwnerLoop` alias, which neither widens the helper nor promises anything about its shape: the
 runtime helper is not a new supported user route. This change adds no new supported consumer-facing
-API. RH20's stop path remains the existing `CarrierLoop.stop` reached through the fixture's private
-`carrierLoopStopAlias`; no public stop route is exposed.
+API. The supported public rehome route is `Runtime.Net.Conn.rehome`, which delegates to `Io.rehome`;
+`Io.rehome` is an internal implementation entry, not supported consumer-facing API, and carries no
+downstream stability promise. RH20 uses the existing `CarrierLoop.stop` through the fixture's private
+`carrierLoopStopAlias`; this adds no new public stop route.
 
 ## RH20 — an off-owner stop is refused and the owner still tears the loop down
 
@@ -1028,8 +1030,8 @@ API. RH20's stop path remains the existing `CarrierLoop.stop` reached through th
 
 **Boundary.** `lake exe rehomeTest RH20`, then the private fixture-local test-only alias in
 `LeanIn/Exe/RehomeTest.lean`, which wraps the existing public `CarrierLoop.stop`, invoked from the driver
-thread while a different thread owns the loop. The alias is a test seam; no public `CarrierLoop.stop` route
-is advertised.
+thread while a different thread owns the loop. The alias only reaches the existing `CarrierLoop.stop`; it
+adds no new stop entry point.
 
 **Given.** The owner thread creates, binds, bootstraps and registers its carrier loop, records its
 thread id, and waits on a one-shot latch. The driver thread is not the owner. While the owner is gated
