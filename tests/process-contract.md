@@ -335,10 +335,16 @@ fired on worker 1, and W's continuation records its firing lane identity and the
 * `process|spawn|route=pinned|case=owner-lane|result=ok|pid=<decimal>|lane=0`;
 * `process|wait|route=pinned|case=owner-lane|result=exited|status=0|lane=0|waiter=0`;
 * `process|spawn|route=pinned|case=off-owner-waiter|result=ok|pid=<decimal>|lane=0`;
-* `process|wait|route=pinned|case=off-owner-waiter|result=exited|status=0|lane=0|waiter=1` — the discriminating
+* `process|wait|route=pinned|case=off-owner-waiter|result=exited|status=0|lane=0|waiter=1` — the asserted
   relation: `lane=0` (the continuation carries the owner lane's firing identity) while `waiter=1` (the lane
-  whose step called `wait`); a shared-routed wake would resume the continuation without the owner lane's
-  firing identity or on worker 1, either of which fails here;
+  whose step called `wait`), so the wake reaches the cross-lane parked waiter with owner-lane identity; the
+  registration provably precedes the child's exit (the child cannot exit while the driver holds the FIFO
+  writer, and the writer closes only after W registers), so there is no inline resume. This relation does
+  not discriminate the delivery route; the route-level fact — that the termination wake takes the pinned
+  admission push — is established by PP4's prerequisite-blocked pair (the pre-fix hang at `38b9beb` where the
+  empty `.refused` branch drops the waiter, plus the post-fix resolution of the same choreography; a
+  shared-routed wake would have delivered at the base because the waiter's shared route lives on the
+  still-live E2);
 * `process|spawn|route=carrier|case=unpinned-control|result=ok|pid=<decimal>`;
 * `process|wait|route=carrier|case=unpinned-control|result=exited|status=5`, with no `lane` field.
 
