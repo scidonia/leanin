@@ -783,8 +783,11 @@ word is set and no waiter is notified. That is the whole point of the verb — a
 marks the payload multi-threaded and appends it to the cell's owner-only FIFO, acquiring no mutex and entering
 neither the readiness nor the broadcast path.
 
-Safe only for a caller that is worker `i`'s carrier. A delivery that may arrive from another thread takes
-`tryPushPinnedRaw` instead, which reports whether the executor admitted it. -/
+Safe for a caller that is worker `i`'s carrier, and for the group-teardown route cleanup, which resumes a
+parked accept from the leaving carrier's own thread and may push onto a cell whose owner has already
+destroyed it — that late push is refused by drop at the C tombstone boundary. A delivery that may arrive
+from another thread and must be admitted or refused as a value takes `tryPushPinnedRaw` instead, which
+reports whether the executor admitted it. -/
 def Executor.pushPinnedOwnerRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit :=
   LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell i) x
 

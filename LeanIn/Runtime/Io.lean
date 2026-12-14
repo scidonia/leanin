@@ -6055,7 +6055,9 @@ def Listener.ownerWorker (l : Listener) : Nat := (l.toImpl).ownerWorker
 
 /-- Stop this listener's accept side and fail its parked accept, delivering through `push?` when given and
 through the route the accept registered otherwise. A stopped accept is terminal for the accepting loop; the
-registered route is the owner's, so a caller off the owning carrier must pass the foreign verb. -/
+registered route is the owner's, so a caller off the owning carrier must pass the foreign verb — except
+the group-teardown cleanup, which delivers through the owner's route from the leaving carrier's thread
+and relies on the tombstone's refused-by-drop to absorb a push onto an already-destroyed cell. -/
 private def Listener.abortAcceptUsing (l : Listener)
     (push? : Option (Task.Item → BaseIO Unit)) : IO Unit := do
   let li := l.toImpl
