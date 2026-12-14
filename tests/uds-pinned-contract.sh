@@ -2,6 +2,7 @@
 # Pinned Unix-domain connect and promotion-compatibility contract: see tests/uds-pinned-contract.md.
 #
 #   nix develop -c bash tests/uds-pinned-contract.sh UP1
+#   nix develop -c bash tests/uds-pinned-contract.sh UP2
 #   nix develop -c bash tests/uds-pinned-contract.sh UP3
 #
 # The fixture builds the link objects it consumes — the `:o` facet of the Unix-domain module and of the pipe
@@ -92,11 +93,11 @@ driver_status() {
 }
 
 [ "$#" -eq 1 ] ||
-  setup_error "expected one scenario id" "usage: nix develop -c bash tests/uds-pinned-contract.sh <UP1|UP3>"
+  setup_error "expected one scenario id" "usage: nix develop -c bash tests/uds-pinned-contract.sh <UP1|UP2|UP3>"
 scenario="$1"
 case "$scenario" in
-UP1 | UP3) : ;;
-*) setup_error "unknown scenario '$scenario'" "known: UP1, UP3" ;;
+UP1 | UP2 | UP3) : ;;
+*) setup_error "unknown scenario '$scenario'" "known: UP1, UP2, UP3" ;;
 esac
 
 tmp="$(mktemp -d)"
@@ -228,6 +229,14 @@ probe_absent() {
       *"unknown identifier"*"LeanIn.Runtime.Io.connectPipePinnedChecked"*) [ "$id" = UP3 ] || return 1 ;;
       *"invalid field"*"LeanIn.Runtime.Io.connectPipePinnedChecked"*) [ "$id" = UP3 ] || return 1 ;;
       *"unknown constant"*"LeanIn.Runtime.Io.connectPipePinnedChecked"*) [ "$id" = UP3 ] || return 1 ;;
+      *"Unknown identifier \`LeanIn.Net.Unix.servePinned\`"*) [ "$id" = UP2 ] || return 1 ;;
+      *"unknown identifier"*"LeanIn.Net.Unix.servePinned"*) [ "$id" = UP2 ] || return 1 ;;
+      *"invalid field"*"LeanIn.Net.Unix.servePinned"*) [ "$id" = UP2 ] || return 1 ;;
+      *"unknown constant"*"LeanIn.Net.Unix.servePinned"*) [ "$id" = UP2 ] || return 1 ;;
+      *"Unknown identifier \`LeanIn.Runtime.servePinnedJoin\`"*) [ "$id" = UP2 ] || return 1 ;;
+      *"unknown identifier"*"LeanIn.Runtime.servePinnedJoin"*) [ "$id" = UP2 ] || return 1 ;;
+      *"invalid field"*"LeanIn.Runtime.servePinnedJoin"*) [ "$id" = UP2 ] || return 1 ;;
+      *"unknown constant"*"LeanIn.Runtime.servePinnedJoin"*) [ "$id" = UP2 ] || return 1 ;;
       *) return 1 ;;
       esac
       ;;
@@ -258,6 +267,26 @@ private def probeAwaitShared :
       (LeanIn.Task.EAsync.fail (IO.userError "probe") : LeanIn.Task.EAsync IO.Error Unit))
 
 private def probePinnedConnType (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.PinnedConn := pc
+LEAN
+    ;;
+  UP2)
+    cat >"$tmp/RouteProbe.lean" <<'LEAN'
+import LeanIn
+import LeanIn.Net.Unix
+
+open LeanIn
+
+private def probeServePinned {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (hooks : LeanIn.Runtime.Hooks) (l : LeanIn.Net.Unix.Listener)
+    (body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit) :
+    LeanIn.Task.EAsync IO.Error Unit :=
+  LeanIn.Net.Unix.servePinned e hooks l 1 body
+
+private def probeServePinnedJoin {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (hooks : LeanIn.Runtime.Hooks) (l : LeanIn.Runtime.Listener)
+    (body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit) :
+    LeanIn.Task.EAsync IO.Error Unit :=
+  LeanIn.Runtime.servePinnedJoin e hooks l 1 body
 LEAN
     ;;
   UP3)
@@ -718,6 +747,95 @@ private def runUp3 (pathPinned pathEcho pathAccept : ByteArray) : IO UInt32 := d
   say s!"uds|UP3|{String.intercalate "|" (← fields.get)}"
   return 0
 
+/-! ## UP2 — pinned accept -/
+
+/-- UP2 pinned body on the accepting carrier: echo one line through the accepted pinned handle, record the
+accepting carrier's worker, the connection's accepting loop id and the echoed bytes, store the handle, and stay
+parked until the foreign attempt has completed. -/
+private def up2Body {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (pcRef : IO.Ref (Option LeanIn.Runtime.PinnedConn))
+    (fields : IO.Ref (List String))
+    (readyCell : LeanIn.Task.Join (Except IO.Error Unit))
+    (doneGate : DoneGate) : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
+  let data ← readPinnedLine pc ByteArray.empty
+  LeanIn.Runtime.PinnedConn.send pc data
+  let loop? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
+  ownerIO pc do
+    addField fields "ownerWorker=0"
+    addField fields ("acceptedLoopId=" ++ natText loop?)
+    addField fields ("replyHex=" ++ hexBytes data)
+    addField fields ("replyLen=" ++ toString data.size)
+    pcRef.set (some pc)
+  ownerIO pc (LeanIn.Task.Join.resolveFirst readyCell (lanePush e 0) (.ok ()))
+  let _ ← LeanIn.Runtime.PinnedConn.awaitLeaf pc (fun resume => doneGate.register resume)
+  pure ()
+
+/-- UP2 foreign-attempt helper: wait for the body's echo to finish, serve an owned accepted connection on
+worker 1 through `Conn.servePinned` and fire the off-owner send on the stored accepted handle from that body,
+then release the body's done gate whether or not the attempt completed. -/
+private def up2ForeignHelper {cap : Nat} (e : LeanIn.Runtime.Executor cap) (path1 : ByteArray)
+    (pcRef : IO.Ref (Option LeanIn.Runtime.PinnedConn))
+    (fields : IO.Ref (List String))
+    (readyCell : LeanIn.Task.Join (Except IO.Error Unit))
+    (doneGate : DoneGate) : LeanIn.Task.EAsync IO.Error Unit := do
+  let attempt : LeanIn.Task.EAsync IO.Error Unit := do
+    let readyCancel ← liftIO LeanIn.Task.Cancel.new
+    let readyTask : LeanIn.Task.Task (Except IO.Error Unit) := ⟨readyCell, readyCancel⟩
+    let _ ← LeanIn.Task.Async.await readyTask
+    runOnLaneOn e 1 (acceptAndServe e 1 path1 (up1AttemptBody pcRef fields "foreign"))
+  try
+    attempt
+  catch err =>
+    liftIO (addFailure fields ("foreignHelper:" ++ errorKind err ++ ":" ++ errorText err))
+  liftIO doneGate.signal
+
+/-- UP2 main program on worker 0: bind the path listener on the calling carrier, launch the foreign-attempt
+helper, serve one connection pinned through `Unix.servePinned`, and await the helper. -/
+private def up2Program {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (path0 path1 : ByteArray) (fields : IO.Ref (List String)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  liftIO (addField fields "foreignLane=1")
+  let l ← LeanIn.Net.Unix.listener.bind path0
+  let pcRef ← liftIO (IO.mkRef (none : Option LeanIn.Runtime.PinnedConn))
+  let readyCell ← liftIO (LeanIn.Task.Join.new (α := Except IO.Error Unit))
+  let doneGate ← liftIO DoneGate.new
+  let hooks ← liftIO LeanIn.Runtime.Hooks.new
+  let helperTask ← liftIO (LeanIn.Runtime.spawnCallerLane e
+    (up2ForeignHelper e path1 pcRef fields readyCell doneGate))
+  try
+    LeanIn.Net.Unix.servePinned e hooks l 1 (up2Body e pcRef fields readyCell doneGate)
+    liftIO (addField fields "serve=ok")
+  catch err =>
+    liftIO do
+      LeanIn.Task.Join.resolveFirst readyCell (lanePush e 0) (.error err)
+      addFailure fields ("serve:" ++ errorKind err ++ ":" ++ errorText err)
+  try
+    let _ ← LeanIn.Task.Async.await helperTask
+    pure ()
+  catch err =>
+    liftIO (addFailure fields ("foreignHelper:" ++ errorKind err ++ ":" ++ errorText err))
+  let _ ← LeanIn.Net.Unix.listener.close l
+  pure ()
+
+/-- UP2 runner: one executor with two workers and two bound carrier loops; the driver program runs on worker
+0's pinned caller lane and the foreign attempt runs on worker 1's carrier. -/
+private def runUp2 (path0 path1 : ByteArray) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← LeanIn.Runtime.startCarriers e 2
+  let fields ← IO.mkRef ([] : List String)
+  let done ← Latch.new
+  let guarded : LeanIn.Task.EAsync IO.Error Unit := do
+    try
+      up2Program e path0 path1 fields
+    catch err =>
+      liftIO (addFailure fields (errorKind err ++ ":" ++ errorText err))
+    liftIO done.signal
+  let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+  done.wait
+  stopJoin fields carriers
+  say s!"uds|UP2|{String.intercalate "|" (← fields.get)}"
+  return 0
+
 end UdsPinnedContract
 
 public def main (args : List String) : IO UInt32 :=
@@ -725,10 +843,12 @@ public def main (args : List String) : IO UInt32 :=
   match args with
   | ["UP1", echoPath, path0, path1, path2] =>
       UdsPinnedContract.runUp1 (bytes echoPath) (bytes path0) (bytes path1) (bytes path2)
+  | ["UP2", path0, path1] =>
+      UdsPinnedContract.runUp2 (bytes path0) (bytes path1)
   | ["UP3", pathPinned, pathEcho, pathAccept] =>
       UdsPinnedContract.runUp3 (bytes pathPinned) (bytes pathEcho) (bytes pathAccept)
   | _ => do
-      IO.eprintln "usage: udsPinnedContract UP1 <echoPath> <path0> <path1> <path2> | UP3 <pathPinned> <pathEcho> <pathAccept>"
+      IO.eprintln "usage: udsPinnedContract UP1 <echoPath> <path0> <path1> <path2> | UP2 <path0> <path1> | UP3 <pathPinned> <pathEcho> <pathAccept>"
       return 2
 LEAN
 }
@@ -810,6 +930,40 @@ wait_ready_file() { # <path> <what>
     sleep 0.02
   done
   setup_error "$what did not start listening" "$(cat "$tmp"/*.peer.err 2>/dev/null || true)"
+}
+
+# The UP2 echo peer is the connecting client: it retries until the driver's listener is bound, sends one fixed
+# line, reads the echoed line back, and records what it sent and received.
+start_echo_client() { # <sock> <out> <err>
+  local sock="$1" out="$2" err="$3"
+  bounded python3 -u -c '
+import socket, sys, time
+path = sys.argv[1]
+data = b"up2-echo-request\n"
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+last = None
+for _ in range(3000):
+    try:
+        s.connect(path)
+        last = None
+        break
+    except OSError as e:
+        last = e
+        time.sleep(0.01)
+if last is not None:
+    raise last
+s.sendall(data)
+received = b""
+while not received.endswith(b"\n"):
+    b = s.recv(4096)
+    if not b:
+        break
+    received += b
+s.close()
+print("udsPeer|UP2|sentHex=%s|sentLen=%d|receivedHex=%s|receivedLen=%d"
+      % (data.hex(), len(data), received.hex(), len(received)))
+' "$sock" >"$out" 2>"$err" &
+  peer_pids+=("$!")
 }
 
 start_accept_client() { # <sock> <out> <err>
@@ -1064,8 +1218,88 @@ print("udsPeer|UP3|sentHex=%s|sentLen=%d|receivedHex=%s|receivedLen=%d"
   note "UP3|ok|$rec|$peer_out"
 }
 
+up2() {
+  local path0="$tmp/up2-echo.sock" path1="$tmp/up2-accept.sock"
+  local out rc rec peer_out peer_rc
+  local serve owner_worker reply_hex reply_len accepted_loop
+  local foreign_lane foreign_attempt foreign_text foreign_owner
+  local parsed_lane parsed_owner
+  local peer_sent peer_sent_len peer_received peer_received_len
+  local echo_pid accept_pid
+
+  start_echo_client "$path0" "$tmp/up2.peer" "$tmp/up2.peer.err"
+  echo_pid="${peer_pids[${#peer_pids[@]}-1]}"
+  start_accept_client "$path1" "$tmp/up2-accept.peer" "$tmp/up2-accept.peer.err"
+  accept_pid="${peer_pids[${#peer_pids[@]}-1]}"
+
+  out="$(bounded "$driver" UP2 "$path0" "$path1" 2>"$tmp/up2.err")"
+  rc=$?
+  driver_status "the UP2 driver" "$rc" "$out" "$tmp/up2.err"
+  rec="$(only_record "$out" "uds|UP2|" "the UP2 driver")"
+  parse_record "$rec" "uds|UP2|" "the UP2 driver record"
+  require_no_failure "the UP2 driver record"
+  bound_field serve serve "the UP2 driver record"
+  [ "$serve" = ok ] ||
+    then_failed "UP2: the pinned serve reported [$serve], not ok (record: $rec)"
+  bound_field owner_worker ownerWorker "the UP2 driver record"
+  [ "$owner_worker" = 0 ] ||
+    then_failed "UP2: the record declares ownerWorker=[$owner_worker], not the accepting carrier worker 0 (record: $rec)"
+  bound_field reply_hex replyHex "the UP2 driver record"
+  bound_field reply_len replyLen "the UP2 driver record"
+  assert_hex_len "$reply_hex" "$reply_len" "UP2 reply"
+  [ -n "$reply_hex" ] || then_failed "UP2: the pinned body read no reply bytes (record: $rec)"
+  bound_field accepted_loop acceptedLoopId "the UP2 driver record"
+  [[ "$accepted_loop" =~ ^[0-9]+$ ]] ||
+    then_failed "UP2: acceptedLoopId [$accepted_loop] is not the accepting loop thread's numeric id"
+  bound_field foreign_lane foreignLane "the UP2 driver record"
+  [ "$foreign_lane" != "$owner_worker" ] ||
+    then_failed "UP2: the foreign attempt lane [$foreign_lane] is not a different worker index from the owner [$owner_worker]"
+  bound_field foreign_attempt foreignAttempt "the UP2 driver record"
+  [ "$foreign_attempt" = refused ] ||
+    then_failed "UP2: the foreign send reported [$foreign_attempt], not refused (record: $rec)"
+  bound_field foreign_text foreignRefusalText "the UP2 driver record"
+  parse_lane_refusal "$foreign_text" "UP2 foreign"
+  parsed_lane="$PARSED_ATTEMPT"
+  parsed_owner="$PARSED_OWNER"
+  [ "$parsed_lane" = "$foreign_lane" ] ||
+    then_failed "UP2: the foreign refusal names attempt worker [$parsed_lane], not the record lane [$foreign_lane]"
+  [ "$parsed_owner" = "$owner_worker" ] ||
+    then_failed "UP2: the foreign refusal names owner worker [$parsed_owner], not [$owner_worker]"
+  [ "$parsed_lane" != "$parsed_owner" ] ||
+    then_failed "UP2: the foreign refusal binds the same worker on both sides: [$foreign_text]"
+  bound_field foreign_owner foreignRefusalOwner "the UP2 driver record"
+  [ "$foreign_owner" = "$parsed_owner" ] ||
+    then_failed "UP2: the record's foreignRefusalOwner [$foreign_owner] does not bind the parsed owner [$parsed_owner]"
+
+  wait "$echo_pid"
+  peer_rc=$?
+  [ "$peer_rc" -eq 0 ] ||
+    then_failed "UP2: the echo peer did not complete its side (exit $peer_rc): $(cat "$tmp/up2.peer.err")"
+  peer_out="$(cat "$tmp/up2.peer")"
+  parse_record "$(only_record "$peer_out" "udsPeer|UP2|" "the UP2 echo peer")" \
+    "udsPeer|UP2|" "the UP2 echo peer record"
+  bound_field peer_sent sentHex "the UP2 echo peer record"
+  bound_field peer_sent_len sentLen "the UP2 echo peer record"
+  bound_field peer_received receivedHex "the UP2 echo peer record"
+  bound_field peer_received_len receivedLen "the UP2 echo peer record"
+  assert_hex_len "$peer_sent" "$peer_sent_len" "UP2 peer echo"
+  assert_hex_len "$peer_received" "$peer_received_len" "UP2 peer received"
+  [ -n "$peer_sent" ] || then_failed "UP2: the echo peer sent no bytes"
+  [ "$reply_hex" = "$peer_sent" ] ||
+    then_failed "UP2: the pinned body echoed [$reply_hex], not the peer's sent bytes [$peer_sent]"
+  [ "$peer_received" = "$peer_sent" ] ||
+    then_failed "UP2: the echo peer received [$peer_received] and sent [$peer_sent], which differ"
+
+  wait "$accept_pid"
+  peer_rc=$?
+  [ "$peer_rc" -eq 0 ] ||
+    then_failed "UP2: the accept-socket peer did not connect (exit $peer_rc): $(cat "$tmp/up2-accept.peer.err")"
+  note "UP2|ok|$rec|$peer_out"
+}
+
 build_and_link "$scenario"
 case "$scenario" in
 UP1) up1 ;;
+UP2) up2 ;;
 UP3) up3 ;;
 esac

@@ -1,11 +1,12 @@
-# Pinned Unix-domain connect and promotion compatibility contract
+# Pinned Unix-domain connect, accept and promotion compatibility contract
 
 The subject is the filesystem-path Unix-domain pinned route added beside the existing
 `LeanIn.Net.Unix` listener and connector: `Unix.connectPinned` reaches a path socket born pinned on the calling
-step's carrier and returns the opaque `Runtime.PinnedConn`, and the same handle participates in the established
-`Conn.servePinned` promotion checks. The scenarios drive those public entries, with one local Python `AF_UNIX`
-peer per exchange inside a temporary directory. No scenario reaches a network service, a language model or a live
-clock, and none asserts on elapsed time: a watchdog only bounds an invocation that does not finish.
+step's carrier and returns the opaque `Runtime.PinnedConn`, `Unix.servePinned` serves path-listener connections
+pinned on the accepting carrier, and the same handle participates in the established `Conn.servePinned`
+promotion checks. The scenarios drive those public entries, with one local Python `AF_UNIX` peer per exchange
+inside a temporary directory. No scenario reaches a network service, a language model or a live clock, and none
+asserts on elapsed time: a watchdog only bounds an invocation that does not finish.
 
 The driver is a temporary native executable, because the entry points behind these records are native bindings
 that `lean --run` cannot invoke. `tests/uds-pinned-contract.sh` writes its Lean source into a temporary
@@ -21,10 +22,10 @@ scenario's route probe has run, so a tree without the route reports the route's 
 missing object; these object-facet builds are the driver run's own setup, not a product behaviour. Nothing
 tracked is added and no Lake target or executable changes.
 
-Run one scenario with `nix develop -c bash tests/uds-pinned-contract.sh UP1`, or
-`nix develop -c bash tests/uds-pinned-contract.sh UP3`, from the repository root. This pair covers `UP1` and
-`UP3`; the pinned-accept scenario (`UP2`) is not defined by this fixture at this revision. The script's exit
-status classifies a run exactly:
+Run one scenario with `nix develop -c bash tests/uds-pinned-contract.sh UP1`,
+`nix develop -c bash tests/uds-pinned-contract.sh UP2`, or `nix develop -c bash tests/uds-pinned-contract.sh UP3`,
+from the repository root. This pair covers `UP1`, `UP2` and `UP3`. The script's exit status classifies a run
+exactly:
 
 | status | classification |
 | --- | --- |
@@ -39,8 +40,9 @@ status classifies a run exactly:
 of the behaviour under test: the driver produced no record, so nothing was asserted. The fixture distinguishes an
 absent route from a broken one by building the named module first and then compiling a probe that names only
 that scenario's public surface: for `UP1`, `Unix.connectPinned`, `Runtime.PinnedConn`,
-`Pinned.awaitShared` and `Shared.ofEAsync`; for `UP3`, `Io.connectPipePinnedChecked`. A build or
-probe failure whose diagnostics are exactly the absent module or the absent route names is the route's absence,
+`Pinned.awaitShared` and `Shared.ofEAsync`; for `UP2`, `Unix.servePinned` and `Runtime.servePinnedJoin`; for
+`UP3`, `Io.connectPipePinnedChecked`. A build or probe failure whose diagnostics are exactly the absent module or
+the absent route names is the route's absence,
 which status `3` reports; any other build, probe, link or loader error is setup (`2`), because it would not
 establish the absence. Once the probe accepts the route, the driver's own elaboration is part of the scenario's
 `Then`: a driver that does not elaborate fails with `1`, not `2`. `124` and `137` are neither a `Then` nor a setup
@@ -58,13 +60,24 @@ At base revision `370903978f33a3f88911619ff9e18bf70a9d9fe0` the pinned Unix-doma
 under every name: `LeanIn/Net/Unix.lean` exposes only the unpinned `connector.connect` → `Io.connectPipe` and no
 `Pinned` symbol, the pinned connect route in `LeanIn/Runtime/Io.lean` matches only `Std.Net.SocketAddress`
 (`connectPinnedAttempt`/`connectPinnedChecked`), and no `connectPipePinned*`, `Unix.connectPinned`,
-`servePinnedJoin` or `Unix.servePinned` exists anywhere. Running `UP1` or `UP3` at that revision reports status
-`3`: the route's own absence is the observation and no record was produced. The unpinned Unix-domain route works
-at that revision (`nix develop -c bash tests/uds-listener-contract.sh UDS1` passes and the route probe accepts
-`Unix.listener`/`Unix.connector`), so the fixture's record parsing and peer exchange already bind an existing
-route; in the `UP1` run the same peer echo and field bindings apply to the pinned connect, and in the `UP3` run the
-unpinned echo exchange and the direct pinned serve of an unpinned accepted connection are the controls for the
-born-pinned refusal.
+`servePinnedJoin` or `Unix.servePinned` exists anywhere. At that revision no single-listener pinned serve for
+path listeners exists under any name either: the base's pinned accepted-side entries are the TCP group route
+(`serveGroupCarriers`) and the `Conn.servePinned` opt-in, no capability-level pinned serve exists for
+`Unix.Listener`, and no `servePinnedJoin`/`Unix.servePinned` symbol exists anywhere. The accepted-side
+equivalent exposure at base is the two-step accept plus `Conn.servePinned`: an accepted path-listener connection
+could be pinned by two caller steps, with the route installed only at the `servePinned` call and no joined serve
+entry. What `UP2` pins is the one-entry serve that installs the accepting carrier's route before the body's
+first step and joins every body before returning, which is absent under any name at base. Running `UP1`, `UP2` or
+`UP3` at that revision reports status `3`: each scenario's own probe names its surface (`Unix.connectPinned` and
+`Runtime.PinnedConn` for `UP1`; `Unix.servePinned` and `Runtime.servePinnedJoin` for `UP2`;
+`Io.connectPipePinnedChecked` for `UP3`), the route's own absence is the observation, and no record was produced.
+The unpinned Unix-domain route works at that revision (`nix develop -c bash tests/uds-listener-contract.sh UDS1`
+passed at the isolated base copy, and the route probe accepts `Unix.listener`/`Unix.connector`), so the fixture's
+record parsing and peer exchange already bind an existing
+route; in the `UP1` run the same peer echo and field bindings apply to the pinned connect, in the `UP2` run the
+foreign attempt's own serve completes on the connection it owns as the same-call control for the refusal
+detector, and in the `UP3` run the unpinned echo exchange and the direct pinned serve of an unpinned accepted
+connection are the controls for the born-pinned refusal.
 
 ## UP1 — a pinned connect is born owned on the calling carrier
 
@@ -108,6 +121,54 @@ handle that stays open. It asserts the refusal the public `PinnedConn.send` repo
 indices, not the opaque owner token, and it does not exercise the connect deadline, a timed-out connect, or
 repeated concurrent attempts. The accept-socket peers exist only to keep a serve body open on the target lanes;
 they carry no asserted payload.
+
+## UP2 — a path listener serves an accepted connection pinned on the accepting carrier
+
+**Actor:** a downstream Lean driver binding a path listener on the calling driver's own carrier loop (worker `0`)
+and serving through `Unix.servePinned`/`Runtime.servePinnedJoin`, with one local Python `AF_UNIX` echo peer as
+the connecting client.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-pinned-contract.sh UP2`. The temporary driver
+runs its main program on worker `0`'s pinned lane of an executor with two workers, binds the path listener on
+that carrier loop, launches a foreign-attempt helper, serves one connection through `Unix.servePinned` with a
+pinned body that echoes the peer's line and then waits on the done gate, and has the helper serve an owned
+accepted connection on worker `1` and attempt a send on the accepted handle from that body; the fixture observes
+the driver's record and the echo peer's record.
+
+**Given:** a fresh path for the subject listener inside the fixture's temporary directory, with a Python client
+peer that connects to it, sends one fixed line and records what it sent and received; a fresh path for the
+foreign attempt's listener, fed by an accept-socket peer; one executor with two workers and two bound carrier
+loops.
+
+**When:** the caller invokes the scenario once; the driver binds its listener, calls `Unix.servePinned` for one
+connection, and its body receives the peer's line, sends it back through the same pinned handle, records the
+carrier worker, the accepting loop id and the echoed bytes, stores the handle, resolves the helper's ready cell
+and parks on the done gate; the helper then serves the second connection pinned on worker `1` and fires an
+off-owner `PinnedConn.send` on the stored accepted handle before releasing the gate.
+
+**Then:** `serve` reports `ok` — `servePinnedJoin` completed with `n = 1` and the body joined; `ownerWorker` is
+`0` — the driver's declaration of the accepting carrier's worker; `replyHex` is nonempty and equals the echo
+peer's `sentHex` byte-for-byte with `replyLen` derived from `replyHex` — the accepted connection completed I/O
+in its pinned body through `PinnedConn.recv`/`send`; `acceptedLoopId` is a numeric value (a digit string) — the
+body's `PinnedConn.acceptedLoopId?` observation naming the accepting carrier's loop thread (a diagnostic binding
+whose value the outcome does not assert beyond being numeric); and the foreign attempt on worker `1` reports
+`foreignAttempt=refused` with a refusal text that parses as the whole `PinnedConn.send` owner-refusal sentence
+whose attempt lane equals `foreignLane` (`1`) and differs from `ownerWorker`, and whose owner index equals
+`ownerWorker` (`0`) and binds `foreignRefusalOwner`. A record carrying a `failure` field, a successful foreign
+send, a refusal text that is not the owner-refusal voice, or a parsed index that does not bind the declared lanes
+fails. The echo peer's own record shows the same hexadecimal payload it sent and received, with matching derived
+lengths, and the foreign attempt's own serve completes on the connection it owns.
+
+**Why:** a path listener served through one pinned entry must install the accepting carrier's pinned delivery
+route before the body's first step, run the body as a `PinnedConn → Pinned Unit` on that carrier, join every
+body before returning, and keep the same two-key owner check on the accepted handle so a foreign carrier is
+refused with the owner error rather than performing socket work.
+
+**Limits:** the scenario exercises one accepted connection, one request/reply echo in its pinned body, and one
+foreign attempt fired from worker `1` on the stored handle while the subject body stays open. It does not
+exercise a second accept, a refused installation, connection movement, or the install-refused refusal path; the
+foreign attempt's own serve is an immediately-returning control on a connection the calling step owns. The
+accept-socket peer for that control exists only to complete the accept and carries no asserted payload.
 
 ## UP3 — a born-pinned connection refuses `Conn.servePinned` while unpinned connections serve
 
