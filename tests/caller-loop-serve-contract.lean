@@ -327,11 +327,185 @@ private def runCase (peerPort : UInt16) (announcePath : String) : IO UInt32 := d
       LeanIn.Runtime.Io.stop
       return 0
 
+/-- Write one stage marker under the fixture's marker directory, newline-terminated so the fixture never reads a
+write still in flight. -/
+private def writeMarker (markerDir name : String) : IO Unit :=
+  IO.FS.writeFile ⟨markerDir ++ "/" ++ name⟩ (name ++ "\n")
+
+/-- Whether the named marker file exists with its complete `<name>\n` content. -/
+private def markerIs (markerDir name : String) : IO Bool := do
+  try
+    let text ← IO.FS.readFile ⟨markerDir ++ "/" ++ name⟩
+    pure (text == name ++ "\n")
+  catch _ => pure false
+
+/-- Wait, bounded, for one marker file; the bound is a watchdog only, never an outcome. -/
+private partial def waitForMarker (markerDir name : String) (remaining : Nat) : IO Unit := do
+  if ← markerIs markerDir name then
+    pure ()
+  else if remaining == 0 then
+    throw (IO.userError s!"the {name} marker was not observed within the bound")
+  else do
+    IO.sleep 1
+    waitForMarker markerDir name (remaining - 1)
+
+/-- Poll the public off-carrier metrics until the serving driver is recorded parked, bounded. -/
+private partial def waitForParked (handle : LeanIn.Runtime.Handle LeanIn.Task.Item 256)
+    (remaining : Nat) : IO Nat := do
+  let m ← LeanIn.Runtime.Handle.metrics handle
+  if m.parked >= 1 then
+    pure m.parked
+  else if remaining == 0 then
+    throw (IO.userError "the serving driver was not recorded parked within the bound")
+  else do
+    IO.sleep 1
+    waitForParked handle (remaining - 1)
+
+/-- What the CL2 actors recorded, each value written where the actor produced it. -/
+private structure PoolObservation where
+  handlerRan : Bool := false
+  handlerTid? : Option Nat := none
+  request? : Option String := none
+  poolSubmitted : Bool := false
+  parkedSeen? : Option Nat := none
+  pushed : Bool := false
+  childDone : Bool := false
+  childResult? : Option String := none
+  jobResult? : Option String := none
+  reply? : Option String := none
+deriving Inhabited
+
+private def boolText (b : Bool) : String :=
+  if b then "1" else "0"
+
+/-- The blocking job, entered on the pool thread: wait for the handler's `poolSubmitted` marker, poll the public
+off-carrier metrics until the serving driver is recorded parked, then push the child's root onto worker 0
+through the public `Runtime.spawn e .normal`, write `pushed`, and await the child through a public one-shot
+cell. The job's result is the child's value itself. -/
+private def poolJob (e : LeanIn.Runtime.Executor 256) (request : String)
+    (markerDir : String) (observed : Std.Mutex PoolObservation) : IO String := do
+  waitForMarker markerDir "poolSubmitted" 20000
+  let handle : LeanIn.Runtime.Handle LeanIn.Task.Item 256 := LeanIn.Runtime.handle e
+  let parked ← waitForParked handle 20000
+  observed.atomically do
+    let o ← get
+    set { o with parkedSeen? := some parked }
+  let cell ← IO.Promise.new (α := String)
+  let childStep : LeanIn.Task.Async Unit := LeanIn.Task.Async.ofIO (do
+    writeMarker markerDir "childDone"
+    let value := s!"child({request})"
+    observed.atomically do
+      let o ← get
+      set { o with childDone := true, childResult? := some value }
+    cell.resolve value)
+  let _ ← LeanIn.Runtime.spawn e .normal childStep
+  writeMarker markerDir "pushed"
+  observed.atomically do
+    let o ← get
+    set { o with pushed := true }
+  match ← IO.wait (cell.result?) with
+  | some childValue => pure childValue
+  | none => throw (IO.userError "the pool job's child cell resolved with no value")
+
+/-- The CL2 handler: the served connection writes the `poolSubmitted` marker, submits the blocking job to the
+pool, awaits it, and sends the reply derived from the job's result and the request text. -/
+private def poolHandlerBody (e : LeanIn.Runtime.Executor 256) (hooks : LeanIn.Runtime.Hooks)
+    (pool : LeanIn.Runtime.BlockingPool) (markerDir : String)
+    (observed : Std.Mutex PoolObservation) :
+    LeanIn.Runtime.Conn → LeanIn.Runtime.Shared (Except IO.Error Unit) := fun c =>
+  LeanIn.Runtime.Shared.ofEAsync (show LeanIn.Task.EAsync IO.Error Unit from do
+    let entryTid ← monadLift (show BaseIO UInt64 from IO.getTID)
+    let request ← recvSharedLine hooks c ""
+    monadLift (show IO Unit from observed.atomically do
+      let o ← get
+      set { o with handlerRan := true, handlerTid? := some entryTid.toNat,
+                   request? := some request })
+    monadLift (show IO Unit from writeMarker markerDir "poolSubmitted")
+    monadLift (show IO Unit from observed.atomically do
+      let o ← get
+      set { o with poolSubmitted := true })
+    let jobResult ← LeanIn.Runtime.spawnBlockingE pool hooks (poolJob e request markerDir observed)
+    monadLift (show IO Unit from observed.atomically do
+      let o ← get
+      set { o with jobResult? := some jobResult })
+    let reply := s!"cl2-marker:{jobResult}{request}"
+    monadLift (show IO Unit from observed.atomically do
+      let o ← get
+      set { o with reply? := some reply })
+    let _ ← LeanIn.Runtime.Conn.sendAll c hooks #[(reply ++ "\n").toUTF8]
+    pure ())
+
+private structure PoolServeReport where
+  loopOwnerTid : Nat
+  serve : Except (String × String) Unit
+
+/-- CL2: a handler on the serving loop submits to the pool and awaits it; the pool job pushes a child onto the
+serving worker's own queue while the serving driver is recorded parked, and the reply is computable only after
+that child runs. -/
+private def runPoolBlockCase (announcePath markerDir : String) : IO UInt32 := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let pool ← LeanIn.Runtime.BlockingPool.new 1
+  let observed ← Std.Mutex.new ({} : PoolObservation)
+  let report : Except String PoolServeReport ←
+    LeanIn.Runtime.withCarrierLoop fun lp => do
+      let some loopOwner ← lp.ownerTid?
+        | return .error "the caller-owned loop reports no owning thread"
+      say s!"cl2|start|loopOwnerTid={loopOwner}"
+      let announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit := fun addr _ =>
+        IO.FS.writeFile ⟨announcePath⟩ (toString addr ++ "\n")
+      let body := poolHandlerBody e hooks pool markerDir observed
+      let serve : Except (String × String) Unit ←
+        try
+          match ← LeanIn.Runtime.serveShared lp e hooks (LeanIn.Runtime.loopback 0) (some 1) announce body with
+          | .ok () => pure (.ok ())
+          | .error err => pure (.error (errorKind err, errorText err))
+        catch err => pure (.error (errorKind err, errorText err))
+      pure (.ok { loopOwnerTid := loopOwner, serve := serve })
+  let seen ← observed.atomically do pure (← get)
+  try LeanIn.Runtime.BlockingPool.shutdownAndWait pool catch _ => pure ()
+  match report with
+  | .error message =>
+      IO.eprintln s!"caller-loop-serve-contract: {message}"
+      return 2
+  | .ok r =>
+      let serveOutcome : String := match r.serve with
+        | .ok () => "ok"
+        | .error _ => "error"
+      let serveKind : String := match r.serve with
+        | .ok () => "none"
+        | .error (kind, _) => kind
+      let serveText : String := match r.serve with
+        | .ok () => "-"
+        | .error (_, text) => oneLine text
+      let handlerTid : String := match seen.handlerTid? with
+        | some tid => toString tid
+        | none => "-"
+      let parkedSeen : String := match seen.parkedSeen? with
+        | some n => toString n
+        | none => "-"
+      let childResult : String := seen.childResult?.getD "-"
+      let jobResult : String := seen.jobResult?.getD "-"
+      let requestText : String := seen.request?.getD "-"
+      let replyText : String := seen.reply?.getD "-"
+      say (s!"cl2|result|loopOwnerTid={r.loopOwnerTid}"
+        ++ s!"|serveOutcome={serveOutcome}|serveKind={serveKind}|serveText={serveText}"
+        ++ s!"|handlerRan={boolText seen.handlerRan}|handlerTid={handlerTid}"
+        ++ s!"|poolSubmitted={boolText seen.poolSubmitted}|parkedSeen={parkedSeen}"
+        ++ s!"|pushed={boolText seen.pushed}|childDone={boolText seen.childDone}"
+        ++ s!"|childResult={oneLine childResult}|jobResult={oneLine jobResult}"
+        ++ s!"|request={oneLine requestText}|reply={oneLine replyText}")
+      LeanIn.Runtime.Io.stop
+      return 0
+
 end CallerLoopServeContract
 
-/-- `caller-loop-serve-contract <peer-port> <announce-file>`. -/
+/-- `caller-loop-serve-contract <peer-port> <announce-file>`, or
+`caller-loop-serve-contract poolblock <announce-file> <marker-dir>`. -/
 public def main (args : List String) : IO UInt32 :=
   match args with
+  | "poolblock" :: announcePath :: markerDir :: _ =>
+      CallerLoopServeContract.runPoolBlockCase announcePath markerDir
   | peer :: announcePath :: _ =>
       match peer.toNat? with
       | some port => CallerLoopServeContract.runCase port.toUInt16 announcePath
@@ -339,5 +513,5 @@ public def main (args : List String) : IO UInt32 :=
           IO.eprintln "caller-loop-serve-contract: the peer port is not a number"
           return 2
   | _ => do
-      IO.eprintln "usage: caller-loop-serve-contract <peer-port> <announce-file>"
+      IO.eprintln "usage: caller-loop-serve-contract <peer-port> <announce-file> | caller-loop-serve-contract poolblock <announce-file> <marker-dir>"
       return 2
