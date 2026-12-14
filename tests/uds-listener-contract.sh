@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Unix-domain listener and client contract: see tests/uds-listener-contract.md.
 #
-#   nix develop -c bash tests/uds-listener-contract.sh UDS1   # ... UDS8
+#   nix develop -c bash tests/uds-listener-contract.sh UDS1   # ... UDS8, UA1, UA3
 #
 # The fixture builds the link objects it consumes — the `:o` facet of the Unix-domain module and of the pipe
 # module, which building the modules themselves does not produce — together with the tcpClient target, compiles a
@@ -90,7 +90,7 @@ driver_status() {
 }
 
 [ "$#" -eq 1 ] ||
-  setup_error "expected one scenario id" "usage: nix develop -c bash tests/uds-listener-contract.sh <UDS1..UDS8>"
+  setup_error "expected one scenario id" "usage: nix develop -c bash tests/uds-listener-contract.sh <UDS1..UDS8|UA1|UA3>"
 scenario="$1"
 
 tmp="$(mktemp -d)"
@@ -770,6 +770,54 @@ private def uds8 (path : ByteArray) : IO UInt32 := do
   LeanIn.Runtime.withCarrierLoop fun lp => runProgram lp e fields (uds8Program path fields)
   finish "UDS8" fields
 
+/-! ## UA1 — a bind whose path's directory is absent reports a typed error -/
+
+private def ua1 (missingDir : ByteArray) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let fields ← IO.mkRef ([] : List String)
+  -- The affirmative control: a sibling marker the same detector must find present in this run, so the absent
+  -- directory reading below comes from a detector observed to fire rather than from one that never reports a
+  -- present path. The marker is local fixture state in the existing parent directory, not part of the bind path.
+  let dirText := String.fromUTF8! missingDir
+  let marker := dirText ++ ".control"
+  IO.FS.writeFile marker "ua1-control\n"
+  addField fields s!"pathControlPresent={boolText (← fileExists marker.toUTF8)}"
+  addField fields s!"dirAbsent={boolText (!(← fileExists missingDir))}"
+  let bindPath := (dirText ++ "/listener.sock").toUTF8
+  LeanIn.Runtime.withCarrierLoop fun lp => do
+    match ← runAttempt lp e fields "result" (LeanIn.Net.Unix.listener.bind bindPath) with
+    | some l =>
+      let _ ← runAttempt lp e fields "resultClose" (LeanIn.Net.Unix.listener.close l)
+      pure ()
+    | none => pure ()
+  finish "UA1" fields
+
+/-! ## UA3 — a bind of an over-long path reports the typed cap refusal -/
+
+private def ua3Program (longPath : ByteArray) (fields : IO.Ref (List String)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  try
+    let l ← LeanIn.Net.Unix.listener.bind longPath
+    liftIO (addField fields "result=ok")
+    let _ ← LeanIn.Net.Unix.listener.close l
+    pure ()
+  catch err => do
+    liftIO (addField fields "result=error")
+    liftIO (addField fields s!"resultKind={errorKind err}")
+    liftIO (addField fields s!"resultText={errorText err}")
+
+private def ua3 (dir : ByteArray) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let fields ← IO.mkRef ([] : List String)
+  -- `sun_path` is 108 bytes including its terminating NUL, so 108 is the first invalid path payload. Derive that
+  -- length from the directory's own byte length so the fixture cannot disagree with the bound it exercises.
+  let dirText := String.fromUTF8! dir
+  let longPad := 108 - dir.size - 1
+  let longPath := (dirText ++ "/" ++ String.ofList (List.replicate longPad 'x')).toUTF8
+  addField fields s!"longPathLen={longPath.size}"
+  LeanIn.Runtime.withCarrierLoop fun lp => runProgram lp e fields (ua3Program longPath fields)
+  finish "UA3" fields
+
 end UdsContract
 
 public def main (args : List String) : IO UInt32 :=
@@ -783,8 +831,10 @@ public def main (args : List String) : IO UInt32 :=
   | ["UDS6", path] => UdsContract.uds6 (bytes path)
   | ["UDS7", path] => UdsContract.uds7 (bytes path)
   | ["UDS8", path] => UdsContract.uds8 (bytes path)
+  | ["UA1", path] => UdsContract.ua1 (bytes path)
+  | ["UA3", path] => UdsContract.ua3 (bytes path)
   | _ => do
-      IO.eprintln "usage: udsContract <UDS1..UDS8> <argument>"
+      IO.eprintln "usage: udsContract <UDS1..UDS8|UA1|UA3> <argument>"
       return 2
 LEAN
 }
@@ -1212,9 +1262,69 @@ print("udsPeer|UDS8|receivedHex=%s|receivedLen=%d|sentHex=%s|sentLen=%d"
   note "UDS8|ok|$rec|$peer_out"
 }
 
+ua1() {
+  local dir="$tmp/ua1-missing" out rc rec control absent result kind
+  [ -e "$dir" ] && setup_error "the UA1 fixture directory $dir already exists"
+  out="$(bounded "$driver" UA1 "$dir" 2>"$tmp/ua1.err")"
+  rc=$?
+  driver_status "the UA1 driver" "$rc" "$out" "$tmp/ua1.err"
+  rec="$(only_record "$out" "uds|UA1|" "the UA1 driver")"
+  parse_record "$rec" "uds|UA1|" "the UA1 driver record"
+  require_no_failure "the UA1 driver record"
+  # The affirmative control is read first: the same detector must have found the sibling marker present before
+  # the missing directory's absence is read. A control that did not fire is a premise of the scenario, so it is
+  # setup rather than the scenario's own Then; only a control shown to fire makes the negative reading evidence.
+  [ -n "${FIELDS[pathControlPresent]+present}" ] ||
+    setup_error "the UA1 driver record has no pathControlPresent field" "record: $rec"
+  control="${FIELDS[pathControlPresent]}"
+  [ "$control" = 1 ] ||
+    setup_error "the UA1 affirmative control did not find the sibling marker path present" \
+      "pathControlPresent=[$control] record: $rec"
+  bound_field absent dirAbsent "the UA1 driver record"
+  [ "$absent" = 1 ] ||
+    setup_error "the UA1 bind path's directory was not absent at the call" "dirAbsent=$absent"
+  bound_field result result "the UA1 driver record"
+  [ "$result" = error ] ||
+    then_failed "UA1: binding in an absent directory reported [$result], not an error (record: $rec)"
+  bound_field kind resultKind "the UA1 driver record"
+  [ "$kind" = userError ] ||
+    then_failed "UA1: binding in an absent directory reported error kind [$kind], not userError (record: $rec)"
+  note "UA1|ok|$rec"
+}
+
+ua3() {
+  local dir="$tmp/ua3" out rc rec long_len result kind text expected_text
+  mkdir -p "$dir"
+  [ -z "$(ls -A "$dir")" ] || setup_error "the UA3 fixture directory $dir is not empty"
+  out="$(bounded "$driver" UA3 "$dir" 2>"$tmp/ua3.err")"
+  rc=$?
+  driver_status "the UA3 driver" "$rc" "$out" "$tmp/ua3.err"
+  rec="$(only_record "$out" "uds|UA3|" "the UA3 driver")"
+  parse_record "$rec" "uds|UA3|" "the UA3 driver record"
+  require_no_failure "the UA3 driver record"
+  bound_field long_len longPathLen "the UA3 driver record"
+  [ "$long_len" = 108 ] ||
+    setup_error "the UA3 fixture did not supply the first invalid path length" "longPathLen=$long_len"
+  bound_field result result "the UA3 driver record"
+  [ "$result" = error ] ||
+    then_failed "UA3: the over-long path bind reported [$result], not an error (record: $rec)"
+  bound_field kind resultKind "the UA3 driver record"
+  [ "$kind" = userError ] ||
+    then_failed "UA3: the over-long path bind reported error kind [$kind], not userError (record: $rec)"
+  bound_field text resultText "the UA3 driver record"
+  # The cap sentence is the documented refusal voice for the bound; the `Io.startPipeListener:` prefix is an
+  # internal layer label the scenario does not pin. The sentence is bound to the derived length.
+  expected_text="a Unix-domain path is limited to 107 bytes and this one is $long_len bytes"
+  case "$text" in
+  *"$expected_text") ;;
+  *) then_failed "UA3: the over-long path bind reported [$text], not the documented cap refusal [$expected_text] (record: $rec)" ;;
+  esac
+  note "UA3|ok|$rec"
+}
+
 case "$scenario" in
-UDS1 | UDS2 | UDS3 | UDS4 | UDS5 | UDS6 | UDS7 | UDS8) : ;;
-*) setup_error "unknown scenario '$scenario'" "known: UDS1..UDS8" ;;
+UDS1 | UDS2 | UDS3 | UDS4 | UDS5 | UDS6 | UDS7 | UDS8 | UA1 | UA3) : ;;
+*) setup_error "unknown scenario '$scenario'" "known: UDS1..UDS8, UA1, UA3" ;;
 esac
 
 build_and_link
@@ -1227,4 +1337,6 @@ UDS5) uds5 ;;
 UDS6) uds6 ;;
 UDS7) uds7 ;;
 UDS8) uds8 ;;
+UA1) ua1 ;;
+UA3) ua3 ;;
 esac
