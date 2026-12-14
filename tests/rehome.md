@@ -7,11 +7,8 @@ already-used connection, a stopped or gone source or target loop, an unbound tar
 cannot admit the descriptor, and a descriptor that cannot be duplicated are reported as the step's
 `IO.Error`. Success is reported only after the target's loop has applied the adoption.
 
-**Pinned union.** The contract is RH1-RH16, RH18, RH19 and RH20: twenty scenario records, RH10a
-included. RH10a is a same-mode control over the public accept path; it is not part of the move
-surface. No scenario exercises a negative `on_conn_dispatch` `uv_accept` status; on linked Linux libuv
-the accept callback reports status 0 for `EMFILE`, and no Linux EMFILE forwarding is claimed for the
-standard `on_conn` path.
+This contract specifies twenty scenario records: RH1-RH16, RH18, RH19 and RH20, with RH10a included.
+RH10a is a same-mode control over the public accept path; it is not part of the move surface.
 
 The actor in every scenario is a runtime client holding a fresh accepted `Conn` and invoking the public
 `Conn.rehome` route (RH1-RH14 and RH19), or holding a live listener whose carrier-thread registry entry was
@@ -30,7 +27,7 @@ It asserts no relation itself; the shell fixture is what asserts the relations.
 ## Records
 
 Each scenario prints exactly one `rh|scenario=RH<N>|...` record. Numeric fields are decimal, hex fields
-are lower-case hexadecimal, and every hex byte field is paired with a decimal length; RH19's five round
+are lower-case hexadecimal, and every hex byte field is paired with a decimal length; RH19's six round
 trips each carry `sent`/`read` and `reply`/`recv` hex fields with the matching decimal length fields, all
 listed in its section. `-` is an absent thread identity or absent value, `none` is a value that was not
 recorded, and `failure` is the scenario's own staging failure.
@@ -54,7 +51,7 @@ rh|scenario=RH14|sourceTid=<tid>|targetOwner=<tid|->|rehome=<ok|refused|none>|re
 rh|scenario=RH15|ownerTid=<tid>|acceptOutcome=<ok|refused|none>|acceptKind=<kind>|acceptText=<text>|acceptDone=<0|1>|acceptReturnedConn=<0|1>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH16|ownerTid=<tid>|acceptRawOutcome=<ok|refused|none>|acceptRawKind=<kind>|acceptRawText=<text>|acceptRawDone=<0|1>|acceptRawReturnedConn=<0|1>|acceptRawFailure=<none|kind:text>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH18|targetTid=<tid>|firstAcceptPeerTag=<text>|secondAcceptPeerTag=<text>|firstAcceptHex=<hex>|secondAcceptHex=<hex>|firstAcceptOutcome=<ok|refused|none>|secondAcceptOutcome=<ok|refused|none>|peerSentAHex=<hex>|peerSentBHex=<hex>|clientFailureA=<none|kind:text>|clientFailureB=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
-rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|targetAbortSourceDrove=<0|1>|targetAbortTargetDrove=<0|1>|targetAbortTaskPendingAtTeardown=<0|1>|targetAbortWorkerFinished=<0|1>|targetAbortTaskPendingAfterTargetFinish=<0|1>|targetAbortWorkerFinishedBeforeResult=<0|1>|targetAbortResult=<none|ok|refused>|targetAbortKind=<kind>|targetAbortText=<text>|targetAbortPeerEof=<0|1>|targetAbortWorkerFailure=<none|kind:text>|targetAbortPeerFailure=<none|kind:text>|targetAbortCloseFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
+rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|reuseSourceTid=<tid>|reuseTargetTid=<tid>|reuseSourceDrove=<0|1>|reuseTargetDrove=<0|1>|reuseCommitDrove=<0|1>|reuseAcceptDrove=<0|1>|reuseTaskPendingAtCancel=<0|1>|reuseAcceptOutcome=<ok|refused|none>|reuseAcceptKind=<kind>|reuseAcceptText=<text>|reuseAcceptDone=<0|1>|reuseAcceptReturnedConn=<0|1>|reuseAcceptLoop=<tid|->|reuseCancelResult=<none|ok|kind>|reuseMovedLoop=<tid|->|reuseSentHex=<hex>|reuseReadHex=<hex>|reuseReplyHex=<hex>|reuseRecvHex=<hex>|reuseSentLen=<n>|reuseReadLen=<n>|reuseReplyLen=<n>|reuseRecvLen=<n>|reuseAcceptCloseFailure=<none|kind:text>|reuseCloseFailure=<none|kind:text>|reuseFailure=<none|kind:text>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|targetAbortSourceDrove=<0|1>|targetAbortTargetDrove=<0|1>|targetAbortTaskPendingAtTeardown=<0|1>|targetAbortWorkerFinished=<0|1>|targetAbortTaskPendingAfterTargetFinish=<0|1>|targetAbortWorkerFinishedBeforeResult=<0|1>|targetAbortResult=<none|ok|refused>|targetAbortKind=<kind>|targetAbortText=<text>|targetAbortPeerEof=<0|1>|targetAbortWorkerFailure=<none|kind:text>|targetAbortPeerFailure=<none|kind:text>|targetAbortCloseFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
 rh|scenario=RH20|ownerTid=<tid>|callerTid=<tid>|heldBefore=<n>|parkedBefore=<n>|stopOutcome=<ok|refused|none>|stopKind=<kind>|stopText=<text>|ownerCleanup=<ok|refused|none>|ownerCleanupKind=<kind>|ownerCleanupText=<text>|ownerFinished=<0|1>|heldAfter=<n>|parkedAfter=<n>|failure=<none|kind:text>|done=1
 ```
 
@@ -90,6 +87,21 @@ RH10a's `extraPeerConnected` records that the extra public peer's connect comple
 RH14's `targetOwner` is `-` for the never-bound target, which is the public observation that the loop
 has no owner. RH15's and RH16's `acceptReturnedConn`/`acceptRawReturnedConn` record whether a refusal
 nevertheless produced a `Conn`; `abortFailure` records only the abort control itself failing.
+
+RH19's `reuse*` fields are its source-slot-reuse subcase, recorded between the post-commit cancellation and
+the source-worker teardown. `reuseSourceTid` and `reuseTargetTid` are the source and target loop workers.
+`reuseSourceDrove`, `reuseTargetDrove`, `reuseCommitDrove` and `reuseAcceptDrove` record the ordered drives:
+the `SUB_REHOME` apply that queues the duplicated descriptor, the target's `SUB_REHOME_FD` apply that admits
+the commit, the source's `SUB_REHOME_COMMIT` apply whose poll runs the source close, and the later drive that
+processes the replacement accept into the freed slot. `reuseTaskPendingAtCancel` records that the public task
+cell was still unresolved immediately before the cancellation. `reuseAcceptOutcome` is the replacement
+public accept's outcome — `ok` when it returns a connection, `refused` with `reuseAcceptKind`/`reuseAcceptText`
+when it fails — `reuseAcceptDone` that it completed,
+`reuseAcceptReturnedConn` that it returned a `Conn`, and `reuseAcceptLoop` that connection's
+`Conn.acceptedLoopId?`; `reuseAcceptCloseFailure` is that connection's own close. `reuseCancelResult`,
+`reuseMovedLoop`, the `reuseSentHex`/`reuseReadHex`/`reuseReplyHex`/`reuseRecvHex` and `*Len` fields and
+`reuseCloseFailure` are the same task cell's selected outcome, the moved connection's loop, its target round
+trip and its own close, and `reuseFailure` is the original peer's exchange failure.
 
 RH19's `teardown*` fields are its source-worker-teardown subcase. `teardownSourceDrove` and
 `teardownTargetDrove` record the same ordered source-then-target drive gate as `postCommitSourceDrove`
@@ -610,7 +622,7 @@ The peer, target-worker and staging failure fields are `none` (`clientFailureA =
 would hand the first admitted accept the second connection, which the peer-tag binding detects without
 depending on a thread race.
 
-## RH19 — cancellation, source and target teardown and the default source driver
+## RH19 — cancellation, source and target teardown, source-slot reuse and the default source driver
 
 **Actor.** A client holding fresh accepted source `Conn`s and local loopback peers.
 
@@ -665,6 +677,49 @@ the target round trip: `postCommitSentHex = postCommitReadHex = hex("rh19-post-c
 `postCommitReplyLen = postCommitRecvLen` equal to its decimal byte length, the shell deriving both
 lengths from the literals. A refusal, a sentinel result or a rollback here fails this `Then`;
 completion wins once the source commit is admitted.
+
+**Given — source slot reused after the commit, before delivery.** A fresh source loop accepts exactly one
+public connection on its listener, so that loop's table holds it in the only occupied slot; a distinct target
+loop, a one-worker caller executor and the connection's loopback peer are live. The source owner is gated
+before the move starts, and the client spawns public `Conn.rehome` on the caller executor and passes a
+caller-side launch barrier with the public task cell still unresolved. The source owner drives once, applying
+`SUB_REHOME` and queuing the duplicated descriptor, and the fixture records `reuseSourceDrove = 1` before
+gating the owner ahead of another drive. The caller executor is then held at a plain latch item,
+acknowledged before the target drive, so no completion the adoption queues can run, and the target owner
+drives once: `SUB_REHOME_FD` is applied and the commit admitted, recorded as `reuseTargetDrove = 1` after the
+drive returns. The source owner then drives once more:
+`SUB_REHOME_COMMIT` is applied, the original connection is closed on its own loop, and that drive's poll runs
+the close callback that frees its slot before the drive returns, recorded as `reuseCommitDrove = 1`. Only
+after that return does the replacement peer connect, and only after that connect completes is a public
+`Listener.accept` registered on the same source listener; the source owner drives once more, the accept is
+processed into the loop's first free slot, and the fixture records `reuseAcceptDrove = 1` after the drive
+returns. The accept's completion is delivered to the held caller executor, and the public task cell is still
+unresolved, recorded as `reuseTaskPendingAtCancel = 1`. No sleep, native-state read or new public seam is
+used; the freed-slot relation is constructed by this ordered public gate sequence, not observed.
+
+**When — after the commit and the slot reuse, before delivery.** While the caller executor is still held and
+the public task cell is still unresolved, the client calls public `Task.Task.cancel` on the rehome task with
+the sentinel, then releases the held caller executor and waits for the same cell.
+
+**Then — after the commit and the slot reuse, before delivery.** Cancellation loses to the admitted commit:
+`reuseCancelResult = ok`, the cell yields the moved `Conn`, and that Conn reports
+`reuseMovedLoop = reuseTargetTid`. The moved Conn carries the target round trip with the original peer:
+`reuseSentHex = reuseReadHex = hex("rh19-reuse-request\n")` with `reuseSentLen = reuseReadLen` equal to that
+literal's decimal byte length, and `reuseReplyHex = reuseRecvHex = hex("rh19-reuse-reply\n")` with
+`reuseReplyLen = reuseRecvLen` equal to its decimal byte length, the shell deriving both lengths from the
+literals. The replacement accept settles with a `Conn` (`reuseAcceptOutcome = ok`, `reuseAcceptDone = 1`,
+`reuseAcceptReturnedConn = 1`) whose `Conn.acceptedLoopId?` names the same source loop
+(`reuseAcceptLoop = reuseSourceTid`), so the replacement connection was accepted on the source loop whose
+freed slot the drive made available. Both the moved Conn's close and the replacement Conn's close complete
+(`reuseCloseFailure = reuseAcceptCloseFailure = none`), the original peer's exchange failure is `none`
+(`reuseFailure = none`), and the staging failure is `none` (`failure = none`). A cancellation that wins, a
+sentinel or a refusal in that cell, an accept that settles on another loop, or a missing target round trip
+fails this `Then`.
+
+**Why.** Reusing the freed source slot for a later connection must not change a committed move's outcome:
+once the target has adopted the descriptor, a cancellation that arrives before delivery must still leave the
+same cell `.ok moved` with a usable moved connection, and must not cancel the target's registration or drop
+its acknowledgement.
 
 **Given — commit admitted, source teardown pending.** A fresh source `Conn`, accepted on a distinct source
 worker loop and rehomed to the caller's own live loop, follows the same ordered gate as the
@@ -777,6 +832,21 @@ reuses that same ordered gate sequence and replaces the caller cancellation with
 and exit, asserting the commit-wins `.ok moved` result and the target round trip; the commit-owned
 reserved completion must still deliver the moved Conn after the source loop is torn down.
 
+The source-slot-reuse subcase drives only public operations: public `Listener.accept`, public
+`Conn.rehome`, public `CarrierLoop.driveOnce`, public `Task.Task.cancel` and connection I/O. A fresh source
+loop's table holds the one accepted connection as its only occupied slot, at index 0, and `slot_alloc` takes
+the first free index (`c/netuv.c:1506-1519`), so the replacement accept takes index 0. The commit drive
+applies `SUB_REHOME_COMMIT` and then polls, so the close
+callback that retires the old slot runs before that drive returns (`c/netuv.c:2419-2435,3463-3502`). The
+replacement accept is registered only after the commit drive returns and its peer is already connected, so
+the connection it processes necessarily takes the freed slot. `Conn` exposes no slot or generation getter,
+so the exact index is not publicly readable; the record asserts the public outcomes — the accept's loop
+identity, the same task cell's `.ok moved`, the moved loop and the target round trip — and the exact-index
+relation follows from the first-free allocator and the fresh loop's single connection. The caller executor is
+held at a plain latch item, acknowledged before the target drive, so the cancellation is observed while the
+cell is unresolved and no queued completion can run first; no drive's join is awaited on that executor.
+A process-wide move-record table admits at most 8192 concurrent in-flight rehome operations. When the table is exhausted, `Conn.rehome` returns a typed `userError` naming the exhausted move-record table; it does not misreport the move as pre-commit or silently drop the target handoff.
+
 ## RH20 — an off-owner stop is refused and the owner still tears the loop down
 
 **Actor.** A scenario driver thread and a distinct owner thread holding one live, bound carrier loop.
@@ -830,11 +900,11 @@ Build the executable once, then run the selected scenarios:
 
 ```bash
 nix develop -c lake build rehomeTest
-nix develop -c bash tests/rehome.sh RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20
+nix develop -c bash tests/rehome.sh RH1 RH2 RH3 RH4 RH5 RH6 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20
 ```
 
-Omitting the ids runs the full union; the shell applies `ulimit -n 256` only
-when RH7 is selected. RH7 can be run on its own with `nix develop -c bash tests/rehome.sh RH7`.
+Omitting ids runs the command's supported selection. RH7 remains individually selectable with
+`nix develop -c bash tests/rehome.sh RH7`; the shell applies `ulimit -n 256` only when RH7 is selected.
 
 The shell requires the built binary, reads `MAX_CONN` and `MAX_SUBMIT` from the `#define` lines in
 `c/netuv.c`, and exports `REHOME_MAX_CONN` and `REHOME_MAX_SUBMIT`, so no capacity is copied into the

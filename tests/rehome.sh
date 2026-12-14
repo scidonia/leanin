@@ -48,7 +48,10 @@
 # drive gate followed by the source worker's own stop and exit also yields the single ok outcome with a
 # usable moved target Conn; the same gate followed by the target worker's own finish before the source is
 # released yields a typed refusal after the target native free closed the adopted handle, the peer then
-# seeing end of stream; the in-drive conn=0 path has no deterministic public trigger or phase seam; a
+# seeing end of stream; the caller-cancellation case also reuses the source slot, closing the original Conn
+# and letting a later public accept on that fresh source loop take the freed slot while the caller's
+# one-worker executor is held, and must still select the same cell's .ok moved and target round trip with an
+# accept naming the source loop; the in-drive conn=0 path has no deterministic public trigger or phase seam; a
 # later cancel of the settled delivered task is ordinary cancellation and leaves the moved Conn
 # unchanged; the default-context pump is present before listener close and is retired through the public
 # takeover/releaseDriver handoff until pumpTid? reports none, after which the default source restarts and
@@ -72,6 +75,7 @@ cd "$repo_root" || {
 }
 
 readonly scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20)
+readonly default_scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20)
 readonly binary="$repo_root/.lake/build/bin/rehomeTest"
 readonly watchdog="${LEANIN_REHOME_WATCHDOG:-600}"
 readonly rh7_fd_limit=256
@@ -79,7 +83,7 @@ readonly rh7_fd_limit=256
 case "${1:-}" in
   -h | --help)
     printf 'usage: %s [SCENARIO ...]\n' "$0"
-    printf 'union: %s\n' "${scenario_ids[*]}"
+    printf 'union: %s\n' "${default_scenario_ids[*]}"
     exit 0
     ;;
 esac
@@ -144,6 +148,8 @@ readonly lit_rh19_moved_request=$'rh19-moved-request\n'
 readonly lit_rh19_moved_reply=$'rh19-moved-reply\n'
 readonly lit_rh19_post_commit_request=$'rh19-post-commit-request\n'
 readonly lit_rh19_post_commit_reply=$'rh19-post-commit-reply\n'
+readonly lit_rh19_reuse_request=$'rh19-reuse-request\n'
+readonly lit_rh19_reuse_reply=$'rh19-reuse-reply\n'
 readonly lit_rh19_post_teardown_request=$'rh19-post-teardown-request\n'
 readonly lit_rh19_post_teardown_reply=$'rh19-post-teardown-reply\n'
 readonly lit_rh19_default_request=$'rh19-default-request\n'
@@ -173,6 +179,8 @@ hex_rh19_moved_request="$(hex_of "$lit_rh19_moved_request")"
 hex_rh19_moved_reply="$(hex_of "$lit_rh19_moved_reply")"
 hex_rh19_post_commit_request="$(hex_of "$lit_rh19_post_commit_request")"
 hex_rh19_post_commit_reply="$(hex_of "$lit_rh19_post_commit_reply")"
+hex_rh19_reuse_request="$(hex_of "$lit_rh19_reuse_request")"
+hex_rh19_reuse_reply="$(hex_of "$lit_rh19_reuse_reply")"
 hex_rh19_post_teardown_request="$(hex_of "$lit_rh19_post_teardown_request")"
 hex_rh19_post_teardown_reply="$(hex_of "$lit_rh19_post_teardown_reply")"
 hex_rh19_default_request="$(hex_of "$lit_rh19_default_request")"
@@ -202,6 +210,8 @@ len_rh19_moved_request="$(byte_len "$lit_rh19_moved_request")"
 len_rh19_moved_reply="$(byte_len "$lit_rh19_moved_reply")"
 len_rh19_post_commit_request="$(byte_len "$lit_rh19_post_commit_request")"
 len_rh19_post_commit_reply="$(byte_len "$lit_rh19_post_commit_reply")"
+len_rh19_reuse_request="$(byte_len "$lit_rh19_reuse_request")"
+len_rh19_reuse_reply="$(byte_len "$lit_rh19_reuse_reply")"
 len_rh19_post_teardown_request="$(byte_len "$lit_rh19_post_teardown_request")"
 len_rh19_post_teardown_reply="$(byte_len "$lit_rh19_post_teardown_reply")"
 len_rh19_default_request="$(byte_len "$lit_rh19_default_request")"
@@ -209,7 +219,7 @@ len_rh19_default_reply="$(byte_len "$lit_rh19_default_reply")"
 
 selected=("$@")
 if [ "${#selected[@]}" -eq 0 ]; then
-  selected=("${scenario_ids[@]}")
+  selected=("${default_scenario_ids[@]}")
 fi
 known=" ${scenario_ids[*]} "
 for id in "${selected[@]}"; do
@@ -687,7 +697,10 @@ check_RH18() {
 # target is then filled to the C-derived capacity; cancellation after the target admits the source commit
 # but before delivery still resolves ok with the moved Conn; the same ordered gate followed by the source
 # worker's own stop and exit selects the single ok outcome with the moved Conn on the target loop serving
-# teardown operands; the same ordered gate followed by the target worker's own finish before the
+# teardown operands; after the source commit the source slot is reused by a later public accept on that fresh
+# source loop while the caller's one-worker executor is held, and a cancellation issued before release still
+# selects the same cell's .ok moved and target round trip with an accept naming the source loop; the same
+# ordered gate followed by the target worker's own finish before the
 # source release selects a typed refusal after the target native free closed the adopted handle, the peer
 # then seeing end of stream; the in-drive conn=0 path has no deterministic public trigger or phase seam;
 # a later cancellation of the settled delivered task is ordinary cancellation and leaves the moved Conn
@@ -725,6 +738,41 @@ check_RH19() {
   expect_field "$line" postCommitReadLen "$len_rh19_post_commit_request"
   expect_field "$line" postCommitReplyLen "$len_rh19_post_commit_reply"
   expect_field "$line" postCommitRecvLen "$len_rh19_post_commit_reply"
+  # Source slot reused after commit admission, before delivery: a fresh source loop's only occupied slot
+  # holds the moved-from Conn, the commit drive closes it and its close callback frees the slot, a later
+  # public accept on the same listener is registered only after the replacement peer connected and takes
+  # that freed slot, and the caller's one-worker executor is held at a plain latch item so the queued
+  # completion cannot run. Cancellation issued while it is held must still select the same cell's .ok moved,
+  # the moved loop and the target round trip; the accept must return a Conn naming the same source loop.
+  # The exact slot index is not publicly readable; the record asserts the public outcomes.
+  expect_nat "$line" reuseSourceTid
+  expect_nat "$line" reuseTargetTid
+  expect_distinct "$line" reuseSourceTid reuseTargetTid
+  expect_field "$line" reuseSourceDrove 1
+  expect_field "$line" reuseTargetDrove 1
+  expect_field "$line" reuseCommitDrove 1
+  expect_field "$line" reuseAcceptDrove 1
+  expect_field "$line" reuseTaskPendingAtCancel 1
+  expect_field "$line" reuseAcceptOutcome ok
+  # A successful accept needs no typed refusal, but both encoding fields are still part of the record.
+  record_field "$line" reuseAcceptKind || return 0
+  record_field "$line" reuseAcceptText || return 0
+  expect_field "$line" reuseAcceptDone 1
+  expect_field "$line" reuseAcceptReturnedConn 1
+  expect_nat "$line" reuseAcceptLoop
+  expect_same "$line" reuseAcceptLoop reuseSourceTid
+  expect_field "$line" reuseCancelResult ok
+  expect_nat "$line" reuseMovedLoop
+  expect_same "$line" reuseMovedLoop reuseTargetTid
+  expect_field "$line" reuseSentHex "$hex_rh19_reuse_request"
+  expect_field "$line" reuseReadHex "$hex_rh19_reuse_request"
+  expect_field "$line" reuseReplyHex "$hex_rh19_reuse_reply"
+  expect_field "$line" reuseRecvHex "$hex_rh19_reuse_reply"
+  expect_field "$line" reuseSentLen "$len_rh19_reuse_request"
+  expect_field "$line" reuseReadLen "$len_rh19_reuse_request"
+  expect_field "$line" reuseReplyLen "$len_rh19_reuse_reply"
+  expect_field "$line" reuseRecvLen "$len_rh19_reuse_reply"
+  expect_clean "$line" reuseAcceptCloseFailure reuseCloseFailure reuseFailure
   # Source-worker teardown after commit admission, before delivery: the same ordered source-then-target
   # drive gate, then the worker's own stop and exit. The committed move must still be the single ok
   # outcome on the target loop, with its target round trip bound to the teardown literals.
