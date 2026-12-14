@@ -660,8 +660,10 @@ retained, the continuation runs now on the registering step, as an already-resol
 
 A born-pinned process (its handle carries the owner record) delivers its waiter through the owner lane's
 admission-reporting pinned push recorded at launch, wheel-waking the child's native context after an accepted
-enqueue exactly as a pinned connection delivery does; a refused admission appends nothing and wakes nothing.
-An unpinned process keeps the registering step's shared route unchanged. -/
+enqueue exactly as a pinned connection delivery does. A refused admission falls back to the registering step's
+own shared route, so the item is enqueued exactly once — on the owner lane when admitted, on the shared route
+otherwise, never neither; the termination state has already drained the waiter, so dropping it would lose the
+wake permanently. An unpinned process keeps the registering step's shared route unchanged. -/
 private def ProcessWaits.register (waits : ProcessWaits) (loopCtx : UInt64)
     (owner : Option (Sched.Executor.OwnerToken × Nat)) (ctx : Task.Ctx)
     (run : Except IO.Error ProcessTermination → Task.Ctx → IO Unit) : IO Unit := do
@@ -672,7 +674,10 @@ private def ProcessWaits.register (waits : ProcessWaits) (loopCtx : UInt64)
           match ← wake it with
           | .accepted =>
               if loopCtx != 0 then npUvCtxWheelWake loopCtx
-          | .refused => pure ()
+          | .refused =>
+              -- The waiter has already been removed from the termination state, so it must be enqueued on
+              -- one route: fall back to the registering step's shared route when the lane refuses admission.
+              ctx.resumeShared it
     | _, _ => ctx.resumeShared
   let now? ← waits.state.atomically do
     let s ← get

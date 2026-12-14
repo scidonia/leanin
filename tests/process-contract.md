@@ -460,8 +460,8 @@ end and awaits termination; (3) the driver's own loop-less thread spawns the `ch
 * `process|wait|route=carrier|case=promote|result=exited|status=0`;
 * `process|spawn|route=pinned|case=pinned-refusal|result=ok|pid=<decimal>|lane=<n>`;
 * `process|serve|route=pinned|case=pinned-refusal|result=refused|message=Conn.servePinned: the connection was
-  constructed on a pinned owner route (a group listener or a pinned connect), so this wrapper does not install
-  its owner route`;
+  constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio
+  end), so this wrapper does not install its owner route`;
 * `process|stdio|route=pinned|case=pinned-refusal|op=close|channel=stdin|result=ok`;
 * `process|wait|route=pinned|case=pinned-refusal|result=exited|status=0`;
 * `process|spawn|route=default|case=default-unpromoted|result=ok|pid=<decimal>`;

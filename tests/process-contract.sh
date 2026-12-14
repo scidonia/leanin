@@ -1374,7 +1374,7 @@ pp3() {
   bound_field message message "$rec" "PP3 born-pinned serve"
   [ "$res" = refused ] ||
     then_failed "PP3: serving a born-pinned end was not refused: $rec"
-  [ "$message" = "Conn.servePinned: the connection was constructed on a pinned owner route (a group listener or a pinned connect), so this wrapper does not install its owner route" ] ||
+  [ "$message" = "Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route" ] ||
     then_failed "PP3: the born-pinned refusal wording was [$message]"
   if grep -q -E '^process\|stdio\|route=pinned\|case=pinned-refusal\|op=(write|bytes)\|' "$out"; then
     then_failed "PP3: a body byte record appeared after the refused born-pinned serve: $(cat "$out")"
