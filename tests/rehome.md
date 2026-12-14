@@ -1247,7 +1247,8 @@ connections are accepted from it, each with its own loopback peer parked at a ga
 completes with both directions matching the fixed literals; that completion is the sync point at which the
 pump has serviced the connection and its submission queue is empty. A listener with a parked accept is
 installed on the target worker loop so the target owner keeps driving while the moved connection's I/O is
-outstanding. The client then stages `Io.stageDefaultPumpFault (.userError "rp2 staged pump fault")`.
+outstanding. The client first clears any staged fault with `Io.clearDefaultPumpFault` before staging
+`Io.stageDefaultPumpFault (.userError "rp2 staged pump fault")`.
 
 **When.** The client spawns public `Conn.rehome` for the first fresh default-context connection to the
 target loop and waits on a caller-side launch barrier behind its first step. That step registers the move
@@ -1292,7 +1293,8 @@ failure is staged through the public test-support seam `Io.stageDefaultPumpFault
 **Given.** A plain listener is bound on the default context, so the default pump is running, and one echo
 round trip completes with both directions matching fixed literals as the sync point. A target loop worker is
 gated on its own drive latch. Two fresh default-source connections are accepted, each with a peer parked at
-a gate; a third fresh default-source connection waits with a peer that carries the restart echo.
+a gate; a third fresh default-source connection waits with a peer that carries the restart echo. The
+client first clears any staged fault with `Io.clearDefaultPumpFault` before staging the fault.
 
 **When.** The client spawns public `Conn.rehome` for the first fresh connection to the target loop and waits
 on a launch barrier behind its first step. Accepting the second fresh connection requires a default-pump

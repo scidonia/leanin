@@ -4016,6 +4016,8 @@ private def rp2 : IO UInt32 := do
         liftIO (pumpBefore.set (match before with
           | some tid => s!"some {tid}"
           | none => "none"))
+        -- Start clean: empty any staged fault through the seam's clear half so this staged fault is the only one the pump can take.
+        liftIO LeanIn.Runtime.Io.clearDefaultPumpFault
         liftIO (LeanIn.Runtime.Io.stageDefaultPumpFault (.userError "rp2 staged pump fault"))
         let rehome1Task ← liftIO (LeanIn.Runtime.spawnShared e
           (LeanIn.Runtime.Conn.rehome c1 tgt.loop))
@@ -4264,6 +4266,8 @@ private def rp3 : IO UInt32 := do
           let _ ← awaitCellL "rp3 target adoption drive" tgtDone1
           -- Stage the fault, release the session, and spawn move #2; its fresh pump takes the fault at its
           -- top and dies before applying anything.
+          -- Start clean: empty any staged fault through the seam's clear half so this staged fault is the only one the pump can take.
+          liftIO LeanIn.Runtime.Io.clearDefaultPumpFault
           liftIO (LeanIn.Runtime.Io.stageDefaultPumpFault (.userError "rp3 staged pump fault"))
           liftIO LeanIn.Runtime.Io.releaseDriver
           let rehome2Task ← liftIO (LeanIn.Runtime.spawnShared e
