@@ -622,9 +622,10 @@ private structure Parked where
   route : Nat → Task.Item → BaseIO Unit
 
 /-- One waiter for a child process's termination: the registering computation's context, the route its
-completion delivers through, and the continuation to run with the terminal result. The route is the
-registering step's own shared route, so a cross-executor wait resumes on the waiting computation's executor
-rather than on the loop's or the spawner's. -/
+completion delivers through, and the continuation to run with the terminal result. On an unpinned child the
+route is the registering step's own shared route, so a cross-executor wait resumes on the waiting computation's
+executor rather than on the loop's or the spawner's; on a born-pinned child it is the owner lane's pinned route
+recorded at launch, so the wake lands on the owner lane and wheel-wakes the child's native context. -/
 private structure ProcessWaiter where
   ctx  : Task.Ctx
   push : Task.Item → BaseIO Unit
@@ -641,21 +642,44 @@ critical section, so a waiter that registers before the exit is in the drained l
 after it observes the retained result. -/
 private structure ProcessWaits where
   state : Std.Mutex ProcessWaitState
+  /-- A born-pinned process's termination wake route: the owner lane's admission-reporting pinned push,
+  captured when the child was launched. `none` for an unpinned launch, whose waiters keep the registering
+  step's shared route. -/
+  ownerWake : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none
 
 private def ProcessWaits.new : IO ProcessWaits := do
   pure { state := ← Std.Mutex.new ({} : ProcessWaitState) }
 
+private def ProcessWaits.newPinned (wake : Task.Item → BaseIO Sched.Executor.PinnedAdmission) :
+    IO ProcessWaits := do
+  pure { state := ← Std.Mutex.new ({} : ProcessWaitState), ownerWake := some wake }
+
 /-- **Register a waiter or deliver the retained result.** The terminal check and the registration are one
 critical section, so an exit cannot land between them and strand the waiter. When the result is already
-retained, the continuation runs now on the registering step, as an already-resolved `Join` cell does. -/
-private def ProcessWaits.register (waits : ProcessWaits) (ctx : Task.Ctx)
+retained, the continuation runs now on the registering step, as an already-resolved `Join` cell does.
+
+A born-pinned process (its handle carries the owner record) delivers its waiter through the owner lane's
+admission-reporting pinned push recorded at launch, wheel-waking the child's native context after an accepted
+enqueue exactly as a pinned connection delivery does; a refused admission appends nothing and wakes nothing.
+An unpinned process keeps the registering step's shared route unchanged. -/
+private def ProcessWaits.register (waits : ProcessWaits) (loopCtx : UInt64)
+    (owner : Option (Sched.Executor.OwnerToken × Nat)) (ctx : Task.Ctx)
     (run : Except IO.Error ProcessTermination → Task.Ctx → IO Unit) : IO Unit := do
+  let push : Task.Item → BaseIO Unit :=
+    match owner, waits.ownerWake with
+    | some _, some wake =>
+        fun it => do
+          match ← wake it with
+          | .accepted =>
+              if loopCtx != 0 then npUvCtxWheelWake loopCtx
+          | .refused => pure ()
+    | _, _ => ctx.resumeShared
   let now? ← waits.state.atomically do
     let s ← get
     match s.terminal with
     | some v => pure (some v)
     | none =>
-        set { s with waiters := { ctx := ctx, push := ctx.resumeShared, run := run } :: s.waiters }
+        set { s with waiters := { ctx := ctx, push := push, run := run } :: s.waiters }
         pure none
   match now? with
   | some v => run v ctx
@@ -684,6 +708,10 @@ own result. -/
 private structure PendingSpawn where
   token : UInt32
   waits : ProcessWaits
+  /-- Retire the owner-stop settlement registration made for a pinned launch, once the loop has read the
+  spawn result. A normal completion's commit has already retired it, and a cancelled launch that withdrew its
+  parked entry retires it here; `none` for an unpinned launch. -/
+  retire : Option (IO Unit) := none
 
 /-- The runtime's ownership of a live child process. A native-success launch becomes `awaitingDelivery` after
 the spawn result is read and only becomes `callerOwned` when its continuation atomically claims and delivers the
@@ -972,8 +1000,14 @@ private structure ConnImpl where
   taken by that carrier and resumes there — the lane alone when the owner delivers, with the readiness bit and
   broadcast otherwise — and the owning loop is woken natively after the enqueue. An exclusive listener leaves it
   `false`; so does an ordinary `connect`, while a connect pinned to its registering step's owner
-  (`connectPinnedChecked`) sets it and publishes that owner's route before returning. -/
+  (`connectPinnedChecked`) and the three stdio ends of a pinned spawn (`processSpawnPinned`) set it and publish
+  that owner's route before returning. -/
   pinned : Bool
+  /-- The owner lane of a born-pinned connection (an executor token and the normalized worker index): awaited
+  operations on the connection compare the step's current firing identity against it and refuse off-owner. Set
+  only by the pinned spawn path on the three stdio ends; `none` for every other connection, whose behavior is
+  unchanged. -/
+  owner : Option (Sched.Executor.OwnerToken × Nat) := none
 
 namespace Listener
 
@@ -1032,6 +1066,41 @@ private def Listener.toImpl (l : Listener) : ListenerImpl := (Listener.spec).toI
 private def Conn.ofImpl (c : ConnImpl) : Conn := (Conn.spec).ofImpl c
 private def Conn.toImpl (c : Conn) : ConnImpl := (Conn.spec).toImpl c
 
+/-- **Whether a step's opaque firing-lane identity names a connection's recorded owner.** Both halves are
+compared: the same worker index on another executor is not ownership, and an absent lane is not ownership. -/
+private def connLaneOwns (lane? : Option (Sched.Executor.OwnerToken × Nat))
+    (owner : Sched.Executor.OwnerToken × Nat) : Bool :=
+  match lane? with
+  | some (token, worker) =>
+      Sched.Executor.OwnerToken.same token owner.1 && worker == owner.2
+  | none => false
+
+/-- The refusal a born-pinned connection's owner guard reports when the step's firing lane is absent or names
+another lane. The opaque token is not printed; the message distinguishes an absent identity from a different
+worker, and names the operation being attempted. -/
+private def connOwnerRefusal (what : String) (lane? : Option (Sched.Executor.OwnerToken × Nat))
+    (owner : Nat) : IO.Error :=
+  match lane? with
+  | none =>
+      .userError
+        s!"{what}: the step carries no current firing identity, so the owner lane cannot be checked"
+  | some (_, w) =>
+      .userError
+        s!"{what}: the step is firing on worker {w}, not the owner worker {owner} (or it is on another executor)"
+
+/-- **Guard an awaited operation on a born-pinned connection.** The step's current firing identity
+(`Ctx.currentOwnerLane?`) must name the connection's recorded owner lane, both executor token and normalized
+worker index. A connection with no owner record keeps the established ungated behavior: every ordinary,
+accepted, connected and unpinned-spawn connection answers `none`. -/
+private def checkConnOwner (ci : ConnImpl) (ctx : Task.Ctx) (what : String) :
+    IO (Option IO.Error) := do
+  match ci.owner with
+  | none => pure none
+  | some owner =>
+      let lane? := ctx.currentOwnerLane?
+      if connLaneOwns lane? owner then pure none
+      else pure (some (connOwnerRefusal what lane? owner.2))
+
 /-- **A child process the runtime launched.** Its native identity on the loop that owns it, its pid, the loop
 table it belongs to, the termination state its `wait` registers with, and the three adopted stdio connections.
 Everything here is private to this file: callers see an opaque handle and reach it through `LeanIn.Net.Process`.
@@ -1054,6 +1123,9 @@ private structure ProcessHandleImpl where
   stdoutC : Conn
   /-- The child's stderr (the parent's read end). -/
   stderrC : Conn
+  /-- The owner lane of a born-pinned process: its stdio ends carry the same owner record and its termination
+  wake lands on that lane. `none` for an unpinned launch. -/
+  owner : Option (Sched.Executor.OwnerToken × Nat) := none
 
 namespace ProcessHandle
 
@@ -1097,9 +1169,10 @@ def processStderr (h : ProcessHandle) : Conn := (ProcessHandle.toImpl h).stderrC
 accepted it, and `pinned` whether its completions follow a recorded owner route (a group listener's accepted
 connection, or a pinned outbound connect). -/
 private def connOf (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0)
-    (acceptedLoop : Option Nat := none) (pinned : Bool := false) : IO Conn := do
+    (acceptedLoop : Option Nat := none) (pinned : Bool := false)
+    (owner : Option (Sched.Executor.OwnerToken × Nat) := none) : IO Conn := do
   let route ← routeCellNew
-  return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, route, acceptedLoop, pinned⟩
+  return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, route, acceptedLoop, pinned, owner⟩
 
 /-- Build the connection a completed move hands back: it keeps the source connection's published delivery
 route and pinned marker (the original acceptor's owner route), while its slot, loop and accepted-loop owner id
@@ -1107,7 +1180,7 @@ become the target's. Sharing the route cell is the point: `Conn.deliverOnOwner` 
 still reach the owner that registered the route, not the retargeted loop. -/
 private def connOfRehomed (source : ConnImpl) (id : UInt32) (loop : Std.Mutex Table)
     (ctx : UInt64) (acceptedLoop : Option Nat) : Conn :=
-  Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, source.route, acceptedLoop, source.pinned⟩
+  Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, source.route, acceptedLoop, source.pinned, source.owner⟩
 
 /-- **Deliver an asynchronous completion to the connection.** When a route is installed, the continuation is
 enqueued through it; otherwise it runs inline on the delivering thread.
@@ -3411,12 +3484,23 @@ private def spawnDone (ctx : UInt64) (loop : Std.Mutex Table) (token : UInt32)
       | none => t1.liveProcs
     set { t1 with pendingSpawns := restPending, liveProcs := live }
     pure (pending?, parked?, entry?)
+  -- A pinned launch's owner-stop registration is one-shot: a settled completion's commit has retired it
+  -- already, while a cancelled launch that withdrew its parked entry has not, so retiring is idempotent and
+  -- runs on every path out of this result.
+  let retirePending : IO Unit :=
+    match pending? with
+    | some p =>
+        match p.retire with
+        | some retire => retire
+        | none => pure ()
+    | none => pure ()
   if !valid then
     match parked? with
     | some p =>
         p.settle (.error (.userError
           s!"Io.Process.spawn: the shim returned {words.size} result words, expected 7"))
     | none => pure ()
+    retirePending
     return
   if status != 0 then
     -- A post-fork launch failure can leave a live child whose handle libuv still owns. The live entry
@@ -3426,6 +3510,7 @@ private def spawnDone (ctx : UInt64) (loop : Std.Mutex Table) (token : UInt32)
     | some p => p.settle (.ok (.spawnFailed status))
     | none => pure ()
     let _ ← tryCleanupKill ctx loop id
+    retirePending
     return
   match entry? with
   | none =>
@@ -3460,6 +3545,7 @@ private def spawnDone (ctx : UInt64) (loop : Std.Mutex Table) (token : UInt32)
             | none => pure ()
           let _ ← tryCleanupKill ctx loop id
           pure ()
+  retirePending
 
 /-- **A child process ended, and libuv has reaped it.** The termination state the launch created is settled
 with the typed outcome, so a `wait` that registered before or after this event sees the same result, each
@@ -5542,9 +5628,10 @@ def Conn.nativeContext? (c : Conn) : IO (Option UInt64) := do
   return if handle == 0 then none else some handle
 
 /-- **Whether this connection was constructed on a pinned owner route.** The construction-time marker only:
-`true` for a connection a group listener accepted and for a pinned outbound connect, `false` for an
-ordinary/exclusive accepted connection and a plain `connect`. It does not report whether a delivery route has
-been published; a caller that needs that observes `Conn.setDelivery`'s one-shot refusal. -/
+`true` for a connection a group listener accepted, for a pinned outbound connect and for the three stdio ends
+of a pinned spawn, `false` for an ordinary/exclusive accepted connection and a plain `connect`. It does not
+report whether a delivery route has been published; a caller that needs that observes `Conn.setDelivery`'s
+one-shot refusal. -/
 def Conn.pinsOwner? (c : Conn) : IO Bool := return (c.toImpl).pinned
 
 /-- **Deliver a continuation on the connection's owner.** The value is handed to `k` by the connection's
@@ -6153,6 +6240,11 @@ def rehome (c : Conn) (target : CarrierLoop) : Task.EAsync IO.Error Conn :=
         -- Captured failures were already reported at capture; the guard only preserves and rethrows its own
         -- primary error, so it reports no captured entry a second time.
         throw e
+    match ← checkConnOwner ci ctx "Io.rehome" with
+    | some e =>
+        finalK (.error e) ctx
+        return
+    | none => pure ()
     if ci.ctx == target.handle then
       finalK (.error (.userError "Io.rehome: the connection already belongs to the target loop")) ctx
       return
@@ -6442,6 +6534,11 @@ native submission was accepted, before the operation parks. -/
 private def recvCore (c : ConnImpl) (size : UInt64) (onRegistered : IO Unit) :
     Task.EAsync IO.Error (Option ByteArray) :=
   ⟨fun k ctx => do
+    match ← checkConnOwner c ctx "Io.Conn.recv" with
+    | some e =>
+        k (.error e) ctx
+        return
+    | none => pure ()
     let ticket ← match ← freshTicket with
       | some t => pure t
       | none =>
@@ -6610,6 +6707,11 @@ is end of stream. The deadline uses the driver's own stall sweep, so no live clo
 def recvStall (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64) :
     Task.EAsync IO.Error (Option (Option ByteArray)) :=
   ⟨fun k ctx => do
+    match ← checkConnOwner c.toImpl ctx "Io.Conn.recvStall" with
+    | some e =>
+        k (.error e) ctx
+        return
+    | none => pure ()
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error (Option (Option ByteArray)))))
     match ← (c.toImpl).joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
     | none => k (.error loopGoneError) ctx
@@ -6729,6 +6831,11 @@ submission, so the caller's buffer can go away before the write finishes. -/
 def send (c : Conn) (data : ByteArray) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
+    match ← checkConnOwner ci ctx "Io.Conn.send" with
+    | some e =>
+        k (.error e) ctx
+        return
+    | none => pure ()
     let ticket ← match ← freshTicket with
       | some t => pure t
       | none =>
@@ -6765,6 +6872,11 @@ def sendAllWithRefusal (c : Conn) (chunks : Array ByteArray) (refusal : IO.Error
     Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
+    match ← checkConnOwner ci ctx "Io.Conn.sendAll" with
+    | some e =>
+        k (.error e) ctx
+        return
+    | none => pure ()
     let ticket ← match ← freshTicket with
       | some t => pure t
       | none =>
@@ -6803,6 +6915,11 @@ separate close, so the peer can still send and this end can still receive until 
 def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
+    match ← checkConnOwner ci ctx "Io.Conn.shutdown" with
+    | some e =>
+        k (.error e) ctx
+        return
+    | none => pure ()
     let ticket ← match ← freshTicket with
       | some t => pure t
       | none =>
@@ -6837,6 +6954,11 @@ def closeWaitWithRefusal (c : Conn) (refusal : IO.Error) :
     Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
+    match ← checkConnOwner ci ctx "Io.Conn.closeWait" with
+    | some e =>
+        k (.error e) ctx
+        return
+    | none => pure ()
     let ticket ← match ← freshTicket with
       | some t => pure t
       | none =>
@@ -7011,14 +7133,170 @@ def processSpawn (file : String) (args : Array String) (cwd : String)
                   "Io.Process.spawn: the loop delivered a mismatched completion")) ctx'
             | .error e => k (.error e) ctx') ctx⟩
 
+/-- **Launch one child process pinned to the calling step's owner lane.** The launch requires the step's
+owner-route capability: the step must carry `Ctx.ownerWake?` and `Ctx.ownerStop`, and its current firing
+identity must match the settlement capability's lane (`Ctx.matchesCurrentOwnerStop = some true`,
+`Ctx.currentOwnerLane? = some (token, index)`); a step without that capability is refused with the
+owning-carrier precondition. A pinned spawn has no default context, so a thread with no carrier loop is
+refused too. The spawn token, ticket, `ProcessWaits`, `Task.Join` cell, table critical section with
+`pendingSpawns` and native `npUvCtxProcessSpawnT` are the unpinned launch machinery; only the parking, the
+stdio connections and their delivery routes are pinned.
+
+The one-shot `Sched.Executor.OwnerStop` settlement is registered before the parked entry can exist, so the
+stop section and the launch completion settle the parked cell exactly once. The parked entry still records
+`owner := some owner`, so task cancellation withdraws it on the same shared path and the child stays
+cleanup-only, SIGKILL-attempted and tracked until reap, exactly as on the unpinned route. On a successful
+launch the three stdio ends are built `pinned` with the owner identity record and their pinned delivery routes
+are published through `Conn.setDelivery` before the handle is returned; the handle carries the same owner
+identity for its termination wake. -/
+def processSpawnPinned (file : String) (args : Array String) (cwd : String)
+    (env : Option (Array String)) :
+    Task.EAsync IO.Error (Except (Int × String) ProcessHandle) :=
+  ⟨fun k ctx => do
+    let (execToken, ownerIdx, wake, stopCap) ←
+      match ctx.ownerWake?, ctx.ownerStop with
+      | some wake, some stopCap =>
+          let laneMatch ← ctx.matchesCurrentOwnerStop stopCap
+          match laneMatch, ctx.currentOwnerLane? with
+          | some true, some (token, index) => pure (token, index, wake, stopCap)
+          | some false, _ =>
+              k (.error (.userError
+                "Process.spawnPinned: the recorded current identity names a different lane than the settlement capability")) ctx
+              return
+          | _, _ =>
+              k (.error (.userError
+                "Process.spawnPinned: a pinned spawn requires a recorded current lane identity")) ctx
+              return
+      | _, _ =>
+          k (.error (.userError "Process.spawnPinned: a pinned spawn requires an owning carrier")) ctx
+          return
+    match ← currentCarrierLoop? with
+    | none =>
+        k (.error (.userError "Process.spawnPinned: a pinned spawn requires an owning carrier loop")) ctx
+        return
+    | some _ => pure ()
+    let (table, loopCtx) ← clientLoopForCaller
+    let owner := ctx.cancel
+    let token ← match ← freshProcessToken with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "Process.spawnPinned: the spawn-token space is exhausted")) ctx
+          return
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "Process.spawnPinned: the registration-ticket space is exhausted")) ctx
+          return
+    let waits ← ProcessWaits.newPinned wake
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    let some stopId ← Sched.Executor.OwnerStop.register stopCap
+        (resolveItem ctx.routeAt cell (.error loopGoneError)) | k (.error loopGoneError) ctx
+    let commit : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+      match ← ctx.matchesCurrentOwnerStop stopCap with
+      | some true => fun id it => Sched.Executor.OwnerStop.commitOwner stopCap id it
+      | _         => fun id it => Sched.Executor.OwnerStop.commit stopCap id it
+    let push : Task.Item → BaseIO Unit := fun it => do
+      let _ ← commit stopId it
+      pure ()
+    let hasEnv : UInt32 := match env with
+      | some _ => 1
+      | none   => 0
+    let submit : ProcessSpawnSubmit ← table.atomically do
+      let t ← get
+      if t.stopped then
+        return .refused (.userError "Io: the libuv loop has been stopped")
+      if ← owner.isSet then
+        return .cancelled
+      let entry : Parked :=
+        { conn := token, op := .spawn, ticket := ticket, cell := cell, push := push,
+          owner := some owner, deferred := true, route := ctx.routeAt }
+      set { t with
+        parked := t.parked ++ [entry],
+        pendingSpawns := { token := token, waits := waits,
+                           retire := some (Sched.Executor.OwnerStop.cancel stopCap stopId) }
+          :: t.pendingSpawns }
+      let queued ← npUvCtxProcessSpawnT loopCtx file args cwd (env.getD #[]) hasEnv token ticket
+      if queued == 0 then
+        let t' ← get
+        let (_, t'') := t'.takeWhere
+          (fun p => p.op == .spawn && p.conn == token && p.ticket == ticket)
+        set { t'' with
+          pendingSpawns := t''.pendingSpawns.filter (fun p => p.token != token) }
+        return .refused (.userError "Process.spawnPinned: the loop refused the spawn submission")
+      else
+        return .submitted
+    match submit with
+    | .cancelled =>
+        Sched.Executor.OwnerStop.cancel stopCap stopId
+        pure ()
+    | .refused e =>
+        Sched.Executor.OwnerStop.cancel stopCap stopId
+        k (.error e) ctx
+    | .submitted =>
+        (Task.Async.await
+          (show Task.Task (Except IO.Error Result) from ⟨cell, owner⟩)).step
+          (fun r ctx' => do
+            match r with
+            | .ok (.spawned id pid stdinId stdoutId stderrId) =>
+                let canConstruct ← preClaimSpawnDelivery table id owner
+                if !canConstruct then
+                  let _ ← tryCleanupKill loopCtx table id
+                  pure ()
+                else
+                  let built : Except IO.Error ProcessHandle ←
+                    try
+                      let stdinC ← connOf stdinId table loopCtx (pinned := true)
+                        (owner := some (execToken, ownerIdx))
+                      let stdoutC ← connOf stdoutId table loopCtx (pinned := true)
+                        (owner := some (execToken, ownerIdx))
+                      let stderrC ← connOf stderrId table loopCtx (pinned := true)
+                        (owner := some (execToken, ownerIdx))
+                      let route := discardAdmission wake
+                      let stopPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission := fun it => do
+                        match ← Sched.Executor.OwnerStop.register stopCap it with
+                        | some _ => return .accepted
+                        | none   => return .refused
+                      Conn.setDelivery stdinC route route (some wake) (some stopPush) (some stopCap)
+                      Conn.setDelivery stdoutC route route (some wake) (some stopPush) (some stopCap)
+                      Conn.setDelivery stderrC route route (some wake) (some stopPush) (some stopCap)
+                      let handle := ProcessHandle.ofImpl
+                        { id := id, pid := pid, ctx := loopCtx, table := table, waits := waits,
+                          stdinC := stdinC, stdoutC := stdoutC, stderrC := stderrC,
+                          owner := some (execToken, ownerIdx) }
+                      pure (.ok handle)
+                    catch e =>
+                      pure (.error e)
+                  match built with
+                  | .ok handle =>
+                      let deliver ← claimSpawnDelivery table id owner
+                      if deliver then
+                        k (.ok (.ok handle)) ctx'
+                      else
+                        let _ ← tryCleanupKill loopCtx table id
+                        pure ()
+                  | .error e =>
+                      markSpawnCleanup table id
+                      let _ ← tryCleanupKill loopCtx table id
+                      if ← owner.isSet then
+                        pure ()
+                      else
+                        k (.error e) ctx'
+            | .ok (.spawnFailed status) => k (.ok (.error (status, file))) ctx'
+            | .ok _ =>
+                k (.error (.userError
+                  "Process.spawnPinned: the loop delivered a mismatched completion")) ctx'
+            | .error e => k (.error e) ctx') ctx⟩
+
 /-- **Await a child's termination.** The wait registers its own context and route with the process identity,
 so the loop's exit event settles it on the waiting computation's executor, including a wait from another
 executor than the launch's. The termination state was created with the launch and retains the terminal result,
 so a waiter that arrives after the child has already exited still sees the typed result instead of missing the
-event. -/
+event. For a born-pinned process the waiter's delivery takes the owner lane's pinned route recorded at launch
+(wheel-waking the child's native context after an accepted enqueue), rather than the registering step's shared
+route; an unpinned process keeps the shared route. -/
 def processWait (h : ProcessHandle) : Task.EAsync IO.Error ProcessTermination :=
   let impl := ProcessHandle.toImpl h
-  ⟨fun k ctx => impl.waits.register ctx k⟩
+  ⟨fun k ctx => impl.waits.register impl.ctx impl.owner ctx k⟩
 
 /-- **Signal a child process.** The submission names the process by its generation-bearing identity, so the
 loop's own thread touches the handle; a child that has already exited or whose handle is closing is refused with
