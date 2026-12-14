@@ -39,9 +39,9 @@ The route records the owner worker, and `PinnedConn.requireOwner` compares the s
 
 ## The outbound pinned client
 
-`Tcp.PinnedClient` is the outbound counterpart. It is a distinct client-side handle over the same runtime connection, pinned where its connect ran: the connect captures the registering step's owner route and owner-stop capability, uses that loop's native context, and publishes the connection's delivery route before returning ([Tcp:2317–2321](../../LeanIn/Net/Tcp.lean#L2317-L2321), [Tcp:2501–2520](../../LeanIn/Net/Tcp.lean#L2501-L2520)).
+`Tcp.PinnedClient` is the outbound counterpart. It is a distinct client-side handle over the same runtime connection, pinned where its connect ran: the connect captures the registering step's owner route and owner-stop capability, uses that loop's native context, and publishes the connection's delivery route before returning ([Tcp:2317–2321](../../LeanIn/Net/Tcp.lean#L2317-L2321), [Tcp:2504–2523](../../LeanIn/Net/Tcp.lean#L2504-L2523)).
 
-`Tcp.PinnedClient.requireOwner` compares the firing lane with the captured owner capability; a foreign step, including another executor at the same worker index, is refused before socket work ([Tcp:2451–2461](../../LeanIn/Net/Tcp.lean#L2451-L2461)). The handle is opaque, and `PinnedClient.connect` is its only producer ([Tcp:2413–2416](../../LeanIn/Net/Tcp.lean#L2413-L2416)).
+`Tcp.PinnedClient.requireOwner` compares the firing lane with the captured owner capability; a foreign step, including another executor at the same worker index, is refused before socket work ([Tcp:2454–2464](../../LeanIn/Net/Tcp.lean#L2454-L2464)). The handle is opaque, and `PinnedClient.connect`, `PinnedClient.connectHost` and `PinnedClient.connectHostWithClock` are its producers ([Tcp:2415–2419](../../LeanIn/Net/Tcp.lean#L2415-L2419)).
 
 ## The pinned client's two keys
 
