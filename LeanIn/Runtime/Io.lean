@@ -6324,7 +6324,10 @@ it.
 
 A default-context source may have lost its pump: the move records itself as pending work, submits, and only then
 serializes with the pump's exit recheck through `ensurePump` and wakes the loop. A pump that exited normally is
-started again; a pump that failed is reported and the move is unwound before it has a waiter.
+started again. A pump that fails settles the move through the default loop's settlement barrier and drops its
+entry, so a later `ensurePump` starts a fresh pump. A parked move observes the typed pump-failure error and runs
+its cleanup rollback before commit; a move whose source commit was already admitted is left unsettled and still
+completes on its healthy target.
 
 Cancellation is a rollback exactly once, and only before the source commit is admitted. The move registers a
 cleanup after its native submission; that cleanup asks the shim which side won the serialization. Before commit
