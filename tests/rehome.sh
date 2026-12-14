@@ -59,7 +59,11 @@
 # later cancel of the settled delivered task is ordinary cancellation and leaves the moved Conn
 # unchanged; the default-context pump is present before listener close and is retired through the public
 # takeover/releaseDriver handoff until pumpTid? reports none, after which the default source restarts and
-# serves the exact default operands.
+# serves the exact default operands; a composed move whose post-`.ok moved` continuation acknowledges a
+# public parked Join and then waits on a separate public gate must still publish the same cell's .ok moved
+# after a public cancellation is issued while the gate holds it, observed by awaiting that same public cell
+# for the eventual publication and reading it again afterwards, and the returned Conn must still serve the
+# target round trip.
 # RH20: a foreign thread invokes the private fixture-local alias in LeanIn/Exe/RehomeTest.lean, which wraps
 # the existing public CarrierLoop.stop, to reach the loop's stop path while the loop's owner is a different
 # thread; the call returns the typed owner-required refusal before any stop effect, then the owner stops and
@@ -158,6 +162,8 @@ readonly lit_rh19_post_teardown_request=$'rh19-post-teardown-request\n'
 readonly lit_rh19_post_teardown_reply=$'rh19-post-teardown-reply\n'
 readonly lit_rh19_pinned_request=$'rh19-pinned-request\n'
 readonly lit_rh19_pinned_reply=$'rh19-pinned-reply\n'
+readonly lit_rh19_composed_request=$'rh19-composed-request\n'
+readonly lit_rh19_composed_reply=$'rh19-composed-reply\n'
 readonly lit_rh19_default_request=$'rh19-default-request\n'
 readonly lit_rh19_default_reply=$'rh19-default-reply\n'
 readonly lit_tag_a='A'
@@ -191,6 +197,8 @@ hex_rh19_post_teardown_request="$(hex_of "$lit_rh19_post_teardown_request")"
 hex_rh19_post_teardown_reply="$(hex_of "$lit_rh19_post_teardown_reply")"
 hex_rh19_pinned_request="$(hex_of "$lit_rh19_pinned_request")"
 hex_rh19_pinned_reply="$(hex_of "$lit_rh19_pinned_reply")"
+hex_rh19_composed_request="$(hex_of "$lit_rh19_composed_request")"
+hex_rh19_composed_reply="$(hex_of "$lit_rh19_composed_reply")"
 hex_rh19_default_request="$(hex_of "$lit_rh19_default_request")"
 hex_rh19_default_reply="$(hex_of "$lit_rh19_default_reply")"
 hex_tag_a="$(hex_of "$lit_tag_a")"
@@ -224,6 +232,8 @@ len_rh19_post_teardown_request="$(byte_len "$lit_rh19_post_teardown_request")"
 len_rh19_post_teardown_reply="$(byte_len "$lit_rh19_post_teardown_reply")"
 len_rh19_pinned_request="$(byte_len "$lit_rh19_pinned_request")"
 len_rh19_pinned_reply="$(byte_len "$lit_rh19_pinned_reply")"
+len_rh19_composed_request="$(byte_len "$lit_rh19_composed_request")"
+len_rh19_composed_reply="$(byte_len "$lit_rh19_composed_reply")"
 len_rh19_default_request="$(byte_len "$lit_rh19_default_request")"
 len_rh19_default_reply="$(byte_len "$lit_rh19_default_reply")"
 
@@ -720,7 +730,10 @@ check_RH18() {
 # a later cancellation of the settled delivered task is ordinary cancellation and leaves the moved Conn
 # unchanged; the default pump is present before listener close and is retired through the public
 # takeover/releaseDriver handoff until pumpTid? reports none, with the default source restarting and
-# serving the exact default operands.
+# serving the exact default operands; a composed move whose post-`.ok moved` continuation acknowledges a
+# public parked Join and then waits on a separate public gate survives a cancellation issued while the gate
+# holds it, still publishes the same cell's .ok moved once that public cell is awaited for the eventual
+# publication and read again, and the returned Conn still carries the target round trip.
 check_RH19() {
   local line="$1" before tid
   expect_field "$line" preApplyPending 1
@@ -867,6 +880,32 @@ check_RH19() {
   expect_same "$line" stopRouteTid stopSourceTid
   expect_field "$line" stopWorkerFinished 1
   expect_clean "$line" stopRouteFailure stopWorkerFailure
+  # Composed park-then-cancel: a fresh accepted source Conn is rehomed to a distinct target loop; the
+  # post-`.ok moved` continuation acknowledges a public parked Join, then waits on a separate public gate.
+  # The controller waits for that acknowledgement on the same one-worker FIFO, samples the same public cell
+  # before and after public Task.cancel returns, then releases the gate and awaits that same cell for the
+  # eventual publication: cancellation refuses while the continuation is gated, and the cell still
+  # publishes `.ok moved` naming the target loop once the await returns and the cell is read again. The
+  # Conn returned there then carries the target round trip. `parkMovedLoop` is compared as a parsed value
+  # so an absent result fails the asserted relation rather than the record shape.
+  expect_nat "$line" parkTargetTid
+  expect_field "$line" parkedAck 1
+  expect_field "$line" parkTaskPendingAtCancel 1
+  expect_field "$line" parkCancelIssued 1
+  expect_field "$line" parkPendingAfterCancel 1
+  expect_field "$line" parkGateReleased 1
+  expect_field "$line" parkTaskSettled 1
+  expect_field "$line" parkResult ok
+  expect_same "$line" parkMovedLoop parkTargetTid
+  expect_field "$line" parkSentHex "$hex_rh19_composed_request"
+  expect_field "$line" parkReadHex "$hex_rh19_composed_request"
+  expect_field "$line" parkReplyHex "$hex_rh19_composed_reply"
+  expect_field "$line" parkRecvHex "$hex_rh19_composed_reply"
+  expect_field "$line" parkSentLen "$len_rh19_composed_request"
+  expect_field "$line" parkReadLen "$len_rh19_composed_request"
+  expect_field "$line" parkReplyLen "$len_rh19_composed_reply"
+  expect_field "$line" parkRecvLen "$len_rh19_composed_reply"
+  expect_clean "$line" parkCloseFailure parkPeerFailure
   expect_field "$line" postCancelResult ok
   expect_nat "$line" postCancelMovedLoop
   expect_same "$line" postCancelMovedLoop targetTid
