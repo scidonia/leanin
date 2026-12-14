@@ -3258,15 +3258,11 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       ctx->cnt[CNT_READ]++;
       if (!dead) c->io |= CONN_IO_READ;
       if (gone) { push_ev(ctx, EV_READ, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break; }
-      /* A delivery still unconsumed belongs to the read it named. Reticketing the native read to a different
-         registration must discard exactly that delivered prefix and nothing more: read-ahead survives, and the
-         earlier delivery cannot be inherited by the successor. The same ticket keeps the record, which is the
-         duplicate ticket-zero legacy shape. */
+      /* A delivery still unconsumed belongs to a read whose consumer is gone (its registration was swept or
+         withdrawn). The delivered record names the old ticket, but the bytes are the stream's: clear the record
+         and keep the bytes in the buffer so this read, or the next one, delivers them. The same ticket keeps the
+         record, which is the duplicate ticket-zero legacy shape. */
       if (c->delivered_valid && c->delivered_ticket != s->ticket) {
-        size_t drop = c->delivered_n;
-        if (drop > c->len) drop = c->len;
-        if (drop > 0) memmove(c->buf, c->buf + drop, c->len - drop);
-        c->len -= drop;
         c->delivered_valid = 0; c->delivered_n = 0; c->delivered_ticket = 0;
       }
       c->want = s->want ? s->want : READ_CHUNK;

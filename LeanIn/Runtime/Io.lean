@@ -2692,9 +2692,9 @@ private def readDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (tick
     if (← npUvCtxCloseT ctx id 0) == 0 then
       throw (IO.userError "Io: the shim refused to close a read-broken connection")
   else
-    -- A ticketed delivery with no consumer is exact-taken and discarded here, so it cannot be inherited by a
-    -- successor read; a ticket-0 legacy delivery is left in the shim's buffer and record for a later legacy
-    -- submission. A mismatched take consumes nothing.
+    -- A delivery with no consumer leaves its bytes in the shim's buffer for the next read, whatever the ticket:
+    -- the stream owns the bytes, not the registration that timed out or was withdrawn. Take only when a consumer
+    -- is bound (a parked table entry, or a raw registration for this ticket); a mismatched take consumes nothing.
     let payloadOf (t : UInt64) : IO (Except IO.Error (Option ByteArray)) := do
       if n == 0 then pure (.ok none)
       else do
@@ -2718,13 +2718,12 @@ private def readDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (tick
           | .ok payload => resume (.ok (.read payload))
         | none => pure ()
       else
-        let payload ← payloadOf ticket
         match ← npRawCtxTakeT ctx id (opIdx .read) ticket with
         | some resume =>
-          match payload with
+          match ← payloadOf ticket with
           | .error e    => resume (.error e)
           | .ok payload => resume (.ok (.read payload))
-        | none        => pure ()
+        | none => pure ()
 
 /-- **A name resolution completed.** The records are exactly `count * 17` bytes; a shorter or longer payload is a
 contract defect, reported to the parked caller instead of parsed partially. The slot is released by the shim's
