@@ -252,6 +252,7 @@ c1() {
   local out="$tmp/c1.out" err="$tmp/c1.err" rc rec spawn_rec kill_rec wait_rec
   local route kase pres val res sig pid
   local n_spawn n_kill n_wait
+  local n_inv_key n_inv_value n_inv_equals n_inv_file n_inv_argv n_inv_cwd
 
   LEANIN_PROC_SENTINEL=parent-sentinel bounded "$SELF" c1 "$tmp" "$SELF" >"$out" 2>"$err"
   rc=$?
@@ -341,6 +342,16 @@ c1() {
   n_spawn="$(line_no "$out" "process|spawn|route=carrier|case=async|")"
   n_kill="$(line_no "$out" "process|kill|route=carrier|case=async|")"
   n_wait="$(line_no "$out" "process|wait|route=carrier|case=async|")"
+  n_inv_key="$(line_no "$out" "process|spawn|route=carrier|case=invalid-nul-key|")"
+  n_inv_value="$(line_no "$out" "process|spawn|route=carrier|case=invalid-nul-value|")"
+  n_inv_equals="$(line_no "$out" "process|spawn|route=carrier|case=invalid-equals-key|")"
+  n_inv_file="$(line_no "$out" "process|spawn|route=carrier|case=invalid-nul-file|")"
+  n_inv_argv="$(line_no "$out" "process|spawn|route=carrier|case=invalid-nul-argv|")"
+  n_inv_cwd="$(line_no "$out" "process|spawn|route=carrier|case=invalid-nul-cwd|")"
+  { [ "$n_inv_key" -lt "$n_spawn" ] && [ "$n_inv_value" -lt "$n_spawn" ] &&
+      [ "$n_inv_equals" -lt "$n_spawn" ] && [ "$n_inv_file" -lt "$n_spawn" ] &&
+      [ "$n_inv_argv" -lt "$n_spawn" ] && [ "$n_inv_cwd" -lt "$n_spawn" ]; } ||
+    then_failed "C1: the refusal records did not all precede the async spawn"
   { [ "$n_spawn" -lt "$n_kill" ] && [ "$n_kill" -lt "$n_wait" ]; } ||
     then_failed "C1: spawn, kill and wait did not appear in that order"
 }
@@ -682,12 +693,15 @@ c7() {
       [ "$n_err_bytes" -lt "$n_err_eof" ] && [ "$n_out_eof" -lt "$n_close_out" ] &&
       [ "$n_err_eof" -lt "$n_close_err" ] && [ "$n_close_err" -lt "$n_wait" ]; } ||
     then_failed "C7: the records did not follow write, close, bytes/eof per channel, closes, wait"
+  { [ "$n_close_in" -lt "$n_out_eof" ] && [ "$n_close_in" -lt "$n_err_eof" ]; } ||
+    then_failed "C7: closing stdin did not precede the stdout and stderr end of stream"
 }
 
 c9() {
   local out="$tmp/c9.out" err="$tmp/c9.err" rc rec res stat name pid sig
   local route pres val
-  local n_missing n_valid n_exit n_signal
+  local n_missing n_valid n_exit n_signal n_valid_wait
+  local n_inv_key n_inv_value n_inv_equals n_inv_file n_inv_argv n_inv_cwd
 
   LEANIN_PROC_SENTINEL=parent-sentinel bounded "$SELF" c9 "$tmp" "$SELF" >"$out" 2>"$err"
   rc=$?
@@ -801,8 +815,21 @@ c9() {
   n_valid="$(line_no "$out" "process|spawn|route=default|case=valid|")"
   n_exit="$(line_no "$out" "process|wait|route=default|case=exit|")"
   n_signal="$(line_no "$out" "process|wait|route=default|case=signal|")"
+  n_valid_wait="$(line_no "$out" "process|wait|route=default|case=valid|")"
+  n_inv_key="$(line_no "$out" "process|spawn|route=default|case=invalid-nul-key|")"
+  n_inv_value="$(line_no "$out" "process|spawn|route=default|case=invalid-nul-value|")"
+  n_inv_equals="$(line_no "$out" "process|spawn|route=default|case=invalid-equals-key|")"
+  n_inv_file="$(line_no "$out" "process|spawn|route=default|case=invalid-nul-file|")"
+  n_inv_argv="$(line_no "$out" "process|spawn|route=default|case=invalid-nul-argv|")"
+  n_inv_cwd="$(line_no "$out" "process|spawn|route=default|case=invalid-nul-cwd|")"
+  { [ "$n_inv_key" -lt "$n_missing" ] && [ "$n_inv_value" -lt "$n_missing" ] &&
+      [ "$n_inv_equals" -lt "$n_missing" ] && [ "$n_inv_file" -lt "$n_missing" ] &&
+      [ "$n_inv_argv" -lt "$n_missing" ] && [ "$n_inv_cwd" -lt "$n_missing" ]; } ||
+    then_failed "C9: the refusal records did not all precede the failed spawn"
   { [ "$n_missing" -lt "$n_valid" ] && [ "$n_valid" -lt "$n_exit" ] && [ "$n_exit" -lt "$n_signal" ]; } ||
     then_failed "C9: the failed spawn, valid child, exit child and signal child did not appear in that order"
+  [ "$n_valid" -lt "$n_valid_wait" ] ||
+    then_failed "C9: the valid spawn did not precede its own wait"
 }
 
 case "$scenario" in
