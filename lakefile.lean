@@ -137,6 +137,10 @@ lean_exe rehomeTest where
   root := `LeanIn.Exe.RehomeTest
   moreLinkArgs := netuvLinkArgs
 
+lean_exe processTest where
+  root := `LeanIn.Exe.ProcessTest
+  moreLinkArgs := netuvLinkArgs
+
 lean_exe streamContract where
   root := `LeanIn.Exe.StreamContract
   moreLinkArgs := netuvLinkArgs
