@@ -280,9 +280,12 @@ empty array on failure. -/
 
 /-- Bind `path` as a filesystem-namespace listening path on `ctx` and install the pipe accept callback. The
 name is a NUL-free path of at most 107 bytes; a name outside that shape is refused here rather than truncated
-at the native boundary. Returns 1 when `ctx` now owns a listening pipe, 0 on refusal or bind failure. The
-bound path belongs to libuv, which removes it when the loop applies the handle's close; nothing is unlinked on
-a failed bind, so a path already occupied by a caller's file is left byte-for-byte intact. -/
+at the native boundary. Returns 1 when `ctx` now owns a listening pipe, 0 on refusal or bind failure. The shim
+creates and binds the socket itself (`socket`/`bind`/`listen`) and records the bound entry's identity with
+`stat` after the bind; the descriptor is adopted with `uv_pipe_open`, so libuv performs no pathname unlink on
+close, and the applied close unlinks the bound path only when it still resolves to that recorded identity.
+Nothing is unlinked on a failed bind, so a path already occupied by a caller's file is left byte-for-byte
+intact. -/
 @[extern "np_uv_ctx_start_pipe"] private opaque npUvCtxStartPipe (ctx : UInt64) (path : @& ByteArray) :
   IO UInt32
 
