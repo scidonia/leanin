@@ -104,11 +104,12 @@ a second driver of the same default context waits for the session instead of run
 shape for overlapping listener-bound runs is this serialized driver with interleaved work, not concurrent
 `uv_run` of the same context.
 
-## The local route, and why a local push owes no wake
+## The local route, and why an owner-made local push owes no wake
 
-A push a step makes on its own worker is the owner's, and the owner is running the step that makes it, so it
-owes no wake — and on the ordinary route that is the only kind of local push there is. A step's own re-enqueue
-takes the route of the worker firing it (`Ctx.resume`), and a resume that is not a step's own — the two seam
+A push into worker `i`'s own queue owes no wake only when the calling thread is worker `i`'s own driver: the
+runtime's firing-lane registration (`LeanIn/Sched/LaneProvenance`) names this executor instance and worker `i`'s
+normalized index. On the ordinary route that is every local push: a step's own re-enqueue takes the route of the
+worker firing it (`Ctx.resume`), from that worker's own thread. A resume that is not a step's own — the two seam
 completions (`Runtime/Leaf.lean`'s leaf continuations and `Runtime/Blocking.lean`'s blocking completion), the
 harness clock's fire, `Runtime.Handle.spawn`, and roots submitted to the shared list — takes the **shared** route,
 whose push appends to the inject and unparks a parked waiter *inside that section* (`Executor.pushItems`);
@@ -118,6 +119,19 @@ the caller-rooted step and that stored client's completion/submission chain; a c
 later, after resuming on a carrier, binds to that continuation's current loop. That is the model's `pushLocal`
 premise (`docs/interface.md`'s obligation table) as an implementation fact for the ordinary route, rather than
 a convention.
+
+**A foreign maker's local push wakes.** A thread that is not worker `i`'s registered driver — one on no lane, on
+another worker's lane, or on another executor's — can still call an entry that places on worker `i`'s own queue
+(`Runtime.spawn` on worker `0`, `Executor.spawnInto`/`submitInto`). The pool append is the same transaction, but
+the maker also publishes worker `i`'s per-carrier local-ready word with a release store, then enters the shared
+inject section and broadcasts on the condition variable when waiters are parked (`Executor.signalLocalReady`).
+Both park predicates — `Executor.park` for worker `i` and `Executor.waitForWork` for the driver standing in for
+worker `0` — read that word inside the inject section, so the two sections cannot pass each other: when the
+pusher's section runs first, the release store is visible through the inject mutex before the parker evaluates
+its predicate; when the parker's section runs first, its wait is recorded and the pusher's later section
+broadcasts. The park's exit clears the word before the owner returns to its take loop, so a stale word cannot
+make a later park return early. The owner path keeps its shape: one pool transaction, no inject section, no
+readiness store and no wake.
 
 **The group-connection exception.** A connection accepted through `Runtime.serveGroupCarriers` is placed by its
 own route: its wrapper installs the accepting worker and the connection's two pinned verbs (`Conn.setDelivery`)
@@ -132,12 +146,15 @@ and an unknown worker takes the foreign verb; a raw completion states its identi
 route, therefore, a thread other than the owner can write the lane. The body's completion still takes the
 ordinary local route, so the registry's join can collect it.
 
-**This section is history, kept because it is what the code used to do.** The third off-owner local push —
+**The removed `poked` flag and the maker-keyed rule.** The third off-owner local push —
 `LeanIn/Task/Basic.lean`'s `Async.await` and `select`, which registered `ctx.resume` on a `Join` cell and had
-it run on whichever carrier resolved the cell — was covered by a per-worker wake flag recorded in the shared
-cell plus a broadcast, so the owner was among the woken. It is gone with the rebinding, and the per-push
-section that local pushes paid for it went with it (`spawnLocalRaw`/`submitLocalRaw` now make one pool
-transaction and nothing else). `docs/decisions.md`'s D22 records the mechanism by name. Routing that site
+it run on whichever carrier resolved the cell — was once covered by a per-worker wake flag recorded in the shared
+cell plus a broadcast, so the owner was among the woken. That flag was removed with the rebinding, which left
+the owner-route push classified by its route alone even when another thread made it; a foreign maker's push
+into a worker's own queue then woke nobody and was invisible to a recorded park. The local-ready word above
+closes that case on the maker rather than on the route: the owner thread's append still makes one pool
+transaction and takes no inject section, while a foreign maker publishes readiness and broadcasts before the
+owner can sleep through it. `docs/decisions.md`'s D22 records the old flag by name. Routing that await site
 through `resumeShared` instead was rejected then and stays rejected: the route on the cell is the awaiter's but
 the continuation runs on the resolver, so a shared route would send every await continuation through the shared
 list and let a chain cross a carrier on a tree where nothing was stolen.
@@ -291,7 +308,7 @@ structure InjectState (α : Type) where
   /-- The shared queue: external wakes and every worker's overflow. Unbounded. -/
   items    : Deque α := {}
   /-- Waiters parked now: every wait records itself — the carriers and the calling-thread driver alike — and
-  this is the count a push tests before it notifies one of them. -/
+  this is the count a push tests before it notifies waiters. -/
   parked   : Nat := 0
   /-- Carriers in total. Constant: carriers neither arrive nor leave. -/
   total    : Nat := 0
@@ -439,10 +456,17 @@ structure Executor (α : Type) (cap : Nat) where
   only its owner takes from it. A foreign submission takes the cell's submission mutex across admission,
   append and readiness; the owner's private append and its empty-foreign-queue take take no mutex. -/
   private pinned            : Array LeanIn.Runtime.PinnedCell
+  /-- **One local-ready word per carrier**, published with a release store by a foreign maker that appends to
+  that worker's pool and read with an acquire load by the worker's park predicate under the inject mutex. It is
+  the local queue's readiness signal, separate from the pinned cell's word because the pool append is a Lean
+  container transaction rather than a pinned-cell submission. -/
+  private localReady        : Array LeanIn.Runtime.AtomicUInt64
   /-- **Every per-carrier array holds one cell per carrier, and none is empty.** `Executor.new` builds them
   from one count and never from zero, so an index taken modulo `workers.size` — or `pinned.size`, which is
   that same count — is always in range: there is no fallback cell for an index that cannot occur. -/
   private sizePos : 0 < workers.size ∧ 0 < pinned.size
+  /-- The local-ready array is built from the same count and is therefore nonempty as well. -/
+  private localReadyPos : 0 < localReady.size
   /-- The shared list and the idle counters. The *cell* says a carrier is parked; only the condvar makes a
   thread sleep, and a push notifies under the same lock a park re-checks its predicate under. -/
   private inject            : Std.Mutex (InjectState α)
@@ -509,12 +533,16 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
   let n := max 1 workers
   let ⟨ws, hws⟩ ← buildCells n (OwnerCell.new (emptyPool α cap))
   let ⟨ps, hps⟩ ← buildCells n LeanIn.Runtime.PinnedCell.new
+  let ⟨ls, hls⟩ ← buildCells n (LeanIn.Runtime.AtomicUInt64.new 0)
   have hn : 0 < n := Nat.lt_of_lt_of_le Nat.zero_lt_one (Nat.le_max_left 1 workers)
   have hw : 0 < ws.size := by rw [hws]; exact hn
   have hp : 0 < ps.size := by rw [hps]; exact hn
+  have hl : 0 < ls.size := by rw [hls]; exact hn
   return { workers           := ws
            pinned            := ps
+           localReady        := ls
            sizePos           := ⟨hw, hp⟩
+           localReadyPos     := hl
            inject            := ← Std.Mutex.new
              { items := {}, parked := 0, total := n, stopping := false, served := 0 }
            cv                := ← Std.Condvar.new
@@ -574,10 +602,19 @@ private def Executor.pinnedCell (e : Executor α cap) (i : Nat) : LeanIn.Runtime
 private def Executor.pinnedReady (e : Executor α cap) (i : Nat) : BaseIO UInt64 :=
   LeanIn.Runtime.PinnedCell.ready (e.pinnedCell i)
 
+/-- Worker `i`'s local-ready word, resolved at the same modulo-normalized index as its pool. -/
+private def Executor.localReadyWord (e : Executor α cap) (i : Nat) : LeanIn.Runtime.AtomicUInt64 :=
+  e.localReady[i % e.localReady.size]'(Nat.mod_lt _ e.localReadyPos)
+
+/-- Read worker `i`'s local-ready word with acquire semantics, for a park predicate under the inject mutex. -/
+private def Executor.localReadySet (e : Executor α cap) (i : Nat) : BaseIO UInt64 :=
+  LeanIn.Runtime.AtomicUInt64.loadAcquire (e.localReadyWord i)
+
 /-! ### The shared cell's transactions -/
 
-/-- **Append to the shared list and unpark one parked carrier**, in the one section every cross-carrier wake
-passes through.
+/-- **Append to the shared list and unpark one parked carrier**, in the one section every shared-list wake
+passes through. A foreign maker's append to a worker's own pool wakes through the same shared cell in
+`signalLocalReady`; it does not append here.
 
 The items are the overflow of a placement or the task a flush cleared out of a slot; either way they are
 appended here rather than written into a pool, because the list is shared.
@@ -603,6 +640,27 @@ private def Executor.callerIsAdmitted (e : Executor α cap) : BaseIO Bool := do
   match ← LeanIn.Sched.LaneProvenance.currentLane? with
   | some (inst, _) => pure (inst == e.instanceId)
   | none           => pure false
+
+/-- **Whether the calling thread is worker `i`'s registered driver.** The lane registration names both the
+executor instance and the worker's normalized index; only that exact pair is the owner of worker `i`'s queue, so
+a thread on no lane, on another worker's lane or on another executor's same-numbered lane is a foreign maker for
+this queue. -/
+private def Executor.isOwnerMaker (e : Executor α cap) (i : Nat) : BaseIO Bool := do
+  match ← LeanIn.Sched.LaneProvenance.currentLane? with
+  | some (inst, index) => pure (inst == e.instanceId && index == i % e.workerCount)
+  | none               => pure false
+
+/-- **Publish a foreign maker's append to worker `i`'s own queue.** The release store of worker `i`'s
+local-ready word is sequenced before the shared inject section, and the park predicates load that word inside
+that section: if the pusher's section runs first the store is visible through the inject mutex, and if the
+parker's section runs first its wait is recorded and this section's broadcast reaches it. Broadcast rather than
+one-wake, because the waiter that must wake is the one whose word this store set and a single notification can be
+taken by another parked waiter whose own word is clear. -/
+private def Executor.signalLocalReady (e : Executor α cap) (i : Nat) : BaseIO Unit := do
+  LeanIn.Runtime.AtomicUInt64.storeRelease (e.localReadyWord i) 1
+  e.inject.atomically do
+    let st ← get
+    if 0 < st.parked then e.cv.notifyAll
 
 /-- **Push one item into the shared list across a carrier boundary, reporting whether the executor admitted it.**
 
@@ -1112,10 +1170,11 @@ def Executor.stop (e : Executor α cap) : IO Unit := do
 /-- **T3, the local submit**: worker `i`'s ring, and the placement rule's overflow appended to the shared
 list in the same path. The shared section is taken after this pool's, which is the only lock order here.
 
-The push is owner-made — a step's own re-enqueue takes the route of the worker firing it — so it owes no wake
-and takes no second section; the overflow, if any, unparks through `pushItems` as every shared push does.
+The push owes no wake only when the calling thread is worker `i`'s registered driver (a step's own re-enqueue
+from the worker firing it); a foreign maker publishes the worker's local-ready word and broadcasts after the
+append (`signalLocalReady`). The overflow, if any, unparks through `pushItems` as every shared push does.
 
-`@[inline]`: a per-item hot path, like `takeFor` — the body is one pool transaction. -/
+`@[inline]`: a per-item hot path, like `takeFor` — the body is one pool transaction for the owner thread. -/
 -- the owner section is total BaseIO, so lock/set/unlock needs no unwind path; if any throwing or partial operation is ever added here, the design must change.
 @[inline]
 def Executor.submitLocalRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
@@ -1127,16 +1186,20 @@ def Executor.submitLocalRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Un
   -- Keep the overflow append inside the pool lock to preserve the existing pool → inject accounting window.
   if !r.1.isEmpty then e.pushItems r.1
   cell.unlockOwner
+  unless ← e.isOwnerMaker i do
+    e.signalLocalReady i
 
 /-- **T2, the local spawn**: worker `i`'s LIFO slot, displacing its occupant through the same placement
-rule a submit uses. Owner-made, so no wake (see `submitLocalRaw`). -/
+rule a submit uses. The owner-made rule and the foreign maker's wake are `submitLocalRaw`'s. -/
 @[inline]
-def Executor.spawnLocalRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit :=
+def Executor.spawnLocalRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
   (e.cell i).atomicallyThen
     (fun p => do
       let r := p.spawn x
       pure (r.1, r.2))
     (fun overflow => if !overflow.isEmpty then e.pushItems overflow else pure ())
+  unless ← e.isOwnerMaker i do
+    e.signalLocalReady i
 /-- **T4, the tick**: worker `i`'s allowance refreshes, and only worker `i`'s. -/
 def Executor.tickFor (e : Executor α cap) (i : Nat) : IO Unit :=
   (e.cell i).atomically fun p => pure ((), Pool.tick p)
@@ -1202,9 +1265,10 @@ shared list.
 that has never received pinned work pays one owner-tier append or take (no mutex) plus one readiness read, and
 no inject lock. A **foreign**
 push that lands after an empty preferred attempt sets the readiness word, which keeps `park` from sleeping, so
-the fall-through needs no second lane inspection; an owner-made push cannot land here from another thread,
-because its caller is this worker running the step. **After ordinary and pinned work are exhausted, worker `0`'s
-owner poll is one last source**: the inject section that appends a prompt is the one this take reads, so a
+the fall-through needs no second lane inspection; a foreign maker's append to this worker's own queue sets the
+local-ready word, which the park predicates read beside the pinned word. **After ordinary and pinned work are
+exhausted, worker `0`'s owner poll is one last source**: the inject section that appends a prompt is the one
+this take reads, so a
 prompt appended behind a failed lane/pool/list take cannot be missed, and no other worker ever reads the sink. -/
 @[inline]
 def Executor.takeFor (e : Executor α cap) (i : Nat) : IO (Option α) := do
@@ -1228,15 +1292,16 @@ def Executor.takeFor (e : Executor α cap) (i : Nat) : IO (Option α) := do
 /-- **S3, park worker `i`**: refused while its own queue, its pinned lane, the shared list, or (for worker `0`)
 the owner-poll sink holds anything, recorded and waited for otherwise.
 
-The worker's own pool emptiness is read under its own lock first — only worker `i` writes that queue while it
-is not running a step — and the shared list, the stopping flag and *its own* atomic readiness word are
-re-checked **inside** the shared section that records the park and waits. The word lives in the pinned cell,
-so the acquire load takes no lock and waits on no pusher. An
-owner-made enqueue needs no word: its caller is the owner running a step, so it cannot be the parked wait this
-predicate protects. That re-check is what an admitted foreign push cannot slip past: the pusher stores the word
-before it takes this cell, so this load sees the word set when the pusher's section ran first, and otherwise
-the pusher enters only after the park is recorded and broadcasts — the case split is stated once at
-`tryPushPinnedRaw`.
+The worker's own pool emptiness is read under its own lock first as a fast refusal; a foreign maker's append can
+still land after that read, which is why the park predicate reads worker `i`'s local-ready word as well as the
+shared list, the stopping flag and *its own* pinned readiness word **inside** the shared section that records
+the park and waits. The pinned word lives in the cell and the local word in its own atomic cell, so both acquire
+loads take no lock and wait on no pusher. An owner-made enqueue needs no word: its caller is the owner running a
+step, so it cannot be the parked wait this predicate protects. A foreign maker's push stores the word before it
+takes the shared cell, so this load sees the word set when the pusher's section ran first, and otherwise the
+pusher enters only after the park is recorded and broadcasts — the case split is stated once at
+`tryPushPinnedRaw` and at `signalLocalReady`. The park's exit clears the local-ready word before returning, so
+the owner's next take loop runs before the next park and a cleared word cannot strand a later append.
 
 The word is resolved at the same modulo-normalized index `tryPushPinnedRaw` writes and `pinnedCell` resolves, so
 an index past the carrier count reads the word of the lane that index aliases rather than missing it entirely.
@@ -1251,7 +1316,8 @@ def Executor.park (e : Executor α cap) (i : Nat) : IO Bool := do
       (pred := do
         let st ← get
         let ready ← e.pinnedReady i
-        if st.stopping ∨ st.items.size ≠ 0 ∨ ready ≠ 0 ∨ (i = 0 ∧ st.pollItems.size ≠ 0) then
+        let localReady ← e.localReadySet i
+        if st.stopping ∨ st.items.size ≠ 0 ∨ ready ≠ 0 ∨ localReady ≠ 0 ∨ (i = 0 ∧ st.pollItems.size ≠ 0) then
           return true
         else
           -- Every waiter records itself, once per wait. The predicate is re-evaluated after every wake, and a
@@ -1265,7 +1331,10 @@ def Executor.park (e : Executor α cap) (i : Nat) : IO Bool := do
         let st ← get
         if ← recorded.get then
           set { st with parked := if 0 < st.parked then st.parked - 1 else 0 }
-          recorded.set false)
+          recorded.set false
+        -- The park's exit clears worker `i`'s local-ready word: the owner takes before it can park again, so
+        -- clearing here cannot lose a later append behind this park.
+        LeanIn.Runtime.AtomicUInt64.storeRelease (e.localReadyWord i) 0)
     return true
 
 /-- **The driver's wait**: block until the shared list holds something or the program has finished.
@@ -1276,10 +1345,11 @@ by that field. A wait that did not record itself is a wait nothing wakes: the sh
 always counted itself (`Executor.parkUntilWork` set `sched.parked := 1` while waiting), and a second source of
 truth for who waits is exactly what the protocol's one-cell design exists to avoid.
 
-It also loads worker `0`'s pinned readiness word, because the driver stands in for worker `0`: a foreign pinned
-enqueue for that lane releases the wait exactly as a shared push does. An owner-made enqueue cannot be the wake
-this wait needs — its caller is the driver itself, running a step — so it sets no word. The owner-poll sink's
-pending items release it too, because the driver is the consumer that has to fire them.
+It also loads worker `0`'s pinned readiness word and local-ready word, because the driver stands in for worker
+`0`: a foreign pinned enqueue for that lane and a foreign maker's append to worker `0`'s own queue release the
+wait exactly as a shared push does. An owner-made enqueue cannot be the wake this wait needs — its caller is the
+driver itself, running a step — so it sets no word. The owner-poll sink's pending items release it too, because
+the driver is the consumer that has to fire them.
 
 It **does** treat `stopping` as a reason to proceed: a stop is a drain, and the driver is the thread that keeps
 draining it, but a drain's completion is level-triggered rather than one notification. A published close releases
@@ -1295,7 +1365,8 @@ def Executor.waitForWork (e : Executor α cap) : IO Unit := do
     (pred := do
       let st ← get
       let ready ← e.pinnedReady 0
-      if st.items.size ≠ 0 ∨ st.wakes ≠ 0 ∨ ready ≠ 0 ∨ st.pollItems.size ≠ 0 ∨ st.stopping then
+      let localReady ← e.localReadySet 0
+      if st.items.size ≠ 0 ∨ st.wakes ≠ 0 ∨ ready ≠ 0 ∨ localReady ≠ 0 ∨ st.pollItems.size ≠ 0 ∨ st.stopping then
         return true
       else
         -- Every waiter records itself, once per wait, the driver included: a wait that did not record itself
@@ -1313,7 +1384,9 @@ def Executor.waitForWork (e : Executor α cap) : IO Unit := do
       recorded.set false
       -- Consume the completion token this park was released for, if any. Leaving it set would make the next
       -- park of an unfinished driver return at once on a completion that was not its own.
-      set (if st.wakes ≠ 0 then { st with wakes := st.wakes - 1 } else st))
+      set (if st.wakes ≠ 0 then { st with wakes := st.wakes - 1 } else st)
+      -- The park's exit clears worker `0`'s local-ready word; the driver's take loop follows every exit.
+      LeanIn.Runtime.AtomicUInt64.storeRelease (e.localReadyWord 0) 0)
 
 /-- **The parallel entry's wait**: block the calling thread until the program records its completion.
 
@@ -1537,24 +1610,29 @@ def Executor.drainAfterStop (e : Executor α cap) (who : Executor.WorkerId) (i :
 
 /-! ### The driver's operations: worker 0 on the calling thread -/
 
-/-- **Submit into worker `0`'s queue**: the driver's spelling, with the calling thread standing in for
-worker `0`. -/
+/-- **Submit into worker `0`'s queue**: the driver's spelling. The push owes no wake only when the calling
+thread is worker `0`'s registered driver or stand-in; any other thread publishes worker `0`'s local-ready word
+and broadcasts, waking a parked driver. -/
 @[expose] def Executor.submit (e : Executor α cap) (x : α) : IO Unit := do e.submitLocalRaw 0 x
 
 /-- The `BaseIO` spelling a waker needs: enqueuing is the one thing a continuation registered on a stock
 `Task` does, and a waker cannot call `IO`. -/
 def Executor.submitBase (e : Executor α cap) (x : α) : BaseIO Unit := e.submitLocalRaw 0 x
 
-/-- Submit into worker `i`'s queue, in `IO`. -/
+/-- Submit into worker `i`'s queue, in `IO`. It owes no wake only when the calling thread is worker `i`'s
+registered driver or stand-in; any other thread publishes worker `i`'s local-ready word and broadcasts. -/
 def Executor.submitInto (e : Executor α cap) (i : Nat) (x : α) : IO Unit := do e.submitLocalRaw i x
 
-/-- **Spawn on worker `0`**, owner-local: the item takes the slot. -/
+/-- **Spawn on worker `0`**: the item takes the slot. The push owes no wake only when the calling thread is
+worker `0`'s registered driver or stand-in; any other thread publishes worker `0`'s local-ready word and
+broadcasts, waking a parked driver. -/
 def Executor.spawn (e : Executor α cap) (x : α) : IO Unit := do e.spawnLocalRaw 0 x
 
 /-- The `BaseIO` spelling of the local spawn. -/
 def Executor.spawnBase (e : Executor α cap) (x : α) : BaseIO Unit := e.spawnLocalRaw 0 x
 
-/-- Spawn on worker `i`, in `IO`. -/
+/-- Spawn on worker `i`, in `IO`. It owes no wake only when the calling thread is worker `i`'s registered
+driver or stand-in; any other thread publishes worker `i`'s local-ready word and broadcasts. -/
 def Executor.spawnInto (e : Executor α cap) (i : Nat) (x : α) : IO Unit := do e.spawnLocalRaw i x
 
 /-- **The driver's tick**: worker `0`'s allowance refreshes. -/
