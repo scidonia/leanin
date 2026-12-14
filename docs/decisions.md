@@ -473,6 +473,8 @@ ______________________________________________________________________
 
 **What it decides.** The carrier-local path is the default for the server and service surface: an accepted connection's raw and awaited completions, and the continuations of the step that handles it, run on the accepting carrier's own loop and queue. A task that leaves its carrier is a separate, explicit surface.
 
+**Later history.** `Conn.rehome` can move a fresh accepted connection to a target loop before I/O; after the move, that target loop is the connection's current owner ([interface:216](interface.md#L216), [Net:116–125](../LeanIn/Runtime/Net.lean#L116%E2%80%93L125), [Net:1743–1746](../LeanIn/Runtime/Net.lean#L1743%E2%80%93L1746)).
+
 Three rules follow.
 
 - **Two push verbs.** An owner-made pinned push takes the owner's lane only: no executor-wide readiness bit and no wake, because the owner is running the step that makes it. A foreign delivery — a timeout on a timer thread, a cancellation or sibling abort arriving from another carrier — takes the lane, the readiness bit and the broadcast. The connection's delivery route chooses the verb from the caller's identity against the connection's recorded worker, never from the OS thread id.
