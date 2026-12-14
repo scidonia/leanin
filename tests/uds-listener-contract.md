@@ -31,7 +31,7 @@ route's absence (status `3`) rather than a missing object; these object-facet bu
 setup, not a product behaviour. Nothing tracked is added and no Lake target or executable changes.
 
 Run one scenario with `nix develop -c bash tests/uds-listener-contract.sh UDS1`, from the repository root
-(`UDS1` … `UDS8`, `UA1`, `UA3`). The script's exit status classifies a run exactly:
+(`UDS1` … `UDS8`, `UA1`, `UA2`, `UA2b`, `UA3`). The script's exit status classifies a run exactly:
 
 | status | classification |
 | --- | --- |
@@ -376,3 +376,63 @@ connect stays unchanged and its `long` field still pins no kind, and UA3 is addi
 outcome. It asserts the public error channel, the `userError` kind and the documented cap sentence, not the internal
 `what` prefix of the message and not the exact point of validation relative to the native call when a native
 refusal could also fail.
+
+## UA2 — accept after the listener's close reports a typed error
+
+**Actor:** a public Unix-domain listener consumer.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-listener-contract.sh UA2`; the driver takes the
+socket path and a close-marker path (`"$sock.closed"`), binds the fresh path, calls `Unix.listener.close` on that
+listener, writes `closed` to the marker once close has returned, and then calls `Unix.listener.accept` on the same
+listener, recording each operation's outcome separately.
+
+**Given:** a fresh path in the fixture's temporary directory that no entry occupies.
+
+**When:** the caller invokes the scenario once.
+
+**Then:** the record's `bind` and `close` fields report `ok` — the bind and the close both succeeded — `accept`
+reports `error`, and `acceptKind` reports `userError`: the accept-stopped refusal reaches the caller as the
+accept call's own typed outcome through the public `EAsync IO.Error` channel, not as a driver-level `failure`, a
+success or a parked operation. A success, a missing `accept` or `acceptKind` field, or a different kind fails;
+if the close has returned (its marker exists) and the accept issued after it never resolves within the watchdog
+bound, the scenario's own `Then` fails; a run that does not finish without the marker is the watchdog's `124`,
+reported apart from both.
+
+**Why:** an accept issued against a closed listener has no live accept loop to park on and must refuse loudly
+with a typed error rather than hang the caller's step or return a handle.
+
+**Limits:** one bind-close-accept sequence on one carrier loop; the scenario asserts the error channel and the
+`userError` kind, not the message, timing or cleanup promises already carried by UDS7.
+
+## UA2b — close resolves an accept already parked on the listener
+
+**Actor:** two programs on one carrier: an acceptor that binds the path and parks in `Unix.listener.accept`, and a
+closer that takes that listener from a holder and calls `Unix.listener.close` while the accept is parked.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-listener-contract.sh UA2b`; the driver compiles
+through the fixture's existing driver route and takes the socket path and a close-marker path (`"$sock.closed"`).
+The acceptor walks the carrier lane first, sets the shared holder and signals its bound latch in one synchronous
+stretch, then calls `accept`; the closer is spawned only after that latch is signalled, waits for it, takes the
+listener from the holder, calls `close` and writes `closed` to the marker path to prove the close returned.
+
+**Given:** a fresh socket path and a fresh sibling marker path in the fixture's temporary directory, one started
+carrier, and two `spawnCallerLane` programs ordered so the acceptor's `accept` is parked on the listener's table
+before the closer's `close` is dequeued.
+
+**When:** the caller invokes the scenario once.
+
+**Then:** the record's `bind` and `close` fields report `ok`, `accept` reports `error`, `acceptKind` reports
+`userError`, and `acceptText` is exactly `Io: the listener's accept loop was stopped` — the abort path's
+existing message delivered through the route the parked accept registered, not a driver-level `failure`, a
+success or a different refusal. If the close has returned (its marker exists) and the parked accept never
+resolves within the watchdog bound, the scenario's own `Then` fails; a run that does not finish without the
+marker is the watchdog's `124`, reported apart from both.
+
+**Why:** an accept already parked on the listener when close runs must be resolved with the terminal refusal
+instead of waiting forever for a native event that a closed listener can no longer produce, and the refusal must
+carry the abort path's exact voice so callers see one stop message for this listener.
+
+**Limits:** one parked accept and one close on one carrier, synchronized only by the fixture's latches and the
+executor's pinned lane — no clock, no peer connection and no timing promise. The marker is driver-side staging in
+the scenario's temporary directory whose only role is to show that close returned; the scenario asserts the
+accept's typed refusal and exact message, not what happens to a second parked accept or to later operations.
