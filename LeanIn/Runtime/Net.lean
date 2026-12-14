@@ -1776,7 +1776,7 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
     match lane? with
     | none =>
         throw (servePinnedRefusal
-          "the calling step carries no current firing identity, so the accepting carrier cannot be checked")
+          "the calling step carries no current firing identity, so the connection's current owner cannot be checked")
     | some (laneToken, laneWorker) =>
         if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
         else throw (servePinnedRefusal
@@ -1789,7 +1789,7 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
   | some true => pure ()
   | _ =>
       throw (servePinnedRefusal
-        "the calling thread is not registered as the supplied executor's lane, so the accepting carrier \
+        "the calling thread is not registered as the supplied executor's lane, so the connection's current owner \
          cannot be verified")
   -- The ownership proof is the connection's own current loop id: the calling thread must be the thread the
   -- connection names — the accepting thread before a move, the target thread after one. The caller-lane route
@@ -1800,12 +1800,12 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
   match accepted? with
   | none =>
       throw (servePinnedRefusal
-        "the connection was not accepted on a carrier loop, so there is no accepting carrier to pin it to")
+        "the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to")
   | some acceptingThread =>
       unless acceptingThread == here do
         throw (servePinnedRefusal
-          s!"the connection was accepted on thread {acceptingThread}, not the calling thread {here}; only the \
-             accepting carrier may pin it")
+          s!"the connection's current owner is thread {acceptingThread}, not the calling thread {here}; only the \
+             connection's current owner may pin it")
   let routeLive : IO Bool := do return !(← e.isStopping)
   -- The route cell publishes exactly once, so a refusal here is the observation that this connection was
   -- already served (by an earlier `Conn.servePinned` or by `Conn.serveBody`); it happens before the body
