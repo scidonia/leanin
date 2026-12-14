@@ -394,6 +394,106 @@ private def currentLaneIndexE {cap : Nat} (e : LeanIn.Runtime.Executor cap) :
     LeanIn.Task.EAsync IO.Error (Option Nat) :=
   LeanIn.Task.EAsync.ofAsync (currentLaneIndex e)
 
+/-- Render a pinned wait record with its continuation's firing lane and the lane that called `wait`. -/
+private def pinnedWaitRecord (label : String) (t : LeanIn.Net.Process.Termination)
+    (lane? waiter? : Option Nat) : String :=
+  let laneText := match lane? with
+    | some n => toString n
+    | none => "-"
+  let waiterText := match waiter? with
+    | some n => toString n
+    | none => "-"
+  match t with
+  | .exited status =>
+      s!"process|wait|route=pinned|case={label}|result=exited|status={status}|lane={laneText}|waiter={waiterText}"
+  | .signalled signal =>
+      s!"process|wait|route=pinned|case={label}|result=signalled|signal={signal}|lane={laneText}|waiter={waiterText}"
+
+/-- Open a blocking FIFO writer on a helper thread and wait until the child reader has opened its end. The
+`.write` open pairs with the child's `.read` open, so its completion proves the child is reading before the
+driver queues the release; the writer stays open until `release` is signalled. -/
+private def startFifoWriter (fifo : String) (release : Latch) :
+    IO (_root_.Task (Except IO.Error Unit)) := do
+  let ready ← Latch.new
+  let thread : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      try
+        IO.FS.withFile ⟨fifo⟩ .write fun _writer => do
+          ready.signal
+          release.wait
+        pure ()
+      catch err =>
+        ready.signal
+        throw err) _root_.Task.Priority.dedicated
+  ready.wait
+  pure thread
+
+private def joinFifoWriter (thread : _root_.Task (Except IO.Error Unit)) : IO Unit := do
+  match ← IO.wait thread with
+  | .ok () => pure ()
+  | .error err => throw err
+
+/-- One driver-queued lane item's completion latch and any failure its computation recorded. -/
+private structure LaneItemRun where
+  done    : Latch
+  failure : IO.Ref (Option String)
+
+private def awaitLaneRun (run : LaneItemRun) : IO Unit := do
+  run.done.wait
+  match ← run.failure.get with
+  | some msg => throw (IO.userError msg)
+  | none => pure ()
+
+/-- Build a lane item whose root runs on `worker` under the runtime's fired context and whose completion signals
+the returned latch. -/
+private def makeLaneItem {cap : Nat} (e : LeanIn.Runtime.Executor cap) (_worker : Nat)
+    (act : LeanIn.Task.EAsync IO.Error Unit) : IO (LeanIn.Task.Item × LaneItemRun) := do
+  let done ← Latch.new
+  let failure ← IO.mkRef (none : Option String)
+  let cancel ← LeanIn.Task.Cancel.new
+  let wrapped : LeanIn.Task.EAsync IO.Error Unit := do
+    try
+      act
+    catch err =>
+      ioE (failure.set (some (toString err)))
+  let item := LeanIn.Task.Item.ofIndexed (some cancel) (fun i => do
+    let complete : IO Unit := done.signal
+    try
+      LeanIn.Runtime.fired cancel e wrapped (fun _ _ => complete) i
+    catch err => do
+      failure.set (some (toString err))
+      complete)
+  pure (item, ⟨done, failure⟩)
+
+/-- Build a lane item with the fixture's lane-routed context, whose route table lands deferred continuations on
+the pinned lane so a manually driven owner thread takes them. -/
+private def makeOwnerLaneItem {cap : Nat} (e : LeanIn.Runtime.Executor cap) (_worker : Nat)
+    (act : LeanIn.Task.EAsync IO.Error Unit) : IO (LeanIn.Task.Item × LaneItemRun) := do
+  let done ← Latch.new
+  let failure ← IO.mkRef (none : Option String)
+  let cancel ← LeanIn.Task.Cancel.new
+  let wrapped : LeanIn.Task.EAsync IO.Error Unit := do
+    try
+      act
+    catch err =>
+      ioE (failure.set (some (toString err)))
+  let item := LeanIn.Task.Item.ofIndexed (some cancel) (fun i => do
+    let complete : IO Unit := done.signal
+    try
+      firedLane e cancel wrapped (fun _ _ => complete) i
+    catch err => do
+      failure.set (some (toString err))
+      complete)
+  pure (item, ⟨done, failure⟩)
+
+private def pushLaneAct {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
+    (act : LeanIn.Task.EAsync IO.Error Unit) : IO LaneItemRun := do
+  let (item, run) ← makeLaneItem e worker act
+  match ← LeanIn.Sched.Executor.tryPushPinnedRaw e worker (LeanIn.Task.Item.sendable item).val with
+  | .accepted => pure run
+  | .refused => do
+      run.failure.set (some "processTest: the lane item was refused")
+      run.done.signal
+      pure run
 /-- Step `Process.spawnPinned` synchronously under `ctx`, returning its result only when the step settles
 inline. -/
 private def spawnPinnedInline (file : String) (args : Array String := #[]) (cwd : String := "")
@@ -1034,33 +1134,100 @@ private def p1bMode (self : String) : IO (Except ScenarioFailure Unit) := do
 
 /-! ## PP1C — wait's termination wake lands on the owner lane -/
 
-private def p1cOwnerProgram {cap : Nat} (e : LeanIn.Runtime.Executor cap) (self : String) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  let r ← capture (LeanIn.Net.Process.spawnPinned self #["child", "exit", "7"] "" none)
-  let laneBefore? ← currentLaneIndexE e
-  match ← describePinnedSpawn "owner-lane" laneBefore? r with
-  | none => throw (IO.userError "processTest: the pinned exit child was not spawned")
-  | some p => do
-      let t ← LeanIn.Net.Process.wait p
-      let laneAfter? ← currentLaneIndexE e
-      let laneText := match laneAfter? with
-        | some n => toString n
-        | none => "-"
-      monadLift (say (match t with
-        | .exited status =>
-            s!"process|wait|route=pinned|case=owner-lane|result=exited|status={status}|lane={laneText}"
-        | .signalled signal =>
-            s!"process|wait|route=pinned|case=owner-lane|result=signalled|signal={signal}|lane={laneText}"))
-      let rc ← spawnC self #["child", "exit", "5"] "" none
-      match ← describeSpawn "carrier" "unpinned-control" rc with
-      | none => throw (IO.userError "processTest: the unpinned control child was not spawned")
-      | some pc => do
-          let tc ← LeanIn.Net.Process.wait pc
-          monadLift (say (terminationRecord "carrier" "unpinned-control" tc))
-
-private def p1cMode (self : String) : IO (Except ScenarioFailure Unit) := do
-  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  withStartedCarriers e 1 (runCarrierProgram e (p1cOwnerProgram e self))
+private def p1cMode (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  let fifo := tmp ++ "/block.fifo"
+  try
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+    withStartedCarriers e 2 (do
+      try
+        -- Phase 1: the owner lane spawns the child, holds its FIFO writer, queues the release behind itself
+        -- on its own lane, and parks on wait, so the release runs strictly after the registration.
+        let release1 ← Latch.new
+        let release1Item := LeanIn.Task.Item.ofAction release1.signal
+        let writer1Ref ← IO.mkRef (none : Option (_root_.Task (Except IO.Error Unit)))
+        let phase1Act : LeanIn.Task.EAsync IO.Error Unit := do
+          let r ← capture (LeanIn.Net.Process.spawnPinned self #["child", "block", fifo] "" none)
+          let lane? ← currentLaneIndexE e
+          match ← describePinnedSpawn "owner-lane" lane? r with
+          | none => throw (IO.userError "processTest: the pinned block child was not spawned")
+          | some p => do
+              let waiter? ← currentLaneIndexE e
+              let writer1 ← ioE (startFifoWriter fifo release1)
+              ioE (writer1Ref.set (some writer1))
+              monadLift (lanePush e 0 release1Item)
+              let t ← LeanIn.Net.Process.wait p
+              let laneAfter? ← currentLaneIndexE e
+              monadLift (say (pinnedWaitRecord "owner-lane" t laneAfter? waiter?))
+        let run1 ← pushLaneAct e 0 phase1Act
+        awaitLaneRun run1
+        match ← writer1Ref.get with
+        | some writer1 => joinFifoWriter writer1
+        | none => throw (IO.userError "processTest: phase 1 did not start its FIFO writer")
+        -- Phase 2: the waiter fires on worker 1 while the child's owner lane is worker 0. The probe queued
+        -- behind W on worker 1 runs only after W parked, gating the owner-lane launch; a second probe queued
+        -- behind W's handle delivery gates the FIFO release after W's wait registration.
+        let release2 ← Latch.new
+        let writer2Ref ← IO.mkRef (none : Option (_root_.Task (Except IO.Error Unit)))
+        let handleCell ← LeanIn.Task.Join.new (α := Except IO.Error LeanIn.Net.Process.Process)
+        let launchGate ← Latch.new
+        let releaseGate ← LeanIn.Task.Join.new (α := Unit)
+        let wAct : LeanIn.Task.EAsync IO.Error Unit := do
+          let outcome ← awaitJoin handleCell
+          match outcome with
+          | .error err => throw err
+          | .ok p => do
+              let waiter? ← currentLaneIndexE e
+              let t ← LeanIn.Net.Process.wait p
+              let laneAfter? ← currentLaneIndexE e
+              monadLift (say (pinnedWaitRecord "off-owner-waiter" t laneAfter? waiter?))
+        let (itemW, runW) ← makeLaneItem e 1 wAct
+        let probe1Item := LeanIn.Task.Item.ofAction launchGate.signal
+        let probe2Item := LeanIn.Task.Item.ofAction
+          (LeanIn.Task.Join.resolve releaseGate (lanePush e 0) ())
+        let dAct : LeanIn.Task.EAsync IO.Error Unit := do
+          let _ ← awaitJoin releaseGate
+          ioE release2.signal
+        let (itemD, runD) ← makeLaneItem e 0 dAct
+        let cAct : LeanIn.Task.EAsync IO.Error Unit := do
+          let r ← capture (LeanIn.Net.Process.spawnPinned self #["child", "block", fifo] "" none)
+          let lane? ← currentLaneIndexE e
+          match ← describePinnedSpawn "off-owner-waiter" lane? r with
+          | none => do
+              ioE (LeanIn.Task.Join.resolve handleCell (lanePush e 1)
+                (.error (.userError "processTest: the pinned block child was not spawned")))
+              throw (IO.userError "processTest: the pinned block child was not spawned")
+          | some p => do
+              let writer2 ← ioE (startFifoWriter fifo release2)
+              ioE (writer2Ref.set (some writer2))
+              ioE (LeanIn.Task.Join.resolve handleCell (lanePush e 1) (.ok p))
+              monadLift (lanePush e 1 probe2Item)
+              monadLift (lanePush e 0 itemD)
+              let _ ← LeanIn.Net.Process.wait p
+              pure ()
+        let (itemC, runC) ← makeLaneItem e 0 cAct
+        lanePush e 1 itemW
+        lanePush e 1 probe1Item
+        launchGate.wait
+        lanePush e 0 itemC
+        awaitLaneRun runW
+        awaitLaneRun runC
+        awaitLaneRun runD
+        match ← writer2Ref.get with
+        | some writer2 => joinFifoWriter writer2
+        | none => throw (IO.userError "processTest: phase 2 did not start its FIFO writer")
+        -- Phase 3: the unpinned carrier-route control.
+        let controlAct : LeanIn.Task.EAsync IO.Error Unit := do
+          let rc ← spawnC self #["child", "exit", "5"] "" none
+          match ← describeSpawn "carrier" "unpinned-control" rc with
+          | none => throw (IO.userError "processTest: the unpinned control child was not spawned")
+          | some pc => do
+              let tc ← LeanIn.Net.Process.wait pc
+              monadLift (say (terminationRecord "carrier" "unpinned-control" tc))
+        let controlRun ← pushLaneAct e 0 controlAct
+        awaitLaneRun controlRun
+        pure (.ok ())
+      catch err => pure (.error (.scenario (toString err))))
+  catch err => pure (.error (.scenario (toString err)))
 
 /-! ## PP2 — cancel before handle delivery leaves a cleanup-only child -/
 
@@ -1252,28 +1419,29 @@ private structure OwnerCarrier where
   thread  : _root_.Task (Except IO.Error Unit)
 
 private partial def ownerCarrierShift {cap : Nat} (e : LeanIn.Runtime.Executor cap)
-    (lp : LeanIn.Runtime.Io.CarrierLoop) (stop : IO.Ref Bool) : IO Unit := do
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (stop : IO.Ref Bool) (worker : Nat) : IO Unit := do
   let mut go := true
   while go do
-    match ← LeanIn.Sched.Executor.takePinned e 1 with
-    | some it => it.fireWith 1
+    match ← LeanIn.Sched.Executor.takePinned e worker with
+    | some it => it.fireWith worker
     | none =>
         if ← stop.get then
           go := false
         else do
           let drove ← LeanIn.Runtime.Io.CarrierLoop.driveOnce lp true
-          match ← LeanIn.Sched.Executor.takePinned e 1 with
-          | some it => it.fireWith 1
+          match ← LeanIn.Sched.Executor.takePinned e worker with
+          | some it => it.fireWith worker
           | none =>
               if ← stop.get then
                 go := false
               else if drove then
                 pure ()
               else do
-                let _ ← LeanIn.Sched.Executor.park e 1
+                let _ ← LeanIn.Sched.Executor.park e worker
                 pure ()
 
-private def startOwnerCarrier {cap : Nat} (e : LeanIn.Runtime.Executor cap) : IO OwnerCarrier := do
+private def startOwnerCarrier {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker : Nat) :
+    IO OwnerCarrier := do
   let ready ← Latch.new
   let stop ← IO.mkRef false
   let freed ← IO.mkRef false
@@ -1298,8 +1466,8 @@ private def startOwnerCarrier {cap : Nat} (e : LeanIn.Runtime.Executor cap) : IO
               lpRef.set (some lp)
               ready.signal
               LeanIn.Sched.LaneProvenance.withLane
-                (LeanIn.Sched.Executor.ownerInstanceId e) 1
-                (ownerCarrierShift e lp stop)
+                (LeanIn.Sched.Executor.ownerInstanceId e) worker
+                (ownerCarrierShift e lp stop worker)
             catch err => do
               failure.set (some (toString err))
               ready.signal
@@ -1321,7 +1489,7 @@ private def p2bMode (self tmp : String) : IO (Except ScenarioFailure Unit) := do
   try
     IO.FS.withFile ⟨fifo⟩ .readWrite fun _writer => do
       let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
-      let owner ← startOwnerCarrier e
+      let owner ← startOwnerCarrier e 1
       let driverLp ← LeanIn.Runtime.Io.CarrierLoop.new
       driverLp.bootstrap
       LeanIn.Runtime.Io.registerCarrierLoop driverLp
@@ -1579,6 +1747,79 @@ private def pp3Mode (self tmp : String) : IO (Except ScenarioFailure Unit) := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
   withStartedCarriers e 2 (pp3Body e self)
 
+/-! ## PP4 — a pinned wait parked across an owner-executor stop still resolves -/
+
+private def pp4Mode (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  let fifo := tmp ++ "/block.fifo"
+  try
+    let e1 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let e2 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let owner ← startOwnerCarrier e1 0
+    let result ← withStartedCarriers e2 1 (do
+      try
+        let handleRef ← IO.mkRef (none : Option (Except IO.Error LeanIn.Net.Process.Process))
+        let handleReady ← Latch.new
+        let spawnAct : LeanIn.Task.EAsync IO.Error Unit := do
+          let r ← capture (LeanIn.Net.Process.spawnPinned self #["child", "block", fifo] "" none)
+          match r with
+          | .ok p => do
+              ioE (handleRef.set (some (.ok p)))
+              ioE handleReady.signal
+          | .error (.refused message) => do
+              ioE (handleRef.set (some (.error
+                (.userError s!"Process.spawnPinned refused: {message}"))))
+              ioE handleReady.signal
+              throw (IO.userError s!"processTest: the pinned block child was refused: {message}")
+          | .error (.spawnFailed status name) => do
+              ioE (handleRef.set (some (.error
+                (.userError s!"Process.spawnPinned failed to spawn ({status}) for {name}"))))
+              ioE handleReady.signal
+              throw (IO.userError
+                s!"processTest: the pinned block child failed to spawn ({status}) for {name}")
+        let (spawnItem, spawnRun) ← makeOwnerLaneItem e1 0 spawnAct
+        match ← LeanIn.Sched.Executor.tryPushPinnedRaw e1 0
+            (LeanIn.Task.Item.sendable spawnItem).val with
+        | .accepted => pure ()
+        | .refused => throw (IO.userError "processTest: the owner spawn item was refused")
+        handleReady.wait
+        awaitLaneRun spawnRun
+        let p ← match ← handleRef.get with
+          | some (.ok p) => pure p
+          | some (.error err) => throw err
+          | none => throw (IO.userError "processTest: the spawn item did not publish a handle")
+        let release ← Latch.new
+        let writer ← startFifoWriter fifo release
+        -- W runs on E2's lane and parks on wait; the probe queued behind W runs only after that park, so the
+        -- stop provably precedes the FIFO release.
+        let probeGate ← Latch.new
+        let wAct : LeanIn.Task.EAsync IO.Error Unit := do
+          let waiter? ← currentLaneIndexE e2
+          let t ← LeanIn.Net.Process.wait p
+          let laneAfter? ← currentLaneIndexE e2
+          monadLift (say (pinnedWaitRecord "stop-recovery" t laneAfter? waiter?))
+        let (itemW, runW) ← makeLaneItem e2 0 wAct
+        let probeItem := LeanIn.Task.Item.ofAction probeGate.signal
+        lanePush e2 0 itemW
+        lanePush e2 0 probeItem
+        probeGate.wait
+        LeanIn.Sched.Executor.stop e1
+        release.signal
+        joinFifoWriter writer
+        awaitLaneRun runW
+        owner.stop.set true
+        pure (.ok ())
+      catch err => pure (.error (.scenario (toString err))))
+    owner.stop.set true
+    let threadOutcome ← IO.wait owner.thread
+    match ← owner.failure.get with
+    | some msg => pure (.error (.scenario s!"the E1 owner carrier failed: {msg}"))
+    | none =>
+        match threadOutcome with
+        | .error err =>
+            pure (.error (.scenario s!"the E1 owner carrier thread failed: {err}"))
+        | .ok () => pure result
+  catch err => pure (.error (.scenario (toString err)))
+
 end ProcessTest
 
 public def main (args : List String) : IO UInt32 := do
@@ -1597,11 +1838,12 @@ public def main (args : List String) : IO UInt32 := do
   | ["c9", tmp, self] => ProcessTest.finish "c9" (← ProcessTest.c9Program self tmp)
   | ["p1", _tmp, self] => ProcessTest.finish "p1" (← ProcessTest.p1Mode self)
   | ["p1b", _tmp, self] => ProcessTest.finish "p1b" (← ProcessTest.p1bMode self)
-  | ["p1c", _tmp, self] => ProcessTest.finish "p1c" (← ProcessTest.p1cMode self)
+  | ["p1c", tmp, self] => ProcessTest.finish "p1c" (← ProcessTest.p1cMode self tmp)
   | ["p2", tmp, self] => ProcessTest.finish "p2" (← ProcessTest.p2Program self tmp)
   | ["p2b", tmp, self] => ProcessTest.finish "p2b" (← ProcessTest.p2bMode self tmp)
   | ["pp3", tmp, self] => ProcessTest.finish "pp3" (← ProcessTest.pp3Mode self tmp)
+  | ["pp4", tmp, self] => ProcessTest.finish "pp4" (← ProcessTest.pp4Mode self tmp)
   | _ =>
       IO.eprintln
-        "processTest: usage: processTest c1|c2|c3|c4|c5|c6|c7|c9|p1|p1b|p1c|p2|p2b|pp3 <report-dir> <self>"
+        "processTest: usage: processTest c1|c2|c3|c4|c5|c6|c7|c9|p1|p1b|p1c|p2|p2b|pp3|pp4 <report-dir> <self>"
       return 2

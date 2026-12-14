@@ -15,6 +15,7 @@
 #   nix develop -c bash tests/process-contract.sh PP2
 #   nix develop -c bash tests/process-contract.sh PP2B
 #   nix develop -c bash tests/process-contract.sh PP3
+#   nix develop -c bash tests/process-contract.sh PP4
 #
 # The fixture is local only: it drives the test-only `processTest` executable, which spawns children from its own
 # `child` modes. The children are named by an absolute executable path, so a supplied environment that replaces
@@ -96,7 +97,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3>"
+    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3|PP4>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" \
@@ -1055,36 +1056,71 @@ pp1b() {
 
 pp1c() {
   local out="$tmp/pp1c.out" err="$tmp/pp1c.err" rc rec
-  local route kase res pid owner_lane wait_lane status
-  local n_spawn n_wait n_ctrl_spawn n_ctrl_wait
+  local route kase res pid owner_lane wait_lane waiter status
+  local n_spawn1 n_wait1 n_spawn2 n_wait2 n_ctrl_spawn n_ctrl_wait
 
   bounded "$SELF" p1c "$tmp" "$SELF" >"$out" 2>"$err"
   rc=$?
   subject_status PP1C "$rc" "$out" "$err"
-  line_count_is "$out" 4 PP1C
+  line_count_is "$out" 6 PP1C
 
+  # Phase 1 — the owner-lane waiter's wake resumes on the owner lane.
   rec="$(single_line "$out" "process|spawn|route=pinned|case=owner-lane|" PP1C)"
   record_is "$(fields_of "$rec")" route case result pid lane ||
-    then_failed "PP1C: the pinned spawn record has the wrong shape: $rec"
-  bound_field res result "$rec" "PP1C pinned spawn"
-  bound_field pid pid "$rec" "PP1C pinned spawn"
-  bound_field owner_lane lane "$rec" "PP1C pinned spawn"
-  [ "$res" = ok ] || then_failed "PP1C: the pinned exit child was not spawned: $rec"
-  require_decimal "$pid" "PP1C pinned spawn pid"
+    then_failed "PP1C: the owner-lane pinned spawn record has the wrong shape: $rec"
+  bound_field res result "$rec" "PP1C owner-lane pinned spawn"
+  bound_field pid pid "$rec" "PP1C owner-lane pinned spawn"
+  bound_field owner_lane lane "$rec" "PP1C owner-lane pinned spawn"
+  [ "$res" = ok ] || then_failed "PP1C: the owner-lane child was not spawned: $rec"
+  require_decimal "$pid" "PP1C owner-lane pinned spawn pid"
   require_decimal "$owner_lane" "PP1C owner lane"
+  [ "$owner_lane" = 0 ] || then_failed "PP1C: the owner-lane spawn recorded lane [$owner_lane] rather than 0"
 
   rec="$(single_line "$out" "process|wait|route=pinned|case=owner-lane|" PP1C)"
-  record_is "$(fields_of "$rec")" route case result status lane ||
-    then_failed "PP1C: the pinned wait record has the wrong shape: $rec"
-  bound_field res result "$rec" "PP1C pinned wait"
-  bound_field status status "$rec" "PP1C pinned wait"
-  bound_field wait_lane lane "$rec" "PP1C pinned wait"
-  [ "$res" = exited ] || then_failed "PP1C: the pinned child did not exit normally: $rec"
-  [ "$status" = 7 ] || then_failed "PP1C: the pinned child exited [$status] rather than 7"
-  require_decimal "$wait_lane" "PP1C wait lane"
+  record_is "$(fields_of "$rec")" route case result status lane waiter ||
+    then_failed "PP1C: the owner-lane wait record has the wrong shape: $rec"
+  bound_field res result "$rec" "PP1C owner-lane wait"
+  bound_field status status "$rec" "PP1C owner-lane wait"
+  bound_field wait_lane lane "$rec" "PP1C owner-lane wait"
+  bound_field waiter waiter "$rec" "PP1C owner-lane wait"
+  [ "$res" = exited ] || then_failed "PP1C: the owner-lane child did not exit normally: $rec"
+  [ "$status" = 0 ] || then_failed "PP1C: the owner-lane child exited [$status] rather than 0"
+  require_decimal "$wait_lane" "PP1C owner-lane wait lane"
   [ "$wait_lane" = "$owner_lane" ] ||
     then_failed "PP1C: the wake resumed on lane [$wait_lane] rather than the spawn lane [$owner_lane]"
+  require_decimal "$waiter" "PP1C owner-lane waiter"
+  [ "$waiter" = 0 ] || then_failed "PP1C: the owner-lane wait named waiter lane [$waiter] rather than 0"
 
+  # Phase 2 — the waiter fires on worker 1 while the wake's owner lane is worker 0.
+  rec="$(single_line "$out" "process|spawn|route=pinned|case=off-owner-waiter|" PP1C)"
+  record_is "$(fields_of "$rec")" route case result pid lane ||
+    then_failed "PP1C: the off-owner-waiter pinned spawn record has the wrong shape: $rec"
+  bound_field res result "$rec" "PP1C off-owner-waiter pinned spawn"
+  bound_field pid pid "$rec" "PP1C off-owner-waiter pinned spawn"
+  bound_field owner_lane lane "$rec" "PP1C off-owner-waiter pinned spawn"
+  [ "$res" = ok ] || then_failed "PP1C: the off-owner-waiter child was not spawned: $rec"
+  require_decimal "$pid" "PP1C off-owner-waiter pinned spawn pid"
+  require_decimal "$owner_lane" "PP1C off-owner-waiter owner lane"
+  [ "$owner_lane" = 0 ] ||
+    then_failed "PP1C: the off-owner-waiter spawn recorded lane [$owner_lane] rather than 0"
+
+  rec="$(single_line "$out" "process|wait|route=pinned|case=off-owner-waiter|" PP1C)"
+  record_is "$(fields_of "$rec")" route case result status lane waiter ||
+    then_failed "PP1C: the off-owner-waiter wait record has the wrong shape: $rec"
+  bound_field res result "$rec" "PP1C off-owner-waiter wait"
+  bound_field status status "$rec" "PP1C off-owner-waiter wait"
+  bound_field wait_lane lane "$rec" "PP1C off-owner-waiter wait"
+  bound_field waiter waiter "$rec" "PP1C off-owner-waiter wait"
+  [ "$res" = exited ] || then_failed "PP1C: the off-owner-waiter child did not exit normally: $rec"
+  [ "$status" = 0 ] || then_failed "PP1C: the off-owner-waiter child exited [$status] rather than 0"
+  [ "$wait_lane" = "$owner_lane" ] ||
+    then_failed "PP1C: the wake resumed on lane [$wait_lane] rather than the spawn lane [$owner_lane]"
+  [ "$waiter" = 1 ] ||
+    then_failed "PP1C: the off-owner wait named waiter lane [$waiter] rather than 1"
+  [ "$wait_lane" != "$waiter" ] ||
+    then_failed "PP1C: the off-owner wait's lane and waiter fields both name lane [$wait_lane], which does not distinguish the owner wake"
+
+  # Phase 3 — the unpinned carrier-route control.
   rec="$(single_line "$out" "process|spawn|route=carrier|case=unpinned-control|" PP1C)"
   record_is "$(fields_of "$rec")" route case result pid ||
     then_failed "PP1C: the unpinned control spawn record has the wrong shape: $rec"
@@ -1101,13 +1137,16 @@ pp1c() {
   [ "$res" = exited ] || then_failed "PP1C: the unpinned control child did not exit normally: $rec"
   [ "$status" = 5 ] || then_failed "PP1C: the unpinned control child exited [$status] rather than 5"
 
-  n_spawn="$(line_no "$out" "process|spawn|route=pinned|case=owner-lane|")"
-  n_wait="$(line_no "$out" "process|wait|route=pinned|case=owner-lane|")"
+  n_spawn1="$(line_no "$out" "process|spawn|route=pinned|case=owner-lane|")"
+  n_wait1="$(line_no "$out" "process|wait|route=pinned|case=owner-lane|")"
+  n_spawn2="$(line_no "$out" "process|spawn|route=pinned|case=off-owner-waiter|")"
+  n_wait2="$(line_no "$out" "process|wait|route=pinned|case=off-owner-waiter|")"
   n_ctrl_spawn="$(line_no "$out" "process|spawn|route=carrier|case=unpinned-control|")"
   n_ctrl_wait="$(line_no "$out" "process|wait|route=carrier|case=unpinned-control|")"
-  { [ "$n_spawn" -lt "$n_wait" ] && [ "$n_wait" -lt "$n_ctrl_spawn" ] &&
+  { [ "$n_spawn1" -lt "$n_wait1" ] && [ "$n_wait1" -lt "$n_spawn2" ] &&
+      [ "$n_spawn2" -lt "$n_wait2" ] && [ "$n_wait2" -lt "$n_ctrl_spawn" ] &&
       [ "$n_ctrl_spawn" -lt "$n_ctrl_wait" ]; } ||
-    then_failed "PP1C: the records did not follow pinned spawn, pinned wait, unpinned spawn and unpinned wait"
+    then_failed "PP1C: the records did not follow owner-lane spawn and wait, off-owner-waiter spawn and wait, unpinned spawn and wait"
 }
 
 pp2() {
@@ -1451,6 +1490,34 @@ pp3() {
     then_failed "PP3: the records did not follow promotion, born-pinned refusal and the default-route refusal"
 }
 
+pp4() {
+  local out="$tmp/pp4.out" err="$tmp/pp4.err" rc rec
+  local route kase res status lane waiter
+
+  bounded "$SELF" pp4 "$tmp" "$SELF" >"$out" 2>"$err"
+  rc=$?
+  subject_status PP4 "$rc" "$out" "$err"
+  line_count_is "$out" 1 PP4
+
+  rec="$(single_line "$out" "process|wait|route=pinned|case=stop-recovery|" PP4)"
+  record_is "$(fields_of "$rec")" route case result status lane waiter ||
+    then_failed "PP4: the stop-recovery wait record has the wrong shape: $rec"
+  bound_field route route "$rec" "PP4 wait"
+  bound_field kase case "$rec" "PP4 wait"
+  bound_field res result "$rec" "PP4 wait"
+  bound_field status status "$rec" "PP4 wait"
+  bound_field lane lane "$rec" "PP4 wait"
+  bound_field waiter waiter "$rec" "PP4 wait"
+  [ "$route" = pinned ] || then_failed "PP4: the wait record names route [$route]"
+  [ "$kase" = stop-recovery ] || then_failed "PP4: the wait record names case [$kase]"
+  [ "$res" = exited ] || then_failed "PP4: the parked wait did not resolve with a normal exit: $rec"
+  [ "$status" = 0 ] || then_failed "PP4: the child exited [$status] rather than 0"
+  require_decimal "$lane" "PP4 wait lane"
+  require_decimal "$waiter" "PP4 wait waiter"
+  [ "$lane" = 0 ] || then_failed "PP4: the wait continuation reported firing lane [$lane] rather than 0"
+  [ "$waiter" = 0 ] || then_failed "PP4: the wait record named waiter lane [$waiter] rather than 0"
+}
+
 case "$scenario" in
 C1) c1 ;;
 C2) c2 ;;
@@ -1466,9 +1533,10 @@ PP1C) pp1c ;;
 PP2) pp2 ;;
 PP2B) pp2b ;;
 PP3) pp3 ;;
+PP4) pp4 ;;
 *)
   setup_error "unknown scenario id: $scenario" \
-    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3>"
+    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3|PP4>"
   ;;
 esac
 
