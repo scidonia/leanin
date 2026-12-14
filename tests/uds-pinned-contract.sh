@@ -1179,7 +1179,7 @@ up3() {
   local pinned_connect born_result born_text reply_hex reply_len unpinned_echo serve_unpinned
   local peer_out peer_rc peer_sent peer_sent_len peer_received peer_received_len
   local phrase="constructed on a pinned owner route"
-  local full_voice="Conn.servePinned: the connection was constructed on a pinned owner route (a group listener or a pinned connect), so this wrapper does not install its owner route"
+  local full_voice="Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route"
 
   bounded python3 -u -c '
 import socket, sys
