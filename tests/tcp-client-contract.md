@@ -2,7 +2,7 @@
 
 The public executable is `tcpClient`. These checks use local Python fixtures; no external network is involved. The executable is built separately with `nix develop -c lake build tcpClient`.
 
-Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8` for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that completed.
+Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8` for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. `PH1`–`PH4` are the pinned-host scenarios, driven like `TC1`–`TC8` and numbered outside the `T` series. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that completed.
 
 ## TC1 — T1: a client exchange crosses the native connect path
 
@@ -138,11 +138,85 @@ and exits 0. `keptSecond=hello` binds the second call's payload to the bytes the
 
 **Limits:** the shell observes the driver's stdout and exit status; it does not read the loop registry or the loop context directly. The fixture answers on the connection each first call opened, so a second call's bytes can only arrive through that connection's recorded context.
 
+## PH1 — a pinned host connect succeeds and refuses an off-owner operation
+
+**Actor:** the `tcpClient` executable in its `pinnedhost` mode, on its own scheduler with one carrier started via `Runtime.startCarriers e 1`.
+
+**When:** it resolves `pinned.test` to the loopback address of a local TCP echo fixture through a scripted in-process `Resolver`, calls public `Tcp.PinnedClient.connectHost`, sends and receives `hello` on the returned client, fires a `PinnedClient.recv` item for worker 1 with the same owner token, then sends and receives `control` on the owner and closes.
+
+**Then:** it prints exactly
+
+```
+tcpClient|pinnedhost|connect=ok|sent=5|received=hello|foreignError=io|foreignDetail=PinnedClient: operation is not on its owning carrier|ownerReceived=control|close=ok
+```
+
+and exits 0. Every field is bound by the record: `received=hello` is the echo of the bytes the owner sent on the connected client, `foreignError=io` and `foreignDetail` are the owner refusal reported by the foreign worker item, `ownerReceived=control` is the post-refusal exchange proving the refusal left the connection usable, and `close=ok` is the awaited close result.
+
+**Limits:** the scripted resolver returns the fixture's loopback address and no DNS is consulted; the fixture does not read the client's private task state. The off-owner attempt is fired as a pinned item for worker 1 on a two-worker executor with one started carrier, not by starting a second carrier.
+
+## PH2 — a pinned host resolution failure is typed and leaves the carrier usable
+
+**Actor:** the `tcpClient` executable in its `pinnedhostfail` mode.
+
+**When:** it calls public `Tcp.PinnedClient.connectHost` with a scripted `Resolver` whose `resolve` returns `.failed "scripted resolution failure"`, then opens an address-based `PinnedClient.connect` to a local loopback echo fixture, sends `control`, and reads the echo.
+
+**Then:** it prints exactly
+
+```
+tcpClient|pinnedhostfail|connectError=dns|connectDetail=scripted resolution failure|control=ok|received=control
+```
+
+and exits 0. `connectError=dns` and `connectDetail=scripted resolution failure` bind the typed `.dns` family and the resolver's own message; `control=ok` and `received=control` bind the subsequent exchange on the same carrier to the fixture's echo.
+
+**Limits:** the failure is produced by the scripted resolver value; the check does not reach DNS. The fixture observes one connection, for the control exchange.
+
+## PH3 — a pinned host connect deadline covers lookup and attempts
+
+**Actor:** the `tcpClient` executable in its `pinnedhoststall` mode (the caller-clock producer) and its `pinnedhostdeadline` mode (the default live-clock producer).
+
+**When:** the first producer calls public `Tcp.PinnedClient.connectHostWithClock` with a scripted `Resolver` parked on a never-resolved wait and a 50 ms budget under `Runtime.runVirtual` on a fresh `Runtime.HarnessClock`; separately, the second producer calls public `Tcp.PinnedClient.connectHost` with a scripted loopback resolver, a 200 ms budget, and a listener whose accept queue the fixture fills with nonblocking connects before the run.
+
+**Then:** the first producer prints exactly
+
+```
+tcpClient|pinnedhoststall|connectError=deadline|completed=yes
+```
+
+and the second prints exactly
+
+```
+tcpClient|pinnedhostdeadline|connectError=deadline
+```
+
+and both exit 0. `completed=yes` shows the lookup-stall race returned to the caller after the budget won rather than staying parked, and `connectError=deadline` in both producers binds the deadline path rather than a resolver or OS refusal. In the second producer the filled accept queue stalls the native connect so the attempt timer expires; a connect that never armed its timer would stay parked until the fixture's sockets closed and report `connect`.
+
+**Limits:** the first producer uses only virtual time on the harness clock; the second drives the request through the live-clock wrapper and asserts the typed error name, never an elapsed time. A watchdog bounds a hang and is not an assertion.
+
+## PH4 — an empty resolution result is the connectHost-compatible typed error
+
+**Actor:** the `tcpClient` executable in its `pinnedhostempty` mode.
+
+**When:** it calls public `Tcp.PinnedClient.connectHost` with a scripted `Resolver` that returns an empty array of resolved addresses.
+
+**Then:** it prints exactly
+
+```
+tcpClient|pinnedhostempty|connectError=dns|connectDetail=the resolver returned no addresses for pinned.test
+```
+
+and exits 0. The detail binds the unpinned `connectHost` family's message shape and the error name binds `.dns`, rather than an `.io` wrapping surprise.
+
+**Limits:** the resolver returns the empty result directly and no address is attempted, so no fixture is needed.
+
 ## Running
 
 ```
 nix develop -c lake build tcpClient
 nix develop -c bash tests/tcp-client-contract.sh TC1 TC2 TC3 TC4 TC5 TC6 TC7 TC8 TC9
+nix develop -c bash tests/tcp-client-contract.sh PH1
+nix develop -c bash tests/tcp-client-contract.sh PH2
+nix develop -c bash tests/tcp-client-contract.sh PH3
+nix develop -c bash tests/tcp-client-contract.sh PH4
 ```
 
 The checks run on Linux loopback. They observe the public executable's stdout and exit status; they do not observe libuv internals, and they do not establish behavior under a real network partition or an OS-level connect timeout.
