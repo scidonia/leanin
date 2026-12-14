@@ -336,7 +336,7 @@ The release is cut after the slate lands and the full gate is green; the final p
 
 ## Next release (0.14.0 line, not this cycle)
 
-The IO breadth work remains the next line's first workstream, subprocesses first (#130), with the pipe/Unix-socket enabling work (#129) and the buffered stream seam (#132/#133) after. UDP (#128) stays unscheduled; QUIC belongs downstream. None of this is part of 0.13.0.
+The IO breadth work was 0.14.0's first workstream and shipped: subprocesses (#130), the pipe/Unix-socket enabling work (#129) and the buffered stream seam (#132/#133) landed with it, plus the accept-time pinning work (#131, #153, #154, #155). The release record is [`docs/releases/0.14.0.md`](docs/releases/0.14.0.md). UDP (#128) stays unscheduled; QUIC belongs downstream.
 
 ## Documentation
 
