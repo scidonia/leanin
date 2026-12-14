@@ -78,7 +78,7 @@ gl|scenario=F5G3|outer=raised|errorText=<text>
 
 **Then.** The outer task result is a normal return of `(carriers, outcome)`; `carriers.count` is `1`; and `outcome` is `.error _`, parsed from the returned pair. No error message or error identity is asserted: the route reports that a carrier left without a recorded result, whatever error its cleanup produced.
 
-**Expected failure on the unfixed route.** On exact base the carrier exits before the route records a result, and the route raises the existing no-result error instead of returning the pair. F5G3's own `Then` fails on the missing returned pair. A missing announcement, a build or startup failure, or a watchdog expiry is a setup failure, not this failure.
+**Expected failure on the unfixed route.** On exact base the caller dies on the teardown panic (`INTERNAL PANIC: PinnedCell: an owner push reached a destroyed cell`) before printing the `gl|scenario=F5G3|` record the `Then` reads, so F5G3's own `Then` fails: there is no returned pair to read a carrier count or an inner `.error` from. The fixture's assertion branch names the missing record, quotes the ready line and the panic, and exits `1` (recorded verbatim at base `d70aa71f1f3507cbbd90848af5bf00548165bc35`). A missing announcement, a build or startup failure, or a watchdog expiry is a setup failure, not this failure.
 
 **Fixed-route expectation.** The route returns its existing pair with one carrier and an inner `.error`.
 
@@ -96,7 +96,7 @@ gl|scenario=F5G3|outer=raised|errorText=<text>
 
 **Then.** The outer task result is a normal return of `(carriers, outcome)`; `carriers.count` is `1`; and `outcome` is `.error _`, parsed from the returned pair. No error message or error identity is asserted.
 
-**Expected failure on the unfixed route.** On exact base the carrier exits before the route records a result, and the route raises the existing no-result error instead of returning the pair. F5G4's own `Then` fails on the missing returned pair. A missing announcement, a build or startup failure, or a watchdog expiry is a setup failure, not this failure.
+**Expected failure on the unfixed route.** On exact base the caller dies on the teardown panic (`INTERNAL PANIC: PinnedCell: an owner push reached a destroyed cell`) before printing the `gl|scenario=F5G4|` record the `Then` reads, so F5G4's own `Then` fails: there is no returned pair to read a carrier count or an inner `.error` from. The fixture's assertion branch names the missing record, quotes the ready line and the panic, and exits `1` (recorded verbatim at base `d70aa71f1f3507cbbd90848af5bf00548165bc35`). A missing announcement, a build or startup failure, or a watchdog expiry is a setup failure, not this failure.
 
 **Fixed-route expectation.** The route returns its existing pair with one carrier and an inner `.error`.
 
