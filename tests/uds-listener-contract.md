@@ -31,7 +31,8 @@ route's absence (status `3`) rather than a missing object; these object-facet bu
 setup, not a product behaviour. Nothing tracked is added and no Lake target or executable changes.
 
 Run one scenario with `nix develop -c bash tests/uds-listener-contract.sh UDS1`, from the repository root
-(`UDS1` … `UDS8`, `UA1`, `UA2`, `UA2b`, `UA3`). The script's exit status classifies a run exactly:
+(`UDS1` … `UDS8`, `UA1`, `UA2`, `UA2b`, `UA3`, `UB1`, `UB2`, `UB3`). The script's exit status classifies a run
+exactly:
 
 | status | classification |
 | --- | --- |
@@ -436,3 +437,79 @@ carry the abort path's exact voice so callers see one stop message for this list
 executor's pinned lane — no clock, no peer connection and no timing promise. The marker is driver-side staging in
 the scenario's temporary directory whose only role is to show that close returned; the scenario asserts the
 accept's typed refusal and exact message, not what happens to a second parked accept or to later operations.
+
+## UB1 — the applied close removes the bound path it created (same inode)
+
+**Actor:** a public Unix-domain listener consumer.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-listener-contract.sh UB1`; the driver binds a
+fresh path that no entry occupies, checks it, calls `Unix.listener.close` through the existing `Runtime.runOn`
+test-driver boundary, and checks the same path when that invocation returns. No owner-loop drive occurs between
+that return and the check.
+
+**Given:** a fresh path in the fixture's temporary directory and no timing assumption beyond the UDS7 boundary.
+
+**When:** the caller invokes the scenario once.
+
+**Then:** the record's `bind` and `close` fields report `ok`, `presentBefore` is `1` and `presentAfter` is `0`,
+and the shell finds no entry at the path after the driver exits. The close removed the entry the bind created:
+at that boundary the entry still resolves to the identity the bind recorded, so the conditional removal applies.
+
+**Why:** the applied close removes the bound pathname only when it still resolves to the identity recorded at
+bind; the same-inode case is the removal side of that rule.
+
+**Limits:** this scenario pins removal in the same-inode case only; the replaced-entry case is UB2's subject and
+the immediate rebind is UB3's. It asserts no timing guarantee beyond the `Runtime.runOn` completion boundary and
+drives no loop turn to obtain the outcome.
+
+## UB2 — a replacement at the bound path survives the applied close
+
+**Actor:** a public Unix-domain listener consumer.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-listener-contract.sh UB2`; the driver binds a
+fresh path, writes a marker regular file at that bound path — replacing the socket's directory entry with a
+different inode by construction — calls `Unix.listener.close`, and reads the file back when the close returns.
+
+**Given:** the replacement is an ordinary regular file the driver itself writes; no external system is involved.
+
+**When:** the caller invokes the scenario once.
+
+**Then:** the record's `bind`, `replace` and `close` fields report `ok`, `replacedPresent` is `1` and
+`replacedIntact` is `1`, where `replacedIntact` compares the read-back bytes with the marker the driver wrote.
+The shell independently asserts the file exists and its content equals the marker. The file that replaced the
+bound path is left untouched by the applied close.
+
+**Why:** the applied close unlinks the bound path only when it still resolves to the `st_dev`/`st_ino` identity
+recorded right after the shim's `bind` — the entry's identity no longer matches, so the removal is skipped and
+the replacement survives. At the base revision libuv unlinked the stored pathname by name, removing the
+replacement with it; the conditional check is what changed.
+
+**Limits:** the scenario exercises the replaced-entry case only and asserts nothing about the socket's own
+removal in that case; a crash or unclean exit path that never applies the close is outside this contract. The
+identity is the on-disk entry's, observed by `stat` after bind — no `fstat`-of-socket identity is asserted.
+
+## UB3 — the same path binds again immediately after a clean close
+
+**Actor:** a public Unix-domain listener consumer.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-listener-contract.sh UB3`; the driver binds a
+fresh path, closes it, and binds the same path again immediately when the close returns — at the
+`Runtime.runOn` completion boundary, with no additional owner-loop drive — then closes it again.
+
+**Given:** the same path bytes are passed to both binds; the second bind is issued at the same boundary at which
+UB1 and UDS7 observe absence.
+
+**When:** the caller invokes the scenario once.
+
+**Then:** the record's `bind1`, `close1`, `bind2` and `close2` fields report `ok`, `presentAfterClose1` is `0`,
+`presentFinal` is `0`, and the shell finds no entry at the path after the driver exits. Binding the same path
+again immediately after a clean close succeeds: no stale-file refusal, no manual cleanup step between the close
+and the rebind.
+
+**Why:** the applied close both removes the bound entry (identity still matching) and retires the listening
+handle, so the next bind takes the fresh-bind path on the same name; a leftover socket file would make the
+second bind fail.
+
+**Limits:** the rebind is asserted at the `Runtime.runOn` completion boundary with no extra drive, the same
+boundary at which absence is asserted; a rebind issued before that boundary is outside this contract. A close
+that was never applied (loop gone, context retired mid-queue) is outside this contract's scope.

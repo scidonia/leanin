@@ -122,6 +122,8 @@
 #include <errno.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -778,6 +780,11 @@ struct loop_ctx {
      live at a time: `listening` says one exists, and exactly one of `pipe_server` and the embedded TCP
      `server` names it. */
   uv_pipe_t *pipe_server;
+  /* The path the live filesystem listener was bound to (empty when none is recorded), and the identity that
+     directory entry had right after the bind. Written only by the loop's owner thread, like `pipe_server`. */
+  char pipe_path[108];
+  dev_t pipe_dev;
+  ino_t pipe_ino;
   int server_ref; /* one live-use reference while the embedded listening handle exists */
   uv_async_t async;
   uv_timer_t wheel_timer;
@@ -2042,11 +2049,31 @@ static void on_pipe_server_close(uv_handle_t *h) {
   free(h);
 }
 
+/* Remove the filesystem entry `path` only when it still resolves to the recorded `dev`/`ino` pair. A missing
+   entry is already cleaned, and a mismatch or other stat failure means the name is not ours to remove
+   (replaced or unstatable). */
+static void unlink_if_identity(const char *path, dev_t dev, ino_t ino) {
+  struct stat st;
+  if (stat(path, &st) != 0) return;
+  if (st.st_dev == dev && st.st_ino == ino) unlink(path);
+}
+
+/* Apply the inode-conditional removal for this context's recorded bound path, then clear the record so the
+   decision is made exactly once and a repeated close is a no-op. */
+static void unlink_bound_path_if_ours(loop_ctx *ctx) {
+  if (ctx->pipe_path[0] == '\0') return;
+  unlink_if_identity(ctx->pipe_path, ctx->pipe_dev, ctx->pipe_ino);
+  ctx->pipe_path[0] = '\0';
+}
+
 /* Close whichever listening handle this context owns. Both are loop-affine, so the caller is the loop's
    owner. `uv_is_closing` keeps a repeated close request from touching the same handle twice; the pipe
-   handle's pointer is cleared only by its close callback, so it stays valid until libuv is done with it. */
+   handle's pointer is cleared only by its close callback, so it stays valid until libuv is done with it.
+   For a filesystem listener the close-apply path removes the bound path conditionally, before the handle is
+   closed: an entry replaced while the listener was live is left alone. */
 static void close_listening_handle(loop_ctx *ctx) {
   if (ctx->pipe_server != NULL) {
+    unlink_bound_path_if_ours(ctx);
     if (!uv_is_closing((uv_handle_t *)ctx->pipe_server))
       uv_close((uv_handle_t *)ctx->pipe_server, on_pipe_server_close);
   } else if (!uv_is_closing((uv_handle_t *)&ctx->server)) {
@@ -4120,14 +4147,22 @@ static void discard_server(loop_ctx *ctx) {
 }
 
 /* Bind `name` as a filesystem-namespace listening path and install the pipe accept callback. `name` is
-   NUL-terminated and at most 107 bytes, so no truncation can reach `uv_pipe_bind`. The rule is the same one a
-   TCP bind follows: one listener at a time, but a loop created by an earlier connect or timer is reused rather
+   NUL-terminated and at most 107 bytes, so no truncation can reach the bind. The rule is the same one a TCP
+   bind follows: one listener at a time, but a loop created by an earlier connect or timer is reused rather
    than refused.
 
+   The shim creates and binds the socket itself (`socket`/`bind`/`listen`), records the bound entry's
+   identity with `stat(name)` after the bind (never `fstat(fd)`, whose sockfs identity does not match the
+   directory entry), and hands the listening descriptor to libuv with `uv_pipe_open` followed by `uv_listen`.
+   Because the handle was not bound through `uv_pipe_bind`, libuv performs no pathname unlink when it closes
+   the handle; the close-apply path removes the path only when it still resolves to the identity recorded at
+   bind, so a replacement entry is left alone. The adopted descriptor is not closed here: libuv closes it on
+   handle close.
+
    A refused bind or listen releases only the failed handle and leaves the rest of the loop untouched: an
-   occupied pathname is the caller's ordinary failure, and libuv does not remove a path it failed to bind (so
-   the caller's file survives). A successful bind records the name in the handle, and libuv removes the path
-   itself when the loop applies the handle's close. */
+   occupied pathname is the caller's ordinary failure, and a path we failed to bind is not removed (so the
+   caller's file survives). If our own bind succeeded and a later step failed, our just-created entry is
+   removed by the same identity check, which keeps a racing replacement safe. */
 static int start_pipe_listener(loop_ctx *ctx, const char *name) {
   if (ctx->listening) return 0;
   if (!ensure_loop(ctx)) return 0;
@@ -4137,12 +4172,51 @@ static int start_pipe_listener(loop_ctx *ctx, const char *name) {
   p->data = ctx;
   if (!ctx->server_ref) { ctx->server_ref = 1; ctx_cb_acquire(ctx); }
   ctx->pipe_server = p;
-  if (uv_pipe_bind(p, name) != 0 || uv_listen((uv_stream_t *)p, 511, on_pipe_conn) != 0) {
+
+  int fd = -1;
+  int bound = 0;
+  int adopted = 0;
+  int ok = 0;
+  struct stat st;
+  int have_identity = 0;
+  size_t n = strlen(name);
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof addr);
+  addr.sun_family = AF_UNIX;
+  if (n < sizeof addr.sun_path) {
+    memcpy(addr.sun_path, name, n + 1);
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0 && bind(fd, (struct sockaddr *)&addr, sizeof addr) == 0) {
+      bound = 1;
+      if (listen(fd, 511) == 0) ok = 1;
+    }
+  }
+  if (ok) {
+    if (stat(name, &st) == 0) {
+      have_identity = 1;
+    } else {
+      ok = 0;
+    }
+  }
+  if (ok) {
+    if (uv_pipe_open(p, fd) != 0) {
+      ok = 0;
+    } else {
+      adopted = 1;
+      if (uv_listen((uv_stream_t *)p, 511, on_pipe_conn) != 0) ok = 0;
+    }
+  }
+  if (!ok) {
+    if (fd >= 0 && !adopted) close(fd);
+    if (bound && have_identity) unlink_if_identity(name, st.st_dev, st.st_ino);
     if (!uv_is_closing((uv_handle_t *)p)) uv_close((uv_handle_t *)p, on_pipe_server_close);
     int active = 1;
     for (int i = 0; i < 8 && active != 0; i++) active = uv_run(ctx->loop, UV_RUN_NOWAIT);
     return 0;
   }
+  memcpy(ctx->pipe_path, name, n + 1);
+  ctx->pipe_dev = st.st_dev;
+  ctx->pipe_ino = st.st_ino;
   ctx->listening = 1;
   ctx->listener_mode = 0;
   return 1;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Unix-domain listener and client contract: see tests/uds-listener-contract.md.
 #
-#   nix develop -c bash tests/uds-listener-contract.sh UDS1   # ... UDS8, UA1, UA2, UA2b, UA3
+#   nix develop -c bash tests/uds-listener-contract.sh UDS1   # ... UDS8, UA1, UA2, UA2b, UA3, UB1, UB2, UB3
 #
 # The fixture builds the link objects it consumes — the `:o` facet of the Unix-domain module and of the pipe
 # module, which building the modules themselves does not produce — together with the tcpClient target, compiles a
@@ -90,7 +90,7 @@ driver_status() {
 }
 
 [ "$#" -eq 1 ] ||
-  setup_error "expected one scenario id" "usage: nix develop -c bash tests/uds-listener-contract.sh <UDS1..UDS8|UA1|UA2|UA2b|UA3>"
+  setup_error "expected one scenario id" "usage: nix develop -c bash tests/uds-listener-contract.sh <UDS1..UDS8|UA1|UA2|UA2b|UA3|UB1|UB2|UB3>"
 scenario="$1"
 
 tmp="$(mktemp -d)"
@@ -891,6 +891,81 @@ private def ua2b (path : ByteArray) (marker : String) : IO UInt32 := do
   stopJoin fields c
   finish "UA2b" fields
 
+/-! ## UB1 — the applied close removes the bound path it created (same inode) -/
+
+private def ub1 (path : ByteArray) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let fields ← IO.mkRef ([] : List String)
+  LeanIn.Runtime.withCarrierLoop fun lp => do
+    match ← runAttempt lp e fields "bind" (LeanIn.Net.Unix.listener.bind path) with
+    | none => pure ()
+    | some l =>
+      addField fields s!"presentBefore={boolText (← fileExists path)}"
+      match ← runAttempt lp e fields "close" (LeanIn.Net.Unix.listener.close l) with
+      | none => pure ()
+      | some () =>
+        addField fields s!"presentAfter={boolText (← fileExists path)}"
+        pure ()
+  finish "UB1" fields
+
+/-! ## UB2 — a replacement at the bound path survives the applied close -/
+
+private def ub2Marker : ByteArray := "ub2-marker".toUTF8
+
+private def ub2 (path : ByteArray) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let fields ← IO.mkRef ([] : List String)
+  LeanIn.Runtime.withCarrierLoop fun lp => do
+    match ← runAttempt lp e fields "bind" (LeanIn.Net.Unix.listener.bind path) with
+    | none => pure ()
+    | some l =>
+      let _ ←
+        (try
+          IO.FS.removeFile (String.fromUTF8! path)
+          IO.FS.writeBinFile (String.fromUTF8! path) ub2Marker
+          addField fields "replace=ok"
+        catch err => do
+          addField fields "replace=error"
+          addField fields s!"replaceKind={errorKind err}")
+      match ← runAttempt lp e fields "close" (LeanIn.Net.Unix.listener.close l) with
+      | none => pure ()
+      | some () =>
+        let present ← fileExists path
+        addField fields s!"replacedPresent={boolText present}"
+        let intact ←
+          if present then
+            try
+              let back ← IO.FS.readBinFile (String.fromUTF8! path)
+              pure (back == ub2Marker)
+            catch _ => pure false
+          else pure false
+        addField fields s!"replacedIntact={boolText intact}"
+        pure ()
+  finish "UB2" fields
+
+/-! ## UB3 — the same path binds again immediately after a clean close -/
+
+private def ub3 (path : ByteArray) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let fields ← IO.mkRef ([] : List String)
+  LeanIn.Runtime.withCarrierLoop fun lp => do
+    match ← runAttempt lp e fields "bind1" (LeanIn.Net.Unix.listener.bind path) with
+    | none => pure ()
+    | some l1 =>
+      match ← runAttempt lp e fields "close1" (LeanIn.Net.Unix.listener.close l1) with
+      | none => pure ()
+      | some () =>
+        addField fields s!"presentAfterClose1={boolText (← fileExists path)}"
+        match ← runAttempt lp e fields "bind2" (LeanIn.Net.Unix.listener.bind path) with
+        | none => pure ()
+        | some l2 =>
+          match ← runAttempt lp e fields "close2" (LeanIn.Net.Unix.listener.close l2) with
+          | none => pure ()
+          | some () =>
+            addField fields s!"presentFinal={boolText (← fileExists path)}"
+            pure ()
+  finish "UB3" fields
+
 end UdsContract
 
 public def main (args : List String) : IO UInt32 :=
@@ -908,8 +983,11 @@ public def main (args : List String) : IO UInt32 :=
   | ["UA2", path, marker] => UdsContract.ua2 (bytes path) marker
   | ["UA2b", path, marker] => UdsContract.ua2b (bytes path) marker
   | ["UA3", path] => UdsContract.ua3 (bytes path)
+  | ["UB1", path] => UdsContract.ub1 (bytes path)
+  | ["UB2", path] => UdsContract.ub2 (bytes path)
+  | ["UB3", path] => UdsContract.ub3 (bytes path)
   | _ => do
-      IO.eprintln "usage: udsContract <UDS1..UDS8|UA1|UA2|UA2b|UA3> <argument>"
+      IO.eprintln "usage: udsContract <UDS1..UDS8|UA1|UA2|UA2b|UA3|UB1|UB2|UB3> <argument>"
       return 2
 LEAN
 }
@@ -1454,9 +1532,89 @@ ua2b() {
   note "UA2b|ok|$rec"
 }
 
+ub1() {
+  local sock="$tmp/ub1.sock" out rc rec bind close before after
+  [ -e "$sock" ] && setup_error "the UB1 fixture path $sock already exists"
+  out="$(bounded "$driver" UB1 "$sock" 2>"$tmp/ub1.err")"
+  rc=$?
+  driver_status "the UB1 driver" "$rc" "$out" "$tmp/ub1.err"
+  rec="$(only_record "$out" "uds|UB1|" "the UB1 driver")"
+  parse_record "$rec" "uds|UB1|" "the UB1 driver record"
+  require_no_failure "the UB1 driver record"
+  bound_field bind bind "the UB1 driver record"
+  bound_field close close "the UB1 driver record"
+  [ "$bind" = ok ] || then_failed "UB1: the listener bind reported [$bind], not ok (record: $rec)"
+  [ "$close" = ok ] || then_failed "UB1: the listener close reported [$close], not ok (record: $rec)"
+  bound_field before presentBefore "the UB1 driver record"
+  bound_field after presentAfter "the UB1 driver record"
+  [ "$before" = 1 ] ||
+    then_failed "UB1: the detector did not find the path the bind reported as bound (record: $rec)"
+  [ "$after" = 0 ] ||
+    then_failed "UB1: the bound path was still present when the close returned (record: $rec)"
+  [ ! -e "$sock" ] || then_failed "UB1: the bound path still exists after the driver returned"
+  note "UB1|ok|$rec"
+}
+
+ub2() {
+  local sock="$tmp/ub2.sock" out rc rec bind replace close present intact
+  [ -e "$sock" ] && setup_error "the UB2 fixture path $sock already exists"
+  out="$(bounded "$driver" UB2 "$sock" 2>"$tmp/ub2.err")"
+  rc=$?
+  driver_status "the UB2 driver" "$rc" "$out" "$tmp/ub2.err"
+  rec="$(only_record "$out" "uds|UB2|" "the UB2 driver")"
+  parse_record "$rec" "uds|UB2|" "the UB2 driver record"
+  require_no_failure "the UB2 driver record"
+  bound_field bind bind "the UB2 driver record"
+  bound_field replace replace "the UB2 driver record"
+  bound_field close close "the UB2 driver record"
+  [ "$bind" = ok ] || then_failed "UB2: the listener bind reported [$bind], not ok (record: $rec)"
+  [ "$replace" = ok ] ||
+    then_failed "UB2: writing the replacement file at the bound path reported [$replace], not ok (record: $rec)"
+  [ "$close" = ok ] || then_failed "UB2: the listener close reported [$close], not ok (record: $rec)"
+  bound_field present replacedPresent "the UB2 driver record"
+  bound_field intact replacedIntact "the UB2 driver record"
+  [ "$present" = 1 ] ||
+    then_failed "UB2: the replacement file did not survive the applied close (record: $rec)"
+  [ "$intact" = 1 ] ||
+    then_failed "UB2: the replacement file's bytes do not read back as the marker the driver wrote (record: $rec)"
+  [ -f "$sock" ] ||
+    then_failed "UB2: the replacement file is not present at the bound path after the driver returned"
+  [ "$(cat "$sock")" = "ub2-marker" ] ||
+    then_failed "UB2: the replacement file's contents do not read back as the written ub2-marker"
+  note "UB2|ok|$rec"
+}
+
+ub3() {
+  local sock="$tmp/ub3.sock" out rc rec bind1 close1 after1 bind2 close2 final
+  [ -e "$sock" ] && setup_error "the UB3 fixture path $sock already exists"
+  out="$(bounded "$driver" UB3 "$sock" 2>"$tmp/ub3.err")"
+  rc=$?
+  driver_status "the UB3 driver" "$rc" "$out" "$tmp/ub3.err"
+  rec="$(only_record "$out" "uds|UB3|" "the UB3 driver")"
+  parse_record "$rec" "uds|UB3|" "the UB3 driver record"
+  require_no_failure "the UB3 driver record"
+  bound_field bind1 bind1 "the UB3 driver record"
+  bound_field close1 close1 "the UB3 driver record"
+  [ "$bind1" = ok ] || then_failed "UB3: the first listener bind reported [$bind1], not ok (record: $rec)"
+  [ "$close1" = ok ] || then_failed "UB3: the first listener close reported [$close1], not ok (record: $rec)"
+  bound_field after1 presentAfterClose1 "the UB3 driver record"
+  [ "$after1" = 0 ] ||
+    then_failed "UB3: the bound path was still present when the first close returned (record: $rec)"
+  bound_field bind2 bind2 "the UB3 driver record"
+  bound_field close2 close2 "the UB3 driver record"
+  [ "$bind2" = ok ] ||
+    then_failed "UB3: binding the same path again after the clean close reported [$bind2], not ok (record: $rec)"
+  [ "$close2" = ok ] || then_failed "UB3: the second listener close reported [$close2], not ok (record: $rec)"
+  bound_field final presentFinal "the UB3 driver record"
+  [ "$final" = 0 ] ||
+    then_failed "UB3: the bound path was still present when the second close returned (record: $rec)"
+  [ ! -e "$sock" ] || then_failed "UB3: the bound path still exists after the driver returned"
+  note "UB3|ok|$rec"
+}
+
 case "$scenario" in
-UDS1 | UDS2 | UDS3 | UDS4 | UDS5 | UDS6 | UDS7 | UDS8 | UA1 | UA2 | UA2b | UA3) : ;;
-*) setup_error "unknown scenario '$scenario'" "known: UDS1..UDS8, UA1, UA2, UA2b, UA3" ;;
+UDS1 | UDS2 | UDS3 | UDS4 | UDS5 | UDS6 | UDS7 | UDS8 | UA1 | UA2 | UA2b | UA3 | UB1 | UB2 | UB3) : ;;
+*) setup_error "unknown scenario '$scenario'" "known: UDS1..UDS8, UA1, UA2, UA2b, UA3, UB1, UB2, UB3" ;;
 esac
 
 build_and_link
@@ -1473,4 +1631,7 @@ UA1) ua1 ;;
 UA2) ua2 ;;
 UA2b) ua2b ;;
 UA3) ua3 ;;
+UB1) ub1 ;;
+UB2) ub2 ;;
+UB3) ub3 ;;
 esac
