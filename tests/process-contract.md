@@ -425,3 +425,60 @@ wait record fails the `Then`.
 their wording, and the kill-and-wait termination. It does not inspect the parked wait's internal cell or
 elapsed time, and the kill is observed succeeding from the driver's context as the documented shared-route
 choice.
+
+## PP3 — a spawn-created stdio end promotes before first I/O, a born-pinned end refuses, and the default route stays unpromoted
+
+**Actor:** an owner-lane step on the two-worker executor's worker 0 (the carrier loop's owner thread) as the
+spawner and the serve caller; the pinned body (`PinnedConn → Pinned Unit`) as the promoted end's I/O actor; the
+driver's own loop-less thread as the default-route spawner.
+
+**Boundary:** `processTest pp3 <report-dir> <self>`; the scenario acts through the public
+`Process.spawn`/`Process.spawnPinned` and `Conn.servePinned` surfaces and never calls the native bindings
+itself.
+
+**Given:** the `child echo` fixture mode, the fixed 32-byte payload, the absolute `self` executable path, and a
+two-worker executor whose owner lane is worker 0.
+
+**When:** in three phases in order: (1) the owner-lane step spawns the `child echo` fixture through
+`Process.spawn` on the carrier route and then calls `Conn.servePinned` on the child's stdout end before any I/O
+on that end, with a pinned body that writes the payload to the child's stdin through the ordinary
+`Pipe.connectedStream` adapter, reads the echo from the promoted stdout end through the pinned wrapper, and
+reports the bytes; the owner lane then closes the child's stdin through the ordinary adapter and awaits
+termination; (2) the owner-lane step spawns the `child echo` fixture through `Process.spawnPinned` and attempts
+`Conn.servePinned` on its stdout end from the same lane, then closes that child's stdin through the born-pinned
+end and awaits termination; (3) the driver's own loop-less thread spawns the `child echo` fixture through
+`Process.spawn` on the default route, pumped with `Runtime.Io.driveOnce` as C9 does, the owner lane attempts
+`Conn.servePinned` on that child's stdout end, and the default route awaits the child.
+
+**Then:** the stdout records show, in order:
+
+* `process|spawn|route=carrier|case=promote|result=ok|pid=<decimal>`;
+* `process|serve|route=carrier|case=promote|result=ok`;
+* `process|stdio|route=carrier|case=promote|op=write|channel=stdin|bytes=<payload hex>|accepted=32`;
+* `process|stdio|route=carrier|case=promote|op=bytes|channel=stdout|bytes=<payload hex>`;
+* `process|stdio|route=carrier|case=promote|op=close|channel=stdin|result=ok`;
+* `process|wait|route=carrier|case=promote|result=exited|status=0`;
+* `process|spawn|route=pinned|case=pinned-refusal|result=ok|pid=<decimal>|lane=<n>`;
+* `process|serve|route=pinned|case=pinned-refusal|result=refused|message=Conn.servePinned: the connection was
+  constructed on a pinned owner route (a group listener or a pinned connect), so this wrapper does not install
+  its owner route`;
+* `process|stdio|route=pinned|case=pinned-refusal|op=close|channel=stdin|result=ok`;
+* `process|wait|route=pinned|case=pinned-refusal|result=exited|status=0`;
+* `process|spawn|route=default|case=default-unpromoted|result=ok|pid=<decimal>`;
+* `process|serve|route=default|case=default-unpromoted|result=refused|message=Conn.servePinned: the connection
+  was not accepted on a carrier loop, so there is no current owner loop to pin it to`;
+* `process|wait|route=default|case=default-unpromoted|result=exited|status=0`.
+
+The promoted body's stdout bytes field equals the stdin write's bytes field, both the payload's hex. Each
+refusal's `message` field equals the production wording exactly, and no stdin-write or stdout-byte record
+follows a refused serve for that case; the born-pinned end stays usable after the refused serve, as its close
+and wait records show. The record set is parsed structurally; a serve that succeeds where a refusal is
+asserted, a refusal with different wording, a body byte record after a refused serve, a missing, repeated,
+malformed, empty or out-of-order record or field, or a `.spawnFailed` fails the `Then`.
+
+**Limits:** the scenario observes the public serve outcomes, the body's bytes and the children's termination.
+It does not inspect the native accept or connection state, prove which route the promoted end delivers on
+internally, or make any timing claim. The fixture invokes the absolute `$SELF` path, so it does not test PATH
+search. The born-pinned and default-route refusals exercise the same serve-record detector as the promotion's
+`result=ok` assertion, and the promotion's body records exercise the same stdio detector the refusal phases
+must not produce.

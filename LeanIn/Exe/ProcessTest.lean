@@ -35,6 +35,8 @@ Driver records, one line each and flushed:
 * `process|spawn|route=<route>|case=<label>|result=ok|pid=<decimal>`;
 * `process|spawn|route=<route>|case=<label>|result=spawnFailed|status=<decimal>|name=<text>`;
 * `process|spawn|route=<route>|case=<label>|result=refused` (an invalid environment entry; no `pid`);
+* `process|serve|route=<route>|case=<label>|result=ok`;
+* `process|serve|route=<route>|case=<label>|result=refused|message=<text>`;
 * `process|wait|route=<route>|case=<label>|result=exited|status=<decimal>`;
 * `process|wait|route=<route>|case=<label>|result=signalled|signal=<decimal>`;
 * `process|kill|route=<route>|case=<label>|signal=<decimal>|result=ok`;
@@ -1423,6 +1425,160 @@ private def p2bMode (self tmp : String) : IO (Except ScenarioFailure Unit) := do
                   | none => pure (.ok ())
   catch err => pure (.error (.scenario (toString err)))
 
+/-! ## PP3 — promotion of a spawn-created stdio end to the owner's pinned route -/
+
+/-- Lift an async computation into the pinned route: its failure becomes the pinned step's failure, and a
+completion resumes on the connection's carrier. -/
+private def pinnedAsync {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
+    LeanIn.Runtime.Pinned α :=
+  LeanIn.Runtime.Pinned.awaitShared (LeanIn.Runtime.Shared.ofEAsync a)
+
+/-- Read through a pinned connection until `total` bytes have arrived, capping each call at `cap`, refusing an
+end of stream, an empty chunk, or a chunk beyond the request before the expected count is complete. -/
+private def readPinnedChunksAux (pc : LeanIn.Runtime.PinnedConn) (cap total received : Nat)
+    (chunks : Array ByteArray) : Nat → LeanIn.Runtime.Pinned (Array ByteArray)
+  | 0 => throw (.userError
+    s!"processTest: the promoted stream delivered only {received} of {total} bytes")
+  | fuel + 1 => do
+      if received >= total then
+        pure chunks
+      else do
+        let want := min cap (total - received)
+        match ← LeanIn.Runtime.PinnedConn.recv pc want.toUInt64 with
+        | none =>
+            throw (.userError
+              s!"processTest: the promoted stream reached end of stream after {received} of {total} bytes")
+        | some chunk =>
+            if chunk.size == 0 then
+              throw (.userError "processTest: the promoted stream returned an empty chunk")
+            else if chunk.size > want then
+              throw (.userError
+                s!"processTest: the promoted stream returned {chunk.size} bytes for a {want}-byte request")
+            else
+              readPinnedChunksAux pc cap total (received + chunk.size) (chunks.push chunk) fuel
+
+private def readPinnedChunks (pc : LeanIn.Runtime.PinnedConn) (cap total : Nat) :
+    LeanIn.Runtime.Pinned (Array ByteArray) :=
+  readPinnedChunksAux pc cap total 0 #[] 1024
+
+/-- The serve record's success form, emitted from the body's entry so it precedes the body's I/O. -/
+private def pp3ServeOk (route label : String) : LeanIn.Runtime.Pinned Unit :=
+  pinnedAsync (ioE (say s!"process|serve|route={route}|case={label}|result=ok"))
+
+/-- A body that records only its own entry, leaving every stdio end untouched. A refusal means it never runs;
+a success where a refusal is expected still produces the success record the detector sees. -/
+private def pp3NoopBody (route label : String) :
+    LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun _ => do
+  pp3ServeOk route label
+
+/-- Attempt `Conn.servePinned` on `conn`, consuming its refusal as the serve record's refused form rather than
+letting it escape unrecorded. -/
+private def servePinnedAttempt {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (route label : String) (conn : LeanIn.Runtime.Conn)
+    (body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  try
+    LeanIn.Runtime.Conn.servePinned e conn body
+  catch err =>
+    monadLift (say
+      s!"process|serve|route={route}|case={label}|result=refused|message={sanitize (toString err)}")
+
+/-- The promotion body: write the fixed payload to the child's stdin through the ordinary adapter, read the
+echo from the promoted stdout end through the pinned wrapper, and report both bodies. -/
+private def pp3PromoteBody (stdinC : LeanIn.Runtime.Conn) :
+    LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
+  pp3ServeOk "carrier" "promote"
+  let stream := LeanIn.Net.Pipe.connectedStream
+  let accepted ← pinnedAsync (writeAll stream stdinC stdioPayload)
+  pinnedAsync (ioE (say
+    s!"process|stdio|route=carrier|case=promote|op=write|channel=stdin|bytes={hexBytes stdioPayload}|accepted={accepted}"))
+  let outChunks ← readPinnedChunks pc 8 stdioPayload.size
+  let out := concatChunks outChunks
+  pinnedAsync (ioE (say
+    s!"process|stdio|route=carrier|case=promote|op=bytes|channel=stdout|bytes={hexBytes out}"))
+
+/-- The owner-lane phases: an unpinned carrier-route child whose stdout is promoted before any I/O on it, then a
+born-pinned child whose stdout end is offered to `Conn.servePinned` and refused without consuming the end. -/
+private def pp3OwnerProgram {cap : Nat} (e : LeanIn.Runtime.Executor cap) (self : String) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let r ← spawnC self #["child", "echo"] "" none
+  match ← describeSpawn "carrier" "promote" r with
+  | none => throw (.userError "processTest: the carrier echo child was not spawned")
+  | some p => do
+      let stdinC := LeanIn.Net.Process.stdin p
+      let stdoutC := LeanIn.Net.Process.stdout p
+      servePinnedAttempt e "carrier" "promote" stdoutC (pp3PromoteBody stdinC)
+      let stream := LeanIn.Net.Pipe.connectedStream
+      stream.close stdinC
+      monadLift (say "process|stdio|route=carrier|case=promote|op=close|channel=stdin|result=ok")
+      let t ← LeanIn.Net.Process.wait p
+      monadLift (say (terminationRecord "carrier" "promote" t))
+  let r2 ← capture (LeanIn.Net.Process.spawnPinned self #["child", "echo"] "" none)
+  let lane? ← currentLaneIndexE e
+  match ← describePinnedSpawn "pinned-refusal" lane? r2 with
+  | none => throw (.userError "processTest: the pinned echo child was not spawned")
+  | some p => do
+      let stdinC := LeanIn.Net.Process.stdin p
+      let stdoutC := LeanIn.Net.Process.stdout p
+      servePinnedAttempt e "pinned" "pinned-refusal" stdoutC
+        (pp3NoopBody "pinned" "pinned-refusal")
+      let stream := LeanIn.Net.Pipe.connectedStream
+      stream.close stdinC
+      monadLift (say
+        "process|stdio|route=pinned|case=pinned-refusal|op=close|channel=stdin|result=ok")
+      let t ← LeanIn.Net.Process.wait p
+      monadLift (say (terminationRecord "pinned" "pinned-refusal" t))
+
+private def pp3DefaultSpawn (self : String) :
+    LeanIn.Task.EAsync IO.Error LeanIn.Net.Process.Process := do
+  let r ← spawnC self #["child", "echo"] "" none
+  match ← describeSpawn "default" "default-unpromoted" r with
+  | some p => pure p
+  | none => throw (.userError "processTest: the default-route echo child was not spawned")
+
+/-- Close the default-route child's stdin without a stdio record and await its termination on the default
+route. -/
+private def pp3DefaultFinish (p : LeanIn.Net.Process.Process) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let stream := LeanIn.Net.Pipe.connectedStream
+  stream.close (LeanIn.Net.Process.stdin p)
+  let t ← LeanIn.Net.Process.wait p
+  monadLift (say (terminationRecord "default" "default-unpromoted" t))
+
+private def pp3Body {cap : Nat} (e : LeanIn.Runtime.Executor cap) (self : String) :
+    IO (Except ScenarioFailure Unit) := do
+  match ← runCarrierProgram e (pp3OwnerProgram e self) with
+  | .error f => pure (.error f)
+  | .ok () => do
+      match ← runDefault (pp3DefaultSpawn self) with
+      | .error f => pure (.error f)
+      | .ok p => do
+          let serveProg : LeanIn.Task.EAsync IO.Error Unit :=
+            servePinnedAttempt e "default" "default-unpromoted"
+              (LeanIn.Net.Process.stdout p)
+              (pp3NoopBody "default" "default-unpromoted")
+          match ← runCarrierProgram e serveProg with
+          | .error f => pure (.error f)
+          | .ok () => do
+              match ← runDefault (pp3DefaultFinish p) with
+              | .error f => pure (.error f)
+              | .ok () => do
+                  let stopFailure? : Option String ←
+                    try
+                      LeanIn.Runtime.Io.stop
+                      pure none
+                    catch err => pure (some (toString err))
+                  match stopFailure? with
+                  | some msg =>
+                      pure (.error (.scenario
+                        s!"processTest: the default context did not stop: {msg}"))
+                  | none => pure (.ok ())
+
+private def pp3Mode (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  let _ := tmp
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  withStartedCarriers e 2 (pp3Body e self)
+
 end ProcessTest
 
 public def main (args : List String) : IO UInt32 := do
@@ -1444,7 +1600,8 @@ public def main (args : List String) : IO UInt32 := do
   | ["p1c", _tmp, self] => ProcessTest.finish "p1c" (← ProcessTest.p1cMode self)
   | ["p2", tmp, self] => ProcessTest.finish "p2" (← ProcessTest.p2Program self tmp)
   | ["p2b", tmp, self] => ProcessTest.finish "p2b" (← ProcessTest.p2bMode self tmp)
+  | ["pp3", tmp, self] => ProcessTest.finish "pp3" (← ProcessTest.pp3Mode self tmp)
   | _ =>
       IO.eprintln
-        "processTest: usage: processTest c1|c2|c3|c4|c5|c6|c7|c9|p1|p1b|p1c|p2|p2b <report-dir> <self>"
+        "processTest: usage: processTest c1|c2|c3|c4|c5|c6|c7|c9|p1|p1b|p1c|p2|p2b|pp3 <report-dir> <self>"
       return 2

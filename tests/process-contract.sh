@@ -14,6 +14,7 @@
 #   nix develop -c bash tests/process-contract.sh PP1C
 #   nix develop -c bash tests/process-contract.sh PP2
 #   nix develop -c bash tests/process-contract.sh PP2B
+#   nix develop -c bash tests/process-contract.sh PP3
 #
 # The fixture is local only: it drives the test-only `processTest` executable, which spawns children from its own
 # `child` modes. The children are named by an absolute executable path, so a supplied environment that replaces
@@ -95,7 +96,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C9|PP1|PP1B|PP1C|PP2|PP2B>"
+    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" \
@@ -1284,6 +1285,172 @@ pp2b() {
     then_failed "PP2B: the records did not follow spawn, cancelled wait, refused release, kill, wait and successful release"
 }
 
+pp3() {
+  local out="$tmp/pp3.out" err="$tmp/pp3.err" rc rec
+  local route kase res pid lane bytes accepted message status write_bytes out_bytes
+  local n_spawn_p n_serve_p n_write n_out n_close n_wait
+  local n_spawn_b n_serve_b n_close_b n_wait_b
+  local n_spawn_d n_serve_d n_wait_d
+
+  bounded "$SELF" pp3 "$tmp" "$SELF" >"$out" 2>"$err"
+  rc=$?
+  subject_status PP3 "$rc" "$out" "$err"
+  line_count_is "$out" 13 PP3
+
+  # Phase 1 — promotion of a spawn-created carrier-route end before first I/O.
+  rec="$(single_line "$out" "process|spawn|route=carrier|case=promote|" PP3)"
+  record_is "$(fields_of "$rec")" route case result pid ||
+    then_failed "PP3: the promote spawn record has the wrong shape: $rec"
+  bound_field route route "$rec" "PP3 promote spawn"
+  bound_field kase case "$rec" "PP3 promote spawn"
+  bound_field res result "$rec" "PP3 promote spawn"
+  bound_field pid pid "$rec" "PP3 promote spawn"
+  [ "$route" = carrier ] || then_failed "PP3: the promote spawn record names route [$route]"
+  [ "$kase" = promote ] || then_failed "PP3: the promote spawn record names case [$kase]"
+  [ "$res" = ok ] || then_failed "PP3: the promote child was not spawned: $rec"
+  require_decimal "$pid" "PP3 promote spawn pid"
+
+  rec="$(single_line "$out" "process|serve|route=carrier|case=promote|" PP3)"
+  record_is "$(fields_of "$rec")" route case result ||
+    then_failed "PP3: the promote serve record has the wrong shape: $rec"
+  bound_field route route "$rec" "PP3 promote serve"
+  bound_field kase case "$rec" "PP3 promote serve"
+  bound_field res result "$rec" "PP3 promote serve"
+  [ "$route" = carrier ] || then_failed "PP3: the promote serve record names route [$route]"
+  [ "$kase" = promote ] || then_failed "PP3: the promote serve record names case [$kase]"
+  [ "$res" = ok ] || then_failed "PP3: the spawn-created carrier-route end was not promoted: $rec"
+
+  rec="$(single_line "$out" "process|stdio|route=carrier|case=promote|op=write|channel=stdin|" PP3)"
+  record_is "$(fields_of "$rec")" route case op channel bytes accepted ||
+    then_failed "PP3: the promote stdin write record has the wrong shape: $rec"
+  bound_field write_bytes bytes "$rec" "PP3 promote stdin write"
+  bound_field accepted accepted "$rec" "PP3 promote stdin write"
+  require_hex_chunk "$write_bytes" "PP3 promote stdin payload" "$rec"
+  [ "$write_bytes" = "$PAYLOAD_HEX" ] ||
+    then_failed "PP3: the promote stdin write reported bytes [$write_bytes] rather than the payload"
+  [ "$accepted" = 32 ] || then_failed "PP3: the promote stdin write accepted [$accepted] bytes"
+
+  rec="$(single_line "$out" "process|stdio|route=carrier|case=promote|op=bytes|channel=stdout|" PP3)"
+  record_is "$(fields_of "$rec")" route case op channel bytes ||
+    then_failed "PP3: the promote stdout bytes record has the wrong shape: $rec"
+  bound_field out_bytes bytes "$rec" "PP3 promote stdout bytes"
+  require_hex_chunk "$out_bytes" "PP3 promote stdout bytes" "$rec"
+  [ "$out_bytes" = "$write_bytes" ] ||
+    then_failed "PP3: the promoted stdout delivered [$out_bytes] rather than the bytes written to stdin [$write_bytes]"
+
+  rec="$(single_line "$out" "process|stdio|route=carrier|case=promote|op=close|channel=stdin|" PP3)"
+  record_is "$(fields_of "$rec")" route case op channel result ||
+    then_failed "PP3: the promote stdin close record has the wrong shape: $rec"
+  bound_field res result "$rec" "PP3 promote stdin close"
+  [ "$res" = ok ] || then_failed "PP3: closing the promoted child's stdin was refused"
+
+  rec="$(single_line "$out" "process|wait|route=carrier|case=promote|" PP3)"
+  record_is "$(fields_of "$rec")" route case result status ||
+    then_failed "PP3: the promote wait record has the wrong shape: $rec"
+  bound_field res result "$rec" "PP3 promote wait"
+  bound_field status status "$rec" "PP3 promote wait"
+  [ "$res" = exited ] || then_failed "PP3: the promote child did not exit normally: $rec"
+  [ "$status" = 0 ] || then_failed "PP3: the promote child exited [$status]"
+
+  # Phase 2 — a born-pinned end refuses servePinned and stays usable.
+  rec="$(single_line "$out" "process|spawn|route=pinned|case=pinned-refusal|" PP3)"
+  record_is "$(fields_of "$rec")" route case result pid lane ||
+    then_failed "PP3: the born-pinned spawn record has the wrong shape: $rec"
+  bound_field route route "$rec" "PP3 born-pinned spawn"
+  bound_field kase case "$rec" "PP3 born-pinned spawn"
+  bound_field res result "$rec" "PP3 born-pinned spawn"
+  bound_field pid pid "$rec" "PP3 born-pinned spawn"
+  bound_field lane lane "$rec" "PP3 born-pinned spawn"
+  [ "$route" = pinned ] || then_failed "PP3: the born-pinned spawn record names route [$route]"
+  [ "$kase" = pinned-refusal ] || then_failed "PP3: the born-pinned spawn record names case [$kase]"
+  [ "$res" = ok ] || then_failed "PP3: the born-pinned echo child was not spawned: $rec"
+  require_decimal "$pid" "PP3 born-pinned spawn pid"
+  require_decimal "$lane" "PP3 born-pinned spawn lane"
+
+  rec="$(single_line "$out" "process|serve|route=pinned|case=pinned-refusal|" PP3)"
+  record_is "$(fields_of "$rec")" route case result message ||
+    then_failed "PP3: the born-pinned serve record has the wrong shape: $rec"
+  bound_field res result "$rec" "PP3 born-pinned serve"
+  bound_field message message "$rec" "PP3 born-pinned serve"
+  [ "$res" = refused ] ||
+    then_failed "PP3: serving a born-pinned end was not refused: $rec"
+  [ "$message" = "Conn.servePinned: the connection was constructed on a pinned owner route (a group listener or a pinned connect), so this wrapper does not install its owner route" ] ||
+    then_failed "PP3: the born-pinned refusal wording was [$message]"
+  if grep -q -E '^process\|stdio\|route=pinned\|case=pinned-refusal\|op=(write|bytes)\|' "$out"; then
+    then_failed "PP3: a body byte record appeared after the refused born-pinned serve: $(cat "$out")"
+  fi
+
+  rec="$(single_line "$out" "process|stdio|route=pinned|case=pinned-refusal|op=close|channel=stdin|" PP3)"
+  record_is "$(fields_of "$rec")" route case op channel result ||
+    then_failed "PP3: the born-pinned stdin close record has the wrong shape: $rec"
+  bound_field res result "$rec" "PP3 born-pinned stdin close"
+  [ "$res" = ok ] ||
+    then_failed "PP3: closing the born-pinned stdin after the refused serve was refused"
+
+  rec="$(single_line "$out" "process|wait|route=pinned|case=pinned-refusal|" PP3)"
+  record_is "$(fields_of "$rec")" route case result status ||
+    then_failed "PP3: the born-pinned wait record has the wrong shape: $rec"
+  bound_field res result "$rec" "PP3 born-pinned wait"
+  bound_field status status "$rec" "PP3 born-pinned wait"
+  [ "$res" = exited ] || then_failed "PP3: the born-pinned child did not exit normally: $rec"
+  [ "$status" = 0 ] || then_failed "PP3: the born-pinned child exited [$status]"
+
+  # Phase 3 — the default route keeps acceptedLoop = none and refuses servePinned.
+  rec="$(single_line "$out" "process|spawn|route=default|case=default-unpromoted|" PP3)"
+  record_is "$(fields_of "$rec")" route case result pid ||
+    then_failed "PP3: the default-route spawn record has the wrong shape: $rec"
+  bound_field route route "$rec" "PP3 default-route spawn"
+  bound_field kase case "$rec" "PP3 default-route spawn"
+  bound_field res result "$rec" "PP3 default-route spawn"
+  bound_field pid pid "$rec" "PP3 default-route spawn"
+  [ "$route" = default ] || then_failed "PP3: the default-route spawn record names route [$route]"
+  [ "$kase" = default-unpromoted ] || then_failed "PP3: the default-route spawn record names case [$kase]"
+  [ "$res" = ok ] || then_failed "PP3: the default-route echo child was not spawned: $rec"
+  require_decimal "$pid" "PP3 default-route spawn pid"
+
+  rec="$(single_line "$out" "process|serve|route=default|case=default-unpromoted|" PP3)"
+  record_is "$(fields_of "$rec")" route case result message ||
+    then_failed "PP3: the default-route serve record has the wrong shape: $rec"
+  bound_field res result "$rec" "PP3 default-route serve"
+  bound_field message message "$rec" "PP3 default-route serve"
+  [ "$res" = refused ] ||
+    then_failed "PP3: serving a default-route end was not refused: $rec"
+  [ "$message" = "Conn.servePinned: the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to" ] ||
+    then_failed "PP3: the default-route refusal wording was [$message]"
+  if grep -q -E '^process\|stdio\|route=default\|case=default-unpromoted\|op=(write|bytes)\|' "$out"; then
+    then_failed "PP3: a body byte record appeared after the refused default-route serve: $(cat "$out")"
+  fi
+
+  rec="$(single_line "$out" "process|wait|route=default|case=default-unpromoted|" PP3)"
+  record_is "$(fields_of "$rec")" route case result status ||
+    then_failed "PP3: the default-route wait record has the wrong shape: $rec"
+  bound_field res result "$rec" "PP3 default-route wait"
+  bound_field status status "$rec" "PP3 default-route wait"
+  [ "$res" = exited ] || then_failed "PP3: the default-route child did not exit normally: $rec"
+  [ "$status" = 0 ] || then_failed "PP3: the default-route child exited [$status]"
+
+  n_spawn_p="$(line_no "$out" "process|spawn|route=carrier|case=promote|")"
+  n_serve_p="$(line_no "$out" "process|serve|route=carrier|case=promote|")"
+  n_write="$(line_no "$out" "process|stdio|route=carrier|case=promote|op=write|channel=stdin|")"
+  n_out="$(line_no "$out" "process|stdio|route=carrier|case=promote|op=bytes|channel=stdout|")"
+  n_close="$(line_no "$out" "process|stdio|route=carrier|case=promote|op=close|channel=stdin|")"
+  n_wait="$(line_no "$out" "process|wait|route=carrier|case=promote|")"
+  n_spawn_b="$(line_no "$out" "process|spawn|route=pinned|case=pinned-refusal|")"
+  n_serve_b="$(line_no "$out" "process|serve|route=pinned|case=pinned-refusal|")"
+  n_close_b="$(line_no "$out" "process|stdio|route=pinned|case=pinned-refusal|op=close|channel=stdin|")"
+  n_wait_b="$(line_no "$out" "process|wait|route=pinned|case=pinned-refusal|")"
+  n_spawn_d="$(line_no "$out" "process|spawn|route=default|case=default-unpromoted|")"
+  n_serve_d="$(line_no "$out" "process|serve|route=default|case=default-unpromoted|")"
+  n_wait_d="$(line_no "$out" "process|wait|route=default|case=default-unpromoted|")"
+  { [ "$n_spawn_p" -lt "$n_serve_p" ] && [ "$n_serve_p" -lt "$n_write" ] &&
+      [ "$n_write" -lt "$n_out" ] && [ "$n_out" -lt "$n_close" ] &&
+      [ "$n_close" -lt "$n_wait" ] && [ "$n_wait" -lt "$n_spawn_b" ] &&
+      [ "$n_spawn_b" -lt "$n_serve_b" ] && [ "$n_serve_b" -lt "$n_close_b" ] &&
+      [ "$n_close_b" -lt "$n_wait_b" ] && [ "$n_wait_b" -lt "$n_spawn_d" ] &&
+      [ "$n_spawn_d" -lt "$n_serve_d" ] && [ "$n_serve_d" -lt "$n_wait_d" ]; } ||
+    then_failed "PP3: the records did not follow promotion, born-pinned refusal and the default-route refusal"
+}
+
 case "$scenario" in
 C1) c1 ;;
 C2) c2 ;;
@@ -1298,9 +1465,10 @@ PP1B) pp1b ;;
 PP1C) pp1c ;;
 PP2) pp2 ;;
 PP2B) pp2b ;;
+PP3) pp3 ;;
 *)
   setup_error "unknown scenario id: $scenario" \
-    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C9|PP1|PP1B|PP1C|PP2|PP2B>"
+    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3>"
   ;;
 esac
 

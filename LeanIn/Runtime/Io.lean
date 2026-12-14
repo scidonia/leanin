@@ -7048,6 +7048,15 @@ def processSpawn (file : String) (args : Array String) (cwd : String)
     Task.EAsync IO.Error (Except (Int × String) ProcessHandle) :=
   ⟨fun k ctx => do
     let (table, loopCtx) ← clientLoopForCaller
+    -- The loop id a listener records for its connections: the carrier thread bound to the loop that ran the
+    -- launch, read from the loop itself so it matches `Listener.acceptedLoopId?` even though the result
+    -- continuation can resume on another executor worker.
+    let acceptedLoop ←
+      if loopCtx == 0 then pure (none : Option Nat)
+      else
+        match ← carrierLoopForCtx? loopCtx with
+        | some l => l.ownerTid?
+        | none => pure none
     let owner := ctx.cancel
     let token ← match ← freshProcessToken with
       | some t => pure t
@@ -7103,9 +7112,9 @@ def processSpawn (file : String) (args : Array String) (cwd : String)
                 else
                   let built : Except IO.Error ProcessHandle ←
                     try
-                      let stdinC ← connOf stdinId table loopCtx
-                      let stdoutC ← connOf stdoutId table loopCtx
-                      let stderrC ← connOf stderrId table loopCtx
+                      let stdinC ← connOf stdinId table loopCtx acceptedLoop
+                      let stdoutC ← connOf stdoutId table loopCtx acceptedLoop
+                      let stderrC ← connOf stderrId table loopCtx acceptedLoop
                       let handle := ProcessHandle.ofImpl
                         { id := id, pid := pid, ctx := loopCtx, table := table, waits := waits,
                           stdinC := stdinC, stdoutC := stdoutC, stderrC := stderrC }
