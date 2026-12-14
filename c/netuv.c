@@ -47,10 +47,31 @@
  * 11 = a name resolution completed (arg = address count, token in conn), 12 = a name resolution failed
  * (arg = the negated libuv status, token in conn), 13 = an accepted socket could not be dispatched (arg = the
  * negated libuv status), 14 = a pipe-pair end was adopted (conn = the connection id, arg = the adoption token),
- * 15 = a pipe-pair end could not be adopted (conn = the negated libuv status, arg = the adoption token). Read
+ * 15 = a pipe-pair end could not be adopted (conn = the negated libuv status, arg = the adoption token),
+ * 16 = a spawn submission's result (conn = the spawn token, ticket = its registration; the outcome is in the
+ * token-keyed seven-word result slot: spawn status, process identity, pid, three connection identities and the
+ * direct post-fork cleanup kill status), 17 = a child exited (conn = the process
+ * id, arg = the terminating signal or 0, ticket = the exit status; libuv's child reaper has already run, so the
+ * child is reaped), 18 = a kill submission completed (conn = the process id, arg = the negated libuv status,
+ * ticket = the kill registration). Read
  * end-of-stream arrives from libuv as `UV_EOF` (-4095) rather than as a zero length, and the shim normalizes it
  * to 0 so that a closed peer is not reported as a failure. A failed accept (ECONNABORTED and its relatives) is
  * deliberately *not* an event: it is the client's own departure, and there is no connection to report.
+ *
+ * **Child processes.** A `uv_process_t` is not a stream, so a process has its own slot table
+ * (`ctx->procs`, `MAX_PROC`) beside the connection table, its own generation-bearing identity, and its own exit
+ * and close callbacks. A spawn is a submission: the loop's own thread performs `uv_spawn`, and its outcome is
+ * carried to Lean by token in a reserved seven-word result slot (`ctx->proc_results`) plus event 16, because the
+ * record cannot hold the token, status, process identity, pid, stdio identities and cleanup kill status at once.
+ * The exit callback only records
+ * what libuv reports — a normal exit has `term_signal == 0` and carries its status, a signal termination carries
+ * the signal and no status — pushes event 17 and closes the handle, which is safe exactly then because libuv has
+ * already reaped the child. A live process handle is **never** closed: that would leave a child libuv cannot
+ * reap (`uv_loop_close` refuses the loop instead, which is loud). A kill is a submission naming the process's
+ * identity, never its pid, and is refused with `UV_ESRCH` once the child has exited. The child's three standard
+ * channels are pipes: each parent end is an ordinary connection slot initialized in the spawn submission, so the
+ * existing read, write and close machinery serves them, and the child's exit callback never touches them. The
+ * three connection identities are returned in the spawn's result slot beside the process identity and pid.
  *
  * Two threads, and one rule between them. The operations (`np_uv_read`/`np_uv_write`/`np_uv_shutdown`/
  * `np_uv_close`) are called from the runtime's carrier threads, and **all connection state is touched by the
@@ -89,6 +110,7 @@
 #include <arpa/inet.h>
 #include <stdint.h>
 #include <errno.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -97,6 +119,13 @@
 #include <string.h>
 
 #define MAX_CONN 4096
+/* Child processes one loop can own at once. A process slot is separate from a connection slot: a
+   `uv_process_t` is not a stream, so it has its own table and its own close callback. */
+#define MAX_PROC 256
+/* Completed spawn results handed to Lean by token before it drains the spawn event. A fixed table like the
+   resolver's: the loop thread fills a slot the submitting export reserved, and the loop thread's event handler
+   takes it. */
+#define MAX_PROC_RESULT 64
 #define MAX_SUBMIT 8192
 #define READ_CHUNK 16384
 #define MAX_READ 65536
@@ -115,6 +144,9 @@
 #define EV_ACCEPT_FAIL 13
 #define EV_PIPE_OPEN 14
 #define EV_PIPE_OPEN_FAIL 15
+#define EV_PROCESS_SPAWN 16
+#define EV_PROCESS_EXIT 17
+#define EV_PROCESS_KILL 18
 
 #define SUB_READ 1
 #define MAX_BUF (256 * 1024)
@@ -128,6 +160,8 @@
 #define SUB_LISTENER_STOP 9
 #define SUB_ACCEPT_FD 10
 #define SUB_PIPE_OPEN 11
+#define SUB_PROCESS_SPAWN 12
+#define SUB_PROCESS_KILL 13
 
 /* The most carriers one fallback listener can dispatch to. A group larger than this refuses to start rather
    than silently dropping a target's share of the connections. */
@@ -185,6 +219,25 @@ static uv_handle_t *conn_handle(conn_t *c) {
   return c->pipe != NULL ? (uv_handle_t *)c->pipe : (uv_handle_t *)&c->handle;
 }
 
+/* **One child process the loop owns.** A `uv_process_t` is not a stream, so it is not a `conn_t`: it has its
+   own slot table, its own generation-bearing identity and its own close callback. The slot is allocated and its
+   handle initialized only on the loop's own thread, in `apply_submit`; `on_process_exit` records the terminal
+   state and closes the handle, and `on_process_close` releases the slot. `exited` is set once libuv's child
+   reaper has delivered the exit callback, which is the moment the child has been `waitpid`-reaped; a kill after
+   that names no live child and is refused rather than risking a reused pid. */
+typedef struct {
+  uv_process_t handle;
+  int used;
+  int exited;
+  int closing;
+  int64_t exit_status;
+  int term_signal;
+  int idx;
+  uint32_t id;      /* generation-bearing process identity; bits 8.. are the generation, bits 0..7 the slot */
+  uint32_t pid;     /* the child's pid, valid while `used` after a successful spawn */
+  loop_ctx *owner;
+} proc_t;
+
 /* Close one descriptor the shim owns in a pipe path and report the native status. A failed close is never
    retried: after an interrupted close the descriptor's state is unspecified, and a second attempt could release
    a descriptor another thread has since been issued. libuv's Unix status is the negated native errno, which is
@@ -210,6 +263,16 @@ typedef struct {
   int family;        /* SUB_CONNECT: 4 or 6; the IPv4 export leaves it at 4 */
   unsigned char a6[16]; /* SUB_CONNECT with family 6: the address bytes, network order */
   int fd;            /* SUB_ACCEPT_FD: the accepted descriptor the target opens, or -1 */
+  /* SUB_PROCESS_SPAWN: the C copies `uv_spawn` reads during the call. The submission owns them from the
+     export until the loop applies the record, because the caller's Lean strings are not held across that
+     boundary; `argv` is NUL-terminated, `argv[0]` is a copy of `file`, and `argc` counts it. `env` is a
+     NUL-terminated vector of `KEY=VALUE` strings, or NULL to inherit the calling process's environment. */
+  char *file;
+  char **argv;
+  int argc;
+  char **env;
+  int envc;
+  char *cwd;         /* NULL inherits the calling process's working directory */
 } submit_t;
 
 typedef struct { uv_write_t req; conn_t *c; char *p; uint64_t ticket; uint32_t id; } write_req_t;
@@ -278,6 +341,24 @@ typedef struct {
   int count;
   unsigned char addr[MAX_RESOLVE_ADDR][17]; /* [0] = family (4 or 6), [1..] = address bytes */
 } resolve_slot_t;
+
+/* One spawn submission's outcome, handed to Lean by token as the private seven-word `UInt32` layout
+   `(spawn_status, process_id, pid, stdin_id, stdout_id, stderr_id, cleanup_kill_status)`. The submitting
+   export reserves the slot under `sub_lock`; `apply_submit` fills it on the loop thread, and that thread's event
+   handler takes it, clearing `used`. `spawn_status` is the original `uv_spawn` status; `cleanup_kill` is the
+   direct post-fork `uv_process_kill` status when that attempt ran, 0 when no attempt ran or it succeeded. A
+   reserved slot whose event is dropped is cleared by a loop epoch restart like a resolution slot. */
+typedef struct {
+  uint32_t token;
+  int used;
+  int32_t status;        /* 0 on success, else the original `uv_spawn` status */
+  uint32_t id;           /* the process identity on success or a post-fork partial child, 0 otherwise */
+  uint32_t pid;          /* the child's pid on success or a post-fork partial child, 0 otherwise */
+  uint32_t cin;          /* the stdin connection identity on success, 0 otherwise */
+  uint32_t cout;         /* the stdout connection identity on success, 0 otherwise */
+  uint32_t cerr;         /* the stderr connection identity on success, 0 otherwise */
+  int32_t cleanup_kill;  /* direct post-fork `uv_process_kill` result, 0 when no attempt ran or it succeeded */
+} proc_result_t;
 
 /* An in-flight resolution. The heap object outlives the submission and the host string stays valid until the
    callback, which frees both. The fixed table is what lets `close_all` cancel a resolution a stop interrupts.
@@ -694,6 +775,11 @@ struct loop_ctx {
   int res_cancel_n;
   resolve_slot_t resolved[MAX_RESOLVE];
   resolve_req_t *res_requests[MAX_RESOLVE_REQ];
+  /* Child processes, kept apart from the connection table: a `uv_process_t` handle has its own callbacks and
+     its own lifetime, and a live one may never be closed (that is a zombie libuv cannot reap). */
+  proc_t procs[MAX_PROC];
+  /* Spawn results awaiting the spawn event's Lean handler, one per submitted spawn. */
+  proc_result_t proc_results[MAX_PROC_RESULT];
 };
 
 /* The legacy single-loop API drives this context. It is the only context that is not heap allocated, so the
@@ -1521,6 +1607,197 @@ static void on_open_fail_close(uv_handle_t *h) {
   ctx_cb_release(ctx);
 }
 
+/* **A free process slot**, reserved under the same lock that guards the connection slots. Like `slot_alloc` it
+   takes one live-use reference for the handle's callbacks, which `on_process_close` releases. Returns NULL when
+   the loop already owns `MAX_PROC` live processes. */
+static proc_t *proc_slot_alloc(loop_ctx *ctx) {
+  for (int i = 0; i < MAX_PROC; i++)
+    if (!ctx->procs[i].used) {
+      uint32_t gen = next_generation();
+      /* Eight low bits name the slot, the rest the generation: a process identity is unequal across reuse and
+         across loops, exactly as a connection identity is. */
+      uint32_t id = (gen << 8) | (uint32_t)i;
+      if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+      memset(&ctx->procs[i], 0, sizeof(proc_t));
+      ctx->procs[i].used = 1;
+      ctx->procs[i].idx = i;
+      ctx->procs[i].owner = ctx;
+      ctx->procs[i].id = id;
+      if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+      ctx_cb_acquire(ctx);
+      return &ctx->procs[i];
+    }
+  return NULL;
+}
+
+/* The process slot carrying `id`, or NULL. The loop thread alone calls this (in `SUB_PROCESS_KILL`), and the
+   identity is only cleared by the slot's own close callback, so a stale id never names a successor. */
+static proc_t *proc_slot_find(loop_ctx *ctx, uint32_t id) {
+  for (int i = 0; i < MAX_PROC; i++) {
+    proc_t *p = &ctx->procs[i];
+    if (p->used && p->id == id) return p;
+  }
+  return NULL;
+}
+
+/* The result slot reserved for `token`, or NULL. The caller holds `sub_lock`: a spawn submission reserves from
+   a carrier while the loop thread fills and takes the same table, so every access is under that lock. */
+static proc_result_t *proc_result_find(loop_ctx *ctx, uint32_t token) {
+  for (int i = 0; i < MAX_PROC_RESULT; i++)
+    if (ctx->proc_results[i].used && ctx->proc_results[i].token == token)
+      return &ctx->proc_results[i];
+  return NULL;
+}
+
+/* Reserve one result slot for `token`. The caller holds `sub_lock`. A refused reservation means the loop has
+   more spawn results outstanding than it can hand back, so the export refuses the spawn before any child
+   exists. */
+static int proc_result_reserve(loop_ctx *ctx, uint32_t token) {
+  if (proc_result_find(ctx, token) != NULL) return 0;
+  for (int i = 0; i < MAX_PROC_RESULT; i++)
+    if (!ctx->proc_results[i].used) {
+      memset(&ctx->proc_results[i], 0, sizeof(proc_result_t));
+      ctx->proc_results[i].used = 1;
+      ctx->proc_results[i].token = token;
+      return 1;
+    }
+  return 0;
+}
+
+/* Fill the slot reserved for `token` with the spawn's outcome. Called on the loop thread. A missing slot is a
+   shim invariant failure rather than a spawn failure, so nothing is invented here: the event is still pushed and
+   the Lean side reports the absent payload loudly. */
+static void proc_result_store(loop_ctx *ctx, uint32_t token, int32_t status, uint32_t id, uint32_t pid,
+                              uint32_t cin, uint32_t cout, uint32_t cerr, int32_t cleanup_kill) {
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  proc_result_t *r = proc_result_find(ctx, token);
+  if (r != NULL) {
+    r->status = status;
+    r->id = id;
+    r->pid = pid;
+    r->cin = cin;
+    r->cout = cout;
+    r->cerr = cerr;
+    r->cleanup_kill = cleanup_kill;
+  }
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+}
+
+/* Drop the reserved result slot for `token`. The caller holds `sub_lock`. */
+static void proc_result_clear_locked(loop_ctx *ctx, uint32_t token) {
+  proc_result_t *r = proc_result_find(ctx, token);
+  if (r != NULL) r->used = 0;
+}
+
+/* Drop a reserved result slot whose event will never be delivered (a submission drained from a retired loop
+   epoch). Takes `sub_lock` itself, for the paths that do not already hold it. */
+static void proc_result_clear(loop_ctx *ctx, uint32_t token) {
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  proc_result_clear_locked(ctx, token);
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+}
+
+/* Release the C copies a spawn submission owns. Safe on a zeroed record and on one whose payload was already
+   consumed. */
+static void free_process_payload(submit_t *s) {
+  free(s->file);
+  s->file = NULL;
+  if (s->argv != NULL) {
+    for (int i = 0; i < s->argc; i++) free(s->argv[i]);
+    free(s->argv);
+    s->argv = NULL;
+  }
+  s->argc = 0;
+  if (s->env != NULL) {
+    for (int i = 0; i < s->envc; i++) free(s->env[i]);
+    free(s->env);
+    s->env = NULL;
+  }
+  s->envc = 0;
+  free(s->cwd);
+  s->cwd = NULL;
+}
+
+static void on_process_close(uv_handle_t *h);
+
+/* **A child exited, and libuv has reaped it.** The exit callback fires after libuv's child reaper ran
+   `waitpid`, so this is the first moment the child is terminal and no zombie can be left behind; the handle is
+   closed here, and `on_process_close` frees the slot once that close callback runs. The event carries the
+   process identity, the terminating signal (0 for a normal exit) and the exit status, which is what keeps a
+   normal exit and a signal termination distinct on the Lean side. */
+static void on_process_exit(uv_process_t *h, int64_t status, int term) {
+  proc_t *p = (proc_t *)h->data;
+  loop_ctx *ctx = p->owner;
+  p->exited = 1;
+  p->exit_status = status;
+  p->term_signal = term;
+  push_ev(ctx, EV_PROCESS_EXIT, (uint64_t)p->id, (uint64_t)(uint32_t)term, (uint64_t)status);
+  if (!uv_is_closing((uv_handle_t *)h)) uv_close((uv_handle_t *)h, on_process_close);
+}
+
+/* **A process handle's close completed.** The slot is retired the way `on_close` retires a connection's: the
+   public identity is cleared under the slot lock, so a queued kill can no longer reach this handle, and the
+   callback reference taken by `proc_slot_alloc` is released. */
+static void on_process_close(uv_handle_t *h) {
+  proc_t *p = (proc_t *)h->data;
+  loop_ctx *ctx = p->owner;
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  p->used = 0;
+  p->exited = 0;
+  p->closing = 0;
+  p->id = 0;
+  p->pid = 0;
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  ctx_cb_release(ctx);
+}
+
+/* Release a process slot whose handle was never initialized to libuv (a failure before `uv_spawn`). */
+static void proc_slot_release_uninitialized(loop_ctx *ctx, proc_t *p) {
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  memset(p, 0, sizeof(*p));
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  ctx_cb_release(ctx);
+}
+
+/* Release a connection slot whose handle was never initialized to libuv. Mirrors the malloc-failure path in
+   `SUB_PIPE_OPEN`: with no initialized handle there is no close callback to release the slot. */
+static void conn_slot_release_uninitialized(loop_ctx *ctx, conn_t *c) {
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  c->used = 0;
+  c->id = 0;
+  c->owner = NULL;
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  ctx_cb_release(ctx);
+}
+
+/* **One parent-side pipe for a child's standard channel.** Allocates the connection slot and initializes the
+   `uv_pipe_t` that `uv_spawn` will connect to the child's `stdio[i]`. `child_reads` is the child's direction:
+   stdin is readable by the child (the parent writes to it), stdout and stderr are writable by it (the parent
+   reads them). Returns 0 with the slot and handle live, or the negative libuv status with nothing left behind.
+   When the spawn later fails, the caller closes each live handle with `on_open_fail_close`. */
+static int spawn_stdio_pipe(loop_ctx *ctx, uv_stdio_container_t *stdio, int child_reads, uint32_t *id_out) {
+  conn_t *c = slot_alloc(ctx);
+  if (c == NULL) return UV_ENOMEM;
+  uv_pipe_t *p = malloc(sizeof(*p));
+  if (p == NULL) {
+    conn_slot_release_uninitialized(ctx, c);
+    return UV_ENOMEM;
+  }
+  int r = uv_pipe_init(ctx->loop, p, 0);
+  if (r != 0) {
+    free(p);
+    conn_slot_release_uninitialized(ctx, c);
+    return r;
+  }
+  c->pipe = p;
+  p->data = c;
+  memset(stdio, 0, sizeof(*stdio));
+  stdio->flags = UV_CREATE_PIPE | (child_reads ? UV_READABLE_PIPE : UV_WRITABLE_PIPE);
+  stdio->data.stream = (uv_stream_t *)p;
+  *id_out = c->id;
+  return 0;
+}
+
 static void on_server_close(uv_handle_t *h) {
   loop_ctx *ctx = (loop_ctx *)h->data;
   /* Clear the flag before dropping the reference: the free path may be waiting on it and release the storage
@@ -1589,6 +1866,9 @@ static int ensure_loop(loop_ctx *ctx) {
      not a result the new loop may hand to a registration. */
   ctx->ev_dropped = 0;
   for (int i = 0; i < MAX_RESOLVE; i++) ctx->resolved[i].used = 0;
+  /* A reserved spawn result belongs to the previous loop's submission; the restarted loop's spawn events are
+     the only ones its Lean table can answer, so the old reservations are released here. */
+  for (int i = 0; i < MAX_PROC_RESULT; i++) ctx->proc_results[i].used = 0;
   ctx->loop = loop;
   ctx->async_up = 1;
   ctx->wheel_timer_up = 1;
@@ -2474,6 +2754,100 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     free(s->p);
     return;
   }
+  if (s->kind == SUB_PROCESS_SPAWN) {
+    /* The child is started here, on the loop's own thread, because `uv_spawn` initializes a loop handle and
+       installs the loop's child watcher. Each of its three standard channels is a pipe whose parent end is a
+       connection slot of this context, so the existing read, write and close machinery serves it. */
+    proc_t *p = proc_slot_alloc(ctx);
+    if (p == NULL) {
+      proc_result_store(ctx, s->token, (int32_t)UV_ENOMEM, 0, 0, 0, 0, 0, 0);
+      push_ev(ctx, EV_PROCESS_SPAWN, s->token, 0, s->ticket);
+      free_process_payload(s);
+      return;
+    }
+    uv_stdio_container_t stdio[3];
+    memset(stdio, 0, sizeof stdio);
+    uv_pipe_t *pipes[3] = {NULL, NULL, NULL};
+    uint32_t conn_ids[3] = {0, 0, 0};
+    int sp = 0;
+    for (int i = 0; i < 3 && sp == 0; i++) {
+      sp = spawn_stdio_pipe(ctx, &stdio[i], i == 0, &conn_ids[i]);
+      if (sp == 0) pipes[i] = (uv_pipe_t *)stdio[i].data.stream;
+    }
+    if (sp != 0) {
+      /* No child exists yet: close whatever parent ends were initialized and release their slots. */
+      for (int i = 0; i < 3; i++)
+        if (pipes[i] != NULL) uv_close((uv_handle_t *)pipes[i], on_open_fail_close);
+      proc_result_store(ctx, s->token, (int32_t)sp, 0, 0, 0, 0, 0, 0);
+      push_ev(ctx, EV_PROCESS_SPAWN, s->token, 0, s->ticket);
+      free_process_payload(s);
+      proc_slot_release_uninitialized(ctx, p);
+      return;
+    }
+    uv_process_options_t o;
+    memset(&o, 0, sizeof o);
+    o.exit_cb = on_process_exit;
+    o.file = s->file;
+    o.args = s->argv;
+    o.env = s->env;              /* NULL inherits the calling process's environment */
+    o.cwd = s->cwd;              /* NULL inherits the working directory */
+    o.stdio_count = 3;
+    o.stdio = stdio;
+    int r = uv_spawn(ctx->loop, &p->handle, &o);
+    /* No process callback can run before `uv_spawn` returns, so publishing the owner pointer afterwards is
+       safe and covers the failure path below, whose close callback reads it too. */
+    p->handle.data = p;
+    if (r != 0) {
+      /* `pid == 0` means exec itself failed: no child remains, and the initialized handle is closed here.
+         `pid > 0` means the failed launch has a process identity that may still need tracking; keep the handle
+         active in the loop's process list. That handle must not be closed (it could leave a zombie libuv cannot
+         reap), and this loop thread must not block in `waitpid` either; a `SIGKILL` is attempted, and libuv's own
+         child watcher reaps the child if and when it exits, after which the exit callback closes the handle. The
+         launch still returns a typed spawn failure with no public Process handle; the process identity and pid
+         travel in the result so Lean tracks the child as a cleanup-only entry and a loop release names the cleanup
+         pid until it is reaped. The original
+         launch status is preserved: a failed cleanup kill leaves the child tracked the same way and is not relabeled
+         as the launch error; the handle stays open either way. The parent pipe ends belong to this shim, not libuv's failed
+         spawn, and are closed here once so no connection slot outlives a launch that produced no process. */
+      for (int i = 0; i < 3; i++)
+        if (pipes[i] != NULL && !uv_is_closing((uv_handle_t *)pipes[i]))
+          uv_close((uv_handle_t *)pipes[i], on_open_fail_close);
+      uint32_t fail_id = 0, fail_pid = 0;
+      int32_t cleanup_kill = 0;
+      if (p->handle.pid > 0) {
+        /* A process identity exists despite launch failure. Keep its handle open for the exit callback: libuv's
+           callback is the only reap/close path; identity/pid travel in the result so Lean tracks cleanup-only and
+           release refuses until reap. The direct cleanup kill status travels in its own result word and does not
+           relabel the launch status. */
+        fail_id = p->id;
+        fail_pid = (uint32_t)p->handle.pid;
+        /* Preserve `r` and the `uv_process_kill` result in separate result words. */
+        cleanup_kill = (int32_t)uv_process_kill(&p->handle, SIGKILL);
+      } else {
+        p->closing = 1;
+        uv_close((uv_handle_t *)&p->handle, on_process_close);
+      }
+      proc_result_store(ctx, s->token, r, fail_id, fail_pid, 0, 0, 0, cleanup_kill);
+    } else {
+      p->pid = (uint32_t)p->handle.pid;
+      proc_result_store(ctx, s->token, 0, p->id, p->pid,
+                        conn_ids[0], conn_ids[1], conn_ids[2], 0);
+    }
+    push_ev(ctx, EV_PROCESS_SPAWN, s->token, 0, s->ticket);
+    free_process_payload(s);
+    return;
+  }
+  if (s->kind == SUB_PROCESS_KILL) {
+    /* A kill names a process by its generation-bearing identity, never by pid: the handle is touched only on the
+       owning loop thread, and a child that has already exited or whose handle is closing is refused with
+       `ESRCH` instead of risking a `kill` on a reused pid. `s->token` is the process identity, `s->want` the
+       signal number. */
+    proc_t *p = proc_slot_find(ctx, s->token);
+    int status = UV_ESRCH;
+    if (p != NULL && !p->exited && !p->closing) status = uv_process_kill(&p->handle, (int)s->want);
+    push_ev(ctx, EV_PROCESS_KILL, (uint64_t)s->token, (uint64_t)(int64_t)status, s->ticket);
+    return;
+  }
   if (s->conn >= MAX_CONN || s->id == 0) {
     /* No connection identity can be resolved for this record; report the cancellation to the registration that
        submitted it rather than touching whatever now occupies the slot. */
@@ -2695,6 +3069,9 @@ static void drain_submissions(loop_ctx *ctx) {
   for (int i = ctx->sub_head; i < ctx->sub_n; i++) {
     free(ctx->sub[i].p);
     free(ctx->sub[i].buf);
+    /* A queued spawn never started a child, so only its C copies and its reserved result remain to release. */
+    if (ctx->sub[i].kind == SUB_PROCESS_SPAWN) proc_result_clear_locked(ctx, ctx->sub[i].token);
+    free_process_payload(&ctx->sub[i]);
     /* An accepted descriptor is released exactly as before. A queued pipe adoption's failed close is reported
        as an adoption failure for the event drain that follows a stopped iteration; the abort that precedes
        every stop has already failed its waiter, so this reaches only a waiter such a stop left parked. */
@@ -2713,9 +3090,13 @@ static void drain_submissions(loop_ctx *ctx) {
 /* Release the payload a submission owns without applying it. Used for a record left over from a previous loop
    epoch: its Lean registration belonged to the table that the stop aborted, so it must neither reach the new
    loop nor be reported as a new-epoch completion. */
-static void drop_submit_payload(submit_t *s) {
+static void drop_submit_payload(loop_ctx *ctx, submit_t *s) {
   free(s->p);
   free(s->buf);
+  /* A spawn from a retired epoch never ran, and its reserved result belongs to a table the current epoch cannot
+     answer; both are released here rather than left behind. */
+  if (s->kind == SUB_PROCESS_SPAWN) proc_result_clear(ctx, s->token);
+  free_process_payload(s);
   if (s->kind == SUB_PIPE_OPEN && s->fd >= 0) {
     /* The record names a registration that belonged to the retired loop epoch, and that loop's teardown already
        failed it. There is no waiter left for this close to report to, and an event queued in the current epoch
@@ -2737,7 +3118,7 @@ static void apply_submits(loop_ctx *ctx) {
     submit_t s = ctx->sub[ctx->sub_head++];
     if (s.epoch != ctx->epoch) {
       uv_mutex_unlock(&ctx->sub_lock);
-      drop_submit_payload(&s);
+      drop_submit_payload(ctx, &s);
       continue;
     }
     /* The claim is published while the queue lock is still held, so a cancellation either finds the record in
@@ -2798,6 +3179,11 @@ static void close_all(loop_ctx *ctx) {
   for (int i = 0; i < MAX_CONN; i++)
     if (ctx->conns[i].used && !uv_is_closing(conn_handle(&ctx->conns[i])))
       uv_close(conn_handle(&ctx->conns[i]), on_close);
+  /* Process handles are deliberately not closed here. A live `uv_process_t` must be reaped by libuv before it
+     may be closed, and closing it early is a zombie this shim could not reap later. The Lean loop-release guard
+     refuses before a stop while a child is live, so a teardown that reaches here owns only handles that are
+     already closing (their close callback runs in the drain below); `uv_loop_close` refuses the loop if a live
+     process handle did reach it, which is loud and retryable rather than a silent zombie. */
 }
 
 /* Returns 1 when the loop was closed, freed and published as gone, 0 when `uv_loop_close` refused: the loop
@@ -3274,8 +3660,8 @@ LEAN_EXPORT lean_object *np_uv_ctx_signal_watch(uint64_t handle, uint32_t signum
 }
 
 /* Drain the event queue. The public form keeps the established `(kind, conn, arg)` record; the private form
-   appends the ticket as two words, low then high, so a completion can be matched against the exact registration
-   it belongs to without correlating by key alone. Both drop a record whose epoch is not the current loop's:
+   appends a fifth 64-bit word as two words, low then high — the registration ticket, or the child's exit status
+   on a process-exit record — so a completion can be matched against the exact registration it belongs to without correlating by key alone. Both drop a record whose epoch is not the current loop's:
    after the default context restarts, a previous loop's results can no longer reach the restarted loop. */
 static lean_object *drain_events(loop_ctx *ctx, int ticketed) {
   if (ctx->ev_dropped && ctx->ev_n == 0) { push_ev(ctx, EV_OVERFLOW, 0, 0, 0); ctx->ev_dropped = 0; }
@@ -3770,6 +4156,177 @@ LEAN_EXPORT lean_object *np_uv_ctx_pipe_open(uint64_t handle, uint32_t fd, uint3
   submit_t *s = &ctx->sub[ctx->sub_n++];
   memset(s, 0, sizeof(*s));
   s->kind = SUB_PIPE_OPEN; s->fd = sfd; s->token = token; s->ticket = ticket; s->epoch = ctx->epoch;
+  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  uv_mutex_unlock(&ctx->sub_lock);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
+}
+
+/* Copy one Lean string into C memory. A submission outlives the export's call frame and the Lean runtime may
+   move or free the caller's objects after it returns, so the shim keeps its own bytes for as long as the queued
+   record exists. NULL on allocation failure. */
+static char *dup_lean_string(lean_object *s) {
+  const char *p = lean_string_cstr(s);
+  size_t n = strlen(p);
+  char *out = malloc(n + 1);
+  if (out != NULL) memcpy(out, p, n + 1);
+  return out;
+}
+
+/* **Start a child process on `handle`'s loop.** `file` is the executable, `args` the arguments after the
+   program name (the shim builds `argv[0]` from `file`), `cwd` the working directory or the empty string
+   to inherit, and `env` either a NUL-terminated vector of `KEY=VALUE` strings (`hasEnv` 1, replacing the inherited
+   environment entirely) or inherited (`hasEnv` 0). The call only queues a spawn record under the loop's
+   submission lock: the calling step only queues the spawn; the loop-driving thread, which may be a carrier
+   thread, invokes `uv_spawn` and owns/retires the process handle. A spawn whose result slot cannot be reserved is
+   refused before any child exists. Returns 1 when queued and 0 when refused; refusal starts and owns no child. */
+LEAN_EXPORT lean_object *np_uv_ctx_process_spawn_t(uint64_t handle, lean_object *file, lean_object *args,
+                                                   lean_object *cwd, lean_object *env, uint32_t hasEnv,
+                                                   uint32_t token, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  size_t nargs = lean_array_size(args);
+  size_t nenv = lean_array_size(env);
+  /* `argc` and `envc` are `int`s in the record; a vector that cannot be counted by one is refused rather than
+     truncated. */
+  if (nargs > 0x7FFFFFFE || nenv > 0x7FFFFFFE) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  submit_t payload;
+  memset(&payload, 0, sizeof payload);
+  payload.argc = (int)nargs + 1;
+  payload.file = dup_lean_string(file);
+  payload.argv = calloc((size_t)payload.argc + 1, sizeof(char *));
+  if (payload.file == NULL || payload.argv == NULL) {
+    free_process_payload(&payload);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  payload.argv[0] = dup_lean_string(file);
+  for (int i = 0; i < (int)nargs; i++) {
+    lean_object *a = lean_array_get_core(args, (size_t)i);
+    payload.argv[i + 1] = lean_is_string(a) ? dup_lean_string(a) : NULL;
+    if (payload.argv[i + 1] == NULL) {
+      payload.argc = i + 1;
+      payload.argv[payload.argc] = NULL;
+      free_process_payload(&payload);
+      CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+    }
+  }
+  payload.argv[(size_t)payload.argc] = NULL;
+  if (payload.argv[0] == NULL) {
+    free_process_payload(&payload);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  if (lean_string_cstr(cwd)[0] != '\0') {
+    payload.cwd = dup_lean_string(cwd);
+    if (payload.cwd == NULL) {
+      free_process_payload(&payload);
+      CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+    }
+  }
+  if (hasEnv != 0) {
+    /* `some #[]` is the empty environment: an allocated vector holding just the terminator. `none` leaves
+       `payload.env` NULL, which `uv_spawn` passes through as the inherited environment. */
+    payload.env = calloc((size_t)nenv + 1, sizeof(char *));
+    if (payload.env == NULL) {
+      free_process_payload(&payload);
+      CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+    }
+    payload.envc = (int)nenv;
+    payload.env[(size_t)payload.envc] = NULL;
+    for (int i = 0; i < (int)nenv; i++) {
+      lean_object *e = lean_array_get_core(env, (size_t)i);
+      payload.env[i] = lean_is_string(e) ? dup_lean_string(e) : NULL;
+      if (payload.env[i] == NULL) {
+        /* Only entries 0..i-1 are initialized; shrink the count before releasing so no uninitialized
+           pointer is freed. */
+        payload.envc = i;
+        free_process_payload(&payload);
+        CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+      }
+    }
+  }
+  if (!ctx->mutex_up) {
+    free_process_payload(&payload);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  uv_mutex_lock(&ctx->sub_lock);
+  if (ctx->loop == NULL || ctx->sub_n >= MAX_SUBMIT || (handle != 0 && ctx->stopping) ||
+      !proc_result_reserve(ctx, token)) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    free_process_payload(&payload);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  submit_t *s = &ctx->sub[ctx->sub_n++];
+  memset(s, 0, sizeof(*s));
+  s->kind = SUB_PROCESS_SPAWN;
+  s->token = token;
+  s->ticket = ticket;
+  s->epoch = ctx->epoch;
+  s->file = payload.file;
+  s->argv = payload.argv;
+  s->argc = payload.argc;
+  s->env = payload.env;
+  s->envc = payload.envc;
+  s->cwd = payload.cwd;
+  s->fd = -1;
+  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  uv_mutex_unlock(&ctx->sub_lock);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
+}
+
+/* **One spawn submission's result, by token.** Seven `UInt32` words — the spawn status, process identity, pid,
+   stdin, stdout and stderr connection identities, and the direct cleanup kill status — or the empty array when
+   the token names no reserved result. The take clears the slot, so one spawn event consumes it exactly once.
+   Called by the loop thread's event handler. */
+LEAN_EXPORT lean_object *np_uv_ctx_process_result(uint64_t handle, uint32_t token) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  if (!ctx_owner_check(ctx_ref)) CTX_RETURN(ctx_owner_error());
+  uint32_t status = 0, id = 0, pid = 0, cin = 0, cout = 0, cerr = 0, cleanup_kill = 0;
+  int found = 0;
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  proc_result_t *r = proc_result_find(ctx, token);
+  if (r != NULL) {
+    status = (uint32_t)r->status;
+    id = r->id;
+    pid = r->pid;
+    cin = r->cin;
+    cout = r->cout;
+    cerr = r->cerr;
+    cleanup_kill = (uint32_t)r->cleanup_kill;
+    r->used = 0;
+    found = 1;
+  }
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  if (!found) CTX_RETURN(lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0))));
+  lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(7));
+  arr = lean_array_push(arr, lean_box_uint32(status));
+  arr = lean_array_push(arr, lean_box_uint32(id));
+  arr = lean_array_push(arr, lean_box_uint32(pid));
+  arr = lean_array_push(arr, lean_box_uint32(cin));
+  arr = lean_array_push(arr, lean_box_uint32(cout));
+  arr = lean_array_push(arr, lean_box_uint32(cerr));
+  arr = lean_array_push(arr, lean_box_uint32(cleanup_kill));
+  CTX_RETURN(lean_io_result_mk_ok(arr));
+}
+
+/* **Signal a child process the loop owns.** `id` is the process's generation-bearing identity and `signal` the
+   signal number; the loop's own thread reads the slot and calls `uv_process_kill`, so a carrier never touches a
+   process handle and an exited or closing child is refused with `ESRCH` rather than signalled by a possibly
+   reused pid. Returns 1 when the kill was queued, 0 when the loop refused the submission. */
+LEAN_EXPORT lean_object *np_uv_ctx_process_kill_t(uint64_t handle, uint32_t id, uint32_t signal,
+                                                  uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!ctx->mutex_up) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  uv_mutex_lock(&ctx->sub_lock);
+  if (ctx->loop == NULL || ctx->sub_n >= MAX_SUBMIT || (handle != 0 && ctx->stopping)) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  submit_t *s = &ctx->sub[ctx->sub_n++];
+  memset(s, 0, sizeof(*s));
+  s->kind = SUB_PROCESS_KILL;
+  s->token = id;
+  s->want = signal;
+  s->ticket = ticket;
+  s->epoch = ctx->epoch;
+  s->fd = -1;
   if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));

@@ -364,6 +364,26 @@ failure instead of returning 0 when the release itself fails. Private: `Io.adopt
 @[extern "np_uv_ctx_pipe_open"] private opaque npUvCtxPipeOpen (ctx : UInt64) (fd : UInt32) (token : UInt32)
   (ticket : UInt64) : IO UInt32
 
+/-- Queue a child spawn on `ctx`'s loop. `file` is the executable, `args` the arguments after the program name,
+`cwd` the working directory, or the empty string to inherit, and `env` the `KEY=VALUE` entries of a
+replacement environment when `hasEnv` is 1 (an empty array is the empty environment) or the inherited one when it
+is 0. The loop's own thread performs `uv_spawn`; the outcome is carried by `token` in the shim's result slot and
+announced as a spawn event. 1 queued, 0 refused. Private: `LeanIn.Net.Process.spawn` is its only caller. -/
+@[extern "np_uv_ctx_process_spawn_t"] private opaque npUvCtxProcessSpawnT (ctx : UInt64) (file : @& String)
+  (args : @& Array String) (cwd : @& String) (env : @& Array String) (hasEnv : UInt32) (token : UInt32)
+  (ticket : UInt64) : IO UInt32
+
+/-- One spawn submission's result by token as the private seven-word ABI: the spawn status, process identity,
+pid, stdin, stdout and stderr connection identities, and the direct post-fork cleanup kill status; or the empty
+array when no result is reserved for that token. The take clears the slot. -/
+@[extern "np_uv_ctx_process_result"] private opaque npUvCtxProcessResult (ctx : UInt64) (token : UInt32) :
+  IO (Array UInt32)
+
+/-- Signal the child process with identity `id` on `ctx`'s loop. 1 queued, 0 refused. The loop's own thread
+touches the process handle and refuses an exited or closing child rather than signalling a reused pid. -/
+@[extern "np_uv_ctx_process_kill_t"] private opaque npUvCtxProcessKillT (ctx : UInt64) (id : UInt32)
+  (signal : UInt32) (ticket : UInt64) : IO UInt32
+
 /-- Submit an outbound IPv4 connect on `ctx`. 1 accepted, 0 refused. -/
 @[extern "np_uv_ctx_connect"] opaque npUvCtxConnect (ctx : UInt64)
   (addr port token timeout : UInt32) : IO UInt32
@@ -424,8 +444,8 @@ shape; the runtime's own driver uses the private ticketed drain below. -/
 @[extern "np_uv_ctx_events"] opaque npUvCtxEvents (ctx : UInt64) : IO (Array UInt32)
 
 /-- Drain `ctx`'s event queue as five fields per record: the established `(kind, conn, arg)` prefix followed by
-the private registration ticket as two words, low then high. Records from a previous loop epoch are dropped by
-the shim before they reach this array. -/
+a fifth 64-bit word, low then high: the private registration ticket, or the child's exit status on a
+process-exit record. Records from a previous loop epoch are dropped by the shim before they reach this array. -/
 @[extern "np_uv_ctx_events_ticketed"] private opaque npUvCtxEventsTicketed (ctx : UInt64) :
   IO (Array UInt32)
 
@@ -473,7 +493,32 @@ inductive Op where
   | resolve
   /-- A pipe-pair end being adopted onto the loop; `Parked.conn` carries the adoption token. -/
   | adopt
+  /-- A spawn submission's result is being read; `Parked.conn` carries the spawn token. -/
+  | spawn
+  /-- A child's exit is being awaited; `Parked.conn` carries the process identity. -/
+  | process
+  /-- A kill submission is being acknowledged; `Parked.conn` carries the process identity. -/
+  | kill
   deriving DecidableEq, BEq, Hashable
+
+/-- **How a child process ended.** A normal exit and a signal termination are distinct variants so a caller
+never has to read one result as the other: `exited` carries the child's own exit status, `signalled` the signal
+number that terminated it. -/
+inductive ProcessTermination where
+  /-- The child exited normally with `status`. -/
+  | exited (status : UInt32)
+  /-- The child terminated because `signal` was delivered. -/
+  | signalled (signal : UInt32)
+
+/-- **Why no public `Process` handle was produced.** `spawnFailed` is a `uv_spawn` error: the status is
+libuv's (negative), and `name` is the executable the caller requested. `refused` is a local refusal decided
+before any native submission, so no child exists. A rare post-fork failure can leave a child that the runtime
+attempts to `SIGKILL` and tracks cleanup-only until reaped; neither variant is a termination result. -/
+inductive ProcessSpawnError where
+  /-- The native launch produced no handle; the status is libuv's and `name` is the requested executable; a partial child is internally cleanup-tracked. -/
+  | spawnFailed (status : Int) (name : String)
+  /-- The launch was refused locally, before any child could exist. -/
+  | refused (message : String)
 
 /-- What the loop delivers to a parked operation. -/
 inductive Result where
@@ -495,6 +540,13 @@ inductive Result where
   /-- The stall bound expired before the read completed. Delivered by the driver's sweep as *data*, so the
   stall slot need not publish the read's continuation into a global table. -/
   | timedOut
+  /-- A child was started: its process identity, its pid, and the connection identities of its stdin, stdout
+  and stderr parent ends. -/
+  | spawned (id pid stdinId stdoutId stderrId : UInt32)
+  /-- The shim refused to start the child. The status is libuv's (negative); the requested executable's name is
+  supplied by the submission, because it is the caller's input rather than a native result. A spawn failure is
+  never a termination result: no child exists to have exited or been signalled. -/
+  | spawnFailed (status : Int)
 
 /-- Take every ticketed raw registration a context still holds, so teardown can settle the operations behind
 them; the legacy key-only registry is separate. -/
@@ -528,6 +580,132 @@ private structure Parked where
   fires it with: that worker's own queue. Unused by an ordinary (non-deferred) entry. -/
   route : Nat → Task.Item → BaseIO Unit
 
+/-- One waiter for a child process's termination: the registering computation's context, the route its
+completion delivers through, and the continuation to run with the terminal result. The route is the
+registering step's own shared route, so a cross-executor wait resumes on the waiting computation's executor
+rather than on the loop's or the spawner's. -/
+private structure ProcessWaiter where
+  ctx  : Task.Ctx
+  push : Task.Item → BaseIO Unit
+  run  : Except IO.Error ProcessTermination → Task.Ctx → IO Unit
+
+/-- The waiters registered for one child's termination and the retained terminal result once its exit arrives.
+-/
+private structure ProcessWaitState where
+  waiters : List ProcessWaiter := []
+  terminal : Option (Except IO.Error ProcessTermination) := none
+
+/-- The one-lock termination state for a child process. One lock makes registration against exit a single
+critical section, so a waiter that registers before the exit is in the drained list and one that registers
+after it observes the retained result. -/
+private structure ProcessWaits where
+  state : Std.Mutex ProcessWaitState
+
+private def ProcessWaits.new : IO ProcessWaits := do
+  pure { state := ← Std.Mutex.new ({} : ProcessWaitState) }
+
+/-- **Register a waiter or deliver the retained result.** The terminal check and the registration are one
+critical section, so an exit cannot land between them and strand the waiter. When the result is already
+retained, the continuation runs now on the registering step, as an already-resolved `Join` cell does. -/
+private def ProcessWaits.register (waits : ProcessWaits) (ctx : Task.Ctx)
+    (run : Except IO.Error ProcessTermination → Task.Ctx → IO Unit) : IO Unit := do
+  let now? ← waits.state.atomically do
+    let s ← get
+    match s.terminal with
+    | some v => pure (some v)
+    | none =>
+        set { s with waiters := { ctx := ctx, push := ctx.resumeShared, run := run } :: s.waiters }
+        pure none
+  match now? with
+  | some v => run v ctx
+  | none => pure ()
+
+/-- **Retain the terminal result and settle every registered waiter on its own route.** Waiters leave the list
+under the lock and are delivered outside it, each through the route it registered with, so one waiter's
+scheduling never runs under the state lock and a later wait observes the retained result. -/
+private def ProcessWaits.settle (waits : ProcessWaits)
+    (value : Except IO.Error ProcessTermination) : IO Unit := do
+  let ws ← waits.state.atomically do
+    let s ← get
+    match s.terminal with
+    | some _ => pure []
+    | none =>
+        set { s with waiters := [], terminal := some value }
+        pure s.waiters
+  for w in ws do
+    w.push (Task.Item.ofDeferred w.ctx (fun ctx => w.run value ctx))
+
+/-- **A spawn submission whose result has not been read yet.** Its owner-keyed `.spawn` entry, this pending
+record and the native submission are registered in one table critical section; this record carries the
+termination state the submission created. The loop thread takes it by token when the spawn event arrives and
+moves that state into the live-process entry below, so a child that exits immediately cannot outrun the launch's
+own result. -/
+private structure PendingSpawn where
+  token : UInt32
+  waits : ProcessWaits
+
+/-- The runtime's ownership of a live child process. A native-success launch becomes `awaitingDelivery` after
+the spawn result is read and only becomes `callerOwned` when its continuation atomically claims and delivers the
+`Process` handle under the table lock; cancellation before that point, a failed post-fork launch and a
+construction failure all place the child in `cleanupOnly`, where the runtime owns its bounded `SIGKILL`
+cleanup until libuv reaps it. -/
+private inductive ProcessOwnership where
+  | awaitingDelivery (owner : Task.Cancel)
+  | callerOwned
+  | cleanupOnly
+
+/-- The result of one cleanup `SIGKILL` attempt that did not report success. -/
+private inductive CleanupKillFailure where
+  /-- The loop refused to queue the cleanup kill submission. -/
+  | queueRefused
+  /-- `uv_process_kill` reported a libuv status; `name` is libuv's spelling of its magnitude. -/
+  | native (status : Int) (name : String)
+
+private def CleanupKillFailure.describe : CleanupKillFailure → String
+  | .queueRefused => "the loop refused the cleanup kill submission"
+  | .native status name => s!"{name} ({status})"
+
+/-- The bounded number of cleanup kill attempts, including a direct post-fork `SIGKILL` attempt. -/
+private def cleanupKillMaxAttempts : Nat := 3
+
+/-- One cleanup-only child's retained attempt state. One kill may be in flight at a time; the last queue
+refusal or native status is retained for the release refusal, and `retryWanted` records whether another attempt
+is permitted after that failure. -/
+private structure ProcessCleanup where
+  attempts : Nat := 0
+  inFlight : Bool := false
+  failure : Option CleanupKillFailure := none
+  retryWanted : Bool := false
+
+/-- **A child process a loop still owns.** Its public identity, its pid, its ownership state and, while
+cleanup-only, its retained cleanup attempt state. The entry lives in the loop's table from the spawn result
+until the exit event (libuv has reaped the child by then), and it is what makes releasing a loop with a live
+child a loud, retryable refusal instead of a teardown that would either strand the child or close a handle libuv
+still needs. -/
+private structure LiveProcess where
+  id : UInt32
+  pid : UInt32
+  waits : ProcessWaits
+  ownership : ProcessOwnership
+  cleanup : ProcessCleanup := {}
+
+private def LiveProcess.isCallerOwned (p : LiveProcess) : Bool :=
+  match p.ownership with
+  | .callerOwned => true
+  | _ => false
+
+private def LiveProcess.isAwaitingDelivery (p : LiveProcess) : Bool :=
+  match p.ownership with
+  | .awaitingDelivery _ => true
+  | _ => false
+
+private def LiveProcess.needsCleanupKill (p : LiveProcess) : Bool :=
+  match p.ownership with
+  | .cleanupOnly =>
+      !p.cleanup.inFlight && p.cleanup.attempts < cleanupKillMaxAttempts &&
+        (p.cleanup.attempts == 0 || p.cleanup.retryWanted)
+  | _ => false
+
 /-- The loop's table: the operations parked for it, and the connections it accepted with no accept parked to
 receive them. One lock, because the loop thread and the carriers both touch it — and the `stopped` flag lives
 here rather than in a second `IO.Ref` so that the check a registration makes and the sweep a stop makes cannot
@@ -544,6 +722,14 @@ private structure Table where
   next accept claims it, so a failure is never dropped just because the acceptor was between calls. A
   deliberate stop is not retained: `acceptStopped` is a shutdown, not a failure. -/
   acceptError : Option IO.Error := none
+  /-- Child processes this loop started and has not yet seen exit for, in awaiting-delivery, caller-owned or
+  cleanup-only state. Loop release refuses while this is non-empty: a caller-owned child keeps its kill and wait
+  routes until it is reaped, while an awaiting-delivery or cleanup-only child is refused until its completion or
+  reap. -/
+  liveProcs : List LiveProcess := []
+  /-- Spawn submissions whose result has not arrived yet. Release refuses while one is in flight for the same
+  reason it refuses a live child: the submission may already have started a child on the loop thread. -/
+  pendingSpawns : List PendingSpawn := []
 
 /-- The oldest entry matching `p`, and the table without it. -/
 private def Table.takeWhere (t : Table) (p : Parked → Bool) : Option Parked × Table :=
@@ -552,6 +738,61 @@ private def Table.takeWhere (t : Table) (p : Parked → Bool) : Option Parked ×
     | x :: xs, acc => if p x then (some x, acc.reverse ++ xs) else go xs (x :: acc)
   let (found, rest) := go t.parked []
   (found, { t with parked := rest })
+
+/-- Whether this table still owes a child process the loop's attention: a live child not yet reaped, or a spawn
+submission whose result the loop has not delivered. A driver consults it so a loop with a child keeps being
+driven even when no operation is parked on it, which is what delivers an exit to a `wait` that is awaiting the
+child's termination cell. -/
+private def Table.processLive (t : Table) : Bool :=
+  !t.liveProcs.isEmpty || !t.pendingSpawns.isEmpty ||
+    t.parked.any (fun p => p.op == .spawn)
+
+/-- The retryable refusal a release with a live child reports, naming the actionable pid. A caller-owned child
+keeps the kill-and-await wording; an awaiting-delivery child asks for its spawn completion; a cleanup-only entry
+reports that its cleanup is in progress, asks for a retry after reap and includes any retained kill failure.
+`none` when the loop owns no child and no spawn submission, so the release may proceed. -/
+private def Table.liveChildRefusal (t : Table) : Option IO.Error :=
+  match t.liveProcs.find? (fun p => p.isCallerOwned) with
+  | some p =>
+      some (.userError
+        s!"Io: the loop still owns live child process {p.pid}; kill it and await its termination (reaping) before releasing the loop")
+  | none =>
+      match t.liveProcs.find? (fun p => p.isAwaitingDelivery) with
+      | some p =>
+          some (.userError
+            s!"Io: child process {p.pid} has not been delivered to its spawn caller yet; await its spawn completion before releasing the loop")
+      | none =>
+          match t.liveProcs with
+          | p :: _ =>
+              let base :=
+                s!"Io: child process cleanup for pid {p.pid} is in progress; retry after reap"
+              let message :=
+                match p.cleanup.failure with
+                | some failure =>
+                    s!"{base}; retained cleanup kill failure: {failure.describe} after {p.cleanup.attempts} of {cleanupKillMaxAttempts} attempts"
+                | none => base
+              some (.userError message)
+          | [] =>
+              if t.parked.any (fun p => p.op == .spawn) then
+                some (.userError "Io: a child spawn is still in flight; await its completion before releasing the loop")
+              else if !t.pendingSpawns.isEmpty then
+                some (.userError "Io: a child spawn completion is pending; retry releasing the loop after it is processed")
+              else none
+
+/-- Refuse a stop or abort while the table it names still owns a pending spawn or a live child, or publish it
+stopped when no child exists — both under the table's one lock, so a spawn submission admitted on that same
+lock cannot land between the check and the stop. A refusal leaves the table unstopped and every other loop,
+timer and native state untouched, so a caller-owned child can be killed and awaited on the same loop and the
+stop or abort retried; a cleanup-only child has no public handle and is retried after its reap. -/
+private def guardAndStopTable (table : Std.Mutex Table) : IO Unit := do
+  let refusal? ← table.atomically do
+    let t ← get
+    match t.liveChildRefusal with
+    | some e => pure (some e)
+    | none =>
+        set { t with stopped := true }
+        pure none
+  if let some e := refusal? then throw e
 
 /-- How a listener obtained its port: the ordinary exclusive bind, an independent SO_REUSEPORT bind, or
 the single-acceptor fallback in which one loop accepts and dispatches each socket to a sibling loop. -/
@@ -747,6 +988,66 @@ private def Listener.ofImpl (l : ListenerImpl) : Listener := (Listener.spec).ofI
 private def Listener.toImpl (l : Listener) : ListenerImpl := (Listener.spec).toImpl l
 private def Conn.ofImpl (c : ConnImpl) : Conn := (Conn.spec).ofImpl c
 private def Conn.toImpl (c : Conn) : ConnImpl := (Conn.spec).toImpl c
+
+/-- **A child process the runtime launched.** Its native identity on the loop that owns it, its pid, the loop
+table it belongs to, the termination state its `wait` registers with, and the three adopted stdio connections.
+Everything here is private to this file: callers see an opaque handle and reach it through `LeanIn.Net.Process`.
+-/
+private structure ProcessHandleImpl where
+  /-- The shim's generation-bearing process identity, which is what a kill names. -/
+  id : UInt32
+  /-- The child's pid, reported by the launch and used in the release refusal's message. -/
+  pid : UInt32
+  /-- The native shim context owning the handle (`0` is the default context). -/
+  ctx : UInt64
+  /-- The loop table the child is registered in, which is also where a release looks for it. -/
+  table : Std.Mutex Table
+  /-- The termination state the loop's exit event settles; a wait registers its own route and a later wait
+  sees the retained terminal result. -/
+  waits : ProcessWaits
+  /-- The child's stdin (the parent's write end). -/
+  stdinC : Conn
+  /-- The child's stdout (the parent's read end). -/
+  stdoutC : Conn
+  /-- The child's stderr (the parent's read end). -/
+  stderrC : Conn
+
+namespace ProcessHandle
+
+/-- The operations behind a process handle, kept in a private spec so the public type has no public eliminator:
+no `cases` can reach the native identity, loop table or stdio connections behind a handle. -/
+private structure Spec where
+  ty : Type
+  ofImpl : ProcessHandleImpl → ty
+  toImpl : ty → ProcessHandleImpl
+
+private def specImpl : Spec where
+  ty := ProcessHandleImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end ProcessHandle
+
+/-- **A child process the shim launched.** Like `Conn`, its representation is private; `LeanIn.Net.Process`
+exposes the pid, the three stdio connections, the termination wait, and the kill operation. -/
+def ProcessHandle : Type := (ProcessHandle.spec).ty
+
+private def ProcessHandle.ofImpl (h : ProcessHandleImpl) : ProcessHandle := (ProcessHandle.spec).ofImpl h
+private def ProcessHandle.toImpl (h : ProcessHandle) : ProcessHandleImpl := (ProcessHandle.spec).toImpl h
+
+/-- The child's pid. -/
+def processPid (h : ProcessHandle) : UInt32 := (ProcessHandle.toImpl h).pid
+
+/-- The child's stdin connection (the parent's write end). -/
+def processStdin (h : ProcessHandle) : Conn := (ProcessHandle.toImpl h).stdinC
+
+/-- The child's stdout connection (the parent's read end). -/
+def processStdout (h : ProcessHandle) : Conn := (ProcessHandle.toImpl h).stdoutC
+
+/-- The child's stderr connection (the parent's read end). -/
+def processStderr (h : ProcessHandle) : Conn := (ProcessHandle.toImpl h).stderrC
 
 /-- Build a connection from a public id. The low 12 bits are the shallow slot index; the rest is the generation.
 `ctx` is the native shim context that owns the slot (`0` for the default context), `acceptedLoop` the loop that
@@ -1056,6 +1357,21 @@ rather than an `IO.Ref`. A token is never reused: reaching `UInt32.max` refuses 
 wrapping into the zero sentinel or a token handed out before. -/
 private initialize adoptNext : Std.Mutex Nat ← Std.Mutex.new 1
 
+/-- The spawn-token source. A spawn is callable from any thread, so the counter is mutex-guarded rather than an
+`IO.Ref`; a token names the one registration its result belongs to and is never reused. -/
+private initialize processNext : Std.Mutex Nat ← Std.Mutex.new 1
+
+/-- A fresh spawn token, or `none` once the `UInt32` space is exhausted. Nothing is registered or submitted when
+this returns `none`. -/
+private def freshProcessToken : IO (Option UInt32) :=
+  processNext.atomically do
+    let n ← get
+    if n > 0xFFFFFFFF then
+      return none
+    else
+      set (n + 1)
+      return (some n.toUInt32)
+
 /-- A fresh adoption token, or `none` once the `UInt32` space is exhausted. Nothing is registered or submitted
 when this returns `none`. -/
 private def freshAdoptToken : IO (Option UInt32) :=
@@ -1144,6 +1460,9 @@ private structure DriverLease where
   session  : Bool := false
   /-- No pump may take another iteration. -/
   pumpQuit : Bool := false
+  /-- Foreground operations waiting for the lease. A pump does not reacquire while this is nonzero, so a
+  foreground driver whose idle step needs the lease is not starved by the pump's next iteration. -/
+  foregroundWaiters : Nat := 0
 deriving Inhabited
 
 private initialize driverLease : Std.Mutex DriverLease ← Std.Mutex.new {}
@@ -1159,17 +1478,44 @@ private def DriverLease.freeFor (st : DriverLease) (tid : Nat) : Bool :=
   st.ownerTid.isNone || st.ownerTid == some tid
 
 /-- Take the default loop's lease for one native drive operation. Re-enters when the calling thread already
-holds it; blocks while another thread is driving the default context. -/
+holds it; blocks while another thread is driving the default context. A non-owner acquisition is recorded as a
+queued foreground waiter for as long as it waits, so the pump yields the lease instead of reacquiring it ahead
+of the foreground driver. -/
 private def acquireDefaultLease : IO Unit := do
   let rawTid ← IO.getTID
   let tid := rawTid.toNat
-  driverLease.atomicallyOnce driverLeaseCv
-    (pred := do return (← get).freeFor tid)
-    (k := do
-      let st ← get
-      match st.ownerTid with
-      | none   => set { st with ownerTid := some tid, depth := 1 }
-      | some _ => set { st with depth := st.depth + 1 })
+  -- Take a free lease or re-enter the caller's own lease without becoming a waiter; only an acquisition
+  -- blocked behind another owner's thread is counted, so the pump yields the next release to it.
+  let waited ← driverLease.atomically do
+    let st ← get
+    match st.ownerTid with
+    | none =>
+        set { st with ownerTid := some tid, depth := 1 }
+        return false
+    | some owner =>
+        if owner == tid then
+          set { st with depth := st.depth + 1 }
+          return false
+        else
+          set { st with foregroundWaiters := st.foregroundWaiters + 1 }
+          return true
+  if waited then
+    try
+      driverLease.atomicallyOnce driverLeaseCv
+        (pred := do return (← get).freeFor tid)
+        (k := do
+          let st ← get
+          let st' := { st with foregroundWaiters := st.foregroundWaiters - 1 }
+          match st'.ownerTid with
+          | none   => set { st' with ownerTid := some tid, depth := 1 }
+          | some _ => set { st' with depth := st'.depth + 1 })
+    catch e =>
+      driverLease.atomically do
+        let st ← get
+        if st.ownerTid != some tid then
+          set { st with foregroundWaiters := st.foregroundWaiters - 1 }
+          driverLeaseCv.notifyAll
+      throw e
 
 /-- Drop one lease acquisition. The last one notifies every waiter on this lease: a pump waiting for its next
 iteration and the next driver session both wait here. -/
@@ -1317,6 +1663,13 @@ sign comes back here from two's complement. -/
 private def signed (arg : UInt32) : Int :=
   let n := arg.toNat
   if n ≥ 2 ^ 31 then (n : Int) - 2 ^ 32 else (n : Int)
+
+/-- The signed reading of an event field carried whole in the 64-bit ticket. A child's exit status is an `int64_t`
+in libuv, and the ticketed event record carries it in the ticket's eight bytes rather than truncating it to the
+`UInt32` argument. -/
+private def signed64 (word : UInt64) : Int :=
+  let n := word.toNat
+  if n ≥ 2 ^ 63 then (n : Int) - 2 ^ 64 else (n : Int)
 
 /-- The failure a libuv status names, spelled the way libuv spells it. -/
 private def libuvError (what : String) (status : Int) : IO IO.Error := do
@@ -1862,12 +2215,12 @@ private def throwTeardownFailures (what : String) (failures : IO.Ref (List IO.Er
       throw (.userError
         s!"{what}: {e}; later teardown steps also failed: {String.intercalate "; " (rest.map toString)}")
 
-/-- **Abort everything waiting on this loop without freeing it**: retire its timers (running each cancellation
-continuation), fail its parked operations, refuse a still-armed signal waiter, and mark its table stopped. Every
-continuation and resolution is attempted even when an earlier one throws, and the first such failure is raised
-once the cleanup is done. The loop stays usable for cleanup, which is what a teardown needs before its final
-drain. -/
-def CarrierLoop.abortAll (l : CarrierLoop) : IO Unit := do
+/-- Retire this loop's timers, parked operations and still-armed signal waiter after its table has been guarded
+and published stopped. Every continuation and resolution is attempted even when an earlier one throws, and the
+first such failure is raised once the cleanup is done. The loop stays usable for cleanup, which is what a
+teardown needs before its final drain. -/
+private def CarrierLoop.abortAllAfterGuard (l : CarrierLoop)
+    (table? : Option (Std.Mutex Table)) : IO Unit := do
   let failures ← IO.mkRef ([] : List IO.Error)
   let pending ← l.timerPending.atomically do
     let ts ← get; set ([] : List WheelTimer); return ts.reverse
@@ -1876,13 +2229,13 @@ def CarrierLoop.abortAll (l : CarrierLoop) : IO Unit := do
     return w.toList.flatMap (fun (_, ts) => ts.toList)
   for t in pending ++ wheeled do
     recordTeardownFailure failures t.onCancel
-  match ← l.tableRef.get with
+  match table? with
   | none => pure ()
   | some table =>
       let parked ← table.atomically do
         let t ← get
         let ps := t.parked
-        set { t with parked := [], arrived := [], stopped := true }
+        set { t with parked := [], arrived := [] }
         return ps
       for p in parked do
         recordTeardownFailure failures
@@ -1894,18 +2247,29 @@ def CarrierLoop.abortAll (l : CarrierLoop) : IO Unit := do
     (resolveSignalWaiterOf l.signalWaiter (some l.signalWaiterOutcome) .refused (.ok 0))
   throwTeardownFailures "Io.CarrierLoop.abortAll: teardown" failures
 
-/-- **Ask this loop to stop**: retire its timers, parked operations and a still-armed signal waiter, then raise
-the native stop and wake.
-A failure in the abort does not skip the native stop or the wake; the first failure among the phases is raised
-after both have been attempted. The owner frees the context afterwards, and the shim's native release
-(`np_uv_ctx_free`) closes and drains the loop. -/
-def CarrierLoop.stop (l : CarrierLoop) : IO Unit := do
+/-- **Abort everything waiting on this loop without freeing it**: retire its timers (running each cancellation
+continuation), fail its parked operations, refuse a still-armed signal waiter, and mark its table stopped. The
+guard and the stopped publication run under the table lock a spawn submission checks before insertion, so no
+child can enter between them, and a pending spawn or live child makes the abort refuse before any timer,
+parked-operation or native mutation so the caller can kill or await it and retry. The loop stays usable for
+cleanup, which is what a teardown needs before its final drain. -/
+def CarrierLoop.abortAll (l : CarrierLoop) : IO Unit := do
+  let table? ← l.tableRef.get
+  if let some table := table? then guardAndStopTable table
+  l.abortAllAfterGuard table?
+
+/-- Retire timers, parked operations and a still-armed signal waiter after the table has been guarded and
+published stopped, then raise the native stop and wake. A failure in the abort does not skip the native stop or
+the wake; the first failure among the phases is raised after both have been attempted. The owner frees the
+context afterwards, and the shim's native release (`np_uv_ctx_free`) closes and drains the loop. -/
+private def CarrierLoop.stopAfterGuard (l : CarrierLoop)
+    (table? : Option (Std.Mutex Table)) : IO Unit := do
   let failures ← IO.mkRef ([] : List IO.Error)
   -- Close read admission first: an admission already holding the gate finishes its submission before this
   -- returns, and every later read is refused without reaching the native context. Only after that does the
   -- teardown abort or stop anything, so no read can be queued behind a loop that is going away.
   recordTeardownFailure failures (l.readGate.atomically do set false)
-  recordTeardownFailure failures l.abortAll
+  recordTeardownFailure failures (l.abortAllAfterGuard table?)
   -- Publish the stop first so a racing ticketed registration is refused rather than admitted after the drain.
   recordTeardownFailure failures (npUvCtxStop l.handle)
   -- A raw registration is not in the parked table, so aborting the table does not settle it. Take every raw
@@ -1918,6 +2282,15 @@ def CarrierLoop.stop (l : CarrierLoop) : IO Unit := do
   recordTeardownFailure failures
     (l.stallRef.atomically do set (Std.TreeMap.empty : StallRegistry))
   throwTeardownFailures "Io.CarrierLoop.stop: teardown" failures
+
+/-- **Ask this loop to stop**: guard its table against pending spawns or live children under the spawn
+admission lock, publish it stopped, retire timers, parked operations and a still-armed signal waiter, then
+raise the native stop and wake. On refusal the loop is left untouched so the caller can kill or await the child
+and retry. -/
+def CarrierLoop.stop (l : CarrierLoop) : IO Unit := do
+  let table? ← l.tableRef.get
+  if let some table := table? then guardAndStopTable table
+  l.stopAfterGuard table?
 
 /-- **Admit one read submission on this loop.** The stopped check, the registration (table entry, raw
 registration or stall slot) and the native read submission all run while the loop's read gate is held.
@@ -2011,6 +2384,10 @@ private def opIdx : Op → UInt32
   -- parks it.
   | .resolve  => 0xFF
   | .adopt    => 0xFF
+  -- A spawn, an exit and a kill park in the table only; none uses a raw registration.
+  | .spawn    => 0xFF
+  | .process  => 0xFF
+  | .kill     => 0xFF
 
 /-- **Park a raw completion** for the loop to run on completion (the original key-only registry). -/
 @[extern "np_raw_register"] opaque npRawRegister (conn : UInt32) (op : UInt32)
@@ -2415,6 +2792,340 @@ private def pipeAdoptFailed (loop : Std.Mutex Table) (status token : UInt32) (ti
   | some p => p.settle (.error (← libuvError "a pipe-pair end could not be adopted" (signed status)))
   | none   => pure ()
 
+/-- The pending spawn registered under `token`, and the list without it. -/
+private def takePendingSpawn (ps : List PendingSpawn) (token : UInt32) :
+    Option PendingSpawn × List PendingSpawn :=
+  match ps with
+  | [] => (none, [])
+  | p :: rest =>
+      if p.token == token then (some p, rest)
+      else
+        let (found, rest') := takePendingSpawn rest token
+        (found, p :: rest')
+
+/-- The live-process entry carrying `id`, and the list without it. -/
+private def takeLiveProcess (ps : List LiveProcess) (id : UInt32) :
+    Option LiveProcess × List LiveProcess :=
+  match ps with
+  | [] => (none, [])
+  | p :: rest =>
+      if p.id == id then (some p, rest)
+      else
+        let (found, rest') := takeLiveProcess rest id
+        (found, p :: rest')
+
+/-- Classify a cleanup kill's native status: `none` and `false` on success; otherwise the retained failure and
+whether another attempt is permitted (all failures except `ESRCH`). -/
+private def classifyCleanupStatus (status : Int) : IO (Option CleanupKillFailure × Bool) := do
+  if status == 0 then
+    pure (none, false)
+  else
+    let name ← npUvErrName status.natAbs.toUInt32
+    pure (some (.native status name), name != "ESRCH")
+
+/-- Claim and submit one cleanup `SIGKILL` for the cleanup-only entry `id`, outside every table lock. At most
+one kill is in flight per process, every submission attempt counts toward `cleanupKillMaxAttempts`, and a queue
+refusal is retained in the entry and returned so the cancellation phase can surface it. -/
+private def tryCleanupKill (ctx : UInt64) (table : Std.Mutex Table) (id : UInt32) :
+    IO (Option IO.Error) := do
+  let claimed? ← table.atomically do
+    let t ← get
+    let (found, rest) := takeLiveProcess t.liveProcs id
+    match found with
+    | none => pure (none : Option LiveProcess)
+    | some p =>
+        if p.needsCleanupKill then
+          let p' := { p with cleanup := { p.cleanup with
+            attempts := p.cleanup.attempts + 1, inFlight := true, retryWanted := false } }
+          set { t with liveProcs := rest ++ [p'] }
+          pure (some p)
+        else
+          set { t with liveProcs := rest ++ [p] }
+          pure none
+  match claimed? with
+  | none => pure none
+  | some claimed =>
+      let queued ← npUvCtxProcessKillT ctx id 9 0
+      if queued == 1 then
+        pure none
+      else
+        table.atomically do
+          let t ← get
+          let (found, rest) := takeLiveProcess t.liveProcs id
+          match found with
+          | some p =>
+              if p.cleanup.inFlight then
+                let p' := { p with cleanup := { p.cleanup with
+                  inFlight := false,
+                  failure := some .queueRefused,
+                  retryWanted := p.cleanup.attempts < cleanupKillMaxAttempts } }
+                set { t with liveProcs := rest ++ [p'] }
+              else
+                set { t with liveProcs := rest ++ [p] }
+          | none => pure ()
+        pure (some (.userError
+          s!"Io.Process cleanup: the loop refused the cleanup kill submission for child process {claimed.pid}"))
+
+/-- Retry any cleanup kill this loop's table still needs, once per driver pass. The retried submissions and
+completions are delivered by the loop's ordinary iteration and kill/exit events. -/
+private def retryCleanupKills (ctx : UInt64) (table : Std.Mutex Table) : IO Unit := do
+  let ids ← table.atomically do
+    let t ← get
+    pure ((t.liveProcs.filter (fun p => p.needsCleanupKill)).map (fun p => p.id))
+  for id in ids do
+    -- A queue refusal is retained in the entry and surfaces through the release refusal; a retry is bounded.
+    let _ ← tryCleanupKill ctx table id
+    pure ()
+
+/-- Check whether the continuation may construct a `Process` handle for `id`, and mark a cancelled or
+cleanup-only entry before doing so. The entry remains `awaitingDelivery` while construction runs so a concurrent
+cancellation still turns it cleanup-only. -/
+private def preClaimSpawnDelivery (table : Std.Mutex Table) (id : UInt32)
+    (owner : Task.Cancel) : IO Bool :=
+  table.atomically do
+    let t ← get
+    let (found, rest) := takeLiveProcess t.liveProcs id
+    match found with
+    | some p =>
+        match p.ownership with
+        | .awaitingDelivery powner =>
+            if ← powner.isSet then
+              let p' := { p with ownership := .cleanupOnly }
+              set { t with liveProcs := rest ++ [p'] }
+              pure false
+            else
+              set { t with liveProcs := rest ++ [p] }
+              pure true
+        | .callerOwned =>
+            set { t with liveProcs := rest ++ [p] }
+            pure true
+        | .cleanupOnly =>
+            set { t with liveProcs := rest ++ [p] }
+            pure false
+    | none =>
+        pure (!(← owner.isSet))
+
+/-- Atomically claim and deliver `id`'s child to its continuation under the table lock. `true` is caller
+ownership; `false` leaves the entry cleanup-only (or the child already reaped while the owner was canceled), so
+the continuation calls no `k` and attempts cleanup. -/
+private def claimSpawnDelivery (table : Std.Mutex Table) (id : UInt32)
+    (owner : Task.Cancel) : IO Bool :=
+  table.atomically do
+    let t ← get
+    let (found, rest) := takeLiveProcess t.liveProcs id
+    match found with
+    | some p =>
+        match p.ownership with
+        | .awaitingDelivery powner =>
+            if ← powner.isSet then
+              let p' := { p with ownership := .cleanupOnly }
+              set { t with liveProcs := rest ++ [p'] }
+              pure false
+            else
+              let p' := { p with ownership := .callerOwned }
+              set { t with liveProcs := rest ++ [p'] }
+              pure true
+        | .callerOwned =>
+            set { t with liveProcs := rest ++ [p] }
+            pure true
+        | .cleanupOnly =>
+            set { t with liveProcs := rest ++ [p] }
+            pure false
+    | none =>
+        pure (!(← owner.isSet))
+
+/-- Turn a live child cleanup-only after its continuation failed before delivery. -/
+private def markSpawnCleanup (table : Std.Mutex Table) (id : UInt32) : IO Unit :=
+  table.atomically do
+    let t ← get
+    let (found, rest) := takeLiveProcess t.liveProcs id
+    match found with
+    | some p =>
+        let p' := match p.ownership with
+          | .cleanupOnly => p
+          | _ => { p with ownership := .cleanupOnly }
+        set { t with liveProcs := rest ++ [p'] }
+    | none => pure ()
+
+/-- **A spawn submission's result.** The shim stores the seven-word outcome by token because the spawn status,
+process identity, pid, three connection identities and direct cleanup kill status do not fit the event record;
+the loop thread reads and clears that slot here. A successful launch moves the submission's termination state
+into the loop's live-process registry before the parked caller is resumed, so the child can exit immediately
+without outrunning its own launch. A successful child with a valid parked owner becomes `awaitingDelivery`; the
+continuation claims caller ownership under this same lock only when it delivers the `Process` handle. A
+successful child with no valid parked owner, and a post-fork failure that carries a pid/id, become cleanup-only:
+the post-fork result's direct kill status is retained with that entry while the typed spawn failure is still
+returned, and a cleanup-only child is killed within the bounded attempt budget and reaped by libuv. -/
+private def spawnDone (ctx : UInt64) (loop : Std.Mutex Table) (token : UInt32)
+    (ticket : UInt64) : IO Unit := do
+  let words ← npUvCtxProcessResult ctx token
+  let valid := words.size == 7
+  let status := if valid then signed words[0]! else 0
+  let id := if valid then words[1]! else 0
+  let pid := if valid then words[2]! else 0
+  let stdinId := if valid then words[3]! else 0
+  let stdoutId := if valid then words[4]! else 0
+  let stderrId := if valid then words[5]! else 0
+  let cleanupStatus := if valid then signed words[6]! else 0
+  let directCleanup ←
+    if valid && status != 0 && id != 0 && pid != 0 then
+      classifyCleanupStatus cleanupStatus
+    else
+      pure (none, false)
+  -- Removing the pending spawn and installing its live entry are one critical section, so a concurrent
+  -- release check sees either the pending spawn or the live child and never a gap between them.
+  let (pending?, parked?, entry?) ← loop.atomically do
+    let t ← get
+    let (pending?, restPending) := takePendingSpawn t.pendingSpawns token
+    let (parked?, t1) := t.takeWhere
+      (fun p => p.op == .spawn && p.conn == token && p.ticket == ticket)
+    let waits ← match pending? with
+      | some pending => pure pending.waits
+      | none => liftM ProcessWaits.new
+    let entry? ←
+      if !valid || id == 0 || pid == 0 then
+        pure (none : Option LiveProcess)
+      else if status != 0 then
+        let retryWanted := directCleanup.2 && 1 < cleanupKillMaxAttempts
+        pure (some ({ id := id, pid := pid, waits := waits,
+                      ownership := .cleanupOnly,
+                      cleanup := { attempts := 1, inFlight := false,
+                                   failure := directCleanup.1,
+                                   retryWanted := retryWanted } } : LiveProcess))
+      else
+        match pending?, parked? with
+        | some _, some p =>
+            match p.owner with
+            | some owner =>
+                if ← owner.isSet then
+                  pure (some ({ id := id, pid := pid, waits := waits,
+                                ownership := .cleanupOnly } : LiveProcess))
+                else
+                  pure (some ({ id := id, pid := pid, waits := waits,
+                                ownership := .awaitingDelivery owner } : LiveProcess))
+            | none =>
+                pure (some ({ id := id, pid := pid, waits := waits,
+                              ownership := .cleanupOnly } : LiveProcess))
+        | _, _ =>
+            pure (some ({ id := id, pid := pid, waits := waits,
+                          ownership := .cleanupOnly } : LiveProcess))
+    let live := match entry? with
+      | some e => t1.liveProcs ++ [e]
+      | none => t1.liveProcs
+    set { t1 with pendingSpawns := restPending, liveProcs := live }
+    pure (pending?, parked?, entry?)
+  if !valid then
+    match parked? with
+    | some p =>
+        p.settle (.error (.userError
+          s!"Io.Process.spawn: the shim returned {words.size} result words, expected 7"))
+    | none => pure ()
+    return
+  if status != 0 then
+    -- A post-fork launch failure can leave a live child whose handle libuv still owns. The live entry
+    -- registered above is cleanup-only and retains the direct `SIGKILL` status in `cleanupStatus`; release
+    -- names its pid until the exit callback reaps it, while the caller receives the typed spawn failure.
+    match parked? with
+    | some p => p.settle (.ok (.spawnFailed status))
+    | none => pure ()
+    let _ ← tryCleanupKill ctx loop id
+    return
+  match entry? with
+  | none =>
+      match parked? with
+      | some p =>
+          p.settle (.error (.userError
+            "Io.Process.spawn: the spawn result arrived without a usable child identity"))
+      | none => pure ()
+  | some e =>
+      match e.ownership with
+      | .awaitingDelivery _ =>
+          match parked? with
+          | some p => p.settle (.ok (.spawned id pid stdinId stdoutId stderrId))
+          | none =>
+              markSpawnCleanup loop id
+              let _ ← tryCleanupKill ctx loop id
+              pure ()
+      | _ =>
+          -- No caller owns this child, so it must not be left running and unreaped on the loop.
+          if pending?.isNone then
+            match parked? with
+            | some p =>
+                match p.owner with
+                | some owner =>
+                    if !(← owner.isSet) then
+                      p.settle (.error (.userError
+                        "Io.Process.spawn: the spawn result arrived without its pending registration"))
+                    else pure ()
+                | none =>
+                    p.settle (.error (.userError
+                      "Io.Process.spawn: the spawn result arrived without its pending registration"))
+            | none => pure ()
+          let _ ← tryCleanupKill ctx loop id
+          pure ()
+
+/-- **A child process ended, and libuv has reaped it.** The termination state the launch created is settled
+with the typed outcome, so a `wait` that registered before or after this event sees the same result, each
+registered waiter through its own route. The live-process entry is removed first: from this point the loop no
+longer blocks a release, and the child's handle is already closing. -/
+private def processExit (loop : Std.Mutex Table) (id : UInt32) (term : UInt32)
+    (statusWord : UInt64) : IO Unit := do
+  let outcome :=
+    if term == 0 then ProcessTermination.exited statusWord.toUInt32
+    else ProcessTermination.signalled term
+  let entry? ← loop.atomically do
+    let t ← get
+    let (found, rest) := takeLiveProcess t.liveProcs id
+    set { t with liveProcs := rest }
+    pure found
+  match entry? with
+  | some lp => lp.waits.settle (.ok outcome)
+  | none => pure ()
+
+/-- **A kill submission completed.** Ticket `0` names an internal cleanup kill and updates the cleanup-only
+live-process entry's in-flight flag, retained status and retry permission; a nonzero ticket is a public kill,
+where zero status means libuv signalled the live child and a refusal names the process by its
+generation-bearing identity and reports `ESRCH` when the child had already exited. -/
+private def killDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64)
+    (status : Int) : IO Unit := do
+  if ticket == 0 then
+    let (failure?, retryable) ← classifyCleanupStatus status
+    let updated ← loop.atomically do
+      let t ← get
+      let (found, rest) := takeLiveProcess t.liveProcs id
+      match found with
+      | some p =>
+          match p.ownership with
+          | .cleanupOnly =>
+              let p' := { p with cleanup := { p.cleanup with
+                inFlight := false,
+                failure := failure?,
+                retryWanted := retryable && p.cleanup.attempts < cleanupKillMaxAttempts } }
+              set { t with liveProcs := rest ++ [p'] }
+              pure true
+          | _ =>
+              set { t with liveProcs := rest ++ [p] }
+              pure false
+      | none =>
+          -- The child was already reaped; there is no cleanup-only entry left to update.
+          pure false
+    if updated then
+      let _ ← tryCleanupKill ctx loop id
+      pure ()
+    else
+      pure ()
+  else
+    let taken? ← loop.atomically do
+      let (found, t') := (← get).takeWhere
+        (fun p => p.op == .kill && p.conn == id && p.ticket == ticket)
+      set t'
+      pure found
+    match taken? with
+    | some p =>
+        if status == 0 then p.settle (.ok .done)
+        else p.settle (.error (← libuvError "signalling a child process failed" status))
+    | none => pure ()
+
 /-- **A close completed.** The close callback is the only acknowledgement that the native slot has been
 released, so a caller that reports a close has to await this event. -/
 private def closeDone (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64) : IO Unit := do
@@ -2513,10 +3224,10 @@ def signalWatch (signum : Nat) (repeating : Bool) (cell : Task.Join (Except IO.E
   | none   => signalWatchDefault ctx signum repeating cell push
 
 /-- **Deliver one batch of shim events**, in the order the shim recorded them. Each record is the established
-`(kind, conn, arg)` prefix followed by the private registration ticket as two words, low then high. An
-unrecognised kind, or an overflowed queue, is a defect in this file's contract with `c/netuv.c` rather than a
-connection's behaviour, so it throws and the loop thread dies loudly instead of continuing with a queue it
-cannot read. `ctx` names the context the events came from, and `signal` the waiter its watcher registered. -/
+`(kind, conn, arg)` prefix followed by a fifth 64-bit word, low then high: the private registration ticket, or
+the child's exit status on a process-exit record. An unrecognised kind, or an overflowed queue, is a defect in
+this file's contract with `c/netuv.c` rather than a connection's behaviour, so it throws and the loop thread
+dies loudly instead of continuing with a queue it cannot read. `ctx` names the context the events came from, and `signal` the waiter its watcher registered. -/
 private def dispatch (ctx : UInt64) (loop : Std.Mutex Table)
     (signal : Std.Mutex (Option SignalWaiter))
     (outcome? : Option (Std.Mutex (Option SignalWaiterObservation)))
@@ -2544,6 +3255,9 @@ private def dispatch (ctx : UInt64) (loop : Std.Mutex Table)
     | 13 => acceptFailed loop (signed arg)                              -- an accepted socket could not be dispatched
     | 14 => pipeAdoptDone loop conn arg ticket                          -- a pipe end was adopted (token in arg)
     | 15 => pipeAdoptFailed loop conn arg ticket                        -- a pipe end could not be adopted
+    | 16 => spawnDone ctx loop conn ticket                              -- a spawn submission's result (token in conn)
+    | 17 => processExit loop conn arg ticket                            -- a child exited (signal in arg, status in ticket)
+    | 18 => killDone ctx loop conn ticket (signed arg)                  -- a kill submission completed (ticket 0 cleanup)
     | k => throw (IO.userError s!"Io: unknown libuv event kind {k}")
 
 /-- Pop every wheel entry whose deadline has passed, earliest first, leaving only future timers. The map is
@@ -2615,6 +3329,9 @@ but the pump's exit handoff must recheck for work behind an idle loop and must n
 which no later iteration could drive. -/
 private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutcome := do
   let now ← IO.monoNanosNow
+  match ← loopRef.get with
+  | some table => retryCleanupKills 0 table
+  | none => pure ()
   -- A slot whose deadline has passed is closed here, on the driver: its resume enqueues work (or ends the
   -- connection), so the driver returns rather than parking with that work pending.
   if ← sweepDue then return .drove
@@ -2663,12 +3380,17 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutc
   -- a drained executor left behind — is not work for it: it must condvar-park on its own executor's empty
   -- queues (a bare `Join` wait, like the handlebench's), not loop-park on another executor's listener, or a
   -- reader of the parked count spins on it.
+  -- A child the loop owns is work for it even when no operation is parked: the exit is delivered by a loop
+  -- iteration, and a `wait` is awaiting the child's termination cell rather than a parked entry.
   let nothingOne ← if ownedWorkOnly then
       match ← loopRef.get with
       | none => pure true
-      | some table => table.atomically do pure (← get).parked.isEmpty
-    else
-      pure !(← hasListener)
+      | some table => table.atomically do pure ((← get).parked.isEmpty && !(← get).processLive)
+    else do
+      let processLive ← match ← loopRef.get with
+        | some table => table.atomically do pure (← get).processLive
+        | none => pure false
+      pure (!(← hasListener) && !processLive)
   -- A raw operation is loop work even though it is not in the Join-based parked table. So is a native
   -- resolution libuv still holds: its callback is delivered only by a loop iteration, and a driver that
   -- claimed there was nothing to drive would strand it until the executor happened to wake again.
@@ -2729,6 +3451,9 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
   -- monotone clock as before; a loop a harness clock has armed reads that clock's virtual instant, so an
   -- advance moves every harness deadline on this loop without any wall time passing.
   let now ← l.wheelNow
+  match ← l.tableRef.get with
+  | some table => retryCleanupKills l.handle table
+  | none => pure ()
   if ← l.sweepDue now then return true
   -- The hand-off from `timerPending` into the wheel is one critical section, in the same lock order a
   -- retirement takes (`timerPending` then `wheel`), so every timer sits in one of the two halves while a
@@ -2765,12 +3490,18 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
     | some a, some b => some (if a ≤ b then a else b)
   let signalArmed ← l.signalWaiter.atomically do pure (← get).isSome
   let table? ← l.tableRef.get
+  -- A live child keeps the owner driving even when nothing is parked: its exit event is what resolves the
+  -- termination cell a `wait` is awaiting.
   let nothingOne ← if ownedWorkOnly then
       match table? with
       | none => pure true
-      | some table => table.atomically do pure ((← get).parked.isEmpty && !signalArmed)
+      | some table => table.atomically do
+          let t ← get
+          pure (t.parked.isEmpty && !t.processLive && !signalArmed)
     else
-      pure (table?.isNone && !signalArmed)
+      match table? with
+      | none => pure !signalArmed
+      | some table => table.atomically do pure (!(← get).processLive && !signalArmed)
   let ticketedRaw ← npRawCtxLiveT l.handle
   let rawLive ← if ticketedRaw then pure true else npRawCtxLive l.handle
   let resolveLive ← npUvCtxResolveLive l.handle
@@ -2828,8 +3559,13 @@ hidden behind that earlier failure: both are reported, the first one first. A re
 dropped, because the context still holds native state and the carrier that owned it is exiting. -/
 def CarrierLoop.shutdownAndFree (l : CarrierLoop) : IO Unit := do
   l.requireOwner
+  -- A live child is refused and a childless table is published stopped before any of the release's mutations,
+  -- under the table lock that admits a spawn: the handle of a live child needs this loop, so the caller keeps
+  -- the kill and wait routes and retries once the child has been reaped.
+  let table? ← l.tableRef.get
+  if let some table := table? then guardAndStopTable table
   let failures ← IO.mkRef ([] : List IO.Error)
-  recordTeardownFailure failures l.stop
+  recordTeardownFailure failures (l.stopAfterGuard table?)
   recordTeardownFailure failures (l.tableRef.set none)
   recordTeardownFailure failures (do
     unless (← releaseCarrierLoop l) == 1 do
@@ -2896,7 +3632,10 @@ private def pumpStepOnce : IO PumpStep := do
   let acquired ← driverLease.atomicallyOnce driverLeaseCv
     (pred := do
       let st ← get
-      return st.pumpQuit || st.session || st.freeFor tid)
+      -- A pump yields to any queued foreground waiter: it may re-enter a lease it already owns, but a free
+      -- lease is taken only when no foreground acquisition is waiting.
+      let pumpMayTake := st.ownerTid == some tid || (st.freeFor tid && st.foregroundWaiters == 0)
+      return st.pumpQuit || st.session || pumpMayTake)
     (k := do
       let st ← get
       if st.pumpQuit || st.session then return false
@@ -2923,6 +3662,10 @@ private def defaultPendingWork : IO Bool := do
   if stalled then return true
   if ← rawLive then return true
   if (← npUvResolveLive) != 0 then return true
+  let processLive ← match ← loopRef.get with
+    | some table => table.atomically do pure (← get).processLive
+    | none => pure false
+  if processLive then return true
   return ← hasListener
 
 /-- **The pump's exit handoff.** Run under the registry lock a producer that starts a pump takes, after an
@@ -3318,11 +4061,11 @@ def armOnOwnCarrierLoop? (clockId : WheelClockId) (now : IO Nat) (instant : Nat)
   | none => return none
   | some l => return some (← l.armHarness clockId now instant cancel fire onCancel recordMarker)
 
-/-- **Abort everything waiting, without stopping the loop**: fail parked operations, retire queued and
-wheeled timers (running each cancellation continuation), and mark the table stopped so accepts fail.
-The loop stays usable for the cleanup that follows, which is what a deadline needs: a body's close is an
-ordinary submission and must not be refused. -/
-def abortAll : IO Unit := do
+/-- Retire queued and wheeled timers (running each cancellation continuation) and fail parked operations
+after the default loop's table has been guarded and published stopped. The loop stays usable for the cleanup
+that follows, which is what a deadline needs: a body's close is an ordinary submission and must not be
+refused. -/
+private def abortAllAfterGuard (table? : Option (Std.Mutex Table)) : IO Unit := do
   -- A timer retired here will never fire. Run its cancellation continuation so a sleeper parked
   -- on it is aborted rather than left for a deadline that cannot arrive. This holds even when no
   -- listener bound a loop table: timers are queued independently of one.
@@ -3332,22 +4075,40 @@ def abortAll : IO Unit := do
     let w ← get; set (Std.TreeMap.empty : Std.TreeMap Nat (Array WheelTimer)); return w.toList.flatMap (fun (_, ts) => ts.toList)
   for t in pending ++ wheeled do
     t.onCancel
-  match ← loopRef.get with
+  match table? with
   | none => pure ()
   | some table =>
       let parked ← table.atomically do
         let t ← get
         let ps := t.parked
-        set { t with parked := [], arrived := [], stopped := true }
+        set { t with parked := [], arrived := [] }
         return ps
       for p in parked do
         p.settle (.error (.userError "Io: the loop aborted an operation that was parked"))
 
-/-- **Stop the running loop**: abort parked work and timers (`abortAll`), ask the shim to stop,
-and drain the loop. The abort is separate so a deadline can settle waiters while the loop is still
-usable by the cleanup that follows: a connection body's close is an ordinary submission. -/
+/-- **Abort everything waiting, without stopping the loop**: guard the default loop's table against pending
+spawns or live children under the same lock a spawn submission checks before insertion, publish it stopped,
+fail parked operations, and retire queued and wheeled timers (running each cancellation continuation). A
+pending spawn or live child refuses before any timer, parked-operation, table or native mutation, leaving the
+caller able to kill or await it and retry. The loop stays usable for the cleanup that follows, which is what a
+deadline needs: a body's close is an ordinary submission and must not be refused. -/
+def abortAll : IO Unit := do
+  let table? ← loopRef.get
+  if let some table := table? then guardAndStopTable table
+  abortAllAfterGuard table?
+
+/-- **Stop the running loop**: guard the default loop's table against pending spawns or live children under
+the same lock a spawn submission checks before insertion, publish it stopped, abort parked work and timers
+(`abortAll`), ask the shim to stop, and drain the loop. On refusal the loop is left untouched so the caller can
+kill or await the child and retry. The abort is separate so a deadline can settle waiters while the loop is
+still usable by the cleanup that follows: a connection body's close is an ordinary submission. -/
 def stop : IO Unit := do
-  abortAll
+  -- The default context keeps the same live-child rule as a carrier loop: refuse before `abortAll` or the
+  -- native stop, with the child's pid visible in the error, and leave kill and wait usable for the retry; a
+  -- childless table is published stopped under the same lock that admits a spawn.
+  let table? ← loopRef.get
+  if let some table := table? then guardAndStopTable table
+  abortAllAfterGuard table?
   -- Publish the stop before the drain: a ticketed registration racing this stop is then refused, while every
   -- registration admitted earlier is in the registry this drain takes.
   npUvStop
@@ -3947,15 +4708,21 @@ private def cancelStatusQueued   : UInt32 := 1
 private def cancelStatusAccepted : UInt32 := 2
 private def cancelStatusNothing  : UInt32 := 3
 
-/-- **Withdraw every parked resolution owned by `c`.** `Runtime.cancel` calls this after it sets the token, so a
-cancelled computation's registration leaves the table at the cancellation rather than at whatever completion
-arrives later. The scan covers the default context's table and the calling carrier's own table, because a
-thread that owns a carrier loop submits its resolutions there while a program with a default-context listener
-keeps them in the default table. Each withdrawn registration asks the shim to withdraw the submission on the
-context that received it: one still in the queue is removed before the loop can apply it; one the loop has
-claimed is withdrawn in `apply_submit` if the claim is consumed before `uv_getaddrinfo`, so no request is
-started and no libuv cancellation applies; and one already submitted gets a reserved-path cancellation that the
-loop thread turns into `uv_cancel`, with the request retained through its callback.
+/-- **Withdraw every parked operation owned by `c` and begin cleanup for its undelivered spawns.** `Runtime.cancel`
+calls this after it sets the token, so a cancelled computation's registrations leave the tables at the
+cancellation rather than at whatever completion arrives later. The scan covers the default context's table and
+a snapshot of every carrier loop in `carrierLoops.byHandle`; the registry lock is released before any table
+lock is taken, and no two table locks are held at once. Each withdrawn resolution asks the shim to withdraw the
+submission on the context that received it: one still in the queue is removed before the loop can apply it; one
+the loop has claimed is withdrawn in `apply_submit` if the claim is consumed before `uv_getaddrinfo`, so no
+request is started and no libuv cancellation applies; and one already submitted gets a reserved-path cancellation
+that the loop thread turns into `uv_cancel`, with the request retained through its callback.
+
+For spawns, the table lock removes the matching owner-keyed `.spawn` parked entry and marks each matching
+`awaitingDelivery` live entry `cleanupOnly`; outside that lock the bounded cleanup kill is submitted for every
+entry that needs one. A queue refusal is retained in the entry and returned here through the existing
+cancellation refusal channel; all other cleanup failures surface through the loop's release refusal and are
+retried by driver passes and cleanup events.
 
 The registration's cell is not settled here. The cancelled computation's own token stops its continuation from
 running, and its handle is resolved by the caller's cancellation; settling the inner cell as well could deliver
@@ -3968,16 +4735,31 @@ registry cleanup before surfacing it.
 A lookup that has already been applied to libuv cannot be guaranteed never to have started. That case is
 reported by the shim's monotone started count and its late-completion count, not asserted away: only the queued
 (not-yet-applied) cancellation is deterministic. -/
-private def withdrawResolvesOn (loopCtx : UInt64) (table : Std.Mutex Table) (c : Task.Cancel) :
+private def withdrawCancelledOn (loopCtx : UInt64) (table : Std.Mutex Table) (c : Task.Cancel) :
     IO (Option IO.Error) := do
-  let taken ← table.atomically do
+  let (takenResolves, cleanupIds) ← table.atomically do
     let t ← get
     let (mine, rest) := t.parked.partition fun p =>
-      p.op == .resolve && (match p.owner with | some o => o.id == c.id | none => false)
-    set { t with parked := rest }
-    return mine
+      match p.owner with
+      | some o => o.id == c.id && (p.op == .resolve || p.op == .spawn)
+      | none => false
+    let resolves := mine.filter fun p => p.op == .resolve
+    let mut live : List LiveProcess := []
+    let mut cleanupIds : List UInt32 := []
+    for p in t.liveProcs do
+      let p' ← match p.ownership with
+        | .awaitingDelivery owner =>
+            if owner.id == c.id then
+              let p' := { p with ownership := .cleanupOnly }
+              if p'.needsCleanupKill then cleanupIds := p'.id :: cleanupIds
+              pure p'
+            else pure p
+        | _ => pure p
+      live := live ++ [p']
+    set { t with parked := rest, liveProcs := live }
+    pure (resolves, cleanupIds.reverse)
   let mut refusal : Option IO.Error := none
-  for p in taken do
+  for p in takenResolves do
     let status ←
       if loopCtx == 0 then npUvResolveCancel p.conn
       else npUvCtxResolveCancel loopCtx p.conn
@@ -3997,20 +4779,25 @@ private def withdrawResolvesOn (loopCtx : UInt64) (table : Std.Mutex Table) (c :
       if refusal.isNone then
         refusal := some (.userError
           s!"Io.cancelResolves: the shim refused to cancel resolution {p.conn} (status {status})")
+  for id in cleanupIds do
+    match ← tryCleanupKill loopCtx table id with
+    | some e =>
+        if refusal.isNone then refusal := some e
+    | none => pure ()
   return refusal
 
 def cancelResolves (c : Task.Cancel) : IO (Option IO.Error) := do
   let mut routes : List (UInt64 × Std.Mutex Table) := []
   if let some table ← loopRef.get then routes := (0, table) :: routes
-  match ← currentCarrierLoop? with
-  | some l =>
-      match ← l.tableRef.get with
-      | some table => routes := routes ++ [(l.nativeHandle, table)]
-      | none => pure ()
-  | none => pure ()
+  let loops ← carrierLoops.atomically do
+    return (← get).byHandle.map (fun p => p.2)
+  for l in loops do
+    match ← l.tableRef.get with
+    | some table => routes := routes ++ [(l.nativeHandle, table)]
+    | none => pure ()
   let mut refusal : Option IO.Error := none
   for (loopCtx, table) in routes do
-    match ← withdrawResolvesOn loopCtx table c with
+    match ← withdrawCancelledOn loopCtx table c with
     | some e => if refusal.isNone then refusal := some e
     | none => pure ()
   return refusal
@@ -4875,6 +5662,150 @@ def npUvConnect (addr port token timeout : UInt32) : IO UInt32 := do
   match ← currentCarrierLoop? with
   | some l => npUvCtxConnect l.nativeHandle addr port token timeout
   | none   => npUvConnectDefault addr port token timeout
+
+/-- How a spawn's atomic registration and native submission finished. -/
+private inductive ProcessSpawnSubmit where
+  | submitted
+  | cancelled
+  | refused (e : IO.Error)
+
+/-- **Launch one child process.** The calling carrier's own loop is used when the thread has one, and the
+default context otherwise, exactly as `npUvConnect` selects it; the completion is dispatched by the loop that
+received the submission and parks in that loop's table. The owner-keyed `.spawn` parked entry, the pending-spawn
+record and the native submission are one table critical section, so a cancellation either withdraws the entry
+before the submission or sees it and later cleans up the child. The submission is queued for loop dispatch; the caller neither runs `uv_spawn` inline nor blocks; the loop-driving thread executes it. A native launch failure is returned as a value (`Except` of the
+libuv status and the requested executable); a registration or submission refusal stays on `IO.Error`. The
+termination state created here travels in the pending-spawn record, so an exit that arrives before the launch's
+own result still finds it; a successful child stays awaiting delivery until its continuation claims caller
+ownership under the table lock just before handing out the `Process` handle. -/
+def processSpawn (file : String) (args : Array String) (cwd : String)
+    (env : Option (Array String)) :
+    Task.EAsync IO.Error (Except (Int × String) ProcessHandle) :=
+  ⟨fun k ctx => do
+    let (table, loopCtx) ← clientLoopForCaller
+    let owner := ctx.cancel
+    let token ← match ← freshProcessToken with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "Io.Process.spawn: the spawn-token space is exhausted")) ctx
+          return
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "Io.Process.spawn: the registration-ticket space is exhausted")) ctx
+          return
+    let waits ← ProcessWaits.new
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    let push := ctx.resumeShared
+    let hasEnv : UInt32 := match env with
+      | some _ => 1
+      | none   => 0
+    let submit : ProcessSpawnSubmit ← table.atomically do
+      let t ← get
+      if t.stopped then
+        return .refused (.userError "Io: the libuv loop has been stopped")
+      if ← owner.isSet then
+        return .cancelled
+      let entry : Parked :=
+        { conn := token, op := .spawn, ticket := ticket, cell := cell, push := push,
+          owner := some owner, route := fun _ it => push it }
+      set { t with
+        parked := t.parked ++ [entry],
+        pendingSpawns := { token := token, waits := waits } :: t.pendingSpawns }
+      let queued ← npUvCtxProcessSpawnT loopCtx file args cwd (env.getD #[]) hasEnv token ticket
+      if queued == 0 then
+        let t' ← get
+        let (_, t'') := t'.takeWhere
+          (fun p => p.op == .spawn && p.conn == token && p.ticket == ticket)
+        set { t'' with
+          pendingSpawns := t''.pendingSpawns.filter (fun p => p.token != token) }
+        return .refused (.userError "Io.Process.spawn: the loop refused the spawn submission")
+      else
+        return .submitted
+    match submit with
+    | .cancelled => pure ()
+    | .refused e => k (.error e) ctx
+    | .submitted =>
+        (Task.Async.await
+          (show Task.Task (Except IO.Error Result) from ⟨cell, owner⟩)).step
+          (fun r ctx' => do
+            match r with
+            | .ok (.spawned id pid stdinId stdoutId stderrId) =>
+                let canConstruct ← preClaimSpawnDelivery table id owner
+                if !canConstruct then
+                  let _ ← tryCleanupKill loopCtx table id
+                  pure ()
+                else
+                  let built : Except IO.Error ProcessHandle ←
+                    try
+                      let stdinC ← connOf stdinId table loopCtx
+                      let stdoutC ← connOf stdoutId table loopCtx
+                      let stderrC ← connOf stderrId table loopCtx
+                      let handle := ProcessHandle.ofImpl
+                        { id := id, pid := pid, ctx := loopCtx, table := table, waits := waits,
+                          stdinC := stdinC, stdoutC := stdoutC, stderrC := stderrC }
+                      pure (.ok handle)
+                    catch e =>
+                      pure (.error e)
+                  match built with
+                  | .ok handle =>
+                      let deliver ← claimSpawnDelivery table id owner
+                      if deliver then
+                        k (.ok (.ok handle)) ctx'
+                      else
+                        let _ ← tryCleanupKill loopCtx table id
+                        pure ()
+                  | .error e =>
+                      markSpawnCleanup table id
+                      let _ ← tryCleanupKill loopCtx table id
+                      if ← owner.isSet then
+                        pure ()
+                      else
+                        k (.error e) ctx'
+            | .ok (.spawnFailed status) => k (.ok (.error (status, file))) ctx'
+            | .ok _ =>
+                k (.error (.userError
+                  "Io.Process.spawn: the loop delivered a mismatched completion")) ctx'
+            | .error e => k (.error e) ctx') ctx⟩
+
+/-- **Await a child's termination.** The wait registers its own context and route with the process identity,
+so the loop's exit event settles it on the waiting computation's executor, including a wait from another
+executor than the launch's. The termination state was created with the launch and retains the terminal result,
+so a waiter that arrives after the child has already exited still sees the typed result instead of missing the
+event. -/
+def processWait (h : ProcessHandle) : Task.EAsync IO.Error ProcessTermination :=
+  let impl := ProcessHandle.toImpl h
+  ⟨fun k ctx => impl.waits.register ctx k⟩
+
+/-- **Signal a child process.** The submission names the process by its generation-bearing identity, so the
+loop's own thread touches the handle; a child that has already exited or whose handle is closing is refused with
+`ESRCH` rather than signalled by a possibly reused pid. The completion is awaited so a caller that records a
+successful kill has one. -/
+def processKill (h : ProcessHandle) (signal : UInt32) : Task.EAsync IO.Error Unit :=
+  let impl := ProcessHandle.toImpl h
+  ⟨fun k ctx => do
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "Io.Process.kill: the registration-ticket space is exhausted")) ctx
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← register impl.table impl.id .kill ticket cell ctx.resumeShared with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+        let queued ← npUvCtxProcessKillT impl.ctx impl.id signal ticket
+        if queued == 0 then
+          withdraw impl.table impl.id .kill ticket
+          k (.error (.userError "Io.Process.kill: the loop refused the kill submission")) ctx
+        else
+          (Task.Async.await
+            (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => match r with
+              | .ok .done => k (.ok ()) ctx'
+              | .ok _ =>
+                  k (.error (.userError
+                    "Io.Process.kill: the loop delivered a mismatched completion")) ctx'
+              | .error e => k (.error e) ctx') ctx⟩
 
 end Io
 
