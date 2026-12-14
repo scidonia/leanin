@@ -14,7 +14,10 @@ The additional modes are the public boundaries `tests/tcp-client-contract.sh` dr
 * `deadline <host> <port> <ms>` — the same report for a connect whose deadline expires;
 * `stop <port>` — a parked `recv?` loses to stop without consuming, a second concurrent read is `.busy`,
   and the next read receives the bytes the fixture sends after the stop;
-* `close <port>` — a parked read and a parked write both complete within the fixture's bound after `close`.
+* `close <port>` — a parked read and a parked write both complete within the fixture's bound after `close`;
+* `ps1 <port>` — the pinned transport's `recvSized?` path: a sized prefix and the retained suffix, a stop
+  before payload leaves it unconsumed, and a typed deadline, plus the same choreography on the unpinned
+  `Tcp.transport` as an affirmative control.
 -/
 
 open LeanIn
@@ -374,6 +377,172 @@ private def runPinnedHostEmpty (port : UInt16) : IO UInt32 :=
     | .error err =>
         ioNet (IO.println s!"tcpClient|pinnedhostempty|connectError={modeErrorName err}|connectDetail={modeErrorDetail err}")
 
+/-- Exercise `Transport.recvSized?` and `Transport.recv` on `Tcp.PinnedClient.transport` over three fresh
+pinned connections: a stopped plain `recv?` leaves an oversized chunk buffered for a size-4 sized read and its
+8-byte suffix for a plain read; a stopped sized read consumes nothing for the next plain read; and a sized read
+with no stop reports the typed deadline on a silent connection. A fourth fresh unpinned connection mirrors the
+first branch on `Tcp.transport` as the affirmative control for the two dictionary inspections. -/
+private def runPS1 (port : UInt16) : IO UInt32 := do
+  let resolver := loopbackResolver port
+  -- The record's first two fields are pure declared-type inspections of the two dictionaries.
+  let pinnedSized :
+      Option (Runtime.Hooks → Runtime.Clock → LeanIn.Net.Tcp.PinnedClient → UInt64 →
+        LeanIn.Task.Task Unit → Option Std.Time.Millisecond.Offset →
+        LeanIn.Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))) :=
+    LeanIn.Net.Transport.recvSized? LeanIn.Net.Tcp.PinnedClient.transport
+  let unpinnedSized :
+      Option (Runtime.Hooks → Runtime.Clock → LeanIn.Net.Tcp.Client → UInt64 →
+        LeanIn.Task.Task Unit → Option Std.Time.Millisecond.Offset →
+        LeanIn.Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))) :=
+    LeanIn.Net.Transport.recvSized? LeanIn.Net.Tcp.transport
+  let pinnedSome := match pinnedSized with | some _ => "yes" | none => "no"
+  let unpinnedSome := match unpinnedSized with | some _ => "yes" | none => "no"
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← Runtime.startCarriers e 1
+  let b1Stop ← Std.Mutex.new (none : Option String)
+  let b1Prefix ← Std.Mutex.new (none : Option String)
+  let b1Suffix ← Std.Mutex.new (none : Option String)
+  let b2Stop ← Std.Mutex.new (none : Option String)
+  let b2Payload ← Std.Mutex.new (none : Option String)
+  let b3Deadline ← Std.Mutex.new (none : Option String)
+  let ctlPrefix ← Std.Mutex.new (none : Option String)
+  let ctlSuffix ← Std.Mutex.new (none : Option String)
+  let modeError ← Std.Mutex.new (none : Option String)
+  let doneEvent ← Event.new
+  pushActor e 0 (do
+      let dict := LeanIn.Net.Tcp.PinnedClient.transport
+      let unpinnedDict := LeanIn.Net.Tcp.transport
+      match pinnedSized with
+      | none =>
+          throw (.io "tcpClient: the pinned transport does not advertise recvSized?")
+      | some readSized => do
+          let hooks ← ioNet Runtime.Hooks.new
+          let clock := Runtime.Clock.live hooks
+          -- Branch 1: the stopped plain read starts an inflight native read; the fixture sends its 12-byte
+          -- payload as one write only after the stop resolved and the mode's trigger line, so the payload is
+          -- published into the slot as one oversized chunk. The sized read splits it and retains the suffix.
+          let pc1 ← LeanIn.Net.Tcp.PinnedClient.connectHost "pinned.test" port 10000 resolver
+          let stop1Cell ← ioNet LeanIn.Task.Join.new
+          let stop1Token ← ioNet LeanIn.Task.Cancel.new
+          let stop1 : LeanIn.Task.Task Unit := ⟨stop1Cell, stop1Token⟩
+          let signal1 ← ioNet LeanIn.Task.Join.new
+          let h1 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
+            (signalBefore signal1
+              (LeanIn.Net.Transport.recv? dict hooks clock pc1 stop1 none)))
+          awaitSignal signal1
+          let push1 ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+          ioNet (LeanIn.Task.Join.resolveFirst stop1Cell push1 ())
+          let first1 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h1)
+          match first1 with
+          | .ok none => ioNet (putOpt b1Stop "none")
+          | .ok _ => throw (.io "tcpClient: PS1 branch 1 parked recv? did not report the stop")
+          | .error err =>
+              throw (.io s!"tcpClient: PS1 branch 1 parked recv? failed: {modeErrorName err}")
+          let _ ← LeanIn.Net.Tcp.PinnedClient.send pc1 "b1-stop-resolved\n".toUTF8
+          let stopSized1 ← ioNet neverStop
+          match ← readSized hooks clock pc1 4 stopSized1 none with
+          | some (some bytes) =>
+              ioNet (putOpt b1Prefix (String.fromUTF8! bytes))
+          | _ => throw (.io "tcpClient: PS1 branch 1 sized read did not return the prefix")
+          match ← LeanIn.Net.Transport.recv dict pc1 65536 with
+          | some bytes =>
+              ioNet (putOpt b1Suffix (String.fromUTF8! bytes))
+          | none => throw (.io "tcpClient: PS1 branch 1 suffix read reached EOF")
+          let _ ← LeanIn.Net.Tcp.PinnedClient.close pc1
+          -- Branch 2: a fresh connection's sized read is parked before its stop resolves. The fixture sends its
+          -- payload only after the trigger line that follows the stop, and the next plain read sees all of it.
+          let pc2 ← LeanIn.Net.Tcp.PinnedClient.connectHost "pinned.test" port 10000 resolver
+          let stop2Cell ← ioNet LeanIn.Task.Join.new
+          let stop2Token ← ioNet LeanIn.Task.Cancel.new
+          let stop2 : LeanIn.Task.Task Unit := ⟨stop2Cell, stop2Token⟩
+          let signal2 ← ioNet LeanIn.Task.Join.new
+          let h2 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
+            (signalBefore signal2 (readSized hooks clock pc2 64 stop2 none)))
+          awaitSignal signal2
+          let push2 ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+          ioNet (LeanIn.Task.Join.resolveFirst stop2Cell push2 ())
+          let first2 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h2)
+          match first2 with
+          | .ok none => ioNet (putOpt b2Stop "none")
+          | .ok _ => throw (.io "tcpClient: PS1 branch 2 parked sized read did not report the stop")
+          | .error err =>
+              throw (.io s!"tcpClient: PS1 branch 2 parked sized read failed: {modeErrorName err}")
+          let _ ← LeanIn.Net.Tcp.PinnedClient.send pc2 "b2-stop-resolved\n".toUTF8
+          match ← LeanIn.Net.Transport.recv dict pc2 65536 with
+          | some bytes =>
+              ioNet (putOpt b2Payload (String.fromUTF8! bytes))
+          | none => throw (.io "tcpClient: PS1 branch 2 post-stop read reached EOF")
+          let _ ← LeanIn.Net.Tcp.PinnedClient.close pc2
+          -- Branch 3: a fresh silent connection's sized read with no stop expires at the typed deadline.
+          let pc3 ← LeanIn.Net.Tcp.PinnedClient.connectHost "pinned.test" port 10000 resolver
+          let stop3 ← ioNet neverStop
+          let deadline : Option Std.Time.Millisecond.Offset :=
+            some (Std.Time.Millisecond.Offset.ofNat 100)
+          match ← captureNet (readSized hooks clock pc3 4 stop3 deadline) with
+          | .error .deadline =>
+              ioNet (putOpt b3Deadline (modeErrorName (.deadline : LeanIn.Net.Error)))
+          | .error err =>
+              throw (.io s!"tcpClient: PS1 branch 3 sized read failed with {modeErrorName err}, not deadline")
+          | .ok _ =>
+              throw (.io "tcpClient: PS1 branch 3 sized read completed instead of timing out")
+          let _ ← LeanIn.Net.Tcp.PinnedClient.close pc3
+          -- Branch 4: the affirmative control mirrors branch 1's choreography on the unpinned dictionary. A
+          -- parked plain `recv?` leaves an oversized chunk in the unpinned slot; a size-4 sized read splits it
+          -- and retains the suffix for the next plain read.
+          let pc4 ← LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)
+          let stop4Cell ← ioNet LeanIn.Task.Join.new
+          let stop4Token ← ioNet LeanIn.Task.Cancel.new
+          let stop4 : LeanIn.Task.Task Unit := ⟨stop4Cell, stop4Token⟩
+          let signal4 ← ioNet LeanIn.Task.Join.new
+          let h4 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
+            (signalBefore signal4
+              (LeanIn.Net.Transport.recv? unpinnedDict hooks clock pc4 stop4 none)))
+          awaitSignal signal4
+          let push4 ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+          ioNet (LeanIn.Task.Join.resolveFirst stop4Cell push4 ())
+          let first4 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h4)
+          match first4 with
+          | .ok none => pure ()
+          | .ok _ => throw (.io "tcpClient: PS1 control parked recv? did not report the stop")
+          | .error err =>
+              throw (.io s!"tcpClient: PS1 control parked recv? failed: {modeErrorName err}")
+          toNet (LeanIn.Net.Tcp.send pc4 "ctl-stop-resolved\n".toUTF8)
+          match unpinnedSized with
+          | none => throw (.io "tcpClient: the unpinned transport does not advertise recvSized?")
+          | some readSizedUnpinned => do
+              let stopSized4 ← ioNet neverStop
+              match ← readSizedUnpinned hooks clock pc4 4 stopSized4 none with
+              | some (some bytes) =>
+                  ioNet (putOpt ctlPrefix (String.fromUTF8! bytes))
+              | _ => throw (.io "tcpClient: PS1 control sized read did not return the prefix")
+              match ← LeanIn.Net.Transport.recv unpinnedDict pc4 65536 with
+              | some bytes =>
+                  ioNet (putOpt ctlSuffix (String.fromUTF8! bytes))
+              | none => throw (.io "tcpClient: PS1 control suffix read reached EOF")
+          toNet (LeanIn.Net.Tcp.close pc4))
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err => putOpt modeError (modeErrorName err)
+      doneEvent.signal)
+  doneEvent.wait
+  carriers.stop
+  carriers.join
+  Runtime.Io.stop
+  if let some name ← takeOpt modeError then
+    IO.eprintln s!"tcpClient|error={name}"
+    return 1
+  let stop1Val := (← takeOpt b1Stop).getD "none"
+  let prefixVal := (← takeOpt b1Prefix).getD "none"
+  let suffixVal := (← takeOpt b1Suffix).getD "none"
+  let stop2Val := (← takeOpt b2Stop).getD "none"
+  let payload2Val := (← takeOpt b2Payload).getD "none"
+  let deadlineVal := (← takeOpt b3Deadline).getD "none"
+  let ctlPrefixVal := (← takeOpt ctlPrefix).getD "none"
+  let ctlSuffixVal := (← takeOpt ctlSuffix).getD "none"
+  IO.println s!"tcpClient|PS1|pinnedSizedSome={pinnedSome}|unpinnedSizedSome={unpinnedSome}|b1Stop={stop1Val}|b1Prefix={prefixVal}|b1Suffix={suffixVal}|b2Stop={stop2Val}|b2Payload={payload2Val}|b3Deadline={deadlineVal}|ctlPrefix={ctlPrefixVal}|ctlSuffix={ctlSuffixVal}"
+  return 0
+
 private def runStop (port : UInt16) : IO UInt32 :=
   runTyped do
     let c ← LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)
@@ -517,6 +686,8 @@ public def main (args : List String) : IO UInt32 := do
       return ← runPinnedHostDeadline ((p.toNat?.getD 0).toUInt16) (ms.toNat?.getD 0)
   | "pinnedhostempty" :: p :: _ =>
       return ← runPinnedHostEmpty ((p.toNat?.getD 0).toUInt16)
+  | "ps1" :: p :: _ =>
+      return ← runPS1 ((p.toNat?.getD 0).toUInt16)
   | "stop" :: p :: _ =>
       return ← runStop ((p.toNat?.getD 0).toUInt16)
   | "close" :: p :: _ =>

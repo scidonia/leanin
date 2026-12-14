@@ -14,6 +14,7 @@
 #   nix develop -c bash tests/tcp-client-contract.sh PH2   # pinned host resolver failure
 #   nix develop -c bash tests/tcp-client-contract.sh PH3   # pinned host deadline, lookup + attempt
 #   nix develop -c bash tests/tcp-client-contract.sh PH4   # pinned host empty resolution
+#   nix develop -c bash tests/tcp-client-contract.sh PS1   # pinned transport recvSized?
 #
 # The fixture is local only. A watchdog bounds a hang; it does not establish timing or causality.
 set -u -o pipefail
@@ -659,6 +660,99 @@ time.sleep(8)
   note "PH3|deadline|ok|$output"
 }
 
+ps1() {
+  local port output rc payload="ABCDEFGHIJKL"
+  [ "${#payload}" -eq 12 ] || setup_error "PS1 payload is not 12 bytes"
+  # One fixture serves the four sequential connections: payload after the branch triggers (each sent only
+  # after that branch's stop resolved), and silence on the third until the client closes.
+  PS1_PAYLOAD="$payload" python3 -u -c '
+import os, socket
+payload = os.environ["PS1_PAYLOAD"].encode()
+assert len(payload) == 12
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(4)
+print(s.getsockname()[1], flush=True)
+
+def trigger(c):
+    buf = b""
+    while b"\n" not in buf:
+        chunk = c.recv(64)
+        if not chunk:
+            raise RuntimeError("peer closed before its trigger line")
+        buf += chunk
+    return buf.split(b"\n", 1)[0]
+
+def wait_close(c):
+    while c.recv(64):
+        pass
+    c.close()
+
+c, _ = s.accept()
+if trigger(c) != b"b1-stop-resolved":
+    raise RuntimeError("branch 1 trigger mismatch")
+c.sendall(payload)
+wait_close(c)
+
+c, _ = s.accept()
+if trigger(c) != b"b2-stop-resolved":
+    raise RuntimeError("branch 2 trigger mismatch")
+c.sendall(payload)
+wait_close(c)
+
+c, _ = s.accept()
+wait_close(c)
+
+c, _ = s.accept()
+if trigger(c) != b"ctl-stop-resolved":
+    raise RuntimeError("control trigger mismatch")
+c.sendall(payload)
+wait_close(c)
+s.close()
+' >"$tmp/ps1.port" 2>"$tmp/ps1.err" &
+  server_pid=$!
+  port="$(echo_port "$tmp/ps1.port")" || setup_error "the PS1 fixture did not report its port"
+  output="$(bounded "$EXE" ps1 "$port" 2>&1)"
+  rc=$?
+  kill "$server_pid" 2>/dev/null || true
+  wait "$server_pid" 2>/dev/null || true
+  server_pid=""
+  if [ "$rc" -ne 0 ]; then
+    note "PS1 exit=$rc output=$output fixture=$(tr '\n' ' ' <"$tmp/ps1.err")"
+    return 1
+  fi
+  local -a fields
+  IFS='|' read -r -a fields <<< "$output"
+  if [ "${#fields[@]}" -ne 12 ] || [ "${fields[0]}" != "tcpClient" ] || [ "${fields[1]}" != "PS1" ]; then
+    note "PS1 unexpected record shape: [$output]"
+    return 1
+  fi
+  local -A got=()
+  local i key val
+  for ((i = 2; i < ${#fields[@]}; i++)); do
+    key="${fields[i]%%=*}"
+    val="${fields[i]#*=}"
+    if [ "$key" = "${fields[i]}" ] || [ -n "${got[$key]+x}" ]; then
+      note "PS1 malformed or duplicate field: [${fields[i]}] in [$output]"
+      return 1
+    fi
+    got["$key"]="$val"
+  done
+  local prefix="${payload:0:4}" suffix="${payload:4:8}"
+  [ "${got[pinnedSizedSome]:-}" = "yes" ] || { note "PS1 pinnedSizedSome unexpected: [$output]"; return 1; }
+  [ "${got[unpinnedSizedSome]:-}" = "yes" ] || { note "PS1 unpinnedSizedSome unexpected: [$output]"; return 1; }
+  [ "${got[b1Stop]:-}" = "none" ] || { note "PS1 b1Stop unexpected: [$output]"; return 1; }
+  [ "${got[b1Prefix]:-}" = "$prefix" ] || { note "PS1 b1Prefix expected $prefix in [$output]"; return 1; }
+  [ "${got[b1Suffix]:-}" = "$suffix" ] || { note "PS1 b1Suffix expected $suffix in [$output]"; return 1; }
+  [ "${got[b2Stop]:-}" = "none" ] || { note "PS1 b2Stop unexpected: [$output]"; return 1; }
+  [ "${got[b2Payload]:-}" = "$payload" ] || { note "PS1 b2Payload expected $payload in [$output]"; return 1; }
+  [ "${got[b3Deadline]:-}" = "deadline" ] || { note "PS1 b3Deadline expected deadline in [$output]"; return 1; }
+  [ "${got[ctlPrefix]:-}" = "$prefix" ] || { note "PS1 ctlPrefix expected $prefix in [$output]"; return 1; }
+  [ "${got[ctlSuffix]:-}" = "$suffix" ] || { note "PS1 ctlSuffix expected $suffix in [$output]"; return 1; }
+  note "PS1|ok|$output"
+}
+
 ph4() {
   local output rc
   output="$(bounded "$EXE" pinnedhostempty 9 2>&1)"
@@ -686,11 +780,12 @@ for id in "$@"; do
     PH2) ph2 || failures=$((failures + 1)) ;;
     PH3) ph3 || failures=$((failures + 1)) ;;
     PH4) ph4 || failures=$((failures + 1)) ;;
-    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4" ;;
+    PS1) ps1 || failures=$((failures + 1)) ;;
+    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4, PS1" ;;
   esac
 done
 
 if [ "$#" -eq 0 ]; then
-  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4"
+  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4, PS1"
 fi
 exit "$failures"
