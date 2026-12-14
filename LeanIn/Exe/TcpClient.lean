@@ -28,6 +28,17 @@ private def modeErrorName : LeanIn.Net.Error → String
   | .closed    => "closed"
   | .io _      => "io"
 
+private def modeErrorDetail : LeanIn.Net.Error → String
+  | .connect m => m
+  | .dns m     => m
+  | .deadline  => "deadline"
+  | .cancelled => "cancelled"
+  | .busy      => "busy"
+  | .closed    => "closed"
+  | .io m      => m
+
+private abbrev EA := LeanIn.Task.EAsync LeanIn.Net.Error
+
 private def toNet {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
     LeanIn.Task.EAsync LeanIn.Net.Error α :=
   ⟨fun k ctx => a.step (fun r ctx' => k (match r with
@@ -61,6 +72,68 @@ private def awaitSignal (signal : LeanIn.Task.Join Unit) :
   let _ ← LeanIn.Task.EAsync.ofAsync
     (LeanIn.Task.Async.await (show LeanIn.Task.Task Unit from ⟨signal, token⟩))
   pure ()
+
+private structure Event where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def Event.new : IO Event :=
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def Event.signal (ev : Event) : IO Unit :=
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def Event.wait (ev : Event) : IO Unit :=
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+private def putOpt {α : Type} (m : Std.Mutex (Option α)) (v : α) : IO Unit :=
+  m.atomically do set (some v)
+
+private def takeOpt {α : Type} (m : Std.Mutex (Option α)) : IO (Option α) :=
+  m.atomically get
+
+private def actorItem {α : Type} {cap : Nat} (cancel : LeanIn.Task.Cancel)
+    (e : LeanIn.Sched.Executor LeanIn.Task.Item cap) (a : LeanIn.Task.Async α)
+    (done : α → LeanIn.Task.Ctx → IO Unit) : LeanIn.Task.Item :=
+  LeanIn.Task.Item.ofIndexed (some cancel) (fun i => LeanIn.Runtime.fired cancel e a done i)
+
+private def pushActor {α : Type} (e : LeanIn.Sched.Executor LeanIn.Task.Item 256)
+    (worker : Nat) (a : EA α) (done : Except LeanIn.Net.Error α → IO Unit) : IO Unit := do
+  let cancel ← LeanIn.Task.Cancel.new
+  e.pushPinnedRaw worker (actorItem cancel e a (fun r _ => done r))
+
+private def loopbackResolver (port : UInt16) : LeanIn.Net.Resolver :=
+  { resolve := fun _ _ => pure #[LeanIn.Net.Resolved.ofAddress (Runtime.loopback port)] }
+
+private def failureResolver (message : String) : LeanIn.Net.Resolver :=
+  { resolve := fun _ _ => throw (.failed message) }
+
+private def emptyResolver : LeanIn.Net.Resolver :=
+  { resolve := fun _ _ => pure (#[] : Array LeanIn.Net.Resolved) }
+
+private def parkedResolver : IO LeanIn.Net.Resolver := do
+  let cell ← LeanIn.Task.Join.new
+  let token ← LeanIn.Task.Cancel.new
+  let parked : LeanIn.Task.Task Unit := ⟨cell, token⟩
+  return {
+    resolve := fun _ _ => do
+      let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await parked)
+      pure (#[] : Array LeanIn.Net.Resolved)
+  }
+
+/-- Run one computation through `withCarrierLoop` and `runOn`, reporting a typed failure as `tcpClient|error=`. -/
+private def runCarrierTyped (prog : EA Unit) : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let outcome : Except LeanIn.Net.Error Unit ←
+    Runtime.withCarrierLoop fun lp => Runtime.runOn lp e prog
+  Runtime.Io.stop
+  match outcome with
+  | .ok () => return 0
+  | .error err =>
+      IO.eprintln s!"tcpClient|error={modeErrorName err}"
+      return 1
 
 private def runTyped (prog : LeanIn.Task.EAsync LeanIn.Net.Error Unit) : IO UInt32 := do
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
@@ -115,6 +188,191 @@ private def runDeadline (host : String) (port : UInt16) (ms : Nat) : IO UInt32 :
     let result ← captureNet (LeanIn.Net.Tcp.connectHost host port
       (Std.Time.Millisecond.Offset.ofNat ms))
     reportConnect result
+
+/-- Pinned hostname connect with one owner carrier: worker 0 owns the handle and runs the echo exchange and the
+owner control; an attempt fired for worker 1 refuses with the owner error without damaging the connection. -/
+private def runPinnedHost (port : UInt16) (message : String) : IO UInt32 := do
+  let resolver := loopbackResolver port
+  let payload := message.toUTF8
+  let control := "control".toUTF8
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← Runtime.startCarriers e 1
+  let store ← Std.Mutex.new (none : Option LeanIn.Net.Tcp.PinnedClient)
+  let sentSize ← Std.Mutex.new (none : Option Nat)
+  let receivedText ← Std.Mutex.new (none : Option String)
+  let connectError ← Std.Mutex.new (none : Option String)
+  let connected ← Event.new
+  pushActor e 0 (do
+      let pc ← LeanIn.Net.Tcp.PinnedClient.connectHost "pinned.test" port 10000 resolver
+      let _ ← LeanIn.Net.Tcp.PinnedClient.send pc payload
+      match ← LeanIn.Net.Tcp.PinnedClient.recv pc 4096 with
+      | some bytes =>
+          ioNet do
+            putOpt store pc
+            putOpt sentSize payload.size
+            putOpt receivedText (String.fromUTF8! bytes)
+            connected.signal
+      | none => throw (.io "tcpClient: EOF instead of an echo"))
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err =>
+          putOpt connectError (modeErrorName err)
+          connected.signal)
+  connected.wait
+  if let some name ← takeOpt connectError then
+    carriers.stop
+    carriers.join
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|error={name}"
+    return 1
+  let foreignError ← Std.Mutex.new (none : Option String)
+  let foreignDetail ← Std.Mutex.new (none : Option String)
+  let foreignDone ← Event.new
+  let foreignCancel ← LeanIn.Task.Cancel.new
+  let foreignItem := actorItem foreignCancel e (show EA Unit from do
+      match ← ioNet (takeOpt store) with
+      | none => throw (.io "tcpClient: the pinned client was not published")
+      | some pc =>
+          match ← captureNet (LeanIn.Net.Tcp.PinnedClient.recv pc 64) with
+          | .ok _ => ioNet do
+              putOpt foreignError "none"
+              putOpt foreignDetail "none"
+              foreignDone.signal
+          | .error err => ioNet do
+              putOpt foreignError (modeErrorName err)
+              putOpt foreignDetail (modeErrorDetail err)
+              foreignDone.signal)
+    (fun result _ => do
+      match result with
+      | .ok () => pure ()
+      | .error err =>
+          putOpt foreignError (modeErrorName err)
+          foreignDone.signal)
+  let foreignThread ← IO.asTask (foreignItem.fireWith 1)
+  foreignDone.wait
+  let _ ← IO.wait foreignThread
+  let ownerControl ← Std.Mutex.new (none : Option String)
+  let controlError ← Std.Mutex.new (none : Option String)
+  let controlDone ← Event.new
+  pushActor e 0 (do
+      match ← ioNet (takeOpt store) with
+      | none => throw (.io "tcpClient: the pinned client was not published")
+      | some pc =>
+          let _ ← LeanIn.Net.Tcp.PinnedClient.send pc control
+          match ← LeanIn.Net.Tcp.PinnedClient.recv pc 4096 with
+          | some bytes =>
+              ioNet do
+                putOpt ownerControl (String.fromUTF8! bytes)
+                controlDone.signal
+          | none => throw (.io "tcpClient: EOF instead of the control echo"))
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err =>
+          putOpt controlError (modeErrorName err)
+          controlDone.signal)
+  controlDone.wait
+  if let some name ← takeOpt controlError then
+    carriers.stop
+    carriers.join
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|error={name}"
+    return 1
+  let closeResult ← Std.Mutex.new (none : Option String)
+  let closeDone ← Event.new
+  pushActor e 0 (do
+      match ← ioNet (takeOpt store) with
+      | none => throw (.io "tcpClient: the pinned client was not published")
+      | some pc =>
+          match ← captureNet (LeanIn.Net.Tcp.PinnedClient.close pc) with
+          | .ok () => ioNet do
+              putOpt closeResult "ok"
+              closeDone.signal
+          | .error err => ioNet do
+              putOpt closeResult (modeErrorName err)
+              closeDone.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err =>
+          putOpt closeResult (modeErrorName err)
+          closeDone.signal)
+  closeDone.wait
+  carriers.stop
+  carriers.join
+  Runtime.Io.stop
+  let sent := (← takeOpt sentSize).getD 0
+  let received := (← takeOpt receivedText).getD ""
+  let fErr := (← takeOpt foreignError).getD "none"
+  let fDetail := (← takeOpt foreignDetail).getD "none"
+  let own := (← takeOpt ownerControl).getD "none"
+  let closed := (← takeOpt closeResult).getD "none"
+  IO.println s!"tcpClient|pinnedhost|connect=ok|sent={sent}|received={received}|foreignError={fErr}|foreignDetail={fDetail}|ownerReceived={own}|close={closed}"
+  return 0
+
+private def runPinnedHostFail (port : UInt16) : IO UInt32 :=
+  runCarrierTyped do
+    let resolver := failureResolver "scripted resolution failure"
+    let result ← captureNet (LeanIn.Net.Tcp.PinnedClient.connectHost "pinned.test" port 10000 resolver)
+    let (errName, errDetail) ← match result with
+      | .ok pc =>
+          let _ ← captureNet (LeanIn.Net.Tcp.PinnedClient.close pc)
+          pure ("none", "none")
+      | .error err => pure (modeErrorName err, modeErrorDetail err)
+    let control ← LeanIn.Net.Tcp.PinnedClient.connect (Runtime.loopback port)
+    let _ ← LeanIn.Net.Tcp.PinnedClient.send control "control".toUTF8
+    match ← LeanIn.Net.Tcp.PinnedClient.recv control 4096 with
+    | some bytes =>
+        let text := String.fromUTF8! bytes
+        LeanIn.Net.Tcp.PinnedClient.close control
+        ioNet (IO.println s!"tcpClient|pinnedhostfail|connectError={errName}|connectDetail={errDetail}|control=ok|received={text}")
+    | none => throw (.io "tcpClient: EOF instead of the control echo")
+
+private def runPinnedHostStall (port : UInt16) (ms : Nat) : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let resolver ← parkedResolver
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let prog : EA Unit := do
+    let result ← captureNet (LeanIn.Net.Tcp.PinnedClient.connectHostWithClock
+      "pinned.test" port clock (Std.Time.Millisecond.Offset.ofNat ms) resolver)
+    match result with
+    | .ok pc =>
+        let _ ← captureNet (LeanIn.Net.Tcp.PinnedClient.close pc)
+        ioNet (IO.println "tcpClient|pinnedhoststall|connectError=none|completed=yes")
+    | .error err =>
+        ioNet (IO.println s!"tcpClient|pinnedhoststall|connectError={modeErrorName err}|completed=yes")
+  let outcome : Except LeanIn.Net.Error Unit ← Runtime.runVirtual hc e prog
+  Runtime.Io.stop
+  match outcome with
+  | .ok () => return 0
+  | .error err =>
+      IO.eprintln s!"tcpClient|error={modeErrorName err}"
+      return 1
+
+private def runPinnedHostDeadline (port : UInt16) (ms : Nat) : IO UInt32 :=
+  runCarrierTyped do
+    let resolver := loopbackResolver port
+    let result ← captureNet (LeanIn.Net.Tcp.PinnedClient.connectHost "pinned.test" port
+      (Std.Time.Millisecond.Offset.ofNat ms) resolver)
+    match result with
+    | .ok pc =>
+        let _ ← captureNet (LeanIn.Net.Tcp.PinnedClient.close pc)
+        ioNet (IO.println "tcpClient|pinnedhostdeadline|connectError=none")
+    | .error err =>
+        ioNet (IO.println s!"tcpClient|pinnedhostdeadline|connectError={modeErrorName err}")
+
+private def runPinnedHostEmpty (port : UInt16) : IO UInt32 :=
+  runCarrierTyped do
+    let resolver := emptyResolver
+    let result ← captureNet (LeanIn.Net.Tcp.PinnedClient.connectHost "pinned.test" port 10000 resolver)
+    match result with
+    | .ok pc =>
+        let _ ← captureNet (LeanIn.Net.Tcp.PinnedClient.close pc)
+        ioNet (IO.println "tcpClient|pinnedhostempty|connectError=none|connectDetail=none")
+    | .error err =>
+        ioNet (IO.println s!"tcpClient|pinnedhostempty|connectError={modeErrorName err}|connectDetail={modeErrorDetail err}")
 
 private def runStop (port : UInt16) : IO UInt32 :=
   runTyped do
@@ -249,6 +507,16 @@ public def main (args : List String) : IO UInt32 := do
       return ← runRefused ((p.toNat?.getD 0).toUInt16)
   | "deadline" :: h :: p :: ms :: _ =>
       return ← runDeadline h ((p.toNat?.getD 0).toUInt16) (ms.toNat?.getD 0)
+  | "pinnedhost" :: p :: m :: _ =>
+      return ← runPinnedHost ((p.toNat?.getD 0).toUInt16) m
+  | "pinnedhostfail" :: p :: _ =>
+      return ← runPinnedHostFail ((p.toNat?.getD 0).toUInt16)
+  | "pinnedhoststall" :: p :: ms :: _ =>
+      return ← runPinnedHostStall ((p.toNat?.getD 0).toUInt16) (ms.toNat?.getD 0)
+  | "pinnedhostdeadline" :: p :: ms :: _ =>
+      return ← runPinnedHostDeadline ((p.toNat?.getD 0).toUInt16) (ms.toNat?.getD 0)
+  | "pinnedhostempty" :: p :: _ =>
+      return ← runPinnedHostEmpty ((p.toNat?.getD 0).toUInt16)
   | "stop" :: p :: _ =>
       return ← runStop ((p.toNat?.getD 0).toUInt16)
   | "close" :: p :: _ =>
