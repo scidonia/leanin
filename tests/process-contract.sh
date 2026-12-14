@@ -233,8 +233,8 @@ BANNER_LEN="$(printf '%s' "$BANNER" | wc -c | tr -d ' ')"
 
 # --- scenarios -----------------------------------------------------------------------------------
 
-# refusal_record <file> <route> <label> <scenario> — the record an invalid environment entry produces: exactly
-# the route, case and result=refused fields, so a pid or any other field is rejected.
+# refusal_record <file> <route> <label> <scenario> — the record an invalid input produces: exactly the route,
+# case and result=refused fields, so a pid or any other field is rejected.
 refusal_record() {
   local file="$1" route="$2" label="$3" what="$4" rec got_route got_case res
   rec="$(single_line "$file" "process|spawn|route=$route|case=$label|" "$what $label")"
@@ -256,7 +256,7 @@ c1() {
   LEANIN_PROC_SENTINEL=parent-sentinel bounded "$SELF" c1 "$tmp" "$SELF" >"$out" 2>"$err"
   rc=$?
   subject_status C1 "$rc" "$out" "$err"
-  line_count_is "$out" 14 C1
+  line_count_is "$out" 17 C1
 
   # The parent's own environment is the affirmative control for the inherited key and for the replacement
   # case's absence assertion.
@@ -303,11 +303,15 @@ c1() {
   [ "$val" = second ] ||
     then_failed "C1: the duplicate key carried [$val] rather than its last value second"
 
-  # The three invalid environment entries are refused locally; each record carries only the route, case and
-  # result fields, and the driver exits nonzero on a spawn failure or a produced process.
+  # The six invalid inputs (three environment entries and NUL in file, argv element or cwd) are refused
+  # locally; each record carries only the route, case and result fields, and the driver exits nonzero on a
+  # spawn failure or a produced process.
   refusal_record "$out" carrier invalid-nul-key C1
   refusal_record "$out" carrier invalid-nul-value C1
   refusal_record "$out" carrier invalid-equals-key C1
+  refusal_record "$out" carrier invalid-nul-file C1
+  refusal_record "$out" carrier invalid-nul-argv C1
+  refusal_record "$out" carrier invalid-nul-cwd C1
 
   spawn_rec="$(single_line "$out" "process|spawn|route=carrier|case=async|" C1)"
   record_is "$(fields_of "$spawn_rec")" route case result pid ||
@@ -688,7 +692,7 @@ c9() {
   LEANIN_PROC_SENTINEL=parent-sentinel bounded "$SELF" c9 "$tmp" "$SELF" >"$out" 2>"$err"
   rc=$?
   subject_status C9 "$rc" "$out" "$err"
-  line_count_is "$out" 19 C9
+  line_count_is "$out" 22 C9
 
   rec="$(single_line "$out" "process|env|route=default|control=sentinel|" C9)"
   record_is "$(fields_of "$rec")" route control present value ||
@@ -731,11 +735,15 @@ c9() {
   [ "$val" = second ] ||
     then_failed "C9: the duplicate key carried [$val] rather than its last value second"
 
-  # The three invalid environment entries are refused locally; each record carries only the route, case and
-  # result fields, and the driver exits nonzero on a spawn failure or a produced process.
+  # The six invalid inputs (three environment entries and NUL in file, argv element or cwd) are refused
+  # locally; each record carries only the route, case and result fields, and the driver exits nonzero on a
+  # spawn failure or a produced process.
   refusal_record "$out" default invalid-nul-key C9
   refusal_record "$out" default invalid-nul-value C9
   refusal_record "$out" default invalid-equals-key C9
+  refusal_record "$out" default invalid-nul-file C9
+  refusal_record "$out" default invalid-nul-argv C9
+  refusal_record "$out" default invalid-nul-cwd C9
 
   rec="$(single_line "$out" "process|spawn|route=default|case=missing|" C9)"
   record_is "$(fields_of "$rec")" route case result status name ||

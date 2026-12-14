@@ -13,8 +13,9 @@ libuv context and the driver pumps that context with `Runtime.Io.driveOnce`. A c
 absolute executable path, so replacing `PATH` in the supplied child environment cannot change which file runs.
 
 `env := none` inherits the parent process environment. `env := some pairs` supplies exactly those entries with no
-merge, and a repeated key resolves to its last value. A NUL in a key or value, or `=` in a key, is refused locally
-with the typed `.refused` result and a `result=refused` record that carries no `pid`. For the C1 and C9 invocations
+merge, and a repeated key resolves to its last value. A NUL in a key or value, `=` in a key, a NUL in the
+executable file, a NUL in an argv element, or a NUL in the working directory is refused locally with the typed
+`.refused` result and a `result=refused` record that carries no `pid`. For the C1 and C9 invocations
 the harness exports `LEANIN_PROC_SENTINEL=parent-sentinel` into the driver's environment; the driver confirms it
 through `IO.getEnv` and reports it present in itself as the affirmative control for the replacement case before the
 child reports it absent. The sentinel check therefore depends on the harness setting that variable.
@@ -31,7 +32,8 @@ driver's environment and confirmed present through `IO.getEnv`; an absolute `sel
 `env` report file under the shell's temporary directory.
 
 **When:** the caller runs the `c1` mode, which spawns children for `none` inheritance, exact `some` replacement,
-a repeated supplied key, three invalid environment entries, and one long-lived child that it then kills.
+a repeated supplied key, three invalid environment entries, three invalid NUL inputs (executable file, argv
+element, working directory), and one long-lived child that it then kills.
 
 **Then:** the stdout records show:
 
@@ -40,10 +42,10 @@ a repeated supplied key, three invalid environment entries, and one long-lived c
 * under `some`, the child reports `LEANIN_PROC_SUPPLIED=supplied-value` and reports the omitted inherited
   sentinel absent;
 * under the repeated key, the child reports `LEANIN_PROC_DUP=second`;
-* each invalid entry (NUL key, NUL value, `=` key) emits
-  `process|spawn|route=carrier|case=<label>|result=refused` with exactly the `route`, `case` and `result`
-  fields and no `pid`; a `.spawnFailed` or a produced process makes the driver exit nonzero; the later
-  asynchronous child's records still follow;
+* each invalid input (NUL key, NUL value, `=` key, NUL in the executable file, NUL in an argv element, NUL in
+  the working directory) emits `process|spawn|route=carrier|case=<label>|result=refused` with exactly the
+  `route`, `case` and `result` fields and no `pid`; a `.spawnFailed` or a produced process makes the driver
+  exit nonzero; the later asynchronous child's records still follow;
 * the asynchronous spawn's `result=ok` record with a decimal `pid` precedes its kill and wait records, and the
   wait reports `signalled` with signal `9` for that same child.
 
@@ -189,13 +191,15 @@ It does not inspect the native pipe close path or establish when the child's des
 **Boundary:** `processTest c9 <report-dir> <self>`, driven with `Runtime.Io.driveOnce` pumping the default
 context and no bound listener.
 
-**Given:** the same environment cases, invalid executable, valid exit children and long-lived child as C1–C4,
-and the parent sentinel control (`LEANIN_PROC_SENTINEL=parent-sentinel` exported by the harness).
+**Given:** the same environment cases, invalid inputs, invalid executable, valid exit children and long-lived
+child as C1–C4, and the parent sentinel control (`LEANIN_PROC_SENTINEL=parent-sentinel` exported by the
+harness).
 
 **When:** the caller runs the default-context mode.
 
 **Then:** every environment relation from C1 holds on the default route (control present, `none` inheritance,
-`some` replacement with the inherited sentinel absent, and duplicate last-wins); each invalid entry emits
+`some` replacement with the inherited sentinel absent, and duplicate last-wins); each invalid input (NUL key,
+NUL value, `=` key, NUL in the executable file, NUL in an argv element, NUL in the working directory) emits
 `process|spawn|route=default|case=<label>|result=refused` with exactly the `route`, `case` and `result` fields
 and no `pid`, and a `.spawnFailed` or a produced process fails the driver; the later default-route children's
 records still follow. The missing executable yields `result=spawnFailed` with a decimal status and the requested

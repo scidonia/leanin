@@ -350,7 +350,24 @@ private def withBlockWriter (route label self tmp : String)
 
 /-! ## Environment cases shared by C1 and C9 -/
 
-private def envCases (route tmp self sentinel : String) : LeanIn.Task.EAsync IO.Error Unit := do
+private def invalidNulCheck (route : String) :
+    List (String × String × Array String × String) →
+    LeanIn.Task.EAsync IO.Error (Option String)
+  | [] => pure none
+  | (label, file, args, cwd) :: rest => do
+      match ← spawnC file args cwd none with
+      | .error (.refused _) => do
+          monadLift (say s!"process|spawn|route={route}|case={label}|result=refused")
+          invalidNulCheck route rest
+      | .error (.spawnFailed status name) =>
+          pure (some
+            s!"processTest: {label} failed to spawn ({status}) for {name} instead of refusing locally")
+      | .ok p => do
+          let _ ← LeanIn.Net.Process.wait p
+          pure (some s!"processTest: {label} produced a process")
+
+private def envCases (route tmp self sentinel : String) :
+    LeanIn.Task.EAsync IO.Error (Option String) := do
   -- The parent's own environment is the affirmative control for inheritance and for the absent inherited key
   -- in the replacement case: the same detector first reports the sentinel present here.
   match ← ioE (IO.getEnv sentinel) with
@@ -411,13 +428,22 @@ private def envCases (route tmp self sentinel : String) : LeanIn.Task.EAsync IO.
     | .ok p => do
         let _ ← LeanIn.Net.Process.wait p
         throw (.userError s!"processTest: {label} produced a process")
+  -- A NUL in the executable file, in an argv element, or in the working directory is also refused locally
+  -- with the same record shape. On the unfixed path the native string copy truncates at the NUL, so a
+  -- produced child uses a deliberately short-lived `child exit 0` mode and is reaped before failing.
+  let invalidNul : List (String × String × Array String × String) := [
+    ("invalid-nul-file", self ++ nul ++ "ignored", #["child", "exit", "0"], ""),
+    ("invalid-nul-argv", self, #["child", "exit", "0" ++ nul ++ "ignored"], ""),
+    ("invalid-nul-cwd", self, #["child", "exit", "0"], tmp ++ nul ++ "ignored")]
+  invalidNulCheck route invalidNul
 
 /-! ## C1 — asynchronous launch and environment semantics on the carrier route -/
 
 private def c1Program (self tmp : String) : IO (Except ScenarioFailure Unit) := do
   match ← runCarrier (envCases "carrier" tmp self "LEANIN_PROC_SENTINEL") with
   | .error f => pure (.error f)
-  | .ok () =>
+  | .ok (some msg) => pure (.error (.scenario msg))
+  | .ok none =>
       -- Spawn completion is distinct from termination: the child is alive when the spawn record is printed, and
       -- only the later kill and wait report its signal.
       withBlockWriter "carrier" "async" self tmp runCarrier
@@ -595,9 +621,12 @@ private def c7Program (self : String) : LeanIn.Task.EAsync IO.Error Unit := do
 
 /-! ## C9 — the default context preserves the carrier route's outcomes -/
 
-private def c9RouteProgram (self tmp : String) : LeanIn.Task.EAsync IO.Error Unit := do
+private def c9RouteProgram (self tmp : String) :
+    LeanIn.Task.EAsync IO.Error (Option String) := do
   let route := "default"
-  envCases route tmp self "LEANIN_PROC_SENTINEL"
+  match ← envCases route tmp self "LEANIN_PROC_SENTINEL" with
+  | some msg => return some msg
+  | none => pure ()
   let missing := "/nonexistent/leanin-process-test-missing"
   let r0 ← spawnC missing #[] "" none
   match ← describeSpawn route "missing" r0 with
@@ -617,11 +646,15 @@ private def c9RouteProgram (self tmp : String) : LeanIn.Task.EAsync IO.Error Uni
   | some p => do
       let t ← LeanIn.Net.Process.wait p
       monadLift (say (terminationRecord route "exit" t))
+  pure none
 
 private def c9Program (self tmp : String) : IO (Except ScenarioFailure Unit) := do
   match ← runDefault (c9RouteProgram self tmp) with
   | .error f => pure (.error f)
-  | .ok () => withBlockWriter "default" "signal" self tmp runDefault
+  | .ok (some msg) => do
+      try LeanIn.Runtime.Io.stop catch _err => pure ()
+      pure (.error (.scenario msg))
+  | .ok none => withBlockWriter "default" "signal" self tmp runDefault
 
 end ProcessTest
 
