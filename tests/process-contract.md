@@ -75,7 +75,7 @@ only reads it through `IO.getEnv`, and `env := none` inherits the parent process
 `exited` with status `0`. The valid spawn's record follows the failed one, so the context remained usable.
 
 **Limits:** the scenario observes the two typed results and the second child's termination. It covers a missing
-executable, which fails before a child handle exists, and does not exercise a post-exec partial failure.
+executable, which fails before a child handle exists, and does not exercise a post-fork partial failure.
 
 ## C3 — a normal exit carries its actual status
 
