@@ -111,7 +111,8 @@ block so the peer reads one segment. 1 submitted, 0 refused. -/
 @[extern "np_uv_writev_t"] private opaque npUvWritevT (id : UInt32) (chunks : @& Array ByteArray)
   (ticket : UInt64) : IO UInt32
 
-/-- Shut down connection `idx`'s write side, then close its handle on that completion. 1 submitted, 0 refused. -/
+/-- Shut down connection `idx`'s write side and report that completion. Closing the handle is `npUvClose`'s
+separate operation. 1 submitted, 0 refused. -/
 @[extern "np_uv_shutdown"] opaque npUvShutdown (idx : UInt32) : IO UInt32
 
 /-- Shut down connection `id`'s write side, owned by the private registration `ticket`. 1 submitted, 0 refused. -/
@@ -227,10 +228,35 @@ Handle `0` keeps the default context's multi-thread `DriverLease` path. -/
 /-- Create a loop context of its own. Never returns the default context's `0` handle. -/
 @[extern "np_uv_ctx_new"] opaque npUvCtxNew : IO UInt64
 
-/-- Release a context made by `npUvCtxNew`: its handles, requests, event buffer, raw registrations and locks.
-Returns 1 on a complete teardown and 0 when the loop still owns a close or the caller is not the context's
-owner, so the owner can retry. -/
-@[extern "np_uv_ctx_free"] opaque npUvCtxFree (ctx : UInt64) : IO UInt32
+/-- The native release behind the public `npUvCtxFree`: free a context made by `npUvCtxNew` — its handles,
+requests, event buffer, raw registrations and locks — at the shim layer. The result is the counted release
+payload: the shim's own 1 on a complete teardown, or 0 when the loop still owns a close or the caller is not the
+context's owner, followed by the context's final resolution `started` and `late` counts, read after its teardown
+close callbacks have run and before its storage is released. A refusal or a partial teardown retires nothing, so
+its counters are zero and the owner can retry with the live registration intact. The release discards whatever
+the loop still holds without producing a completion, so the registered-loop path settles the loop's Lean waiters
+first: `releaseCarrierLoop` — shared by the public wrapper and `CarrierLoop.shutdownAndFree` — reaches this
+binding only after the loop's `stop` already aborted them. An unregistered context reaches it directly, with no
+Lean state to settle. -/
+@[extern "np_uv_ctx_free_counted"] private opaque npUvCtxFreeNative (ctx : UInt64) : IO ByteArray
+
+/-- The shim's counted release result: the release status and the context's final resolution counters, read
+after the teardown's close callbacks and before the context's storage is released. -/
+private structure CtxFreeResult where
+  /-- 1 when the teardown completed and retired the context, 0 when it was refused or left for a retry. -/
+  status : UInt32
+  /-- Resolutions the context started, as read after its teardown close callbacks ran. -/
+  started : UInt64
+  /-- Callbacks it ran after their cancellation was requested, under the same final reading. -/
+  late : UInt64
+
+/-- Decode the counted release payload: three little-endian 64-bit words, status first. -/
+private def decodeCtxFree (payload : ByteArray) : CtxFreeResult :=
+  let word (off : Nat) : UInt64 :=
+    let b (i : Nat) : UInt64 := (payload[off + i]!).toNat.toUInt64
+    b 0 ||| (b 1 <<< 8) ||| (b 2 <<< 16) ||| (b 3 <<< 24) |||
+      (b 4 <<< 32) ||| (b 5 <<< 40) ||| (b 6 <<< 48) ||| (b 7 <<< 56)
+  { status := (word 0).toNat.toUInt32, started := word 8, late := word 16 }
 
 /-- Bind `ctx`'s immutable loop ownership to the calling thread, publishing the native owner record exactly
 once. Called only by `CarrierLoop.bindOwner` while it holds the loop's Lean owner lock. Returns 1 when this
@@ -319,6 +345,23 @@ refused. -/
 /-- Close connection `id`'s handle in `ctx`, owned by the private registration `ticket` (0 for a close nobody
 awaits). 1 submitted, 0 refused. -/
 @[extern "np_uv_ctx_close_t"] private opaque npUvCtxCloseT (ctx : UInt64) (id : UInt32)
+  (ticket : UInt64) : IO UInt32
+
+/-- Create one local `AF_UNIX`/`SOCK_STREAM` socket pair. The two host-order descriptors are returned unadopted:
+each end is opened on the loop selected for it by `npUvCtxPipeOpen`. An empty array reports a refused
+`socketpair`. Private: `LeanIn.Net.Pipe.pair` is its only caller. -/
+@[extern "np_uv_pipe_pair"] private opaque npUvPipePair : IO (Array UInt32)
+
+/-- Close a pipe-pair descriptor that will not be adopted. A failed close raises the native close failure rather
+than reporting success. Private: `Io.adoptPipe`'s pre-submission refusal and `LeanIn.Net.Pipe.End.dispose` are
+its callers. -/
+@[extern "np_uv_pipe_fd_close"] private opaque npUvPipeCloseFd (fd : UInt32) : IO Unit
+
+/-- Adopt pipe-pair descriptor `fd` into `ctx`'s loop as a connection slot, reported under `token` and owned by
+the private registration `ticket`. 1 queued, 0 refused. The shim owns `fd` in every case: a queued record's
+descriptor is closed by the loop that drains it, and a refused call closes it here -- raising that close's
+failure instead of returning 0 when the release itself fails. Private: `Io.adoptPipe` is its only caller. -/
+@[extern "np_uv_ctx_pipe_open"] private opaque npUvCtxPipeOpen (ctx : UInt64) (fd : UInt32) (token : UInt32)
   (ticket : UInt64) : IO UInt32
 
 /-- Submit an outbound IPv4 connect on `ctx`. 1 accepted, 0 refused. -/
@@ -414,6 +457,10 @@ not IPv6. -/
 when the shim holds no matching captured snapshot. -/
 @[extern "np_uv_ctx_peer_snapshot"] private opaque npUvCtxPeerSnapshot (ctx : UInt64) (id : UInt32) : IO ByteArray
 
+/-- The shim's opaque identity of the context whose connection table actually holds the live slot with public
+identity `id`, or 0 when no live slot carries it. -/
+@[extern "np_uv_conn_context_owner"] private opaque npUvConnContextOwner (id : UInt32) : IO UInt64
+
 /-- Which operation parked on the loop. Used to match an event to the operation that asked for it: one
 connection's read completion must never resolve that connection's write. -/
 inductive Op where
@@ -424,6 +471,8 @@ inductive Op where
   | shutdown
   | close
   | resolve
+  /-- A pipe-pair end being adopted onto the loop; `Parked.conn` carries the adoption token. -/
+  | adopt
   deriving DecidableEq, BEq, Hashable
 
 /-- What the loop delivers to a parked operation. -/
@@ -1002,6 +1051,22 @@ private initialize listenerLoopRef : Std.Mutex (Option (UInt64 × Nat)) ← Std.
 allocates the slot on the loop thread after the submission, so the carrier cannot know it in advance. -/
 private initialize connectNext : IO.Ref UInt32 ← IO.mkRef 1
 
+/-- The pipe-adoption token source. `Io.adoptPipe` is callable from any thread, so the counter is mutex-guarded
+rather than an `IO.Ref`. A token is never reused: reaching `UInt32.max` refuses further adoptions instead of
+wrapping into the zero sentinel or a token handed out before. -/
+private initialize adoptNext : Std.Mutex Nat ← Std.Mutex.new 1
+
+/-- A fresh adoption token, or `none` once the `UInt32` space is exhausted. Nothing is registered or submitted
+when this returns `none`. -/
+private def freshAdoptToken : IO (Option UInt32) :=
+  adoptNext.atomically do
+    let n ← get
+    if n > 0xFFFFFFFF then
+      return none
+    else
+      set (n + 1)
+      return (some n.toUInt32)
+
 /-- A timer the loop thread fires when it comes due: a monotone-nanosecond deadline, the token a winning read
 sets to disarm the loser, and the fire — the parked waiter's own continuation, enqueued on the shared route so
 it runs on a carrier rather than here. -/
@@ -1548,58 +1613,92 @@ count names completed polls. -/
 private def CarrierLoop.notePoll (l : CarrierLoop) : IO Unit :=
   l.polls.atomically do modify (fun n => n + 1)
 
-/-- The loops currently owned by running carriers, keyed by the OS thread id of the owner. A step that
-schedules a timer or watches a signal looks its own loop up here; a thread with no entry uses the default
-context, which is what keeps the single-loop entry's behavior unchanged. -/
-private initialize carrierLoops : Std.Mutex (List (Nat × CarrierLoop)) ←
-  Std.Mutex.new ([] : List (Nat × CarrierLoop))
+/-- The carrier-loop registry, in two views kept under one lock. `byThread` holds each carrier thread's current
+loop: a step that schedules a timer or watches a signal looks its own loop up there, and a thread with no entry
+uses the default context, which is what keeps the single-loop entry's behavior unchanged. `byHandle` holds every
+live loop keyed by its native context handle, so a loop stays discoverable by the handle other work names — a
+connection's owning loop, or a context the public free is asked to settle — until its own native teardown
+succeeds. A thread's second loop replaces its `byThread` entry, while both loops stay in `byHandle`. -/
+private structure CarrierLoopRegistry where
+  /-- Each carrier thread's current loop. A thread has at most one. -/
+  byThread : List (Nat × CarrierLoop) := []
+  /-- Every live carrier loop, keyed by its native context handle. -/
+  byHandle : List (UInt64 × CarrierLoop) := []
+  deriving Inhabited, Nonempty
+
+private initialize carrierLoops : Std.Mutex CarrierLoopRegistry ←
+  Std.Mutex.new ({} : CarrierLoopRegistry)
 
 /-- Resolution counts of loop contexts that have been released: `(started, late)`. A context's counters live in
-the context and disappear with it, so `forgetCarrierLoop` samples them and folds them in here while it holds the
-registry lock — the same lock `resolveStats` reads both halves under — just before the context is freed; a
-before/after delta then still sees a lookup that started and completed before its loop was released. -/
+the context and disappear with it, so the native release returns its final counts — read after the teardown's
+close callbacks and before the context's storage is released — and a successful release folds them in here, in
+the same critical section that removes the loop from the handle view — the lock `resolveStats` reads both halves
+under. A before/after delta then still sees a lookup that started and completed before its loop was released,
+and a callback the teardown itself ran is counted rather than lost with the context. -/
 private initialize retiredResolve : Std.Mutex (Nat × Nat) ← Std.Mutex.new (0, 0)
 
-/-- Record `l` as the calling carrier's loop. A thread has at most one. -/
+/-- Record `l` as the calling carrier's loop and as a live loop keyed by its native handle. A thread has at
+most one current loop; registering a second replaces the first in the thread view, while the first stays live in
+the handle view until its own release succeeds. -/
 def registerCarrierLoop (l : CarrierLoop) : IO Unit := do
   let tid := (← IO.getTID).toNat
   carrierLoops.atomically do
-    set ((← get).filter (fun p => p.1 != tid) ++ [(tid, l)])
+    let reg ← get
+    set ({ byThread := reg.byThread.filter (fun p => p.1 != tid) ++ [(tid, l)],
+           byHandle := reg.byHandle.filter (fun p => p.1 != l.nativeHandle) ++
+             [(l.nativeHandle, l)] } : CarrierLoopRegistry)
 
-/-- Drop `l` from the registry by its handle, whichever thread is retiring it. Teardown does this under the
-registry's lock before it frees the context, so a wake can never name a context that has gone. A loop that is
-present for removal has its resolution counters sampled here, while its context is still live, and folded into
-the retired totals in the same critical section: `resolveStats` reads the active and retired halves under this
-same lock, so a loop is never absent from both and the monotone totals cannot step back across a release. A loop
-that is not registered is not folded — its counters were never part of the active reading. -/
-private def forgetCarrierLoop (l : CarrierLoop) : IO Unit := do
-  carrierLoops.atomically do
-    let (removed, rest) := (← get).partition (fun p => (p.2).nativeHandle == l.nativeHandle)
-    set rest
-    unless removed.isEmpty do
-      let started ← liftM (npUvCtxResolveStarted l.handle)
-      let late ← liftM (npUvCtxResolveLate l.handle)
-      liftM (retiredResolve.atomically (m := IO) do
-        let (s, la) ← get
-        set (s + started.toNat, la + late.toNat))
-  listenerLoopRef.atomically do
-    let cur : Option (UInt64 × Nat) ← get
-    match cur with
-    | some (handle, _) => if handle == l.nativeHandle then set (none : Option (UInt64 × Nat))
-    | none => pure ()
+/-- Remove `l` from a registry snapshot: always from the handle view, and from the thread view only where that
+entry still names `l` — a newer loop registered on the same thread stays. Reports whether the handle entry was
+present; only a present entry's counters were part of the active reading and so belong in the retired totals. -/
+private def forgetCarrierLoop (reg : CarrierLoopRegistry) (l : CarrierLoop) :
+    CarrierLoopRegistry × Bool :=
+  let (removed, rest) := reg.byHandle.partition (fun p => p.1 == l.nativeHandle)
+  ({ byThread := reg.byThread.filter (fun p => p.2.nativeHandle != l.nativeHandle),
+     byHandle := rest }, !removed.isEmpty)
+
+/-- **Release `l`'s native context and update the registry.** The native release runs while the registry lock is
+held, so no reader — `resolveStats`' native counter reads, a wheel wake, or a handle lookup — can observe the
+loop as registered after its context is gone. The release returns the context's final resolution counters, read
+after the teardown's close callbacks have run and before its storage is released, so a callback the free itself
+ran is not lost. A release that returns 1 removes `l` from the handle view (and from the thread view only where
+that entry still names it) and folds those counters into the retired totals; a release that returns 0 — a
+wrong-owner refusal or a partial teardown — retires nothing, keeps both views and the active counters in place,
+and contributes no counters, so the context stays findable and retryable and a later complete release counts the
+whole final total exactly once. -/
+private def releaseCarrierLoop (l : CarrierLoop) : IO UInt32 := do
+  let result ← carrierLoops.atomically do
+    let payload ← liftM (npUvCtxFreeNative l.handle)
+    let released := decodeCtxFree payload
+    if released.status == 1 then
+      let (reg, removed) := forgetCarrierLoop (← get) l
+      set reg
+      if removed then
+        liftM (retiredResolve.atomically (m := IO) do
+          let (s, la) ← get
+          set (s + released.started.toNat, la + released.late.toNat))
+    return released.status
+  if result == 1 then
+    listenerLoopRef.atomically do
+      let cur : Option (UInt64 × Nat) ← get
+      match cur with
+      | some (handle, _) => if handle == l.nativeHandle then set (none : Option (UInt64 × Nat))
+      | none => pure ()
+  return result
 
 /-- The calling thread's carrier loop, or `none` on a thread with no loop of its own. -/
 private def currentCarrierLoop? : IO (Option CarrierLoop) := do
   let tid := (← IO.getTID).toNat
-  let loops ← carrierLoops.atomically do pure (← get)
-  return (loops.find? (fun p => p.1 == tid)).map (fun p => p.2)
+  let reg ← carrierLoops.atomically do pure (← get)
+  return (reg.byThread.find? (fun p => p.1 == tid)).map (fun p => p.2)
 
-/-- The registered carrier loop whose native context is `ctx`, if any. A connection or listener carries the
-handle of the context that owns it, so an operation submitted from another carrier can still find that loop's
-own Lean state (stall slots, wheel domain) instead of borrowing the caller's. -/
+/-- The registered carrier loop whose native context is `ctx`, if any. The handle view covers every live loop,
+including one whose owner thread has since registered a newer loop, so a context named by a connection — or by
+the public free — always resolves to its own Lean state (stall slots, wheel domain) instead of being mistaken
+for one that has already been released. -/
 private def carrierLoopForCtx? (ctx : UInt64) : IO (Option CarrierLoop) := do
-  let loops ← carrierLoops.atomically do pure (← get)
-  return (loops.find? (fun p => (p.2).nativeHandle == ctx)).map (fun p => p.2)
+  let reg ← carrierLoops.atomically do pure (← get)
+  return (reg.byHandle.find? (fun p => p.1 == ctx)).map (fun p => p.2)
 
 /-- **The failure a connection operation reports when the loop that owns it has been released.** A connection
 records the native context that accepted it; the registry is what maps that handle to the loop's Lean state. Once
@@ -1624,15 +1723,16 @@ def isLoopGone (e : IO.Error) : Bool :=
   | .userError m => m == loopGoneMessage
   | _ => false
 
-/-- **End a native park on every carrier's loop.** An executor push from a thread that owns no carrier loop
+/-- **End a native park on every live carrier's loop.** An executor push from a thread that owns no carrier loop
 notifies the executor's own park but cannot reach a carrier that is parked in its loop's bounded poll, and that
-carrier may be the one that will run the pushed item one loop-iteration earlier. The registry's lock is held
-across the wakes, and a carrier removes itself under the same lock before it frees its context, so no wake can
-name a context that has already gone. The default context is not in this registry: a caller that must reach it
-too composes this with `npUvWheelWake` (`Runtime.wakeOwnerLoops`). -/
+carrier may be the one that will run the pushed item one loop-iteration earlier. The handle view names every live
+loop — a displaced one included, so it cannot be stranded — and the registry's lock is held across the wakes.
+A successful release removes its loop in that same critical section, so no wake can name a context that has
+already gone. The default context is not in this registry: a caller that must reach it too composes this with
+`npUvWheelWake` (`Runtime.wakeOwnerLoops`). -/
 def wakeCarrierLoops : BaseIO Unit :=
   carrierLoops.atomically do
-    for p in (← get) do
+    for p in (← get).byHandle do
       npUvCtxWheelWake p.2.nativeHandle
 
 /-- Refuse a drive from a thread other than the loop's owner. A shim context is driven on one thread
@@ -1797,8 +1897,8 @@ def CarrierLoop.abortAll (l : CarrierLoop) : IO Unit := do
 /-- **Ask this loop to stop**: retire its timers, parked operations and a still-armed signal waiter, then raise
 the native stop and wake.
 A failure in the abort does not skip the native stop or the wake; the first failure among the phases is raised
-after both have been attempted. The owner frees the context afterwards, and the shim's `npUvCtxFree` closes and
-drains the loop. -/
+after both have been attempted. The owner frees the context afterwards, and the shim's native release
+(`np_uv_ctx_free`) closes and drains the loop. -/
 def CarrierLoop.stop (l : CarrierLoop) : IO Unit := do
   let failures ← IO.mkRef ([] : List IO.Error)
   -- Close read admission first: an admission already holding the gate finishes its submission before this
@@ -1907,8 +2007,10 @@ private def opIdx : Op → UInt32
   | .write    => 2
   | .shutdown => 3
   | .close    => 5
-  -- A resolution has no raw registration; the index is unreachable because only `register` parks it.
+  -- A resolution or an adoption has no raw registration; the index is unreachable because only `register`
+  -- parks it.
   | .resolve  => 0xFF
+  | .adopt    => 0xFF
 
 /-- **Park a raw completion** for the loop to run on completion (the original key-only registry). -/
 @[extern "np_raw_register"] opaque npRawRegister (conn : UInt32) (op : UInt32)
@@ -2289,6 +2391,30 @@ private def connectFailed (loop : Std.Mutex Table) (status token : UInt32) (tick
   if let some p := taken? then
     p.settle (.ok (.connectFailure (signed status)))
 
+/-- **A pipe-pair end was adopted.** The loop that received the submission allocated the slot and opened the
+descriptor, and the adoption's public identity arrives under the token the adopting step registered. -/
+private def pipeAdoptDone (loop : Std.Mutex Table) (id token : UInt32) (ticket : UInt64) : IO Unit := do
+  let taken? ← loop.atomically do
+    let (found, t') := (← get).takeWhere
+      (fun p => p.op == .adopt && p.conn == token && p.ticket == ticket)
+    set t'
+    return found
+  match taken? with
+  | some p => p.settle (.ok (.accepted id))
+  | none   => pure ()
+
+/-- **A pipe-pair end could not be adopted.** The shim already closed the descriptor or the initialized handle;
+the waiting step settles with libuv's status, carried under the adoption token. -/
+private def pipeAdoptFailed (loop : Std.Mutex Table) (status token : UInt32) (ticket : UInt64) : IO Unit := do
+  let taken? ← loop.atomically do
+    let (found, t') := (← get).takeWhere
+      (fun p => p.op == .adopt && p.conn == token && p.ticket == ticket)
+    set t'
+    return found
+  match taken? with
+  | some p => p.settle (.error (← libuvError "a pipe-pair end could not be adopted" (signed status)))
+  | none   => pure ()
+
 /-- **A close completed.** The close callback is the only acknowledgement that the native slot has been
 released, so a caller that reports a close has to await this event. -/
 private def closeDone (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64) : IO Unit := do
@@ -2302,7 +2428,8 @@ private def closeDone (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64) :
   | none   => pure ()
 
 /-- **A write or a shutdown completed.** A failed write closes the connection for the same reason a failed read
-does; a failed shutdown does not, because the shim closes the handle on a shutdown's completion either way. -/
+does; a failed shutdown does not, because a shutdown's completion leaves the handle open and a separate close
+owns its release. -/
 private def opDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64)
     (status : Int) (op : Op) : IO Unit := do
   let taken? ← loop.atomically do
@@ -2415,6 +2542,8 @@ private def dispatch (ctx : UInt64) (loop : Std.Mutex Table)
     | 11 => resolveDone ctx loop conn arg ticket                        -- a name resolution completed
     | 12 => resolveFailed loop arg conn ticket                          -- a name resolution failed (token in conn)
     | 13 => acceptFailed loop (signed arg)                              -- an accepted socket could not be dispatched
+    | 14 => pipeAdoptDone loop conn arg ticket                          -- a pipe end was adopted (token in arg)
+    | 15 => pipeAdoptFailed loop conn arg ticket                        -- a pipe end could not be adopted
     | k => throw (IO.userError s!"Io: unknown libuv event kind {k}")
 
 /-- Pop every wheel entry whose deadline has passed, earliest first, leaving only future timers. The map is
@@ -2688,24 +2817,63 @@ def CarrierLoop.bootstrap (l : CarrierLoop) : IO Unit := do
 
 /-- **Stop and release this carrier's loop.** A bound loop refuses an off-owner call before the stop, any Lean
 bookkeeping or the native free, so the owner can retry. The owner aborts what is parked, asks the context to
-stop, then frees it: the shim's `npUvCtxFree` closes and drains the loop and refuses (0) when a close still owns
-it, so this never drives an unbounded drain on the carrier's way out. Every phase is attempted even after an
-earlier one throws — the
-table is cleared, the registry entry dropped, and the free still tried — and then the first failure is raised.
-Dropping the registry entry folds the loop's resolution counters into the retired totals (`forgetCarrierLoop`),
-so they remain visible to a process-wide reading after the context is gone. A refusal or failure of the free is
-never hidden behind that earlier failure: both are reported, the first one first. A refusal is raised rather than
+stop, then frees it: the shim's native release closes and drains the loop and refuses (0) when a close still owns
+it, so this never drives an unbounded drain on the carrier's way out. The settlement is `stop`'s alone: the
+release below calls the raw binding, so no waiter is settled twice. Every phase is attempted even after an
+earlier one throws — the table is cleared, and the free is still tried — and then the first failure is raised.
+The registry entry is dropped only when the free returns 1 (`releaseCarrierLoop`), and dropping it folds the
+loop's resolution counters into the retired totals, so they remain visible to a process-wide reading after the
+context is gone; a refusal leaves the context registered for a retry. A refusal or failure of the free is never
+hidden behind that earlier failure: both are reported, the first one first. A refusal is raised rather than
 dropped, because the context still holds native state and the carrier that owned it is exiting. -/
 def CarrierLoop.shutdownAndFree (l : CarrierLoop) : IO Unit := do
   l.requireOwner
   let failures ← IO.mkRef ([] : List IO.Error)
   recordTeardownFailure failures l.stop
   recordTeardownFailure failures (l.tableRef.set none)
-  recordTeardownFailure failures (forgetCarrierLoop l)
   recordTeardownFailure failures (do
-    unless (← npUvCtxFree l.handle) == 1 do
+    unless (← releaseCarrierLoop l) == 1 do
       throw (.userError "Io.CarrierLoop.shutdownAndFree: the shim refused to release the loop context"))
   throwTeardownFailures "Io.CarrierLoop.shutdownAndFree: teardown" failures
+
+/-- **Settle a registered carrier loop and release its native context**, the implementation behind the public
+`LeanIn.Runtime.npUvCtxFree`. When `ctx` names a registered loop, the call runs the loop's own `stop` — the
+abort its `shutdownAndFree` runs — before the raw native release, so every parked operation (a queued pipe
+adoption included) and every raw registration is settled before the context can go. A bound loop's owner is
+published once and immutable, so the decision taken under the owner lock stands after it is released and the
+settlement runs outside that lock, exactly as `shutdownAndFree`'s does. A still-unbound loop may be released
+by any thread, so its settlement and release stay under the owner lock — the same lock `bindOwner` publishes
+under — and a racing first bind either wins first, which makes this call an off-owner release the shim refuses
+before mutating anything, or loses and later observes the context released only if that release returned 1; a
+native refusal or a partial teardown returns 0 and leaves the context and its Lean entry reachable, so a later
+bind still finds it unbound or refused. A context no loop is registered for is answered by the raw release
+alone. A teardown step that throws is raised before the release is attempted, leaving the context reachable for
+a retry. -/
+private def freeContextSettled (ctx : UInt64) : IO UInt32 := do
+  match ← carrierLoopForCtx? ctx with
+  | none => do
+      let released := decodeCtxFree (← npUvCtxFreeNative ctx)
+      return released.status
+  | some l =>
+      let here := (← IO.getTID).toNat
+      let bound ← l.owner.atomically do
+        let owner ← get
+        pure (owner.map (fun tid => here == tid))
+      match bound with
+      | some mine =>
+          -- The owner is published and immutable: an off-owner call is answered by the native refusal alone.
+          if mine then CarrierLoop.stop l else pure ()
+          releaseCarrierLoop l
+      | none =>
+          -- Still unbound. Keep the owner lock across the settlement and the release, so a first bind either
+          -- wins before this and is answered as off-owner above, or comes after and refuses.
+          l.owner.atomically do
+            let owner ← get
+            let maySettle := match owner with
+              | some tid => here == tid
+              | none     => true
+            if maySettle then liftM (CarrierLoop.stop l) else pure ()
+            liftM (releaseCarrierLoop l)
 
 /-- How one pump iteration ended. -/
 private inductive PumpStep where
@@ -3368,6 +3536,80 @@ def connect (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) : Task.
       let e ← Task.EAsync.ofAsync (Task.Async.ofIO (libuvError "a socket connect failed" status))
       throw e
 
+/-- **Adopt one end of a pipe pair onto `loop`**, returning it as a connection. This is the native submission
+behind `LeanIn.Net.Pipe.End.adopt`. The selected loop's own thread allocates the slot and opens the descriptor as
+a `uv_pipe_t`, so the adopted end lives in that loop's native context and every operation it takes through
+`Conn` is submitted there. The submission is queue-based, so the selected loop need not be the caller's own: a
+loop registered by another carrier is woken and applies the adoption itself. A loop with no registered
+carrier-state is refused before any native work, because nothing would apply the submission; a refused native
+submission is reported, and the shim has released the descriptor by then, raising that release's own failure
+when it could not. Private: `LeanIn.Net.Pipe.End.adopt` is its only caller. -/
+private def adoptPipe (fd : UInt32) (loop : CarrierLoop) : Task.EAsync IO.Error Conn :=
+  ⟨fun k ctx => do
+    -- Until the native submission below, the descriptor is still this caller's, so every pre-submit refusal
+    -- closes it exactly once. Closing is itself fallible and the wait must still be settled, so a failed close
+    -- is reported with the refusal instead of escaping past the settlement and leaving the caller parked. From
+    -- the `npUvCtxPipeOpen` call on, the shim owns the descriptor: it adopts it or releases it itself when it
+    -- refuses the submission, so nothing here may close it again.
+    let refuse : IO.Error → IO Unit := fun e => do
+      let closeErr? ← try
+          npUvPipeCloseFd fd
+          pure (none : Option IO.Error)
+        catch closeErr =>
+          pure (some closeErr)
+      match closeErr? with
+      | none => k (.error e) ctx
+      | some closeErr =>
+          k (.error (.userError s!"{e}; closing the unadopted pipe descriptor also failed: {closeErr}")) ctx
+    let table ← match ← loop.tableRef.get with
+      | some t => pure t
+      | none   =>
+          refuse (.userError "Io.adoptPipe: the selected loop is shutting down and has no table")
+          return
+    match ← carrierLoopForCtx? loop.nativeHandle with
+    | none =>
+        refuse loopGoneError
+        return
+    | some _ => pure ()
+    let token ← match ← freshAdoptToken with
+      | some t => pure t
+      | none =>
+          refuse (.userError "Io.adoptPipe: the adoption-token space is exhausted")
+          return
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          refuse (.userError "Io.adoptPipe: the registration-ticket space is exhausted")
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← register table token .adopt ticket cell ctx.resumeShared with
+    | .error e => refuse e
+    | .ok () =>
+      -- The native submission owns the descriptor even when it refuses the record. A refusal whose own release
+      -- of the descriptor fails raises that close failure: the registration is withdrawn and the waiter settled
+      -- with it, rather than left parked while a descriptor the shim could not release goes unaccounted for.
+      let queued? ← try
+          pure (some (← npUvCtxPipeOpen loop.nativeHandle fd token ticket))
+        catch e =>
+          withdraw table token .adopt ticket
+          k (.error e) ctx
+          pure (none : Option UInt32)
+      match queued? with
+      | none => pure ()
+      | some queued =>
+        if queued == 0 then
+          withdraw table token .adopt ticket
+          k (.error (.userError "Io.adoptPipe: the selected loop refused the adoption submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => do
+              let out ← match r with
+                | .ok (.accepted id) => pure (.ok (← connOf id table loop.nativeHandle))
+                | .ok _              =>
+                    pure (.error (.userError "Io.adoptPipe: the loop delivered a mismatched completion"))
+                | .error e           => pure (.error e)
+              k out ctx') ctx⟩
+
 /-- **Why a connect did not produce a connection**, when the cause is the peer or the deadline rather than the
 local loop. `failed` carries libuv's name and status, which a caller can report without parsing. -/
 inductive ConnectFailure where
@@ -3676,14 +3918,14 @@ private def parkedResolvesIn (table : Std.Mutex Table) : IO Nat :=
     return t.parked.foldl (fun n p => if p.op == .resolve then n + 1 else n) 0
 
 /-- **How many resolutions are parked right now.** A reading of every live loop's Lean-side table — the default
-context's and each registered carrier loop's — separate from the native requests libuv holds; `resolveStats`
-reports both. -/
+context's and each registered carrier loop's, a displaced one included — separate from the native requests libuv
+holds; `resolveStats` reports both. -/
 def parkedResolves : IO Nat := do
   -- The registry snapshot is taken under the lock, then each loop's table is read in IO. The reading is a
   -- diagnostic, not a transaction: a loop that retires between the snapshot and its read contributes its
   -- last-known table (or none), and no native context is touched here.
   let loops ← carrierLoops.atomically do
-    return (← get).map (fun p => p.2)
+    return (← get).byHandle.map (fun p => p.2)
   let mut total := 0
   if let some table ← loopRef.get then total := total + (← parkedResolvesIn table)
   for l in loops do
@@ -3793,11 +4035,13 @@ structure ResolveStats where
 deriving Repr
 
 /-- Read the resolution counts. The native counters are the default context's plus each live carrier loop's,
-with loops released earlier folded in for the two monotone readings; the `carrierLoops` lock is held while the
-live contexts' counters and the retired totals are read, and a retirement samples and folds them under that same
-lock, so a loop is counted either as active or as retired and `started`/`late` cannot step back across a
-release. The lock order is registry before retired totals. Diagnostics only: the readings are taken under their
-own locks, not as one transaction with each other. -/
+with loops released earlier folded in for the two monotone readings; the registry lock is held while the live
+handle view's counters and the retired totals are read, and a successful release receives its loop's final
+counters from the native release itself — read after the teardown's close callbacks have run and before the
+context's storage is released — then folds them under that same lock in the critical section that performs the
+native release and removes the loop, so a loop is counted either as active or as retired and `started`/`late`
+cannot step back across a release. The lock order is registry before retired totals. Diagnostics only: the
+readings are taken under their own locks, not as one transaction with each other. -/
 def resolveStats : IO ResolveStats := do
   let parked ← parkedResolves
   let (activeStarted, activeNative, activeLate, retiredStarted, retiredLate) ←
@@ -3805,7 +4049,7 @@ def resolveStats : IO ResolveStats := do
       let mut s := 0
       let mut n := 0
       let mut la := 0
-      for (_, l) in (← get) do
+      for (_, l) in (← get).byHandle do
         s := s + (← liftM (npUvCtxResolveStarted l.nativeHandle)).toNat
         n := n + (← liftM (npUvCtxResolveLive l.nativeHandle)).toNat
         la := la + (← liftM (npUvCtxResolveLate l.nativeHandle)).toNat
@@ -3862,6 +4106,14 @@ def Listener.routeOf (l : Listener) : IO ListenerRoute := return (l.toImpl).rout
 listener at accept time, so it names the connection's own accept loop rather than a process-global driver
 reading. `none` for a connection produced by `connect`. -/
 def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := return (c.toImpl).acceptedLoop
+
+/-- **The shim context this connection's slot actually lives in.** The connection contributes only its public
+identity; the shim answers by locating that identity's live slot and naming the context that owns the slot. The
+value therefore reflects where the connection was opened, not a context a caller stored beside it. `none` means
+no live slot carries the identity, or that it lives in the unregistered default context. -/
+def Conn.nativeContext? (c : Conn) : IO (Option UInt64) := do
+  let handle ← npUvConnContextOwner (c.toImpl).id
+  return if handle == 0 then none else some handle
 
 /-- **Whether this connection was constructed on a pinned owner route.** The construction-time marker only:
 `true` for a connection a group listener accepted and for a pinned outbound connect, `false` for an
@@ -4516,8 +4768,8 @@ a caller that reports its own closed identity uses `sendAllWithRefusal`. -/
 def sendAll (c : Conn) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit :=
   sendAllWithRefusal c chunks stoppedLoopError
 
-/-- **Shut the write side down.** The shim closes the connection's handle on that completion, so the peer reads
-the end of stream before the socket goes, and this returns once the shutdown did. -/
+/-- **Shut the write side down.** The shim reports the shutdown's completion; the handle stays open until a
+separate close, so the peer can still send and this end can still receive until that close. -/
 def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
@@ -4658,6 +4910,9 @@ def Listener.ownerWorker (l : Listener) : Nat := Io.Listener.ownerWorker l
 /-- The loop that accepted this connection, copied from its accepting listener. -/
 def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := Io.Conn.acceptedLoopId? c
 
+/-- The shim context this connection's slot actually lives in (see `Io.Conn.nativeContext?`). -/
+def Conn.nativeContext? (c : Conn) : IO (Option UInt64) := Io.Conn.nativeContext? c
+
 /-- Whether this connection was constructed on a pinned owner route (see `Io.Conn.pinsOwner?`). -/
 def Conn.pinsOwner? (c : Conn) : IO Bool := Io.Conn.pinsOwner? c
 
@@ -4729,5 +4984,131 @@ default context otherwise. The signature and the default fallback are unchanged.
 def npUvConnect (addr port token timeout : UInt32) : IO UInt32 :=
   Io.npUvConnect addr port token timeout
 
+/-- Release a context made by `npUvCtxNew`: its handles, requests, event buffer, raw registrations and locks.
+Returns 1 on a complete teardown and 0 when the loop still owns a close or the caller is not the context's
+owner, so the owner can retry.
+
+A registered carrier loop that names `ctx` is settled through its Lean teardown before the native release is
+attempted: `CarrierLoop.stop` fails every operation parked on that loop — an accepted, still-queued pipe
+adoption included — and refuses every raw registration it holds, so an accepted waiter resolves before the
+release and a free that returns 1 has settled all of them. The ownership decision is taken under the loop's
+owner lock, the same lock `CarrierLoop.bindOwner` publishes the owner under. A bound loop's owner is published
+once and immutable, so its settlement needs no arbitration there and runs outside the lock exactly as
+`CarrierLoop.shutdownAndFree`'s does. A still-unbound loop may be released by any thread, so its decision,
+settlement and release stay under that lock: a racing first bind either wins first — this call then sees
+another thread as owner and is answered by the native refusal alone, leaving the loop's state alone — or loses
+and later observes the context released only if that release returned 1; a native refusal or a partial teardown
+returns 0 and leaves the context and its Lean entry reachable, so a later bind still finds it unbound or
+refused. A caller that is not the bound owner's thread is answered by the native release alone, which refuses
+before mutating anything. A context no carrier loop is registered for is answered by the native release alone.
+That includes the default context: handle 0's `loopRef` and `signalWaiterRef` carry the default Lean state, but
+it is not a registered `CarrierLoop` and cannot be settled here, and its native release returns 0 because the
+default context is never released. A teardown step that throws is raised before the native release is attempted,
+so the context stays reachable for a retry. The registry entry is removed only when the release returns 1, and
+then it is removed from the handle view (and from the thread view only where that entry still names this loop);
+a release that returns 0 keeps the entry so the context remains findable and retryable. A native context
+identity is never reissued, so after a successful release a later lookup finds no entry and the raw release of
+that handle refuses. -/
+def npUvCtxFree (ctx : UInt64) : IO UInt32 := Io.freeContextSettled ctx
+
 end LeanIn.Runtime
+
+/-! # The pipe-pair ends
+
+One local byte stream, created as a `socketpair(AF_UNIX, SOCK_STREAM)` and adopted one end at a time on the
+carrier loop each end is selected for. The implementation lives here, beside the native bindings it needs, so
+those bindings (`npUvPipePair`, `npUvCtxPipeOpen`, and the close behind `End.dispose`) stay private to this
+module rather than becoming callable surface.
+
+An `End` is a one-shot token: `End.adopt` consumes it, and a second adoption is refused rather than resubmitting
+a descriptor the first call already gave away; disposing an already spent end is a no-op.
+
+The `ConnectedStream` dictionary over an adopted end is declared by the public facade in `LeanIn.Net.Pipe`.-/
+
+namespace LeanIn.Net.Pipe
+
+/-- The state behind one unadopted end: the descriptor it still owns, or `none` once it was adopted or
+disposed. The cell is mutex-guarded because `End.adopt` and `End.dispose` are public operations that can be
+called from different threads: the take that spends the end is one critical section, so exactly one of them
+can obtain the descriptor. Private: the public `End` below is the only type a caller sees. -/
+private structure EndImpl where
+  fd : Std.Mutex (Option UInt32)
+
+namespace End
+
+/-- The operations behind an end, kept in a private spec so the public type has no public eliminator: no
+`cases` can reach the descriptor behind an end. -/
+private structure Spec where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation value a constructor produced. -/
+  ofImpl : EndImpl → ty
+  /-- Unwrap a value for an operation inside this module. -/
+  toImpl : ty → EndImpl
+
+private def specImpl : Spec where
+  ty := EndImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end End
+
+/-- **One end of a new pipe pair**, before it is adopted on a loop. Its descriptor is owned here until `adopt`
+hands it to the shim or `dispose` closes it. Like `Io.Conn` and `Io.Listener`, it is a token rather than a
+record: its representation is the private spec above, so a caller can hold one and hand it back to the
+operations in this module but cannot construct one or read the descriptor behind it. -/
+def End : Type := (End.spec).ty
+
+private def End.ofImpl (e : EndImpl) : End := (End.spec).ofImpl e
+private def End.toImpl (e : End) : EndImpl := (End.spec).toImpl e
+
+private def End.ofFd (fd : UInt32) : IO End := do
+  return End.ofImpl ⟨← Std.Mutex.new (some fd)⟩
+
+/-- Take the end's descriptor, leaving the end spent. `none` means the end was already adopted or disposed. The
+read-and-clear is one critical section, so concurrent `adopt`/`dispose` calls cannot both obtain the
+descriptor. -/
+private def End.take (e : End) : IO (Option UInt32) :=
+  (e.toImpl).fd.atomically do
+    let st ← get
+    match st with
+    | some fd =>
+        set (none : Option UInt32)
+        return some fd
+    | none => return none
+
+/-- **Create one local pipe pair.** Both ends are returned unadopted, in no particular order: choosing which end
+belongs on which loop is the caller's. A failed `socketpair` is an error rather than a pair of absent ends. -/
+def pair : IO (End × End) := do
+  let fds ← Runtime.npUvPipePair
+  if fds.size != 2 then
+    throw (.userError "LeanIn.Net.Pipe.pair: the shim refused to create a socket pair")
+  let left ← End.ofFd fds[0]!
+  let right ← End.ofFd fds[1]!
+  return (left, right)
+
+/-- **Adopt one end on the loop selected for it.** The selected loop's own thread opens the descriptor, so the
+returned connection's native context is that loop and its operations are submitted there, whichever thread made
+the call; `Io.Conn.nativeContext?` reads that context back from the live native slot. The end is consumed:
+adopting it a second time is refused. -/
+def End.adopt (e : End) (loop : Runtime.Io.CarrierLoop) : Task.EAsync IO.Error Runtime.Conn :=
+  ⟨fun k ctx => do
+    match ← e.take with
+    | none =>
+        k (.error (.userError "LeanIn.Net.Pipe.End.adopt: this end has already been adopted or disposed")) ctx
+    | some fd =>
+        (Runtime.Io.adoptPipe fd loop).step k ctx⟩
+
+/-- **Close an end that will not be adopted.** Idempotent: a spent end is left as it is. A failed close is raised
+rather than reported as success, and the end stays spent because the descriptor's state after that failure is
+not something a second close may assume. This reuses the module's private `npUvPipeCloseFd`; no second production binding to the native symbol exists. -/
+def End.dispose (e : End) : IO Unit := do
+  match ← e.take with
+  | none    => pure ()
+  | some fd => Runtime.npUvPipeCloseFd fd
+
+end LeanIn.Net.Pipe
+
 end

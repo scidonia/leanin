@@ -21,7 +21,7 @@
  *   np_uv_take(idx, n)       the first `n` bytes accumulated on that connection, leaving the rest queued
  *   np_uv_read(idx, size)    begin one read, holding the read to at most `size` bytes
  *   np_uv_write(idx, bytes)  one write, copying the bytes into memory the write request owns
- *   np_uv_shutdown(idx)      uv_shutdown, then close the handle on its completion, then report it
+ *   np_uv_shutdown(idx)      uv_shutdown and report its completion; np_uv_close closes the handle separately
  *   np_uv_close(idx)         close a connection whose completion was an error
  *   np_uv_stop()             ask the loop to stop and drain; callable from any thread
  *   np_uv_err_name(code)     the libuv name of an error code, for a message Lean builds
@@ -31,7 +31,8 @@
  * watcher and the timing-wheel timer. The calls above drive one static default context. `np_uv_ctx_new`
  * creates another, and every call has an `np_uv_ctx_*` twin whose first argument is that handle (0 names the
  * default context); `np_uv_ctx_free` tears one down and releases only its handles, requests, event buffer,
- * raw registrations and locks. Two contexts in one process therefore have separate queues and separate
+ * raw registrations and locks, and `np_uv_ctx_free_counted` reports that release's final resolution counts
+ * beside its result. Two contexts in one process therefore have separate queues and separate
  * connection tables, and their connection ids stay distinct because slot generations come from one
  * process-wide counter. The state is otherwise not shared: a callback finds its context through the handle's
  * `data` or the connection's owner, never through a process global.
@@ -44,7 +45,9 @@
  * failure carries its negative status in conn), 8 = a connect completed, 9 = a connect failed (arg = the negated
  * libuv status), 10 = a native close was acknowledged,
  * 11 = a name resolution completed (arg = address count, token in conn), 12 = a name resolution failed
- * (arg = the negated libuv status, token in conn). Read
+ * (arg = the negated libuv status, token in conn), 13 = an accepted socket could not be dispatched (arg = the
+ * negated libuv status), 14 = a pipe-pair end was adopted (conn = the connection id, arg = the adoption token),
+ * 15 = a pipe-pair end could not be adopted (conn = the negated libuv status, arg = the adoption token). Read
  * end-of-stream arrives from libuv as `UV_EOF` (-4095) rather than as a zero length, and the shim normalizes it
  * to 0 so that a closed peer is not reported as a failure. A failed accept (ECONNABORTED and its relatives) is
  * deliberately *not* an event: it is the client's own departure, and there is no connection to report.
@@ -110,6 +113,8 @@
 #define EV_RESOLVE 11
 #define EV_RESOLVE_FAIL 12
 #define EV_ACCEPT_FAIL 13
+#define EV_PIPE_OPEN 14
+#define EV_PIPE_OPEN_FAIL 15
 
 #define SUB_READ 1
 #define MAX_BUF (256 * 1024)
@@ -122,6 +127,7 @@
 #define SUB_RESOLVE 8
 #define SUB_LISTENER_STOP 9
 #define SUB_ACCEPT_FD 10
+#define SUB_PIPE_OPEN 11
 
 /* The most carriers one fallback listener can dispatch to. A group larger than this refuses to start rather
    than silently dropping a target's share of the connections. */
@@ -137,6 +143,10 @@ typedef struct ctx_owner ctx_owner;
 
 typedef struct {
   uv_tcp_t handle;
+  /* A pipe-pair end's handle, when the slot is one: allocated for exactly that slot and NULL for a TCP
+     connection. The slot is a TCP handle or an adopted pipe, never both, so a stream or close operation takes
+     `conn_stream`/`conn_handle` rather than naming `handle` directly. */
+  uv_pipe_t *pipe;
   char *buf;
   size_t len, cap;
   size_t want;
@@ -164,6 +174,26 @@ typedef struct {
   uint32_t id;   /* slot index plus a generation, the identity every event carries */
   loop_ctx *owner; /* the context whose loop, slot table and event queue own this handle */
 } conn_t;
+
+/* The stream and the handle of whichever kind this slot holds. A slot's `pipe` is non-NULL exactly when the
+   slot was opened from a pipe-pair descriptor, so TCP paths that name `handle` directly stay unchanged. */
+static uv_stream_t *conn_stream(conn_t *c) {
+  return c->pipe != NULL ? (uv_stream_t *)c->pipe : (uv_stream_t *)&c->handle;
+}
+
+static uv_handle_t *conn_handle(conn_t *c) {
+  return c->pipe != NULL ? (uv_handle_t *)c->pipe : (uv_handle_t *)&c->handle;
+}
+
+/* Close one descriptor the shim owns in a pipe path and report the native status. A failed close is never
+   retried: after an interrupted close the descriptor's state is unspecified, and a second attempt could release
+   a descriptor another thread has since been issued. libuv's Unix status is the negated native errno, which is
+   what `uv_translate_sys_error` returns, so a caller reports the close's own code rather than one invented
+   here. Returns 0 on success and the negative status otherwise. */
+static int close_owned_fd(int fd) {
+  if (close(fd) == 0) return 0;
+  return uv_translate_sys_error(errno);
+}
 
 typedef struct {
   int kind;
@@ -1416,8 +1446,8 @@ static void on_drain(uv_stream_t *s, ssize_t nread, const uv_buf_t *b) {
   (void)b;
   conn_t *c = (conn_t *)s->data;
   uv_read_stop(s);
-  if (!uv_is_closing((uv_handle_t *)&c->handle))
-    uv_close((uv_handle_t *)&c->handle, on_close);
+  if (!uv_is_closing(conn_handle(c)))
+    uv_close(conn_handle(c), on_close);
 }
 static void apply_submits(loop_ctx *ctx);
 static void close_all(loop_ctx *ctx);
@@ -1454,6 +1484,9 @@ static void on_close(uv_handle_t *h) {
   uint64_t close_ticket = c->close_ticket;
   free(c->buf);
   c->buf = NULL; c->len = 0; c->cap = 0; c->want = 0;
+  /* The pipe handle is this slot's own allocation; libuv is done with it when its close callback runs. */
+  free(c->pipe);
+  c->pipe = NULL;
   peer_snapshot_clear(ctx, (uint32_t)c->idx);
   if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
   c->used = 0;
@@ -1476,6 +1509,8 @@ static void on_reject_close(uv_handle_t *h) {
 static void on_open_fail_close(uv_handle_t *h) {
   conn_t *c = (conn_t *)h->data;
   loop_ctx *ctx = c->owner;
+  free(c->pipe);
+  c->pipe = NULL;
   peer_snapshot_clear(ctx, (uint32_t)c->idx);
   if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
   c->used = 0;
@@ -2195,6 +2230,54 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     push_ev(ctx, EV_ACCEPT, (uint64_t)c->id, 0, 0);
     return;
   }
+  if (s->kind == SUB_PIPE_OPEN) {
+    int fd = s->fd;
+    uv_mutex_lock(&ctx->sub_lock);
+    int stopped = ctx->stopping;
+    uv_mutex_unlock(&ctx->sub_lock);
+    /* Every branch below is a refusal or a failure, so the descriptor is released here. A failed close takes
+       the reported status in place of the nominal reason: the waiter is already being failed either way, and a
+       descriptor the shim could not release is the outcome the caller can act on, so it must not be hidden
+       behind the reason the adoption was refused. */
+    if (stopped) {
+      /* An aborting teardown has already settled the waiter with its own refusal, but a stop with no abort
+         behind it can leave the waiter parked, so a failed close is recorded rather than dropped. */
+      int cr = close_owned_fd(fd);
+      if (cr != 0) push_ev(ctx, EV_PIPE_OPEN_FAIL, (uint64_t)(int64_t)cr, s->token, s->ticket);
+      return;
+    }
+    conn_t *c = slot_alloc(ctx);
+    if (c == NULL) {
+      int cr = close_owned_fd(fd);
+      push_ev(ctx, EV_PIPE_OPEN_FAIL, (uint64_t)(int64_t)(cr != 0 ? cr : UV_ENOMEM), s->token, s->ticket);
+      return;
+    }
+    uv_pipe_t *p = malloc(sizeof(*p));
+    if (p == NULL) {
+      /* No handle was initialized for this slot, so it is released here rather than through a close callback. */
+      int cr = close_owned_fd(fd);
+      if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+      c->used = 0; c->id = 0; c->owner = NULL;
+      if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+      ctx_cb_release(ctx);
+      push_ev(ctx, EV_PIPE_OPEN_FAIL, (uint64_t)(int64_t)(cr != 0 ? cr : UV_ENOMEM), s->token, s->ticket);
+      return;
+    }
+    uv_pipe_init(ctx->loop, p, 0);
+    p->data = c;
+    c->pipe = p;
+    int r = uv_pipe_open(p, (uv_file)fd);
+    if (r != 0) {
+      /* A failed `uv_pipe_open` has not adopted the descriptor, so the shim still owns it and closes it once
+         here; the initialized handle is closed so the slot's callback reference is released. */
+      int cr = close_owned_fd(fd);
+      uv_close((uv_handle_t *)p, on_open_fail_close);
+      push_ev(ctx, EV_PIPE_OPEN_FAIL, (uint64_t)(int64_t)(cr != 0 ? cr : r), s->token, s->ticket);
+      return;
+    }
+    push_ev(ctx, EV_PIPE_OPEN, (uint64_t)c->id, s->token, s->ticket);
+    return;
+  }
   if (s->kind == SUB_SIGNAL) {
     /* A signal watch: registered here, on the loop's own thread, which is the only thread that may touch a
        libuv handle. `s->want` is the signal number, `s->n` the one-shot (0) or repeating (1) flag. Both setup
@@ -2408,7 +2491,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
   /* Identity is the generation-bearing public id, not the slot: a submission still queued when its connection
      closed and the slot was reused is refused here instead of being applied to the successor. */
   int dead = !c->used || c->id != s->id;
-  int closing = !dead && uv_is_closing((uv_handle_t *)&c->handle);
+  int closing = !dead && uv_is_closing(conn_handle(c));
   int gone = dead || closing;
   switch (s->kind) {
     case SUB_READ:
@@ -2431,7 +2514,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       if (c->len > 0 || c->eof || c->rerr) {
         deliver_read(c);
       } else if (!c->reading) {
-        if (uv_read_start((uv_stream_t *)&c->handle, alloc_cb, on_read) != 0) {
+        if (uv_read_start(conn_stream(c), alloc_cb, on_read) != 0) {
           c->want = 0; c->pending = 0; c->read_ticket = 0;
           push_ev(ctx, EV_READ, (uint64_t)s->id, (uint64_t)(int64_t)UV_EIO, s->ticket);
         } else {
@@ -2453,7 +2536,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
         wv->c = c; wv->p = s->buf; wv->id = s->id; wv->ticket = s->ticket;
         ctx_cb_acquire(ctx);
         uv_buf_t bv = uv_buf_init(s->buf, (unsigned int)s->n);
-        int r = uv_write(&wv->req, (uv_stream_t *)&c->handle, &bv, 1, on_write);
+        int r = uv_write(&wv->req, conn_stream(c), &bv, 1, on_write);
         if (r != 0) {
           free(wv->p); free(wv);
           push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)r, s->ticket);
@@ -2474,7 +2557,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
         uv_buf_t bv;
         bv.base = s->buf;
         bv.len = s->n;
-        int r = uv_try_write((uv_stream_t *)&c->handle, &bv, 1);
+        int r = uv_try_write(conn_stream(c), &bv, 1);
         if (r >= 0 && (size_t)r == s->n) {
           free(wv); free(s->buf);
           push_ev(ctx, EV_WRITE, (uint64_t)s->id, 0, s->ticket);
@@ -2493,7 +2576,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       uv_buf_t rem;
       rem.base = s->buf + sent;
       rem.len = s->n - sent;
-      int q = uv_write(&wv->req, (uv_stream_t *)&c->handle, &rem, 1, on_write);
+      int q = uv_write(&wv->req, conn_stream(c), &rem, 1, on_write);
       if (q != 0) {
         c->writes--;
         free(wv->p); free(wv);
@@ -2515,7 +2598,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       int tracked = ctx != &g_default_ctx;
       if (tracked) c->writes++;
       uv_buf_t b = uv_buf_init(s->p, (unsigned int)s->n);
-      if (uv_write(&w->req, (uv_stream_t *)&c->handle, &b, 1, on_write) != 0) {
+      if (uv_write(&w->req, conn_stream(c), &b, 1, on_write) != 0) {
         if (tracked) c->writes--;
         free(w->p); free(w);
         push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_EIO, s->ticket);
@@ -2531,7 +2614,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       if (sh == NULL) { push_ev(ctx, EV_SHUTDOWN, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, s->ticket); break; }
       sh->c = c; sh->id = s->id; sh->ticket = s->ticket;
       ctx_cb_acquire(ctx);
-      if (uv_shutdown(&sh->req, (uv_stream_t *)&c->handle, on_shutdown) != 0) {
+      if (uv_shutdown(&sh->req, conn_stream(c), on_shutdown) != 0) {
         free(sh);
         push_ev(ctx, EV_SHUTDOWN, (uint64_t)s->id, (uint64_t)(int64_t)UV_EIO, s->ticket);
         ctx_cb_release(ctx);
@@ -2558,8 +2641,8 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
           push_ev(ctx, EV_READ, (uint64_t)c->id, (uint64_t)(int64_t)UV_ECANCELED, read_ticket);
         }
         c->close_ticket = s->ticket;
-        if (c->shutting) { c->want = 0; uv_read_start((uv_stream_t *)&c->handle, alloc_cb, on_drain); }
-        else uv_close((uv_handle_t *)&c->handle, on_close);
+        if (c->shutting) { c->want = 0; uv_read_start(conn_stream(c), alloc_cb, on_drain); }
+        else uv_close(conn_handle(c), on_close);
       } else {
         push_ev(ctx, EV_CLOSE, (uint64_t)s->id, 0, s->ticket);
       }
@@ -2612,7 +2695,16 @@ static void drain_submissions(loop_ctx *ctx) {
   for (int i = ctx->sub_head; i < ctx->sub_n; i++) {
     free(ctx->sub[i].p);
     free(ctx->sub[i].buf);
-    if (ctx->sub[i].kind == SUB_ACCEPT_FD && ctx->sub[i].fd >= 0) close(ctx->sub[i].fd);
+    /* An accepted descriptor is released exactly as before. A queued pipe adoption's failed close is reported
+       as an adoption failure for the event drain that follows a stopped iteration; the abort that precedes
+       every stop has already failed its waiter, so this reaches only a waiter such a stop left parked. */
+    if (ctx->sub[i].kind == SUB_PIPE_OPEN && ctx->sub[i].fd >= 0) {
+      int cr = close_owned_fd(ctx->sub[i].fd);
+      if (cr != 0)
+        push_ev(ctx, EV_PIPE_OPEN_FAIL, (uint64_t)(int64_t)cr, ctx->sub[i].token, ctx->sub[i].ticket);
+    } else if (ctx->sub[i].kind == SUB_ACCEPT_FD && ctx->sub[i].fd >= 0) {
+      close(ctx->sub[i].fd);
+    }
   }
   ctx->sub_head = 0; ctx->sub_n = 0;
   uv_mutex_unlock(&ctx->sub_lock);
@@ -2624,7 +2716,14 @@ static void drain_submissions(loop_ctx *ctx) {
 static void drop_submit_payload(submit_t *s) {
   free(s->p);
   free(s->buf);
-  if (s->kind == SUB_ACCEPT_FD && s->fd >= 0) close(s->fd);
+  if (s->kind == SUB_PIPE_OPEN && s->fd >= 0) {
+    /* The record names a registration that belonged to the retired loop epoch, and that loop's teardown already
+       failed it. There is no waiter left for this close to report to, and an event queued in the current epoch
+       would name a token that epoch's table does not hold, so the status is deliberately discarded here. */
+    (void)close_owned_fd(s->fd);
+  } else if (s->kind == SUB_ACCEPT_FD && s->fd >= 0) {
+    close(s->fd);
+  }
 }
 
 /* The loop thread's half of the queue. Submissions are applied in arrival order, and one arriving while this
@@ -2697,8 +2796,8 @@ static void close_all(loop_ctx *ctx) {
     ctx->listener_mode = 0;
   }
   for (int i = 0; i < MAX_CONN; i++)
-    if (ctx->conns[i].used && !uv_is_closing((uv_handle_t *)&ctx->conns[i].handle))
-      uv_close((uv_handle_t *)&ctx->conns[i].handle, on_close);
+    if (ctx->conns[i].used && !uv_is_closing(conn_handle(&ctx->conns[i])))
+      uv_close(conn_handle(&ctx->conns[i]), on_close);
 }
 
 /* Returns 1 when the loop was closed, freed and published as gone, 0 when `uv_loop_close` refused: the loop
@@ -3212,6 +3311,47 @@ LEAN_EXPORT lean_object *np_uv_ctx_events_ticketed(uint64_t handle) {
   CTX_RETURN(lean_io_result_mk_ok(drain_events(ctx, 1)));
 }
 
+/* **The context a live connection's slot actually belongs to.** Answers with the shim's opaque identity for the
+   context whose connection table holds `id`, or 0 when no live slot carries it. The answer is read from the
+   slot itself, so a caller that stored a context handle beside a connection cannot make this name a context
+   the connection does not live in. Created contexts are registered; the default context has no identity, so a
+   connection that lives there answers 0. Each candidate is held by a use reference while its table is read, and
+   the queue lock is taken one context at a time outside the registry lock. */
+LEAN_EXPORT lean_object *np_uv_conn_context_owner(uint32_t id) {
+  if (id == 0) return lean_io_result_mk_ok(lean_box_uint64(0));
+  uv_once(&g_ctx_lock_once, init_ctx_registry);
+  if (!g_ctx_lock_up) return lean_io_result_mk_ok(lean_box_uint64(0));
+  uv_mutex_lock(&g_ctx_lock);
+  size_t n = g_ctx_entries_n;
+  ctx_entry **snap = (n > 0) ? malloc(n * sizeof(*snap)) : NULL;
+  if (n > 0 && snap == NULL) {
+    uv_mutex_unlock(&g_ctx_lock);
+    return lean_io_result_mk_error(lean_mk_io_user_error(
+      lean_mk_string("Io.Conn.nativeContext?: the context snapshot could not be allocated")));
+  }
+  size_t m = 0;
+  for (size_t i = 0; i < n; i++) {
+    ctx_entry *e = g_ctx_entries[i];
+    if (e != NULL && !e->sealed) { e->uses++; snap[m++] = e; }
+  }
+  uv_mutex_unlock(&g_ctx_lock);
+  uint64_t found = 0;
+  for (size_t i = 0; i < m; i++) {
+    ctx_entry *e = snap[i];
+    loop_ctx *c = e->ctx;
+    if (found == 0 && c->mutex_up) {
+      uv_mutex_lock(&c->sub_lock);
+      for (int s = 0; s < MAX_CONN; s++) {
+        if (c->conns[s].used && c->conns[s].id == id) { found = e->id; break; }
+      }
+      uv_mutex_unlock(&c->sub_lock);
+    }
+    ctx_release(e);
+  }
+  free(snap);
+  return lean_io_result_mk_ok(lean_box_uint64(found));
+}
+
 /* Consume the bytes the named read completion delivered. A nonzero ticket is honoured only when the full
    identity, the current read ticket and the delivered record all agree; a partial take retains the read ticket
    until that record is exhausted, and a mismatch consumes nothing and mutates nothing. Ticket 0 is the legacy
@@ -3258,7 +3398,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_take_t(uint64_t handle, uint32_t full_id, uin
   }
   c->want = 0;
   if (!c->reading && !c->eof && !c->rerr) {
-    if (uv_read_start((uv_stream_t *)&c->handle, alloc_cb, on_read) == 0) c->reading = 1;
+    if (uv_read_start(conn_stream(c), alloc_cb, on_read) == 0) c->reading = 1;
   }
   CTX_RETURN(lean_io_result_mk_ok(arr));
 }
@@ -3375,6 +3515,264 @@ static uint32_t legacy_conn_id_affine(uint64_t handle, uint32_t idx, int *owner_
   uint32_t id = legacy_slot_id(ctx, idx);
   ctx_release(ref);
   return id;
+}
+
+/* **A one-shot socket-buffer bound for the next pipe pair, test-only.** `np_uv_pipe_test_configure_next_pair`
+   arms it and `np_uv_pipe_pair` consumes it for the one pair-creation attempt that follows, so a pair created
+   without an armed setting keeps the host's own buffer sizes. It is a test control for a bounded-pair premise,
+   not library surface: C6 of `LeanIn/Exe/PipeTest.lean` is its only caller.
+
+   Both descriptors are bounded in both directions, because either end of a connected pair can carry either
+   direction. Every effective value is read back and compared with the armed maximum, and the pair is refused
+   rather than accepted when any set or query fails, an effective value is not positive, or an effective value
+   is above that maximum; the refusal closes both descriptors and reports the cause — plus any descriptor whose
+   cleanup close failed — as this call's own error. Host defaults are never substituted for a bound that could
+   not be applied. */
+static struct {
+  int armed;
+  uint32_t requested;
+  uint32_t max_effective;
+} g_pipe_pair_bound;
+static uv_mutex_t g_pipe_pair_bound_lock;
+static int g_pipe_pair_bound_lock_up;
+static uv_once_t g_pipe_pair_bound_once = UV_ONCE_INIT;
+
+static void init_pipe_pair_bound(void) {
+  g_pipe_pair_bound_lock_up = (uv_mutex_init(&g_pipe_pair_bound_lock) == 0);
+}
+
+/* Arm the setting for the next pair-creation attempt. Returns 1 when it was recorded and 0 when its lock could
+   not be initialised, in which case the next pair is an ordinary unbounded one. */
+static int pipe_pair_bound_arm(uint32_t requested, uint32_t max_effective) {
+  uv_once(&g_pipe_pair_bound_once, init_pipe_pair_bound);
+  if (!g_pipe_pair_bound_lock_up) return 0;
+  uv_mutex_lock(&g_pipe_pair_bound_lock);
+  g_pipe_pair_bound.armed = 1;
+  g_pipe_pair_bound.requested = requested;
+  g_pipe_pair_bound.max_effective = max_effective;
+  uv_mutex_unlock(&g_pipe_pair_bound_lock);
+  return 1;
+}
+
+/* Take the armed setting for the pair about to be created, disarming it in the same critical section so one
+   setting can never bound two pairs. Returns 1 when a setting was armed. */
+static int pipe_pair_bound_take(uint32_t *requested, uint32_t *max_effective) {
+  uv_once(&g_pipe_pair_bound_once, init_pipe_pair_bound);
+  if (!g_pipe_pair_bound_lock_up) return 0;
+  int armed;
+  uv_mutex_lock(&g_pipe_pair_bound_lock);
+  armed = g_pipe_pair_bound.armed;
+  if (armed) {
+    *requested = g_pipe_pair_bound.requested;
+    *max_effective = g_pipe_pair_bound.max_effective;
+    g_pipe_pair_bound.armed = 0;
+  }
+  uv_mutex_unlock(&g_pipe_pair_bound_lock);
+  return armed;
+}
+
+/* Why an armed bound could not be applied to a fresh pair. `which` names the first failing step, `end` the
+   descriptor it failed on, `opt` the socket option, and `err`/`effective` what that step reported. */
+typedef struct {
+  int which;      /* 0 = the request itself is not applicable, 1 = setsockopt, 2 = getsockopt, 3 = above maximum,
+                     4 = an effective value that is not positive */
+  int end;        /* descriptor index, or -1 when no descriptor was reached */
+  int opt;        /* SO_SNDBUF/SO_RCVBUF, or 0 when no option was reached */
+  int err;        /* native errno from a failed set or query, 0 otherwise */
+  int effective;  /* the value read back when it was nonpositive or above the armed maximum */
+} pipe_pair_bound_failure_t;
+
+/* Apply the armed bound to both ends of a fresh pair. On success answer 1; otherwise answer 0 and record the
+   first step that refused it in `why`, so the creating call can name the cause instead of falling back to the
+   host's defaults. */
+static int pipe_pair_bound_apply(int fds[2], uint32_t requested, uint32_t max_effective,
+                                 pipe_pair_bound_failure_t *why) {
+  memset(why, 0, sizeof *why);
+  why->end = -1;
+  if (requested == 0 || requested > max_effective || requested > 0x7fffffffU) return 0;
+  for (int end = 0; end < 2; end++) {
+    for (int opt = 0; opt < 2; opt++) {
+      int name = opt == 0 ? SO_SNDBUF : SO_RCVBUF;
+      int want = (int)requested;
+      int effective = 0;
+      socklen_t len = sizeof effective;
+      if (setsockopt(fds[end], SOL_SOCKET, name, &want, sizeof want) != 0) {
+        why->which = 1; why->end = end; why->opt = name; why->err = errno;
+        return 0;
+      }
+      if (getsockopt(fds[end], SOL_SOCKET, name, &effective, &len) != 0) {
+        why->which = 2; why->end = end; why->opt = name; why->err = errno;
+        return 0;
+      }
+      /* A nonpositive report is not a buffer of zero or fewer bytes: the kernel answered something this bound
+         cannot reason about, so it is refused as its own cause rather than described as a maximum violation. */
+      if (effective <= 0) {
+        why->which = 4; why->end = end; why->opt = name; why->effective = effective;
+        return 0;
+      }
+      if ((uint32_t)effective > max_effective) {
+        why->which = 3; why->end = end; why->opt = name; why->effective = effective;
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static const char *pipe_pair_bound_option_name(int opt) {
+  return opt == SO_SNDBUF ? "SO_SNDBUF" : "SO_RCVBUF";
+}
+
+/* The creating call's failure for a pair an armed bound refused. It names the bound's cause and every
+   descriptor whose cleanup close reported a status. Each close is attempted exactly once and never retried, so
+   a status here means that descriptor may still be open; no close result is discarded. */
+static lean_object *pipe_pair_bound_failure_result(uint32_t requested, uint32_t max_effective,
+                                                   const pipe_pair_bound_failure_t *why,
+                                                   int close0, int close1) {
+  char cause[192];
+  char cleanup[192];
+  char msg[448];
+  if (why->which == 1 || why->which == 2) {
+    snprintf(cause, sizeof cause, "%s(%s) on descriptor %d failed: %s (%d)",
+             why->which == 1 ? "setsockopt" : "getsockopt",
+             pipe_pair_bound_option_name(why->opt), why->end,
+             uv_err_name(uv_translate_sys_error(why->err)), why->err);
+  } else if (why->which == 3) {
+    snprintf(cause, sizeof cause, "%s on descriptor %d reported %d bytes, above the armed maximum %u",
+             pipe_pair_bound_option_name(why->opt), why->end, why->effective,
+             (unsigned)max_effective);
+  } else if (why->which == 4) {
+    snprintf(cause, sizeof cause,
+             "%s on descriptor %d reported the nonpositive effective value %d",
+             pipe_pair_bound_option_name(why->opt), why->end, why->effective);
+  } else {
+    snprintf(cause, sizeof cause,
+             "the armed request of %u bytes is not applicable within the effective maximum of %u bytes",
+             (unsigned)requested, (unsigned)max_effective);
+  }
+  cleanup[0] = '\0';
+  size_t at = 0;
+  if (close0 != 0 && at < sizeof cleanup) {
+    int n = snprintf(cleanup + at, sizeof cleanup - at,
+                     " descriptor 0 close: %s (%d);", uv_err_name(close0), close0);
+    if (n > 0) at += (size_t)n;
+  }
+  if (close1 != 0 && at < sizeof cleanup) {
+    int n = snprintf(cleanup + at, sizeof cleanup - at,
+                     " descriptor 1 close: %s (%d);", uv_err_name(close1), close1);
+    if (n > 0) at += (size_t)n;
+  }
+  if (cleanup[0] != '\0')
+    snprintf(msg, sizeof msg,
+             "a bounded pipe pair could not be configured: %s; releasing both descriptors failed:%s",
+             cause, cleanup);
+  else
+    snprintf(msg, sizeof msg,
+             "a bounded pipe pair could not be configured: %s; both descriptors were released", cause);
+  return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
+}
+
+/* Arm the one-shot bound for the next pipe pair. Exported for the test driver only; it changes no pair's
+   behavior unless the pair is the next one created after this call. */
+LEAN_EXPORT lean_object *np_uv_pipe_test_configure_next_pair(uint32_t requested, uint32_t max_effective) {
+  if (!pipe_pair_bound_arm(requested, max_effective))
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(
+      "the next pipe pair's buffer bound could not be armed: its lock is unavailable")));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* **A local pipe pair.** `socketpair(AF_UNIX, SOCK_STREAM)` creates one connected byte stream with two ends
+   whose descriptors belong to the caller until each end is adopted. The descriptors are returned bare and in
+   host order: an empty array reports a refused `socketpair`; an armed test bound that could not be applied is
+   reported as this call's own error, naming the cause and any descriptor whose cleanup close failed, and both
+   descriptors have then already been released or the error names the one that may still be open. */
+LEAN_EXPORT lean_object *np_uv_pipe_pair(void) {
+  uint32_t requested = 0, max_effective = 0;
+  int bounded = pipe_pair_bound_take(&requested, &max_effective);
+  int fds[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  if (bounded) {
+    pipe_pair_bound_failure_t why;
+    if (!pipe_pair_bound_apply(fds, requested, max_effective, &why)) {
+      /* The pair is refused, so it is never handed out. Both descriptors are released exactly once here, and
+         each close result is carried into the failure rather than discarded: a nonzero status means that
+         descriptor may still be open, which the caller has to learn. */
+      int close0 = close_owned_fd(fds[0]);
+      int close1 = close_owned_fd(fds[1]);
+      return pipe_pair_bound_failure_result(requested, max_effective, &why, close0, close1);
+    }
+  }
+  lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(2));
+  arr = lean_array_push(arr, lean_box_uint32((uint32_t)fds[0]));
+  arr = lean_array_push(arr, lean_box_uint32((uint32_t)fds[1]));
+  return lean_io_result_mk_ok(arr);
+}
+
+/* A native close failure as the actionable `IO.Error` a Lean caller sees: libuv's name for the negated native
+   status, in the shape `libuvError` builds. `what` names the operation that was releasing the descriptor. */
+static lean_object *pipe_close_error(const char *what, int status) {
+  char msg[192];
+  snprintf(msg, sizeof msg, "%s: %s (%d)", what, uv_err_name(status), status);
+  return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
+}
+
+/* Release a descriptor a refused adoption still owns. Answers NULL on success, or the `IO.Error` the caller
+   raises when the close itself failed, so a refusal is never reported as a success that leaked the descriptor. */
+static lean_object *refused_pipe_close(int fd) {
+  int cr = close_owned_fd(fd);
+  if (cr == 0) return NULL;
+  return pipe_close_error("a refused pipe adoption could not close its descriptor", cr);
+}
+
+/* Close a pipe-pair descriptor that will not be adopted. Reached through the internal pipe bindings with a
+   descriptor `np_uv_pipe_pair` handed out, and nothing here validates that provenance: any nonnegative
+   descriptor is closed, so keeping the descriptor pair-owned is the caller's obligation. A failed close raises
+   the native status rather than reporting success; the descriptor is not retried, because its state after the
+   failure is unspecified. */
+LEAN_EXPORT lean_object *np_uv_pipe_fd_close(uint32_t fd) {
+  int32_t sfd = (int32_t)fd;
+  if (sfd >= 0) {
+    int cr = close_owned_fd(sfd);
+    if (cr != 0) return pipe_close_error("closing a pipe-pair descriptor failed", cr);
+  }
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* **Adopt one pipe-pair end into `handle`'s context.** The loop thread allocates the slot, opens the descriptor
+   as a `uv_pipe_t`, and reports the completed adoption as EV_PIPE_OPEN under `token`; a failure is
+   EV_PIPE_OPEN_FAIL under the same token. The shim owns `fd` in every case: a queued record's descriptor is
+   closed by whichever loop drains it, a refused call closes it here, and a failed `uv_pipe_open` leaves it
+   unadopted and closes it here. Returns 1 when the record was queued and 0 when the loop refused the call; a
+   refused call whose own release of the descriptor fails raises that close failure instead of returning 0, so
+   the caller learns the descriptor was not released. The submission is queue-based, so any thread may ask for
+   an end to be adopted on a loop it does not own. */
+LEAN_EXPORT lean_object *np_uv_ctx_pipe_open(uint64_t handle, uint32_t fd, uint32_t token, uint64_t ticket) {
+  int32_t sfd = (int32_t)fd;
+  if (sfd < 0) return lean_io_result_mk_ok(lean_box_uint32(0));
+  CTX_ADMIT(handle) {
+    lean_object *refused = refused_pipe_close(sfd);
+    if (refused != NULL) return refused;
+    return lean_io_result_mk_ok(lean_box_uint32(0));
+  }
+  if (!ctx->mutex_up) {
+    lean_object *refused = refused_pipe_close(sfd);
+    if (refused != NULL) CTX_RETURN(refused);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  uv_mutex_lock(&ctx->sub_lock);
+  if (ctx->loop == NULL || ctx->sub_n >= MAX_SUBMIT || (handle != 0 && ctx->stopping)) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    lean_object *refused = refused_pipe_close(sfd);
+    if (refused != NULL) CTX_RETURN(refused);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  submit_t *s = &ctx->sub[ctx->sub_n++];
+  memset(s, 0, sizeof(*s));
+  s->kind = SUB_PIPE_OPEN; s->fd = sfd; s->token = token; s->ticket = ticket; s->epoch = ctx->epoch;
+  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  uv_mutex_unlock(&ctx->sub_lock);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
 
 /* **The legacy per-context exports.** Each keeps the exact signature and meaning it had before the private
@@ -3631,7 +4029,10 @@ LEAN_EXPORT lean_object *np_uv_resolve_late(void) { return np_uv_ctx_resolve_lat
 
 /* **A context of its own.** `np_uv_ctx_new` returns an opaque identity (never 0, which names the default
    context) and `np_uv_ctx_free` releases exactly that context: its handles, requests, event buffer, raw
-   registrations and locks. A nonzero context is bound to one immutable owner thread by the private Lean
+   registrations and locks. `np_uv_ctx_free_counted` runs the same release and returns its result with the
+   context's final resolution counts, read after the teardown's close callbacks and before its storage is
+   released; the status-only export keeps the ABI its existing bindings use. A nonzero context is bound to one
+   immutable owner thread by the private Lean
    binding's native `np_uv_ctx_bind_owner`; no loop-affine call claims it, and only that owner may drive it or
    release it. The static default context keeps its old multi-thread `DriverLease` behavior. Teardown runs the
    context's own close
@@ -3722,11 +4123,33 @@ LEAN_EXPORT lean_object *np_uv_ctx_bind_owner(uint64_t handle) {
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ok));
 }
 
-LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
+/* The counted release payload: three little-endian 64-bit words — the release result, then the context's final
+   resolution `started` and `late` counts. The words are written byte by byte, so the Lean side reads one layout
+   on any host. */
+static void put_u64le(unsigned char *p, uint64_t v) {
+  for (int i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (8 * i));
+}
+
+static lean_object *ctx_free_counted_result(uint32_t result, uint64_t started, uint64_t late) {
+  lean_object *payload = lean_alloc_sarray(1, 24, 24);
+  unsigned char *p = lean_sarray_cptr(payload);
+  put_u64le(p, (uint64_t)result);
+  put_u64le(p + 8, started);
+  put_u64le(p + 16, late);
+  return payload;
+}
+
+/* Release one context and report its result and, on a complete teardown, the context's final resolution counts.
+   The counts are read after every close callback the teardown ran and before the context's locks and storage are
+   released, so a callback that only ran while the loop was being closed is included. A refusal or a partial
+   teardown retires nothing, so its counts are zero. */
+static uint32_t ctx_free_impl(uint64_t handle, uint64_t *final_started, uint64_t *final_late) {
+  *final_started = 0;
+  *final_late = 0;
   /* Handle 0 names the static default context, which is never released. */
-  if (handle == 0) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (handle == 0) return 0;
   uv_once(&g_ctx_lock_once, init_ctx_registry);
-  if (!g_ctx_lock_up || !g_ctx_cond_up) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!g_ctx_lock_up || !g_ctx_cond_up) return 0;
 
   /* Check the owner and seal in one critical section. A bound context may only be freed by its owner, and that
      refusal happens before the seal, the stop/wake, the use drain or any other mutation, so the owner can still
@@ -3738,12 +4161,12 @@ LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
   ctx_entry *e = ctx_entry_find(handle);
   if (e == NULL || e->sealed) {
     uv_mutex_unlock(&g_ctx_lock);
-    return lean_io_result_mk_ok(lean_box_uint32(0));
+    return 0;
   }
   ctx_owner *owner = __atomic_load_n(&e->owner, __ATOMIC_ACQUIRE);
   if (owner != NULL && !uv_thread_equal(&owner->tid, &self)) {
     uv_mutex_unlock(&g_ctx_lock);
-    return lean_io_result_mk_ok(lean_box_uint32(0));
+    return 0;
   }
   e->sealed = 1;
   /* Drain the calls admitted before the seal. The condition releases the registry lock while it waits, so a
@@ -3773,7 +4196,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
       uv_mutex_lock(&g_ctx_lock);
       e->sealed = 0;
       uv_mutex_unlock(&g_ctx_lock);
-      return lean_io_result_mk_ok(lean_box_uint32(0));
+      return 0;
     }
   } else {
     raw_drain(ctx);
@@ -3788,7 +4211,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
   uv_mutex_lock(&g_ctx_lock);
   if (!ctx_uses_retired(e) || e->callbacks != 0) {
     uv_mutex_unlock(&g_ctx_lock);
-    return lean_io_result_mk_ok(lean_box_uint32(0));
+    return 0;
   }
   owner = __atomic_load_n(&e->owner, __ATOMIC_ACQUIRE);
   ctx_entry *removed = ctx_entry_remove(handle, ctx);
@@ -3799,8 +4222,13 @@ LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
     owner->reg->uses--;
   }
   uv_mutex_unlock(&g_ctx_lock);
-  if (removed == NULL) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (removed == NULL) return 0;
 
+  /* Every close callback the teardown owned has run, and the owner discipline admits no new resolver call, so
+     the counts read now are the context's final ones. Read them before the lock that guards them is destroyed. */
+  uint64_t res_live_final;
+  res_counts_read(ctx, final_started, &res_live_final, final_late);
+  (void)res_live_final;
   free(ctx->ev);
   ctx->ev = NULL; ctx->ev_n = 0; ctx->ev_cap = 0;
   if (ctx->mutex_up) uv_mutex_destroy(&ctx->sub_lock);
@@ -3810,5 +4238,21 @@ LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
   free(ctx);
   free(owner);
   free(removed);
-  return lean_io_result_mk_ok(lean_box_uint32(1));
+  return 1;
+}
+
+/* The status-only release keeps the ABI its existing bindings use; a caller that also needs the final counters
+   uses the counted form, whose payload `npUvCtxFreeNative` decodes. */
+LEAN_EXPORT lean_object *np_uv_ctx_free(uint64_t handle) {
+  uint64_t started, late;
+  uint32_t result = ctx_free_impl(handle, &started, &late);
+  (void)started;
+  (void)late;
+  return lean_io_result_mk_ok(lean_box_uint32(result));
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_free_counted(uint64_t handle) {
+  uint64_t started, late;
+  uint32_t result = ctx_free_impl(handle, &started, &late);
+  return lean_io_result_mk_ok(ctx_free_counted_result(result, started, late));
 }
