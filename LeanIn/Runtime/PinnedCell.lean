@@ -20,7 +20,7 @@ depth and take counters without a payload reader or a lock.
 
 **Lifetime.** The cell is an external object: its shell finalizer is the fallback for a carrier that never reaches
 owner teardown. The owner's exit after its final drain calls `destroy`, which releases every queued reference
-once and leaves a tombstone; the later shell finalizer then releases no further queued references, though it still destroys the cell mutex and frees the shell. A cell for a never-started or
+once and leaves a tombstone; the later shell finalizer then releases no further queued references, though it still destroys the cell mutex and frees the shell. A push onto a destroyed cell consumes the item's reference exactly once and appends nothing, marking nothing and changing no counter or readiness word, because the tombstone means the lane can never serve again. A cell for a never-started or
 aborted carrier is reclaimed by that finalizer alone. There is no caller-invoked public destroy route: the
 executor drives the normal teardown through `carrierShift`/`stop` (`drainAfterStop`), the benchmark harness
 exercises that explicit path, and the shell finalizer covers teardown a carrier never reaches.
@@ -46,7 +46,8 @@ carriers; its class's empty traversal is what keeps marking the shell from enume
 @[extern "np_pinned_cell_new"] opaque new : IO PinnedCell
 
 /-- **The owner's private append.** No mutex is taken: only the owning worker appends here, and it marks the
-payload multi-threaded immediately before the append. Published as a raw `Unit`. -/
+payload multi-threaded immediately before the append. A push onto a destroyed cell consumes the item's
+reference exactly once and appends nothing. Published as a raw `Unit`. -/
 @[extern "np_pinned_cell_push_owner"] opaque pushOwner {α : Type} (cell : @& PinnedCell) (item : α) :
   BaseIO Unit
 
@@ -57,8 +58,9 @@ Returns `1` when the item was accepted and `0` when it was refused. -/
   (item : α) : BaseIO UInt64
 
 /-- **A close-path settlement.** The caller's arbitration already accepted this item, so the append takes the
-submission mutex and publishes readiness without consulting admission. Used by `Executor.stop` and by an
-accepted foreign stop registration. -/
+submission mutex and publishes readiness without consulting admission. A push onto a destroyed cell consumes
+the item's reference exactly once and appends nothing. Used by `Executor.stop` and by an accepted foreign stop
+registration. -/
 @[extern "np_pinned_cell_push_after_close"] opaque pushAfterClose {α : Type} (cell : @& PinnedCell)
   (item : α) : BaseIO Unit
 

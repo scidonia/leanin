@@ -9,9 +9,10 @@
 #   nix develop -c bash tests/group-listener-lifetime-contract.sh F5G3
 #   nix develop -c bash tests/group-listener-lifetime-contract.sh F5G4
 #
-# Exit status: 0 the selected scenario's Then holds; 1 the selected scenario's own Then does not hold; 2 a
-# setup error before the assertion (the controls executable did not build, the caller did not compile or link,
-# the caller exited without one complete record, the route published no address for the caller to act on, the
+# Exit status: 0 the selected scenario's Then holds; 1 the selected scenario's own Then does not hold (in the
+# no-result scenarios F5G3/F5G4, a caller that dies before printing its scenario record); 2 a setup error before
+# the assertion (the controls executable did not build, the caller did not compile or link, a raw-exit caller or
+# a caller that exited 0 left no complete record, the route published no address for the caller to act on, the
 # handler marker is absent, the observed outer error is not the raw-exit scenario's own sentinel, or the caller
 # did not finish within the watchdog).
 #
@@ -378,6 +379,26 @@ finish_scenario() {
   [ "$rc" -eq 0 ] || setup_error "the caller exited $rc" "$(tail -n 20 "$log")"
 }
 
+# finish_no_result_scenario <log> <name> — the no-result scenarios have no returned pair to read a carrier
+# count or an inner .error from, so a caller that dies before printing its scenario record is the scenario's own
+# Then failing: the record the Then reads is absent. The watchdog expiry remains a setup error.
+finish_no_result_scenario() {
+  local log="$1" name="$2" rc ready panic
+  wait "$helper_pid"
+  rc=$?
+  helper_pid=""
+  [ "$rc" -ne 124 ] || setup_error "the caller did not finish within ${watchdog}s" "$(tail -n 20 "$log")"
+  if [ "$rc" -ne 0 ]; then
+    ready="$(grep '^gl|ready=' "$log" | head -1)"
+    [ -n "$ready" ] || ready="(no ready line)"
+    panic="$(grep -m1 'INTERNAL PANIC' "$log" || true)"
+    [ -n "$panic" ] || panic="(no INTERNAL PANIC line)"
+    assertion_failed "the $name caller exited $rc before producing the gl|scenario=$name| record the Then reads: there is no returned pair to read a carrier count or an inner .error from" \
+      "ready: $ready" \
+      "panic: $panic"
+  fi
+}
+
 scenario_record() {
   local log="$1" name="$2" count line
   count="$(grep -c "^gl|scenario=$name|" "$log" || true)"
@@ -495,14 +516,14 @@ run_f5g2() {
 run_f5g3() {
   local log="$tmp/f5g3.log"
   start_scenario F5G3 "$log"
-  finish_scenario "$log"
+  finish_no_result_scenario "$log" F5G3
   check_f5g3 "$log"
 }
 
 run_f5g4() {
   local log="$tmp/f5g4.log"
   start_scenario F5G4 "$log"
-  finish_scenario "$log"
+  finish_no_result_scenario "$log" F5G4
   check_f5g4 "$log"
 }
 
