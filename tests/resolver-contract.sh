@@ -568,9 +568,15 @@ check_doc1() {
   contains "$resolve_block" "np_uv_ctx_resolve(0, host, token)" ||
     { note "DOC1|fail|c/netuv.c np_uv_resolve does not delegate to the default loop context"; bad=1; }
 
-  ctx_resolve_block="$(awk '/^LEAN_EXPORT lean_object \*np_uv_ctx_resolve\(/{f=1} f{print} f && /^}$/{exit}' c/netuv.c)"
-  contains "$ctx_resolve_block" "ctx->sub[ctx->sub_n].kind = SUB_RESOLVE" ||
-    { note "DOC1|fail|c/netuv.c the context resolver does not enqueue a SUB_RESOLVE submission"; bad=1; }
+  resolve_wrapper="$(awk '/^LEAN_EXPORT lean_object \*np_uv_ctx_resolve\(/{f=1} f{print} f && /^}$/{exit}' c/netuv.c)"
+  contains "$resolve_wrapper" "np_uv_ctx_resolve_t(handle, host, token, 0)" ||
+    { note "DOC1|fail|c/netuv.c np_uv_ctx_resolve does not delegate to the timed submission"; bad=1; }
+
+  ctx_resolve_block="$(awk '/^LEAN_EXPORT lean_object \*np_uv_ctx_resolve_t\(/{f=1} f{print} f && /^}$/{exit}' c/netuv.c)"
+  contains "$ctx_resolve_block" "submit_t *s = &ctx->sub[ctx->sub_n++]" ||
+    { note "DOC1|fail|c/netuv.c the timed resolver does not allocate a submission-queue slot"; bad=1; }
+  contains "$ctx_resolve_block" "s->kind = SUB_RESOLVE" ||
+    { note "DOC1|fail|c/netuv.c the timed resolver does not enqueue a SUB_RESOLVE submission"; bad=1; }
 
   # Only `apply_submit`'s `SUB_RESOLVE` branch, ending at that branch's own closing brace, so a call in a later
   # branch or elsewhere in the file cannot satisfy the check.

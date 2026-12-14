@@ -10,6 +10,10 @@
 #   nix develop -c bash tests/tcp-client-contract.sh TC7   # T5, stop path
 #   nix develop -c bash tests/tcp-client-contract.sh TC8   # T6, close wakes
 #   nix develop -c bash tests/tcp-client-contract.sh TC9   # loop lifetime across runOn
+#   nix develop -c bash tests/tcp-client-contract.sh PH1   # pinned host connect, owner check
+#   nix develop -c bash tests/tcp-client-contract.sh PH2   # pinned host resolver failure
+#   nix develop -c bash tests/tcp-client-contract.sh PH3   # pinned host deadline, lookup + attempt
+#   nix develop -c bash tests/tcp-client-contract.sh PH4   # pinned host empty resolution
 #
 # The fixture is local only. A watchdog bounds a hang; it does not establish timing or causality.
 set -u -o pipefail
@@ -488,8 +492,25 @@ tc9() {
   grep -v 'LeanIn/Exe/TcpClient\.c\.o\.export' "$RSP" >"$link" ||
     setup_error "could not read the link response file: $RSP"
 
+  # Load the built interpreter implementation of `AtomicUInt64` (plus the shim providing its C symbol) for
+  # the compile step, since the interpreter runs imported module initializers.
+  local atomic_obj=".lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+  local netuv_lib=".lake/build/lib/libnetuv.a"
+  local loader="$tmp/tc9-atomic.so"
+  if ! timeout 1800 lake build LeanIn.Runtime.AtomicUInt64:c.o.export netuv >"$tmp/tc9-loader-build.log" 2>&1; then
+    setup_error "the loop-lifetime loader's native dependencies did not build" "$(tail -n 20 "$tmp/tc9-loader-build.log")"
+  fi
+  [ -f "$atomic_obj" ] ||
+    setup_error "missing interpreter object: $atomic_obj" "run: lake build LeanIn.Runtime.AtomicUInt64"
+  [ -f "$netuv_lib" ] ||
+    setup_error "missing socket shim archive: $netuv_lib" "run: lake build netuv"
+  if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$loader" "$atomic_obj" "$netuv_lib" -luv \
+      >"$tmp/tc9-loader.log" 2>&1; then
+    setup_error "the loop-lifetime interpreter library did not build" "$(tail -n 20 "$tmp/tc9-loader.log")"
+  fi
+
   driver_source "$tmp/LoopLifetime.lean"
-  bounded_build lake env lean --stdin -c "$tmp/LoopLifetime.c" <"$tmp/LoopLifetime.lean" \
+  bounded_build lake env lean --load-dynlib="$loader" --stdin -c "$tmp/LoopLifetime.c" <"$tmp/LoopLifetime.lean" \
     >"$tmp/tc9-lean.log" 2>&1 ||
     setup_error "the loop-lifetime driver did not compile" "$(tail -n 20 "$tmp/tc9-lean.log")"
   [ -s "$tmp/LoopLifetime.c" ] || setup_error "the loop-lifetime driver produced no C output"
@@ -532,6 +553,124 @@ s.close()
   note "TC9|ok|$output"
 }
 
+ph1() {
+  local port output rc
+  python3 -u -c '
+import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+print(s.getsockname()[1], flush=True)
+c, _ = s.accept()
+while True:
+    data = c.recv(4096)
+    if not data:
+        break
+    c.sendall(data)
+c.close()
+s.close()
+' >"$tmp/ph1.port" 2>"$tmp/ph1.err" &
+  server_pid=$!
+  port="$(echo_port "$tmp/ph1.port")" || setup_error "the pinned-host echo fixture did not report its port"
+  output="$(bounded "$EXE" pinnedhost "$port" hello 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || { note "PH1 exit=$rc output=$output"; return 1; }
+  [ "$output" = "tcpClient|pinnedhost|connect=ok|sent=5|received=hello|foreignError=io|foreignDetail=PinnedClient: operation is not on its owning carrier|ownerReceived=control|close=ok" ] || {
+    note "PH1 unexpected output: [$output]"
+    return 1
+  }
+  # The fixture exits once it has served the exchange; keep the pid until the assertions pass so a
+  # failure return leaves it to the exit trap instead of leaking a process blocked in accept.
+  server_pid=""
+  note "PH1|ok|$output"
+}
+
+ph2() {
+  local port output rc
+  python3 -u -c '
+import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+print(s.getsockname()[1], flush=True)
+c, _ = s.accept()
+data = c.recv(4096)
+c.sendall(data)
+c.close()
+s.close()
+' >"$tmp/ph2.port" 2>"$tmp/ph2.err" &
+  server_pid=$!
+  port="$(echo_port "$tmp/ph2.port")" || setup_error "the resolver-failure control fixture did not report its port"
+  output="$(bounded "$EXE" pinnedhostfail "$port" 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || { note "PH2 exit=$rc output=$output"; return 1; }
+  [ "$output" = "tcpClient|pinnedhostfail|connectError=dns|connectDetail=scripted resolution failure|control=ok|received=control" ] || {
+    note "PH2 unexpected output: [$output]"
+    return 1
+  }
+  server_pid=""
+  note "PH2|ok|$output"
+}
+
+ph3() {
+  local port output rc
+  output="$(bounded "$EXE" pinnedhoststall 9 50 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || { note "PH3 stall exit=$rc output=$output"; return 1; }
+  [ "$output" = "tcpClient|pinnedhoststall|connectError=deadline|completed=yes" ] || {
+    note "PH3 stall unexpected output: [$output]"
+    return 1
+  }
+  note "PH3|stall|ok|$output"
+
+  python3 -u -c '
+import socket, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(0)
+port = s.getsockname()[1]
+print(port, flush=True)
+held = []
+for _ in range(24):
+    c = socket.socket()
+    c.setblocking(False)
+    try:
+        c.connect_ex(("127.0.0.1", port))
+    except OSError:
+        pass
+    held.append(c)
+time.sleep(8)
+' >"$tmp/ph3.port" 2>"$tmp/ph3.err" &
+  server_pid=$!
+  port="$(echo_port "$tmp/ph3.port")" || setup_error "the pinned-host deadline fixture did not report its port"
+  output="$(bounded "$EXE" pinnedhostdeadline "$port" 200 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || { note "PH3 deadline exit=$rc output=$output"; return 1; }
+  [ "$output" = "tcpClient|pinnedhostdeadline|connectError=deadline" ] || {
+    note "PH3 deadline unexpected output: [$output]"
+    return 1
+  }
+  # The deadline fixture exits after its own bounded sleep; keep the pid until the assertions pass so a
+  # failure return leaves it to the exit trap.
+  server_pid=""
+  note "PH3|deadline|ok|$output"
+}
+
+ph4() {
+  local output rc
+  output="$(bounded "$EXE" pinnedhostempty 9 2>&1)"
+  rc=$?
+  [ "$rc" -eq 0 ] || { note "PH4 exit=$rc output=$output"; return 1; }
+  [ "$output" = "tcpClient|pinnedhostempty|connectError=dns|connectDetail=the resolver returned no addresses for pinned.test" ] || {
+    note "PH4 unexpected output: [$output]"
+    return 1
+  }
+  note "PH4|ok|$output"
+}
+
 for id in "$@"; do
   case "$id" in
     TC1) tc1 || failures=$((failures + 1)) ;;
@@ -543,11 +682,15 @@ for id in "$@"; do
     TC7) tc7 || failures=$((failures + 1)) ;;
     TC8) tc8 || failures=$((failures + 1)) ;;
     TC9) tc9 || failures=$((failures + 1)) ;;
-    *) setup_error "unknown scenario: $id" "expected TC1-TC9" ;;
+    PH1) ph1 || failures=$((failures + 1)) ;;
+    PH2) ph2 || failures=$((failures + 1)) ;;
+    PH3) ph3 || failures=$((failures + 1)) ;;
+    PH4) ph4 || failures=$((failures + 1)) ;;
+    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4" ;;
   esac
 done
 
 if [ "$#" -eq 0 ]; then
-  setup_error "no scenario named" "expected TC1-TC9"
+  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4"
 fi
 exit "$failures"

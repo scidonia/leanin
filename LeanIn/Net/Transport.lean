@@ -97,6 +97,28 @@ structure Transport (α : Type) where
     Task.Task Unit → Option Std.Time.Millisecond.Offset →
     Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))) := none
 
+/-- **A connected byte stream**, parameterized by the carrier's own error type `ε` and its handle type `α`.
+This is the connected-stream interface: a carrier implements `read`, `write`, `flush` and `close`, and every
+operation reports on that carrier's own error channel rather than on one fixed channel.
+
+`read` returns at most the requested number of bytes, or `none` at end of stream, so a caller loops. `write`
+returns how many bytes the carrier accepted, which may be fewer than the buffer's length; a caller that must
+send the whole buffer advances by that count and retries. A `write` error is terminal for the stream: the
+accepted count of the failed call is unspecified (the TCP adapter accepts zero and reports all-or-error), and
+the caller must abandon the stream rather than retry or flush it. `flush` pushes whatever the carrier holds; an
+unbuffered carrier such as native TCP completes without native work. `close` releases the stream and reports a
+refusal rather than reporting success for a stream that is still open. -/
+structure ConnectedStream (ε : Type) (α : Type) where
+  /-- Read up to the given number of bytes, or `none` at end of stream. -/
+  read : α → UInt64 → Task.EAsync ε (Option ByteArray)
+  /-- Write a buffer, returning the number of bytes accepted. A short write leaves the rest to a later call; an
+  error is terminal for the stream and must not be retried. -/
+  write : α → ByteArray → Task.EAsync ε Nat
+  /-- Push output the carrier holds. Unbuffered carriers complete without native work. -/
+  flush : α → Task.EAsync ε Unit
+  /-- Release the stream. A refusal is reported as a failure, not hidden as success. -/
+  close : α → Task.EAsync ε Unit
+
 /-- **A parked computation's wake cell, and the shared route that can wake it from plain `IO`.**
 
 `close` and `takeReady` are `IO` operations with no step context, so they cannot supply the delivering step's own

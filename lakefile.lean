@@ -129,4 +129,35 @@ lean_exe tcpClaim where
   root := `LeanIn.Exe.TcpClaim
   moreLinkArgs := netuvLinkArgs
 
+lean_exe pinAcceptTest where
+  root := `LeanIn.Exe.PinAcceptTest
+  moreLinkArgs := netuvLinkArgs
 
+lean_exe rehomeTest where
+  root := `LeanIn.Exe.RehomeTest
+  moreLinkArgs := netuvLinkArgs
+
+lean_exe processTest where
+  root := `LeanIn.Exe.ProcessTest
+  moreLinkArgs := netuvLinkArgs
+
+lean_exe streamContract where
+  root := `LeanIn.Exe.StreamContract
+  moreLinkArgs := netuvLinkArgs
+
+lean_exe bufReaderTest where
+  root := `LeanIn.Exe.BufReaderTest
+  moreLinkArgs := netuvLinkArgs
+
+lean_exe capabilityTest where
+  root := `LeanIn.Exe.CapabilityTest
+  moreLinkArgs := netuvLinkArgs
+
+lean_exe pipeTest where
+  root := `LeanIn.Exe.PipeTest
+  moreLinkArgs := netuvLinkArgs
+
+
+lean_exe bufWriterTest where
+  root := `LeanIn.Exe.BufWriterTest
+  moreLinkArgs := netuvLinkArgs

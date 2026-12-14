@@ -11,15 +11,15 @@ public section
 /-!
 # The clock seam
 
-The runtime's time enters as a parameter. `Clock` is a record of the two operations a computation needs from a
-clock — a monotone reading in nanoseconds, and a one-shot wait — and `Runtime.sleep`/`Runtime.withTimeout` take
-one. `Clock.live` is today's composition: `IO.monoNanosNow` for the reading, and the libuv timer behind W1's
+The runtime's time enters as a parameter. `Clock` is a record of the operations a computation needs from a clock:
+a monotone reading in nanoseconds, a one-shot wait, raw schedule/scheduleCancel arms, and whether read stall
+bounds are swept; `Runtime.sleep`/`Runtime.withTimeout` take one. `Clock.live` is today's composition: `IO.monoNanosNow` for the reading, and the libuv timer behind W1's
 seam for the wait, so the production path is the same code it always was, reached through a record instead of
 directly.
 
 The second implementation is the point of the seam. `HarnessClock` keeps a virtual instant and a sorted list of
-pending timers under one mutex, and `HarnessClock.advance` moves the instant to the earliest deadline and fires
-that timer. A driver that installs it decides one instant at a time: nothing is registered with libuv, so no
+pending timers under one mutex, and `HarnessClock.advance` moves the instant forward to the earliest pending
+deadline (never backward), runs a local fire outside the lock, and wakes owners for due wheel timers. A driver that installs it decides one instant at a time: nothing is registered with libuv, so no
 live clock is read anywhere on a harness run, and an instant is read as a number rather than waited out.
 
 **A harness deadline can belong to a carrier's own wheel.** When a harness clock is armed from a thread that

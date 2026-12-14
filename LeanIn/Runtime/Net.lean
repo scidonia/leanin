@@ -26,8 +26,15 @@ another thread — a timeout on a timer thread, a sibling acceptor's abort — s
 wakes its loop. A group listener served
 directly through this file's accept loops, or through `Io.accept`, `Io.acceptRaw` or `Io.tryAccept`, gets no such
 installation, so those routes are unsupported when the body's continuations must stay on the accepting loop's
-owner; an ordinary `.exclusive` listener keeps the shared route. This file keeps the operations' names,
-types and meanings; what changed is what they run on.
+owner; an ordinary `.exclusive` listener keeps the shared route. A caller-owned accept loop that wants the
+ordinary route pinned opts in explicitly: `Conn.servePinned` verifies that the calling step is the connection's
+current owner — the accepting carrier before a move, the target loop after `Conn.rehome` — installs that
+carrier's pinned delivery route before the body's first step, and runs the `PinnedConn` body there. The accept
+chain must therefore stay on the accepting carrier for a connection that has not been moved — a caller-lane
+entry such as `Runtime.spawnCallerLane` (which `Runtime.serveShared` uses for its accept loop) or an
+owner-pinned accept. A general shared-root accept resumes through the shared inject and may land on another
+carrier; a `Conn.servePinned` call from there is deliberately refused rather than moved to the loop that owns
+the connection. This file keeps the operations' names, types and meanings; what changed is what they run on.
 
 **One connection name.** `Conn` is the connection: what an accept loop hands to a per-connection body, and what
 `Runtime.Io.connect` returns.
@@ -105,6 +112,40 @@ def Conn.sendAll (c : Conn) (_hooks : Hooks) (data : Array ByteArray) : Task.EAs
 handle on that completion, so the peer reads the end of stream before the socket goes. -/
 def Conn.shutdown (c : Conn) (_hooks : Hooks) : Task.EAsync IO.Error Unit :=
   Io.shutdown c
+
+/-- **Move a fresh connection to a chosen carrier loop**, before any read or write.
+
+The supported inputs are a fresh connection a listener accepted and a fresh pinned outbound connection from
+`Io.connectPinnedChecked`; either is moved before it has performed a read or write. A group-accepted
+`PinnedConn` is opaque — `Runtime.serveGroupCarriers` yields only the serving function, so no public
+operation hands its `Conn` to this entry without a new API — and that direct route is not part of this
+move's contract.
+
+The connection's descriptor is duplicated on the loop that currently owns it and adopted by `target`, whose loop
+then owns and services the socket; the returned `Conn` is the moved connection. A successful move closes the
+source handle, so the old `Conn` cannot keep performing I/O as a second live connection. The move is a value,
+not a panic: an already-used connection, a stopped or gone source or target loop, a target that cannot admit the
+descriptor, and a descriptor that cannot be duplicated are all reported as the step's `IO.Error`.
+
+A rehomed pinned connection keeps the delivery route and owner marker it was constructed with, while its
+moved-loop owner names the target: `Conn.deliverOnOwner` on the returned connection still reaches the owner
+that registered its route, and its I/O is serviced by the target loop.
+
+Success is reported only after the target's own loop has applied the adoption and the source loop has applied the
+commit that closes the old descriptor. The step registers parked work on the source loop and on the target loop
+before it submits and then wakes both owners: an owner already inside its loop's poll and one parked in its
+executor's condition variable are both reached, so an idle-but-live loop applies the transfer rather than
+sleeping through it. A target loop with no bound owner or no registered loop cannot apply the work, so the step
+refuses immediately with `Io.rehome: the target carrier loop has no bound owner` instead of registering work no
+thread will drive. A bound and registered loop with nothing driving it waits rather than reporting a move that
+never happened; whether its owner is actually running is the caller's to supply.
+
+A close of the original connection and a move are serialised by the source loop's submission lock. If the move is
+admitted first, `Io.close` and `Io.closeWait` on the original handle finish with an ordinary `IO.Error` and the
+close is not queued; the moved connection is unaffected. If the close is admitted first, the move finishes with
+the close-specific `IO.Error` and the descriptor is never duplicated or adopted. -/
+def Conn.rehome (c : Conn) (target : Io.CarrierLoop) : Task.EAsync IO.Error Conn :=
+  Io.rehome c target
 
 /-! ## The pinned boundary
 
@@ -850,8 +891,7 @@ def close (pc : PinnedConn) : Pinned Unit :=
     PinnedConn.requireOwner pc "PinnedConn.close"
     monadLift (Io.close (PinnedConn.raw pc))
 
-/-- The loop that accepted the connection, read-only, pinned. It is the accepting loop's own identity, copied
-from the listener, and it is not a worker index. -/
+/-- The loop that currently owns the connection, read-only, pinned: the accepting loop before a move and the target loop after one. It is a loop's identity, not a worker index. -/
 def acceptedLoopId? (pc : PinnedConn) : Pinned (Option Nat) :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.acceptedLoopId?"
@@ -1693,6 +1733,305 @@ private def PinnedConn.serve (body : PinnedConn → Pinned Unit) (pc : PinnedCon
     match failed? with
     | none   => pure ()
     | some e => throw e
+
+/-- The refusal a pinned accept-site installation reports. A user error rather than a panic: a caller that
+invokes the wrapper from the wrong carrier, or a second time, has made a routing mistake the service sees as a
+value. -/
+private def servePinnedRefusal (detail : String) : IO.Error :=
+  .userError s!"Conn.servePinned: {detail}"
+
+/-- **Install the owning carrier's pinned delivery route on an already-accepted connection and start its body
+there.** This is the shared step behind `Conn.servePinned`; a later adapter for another accept route can call it
+on the `Conn` that route produced, before that route runs any body. The owning carrier is the accepting one for
+a connection that has not been moved and the target loop after `Conn.rehome`.
+
+The owner is taken from the runtime, never from caller-supplied worker metadata. The caller's opaque firing
+identity must name the executor it was given, and the runtime's own registration for the calling thread must
+agree that it runs that executor's lane (so a synthetic or unbound context cannot borrow an identity). A
+connection constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end) is refused before
+anything is installed, and the ownership proof is the connection's current loop id — the calling thread must be
+the thread that `Conn.acceptedLoopId?` names: the accepting thread before a move, the target thread after one.
+An absent identity, another executor's lane at the same worker index, another worker's thread, a connection
+constructed on a pinned owner route, and a connection whose delivery route is already installed are each refused
+before the body or any socket work. A refused installation runs no delivery and leaves the connection untouched.
+
+The installed route is the one the group route installs: the owning worker's owner-only and foreign pinned
+verbs, the foreign admission verb, and the owner's stop capability, so a foreign completion and the close settle
+on that carrier. `PinnedConn.serve` runs the body on that carrier, and the launch awaits that body on the owning
+worker's pinned lane. -/
+private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn → Pinned Unit) :
+    Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
+  -- A connection constructed on a pinned owner route is not this wrapper's to take, and refusing it here
+  -- installs nothing: the group route and a pinned connect own its owner placement. This is the first guard,
+  -- so a direct group-accepted connection is refused before any owner check or route installation.
+  if ← monadLift (Conn.pinsOwner? c) then
+    throw (servePinnedRefusal
+      "the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route")
+  -- The caller's lane must name the supplied executor; an equal worker index of another executor is not
+  -- ownership.
+  let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+  let token := Sched.Executor.ownerToken e
+  let worker ←
+    match lane? with
+    | none =>
+        throw (servePinnedRefusal
+          "the calling step carries no current firing identity, so the connection's current owner cannot be checked")
+    | some (laneToken, laneWorker) =>
+        if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
+        else throw (servePinnedRefusal
+          "the calling step fires on a different executor than the one given; an equal worker index is not \
+           ownership")
+  let cap := e.ownerStop (e.workerId worker)
+  -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
+  -- context that claims this executor's lane but is not running on it is refused.
+  match ← monadLift (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
+  | some true => pure ()
+  | _ =>
+      throw (servePinnedRefusal
+        "the calling thread is not registered as the supplied executor's lane, so the connection's current owner \
+         cannot be verified")
+  -- The ownership proof is the connection's own current loop id: the calling thread must be the thread the
+  -- connection names — the accepting thread before a move, the target thread after one. The caller-lane route
+  -- keeps the accept chain on that thread, so a general shared-root accept that resumes elsewhere is refused
+  -- here rather than moved.
+  let here ← monadLift (show BaseIO Nat from do return (← IO.getTID).toNat)
+  let accepted? ← monadLift (Conn.acceptedLoopId? c)
+  match accepted? with
+  | none =>
+      throw (servePinnedRefusal
+        "the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to")
+  | some acceptingThread =>
+      unless acceptingThread == here do
+        throw (servePinnedRefusal
+          s!"the connection's current owner is thread {acceptingThread}, not the calling thread {here}; only the \
+             connection's current owner may pin it")
+  let routeLive : IO Bool := do return !(← e.isStopping)
+  -- The route cell publishes exactly once, so a refusal here is the observation that this connection was
+  -- already served (by an earlier `Conn.servePinned` or by `Conn.serveBody`); it happens before the body
+  -- starts and before any socket submission. `Conn.setDelivery` reports its refusal by raising an `IO`
+  -- exception, so the catch has to sit inside the lifted action: a `try` over the lifted computation sees
+  -- only the `Except` channel and would let the exception escape into the carrier thread instead of producing
+  -- the wrapper's typed refusal.
+  let published ← monadLift (show IO (Except IO.Error Unit) from
+    try
+      pure (.ok (← Conn.setDelivery c (pinnedOwnerPush e worker) (pinnedForeignPush e worker)
+        (some (pinnedForeignAdmissionPush e worker))
+        (some fun item => do
+          match ← Sched.Executor.OwnerStop.register cap item with
+          | some _ => return .accepted
+          | none   => return .refused)
+        (some cap)))
+    catch err => pure (.error err))
+  match published with
+  | .error err =>
+      throw (servePinnedRefusal
+        s!"the connection already has a delivery route installed, so it was already served: {err}")
+  | .ok () => pure ()
+  let pc := PinnedConn.ofConn c worker token
+    (pinnedForeignPush e worker) (pinnedOwnerPush e worker) (pinnedForeignAdmissionPush e worker)
+    routeLive
+    (Sched.Executor.OwnerStop.register cap)
+    (Sched.Executor.OwnerStop.commit cap)
+    (Sched.Executor.OwnerStop.commitOwner cap)
+    (fun id => Sched.Executor.OwnerStop.cancel cap id)
+  let env : PinnedEnv :=
+    { owner := worker
+      executorToken := token
+      cleanupPush := pinnedForeignPush e worker
+      ownerPush := pinnedOwnerPush e worker
+      admissionPush := pinnedForeignAdmissionPush e worker
+      routeLive := routeLive
+      onStopItem := Sched.Executor.OwnerStop.register cap
+      commitStop := Sched.Executor.OwnerStop.commit cap
+      commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
+      cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id }
+  Task.EAsync.ofAsync (spawnPinned e worker (Pinned.run (PinnedConn.serve body pc) env))
+
+/-- **Serve one connection on the carrier that currently owns it.** The opt-in for an ordinary/exclusive
+accepted `Conn`: the caller holds the connection at the carrier that owns it and hands it here before starting
+any body. A connection that has not been moved is owned by the carrier that accepted it; a connection moved by
+`Conn.rehome` is owned by the target loop. The body runs as a `PinnedConn → Pinned Unit` computation on the
+owning worker's pinned lane, and the connection's delivery route is installed with that worker's owner-only and
+foreign pinned verbs before the body's first step, so every later raw or awaited completion resumes on the same
+carrier.
+
+Ownership is verified, not taken from the caller: the calling step's opaque identity must name the executor it
+was given, the runtime's registration must agree that the calling thread runs that executor's lane, and the
+connection's current loop id (`Conn.acceptedLoopId?`) must name the calling thread — the accepting thread for a
+connection that has not been moved, the target thread after `Conn.rehome`. A foreign worker (even at the same
+index of the same executor), a caller from another executor, an absent firing identity, a connection
+constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), and a connection that
+already has a delivery route installed — served before — are refused with a typed error before the body or any
+socket work.
+
+For a connection that has not been moved, the accept chain must stay on the accepting carrier: a caller-lane
+entry such as `Runtime.spawnCallerLane` (the entry `Runtime.serveShared` uses for its accept loop) or an
+owner-pinned accept keeps a parked `Listener.accept` resume on that carrier, while a general shared-root accept
+resumes through the shared inject and may land on another carrier. A call from such a resumed step is
+deliberately refused, not moved: the body belongs to the carrier that currently owns the connection, and the
+refusal is the same one a foreign step receives.
+
+`serveNJoin`, `serveForever`, `serveUntilStopped*`, `serveShared` and
+`serveBounded` keep their existing signatures and behavior, and `Conn.serveBody` still installs the shared route
+it always did; this wrapper is the explicit opt-in on the connection it is handed, not a change to those
+routes. -/
+def Conn.servePinned (e : Executor cap) (c : Conn) (body : PinnedConn → Pinned Unit) :
+    Task.EAsync IO.Error Unit := do
+  let handle ← servePinnedAccepted e c body
+  let _ ← Task.Async.await handle
+  pure ()
+
+/-- Close a connection whose pinned installation was refused, keeping the typed refusal as the reported error
+and appending any close failure as context rather than replacing it. -/
+private def servePinnedJoinCloseRefusal (c : Conn) (refusal : IO.Error) :
+    Task.EAsync IO.Error IO.Error := do
+  let closeFailure? : Option IO.Error ←
+    monadLift (show IO (Option IO.Error) from
+      try
+        Io.close c
+        pure none
+      catch closeError => pure (some closeError))
+  match closeFailure? with
+  | none => pure refusal
+  | some closeError =>
+      pure (.userError s!"{refusal}; closing the refused connection also failed: {closeError}")
+
+/-- One accept of `servePinnedJoin`'s loop: accept from the listener, install the accepting carrier's pinned
+delivery route on the connection through `servePinnedAccepted`, and launch its body without awaiting it, so a
+long body never delays the next accept. A refused installation closes the accepted connection and ends the loop
+with the typed refusal; every body already launched still reaches the join before the serve returns. -/
+private partial def servePinnedJoinAccept (e : Executor cap) (hooks : Hooks) (l : Listener)
+    (remaining : Nat) (body : PinnedConn → Pinned Unit)
+    (reg : Task.Registry (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
+  match remaining with
+  | 0 => pure ()
+  | n + 1 =>
+      let c ← Listener.accept l hooks
+      let launched : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
+        try pure (.ok (← servePinnedAccepted e c body))
+        catch refusal => pure (.error refusal)
+      match launched with
+      | .ok h =>
+          monadLift (Task.Registry.add reg h)
+          servePinnedJoinAccept e hooks l n body reg
+      | .error refusal =>
+          let reported ← servePinnedJoinCloseRefusal c refusal
+          throw reported
+
+/-- The serving program `servePinnedJoin` launches on the caller's lane: accept all `n` connections, launch
+each body, and then await every launched handle. An accept failure, a refused installation or a body failure
+is reported only after every body already launched has been awaited, so no body outlives the call's return; the
+first serving failure stays primary, with a body failure appended as context after it. -/
+private def servePinnedJoinProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
+    (n : Nat) (body : PinnedConn → Pinned Unit) : Task.EAsync IO.Error Unit := do
+  let reg : Task.Registry (Except IO.Error Unit) ←
+    monadLift (Task.Registry.new (α := Except IO.Error Unit))
+  let servingFailure? ←
+    try
+      servePinnedJoinAccept e hooks l n body reg
+      pure (none : Option IO.Error)
+    catch err => pure (some err)
+  let bodyFailure? ← Task.EAsync.ofAsync (Task.Registry.joinAllFirstError reg)
+  match servingFailure?, bodyFailure? with
+  | some failure, some bodyError =>
+      throw (.userError s!"{failure}; a served body also failed: {bodyError}")
+  | some failure, none => throw failure
+  | none, some bodyError => throw bodyError
+  | none, none => pure ()
+
+/-- **Serve `n` connections from one listener, each body pinned on the calling driver's carrier.** The accept
+chain runs on worker `0`'s pinned lane through `spawnCallerLaneOn`, whose `callerRootPush` keeps a parked
+`Listener.accept` resume on that lane, so the thread that accepted a connection and the thread that installs its
+pinned delivery route are the same. Each accepted connection is handed to `servePinnedAccepted`, which verifies
+ownership, refuses a connection constructed on a pinned owner route or already served, installs worker `0`'s
+pinned delivery route before the body's first step, and spawns the `PinnedConn → Pinned Unit` body on that
+carrier. Bodies are launched as connections are accepted, not awaited between accepts: the loop accepts all `n`
+connections, then awaits every body handle before returning, and reports the first failure after every launched
+body has finished. A body runs through `PinnedConn.serve`'s lifetime rule, so its connection is closed when the
+body returns or fails.
+
+The route's precondition: the listener is bound on the calling driver's own carrier loop — the loop whose owner
+thread drains worker `0`'s lane. `servePinnedAccepted` requires the calling thread to be the connection's
+accepted loop owner, so a listener bound on another loop is refused with its typed refusal rather than
+misdelivered; the refusal closes that accepted connection and stops the serve after every already launched body
+has been awaited.
+
+The listener is not closed by this route: like `serveNJoin`, it accepts `n` connections and returns, and the
+caller owns the listener's close. -/
+def servePinnedJoin (e : Executor cap) (hooks : Hooks) (l : Listener) (n : Nat)
+    (body : PinnedConn → Pinned Unit) : Task.EAsync IO.Error Unit := do
+  let handle ← monadLift (spawnCallerLaneOn e none (servePinnedJoinProgram e hooks l n body))
+  let _ ← Task.Async.await handle
+  pure ()
+
+/-- The refusal a pinned filesystem-path connect's owner checks report. A local failure of the producer rather
+than a libuv cause: the calling step or the connection's returned identity could not be verified against the
+supplied executor and worker. -/
+private def connectPipePinnedRefusal (detail : String) : Io.ConnectFailure :=
+  .local s!"Runtime.connectPipePinned: {detail}"
+
+/-- Run one `BaseIO` action inside the producer's `ConnectFailure` channel, reporting a raised error as the local
+cause it is. -/
+private def liftConnectBaseIO {α : Type} (act : BaseIO α) : Task.EAsync Io.ConnectFailure α :=
+  ⟨fun k ctx => do
+    let r ← try pure (.ok (← (liftM act : IO α)))
+      catch err => pure (.error (connectPipePinnedRefusal (toString err)))
+    k r ctx⟩
+
+/-- **Connect to a filesystem-path socket, born pinned on the calling step's own carrier.** The path-endpoint
+counterpart of the TCP pinned connect's producer surface: the connect registers on the calling thread's carrier
+loop, the connection's delivery route is published before this returns, and the handle's owner is the route
+capability of the lane that ran the connect — the executor's opaque token and the normalized worker index, taken
+from the calling step's own firing identity. Every operation on the returned `PinnedConn` requires that owner, so
+an operation attempted on another carrier is refused with the owner error. This is the only public `PinnedConn`
+producer for a UDS connection.
+
+The caller supplies the executor because the connection's liveness check reads it (`e.isStopping`) and the
+owner's stop capability is that executor's worker capability. Ownership is verified, not assumed: the calling
+step's opaque identity must name `e`'s executor, the runtime's registration for the calling thread must agree that
+it runs that executor's lane, and the `(token, owner)` the pinned connect returns must equal `(ownerToken e,
+worker)`. An absent identity, another executor's lane at the same worker index, a thread not registered as the
+executor's lane, and a mismatched returned identity are each refused as a local `ConnectFailure` before a
+`PinnedConn` is constructed; the opaque token is never printed. The connect's own failures — validation, loop,
+deadline and libuv causes — pass through from `Io.connectPipePinnedChecked` unchanged. -/
+def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 := 10000) :
+    Task.EAsync Io.ConnectFailure PinnedConn := do
+  -- The caller's lane must name the supplied executor; an equal worker index of another executor is not
+  -- ownership.
+  let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+  let token := Sched.Executor.ownerToken e
+  let worker ←
+    match lane? with
+    | none =>
+        throw (connectPipePinnedRefusal
+          "the calling step carries no current firing identity, so the connect's owner cannot be checked")
+    | some (laneToken, laneWorker) =>
+        if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
+        else throw (connectPipePinnedRefusal
+          "the calling step fires on a different executor than the one given; an equal worker index is not \
+           ownership")
+  let cap := e.ownerStop (e.workerId worker)
+  -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
+  -- context that claims this executor's lane but is not running on it is refused.
+  match ← liftConnectBaseIO (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
+  | some true => pure ()
+  | _ =>
+      throw (connectPipePinnedRefusal
+        "the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be \
+         verified")
+  let (c, ownerToken, owner) ← Io.connectPipePinnedChecked path timeoutMs
+  unless Sched.Executor.OwnerToken.same ownerToken token && owner == worker do
+    throw (connectPipePinnedRefusal
+      "the returned connection identity does not name the calling step's executor and worker; an equal worker \
+       index is not ownership")
+  let routeLive : IO Bool := do return !(← e.isStopping)
+  pure (PinnedConn.ofConn c worker token
+    (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
+    (pinnedForeignAdmissionPush e worker) routeLive
+    (Sched.Executor.OwnerStop.register cap)
+    (Sched.Executor.OwnerStop.commit cap)
+    (Sched.Executor.OwnerStop.commitOwner cap)
+    (fun id => Sched.Executor.OwnerStop.cancel cap id))
 
 /-- **Run a shared handler on its connection**, keeping the close-on-exit lifetime rule. The launch supplies the
 route: `Conn.serveBody` publishes the first step's shared-route verb on an exclusive connection, so the

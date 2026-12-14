@@ -24,15 +24,15 @@ For example, a task holding a handle could use its finalizer to close it. The mo
 
 ## Pinned cancellation requests
 
-`Pinned.cancel` is owner-only: the step must be on the child's executor and owner worker, and it enqueues on that owner route; enqueuing is not settlement ([Net:581–586](../../LeanIn/Runtime/Net.lean#L581-L586)). `Pinned.cancelShared` is the non-owner route, and it has three outcomes:
+`Pinned.cancel` is owner-only: the step must be on the child's executor and owner worker, and it enqueues on that owner route; enqueuing is not settlement ([Net:725–740](../../LeanIn/Runtime/Net.lean#L725-L740)). `Pinned.cancelShared` is the non-owner route, and it has three outcomes:
 
 - **A live owner route, and a pending target:** the request is enqueued on the captured target-owner lane, even from another executor, and the caller writes no owner-local state. The `.ok ()` is the enqueue acknowledgment, not settlement.
 - **A live owner route, and a target already cancelled or settled:** the call returns `.ok ()` without another enqueue.
 - **No owner route:** the call returns `.error`, even when the target is terminal.
 
-Those three outcomes are the operation's own cases ([Net:606–610](../../LeanIn/Runtime/Net.lean#L606-L610), [617–628](../../LeanIn/Runtime/Net.lean#L617-L628)).
+Those three outcomes are the operation's own cases ([Net:751–769](../../LeanIn/Runtime/Net.lean#L751-L769)).
 
-The full accepted-connection cancellation contract is in [`docs/pinned-conn.md:72-115`](../pinned-conn.md#L72-L115).
+The full accepted-connection cancellation contract is in [`docs/pinned-conn.md:38–51`](../pinned-conn.md#L38-L51).
 
 ## Explicit task groups
 

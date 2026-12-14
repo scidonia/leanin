@@ -2,10 +2,12 @@ module
 
 public import LeanIn.Runtime.Basic
 public import LeanIn.Runtime.Io
+public import LeanIn.Runtime.Net
 public import LeanIn.Task.Error
 public import LeanIn.Net.Error
 public import LeanIn.Net.Resolver
 public import LeanIn.Net.Transport
+public import LeanIn.Net.Capability
 
 public section
 /-!
@@ -2279,6 +2281,18 @@ def transport : Transport Client where
   close := fun c => mapCarrierIO (closeWith c Runtime.Io.loopGoneError)
   recvSized? := some (fun hooks clock c size stop deadline => recvSized? c size hooks clock stop deadline)
 
+/-- **The `ConnectedStream` dictionary for a TCP client.** The carrier keeps its own `IO.Error` channel: `read`
+is the bounded receive, `write` sends the whole buffer and reports its length because native TCP writes are
+unbuffered, `flush` succeeds without native work, and `close` is the idempotent teardown that reports a refusal.
+The legacy `Tcp.transport` dictionary above is unchanged. -/
+def connectedStream : ConnectedStream IO.Error Client where
+  read := fun c size => recv c size
+  write := fun c bytes => do
+    send c bytes
+    return bytes.size
+  flush := fun _ => pure ()
+  close := fun c => close c
+
 /-- **Whether the last close's recovery aborted a still-parked native read.** Diagnostic for the
 close-recovery scenario, like `ReadSlot.readyCount`; it is not carrier surface and no carrier branches on it. -/
 def abortedRead (c : Client) : IO Bool :=
@@ -2400,7 +2414,8 @@ end PinnedClient
 
 /-- **A client pinned to the carrier that opened it.** A token rather than a record: its representation is the
 private spec above, so a caller can hold one and hand it back to this file's operations, but cannot construct
-one, read its connection or lifecycle, or pattern-match it. `PinnedClient.connect` is the only producer. -/
+one, read its connection or lifecycle, or pattern-match it. `PinnedClient.connect`,
+`PinnedClient.connectHost` and `PinnedClient.connectHostWithClock` are its producers. -/
 def PinnedClient : Type := (PinnedClient.spec).ty
 
 namespace PinnedClient
@@ -2506,6 +2521,92 @@ def connect (addr : Std.Net.SocketAddress)
   let hooks ← liftIO Runtime.Hooks.new
   let suffix ← liftIO (Std.Mutex.new ByteArray.empty)
   return PinnedClient.ofImpl ⟨conn, ownerStop, state, slot, hooks, suffix⟩
+
+/-- The shared body of the pinned hostname connects. Resolution runs once as a spawned child through the
+caller's resolver, raced against the total budget on `clock`; the attempt loop then runs inline in the caller's
+own step context, so each `PinnedClient.connect` captures the caller's carrier as its owner. -/
+private def connectHostPinnedCore (host : String) (port : UInt16)
+    (timeout : Std.Time.Millisecond.Offset) (resolver : Resolver)
+    (_happyEyeballsDelay : Option Std.Time.Millisecond.Offset)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync LeanIn.Net.Error PinnedClient := do
+  let start ← liftIO IO.monoNanosNow
+  let requested := timeoutMs timeout
+  let timeoutValue : TracedResult :=
+    .error ((.failed "the connect deadline expired during resolution"), resolver.source)
+  let timeoutTask : Task.Async TracedResult := do
+    let _ ← clock.sleep (Std.Time.Millisecond.Offset.ofNat requested.toNat)
+    pure timeoutValue
+  let resolutionStep : Task.Async ResolutionTask :=
+    Task.Async.spawn (resolver.resolveUntracked host port.toNat)
+  let limitStep : Task.Async ResolutionTask := Task.Async.spawn timeoutTask
+  let resolution ← Task.EAsync.ofAsync resolutionStep
+  let limit ← Task.EAsync.ofAsync limitStep
+  let (winner, value) ← Task.EAsync.ofAsync (Runtime.race hooks timeoutValue resolution [limit])
+  if winner != 0 then
+    -- The budget won the race, so it cancelled the outstanding lookup: this is a deadline, not a caller
+    -- cancellation.
+    throw .deadline
+  match value with
+  | .error ((.failed m), _) => throw (.dns m)
+  | .error ((.local m), _) => throw (.io m)
+  | .ok (resolved, _) =>
+      let total := requested.toNat * 1000000
+      let addrs : Array Std.Net.SocketAddress := resolved.map Resolved.address
+      if addrs.isEmpty then
+        throw (.dns s!"the resolver returned no addresses for {host}")
+      let mut last : Option LeanIn.Net.Error := none
+      for addr in addrs.toList do
+        let now ← liftIO IO.monoNanosNow
+        let spent := now - start
+        if spent >= total then
+          throw .deadline
+        let remaining := total - spent
+        let ms : UInt32 := ((remaining / 1000000).max 1).min 0xFFFFFFFF |>.toUInt32
+        match ← captureError (connect addr (Std.Time.Millisecond.Offset.ofNat ms.toNat)) with
+        | .ok pc => return pc
+        | .error .deadline => throw .deadline
+        | .error e => last := some e
+      throw (last.getD (.connect s!"no address of {host} connected"))
+
+/-- **Connect by host and port and return a pinned client.** Resolve once through `resolver` (the default is
+`Resolver.default` unless one is supplied), then try the returned addresses in the resolver's order through
+`PinnedClient.connect`, each awaited inline on the caller's own step context so the returned client is owned by
+the caller's carrier. The first success wins; one total deadline measured from before the lookup covers both
+resolution and attempts, and a deadline that wins the lookup race cancels the outstanding lookup. A started
+native connect attempt is never cancelled; the pinned connect's own native timer governs that attempt and this
+body only observes its typed outcome.
+
+A resolver refusal is `.dns`, a local resolution or loop failure is `.io`, an empty answer is `.dns` with the
+message `the resolver returned no addresses for {host}`, an expired budget or attempt deadline is `.deadline`, and
+the last failed attempt is reported if none succeeds. A caller's own cancellation is delivered as the cancellation
+value it supplies. The attempt phase measures its remaining budget against the total captured before the lookup
+on the monotonic clock and arms each attempt's own native timer, as the unpinned sequential path does.
+`happyEyeballsDelay` is accepted for shape parity with `connectHost`; a configured delay still follows the
+sequential path. The pinned path emits no resolver trace events, even when the resolver carries a trace sink. -/
+def connectHost (host : String) (port : UInt16)
+    (timeout : Std.Time.Millisecond.Offset := 10000)
+    (resolver : Resolver := Resolver.default)
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
+    Task.EAsync LeanIn.Net.Error PinnedClient := do
+  let hooks ← liftIO Runtime.Hooks.new
+  connectHostPinnedCore host port timeout resolver happyEyeballsDelay hooks
+    (Runtime.Clock.live hooks)
+
+/-- **`PinnedClient.connectHost` on the caller's clock.** Resolution, inline pinned attempts, typed errors and
+the total-deadline semantics are `PinnedClient.connectHost`'s; the supplied clock drives the lookup budget's
+sleep in the race, and nothing here selects a live clock. The attempt phase measures its remaining budget on the
+monotonic clock and arms each attempt's own native timer, as in `connectHost`, so the caller's clock governs the
+lookup's deadline rather than the attempt timers. A started native attempt is not cancelled.
+The pinned path emits no resolver trace events, even when the resolver carries a trace sink, and a configured
+`happyEyeballsDelay` still follows the sequential path. -/
+def connectHostWithClock (host : String) (port : UInt16) (clock : Runtime.Clock)
+    (timeout : Std.Time.Millisecond.Offset := 10000)
+    (resolver : Resolver := Resolver.default)
+    (happyEyeballsDelay : Option Std.Time.Millisecond.Offset := none) :
+    Task.EAsync LeanIn.Net.Error PinnedClient := do
+  let hooks ← liftIO Runtime.Hooks.new
+  connectHostPinnedCore host port timeout resolver happyEyeballsDelay hooks clock
 
 /-- The bytes a previous sized take left from one slot outcome, in order, bounded by `limit`; a zero limit takes
 the whole suffix. -/
@@ -2833,7 +2934,43 @@ def transport : Transport PinnedClient where
   recv? := fun hooks clock pc stop deadline => recv? pc hooks clock stop deadline
   close := fun pc => close pc
 
+/-- **The `ConnectedStream` dictionary for a pinned client.** The handle stays owner-only and keeps its
+`LeanIn.Net.Error` channel: `read` and `write` run through the owner-checked receive and send, `write` reports
+the whole buffer because native TCP writes are unbuffered, `flush` succeeds without native work, and `close`
+reports a refusal. The legacy `PinnedClient.transport` dictionary above is unchanged. -/
+def connectedStream : ConnectedStream LeanIn.Net.Error PinnedClient where
+  read := fun pc size => recv pc size
+  write := fun pc bytes => do
+    send pc bytes
+    return bytes.size
+  flush := fun _ => pure ()
+  close := fun pc => close pc
+
 end PinnedClient
+
+/-! ## The TCP capabilities
+
+`Tcp` itself is a transport with all three roles: a `ConnectedStream` over its `Client`, a `Connector` that
+reaches an address, and a `Listener` over the runtime listener. The roles are separate values, so a consumer that
+only needs one names only that one. Both the connector and the listener hand back the same `Client` handle, and
+that handle is used through `Tcp.connectedStream`. -/
+
+/-- **The connector capability.** `connect` is the established `Tcp.connect` with its default timeout, so the
+reached handle is the same `Client` the stream dictionary serves. -/
+def connector : Connector IO.Error Client where
+  connect := fun addr => connect addr
+
+/-- **The listener capability** over `Runtime.Listener` with the runtime's defaults (backlog 1024, no
+dual-stack). Each accept gets its own `Runtime.Hooks`, accepts the runtime connection, and wraps it in the
+`Client` that `Tcp.connectedStream` serves, with that same hooks value and its live clock. -/
+def listener : Listener IO.Error Runtime.Listener Client where
+  bind := fun addr => Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.Listener.bind addr))
+  sockName := fun l => Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.Listener.sockName l))
+  accept := fun l => do
+    let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
+    let conn ← Runtime.Listener.accept l hooks
+    makeClient hooks (Runtime.Clock.live hooks) conn
+  close := fun l => Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.Listener.close l))
 
 end LeanIn.Net.Tcp
 

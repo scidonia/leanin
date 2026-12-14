@@ -82,6 +82,7 @@ nix develop -c lake exe controls        # runtime controls: the primitive bridge
 nix develop -c lake exe dynamics        # the model probe: is each contract's hypothesis reachable?
 nix develop -c lake exe defuncEcho      # the same echo: CPS closures against the compiled state machine
 nix develop -c lake build tcpClient     # the native TCP client, built for its fixture-backed contract
+nix develop -c lake build capabilityTest  # the listener/connector capability fixture: CAP1 binds/accepts, CAP2 uses the stream-only surface
 
 nix develop -c bash tests/executor-contract.sh SC1    # one scenario (SC1–SC18, SC21–SC27)
 nix develop -c bash tests/bridge-contract.sh BT1      # one native trace scenario (BT1..BT3)
@@ -114,7 +115,8 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | Document                                                           | Contents                                                                                                                             |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
 | [`PLAN.md`](docs/PLAN.md#012-roadmap)                              | The plan, the 0.12 roadmap that shipped, and the status                                                                              |
-| [`ROADMAP.md`](ROADMAP.md)                                         | The current cycle: the 0.13.0 lock slate                                                                                             |
+| [`ROADMAP.md`](ROADMAP.md)                                         | The 0.13.0 release record: the lock slate that shipped                                                                               |
+| [`ROADMAP-0.14.md`](ROADMAP-0.14.md)                               | The 0.14.0 plan: the stream abstraction, pipes and subprocess stdio, and the accept-time pinning work                               |
 | [`docs/decisions.md`](docs/decisions.md)                           | D0–D30, all closed, each with its evidence — and the limits each entry leaves open                                                   |
 | [`docs/interface.md`](docs/interface.md)                           | The fixed interface: one spec, two implementations                                                                                   |
 | [`docs/tokio-workplan.md`](docs/tokio-workplan.md)                 | The eighteen deliverables of the current milestone, with the evidence each requires                                                  |
