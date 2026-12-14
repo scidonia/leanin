@@ -2,7 +2,7 @@
 
 Cancelling a task stops its body's steps and runs the task's registered finalizers exactly once as cleanup work on the owner's route under a token of its own. The cancelled handle settles only after every counted cleanup slot is accounted, and it settles with the caller's typed cancellation error. A finalizer's own failure is reported on the separate cleanup-result channel and never replaces that cancellation error. A cancellation that loses to a completion changes nothing: the completed value stays, and a later cancellation opens no cleanup batch.
 
-The task handle's original cell and the cleanup-result channel are separate observations. The original cell carries the task's own outcome; the cleanup channel carries only the terminal published result of the cancellation's counted cleanup batch. That channel's off-owner route is `Task.awaitCleanup`, with the forwarding `PinnedTask.awaitCleanup`; both are public operations on the fixed tree (`LeanIn/Task/Basic.lean:1174`, `LeanIn/Runtime/Net.lean:413`). Exact revision 43b (`43b1698`) does not yet declare either, so a run at that revision that requires either accessor is prerequisite-blocked at setup (exit `2`), not a behavior red. Scenarios whose remaining prerequisite is a cleanup-batch or control-path capability the supported surface does not yet provide report a prerequisite (exit `2`) rather than passing or failing. Neither accessor changes `Pinned.cancel`'s return type, and no caller/resumed-worker equality is promised: delivery is cooperative and exactly once, with the waiter's cancellation token and route-table context preserved.
+The task handle's original cell and the cleanup-result channel are separate observations. The original cell carries the task's own outcome; the cleanup channel carries only the terminal published result of the cancellation's counted cleanup batch. That channel's off-owner route is `Task.awaitCleanup`, with the forwarding `PinnedTask.awaitCleanup`; both are public operations on the fixed tree (`LeanIn/Task/Basic.lean:1174`, `LeanIn/Runtime/Net.lean:413`). Exact revision 43b (`43b1698`) does not yet declare either, so a run at that revision that requires either accessor is prerequisite-blocked at setup (exit `2`), not a behavior red. Scenarios whose named observation is narrowed because the supported surface provides no public operation or suspension seam for it report a setup exit (`2`) rather than passing or failing. Neither accessor changes `Pinned.cancel`'s return type, and no caller/resumed-worker equality is promised: delivery is cooperative and exactly once, with the waiter's cancellation token and route-table context preserved.
 
 ## Running
 
@@ -41,9 +41,9 @@ Error-valued fields (`outcomeError`, `afterCancelError`) encode the full constru
 
 ### Supported selectors at this base
 
-Exactly five selectors run a behavioral case at this base: `CF1`, `CF2`, `CF3`, `CF9a` and `CF9f`. Every other defined selector exits `2` before any assertion on this base, and an undefined selector name is a setup error. With `c4` and the exact F1 overlay, ten behavioral selectors run: `CF1`, `CF2`, `CF3`, `CF5`, `CF-drain`, `CF7b`, `CF9a`, `CF9f`, `CF11` and `CF12`. The five newer finalizer modes — `CF5`, `CF-drain`, `CF7b`, `CF11` and `CF12` — require that overlay and exit `2` as setup on this base; on it, `CF5`, `CF-drain`, `CF7b` and `CF11` exercise their finalizer-inert cut expectation, and `CF12` is fixed-tree only with no pre-fix assertion red.
+Exactly fifteen selectors run a behavioral case at this base: `CF1`, `CF2`, `CF3`, `CF4`, `CF5`, `CF6b`, `CF6c`, `CF7b`, `CF9a`, `CF9b`, `CF9c`, `CF9f`, `CF-drain`, `CF11` and `CF12`. Every other defined selector exits `2` before any assertion on this base, and an undefined selector name is a setup error. On the finalizer-inert cut, `CF5`, `CF-drain`, `CF7b` and `CF11` exercise their finalizer-inert cut expectation, and `CF12` is fixed-tree only with no pre-fix assertion red.
 
-The remaining blocked selectors are `CF4`, `CF6a`-`CF6c`, `CF7a`, `CF9b`-`CF9e` and `CF9g`, each for an absent receipt/batch, cleanup-error or registration/take control; `CF8`, whose control mode and foreign-route witness remain unsupported (#89) even though the same-executor non-owner `cancelShared` exists; and `CF10`, which lacks a public pre-enqueue refusal trigger. A blocked selector exits `2` before any assertion and is setup evidence, never behavioral evidence: it neither passes nor fails the case it names, and no blocked case is counted as covered.
+The remaining blocked selectors are the five narrowed ids — `CF6a`, `CF7a`, `CF9d`, `CF9e` and `CF9g` — whose named observations need a public suspension or registration seam the supported surface does not provide; `CF8`, whose control mode and foreign-route witness remain unsupported (#89) even though the same-executor non-owner `cancelShared` exists; and `CF10`, which lacks a public pre-enqueue refusal trigger. A blocked selector exits `2` before any assertion and is setup evidence, never behavioral evidence: it neither passes nor fails the case it names, and no blocked case is counted as covered.
 
 ### Exact-error check mode
 
@@ -76,7 +76,7 @@ CF_ERROR_MODE=base nix develop -c bash tests/cancel-finalizer-contract.sh CF2
 
 **Actor.** A caller of the public pinned route.
 
-**Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF2`, which invokes `lake exe controls --cancel-finalizer CF2` and the same public pinned operations as CF1. The separate CF-drain scenario covers public `Registry.drain` waiting through a cancelled handle's settlement; it is prerequisite-blocked at base and is not replaced by this scenario.
+**Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF2`, which invokes `lake exe controls --cancel-finalizer CF2` and the same public pinned operations as CF1. The separate CF-drain scenario covers public `Registry.drain` waiting through a cancelled handle's settlement; it is not replaced by this scenario.
 
 **Given.** The CF1 arrangement, with the registered finalizer gated: it parks through `PinnedConn.awaitLeaf` and records its resume callback; a dedicated thread releases that callback once the finalizer has entered, or returns without releasing it if the child settled first.
 
@@ -110,13 +110,11 @@ CF_ERROR_MODE=base nix develop -c bash tests/cancel-finalizer-contract.sh CF2
 
 **Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF4`, which invokes `lake exe controls --cancel-finalizer CF4` and observes the child's task outcome and only the `PinnedTask.awaitCleanup` result from a non-owner caller.
 
-**Given.** A started child with one registered finalizer that raises a fixed `IO.Error.userError` and increments its count.
+**Given.** A started child with one registered finalizer that raises the fixed `IO.Error.userError "cf: CF4 finalizer failed"` and increments its count.
 
-**When.** The handler cancels the child and awaits its handle; a separate caller awaits `PinnedTask.awaitCleanup` on the same child.
+**When.** The handler cancels the child with the fixed `IO.Error.userError "cf: CF4 child cancelled"` and awaits its handle; after the handle settles, a separate shared-route caller awaits `PinnedTask.awaitCleanup` on the same child.
 
-**Then.** There is exactly one `cf|case=CF4|` record with `finalizerCount`, `cellOutcome`, `cleanupOutcome` and `deliveries`. `finalizerCount = 1`; `cellOutcome = userError` with the caller's cancellation text; `cleanupOutcome = userError` with the finalizer's own text, distinct from the cancellation text; `deliveries = 1`. The cell is not replaced by the cleanup failure and the cleanup report is not lost.
-
-**Prerequisite.** The cleanup-result accessors `Task.awaitCleanup` and forwarding `PinnedTask.awaitCleanup` are public. The non-owner cleanup-error control mode this scenario drives is not yet reachable through the supported control surface (tracked in #89), so the shell reports a setup error (exit `2`); this is a prerequisite, not an assertion red.
+**Then.** There is exactly one `cf|case=CF4|` record with exactly the fields `case`, `finalizerCount`, `cellOutcome`, `cellError`, `cleanupOutcome`, `cleanupError` and `deliveries`, in that order and nonempty. `finalizerCount = 1`. `cellOutcome = userError` with `cellError = userError:cf: CF4 child cancelled`: the cell carries the caller's typed cancellation error. `cleanupOutcome = userError` with `cleanupError = userError:cf: CF4 finalizer failed`: the cleanup channel carries the finalizer's own error, distinct from the cancellation text, asserted separately from the category. `deliveries = 1`. The cell is not replaced by the cleanup failure and the cleanup report is not lost.
 
 **Why.** A failing close or flush is a diagnostic the caller must be able to obtain, but it must not become the task's result: the task was cancelled with the caller's typed error, and keeping the two channels distinct is what makes both true.
 
@@ -148,7 +146,7 @@ CF_ERROR_MODE=base nix develop -c bash tests/cancel-finalizer-contract.sh CF2
 
 **Then.** One record with `preTake`, `postTake`, `deliveries` and `sentinel`. `preTake = pending` with no provisional `ok ()`; `postTake = ok`; `deliveries = 1`; `sentinel = after`. The accessor parks cooperatively, and the sentinel queued behind it observes the published result only after the accessor resumed. An empty batch has no immediate-latency guarantee: its settlement still travels the shared route.
 
-**Prerequisite.** `Task.awaitCleanup` is public. The terminal cleanup publication this scenario observes is not yet exposed by the supported control surface (tracked in #89); the shell reports a setup error (exit `2`).
+**Narrowed.** The `preTake = pending` observation is not reachable through public operations: `Task.cancelCore` runs claim, pre-settlement, `markPhaseDone` and `takeCleanups` synchronously in one call (`LeanIn/Task/Basic.lean:1592-1603`), the pinned pre-settlement phase never parks (`LeanIn/Runtime/Leaf.lean:377-390` — observer drain and loop withdrawal only), and `takeCleanups` publishes an empty batch in the same chain (`LeanIn/Task/Basic.lean:927-940` → `publishIfTerminal` `LeanIn/Task/Basic.lean:914-925`). No public suspension point exists between claim and publication, so an off-owner poll in that window is a race rather than a deterministic observation; the parked-batch observation is covered by CF6b instead, and this selector remains a setup exit (`2`).
 
 **Why.** `ok ()` means the cancellation's cleanup is finished. Returning it before the batch is taken, or while an empty batch is still un-published, tells a caller that cleanup is done when the protocol has not yet decided that.
 
@@ -158,13 +156,11 @@ CF_ERROR_MODE=base nix develop -c bash tests/cancel-finalizer-contract.sh CF2
 
 **Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF6b`, which invokes `lake exe controls --cancel-finalizer CF6b`.
 
-**Given.** A cancellation whose batch contains one registered finalizer parked at a deterministic gate, and an off-owner accessor caller.
+**Given.** A started child with one registered finalizer that parks at a deterministic mutex/condvar gate when the cancellation batch dispatches it; on release it increments its count and raises the fixed `IO.Error.userError "cf: CF6b finalizer failed"`. A shared-route accessor caller awaits `PinnedTask.awaitCleanup` on the same child.
 
-**When.** The accessor is polled after the cancellation claim and before the batch take, while the finalizer is running, and after the gate is released and the batch is terminally published.
+**When.** The handler cancels the child, waits for the finalizer to enter the gate, and invokes the cleanup accessor while the finalizer still holds its counted slot; the accessor parks until the gate is released once and the terminal batch aggregate is published.
 
-**Then.** One record with `preTake`, `running`, `terminal`, `deliveries`, `callerWorker` and `resumedWorker`. `preTake = pending` and `running = pending` with no provisional result; `terminal` carries the batch's exact first-failure/all-`ok` aggregate; `deliveries = 1`. `callerWorker` and `resumedWorker` are recorded separately and are not asserted equal.
-
-**Prerequisite.** The cleanup-result accessor is public. The published batch and the control path this scenario drives are not yet exposed by the supported control surface (tracked in #89); the shell reports a setup error (exit `2`).
+**Then.** Exactly one `cf|case=CF6b|` record with exactly the fields `case`, `finEntered`, `cleanupOutcome`, `cleanupError`, `deliveries`, `callerWorker` and `resumedWorker`, in that order and nonempty. `finEntered = yes`: the finalizer entered its gate before the accessor was polled. `cleanupOutcome = userError` with `cleanupError = userError:cf: CF6b finalizer failed`, the batch's exact terminal aggregate. `deliveries = 1`: the parked accessor received the terminal result once. `callerWorker` and `resumedWorker` are the worker indices `Executor.metrics` reports at the accessor's call and delivery, recorded separately and not asserted equal.
 
 **Why.** A recorded but unowned or running cleanup has no terminal result yet; publishing `ok ()` or a provisional value there would let a consumer act on cleanup that can still fail.
 
@@ -174,13 +170,11 @@ CF_ERROR_MODE=base nix develop -c bash tests/cancel-finalizer-contract.sh CF2
 
 **Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF6c`, which invokes `lake exe controls --cancel-finalizer CF6c`.
 
-**Given.** A live task with an ordinary finalizer parked at a deterministic gate, and no cancellation claim.
+**Given.** A live child whose body completes and whose one ordinary finalizer parks at a deterministic mutex/condvar gate and, on release, increments its count and succeeds. No cancellation claim exists.
 
-**When.** The accessor is awaited while the ordinary finalizer is parked, then the gate is released and the task's own handle is awaited.
+**When.** The handler waits for the ordinary finalizer to enter the gate, awaits `PinnedTask.awaitCleanup` through the shared route while the finalizer is parked, then the gate is released once and the handler awaits the child's own handle.
 
-**Then.** One record with `liveCleanup`, `finalizerCount`, `taskOutcome` and `deliveries`. `liveCleanup = ok`: the cleanup channel says `ok ()` because no cancellation cleanup has been published, and that is not a cancellation result. `finalizerCount = 1`. `taskOutcome` is the ordinary finalizer's own success or failure, not the cleanup channel's value. `deliveries = 1`.
-
-**Prerequisite.** `Task.awaitCleanup` is public. The no-cancellation control path this scenario drives is not yet exposed by the supported control surface (tracked in #89); the shell reports a setup error (exit `2`).
+**Then.** Exactly one `cf|case=CF6c|` record with exactly the fields `case`, `liveCleanup`, `finalizerCount`, `taskOutcome` and `deliveries`, in that order and nonempty. `liveCleanup = ok`: the cleanup channel says `ok ()` because no cancellation cleanup has been published, and that is not a cancellation result. `finalizerCount = 1`. `taskOutcome = ok`: the child settles with the ordinary finalizer's own success, not the cleanup channel's value. `deliveries = 1`.
 
 **Why.** The cleanup channel belongs to cancellation. Returning its value as the ordinary task outcome, or turning an ordinary finalizer's parked state into a cancellation report, conflates two lifetimes.
 
@@ -196,7 +190,7 @@ CF_ERROR_MODE=base nix develop -c bash tests/cancel-finalizer-contract.sh CF2
 
 **Then.** One record with `accepted`, `finalizerCount`, `ownerRoute`, `freshTokenEffect`, `cellSettled` and `cleanupSettled`. `accepted = yes`: the registration that lost the take is still counted. `finalizerCount = 1`: its parked continuation completed exactly once. `ownerRoute = yes`: it ran on the recorded owner route. `freshTokenEffect = yes`: it completed after the original body token was set, so it was not dropped by that token. `cellSettled` and `cleanupSettled` are observed after the continuation completed. A registration after settlement is refused and opens no slot.
 
-**Prerequisite.** The cleanup accessor is public. The public registration/take surface and the control path this scenario drives remain absent (tracked in #89); the current `Pinned.finally` registers inline with its body rather than racing a take. The shell reports a setup error (exit `2`).
+**Narrowed.** The observation needs a registration arriving at a caller-chosen moment after the batch take, still counted on the owner route under a fresh token. No public operation registers a cleanup on an already-running task: `Pinned.finally`/`Async.finally` register in the registering step before the body runs (`LeanIn/Runtime/Net.lean:589`, `LeanIn/Task/Basic.lean:1764-1769`), and the `start` closure that owns the fresh cleanup token and captured owner routes is wrapper machinery (`LeanIn/Task/Basic.lean:1797-1831`). Hand-building a registration on the raw token (`LeanIn/Task/Basic.lean:884`) would bypass the owner-route and fresh-token protocol this scenario asserts. The selector remains a setup exit (`2`).
 
 **Why.** A registration that loses ownership must still be cleaned up. Dropping it because the original context token is set leaks the resource; running it under the original token is worse, because the token is already cancelled.
 
@@ -254,13 +248,11 @@ CF_ERROR_MODE=base nix develop -c bash tests/cancel-finalizer-contract.sh CF2
 
 **Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF9b`, which invokes `lake exe controls --cancel-finalizer CF9b`.
 
-**Given.** A cancellation claim that observes no recorded receipt, followed by a counted ordinary finalizer that fails after the claim and before the batch take.
+**Given.** A started child with one registered finalizer that the cancellation batch takes while its receipt is absent, parking at a deterministic mutex/condvar gate; on release it increments its count and raises the fixed `IO.Error.userError "cf: CF9b finalizer failed"`.
 
-**When.** The finalizer's failure is recorded, the batch is taken, cleanup reaches terminal, and the cell and cleanup channel are observed.
+**When.** The handler cancels the child with the fixed `IO.Error.userError "cf: CF9b child cancelled"`, waits for the gated finalizer to enter, polls the shared-route cleanup accessor until it parks, releases the gate once, then awaits the child's cell and observes the cleanup channel after terminal publication.
 
-**Then.** One record with `claimReceipt`, `batchCaptured`, `cellOutcome`, `cleanupOutcome` and `finalizerCount`. `claimReceipt = absent`; `batchCaptured = yes`: the later record is captured into the batch's contribution ledger without retroactive adoption or consumption; `finalizerCount = 1`. `cellOutcome = userError` with the cancellation text; `cleanupOutcome = userError` with the finalizer's own text, included exactly once in the published aggregate. The task cell is not replaced.
-
-**Prerequisite.** The cleanup accessor is public. The receipt/batch surface and the control path this scenario drives remain absent (tracked in #89); the shell reports a setup error (exit `2`).
+**Then.** Exactly one `cf|case=CF9b|` record with exactly the fields `case`, `finalizerCount`, `cellOutcome`, `cellError`, `cleanupOutcome` and `cleanupError`, in that order and nonempty. `finalizerCount = 1`: the counted finalizer ran exactly once. `cellOutcome = userError` with `cellError = userError:cf: CF9b child cancelled`: the task cell keeps the cancellation payload and is not replaced. `cleanupOutcome = userError` with `cleanupError = userError:cf: CF9b finalizer failed`: the released failure is carried by the published aggregate exactly once.
 
 **Why.** A receipt that arrives after the claim is cleanup work, not a new task result. Capturing it in the batch is what lets the cleanup channel report it without letting it overwrite the cancellation.
 
@@ -270,13 +262,11 @@ CF_ERROR_MODE=base nix develop -c bash tests/cancel-finalizer-contract.sh CF2
 
 **Boundary.** `nix develop -c bash tests/cancel-finalizer-contract.sh CF9c`, which invokes `lake exe controls --cancel-finalizer CF9c`.
 
-**Given.** The CF9b arrangement, with the later counted ordinary finalizer succeeding instead of failing.
+**Given.** The CF9b arrangement, with the gated counted finalizer incrementing its count and succeeding after the gate is released.
 
-**When.** The success is recorded, the batch is taken, cleanup reaches terminal, and the cell and cleanup channel are observed.
+**When.** The handler cancels the child with the fixed `IO.Error.userError "cf: CF9c child cancelled"`, waits for the gated finalizer to enter, polls the shared-route cleanup accessor until it parks, releases the gate once, then awaits the child's cell and observes the cleanup channel after terminal publication.
 
-**Then.** One record with `claimReceipt`, `batchCaptured`, `cellOutcome`, `cleanupOutcome` and `finalizerCount`. `claimReceipt = absent`; `batchCaptured = yes`; `finalizerCount = 1`; `cellOutcome = userError`; `cleanupOutcome = ok`. The success is a contribution to the terminal `ok` aggregate and does not replace the cancellation cell.
-
-**Prerequisite.** The cleanup accessor is public. The receipt/batch surface and the control path this scenario drives remain absent (tracked in #89); the shell reports a setup error (exit `2`).
+**Then.** Exactly one `cf|case=CF9c|` record with exactly the fields `case`, `finalizerCount`, `cellOutcome`, `cellError`, `cleanupOutcome` and `cleanupError`, in that order and nonempty. `finalizerCount = 1`. `cellOutcome = userError` with `cellError = userError:cf: CF9c child cancelled`: the cell keeps the cancellation payload. `cleanupOutcome = ok` and `cleanupError = -`: the succeeding contribution produces the terminal `ok` aggregate and does not replace the cancellation cell.
 
 **Why.** The cleanup aggregate is the first failure or all-`ok` of the owner's contributions; a success after the claim is included without becoming the task's result.
 
@@ -292,7 +282,7 @@ CF_ERROR_MODE=base nix develop -c bash tests/cancel-finalizer-contract.sh CF2
 
 **Then.** One record with `receiptBefore`, `receiptAfter`, `cellOutcome`, `cleanupOutcome` and `finalizerCount`. `receiptBefore = unowned`; `receiptAfter = ownedCancellation`; `finalizerCount = 1`; `cellOutcome = userError` with the cancellation text; `cleanupOutcome = userError` with the recorded failure, reported exactly once. An already-owned receipt is not adopted.
 
-**Prerequisite.** The cleanup accessor is public. The receipt/adoption surface and the control path this scenario drives remain absent (tracked in #89); the shell reports a setup error (exit `2`).
+**Narrowed.** Adoption needs an unowned receipt recorded before the claim with the ordinary consumption gated. Receipts are recorded at an ordinary slot's completion (`LeanIn/Task/Basic.lean:628-633`) and consumed by the wrapper continuation's await/rethrow (`LeanIn/Task/Basic.lean:1834-1840`); `cancelCore` adopts synchronously at claim (`LeanIn/Task/Basic.lean:741-745`), and no public operation gates that window, so any cross-task staging is a race. The selector remains a setup exit (`2`).
 
 **Why.** Adoption at claim is what transfers responsibility for an already-recorded outcome without letting the ordinary path also claim it and publish twice.
 
@@ -308,7 +298,7 @@ CF_ERROR_MODE=base nix develop -c bash tests/cancel-finalizer-contract.sh CF2
 
 **Then.** One record with `receiptBefore`, `receiptAfter`, `cellOutcome`, `cleanupOutcome` and `finalizerCount`. `receiptBefore = unowned`; `receiptAfter = ownedCancellation`; `finalizerCount = 1`; `cellOutcome = userError`; `cleanupOutcome = ok`. The adopted success does not replace the cancellation.
 
-**Prerequisite.** The cleanup accessor is public. The receipt/adoption surface and the control path this scenario drives remain absent (tracked in #89); the shell reports a setup error (exit `2`).
+**Narrowed.** The unowned success receipt is recorded and consumed in the same adoption window as CF9d (`LeanIn/Task/Basic.lean:628-633`, `LeanIn/Task/Basic.lean:1834-1840`, `LeanIn/Task/Basic.lean:741-745`). No public operation gates the ordinary consumption between recording the receipt before the claim and the synchronous adoption at claim, so any cross-task staging is a race. The selector remains a setup exit (`2`).
 
 **Why.** Ownership is the same for a success and a failure receipt; the cell result is decided by the claim, not by the adopted cleanup outcome.
 
@@ -340,7 +330,7 @@ CF_ERROR_MODE=base nix develop -c bash tests/cancel-finalizer-contract.sh CF2
 
 **Then.** One record with `receiptStates`, `publications`, `cleanupOutcome` and `finalizerCount`. `receiptStates` shows the inner receipt `ownedCancellation` and the outer contribution unowned-then-included; `publications = 1`: the batch has one owner and one publication. `cleanupOutcome` is the exact first-failure or all-`ok` aggregate of both contributions; `finalizerCount = 2`. No continuation or callback is itself a publication.
 
-**Prerequisite.** The cleanup accessor is public. The receipt/continuation surface and the control path this scenario drives remain absent (tracked in #89); the shell reports a setup error (exit `2`).
+**Narrowed.** Nested adoption with one publication needs the same CF9d/CF9e adoption window — receipt recorded before the claim (`LeanIn/Task/Basic.lean:628-633`), ordinary consumption by the wrapper continuation (`LeanIn/Task/Basic.lean:1834-1840`), synchronous adoption at claim (`LeanIn/Task/Basic.lean:741-745`) — plus an outer finalizer concurrently owning a later contribution. No public operation gates that window, so any cross-task staging is a race. The selector remains a setup exit (`2`).
 
 **Why.** Nested callbacks can record outcomes after the claim. The batch owner is the only publisher, and including a late contribution must not create a second publication or retroactively consume a receipt.
 

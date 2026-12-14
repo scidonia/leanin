@@ -24,15 +24,13 @@
 # hold; 2 a setup condition before the assertion — a missing public operation the scenario needs, a control
 # that did not run, an invocation that exceeded its watchdog, or an unknown selector.
 #
-# The scenarios that need a public registration surface the API does not yet expose, or a harness
-# control mode the control surface does not provide, report exit 2 with the missing operation. They
-# are not assertion reds. Only CF1, CF2, CF3, CF9a and CF9f run a behavioral case at this base; every
-# other selector exits 2 before any assertion. With c4 and the exact F1 overlay, ten behavioral
-# selectors run: CF1, CF2, CF3, CF5, CF-drain, CF7b, CF9a, CF9f, CF11 and CF12; the five newer finalizer
-# modes require that overlay and exit 2 here as setup. The remaining blocked selectors are CF4,
-# CF6a-CF6c, CF7a, CF9b-CF9e and CF9g for absent receipt/cleanup/registration controls, CF8 for its
-# unsupported control mode and foreign-route witness (#89) despite same-executor cancelShared, and CF10
-# for the missing pre-enqueue refusal trigger; a blocked selector is never behavioral evidence.
+# The narrowed scenarios whose named observation needs a public suspension or registration seam the
+# supported surface does not provide report exit 2 with the missing operation. They are not assertion
+# reds. Fifteen selectors run a behavioral case at this base: CF1, CF2, CF3, CF4, CF5, CF6b, CF6c, CF7b,
+# CF9a, CF9b, CF9c, CF9f, CF-drain, CF11 and CF12. The remaining blocked selectors are the narrowed CF6a,
+# CF7a, CF9d, CF9e and CF9g, CF8 for its unsupported control mode and foreign-route witness (#89) despite
+# same-executor cancelShared, and CF10 for the missing pre-enqueue refusal trigger; a blocked selector is
+# never behavioral evidence.
 # No scenario reaches a network service, a language model or a live clock.
 
 set -uo pipefail
@@ -476,6 +474,201 @@ check_cf12() {
     "$sel" "$aout" "$cout"
 }
 
+check_cf4() {
+  local rec count cell_outcome cell_err cleanup_outcome cleanup_err deliveries
+  rec="$(record_of CF4)" || return 1
+  require_mode CF4 "$rec"
+  require_fields CF4 "$rec" \
+    "case finalizerCount cellOutcome cellError cleanupOutcome cleanupError deliveries" || return 1
+  count="$(field "$rec" finalizerCount)"
+  cell_outcome="$(field "$rec" cellOutcome)"
+  cell_err="$(field "$rec" cellError)"
+  cleanup_outcome="$(field "$rec" cleanupOutcome)"
+  cleanup_err="$(field "$rec" cleanupError)"
+  deliveries="$(field "$rec" deliveries)"
+  if [ "$count" != "1" ]; then
+    fail "CF4 Then: the finalizer ran ${count} time(s), expected exactly one" "record=[$rec]"
+    return 1
+  fi
+  if [ "$cell_outcome" != "userError" ]; then
+    fail "CF4 Then: the child's cell carries ${cell_outcome}, not the caller's cancellation userError" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cell_err" != "userError:cf: CF4 child cancelled" ]; then
+    fail "CF4 Then: the cell's error payload is [${cell_err}], not [userError:cf: CF4 child cancelled]" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cleanup_outcome" != "userError" ]; then
+    fail "CF4 Then: the cleanup channel carries ${cleanup_outcome}, not the finalizer's userError" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cleanup_err" != "userError:cf: CF4 finalizer failed" ]; then
+    fail "CF4 Then: the cleanup error payload is [${cleanup_err}], not [userError:cf: CF4 finalizer failed]" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cleanup_err" = "$cell_err" ]; then
+    fail "CF4 Then: the cleanup error [${cleanup_err}] is not distinct from the cell error [${cell_err}]" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$deliveries" != "1" ]; then
+    fail "CF4 Then: the accessor delivered ${deliveries} time(s), expected exactly one" "record=[$rec]"
+    return 1
+  fi
+  printf 'CF4 Then holds — finalizerCount=%s cellOutcome=%s cleanupOutcome=%s deliveries=%s\n' \
+    "$count" "$cell_outcome" "$cleanup_outcome" "$deliveries"
+}
+
+check_cf6b() {
+  local rec fin_entered cout cout_err deliveries caller resumed
+  rec="$(record_of CF6b)" || return 1
+  require_mode CF6b "$rec"
+  require_fields CF6b "$rec" \
+    "case finEntered cleanupOutcome cleanupError deliveries callerWorker resumedWorker" || return 1
+  fin_entered="$(field "$rec" finEntered)"
+  cout="$(field "$rec" cleanupOutcome)"
+  cout_err="$(field "$rec" cleanupError)"
+  deliveries="$(field "$rec" deliveries)"
+  caller="$(field "$rec" callerWorker)"
+  resumed="$(field "$rec" resumedWorker)"
+  if [ "$fin_entered" != "yes" ]; then
+    fail "CF6b Then: the finalizer entry is ${fin_entered}, expected yes before the accessor was polled" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cout" != "userError" ]; then
+    fail "CF6b Then: the terminal cleanup aggregate is ${cout}, expected the finalizer's userError" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cout_err" != "userError:cf: CF6b finalizer failed" ]; then
+    fail "CF6b Then: the terminal cleanup error is [${cout_err}], not [userError:cf: CF6b finalizer failed]" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$deliveries" != "1" ]; then
+    fail "CF6b Then: the parked accessor received the result ${deliveries} time(s), expected exactly one" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ -z "$caller" ] || [ -z "$resumed" ]; then
+    fail "CF6b Then: the recorded worker indices are missing (callerWorker=[${caller}] resumedWorker=[${resumed}])" \
+      "record=[$rec]"
+    return 1
+  fi
+  printf 'CF6b Then holds — finEntered=%s cleanupOutcome=%s deliveries=%s callerWorker=%s resumedWorker=%s\n' \
+    "$fin_entered" "$cout" "$deliveries" "$caller" "$resumed"
+}
+
+check_cf6c() {
+  local rec live count task deliveries
+  rec="$(record_of CF6c)" || return 1
+  require_mode CF6c "$rec"
+  require_fields CF6c "$rec" "case liveCleanup finalizerCount taskOutcome deliveries" || return 1
+  live="$(field "$rec" liveCleanup)"
+  count="$(field "$rec" finalizerCount)"
+  task="$(field "$rec" taskOutcome)"
+  deliveries="$(field "$rec" deliveries)"
+  if [ "$live" != "ok" ]; then
+    fail "CF6c Then: the cleanup channel reports ${live}, expected ok while no cancellation claim exists" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$count" != "1" ]; then
+    fail "CF6c Then: the ordinary finalizer ran ${count} time(s), expected exactly one" "record=[$rec]"
+    return 1
+  fi
+  if [ "$task" != "ok" ]; then
+    fail "CF6c Then: the child's task outcome is ${task}, expected the ordinary finalizer's ok" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$deliveries" != "1" ]; then
+    fail "CF6c Then: the accessor delivered ${deliveries} time(s), expected exactly one" "record=[$rec]"
+    return 1
+  fi
+  printf 'CF6c Then holds — liveCleanup=%s finalizerCount=%s taskOutcome=%s deliveries=%s\n' \
+    "$live" "$count" "$task" "$deliveries"
+}
+
+check_cf9b() {
+  local rec count cell_outcome cell_err cleanup_outcome cleanup_err
+  rec="$(record_of CF9b)" || return 1
+  require_mode CF9b "$rec"
+  require_fields CF9b "$rec" \
+    "case finalizerCount cellOutcome cellError cleanupOutcome cleanupError" || return 1
+  count="$(field "$rec" finalizerCount)"
+  cell_outcome="$(field "$rec" cellOutcome)"
+  cell_err="$(field "$rec" cellError)"
+  cleanup_outcome="$(field "$rec" cleanupOutcome)"
+  cleanup_err="$(field "$rec" cleanupError)"
+  if [ "$count" != "1" ]; then
+    fail "CF9b Then: the counted finalizer ran ${count} time(s), expected exactly one" "record=[$rec]"
+    return 1
+  fi
+  if [ "$cell_outcome" != "userError" ]; then
+    fail "CF9b Then: the task cell carries ${cell_outcome}, not the cancellation userError" "record=[$rec]"
+    return 1
+  fi
+  if [ "$cell_err" != "userError:cf: CF9b child cancelled" ]; then
+    fail "CF9b Then: the cell error payload is [${cell_err}], not [userError:cf: CF9b child cancelled]" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cleanup_outcome" != "userError" ]; then
+    fail "CF9b Then: the published cleanup aggregate is ${cleanup_outcome}, not the finalizer's userError" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cleanup_err" != "userError:cf: CF9b finalizer failed" ]; then
+    fail "CF9b Then: the cleanup error payload is [${cleanup_err}], not [userError:cf: CF9b finalizer failed]" \
+      "record=[$rec]"
+    return 1
+  fi
+  printf 'CF9b Then holds — finalizerCount=%s cellOutcome=%s cleanupOutcome=%s\n' \
+    "$count" "$cell_outcome" "$cleanup_outcome"
+}
+
+check_cf9c() {
+  local rec count cell_outcome cell_err cleanup_outcome cleanup_err
+  rec="$(record_of CF9c)" || return 1
+  require_mode CF9c "$rec"
+  require_fields CF9c "$rec" \
+    "case finalizerCount cellOutcome cellError cleanupOutcome cleanupError" || return 1
+  count="$(field "$rec" finalizerCount)"
+  cell_outcome="$(field "$rec" cellOutcome)"
+  cell_err="$(field "$rec" cellError)"
+  cleanup_outcome="$(field "$rec" cleanupOutcome)"
+  cleanup_err="$(field "$rec" cleanupError)"
+  if [ "$count" != "1" ]; then
+    fail "CF9c Then: the counted finalizer ran ${count} time(s), expected exactly one" "record=[$rec]"
+    return 1
+  fi
+  if [ "$cell_outcome" != "userError" ]; then
+    fail "CF9c Then: the task cell carries ${cell_outcome}, not the cancellation userError" "record=[$rec]"
+    return 1
+  fi
+  if [ "$cell_err" != "userError:cf: CF9c child cancelled" ]; then
+    fail "CF9c Then: the cell error payload is [${cell_err}], not [userError:cf: CF9c child cancelled]" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cleanup_outcome" != "ok" ]; then
+    fail "CF9c Then: the published cleanup aggregate is ${cleanup_outcome}, expected ok" "record=[$rec]"
+    return 1
+  fi
+  if [ "$cleanup_err" != "-" ]; then
+    fail "CF9c Then: the cleanup error marker is [${cleanup_err}], expected [-]" "record=[$rec]"
+    return 1
+  fi
+  printf 'CF9c Then holds — finalizerCount=%s cellOutcome=%s cleanupOutcome=%s\n' \
+    "$count" "$cell_outcome" "$cleanup_outcome"
+}
+
 blocked() {
   printf '%s: prerequisite-blocked — %s\n' "$1" "$2" >&2
   exit 2
@@ -497,23 +690,26 @@ case "$scenario" in
     check_cf3 || exit 1
     ;;
   CF4)
-    blocked CF4 "the non-owner cleanup-error control mode this scenario drives is not yet reachable through the supported control surface (tracked in #89). Task.awaitCleanup and PinnedTask.awaitCleanup are public on the fixed/WIP tree and absent at exact revision 43b, so that absence is a setup prerequisite, not a behavior red"
+    run_case CF4
+    check_cf4 || exit 1
     ;;
   CF5)
     run_case CF5
     check_cf5 || exit 1
     ;;
   CF6a)
-    blocked CF6a "the scenario needs the terminal cleanup publication through its supported Control mode, which is not provided (unsupported harness mode #89). Task.awaitCleanup is public on the fixed tree and absent at revision 43b, which is a setup prerequisite, not a behavior red"
+    blocked CF6a "narrowed: Task.cancelCore runs the claim, pre-settlement and takeCleanups synchronously in one call, the pinned pre-settlement phase never parks, and takeCleanups publishes an empty batch in the same chain (LeanIn/Task/Basic.lean:1592-1603, :927-940, :914-925; LeanIn/Runtime/Leaf.lean:377-390), so no public suspension point exists between claim and publication and an off-owner poll there is a race. The parked-batch observation is covered by CF6b"
     ;;
   CF6b)
-    blocked CF6b "the scenario needs the published cancellation batch through its supported Control mode, which is not provided (unsupported harness mode #89). The cleanup-result accessor is public on the fixed tree and absent at revision 43b, which is a setup prerequisite, not a behavior red"
+    run_case CF6b
+    check_cf6b || exit 1
     ;;
   CF6c)
-    blocked CF6c "the scenario needs the no-cancellation control path through its supported Control mode, which is not provided (unsupported harness mode #89). Task.awaitCleanup is public on the fixed tree and absent at revision 43b, which is a setup prerequisite, not a behavior red"
+    run_case CF6c
+    check_cf6c || exit 1
     ;;
   CF7a)
-    blocked CF7a "the scenario needs its registration/take control path through the supported Control mode, which is not provided (unsupported harness mode #89); Pinned.finally registers inline with its body. The cleanup accessor is public on the fixed tree and absent at revision 43b, a setup prerequisite only"
+    blocked CF7a "narrowed: no public operation registers a cleanup on an already-running task at a caller-chosen moment; the finally wrappers register before the body and own the fresh-token and owner-route start closure (LeanIn/Task/Basic.lean:1779-1808, :884), so raw-token staging would bypass the owner-route/fresh-token protocol this scenario asserts"
     ;;
   CF7b)
     run_case CF7b
@@ -526,8 +722,16 @@ case "$scenario" in
     run_case CF9a
     check_cf9a || exit 1
     ;;
-  CF9b | CF9c | CF9d | CF9e | CF9g)
-    blocked "$scenario" "the scenario needs its receipt/batch control path through the supported Control mode, which is not provided (unsupported harness mode #89). The cleanup accessor is public on the fixed tree and absent at revision 43b, a setup prerequisite only"
+  CF9b)
+    run_case CF9b
+    check_cf9b || exit 1
+    ;;
+  CF9c)
+    run_case CF9c
+    check_cf9c || exit 1
+    ;;
+  CF9d | CF9e | CF9g)
+    blocked "$scenario" "narrowed: adoption needs an unowned receipt recorded before the claim with the ordinary consumption gated; receipts are recorded at an ordinary slot's completion and adopted synchronously at claim with no public gate over that window (LeanIn/Task/Basic.lean:628-633, :1834-1840, :741-745), so cross-task staging is a race. CF9g's nested adoption needs that same window plus an outer finalizer concurrently owning a later contribution"
     ;;
   CF9f)
     run_case CF9f
@@ -549,7 +753,7 @@ case "$scenario" in
     check_cf12 || exit 1
     ;;
   *)
-    setup_error "unknown scenario '${scenario}'; select CF1, CF2, CF3, CF4, CF5, CF6a-CF6c, CF7a, CF7b, CF8, CF9a-CF9g, CF10, CF-drain, CF11 or CF12"
+    setup_error "unknown scenario '${scenario}'; select CF1, CF2, CF3, CF4, CF5, CF6a, CF6b, CF6c, CF7a, CF7b, CF8, CF9a, CF9b, CF9c, CF9d, CF9e, CF9f, CF9g, CF10, CF-drain, CF11 or CF12"
     ;;
 esac
 
