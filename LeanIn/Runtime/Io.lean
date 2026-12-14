@@ -2975,12 +2975,15 @@ private def rehomed (ctx : UInt64) (loop : Std.Mutex Table) (newId : UInt32) (ti
           | none        => pure ()
       else
         -- The target already began stopping and refused the reservation, but the shim adopted the descriptor
-        -- before emitting this acknowledgement. Close-before-refusal: publish the typed teardown refusal only
-        -- once the adopted handle is proven closed — by this target's own native close acknowledgement, or by
-        -- its recorded native-free outcome when teardown closes the handle without dispatching that ack. A
-        -- failed close or free surfaces as that actual failure instead of the refusal. The owner thread is
-        -- never blocked: the target's existing drive services the close acknowledgement, and the free fallback
-        -- waits on a dedicated task so the stop path can still reach its free.
+        -- before emitting this acknowledgement. The target loop owns the adopted handle from that adoption until
+        -- its `CarrierLoop.shutdownAndFree` native free closes it (`close_all`); this window settles only from
+        -- the reclaiming free's recorded outcome. A close submission is attempted first where the target's drive
+        -- can still service it: its acknowledgement proves closure, and a refused or thrown close submission
+        -- falls back to the free as the reclaimer. The typed teardown refusal is published only once that free
+        -- reports `.ok` (closure proven by `close_all`); a refused or failed free is surfaced as that free error
+        -- instead, distinct from the refusal. The owner thread is never blocked: the target's existing drive
+        -- services the close acknowledgement, and the free wait runs on a dedicated task so the stop path can
+        -- still reach its free.
         match target? with
         | none =>
             -- Unreachable: `Io.rehome` admitted the target only while its registry entry existed, and the
@@ -2990,6 +2993,9 @@ private def rehomed (ctx : UInt64) (loop : Std.Mutex Table) (newId : UInt32) (ti
             p.settle (.error (.userError
               s!"Io.rehome: the adopting target loop {ctx} is not registered, so its adopted handle's closure cannot be proven"))
         | some target =>
+            -- The target loop owns the adopted handle until its free closes it, so the free's recorded outcome
+            -- is the reclaimer's answer: a successful free closed the handle and reports the typed teardown
+            -- refusal, while a failed free is surfaced as that free error rather than masked by the refusal.
             let settleAfterNativeFree : IO Unit := do
               match ← target.awaitNativeFree with
               | .ok () => p.settle (.error rehomeTargetTornDownError)
@@ -3006,11 +3012,15 @@ private def rehomed (ctx : UInt64) (loop : Std.Mutex Table) (newId : UInt32) (ti
                   catch e =>
                     pure (.error e)
                 match closeResult with
-                | .error e => p.settle (.error e)
+                | .error _ =>
+                    -- The close threw, which neither proves closure nor names the reclaimer: the target's free
+                    -- owns the adopted handle, so wait for its recorded outcome on a dedicated task.
+                    spawnFreeWait
                 | .ok status =>
                     if status != 1 then
-                      p.settle (.error (.userError
-                        "Io.rehome: the adopted target refused a close submission; the target loop is stopped or its queue is full"))
+                      -- The close submission was refused; the target is tearing down and its free owns the
+                      -- adopted handle, so settle from that free's recorded outcome instead of this refusal.
+                      spawnFreeWait
                     else
                       let closeCell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
                       let ackState ← Std.Mutex.new (none : Option Task.Item)

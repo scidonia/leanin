@@ -1185,6 +1185,24 @@ serve from the target owner or runs the handler elsewhere; binding the moved loo
 entry thread to the independently captured target owner, with both directions of the peer exchange, pins the
 whole advertised composition.
 
+## Close-refusal ownership boundary
+
+When the target loop has adopted the rehomed descriptor but refuses the delivery reservation, the move is in
+the close-before-refusal window: the target already began stopping, and the target loop owns the adopted
+handle from the shim's adoption until `CarrierLoop.shutdownAndFree`'s native free closes it (`close_all`). The
+handoff first attempts the close submission where the target's drive can still service it; an acknowledged
+close reports the typed teardown refusal. A refused or thrown close submission falls back to waiting on the
+free — the reclaimer — and settles from the free's recorded outcome: a successful free reports the typed
+teardown refusal `Io.rehome: the target loop was torn down before the move was delivered`, because the free's
+`close_all` proves closure; a refused or failed free is reported as that free error, distinct from the typed
+refusal, so closure is never claimed.
+
+The exact public boundary is the `Conn.rehome` completion cell, through which the caller observes the move's
+`IO.Error`; the adopted handle is never returned, and the close submission refusal has no separate public
+status. Closure is observable only through the adopted peer's end of stream after the target loop's
+teardown. The target's queue and stopping state and the adopted descriptor are not exposed by public
+operations.
+
 ## Dispatch-mode accept-error boundary
 
 The public loopback API does not provide a deterministic way to trigger a dispatch-mode `on_conn_dispatch`
