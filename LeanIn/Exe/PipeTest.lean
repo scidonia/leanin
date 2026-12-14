@@ -194,17 +194,17 @@ private def startLoop : IO LoopHunt := do
         throw e) _root_.Task.Priority.dedicated
   return { lp := lpRef, done := done, ready := ready, snapshots := snapshots, task := task }
 
-/-- Retire one loop. Signal `done` first, then stop the loop through the native path so its owner's blocking
-drive returns at once; the owner thread leaves its loop and frees the context itself. A stop of a loop whose
-owner has already released it is a no-op, so this is safe on a loop that finished early. The thread's own
-failure takes precedence over a stop failure, because it is the one that explains the exit. -/
+/-- Retire one loop. Signal `done` first, then wake the loop's owner through the runtime's internal owner wake
+so its blocking drive returns at once; the owner thread leaves its loop and frees the context itself. A wake of
+a loop whose owner has already released it is a no-op, so this is safe on a loop that finished early. The
+thread's own failure takes precedence over a wake failure, because it is the one that explains the exit. -/
 private def stopLoop (h : LoopHunt) : IO (Option IO.Error) := do
   h.done.atomically do set true
   let stopFailure : Option IO.Error ←
     match ← h.lp.get with
     | some lp =>
         try
-          lp.stop
+          LeanIn.Runtime.Io.wakeCarrierLoop lp
           pure none
         catch e => pure (some e)
     | none => pure none

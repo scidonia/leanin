@@ -149,13 +149,17 @@ private structure CleanupState where
   published : Option (Except IO.Error Unit) := none
   /-- The task-cell settlement, built by the winning cancellation. -/
   settle : Option (IO Unit) := none
+  /-- The cancellation's terminal action (a runtime's hook retirement). A commit point that suppresses the
+  cancellation's publication takes this and runs it exactly once, so cancelling an irreversible operation still
+  retires what the cancellation owned. -/
+  after : Option (IO Unit) := none
   waiters : List CleanupWaiter := []
 
 private instance : Inhabited CleanupState := ⟨{
   nextId := 0, nextWaiterId := 0, entries := [], slots := [], accounted := [],
   receipts := [], batchOpen := false, batchReceipt := [],
   batchResults := [], takeCount := 0, preTakeRecorded := [], adoptObservedAbsent := [],
-  phaseDone := false, published := none, settle := none,
+  phaseDone := false, published := none, settle := none, after := none,
   waiters := [] }⟩
 
 /-- What a terminal publication still has to do outside the token lock. `provisional` is the cleanup aggregate
@@ -179,6 +183,20 @@ private structure CancelSettlement where
   settled : Option Settlement := none
   /-- The outcome a writer has reserved and will finalize; set by `claimCancellation`. -/
   claim : Option Settlement := none
+  /-- `true` while a commit point has reserved `.completed`: `claimCancellation` refuses while it is held, so a
+  cancellation cannot decide the outcome, and `reserveCompleted` takes over an in-flight `.cancelled` claim. It is
+  cleared by `clearCompletedReservation` only once the completion's cell publisher has run `Join.resolveFirst?` —
+  immediately when no counted cleanup slot remains, or from the deferred publisher the last slot's accounting
+  drains — so the token returns to its ordinary cancellation and cleanup semantics only after publication. -/
+  completedReserved : Bool := false
+  /-- The completed task's cell publisher, queued while a reserved `.completed` still has counted cleanup slots
+  outstanding: completion owns the outcome, but it must not write the cell until the last slot is accounted. The
+  publisher runs outside the token lock. -/
+  deferredCompletedDelivery? : Option (IO Unit) := none
+  /-- `true` while the queued publisher is being drained or is about to run. Together with
+  `deferredCompletedDelivery?` it makes a second completion lose while the queued publication still owns the
+  settlement, so only that publisher writes the cell (and clears the reservation). -/
+  completedDeliveryRunning : Bool := false
   nextId : Nat := 0
   observers : List (Nat × (Settlement → IO Unit)) := []
   cleanup : CleanupState := {}
@@ -463,13 +481,145 @@ private def runPublication (c : Cancel) (p : CleanupPublish) : IO (Option IO.Err
       if failure.isNone then failure := some e
   pure failure
 
+/-- Run the terminal observers recorded with a settlement, in registration order, and return the first failure.
+A failing observer neither undoes the settlement nor skips the remaining observers. -/
+private def runSettlementObservers (observers : List (Nat × (Settlement → IO Unit)))
+    (o : Settlement) : IO (Option IO.Error) := do
+  let mut failure : Option IO.Error := none
+  for (_, f) in observers do
+    try
+      f o
+    catch e =>
+      if failure.isNone then failure := some e
+  pure failure
+
+/-- Clear a commit point's `.completed` reservation exactly once, after its cell publisher has run. -/
+private def clearCompletedReservation (c : Cancel) : IO Unit :=
+  (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    if s.completedReserved then
+      set { s with completedReserved := false }
+
+/-- **Whether an admitted `.completed` settlement still owns this token's outcome.** `true` from the commit
+point's `reserveCompleted` until `settleCompleted` has run `Join.resolveFirst?` and cleared the reservation —
+immediately when no counted cleanup slot remains, or from the deferred publisher the last slot drains. An
+outstanding deferred publisher (`deferredCompletedDelivery?`) or one being drained (`completedDeliveryRunning`)
+is the deferred form of the same reservation; listing them keeps the answer stable across the take and the
+clear, so no item is skipped in the window where the reservation has been handed to its publisher. -/
+private def completedCommitment (c : Cancel) : IO Bool :=
+  (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    return s.completedReserved || s.deferredCompletedDelivery?.isSome || s.completedDeliveryRunning
+
+/-- The lock-time decision of one completion attempt: the observers it took, or a loss/deferral. -/
+private inductive CompletedDecision where
+  | lost
+  | observers (observers : List (Nat × (Settlement → IO Unit)))
+  | deferred
+
+/-- What a completion's settlement attempt decided. -/
+private inductive CompletedDelivery where
+  /-- The outcome was already settled (or another completion owns it): this completion writes nothing. -/
+  | lost
+  /-- The completion owns the outcome and its observers have run; the caller writes the cell. -/
+  | publish (failure : Option IO.Error)
+  /-- The completion owns the outcome but a counted cleanup slot remains: the cell publisher is queued until the
+  last slot is accounted. -/
+  | deferred
+
+/-- **Settle `.completed`, deferring the cell behind a reserved completion's cleanup barrier.** A reserved
+completion is the only writer, but it may still have counted cleanup slots outstanding. With no slot left it
+behaves exactly like a winning `settle`: the settlement is recorded first-wins, its observers run, and the caller
+writes the cell. With slots outstanding it stores the cell publisher and returns `deferred`; the slot accounting
+(`completeSlot`) drains it. A token without a reservation keeps the immediate first-wins behaviour. -/
+private def settleCompletedOrDefer (c : Cancel) (publish : IO Unit) : IO CompletedDelivery := do
+  let decision ← (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    if s.settled.isSome then return CompletedDecision.lost
+    if s.deferredCompletedDelivery?.isSome || s.completedDeliveryRunning then
+      -- Another completion already owns this outcome; first-wins, and its queued publisher writes the cell.
+      return CompletedDecision.lost
+    let take (s : CancelSettlement) : CancelSettlement :=
+      let receipts := s.cleanup.receipts.map fun p =>
+        (p.1,
+          match p.2 with
+          | .unowned r => .ownedOrdinary r
+          | r          => r)
+      { s with
+        settled := some .completed
+        observers := []
+        cleanup := { s.cleanup with receipts := receipts } }
+    if s.completedReserved then
+      if !s.cleanup.slots.isEmpty then
+        set { s with deferredCompletedDelivery? := some publish }
+        return CompletedDecision.deferred
+      else
+        set (take s)
+        return CompletedDecision.observers s.observers
+    else
+      let owned :=
+        match s.claim with
+        | some .cancelled => false
+        | _               => s.cleanup.slots.isEmpty
+      if !owned then return CompletedDecision.lost
+      set (take s)
+      return CompletedDecision.observers s.observers
+  match decision with
+  | .lost => return .lost
+  | .observers observers => return .publish (← runSettlementObservers observers .completed)
+  | .deferred => return .deferred
+
+/-- **Deliver the reserved completion whose publisher was taken atomically.** The publisher and its running
+marker were taken in the settlement lock that removed the last counted slot (`completeLocked`), so there is no
+claim here to race another writer with: this call only takes the settlement and observers under a short lock,
+then runs them and the publisher outside it. A counted slot registered before that take requeues the delivery
+for that slot's accounting; the running marker clears only after the publisher has run. -/
+private def drainDeferredCompleted (c : Cancel) (publish : IO Unit) : IO (Option IO.Error) := do
+  let taken? ← (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    if s.settled.isSome then
+      -- The outcome was already written by a first winner; this delivery writes nothing.
+      set { s with deferredCompletedDelivery? := none, completedDeliveryRunning := false }
+      return (none : Option (List (Nat × (Settlement → IO Unit))))
+    if !s.cleanup.slots.isEmpty then
+      -- A counted slot arrived before the publish: requeue it for that slot's own accounting.
+      set { s with deferredCompletedDelivery? := some publish, completedDeliveryRunning := false }
+      return none
+    let receipts := s.cleanup.receipts.map fun p =>
+      (p.1,
+        match p.2 with
+        | .unowned r => .ownedOrdinary r
+        | r          => r)
+    set { s with
+      settled := some .completed
+      observers := []
+      cleanup := { s.cleanup with receipts := receipts } }
+    return (some s.observers)
+  match taken? with
+  | none => pure none
+  | some observers =>
+      let observerFailure ← runSettlementObservers observers .completed
+      let publishFailure ←
+        try
+          publish
+          pure (none : Option IO.Error)
+        catch e => pure (some e)
+      (Cancel.toImpl c).settlement.atomically do
+        modify fun s =>
+          { s with deferredCompletedDelivery? := none, completedDeliveryRunning := false }
+      match observerFailure, publishFailure with
+      | some e, _ => pure (some e)
+      | none, f   => pure f
+
 /-- Account one accepted slot exactly once. An ordinary slot records its outcome as unowned before accounting;
 a cancellation-owned slot contributes its runner result without a receipt. A late ordinary record captured by
-the take is added to the batch receipt at the take, not here. Returns the new state and any publication the
-accounting terminalized. -/
+the take is added to the batch receipt at the take, not here. Returns the new state, any publication the
+accounting terminalized, and — in the same critical section in which the last counted slot drains — a queued
+reserved completion's cell publisher, taken with its running marker so no other writer can interpose between the
+last accounting and the publish. -/
 private def completeLocked (s : CancelSettlement) (id : Nat) (r : Except IO.Error Unit)
-    (ordinary : Bool) : CancelSettlement × Option CleanupPublish :=
-  if !s.cleanup.slots.contains id then (s, none) else
+    (ordinary : Bool) : CancelSettlement × Option CleanupPublish × Option (IO Unit) :=
+  if !s.cleanup.slots.contains id then (s, none, none) else
     let c0 := s.cleanup
     let c1 := { c0 with slots := c0.slots.erase id, accounted := c0.accounted ++ [id] }
     let c2 :=
@@ -490,22 +640,46 @@ private def completeLocked (s : CancelSettlement) (id : Nat) (r : Except IO.Erro
       else
         c2
     let s3 := { s with cleanup := c3 }
-    match publishLocked s3 with
-    | some (p, s4) => (s4, some p)
-    | none         => (s3, none)
+    let (s4, publication?) :=
+      match publishLocked s3 with
+      | some (p, s5) => (s5, some p)
+      | none         => (s3, none)
+    -- The take is part of this same settlement lock: the last slot's accounting and the hand-off of the
+    -- queued cell publisher cannot be separated by another writer. A slot registered after this section sees
+    -- the running marker and refuses the deferred delivery's reservation claim path (and `settle` below
+    -- refuses too), while a slot registered before it is already in `slots` here and keeps the delivery queued.
+    let (s5, deferred?) :=
+      if s4.settled.isNone && !s4.completedDeliveryRunning && s4.cleanup.slots.isEmpty then
+        match s4.deferredCompletedDelivery? with
+        | some publish =>
+            ({ s4 with deferredCompletedDelivery? := none, completedDeliveryRunning := true }, some publish)
+        | none => (s4, none)
+      else
+        (s4, none)
+    (s5, publication?, deferred?)
 
 /-- **The accounted cleanup runner's completion.** Accounting is one critical section; the publication it
 terminalizes runs outside it. -/
 private def completeSlot (c : Cancel) (id : Nat) (r : Except IO.Error Unit)
     (ordinary : Bool) : IO (Option IO.Error) := do
-  let p? ← (Cancel.toImpl c).settlement.atomically do
+  let (p?, deferred?) ← (Cancel.toImpl c).settlement.atomically do
     let s ← get
-    let (s', p?) := completeLocked s id r ordinary
+    let (s', p?, deferred?) := completeLocked s id r ordinary
     set s'
-    return p?
-  match p? with
-  | some p => runPublication c p
-  | none   => pure none
+    return (p?, deferred?)
+  let publication ←
+    match p? with
+    | some p => runPublication c p
+    | none   => pure none
+  -- The publisher taken under the settlement lock is invoked here, outside it; a slot that arrived in the
+  -- meantime requeues rather than publishing. The first failure keeps its identity.
+  let deferred ←
+    match deferred? with
+    | some publish => drainDeferredCompleted c publish
+    | none         => pure none
+  match publication, deferred with
+  | some e, _ => pure (some e)
+  | none, d   => pure d
 
 /-- **Dispatch one accepted finalizer exactly once.** The completion is guarded, so a callback that runs and a
 synchronous throw both account the slot once and never twice; a throw before delivery becomes the slot's
@@ -561,10 +735,10 @@ private def takeLocked (s : CancelSettlement) : Option (List CleanupEntry × Can
 the reservation. Returns whether this call won; a completion or another cancellation that got there first makes
 it a loser that runs no phase and writes nothing. The cell settlement is a thunk because its pushed value is
 the caller's and its type is not the token's. -/
-private def claimCancellation (c : Cancel) (settle : IO Unit) : IO Bool :=
+private def claimCancellation (c : Cancel) (settle after : IO Unit) : IO Bool :=
   (Cancel.toImpl c).settlement.atomically do
     let s ← get
-    if s.settled.isSome || s.claim.isSome then return false
+    if s.settled.isSome || s.claim.isSome || s.completedReserved then return false
     let receipts := s.cleanup.receipts.map fun p =>
       (p.1,
         match p.2 with
@@ -579,9 +753,74 @@ private def claimCancellation (c : Cancel) (settle : IO Unit) : IO Bool :=
       cleanup := { s.cleanup with
         batchOpen := true
         settle := some settle
+        after := some after
         receipts := receipts
         adoptObservedAbsent := observedAbsent } }
     return true
+
+/-- **Reserve `.completed` at a commit point and retire the caller's own cleanup slot.** A native commit that
+cannot be undone (an adopted connection whose old handle is already being closed) must not be turned into the
+caller's cancellation value: from the commit on, completion is the only writer. The reservation refuses every later
+`Task.cancel` (`claimCancellation` consults `completedReserved`) and takes over an in-flight `.cancelled` claim —
+clearing its cell-write thunk and taking its terminal action, so that action runs exactly once instead of being lost
+with the suppressed publication. When `slot` names a counted cleanup slot, the slot is retired here as succeeded in
+the same critical section, so the reservation does not bypass the counted-slot barrier: every other outstanding
+slot still blocks a completed settlement.
+
+Returns `(won, afterFailure, deferredFailure)`. `won` is `false` when the token was already settled. The taken-over
+cancellation `after` action and the deferred completed-cell publisher (when the retired slot was the last one the
+queued completion waited for) are run here, each caught independently: one throwing does not skip the other, and
+neither replaces a failure the other records. The caller reports them without replacing a primary continuation
+error.
+
+This is an internal cross-module implementation helper — the settlement bridge `Io.rehome` calls at its native
+commit point — not supported consumer-facing API; its shape carries no downstream stability guarantee. -/
+def reserveCompleted (c : Cancel) (slot : Option Nat) : IO (Bool × Option IO.Error × Option IO.Error) := do
+  let (won, after?, deferred?) ← (Cancel.toImpl c).settlement.atomically do
+    let s ← get
+    if s.settled.isSome then return (false, none, none)
+    if s.completedReserved then return (true, none, none)
+    -- Take the cancellation's terminal action before clearing its claim, so it runs once outside this lock.
+    let after? := s.cleanup.after
+    let s0 : CancelSettlement := { s with
+      completedReserved := true
+      claim := none
+      cleanup := { s.cleanup with settle := none, after := none } }
+    let (s1, deferred?) :=
+      match slot with
+      | some id =>
+          if s0.cleanup.slots.contains id then
+            let ordinary :=
+              match s0.cleanup.entries.find? (fun (e : CleanupEntry) => e.id == id) with
+              | some e => match e.slot with
+                          | .ordinary => true
+                          | _         => false
+              | none => false
+            -- Retiring this slot is the last accounting: if a queued publisher was already waiting on it, it
+            -- is taken in the same section and delivered below.
+            let (s1, _, deferred?) := completeLocked s0 id (.ok ()) ordinary
+            (s1, deferred?)
+          else (s0, none)
+      | none => (s0, none)
+    set s1
+    return (true, after?, deferred?)
+  -- Both terminal actions a commit point takes over are run here, each caught independently: the reservation
+  -- itself has already been recorded, so a throwing `after` must not skip the deferred publisher (or vice
+  -- versa), and the caller receives both failures instead of losing one to the other.
+  let afterFailure ←
+    try
+      match after? with
+      | some act => act
+      | none     => pure ()
+      pure (none : Option IO.Error)
+    catch e => pure (some e)
+  let deferredFailure ←
+    try
+      match deferred? with
+      | some publish => drainDeferredCompleted c publish
+      | none         => pure none
+    catch e => pure (some e)
+  return (won, afterFailure, deferredFailure)
 
 /-- **Settle a token first-wins** — the finalizer for an outcome its writer owns. `.completed` wins only while no
 outcome reservation or prior settlement exists and no counted cleanup slot remains outstanding, so completion
@@ -603,7 +842,17 @@ def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
         let owned :=
           match o with
           | .cancelled => false
-          | .completed => s.claim.isNone && s.cleanup.slots.isEmpty
+          | .completed =>
+              -- A committed computation retires its own slot under the reservation, so only a competing
+              -- cancellation (which can never hold `completedReserved`) and other outstanding slots block it.
+              -- A reserved completion whose cell publisher is queued or being delivered already owns the
+              -- outcome: taking it here would write a second cell and make the deferred publisher discard
+              -- itself. This check runs under the same lock the deferred take uses.
+              match s.claim with
+              | some .cancelled => false
+              | _               =>
+                  s.cleanup.slots.isEmpty && s.deferredCompletedDelivery?.isNone
+                    && !s.completedDeliveryRunning
         if !owned then return none
         let receipts := s.cleanup.receipts.map fun p =>
           (p.1,
@@ -617,14 +866,7 @@ def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
         return some s.observers
   match observers? with
   | none => return (false, none)
-  | some observers =>
-      let mut failure : Option IO.Error := none
-      for (_, f) in observers do
-        try
-          f o
-        catch e =>
-          if failure.isNone then failure := some e
-      return (true, failure)
+  | some observers => return (true, ← runSettlementObservers observers o)
 
 def set (c : Cancel) : BaseIO Unit := (Cancel.toImpl c).flag.atomically do modify (fun _ => true)
 
@@ -740,26 +982,42 @@ def Item.cancelled (it : Item) : IO Bool :=
   | some c => c.isSet
   | none   => return false
 
+/-- **Whether this step's token carries an admitted completion.** A commit point reserved `.completed` for an
+irreversible operation, so a cancellation flag no longer owns the outcome: the steps still needed to reach
+`Task.settleCompleted` and its `Join.resolveFirst?` publication must run. A token without that reservation —
+every token of an ordinary cancellation — answers `false` and keeps the ordinary skip. -/
+private def Item.completionCommitted (it : Item) : IO Bool :=
+  match it.cancel with
+  | some c => Cancel.completedCommitment c
+  | none   => return false
+
 /-- **Run a step on a carrier with index `i`.** The check is here, at the one place every carrier runs a
 step through, so a cancelled computation's steps are skipped whether they were enqueued before the
 cancellation or after it — the difference between this and a flag the computation itself has to poll.
-Skipping is not running a no-op: nothing of the computation executes. The index is the firing worker's, and
-it is what an `ofIndexed` root reads its route from. -/
+Skipping is not running a no-op: nothing of the computation executes.
+
+The one exception is a step of a token whose admitted completion still owns the outcome: a commit point
+reserved `.completed`, so cancellation can no longer decide what the cell says, and the item may be the only
+path that reaches `Task.settleCompleted` and its `Join.resolveFirst?`. Such a step runs despite the flag,
+while a token with no such reservation keeps the ordinary skip. The index is the firing worker's, and it is
+what an `ofIndexed` root reads its route from. -/
 def Item.fireWith (it : Item) (i : Nat) : IO Unit := do
-  unless ← it.cancelled do
-    -- The handler is a fixed field of the item's token, read only once a step has actually thrown and with no
-    -- lock: an ordinary token carries none, so its failure rethrows unchanged to the carrier that fired the
-    -- step. A finalizer's own token carries one, and then the token's flag mutex goes first — marking it
-    -- cancelled so the finalizer's steps still queued behind the failing one are skipped instead of running a
-    -- cleanup that already failed — and the handler runs after that lock is released.
-    try it.act i
-    catch e =>
-      match it.cancel with
-      | none => throw e
-      | some c =>
-          match Cancel.stepFailure? c with
-          | none          => throw e
-          | some handler  => Cancel.set c; handler e
+  if ← it.cancelled then
+    unless ← it.completionCommitted do
+      return
+  -- The handler is a fixed field of the item's token, read only once a step has actually thrown and with no
+  -- lock: an ordinary token carries none, so its failure rethrows unchanged to the carrier that fired the
+  -- step. A finalizer's own token carries one, and then the token's flag mutex goes first — marking it
+  -- cancelled so the finalizer's steps still queued behind the failing one are skipped instead of running a
+  -- cleanup that already failed — and the handler runs after that lock is released.
+  try it.act i
+  catch e =>
+    match it.cancel with
+    | none => throw e
+    | some c =>
+        match Cancel.stepFailure? c with
+        | none          => throw e
+        | some handler  => Cancel.set c; handler e
 
 /-- **Run a step on the driver's worker.** The index is worker `0`'s, the calling thread the driver runs on. -/
 def Item.fire (it : Item) : IO Unit := it.fireWith 0
@@ -1334,7 +1592,7 @@ def Task.cancelCore (t : Task α) (push : Item → BaseIO Unit) (v : α) (after 
   let settle : IO Unit := do
     let _ ← Join.resolveFirst? t.cell push v
     after
-  if ← Cancel.claimCancellation t.token settle then
+  if ← Cancel.claimCancellation t.token settle after then
     let phaseFailure ←
       try
         Cancel.preSettlement t.token
@@ -1351,18 +1609,24 @@ def Task.cancel (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit :
   Task.cancelCore t push v (pure ())
 
 /-- **Complete a task handle first-wins.** A completion wins the token's settlement only while no outcome has
-reserved or settled it and no counted cleanup slot remains outstanding; a reserved cancellation or pending cleanup
-therefore cannot be overtaken by completion. A winning completion runs the root's registered observers — a
-`Tcp.connectHost`'s `.connectWon`, for the one direct-root route — *before* the cell is written, and then sets the
-cell through `Join.resolveFirst?`. An existing reservation or settlement makes this completion lose; it neither
-replaces the winner's value nor delays it. The error of a failing observer is rethrown after the cell is settled,
-because the settlement it observed is complete either way. -/
+reserved or settled it and no counted cleanup slot remains outstanding. A winning completion runs the root's
+registered observers — a `Tcp.connectHost`'s `.connectWon`, for the one direct-root route — *before* the cell is
+written, and then sets the cell through `Join.resolveFirst?`. An unsettled `.completed` reservation is the one
+writer, so with other counted cleanup slots still outstanding this completion does not lose: it queues the cell
+publisher and returns, and the last slot's accounting publishes it. An existing settlement, or a queued or
+running deferred delivery, makes a later completion lose; it neither replaces the winner's value nor delays it.
+The error of a failing observer is rethrown after the cell is settled, because the settlement it observed is
+complete either way. The commit reservation is cleared only after `Join.resolveFirst?` finishes, exactly once. -/
 def settleCompleted (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
-  let (won, failure) ← Cancel.settle t.token .completed
-  if won then
+  let publishCell : IO Unit := do
     let _ ← Join.resolveFirst? t.cell push v
-    pure ()
-  if let some e := failure then throw e
+    Cancel.clearCompletedReservation t.token
+  match ← Cancel.settleCompletedOrDefer t.token publishCell with
+  | .lost => pure ()
+  | .publish failure => do
+      publishCell
+      if let some e := failure then throw e
+  | .deferred => pure ()
 
 /-- **Start a computation on the current worker.** The child's first step is enqueued through the *parent's* local
 route, which the parent is running on, so that push is owner-made; and the child's own context is built **at fire
