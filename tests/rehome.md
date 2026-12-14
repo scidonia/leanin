@@ -7,16 +7,21 @@ already-used connection, a stopped or gone source or target loop, an unbound tar
 cannot admit the descriptor, and a descriptor that cannot be duplicated are reported as the step's
 `IO.Error`. Success is reported only after the target's loop has applied the adoption.
 
-This contract specifies twenty scenario records: RH1-RH16, RH18, RH19 and RH20, with RH10a included.
-RH10a is a same-mode control over the public accept path; it is not part of the move surface.
+This contract specifies twenty-one scenario records: RH1-RH16, RH18, RH19, RH20 and RH21, with RH10a
+included. RH10a is a same-mode control over the public accept path; it is not part of the move surface.
 
 The actor in every scenario is a runtime client holding a fresh accepted `Conn` and invoking the public
 `Conn.rehome` route (RH1-RH14 and RH19), or, for RH19's pinned-route and delivery-stop subcases, a caller
 holding a fresh `Conn` from public `Io.connectPinnedChecked` and requesting a target worker's stop through
-the fixture's `LoopWorker.finish` control, or holding a live listener whose carrier-thread registry entry was
+the fixture's `LoopWorker.finish` control, or, for RH19's standalone-stop-after-the-handoff subcase, a
+caller holding a fresh accepted `Conn` and running the target owner's public `CarrierLoop.stop` on its own
+lane, or
+holding a live listener whose carrier-thread registry entry was
 replaced (RH15/RH16), or two public accepts admitted in a known order (RH18), or a distinct foreign thread
 invoking the private fixture-local test-only alias in `LeanIn/Exe/RehomeTest.lean`, which wraps the existing
-public `CarrierLoop.stop`, to reach the stop path of an owner-held loop (RH20). The alias is a test seam,
+public `CarrierLoop.stop`, to reach the stop path of an owner-held loop (RH20), or a public downstream consumer
+that accepts a fresh `Conn` from a plain listener and rehomes it before any I/O to a distinct target loop,
+then calls public `Conn.servePinned` on the target owner's registered lane (RH21). The alias is a test seam,
 not a public route. The boundary is one
 `lake exe rehomeTest RH<N>` process driven by
 `nix develop -c bash tests/rehome.sh RH<N>`. Each case uses real same-host loopback peers, real per-loop
@@ -41,7 +46,7 @@ rh|scenario=RH3|targetTid=<tid>|firstReadHex=<hex>|firstReadLen=<n>|secondReadHe
 rh|scenario=RH4|targetTid=<tid>|targetStopped=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH5|targetTid=<tid>|acceptsStopped=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH6|targetTid=<tid>|maxSubmitExpected=<n>|fillSubmitted=<n>|targetQueueFull=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
-rh|scenario=RH7|targetTid=<tid>|fdLimit=<n>|finalConnectError=<EMFILE|text|ok>|finalConnectText=<text>|pendingAcceptsAtFail=<n>|guardBindCount=<1>|guardListenerCreated=<0>|guardBindText=<text>|guardHeldAtRehome=<n>|guardWorkersStarted=<n>|guardWorkersFinished=<n>|guardWorkerFailures=<n>|guardListenersBound=<n>|guardListenersClosed=<n>|terminalGuardClosedCount=<n>|baseConnected=<n>|baseAccepted=<n>|baseRetained=<n>|probeConnected=<n>|probeAccepted=<n>|probeRetained=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|fillersHeldAtRehome=<n>|targetHeldAtRehome=<n>|allClientConnected=<n>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|fillersClosed=<n>|targetConnsClosed=<n>|targetReleased=<0|1>|fillResourcesReleased=<0|1>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH7|targetTid=<tid>|fdLimit=<n>|finalConnectError=<EMFILE|text|ok>|finalConnectText=<text>|pendingAcceptsAtFail=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|fillersHeldAtRehome=<n>|targetHeldAtRehome=<n>|allClientConnected=<n>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|fillersClosed=<n>|targetConnsClosed=<n>|targetReleased=<0|1>|fillResourcesReleased=<0|1>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH8|sourceTid=<tid>|sourceOwner=<tid|->|targetArgOwner=<tid|->|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH9|targetTid=<tid>|written=<0|1>|writtenLen=<n>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|closeFailure=<none|kind:text>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH10|targetTid=<tid>|maxConnExpected=<n>|filledSlots=<n>|targetQueueIdle=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
@@ -49,12 +54,13 @@ rh|scenario=RH10a|targetTid=<tid>|maxConnExpected=<n>|filledSlots=<n>|acceptedAf
 rh|scenario=RH11|sourceTid=<tid>|targetTid=<tid>|maxSubmitExpected=<n>|fillSubmitted=<n>|sourceParked=<0|1>|fillAfterParked=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH12|sourceTid=<tid>|targetTid=<tid>|sourceGone=<0|1>|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH13|sourceTid=<tid>|targetTid=<tid>|movedLoop=<tid|->|close=<ok|refused|none>|closeKind=<kind>|closeText=<text>|closeMoveFirst=<ok|refused|none>|closeMoveFirstKind=<kind>|closeMoveFirstDone=1|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|rehomeMoveFirst=<ok|refused|none>|rehomeMoveFirstDone=1|admissionPending=<0|1>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|oldRecv=<ok|refused|none>|oldRecvKind=<kind>|oldRecvText=<text>|closeFirstClose=<ok|refused|none>|closeFirstCloseKind=<kind>|closeFirstDone=1|closeFirstRehome=<ok|refused|none>|closeFirstRehomeKind=<kind>|closeFirstRehomeText=<text>|closeFirstRehomeDone=1|client2RecvLen=<n>|client2Eof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|source2Failure=<none|kind:text>|failure=<none|kind:text>|done=1
-rh|scenario=RH14|sourceTid=<tid>|targetOwner=<tid|->|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
-rh|scenario=RH15|ownerTid=<tid>|acceptOutcome=<ok|refused|none>|acceptKind=<kind>|acceptText=<text>|acceptDone=<0|1>|acceptReturnedConn=<0|1>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
-rh|scenario=RH16|ownerTid=<tid>|acceptRawOutcome=<ok|refused|none>|acceptRawKind=<kind>|acceptRawText=<text>|acceptRawDone=<0|1>|acceptRawReturnedConn=<0|1>|acceptRawFailure=<none|kind:text>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH14|sourceTid=<tid>|sourceOwner=<tid|->|targetOwner=<tid|->|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|clientSentHex=<hex>|clientSentLen=<n>|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|closeFailure=<none|kind:text>|clientFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH15|ownerTid=<tid>|acceptOutcome=<ok|refused|none>|acceptKind=<kind>|acceptText=<text>|acceptDone=<0|1>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RH16|ownerTid=<tid>|acceptRawOutcome=<ok|refused|none>|acceptRawKind=<kind>|acceptRawText=<text>|acceptRawDone=<0|1>|acceptRawFailure=<none|kind:text>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH18|targetTid=<tid>|firstAcceptPeerTag=<text>|secondAcceptPeerTag=<text>|firstAcceptHex=<hex>|secondAcceptHex=<hex>|firstAcceptOutcome=<ok|refused|none>|secondAcceptOutcome=<ok|refused|none>|peerSentAHex=<hex>|peerSentBHex=<hex>|clientFailureA=<none|kind:text>|clientFailureB=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
-rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|reuseSourceTid=<tid>|reuseTargetTid=<tid>|reuseSourceDrove=<0|1>|reuseTargetDrove=<0|1>|reuseCommitDrove=<0|1>|reuseAcceptDrove=<0|1>|reuseTaskPendingAtCancel=<0|1>|reuseAcceptOutcome=<ok|refused|none>|reuseAcceptKind=<kind>|reuseAcceptText=<text>|reuseAcceptDone=<0|1>|reuseAcceptReturnedConn=<0|1>|reuseAcceptLoop=<tid|->|reuseCancelResult=<none|ok|kind>|reuseMovedLoop=<tid|->|reuseSentHex=<hex>|reuseReadHex=<hex>|reuseReplyHex=<hex>|reuseRecvHex=<hex>|reuseSentLen=<n>|reuseReadLen=<n>|reuseReplyLen=<n>|reuseRecvLen=<n>|reuseAcceptCloseFailure=<none|kind:text>|reuseCloseFailure=<none|kind:text>|reuseFailure=<none|kind:text>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|targetAbortSourceDrove=<0|1>|targetAbortTargetDrove=<0|1>|targetAbortTaskPendingAtTeardown=<0|1>|targetAbortWorkerFinished=<0|1>|targetAbortTaskPendingAfterTargetFinish=<0|1>|targetAbortWorkerFinishedBeforeResult=<0|1>|targetAbortResult=<none|ok|refused>|targetAbortKind=<kind>|targetAbortText=<text>|targetAbortPeerEof=<0|1>|targetAbortWorkerFailure=<none|kind:text>|targetAbortPeerFailure=<none|kind:text>|targetAbortCloseFailure=<none|kind:text>|pinnedSourceTid=<tid>|pinnedTargetTid=<tid>|pinnedPinsBefore=<0|1>|pinnedPinsAfter=<0|1>|pinnedRouteBeforeTid=<tid|->|pinnedRouteAfterTid=<tid|->|pinnedRouteFailure=<none|kind:text>|pinnedResult=<none|ok|kind>|pinnedMovedLoop=<tid|->|pinnedSentHex=<hex>|pinnedReadHex=<hex>|pinnedReplyHex=<hex>|pinnedRecvHex=<hex>|pinnedSentLen=<n>|pinnedReadLen=<n>|pinnedReplyLen=<n>|pinnedRecvLen=<n>|pinnedCloseFailure=<none|kind:text>|pinnedPeerFailure=<none|kind:text>|stopSourceTid=<tid>|stopTargetTid=<tid>|stopTaskPendingAtRequest=<0|1>|stopHeldAtRequest=<0|1>|stopRequestIssued=<0|1>|stopResult=<none|ok|kind>|stopMovedLoop=<tid|->|stopRouteTid=<tid|->|stopRouteFailure=<none|kind:text>|stopWorkerFinished=<0|1>|stopWorkerFailure=<none|kind:text>|parkTargetTid=<tid|->|parkedAck=<0|1>|parkTaskPendingAtCancel=<0|1>|parkCancelIssued=<0|1>|parkPendingAfterCancel=<0|1>|parkGateReleased=<0|1>|parkTaskSettled=<0|1>|parkResult=<none|ok|refused>|parkMovedLoop=<tid|->|parkSentHex=<hex>|parkReadHex=<hex>|parkReplyHex=<hex>|parkRecvHex=<hex>|parkSentLen=<n>|parkReadLen=<n>|parkReplyLen=<n>|parkRecvLen=<n>|parkCloseFailure=<none|kind:text>|parkPeerFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
+rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|reuseSourceTid=<tid>|reuseTargetTid=<tid>|reuseSourceDrove=<0|1>|reuseTargetDrove=<0|1>|reuseCommitDrove=<0|1>|reuseAcceptDrove=<0|1>|reuseTaskPendingAtCancel=<0|1>|reuseAcceptOutcome=<ok|refused|none>|reuseAcceptKind=<kind>|reuseAcceptText=<text>|reuseAcceptDone=<0|1>|reuseAcceptReturnedConn=<0|1>|reuseAcceptLoop=<tid|->|reuseCancelResult=<none|ok|kind>|reuseMovedLoop=<tid|->|reuseSentHex=<hex>|reuseReadHex=<hex>|reuseReplyHex=<hex>|reuseRecvHex=<hex>|reuseSentLen=<n>|reuseReadLen=<n>|reuseReplyLen=<n>|reuseRecvLen=<n>|reuseAcceptCloseFailure=<none|kind:text>|reuseCloseFailure=<none|kind:text>|reuseFailure=<none|kind:text>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|targetAbortSourceDrove=<0|1>|targetAbortTargetDrove=<0|1>|targetAbortTaskPendingAtTeardown=<0|1>|targetAbortWorkerFinished=<0|1>|targetAbortTaskPendingAfterTargetFinish=<0|1>|targetAbortWorkerFinishedBeforeResult=<0|1>|targetAbortResult=<none|ok|refused>|targetAbortKind=<kind>|targetAbortText=<text>|targetAbortPeerEof=<0|1>|targetAbortWorkerFailure=<none|kind:text>|targetAbortPeerFailure=<none|kind:text>|targetAbortCloseFailure=<none|kind:text>|pinnedSourceTid=<tid>|pinnedTargetTid=<tid>|pinnedPinsBefore=<0|1>|pinnedPinsAfter=<0|1>|pinnedRouteBeforeTid=<tid|->|pinnedRouteAfterTid=<tid|->|pinnedRouteFailure=<none|kind:text>|pinnedResult=<none|ok|kind>|pinnedMovedLoop=<tid|->|pinnedSentHex=<hex>|pinnedReadHex=<hex>|pinnedReplyHex=<hex>|pinnedRecvHex=<hex>|pinnedSentLen=<n>|pinnedReadLen=<n>|pinnedReplyLen=<n>|pinnedRecvLen=<n>|pinnedCloseFailure=<none|kind:text>|pinnedPeerFailure=<none|kind:text>|stopSourceTid=<tid>|stopTargetTid=<tid>|stopTaskPendingAtRequest=<0|1>|stopHeldAtRequest=<0|1>|stopRequestIssued=<0|1>|stopResult=<none|ok|kind>|stopMovedLoop=<tid|->|stopRouteTid=<tid|->|stopRouteFailure=<none|kind:text>|stopWorkerFinished=<0|1>|stopWorkerFailure=<none|kind:text>|stopBeforeSourceTid=<tid>|stopBeforeTargetTid=<tid>|stopBeforeSourceDrove=<0|1>|stopBeforeTargetDrove=<0|1>|stopBeforeTaskPendingAtRequest=<0|1>|stopBeforeStopStarted=<0|1>|stopBeforeStopPendingBeforeRelease=<0|1>|stopBeforeStopSettledAfterRelease=<0|1>|stopBeforeResult=<none|ok|refused>|stopBeforeMovedLoop=<tid|->|stopBeforeKind=<kind>|stopBeforeText=<text>|stopBeforePeerEof=<0|1>|stopBeforePeerFailure=<none|kind:text>|stopBeforeCloseFailure=<none|kind:text>|parkTargetTid=<tid|->|parkedAck=<0|1>|parkTaskPendingAtCancel=<0|1>|parkCancelIssued=<0|1>|parkPendingAfterCancel=<0|1>|parkGateReleased=<0|1>|parkTaskSettled=<0|1>|parkResult=<none|ok|refused>|parkMovedLoop=<tid|->|parkSentHex=<hex>|parkReadHex=<hex>|parkReplyHex=<hex>|parkRecvHex=<hex>|parkSentLen=<n>|parkReadLen=<n>|parkReplyLen=<n>|parkRecvLen=<n>|parkCloseFailure=<none|kind:text>|parkPeerFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
 rh|scenario=RH20|ownerTid=<tid>|callerTid=<tid>|heldBefore=<n>|parkedBefore=<n>|stopOutcome=<ok|refused|none>|stopKind=<kind>|stopText=<text>|ownerCleanup=<ok|refused|none>|ownerCleanupKind=<kind>|ownerCleanupText=<text>|ownerFinished=<0|1>|heldAfter=<n>|parkedAfter=<n>|failure=<none|kind:text>|done=1
+rh|scenario=RH21|sourceTid=<tid>|targetTid=<tid>|listenerLoop=<tid|->|acceptedBefore=<tid|->|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|movedLoop=<tid|->|serve=<ok|refused|none>|serveKind=<kind>|serveText=<text>|pinnedLoop=<tid|->|bodyEntries=<n>|bodyEntryTid=<tid|->|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientSentHex=<hex>|clientSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|clientFailure=<none|kind:text>|closeFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 ```
 
 `sourceTid`, `targetTid` and `callerTid` are the loop workers' and the caller's `IO.getTID` readings.
@@ -73,22 +79,24 @@ public move's completion cell was still unresolved after its launch barrier whil
 gated; `closeMoveFirst*` and `rehomeMoveFirst*` are the rehome-admitted-first subcase, `closeFirst*` is
 the close-admitted-first subcase, and `client2RecvLen`/`client2Eof` are the no-data peer's stream.
 
-RH7's `fdLimit` is the process's soft descriptor limit, which the shell lowers to 256. `base*` and
-`probe*` are the two held cohorts of completed public `Io.connect`/`Listener.accept` pairs; the record
-reports each cohort so the aggregate relations are checkable rather than hidden in one total.
+RH7's `fdLimit` is the process's soft descriptor limit, which the shell lowers to 256.
 `finalConnectError` is `EMFILE` when the final public connect failed with that errno (its full text is
 `finalConnectText`). `pendingAcceptsAtFail` is the number of public accept tasks still outstanding when
-that connect was attempted. `fillersHeldAtRehome` and `targetHeldAtRehome` are the clients and accepted
-`Conn`s still open at the move attempt; `allClientConnected` is every client the fill's connects
-produced. `fillersClosed` and `targetConnsClosed` count the explicit closes after the refusal;
-`targetReleased` records that the target owner finished, and `fillResourcesReleased` that both counts
-equal the sets that were held.
+that connect was attempted. `fillConnected` counts the completed public `Io.connect` calls that were
+paired with a completed target `Listener.accept`; `targetAccepted` and `targetRetained` count the accepts
+and the accepted `Conn`s kept open through the move. `fillersHeldAtRehome` and `targetHeldAtRehome` are
+the clients and accepted `Conn`s still open at the move attempt; `allClientConnected` is every client
+the fill's connects produced. `fillersClosed` and `targetConnsClosed` count the explicit closes after the
+refusal; `targetReleased` records that the target owner finished, and `fillResourcesReleased` that both
+counts equal the sets that were held.
 
 RH10a's `extraPeerConnected` records that the extra public peer's connect completed, and
 `acceptedAfterSlotReject` is the retained count plus any connection the fresh accept returned.
 RH14's `targetOwner` is `-` for the never-bound target, which is the public observation that the loop
-has no owner. RH15's and RH16's `acceptReturnedConn`/`acceptRawReturnedConn` record whether a refusal
-nevertheless produced a `Conn`; `abortFailure` records only the abort control itself failing.
+has no owner; `sourceOwner` is the owner of the already-bound source loop read through the same public
+`CarrierLoop.ownerTid?`, so the same getter reports a present owner in the same run. RH15's and RH16's
+`abortFailure` records only the abort control itself failing; a completed typed refusal carries no `Conn`,
+so there is no returned-connection marker to record.
 
 RH19's `reuse*` fields are its source-slot-reuse subcase, recorded between the post-commit cancellation and
 the source-worker teardown. `reuseSourceTid` and `reuseTargetTid` are the source and target loop workers.
@@ -141,6 +149,22 @@ its record carries no I/O hex or length field. The stopped-target observable is 
 subcase's `targetAbortResult = refused` with `targetAbortPeerEof = 1`, not a post-stop I/O probe. None of
 these is shared with the source- or target-teardown subcases.
 
+RH19's `stopBefore*` fields are its standalone-stop-after-the-handoff subcase. `stopBeforeSourceTid` and
+`stopBeforeTargetTid` are the source and target loop workers, and `stopBeforeSourceDrove`/
+`stopBeforeTargetDrove` record the ordered source-then-target public `CarrierLoop.driveOnce` calls that
+queue the handoff and admit the commit. `stopBeforeTaskPendingAtRequest` records that the public task cell
+was unresolved before the stop. `stopBeforeStopStarted` records that the target owner's public
+`CarrierLoop.stop` call had started; `stopBeforeStopPendingBeforeRelease` records that the nonblocking
+`Join.value?` reading of the same public stop-completion cell was `none` while the caller latch was still
+held, and `stopBeforeStopSettledAfterRelease` that the same cell was settled once the caller had been
+released, which is the affirmative control for that pending sample. `stopBeforeResult`/`stopBeforeKind`/
+`stopBeforeText` are the post-release reading of the original rehome task's public cell with `Join.value?`,
+and `stopBeforeMovedLoop` is the moved connection's `Conn.acceptedLoopId?`, compared with
+`stopBeforeTargetTid` when the result is `ok`. `stopBeforePeerEof` is the peer's end-of-stream read after
+the fixture's later loop teardown, and `stopBeforePeerFailure`/`stopBeforeCloseFailure` record only the
+peer's exchange and close failures; that end-of-stream bit does not identify which native descriptor closed
+first.
+
 RH19's `park*` fields are its composed park-then-cancel subcase, whose source is a fresh public
 `Listener.accept` `Conn` and whose target is a distinct loop worker (`parkTargetTid`), with an in-process
 loopback peer for the target round trip. The composed task rehomes the connection and, once `.ok moved`
@@ -183,6 +207,18 @@ release outcome after it is released; success is `ownerCleanup = ok` with `owner
 `ownerFinished` records that the owner thread was joined. `heldAfter` and `parkedAfter` are the same
 executor's held-work and parked-waiter readings after that join. The scenario creates no listener and no
 connection, so no adopted handle is held.
+
+RH21's `sourceTid` is the source loop worker's thread id and `targetTid` the target carrier loop's own bound
+owner (`CarrierLoop.ownerTid?`) captured inside `Runtime.withCarrierLoop`. `listenerLoop` is the plain
+listener's `Listener.acceptedLoopId?` and `acceptedBefore` the accepted connection's `Conn.acceptedLoopId?`
+before the move; both name the source loop as the affirmative control for the moved-loop observation.
+`movedLoop` is `Conn.acceptedLoopId?` on the connection `Conn.rehome` returned, `serve` the public
+`Conn.servePinned` call's outcome, `pinnedLoop` the handler's `PinnedConn.acceptedLoopId?`, and `bodyEntryTid`
+the thread id recorded at handler entry; `bodyEntries` is the handler entry count. `serverReadHex`/
+`serverReadLen` are the bytes the handler read from the peer and `serverSentHex`/`serverSentLen` the literal
+reply passed to `PinnedConn.send`; `clientSentHex`/`clientSentLen`, `clientRecvHex`/`clientRecvLen` and
+`clientEof` are the loopback peer's own record. `closeFailure` records a refused cleanup close of a connection
+whose `servePinned` was refused, and `sourceFailure` the source loop worker's exit failure.
 
 ## Limits
 
@@ -335,52 +371,31 @@ end-of-stream behavior is claimed. The cleanup, peer, target-worker and staging 
 **Why.** A target that cannot admit the transfer must refuse before it loses the descriptor, and the
 source connection must remain usable.
 
-## RH7 — the parity guard makes duplication fail while every pair is held
+## RH7 — descriptor duplication fails while every completed pair is held
 
 **Actor.** A runtime client holding a fresh accepted source `Conn` and its peer, under a lowered
 descriptor limit, after consuming the process's descriptors with completed public connect/accept pairs.
 
 **Boundary.** `lake exe rehomeTest RH7` under `ulimit -n 256`, with the shell passing
-`REHOME_FD_LIMIT=256`, then public `Conn.rehome` while every filler pair is still held and only the
-successful first guard Listener and its worker remain held through the final connect and rehome; the
-failed second worker may complete its own teardown.
+`REHOME_FD_LIMIT=256`, then public `Conn.rehome` while every filler pair is still held.
 
-**Given.** For each prospective pair, two distinct guard `LoopWorker`s with driven carrier loops bind
-one throwaway public `Listener` each at loopback port zero. If both binds succeed, finish and await both
-workers before completing and retaining one public target connect/accept pair; worker shutdown, not
-`Listener.close` queue admission, proves descriptor release. The terminal branch is exactly one
-successful bind: the first Listener is created, the second bind is refused by the generic
-`Io.startListener` error (`guardListenerCreated = 0`,
-`guardBindText = "Io.startListener: the shim could not bind the requested address on the carrier loop"`),
-so `guardBindCount = 1`; no native bind errno is claimed. A refused first bind is a setup failure, not a
-terminal guard. Only the first Listener and its worker stay held through the final connect and rehome;
-the failed second worker may finish. Every successful public `Io.connect` is paired with a completed
-target `Listener.accept`, both returned `Conn`s are retained, and no accept is started after the final
-pair. One unpaired final public `Io.connect` must then fail with the actual `EMFILE`; any other outcome
-fails the scenario. The source connection and its peer stay open through the fill.
+**Given.** Each public `Io.connect` to the target listener is paired with a completed target
+`Listener.accept`; both returned `Conn`s are retained, and no accept is started after the final pair.
+This continues until the next public `Io.connect` fails with the actual `EMFILE`; any other outcome is a
+setup failure. The source connection and its peer stay open through the fill, and no accept is
+outstanding when the final connect is attempted.
 
-**When.** While every client `Conn`, every accepted target `Conn`, the held first guard worker and its
-Listener, and the source connection remain open, the client invokes public `Conn.rehome` on the source
-connection. Only
-after the refusal does it explicitly close the retained clients and accepted connections, release the
-target, and finish and await every started guard worker; `terminalGuardClosedCount = guardBindCount`
-before the source is used again.
+**When.** While every client `Conn`, every accepted target `Conn` and the source connection remain open,
+the client invokes public `Conn.rehome` on the source connection. Only after the refusal does it
+explicitly close the retained clients and accepted connections and release the target.
 
 **Then.** `fdLimit = 256` and `finalConnectError = EMFILE`; `pendingAcceptsAtFail = 0`, so no accept was
 outstanding for the failed connect. The duplicate-specific text below is the move's refusal, not the
-connect's error. The cohorts account for every completed pair:
-`baseConnected = baseAccepted = baseRetained`, `probeConnected = probeAccepted = probeRetained`,
-`fillConnected = baseConnected + probeConnected`, `targetAccepted = baseAccepted + probeAccepted`,
-`targetRetained = baseRetained + probeRetained`, and
+connect's error. Every completed pair is accounted for:
 `fillConnected = targetAccepted = targetRetained > 0`. At the attempt,
 `fillersHeldAtRehome = fillConnected`, `targetHeldAtRehome = targetRetained`, and
-`allClientConnected = fillConnected`. The guard is terminal and explicit:
-`guardBindCount = 1`, `guardListenerCreated = 0`, and
-`guardBindText = "Io.startListener: the shim could not bind the requested address on the carrier loop"`
-(no native bind errno is claimed); `guardHeldAtRehome = guardBindCount`,
-`guardWorkersFinished = guardWorkersStarted`, `guardWorkerFailures = 0`,
-`guardListenersClosed = guardListenersBound`, and `terminalGuardClosedCount = guardBindCount`. The move
-reports the duplicate-specific refusal `rehome = refused`, `rehomeKind = userError`, and
+`allClientConnected = fillConnected`. The move reports the duplicate-specific refusal
+`rehome = refused`, `rehomeKind = userError`, and
 `rehomeText = "Io.rehome: the connection's descriptor could not be duplicated"`. Afterward
 `fillersClosed = fillConnected`, `targetConnsClosed = targetRetained`, `targetReleased = 1` and
 `fillResourcesReleased = 1`; only then the original connection carries the round trip:
@@ -388,12 +403,11 @@ reports the duplicate-specific refusal `rehome = refused`, `rehomeKind = userErr
 `serverSentHex` equals `clientRecvHex` and both are the reply literal, with matching lengths. The
 cleanup, peer, target-worker and staging failure fields are `none`.
 
-**Why.** A descriptor duplication failure must be observed while every filler descriptor is still held,
-with no pending accept that could consume the connection instead. The release must be the fixture's
-explicit close of the client and accepted `Conn`s, followed by the guard workers' own shutdown and
-join — never a finalizer, a raw socket, a dropped value, or an awaited `Listener.close`. The scenario
-reads no `/proc` and uses no unbounded dynamic connect→accept loop; the pair count comes from the
-public connect/accept results.
+**Why.** Descriptor duplication must fail while every filler descriptor is still held, with no pending
+accept that could consume the connection instead. The release is the fixture's explicit close of the
+client and accepted `Conn`s followed by the target's own shutdown — never a finalizer, a raw socket, a
+dropped value, or an awaited `Listener.close`. The scenario reads no `/proc` and holds no guard
+listener; the pair count comes from the public connect/accept results.
 
 ## RH8 — a move to the connection's own loop is refused
 
@@ -587,10 +601,13 @@ owner.
 
 **Then.** The move completes with `refused`, `rehomeKind = userError`, the exact text
 `rehomeText = "Io.rehome: the target carrier loop has no bound owner"`, and `done = 1`, before the gate
-is released. After release, the original source connection completes the round trip:
+is released. `sourceOwner`, read from the already-bound source loop through the same public
+`CarrierLoop.ownerTid?`, equals `sourceTid`: the same getter reports a bound owner in this run, so
+`targetOwner = -` is the absence that getter can report. After release, the original source connection
+completes the round trip:
 `clientSentHex` equals `serverReadHex` and both are the request literal, with matching lengths;
 `serverSentHex` equals `clientRecvHex` and both are the reply literal, with matching lengths. The
-cleanup, peer, source-worker and staging failure fields are `none`. `targetOwner` is `-`.
+cleanup, peer, source-worker and staging failure fields are `none`.
 
 **Why.** A target with no owner will never apply the adoption. The move must refuse from its own check
 instead of registering work that no thread will drive and waiting for it.
@@ -611,9 +628,9 @@ claim has been admitted (or refused) before the abort. No peer is used.
 **When.** After the barrier, the actor invokes public `L1.abortAccept`.
 
 **Then.** The accept settles with `acceptOutcome = refused`, `acceptKind = userError`, the exact text
-`acceptText = "Io: the listener's carrier loop is no longer registered"`, and `acceptDone = 1`,
-returning no `Conn` (`acceptReturnedConn = 0`). The abort control and the worker and staging failure
-fields are `none` (`abortFailure = none`).
+`acceptText = "Io: the listener's carrier loop is no longer registered"`, and `acceptDone = 1`. The
+completed typed refusal is an `.error`, so it carries no `Conn`. The abort control and the worker and
+staging failure fields are `none` (`abortFailure = none`).
 
 **Why.** With no resolvable owner, a foreign accept must not direct-claim or park work that no owner
 will drive. It must refuse immediately with the missing-owner error.
@@ -634,9 +651,9 @@ actor aborts the listener. No peer is used.
 **Then.** The callback settles with `acceptRawOutcome = refused`,
 `acceptRawKind = userError`, the exact text
 `acceptRawText = "Io: the listener's carrier loop is no longer registered"`, and
-`acceptRawDone = 1`, returning no `Conn` (`acceptRawReturnedConn = 0`). The call's own failure field,
-the abort control, and the worker and staging failure fields are `none` (`acceptRawFailure = none`,
-`abortFailure = none`).
+`acceptRawDone = 1`. The completed typed refusal is an `.error`, so it carries no `Conn`. The call's own
+failure field, the abort control, and the worker and staging failure fields are `none`
+(`acceptRawFailure = none`, `abortFailure = none`).
 
 **Why.** The callback form reaches the same admission decision. It must refuse with the same typed
 missing-owner error rather than accept a direct claim whose outcome only an abort can settle.
@@ -668,16 +685,18 @@ The peer, target-worker and staging failure fields are `none` (`clientFailureA =
 would hand the first admitted accept the second connection, which the peer-tag binding detects without
 depending on a thread race.
 
-## RH19 — cancellation, source and target teardown, source-slot reuse, the pinned route, delivery stop, the composed park and the default source driver
+## RH19 — cancellation, source and target teardown, source-slot reuse, the pinned route, delivery stop, the standalone stop after the handoff, the composed park and the default source driver
 
 **Actor.** A client holding fresh accepted source `Conn`s, a fresh pinned outbound `Conn` from public
 `Io.connectPinnedChecked`, and local loopback peers.
 
 **Boundary.** Public `Conn.rehome`, public `Task.Async.await`, public `Task.Join` and `Join.value?`, public
 `Task.Task.cancel`, public `Listener.accept`, public
-`Io.connectPinnedChecked` with `Conn.pinsOwner?` and `Conn.deliverOnOwner`, the source worker's own stop and
-exit through the fixture's `LoopWorker.finish` control, the target worker's own finish through the same
-control, the peer's `Conn.recv` end-of-stream read, and the subsequent connection I/O.
+`Io.connectPinnedChecked` with `Conn.pinsOwner?` and `Conn.deliverOnOwner`, public `CarrierLoop.driveOnce`,
+the source worker's own stop and exit through the fixture's `LoopWorker.finish` control, the target
+worker's own finish through the same control, the target owner's public `CarrierLoop.stop` run through the
+existing owner-lane item control, the peer's `Conn.recv` end-of-stream read, and the subsequent connection
+I/O.
 
 **Given — admitted, not applied.** The source owner is held in a non-polling gate, so the queued move
 cannot be applied. The client spawns `Conn.rehome` and passes a caller-side launch barrier after the
@@ -800,32 +819,38 @@ still owns and services the adopted connection after the source loop is gone. A 
 result, an abort error, or an orphaned adopted target fails this `Then`; the commit-owned outcome is the
 only one this subcase selects.
 
-**Given — commit admitted, target teardown pending.** A fresh source `Conn`, accepted on a distinct
-source worker loop, and a distinct target `LoopWorker` follow the same ordered gate as the
-source-teardown case. The target owner is gated before it can apply the adoption; the client spawns
-public `Conn.rehome` and passes a caller-side launch barrier with the public task cell still unresolved.
-The source owner drives once, applying `SUB_REHOME` and queuing the duplicated descriptor, and records
-`targetAbortSourceDrove = 1` before gating the owner ahead of another drive. The target owner drives
-once: `SUB_REHOME_FD` is applied and the commit admitted, and it records `targetAbortTargetDrove = 1`
-after the drive returns. The source has not finished, so the caller's task cell is still unresolved and
-the fixture records `targetAbortTaskPendingAtTeardown = 1` immediately before it requests the target
-worker's finish. No sleep, native-state read or new public seam is used; `commit_owned` is constructed
-by this ordered public gate sequence, not observed.
+**Given — target stop requested before its adoption drive.** A fresh source `Conn`, accepted on a
+distinct source worker loop, and a distinct target `LoopWorker` follow the source side of the same ordered
+gate as the source-teardown case. The target owner is gated before it can apply the adoption; the client
+spawns public `Conn.rehome` and passes a caller-side launch barrier with the public task cell still
+unresolved. The source owner drives once, applying `SUB_REHOME` and queuing the duplicated descriptor, and
+records `targetAbortSourceDrove = 1` before gating the owner ahead of another drive. Before the target's
+adoption/reservation drive, the client requests the public target stop on the target's own owner lane
+through the fixture's owner-lane item control, with no delivery reservation outstanding; the target owner
+then drives once after that request and records `targetAbortTargetDrove = 1`. That drive follows the stop,
+so it cannot publish `.ok moved` or take a delivery reservation, and the handoff answers the typed teardown
+refusal instead. The source has not finished, so the caller's task cell is still unresolved and the fixture
+records `targetAbortTaskPendingAtTeardown = 1` immediately before it requests the target worker's finish.
+No sleep, native-state read or new public seam is used; the stop-before-reservation order is constructed by
+this ordered public gate sequence, not observed.
 
-**When — target-worker teardown, before delivery.** While the cell is still unresolved and the source
-still gated, the client requests the target worker's stop, releases the gated item, and waits for the
-worker's own exit through `LoopWorker.finish`; only after that exit does it record
-`targetAbortWorkerFinished = 1` and `targetAbortTaskPendingAfterTargetFinish = 1`, then release the
-source owner and read the public result. The target worker's `CarrierLoop.shutdownAndFree` runs
-`CarrierLoop.stop`/`abortAll` teardown on the target loop, whose native free closes the adopted handle
-before the public refusal settles.
+**When — target-worker teardown, before delivery.** While the cell is still unresolved and the source still
+gated, the client requests the public target stop before the target's adoption/reservation drive, lets the
+target owner drive once after that request, and only then waits for the worker's own exit through
+`LoopWorker.finish`; only after that exit does it record `targetAbortWorkerFinished = 1` and
+`targetAbortTaskPendingAfterTargetFinish = 1`, then release the source owner and read the public result.
+The public stop settles the pending target-side handoff, whose later drive cannot publish `.ok`, and the
+target's teardown closes the handle that drive adopted as the loop is destroyed before the public refusal
+is read.
 
 **Then — target-worker teardown, before delivery.** The worker's exit precedes any result
 (`targetAbortWorkerFinishedBeforeResult = 1`), and the cell resolves a typed refusal, never `.ok moved`:
-`targetAbortResult = refused` with `targetAbortKind = userError`. The target's native free closes the
-adopted handle before the loop is destroyed, and the peer's `recv` after the source is released reads end
-of stream (`targetAbortPeerEof = 1`); that read is the peer-side consequence of the teardown, not proof of
-which native descriptor closed. `targetAbortWorkerFailure`, `targetAbortPeerFailure` and
+`targetAbortResult = refused` with `targetAbortKind = userError`. The public stop preceded the target's
+adoption/reservation drive, so that drive published no `.ok moved` and took no delivery reservation: the
+pending handoff is the typed teardown refusal, and the target's teardown closes the handle its drive
+adopted as the loop is destroyed. The peer's `recv` after the source is released reads end of stream
+(`targetAbortPeerEof = 1`); that read is the peer-side consequence of the teardown, not proof of which
+native descriptor closed. `targetAbortWorkerFailure`, `targetAbortPeerFailure` and
 `targetAbortCloseFailure` are `none`. Success, an untyped error, or a worker failure fails this `Then`.
 
 **When — after delivery (supplementary).** On a second fresh `Conn`, the client awaits public rehome
@@ -921,6 +946,43 @@ so the subcase asserts the delivery, the retained route and the worker's exit, a
 servicing to the target-worker-teardown subcase's existing typed refusal and peer end of stream
 (`targetAbortResult = refused`, `targetAbortPeerEof = 1`), not a post-stop I/O probe.
 
+**Given — standalone stop after the handoff, caller held.** A fresh accepted source `Conn` on a distinct
+source loop worker (`stopBeforeSourceTid`) and a local loopback peer are rehomed to a distinct target loop
+worker (`stopBeforeTargetTid`). The caller's rehome task runs on a one-worker caller executor, and a plain
+latch item is queued behind its first step and ahead of the delivery continuation the target drive later
+queues, so the caller is held before that continuation. The source and target owners are each gated and
+released for one public `CarrierLoop.driveOnce` in that order: the source applies `SUB_REHOME` and queues
+the duplicated descriptor, and the target applies `SUB_REHOME_FD`, admits the commit, and takes the delivery
+reservation before it publishes the handoff acknowledgement. The public task cell is unresolved after the
+launch barrier (`stopBeforeTaskPendingAtRequest = 1`), and the two drives are recorded
+(`stopBeforeSourceDrove = stopBeforeTargetDrove = 1`).
+
+**When.** While the caller remains held, the target owner runs public `CarrierLoop.stop` on its own loop
+through the existing owner-lane item control. The item records that the stop call started
+(`stopBeforeStopStarted = 1`) before invoking the stop; the fixture then samples the same public
+stop-completion `Join` nonblockingly with `Join.value?` (`stopBeforeStopPendingBeforeRelease = 1` because it
+is `none`) and does not await the stop. It releases the caller latch, lets the reserved handoff continuation
+run, and orders one public source `CarrierLoop.driveOnce` to apply the queued commit. Only after that does
+it await the same stop-completion cell and read it again, then read the original rehome task's public cell
+once more, both without blocking. No `shutdownAndFree` runs before those readings.
+
+**Then.** The reservation wins the delivery: the stop cell is `none` before the release
+(`stopBeforeStopPendingBeforeRelease = 1`), and after the release the same stop cell is settled
+(`stopBeforeStopSettledAfterRelease = 1`) — the affirmative control for the earlier pending sample — while
+the same rehome task cell is `.ok moved` (`stopBeforeResult = ok`) naming the target loop
+(`stopBeforeMovedLoop = stopBeforeTargetTid`). A stop that completed while the caller was held, or a rehome
+cell that is not `.ok moved` after the release, fails this `Then`. The loop teardown runs only after both
+readings; the peer then reads end of stream (`stopBeforePeerEof = 1`), with `stopBeforePeerFailure` and
+`stopBeforeCloseFailure` `none`.
+
+**Why.** The target drive takes the atomic delivery reservation before the public `.ok` is published, so a
+standalone stop requested afterward must wait or drive until the held continuation is released and the move
+is delivered; it cannot be refused, and a delivery that waited for a later native free would hang. The same
+public stop cell is the ordering witness: pending while the caller is held and settled only after the
+release, with the same task cell yielding `.ok moved`. Holding the caller before the target drive, then
+releasing it before either outcome is awaited, constructs that order without depending on which thread wins
+a race and without a timeout.
+
 **Given — composed park, committed move.** A fresh public `Listener.accept` supplies the source `Conn`, with a
 distinct target loop and an in-process loopback echo peer live. Both owners are gated before the move starts,
 and the client spawns the composed task on a one-worker caller executor: it awaits public `Conn.rehome`, and
@@ -963,11 +1025,16 @@ and the moved `Conn` must still serve its target loop.
 admitted/pre-delivery subcase constructs that phase with the ordered public gates above — gated target,
 one source drive that applies `SUB_REHOME` and queues before the source gates, one acknowledged target
 drive that admits the commit — with the caller's task cell still pending at the cancellation. It claims
-no direct admission observation and adds no seam. The target-worker-teardown subcase reuses the same
-ordered gate sequence and replaces the caller cancellation or the source-worker stop with the target
-worker's own finish before the source is released, asserting a typed refusal and the peer's end of
-stream; the worker-finish-before-result order and that end-of-stream bit are the public observables,
-not proof of which native descriptor closed first. The in-drive target-abortAll `conn=0` path —
+no direct admission observation and adds no seam. The target-worker-teardown subcase reuses the source
+side of that gate, requests the public target stop on the target's own owner lane before the target's
+adoption/reservation drive, and finishes the target worker before the source is released, asserting a
+typed refusal and the peer's end of stream. Its ordering is the opposite of the post-reservation stop
+cases (`stop*`/`stopBefore*`): there the target drive takes the reservation before the public stop and the
+held continuation still receives `.ok moved`, with the pending stop cell sampled nonblocking before the
+caller release, the retained source-owner route asserted, and the stop and worker completing afterwards;
+this subcase asserts the refusal and does not duplicate that `.ok moved` outcome. The
+worker-finish-before-result order and that end-of-stream bit are the public observables, not proof of
+which native descriptor closed first. The in-drive target-abortAll `conn=0` path —
 adoption, commit, `EV_REHOME` dispatch and target-registration removal all inside one target
 `driveOnce` — has no deterministic public trigger and no public phase seam. The adopted connection id is
 unavailable to the abort at that point: the caller's `Task.Join` failure resolves without waiting for
@@ -987,11 +1054,19 @@ the serving function, so the group-accepted direct route has no public extractor
 preserved route is observed through the thread a `deliverOnOwner` callback runs on, not through the private
 route cell. No public query reports entry into the stop path's delivery gate: the delivery-stop subcase
 observes the public stop request while the held continuation is unreleased, then the same cell's `.ok moved`
-and the retained-route callback; a pending finish or join does not prove gate entry. The reservation is
-acquired at the `.ok` handoff, not at the rehome submission; that delivery precedes the reservation's
-release, the reservation/stop arbitration and the owner-driving drain are owner-side and not publicly
-observed. No target round trip is asserted after the stop: public I/O parks while the drain owns the target
-gate, so no public ordering holds a continuation through a round trip there. No public cleanup API injects a
+and the retained-route callback; a pending finish or join does not prove gate entry. The
+standalone-stop-after-the-handoff subcase drives the existing public `CarrierLoop.stop` on the target's own
+owner lane through the fixture's owner-lane item control, adding no stop route or phase seam. No public API
+exposes reservation entry or the adopted native descriptor's close instant, so the ordering is constructed
+by driving the target handoff before requesting the stop, sampling the same public stop-completion cell
+while the caller is held, and then releasing the caller before the stop is awaited; the subcase asserts
+that cell's pending-then-settled readings and the same rehome task's `.ok moved`, not which descriptor
+closed first. The separate stop-wins/close-before-refusal branch is not publicly ordered by this subcase
+and remains a source-review requirement. The reservation is acquired at the `.ok` handoff, not at the
+rehome submission; that delivery precedes the reservation's release, and the reservation/stop arbitration
+and the owner-driving drain are owner-side and not publicly observed. No target round trip is asserted
+after the stop: public I/O parks while the drain owns the target gate, so no public ordering holds a
+continuation through a round trip there. No public cleanup API injects a
 throwing cancellation `after`: `Task.Cancel.registerCleanup` accepts only a `start` callback,
 `Task.Async.withCleanup` is a finalizer, and public `Task.cancel` passes `pure ()`.
 
@@ -1008,6 +1083,15 @@ identity, the same task cell's `.ok moved`, the moved loop and the target round 
 relation follows from the first-free allocator and the fresh loop's single connection. The caller executor is
 held at a plain latch item, acknowledged before the target drive, so the cancellation is observed while the
 cell is unresolved and no queued completion can run first; no drive's join is awaited on that executor.
+
+RH21 drives only public operations: public `Listener.bind` and `Listener.accept` on a plain listener bound to
+a distinct source loop, public `Conn.rehome` before any read or write, and public `Conn.servePinned` from the
+target loop's registered owner lane supplied by the fixture's existing `runOnCaller`
+(`Runtime.withCarrierLoop`/`Runtime.runOn`). No public API, test hook or native access is added; the source
+loop is an ordinary loop worker and the target loop is the caller's own registered carrier loop. It records
+the target loop's own owner identity independently through `CarrierLoop.ownerTid?` and binds the listener's
+and pre-move connection's accepted-loop ids to the source owner as controls for the moved-loop observation.
+
 A process-wide move-record table admits at most 8192 concurrent in-flight rehome operations. When the table is exhausted, `Conn.rehome` returns a typed `userError` naming the exhausted move-record table; it does not misreport the move as pre-commit or silently drop the target handoff.
 
 The implementation uses three non-private cross-module Lean declarations as in-repository internal
@@ -1061,6 +1145,46 @@ instead of leaving an adopted handle or a parked entry stranded. The positive re
 zero readings after cleanup come from an executor that first observed real held work and a real parked
 waiter, not from an executor that was never exercised.
 
+## RH21 — a fresh accepted Conn rehomes before I/O and serves pinned on the target owner
+
+**Actor.** A public downstream consumer that accepts an ordinary `Conn` on a plain listener bound to a
+distinct source loop and routes it to a chosen target loop; a local loopback peer supplies the request and
+checks the response.
+
+**Boundary.** The public sequence `Listener.accept` -> `Conn.rehome` -> `Conn.servePinned`, with the handler
+started from the target loop's registered owner lane. The source listener is bound with public `Listener.bind`
+on a separate loop worker, and the target loop is the caller's own registered carrier loop, created through
+`Runtime.withCarrierLoop` inside the fixture's existing `runOnCaller` driver; the handler is invoked on that
+driver's own lane through `Runtime.runOn`, which is the registered target-owner lane `Conn.servePinned` checks.
+No public API or test hook is added, and no native state is read directly.
+
+**Given.** One source loop worker with a plain exclusive listener on `127.0.0.1` port `0`, and the caller's
+distinct target loop bound and registered on the calling thread. One in-process loopback peer connects to the
+announced source address and waits at a gate before sending the fixed request `rh21-request\n`; the fixture
+later releases that gate only after the accepted connection has been rehomed. The peer's read bounds it to the
+exact reply and end of stream.
+
+**When.** The caller accepts a fresh `Conn` with public `Listener.accept`, records its pre-move loop id, calls
+public `Conn.rehome` to move it to the target loop before any read or write, releases the peer's gate, and
+calls public `Conn.servePinned` on the moved connection with the target loop's executor. The handler records
+its entry thread and its pinned connection's loop id, reads the peer's request line, and sends the literal
+reply `rh21-reply\n`; the route then closes the connection.
+
+**Then.** `sourceTid` and `targetTid` are numeric thread ids and differ, so the target loop is distinct from
+the source loop. The affirmative controls hold: `listenerLoop = acceptedBefore = sourceTid`, showing the
+accepted-loop detector names the source loop before the move. `rehome = ok`; `movedLoop`, `pinnedLoop` and
+`bodyEntryTid` all parse as decimal thread ids and all equal `targetTid`. `serve = ok`, `bodyEntries = 1`, and
+`serverSentHex`/`serverSentLen` are the literal reply. The peer's round trip is bound byte for byte:
+`serverReadHex` = `clientSentHex` and their lengths equal, and `clientRecvHex` = `serverSentHex` and their
+lengths equal, with both directions matched against the fixed request and reply literals by the shell.
+`clientEof = 1`, and `clientFailure`, `closeFailure`, `sourceFailure` and `failure` are all `none`.
+
+**Why.** The advertised route is the composition of an ordinary accept, a pre-I/O move and pinned serving on
+the connection's new owner. Observing only the move or only a handler would leave open a route that refuses the
+serve from the target owner or runs the handler elsewhere; binding the moved loop, the pinned loop and the
+entry thread to the independently captured target owner, with both directions of the peer exchange, pins the
+whole advertised composition.
+
 ## Dispatch-mode accept-error boundary
 
 The public loopback API does not provide a deterministic way to trigger a dispatch-mode `on_conn_dispatch`
@@ -1077,10 +1201,13 @@ Build the executable once, then run the selected scenarios:
 ```bash
 nix develop -c lake build rehomeTest
 nix develop -c bash tests/rehome.sh RH1 RH2 RH3 RH4 RH5 RH6 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20
+nix develop -c bash tests/rehome.sh RH21
 ```
 
 Omitting ids runs the command's supported selection. RH7 remains individually selectable with
 `nix develop -c bash tests/rehome.sh RH7`; the shell applies `ulimit -n 256` only when RH7 is selected.
+RH21 is selected explicitly, as its focused check; the shell's supported default union above remains the
+nineteen scenarios that exclude RH7.
 
 The shell requires the built binary, reads `MAX_CONN` and `MAX_SUBMIT` from the `#define` lines in
 `c/netuv.c`, and exports `REHOME_MAX_CONN` and `REHOME_MAX_SUBMIT`, so no capacity is copied into the

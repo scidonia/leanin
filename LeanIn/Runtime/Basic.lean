@@ -494,6 +494,16 @@ private def launchCarrier (e : Executor cap) (worker : Nat) (onStart onExit : Na
       finally
         lp.shutdownAndFree) _root_.Task.Priority.dedicated
 
+/-- Install `lp`'s owner wake for `worker` of `e`: one no-op item pushed through the executor's foreign pinned
+lane. The push marks that lane ready and broadcasts to a carrier parked on the executor's condition variable,
+which a wake of the loop's own native poll does not reach; a stopped executor refuses it and a wake has
+nothing left to do. -/
+private def installOwnerWake {cap : Nat} (e : Executor cap) (worker : Nat) (lp : Io.CarrierLoop) : IO Unit :=
+  lp.installOwnerWake (do
+    let item := LeanIn.Task.Item.ofAction (pure ())
+    let _ ← LeanIn.Sched.Executor.tryPushPinnedRaw e worker (LeanIn.Task.Item.sendable item).val
+    pure ())
+
 -- Internal carrier startup shared by the exit-hook and start-hook routes: validate the worker range, allocate one
 -- unbound loop per carrier, and launch `p` dedicated threads that each run their start hook before adopting
 -- their loop.
@@ -513,6 +523,7 @@ private def startCarriersOn (e : Executor cap) (first p : Nat) (onStart onExit :
   for i in List.range p do
     let worker := first + i
     let lp ← Io.CarrierLoop.newUnbound
+    installOwnerWake e worker lp
     loops := loops.push (worker, lp)
     let t ← launchCarrier e worker onStart onExit lp tids
     ts := ts.push t
@@ -787,6 +798,7 @@ def runFresh (e : Executor cap) (a : Task.Async α) : IO α := do
   try
     lp.bootstrap
     Io.registerCarrierLoop lp
+    installOwnerWake e 0 lp
     -- The root is fired here, on the calling thread, rather than handed to the shared list: the fresh loop is
     -- this call's own, so the root that binds a client to it runs on the thread that owns and drives it. Its
     -- shared-route verb is worker 0's lane, so an awaited delivery wakes this driver instead of landing on the
@@ -843,7 +855,8 @@ same `lp` can issue more of them.
 runs. The executor is the one whose worker `0` the computation's continuations resume through, so every `runOn`
 call in a chain passes the same executor and the same loop. The loop is not driven between calls: an operation
 left parked when a call returns is serviced when the next call drives the loop. -/
-def runOn (lp : Io.CarrierLoop) (e : Executor cap) (a : Task.Async α) : IO α :=
+def runOn (lp : Io.CarrierLoop) (e : Executor cap) (a : Task.Async α) : IO α := do
+  installOwnerWake e 0 lp
   runDrivingShared e a (fun finished => Driver.blockOnCarrierLoop e lp IO.monoNanosNow finished)
 
 /-- **Give a carrier loop a lifetime that spans several operations.** Creates a fresh loop of the calling

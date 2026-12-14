@@ -44,10 +44,20 @@
  * failure carries its negative status in conn), 8 = a connect completed, 9 = a connect failed (arg = the negated
  * libuv status), 10 = a native close was acknowledged,
  * 11 = a name resolution completed (arg = address count, token in conn), 12 = a name resolution failed
- * (arg = the negated libuv status, token in conn). Read
+ * (arg = the negated libuv status, token in conn), 13 = an accept failure (arg = the actual negative status of a
+ * listener callback or a dispatch-mode `uv_accept`, or the shim's own reason code for its fallback-dispatch
+ * refusal; no connection id and no ticket),
+ * 14 = a rehomed connection was adopted by the target
+ * loop (conn = the new connection's public id), 15 = a rehome was refused (arg = one of the `REHOME_`
+ * reasons below; the ticket names the registration that asked), 16 = a source loop applied a move's commit
+ * (the ticket names the registration waiting for the old handle's descriptor to be closed). Read
  * end-of-stream arrives from libuv as `UV_EOF` (-4095) rather than as a zero length, and the shim normalizes it
- * to 0 so that a closed peer is not reported as a failure. A failed accept (ECONNABORTED and its relatives) is
- * deliberately *not* an event: it is the client's own departure, and there is no connection to report.
+ * to 0 so that a closed peer is not reported as a failure. A failed accept on the standard listener path is
+ * deliberately *not* an event: it is the client's own departure, and there is no connection to report. The
+ * dispatch-mode listener reports its actual negative callback or `uv_accept` status through event 13, so a
+ * parked public accept fails with the cause instead of waiting; linked Linux libuv invokes the callback with
+ * status 0 for these accept errors, so no EMFILE forwarding is claimed. The fallback dispatch route also reports
+ * its own descriptor failures through event 13, with a shim reason rather than a libuv status.
  *
  * Two threads, and one rule between them. The operations (`np_uv_read`/`np_uv_write`/`np_uv_shutdown`/
  * `np_uv_close`) are called from the runtime's carrier threads, and **all connection state is touched by the
@@ -95,6 +105,10 @@
 
 #define MAX_CONN 4096
 #define MAX_SUBMIT 8192
+/* The process-wide bound on concurrent in-flight connection moves. A record is held from the moment a move is
+   admitted on its source loop until the move's terminal handoff, and the table is static so admission is bounded
+   rather than growing per move. */
+#define MAX_MOVE_RECS 8192
 #define READ_CHUNK 16384
 #define MAX_READ 65536
 
@@ -110,6 +124,9 @@
 #define EV_RESOLVE 11
 #define EV_RESOLVE_FAIL 12
 #define EV_ACCEPT_FAIL 13
+#define EV_REHOME 14
+#define EV_REHOME_FAIL 15
+#define EV_REHOME_FINISHED 16
 
 #define SUB_READ 1
 #define MAX_BUF (256 * 1024)
@@ -122,6 +139,32 @@
 #define SUB_RESOLVE 8
 #define SUB_LISTENER_STOP 9
 #define SUB_ACCEPT_FD 10
+#define SUB_REHOME 11
+#define SUB_REHOME_FD 12
+#define SUB_REHOME_COMMIT 13
+
+/* Why a rehome was refused. These are the argument of `EV_REHOME_FAIL`, so the Lean side can report a distinct
+   failure instead of a generic one. The export's own return values are separate admission codes: 1 queued,
+   0 refused, and 2 for an exhausted move-record table. */
+#define REHOME_OK 0
+#define REHOME_STALE 1            /* the source slot no longer holds this connection identity */
+#define REHOME_IO_STARTED 2       /* a read, write, writev, shutdown or close already reached the connection */
+#define REHOME_DUP 3              /* the source descriptor could not be duplicated */
+#define REHOME_TARGET_GONE 4      /* the target context is not live, or is the source context */
+#define REHOME_TARGET_QUEUE 5     /* the target's submission queue is full or its loop is gone */
+#define REHOME_TARGET_STOPPED 6   /* the target's accept side is stopped, so it will not adopt a descriptor */
+#define REHOME_TARGET_SLOTS 7     /* the target has no free connection slot */
+#define REHOME_TARGET_OPEN 8      /* the target could not open the descriptor into its loop */
+#define REHOME_SAME_LOOP 9        /* the caller named the connection's own loop as the target */
+#define REHOME_FINISH 10          /* the target adopted the descriptor but could not finish the move on the source */
+#define REHOME_CLOSED 11          /* a close or shutdown already reached the connection (or it is closing) */
+
+/* The connection operations a rehome refuses to move past. A writev is a write; a shutdown or close is
+   terminal for the socket and equally disqualifies the move. */
+#define CONN_IO_READ 1
+#define CONN_IO_WRITE 2
+#define CONN_IO_SHUTDOWN 4
+#define CONN_IO_CLOSE 8
 
 /* The most carriers one fallback listener can dispatch to. A group larger than this refuses to start rather
    than silently dropping a target's share of the connections. */
@@ -150,6 +193,19 @@ typedef struct {
   int writes;        /* writes in flight through the queue; a loop-thread write goes direct only at 0 */
   int eof;
   int rerr;      /* SUB_SHUTDOWN was applied: the write side is going away, so a close must drain first */
+  /* Which connection operations the loop has applied, as `CONN_IO_*` bits. Rehome refuses a connection that
+     has performed any I/O: the check runs on the same loop thread that sets these, so it needs no lock. */
+  uint32_t io;
+  /* Set when the source loop has duplicated this connection's descriptor and handed it to another loop; the
+     handle is closing, so a later submission is refused before it reaches the queue. On a successful move it
+     stays set after the close, which is what refuses a stale handle's I/O; only an abandoned move clears it, and
+     a reused slot is zeroed by `slot_alloc`. It is the one connection word a non-owner thread writes (the
+     caller's failed-move release), so every access goes through `conn_rehoming`/`conn_set_rehoming`. */
+  int rehoming;
+  /* Set with `rehoming` when the source loop reserved one submission slot for this move's commit, and cleared
+     by the target's commit (consumed) or the caller's release (a refused move). The reservation is what makes a
+     queue-full commit impossible after the target has adopted the descriptor. */
+  int commit_reserved;
   /* The private ticket of the read submission whose completion is pending or whose delivered bytes are
      waiting for `np_uv_ctx_take`, and of the accepted close whose callback acknowledges it. They are cleared
      when the slot is released, so a stale ticket can never match a successor's state. */
@@ -179,7 +235,11 @@ typedef struct {
   uint32_t timeout;  /* SUB_CONNECT: milliseconds, 0 for no deadline */
   int family;        /* SUB_CONNECT: 4 or 6; the IPv4 export leaves it at 4 */
   unsigned char a6[16]; /* SUB_CONNECT with family 6: the address bytes, network order */
-  int fd;            /* SUB_ACCEPT_FD: the accepted descriptor the target opens, or -1 */
+  int fd;            /* SUB_ACCEPT_FD/SUB_REHOME_FD: the descriptor the target opens, or -1 */
+  uint64_t target;   /* SUB_REHOME: the opaque identity of the target context */
+  uint64_t source;   /* SUB_REHOME: the opaque identity of the source context */
+  uint64_t ticket2;  /* SUB_REHOME: the target-side registration ticket for the adoption */
+  uint64_t ticket3;  /* SUB_REHOME: the source registration that awaits the commit's application */
 } submit_t;
 
 typedef struct { uv_write_t req; conn_t *c; char *p; uint64_t ticket; uint32_t id; } write_req_t;
@@ -625,6 +685,9 @@ struct loop_ctx {
   int loop_running;
   submit_t sub[MAX_SUBMIT];
   int sub_head, sub_n;
+  /* Submission slots reserved for the commit of a move in flight (guarded by `sub_lock`). Every ordinary
+     admission counts them, so a reserved slot cannot be taken by other work before the target consumes it. */
+  int sub_reserved;
   uv_mutex_t sub_lock;
   int mutex_up;
   uint64_t cnt[8];
@@ -670,6 +733,13 @@ struct loop_ctx {
    zero initialisation the static object starts with is the same "nothing is up yet" state every other context
    is created in. */
 static loop_ctx g_default_ctx = { .ops_report = -1 };
+
+/* Whether one more ordinary submission fits, counting the slots moves have reserved for their commits. A queue
+   check that ignored `sub_reserved` could consume a reservation and make a commit refuse after its target
+   already adopted the descriptor. The caller holds `sub_lock`. */
+static int submit_room(loop_ctx *ctx) {
+  return ctx->sub_n + ctx->sub_reserved < MAX_SUBMIT;
+}
 
 /* **Opaque context identities.** A handle `np_uv_ctx_new` returns is an identity, never a storage address: a
    process-wide registry maps each identity to its context, so a caller can hold and compare a handle without
@@ -1399,6 +1469,133 @@ static void push_ev(loop_ctx *ctx, uint64_t kind, uint64_t conn, uint64_t arg, u
   ctx->ev_n++;
 }
 
+/* The in-flight flag of a move. The loop thread sets and reads it while applying submissions; the caller's
+   failed-move release clears it from another thread. Every access is atomic, so the cross-thread clear is not a
+   data race with the loop's read; the release/acquire pair publishes the clear to the next queue check. */
+static int conn_rehoming(conn_t *c) { return __atomic_load_n(&c->rehoming, __ATOMIC_ACQUIRE); }
+static void conn_set_rehoming(conn_t *c, int v) { __atomic_store_n(&c->rehoming, v, __ATOMIC_RELEASE); }
+static int conn_reserved(conn_t *c) { return __atomic_load_n(&c->commit_reserved, __ATOMIC_ACQUIRE); }
+static void conn_set_reserved(conn_t *c, int v) { __atomic_store_n(&c->commit_reserved, v, __ATOMIC_RELEASE); }
+
+/* **A move's durable outcome record.** The per-connection words are reusable with their slot: a source close, a
+   later accept reusing the slot, or the source context's teardown can erase or overwrite them while the caller
+   still holds the move's outcome. This record is keyed by the move's own tickets, which no later move reuses, so
+   it outlives the connection, the slot and the source context. Admission inserts a pending record, the target's
+   commit marks it, and only the move's terminal handoff retires it. A release that finds no record therefore
+   means the move is genuinely absent, never that its slot was reused.
+
+   `full_id` and `idx` are not the record's identity: they are kept only so a pre-commit rollback can find the
+   live slot it admitted, and they are cleared with the record. */
+typedef struct {
+  int used;
+  int committed;
+  uint64_t handle;        /* the source context identity the move was admitted on */
+  uint64_t source_ticket; /* the source-side registration ticket, unique for the move */
+  uint64_t finish_ticket; /* the source-finish ticket the commit is keyed by, unique for the move */
+  uint32_t full_id;       /* the admitted connection identity, kept only for the pre-commit rollback */
+  uint32_t idx;           /* the admitted slot index, kept only for the pre-commit rollback */
+} move_rec_t;
+
+static move_rec_t g_move_recs[MAX_MOVE_RECS];
+static uv_mutex_t g_move_lock;
+static int g_move_lock_up;
+static uv_once_t g_move_lock_once = UV_ONCE_INIT;
+
+static void init_move_table(void) { g_move_lock_up = (uv_mutex_init(&g_move_lock) == 0); }
+
+/* Take the table lock. Every operation on a record is serialised by it, and the callers also hold the source
+   context's `sub_lock` (which is always taken before this one), so a record's state changes atomically with
+   the source-side admission it belongs to. Returns 0 when the lock could not be initialised; the caller then
+   treats the move as not admitted and allocates no record. */
+static int move_lock_acquire(void) {
+  uv_once(&g_move_lock_once, init_move_table);
+  if (!g_move_lock_up) return 0;
+  uv_mutex_lock(&g_move_lock);
+  return 1;
+}
+
+/* Insert a pending record for a move admitted on `handle`. The caller holds the source `sub_lock` and this
+   table's lock, so the record and the source's reservation are published in one step: a commit can never mark
+   a move whose admission is still in progress, and a full table leaves no reservation or queued record behind.
+   Returns 1 when inserted, 0 when the fixed table has no free record. */
+static int move_rec_insert_locked(uint64_t handle, uint64_t source_ticket, uint64_t finish_ticket,
+                                  uint32_t full_id, uint32_t idx) {
+  for (int i = 0; i < MAX_MOVE_RECS; i++) {
+    move_rec_t *r = &g_move_recs[i];
+    if (r->used) continue;
+    r->used = 1;
+    r->committed = 0;
+    r->handle = handle;
+    r->source_ticket = source_ticket;
+    r->finish_ticket = finish_ticket;
+    r->full_id = full_id;
+    r->idx = idx;
+    return 1;
+  }
+  return 0;
+}
+
+/* Mark the move the target is committing. The caller holds the source `sub_lock` and this table's lock, the
+   same serialisation as the commit's queue admission, so the outcome is decided exactly once against the
+   caller's release. A record absent, already committed, or naming a different finish ticket is not this move,
+   and the target must roll back rather than adopt a descriptor whose source commit it cannot hand over. */
+static int move_rec_commit_locked(uint64_t handle, uint64_t finish_ticket) {
+  for (int i = 0; i < MAX_MOVE_RECS; i++) {
+    move_rec_t *r = &g_move_recs[i];
+    if (!r->used || r->committed) continue;
+    if (r->handle == handle && r->finish_ticket == finish_ticket) {
+      r->committed = 1;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Answer a move's state, roll back its pre-commit slot, and retire its pending record when `terminal` names the
+   move's last query. The caller holds the source `sub_lock` (when the context is still live) and this table's
+   lock.
+   - 2: the commit is admitted. The record stays until the move's terminal handoff: a source teardown and the
+     caller's cancellation both query it, and retiring it here would make them see an absent move and settle the
+     registrations as a pre-commit refusal.
+   - 1: no commit was admitted. The live slot's in-flight mark and reserved commit slot are cleared here, so the
+     original connection is usable again and a queued-but-unapplied move duplicates nothing.
+   - 0: genuinely absent (never admitted, or already retired by its terminal handoff).
+   A pre-commit rollback touches only the slot the record names while it still holds the admitted identity; a
+   retired or reused slot has already released whatever it carried. `terminal` retires the record: a committed
+   move is retired only by the handoff that delivers or finally refuses it, never by a cancellation or teardown
+   query, which still need the committed answer to keep a pending result from being settled as a refusal. */
+static uint32_t move_rec_release_locked(loop_ctx *ctx, uint64_t handle, uint64_t source_ticket, int terminal) {
+  for (int i = 0; i < MAX_MOVE_RECS; i++) {
+    move_rec_t *r = &g_move_recs[i];
+    if (!r->used || r->handle != handle || r->source_ticket != source_ticket) continue;
+    if (r->committed) {
+      if (terminal) {
+        r->used = 0;
+        r->full_id = 0;
+        r->idx = 0;
+      }
+      return 2;
+    }
+    if (ctx != NULL && ctx->mutex_up && r->idx < MAX_CONN) {
+      conn_t *c = &ctx->conns[r->idx];
+      if (c->used && c->id == r->full_id) {
+        if (conn_reserved(c)) {
+          conn_set_reserved(c, 0);
+          if (ctx->sub_reserved > 0) ctx->sub_reserved--;
+        }
+        if (conn_rehoming(c)) conn_set_rehoming(c, 0);
+      }
+    }
+    if (terminal) {
+      r->used = 0;
+      r->full_id = 0;
+      r->idx = 0;
+    }
+    return 1;
+  }
+  return 0;
+}
+
 static void alloc_cb(uv_handle_t *h, size_t suggested, uv_buf_t *out);
 static void on_read(uv_stream_t *s, ssize_t nread, const uv_buf_t *b);
 static void on_close(uv_handle_t *h);
@@ -1456,8 +1653,17 @@ static void on_close(uv_handle_t *h) {
   c->buf = NULL; c->len = 0; c->cap = 0; c->want = 0;
   peer_snapshot_clear(ctx, (uint32_t)c->idx);
   if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  /* A slot retired with a move's commit reservation still outstanding releases it here: the commit can no
+     longer consume it, so leaving it would shrink the loop's usable queue for good. */
+  if (conn_reserved(c) && ctx->sub_reserved > 0) {
+    conn_set_reserved(c, 0);
+    ctx->sub_reserved--;
+  }
   c->used = 0;
   c->reading = 0; c->pending = 0; c->eof = 0; c->rerr = 0;
+  c->io = 0;
+  /* `rehoming` is deliberately not cleared: a successful move consumed this handle, and a stale submission
+     naming it is refused under the queue lock until `slot_alloc` reuses and zeroes the slot. */
   c->read_ticket = 0; c->close_ticket = 0; c->writes = 0; c->shutting = 0;
   c->delivered_valid = 0; c->delivered_n = 0; c->delivered_ticket = 0;
   c->id = 0;
@@ -1480,6 +1686,7 @@ static void on_open_fail_close(uv_handle_t *h) {
   if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
   c->used = 0;
   c->delivered_valid = 0; c->delivered_n = 0; c->delivered_ticket = 0;
+  c->io = 0; conn_set_rehoming(c, 0);
   c->id = 0;
   c->owner = NULL;
   if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
@@ -1576,7 +1783,7 @@ static int push_accept_fd(loop_ctx *target, int fd) {
      keeps its legacy acceptance-and-restart behavior. A wake while the loop is already running is harmless, so
      the unsynchronized running flag is not read here. */
   uv_mutex_lock(&target->sub_lock);
-  if (target->loop == NULL || target->sub_n >= MAX_SUBMIT ||
+  if (target->loop == NULL || !submit_room(target) ||
       (target != &g_default_ctx && target->stopping)) {
     uv_mutex_unlock(&target->sub_lock);
     return 0;
@@ -1591,18 +1798,102 @@ static int push_accept_fd(loop_ctx *target, int fd) {
   return 1;
 }
 
+/* Queue a rehomed descriptor to a target context's owner. Returns 1 when the record is queued, 0 when the
+   target's loop or queue cannot take it; the caller closes the descriptor and reports the refusal to its own
+   loop. The record takes one ordinary queue slot, counted against any commit slot the same loop has reserved
+   as a move's source. The accept-side check here is a fast refusal, not the authority: the target applies its
+   own check under `sub_lock` and reports `REHOME_TARGET_STOPPED` rather than dropping the descriptor. */
+static int push_rehome_fd(loop_ctx *target, int fd, uint64_t ticket, uint64_t source, uint32_t source_id,
+                          uint64_t ticket3) {
+  if (target == NULL || !target->mutex_up) return 0;
+  uv_mutex_lock(&target->sub_lock);
+  if (target->loop == NULL || !submit_room(target) || target->stopping) {
+    uv_mutex_unlock(&target->sub_lock);
+    return 0;
+  }
+  submit_t *s = &target->sub[target->sub_n++];
+  memset(s, 0, sizeof(*s));
+  s->kind = SUB_REHOME_FD;
+  s->fd = fd;
+  s->ticket = ticket;
+  /* Where the source loop is, so the target can hand it the finish of the move once it has decided. */
+  s->target = source;
+  s->id = source_id;
+  s->ticket3 = ticket3;
+  s->epoch = target->epoch;
+  if (!target->stopping && target->async_up) uv_async_send(&target->async);
+  uv_mutex_unlock(&target->sub_lock);
+  return 1;
+}
+
+/* Queue the commit of a successful move on the source loop: the target adopted the descriptor, and the source
+   handle is closed here, on its own loop. Tolerates a source loop that has gone or is stopping, in which case
+   teardown already owns the slot and there is nothing to commit.
+
+   The move record is the authority for whether this commit belongs to an admitted move: it is marked committed
+   under both the source's `sub_lock` and the move table's lock, the same serialisation the caller's release
+   takes, so the answer is decided exactly once. The per-slot reservation is still consumed here, because it is
+   what makes the commit's queue slot fit after the target has adopted the descriptor. */
+static int push_rehome_commit(loop_ctx *source, uint64_t source_handle, uint32_t full_id, uint64_t ticket3) {
+  uint32_t idx = full_id & CONN_IDX_MASK;
+  if (source == NULL || !source->mutex_up || full_id == 0 || idx >= MAX_CONN) return 0;
+  int committed = 0;
+  uv_mutex_lock(&source->sub_lock);
+  if (source->loop == NULL || (source != &g_default_ctx && source->stopping)) {
+    uv_mutex_unlock(&source->sub_lock);
+    return 0;
+  }
+  /* Consume the reservation the source apply took for this move: its slot is already accounted for, so the
+     record fits even when ordinary work has filled the queue up to the reservation. A missing reservation means
+     this commit does not name the move it claims (a rolled-back or cancelled move), so the target must roll
+     back instead of appending work nobody reserved. */
+  conn_t *c = &source->conns[idx];
+  if (c->used && c->id == full_id && conn_reserved(c) && conn_rehoming(c) &&
+      source->sub_n < MAX_SUBMIT && move_lock_acquire()) {
+    committed = move_rec_commit_locked(source_handle, ticket3);
+    if (committed) {
+      conn_set_reserved(c, 0);
+      if (source->sub_reserved > 0) source->sub_reserved--;
+      submit_t *s = &source->sub[source->sub_n++];
+      memset(s, 0, sizeof(*s));
+      s->kind = SUB_REHOME_COMMIT;
+      s->conn = idx;
+      s->id = full_id;
+      s->ticket3 = ticket3;
+      s->epoch = source->epoch;
+      s->fd = -1;
+      if (!source->stopping && source->async_up) uv_async_send(&source->async);
+    }
+    uv_mutex_unlock(&g_move_lock);
+  }
+  uv_mutex_unlock(&source->sub_lock);
+  return committed;
+}
+
 /* Take one client off the acceptor's backlog and hand its descriptor to a target. The temporary handle is
    closed on this loop after `dup`, so the target loop's `uv_tcp_open` owns the only remaining reference. The
    target set and the round-robin cursor are the owner thread's alone here: registration finishes before the
    listening callback is installed. */
 static void on_conn_dispatch(loop_ctx *ctx, uv_stream_t *server, int status) {
-  if (status < 0) return;
+  if (status < 0) {
+    /* A listener callback reported a negative status before a client could be taken, so there is no connection
+       to route. The linked Linux libuv reports an `accept(2)` failure as a zero callback status, so this branch
+       is not an `accept(2)` errno report; it forwards whatever negative status the callback did report, so a
+       parked accept fails with the cause instead of waiting on a connection that cannot arrive. */
+    push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)status, 0);
+    return;
+  }
   accept_tmp_t *t = malloc(sizeof(accept_tmp_t));
   if (t == NULL) { push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_ENOMEM, 0); return; }
   uv_tcp_init(ctx->loop, &t->handle);
   t->handle.data = NULL;
-  if (uv_accept(server, (uv_stream_t *)&t->handle) != 0) {
+  int accepted = uv_accept(server, (uv_stream_t *)&t->handle);
+  if (accepted != 0) {
+    /* The dispatch route applies the descriptor to each registered target, so its own `uv_accept` failure has
+       no connection to route and must not be dropped: report the actual status with no connection id and no
+       ticket, so a parked public accept fails with the cause. */
     uv_close((uv_handle_t *)&t->handle, on_accept_tmp_close);
+    push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)accepted, 0);
     return;
   }
   uv_os_fd_t fd;
@@ -1855,8 +2146,14 @@ static int push_submit(loop_ctx *ctx, int kind, uint32_t full_id, uint64_t ticke
      not the authority here. The default context is the static `g_default_ctx`: it keeps its legacy acceptance
      after a stop so it can be restarted, and only a registered context rejects a post-stop submission. */
   uv_mutex_lock(&ctx->sub_lock);
-  if (ctx->loop == NULL || ctx->sub_n >= MAX_SUBMIT ||
-      (ctx != &g_default_ctx && ctx->stopping)) {
+  if (ctx->loop == NULL || !submit_room(ctx) || (ctx != &g_default_ctx && ctx->stopping)) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    free(p);
+    return 0;
+  }
+  /* A connection whose descriptor the owner has already handed to another loop is closing here; refuse the
+     operation at the queue instead of applying it to a slot that is on its way out. */
+  if (conn_op && idx < MAX_CONN && conn_rehoming(&ctx->conns[idx])) {
     uv_mutex_unlock(&ctx->sub_lock);
     free(p);
     return 0;
@@ -1875,6 +2172,68 @@ static int push_submit(loop_ctx *ctx, int kind, uint32_t full_id, uint64_t ticke
   return 1;
 }
 
+/* Queue one rehome on the source loop. `ticket` names the source-side registration (its refusal event) and
+   `ticket2` the target-side registration (the adoption acknowledgement). The source slot and identity are
+   checked here under the queue lock for a fast refusal; the applying loop re-checks freshness, which is the
+   authority, because a queued read may still be ahead of this record. Admission also reserves this loop's
+   submission slot for the commit the target will queue after it adopts, in the same critical section, so the
+   answer covers both records the move will need. Returns 1 when queued, 0 when the loop is gone, it has
+   stopped, the queue has no room for the record plus its reserved commit, or the handle no longer names a live
+   slot, and 2 when the move-record table is exhausted. Admission with 2 changes nothing: no reservation, no
+   queued record, and no in-flight mark, so the caller reports the distinct exhaustion failure instead of a
+   pre-commit cancellation. */
+static int push_rehome(loop_ctx *ctx, uint32_t full_id, uint64_t target, uint64_t ticket, uint64_t ticket2,
+                       uint64_t ticket3, uint64_t source_handle) {
+  uint32_t idx = full_id & CONN_IDX_MASK;
+  if (full_id == 0 || idx >= MAX_CONN || target == 0) return 0;
+  if (!ctx->mutex_up) return 0;
+  uv_mutex_lock(&ctx->sub_lock);
+  /* Admission and the future commit's reservation are one critical section. The record appended here and the
+     commit the target will queue after adopting the descriptor must both fit, so a queue with only one free slot
+     refuses the move now — before any descriptor is handed over — rather than admitting a move whose commit
+     could never be queued. */
+  int refuse = ctx->loop == NULL || (ctx != &g_default_ctx && ctx->stopping) ||
+               ctx->sub_n + ctx->sub_reserved + 2 > MAX_SUBMIT;
+  if (!refuse) {
+    conn_t *c = &ctx->conns[idx];
+    if (!c->used || c->id != full_id || conn_rehoming(c)) refuse = 1;
+    else {
+      /* The durable record and the source capacity reservation are published in this one critical section, so
+         a commit cannot mark a move whose admission is still in progress and an exhausted table leaves no
+         reservation behind. A full table is reported separately from the ordinary refusals so the caller can
+         name exhaustion instead of pretending a pre-commit cancellation. */
+      if (!move_lock_acquire()) refuse = 1;
+      else {
+        if (!move_rec_insert_locked(source_handle, ticket, ticket3, full_id, idx)) {
+          uv_mutex_unlock(&g_move_lock);
+          uv_mutex_unlock(&ctx->sub_lock);
+          return 2;
+        }
+        uv_mutex_unlock(&g_move_lock);
+        ctx->sub_reserved++;
+        conn_set_reserved(c, 1);
+        conn_set_rehoming(c, 1);
+      }
+    }
+  }
+  if (refuse) { uv_mutex_unlock(&ctx->sub_lock); return 0; }
+  submit_t *s = &ctx->sub[ctx->sub_n++];
+  memset(s, 0, sizeof(*s));
+  s->kind = SUB_REHOME;
+  s->conn = idx;
+  s->id = full_id;
+  s->ticket = ticket;
+  s->ticket2 = ticket2;
+  s->ticket3 = ticket3;
+  s->target = target;
+  s->source = source_handle;
+  s->epoch = ctx->epoch;
+  s->fd = -1;
+  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  uv_mutex_unlock(&ctx->sub_lock);
+  return 1;
+}
+
 /* Submit an outbound IPv4 connect. The address and port are host order. The token identifies the Lean
    waiter and the ticket identifies its registration; the loop allocates the slot, so a carrier never touches
    ctx->conns. Returns 1 when queued, 0 when the loop is gone, the submission queue is full, or a nonzero
@@ -1884,7 +2243,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_connect_t(uint64_t handle, uint32_t addr, uin
   CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   if (!ctx->mutex_up) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   uv_mutex_lock(&ctx->sub_lock);
-  if (ctx->loop == NULL || ctx->sub_n >= MAX_SUBMIT || (handle != 0 && ctx->stopping)) {
+  if (ctx->loop == NULL || !submit_room(ctx) || (handle != 0 && ctx->stopping)) {
     uv_mutex_unlock(&ctx->sub_lock);
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
@@ -1908,7 +2267,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_connect6_t(uint64_t handle, lean_object *addr
   if (!ctx->mutex_up) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   if (lean_sarray_size(addr) < 16) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   uv_mutex_lock(&ctx->sub_lock);
-  if (ctx->loop == NULL || ctx->sub_n >= MAX_SUBMIT || (handle != 0 && ctx->stopping)) {
+  if (ctx->loop == NULL || !submit_room(ctx) || (handle != 0 && ctx->stopping)) {
     uv_mutex_unlock(&ctx->sub_lock);
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
@@ -2037,7 +2396,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve_t(uint64_t handle, lean_object *host,
     uv_mutex_unlock(&ctx->sub_lock); free(h);
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
-  if (ctx->sub_n >= MAX_SUBMIT) { uv_mutex_unlock(&ctx->sub_lock); free(h); CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0))); }
+  if (!submit_room(ctx)) { uv_mutex_unlock(&ctx->sub_lock); free(h); CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0))); }
   submit_t *s = &ctx->sub[ctx->sub_n++];
   memset(s, 0, sizeof(*s));
   s->kind = SUB_RESOLVE; s->p = h;
@@ -2166,7 +2525,144 @@ static void on_signal(uv_signal_t *h, int signum) {
   if (!ctx->signal_repeating) uv_signal_stop(h);
 }
 
+/* Finish an adopted move. The source loop must accept the commit that closes the old handle *before* success is
+   reported: a target that adopted the descriptor but could not hand the source its commit would otherwise report
+   a move whose source slot stays marked in flight. A refused commit closes the adopted descriptor here, on the
+   target's own owner, so nothing live is left unowned. */
+static void rehome_target_adopted(loop_ctx *ctx, submit_t *s, conn_t *c) {
+  int committed = 0;
+  if (s->id != 0) {
+    loop_ctx *source = NULL;
+    ctx_entry *source_ref = NULL;
+    if (ctx_acquire(s->target, &source, &source_ref)) {
+      committed = push_rehome_commit(source, s->target, s->id, s->ticket3);
+      ctx_release(source_ref);
+    }
+  }
+  if (!committed) {
+    if (!uv_is_closing((uv_handle_t *)&c->handle)) uv_close((uv_handle_t *)&c->handle, on_close);
+    push_ev(ctx, EV_REHOME_FAIL, 0, REHOME_FINISH, s->ticket);
+    return;
+  }
+  push_ev(ctx, EV_REHOME, (uint64_t)c->id, 0, s->ticket);
+}
+
+/* Report a target's refusal of a rehomed descriptor. The source slot's in-flight mark is cleared by the
+   caller's synchronous release, so this only wakes the waiting step with the reason. */
+static void rehome_target_refused(loop_ctx *ctx, submit_t *s, uint64_t reason) {
+  push_ev(ctx, EV_REHOME_FAIL, 0, reason, s->ticket);
+}
+
 static void apply_submit(loop_ctx *ctx, submit_t *s) {
+  if (s->kind == SUB_REHOME_COMMIT) {
+    /* The target adopted the descriptor; close the source handle here, on its own loop, and only after the
+       target already owns the duplicated socket. A slot that no longer holds this identity has already been
+       retired by teardown, so there is nothing to commit. */
+    uint32_t idx = s->conn;
+    conn_t *c = idx < MAX_CONN ? &ctx->conns[idx] : NULL;
+    if (c != NULL && c->used && c->id == s->id) {
+      conn_set_rehoming(c, 1);
+      if (!uv_is_closing((uv_handle_t *)&c->handle)) uv_close((uv_handle_t *)&c->handle, on_close);
+    }
+    /* Acknowledge the commit to the registration the move took for it. The event is queued here and dispatched
+       after this iteration's poll, so the source handle's descriptor is closed by then and the caller may rely
+       on the old handle being consumed. A slot that teardown already retired still answers: the waiter must not
+       be left parked on a move whose source is gone. */
+    if (s->ticket3 != 0) push_ev(ctx, EV_REHOME_FINISHED, (uint64_t)s->id, 0, s->ticket3);
+    return;
+  }
+  if (s->kind == SUB_REHOME_FD) {
+    /* A target adopts a rehomed descriptor. Every refusal is reported to the loop's own event queue with the
+       registering ticket: unlike the accept-group route, a stopped target must not close the descriptor and
+       leave the caller waiting for an adoption that will never come. */
+    int fd = s->fd;
+    uv_mutex_lock(&ctx->sub_lock);
+    int stopped = ctx->accepts_stopped;
+    uv_mutex_unlock(&ctx->sub_lock);
+    if (stopped) {
+      close(fd);
+      rehome_target_refused(ctx, s, REHOME_TARGET_STOPPED);
+      return;
+    }
+    conn_t *c = slot_alloc(ctx);
+    if (c == NULL) {
+      close(fd);
+      rehome_target_refused(ctx, s, REHOME_TARGET_SLOTS);
+      return;
+    }
+    uv_tcp_init(ctx->loop, &c->handle);
+    c->handle.data = c;
+    if (uv_tcp_open(&c->handle, (uv_os_sock_t)fd) != 0) {
+      close(fd);
+      uv_close((uv_handle_t *)&c->handle, on_open_fail_close);
+      rehome_target_refused(ctx, s, REHOME_TARGET_OPEN);
+      return;
+    }
+    uv_tcp_nodelay(&c->handle, 1);
+    peer_snapshot_capture(ctx, c);
+    rehome_target_adopted(ctx, s, c);
+    return;
+  }
+  if (s->kind == SUB_REHOME) {
+    /* The source loop moves one fresh connection to `s->target`. Everything here runs on the source loop's
+       owner thread, so the slot state and the libuv handle are this thread's alone. A refusal is reported on
+       this loop with the source registration ticket; a success queues the duplicated descriptor to the
+       target, whose owner acknowledges the adoption with `EV_REHOME`. */
+    uint32_t idx = s->conn;
+    conn_t *c = NULL;
+    int reason = REHOME_OK;
+    int fd = -1;
+    if (idx >= MAX_CONN) reason = REHOME_STALE;
+    else {
+      c = &ctx->conns[idx];
+      if (!c->used || c->id != s->id) reason = REHOME_STALE;
+      /* A move the caller's release rolled back is no longer in flight: the slot may be live and usable, but
+         this record must not duplicate its descriptor. This apply runs after `apply_submits` has dropped
+         `sub_lock`, so the mark is read atomically and is a fast refusal only; whether the move can still
+         commit is decided by the durable per-move record at the target's commit, not by this read. */
+      else if (!conn_rehoming(c)) reason = REHOME_STALE;
+      /* A close is its own refusal: reporting it as "already performed a read or write" would be inaccurate. */
+      else if ((c->io & CONN_IO_CLOSE) != 0 || c->shutting ||
+               uv_is_closing((uv_handle_t *)&c->handle))
+        reason = REHOME_CLOSED;
+      else if (c->io != 0 || c->pending || c->reading || c->eof ||
+               c->delivered_valid || c->len != 0)
+        reason = REHOME_IO_STARTED;
+    }
+    if (reason == REHOME_OK && s->target == 0) reason = REHOME_TARGET_GONE;
+    /* Admission already inserted the move's durable record and reserved its commit slot, so this apply only
+       duplicates the descriptor and queues it to the target. `apply_submits` drops `sub_lock` before calling
+       here, so this loop-thread apply is not itself the serialisation point for the outcome: the target's
+       commit marks the move committed only when the durable record keyed by this source handle and finish
+       ticket is still pending. A release that clears the in-flight mark, or a source close that retires this
+       slot, therefore cannot turn an already-admitted commit into a pre-commit refusal. A refusal below clears
+       the mark; the record's terminal release clears the reservation. */
+    if (reason == REHOME_OK) {
+      uv_os_fd_t osfd = (uv_os_fd_t)-1;
+      if (uv_fileno((uv_handle_t *)&c->handle, &osfd) != 0 || (int)osfd < 0) reason = REHOME_DUP;
+      else if ((fd = dup((int)osfd)) < 0) reason = REHOME_DUP;
+    }
+    if (reason == REHOME_OK) {
+      loop_ctx *target = NULL;
+      ctx_entry *target_ref = NULL;
+      if (!ctx_acquire(s->target, &target, &target_ref)) reason = REHOME_TARGET_GONE;
+      else {
+        if (target == ctx) reason = REHOME_SAME_LOOP;
+        else if (!push_rehome_fd(target, fd, s->ticket2, s->source, s->id, s->ticket3)) reason = REHOME_TARGET_QUEUE;
+        ctx_release(target_ref);
+      }
+    }
+    if (reason != REHOME_OK) {
+      if (fd >= 0) close(fd);
+      if (c != NULL && c->used && c->id == s->id) conn_set_rehoming(c, 0);
+      push_ev(ctx, EV_REHOME_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)reason, s->ticket);
+      return;
+    }
+    /* The move is in flight on the target. The mark stays set: on success the target's commit closes this
+       handle, and on a refusal the caller's synchronous release clears it, so the source connection survives a
+       refused move either way. */
+    return;
+  }
   if (s->kind == SUB_ACCEPT_FD) {
     int fd = s->fd;
     uv_mutex_lock(&ctx->sub_lock);
@@ -2409,10 +2905,17 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
      closed and the slot was reused is refused here instead of being applied to the successor. */
   int dead = !c->used || c->id != s->id;
   int closing = !dead && uv_is_closing((uv_handle_t *)&c->handle);
-  int gone = dead || closing;
+  /* A slot whose move is in flight refuses the connection operations a rehome already disqualifies: the mark is
+     the same one `push_submit` refuses at the queue, and this covers a record that was queued behind the move
+     before the mark was published. The first operation admitted under `sub_lock` wins: a close that races a move
+     already admitted is refused with an ordinary error, and a move that races an admitted close is refused with
+     `REHOME_CLOSED`; neither retires the connection behind the other. */
+  int rehoming = !dead && conn_rehoming(c);
+  int gone = dead || closing || rehoming;
   switch (s->kind) {
     case SUB_READ:
       ctx->cnt[CNT_READ]++;
+      if (!dead) c->io |= CONN_IO_READ;
       if (gone) { push_ev(ctx, EV_READ, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break; }
       /* A delivery still unconsumed belongs to the read it named. Reticketing the native read to a different
          registration must discard exactly that delivered prefix and nothing more: read-ahead survives, and the
@@ -2441,6 +2944,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       break;
     case SUB_WRITEV: {
       ctx->cnt[CNT_WRITEV]++;
+      if (!dead) c->io |= CONN_IO_WRITE;
       /* one write for several buffers: copied into one block here, so the peer reads one segment rather than one
          per buffer. Two segments would be two writes back to back, which is exactly what Nagle holds back. */
       if (s->buf == NULL || s->n == 0) { free(s->buf); push_ev(ctx, EV_WRITE, (uint64_t)s->id, 0, s->ticket); break; }
@@ -2504,6 +3008,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     }
     case SUB_WRITE: {
       ctx->cnt[CNT_WRITE]++;
+      if (!dead) c->io |= CONN_IO_WRITE;
       if (s->n == 0) { free(s->p); push_ev(ctx, EV_WRITE, (uint64_t)s->id, 0, s->ticket); break; }   /* nothing to write is written */
       if (gone) { free(s->p); push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break; }
       write_req_t *w = malloc(sizeof(write_req_t));
@@ -2525,6 +3030,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     }
     case SUB_SHUTDOWN: {
       ctx->cnt[CNT_SHUTDOWN]++;
+      if (!dead) c->io |= CONN_IO_SHUTDOWN;
       if (gone) { push_ev(ctx, EV_SHUTDOWN, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break; }
       c->shutting = 1;
       shutdown_req_t *sh = malloc(sizeof(shutdown_req_t));
@@ -2540,6 +3046,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     }
     case SUB_CLOSE:
       ctx->cnt[CNT_CLOSE]++;
+      if (!dead) c->io |= CONN_IO_CLOSE;
       /* A connection whose write side has already been shut down is drained before it is closed, so the peer
          reads a clean end of stream; one that never got that far is closed here and now. An already-closing
          handle gets its acknowledgement here, because its close callback has already been or will be owned by
@@ -2612,7 +3119,9 @@ static void drain_submissions(loop_ctx *ctx) {
   for (int i = ctx->sub_head; i < ctx->sub_n; i++) {
     free(ctx->sub[i].p);
     free(ctx->sub[i].buf);
-    if (ctx->sub[i].kind == SUB_ACCEPT_FD && ctx->sub[i].fd >= 0) close(ctx->sub[i].fd);
+    if ((ctx->sub[i].kind == SUB_ACCEPT_FD || ctx->sub[i].kind == SUB_REHOME_FD) &&
+        ctx->sub[i].fd >= 0)
+      close(ctx->sub[i].fd);
   }
   ctx->sub_head = 0; ctx->sub_n = 0;
   uv_mutex_unlock(&ctx->sub_lock);
@@ -2620,11 +3129,25 @@ static void drain_submissions(loop_ctx *ctx) {
 
 /* Release the payload a submission owns without applying it. Used for a record left over from a previous loop
    epoch: its Lean registration belonged to the table that the stop aborted, so it must neither reach the new
-   loop nor be reported as a new-epoch completion. */
-static void drop_submit_payload(submit_t *s) {
+   loop nor be reported as a new-epoch completion. A dropped move record also releases the submission capacity
+   it reserved, so a restarted loop's queue is not permanently shrunk by work that can never be applied. */
+static void drop_submit_payload(loop_ctx *ctx, submit_t *s) {
   free(s->p);
   free(s->buf);
-  if (s->kind == SUB_ACCEPT_FD && s->fd >= 0) close(s->fd);
+  if ((s->kind == SUB_ACCEPT_FD || s->kind == SUB_REHOME_FD) && s->fd >= 0) close(s->fd);
+  if (s->kind == SUB_REHOME && ctx->mutex_up) {
+    uint32_t idx = s->conn;
+    uv_mutex_lock(&ctx->sub_lock);
+    conn_t *c = idx < MAX_CONN ? &ctx->conns[idx] : NULL;
+    if (c != NULL && c->used && c->id == s->id) {
+      if (conn_reserved(c)) {
+        conn_set_reserved(c, 0);
+        if (ctx->sub_reserved > 0) ctx->sub_reserved--;
+      }
+      conn_set_rehoming(c, 0);
+    }
+    uv_mutex_unlock(&ctx->sub_lock);
+  }
 }
 
 /* The loop thread's half of the queue. Submissions are applied in arrival order, and one arriving while this
@@ -2638,7 +3161,7 @@ static void apply_submits(loop_ctx *ctx) {
     submit_t s = ctx->sub[ctx->sub_head++];
     if (s.epoch != ctx->epoch) {
       uv_mutex_unlock(&ctx->sub_lock);
-      drop_submit_payload(&s);
+      drop_submit_payload(ctx, &s);
       continue;
     }
     /* The claim is published while the queue lock is still held, so a cancellation either finds the record in
@@ -2708,6 +3231,14 @@ static void close_all(loop_ctx *ctx) {
 static int destroy_loop(loop_ctx *ctx) {
   raw_drain(ctx);
   drain_submissions(ctx);
+  if (ctx->mutex_up) {
+    uv_mutex_lock(&ctx->sub_lock);
+    /* Every connection is retired with the loop, so no move's commit reservation can survive it. */
+    ctx->sub_reserved = 0;
+    uv_mutex_unlock(&ctx->sub_lock);
+  } else {
+    ctx->sub_reserved = 0;
+  }
   /* The close/free, the NULL publication, and the old loop's resolver-state retirement are one critical section
      of the lifecycle lock. A submission or an `ensure_loop` either runs before it (on the old loop) or after it
      (refused, or the new loop), never against a freed loop; and a new loop's state cannot be erased by the old
@@ -3313,7 +3844,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_writev_t(uint64_t handle, uint32_t full_id, l
   }
   if (!ctx->mutex_up) { free(p); CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0))); }
   uv_mutex_lock(&ctx->sub_lock);
-  if (ctx->loop == NULL || ctx->sub_n >= MAX_SUBMIT || (handle != 0 && ctx->stopping)) {
+  if (ctx->loop == NULL || !submit_room(ctx) || (handle != 0 && ctx->stopping)) {
     uv_mutex_unlock(&ctx->sub_lock);
     free(p);
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
@@ -3336,6 +3867,62 @@ LEAN_EXPORT lean_object *np_uv_ctx_shutdown_t(uint64_t handle, uint32_t full_id,
 LEAN_EXPORT lean_object *np_uv_ctx_close_t(uint64_t handle, uint32_t full_id, uint64_t ticket) {
   CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_CLOSE, full_id, ticket, NULL, 0, 0))));
+}
+
+/* Submit one rehome of a fresh connection from this context to `target`. `ticket` is the source-side
+   registration whose refusal event this loop will emit; `ticket2` is the target-side registration that the
+   adopted connection's `EV_REHOME` (or the target's `EV_REHOME_FAIL`) will carry. The export only enqueues, so
+   it is callable from any thread and all connection state stays with the source loop's owner. Returns 1 when
+   queued, 0 when the source loop is gone, stopped, or its queue is full, or the handle no longer names a live
+   slot, and 2 when the move-record table is exhausted; a caller that sees 0 or 2 must fail the rehome rather
+   than wait for a completion, and reports 2 as the distinct table-exhaustion failure. */
+LEAN_EXPORT lean_object *np_uv_ctx_rehome(uint64_t handle, uint32_t full_id, uint64_t target,
+                                          uint64_t ticket, uint64_t ticket2, uint64_t ticket3) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  ensure_ctx_locks(ctx);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(
+    (uint32_t)push_rehome(ctx, full_id, target, ticket, ticket2, ticket3, handle))));
+}
+
+/* Answer a move by the tickets it was admitted with, rolling it back or retiring it as asked.
+   `np_uv_ctx_rehome` inserted the move's durable record and reserved the source slot's submission capacity in
+   one admission; the target's commit marks that record under the same `sub_lock` serialisation. The record,
+   not the reusable per-slot words, is the authority, so the answer survives the source connection's close, the
+   slot's reuse by a later accept, and the source context's teardown:
+
+   - 2: the commit is already admitted. The move is irreversible: the adopted target stays live, the
+     source-finish owns the old descriptor, and the caller must let completion deliver the moved connection. A
+     committed record stays until the move's terminal handoff, so a cancellation and a teardown that arrive
+     before delivery still see `2` instead of settling a pending result as a refusal.
+   - 1: no commit was admitted. The in-flight mark and the reserved commit slot are cleared here, so the
+     original connection is usable again and a queued-but-unapplied rehome sees the cleared mark and duplicates
+     nothing.
+   - 0: genuinely absent: the move was never admitted, or its terminal handoff already retired the record.
+
+   `terminal` names the move's last query: it retires a pending record on the rollback and a committed record at
+   the delivery/refusal handoff. `abortAll` passes 0, because a loop's teardown only queries and must leave a
+   committed move's record for the delivery that still owns its result.
+
+   The context is resolved only to roll back its slot. A context that is already removed is not an obstacle:
+   the record carries the answer, and the live-use admission is skipped rather than turning a committed move
+   into an absent one. No libuv handle is touched here. */
+LEAN_EXPORT lean_object *np_uv_ctx_rehome_release(uint64_t handle, uint64_t source_ticket, uint32_t terminal) {
+  if (source_ticket == 0) return lean_io_result_mk_ok(lean_box_uint32(0));
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  int live = ctx_acquire(handle, &ctx, &ctx_ref);
+  if (live) {
+    ensure_ctx_locks(ctx);
+    if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  }
+  uint32_t released = 0;
+  if (move_lock_acquire()) {
+    released = move_rec_release_locked(live ? ctx : NULL, handle, source_ticket, terminal != 0);
+    uv_mutex_unlock(&g_move_lock);
+  }
+  if (live && ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  if (live) ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint32(released));
 }
 
 /* Read a slot's current generation-bearing identity under `sub_lock`, the lock that guards its publication

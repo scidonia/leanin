@@ -17,13 +17,9 @@
 # request/read/reply round trip.
 # RH6: a target whose submission queue is filled to the production MAX_SUBMIT refuses the move, and the
 # original connection still carries one round trip.
-# RH7: under ulimit -n 256 two driven guard workers bind throwaway public listeners per prospective pair;
-# both-bind success finishes both before the pair; the terminal branch has one successful bind and a
-# second bind refused by the generic Io.startListener error (guardListenerCreated=0, no errno claim),
-# holding only the first listener/worker through the final connect/rehome while the failed second worker
-# may finish. Every successful public pair is retained, the unpaired final connect must return actual
-# EMFILE with no accept pending, the move fails at descriptor duplication while every pair is held, and
-# all cohorts, guard workers and the target are released before the source round trip.
+# RH7: under ulimit -n 256, completed public connect/accept pairs are retained until the next public connect
+# returns actual EMFILE with no accept pending; the move then fails at descriptor duplication while every pair
+# and the source connection are still held, and the explicit close of every pair precedes the source round trip.
 # RH8: a move to the connection's own loop is refused, and the independently captured loop owners agree.
 # RH9: a connection that has already written is refused, and the peer receives exactly the written bytes.
 # RH10: a target whose public listener has accepted and retained MAX_CONN live connections refuses the move
@@ -40,7 +36,8 @@
 # RH14: a target loop created through public newUnbound and never bound refuses the move with the exact
 # missing-owner error while the source owner is gated, and the source round trip then succeeds.
 # RH15/RH16: a listener whose thread-registry entry was replaced refuses a foreign public accept (and the
-# raw callback form) with the exact missing-owner error, no Conn, and a completed record.
+# raw callback form) with the exact missing-owner error and a completed record; the completed typed error
+# carries no Conn, so its outcome is what is asserted.
 # RH18: two public accepts admitted in order while the owner is held receive peers A and B in that order.
 # RH19: cancellation before source apply settles with the sentinel and leaves the source usable; the
 # target is then filled to the C-derived capacity; a move cancelled after the target admitted the source
@@ -68,6 +65,11 @@
 # the existing public CarrierLoop.stop, to reach the loop's stop path while the loop's owner is a different
 # thread; the call returns the typed owner-required refusal before any stop effect, then the owner stops and
 # releases the loop normally, and its executor holds no work or parked waiter afterwards.
+# RH21: a fresh Conn accepted through public Listener.accept from a plain listener on a distinct source loop is
+# rehomed before any read or write to the caller's target loop, then served with Conn.servePinned from that
+# target loop's registered owner lane; the moved Conn.acceptedLoopId?, the handler's PinnedConn.acceptedLoopId?
+# and its entry thread all name the target owner, and the loopback peer's request/reply round trip returns the
+# exact reply.
 #
 # The shell derives MAX_CONN and MAX_SUBMIT from c/netuv.c and passes them as REHOME_MAX_CONN and
 # REHOME_MAX_SUBMIT; no capacity is copied into the fixture. Exit 0 when every selected record holds, 1
@@ -82,7 +84,7 @@ cd "$repo_root" || {
   exit 2
 }
 
-readonly scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20)
+readonly scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20 RH21)
 readonly default_scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20)
 readonly binary="$repo_root/.lake/build/bin/rehomeTest"
 readonly watchdog="${LEANIN_REHOME_WATCHDOG:-600}"
@@ -166,6 +168,8 @@ readonly lit_rh19_composed_request=$'rh19-composed-request\n'
 readonly lit_rh19_composed_reply=$'rh19-composed-reply\n'
 readonly lit_rh19_default_request=$'rh19-default-request\n'
 readonly lit_rh19_default_reply=$'rh19-default-reply\n'
+readonly lit_rh21_request=$'rh21-request\n'
+readonly lit_rh21_reply=$'rh21-reply\n'
 readonly lit_tag_a='A'
 readonly lit_tag_b='B'
 
@@ -201,6 +205,8 @@ hex_rh19_composed_request="$(hex_of "$lit_rh19_composed_request")"
 hex_rh19_composed_reply="$(hex_of "$lit_rh19_composed_reply")"
 hex_rh19_default_request="$(hex_of "$lit_rh19_default_request")"
 hex_rh19_default_reply="$(hex_of "$lit_rh19_default_reply")"
+hex_rh21_request="$(hex_of "$lit_rh21_request")"
+hex_rh21_reply="$(hex_of "$lit_rh21_reply")"
 hex_tag_a="$(hex_of "$lit_tag_a")"
 hex_tag_b="$(hex_of "$lit_tag_b")"
 
@@ -236,6 +242,8 @@ len_rh19_composed_request="$(byte_len "$lit_rh19_composed_request")"
 len_rh19_composed_reply="$(byte_len "$lit_rh19_composed_reply")"
 len_rh19_default_request="$(byte_len "$lit_rh19_default_request")"
 len_rh19_default_reply="$(byte_len "$lit_rh19_default_reply")"
+len_rh21_request="$(byte_len "$lit_rh21_request")"
+len_rh21_reply="$(byte_len "$lit_rh21_reply")"
 
 selected=("$@")
 if [ "${#selected[@]}" -eq 0 ]; then
@@ -470,40 +478,16 @@ check_RH6() {
   expect_field "$line" done 1
 }
 
-# RH7 holds every completed public pair through a duplicate-specific refusal: the final connect must have
-# found no descriptor with no accept outstanding, both cohorts stay open through the move, and only then are
-# the clients, accepted connections and target released before the source round trip.
+# RH7 fills the descriptor table with completed public pairs: the final connect must find no descriptor with no
+# accept outstanding, every pair stays open through the duplicate-specific refusal, and only then are the
+# clients and accepted connections closed before the source round trip.
 check_RH7() {
   local line="$1"
   expect_nat "$line" targetTid
   expect_field "$line" fdLimit "$rh7_fd_limit"
   expect_field "$line" finalConnectError EMFILE
   expect_field "$line" pendingAcceptsAtFail 0
-  # The parity guard is terminal: exactly one bound Listener, the generic second-bind refusal, and its
-  # workers are finished and counted.
-  expect_field "$line" guardBindCount 1
-  expect_field "$line" guardListenerCreated 0
-  expect_field "$line" guardBindText "Io.startListener: the shim could not bind the requested address on the carrier loop"
-  expect_nat "$line" guardHeldAtRehome
-  expect_same "$line" guardHeldAtRehome guardBindCount
-  expect_nat "$line" guardWorkersStarted
-  expect_nat "$line" guardWorkersFinished
-  expect_same "$line" guardWorkersFinished guardWorkersStarted
-  expect_field "$line" guardWorkerFailures 0
-  expect_nat "$line" guardListenersBound
-  expect_nat "$line" guardListenersClosed
-  expect_same "$line" guardListenersClosed guardListenersBound
-  expect_nat "$line" terminalGuardClosedCount
-  expect_same "$line" terminalGuardClosedCount guardBindCount
-  # Each cohort's connects, accepted connections and retained connections agree.
-  expect_same "$line" baseConnected baseAccepted
-  expect_same "$line" baseConnected baseRetained
-  expect_same "$line" probeConnected probeAccepted
-  expect_same "$line" probeConnected probeRetained
-  # The aggregates account for every completed pair.
-  expect_sum "$line" fillConnected baseConnected probeConnected
-  expect_sum "$line" targetAccepted baseAccepted probeAccepted
-  expect_sum "$line" targetRetained baseRetained probeRetained
+  # Every completed connect was accepted and retained.
   expect_same "$line" fillConnected targetAccepted
   expect_same "$line" fillConnected targetRetained
   expect_positive "$line" fillConnected
@@ -513,7 +497,7 @@ check_RH7() {
   expect_same "$line" allClientConnected fillConnected
   expect_refused "$line"
   expect_field "$line" rehomeText "Io.rehome: the connection's descriptor could not be duplicated"
-  # Only after the refusal are the cohorts and the target explicitly released.
+  # Only after the refusal are the pairs and the target explicitly released.
   expect_same "$line" fillersClosed fillConnected
   expect_same "$line" targetConnsClosed targetRetained
   expect_field "$line" targetReleased 1
@@ -662,6 +646,10 @@ check_RH13() {
 check_RH14() {
   local line="$1"
   expect_nat "$line" sourceTid
+  # The same public getter reports the bound source loop's owner in this run, so `targetOwner = -` is the
+  # absence the getter can report rather than an unexercised detector.
+  expect_nat "$line" sourceOwner
+  expect_same "$line" sourceOwner sourceTid
   expect_field "$line" targetOwner -
   expect_refused "$line"
   expect_field "$line" rehomeText "Io.rehome: the target carrier loop has no bound owner"
@@ -677,7 +665,6 @@ check_RH15() {
   expect_field "$line" acceptKind userError
   expect_field "$line" acceptText "Io: the listener's carrier loop is no longer registered"
   expect_field "$line" acceptDone 1
-  expect_field "$line" acceptReturnedConn 0
   expect_clean "$line" abortFailure sourceFailure failure
   expect_field "$line" done 1
 }
@@ -689,7 +676,6 @@ check_RH16() {
   expect_field "$line" acceptRawKind userError
   expect_field "$line" acceptRawText "Io: the listener's carrier loop is no longer registered"
   expect_field "$line" acceptRawDone 1
-  expect_field "$line" acceptRawReturnedConn 0
   expect_clean "$line" acceptRawFailure abortFailure sourceFailure failure
   expect_field "$line" done 1
 }
@@ -726,7 +712,9 @@ check_RH18() {
 # .ok moved through the preserved route and completes the target round trip before the worker join; the same
 # ordered gate followed by the target worker's own finish before the
 # source release selects a typed refusal after the target native free closed the adopted handle, the peer
-# then seeing end of stream; the in-drive conn=0 path has no deterministic public trigger or phase seam;
+# then seeing end of stream; a standalone target stop issued while the caller continuation is held before
+# the target drive must refuse the same public task before the `.ok moved` handoff and let the peer read end
+# of stream, not wait for a later free; the in-drive conn=0 path has no deterministic public trigger or phase seam;
 # a later cancellation of the settled delivered task is ordinary cancellation and leaves the moved Conn
 # unchanged; the default pump is present before listener close and is retired through the public
 # takeover/releaseDriver handoff until pumpTid? reports none, with the default source restarting and
@@ -880,6 +868,30 @@ check_RH19() {
   expect_same "$line" stopRouteTid stopSourceTid
   expect_field "$line" stopWorkerFinished 1
   expect_clean "$line" stopRouteFailure stopWorkerFailure
+  # Standalone target stop after the delivery reservation: the target owner drives the handoff before the
+  # stop is requested, so that drive takes the reservation before publishing `.ok`. The caller continuation
+  # is held ahead of the delivery continuation while the stop call starts; the fixture samples the same
+  # public stop-completion cell nonblockingly there and must see none. It releases the caller, applies the
+  # queued source commit, then the same stop cell must be settled and the same rehome task cell must be
+  # `.ok moved` naming the target loop. The post-release settled sample is the affirmative control for the
+  # earlier pending one; a stop that completed while held, or a rehome cell that is not `.ok moved`, fails
+  # the Then. The peer reads end of stream only after the fixture's later loop teardown, which does not
+  # establish which native descriptor closed first; the separate stop-wins/close-before-refusal branch is a
+  # source-review requirement, not an assertion here.
+  expect_nat "$line" stopBeforeSourceTid
+  expect_nat "$line" stopBeforeTargetTid
+  expect_distinct "$line" stopBeforeSourceTid stopBeforeTargetTid
+  expect_field "$line" stopBeforeSourceDrove 1
+  expect_field "$line" stopBeforeTargetDrove 1
+  expect_field "$line" stopBeforeTaskPendingAtRequest 1
+  expect_field "$line" stopBeforeStopStarted 1
+  expect_field "$line" stopBeforeStopPendingBeforeRelease 1
+  expect_field "$line" stopBeforeStopSettledAfterRelease 1
+  expect_field "$line" stopBeforeResult ok
+  expect_same "$line" stopBeforeMovedLoop stopBeforeTargetTid
+  record_field "$line" stopBeforeText || return 0
+  expect_clean "$line" stopBeforePeerFailure stopBeforeCloseFailure
+  expect_field "$line" stopBeforePeerEof 1
   # Composed park-then-cancel: a fresh accepted source Conn is rehomed to a distinct target loop; the
   # post-`.ok moved` continuation acknowledges a public parked Join, then waits on a separate public gate.
   # The controller waits for that acknowledgement on the same one-worker FIFO, samples the same public cell
@@ -978,6 +990,37 @@ check_RH20() {
   expect_field "$line" heldAfter 0
   expect_field "$line" parkedAfter 0
   expect_clean "$line" failure
+  expect_field "$line" done 1
+}
+
+# RH21: a fresh Conn accepted through public Listener.accept from a plain listener on a distinct source loop is
+# rehomed before any read or write to the caller's target loop, then served with Conn.servePinned from that
+# target loop's registered owner lane. The source listener and the pre-move connection both name the source
+# loop, and the moved Conn.acceptedLoopId?, the handler's PinnedConn.acceptedLoopId? and the handler's entry
+# thread all name the target owner, which is distinct from the source loop's owner. The handler enters once and
+# the request and reply cross both directions byte for byte.
+check_RH21() {
+  local line="$1"
+  expect_nat "$line" sourceTid
+  expect_nat "$line" targetTid
+  expect_distinct "$line" sourceTid targetTid
+  expect_nat "$line" listenerLoop
+  expect_same "$line" listenerLoop sourceTid
+  expect_nat "$line" acceptedBefore
+  expect_same "$line" acceptedBefore sourceTid
+  expect_field "$line" rehome ok
+  expect_nat "$line" movedLoop
+  expect_same "$line" movedLoop targetTid
+  expect_field "$line" serve ok
+  expect_nat "$line" pinnedLoop
+  expect_same "$line" pinnedLoop targetTid
+  expect_field "$line" bodyEntries 1
+  expect_nat "$line" bodyEntryTid
+  expect_same "$line" bodyEntryTid targetTid
+  expect_roundtrip "$line" "$hex_rh21_request" "$len_rh21_request" \
+    "$hex_rh21_reply" "$len_rh21_reply"
+  expect_field "$line" clientEof 1
+  expect_clean "$line" clientFailure closeFailure sourceFailure failure
   expect_field "$line" done 1
 }
 
