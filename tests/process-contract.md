@@ -56,7 +56,8 @@ replaced by a spawn failure or a process.
 **Limits:** the scenario observes the values the child reports from its own environment and the typed outcomes
 the public operations returned. It does not inspect the native environment block, prove that no other inherited
 variable exists beyond the sentinel detector, or establish any elapsed time. The fixture invokes the absolute
-`$SELF` path, so it does not exercise a relative lookup through the parent environment's `PATH`. The sentinel
+`$SELF` path, so it does not test PATH search for a relative executable under either inherited or supplied child
+environment. The sentinel
 check depends on the harness exporting `LEANIN_PROC_SENTINEL=parent-sentinel` for this invocation: the driver
 only reads it through `IO.getEnv`, and `env := none` inherits the parent process environment as it stands.
 
@@ -210,7 +211,7 @@ until completion and reap.
 
 **Limits:** the scenario observes the same typed outcomes and environment values as the carrier route, through
 the public default-context pump. It does not inspect the pump's liveness predicate beyond the completed waits,
-and it makes no timing claim. The fixture invokes the absolute `$SELF` path, so it does not exercise a relative
-lookup through the parent environment's `PATH`. The sentinel check depends on the harness exporting
+and it makes no timing claim. The fixture invokes the absolute `$SELF` path, so it does not test PATH search
+for a relative executable under either inherited or supplied child environment. The sentinel check depends on the harness exporting
 `LEANIN_PROC_SENTINEL=parent-sentinel` for this invocation: the driver only reads it through `IO.getEnv`, and
 `env := none` inherits the parent process environment as it stands.
