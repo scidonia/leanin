@@ -813,6 +813,18 @@ private def Table.takeWhere (t : Table) (p : Parked → Bool) : Option Parked ×
   let (found, rest) := go t.parked []
   (found, { t with parked := rest })
 
+/-- Every entry matching `p`, in table order, and the table without them. The scan is bounded by the list's
+initial length, so it terminates after taking at most every parked entry. -/
+private def Table.takeAllWhere (t : Table) (p : Parked → Bool) : List Parked × Table :=
+  let rec go : Nat → Table → List Parked → List Parked × Table
+    | 0, ts, acc => (acc, ts)
+    | k + 1, ts, acc =>
+        let (found, ts') := ts.takeWhere p
+        match found with
+        | none => (acc, ts')
+        | some x => go k ts' (acc ++ [x])
+  go t.parked.length t []
+
 /-- Whether this table still owes a child process the loop's attention: a live child not yet reaped, or a spawn
 submission whose result the loop has not delivered. A driver consults it so a loop with a child keeps being
 driven even when no operation is parked on it, which is what delivers an exit to a `wait` that is awaiting the
@@ -1464,6 +1476,19 @@ private def Parked.settle (p : Parked) (value : Except IO.Error Result) : IO Uni
 /-- The pump thread for the default-context loop, when no driver owns it. A single-carrier driver (`Runtime.run`)
 drives its own loop and starts no pump; a listener bound in a carrier program uses that carrier's own loop. -/
 private initialize pumpRef : IO.Ref (Option (_root_.Task (Except IO.Error Unit))) ← IO.mkRef none
+
+/-- One staged failure for the default-context pump's next iteration. It is a mutex-guarded single slot because a
+test thread stages the fault while the pump thread takes it, so a plain `IO.Ref` would be a data race. The pump
+takes the value and leaves the slot empty, so a staged fault is single-shot. -/
+private initialize defaultPumpFault : Std.Mutex (Option IO.Error) ← Std.Mutex.new none
+
+/-- Take the staged default-pump fault, if any, in one critical section: the value is returned and the slot
+is cleared. -/
+private def takeDefaultPumpFault : IO (Option IO.Error) :=
+  defaultPumpFault.atomically do
+    let fault ← get
+    set (none : Option IO.Error)
+    pure fault
 
 /-- The running pump thread's OS thread id, and `none` when no pump is running — before the task's body has
 begun, and again once it has exited. The pump task writes it and a carrier reads it through `Io.pumpTid?`, so it
@@ -2975,12 +3000,15 @@ private def rehomed (ctx : UInt64) (loop : Std.Mutex Table) (newId : UInt32) (ti
           | none        => pure ()
       else
         -- The target already began stopping and refused the reservation, but the shim adopted the descriptor
-        -- before emitting this acknowledgement. Close-before-refusal: publish the typed teardown refusal only
-        -- once the adopted handle is proven closed — by this target's own native close acknowledgement, or by
-        -- its recorded native-free outcome when teardown closes the handle without dispatching that ack. A
-        -- failed close or free surfaces as that actual failure instead of the refusal. The owner thread is
-        -- never blocked: the target's existing drive services the close acknowledgement, and the free fallback
-        -- waits on a dedicated task so the stop path can still reach its free.
+        -- before emitting this acknowledgement. The target loop owns the adopted handle from that adoption until
+        -- its `CarrierLoop.shutdownAndFree` native free closes it (`close_all`); this window settles only from
+        -- the reclaiming free's recorded outcome. A close submission is attempted first where the target's drive
+        -- can still service it: its acknowledgement proves closure, and a refused or thrown close submission
+        -- falls back to the free as the reclaimer. The typed teardown refusal is published only once that free
+        -- reports `.ok` (closure proven by `close_all`); a refused or failed free is surfaced as that free error
+        -- instead, distinct from the refusal. The owner thread is never blocked: the target's existing drive
+        -- services the close acknowledgement, and the free wait runs on a dedicated task so the stop path can
+        -- still reach its free.
         match target? with
         | none =>
             -- Unreachable: `Io.rehome` admitted the target only while its registry entry existed, and the
@@ -2990,6 +3018,9 @@ private def rehomed (ctx : UInt64) (loop : Std.Mutex Table) (newId : UInt32) (ti
             p.settle (.error (.userError
               s!"Io.rehome: the adopting target loop {ctx} is not registered, so its adopted handle's closure cannot be proven"))
         | some target =>
+            -- The target loop owns the adopted handle until its free closes it, so the free's recorded outcome
+            -- is the reclaimer's answer: a successful free closed the handle and reports the typed teardown
+            -- refusal, while a failed free is surfaced as that free error rather than masked by the refusal.
             let settleAfterNativeFree : IO Unit := do
               match ← target.awaitNativeFree with
               | .ok () => p.settle (.error rehomeTargetTornDownError)
@@ -3006,11 +3037,20 @@ private def rehomed (ctx : UInt64) (loop : Std.Mutex Table) (newId : UInt32) (ti
                   catch e =>
                     pure (.error e)
                 match closeResult with
-                | .error e => p.settle (.error e)
+                | .error e =>
+                    -- The close threw, which neither proves closure nor names the reclaimer. The thrown close
+                    -- error is reported as a secondary diagnostic and never replaces the free's recorded
+                    -- outcome, which remains the settlement: the target's free owns the adopted handle, so wait
+                    -- for its recorded outcome on a dedicated task.
+                    try
+                      IO.eprintln s!"Io.rehome: the adopted target's close submission failed before its free owned the handle: {e}"
+                    catch _error => pure ()
+                    spawnFreeWait
                 | .ok status =>
                     if status != 1 then
-                      p.settle (.error (.userError
-                        "Io.rehome: the adopted target refused a close submission; the target loop is stopped or its queue is full"))
+                      -- The close submission was refused; the target is tearing down and its free owns the
+                      -- adopted handle, so settle from that free's recorded outcome instead of this refusal.
+                      spawnFreeWait
                     else
                       let closeCell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
                       let ackState ← Std.Mutex.new (none : Option Task.Item)
@@ -4285,23 +4325,69 @@ private def pumpHandoffIdle : IO Bool := pumpStartRef.atomically do
   pumpRef.set none
   return false
 
-/-- Drop the pump's registry entry as it leaves. Every normal exit runs this before the task ends, so a producer
-finds no entry rather than a finished one. A pump that ends on a failure does not reach it, and its entry is what
-keeps that failure visible to the next producer instead of replacing it with a fresh pump over a loop whose
-native state is unknown. -/
+/-- Drop the pump's registry entry as it leaves. Every exit — normal or failed — runs this before the task ends,
+so a producer finds no entry rather than a finished or failed one. A failed pump first settles the default
+loop's parked move entries (`settleDefaultPumpFailure`), so dropping its entry leaves the failure with the
+settled waiters and lets a later `ensurePump` start a fresh pump over the default loop. -/
 private def pumpDropEntry : IO Unit := pumpStartRef.atomically do pumpRef.set none
 
-/-- The pump thread's loop: one iteration at a time, each under the default context's driver lease, until the
-loop is stopped, there is nothing left to drive, or a single-carrier driver takes the loop over.
+/-- **Settle the default loop's parked move entries after its pump fails.** Every parked `.rehome` or
+`.rehomeFinish` entry is taken from the default context's table. A source-side `.rehome` registration whose
+move record reports an admitted commit (`npUvCtxRehomeRelease 0 ticket 0` returns 2) is left unsettled: the
+healthy target loop's adoption acknowledgement still owns the shared cell and completes the move normally. Every
+other taken entry is settled with the typed failure `Io.rehome: the default loop's pump failed before the move
+settled: {e}`, so the waiting step's error branch runs its existing cleanup rollback (or closes the adopted
+handle for a finish entry). Settlement happens outside the table lock, with the same first-wins cell delivery
+the event handlers use. -/
+private def settleDefaultPumpFailure (e : IO.Error) : IO Unit := do
+  let failure : IO.Error :=
+    .userError s!"Io.rehome: the default loop's pump failed before the move settled: {e}"
+  let taken ← match ← loopRef.get with
+    | none => pure []
+    | some table =>
+        table.atomically do
+          let t ← get
+          let (ps, t') := t.takeAllWhere isRehome
+          set t'
+          pure ps
+  for p in taken do
+    let mut committed := false
+    if p.op == .rehome && p.conn != 0 then
+      committed := (← npUvCtxRehomeRelease 0 p.ticket 0) == 2
+    unless committed do
+      p.settle (.error failure)
+
+/-- The pump thread's loop body: one iteration at a time, each under the default context's driver lease, until
+the loop is stopped, there is nothing left to drive, or a single-carrier driver takes the loop over. Each
+iteration first takes any staged fault, before `pumpStepOnce`'s native run, and throws it as the pump's own
+failure.
 
 An iteration that finds nothing to drive does not stop the pump on its own: work a producer records behind that
 iteration's drain would be left with a pump that has already stopped. The exit is `pumpHandoffIdle`, which
 rechecks as part of the same critical section a producer's `ensurePump` takes. -/
-private partial def pumpLoop : IO Unit := do
-  match ← pumpStepOnce with
-  | .drove => pumpLoop
-  | .idle => if ← pumpHandoffIdle then pumpLoop else pure ()
-  | .stopped | .relinquished => pumpDropEntry
+private partial def pumpLoopBody : IO Unit := do
+  match ← takeDefaultPumpFault with
+  | some e => throw e
+  | none =>
+      match ← pumpStepOnce with
+      | .drove => pumpLoopBody
+      | .idle => if ← pumpHandoffIdle then pumpLoopBody else pure ()
+      | .stopped | .relinquished => pumpDropEntry
+
+/-- The pump thread's loop: wrap the iteration loop so every failure — a staged fault or an organic throw from
+a drive — settles the default loop's parked move entries once, drops the pump's entry, and rethrows the error
+so the task still ends with it. Dropping the entry makes the pump restartable: a later `ensurePump` starts a
+fresh pump while the failed waiters carry its typed errors and `pumpTid?` reports no driver. Normal exits
+(`.stopped`/`.relinquished`, or the `.idle` handoff) are unchanged. -/
+private def pumpLoop : IO Unit := do
+  try
+    pumpLoopBody
+  catch e =>
+    try
+      settleDefaultPumpFailure e
+    finally
+      pumpDropEntry
+    throw e
 
 /-- **Release the loop** when a single-carrier driver finishes: the session ends, so a later listener or timer
 can start a pump again, and a session waiting for the lease is woken. A nested session only drops one level. -/
@@ -4371,9 +4457,9 @@ def pumpTid? : IO (Option Nat) := do
   | some (_, tid) => return some tid
   | none => pumpTidRef.atomically do pure (← get)
 
-/-- Start the default pump task and record it. Called while `pumpStartRef` is held and with no live pump
-recorded: a pump drops its own entry when it leaves normally, and one that ended on a failure keeps its entry so
-its failure is not replaced by a fresh pump. -/
+/-- Start the default pump task and record it. Called while `pumpStartRef` is held and no live pump is recorded:
+a pump drops its own entry on every exit, normal or failed, so a fresh pump may be started after a failure whose
+parked move entries the barrier has settled. -/
 private def startDefaultPump : IO Unit := do
   let t ← IO.asTask (do
     pumpTidSet (some (← IO.getTID).toNat)
@@ -4384,11 +4470,13 @@ private def startDefaultPump : IO Unit := do
   pumpRef.set (some t)
 
 /-- **Start a pump thread for the default-context loop** when no driver owns it. A listener bound inside a carrier
-program uses its owning carrier's loop instead. No-op while a single-carrier driver is active or a pump is already
-running. A pump that has finished is inspected first: one that ended normally has already dropped its own entry,
-so a recorded finished task is a pump that ended on a failure, and that failure is raised and its entry left in
-place — a fresh pump over a loop whose native state is unknown would hide what the previous one reported. The
-check, the outcome, and the start are serialized so two carriers cannot start two pumps. -/
+program uses its owning carrier's loop instead. No-op while a single-carrier driver is active or a pump is
+already running. A pump that has finished is inspected first: every exiting pump drops its own entry, so a
+recorded finished task is a pump that ended on a failure in the pre-drop window before its barrier finished;
+that failure is raised as a backstop rather than replaced by a fresh pump while it still owns the entry. A
+settled failure has already dropped its entry and settled its waiters with their typed errors, so the next
+call starts a fresh pump. The check, the outcome, and the start are serialized so two carriers cannot start two
+pumps. -/
 def ensurePump : IO Unit := do
   if ← driverActive? then pure ()
   else
@@ -4397,12 +4485,26 @@ def ensurePump : IO Unit := do
       | some t =>
           if ← IO.hasFinished t then
             -- `hasFinished` just said the task is done, so this wait returns at once and the lock covers only
-            -- the decision. Only a normal finish may be replaced; a failure ends the loop's known state.
+            -- the decision. A recorded finished task has not dropped its entry yet: only a failure reaches
+            -- this window before `pumpLoop`'s barrier drops it, so its failure is raised as the backstop.
             match ← IO.wait t with
             | .ok () => startDefaultPump
             | .error e => throw e
           else pure ()
       | none   => startDefaultPump
+
+/-- **Test-support seam: stage a failure for the default pump's next iteration.** Stores `e` in the
+single-slot fault state (replacing any prior staged value); the default pump takes it once at the top of its
+next iteration, before the native run, and throws it as its own failure. This is a test-support surface for
+deterministic coverage of the default pump's failure settlement, not a consumer contract. -/
+def stageDefaultPumpFault (e : IO.Error) : IO Unit :=
+  defaultPumpFault.atomically do set (some e)
+
+/-- **Test-support seam: clear a staged default-pump failure.** Empties the single-slot fault state so a fault
+staged for a run that did not take it is not thrown by a later pump. This is a test-support surface for
+deterministic coverage of the default pump's failure settlement, not a consumer contract. -/
+def clearDefaultPumpFault : IO Unit :=
+  defaultPumpFault.atomically do set (none : Option IO.Error)
 
 /-- **Retire one timer by identity.** If it is still queued or wheeled it is removed and its cancellation
 continuation runs; if the driver has already taken it as due, the caller has set the token, so the driver runs
@@ -6242,7 +6344,10 @@ it.
 
 A default-context source may have lost its pump: the move records itself as pending work, submits, and only then
 serializes with the pump's exit recheck through `ensurePump` and wakes the loop. A pump that exited normally is
-started again; a pump that failed is reported and the move is unwound before it has a waiter.
+started again. A pump that fails settles the move through the default loop's settlement barrier and drops its
+entry, so a later `ensurePump` starts a fresh pump. A parked move observes the typed pump-failure error and runs
+its cleanup rollback before commit; a move whose source commit was already admitted is left unsettled and still
+completes on its healthy target.
 
 Cancellation is a rollback exactly once, and only before the source commit is admitted. The move registers a
 cleanup after its native submission; that cleanup asks the shim which side won the serialization. Before commit

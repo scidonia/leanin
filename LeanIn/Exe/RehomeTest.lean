@@ -68,6 +68,16 @@ own field rather than discarded. Scenario controls:
   before any I/O to the caller's target loop, then served through `Conn.servePinned` from that target loop's
   registered owner lane; the moved loop id, the pinned connection's loop id and the handler-entry thread all
   name the target owner, and one loopback peer's request/reply round trip returns the exact reply.
+- **RP2** — a default-context pump failure staged through `Io.stageDefaultPumpFault` settles the pending move
+  with the typed `Io.rehome: the default loop's pump failed before the move settled:` error and leaves the
+  original connection usable; the next move starts a fresh pump, reaches the target loop and completes its
+  target round trip, and a `Join.value?` reading of the settled move's cell is the affirmative control for
+  the pending-cell detector.
+- **RP3** — a default-context pump failure after a move's target adoption was admitted settles both the
+  waiting finish registration and a second parked move with the typed prefix; the first connection's peer
+  reads end of stream once the fresh pump drains the queued commit and the target drive services the
+  settlement's queued close while the target loop stays live, and a restart rehome on a fresh default-source
+  connection is the settled-cell affirmative control.
 
 RH6 and RH11 read `REHOME_MAX_SUBMIT`, and RH10 and RH10a read `REHOME_MAX_CONN`, from the environment. The
 contract shell extracts them from the production C source (`c/netuv.c`) and passes them, so no capacity bound is
@@ -3925,9 +3935,503 @@ private def rh21 : IO UInt32 := do
     ++ s!"|failure={(← failure.get).getD "none"}|done=1")
   return 0
 
+/-! ## RP2 — a failed default pump settles a pending move and the next move restarts it -/
+
+private def rp2 : IO UInt32 := do
+  let failure ← IO.mkRef (none : Option String)
+  let targetTid ← IO.mkRef (none : Option Nat)
+  let pumpBefore ← IO.mkRef "none"
+  let pumpAfterFault ← IO.mkRef "none"
+  let echoRound ← IO.mkRef false
+  let echoFailure ← IO.mkRef "none"
+  let rehome1Cell ← IO.mkRef "none"
+  let rehome1Out ← IO.mkRef (none : Option (String × String))
+  let rehome2Cell ← IO.mkRef "none"
+  let rehome2Out ← IO.mkRef (none : Option (String × String))
+  let movedLoop ← IO.mkRef (none : Option Nat)
+  let movedServerRead ← IO.mkRef ByteArray.empty
+  let movedClient ← IO.mkRef ({} : ClientObs)
+  let movedCloseFailure ← IO.mkRef (none : Option String)
+  let oldProbed ← IO.mkRef false
+  let oldServerRead ← IO.mkRef ByteArray.empty
+  let oldClient ← IO.mkRef ({} : ClientObs)
+  let oldCloseFailure ← IO.mkRef (none : Option String)
+  let echoClient ← IO.mkRef ({} : ClientObs)
+  let echoServerRead ← IO.mkRef ByteArray.empty
+  let echoCloseFailure ← IO.mkRef (none : Option String)
+  let oldRequest : ByteArray := "rp2-old-request\n".toUTF8
+  let oldReply : ByteArray := "rp2-old-reply\n".toUTF8
+  let movedRequest : ByteArray := "rp2-moved-request\n".toUTF8
+  let movedReply : ByteArray := "rp2-moved-reply\n".toUTF8
+  let echoRequest : ByteArray := "rp2-echo-request\n".toUTF8
+  let echoReply : ByteArray := "rp2-echo-reply\n".toUTF8
+  -- Bind the listener before any carrier loop exists on this thread: it belongs to the default context and
+  -- starts the default pump.
+  let defaultBound ←
+    try
+      let l ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
+      let addr ← LeanIn.Runtime.Listener.sockName l
+      pure (some ((l, addr) : LeanIn.Runtime.Listener × Std.Net.SocketAddress))
+    catch _ => pure none
+  let tgt ← startLoopWorker "rp2-target"
+  let outcome ←
+    runOnCaller fun e _lp => do
+      let hooks ← liftIO LeanIn.Runtime.Hooks.new
+      liftIO (targetTid.set (some tgt.tid))
+      match defaultBound with
+      | none => throw (.userError "rehomeTest: RP2 could not bind the default-context listener")
+      | some (listener, addr) =>
+        -- Two fresh default-context sources, each with its own loopback peer parked at a gate.
+        let gate1 ← liftIO (LeanIn.Task.Join.new (α := Unit))
+        let client1Task ← liftIO (LeanIn.Runtime.spawnShared e
+          (clientExchange hooks addr oldRequest gate1 oldClient))
+        let c1 ← withWait "rp2 first accept" (LeanIn.Runtime.Listener.accept listener hooks)
+        let gate2 ← liftIO (LeanIn.Task.Join.new (α := Unit))
+        let client2Task ← liftIO (LeanIn.Runtime.spawnShared e
+          (clientExchange hooks addr movedRequest gate2 movedClient))
+        let c2 ← withWait "rp2 second accept" (LeanIn.Runtime.Listener.accept listener hooks)
+        -- The completed echo round trip is the sync point: the pump has serviced the connection and the
+        -- default submission queue is empty.
+        let echoGate ← liftIO (LeanIn.Task.Join.new (α := Unit))
+        let echoClientTask ← liftIO (LeanIn.Runtime.spawnShared e
+          (clientExchange hooks addr echoRequest echoGate echoClient))
+        let echoConn ← withWait "rp2 echo accept" (LeanIn.Runtime.Listener.accept listener hooks)
+        serveAfterRefusal e hooks echoConn echoRequest echoReply echoGate echoClientTask
+          echoClient echoServerRead echoCloseFailure
+        let echoClose ← liftIO (echoCloseFailure.get)
+        let echoObs ← liftIO (echoClient.get)
+        let echoServer ← liftIO (echoServerRead.get)
+        let echoErr := match echoObs.failed?, echoClose with
+          | some f, _ => f
+          | none, some f => f
+          | none, none => "none"
+        liftIO do
+          echoFailure.set echoErr
+          echoRound.set (echoErr == "none"
+            && echoObs.sent.toList == echoRequest.toList
+            && echoObs.received.toList == echoReply.toList
+            && echoServer.toList == echoRequest.toList)
+        -- Stage the fault while the pump is parked, then invoke move #1 from the default context.
+        let before ← liftIO LeanIn.Runtime.Io.pumpTid?
+        liftIO (pumpBefore.set (match before with
+          | some tid => s!"some {tid}"
+          | none => "none"))
+        -- Start clean: empty any staged fault through the seam's clear half so this staged fault is the only one the pump can take.
+        liftIO LeanIn.Runtime.Io.clearDefaultPumpFault
+        liftIO (LeanIn.Runtime.Io.stageDefaultPumpFault (.userError "rp2 staged pump fault"))
+        let rehome1Task ← liftIO (LeanIn.Runtime.spawnShared e
+          (LeanIn.Runtime.Conn.rehome c1 tgt.loop))
+        let barrier1 ← liftIO (LeanIn.Task.Join.new (α := Unit))
+        let _barrier1Task ← liftIO (LeanIn.Runtime.spawnShared e
+          (do liftIO (resolveCell e barrier1 ())))
+        let _ ← awaitCellL "rp2 launch barrier" barrier1
+        -- The pump's own exit clears pumpTid? on both trees: the fixed tree after settling the parked move,
+        -- the cut tree after ending the pump task with its failure.
+        let rec waitPumpGone : Nat → LeanIn.Task.EAsync IO.Error Bool
+          | 0 => pure false
+          | n + 1 => do
+              match ← liftIO LeanIn.Runtime.Io.pumpTid? with
+              | none => pure true
+              | some _ => do
+                  liftIO (IO.sleep 1)
+                  waitPumpGone n
+        unless ← waitPumpGone 5000 do
+          throw (.userError "rehomeTest: RP2 the default pump did not report its exit")
+        let after ← liftIO LeanIn.Runtime.Io.pumpTid?
+        liftIO (pumpAfterFault.set (match after with
+          | some tid => s!"some {tid}"
+          | none => "none"))
+        -- Move #2 starts a fresh pump on the fixed tree; the cut tree rethrows the failed pump's error.
+        let rehome2Task ← liftIO (LeanIn.Runtime.spawnShared e
+          (LeanIn.Runtime.Conn.rehome c2 tgt.loop))
+        let moved? ←
+          try
+            let moved ← withWait "rp2 rehome2" (LeanIn.Task.Async.await rehome2Task)
+            liftIO (rehome2Out.set (some ("ok", "")))
+            pure (some moved)
+          catch err =>
+            liftIO (rehome2Out.set (some (errorKind err, errorText err)))
+            pure none
+        -- Both cells are read by the same non-blocking Join.value? detector after move #2 completes; move
+        -- #2's settled cell is the affirmative control for the pending-cell reading of move #1.
+        let cell1 ← liftIO (LeanIn.Task.Join.value? rehome1Task.cell)
+        let cell2 ← liftIO (LeanIn.Task.Join.value? rehome2Task.cell)
+        liftIO do
+          rehome1Cell.set (if cell1.isSome then "resolved" else "pending")
+          rehome2Cell.set (if cell2.isSome then "resolved" else "pending")
+          match cell1 with
+          | some (.ok _) => rehome1Out.set (some ("ok", ""))
+          | some (.error err) => rehome1Out.set (some (errorKind err, errorText err))
+          | none => pure ()
+        match moved? with
+        | none => pure ()
+        | some moved =>
+            let ml ← liftIO (LeanIn.Runtime.Conn.acceptedLoopId? moved)
+            liftIO (movedLoop.set ml)
+            -- Bind the target listener only now: a carrier listener makes `Io.pumpTid?` report the carrier
+            -- owner instead of the default pump, and the pump-exit observation above has already run. The
+            -- parked accept keeps the target owner driving while the moved connection's I/O is outstanding.
+            let tgtListenerCell ← liftIO
+              (LeanIn.Task.Join.new (α := Except IO.Error LeanIn.Runtime.Listener))
+            liftIO (tgt.runItem (do
+              let r ← try pure (.ok (← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)))
+                       catch err => pure (.error err)
+              resolveCell e tgtListenerCell r))
+            let tgtListener ←
+              match ← awaitCellL "rp2 target listener" tgtListenerCell with
+              | .ok l => pure l
+              | .error err => throw err
+            let _tgtKeepalive ← liftIO (LeanIn.Runtime.spawnShared e
+              (do let _ ← LeanIn.Runtime.Listener.accept tgtListener hooks; pure ()))
+            serveAfterRefusal e hooks moved movedRequest movedReply gate2 client2Task
+              movedClient movedServerRead movedCloseFailure
+        -- Only if move #1's cell resolved: await its public task (its cell settles after the rollback ran)
+        -- and probe the original connection with one request/reply round trip.
+        match cell1 with
+        | none => pure ()
+        | some _ =>
+            let _ ← try
+                let _ ← withWait "rp2 rehome1 await" (LeanIn.Task.Async.await rehome1Task)
+                pure ()
+              catch _ => pure ()
+            liftIO (oldProbed.set true)
+            serveAfterRefusal e hooks c1 oldRequest oldReply gate1 client1Task
+              oldClient oldServerRead oldCloseFailure
+        -- A move #2 success means the fresh pump is live, so retire it through the public handoff so the
+        -- process can exit. The cut tree's rehome #2 refused and its failed pump is already gone; its
+        -- recorded failure is not resurrected here.
+        match moved? with
+        | none => pure ()
+        | some _ =>
+            let _ ← try
+                liftIO LeanIn.Runtime.Io.takeover
+                liftIO LeanIn.Runtime.Io.releaseDriver
+                pure true
+              catch _ => pure false
+            pure ()
+  match outcome with
+  | .error err => recordFailure failure err
+  | .ok () => pure ()
+  let tgtFail ← tgt.finish
+  let rh1 := ← rehome1Out.get
+  let rh2 := ← rehome2Out.get
+  let oldc := ← oldClient.get
+  let movedc := ← movedClient.get
+  say (s!"rh|scenario=RP2|targetTid={natText (← targetTid.get)}"
+    ++ s!"|pumpBefore={← pumpBefore.get}|pumpAfterFault={← pumpAfterFault.get}"
+    ++ s!"|echoRound={boolText (← echoRound.get)}|echoFailure={← echoFailure.get}"
+    ++ s!"|rehome1Cell={← rehome1Cell.get}"
+    ++ s!"|rehome1={outcomeText rh1}|rehome1Kind={kindText rh1}|rehome1Text={textText rh1}"
+    ++ s!"|rehome2Cell={← rehome2Cell.get}"
+    ++ s!"|rehome2={outcomeText rh2}|rehome2Kind={kindText rh2}|rehome2Text={textText rh2}"
+    ++ s!"|movedLoop={natText (← movedLoop.get)}"
+    ++ s!"|movedReadHex={hexBytes (← movedServerRead.get)}"
+    ++ s!"|movedReadLen={(← movedServerRead.get).size}"
+    ++ s!"|movedReplyHex={hexBytes movedReply}|movedReplyLen={movedReply.size}"
+    ++ s!"|movedPeerSentHex={hexBytes movedc.sent}|movedPeerSentLen={movedc.sent.size}"
+    ++ s!"|movedPeerRecvHex={hexBytes movedc.received}|movedPeerRecvLen={movedc.received.size}"
+    ++ s!"|oldProbed={boolText (← oldProbed.get)}"
+    ++ s!"|oldReadHex={hexBytes (← oldServerRead.get)}"
+    ++ s!"|oldReadLen={(← oldServerRead.get).size}"
+    ++ s!"|oldReplyHex={hexBytes oldReply}|oldReplyLen={oldReply.size}"
+    ++ s!"|oldPeerSentHex={hexBytes oldc.sent}|oldPeerSentLen={oldc.sent.size}"
+    ++ s!"|oldPeerRecvHex={hexBytes oldc.received}|oldPeerRecvLen={oldc.received.size}"
+    ++ s!"|movedCloseFailure={(← movedCloseFailure.get).getD "none"}"
+    ++ s!"|oldCloseFailure={(← oldCloseFailure.get).getD "none"}"
+    ++ s!"|movedPeerFailure={movedc.failed?.getD "none"}"
+    ++ s!"|oldPeerFailure={oldc.failed?.getD "none"}"
+    ++ s!"|targetFailure={tgtFail.getD "none"}"
+    ++ s!"|failure={(← failure.get).getD "none"}|done=1")
+  return 0
+
+/-! ## RP3 — a default-pump failure after the target admitted a move's commit -/
+
+private def rp3Drain (e : Ex) (label : String) : LeanIn.Task.EAsync IO.Error Unit := do
+  let barrier ← liftIO (LeanIn.Task.Join.new (α := Unit))
+  let _ ← liftIO (LeanIn.Runtime.spawnShared e
+    (do liftIO (resolveCell e barrier ())))
+  let _ ← awaitCellL label barrier
+  pure ()
+
+private def rp3 : IO UInt32 := do
+  let failure ← IO.mkRef (none : Option String)
+  let targetTid ← IO.mkRef (none : Option Nat)
+  let callerTid ← IO.mkRef (none : Option Nat)
+  let pumpBefore ← IO.mkRef "none"
+  let pumpAfterFault ← IO.mkRef "none"
+  let echoRound ← IO.mkRef false
+  let echoFailure ← IO.mkRef "none"
+  let rehome1Cell ← IO.mkRef "none"
+  let rehome1Out ← IO.mkRef (none : Option (String × String))
+  let rehome2Cell ← IO.mkRef "none"
+  let rehome2Out ← IO.mkRef (none : Option (String × String))
+  let restartCell ← IO.mkRef "none"
+  let restartEcho ← IO.mkRef (none : Option (String × String))
+  let restartMovedLoop ← IO.mkRef (none : Option Nat)
+  let restartServerRead ← IO.mkRef ByteArray.empty
+  let restartCloseFailure ← IO.mkRef (none : Option String)
+  let restartPeerObs ← IO.mkRef ({} : ClientObs)
+  let peerCell ← IO.mkRef "none"
+  let peerEof ← IO.mkRef false
+  let peer1Obs ← IO.mkRef ({} : ClientObs)
+  let peer1CloseFailure ← IO.mkRef (none : Option String)
+  let targetLive ← IO.mkRef false
+  let targetFailure ← IO.mkRef "none"
+  let echoRequest : ByteArray := "rp3-echo-request\n".toUTF8
+  let echoReply : ByteArray := "rp3-echo-reply\n".toUTF8
+  let restartRequest : ByteArray := "rp3-restart-request\n".toUTF8
+  let restartReply : ByteArray := "rp3-restart-reply\n".toUTF8
+  let defaultBound ←
+    try
+      let l ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
+      let addr ← LeanIn.Runtime.Listener.sockName l
+      pure (some ((l, addr) : LeanIn.Runtime.Listener × Std.Net.SocketAddress))
+    catch _ => pure none
+  let tgt ← startLoopWorker "rp3-target"
+  let tgtHoldRef ← IO.mkRef (none : Option Latch)
+  let outcome ←
+    runOnCaller fun e lp => do
+      let hooks ← liftIO LeanIn.Runtime.Hooks.new
+      liftIO (targetTid.set (some tgt.tid))
+      let caller ← liftIO threadNat
+      liftIO (callerTid.set (some caller))
+      match defaultBound with
+      | none => throw (.userError "rehomeTest: RP3 could not bind the default-context listener")
+      | some (listener, addr) =>
+        try
+          -- The completed echo round trip is the default pump's sync point.
+          let echoGate ← liftIO (LeanIn.Task.Join.new (α := Unit))
+          let echoClient ← liftIO (IO.mkRef ({} : ClientObs))
+          let echoServerRead ← liftIO (IO.mkRef ByteArray.empty)
+          let echoCloseFailure ← liftIO (IO.mkRef (none : Option String))
+          let echoClientTask ← liftIO (LeanIn.Runtime.spawnShared e
+            (clientExchange hooks addr echoRequest echoGate echoClient))
+          let echoConn ← withWait "rp3 echo accept" (LeanIn.Runtime.Listener.accept listener hooks)
+          serveAfterRefusal e hooks echoConn echoRequest echoReply echoGate echoClientTask
+            echoClient echoServerRead echoCloseFailure
+          let echoClose ← liftIO echoCloseFailure.get
+          let echoObs ← liftIO echoClient.get
+          let echoServer ← liftIO echoServerRead.get
+          let echoErr := match echoObs.failed?, echoClose with
+            | some f, _ => f
+            | none, some f => f
+            | none, none => "none"
+          liftIO do
+            echoFailure.set echoErr
+            echoRound.set (echoErr == "none"
+              && echoObs.sent.toList == echoRequest.toList
+              && echoObs.received.toList == echoReply.toList
+              && echoServer.toList == echoRequest.toList)
+          let before ← liftIO LeanIn.Runtime.Io.pumpTid?
+          liftIO (pumpBefore.set (match before with
+            | some tid => s!"some {tid}"
+            | none => "none"))
+          -- Gate the target worker before any move reaches it.
+          let tgtHold0 ← gateWorker e tgt
+          liftIO (tgtHoldRef.set (some tgtHold0))
+          -- First fresh default-source connection: its peer only waits for a gate and reads to EOF.
+          let gate1 ← liftIO (LeanIn.Task.Join.new (α := Unit))
+          let peer1Done ← liftIO (LeanIn.Task.Join.new (α := Unit))
+          let _peer1Task ← liftIO (LeanIn.Runtime.spawnShared e
+            (show LeanIn.Task.EAsync IO.Error Unit from do
+              let _ ← rh19AbortPeer hooks addr gate1 peer1Obs peer1CloseFailure
+              liftIO (resolveCell e peer1Done ())))
+          let c1 ← withWait "rp3 first accept" (LeanIn.Runtime.Listener.accept listener hooks)
+          -- Third fresh default-source connection: the restart echo peer.
+          let gate3 ← liftIO (LeanIn.Task.Join.new (α := Unit))
+          let peer3Task ← liftIO (LeanIn.Runtime.spawnShared e
+            (clientExchange hooks addr restartRequest gate3 restartPeerObs))
+          let c3 ← withWait "rp3 restart accept" (LeanIn.Runtime.Listener.accept listener hooks)
+          -- Move #1: its spawn plus launch barrier queues the source move on the default pump.
+          let rehome1Task ← liftIO (LeanIn.Runtime.spawnShared e
+            (LeanIn.Runtime.Conn.rehome c1 tgt.loop))
+          let barrier1 ← liftIO (LeanIn.Task.Join.new (α := Unit))
+          let _barrier1Task ← liftIO (LeanIn.Runtime.spawnShared e
+            (do liftIO (resolveCell e barrier1 ())))
+          let _ ← awaitCellL "rp3 rehome1 launch" barrier1
+          -- Accepting the second fresh connection needs a default-pump iteration after the move was queued,
+          -- so its completion syncs that the pump applied SUB_REHOME and queued the target handoff.
+          let gate2 ← liftIO (LeanIn.Task.Join.new (α := Unit))
+          let peer2Obs ← liftIO (IO.mkRef ({} : ClientObs))
+          let _peer2Task ← liftIO (LeanIn.Runtime.spawnShared e
+            (clientMinimal hooks addr gate2 peer2Obs))
+          let c2 ← withWait "rp3 second accept" (LeanIn.Runtime.Listener.accept listener hooks)
+          -- Hold the default loop in a driver session so the target drive's queued commit is not applied
+          -- before the staged fault is taken.
+          liftIO LeanIn.Runtime.Io.takeover
+          -- One gated target-owner drive applies SUB_REHOME_FD, admits the commit, and dispatches the
+          -- adoption acknowledgement; the waiting step then parks at the finish await.
+          let (tgtHold1, tgtDone1) ← stepWorker e tgt tgtHold0 true true
+          liftIO (tgtHoldRef.set (some tgtHold1))
+          let _ ← awaitCellL "rp3 target adoption drive" tgtDone1
+          -- Stage the fault, release the session, and spawn move #2; its fresh pump takes the fault at its
+          -- top and dies before applying anything.
+          -- Start clean: empty any staged fault through the seam's clear half so this staged fault is the only one the pump can take.
+          liftIO LeanIn.Runtime.Io.clearDefaultPumpFault
+          liftIO (LeanIn.Runtime.Io.stageDefaultPumpFault (.userError "rp3 staged pump fault"))
+          liftIO LeanIn.Runtime.Io.releaseDriver
+          let rehome2Task ← liftIO (LeanIn.Runtime.spawnShared e
+            (LeanIn.Runtime.Conn.rehome c2 tgt.loop))
+          let barrier2 ← liftIO (LeanIn.Task.Join.new (α := Unit))
+          let _barrier2Task ← liftIO (LeanIn.Runtime.spawnShared e
+            (do liftIO (resolveCell e barrier2 ())))
+          let _ ← awaitCellL "rp3 rehome2 launch" barrier2
+          -- Wait for the pump task's own exit through the public takeover/reapPump route: on the fixed tree
+          -- the entry is already dropped, on the cut tree the reaping wait observes the failed task.
+          -- An IO throw from takeover's reap is caught at the IO level, because liftIO passes an IO
+          -- exception through rather than as an EAsync error.
+          let took ← liftIO (try
+              LeanIn.Runtime.Io.takeover
+              pure true
+            catch _ => pure false)
+          if took then liftIO LeanIn.Runtime.Io.releaseDriver
+          let rec waitPumpGone : Nat → LeanIn.Task.EAsync IO.Error Bool
+            | 0 => pure false
+            | n + 1 => do
+                match ← liftIO LeanIn.Runtime.Io.pumpTid? with
+                | none => pure true
+                | some _ => do
+                    liftIO (IO.sleep 1)
+                    waitPumpGone n
+          unless ← waitPumpGone 5000 do
+            throw (.userError "rehomeTest: RP3 the default pump did not report its exit")
+          let after ← liftIO LeanIn.Runtime.Io.pumpTid?
+          liftIO (pumpAfterFault.set (match after with
+            | some tid => s!"some {tid}"
+            | none => "none"))
+          -- Let the settled continuations run on the caller executor before non-blocking cell reads.
+          for _ in [:8] do rp3Drain e "rp3 settlement drain"
+          let cell1 ← liftIO (LeanIn.Task.Join.value? rehome1Task.cell)
+          let cell2 ← liftIO (LeanIn.Task.Join.value? rehome2Task.cell)
+          liftIO do
+            rehome1Cell.set (if cell1.isSome then "resolved" else "pending")
+            rehome2Cell.set (if cell2.isSome then "resolved" else "pending")
+            match cell1 with
+            | some (.ok _) => rehome1Out.set (some ("ok", ""))
+            | some (.error err) => rehome1Out.set (some (errorKind err, errorText err))
+            | none => pure ()
+            match cell2 with
+            | some (.ok _) => rehome2Out.set (some ("ok", ""))
+            | some (.error err) => rehome2Out.set (some (errorKind err, errorText err))
+            | none => pure ()
+          -- Restart the default pump through a public move of the third fresh connection to the caller's
+          -- live loop; its cell settles on both trees, making it the pending-cell detector's control.
+          let rehome3Task ← liftIO (LeanIn.Runtime.spawnShared e
+            (LeanIn.Runtime.Conn.rehome c3 lp))
+          let restartMoved? ←
+            try
+              let moved ← withWait "rp3 restart rehome" (LeanIn.Task.Async.await rehome3Task)
+              liftIO (restartEcho.set (some ("ok", "")))
+              pure (some moved)
+            catch err =>
+              liftIO (restartEcho.set (some (errorKind err, errorText err)))
+              pure none
+          let cell3 ← liftIO (LeanIn.Task.Join.value? rehome3Task.cell)
+          liftIO (restartCell.set (if cell3.isSome then "resolved" else "pending"))
+          match restartMoved? with
+          | none => pure ()
+          | some moved =>
+              let ml ← liftIO (LeanIn.Runtime.Conn.acceptedLoopId? moved)
+              liftIO (restartMovedLoop.set ml)
+              try
+                serveAfterRefusal e hooks moved restartRequest restartReply gate3 peer3Task
+                  restartPeerObs restartServerRead restartCloseFailure
+              catch err =>
+                liftIO (restartEcho.set (some (errorKind err, errorText err)))
+          -- One gated target-owner drive services the settlement's queued SUB_CLOSE while the target
+          -- loop stays live. It uses the pump-shaped drive so a target loop with no parked entry still
+          -- reaches the native submission queue carrying the close.
+          let tgtDone2 ← liftIO (LeanIn.Task.Join.new (α := Unit))
+          let tgtHold2 ← liftIO Latch.new
+          liftIO (tgt.runItem (do
+            let _ ← LeanIn.Runtime.Io.CarrierLoop.driveOnce tgt.loop false
+            resolveCell e tgtDone2 ()
+            tgtHold2.wait))
+          liftIO (tgtHoldRef.set (some tgtHold2))
+          liftIO tgtHold1.signal
+          let _ ← awaitCellL "rp3 target close drive" tgtDone2
+          -- Release the first peer's gate and read its end-of-stream observation non-blockingly.
+          liftIO (resolveCell e gate1 ())
+          rp3Drain e "rp3 peer read submit"
+          let _ ← liftIO (LeanIn.Runtime.Io.driveOnce true)
+          rp3Drain e "rp3 peer read result"
+          let peerDoneVal ← liftIO (LeanIn.Task.Join.value? peer1Done)
+          let peerObs ← liftIO peer1Obs.get
+          liftIO do
+            peerCell.set (if peerDoneVal.isSome then "resolved" else "pending")
+            peerEof.set peerObs.eof
+          let owner ← liftIO tgt.loop.ownerTid?
+          liftIO (targetLive.set (owner == some tgt.tid))
+          -- Release the target worker's gate for the final join; the observation above is while it is live.
+          liftIO (match ← tgtHoldRef.get with
+            | some h => h.signal
+            | none => pure ())
+          liftIO (tgtHoldRef.set none)
+          -- Retire the restarted pump on the fixed tree so the process can exit; the cut tree's recorded
+          -- failed pump entry surfaces the rethrow here and is ignored by cleanup.
+          let _ ← liftIO (try
+              LeanIn.Runtime.Io.takeover
+              LeanIn.Runtime.Io.releaseDriver
+              pure true
+            catch _ => pure false)
+          pure ()
+        catch err =>
+          liftIO (match ← tgtHoldRef.get with
+            | some h => h.signal
+            | none => pure ())
+          liftIO (tgtHoldRef.set none)
+          throw err
+  match outcome with
+  | .error err => recordFailure failure err
+  | .ok () => pure ()
+  -- A resolved move #1 released the target's delivery reservation, so the target worker joins normally.
+  -- When its cell stays pending the reservation is still held and a stop would drain without end, so that
+  -- tree does not join the target; the scenario has already observed the live target and exits with its
+  -- record, leaving the held loop to process exit.
+  if (← rehome1Cell.get) == "resolved" then
+    let tgtFail ← tgt.finish
+    targetFailure.set (tgtFail.getD "none")
+  let rh1 := ← rehome1Out.get
+  let rh2 := ← rehome2Out.get
+  let restart := ← restartEcho.get
+  let restartServer ← restartServerRead.get
+  let restartPeer := ← restartPeerObs.get
+  let peerObs := ← peer1Obs.get
+  say (s!"rh|scenario=RP3|targetTid={natText (← targetTid.get)}"
+    ++ s!"|callerTid={natText (← callerTid.get)}"
+    ++ s!"|pumpBefore={← pumpBefore.get}|pumpAfterFault={← pumpAfterFault.get}"
+    ++ s!"|echoRound={boolText (← echoRound.get)}|echoFailure={← echoFailure.get}"
+    ++ s!"|rehome1Cell={← rehome1Cell.get}"
+    ++ s!"|rehome1={outcomeText rh1}|rehome1Kind={kindText rh1}|rehome1Text={textText rh1}"
+    ++ s!"|rehome2Cell={← rehome2Cell.get}"
+    ++ s!"|rehome2={outcomeText rh2}|rehome2Kind={kindText rh2}|rehome2Text={textText rh2}"
+    ++ s!"|restartCell={← restartCell.get}"
+    ++ s!"|restartEcho={outcomeText restart}|restartEchoKind={kindText restart}|restartEchoText={textText restart}"
+    ++ s!"|restartMovedLoop={natText (← restartMovedLoop.get)}"
+    ++ s!"|restartReadHex={hexBytes restartServer}|restartReadLen={restartServer.size}"
+    ++ s!"|restartReplyHex={hexBytes restartReply}|restartReplyLen={restartReply.size}"
+    ++ s!"|restartPeerSentHex={hexBytes restartPeer.sent}|restartPeerSentLen={restartPeer.sent.size}"
+    ++ s!"|restartPeerRecvHex={hexBytes restartPeer.received}|restartPeerRecvLen={restartPeer.received.size}"
+    ++ s!"|restartPeerEof={boolText restartPeer.eof}"
+    ++ s!"|restartPeerFailure={restartPeer.failed?.getD "none"}"
+    ++ s!"|restartCloseFailure={(← restartCloseFailure.get).getD "none"}"
+    ++ s!"|targetLive={boolText (← targetLive.get)}"
+    ++ s!"|peerCell={← peerCell.get}"
+    ++ s!"|peerEof={boolText (← peerEof.get)}"
+    ++ s!"|peerFailure={peerObs.failed?.getD "none"}"
+    ++ s!"|peerCloseFailure={(← peer1CloseFailure.get).getD "none"}"
+    ++ s!"|targetFailure={← targetFailure.get}"
+    ++ s!"|failure={(← failure.get).getD "none"}|done=1")
+  -- On the tree whose move #1 cell stayed pending, the held delivery reservation keeps the target
+  -- loop's teardown draining without bound; the record is complete, so end the process here instead of
+  -- waiting on that teardown.
+  if (← rehome1Cell.get) != "resolved" then
+    IO.Process.exit 0
+  return 0
+
 end RehomeTest
 
-/-- `lake exe rehomeTest <RH1|RH2|RH3|RH4|RH5|RH6|RH7|RH8|RH9|RH10|RH10a|RH11|RH12|RH13|RH14|RH15|RH16|RH18|RH19|RH20|RH21>`. -/
+/-- `lake exe rehomeTest <RH1|RH2|RH3|RH4|RH5|RH6|RH7|RH8|RH9|RH10|RH10a|RH11|RH12|RH13|RH14|RH15|RH16|RH18|RH19|RH20|RH21|RP2|RP3>`. -/
 public def main (args : List String) : IO UInt32 := do
   RehomeTest.startStuckWatchdog
   let code ←
@@ -3955,11 +4459,13 @@ public def main (args : List String) : IO UInt32 := do
         | "RH19" => RehomeTest.rh19
         | "RH20" => RehomeTest.rh20
         | "RH21" => RehomeTest.rh21
+        | "RP2" => RehomeTest.rp2
+        | "RP3" => RehomeTest.rp3
         | other => do
             IO.eprintln s!"rehomeTest: unknown scenario {other}"
             return 2
     | _ => do
-        IO.eprintln "usage: rehomeTest <RH1|RH2|RH3|RH4|RH5|RH6|RH7|RH8|RH9|RH10|RH10a|RH11|RH12|RH13|RH14|RH15|RH16|RH18|RH19|RH20|RH21>"
+        IO.eprintln "usage: rehomeTest <RH1|RH2|RH3|RH4|RH5|RH6|RH7|RH8|RH9|RH10|RH10a|RH11|RH12|RH13|RH14|RH15|RH16|RH18|RH19|RH20|RH21|RP2|RP3>"
         return 2
   RehomeTest.diagDone.atomically do set true
   return code
