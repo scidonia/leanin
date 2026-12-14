@@ -12,11 +12,12 @@ calling thread. The **default route** runs it with no loop registered, so `Proce
 libuv context and the driver pumps that context with `Runtime.Io.driveOnce`. A child is always named by an
 absolute executable path, so replacing `PATH` in the supplied child environment cannot change which file runs.
 
-`env := none` inherits the parent environment. `env := some pairs` supplies exactly those entries with no merge,
-and a repeated key resolves to its last value. A NUL in a key or value, or `=` in a key, is refused locally with
-the typed `.refused` result and a `result=refused` record that carries no `pid`. The driver's own environment is
-the affirmative control for the replacement case: it reports the sentinel present in itself before the child
-reports it absent.
+`env := none` inherits the parent process environment. `env := some pairs` supplies exactly those entries with no
+merge, and a repeated key resolves to its last value. A NUL in a key or value, or `=` in a key, is refused locally
+with the typed `.refused` result and a `result=refused` record that carries no `pid`. For the C1 and C9 invocations
+the harness exports `LEANIN_PROC_SENTINEL=parent-sentinel` into the driver's environment; the driver confirms it
+through `IO.getEnv` and reports it present in itself as the affirmative control for the replacement case before the
+child reports it absent. The sentinel check therefore depends on the harness setting that variable.
 
 ## C1 — a carrier-route launch is asynchronous and its environment is exact
 
@@ -25,8 +26,9 @@ reports it absent.
 **Boundary:** the shell's invocation of `processTest c1 <report-dir> <self>`; the scenario does not call the
 native process bindings itself.
 
-**Given:** a parent sentinel variable published by the driver and confirmed present through `IO.getEnv`; an
-absolute `self` executable; and the child's `env` report file under the shell's temporary directory.
+**Given:** the parent sentinel variable `LEANIN_PROC_SENTINEL=parent-sentinel` exported by the harness into the
+driver's environment and confirmed present through `IO.getEnv`; an absolute `self` executable; and the child's
+`env` report file under the shell's temporary directory.
 
 **When:** the caller runs the `c1` mode, which spawns children for `none` inheritance, exact `some` replacement,
 a repeated supplied key, three invalid environment entries, and one long-lived child that it then kills.
@@ -52,7 +54,9 @@ replaced by a spawn failure or a process.
 **Limits:** the scenario observes the values the child reports from its own environment and the typed outcomes
 the public operations returned. It does not inspect the native environment block, prove that no other inherited
 variable exists beyond the sentinel detector, or establish any elapsed time. The fixture invokes the absolute
-`$SELF` path, so it does not exercise a relative lookup through the parent environment's `PATH`.
+`$SELF` path, so it does not exercise a relative lookup through the parent environment's `PATH`. The sentinel
+check depends on the harness exporting `LEANIN_PROC_SENTINEL=parent-sentinel` for this invocation: the driver
+only reads it through `IO.getEnv`, and `env := none` inherits the parent process environment as it stands.
 
 ## C2 — a failed spawn is distinct and leaves the same carrier context usable
 
@@ -186,7 +190,7 @@ It does not inspect the native pipe close path or establish when the child's des
 context and no bound listener.
 
 **Given:** the same environment cases, invalid executable, valid exit children and long-lived child as C1–C4,
-and the parent sentinel control.
+and the parent sentinel control (`LEANIN_PROC_SENTINEL=parent-sentinel` exported by the harness).
 
 **When:** the caller runs the default-context mode.
 
@@ -203,4 +207,6 @@ until completion and reap.
 **Limits:** the scenario observes the same typed outcomes and environment values as the carrier route, through
 the public default-context pump. It does not inspect the pump's liveness predicate beyond the completed waits,
 and it makes no timing claim. The fixture invokes the absolute `$SELF` path, so it does not exercise a relative
-lookup through the parent environment's `PATH`.
+lookup through the parent environment's `PATH`. The sentinel check depends on the harness exporting
+`LEANIN_PROC_SENTINEL=parent-sentinel` for this invocation: the driver only reads it through `IO.getEnv`, and
+`env := none` inherits the parent process environment as it stands.

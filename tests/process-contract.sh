@@ -253,7 +253,7 @@ c1() {
   local route kase pres val res sig pid
   local n_spawn n_kill n_wait
 
-  bounded "$SELF" c1 "$tmp" "$SELF" >"$out" 2>"$err"
+  LEANIN_PROC_SENTINEL=parent-sentinel bounded "$SELF" c1 "$tmp" "$SELF" >"$out" 2>"$err"
   rc=$?
   subject_status C1 "$rc" "$out" "$err"
   line_count_is "$out" 14 C1
@@ -685,7 +685,7 @@ c9() {
   local route pres val
   local n_missing n_valid n_exit n_signal
 
-  bounded "$SELF" c9 "$tmp" "$SELF" >"$out" 2>"$err"
+  LEANIN_PROC_SENTINEL=parent-sentinel bounded "$SELF" c9 "$tmp" "$SELF" >"$out" 2>"$err"
   rc=$?
   subject_status C9 "$rc" "$out" "$err"
   line_count_is "$out" 19 C9

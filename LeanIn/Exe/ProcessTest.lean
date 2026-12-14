@@ -240,9 +240,9 @@ private def childExit (status : String) : IO UInt32 := do
 kill and reap; if the driver fails, process exit closes it and this read returns EOF instead of leaving the
 child alive. No clock or sleep is involved. -/
 private def childBlock (fifo : String) : IO UInt32 := do
-  let h ← IO.FS.Handle.mk ⟨fifo⟩ .read
-  let _ ← h.read 1
-  h.close
+  IO.FS.withFile ⟨fifo⟩ .read fun h => do
+    let _ ← h.read 1
+    pure ()
   return 0
 
 private def childEcho : IO UInt32 := do
@@ -275,10 +275,10 @@ private def childEnvReport (path : String) (keys : List String) : IO UInt32 := d
 private def finish (id : String) (r : Except ScenarioFailure Unit) : IO UInt32 :=
   match r with
   | .ok () => pure 0
-  | .error (.setup text) =>
+  | .error (.setup text) => do
       IO.eprintln s!"processTest|{id}|error={text}"
       pure 2
-  | .error (.scenario text) =>
+  | .error (.scenario text) => do
       IO.eprintln s!"processTest|{id}|error={text}"
       pure 1
 
@@ -322,12 +322,10 @@ private def spawnBlockProg (route self fifo : String) :
   | some p => pure p
   | none => throw (.userError "processTest: the live child was not spawned")
 
-/-- Spawn one long-lived child, hold the FIFO writer that keeps it blocked, kill it, and await the reaped
-termination. The writer is opened before the child exists and closed only after `wait`, so the child cannot
-observe EOF before it is killed; if the driver fails, process exit closes the writer and the child reads EOF. -/
+/-- Spawn one long-lived child, kill it, and emit its reaped termination record. The caller holds the FIFO writer
+across this program, so the child cannot observe EOF before it is killed. -/
 private def blockSignalProg (route label self fifo : String) :
     LeanIn.Task.EAsync IO.Error Unit := do
-  let writer ← ioE (IO.FS.Handle.mk ⟨fifo⟩ .readWrite)
   let r ← spawnC self #["child", "block", fifo] "" none
   match ← describeSpawn route label r with
   | none => throw (.userError "processTest: the block child was not spawned")
@@ -335,15 +333,26 @@ private def blockSignalProg (route label self fifo : String) :
       LeanIn.Net.Process.kill p 9
       monadLift (say s!"process|kill|route={route}|case={label}|signal=9|result=ok")
       let t ← LeanIn.Net.Process.wait p
-      ioE writer.close
       monadLift (say (terminationRecord route label t))
+
+/-- Run the block-signal program inside the FIFO writer's scope. The writer is opened before the child exists
+and held across the spawn, kill, wait and terminating record, so the child cannot observe EOF before `wait`;
+the scope ends -- flushing the writer and releasing it -- only after the record is complete. -/
+private def withBlockWriter (route label self tmp : String)
+    (run : LeanIn.Task.EAsync IO.Error Unit → IO (Except ScenarioFailure Unit)) :
+    IO (Except ScenarioFailure Unit) := do
+  try
+    IO.FS.withFile ⟨tmp ++ "/block.fifo"⟩ .readWrite fun writer => do
+      let r ← run (blockSignalProg route label self (tmp ++ "/block.fifo"))
+      IO.FS.Handle.flush writer
+      pure r
+  catch err => pure (.error (.scenario (toString err)))
 
 /-! ## Environment cases shared by C1 and C9 -/
 
 private def envCases (route tmp self sentinel : String) : LeanIn.Task.EAsync IO.Error Unit := do
   -- The parent's own environment is the affirmative control for inheritance and for the absent inherited key
   -- in the replacement case: the same detector first reports the sentinel present here.
-  monadLift (IO.setEnv sentinel "parent-sentinel")
   match ← ioE (IO.getEnv sentinel) with
   | some value =>
       monadLift (say s!"process|env|route={route}|control=sentinel|present=1|value={value}")
@@ -405,11 +414,13 @@ private def envCases (route tmp self sentinel : String) : LeanIn.Task.EAsync IO.
 
 /-! ## C1 — asynchronous launch and environment semantics on the carrier route -/
 
-private def c1Program (self tmp : String) : LeanIn.Task.EAsync IO.Error Unit := do
-  envCases "carrier" tmp self "LEANIN_PROC_SENTINEL"
-  -- Spawn completion is distinct from termination: the child is alive when the spawn record is printed, and
-  -- only the later kill and wait report its signal.
-  blockSignalProg "carrier" "async" self (tmp ++ "/block.fifo")
+private def c1Program (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  match ← runCarrier (envCases "carrier" tmp self "LEANIN_PROC_SENTINEL") with
+  | .error f => pure (.error f)
+  | .ok () =>
+      -- Spawn completion is distinct from termination: the child is alive when the spawn record is printed, and
+      -- only the later kill and wait report its signal.
+      withBlockWriter "carrier" "async" self tmp runCarrier
 
 /-! ## C2 — a failed spawn leaves the same context usable -/
 
@@ -440,15 +451,16 @@ private def c3Program (self : String) : LeanIn.Task.EAsync IO.Error Unit := do
 
 /-! ## C4 — a signalled child is distinct from a normal exit -/
 
-private def c4Program (self tmp : String) : LeanIn.Task.EAsync IO.Error Unit := do
-  blockSignalProg "carrier" "signal" self (tmp ++ "/block.fifo")
+private def c4Program (self tmp : String) : IO (Except ScenarioFailure Unit) :=
+  withBlockWriter "carrier" "signal" self tmp runCarrier
 
 /-! ## C5 — live-child release refusal, retained kill/wait, and a successful retry -/
 
-private def c5Carrier (self tmp : String) : IO (Except ScenarioFailure Unit) := do
-  try
-    let fifo := tmp ++ "/block.fifo"
-    let writer ← IO.FS.Handle.mk ⟨fifo⟩ .readWrite
+private def c5CarrierBody (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  let fifo := tmp ++ "/block.fifo"
+  -- The scoped writer keeps the FIFO open across the whole sequence; 4.35 has no explicit handle close,
+  -- so its descriptor is released when this callback returns.
+  IO.FS.withFile ⟨fifo⟩ .readWrite fun _writer => do
     let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
     let lp ← LeanIn.Runtime.Io.CarrierLoop.new
     lp.bootstrap
@@ -476,41 +488,44 @@ private def c5Carrier (self tmp : String) : IO (Except ScenarioFailure Unit) := 
             | .ok () => do
                 try
                   lp.shutdownAndFree
-                  writer.close
                   say "process|release|route=carrier|attempt=2|result=ok"
                   pure (.ok ())
                 catch err3 =>
                   pure (.error (.scenario s!"the retried release failed: {err3}"))
+
+private def c5Carrier (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  try c5CarrierBody self tmp
   catch err => pure (.error (.scenario (toString err)))
 
 private def c5Default (self tmp : String) : IO (Except ScenarioFailure Unit) := do
   let fifo := tmp ++ "/block.fifo"
-  let writer ← IO.FS.Handle.mk ⟨fifo⟩ .readWrite
-  match ← runDefault (spawnBlockProg "default" self fifo) with
-  | .error f => pure (.error f)
-  | .ok p => do
-      let pid := LeanIn.Net.Process.pid p
-      let refusal? : Option IO.Error ←
-        try
-          LeanIn.Runtime.Io.stop
-          pure none
-        catch err => pure (some err)
-      match refusal? with
-      | none =>
-          pure (.error (.scenario "the default context released while its child was live"))
-      | some err => do
-          let message := sanitize (toString err)
-          say s!"process|release|route=default|attempt=1|result=refused|pid={pid}|message={message}"
-          match ← runDefault (killWaitProg "default" "live" p) with
-          | .error f => pure (.error f)
-          | .ok () => do
-              try
-                LeanIn.Runtime.Io.stop
-                writer.close
-                say "process|release|route=default|attempt=2|result=ok"
-                pure (.ok ())
-              catch err3 =>
-                pure (.error (.scenario s!"the retried release failed: {err3}"))
+  -- The scoped writer keeps the FIFO open across the whole sequence; 4.35 has no explicit handle close,
+  -- so its descriptor is released when this callback returns.
+  IO.FS.withFile ⟨fifo⟩ .readWrite fun _writer => do
+    match ← runDefault (spawnBlockProg "default" self fifo) with
+    | .error f => pure (.error f)
+    | .ok p => do
+        let pid := LeanIn.Net.Process.pid p
+        let refusal? : Option IO.Error ←
+          try
+            LeanIn.Runtime.Io.stop
+            pure none
+          catch err => pure (some err)
+        match refusal? with
+        | none =>
+            pure (.error (.scenario "the default context released while its child was live"))
+        | some err => do
+            let message := sanitize (toString err)
+            say s!"process|release|route=default|attempt=1|result=refused|pid={pid}|message={message}"
+            match ← runDefault (killWaitProg "default" "live" p) with
+            | .error f => pure (.error f)
+            | .ok () => do
+                try
+                  LeanIn.Runtime.Io.stop
+                  say "process|release|route=default|attempt=2|result=ok"
+                  pure (.ok ())
+                catch err3 =>
+                  pure (.error (.scenario s!"the retried release failed: {err3}"))
 
 private def c5Program (self tmp : String) : IO (Except ScenarioFailure Unit) := do
   match ← c5Carrier self tmp with
@@ -580,7 +595,7 @@ private def c7Program (self : String) : LeanIn.Task.EAsync IO.Error Unit := do
 
 /-! ## C9 — the default context preserves the carrier route's outcomes -/
 
-private def c9Program (self tmp : String) : LeanIn.Task.EAsync IO.Error Unit := do
+private def c9RouteProgram (self tmp : String) : LeanIn.Task.EAsync IO.Error Unit := do
   let route := "default"
   envCases route tmp self "LEANIN_PROC_SENTINEL"
   let missing := "/nonexistent/leanin-process-test-missing"
@@ -602,7 +617,11 @@ private def c9Program (self tmp : String) : LeanIn.Task.EAsync IO.Error Unit := 
   | some p => do
       let t ← LeanIn.Net.Process.wait p
       monadLift (say (terminationRecord route "exit" t))
-  blockSignalProg route "signal" self (tmp ++ "/block.fifo")
+
+private def c9Program (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  match ← runDefault (c9RouteProgram self tmp) with
+  | .error f => pure (.error f)
+  | .ok () => withBlockWriter "default" "signal" self tmp runDefault
 
 end ProcessTest
 
@@ -612,14 +631,14 @@ public def main (args : List String) : IO UInt32 := do
   | ["child", "block", fifo] => ProcessTest.childBlock fifo
   | ["child", "echo"] => ProcessTest.childEcho
   | "child" :: "env" :: report :: keys => ProcessTest.childEnvReport report keys
-  | ["c1", tmp, self] => ProcessTest.runCarrierScenario "c1" (ProcessTest.c1Program self tmp)
+  | ["c1", tmp, self] => ProcessTest.finish "c1" (← ProcessTest.c1Program self tmp)
   | ["c2", _tmp, self] => ProcessTest.runCarrierScenario "c2" (ProcessTest.c2Program self)
   | ["c3", _tmp, self] => ProcessTest.runCarrierScenario "c3" (ProcessTest.c3Program self)
-  | ["c4", tmp, self] => ProcessTest.runCarrierScenario "c4" (ProcessTest.c4Program self tmp)
+  | ["c4", tmp, self] => ProcessTest.finish "c4" (← ProcessTest.c4Program self tmp)
   | ["c5", tmp, self] => ProcessTest.finish "c5" (← ProcessTest.c5Program self tmp)
   | ["c6", _tmp, self] => ProcessTest.runCarrierScenario "c6" (ProcessTest.c6Program self)
   | ["c7", _tmp, self] => ProcessTest.runCarrierScenario "c7" (ProcessTest.c7Program self)
-  | ["c9", tmp, self] => ProcessTest.runDefaultScenario "c9" (ProcessTest.c9Program self tmp)
+  | ["c9", tmp, self] => ProcessTest.finish "c9" (← ProcessTest.c9Program self tmp)
   | _ =>
       IO.eprintln "processTest: usage: processTest c1|c2|c3|c4|c5|c6|c7|c9 <report-dir> <self>"
       return 2
