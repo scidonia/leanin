@@ -7,7 +7,7 @@ already-used connection, a stopped or gone source or target loop, an unbound tar
 cannot admit the descriptor, and a descriptor that cannot be duplicated are reported as the step's
 `IO.Error`. Success is reported only after the target's loop has applied the adoption.
 
-This contract specifies twenty-one scenario records: RH1-RH16, RH18, RH19, RH20 and RH21, with RH10a
+This contract specifies twenty-two scenario records: RH1-RH16, RH18, RH19, RH20, RH21 and RP2, with RH10a
 included. RH10a is a same-mode control over the public accept path; it is not part of the move surface.
 
 The actor in every scenario is a runtime client holding a fresh accepted `Conn` and invoking the public
@@ -21,7 +21,9 @@ replaced (RH15/RH16), or two public accepts admitted in a known order (RH18), or
 invoking the private fixture-local test-only alias in `LeanIn/Exe/RehomeTest.lean`, which wraps the existing
 public `CarrierLoop.stop`, to reach the stop path of an owner-held loop (RH20), or a public downstream consumer
 that accepts a fresh `Conn` from a plain listener and rehomes it before any I/O to a distinct target loop,
-then calls public `Conn.servePinned` on the target owner's registered lane (RH21). The alias is a test seam,
+then calls public `Conn.servePinned` on the target owner's registered lane (RH21), or, for RP2, a runtime
+client holding a plain listener bound on the default context, staging a default-pump failure through the
+public test seam and invoking public `Conn.rehome` twice with default-context sources. The alias is a test seam,
 not a public route. The boundary is one
 `lake exe rehomeTest RH<N>` process driven by
 `nix develop -c bash tests/rehome.sh RH<N>`. Each case uses real same-host loopback peers, real per-loop
@@ -61,6 +63,7 @@ rh|scenario=RH18|targetTid=<tid>|firstAcceptPeerTag=<text>|secondAcceptPeerTag=<
 rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|reuseSourceTid=<tid>|reuseTargetTid=<tid>|reuseSourceDrove=<0|1>|reuseTargetDrove=<0|1>|reuseCommitDrove=<0|1>|reuseAcceptDrove=<0|1>|reuseTaskPendingAtCancel=<0|1>|reuseAcceptOutcome=<ok|refused|none>|reuseAcceptKind=<kind>|reuseAcceptText=<text>|reuseAcceptDone=<0|1>|reuseAcceptReturnedConn=<0|1>|reuseAcceptLoop=<tid|->|reuseCancelResult=<none|ok|kind>|reuseMovedLoop=<tid|->|reuseSentHex=<hex>|reuseReadHex=<hex>|reuseReplyHex=<hex>|reuseRecvHex=<hex>|reuseSentLen=<n>|reuseReadLen=<n>|reuseReplyLen=<n>|reuseRecvLen=<n>|reuseAcceptCloseFailure=<none|kind:text>|reuseCloseFailure=<none|kind:text>|reuseFailure=<none|kind:text>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|targetAbortSourceDrove=<0|1>|targetAbortTargetDrove=<0|1>|targetAbortTaskPendingAtTeardown=<0|1>|targetAbortWorkerFinished=<0|1>|targetAbortTaskPendingAfterTargetFinish=<0|1>|targetAbortWorkerFinishedBeforeResult=<0|1>|targetAbortResult=<none|ok|refused>|targetAbortKind=<kind>|targetAbortText=<text>|targetAbortPeerEof=<0|1>|targetAbortWorkerFailure=<none|kind:text>|targetAbortPeerFailure=<none|kind:text>|targetAbortCloseFailure=<none|kind:text>|pinnedSourceTid=<tid>|pinnedTargetTid=<tid>|pinnedPinsBefore=<0|1>|pinnedPinsAfter=<0|1>|pinnedRouteBeforeTid=<tid|->|pinnedRouteAfterTid=<tid|->|pinnedRouteFailure=<none|kind:text>|pinnedResult=<none|ok|kind>|pinnedMovedLoop=<tid|->|pinnedSentHex=<hex>|pinnedReadHex=<hex>|pinnedReplyHex=<hex>|pinnedRecvHex=<hex>|pinnedSentLen=<n>|pinnedReadLen=<n>|pinnedReplyLen=<n>|pinnedRecvLen=<n>|pinnedCloseFailure=<none|kind:text>|pinnedPeerFailure=<none|kind:text>|stopSourceTid=<tid>|stopTargetTid=<tid>|stopTaskPendingAtRequest=<0|1>|stopHeldAtRequest=<0|1>|stopRequestIssued=<0|1>|stopResult=<none|ok|kind>|stopMovedLoop=<tid|->|stopRouteTid=<tid|->|stopRouteFailure=<none|kind:text>|stopWorkerFinished=<0|1>|stopWorkerFailure=<none|kind:text>|stopBeforeSourceTid=<tid>|stopBeforeTargetTid=<tid>|stopBeforeSourceDrove=<0|1>|stopBeforeTargetDrove=<0|1>|stopBeforeTaskPendingAtRequest=<0|1>|stopBeforeStopStarted=<0|1>|stopBeforeStopPendingBeforeRelease=<0|1>|stopBeforeStopSettledAfterRelease=<0|1>|stopBeforeResult=<none|ok|refused>|stopBeforeMovedLoop=<tid|->|stopBeforeKind=<kind>|stopBeforeText=<text>|stopBeforePeerEof=<0|1>|stopBeforePeerFailure=<none|kind:text>|stopBeforeCloseFailure=<none|kind:text>|parkTargetTid=<tid|->|parkedAck=<0|1>|parkTaskPendingAtCancel=<0|1>|parkCancelIssued=<0|1>|parkPendingAfterCancel=<0|1>|parkGateReleased=<0|1>|parkTaskSettled=<0|1>|parkResult=<none|ok|refused>|parkMovedLoop=<tid|->|parkSentHex=<hex>|parkReadHex=<hex>|parkReplyHex=<hex>|parkRecvHex=<hex>|parkSentLen=<n>|parkReadLen=<n>|parkReplyLen=<n>|parkRecvLen=<n>|parkCloseFailure=<none|kind:text>|parkPeerFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
 rh|scenario=RH20|ownerTid=<tid>|callerTid=<tid>|heldBefore=<n>|parkedBefore=<n>|stopOutcome=<ok|refused|none>|stopKind=<kind>|stopText=<text>|ownerCleanup=<ok|refused|none>|ownerCleanupKind=<kind>|ownerCleanupText=<text>|ownerFinished=<0|1>|heldAfter=<n>|parkedAfter=<n>|failure=<none|kind:text>|done=1
 rh|scenario=RH21|sourceTid=<tid>|targetTid=<tid>|listenerLoop=<tid|->|acceptedBefore=<tid|->|rehome=<ok|refused|none>|rehomeKind=<kind>|rehomeText=<text>|movedLoop=<tid|->|serve=<ok|refused|none>|serveKind=<kind>|serveText=<text>|pinnedLoop=<tid|->|bodyEntries=<n>|bodyEntryTid=<tid|->|serverReadHex=<hex>|serverReadLen=<n>|serverSentHex=<hex>|serverSentLen=<n>|clientSentHex=<hex>|clientSentLen=<n>|clientRecvHex=<hex>|clientRecvLen=<n>|clientEof=<0|1>|clientFailure=<none|kind:text>|closeFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
+rh|scenario=RP2|targetTid=<tid>|pumpBefore=<none|some tid>|pumpAfterFault=<none|some tid>|echoRound=<0|1>|echoFailure=<none|kind:text>|rehome1Cell=<resolved|pending>|rehome1=<ok|refused|none>|rehome1Kind=<kind>|rehome1Text=<text>|rehome2Cell=<resolved|pending>|rehome2=<ok|refused|none>|rehome2Kind=<kind>|rehome2Text=<text>|movedLoop=<tid|->|movedReadHex=<hex>|movedReadLen=<n>|movedReplyHex=<hex>|movedReplyLen=<n>|movedPeerSentHex=<hex>|movedPeerSentLen=<n>|movedPeerRecvHex=<hex>|movedPeerRecvLen=<n>|oldProbed=<0|1>|oldReadHex=<hex>|oldReadLen=<n>|oldReplyHex=<hex>|oldReplyLen=<n>|oldPeerSentHex=<hex>|oldPeerSentLen=<n>|oldPeerRecvHex=<hex>|oldPeerRecvLen=<n>|movedCloseFailure=<none|kind:text>|oldCloseFailure=<none|kind:text>|movedPeerFailure=<none|kind:text>|oldPeerFailure=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 ```
 
 `sourceTid`, `targetTid` and `callerTid` are the loop workers' and the caller's `IO.getTID` readings.
@@ -219,6 +222,23 @@ the thread id recorded at handler entry; `bodyEntries` is the handler entry coun
 reply passed to `PinnedConn.send`; `clientSentHex`/`clientSentLen`, `clientRecvHex`/`clientRecvLen` and
 `clientEof` are the loopback peer's own record. `closeFailure` records a refused cleanup close of a connection
 whose `servePinned` was refused, and `sourceFailure` the source loop worker's exit failure.
+
+RP2's `targetTid` is the target loop worker's thread id and `pumpBefore` is the public `Io.pumpTid?`
+reading after the echo round trip (`some <tid>`) and before the staged fault; `pumpAfterFault` is the same
+reading after the pump's exit (`none`). `echoRound` records that the default-context echo round trip
+completed with the fixed bytes in both directions and `echoFailure` only its peer or close failure.
+`rehome1Cell` and `rehome2Cell` are the same non-blocking `Task.Join.value?`-isSome detector read after
+move #2 completes, reported as `resolved` or `pending`; move #2's settled cell is the affirmative control
+for that detector, so move #1's reading is not an unexercised detector. `rehome1`, `rehome1Kind` and
+`rehome1Text` are move #1's public task cell outcome, carrying the typed
+`Io.rehome: the default loop's pump failed before the move settled:` prefix when the pump failure settled
+it. `rehome2`, `rehome2Kind` and `rehome2Text` are move #2's outcome, `movedLoop` its moved connection's
+`Conn.acceptedLoopId?`, and the `movedRead*`/`movedReply*`/`movedPeerSent*`/`movedPeerRecv*` fields its
+target round trip, binding the request and reply bytes each side saw. `oldProbed` records whether move #1's
+cell resolved and the original connection was probed; the `old*` fields are that connection's own
+request/reply round trip after the rollback, bound on both sides the same way. `movedCloseFailure`,
+`oldCloseFailure`, `movedPeerFailure`, `oldPeerFailure`, `targetFailure` and `failure` are `none` when the
+scenario completes cleanly.
 
 ## Limits
 
@@ -1185,6 +1205,57 @@ serve from the target owner or runs the handler elsewhere; binding the moved loo
 entry thread to the independently captured target owner, with both directions of the peer exchange, pins the
 whole advertised composition.
 
+## RP2 — a default-pump failure settles a pending move and the next move restarts the pump
+
+**Actor.** A runtime client with a plain listener bound on the default context, a distinct target loop
+worker, and local loopback peers; the default pump is parked after a completed echo round trip.
+
+**Boundary.** `lake exe rehomeTest RP2`, driven at the public `Conn.rehome` completion cells: two public
+`Conn.rehome` calls with default-context sources to the target loop, the original connection's post-rollback
+round trip, and the second move's target round trip. The pump failure is staged through the public
+test-support seam `Io.stageDefaultPumpFault` (paired with `Io.clearDefaultPumpFault`, which empties the
+single-slot staged fault so a fault not taken by one pump cannot fire in a later pump).
+
+The default-pump fault seam (`Io.stageDefaultPumpFault` / `Io.clearDefaultPumpFault`) is a test-support
+surface for deterministic default-pump-failure coverage, not a consumer contract: it exists so the failure
+settlement and restart paths can be reached deterministically without a native trigger, and it promises no
+downstream API stability.
+
+**Given.** A plain listener is bound on the default context, so the default pump is running. Two fresh
+connections are accepted from it, each with its own loopback peer parked at a gate, and one echo round trip
+completes with both directions matching the fixed literals; that completion is the sync point at which the
+pump has serviced the connection and its submission queue is empty. A listener with a parked accept is
+installed on the target worker loop so the target owner keeps driving while the moved connection's I/O is
+outstanding. The client then stages `Io.stageDefaultPumpFault (.userError "rp2 staged pump fault")`.
+
+**When.** The client spawns public `Conn.rehome` for the first fresh default-context connection to the
+target loop and waits on a caller-side launch barrier behind its first step. That step registers the move
+on the default and target tables, queues the native move, finds the live pump, and wheel-wakes the default
+loop; the pump's next iteration takes the staged fault at its top before any native run, so the move is
+never applied. The client waits for `Io.pumpTid?` to report `none` (the pump's own exit on both the fixed
+and cut trees), then spawns public `Conn.rehome` for the second fresh default-context connection to the
+same target loop and awaits its completion.
+
+**Then.** After move #2 completes, the same non-blocking `Join.value?`-isSome detector reads both public
+task cells: `rehome2Cell = resolved` is the affirmative control, and `rehome1Cell = resolved` with
+`rehome1 = refused`, `rehome1Kind = userError` and `rehome1Text` carrying the typed prefix
+`Io.rehome: the default loop's pump failed before the move settled: `. Because move #1's cell resolved,
+the client awaits its public task (its cell settles only after the rollback ran) and probes the original
+connection with one request/reply round trip: `oldProbed = 1`, `oldReadHex = oldPeerSentHex` = the fixed
+request literal and `oldReplyHex = oldPeerRecvHex` = the fixed reply literal with the shell-derived
+lengths. Move #2 succeeds on a fresh pump: `rehome2 = ok`, `movedLoop = targetTid`, and
+`movedReadHex = movedPeerSentHex` = the fixed request literal and `movedReplyHex = movedPeerRecvHex` =
+the fixed reply literal with the shell-derived lengths. `pumpBefore` is `some <tid>` and
+`pumpAfterFault = none`; `echoRound = 1`; the peer, close, target-worker and staging failure fields are
+`none`. A first move that resolves `ok` or stays pending, a second move that refuses, a wrong prefix or
+missing round trip byte fails this `Then`.
+
+**Why.** A pump failure must not strand a move whose registration was already parked: settlement must
+deliver the typed error, run the rollback, and leave the original connection usable, while the failed pump's
+entry must not block the next move from starting a fresh pump and carrying its own connection to the
+target. Reading both cells with the same `Join.value?` detector shows that a pending reading comes from an
+exercised detector, not from an unexercised one.
+
 ## Close-refusal ownership boundary
 
 When the target loop has adopted the rehomed descriptor but refuses the delivery reservation, the move is in
@@ -1220,12 +1291,13 @@ Build the executable once, then run the selected scenarios:
 nix develop -c lake build rehomeTest
 nix develop -c bash tests/rehome.sh RH1 RH2 RH3 RH4 RH5 RH6 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20
 nix develop -c bash tests/rehome.sh RH21
+nix develop -c bash tests/rehome.sh RP2
 ```
 
 Omitting ids runs the command's supported selection. RH7 remains individually selectable with
 `nix develop -c bash tests/rehome.sh RH7`; the shell applies `ulimit -n 256` only when RH7 is selected.
-RH21 is selected explicitly, as its focused check; the shell's supported default union above remains the
-nineteen scenarios that exclude RH7.
+RH21 and RP2 are selected explicitly, as their focused checks; the shell's supported default union above
+remains the nineteen scenarios that exclude RH7 and RP2.
 
 The shell requires the built binary, reads `MAX_CONN` and `MAX_SUBMIT` from the `#define` lines in
 `c/netuv.c`, and exports `REHOME_MAX_CONN` and `REHOME_MAX_SUBMIT`, so no capacity is copied into the

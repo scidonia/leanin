@@ -6,6 +6,7 @@
 #
 #   nix develop -c lake build rehomeTest
 #   nix develop -c bash tests/rehome.sh RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20
+#   nix develop -c bash tests/rehome.sh RP2
 #
 # RH1: idle-but-live source and target loops; both owners are parked in their executors before the move,
 # the move wakes both, and it reports the target as the moved connection's loop.
@@ -70,6 +71,11 @@
 # target loop's registered owner lane; the moved Conn.acceptedLoopId?, the handler's PinnedConn.acceptedLoopId?
 # and its entry thread all name the target owner, and the loopback peer's request/reply round trip returns the
 # exact reply.
+# RP2: a default-context pump failure staged through the public test seam settles the pending move with the
+# typed settlement prefix and leaves the original connection serving its own round trip after the rollback;
+# the next move starts a fresh pump, reaches the target loop with its target round trip, and the settled
+# second move's cell read by the same Join.value? detector is the affirmative control for the pending-cell
+# detector on the first move.
 #
 # The shell derives MAX_CONN and MAX_SUBMIT from c/netuv.c and passes them as REHOME_MAX_CONN and
 # REHOME_MAX_SUBMIT; no capacity is copied into the fixture. Exit 0 when every selected record holds, 1
@@ -84,7 +90,7 @@ cd "$repo_root" || {
   exit 2
 }
 
-readonly scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20 RH21)
+readonly scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH7 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20 RH21 RP2)
 readonly default_scenario_ids=(RH1 RH2 RH3 RH4 RH5 RH6 RH8 RH9 RH10 RH10a RH11 RH12 RH13 RH14 RH15 RH16 RH18 RH19 RH20)
 readonly binary="$repo_root/.lake/build/bin/rehomeTest"
 readonly watchdog="${LEANIN_REHOME_WATCHDOG:-600}"
@@ -170,6 +176,10 @@ readonly lit_rh19_default_request=$'rh19-default-request\n'
 readonly lit_rh19_default_reply=$'rh19-default-reply\n'
 readonly lit_rh21_request=$'rh21-request\n'
 readonly lit_rh21_reply=$'rh21-reply\n'
+readonly lit_rp2_old_request=$'rp2-old-request\n'
+readonly lit_rp2_old_reply=$'rp2-old-reply\n'
+readonly lit_rp2_moved_request=$'rp2-moved-request\n'
+readonly lit_rp2_moved_reply=$'rp2-moved-reply\n'
 readonly lit_tag_a='A'
 readonly lit_tag_b='B'
 
@@ -207,6 +217,10 @@ hex_rh19_default_request="$(hex_of "$lit_rh19_default_request")"
 hex_rh19_default_reply="$(hex_of "$lit_rh19_default_reply")"
 hex_rh21_request="$(hex_of "$lit_rh21_request")"
 hex_rh21_reply="$(hex_of "$lit_rh21_reply")"
+hex_rp2_old_request="$(hex_of "$lit_rp2_old_request")"
+hex_rp2_old_reply="$(hex_of "$lit_rp2_old_reply")"
+hex_rp2_moved_request="$(hex_of "$lit_rp2_moved_request")"
+hex_rp2_moved_reply="$(hex_of "$lit_rp2_moved_reply")"
 hex_tag_a="$(hex_of "$lit_tag_a")"
 hex_tag_b="$(hex_of "$lit_tag_b")"
 
@@ -244,6 +258,10 @@ len_rh19_default_request="$(byte_len "$lit_rh19_default_request")"
 len_rh19_default_reply="$(byte_len "$lit_rh19_default_reply")"
 len_rh21_request="$(byte_len "$lit_rh21_request")"
 len_rh21_reply="$(byte_len "$lit_rh21_reply")"
+len_rp2_old_request="$(byte_len "$lit_rp2_old_request")"
+len_rp2_old_reply="$(byte_len "$lit_rp2_old_reply")"
+len_rp2_moved_request="$(byte_len "$lit_rp2_moved_request")"
+len_rp2_moved_reply="$(byte_len "$lit_rp2_moved_reply")"
 
 selected=("$@")
 if [ "${#selected[@]}" -eq 0 ]; then
@@ -1021,6 +1039,70 @@ check_RH21() {
     "$hex_rh21_reply" "$len_rh21_reply"
   expect_field "$line" clientEof 1
   expect_clean "$line" clientFailure closeFailure sourceFailure failure
+  expect_field "$line" done 1
+}
+
+# RP2: a plain listener bound on the default context completes one echo round trip, then a staged default-pump
+# fault meets move #1 while its registration is parked and its native submission queued, so the move is never
+# applied. On the fixed tree the pump failure settles move #1 with the typed prefix and rolls back, and move #2
+# starts a fresh pump and succeeds with its target round trip; the original connection then serves its own
+# round trip. Move #2's settled cell, read by the same non-blocking Join.value? detector, is the affirmative
+# control for move #1's resolved cell.
+check_RP2() {
+  local line="$1" before tid text
+  expect_nat "$line" targetTid
+  record_field "$line" pumpBefore || return 0
+  before="$field_value"
+  case "$before" in
+    "some "*)
+      tid="${before#some }"
+      if ! is_nat "$tid"; then
+        add_problem "pumpBefore='$before' does not carry a decimal thread id"
+      fi
+      ;;
+    *) add_problem "pumpBefore='$before' is not 'some <tid>'" ;;
+  esac
+  expect_field "$line" pumpAfterFault none
+  expect_field "$line" echoRound 1
+  expect_field "$line" echoFailure none
+  expect_field "$line" rehome1Cell resolved
+  expect_field "$line" rehome1 refused
+  expect_field "$line" rehome1Kind userError
+  record_field "$line" rehome1Text || return 0
+  text="$field_value"
+  case "$text" in
+    "Io.rehome: the default loop's pump failed before the move settled: "*) ;;
+    *) add_problem "rehome1Text='$text' does not carry the typed default-pump settlement prefix" ;;
+  esac
+  # The same Join.value?-isSome detector reports move #2's settled cell resolved in this run, so the reading
+  # for move #1 is not an unexercised detector.
+  expect_field "$line" rehome2Cell resolved
+  expect_field "$line" rehome2 ok
+  expect_field "$line" rehome2Kind ok
+  expect_field "$line" rehome2Text -
+  expect_same "$line" movedLoop targetTid
+  expect_field "$line" movedReadHex "$hex_rp2_moved_request"
+  expect_field "$line" movedReadLen "$len_rp2_moved_request"
+  expect_field "$line" movedReplyHex "$hex_rp2_moved_reply"
+  expect_field "$line" movedReplyLen "$len_rp2_moved_reply"
+  expect_field "$line" movedPeerSentHex "$hex_rp2_moved_request"
+  expect_field "$line" movedPeerSentLen "$len_rp2_moved_request"
+  expect_field "$line" movedPeerRecvHex "$hex_rp2_moved_reply"
+  expect_field "$line" movedPeerRecvLen "$len_rp2_moved_reply"
+  expect_same "$line" movedReadHex movedPeerSentHex
+  expect_same "$line" movedReplyHex movedPeerRecvHex
+  expect_field "$line" oldProbed 1
+  expect_field "$line" oldReadHex "$hex_rp2_old_request"
+  expect_field "$line" oldReadLen "$len_rp2_old_request"
+  expect_field "$line" oldReplyHex "$hex_rp2_old_reply"
+  expect_field "$line" oldReplyLen "$len_rp2_old_reply"
+  expect_field "$line" oldPeerSentHex "$hex_rp2_old_request"
+  expect_field "$line" oldPeerSentLen "$len_rp2_old_request"
+  expect_field "$line" oldPeerRecvHex "$hex_rp2_old_reply"
+  expect_field "$line" oldPeerRecvLen "$len_rp2_old_reply"
+  expect_same "$line" oldReadHex oldPeerSentHex
+  expect_same "$line" oldReplyHex oldPeerRecvHex
+  expect_clean "$line" movedCloseFailure oldCloseFailure movedPeerFailure oldPeerFailure targetFailure failure
   expect_field "$line" done 1
 }
 
