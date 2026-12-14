@@ -190,7 +190,7 @@ tcpClient|pinnedhostdeadline|connectError=deadline
 
 and both exit 0. `completed=yes` shows the lookup-stall race returned to the caller after the budget won rather than staying parked, and `connectError=deadline` in both producers binds the deadline path rather than a resolver or OS refusal. In the second producer the filled accept queue stalls the native connect so the attempt timer expires; a connect that never armed its timer would stay parked until the fixture's sockets closed and report `connect`.
 
-**Limits:** the first producer uses only virtual time on the harness clock; the second drives the request through the live-clock wrapper and asserts the typed error name, never an elapsed time. A watchdog bounds a hang and is not an assertion.
+**Limits:** the first producer uses only virtual time on the harness clock; the second drives the request through the live-clock wrapper and asserts the typed error name, never an elapsed time. The second producer's deadline is the attempt's own native timer, which is what shows the started attempt ran to its own outcome rather than being cancelled; the fixture's filled accept queue leaves no established peer socket, so the shim's internal cleanup of the abandoned attempt is outside what any scenario here can observe. A watchdog bounds a hang and is not an assertion.
 
 ## PH4 — an empty resolution result is the connectHost-compatible typed error
 

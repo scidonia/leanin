@@ -2580,9 +2580,10 @@ body only observes its typed outcome.
 A resolver refusal is `.dns`, a local resolution or loop failure is `.io`, an empty answer is `.dns` with the
 message `the resolver returned no addresses for {host}`, an expired budget or attempt deadline is `.deadline`, and
 the last failed attempt is reported if none succeeds. A caller's own cancellation is delivered as the cancellation
-value it supplies. `happyEyeballsDelay` is accepted for shape parity with `connectHost`; a configured delay still
-follows the sequential path. The pinned path emits no resolver trace events, even when the resolver carries a
-trace sink. -/
+value it supplies. The attempt phase measures its remaining budget against the total captured before the lookup
+on the monotonic clock and arms each attempt's own native timer, as the unpinned sequential path does.
+`happyEyeballsDelay` is accepted for shape parity with `connectHost`; a configured delay still follows the
+sequential path. The pinned path emits no resolver trace events, even when the resolver carries a trace sink. -/
 def connectHost (host : String) (port : UInt16)
     (timeout : Std.Time.Millisecond.Offset := 10000)
     (resolver : Resolver := Resolver.default)
@@ -2594,7 +2595,9 @@ def connectHost (host : String) (port : UInt16)
 
 /-- **`PinnedClient.connectHost` on the caller's clock.** Resolution, inline pinned attempts, typed errors and
 the total-deadline semantics are `PinnedClient.connectHost`'s; the supplied clock drives the lookup budget's
-sleep and nothing here selects a live clock. A started native attempt keeps its own timer and is not cancelled.
+sleep in the race, and nothing here selects a live clock. The attempt phase measures its remaining budget on the
+monotonic clock and arms each attempt's own native timer, as in `connectHost`, so the caller's clock governs the
+lookup's deadline rather than the attempt timers. A started native attempt is not cancelled.
 The pinned path emits no resolver trace events, even when the resolver carries a trace sink, and a configured
 `happyEyeballsDelay` still follows the sequential path. -/
 def connectHostWithClock (host : String) (port : UInt16) (clock : Runtime.Clock)
