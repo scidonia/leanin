@@ -4935,6 +4935,141 @@ def connectPipe (path : ByteArray) (timeoutMs : UInt32 := 10000) : Task.EAsync I
       let e ← Task.EAsync.ofAsync (Task.Async.ofIO (libuvError "a path connect failed" status))
       throw e
 
+/-- **One pinned filesystem-path connect attempt.**
+
+With an owner-stop capability the caller's continuation is settled through one registration made before the
+operation can park: the closed/error item is registered before the parked entry and the native submission, the
+completion commits the result item through that same registration as the sole arbitration, and the stop section
+places the closed item if the close wins first. A registration refused at that point means the close already
+took its registrations, so the attempt settles closed on its own (owner) thread. A local submission refusal also
+settles on the owner thread and retires the registration; no await has registered a waiter yet, so the closed
+item cannot call the continuation a second time.
+
+The capability is part of the preflight: a step without `Ctx.ownerStop` is refused with the established
+owning-carrier error before any loop, ticket or native submission, and no fallback route is consulted. The loop
+is the calling thread's own carrier loop; a thread with no loop is refused and the default context is never used
+for a pinned path connect.
+
+The returned connection records the native context, has its delivery route published before this returns, and
+travels beside the owner identity its handle's operations compare against — the executor's opaque token and the
+normalized worker index, taken from the context's **current firing identity** (`Ctx.currentOwnerLane?`) rather
+than from the writable worker field. A step that records no settlement capability, no resolvable current lane
+identity, a recorded identity on a different lane than the settlement capability, or no carrier loop, is refused
+rather than falling back; the writable token and worker fields are never consulted for a pinned connect. The
+libuv status is a value (`Except Int (Conn × Sched.Executor.OwnerToken × Nat)`) so the typed wrapper can
+classify it. -/
+private def connectPipePinnedAttempt (path : ByteArray) (timeoutMs : UInt32) :
+    Task.EAsync IO.Error (Except Int (Conn × Sched.Executor.OwnerToken × Nat)) :=
+  ⟨fun k ctx => do
+    -- The lane comes from the opaque current identity: its token and normalized worker index authorize the
+    -- attempt, and become the recorded owner of the connection and of its delivery route. A step that records
+    -- no resolvable current identity, or whose identity names a different lane than the settlement capability,
+    -- is refused; the writable worker index is never read. The settlement capability stays the caller's
+    -- `ctx.ownerStop` and is both the registration target and the lane the committed item lands on.
+    let (execToken, owner, wake, stopCap) ←
+      match ctx.ownerWake?, ctx.ownerStop with
+      | some wake, some stopCap =>
+          -- The identity compared with the settlement capability decides the case; `currentOwnerLane?` is read
+          -- only to obtain the token/index of a lane the identity has already confirmed.
+          let laneMatch ← ctx.matchesCurrentOwnerStop stopCap
+          match laneMatch, ctx.currentOwnerLane? with
+          | some true, some (token, index) => pure (token, index, wake, stopCap)
+          | some false, _ =>
+              -- A recorded identity names a lane other than the settlement capability: refuse.
+              k (.error (.userError
+                "Io.connectPipePinned: the recorded current identity names a different lane than the settlement capability")) ctx
+              return
+          | _, _ =>
+              -- No recorded current identity (or an identity/lane pair that cannot both be true): a pinned
+              -- connect requires the identity to name its lane, and the writable worker index is never read as
+              -- a substitute.
+              k (.error (.userError
+                "Io.connectPipePinned: a pinned connect requires a recorded current lane identity")) ctx
+              return
+      | _, _ =>
+          -- A pinned connect is settled and delivered through the connecting step's owner lane. A step without
+          -- that capability (synthetic or unbound) is refused here, before any loop, ticket or native
+          -- submission, rather than falling back to a route that cannot settle the attempt.
+          k (.error (.userError "Io.connectPipePinned: a pinned connect requires an owning carrier")) ctx
+          return
+    -- The native loop is the calling thread's own carrier loop, so with an identity present that thread is the
+    -- lane the identity names and the selector itself reads no writable worker index; a thread with no loop is
+    -- refused below and the default context is never used for a pinned connect.
+    let (table, loopCtx) ← clientLoopForCaller
+    if loopCtx == 0 then
+      k (.error (.userError "Io.connectPipePinned: a pinned connect requires an owning carrier loop")) ctx
+      return
+    let token ← connectNext.modifyGet fun n => (n, n + 1)
+    if token == 0 then
+      k (.error (.userError "Io.connectPipePinned: the connect-token space is exhausted")) ctx
+      return
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "Io.connectPipePinned: the registration-ticket space is exhausted")) ctx
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    -- The one-shot owner settlement is registered before the parked entry or the native submission exists:
+    -- the stop section places the closed item on the owner's lane, and the completion commits the result
+    -- through the same registration. A refused registration means the close already took its registrations,
+    -- so this attempt settles closed now, on its own (owner) thread.
+    let some stopId ← Sched.Executor.OwnerStop.register stopCap
+        (resolveItem ctx.routeAt cell (.error loopGoneError)) | k (.error loopGoneError) ctx
+    -- The completion's origin is the current firing identity's comparison: the same lane as the settlement
+    -- capability, on a thread the runtime registered as that lane, commits owner-origin and needs no wake, while
+    -- a known different lane, a thread the runtime registered as another lane or did not register at all, or no
+    -- recorded identity at all commits foreign, whose accepted branch issues the executor's carrier wake itself.
+    -- The writable worker index takes no part, and the settlement capability stays both the registration target
+    -- and the lane the item lands on.
+
+    let laneOwned ← ctx.matchesCurrentOwnerStop stopCap
+
+    let commit : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+      match laneOwned with
+      | some false => fun id it => Sched.Executor.OwnerStop.commit stopCap id it
+      | some true  => fun id it => Sched.Executor.OwnerStop.commitOwner stopCap id it
+      | none       => fun id it => Sched.Executor.OwnerStop.commit stopCap id it
+
+    -- A refused commit means the stop section has already placed the closed item, so this delivery appends
+    -- nothing; the accepted foreign branch issues its own carrier wake, so this push adds none.
+    let push : Task.Item → BaseIO Unit := fun it => do
+      let _ ← commit stopId it
+      pure ()
+    match ← register table token .connect ticket cell push (deferred := true) (route := ctx.routeAt) with
+    | .error e =>
+        Sched.Executor.OwnerStop.cancel stopCap stopId
+        k (.error e) ctx
+    | .ok () =>
+      let submitted ← npUvCtxPipeConnect loopCtx path token timeoutMs ticket
+      if submitted == 0 then
+        withdraw table token .connect ticket
+        -- A local submission refusal is this step's own (owner) thread. No await has registered a waiter
+        -- yet, so the closed item can never call the continuation; retiring the registration and reporting
+        -- here settles it exactly once.
+        Sched.Executor.OwnerStop.cancel stopCap stopId
+        k (.error (.userError "Io.connectPipePinned: the loop refused a path connect submission")) ctx
+      else
+        (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+          (fun r ctx' => do
+            let out ← match r with
+              | .ok (.accepted id)        => do
+                  let c ← connOf id table loopCtx (pinned := true)
+                  let route := discardAdmission wake
+                  Conn.setDelivery c route route (some wake)
+                    (match ctx.ownerStop with
+                     | some cap =>
+                         some fun it => do
+                           match ← Sched.Executor.OwnerStop.register cap it with
+                           | some _ => return .accepted
+                           | none   => return .refused
+                     | none => none)
+                    (some stopCap)
+                  pure (.ok (.ok (c, execToken, owner)))
+              | .ok (.connectFailure st)  => pure (.ok (.error st))
+              | .ok _                     => pure (.error (.userError "Io.connectPipePinned: the loop delivered a mismatched completion"))
+              | .error e                  => pure (.error e)
+            k out ctx') ctx⟩
+
 /-- **Adopt one end of a pipe pair onto `loop`**, returning it as a connection. This is the native submission
 behind `LeanIn.Net.Pipe.End.adopt`. The selected loop's own thread allocates the slot and opens the descriptor as
 a `uv_pipe_t`, so the adopted end lives in that loop's native context and every operation it takes through
@@ -5200,6 +5335,19 @@ index beside it are the identity its handle's operations compare against. -/
 def connectPinnedChecked (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) :
     Task.EAsync ConnectFailure (Conn × Sched.Executor.OwnerToken × Nat) :=
   classifyPinnedConnect (connectPinnedAttempt addr timeoutMs)
+
+/-- **Connect to a filesystem-path socket with a typed failure, pinned to the registering step's owner.** The
+path is validated before submission, with the same empty-path, NUL-byte and 107-byte-cap refusals as
+`connectPipe`; the failure classification is `connectPinnedChecked`'s, so a connect deadline is `.timedOut`, a
+local validation, registration or submission failure is `.local`, and every libuv cause is `.failed` with its
+name and status. The connection is the one a pinned registration produced, born pinned on the registering step's
+owner route, and the executor token and owner index beside it are the identity its handle's operations compare
+against. Internal runtime plumbing: `LeanIn.Net.Unix` is the supported path-endpoint client surface. -/
+def connectPipePinnedChecked (path : ByteArray) (timeoutMs : UInt32 := 10000) :
+    Task.EAsync ConnectFailure (Conn × Sched.Executor.OwnerToken × Nat) :=
+  classifyPinnedConnect (do
+    let _ ← ofIOError (validatePipePath "Io.connectPipePinned" path)
+    connectPipePinnedAttempt path timeoutMs)
 
 /-- **Why a name resolution did not produce addresses.** `failed` is the resolver's own refusal (libuv status);
 `local` is this runtime's loop, submission or registration failing, which a caller reports on its I/O channel. -/

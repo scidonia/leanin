@@ -3,6 +3,7 @@ module
 public import LeanIn.Net.Capability
 public import LeanIn.Net.Pipe
 public import LeanIn.Runtime.Io
+public import LeanIn.Runtime.Net
 
 public section
 /-!
@@ -111,6 +112,33 @@ on the calling thread's carrier loop (or the default context when the thread own
 existing `Runtime.Conn`; a missing or refused path is reported as an `IO.Error` carrying libuv's status. -/
 def connector : LeanIn.Net.Connector IO.Error Runtime.Conn ByteArray where
   connect := fun path => Runtime.Io.connectPipe path
+
+/-- **Connect to a filesystem-path socket, born pinned on the calling thread's carrier.** The path-endpoint
+pinned client beside `connector`: the path is validated before submission by `Runtime.connectPipePinned` with the
+same empty-path, NUL-byte and 107-byte-cap refusals the route applies everywhere, and a thread that owns no
+carrier loop is refused rather than falling back to the default context. The handle is the established
+`Runtime.PinnedConn`, whose `recv`, `send`, `sendAll`, `shutdown`, `close`, `peerAddr` and `awaitLeaf`
+operations all require the owner lane, so an operation attempted on another carrier is refused with the owner
+error. The connection's delivery route is published before the connect returns, and a connection born pinned
+refuses `Conn.servePinned` with the already-pinned refusal. The supplied executor names the owner lane the
+connect is verified against and supplies the connection's liveness check. Failures are the runtime's typed
+`ConnectFailure`: a deadline is `.timedOut`, a local validation, ownership or submission refusal is `.local`, and
+a libuv cause is `.failed`. -/
+def connectPinned (e : Runtime.Executor cap) (path : ByteArray) (timeoutMs : UInt32 := 10000) :
+    Task.EAsync Runtime.Io.ConnectFailure Runtime.PinnedConn :=
+  Runtime.connectPipePinned e path timeoutMs
+
+/-- **Serve `n` connections from a path listener, each body pinned on the accepting carrier.** The
+single-listener pinned serve for path endpoints beside `listener`: the listener is unwrapped to the runtime
+listener and handed to `Runtime.servePinnedJoin`, which accepts the connections on worker `0`'s lane, installs
+the accepting carrier's pinned delivery route before each body's first step, and runs each body as
+`Runtime.PinnedConn → Runtime.Pinned Unit` on that carrier. Every body is awaited before the call returns, and a
+body's connection is closed when the body finishes or fails. The listener must be bound on the calling driver's
+own carrier loop; a connection constructed on a pinned owner route is refused by the same guards, and this route
+does not close the listener. -/
+def servePinned (e : Runtime.Executor cap) (hooks : Runtime.Hooks) (l : Listener) (n : Nat)
+    (body : Runtime.PinnedConn → Runtime.Pinned Unit) : Task.EAsync IO.Error Unit :=
+  Runtime.servePinnedJoin e hooks (Listener.toImpl l).inner n body
 
 end LeanIn.Net.Unix
 
