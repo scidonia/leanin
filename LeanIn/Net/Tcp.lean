@@ -2281,17 +2281,17 @@ def transport : Transport Client where
   close := fun c => mapCarrierIO (closeWith c Runtime.Io.loopGoneError)
   recvSized? := some (fun hooks clock c size stop deadline => recvSized? c size hooks clock stop deadline)
 
-/-- **The `ConnectedStream` dictionary for a TCP client.** The carrier keeps its own `IO.Error` channel: `read`
-is the bounded receive, `write` sends the whole buffer and reports its length because native TCP writes are
+/-- **The `ConnectedStream` dictionary for a TCP client.** The carrier keeps its `LeanIn.Net.Error` channel:
+`read` is the typed receive, `write` sends the whole buffer and reports its length because native TCP writes are
 unbuffered, `flush` succeeds without native work, and `close` is the idempotent teardown that reports a refusal.
 The legacy `Tcp.transport` dictionary above is unchanged. -/
-def connectedStream : ConnectedStream IO.Error Client where
-  read := fun c size => recv c size
+def connectedStream : ConnectedStream LeanIn.Net.Error Client where
+  read := fun c size => recvChecked c size none
   write := fun c bytes => do
-    send c bytes
+    sendAllChecked c #[bytes]
     return bytes.size
   flush := fun _ => pure ()
-  close := fun c => close c
+  close := fun c => mapCarrierIO (closeWith c Runtime.Io.loopGoneError)
 
 /-- **Whether the last close's recovery aborted a still-parked native read.** Diagnostic for the
 close-recovery scenario, like `ReadSlot.readyCount`; it is not carrier surface and no carrier branches on it. -/
@@ -2963,7 +2963,7 @@ end PinnedClient
 `Tcp` itself is a transport with all three roles: a `ConnectedStream` over its `Client`, a `Connector` that
 reaches an address, and a `Listener` over the runtime listener. The roles are separate values, so a consumer that
 only needs one names only that one. Both the connector and the listener hand back the same `Client` handle, and
-that handle is used through `Tcp.connectedStream`. -/
+that handle is used through `Tcp.connectedStream` on the `LeanIn.Net.Error` channel. -/
 
 /-- **The connector capability.** `connect` is the established `Tcp.connect` with its default timeout, so the
 reached handle is the same `Client` the stream dictionary serves. -/
@@ -2972,7 +2972,8 @@ def connector : Connector IO.Error Client where
 
 /-- **The listener capability** over `Runtime.Listener` with the runtime's defaults (backlog 1024, no
 dual-stack). Each accept gets its own `Runtime.Hooks`, accepts the runtime connection, and wraps it in the
-`Client` that `Tcp.connectedStream` serves, with that same hooks value and its live clock. -/
+`Client` that `Tcp.connectedStream` serves on the `LeanIn.Net.Error` channel, with that same hooks value and its
+live clock. -/
 def listener : Listener IO.Error Runtime.Listener Client where
   bind := fun addr => Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.Listener.bind addr))
   sockName := fun l => Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.Listener.sockName l))

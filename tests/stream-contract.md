@@ -12,8 +12,8 @@ record; `fake-close-refused` prints a close record on stdout and a separate refu
 On a fresh checkout, build the test executable before running any scenario:
 `nix develop -c lake build streamContract`.
 
-Run one scenario with `nix develop -c bash tests/stream-contract.sh CS1` (likewise `CS2`, `CS3`, `CS4`, `CS5`),
-from the repository root. The script's exit status classifies the run exactly:
+Run one scenario with `nix develop -c bash tests/stream-contract.sh CS1` (likewise `CS2`, `CS3`, `CS4`, `CS5`,
+`CS6`), from the repository root. The script's exit status classifies the run exactly:
 
 | status | classification |
 | --- | --- |
@@ -32,7 +32,7 @@ setup failures; a peer that does not finish within the fixture's bounded wait is
 ## The fixture
 
 CS1-CS3 drive the deterministic in-process fake: two scripted byte chunks, a four-byte read cap, and a four-byte
-write cap, with close refusing subsequent operations. CS4 and CS5 start temporary Python peers on an IPv4
+write cap, with close refusing subsequent operations. CS4, CS5 and CS6 start temporary Python peers on an IPv4
 loopback address and read back the peer's own structured record and completion marker from the fixture's
 trap-cleaned temporary directory. A peer field that records bytes received from the client (`sync`, `payload`,
 `request`) may be present but empty when the client sent nothing; that empty capture reaches the scenario's
@@ -142,6 +142,28 @@ reads until all four arrive, flushes, closes, and then reads again on the same h
 `close=ok`, `refused=closed`. The `reads` and `partial` fields establish four one-byte results for the
 four-byte request. The peer record's `request` is the bytes received from the client and is `ping`, and the
 client's `read` field equals that peer record's `response`, which is `pong`.
+
+## CS6 — the re-typed TCP stream dictionary reports the typed carrier failure after close
+
+**Actor:** a downstream application caller using the connected TCP stream through the public
+`Tcp.connectedStream` dictionary.
+
+**Boundary:** the test executable through `nix develop -c bash tests/stream-contract.sh CS6`, against the
+fixture's temporary IPv4 loopback peer.
+
+**Given:** the peer sends `abcdefgh`, waits for the exact line `sync\n`, sends `ijkl`, then reads the payload;
+the client requests 64 bytes for each read, writes `sync\n` directly and `hello world` through the test-only
+consumer wrapper that caps each call at four bytes, flushes, closes, and reads once more.
+
+**When:** the caller runs the `tcp <port>` mode.
+
+**Then:** the one client record has `read=abcdefghijkl`, `partial=yes`, `write=hello world`, `writes=3`,
+`shortWrite=yes`, `flush=ok`, `close=ok`, `refused=yes`, and `detail=closed`. The contract binds the client's
+`read` to the peer's concatenated `sent` value and the client's `write` to the peer's actual received `payload`,
+requiring respectively `abcdefghijkl` and `hello world`; the peer's `sync` field is the escaped line `sync\n`
+and at least two client read calls are required. The post-close read is an error on the dictionary's
+`LeanIn.Net.Error` channel, and `detail` is the typed constructor name `closed`, not an `IO.Error` message
+string; the contract rejects `refused=no`, `detail=eof`, `detail=data`, and any other detail text.
 
 ## Close scope
 

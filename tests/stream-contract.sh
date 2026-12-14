@@ -6,9 +6,10 @@
 #   nix develop -c bash tests/stream-contract.sh CS3
 #   nix develop -c bash tests/stream-contract.sh CS4
 #   nix develop -c bash tests/stream-contract.sh CS5
+#   nix develop -c bash tests/stream-contract.sh CS6
 #
 # The fixture is local only: a deterministic in-process fake for CS1-CS3, and temporary Python loopback peers for
-# CS4 and CS5. It reaches no external network and reads no live clock. Its exit statuses classify a run exactly:
+# CS4, CS5 and CS6. It reaches no external network and reads no live clock. Its exit statuses classify a run exactly:
 #   0   the scenario passed
 #   1   the scenario's own Then failed (the subject's missing, repeated, malformed or empty record or field)
 #   2   setup only (a missing executable, an unavailable peer, port or peer output file, a structurally
@@ -77,7 +78,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/stream-contract.sh <CS1|CS2|CS3|CS4|CS5>"
+    "usage: nix develop -c bash tests/stream-contract.sh <CS1|CS2|CS3|CS4|CS5|CS6>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build streamContract"
@@ -498,14 +499,130 @@ PY
   note "CS5|ok|client=$rec|peer=$peer"
 }
 
+cs6() {
+  local portfile recf donef port out rc rec peer
+  local sent sync payload data reads partial wrote writes shortw flush close refused detail
+  portfile="$tmp/cs6.port"
+  recf="$tmp/cs6.rec"
+  donef="$tmp/cs6.done"
+
+  cat >"$tmp/cs6_peer.py" <<'PY'
+import socket, sys
+
+portf, recf, donef, label = sys.argv[1:5]
+sent = b""
+sync = b""
+payload = b""
+
+
+def esc(raw):
+    return (raw.decode("utf-8", "replace")
+            .replace("\\", "\\\\")
+            .replace("\n", "\\n")
+            .replace("|", "\\x7c"))
+
+
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+open(portf, "w").write(str(s.getsockname()[1]) + "\n")
+try:
+    c, _ = s.accept()
+    c.settimeout(60.0)
+    c.sendall(b"abcdefgh")
+    sent += b"abcdefgh"
+    while not sync.endswith(b"sync\n"):
+        d = c.recv(4096)
+        if not d:
+            break
+        sync += d
+    c.sendall(b"ijkl")
+    sent += b"ijkl"
+    while len(payload) < 11:
+        d = c.recv(4096)
+        if not d:
+            break
+        payload += d
+    c.close()
+except OSError:
+    pass
+finally:
+    try:
+        s.close()
+    except OSError:
+        pass
+    open(recf, "w").write("%s|peer|sent=%s|sync=%s|payload=%s\n"
+                          % (label, esc(sent), esc(sync), esc(payload)))
+    open(donef, "w").write("done\n")
+PY
+
+  python3 -u "$tmp/cs6_peer.py" "$portfile" "$recf" "$donef" CS6 >"$tmp/cs6.peer.log" 2>&1 &
+  server_pid=$!
+  port="$(echo_port "$portfile")" || setup_error "the CS6 loopback peer did not report its port"
+  out="$(bounded "$EXE" tcp "$port" 2>"$tmp/cs6.err")"
+  rc=$?
+  subject_status CS6 "$rc" "$out" "$tmp/cs6.err"
+  rec="$(only_record "$out" "streamContract|tcp|" CS6)"
+  wait_peer "$donef" "CS6 peer"
+  peer="$(peer_record "$recf" "CS6 peer")"
+  record_is "$(fields_of "$rec")" read reads partial write writes shortWrite flush close refused detail ||
+    then_failed "CS6: client record does not have the declared read/reads/partial/write/writes/shortWrite/flush/close/refused/detail shape: $rec"
+  peer_fields_is "$peer" "CS6|peer|" sent sync payload ||
+    setup_error "CS6 peer record does not have the declared sent/sync/payload shape" "record: [$peer]"
+  peer_value sent sent "$peer" "CS6 peer record"
+  peer_value sync sync "$peer" "CS6 peer record"
+  peer_value payload payload "$peer" "CS6 peer record"
+  bound_field data read "$rec" "CS6 client record"
+  bound_field reads reads "$rec" "CS6 client record"
+  bound_field partial partial "$rec" "CS6 client record"
+  bound_field wrote write "$rec" "CS6 client record"
+  bound_field writes writes "$rec" "CS6 client record"
+  bound_field shortw shortWrite "$rec" "CS6 client record"
+  bound_field flush flush "$rec" "CS6 client record"
+  bound_field close close "$rec" "CS6 client record"
+  bound_field refused refused "$rec" "CS6 client record"
+  bound_field detail detail "$rec" "CS6 client record"
+  [ "$sent" = "abcdefghijkl" ] ||
+    then_failed "CS6: the peer sent=[$sent] expected abcdefghijkl (peer record: $peer)"
+  [ "$sync" = 'sync\n' ] ||
+    then_failed "CS6: the peer's sync field=[$sync] expected the escaped line sync\\n (peer record: $peer)"
+  [ "$payload" = "hello world" ] ||
+    then_failed "CS6: the peer received payload=[$payload] expected hello world (peer record: $peer)"
+  [ "$data" = "$sent" ] ||
+    then_failed "CS6: client read=[$data] differs from the peer's sent=[$sent]"
+  [ "$data" = "abcdefghijkl" ] ||
+    then_failed "CS6: client read=[$data] expected abcdefghijkl (record: $rec)"
+  [ "$wrote" = "$payload" ] ||
+    then_failed "CS6: client write=[$wrote] differs from the peer's received payload=[$payload]"
+  [ "$partial" = "yes" ] || then_failed "CS6: partial=[$partial] expected yes (record: $rec)"
+  [ "$writes" = "3" ] ||
+    then_failed "CS6: writes=[$writes] expected 3 (record: $rec)"
+  [ "$shortw" = "yes" ] || then_failed "CS6: shortWrite=[$shortw] expected yes (record: $rec)"
+  [ "$flush" = "ok" ] || then_failed "CS6: flush=[$flush] expected ok (record: $rec)"
+  [ "$close" = "ok" ] || then_failed "CS6: close=[$close] expected ok (record: $rec)"
+  [ "$refused" = "yes" ] || then_failed "CS6: refused=[$refused] expected yes (record: $rec)"
+  [ "$detail" = "closed" ] ||
+    then_failed "CS6: detail=[$detail] expected the typed carrier failure name closed (record: $rec)"
+  case "$reads" in
+  '' | *[!0-9]*)
+    then_failed "CS6: the reads field is not a count (record: $rec)"
+    ;;
+  esac
+  [ "$reads" -ge 2 ] ||
+    then_failed "CS6: reads=[$reads] but the two reads require at least two calls (record: $rec)"
+  note "CS6|ok|client=$rec|peer=$peer"
+}
+
 case "$scenario" in
 CS1) cs1 ;;
 CS2) cs2 ;;
 CS3) cs3 ;;
 CS4) cs4 ;;
 CS5) cs5 ;;
+CS6) cs6 ;;
 *)
-  setup_error "unknown scenario: $scenario" "expected CS1-CS5"
+  setup_error "unknown scenario: $scenario" "expected CS1-CS6"
   ;;
 esac
 

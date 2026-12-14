@@ -33,6 +33,15 @@ open LeanIn.Net
 private def ioAct {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
   Task.EAsync.ofAsync (Task.Async.ofIO act)
 
+private def netAct {α : Type} (act : IO α) : Task.EAsync LeanIn.Net.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+/-- Lift an `IO.Error` channel action onto the transport channel, preserving the carrier's description. -/
+private def toNet {α : Type} (a : Task.EAsync IO.Error α) : Task.EAsync LeanIn.Net.Error α :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v => .ok v
+    | .error e => .error (LeanIn.Net.Error.ofIO e)) ctx') ctx⟩
+
 private def capture {ε α : Type} (a : Task.EAsync ε α) : Task.EAsync ε (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
@@ -240,11 +249,11 @@ private def runFake (closeRefused : Bool) : IO UInt32 := do
 
 private def runTcp (port : UInt16) : IO UInt32 := do
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
-  let prog : Task.EAsync IO.Error Unit := do
-    let c ← LeanIn.Net.Tcp.connect (LeanIn.Runtime.loopback port)
-    let stream : ConnectedStream IO.Error LeanIn.Net.Tcp.Client := LeanIn.Net.Tcp.connectedStream
-    let eof := IO.userError "streamContract tcp: the peer closed before the scripted bytes arrived"
-    let zero := IO.userError "streamContract tcp: write made no progress"
+  let prog : Task.EAsync LeanIn.Net.Error Unit := do
+    let c ← toNet (LeanIn.Net.Tcp.connect (LeanIn.Runtime.loopback port))
+    let stream : ConnectedStream LeanIn.Net.Error LeanIn.Net.Tcp.Client := LeanIn.Net.Tcp.connectedStream
+    let eof := LeanIn.Net.Error.io "streamContract tcp: the peer closed before the scripted bytes arrived"
+    let zero := LeanIn.Net.Error.io "streamContract tcp: write made no progress"
     let (first, reads1, partial1) ← readExactly stream c 8 64 eof
     let (syncBytes, syncCalls) ← writeAll stream c "sync\n".toUTF8 zero
     let (second, reads2, partial2) ← readExactly stream c 4 64 eof
@@ -254,25 +263,25 @@ private def runTcp (port : UInt16) : IO UInt32 := do
     stream.close c
     -- Only a captured error is a refusal; EOF or returned data is an observed non-refusal with its own detail.
     let (refused, detail) ← match ← capture (stream.read c 1) with
-      | .error err => pure (true, toString err)
+      | .error err => pure (true, netName err)
       | .ok none => pure (false, "eof")
       | .ok (some _) => pure (false, "data")
     let sawShort := partial1 || partial2
     let shortWrite := payloadCalls > 1
     unless first.size == 8 && String.fromUTF8! first == "abcdefgh" do
-      throw (IO.userError s!"streamContract tcp: first read {String.fromUTF8! first}")
+      throw (LeanIn.Net.Error.io s!"streamContract tcp: first read {String.fromUTF8! first}")
     unless syncBytes == 5 && syncCalls == 1 do
-      throw (IO.userError s!"streamContract tcp: sync write accepted={syncBytes} calls={syncCalls}")
+      throw (LeanIn.Net.Error.io s!"streamContract tcp: sync write accepted={syncBytes} calls={syncCalls}")
     unless second.size == 4 && String.fromUTF8! second == "ijkl" do
-      throw (IO.userError s!"streamContract tcp: second read {String.fromUTF8! second}")
+      throw (LeanIn.Net.Error.io s!"streamContract tcp: second read {String.fromUTF8! second}")
     unless payloadBytes == 11 do
-      throw (IO.userError s!"streamContract tcp: payload accepted={payloadBytes}")
-    ioAct (IO.println s!"streamContract|tcp|read={String.fromUTF8! (first ++ second)}|reads={reads1 + reads2}|partial={yesNo sawShort}|write=hello world|writes={payloadCalls}|shortWrite={yesNo shortWrite}|flush=ok|close=ok|refused={yesNo refused}|detail={detail}")
-  let outcome : Except IO.Error Unit ← Runtime.run e prog
+      throw (LeanIn.Net.Error.io s!"streamContract tcp: payload accepted={payloadBytes}")
+    netAct (IO.println s!"streamContract|tcp|read={String.fromUTF8! (first ++ second)}|reads={reads1 + reads2}|partial={yesNo sawShort}|write=hello world|writes={payloadCalls}|shortWrite={yesNo shortWrite}|flush=ok|close=ok|refused={yesNo refused}|detail={detail}")
+  let outcome : Except LeanIn.Net.Error Unit ← Runtime.run e prog
   Runtime.Io.stop
   match outcome with
   | .ok () => return 0
-  | .error err => IO.eprintln s!"streamContract|tcp|error={err}"; return 1
+  | .error err => IO.eprintln s!"streamContract|tcp|error={netName err}"; return 1
 
 /-! ## The pinned-client consumer -/
 

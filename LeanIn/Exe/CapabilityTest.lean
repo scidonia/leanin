@@ -25,11 +25,29 @@ open LeanIn.Net
 private def ioAct {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
   Task.EAsync.ofAsync (Task.Async.ofIO act)
 
+private def netAct {α : Type} (act : IO α) : Task.EAsync LeanIn.Net.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+/-- Lift an `IO.Error` channel action onto the transport channel, preserving the carrier's description. -/
+private def toNet {α : Type} (a : Task.EAsync IO.Error α) : Task.EAsync LeanIn.Net.Error α :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v => .ok v
+    | .error e => .error (LeanIn.Net.Error.ofIO e)) ctx') ctx⟩
+
 /-- A computation's failure as a value, so a scenario can report the constructor it observed. -/
 private def capture {ε α : Type} (a : Task.EAsync ε α) : Task.EAsync ε (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
 private def yesNo (b : Bool) : String := if b then "yes" else "no"
+
+private def netName : LeanIn.Net.Error → String
+  | .connect _ => "connect"
+  | .dns _     => "dns"
+  | .deadline  => "deadline"
+  | .cancelled => "cancelled"
+  | .busy      => "busy"
+  | .closed    => "closed"
+  | .io _      => "io"
 
 /-! ## Shared consumer steps over `ConnectedStream` -/
 
@@ -155,42 +173,42 @@ private def freshFake : IO FakeState :=
 
 private def runListenerConnector : IO UInt32 := do
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
-  let prog : Task.EAsync IO.Error Unit := do
+  let prog : Task.EAsync LeanIn.Net.Error Unit := do
     let listener : Listener IO.Error Runtime.Listener LeanIn.Net.Tcp.Client := LeanIn.Net.Tcp.listener
     let connector : Connector IO.Error LeanIn.Net.Tcp.Client := LeanIn.Net.Tcp.connector
-    let stream : ConnectedStream IO.Error LeanIn.Net.Tcp.Client := LeanIn.Net.Tcp.connectedStream
-    let l ← listener.bind (Runtime.loopback 0)
-    let bound ← listener.sockName l
+    let stream : ConnectedStream LeanIn.Net.Error LeanIn.Net.Tcp.Client := LeanIn.Net.Tcp.connectedStream
+    let l ← toNet (listener.bind (Runtime.loopback 0))
+    let bound ← toNet (listener.sockName l)
     let port ← match bound with
       | .v4 a => pure a.port
-      | .v6 _ => throw (IO.userError "capabilityTest: the loopback listener did not bind an IPv4 address")
+      | .v6 _ => throw (LeanIn.Net.Error.io "capabilityTest: the loopback listener did not bind an IPv4 address")
     let payload := "capability".toUTF8
-    let clientSide : Task.EAsync IO.Error Nat := do
-      let c ← connector.connect (Runtime.loopback port)
+    let clientSide : Task.EAsync LeanIn.Net.Error Nat := do
+      let c ← toNet (connector.connect (Runtime.loopback port))
       let accepted ← stream.write c payload
       stream.flush c
       stream.close c
       return accepted
     let sent ← Task.EAsync.ofAsync (Task.Async.spawn clientSide)
-    let server ← listener.accept l
-    let eof := IO.userError "capabilityTest: the accepted connection ended before the payload arrived"
+    let server ← toNet (listener.accept l)
+    let eof := LeanIn.Net.Error.io "capabilityTest: the accepted connection ended before the payload arrived"
     let (received, reads, sawShort) ← readExactly stream server payload.size 64 eof
-    let sentResult ← Task.EAsync.ofAsync (Task.Async.await (sent : Task.Task (Except IO.Error Nat)))
+    let sentResult ← Task.EAsync.ofAsync (Task.Async.await (sent : Task.Task (Except LeanIn.Net.Error Nat)))
     let sentBytes ← match sentResult with
       | .ok n => pure n
       | .error err => throw err
     stream.close server
-    listener.close l
+    toNet (listener.close l)
     unless sentBytes == payload.size do
-      throw (IO.userError s!"capabilityTest: the connector accepted {sentBytes} bytes")
+      throw (LeanIn.Net.Error.io s!"capabilityTest: the connector accepted {sentBytes} bytes")
     unless received == payload do
-      throw (IO.userError s!"capabilityTest: the listener accepted {received.size} bytes, not the connector's {payload.size}")
-    ioAct (IO.println s!"capabilityTest|listener-connector|listener=bind,sockName,accept,close|connector=connect|bound=v4|port={port}|sent={sentBytes}|received={received.size}|payload={String.fromUTF8! received}|match={yesNo (received == payload)}|reads={reads}|partial={yesNo sawShort}|close=ok")
-  let outcome : Except IO.Error Unit ← Runtime.run e prog
+      throw (LeanIn.Net.Error.io s!"capabilityTest: the listener accepted {received.size} bytes, not the connector's {payload.size}")
+    netAct (IO.println s!"capabilityTest|listener-connector|listener=bind,sockName,accept,close|connector=connect|bound=v4|port={port}|sent={sentBytes}|received={received.size}|payload={String.fromUTF8! received}|match={yesNo (received == payload)}|reads={reads}|partial={yesNo sawShort}|close=ok")
+  let outcome : Except LeanIn.Net.Error Unit ← Runtime.run e prog
   Runtime.Io.stop
   match outcome with
   | .ok () => return 0
-  | .error err => IO.eprintln s!"capabilityTest|listener-connector|error={err}"; return 1
+  | .error err => IO.eprintln s!"capabilityTest|listener-connector|error={netName err}"; return 1
 
 /-! ## C2: a stream-only fake satisfies `ConnectedStream` -/
 
