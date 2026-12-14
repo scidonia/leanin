@@ -1010,6 +1010,18 @@ held at a plain latch item, acknowledged before the target drive, so the cancell
 cell is unresolved and no queued completion can run first; no drive's join is awaited on that executor.
 A process-wide move-record table admits at most 8192 concurrent in-flight rehome operations. When the table is exhausted, `Conn.rehome` returns a typed `userError` naming the exhausted move-record table; it does not misreport the move as pre-commit or silently drop the target handoff.
 
+The implementation uses three non-private cross-module Lean declarations as in-repository internal
+bridges: `CarrierLoop.installOwnerWake` installs the callback that ends a loop owner's executor park,
+`Io.wakeCarrierLoop` ends both an idle owner's native poll and its installed executor park, and
+`Task.Cancel.reserveCompleted` is the settlement bridge `Io.rehome` calls at its native commit point.
+They are non-private because they cross module boundaries, not because they are advertised Lean-private
+names; they are not supported consumer-facing API, carry no downstream stability promise, and are not
+for downstream use. The fixture reaches `Io.wakeCarrierLoop` only through its private test-local
+`wakeOwnerLoop` alias, which neither widens the helper nor promises anything about its shape: the
+runtime helper is not a new supported user route. This change adds no new supported consumer-facing
+API. RH20's stop path remains the existing `CarrierLoop.stop` reached through the fixture's private
+`carrierLoopStopAlias`; no public stop route is exposed.
+
 ## RH20 — an off-owner stop is refused and the owner still tears the loop down
 
 **Actor.** A scenario driver thread and a distinct owner thread holding one live, bound carrier loop.
