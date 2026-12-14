@@ -1,0 +1,117 @@
+module
+
+public import LeanIn.Net.Capability
+public import LeanIn.Net.Pipe
+public import LeanIn.Runtime.Io
+
+public section
+/-!
+# Filesystem-path Unix-domain listeners and clients
+
+This module adds the filesystem-namespace Unix-domain-socket route: `listener` binds a path and accepts
+connections through the shared `LeanIn.Net.Listener` capability, and `connector` reaches a path through the
+shared `LeanIn.Net.Connector` capability. Both endpoint types are the path's `ByteArray` bytes, and both
+handles are the existing `Runtime.Conn`, so an accepted or connected socket is driven through
+`LeanIn.Net.Pipe.connectedStream` and every read, write and close is the established runtime operation.
+
+The listener and connector are the same capabilities an IP transport implements; only the endpoint
+representation differs. That is why `sockName` reports the exact bytes the caller bound: a path listener
+chooses nothing the caller did not name, so there is no ephemeral name to discover.
+
+## What the route accepts
+
+A path is the name of one entry in the filesystem namespace. The supported targets are the Linux targets this
+repository builds. The route refuses, before any native submission, an empty path, a path containing a NUL
+byte, and a path longer than 107 bytes: the non-`*2` `uv_pipe_bind`/`uv_pipe_connect` calls this route uses
+truncate a name at the platform's `sun_path` capacity, which on Linux is 108 bytes including its terminating
+NUL. 107 bytes is therefore the longest name that still names the entry the caller asked for, and a longer one
+is refused rather than bound to a truncated name. Linux abstract names (the `@name` spelling) are unsupported:
+they need the length-carrying `uv_pipe_bind2`/`uv_pipe_connect2` calls, while this route uses the plain calls
+and its validation refuses the leading NUL that would express an abstract name. The capacity is Linux's; a
+future non-Linux POSIX target needs its own cap, re-derived from that platform's `sun_path` and the calls it
+offers.
+
+The surface is POSIX `AF_UNIX` filesystem-path sockets. This repository has no Windows build target, and
+`uv_pipe_t` means a Windows named pipe there rather than a filesystem path; that meaning is out of scope for
+this route until `scidonia/leanin#60`, and no Windows or named-pipe semantics are promised. Abstract-namespace
+names, descriptor passing and peer credential or address properties are likewise outside this route. The
+accepted and connected handles carry bytes; the carrier's existing `Conn` observations remain the only
+ownership information they expose.
+
+## Binding and the path's lifetime
+
+A bind never unlinks an existing path. If the name is already occupied, the bind fails and whatever occupies it
+is left byte-for-byte untouched, because the name is the caller's until a bind succeeds. Once a bind succeeds
+libuv owns the name: the queued native close removes the pathname when the owner loop applies it. `close` stays
+queue-based like every other listener close and does not itself drain the loop. At the public `Runtime.runOn`
+completion boundary, that driver's post-completion non-blocking iterations apply the queued close before
+`runOn` returns, so the pathname is absent there with no additional drive. That is not an immediate-rebind
+promise: the route guarantees absence at that boundary, not that a new bind at the same name is accepted at
+that moment.
+
+The removal is by name, not by identity. libuv unlinks the pathname it stored at bind time and does not check
+that the entry now at that name is the one the listener created, so an entry created or replaced there while
+the listener is still live may also be removed when the close is applied. A caller must not rely on such a
+replacement entry being preserved.
+-/
+
+namespace LeanIn.Net.Unix
+
+/-- Run one runtime `IO` action as this capability's failing computation. A listener bind or close reports its
+refusal through the carrier's error channel, so an `IO.Error` it raises is delivered as the computation's
+failure value rather than escaping the step as a thrown exception the caller's `try` cannot observe. -/
+private def liftIOError {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  ⟨fun k ctx => do
+    let r ← try
+        pure (Except.ok (← act))
+      catch e => pure (Except.error e)
+    k r ctx⟩
+
+private structure ListenerImpl where
+  inner : Runtime.Listener
+  path : ByteArray
+
+/-- The operations behind a path listener, kept in a private spec so the public handle has no eliminator: a
+caller can hold it and hand it back to the capability but cannot reach the runtime listener, or the private
+placeholder its IP-address field carries, from outside this module. -/
+private structure ListenerSpec where
+  ty : Type
+  ofImpl : ListenerImpl → ty
+  toImpl : ty → ListenerImpl
+
+private def listenerSpecImpl : ListenerSpec where
+  ty := ListenerImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque listenerSpec : ListenerSpec := listenerSpecImpl
+
+/-- **A listener bound by this route.** The shared runtime listener carries the accept and close operations;
+the path the caller supplied is what `sockName` reports. The representation is private, so the runtime handle
+and the placeholder address it has to store for an IP-shaped field are not exposed. -/
+def Listener : Type := listenerSpec.ty
+
+private def Listener.ofImpl (l : ListenerImpl) : Listener := listenerSpec.ofImpl l
+private def Listener.toImpl (l : Listener) : ListenerImpl := listenerSpec.toImpl l
+
+/-- **The `Listener` capability over filesystem-path endpoints.** `bind` validates the path and binds it on
+the calling thread's carrier loop (or the default context when the thread owns no loop), `sockName` returns
+the bound bytes unchanged, `accept` is the established runtime accept, and `close` is the queue-based listener
+close whose applied native close removes the path. -/
+def listener : LeanIn.Net.Listener IO.Error Listener Runtime.Conn ByteArray where
+  bind := fun path => do
+    let inner ← liftIOError (Runtime.Io.startPipeListener path)
+    return Listener.ofImpl ⟨inner, path⟩
+  sockName := fun l => pure (Listener.toImpl l).path
+  accept := fun l => Runtime.Io.accept (Listener.toImpl l).inner
+  close := fun l => liftIOError (Runtime.Io.Listener.close (Listener.toImpl l).inner)
+
+/-- **The `Connector` capability over filesystem-path endpoints.** `connect` validates the path and reaches it
+on the calling thread's carrier loop (or the default context when the thread owns no loop), returning the
+existing `Runtime.Conn`; a missing or refused path is reported as an `IO.Error` carrying libuv's status. -/
+def connector : LeanIn.Net.Connector IO.Error Runtime.Conn ByteArray where
+  connect := fun path => Runtime.Io.connectPipe path
+
+end LeanIn.Net.Unix
+
+end

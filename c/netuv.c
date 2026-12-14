@@ -128,6 +128,7 @@
 #define SUB_LISTENER_STOP 9
 #define SUB_ACCEPT_FD 10
 #define SUB_PIPE_OPEN 11
+#define SUB_PIPE_CONNECT 12
 
 /* The most carriers one fallback listener can dispatch to. A group larger than this refuses to start rather
    than silently dropping a target's share of the connections. */
@@ -224,6 +225,19 @@ typedef struct {
   int refs;
   int timed;
 } connect_req_t;
+
+/* One filesystem-path connect: the same completion, deadline and reference shape as `connect_req_t`, with the
+   started `uv_pipe_t` reachable through the slot's own `pipe` field rather than a TCP handle. */
+typedef struct {
+  uv_connect_t req;
+  uv_timer_t timer;
+  conn_t *c;
+  uint32_t token;
+  uint64_t ticket;
+  int done;
+  int refs;
+  int timed;
+} pipe_connect_req_t;
 
 /* A connection taken off the backlog when no slot was free, so the listener does not spin on it. Heap-allocated
    because the handle outlives the callback that created it: libuv closes it in a later pass. */
@@ -618,6 +632,10 @@ struct loop_ctx {
   ctx_entry *reg;
   uv_loop_t *loop;
   uv_tcp_t server;
+  /* A filesystem-path listener's handle, or NULL while this context has none. Only one listening handle is
+     live at a time: `listening` says one exists, and exactly one of `pipe_server` and the embedded TCP
+     `server` names it. */
+  uv_pipe_t *pipe_server;
   int server_ref; /* one live-use reference while the embedded listening handle exists */
   uv_async_t async;
   uv_timer_t wheel_timer;
@@ -1529,6 +1547,28 @@ static void on_server_close(uv_handle_t *h) {
   ctx_cb_release(ctx);
 }
 
+/* A filesystem-path listener's handle is this context's own allocation, so its close callback frees it and
+   publishes the absence before dropping the listening reference the bind took. */
+static void on_pipe_server_close(uv_handle_t *h) {
+  loop_ctx *ctx = (loop_ctx *)h->data;
+  ctx->pipe_server = NULL;
+  ctx->server_ref = 0;
+  ctx_cb_release(ctx);
+  free(h);
+}
+
+/* Close whichever listening handle this context owns. Both are loop-affine, so the caller is the loop's
+   owner. `uv_is_closing` keeps a repeated close request from touching the same handle twice; the pipe
+   handle's pointer is cleared only by its close callback, so it stays valid until libuv is done with it. */
+static void close_listening_handle(loop_ctx *ctx) {
+  if (ctx->pipe_server != NULL) {
+    if (!uv_is_closing((uv_handle_t *)ctx->pipe_server))
+      uv_close((uv_handle_t *)ctx->pipe_server, on_pipe_server_close);
+  } else if (!uv_is_closing((uv_handle_t *)&ctx->server)) {
+    uv_close((uv_handle_t *)&ctx->server, on_server_close);
+  }
+}
+
 static void on_signal_close(uv_handle_t *h) {
   loop_ctx *ctx = (loop_ctx *)h->data;
   ctx->signal_ref = 0;
@@ -1860,6 +1900,125 @@ static void on_connect_timeout(uv_timer_t *h) {
   push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ETIMEDOUT, cr->token, cr->ticket);
 }
 
+/* **Accept one filesystem-path connection.** A pipe listener's accepted handle is a `uv_pipe_t` allocated for
+   the slot, which `conn_stream`/`conn_handle` already select exactly as they do for an adopted pair end. There
+   is no Nagle setting and no peer address for this route, so only the acceptance is recorded. */
+static void on_pipe_conn(uv_stream_t *server, int status) {
+  loop_ctx *ctx = (loop_ctx *)server->data;
+  if (status < 0) {
+    /* A client that vanished, or a readiness this callback consumed, leaves nothing to accept and the next
+       connection is taken normally, so those two statuses are not reported. Every other native failure is,
+       because an accept parked in Lean would otherwise wait on a listener that cannot hand it the connection. */
+    if (status == UV_ECONNABORTED || status == UV_EAGAIN) return;
+    push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)status, 0);
+    return;
+  }
+  conn_t *c = slot_alloc(ctx);
+  if (c == NULL) {
+    /* No free slot. Take the client off the backlog anyway, so the listening pipe does not stay readable and
+       spin this callback, and report it so the pending accept fails loudly. A failure to allocate or initialize
+       the reject handle, or a native accept failure, is reported as the accept failure it is rather than as a
+       full slot table. Transient statuses mean no client reached the reject handle, so they are not reported;
+       the listener stays open throughout. */
+    uv_pipe_t *r = malloc(sizeof(*r));
+    if (r == NULL) {
+      push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_ENOMEM, 0);
+      return;
+    }
+    int init_status = uv_pipe_init(ctx->loop, r, 0);
+    if (init_status != 0) {
+      free(r);
+      push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)init_status, 0);
+      return;
+    }
+    r->data = NULL;
+    int accept_status = uv_accept(server, (uv_stream_t *)r);
+    if (accept_status != 0) {
+      uv_close((uv_handle_t *)r, on_reject_close);
+      if (accept_status != UV_ECONNABORTED && accept_status != UV_EAGAIN)
+        push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)accept_status, 0);
+      return;
+    }
+    uv_close((uv_handle_t *)r, on_reject_close);
+    push_ev(ctx, EV_NO_SLOT, 0, 0, 0);
+    return;
+  }
+  uv_pipe_t *p = malloc(sizeof(*p));
+  if (p == NULL) {
+    /* No handle was initialized for this slot, so it is released here rather than through a close callback. */
+    if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+    c->used = 0; c->id = 0; c->owner = NULL;
+    if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+    ctx_cb_release(ctx);
+    push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)UV_ENOMEM, 0);
+    return;
+  }
+  uv_pipe_init(ctx->loop, p, 0);
+  p->data = c;
+  c->pipe = p;
+  int r = uv_accept(server, (uv_stream_t *)p);
+  if (r != 0) {
+    /* The handle was initialized for this slot, so the generic close path frees it and retires the slot. The
+       failure event is queued before that close callback runs, so a parked accept sees the cause before reuse. */
+    uv_close((uv_handle_t *)p, on_close);
+    if (r != UV_ECONNABORTED && r != UV_EAGAIN)
+      push_ev(ctx, EV_ACCEPT_FAIL, 0, (uint64_t)(int64_t)r, 0);
+    return;
+  }
+  ctx->cnt[CNT_ACCEPT]++;
+  push_ev(ctx, EV_ACCEPT, (uint64_t)c->id, 0, 0);
+}
+
+static void pipe_cr_release(pipe_connect_req_t *cr) {
+  if (cr == NULL || --cr->refs != 0) return;
+  loop_ctx *ctx = cr->c != NULL ? cr->c->owner : NULL;
+  free(cr);
+  /* Released only once both the connect callback and the timeout timer are done with the request. */
+  ctx_cb_release(ctx);
+}
+
+static void on_pipe_connect_timer_close(uv_handle_t *h) {
+  pipe_cr_release((pipe_connect_req_t *)h->data);
+}
+
+/* **A filesystem-path connect completed.** The completion reuses the established connect events, so the Lean
+   waiter is resolved by the token and ticket exactly as an IP connect's is. A failure closes the slot through
+   the generic pipe close path; a success leaves the connected pipe in the slot. */
+static void on_pipe_connect(uv_connect_t *req, int status) {
+  pipe_connect_req_t *cr = (pipe_connect_req_t *)req;
+  conn_t *c = cr->c;
+  loop_ctx *ctx = c->owner;
+  uint32_t token = cr->token;
+  if (cr->done) { pipe_cr_release(cr); return; }
+  cr->done = 1;
+  if (cr->timed) {
+    uv_timer_stop(&cr->timer);
+    uv_close((uv_handle_t *)&cr->timer, on_pipe_connect_timer_close);
+  }
+  if (status < 0) {
+    if (!uv_is_closing(conn_handle(c)))
+      uv_close(conn_handle(c), on_close);
+    push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)status, token, cr->ticket);
+    pipe_cr_release(cr);
+    return;
+  }
+  push_ev(ctx, EV_CONNECT, (uint64_t)c->id, token, cr->ticket);
+  pipe_cr_release(cr);
+}
+
+static void on_pipe_connect_timeout(uv_timer_t *h) {
+  pipe_connect_req_t *cr = (pipe_connect_req_t *)h->data;
+  loop_ctx *ctx = cr->c->owner;
+  if (cr->done) return;
+  cr->done = 1;
+  uv_timer_stop(&cr->timer);
+  uv_close((uv_handle_t *)&cr->timer, on_pipe_connect_timer_close);
+  conn_t *c = cr->c;
+  if (c != NULL && !uv_is_closing(conn_handle(c)))
+    uv_close(conn_handle(c), on_close);
+  push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ETIMEDOUT, cr->token, cr->ticket);
+}
+
 static void on_shutdown(uv_shutdown_t *req, int status) {
   shutdown_req_t *sh = (shutdown_req_t *)req;
   conn_t *c = sh->c;
@@ -1952,6 +2111,41 @@ LEAN_EXPORT lean_object *np_uv_ctx_connect6_t(uint64_t handle, lean_object *addr
   s->kind = SUB_CONNECT; s->want = port;
   s->token = token; s->timeout = timeout_ms; s->ticket = ticket; s->epoch = ctx->epoch;
   s->family = 6; memcpy(s->a6, lean_sarray_cptr(addr), 16); s->fd = -1;
+  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  uv_mutex_unlock(&ctx->sub_lock);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
+}
+
+/* Submit an outbound filesystem-path connect. `path` is the pathname bytes, without a trailing NUL; a name
+   the filesystem namespace cannot hold is refused here as well as at the public surface, so no truncated name
+   ever reaches `uv_pipe_connect`. The token identifies the Lean waiter and the ticket its registration; the
+   loop allocates the slot and starts the pipe, so a carrier never touches `ctx->conns`. The name is copied
+   into the submission because it outlives this call; libuv copies it again into the handle. Returns 1 when
+   queued and 0 when the loop is gone, the submission queue is full, a nonzero context has already been
+   stopped, or the bytes are not a usable path. */
+LEAN_EXPORT lean_object *np_uv_ctx_pipe_connect(uint64_t handle, lean_object *path, uint32_t token,
+                                                uint32_t timeout_ms, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!ctx->mutex_up) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  size_t n = lean_sarray_size(path);
+  const char *src = lean_sarray_cptr(path);
+  if (n == 0 || n > 107 || memchr(src, 0, n) != NULL)
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  char *copy = malloc(n + 1);
+  if (copy == NULL) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  memcpy(copy, src, n);
+  copy[n] = '\0';
+  uv_mutex_lock(&ctx->sub_lock);
+  if (ctx->loop == NULL || ctx->sub_n >= MAX_SUBMIT || (handle != 0 && ctx->stopping)) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    free(copy);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  submit_t *s = &ctx->sub[ctx->sub_n++];
+  memset(s, 0, sizeof(*s));
+  s->kind = SUB_PIPE_CONNECT; s->p = copy; s->n = n;
+  s->token = token; s->timeout = timeout_ms; s->ticket = ticket; s->epoch = ctx->epoch;
+  s->family = 0; s->fd = -1;
   if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
@@ -2456,6 +2650,67 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     }
     return;
   }
+  if (s->kind == SUB_PIPE_CONNECT) {
+    /* The slot and its pipe handle are allocated here, on the loop that will own both, and the completion is
+       the established connect event pair. The name was validated and copied when the submission was queued. */
+    conn_t *nc = slot_alloc(ctx);
+    if (nc == NULL) {
+      free(s->p);
+      push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ENOMEM, s->token, s->ticket);
+      return;
+    }
+    uv_pipe_t *p = malloc(sizeof(*p));
+    if (p == NULL) {
+      free(s->p);
+      if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+      nc->used = 0; nc->id = 0; nc->owner = NULL;
+      if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+      ctx_cb_release(ctx);
+      push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ENOMEM, s->token, s->ticket);
+      return;
+    }
+    int init = uv_pipe_init(ctx->loop, p, 0);
+    if (init != 0) {
+      free(p);
+      free(s->p);
+      if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+      nc->used = 0; nc->id = 0; nc->owner = NULL;
+      if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+      ctx_cb_release(ctx);
+      push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)init, s->token, s->ticket);
+      return;
+    }
+    p->data = nc;
+    nc->pipe = p;
+    pipe_connect_req_t *cr = malloc(sizeof(pipe_connect_req_t));
+    if (cr == NULL) {
+      free(s->p);
+      uv_close((uv_handle_t *)p, on_close);
+      push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_ENOMEM, s->token, s->ticket);
+      return;
+    }
+    cr->c = nc; cr->token = s->token; cr->ticket = s->ticket;
+    cr->done = 0; cr->refs = 2; cr->timed = s->timeout > 0;
+    if (s->timeout > 0) {
+      if (uv_timer_init(ctx->loop, &cr->timer) != 0) {
+        free(cr);
+        free(s->p);
+        uv_close((uv_handle_t *)p, on_close);
+        push_ev(ctx, EV_CONNECT_FAIL, (uint64_t)(int64_t)UV_EINVAL, s->token, s->ticket);
+        return;
+      }
+      cr->timer.data = cr;
+      uv_timer_start(&cr->timer, on_pipe_connect_timeout, (uint64_t)s->timeout, 0);
+    } else {
+      cr->refs = 1;
+    }
+    /* The completion callback, or its timeout timer's close, is the last user of this context; both retire
+       through `pipe_cr_release`. */
+    ctx_cb_acquire(ctx);
+    uv_pipe_connect(&cr->req, p, s->p, on_pipe_connect);
+    free(s->p);
+    return;
+  }
   if (s->kind == SUB_LISTENER_STOP) {
     /* Close this loop's own listening handle without stopping the loop (a reuseport sibling, a shared
        socket join, or the fallback's target set may still be serving the port). The handle is closed on
@@ -2466,8 +2721,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     ctx->accept_armed = 0;
     uv_mutex_unlock(&ctx->sub_lock);
     if (ctx->listening) {
-      if (!uv_is_closing((uv_handle_t *)&ctx->server))
-        uv_close((uv_handle_t *)&ctx->server, on_server_close);
+      close_listening_handle(ctx);
       ctx->listening = 0;
       ctx->listener_mode = 0;
     }
@@ -2790,8 +3044,7 @@ static void close_all(loop_ctx *ctx) {
   if (ctx->wheel_timer_up) { uv_close((uv_handle_t *)&ctx->wheel_timer, NULL); ctx->wheel_timer_up = 0; }
   if (ctx->signal_up) { uv_close((uv_handle_t *)&ctx->signal, on_signal_close); ctx->signal_up = 0; }
   if (ctx->listening) {
-    if (!uv_is_closing((uv_handle_t *)&ctx->server))
-      uv_close((uv_handle_t *)&ctx->server, on_server_close);
+    close_listening_handle(ctx);
     ctx->listening = 0;
     ctx->listener_mode = 0;
   }
@@ -2949,6 +3202,51 @@ static void discard_server(loop_ctx *ctx) {
   int active = 1;
   for (int i = 0; i < 8 && active != 0; i++)
     active = uv_run(ctx->loop, UV_RUN_NOWAIT);
+}
+
+/* Bind `name` as a filesystem-namespace listening path and install the pipe accept callback. `name` is
+   NUL-terminated and at most 107 bytes, so no truncation can reach `uv_pipe_bind`. The rule is the same one a
+   TCP bind follows: one listener at a time, but a loop created by an earlier connect or timer is reused rather
+   than refused.
+
+   A refused bind or listen releases only the failed handle and leaves the rest of the loop untouched: an
+   occupied pathname is the caller's ordinary failure, and libuv does not remove a path it failed to bind (so
+   the caller's file survives). A successful bind records the name in the handle, and libuv removes the path
+   itself when the loop applies the handle's close. */
+static int start_pipe_listener(loop_ctx *ctx, const char *name) {
+  if (ctx->listening) return 0;
+  if (!ensure_loop(ctx)) return 0;
+  uv_pipe_t *p = malloc(sizeof(*p));
+  if (p == NULL) return 0;
+  if (uv_pipe_init(ctx->loop, p, 0) != 0) { free(p); return 0; }
+  p->data = ctx;
+  if (!ctx->server_ref) { ctx->server_ref = 1; ctx_cb_acquire(ctx); }
+  ctx->pipe_server = p;
+  if (uv_pipe_bind(p, name) != 0 || uv_listen((uv_stream_t *)p, 511, on_pipe_conn) != 0) {
+    if (!uv_is_closing((uv_handle_t *)p)) uv_close((uv_handle_t *)p, on_pipe_server_close);
+    int active = 1;
+    for (int i = 0; i < 8 && active != 0; i++) active = uv_run(ctx->loop, UV_RUN_NOWAIT);
+    return 0;
+  }
+  ctx->listening = 1;
+  ctx->listener_mode = 0;
+  return 1;
+}
+
+/* **Bind a filesystem-path listener on `ctx`.** The path is a NUL-free name of at most 107 bytes, which the
+   public surface already checked; a name outside that shape is refused here as well, so a truncated name is
+   never submitted. Returns 1 when the context now owns a listening pipe, 0 on any refusal or bind failure. */
+LEAN_EXPORT lean_object *np_uv_ctx_start_pipe(uint64_t handle, lean_object *path) {
+  CTX_ADMIT_AFFINE(handle, lean_io_result_mk_ok(lean_box_uint32(0)));
+  size_t n = lean_sarray_size(path);
+  const char *src = lean_sarray_cptr(path);
+  if (n == 0 || n > 107 || memchr(src, 0, n) != NULL)
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  char name[108];
+  memcpy(name, src, n);
+  name[n] = '\0';
+  if (!start_pipe_listener(ctx, name)) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
 
 /* **Bind one loop's listener for a group**, optionally only as the single-acceptor fallback's single bind.

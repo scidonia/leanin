@@ -278,6 +278,19 @@ empty array on failure. -/
 @[extern "np_uv_ctx_start_addr"] opaque npUvCtxStartAddr (ctx : UInt64) (family : UInt32)
   (addr : ByteArray) (port : UInt32) (clearIpv6Only : UInt32) : IO ByteArray
 
+/-- Bind `path` as a filesystem-namespace listening path on `ctx` and install the pipe accept callback. The
+name is a NUL-free path of at most 107 bytes; a name outside that shape is refused here rather than truncated
+at the native boundary. Returns 1 when `ctx` now owns a listening pipe, 0 on refusal or bind failure. The
+bound path belongs to libuv, which removes it when the loop applies the handle's close; nothing is unlinked on
+a failed bind, so a path already occupied by a caller's file is left byte-for-byte intact. -/
+@[extern "np_uv_ctx_start_pipe"] private opaque npUvCtxStartPipe (ctx : UInt64) (path : @& ByteArray) :
+  IO UInt32
+
+/-- Submit a filesystem-path connect on `ctx`, reported under `token` and owned by the private registration
+`ticket`. The path is copied and validated before it is queued. 1 queued, 0 refused. -/
+@[extern "np_uv_ctx_pipe_connect"] private opaque npUvCtxPipeConnect (ctx : UInt64) (path : @& ByteArray)
+  (token timeout : UInt32) (ticket : UInt64) : IO UInt32
+
 /-- Bind one loop's listener for the explicit group route. `forceHandoff = 0` first attempts an owned
 SO_REUSEPORT listener; when the platform or kernel refuses reuseport it binds a plain socket for the
 single-acceptor fallback. `1` skips the reuseport attempt so that fallback can be exercised on a platform
@@ -3451,6 +3464,69 @@ def startListener (addr : Std.Net.SocketAddress) (_backlog : UInt32) (dualStack 
       unless ← driverActive? do ensurePump
       return Listener.ofImpl ⟨boundAddr, table, 0, .exclusive, none, 0⟩
 
+/-- `ListenerImpl.addr` is a `Std.Net.SocketAddress`, so a listener with no IP address needs a value there. A
+path listener's endpoint is the path the caller supplied, which `LeanIn.Net.Unix` reports itself; this private
+placeholder is therefore never the endpoint of a route, and it is the only thing stored in the field. A route
+that bound an IP address keeps reporting it through `sockName` unchanged. -/
+private def pipeListenerPlaceholder : Std.Net.SocketAddress := .v4 ⟨⟨#v[0, 0, 0, 0]⟩, 0⟩
+
+/-- **Refuse path bytes a filesystem-namespace Unix-domain socket cannot name.** The kernel's `sun_path` holds
+108 bytes including the terminating NUL, so a path of 107 bytes is the longest that names the entry the caller
+asked for; a longer one would be truncated to a different name. An empty path has no filesystem meaning, and an
+embedded NUL would make the native call see only the prefix. The checks run before any native submission. -/
+private def validatePipePath (what : String) (path : ByteArray) : IO Unit := do
+  if path.size == 0 then
+    throw (.userError s!"{what}: a Unix-domain path must not be empty")
+  if 107 < path.size then
+    throw (.userError
+      s!"{what}: a Unix-domain path is limited to 107 bytes and this one is {path.size} bytes")
+  if path.toList.any (fun b => b == (0 : UInt8)) then
+    throw (.userError s!"{what}: a Unix-domain path must not contain a NUL byte")
+
+/-- Run one runtime `IO` action as this layer's failing computation. `Task.Async.ofIO` propagates an
+`IO.Error` as a thrown exception, which a caller's `try` on the failing computation cannot observe; catching it
+here delivers the refusal as the computation's error value instead. -/
+private def ofIOError {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  ⟨fun k ctx => do
+    let r ← try
+        pure (Except.ok (← act))
+      catch e => pure (Except.error e)
+    k r ctx⟩
+
+/-- Internal runtime plumbing used by `LeanIn.Net.Unix.listener`; not a supported consumer entry and has no
+stability promise. `LeanIn.Net.Unix.listener` is the only supported public filesystem-path listener surface.
+The path is validated, then bound on the calling thread's carrier loop when it owns one, so the listener's
+accepts and connections stay on that loop exactly as an IP bind's do; on a thread with no loop the default
+context is used, a running loop is stopped first, and a pump thread is started unless a single-carrier driver is
+active. The returned listener is the existing runtime listener, so `accept` and `close` are the established
+operations; `LeanIn.Net.Unix` pairs it with the path it reports as its endpoint. -/
+def startPipeListener (path : ByteArray) : IO Listener := do
+  validatePipePath "Io.startPipeListener" path
+  match ← currentCarrierLoop? with
+  | some l =>
+      if (← npUvCtxStartPipe l.handle path) == 0 then
+        throw (.userError "Io.startPipeListener: the shim could not bind the requested path on the carrier loop")
+      let table ← match ← l.tableRef.get with
+        | some table => pure table
+        | none =>
+            throw (.userError "Io.startPipeListener: the carrier loop is shutting down and has no table")
+      let owner ← l.ownerTid?
+      match owner with
+      | some tid =>
+          listenerLoopRef.atomically do set (some (l.nativeHandle, tid) : Option (UInt64 × Nat))
+      | none =>
+          throw (.userError "Io.startPipeListener: the carrier loop has no owner to drive the listener")
+      return Listener.ofImpl ⟨pipeListenerPlaceholder, table, l.nativeHandle, .exclusive, owner, 0⟩
+  | none =>
+      stop
+      if (← npUvCtxStartPipe 0 path) == 0 then
+        throw (.userError "Io.startPipeListener: the shim could not bind the requested path")
+      let table ← Std.Mutex.new ({} : Table)
+      loopRef.set (some table)
+      listenerLoopRef.atomically do set (none : Option (UInt64 × Nat))
+      unless ← driverActive? do ensurePump
+      return Listener.ofImpl ⟨pipeListenerPlaceholder, table, 0, .exclusive, none, 0⟩
+
 /-- **A loop with no listener**, for a client-only program outside a carrier loop. The shim creates its loop
 on demand; this installs the coordination table `connect` parks in and starts the pump unless a single-carrier
 driver owns the loop. A caller that owns a carrier loop uses `clientLoopForCaller` instead. -/
@@ -3534,6 +3610,60 @@ def connect (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) : Task.
   | .ok c => return c
   | .error status =>
       let e ← Task.EAsync.ofAsync (Task.Async.ofIO (libuvError "a socket connect failed" status))
+      throw e
+
+/-- **One filesystem-path connect attempt.** The shim allocates the slot and starts the pipe on its own thread
+and reports it under this call's token, so the carrier never sees a slot before it exists. The context and
+table the submission names are the calling carrier's when the thread owns one and the default context
+otherwise, exactly as an IP connect's are, so the completion is delivered on — and the returned connection
+lives in — the loop that received the submission. The libuv status is returned as a value so the public wrapper
+can report the native cause. Submission failures stay on `IO.Error`. -/
+private def pipeConnectAttempt (path : ByteArray) (timeoutMs : UInt32) :
+    Task.EAsync IO.Error (Except Int Conn) :=
+  ⟨fun k ctx => do
+    let (table, loopCtx) ← clientLoopForCaller
+    let token ← connectNext.modifyGet fun n => (n, n + 1)
+    if token == 0 then
+      k (.error (.userError "Io.connectPipe: the connect-token space is exhausted")) ctx
+      return
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "Io.connectPipe: the registration-ticket space is exhausted")) ctx
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← register table token .connect ticket cell ctx.resumeShared with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+      let submitted ← if loopCtx == 0 then npUvCtxPipeConnect 0 path token timeoutMs ticket
+        else npUvCtxPipeConnect loopCtx path token timeoutMs ticket
+      if submitted == 0 then
+        withdraw table token .connect ticket
+        k (.error (.userError "Io.connectPipe: the loop refused a path connect submission")) ctx
+      else
+        (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+          (fun r ctx' => do
+            let out ← match r with
+              | .ok (.accepted id)       => do
+                  let c ← connOf id table loopCtx
+                  pure (.ok (.ok c))
+              | .ok (.connectFailure st) => pure (.ok (.error st))
+              | .ok _                    =>
+                  pure (.error (.userError "Io.connectPipe: the loop delivered a mismatched completion"))
+              | .error e                 => pure (.error e)
+            k out ctx') ctx⟩
+
+/-- Internal runtime plumbing used by `LeanIn.Net.Unix.connector`; not a supported consumer entry and has no
+stability promise. `LeanIn.Net.Unix.connector` is the only supported public filesystem-path client surface.
+The path is validated before submission; a refused or otherwise failed connect is an `IO.Error` naming libuv's
+status, so a caller can report the cause rather than parse a message. The returned connection is the existing
+`Runtime.Conn`, usable through `LeanIn.Net.Pipe.connectedStream`. -/
+def connectPipe (path : ByteArray) (timeoutMs : UInt32 := 10000) : Task.EAsync IO.Error Conn := do
+  let _ ← ofIOError (validatePipePath "Io.connectPipe" path)
+  match ← pipeConnectAttempt path timeoutMs with
+  | .ok c => return c
+  | .error status =>
+      let e ← Task.EAsync.ofAsync (Task.Async.ofIO (libuvError "a path connect failed" status))
       throw e
 
 /-- **Adopt one end of a pipe pair onto `loop`**, returning it as a connection. This is the native submission
