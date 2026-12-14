@@ -72,9 +72,17 @@ is_nat() {
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"
 [[ -f LeanIn/Task/Sync.lean ]] || setup_error "LeanIn/Task/Sync.lean is absent"
-[[ -d .lake/packages ]] ||
-  setup_error ".lake/packages is absent; run 'nix develop -c lake build tcpClient' in this checkout first" \
-    "resolved local dependencies are required (no fetch, no lake update, no manifest mutation)"
+# A manifest that declares no packages needs no resolved package set: Lake creates `.lake/packages` only
+# when it resolves dependencies, so such a checkout needs only a built `.lake`.
+if grep -Eq '"packages"[[:space:]]*:[[:space:]]*\[\]' lake-manifest.json; then
+  [[ -d .lake ]] ||
+    setup_error ".lake is absent; run 'nix develop -c lake build tcpClient' in this checkout first" \
+      "a built checkout is required (no fetch, no lake update, no manifest mutation)"
+else
+  [[ -d .lake/packages ]] ||
+    setup_error ".lake/packages is absent; run 'nix develop -c lake build tcpClient' in this checkout first" \
+      "resolved local dependencies are required (no fetch, no lake update, no manifest mutation)"
+fi
 
 tmp="$(mktemp -d)" || setup_error "cannot create a temporary directory"
 trap 'rm -rf "$tmp"' EXIT
