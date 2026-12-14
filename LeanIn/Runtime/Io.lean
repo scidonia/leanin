@@ -5923,6 +5923,26 @@ def Listener.close (l : Listener) : IO Unit := do
   -- completion to deliver.
   let ticket ← requireTicket "Io.Listener.close"
   let _ ← npRawCtxRegisterT li.ctx 0 (opIdx .accept) ticket (fun _ => pure ())
+  -- Close retires the accept side's registration like the abort path — the oldest parked accept is
+  -- resolved with the terminal stop refusal through the route it registered, and the table's accept
+  -- side is marked stopped so a later claim refuses instead of parking on a loop this close is
+  -- retiring. Both happen in one atomic step, before the queued stop is applied, so an accept
+  -- claimed in between sees the refusal rather than parking behind a stop the owner is about to apply.
+  let taken? ← li.loop.atomically do
+    let t : Table ← get
+    let (found, t') := t.takeWhere (fun p => p.op == .accept)
+    set { t' with acceptStopped := true }
+    return found
+  -- A displaced registry has no owner that will drive the parked accept, so its refusal is the
+  -- canonical loop-gone error rather than the deliberate-stop message; the same rule the abort path
+  -- applies.
+  let registryGone := !(← carrierLoopCurrentForOwner li.ctx)
+  match taken? with
+  | some p =>
+      deliverResult p.push p.deferred p.route p.cell
+        (.error (if registryGone then listenerLoopGoneError
+                 else .userError "Io: the listener's accept loop was stopped"))
+  | none => pure ()
   unless (← npUvCtxStopListener li.ctx) == 1 do
     throw (.userError "Io.Listener.close: the listener's loop is gone or the close could not be queued")
 
