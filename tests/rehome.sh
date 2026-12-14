@@ -51,7 +51,11 @@
 # seeing end of stream; the caller-cancellation case also reuses the source slot, closing the original Conn
 # and letting a later public accept on that fresh source loop take the freed slot while the caller's
 # one-worker executor is held, and must still select the same cell's .ok moved and target round trip with an
-# accept naming the source loop; the in-drive conn=0 path has no deterministic public trigger or phase seam; a
+# accept naming the source loop; a pinned outbound Conn from Io.connectPinnedChecked keeps pinsOwner? true and
+# delivers on its original pinned source-owner route after rehome while serving the target round trip; a
+# pinned-outbound move held at its delivery reservation accepts the target worker's own finish request, then
+# the same continuation selects .ok moved through the preserved route and completes the target round trip
+# before the worker join; the in-drive conn=0 path has no deterministic public trigger or phase seam; a
 # later cancel of the settled delivered task is ordinary cancellation and leaves the moved Conn
 # unchanged; the default-context pump is present before listener close and is retired through the public
 # takeover/releaseDriver handoff until pumpTid? reports none, after which the default source restarts and
@@ -152,6 +156,10 @@ readonly lit_rh19_reuse_request=$'rh19-reuse-request\n'
 readonly lit_rh19_reuse_reply=$'rh19-reuse-reply\n'
 readonly lit_rh19_post_teardown_request=$'rh19-post-teardown-request\n'
 readonly lit_rh19_post_teardown_reply=$'rh19-post-teardown-reply\n'
+readonly lit_rh19_pinned_request=$'rh19-pinned-request\n'
+readonly lit_rh19_pinned_reply=$'rh19-pinned-reply\n'
+readonly lit_rh19_stop_request=$'rh19-stop-request\n'
+readonly lit_rh19_stop_reply=$'rh19-stop-reply\n'
 readonly lit_rh19_default_request=$'rh19-default-request\n'
 readonly lit_rh19_default_reply=$'rh19-default-reply\n'
 readonly lit_tag_a='A'
@@ -183,6 +191,10 @@ hex_rh19_reuse_request="$(hex_of "$lit_rh19_reuse_request")"
 hex_rh19_reuse_reply="$(hex_of "$lit_rh19_reuse_reply")"
 hex_rh19_post_teardown_request="$(hex_of "$lit_rh19_post_teardown_request")"
 hex_rh19_post_teardown_reply="$(hex_of "$lit_rh19_post_teardown_reply")"
+hex_rh19_pinned_request="$(hex_of "$lit_rh19_pinned_request")"
+hex_rh19_pinned_reply="$(hex_of "$lit_rh19_pinned_reply")"
+hex_rh19_stop_request="$(hex_of "$lit_rh19_stop_request")"
+hex_rh19_stop_reply="$(hex_of "$lit_rh19_stop_reply")"
 hex_rh19_default_request="$(hex_of "$lit_rh19_default_request")"
 hex_rh19_default_reply="$(hex_of "$lit_rh19_default_reply")"
 hex_tag_a="$(hex_of "$lit_tag_a")"
@@ -214,6 +226,10 @@ len_rh19_reuse_request="$(byte_len "$lit_rh19_reuse_request")"
 len_rh19_reuse_reply="$(byte_len "$lit_rh19_reuse_reply")"
 len_rh19_post_teardown_request="$(byte_len "$lit_rh19_post_teardown_request")"
 len_rh19_post_teardown_reply="$(byte_len "$lit_rh19_post_teardown_reply")"
+len_rh19_pinned_request="$(byte_len "$lit_rh19_pinned_request")"
+len_rh19_pinned_reply="$(byte_len "$lit_rh19_pinned_reply")"
+len_rh19_stop_request="$(byte_len "$lit_rh19_stop_request")"
+len_rh19_stop_reply="$(byte_len "$lit_rh19_stop_reply")"
 len_rh19_default_request="$(byte_len "$lit_rh19_default_request")"
 len_rh19_default_reply="$(byte_len "$lit_rh19_default_reply")"
 
@@ -699,7 +715,11 @@ check_RH18() {
 # worker's own stop and exit selects the single ok outcome with the moved Conn on the target loop serving
 # teardown operands; after the source commit the source slot is reused by a later public accept on that fresh
 # source loop while the caller's one-worker executor is held, and a cancellation issued before release still
-# selects the same cell's .ok moved and target round trip with an accept naming the source loop; the same
+# selects the same cell's .ok moved and target round trip with an accept naming the source loop; a pinned
+# outbound Conn from Io.connectPinnedChecked keeps pinsOwner? true and delivers on its original pinned
+# source-owner route after rehome while serving the target round trip; a pinned-outbound move held at its
+# delivery reservation accepts the target worker's own finish request, then the same continuation selects
+# .ok moved through the preserved route and completes the target round trip before the worker join; the same
 # ordered gate followed by the target worker's own finish before the
 # source release selects a typed refusal after the target native free closed the adopted handle, the peer
 # then seeing end of stream; the in-drive conn=0 path has no deterministic public trigger or phase seam;
@@ -810,6 +830,57 @@ check_RH19() {
   expect_field "$line" targetAbortKind userError
   expect_field "$line" targetAbortPeerEof 1
   expect_clean "$line" targetAbortWorkerFailure targetAbortPeerFailure targetAbortCloseFailure
+  # Pinned outbound route: a fresh Conn from Io.connectPinnedChecked is pinned to the source worker's owner
+  # lane and rehomed to a distinct target loop. pinsOwner? stays true, the moved loop names the target, and
+  # deliverOnOwner still runs its callback on the original pinned source-owner route while the moved Conn
+  # serves the target round trip.
+  expect_nat "$line" pinnedSourceTid
+  expect_nat "$line" pinnedTargetTid
+  expect_distinct "$line" pinnedSourceTid pinnedTargetTid
+  expect_field "$line" pinnedPinsBefore 1
+  expect_field "$line" pinnedPinsAfter 1
+  expect_nat "$line" pinnedRouteBeforeTid
+  expect_same "$line" pinnedRouteBeforeTid pinnedSourceTid
+  expect_nat "$line" pinnedRouteAfterTid
+  expect_same "$line" pinnedRouteAfterTid pinnedSourceTid
+  expect_field "$line" pinnedResult ok
+  expect_nat "$line" pinnedMovedLoop
+  expect_same "$line" pinnedMovedLoop pinnedTargetTid
+  expect_field "$line" pinnedSentHex "$hex_rh19_pinned_request"
+  expect_field "$line" pinnedReadHex "$hex_rh19_pinned_request"
+  expect_field "$line" pinnedReplyHex "$hex_rh19_pinned_reply"
+  expect_field "$line" pinnedRecvHex "$hex_rh19_pinned_reply"
+  expect_field "$line" pinnedSentLen "$len_rh19_pinned_request"
+  expect_field "$line" pinnedReadLen "$len_rh19_pinned_request"
+  expect_field "$line" pinnedReplyLen "$len_rh19_pinned_reply"
+  expect_field "$line" pinnedRecvLen "$len_rh19_pinned_reply"
+  expect_clean "$line" pinnedRouteFailure pinnedCloseFailure pinnedPeerFailure
+  # Delivery stop: the caller continuation is held at the delivery point and the target worker's finish is
+  # requested while it is still held; after release the same continuation selects .ok moved, delivers on the
+  # preserved source-owner route and completes the target round trip before the worker join. Entry into the
+  # internal delivery gate is not publicly observable and is not claimed here.
+  expect_nat "$line" stopSourceTid
+  expect_nat "$line" stopTargetTid
+  expect_distinct "$line" stopSourceTid stopTargetTid
+  expect_field "$line" stopTaskPendingAtRequest 1
+  expect_field "$line" stopHeldAtRequest 1
+  expect_field "$line" stopRequestIssued 1
+  expect_field "$line" stopResult ok
+  expect_nat "$line" stopMovedLoop
+  expect_same "$line" stopMovedLoop stopTargetTid
+  expect_nat "$line" stopRouteTid
+  expect_same "$line" stopRouteTid stopSourceTid
+  expect_field "$line" stopSentHex "$hex_rh19_stop_request"
+  expect_field "$line" stopReadHex "$hex_rh19_stop_request"
+  expect_field "$line" stopReplyHex "$hex_rh19_stop_reply"
+  expect_field "$line" stopRecvHex "$hex_rh19_stop_reply"
+  expect_field "$line" stopSentLen "$len_rh19_stop_request"
+  expect_field "$line" stopReadLen "$len_rh19_stop_request"
+  expect_field "$line" stopReplyLen "$len_rh19_stop_reply"
+  expect_field "$line" stopRecvLen "$len_rh19_stop_reply"
+  expect_field "$line" stopRoundTripBeforeJoin 1
+  expect_field "$line" stopWorkerFinished 1
+  expect_clean "$line" stopRouteFailure stopWorkerFailure stopCloseFailure stopPeerFailure
   expect_field "$line" postCancelResult ok
   expect_nat "$line" postCancelMovedLoop
   expect_same "$line" postCancelMovedLoop targetTid

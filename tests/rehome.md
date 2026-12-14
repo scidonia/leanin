@@ -11,7 +11,9 @@ This contract specifies twenty scenario records: RH1-RH16, RH18, RH19 and RH20, 
 RH10a is a same-mode control over the public accept path; it is not part of the move surface.
 
 The actor in every scenario is a runtime client holding a fresh accepted `Conn` and invoking the public
-`Conn.rehome` route (RH1-RH14 and RH19), or holding a live listener whose carrier-thread registry entry was
+`Conn.rehome` route (RH1-RH14 and RH19), or, for RH19's pinned-route and delivery-stop subcases, a caller
+holding a fresh `Conn` from public `Io.connectPinnedChecked` and requesting a target worker's stop through
+the fixture's `LoopWorker.finish` control, or holding a live listener whose carrier-thread registry entry was
 replaced (RH15/RH16), or two public accepts admitted in a known order (RH18), or a distinct foreign thread
 invoking the private fixture-local test-only alias in `LeanIn/Exe/RehomeTest.lean`, which wraps the existing
 public `CarrierLoop.stop`, to reach the stop path of an owner-held loop (RH20). The alias is a test seam,
@@ -27,7 +29,7 @@ It asserts no relation itself; the shell fixture is what asserts the relations.
 ## Records
 
 Each scenario prints exactly one `rh|scenario=RH<N>|...` record. Numeric fields are decimal, hex fields
-are lower-case hexadecimal, and every hex byte field is paired with a decimal length; RH19's six round
+are lower-case hexadecimal, and every hex byte field is paired with a decimal length; RH19's eight round
 trips each carry `sent`/`read` and `reply`/`recv` hex fields with the matching decimal length fields, all
 listed in its section. `-` is an absent thread identity or absent value, `none` is a value that was not
 recorded, and `failure` is the scenario's own staging failure.
@@ -51,7 +53,7 @@ rh|scenario=RH14|sourceTid=<tid>|targetOwner=<tid|->|rehome=<ok|refused|none>|re
 rh|scenario=RH15|ownerTid=<tid>|acceptOutcome=<ok|refused|none>|acceptKind=<kind>|acceptText=<text>|acceptDone=<0|1>|acceptReturnedConn=<0|1>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH16|ownerTid=<tid>|acceptRawOutcome=<ok|refused|none>|acceptRawKind=<kind>|acceptRawText=<text>|acceptRawDone=<0|1>|acceptRawReturnedConn=<0|1>|acceptRawFailure=<none|kind:text>|abortFailure=<none|kind:text>|sourceFailure=<none|kind:text>|failure=<none|kind:text>|done=1
 rh|scenario=RH18|targetTid=<tid>|firstAcceptPeerTag=<text>|secondAcceptPeerTag=<text>|firstAcceptHex=<hex>|secondAcceptHex=<hex>|firstAcceptOutcome=<ok|refused|none>|secondAcceptOutcome=<ok|refused|none>|peerSentAHex=<hex>|peerSentBHex=<hex>|clientFailureA=<none|kind:text>|clientFailureB=<none|kind:text>|targetFailure=<none|kind:text>|failure=<none|kind:text>|done=1
-rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|reuseSourceTid=<tid>|reuseTargetTid=<tid>|reuseSourceDrove=<0|1>|reuseTargetDrove=<0|1>|reuseCommitDrove=<0|1>|reuseAcceptDrove=<0|1>|reuseTaskPendingAtCancel=<0|1>|reuseAcceptOutcome=<ok|refused|none>|reuseAcceptKind=<kind>|reuseAcceptText=<text>|reuseAcceptDone=<0|1>|reuseAcceptReturnedConn=<0|1>|reuseAcceptLoop=<tid|->|reuseCancelResult=<none|ok|kind>|reuseMovedLoop=<tid|->|reuseSentHex=<hex>|reuseReadHex=<hex>|reuseReplyHex=<hex>|reuseRecvHex=<hex>|reuseSentLen=<n>|reuseReadLen=<n>|reuseReplyLen=<n>|reuseRecvLen=<n>|reuseAcceptCloseFailure=<none|kind:text>|reuseCloseFailure=<none|kind:text>|reuseFailure=<none|kind:text>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|targetAbortSourceDrove=<0|1>|targetAbortTargetDrove=<0|1>|targetAbortTaskPendingAtTeardown=<0|1>|targetAbortWorkerFinished=<0|1>|targetAbortTaskPendingAfterTargetFinish=<0|1>|targetAbortWorkerFinishedBeforeResult=<0|1>|targetAbortResult=<none|ok|refused>|targetAbortKind=<kind>|targetAbortText=<text>|targetAbortPeerEof=<0|1>|targetAbortWorkerFailure=<none|kind:text>|targetAbortPeerFailure=<none|kind:text>|targetAbortCloseFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
+rh|scenario=RH19|targetTid=<tid>|maxConn=<n>|preApplyPending=<0|1>|preCancelKind=<kind>|preCancelText=<text>|clientSentHex=<hex>|sourceReadHex=<hex>|sourceSentHex=<hex>|clientRecvHex=<hex>|clientSentLen=<n>|sourceReadLen=<n>|sourceSentLen=<n>|clientRecvLen=<n>|fillConnected=<n>|targetAccepted=<n>|targetRetained=<n>|postCommitSourceDrove=<0|1>|postCommitTargetDrove=<0|1>|taskPendingAtCancel=<0|1>|postCommitCancelResult=<none|ok|kind>|postCommitMovedLoop=<tid|->|postCommitSentHex=<hex>|postCommitReadHex=<hex>|postCommitReplyHex=<hex>|postCommitRecvHex=<hex>|postCommitSentLen=<n>|postCommitReadLen=<n>|postCommitReplyLen=<n>|postCommitRecvLen=<n>|reuseSourceTid=<tid>|reuseTargetTid=<tid>|reuseSourceDrove=<0|1>|reuseTargetDrove=<0|1>|reuseCommitDrove=<0|1>|reuseAcceptDrove=<0|1>|reuseTaskPendingAtCancel=<0|1>|reuseAcceptOutcome=<ok|refused|none>|reuseAcceptKind=<kind>|reuseAcceptText=<text>|reuseAcceptDone=<0|1>|reuseAcceptReturnedConn=<0|1>|reuseAcceptLoop=<tid|->|reuseCancelResult=<none|ok|kind>|reuseMovedLoop=<tid|->|reuseSentHex=<hex>|reuseReadHex=<hex>|reuseReplyHex=<hex>|reuseRecvHex=<hex>|reuseSentLen=<n>|reuseReadLen=<n>|reuseReplyLen=<n>|reuseRecvLen=<n>|reuseAcceptCloseFailure=<none|kind:text>|reuseCloseFailure=<none|kind:text>|reuseFailure=<none|kind:text>|teardownSourceDrove=<0|1>|teardownTargetDrove=<0|1>|teardownTaskPending=<0|1>|teardownSourceFinished=<0|1>|teardownResult=<none|ok|kind>|teardownMovedLoop=<tid|->|teardownSentHex=<hex>|teardownReadHex=<hex>|teardownReplyHex=<hex>|teardownRecvHex=<hex>|teardownSentLen=<n>|teardownReadLen=<n>|teardownReplyLen=<n>|teardownRecvLen=<n>|teardownWorkerFailure=<none|kind:text>|teardownCloseFailure=<none|kind:text>|targetAbortSourceDrove=<0|1>|targetAbortTargetDrove=<0|1>|targetAbortTaskPendingAtTeardown=<0|1>|targetAbortWorkerFinished=<0|1>|targetAbortTaskPendingAfterTargetFinish=<0|1>|targetAbortWorkerFinishedBeforeResult=<0|1>|targetAbortResult=<none|ok|refused>|targetAbortKind=<kind>|targetAbortText=<text>|targetAbortPeerEof=<0|1>|targetAbortWorkerFailure=<none|kind:text>|targetAbortPeerFailure=<none|kind:text>|targetAbortCloseFailure=<none|kind:text>|pinnedSourceTid=<tid>|pinnedTargetTid=<tid>|pinnedPinsBefore=<0|1>|pinnedPinsAfter=<0|1>|pinnedRouteBeforeTid=<tid|->|pinnedRouteAfterTid=<tid|->|pinnedRouteFailure=<none|kind:text>|pinnedResult=<none|ok|kind>|pinnedMovedLoop=<tid|->|pinnedSentHex=<hex>|pinnedReadHex=<hex>|pinnedReplyHex=<hex>|pinnedRecvHex=<hex>|pinnedSentLen=<n>|pinnedReadLen=<n>|pinnedReplyLen=<n>|pinnedRecvLen=<n>|pinnedCloseFailure=<none|kind:text>|pinnedPeerFailure=<none|kind:text>|stopSourceTid=<tid>|stopTargetTid=<tid>|stopTaskPendingAtRequest=<0|1>|stopHeldAtRequest=<0|1>|stopRequestIssued=<0|1>|stopResult=<none|ok|kind>|stopMovedLoop=<tid|->|stopRouteTid=<tid|->|stopRouteFailure=<none|kind:text>|stopSentHex=<hex>|stopReadHex=<hex>|stopReplyHex=<hex>|stopRecvHex=<hex>|stopSentLen=<n>|stopReadLen=<n>|stopReplyLen=<n>|stopRecvLen=<n>|stopRoundTripBeforeJoin=<0|1>|stopWorkerFinished=<0|1>|stopWorkerFailure=<none|kind:text>|stopCloseFailure=<none|kind:text>|stopPeerFailure=<none|kind:text>|postCancelResult=<none|ok|kind>|postCancelMovedLoop=<tid|->|movedSentHex=<hex>|movedReadHex=<hex>|movedReplyHex=<hex>|clientReplyHex=<hex>|movedSentLen=<n>|movedReadLen=<n>|movedReplyLen=<n>|clientReplyLen=<n>|pumpBefore=<some tid|none>|pumpAfterClose=<some tid|none>|defaultMovedLoop=<tid|->|defaultClientSentHex=<hex>|defaultMovedReadHex=<hex>|defaultMovedSentHex=<hex>|defaultClientRecvHex=<hex>|defaultClientSentLen=<n>|defaultMovedReadLen=<n>|defaultMovedSentLen=<n>|defaultClientRecvLen=<n>|preFailure=<none|kind:text>|postFailure=<none|kind:text>|defaultFailure=<none|kind:text>|closeFailure=<none|kind:text>|postCloseFailure=<none|kind:text>|defaultCloseFailure=<none|kind:text>|workerFailures=<none|kind:text,...>|failure=<none|kind:text>|done=1
 rh|scenario=RH20|ownerTid=<tid>|callerTid=<tid>|heldBefore=<n>|parkedBefore=<n>|stopOutcome=<ok|refused|none>|stopKind=<kind>|stopText=<text>|ownerCleanup=<ok|refused|none>|ownerCleanupKind=<kind>|ownerCleanupText=<text>|ownerFinished=<0|1>|heldAfter=<n>|parkedAfter=<n>|failure=<none|kind:text>|done=1
 ```
 
@@ -112,6 +114,31 @@ cell's selected outcome, `teardownMovedLoop` the moved connection's `Conn.accept
 `teardown*SentHex`/`ReadHex`/`ReplyHex`/`RecvHex` and `*Len` fields its target round trip, and
 `teardownCloseFailure` only the moved connection's close. None of these is reused by the post-commit
 cancellation case, whose fields are `postCommit*`.
+
+RH19's `pinned*` fields are its pinned-outbound-route subcase. Its source is a fresh `Conn` from public
+`Io.connectPinnedChecked`, pinned to a distinct source loop's owner lane (`pinnedSourceTid`), and its target
+is a distinct loop worker (`pinnedTargetTid`); the two are equality-only thread ids. `pinnedPinsBefore` and
+`pinnedPinsAfter` are public `Conn.pinsOwner?` before the move and on the moved `Conn`.
+`pinnedRouteBeforeTid` and `pinnedRouteAfterTid` are the thread ids the public `Conn.deliverOnOwner` callback
+ran on before the move and on the moved `Conn` (`-` when a delivery did not run), and `pinnedRouteFailure`
+records only a `deliverOnOwner` failure. `pinnedResult` is the move cell's selected outcome,
+`pinnedMovedLoop` the moved connection's `Conn.acceptedLoopId?`, the `pinnedSentHex`/`pinnedReadHex`/
+`pinnedReplyHex`/`pinnedRecvHex` and `*Len` fields its target round trip on the `Conn` the cell returned,
+`pinnedCloseFailure` that connection's own close, and `pinnedPeerFailure` the peer's exchange failure.
+
+RH19's `stop*` fields are its delivery-stop subcase, whose source is likewise a fresh pinned outbound `Conn`
+on a distinct source loop's owner lane (`stopSourceTid`) and whose target is a distinct loop worker
+(`stopTargetTid`). `stopTaskPendingAtRequest` records that the public task cell was unresolved when the stop
+request was made, `stopHeldAtRequest` that the held caller continuation was still unreleased at that moment,
+and `stopRequestIssued` that the fixture's `LoopWorker.finish` request had then been issued. `stopResult`,
+`stopMovedLoop`, the `stopSentHex`/`stopReadHex`/`stopReplyHex`/`stopRecvHex` and `*Len` fields and
+`stopCloseFailure` are the same held continuation's outcome, the moved connection's
+`Conn.acceptedLoopId?`, its target round trip and its close; `stopRouteTid` is the thread id the public
+`Conn.deliverOnOwner` callback ran on after the release (`-` when it did not run), `stopRouteFailure` only
+that delivery's failure, `stopPeerFailure` the peer's exchange failure, `stopRoundTripBeforeJoin` that the
+delivery and round trip were complete before the worker's join was observed, `stopWorkerFinished` that the
+worker had exited, and `stopWorkerFailure` the failure that exit reported. None of these is shared with the
+source- or target-teardown subcases.
 
 RH19's `targetAbort*` fields are its target-worker-teardown subcase, distinct from both `postCommit*`
 and `teardown*`. `targetAbortSourceDrove` and `targetAbortTargetDrove` record the same ordered
@@ -622,14 +649,15 @@ The peer, target-worker and staging failure fields are `none` (`clientFailureA =
 would hand the first admitted accept the second connection, which the peer-tag binding detects without
 depending on a thread race.
 
-## RH19 — cancellation, source and target teardown, source-slot reuse and the default source driver
+## RH19 — cancellation, source and target teardown, source-slot reuse, the pinned route, delivery stop and the default source driver
 
-**Actor.** A client holding fresh accepted source `Conn`s and local loopback peers.
+**Actor.** A client holding fresh accepted source `Conn`s, a fresh pinned outbound `Conn` from public
+`Io.connectPinnedChecked`, and local loopback peers.
 
-**Boundary.** Public `Conn.rehome`, public `Task.Task.cancel`, public `Listener.accept`, the source
-worker's own stop and exit through the fixture's `LoopWorker.finish` control, the target worker's own
-finish through the same control, the peer's `Conn.recv` end-of-stream read, and the subsequent
-connection I/O.
+**Boundary.** Public `Conn.rehome`, public `Task.Task.cancel`, public `Listener.accept`, public
+`Io.connectPinnedChecked` with `Conn.pinsOwner?` and `Conn.deliverOnOwner`, the source worker's own stop and
+exit through the fixture's `LoopWorker.finish` control, the target worker's own finish through the same
+control, the peer's `Conn.recv` end-of-stream read, and the subsequent connection I/O.
 
 **Given — admitted, not applied.** The source owner is held in a non-polling gate, so the queued move
 cannot be applied. The client spawns `Conn.rehome` and passes a caller-side launch barrier after the
@@ -811,6 +839,62 @@ RH19 watchdog is a setup failure.
 `defaultMovedSentHex = defaultClientRecvHex = hex("rh19-default-reply\n")` with
 `defaultMovedSentLen = defaultClientRecvLen` equal to its decimal byte length.
 
+**Given — pinned outbound route.** A fresh `Conn` is created by public `Io.connectPinnedChecked` to a local
+loopback peer and pinned to a distinct source loop's owner lane, recorded as `pinnedSourceTid`. Public
+`Conn.pinsOwner?` reads `true` before the move (`pinnedPinsBefore = 1`), and a public `Conn.deliverOnOwner`
+call on that connection hands a callback to the pinned source-owner route as a same-run control; the thread
+id the callback runs on is recorded as `pinnedRouteBeforeTid`. The target is a distinct live loop worker,
+recorded as `pinnedTargetTid`.
+
+**When.** The caller rehomes the pinned connection to the target with public `Conn.rehome` and awaits the
+cell. On the `Conn` that cell returned, it calls public `Conn.deliverOnOwner` again, recording the thread id
+the callback runs on as `pinnedRouteAfterTid`, and then uses that connection for the target round trip.
+
+**Then.** `pinnedResult = ok` and `pinnedMovedLoop = pinnedTargetTid`: the move delivered a `Conn` whose
+owner is the target worker. `pinnedPinsAfter = 1` keeps the construction-time pinned marker, and
+`pinnedRouteAfterTid = pinnedRouteBeforeTid = pinnedSourceTid` with `pinnedSourceTid` distinct from
+`pinnedTargetTid`: the delivery route a rehome preserves is the original pinned source-owner route, not the
+target's. The moved `Conn` carries the target round trip:
+`pinnedSentHex = pinnedReadHex = hex("rh19-pinned-request\n")` with `pinnedSentLen = pinnedReadLen` equal to
+that literal's decimal byte length, and `pinnedReplyHex = pinnedRecvHex = hex("rh19-pinned-reply\n")` with
+`pinnedReplyLen = pinnedRecvLen` equal to its decimal byte length. `pinnedRouteFailure`,
+`pinnedCloseFailure`, `pinnedPeerFailure` and the staging `failure` are `none`.
+
+**Why.** A pinned connection's completion route belongs to the owner that registered it, while a rehome
+moves the socket to the target loop. The moved `Conn` must keep the original pinned route for
+`deliverOnOwner` and still service I/O on its new owner; dropping the marker or rewriting the route to the
+target would deliver completions to the wrong lane.
+
+**Given — delivery held, stop requested.** A fresh pinned outbound `Conn`, pinned to a distinct source
+loop's owner lane (`stopSourceTid`), is rehomed to a distinct target loop worker (`stopTargetTid`) through
+the ordered owner gates: the source owner applies `SUB_REHOME` and queues the duplicate, and the target owner
+applies `SUB_REHOME_FD` and admits the commit, so the move is past its irreversible commit with the delivery
+pending. The caller's continuation is held at a plain latch item, so the reserved delivery cannot run, and
+the public task cell is unresolved when the fixture records `stopTaskPendingAtRequest = 1`. While that latch
+is still held, the caller issues the target worker's stop through the fixture's `LoopWorker.finish` control;
+`stopRequestIssued = 1` records that the request was made and `stopHeldAtRequest = 1` that the held
+continuation still had not run at that moment.
+
+**When.** The caller releases the held continuation and waits for the same public cell. The continuation that
+resumes runs public `Conn.deliverOnOwner` on the moved `Conn`, recording the thread id its callback runs on as
+`stopRouteTid`, then performs the target round trip, and only after those outcomes are in hand does the
+fixture await the worker's join.
+
+**Then.** The stop request does not beat the reserved delivery: `stopResult = ok` and
+`stopMovedLoop = stopTargetTid`, so the same continuation that was held at the delivery point receives the
+moved `Conn`. `stopRouteTid = stopSourceTid`, with `stopSourceTid` distinct from `stopTargetTid`: the
+preserved delivery route is still the pinned source-owner route after the target began stopping. The moved
+`Conn` carries the target round trip: `stopSentHex = stopReadHex = hex("rh19-stop-request\n")` with
+`stopSentLen = stopReadLen` equal to that literal's decimal byte length, and
+`stopReplyHex = stopRecvHex = hex("rh19-stop-reply\n")` with `stopReplyLen = stopRecvLen` equal to its
+decimal byte length. `stopRoundTripBeforeJoin = 1` records that those outcomes preceded the worker's join and
+`stopWorkerFinished = 1` that the worker then exited. `stopRouteFailure`, `stopWorkerFailure`,
+`stopCloseFailure`, `stopPeerFailure` and the staging `failure` are `none`.
+
+**Why.** A target that begins stopping while a committed move's result is still being delivered must finish
+that delivery: the reservation keeps the adopted connection and its owner driven until the caller's
+continuation has the moved `Conn` and its target round trip completes, and only then may the worker exit.
+
 **Public boundaries.** The API exposes no query for `commit_owned` or the commit-applied phase, so the
 admitted/pre-delivery subcase constructs that phase with the ordered public gates above — gated target,
 one source drive that applies `SUB_REHOME` and queues before the source gates, one acknowledged target
@@ -831,6 +915,21 @@ source-worker-teardown subcase
 reuses that same ordered gate sequence and replaces the caller cancellation with the worker's own stop
 and exit, asserting the commit-wins `.ok moved` result and the target round trip; the commit-owned
 reserved completion must still deliver the moved Conn after the source loop is torn down.
+
+The pinned outbound path is the only public input that carries a delivery route into a move:
+`Io.connectPinnedChecked` builds a `Conn` whose `Conn.pinsOwner?` and `Conn.deliverOnOwner` expose the
+published route, while a group-accepted `PinnedConn` is opaque and `Runtime.serveGroupCarriers` yields only
+the serving function, so the group-accepted direct route has no public extractor and no scenario exercises
+it, and its behavior is inspection-only; neither subcase adds a public API. The preserved route is observed
+through the thread a `deliverOnOwner` callback runs on, not through the private route cell. No public query
+reports entry into the stop path's delivery gate: the delivery-stop subcase observes the public stop request
+while the held continuation is unreleased, then the same cell's `.ok moved`, the preserved-route callback and
+the target round trip before the worker's join; a pending
+finish or join does not prove gate entry, and the reservation/stop arbitration and the owner-driving drain
+are owner-side. No public cleanup API injects a throwing cancellation `after`:
+`Task.Cancel.registerCleanup` accepts only a `start` callback, `Task.Async.withCleanup` is a finalizer, and
+public `Task.cancel` passes `pure ()`, so the captured-after and `finalK` error preservation have no
+scenario and are established by inspecting that internal error path, not by an assertion here.
 
 The source-slot-reuse subcase drives only public operations: public `Listener.accept`, public
 `Conn.rehome`, public `CarrierLoop.driveOnce`, public `Task.Task.cancel` and connection I/O. A fresh source
