@@ -575,12 +575,14 @@ s.close()
   port="$(echo_port "$tmp/ph1.port")" || setup_error "the pinned-host echo fixture did not report its port"
   output="$(bounded "$EXE" pinnedhost "$port" hello 2>&1)"
   rc=$?
-  server_pid=""
   [ "$rc" -eq 0 ] || { note "PH1 exit=$rc output=$output"; return 1; }
   [ "$output" = "tcpClient|pinnedhost|connect=ok|sent=5|received=hello|foreignError=io|foreignDetail=PinnedClient: operation is not on its owning carrier|ownerReceived=control|close=ok" ] || {
     note "PH1 unexpected output: [$output]"
     return 1
   }
+  # The fixture exits once it has served the exchange; keep the pid until the assertions pass so a
+  # failure return leaves it to the exit trap instead of leaking a process blocked in accept.
+  server_pid=""
   note "PH1|ok|$output"
 }
 
@@ -603,12 +605,12 @@ s.close()
   port="$(echo_port "$tmp/ph2.port")" || setup_error "the resolver-failure control fixture did not report its port"
   output="$(bounded "$EXE" pinnedhostfail "$port" 2>&1)"
   rc=$?
-  server_pid=""
   [ "$rc" -eq 0 ] || { note "PH2 exit=$rc output=$output"; return 1; }
   [ "$output" = "tcpClient|pinnedhostfail|connectError=dns|connectDetail=scripted resolution failure|control=ok|received=control" ] || {
     note "PH2 unexpected output: [$output]"
     return 1
   }
+  server_pid=""
   note "PH2|ok|$output"
 }
 
@@ -646,12 +648,14 @@ time.sleep(8)
   port="$(echo_port "$tmp/ph3.port")" || setup_error "the pinned-host deadline fixture did not report its port"
   output="$(bounded "$EXE" pinnedhostdeadline "$port" 200 2>&1)"
   rc=$?
-  server_pid=""
   [ "$rc" -eq 0 ] || { note "PH3 deadline exit=$rc output=$output"; return 1; }
   [ "$output" = "tcpClient|pinnedhostdeadline|connectError=deadline" ] || {
     note "PH3 deadline unexpected output: [$output]"
     return 1
   }
+  # The deadline fixture exits after its own bounded sleep; keep the pid until the assertions pass so a
+  # failure return leaves it to the exit trap.
+  server_pid=""
   note "PH3|deadline|ok|$output"
 }
 
