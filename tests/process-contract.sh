@@ -124,10 +124,10 @@ field() {
 }
 
 bound_field() {
-  local var="$1" key="$2" rec="$3" what="$4" val
-  val="$(field "$key" "$rec")" ||
+  local var="$1" key="$2" rec="$3" what="$4" bound
+  bound="$(field "$key" "$rec")" ||
     then_failed "$what has no single nonempty $key field (record: [$rec])"
-  printf -v "$var" '%s' "$val"
+  printf -v "$var" '%s' "$bound"
 }
 
 fields_of() {
