@@ -1333,11 +1333,13 @@ When the target loop has adopted the rehomed descriptor but refuses the delivery
 the close-before-refusal window: the target already began stopping, and the target loop owns the adopted
 handle from the shim's adoption until `CarrierLoop.shutdownAndFree`'s native free closes it (`close_all`). The
 handoff first attempts the close submission where the target's drive can still service it; an acknowledged
-close reports the typed teardown refusal. A refused or thrown close submission falls back to waiting on the
-free — the reclaimer — and settles from the free's recorded outcome: a successful free reports the typed
-teardown refusal `Io.rehome: the target loop was torn down before the move was delivered`, because the free's
+close reports the typed teardown refusal. A refused close submission falls back to waiting on the free — the
+reclaimer — and settles from the free's recorded outcome: a successful free reports the typed teardown
+refusal `Io.rehome: the target loop was torn down before the move was delivered`, because the free's
 `close_all` proves closure; a refused or failed free is reported as that free error, distinct from the typed
-refusal, so closure is never claimed.
+refusal, so closure is never claimed. A thrown close submission's error is reported as a secondary diagnostic
+while the free's recorded outcome remains the settlement: a successful free still reports the typed teardown
+refusal, and a refused or failed free is reported as that free error.
 
 The exact public boundary is the `Conn.rehome` completion cell, through which the caller observes the move's
 `IO.Error`; the adopted handle is never returned, and the close submission refusal has no separate public

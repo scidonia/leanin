@@ -3037,9 +3037,14 @@ private def rehomed (ctx : UInt64) (loop : Std.Mutex Table) (newId : UInt32) (ti
                   catch e =>
                     pure (.error e)
                 match closeResult with
-                | .error _ =>
-                    -- The close threw, which neither proves closure nor names the reclaimer: the target's free
-                    -- owns the adopted handle, so wait for its recorded outcome on a dedicated task.
+                | .error e =>
+                    -- The close threw, which neither proves closure nor names the reclaimer. The thrown close
+                    -- error is reported as a secondary diagnostic and never replaces the free's recorded
+                    -- outcome, which remains the settlement: the target's free owns the adopted handle, so wait
+                    -- for its recorded outcome on a dedicated task.
+                    try
+                      IO.eprintln s!"Io.rehome: the adopted target's close submission failed before its free owned the handle: {e}"
+                    catch _error => pure ()
                     spawnFreeWait
                 | .ok status =>
                     if status != 1 then
