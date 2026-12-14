@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+#
+# Awaitable channel receives and sends in compiled machines. See tests/awaitable-contract.md.
+#
+# Two scenarios. The compiled `async def` probe machines are run by the public `awaitcontrols` executable as
+# the root computation of `Runtime.runVirtual` against a fresh single-carrier executor and a fresh in-memory
+# harness clock, and the shell binds each compared value to the record's named field. Nothing here reads a
+# channel representation or a machine's internal state: every observation is a delivered result outcome.
+#
+#   AC1  an un-ascribed qualified receive binds RecvResult Nat from the threaded channel parameter and
+#        delivers the sent payload after a second suspension; the ascribed receive and the namespace-open
+#        un-ascribed send run in the same invocation as controls
+#   AC2  an un-ascribed qualified send binds SendResult after a second suspension and reports the commit; the
+#        ascribed send and the namespace-open un-ascribed receive run in the same invocation as controls
+#
+# Usage, from the repository root:
+#   nix develop -c bash tests/awaitable-contract.sh AC1
+#
+# Exit 2 is a setup failure: the target did not build, the executable did not run or exited nonzero, a record
+# is missing, repeated or malformed, a checker control was insensitive, or the watchdog expired. Exit 1 is a
+# scenario's own Then failing. Exit 0 is every assertion of the selected scenario holding.
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || {
+  printf 'awaitable-contract: setup failure: cannot locate the repository root\n' >&2
+  exit 2
+}
+cd "$repo_root" || {
+  printf 'awaitable-contract: setup failure: cannot enter %s\n' "$repo_root" >&2
+  exit 2
+}
+
+readonly scenario="${1:-}"
+readonly label="$scenario"
+readonly watchdog="${LEANIN_AWAITABLE_WATCHDOG:-300}"
+readonly build_watchdog="${LEANIN_AWAITABLE_BUILD_WATCHDOG:-1800}"
+
+case "$scenario" in
+  AC1 | AC2) ;;
+  *)
+    printf 'usage: %s AC1|AC2\n' "$0" >&2
+    exit 2
+    ;;
+esac
+
+setup_error() {
+  printf 'awaitable-contract: SETUP ERROR: %s\n' "$1" >&2
+  shift
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 2
+}
+
+bounded_build() {
+  timeout "$build_watchdog" "$@"
+}
+
+# tokens <record> — the `|`-separated fields of a record, one per line.
+tokens() {
+  printf '%s\n' "$1" | tr '|' '\n'
+}
+
+# field <record> <key> — the record's single nonempty `key=` value; exits nonzero when absent or repeated.
+field() {
+  local key="$2" tok n=0 val=""
+  while IFS= read -r tok; do
+    case "$tok" in
+    "$key="*)
+      n=$((n + 1))
+      val="${tok#"$key="}"
+      ;;
+    esac
+  done < <(tokens "$1")
+  [ "$n" -eq 1 ] && [ -n "$val" ] || return 1
+  printf '%s' "$val"
+}
+
+is_nat() {
+  case "$1" in
+    '' | *[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+line_count() {
+  if [ -z "$1" ]; then printf '0'; else printf '%s\n' "$1" | grep -c '^'; fi
+}
+
+# records <file> <tag> — every record line the file carries under that tag, whatever its field order.
+records() {
+  grep -E "^$2\|" "$1" || true
+}
+
+single_tag_row() {
+  local file="$1" tag="$2" found n
+  found="$(records "$file" "$tag")"
+  n="$(line_count "$found")"
+  [ "$n" -eq 1 ] ||
+    setup_error "$tag: expected exactly one record (found $n)" "file: $file"
+  printf '%s' "$found"
+}
+
+# record_shape_is <record> <tag> <key>... — true when the record is the tag followed by exactly the named
+# `key=value` fields, in any order, each nonempty and appearing once.
+record_shape_is() {
+  local rec="$1" tag="$2"
+  shift 2
+  local want=("$@") tok key n=0 i found
+  while IFS= read -r tok; do
+    if [ "$n" -eq 0 ]; then
+      [ "$tok" = "$tag" ] || return 1
+      n=$((n + 1))
+      continue
+    fi
+    key="${tok%%=*}"
+    [ "$key" != "$tok" ] || return 1
+    [ -n "${tok#"$key="}" ] || return 1
+    found=0
+    for i in "${!want[@]}"; do
+      if [ "${want[$i]}" = "$key" ]; then
+        found=$((found + 1))
+        unset 'want[i]'
+      fi
+    done
+    [ "$found" -eq 1 ] || return 1
+    n=$((n + 1))
+  done < <(tokens "$rec")
+  [ "${#want[@]}" -eq 0 ]
+}
+
+permute_row() {
+  printf '%s' "$1" | awk -F'|' '{ printf "%s", $1; for (i = NF; i >= 2; i--) printf "|%s", $i; printf "\n" }'
+}
+
+[[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
+[[ -f LeanIn/Test/AwaitControl.lean ]] || setup_error "LeanIn/Test/AwaitControl.lean is absent"
+[[ -f LeanIn/Exe/AwaitControls.lean ]] || setup_error "LeanIn/Exe/AwaitControls.lean is absent"
+
+tmp="$(mktemp -d)" || setup_error "cannot create a temporary directory"
+trap 'rm -rf "$tmp"' EXIT
+
+out="$tmp/awaitcontrols.out"
+
+build_and_run() {
+  local mode="$1" status
+  if ! bounded_build lake build awaitcontrols >"$tmp/build.log" 2>&1; then
+    setup_error "the awaitcontrols executable did not build" "$(tail -n 30 "$tmp/build.log")"
+  fi
+  timeout "$watchdog" lake exe awaitcontrols "$mode" >"$out" 2>&1
+  status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "$scenario: the invocation did not finish within ${watchdog}s — a bounded wait, not a check result" \
+      "output: $(tail -n 20 "$out")"
+  fi
+  if [ "$status" -ne 0 ]; then
+    setup_error "$scenario: awaitcontrols exited $status" "output: $(tail -n 20 "$out")"
+  fi
+}
+
+failures=()
+record_failure() {
+  failures+=("$1")
+}
+
+# capture_check <checker> [args…] — run a checker against a control record set with a fresh failure list;
+# returns 0 when the checker recorded nothing. The real run's failures are left untouched.
+capture_check() {
+  local saved=("${failures[@]}")
+  failures=()
+  "$@" >/dev/null
+  local count="${#failures[@]}"
+  failures=("${saved[@]}")
+  [ "$count" -eq 0 ]
+}
+
+report_failures() {
+  if [ "${#failures[@]}" -gt 0 ]; then
+    local failure
+    for failure in "${failures[@]}"; do
+      printf 'awaitable-contract: %s assertion failed: %s\n' "$label" "$failure"
+    done
+    exit 1
+  fi
+  printf 'awaitable-contract|%s|ok\n' "$label"
+  return 0
+}
+
+# check_ac1_rows <file> — the AC1 Then against the record in <file>.
+check_ac1_rows() {
+  local file="$1" row payload unasc ascribed send
+  row="$(single_tag_row "$file" awaitable)"
+  record_shape_is "$row" awaitable scenario payload unascRecv ascribedRecv typedSend ||
+    setup_error "AC1: the record is not the fixture's shape" \
+      "expected awaitable|scenario|payload|unascRecv|ascribedRecv|typedSend with nonempty fields: [$row]"
+  payload="$(field "$row" payload)" || setup_error "AC1: the record has no single nonempty payload field" "record: [$row]"
+  unasc="$(field "$row" unascRecv)" || setup_error "AC1: the record has no single nonempty unascRecv field" "record: [$row]"
+  ascribed="$(field "$row" ascribedRecv)" || setup_error "AC1: the record has no single nonempty ascribedRecv field" "record: [$row]"
+  send="$(field "$row" typedSend)" || setup_error "AC1: the record has no single nonempty typedSend field" "record: [$row]"
+  [ "$(field "$row" scenario)" = "AC1" ] ||
+    setup_error "AC1: the record names scenario '$(field "$row" scenario)'" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "AC1: payload is not a decimal observation" "record: [$row]"
+  [ "$payload" = "41" ] ||
+    record_failure "AC1: the record's payload was '$payload', expected '41'"
+  [ "$unasc" = "value:$payload" ] ||
+    record_failure "AC1: the un-ascribed receive delivered '$unasc', expected 'value:$payload' (the record's own payload)"
+  [ "$ascribed" = "value:$payload" ] ||
+    record_failure "AC1: the ascribed receive control delivered '$ascribed', expected 'value:$payload' (the record's own payload)"
+  [ "$send" = "sent" ] ||
+    record_failure "AC1: the un-ascribed typed send reported '$send', expected 'sent'"
+}
+
+# check_ac2_rows <file> — the AC2 Then against the record in <file>.
+check_ac2_rows() {
+  local file="$1" row payload send unasc ascribed recv
+  row="$(single_tag_row "$file" awaitable)"
+  record_shape_is "$row" awaitable scenario payload unascSend ascribedSend typedRecv ||
+    setup_error "AC2: the record is not the fixture's shape" \
+      "expected awaitable|scenario|payload|unascSend|ascribedSend|typedRecv with nonempty fields: [$row]"
+  payload="$(field "$row" payload)" || setup_error "AC2: the record has no single nonempty payload field" "record: [$row]"
+  unasc="$(field "$row" unascSend)" || setup_error "AC2: the record has no single nonempty unascSend field" "record: [$row]"
+  ascribed="$(field "$row" ascribedSend)" || setup_error "AC2: the record has no single nonempty ascribedSend field" "record: [$row]"
+  recv="$(field "$row" typedRecv)" || setup_error "AC2: the record has no single nonempty typedRecv field" "record: [$row]"
+  [ "$(field "$row" scenario)" = "AC2" ] ||
+    setup_error "AC2: the record names scenario '$(field "$row" scenario)'" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "AC2: payload is not a decimal observation" "record: [$row]"
+  [ "$payload" = "41" ] ||
+    record_failure "AC2: the record's payload was '$payload', expected '41'"
+  [ "$unasc" = "sent" ] ||
+    record_failure "AC2: the un-ascribed send reported '$unasc', expected 'sent'"
+  [ "$ascribed" = "sent" ] ||
+    record_failure "AC2: the ascribed send control reported '$ascribed', expected 'sent'"
+  [ "$recv" = "value:$payload" ] ||
+    record_failure "AC2: the namespace-open un-ascribed receive delivered '$recv', expected 'value:$payload' (the record's own payload)"
+}
+
+# write_control <mode> <result-field> <dest> — a permuted or mutated copy of the scenario's record.
+# The mutation keeps `value:` and the payload token present elsewhere in the record and changes only the
+# named result field to a value other than the payload.
+write_control() {
+  local mode="$1" result_field="$2" dest="$3"
+  local row payload replacement mutated
+  row="$(single_tag_row "$out" awaitable)"
+  payload="$(field "$row" payload)" ||
+    setup_error "$scenario control: the record has no single nonempty payload field" "record: [$row]"
+  case "$mode" in
+    permute)
+      permute_row "$row" >"$dest"
+      ;;
+    mutate)
+      is_nat "$payload" ||
+        setup_error "$scenario control: payload is not a decimal observation" "record: [$row]"
+      replacement="value:$((payload + 1))"
+      mutated="${row/$result_field=value:$payload/$result_field=$replacement}"
+      [ "$mutated" != "$row" ] ||
+        setup_error "$scenario control: the result-field mutation changed nothing" "record: [$row]"
+      printf '%s\n' "$mutated" >"$dest"
+      ;;
+  esac
+}
+
+run_ac1() {
+  build_and_run --chan-recv-typed
+  check_ac1_rows "$out"
+  [ "${#failures[@]}" -eq 0 ] || return 0
+  write_control permute unascRecv "$tmp/ac1-permute.txt"
+  if ! capture_check check_ac1_rows "$tmp/ac1-permute.txt"; then
+    setup_error "AC1: the checker rejected a field-order permutation of a well-formed record set" \
+      "the parser must address records by field, not by position"
+  fi
+  write_control mutate unascRecv "$tmp/ac1-mutate.txt"
+  if capture_check check_ac1_rows "$tmp/ac1-mutate.txt"; then
+    setup_error "AC1: the checker accepted a record whose unascRecv no longer names the payload" \
+      "the receive assertion must bind the delivered value to the record's own payload field"
+  fi
+}
+
+run_ac2() {
+  build_and_run --chan-send-typed
+  check_ac2_rows "$out"
+  [ "${#failures[@]}" -eq 0 ] || return 0
+  write_control permute typedRecv "$tmp/ac2-permute.txt"
+  if ! capture_check check_ac2_rows "$tmp/ac2-permute.txt"; then
+    setup_error "AC2: the checker rejected a field-order permutation of a well-formed record set" \
+      "the parser must address records by field, not by position"
+  fi
+  write_control mutate typedRecv "$tmp/ac2-mutate.txt"
+  if capture_check check_ac2_rows "$tmp/ac2-mutate.txt"; then
+    setup_error "AC2: the checker accepted a record whose typedRecv no longer names the payload" \
+      "the receive assertion must bind the delivered value to the record's own payload field"
+  fi
+}
+
+case "$scenario" in
+  AC1) run_ac1 ;;
+  AC2) run_ac2 ;;
+esac
+
+report_failures

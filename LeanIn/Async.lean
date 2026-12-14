@@ -46,9 +46,13 @@ unbound result discards it and the continuation still runs), `Io.closeRaw`, `VM.
 bind), and **machine calls**: any `*.run` application suspends on the callee, whose `run` must declare its
 completion last — a `Completion` the callee invokes with its result or failure; the generator fills that
 slot with the caller's continuation, so a machine awaiting a machine is a raw resume and **no cell**, exactly
-as any hand-written completion slot works. Field types are inferred without a general elaboration pass: a
-threaded parameter keeps its signature
-type, a `recvRaw`-bound variable is `ByteArray`, a `recvTimeoutRaw`-bound one is
+as any hand-written completion slot works. An awaited `LeanIn.Task.Sync.Channel.recv`/`send` spelled as the op
+operand of either `awaitOp` form — qualified or with `Channel` from an open namespace — has its result type
+recognized: a send binds `SendResult`, and a receive binds `RecvResult α` when its channel operand is a
+threaded parameter whose declared type is `LeanIn.Task.Sync.Channel α` (the type head resolved against the
+environment); otherwise the result type stays unknown and only an ascription pins it. Field types are inferred
+without a general elaboration pass: a threaded parameter keeps its signature
+type, an `Io.recvRaw`-bound variable is `ByteArray`, a `recvTimeoutRaw`-bound one is
 `Option (Except IO.Error (Option ByteArray))`, a `sendRaw`/`sendAllRaw`-bound one is `Except IO.Error Unit`,
 an ascribed binding keeps its type, and any other pure-bound field is read off its use —
 `sendAllRaw`/`sendRaw` argument ⇒ `Array ByteArray`, `if`-condition ⇒ `Bool`, argument of a parameter's
@@ -70,8 +74,11 @@ Both awaiting spellings — `LeanIn.Async.awaitOp push op` and the backend-neutr
 channel. Its `LeanIn.Async.Machine.Awaitable` instance for the route and computation chooses the backend: this
 function is LeanIn's instance (the executor inject and a `Task.Async`), and `LeanIn.Async.StdAsync` supplies the
 instance whose route is `Unit` and whose computation is a `Std.Async.Async`. The resume value is `op`'s
-result type, which the compiler does not know from the effect, so a binding that lives into the next state is
-ascribed:
+result type. The compiler knows it for two channel operations spelled as `op`: a send
+(`LeanIn.Task.Sync.Channel.send ch v`, qualified or with the namespace open) yields `SendResult`, and a
+receive (`Channel.recv ch`) yields `RecvResult α` when `ch` is a threaded parameter whose declared type is
+`LeanIn.Task.Sync.Channel α` with the head resolved against the environment. Any other computation's result
+type is unknown from the effect, so a binding that lives into the next state is ascribed:
 
 ```lean
 async def fetch (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
@@ -265,6 +272,8 @@ private inductive Bind where
   | recvRes                       -- `recvRaw` result ⇒ `ByteArray`
   | recvTimeoutRes                -- `recvTimeoutRaw` result ⇒ `Option (Except IO.Error (Option ByteArray))`
   | sendRes                       -- `sendRaw`/`sendAllRaw` result ⇒ `Except IO.Error Unit`
+  | chanSendRes                   -- awaited `Channel.send` through `awaitOp` ⇒ `SendResult`
+  | chanRecvRes (elem : Term)     -- awaited `Channel.recv` through `awaitOp` ⇒ `RecvResult elem`
   | typed (ty : Term)             -- a pure binding with an ascription ⇒ its type
   | pureB                         -- pure-bound ⇒ inferred from use
 
@@ -318,6 +327,8 @@ private inductive Eff where
   | sleep (sched : Term) (deadline : Term)  -- `Io.sleepRaw sched d` → `Unit`
   | runVM (m : Term)            -- `VM.runAsync m` → the machine's result (spawn + await a sub-computation)
   | awaitOp (push : Term) (op : Term)  -- `Async.awaitOp push op` / `Async.Machine.awaitOp push op` → the pending computation's result
+  | chanRecvOp (push : Term) (op : Term) (elem? : Option Term)  -- awaited `Channel.recv ch`, with α when ch's parameter type names it
+  | chanSendOp (push : Term) (op : Term)  -- awaited `Channel.send ch v` → `SendResult`
   | runMachine (fn : Term) (args : List Term)  -- `Foo.run a b …` → the callee's callback payload
   | runMachineResult (fn : Term) (args : List Term)  -- a result machine's `run` → its `Completion` payload
   | spawn (push : Term) (fn : Term) (args : List Term)  -- `Foo.spawn push a …` → the machine's completion cell
@@ -339,6 +350,61 @@ private inductive Eff where
 private meta partial def unparen (s : Syntax) : Syntax :=
   if s.getKind == `Lean.Parser.Term.paren && s.getArgs.size ≥ 2 then unparen s[1]! else s
 
+/-- The global name an identifier resolves to in the current scope, when it resolves uniquely and plainly
+(no projection field list) to a declaration in the environment. -/
+private meta def resolveGlobalUnique? (ctx : Ctx) (fn : Ident) : MacroM (Option Name) := do
+  let cs ← match fn.raw with
+    | .ident _ _ n pre =>
+      let pre := pre.filterMap fun
+        | .decl n [] => some n
+        | _          => none
+      if !pre.isEmpty then pure pre
+      else do
+        let cs ← Lean.Macro.resolveGlobalName n.eraseMacroScopes
+        pure (cs.filterMap fun (n, fields) => if fields.isEmpty then some n else none)
+    | _ => pure []
+  match cs with
+  | [n] => pure (if ctx.env.contains n then some n else none)
+  | _ => pure none
+
+/-- The element type `α` of a channel operand when the operand is an identifier whose declared threaded
+parameter type is the Sync `Channel` constant applied to one type argument. -/
+private meta def channelElemType? (ctx : Ctx) (operand : Syntax) : MacroM (Option Term) := do
+  match unparen operand with
+  | .ident _ _ n _ =>
+    let nm := n.eraseMacroScopes
+    let some (_, ty) := ctx.paramTys.find? (fun (p, _) => p.eraseMacroScopes == nm)
+      | return none
+    match unparen ty.raw with
+    | `($fn:ident $args*) =>
+      if args.size != 1 then return none
+      match ← resolveGlobalUnique? ctx fn with
+      | some resolved =>
+        if resolved == `LeanIn.Task.Sync.Channel then pure (some ⟨args[0]!⟩) else pure none
+      | none => pure none
+    | _ => pure none
+  | _ => pure none
+
+/-- Classify `op` in an awaited `awaitOp push op` when it is a channel receive or send. The op is left
+unchanged for lowering; only the result type is learned. -/
+private meta def classifyChannelOp (ctx : Ctx) (push : Syntax) (op : Syntax) : MacroM (Option Eff) := do
+  match unparen op with
+  | `($fn:ident $args*) =>
+    match ← resolveGlobalUnique? ctx fn with
+    | some resolved =>
+      if resolved == `LeanIn.Task.Sync.Channel.recv then
+        if args.size != 1 then
+          Macro.throwError s!"async: the awaited channel receive `{resolved}` takes 1 argument, but {args.size} were supplied"
+        let elem? ← channelElemType? ctx args[0]!
+        pure (some (.chanRecvOp ⟨push⟩ ⟨op⟩ elem?))
+      else if resolved == `LeanIn.Task.Sync.Channel.send then
+        if args.size != 2 then
+          Macro.throwError s!"async: the awaited channel send `{resolved}` takes 2 arguments, but {args.size} were supplied"
+        pure (some (.chanSendOp ⟨push⟩ ⟨op⟩))
+      else pure none
+    | none => pure none
+  | _ => pure none
+
 private meta def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
   match unparen e with
   -- The runtime-neutral operations: the generic machine names these, and the interface it receives implements
@@ -350,10 +416,16 @@ private meta def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
   -- The awaiting forms for a pending computation owned by another package. Both spellings lower to the
   -- backend-neutral `Machine.awaitOp`: the `Awaitable` instance for the route and computation chooses the
   -- backend, so a body written with either name runs on the LeanIn executor or on `Std.Async`. The resume
-  -- value is the computation's own result type, which the classifier does not read; a field it binds needs an
-  -- ascription.
-  | `(LeanIn.Async.Machine.awaitOp $push $op) => pure (.awaitOp ⟨push⟩ ⟨op⟩)
-  | `(LeanIn.Async.awaitOp $push $op) => pure (.awaitOp ⟨push⟩ ⟨op⟩)
+  -- value is the computation's own result type: for a channel receive or send the classifier learns it from
+  -- the operation, and for any other computation it is unknown unless a field it binds is ascribed.
+  | `(LeanIn.Async.Machine.awaitOp $push $op) => do
+    match ← classifyChannelOp ctx push op with
+    | some eff => pure eff
+    | none => pure (.awaitOp ⟨push⟩ ⟨op⟩)
+  | `(LeanIn.Async.awaitOp $push $op) => do
+    match ← classifyChannelOp ctx push op with
+    | some eff => pure eff
+    | none => pure (.awaitOp ⟨push⟩ ⟨op⟩)
   | `(LeanIn.Runtime.Io.recvStallRaw $c $d $z) => pure (.stallRead ⟨c⟩ ⟨d⟩ ⟨z⟩)
   | `(LeanIn.Runtime.Io.recvTimeoutRaw $c $s $d $z) => pure (.recvTimeout ⟨c⟩ ⟨s⟩ ⟨d⟩ ⟨z⟩)
   | `(LeanIn.Runtime.Io.sleepRaw $s $d) => pure (.sleep ⟨s⟩ ⟨d⟩)
@@ -547,6 +619,8 @@ private meta def fieldTypeFor (ctx : Ctx) (f : Name) (b : Bind) (rest : List Ite
   | .recvRes => `($(mkIdent `ByteArray))
   | .recvTimeoutRes => `(Option (Except IO.Error (Option ByteArray)))
   | .sendRes => `(Except IO.Error Unit)
+  | .chanSendRes => `(LeanIn.Task.Sync.SendResult)
+  | .chanRecvRes elem => `(LeanIn.Task.Sync.RecvResult $elem)
   | .typed ty => pure ty
   | .conn => Macro.throwError s!"async: the connection `{f}` cannot be a state field"
   | .pureB =>
@@ -580,6 +654,9 @@ private meta def resultBind (eff : Eff) : Bind :=
   | .stallRead .. => .recvTimeoutRes
   | .opRead .. => .recvTimeoutRes
   | .sendAll .. | .send .. | .opSendAll .. | .opSend .. => .sendRes
+  | .chanSendOp .. => .chanSendRes
+  | .chanRecvOp _ _ (some elem) => .chanRecvRes elem
+  | .chanRecvOp _ _ none => .pureB
   | .runMachine .. | .runMachineResult .. | .awaitOp .. => .pureB
   | _ => .pureB
 
@@ -637,7 +714,7 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     let bv := bnd.getD `v
     let k ← annot bv
     `(LeanIn.Runtime.VM.runAsync $m $k)
-  | .awaitOp push op =>
+  | .awaitOp push op | .chanRecvOp push op _ | .chanSendOp push op =>
     -- No cell and no carrier hop of the generator's own: the backend's `Awaitable` instance starts the
     -- computation as one step and resumes this machine's continuation with its result, or the machine's
     -- failure channel for a step that throws.
