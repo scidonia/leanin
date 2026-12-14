@@ -31,7 +31,7 @@ route's absence (status `3`) rather than a missing object; these object-facet bu
 setup, not a product behaviour. Nothing tracked is added and no Lake target or executable changes.
 
 Run one scenario with `nix develop -c bash tests/uds-listener-contract.sh UDS1`, from the repository root
-(`UDS1` … `UDS8`). The script's exit status classifies a run exactly:
+(`UDS1` … `UDS8`, `UA1`, `UA3`). The script's exit status classifies a run exactly:
 
 | status | classification |
 | --- | --- |
@@ -313,3 +313,66 @@ unable to send or receive through the route it was given.
 
 **Limits:** one connection and one echo over the fixture's temporary path; the scenario establishes the bytes,
 not buffering, partial-write behaviour or any property of the peer beyond what it recorded.
+
+## UA1 — a bind whose directory is absent reports a typed error
+
+**Actor:** a public Unix-domain listener consumer.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-listener-contract.sh UA1`; the driver creates a
+sibling marker file beside the directory that will hold the bind path, applies the same `fileExists` detector to
+the marker and to that directory, and calls `Unix.listener.bind` with a path inside the absent directory.
+
+**Given:** the bind path's directory does not exist and its sibling marker does; the driver writes the marker, the
+same `fileExists` detector finds that marker present, and only after that reading does the driver check the
+directory with that detector, immediately before the bind path is constructed and passed.
+
+**When:** the caller invokes the scenario once.
+
+**Then:** `pathControlPresent` is `1` — the same detector found the sibling marker present in this run — and
+`dirAbsent`, read after it, is `1` — the driver checked that the bind path's directory was absent at the call —
+`result` reports `error`, and `resultKind` reports `userError`: the bind refusal on an absent directory delivers
+`Except.error IO.Error` through the public `EAsync IO.Error` channel, not an uncaught driver failure, a success or
+a parked operation. A control that does not find the marker is a setup failure, because the detector was not
+shown to report a present path and its negative reading would prove nothing; a directory the detector finds
+present is likewise a setup failure, since an absent directory is the premise of the call whose refusal this
+outcome pins. The scenario does not assert the error message. A success, a missing `result` or `resultKind` field,
+or a different kind fails; a run that does not finish is the watchdog's `124`, reported apart from both.
+
+**Why:** binding beneath a directory that does not exist is an ordinary listener-side failure, and a bind that
+parks or reports success would leave the caller with no error for a path that cannot be created.
+
+**Limits:** one verified-absent directory and one present sibling marker are the premises. The marker is a local
+fixture whose only role is that same-run positive reading; the scenario asserts the detector reported this marker
+present and this directory absent, not a general filesystem promise. It asserts the public error channel and the
+`userError` kind for this input state, not a deadline, an error message or a validation order. It does not
+duplicate UDS4's connector-side missing path, UDS5's malformed endpoint input or UDS6's existing-file bind.
+
+## UA3 — a bind of an over-long path reports the typed cap refusal
+
+**Actor:** a public Unix-domain listener consumer.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-listener-contract.sh UA3`; the driver builds a
+path of exactly 108 bytes beneath a fresh temporary directory and calls `Unix.listener.bind` on it, recording the
+call's typed outcome.
+
+**Given:** a fresh empty directory inside the fixture's temporary directory; a path of exactly 108 bytes beneath
+it, built from the directory's own byte length so the fixture derives the length rather than retyping it.
+
+**When:** the caller invokes the scenario once.
+
+**Then:** `longPathLen` is `108`, `result` reports `error`, `resultKind` reports `userError`, and `resultText`
+ends with `a Unix-domain path is limited to 107 bytes and this one is 108 bytes` — the documented cap refusal
+naming the Linux target's 107-byte bound and this path's own length. The internal `Io.startPipeListener:` layer
+prefix is not pinned. A successful bind, a missing or different kind, or a message without that sentence fails; a
+run that does not finish is the watchdog's `124`, reported apart from both.
+
+**Why:** 108 bytes is the first filesystem-path payload that cannot fit `sockaddr_un.sun_path`, so refusing it
+before the native call is what prevents libuv from truncating the name and binding a path the caller did not ask
+for.
+
+**Limits:** the bound is a property of the current Linux target's `sun_path` (108 bytes including the terminating
+NUL), not a portable maximum. The scenario exercises the listener-side bind only; UDS5's connector-side over-long
+connect stays unchanged and its `long` field still pins no kind, and UA3 is additive rather than a change to that
+outcome. It asserts the public error channel, the `userError` kind and the documented cap sentence, not the internal
+`what` prefix of the message and not the exact point of validation relative to the native call when a native
+refusal could also fail.
