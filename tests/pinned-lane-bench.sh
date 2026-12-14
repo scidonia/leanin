@@ -22,13 +22,17 @@
 #                      the synthetic W=4096 owner-work cycle: one off-owner producer with one delivery in
 #                      flight, a one-operation prefix, the item's window opened and closed under the gate
 #                      state mutex, the remaining 4,095 dependent integer operations inside that window, and
-#                      one exact `takePinned`. The producer waits for that exact window and pushes its exact
-#                      ID while holding the same mutex; a missed window or an unpushed take is a setup
-#                      failure. The phase's one monotonic span is divided by exactly 3,000 completed
-#                      deliveries. Base (pre-change) and candidate (Stage 1) alternate order over nine pairs.
-#                      Immediately after each side's phase the runner runs both 3,000-cycle calibrations on
-#                      the same binary: `--work-only` (the identical W=4096 chunks with no gate) and
-#                      `--gate-only` (the identical open/signal/entry/close window with no push or take). It
+#                      one exact `takePinned`. The producer signals readiness under the gate mutex before
+#                      the measured timer starts, then spins at the gate and pushes its exact ID while
+#                      holding the same mutex; `openWindow` refuses an item the producer is not ready for
+#                      (`producerNotReady`), and `closeWindow` waits for the accept or a staged/failed
+#                      producer defect (`stagedProducerDrop` or `producerFailed`), so a healthy run cannot
+#                      close an unaccepted window. The phase's one monotonic span is divided by exactly
+#                      3,000 completed deliveries. Base (pre-change) and candidate (Stage 1) alternate order
+#                      over nine pairs. Immediately after each side's phase the runner runs both 3,000-cycle
+#                      calibrations on the same binary: `--work-only` (the identical W=4096 chunks with no
+#                      gate) and `--gate-only` (the identical staged open/signal/entry/close window with no
+#                      push or take). It
 #                      reports `workOnlyNsPerCycle`, `gateOnlyNsPerCycle`, their difference as the estimated
 #                      gate overhead, and `deliveryShareNsPerDelivery = phaseNsPerDelivery - gateOnlyNsPerCycle`
 #                      as context, never as a second gate.
@@ -47,7 +51,9 @@
 # a three-second measured cap, alternating arm order. The caps bound a phase; they do not define one, and a
 # phase that overruns its cap is a setup failure (exit 2) from the driver. A driver setup defect prints one
 # `pinnedbenchpairingerror` record naming the load, the defect and the offending ID or count; the runner
-# reports the same fields as a setup error and never as a measurement.
+# reports the same fields as a setup error and never as a measurement. The driver's staging detectors are
+# exercised through its staged-break seam (`PINNED_LANE_BENCH_STAGE_BREAK=no-ready` refuses with
+# `producerNotReady`; `drop-push-at=<k>` refuses with `stagedProducerDrop|itemId=k`), never as rows.
 #
 # Callgrind is not driven by this script. The instruction floor uses the same committed binary directly at
 # two counts, with no caps and no warm-up:
@@ -101,14 +107,17 @@ This is the wall subgate only; the overall entry gate also requires the separate
 and is decided outside this runner, which emits no overall entry verdict.
 
 --owner-work 4096 runs the gated W=4096 cycle over nine pairs and, after each side's phase, the
-identical work-only and gate-only calibrations. Equal base/candidate binary SHA-256 emits
+identical work-only and gate-only calibrations. The owner-work producer signals readiness before the measured
+timer and spins at the gate; the owner waits for that handshake before the timer and waits for the accept at
+the close, and gate-only uses the identical staging. Equal base/candidate binary SHA-256 emits
 status=baseline-only with the nine rows, both calibrations and the self-pair delta median/IQR, and never a
 verdict. A distinct candidate binary requires --baseline-run naming a captured baseline-only log, and
 reports retention=keep|revert from its own paired deltas: delta=base-candidate positive in at least 8 of 9
 pairs and median(delta)>IQR(delta). The calibrations and the delivery share are context, not a gate.
 
 Exit 0 is a completed comparison (read the summary verdict); exit 1 is a failed measurement; exit 2 is a
-setup error, never a measurement.
+setup error (including a driver staging defect such as producerNotReady or stagedProducerDrop), never a
+measurement.
 EOF
 }
 
@@ -436,6 +445,7 @@ validate_batch() {
       require_field "$pair" "$label" "$line" load owner-work
       require_field "$pair" "$label" "$line" ownerWork "$owner_work"
       require_field "$pair" "$label" "$line" gate oneOpPrefixMutexWindow
+      require_field "$pair" "$label" "$line" staging producerSpinReady
       require_field "$pair" "$label" "$line" prefix 1
       require_field "$pair" "$label" "$line" remaining "$(( owner_work - 1 ))"
       require_uint_field "$pair" "$label" "$line" items
@@ -509,6 +519,7 @@ validate_batch() {
       require_field "$pair" "$label" "$line" load owner-work-gate-only
       require_field "$pair" "$label" "$line" ownerWork "$owner_work"
       require_field "$pair" "$label" "$line" gate oneOpPrefixMutexWindow
+      require_field "$pair" "$label" "$line" staging producerSpinReady
       require_field "$pair" "$label" "$line" prefix 1
       require_field "$pair" "$label" "$line" remaining "$(( owner_work - 1 ))"
       require_uint_field "$pair" "$label" "$line" items
@@ -653,14 +664,23 @@ if [ -n "${PINNED_LANE_BENCH_RECORD_TEST:-}" ]; then
   # ambiguous record with only `windows`/`entries` are each refused with exit 2 naming the offending field.
   owner_work=4096
   warmup_items=500
-  self_owner='pinnedbench|load=owner-work|ownerWork=4096|gate=oneOpPrefixMutexWindow|prefix=1|remaining=4095|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|warmupWindows=500|warmupEntries=500|measuredWindows=3000|measuredEntries=3000|totalWindows=3500|totalEntries=3500|elapsedNs=3000000|nsPerDelivery=1000'
-  self_owner_badtotal='pinnedbench|load=owner-work|ownerWork=4096|gate=oneOpPrefixMutexWindow|prefix=1|remaining=4095|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|warmupWindows=500|warmupEntries=500|measuredWindows=3000|measuredEntries=3000|totalWindows=3000|totalEntries=3500|elapsedNs=3000000|nsPerDelivery=1000'
-  self_owner_legacy='pinnedbench|load=owner-work|ownerWork=4096|gate=oneOpPrefixMutexWindow|prefix=1|remaining=4095|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|windows=3000|entries=3000|elapsedNs=3000000|nsPerDelivery=1000'
+  self_owner='pinnedbench|load=owner-work|ownerWork=4096|gate=oneOpPrefixMutexWindow|staging=producerSpinReady|prefix=1|remaining=4095|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|warmupWindows=500|warmupEntries=500|measuredWindows=3000|measuredEntries=3000|totalWindows=3500|totalEntries=3500|elapsedNs=3000000|nsPerDelivery=1000'
+  self_owner_nostaging='pinnedbench|load=owner-work|ownerWork=4096|gate=oneOpPrefixMutexWindow|prefix=1|remaining=4095|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|warmupWindows=500|warmupEntries=500|measuredWindows=3000|measuredEntries=3000|totalWindows=3500|totalEntries=3500|elapsedNs=3000000|nsPerDelivery=1000'
+  self_owner_badtotal='pinnedbench|load=owner-work|ownerWork=4096|gate=oneOpPrefixMutexWindow|staging=producerSpinReady|prefix=1|remaining=4095|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|warmupWindows=500|warmupEntries=500|measuredWindows=3000|measuredEntries=3000|totalWindows=3000|totalEntries=3500|elapsedNs=3000000|nsPerDelivery=1000'
+  self_owner_legacy='pinnedbench|load=owner-work|ownerWork=4096|gate=oneOpPrefixMutexWindow|staging=producerSpinReady|prefix=1|remaining=4095|items=3000|attempted=3000|matched=3000|unmatched=0|pairing=exactId|windows=3000|entries=3000|elapsedNs=3000000|nsPerDelivery=1000'
   self_owner_out=$( (validate_batch 1 owner-work "$self_owner" 3000 owner-work) 2>&1 )
   self_owner_status=$?
   if [ "$self_owner_status" -ne 0 ]; then
     printf 'pinned-lane-bench: SELF-TEST FAILED: a well-formed owner-work record with split phase counts was refused with status %s\n%s\n' \
       "$self_owner_status" "$self_owner_out" >&2
+    exit 1
+  fi
+  self_owner_nostaging_out=$( (validate_batch 1 owner-work "$self_owner_nostaging" 3000 owner-work) 2>&1 )
+  self_owner_nostaging_status=$?
+  if [ "$self_owner_nostaging_status" -ne 2 ] ||
+    ! printf '%s\n' "$self_owner_nostaging_out" | grep -q "staging"; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: an owner-work record without staging=producerSpinReady did not exit 2 naming staging (status %s)\n%s\n' \
+      "$self_owner_nostaging_status" "$self_owner_nostaging_out" >&2
     exit 1
   fi
   self_owner_badtotal_out=$( (validate_batch 1 owner-work "$self_owner_badtotal" 3000 owner-work) 2>&1 )
@@ -679,7 +699,7 @@ if [ -n "${PINNED_LANE_BENCH_RECORD_TEST:-}" ]; then
       "$self_owner_legacy_status" "$self_owner_legacy_out" >&2
     exit 1
   fi
-  printf 'pinned-lane-bench: SELF-TEST PASSED: the owner-work record validates split phase counts and refuses a total that is not their sum or a record without them\n'
+  printf 'pinned-lane-bench: SELF-TEST PASSED: the owner-work record validates split phase counts with staging=producerSpinReady and refuses a total that is not their sum, a record without per-phase counts or a record without the staging field\n'
   # The loadavg field helper: a valid line parses, while a malformed line, a missing file and a path that
   # cannot be read are each a setup failure (exit 2) naming the field. The ordinary run path always reads
   # /proc/loadavg; only this self-test calls the helper with another path.
@@ -743,6 +763,116 @@ if [ -n "${PINNED_LANE_BENCH_CAPS_TEST:-}" ]; then
     exit 1
   fi
   printf 'pinned-lane-bench: SELF-TEST PASSED: the driver converts 1s and 3s caps to 1000000000ns and 3000000000ns\n'
+  exit 0
+fi
+
+# Harness self-test, no measurement: PINNED_LANE_BENCH_STAGE_TEST=1 drives the built controls executable
+# through the healthy owner-work cycle and both staged producer breaks, asserting exit statuses and parsed
+# record fields: the healthy record validates with staging=producerSpinReady, no-ready exits 2 with
+# kind=producerNotReady, drop-push-at=2 exits 2 with kind=stagedProducerDrop and itemId=2, and an unknown
+# value is refused naming the variable. No break may emit a measurement row. The self-test builds nothing: a
+# missing or stale executable fails it.
+if [ -n "${PINNED_LANE_BENCH_STAGE_TEST:-}" ]; then
+  stage_bin=$script_root/.lake/build/bin/controls
+  if [ ! -x "$stage_bin" ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the built controls executable is missing at %s; build it with `nix develop -c lake build controls` before running the stage self-test\n' \
+      "$stage_bin" >&2
+    exit 1
+  fi
+  stage_healthy=$(timeout 30 env -u PINNED_LANE_BENCH_STAGE_BREAK "$stage_bin" \
+    --pinned-lane-bench --owner-work 4096 --items 2)
+  stage_status=$?
+  if [ "$stage_status" -ne 0 ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the healthy owner-work run exited %s, expected 0\n%s\n' \
+      "$stage_status" "$stage_healthy" >&2
+    exit 1
+  fi
+  owner_work=4096
+  warmup_items=0
+  stage_valid=$( (validate_batch 1 "stage=healthy" "$stage_healthy" 2 owner-work) 2>&1 )
+  stage_valid_status=$?
+  if [ "$stage_valid_status" -ne 0 ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the healthy owner-work record did not validate with staging=producerSpinReady (status %s)\n%s\n' \
+      "$stage_valid_status" "$stage_valid" >&2
+    exit 1
+  fi
+  stage_noready=$(timeout 30 env PINNED_LANE_BENCH_STAGE_BREAK=no-ready "$stage_bin" \
+    --pinned-lane-bench --owner-work 4096 --items 2)
+  stage_noready_status=$?
+  if [ "$stage_noready_status" -ne 2 ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the staged no-ready break exited %s, expected 2\n%s\n' \
+      "$stage_noready_status" "$stage_noready" >&2
+    exit 1
+  fi
+  stage_noready_record=$(printf '%s\n' "$stage_noready" | grep -m1 '^pinnedbenchpairingerror|' || true)
+  if [ -z "$stage_noready_record" ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the staged no-ready break printed no pinnedbenchpairingerror record\n%s\n' \
+      "$stage_noready" >&2
+    exit 1
+  fi
+  field "$stage_noready_record" load "stage no-ready"
+  stage_load=$field_value
+  field "$stage_noready_record" kind "stage no-ready"
+  stage_kind=$field_value
+  if [ "$stage_load" != owner-work ] || [ "$stage_kind" != producerNotReady ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the staged no-ready break recorded load=%s kind=%s, expected load=owner-work kind=producerNotReady\n' \
+      "$stage_load" "$stage_kind" >&2
+    exit 1
+  fi
+  if printf '%s\n' "$stage_noready" | grep -q '^pinnedbench|load='; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the staged no-ready break emitted a measurement row\n%s\n' \
+      "$stage_noready" >&2
+    exit 1
+  fi
+  stage_drop=$(timeout 30 env PINNED_LANE_BENCH_STAGE_BREAK=drop-push-at=2 "$stage_bin" \
+    --pinned-lane-bench --owner-work 4096 --warmup-items 1 --items 2)
+  stage_drop_status=$?
+  if [ "$stage_drop_status" -ne 2 ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the staged drop-push-at=2 break exited %s, expected 2\n%s\n' \
+      "$stage_drop_status" "$stage_drop" >&2
+    exit 1
+  fi
+  stage_drop_record=$(printf '%s\n' "$stage_drop" | grep -m1 '^pinnedbenchpairingerror|' || true)
+  if [ -z "$stage_drop_record" ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the staged drop-push-at=2 break printed no pinnedbenchpairingerror record\n%s\n' \
+      "$stage_drop" >&2
+    exit 1
+  fi
+  field "$stage_drop_record" load "stage drop-push-at=2"
+  stage_load=$field_value
+  field "$stage_drop_record" kind "stage drop-push-at=2"
+  stage_kind=$field_value
+  field "$stage_drop_record" itemId "stage drop-push-at=2"
+  stage_item=$field_value
+  if [ "$stage_load" != owner-work ] || [ "$stage_kind" != stagedProducerDrop ] || [ "$stage_item" != 2 ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the staged drop-push-at=2 break recorded load=%s kind=%s itemId=%s, expected load=owner-work kind=stagedProducerDrop itemId=2\n' \
+      "$stage_load" "$stage_kind" "$stage_item" >&2
+    exit 1
+  fi
+  if printf '%s\n' "$stage_drop" | grep -q '^pinnedbench|load='; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the staged drop-push-at=2 break emitted a measurement row\n%s\n' \
+      "$stage_drop" >&2
+    exit 1
+  fi
+  stage_bogus=$(timeout 30 env PINNED_LANE_BENCH_STAGE_BREAK=bogus "$stage_bin" \
+    --pinned-lane-bench --owner-work 4096 --items 2 2>&1)
+  stage_bogus_status=$?
+  if [ "$stage_bogus_status" -eq 0 ]; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the unknown staging value exited 0, expected a refusal naming PINNED_LANE_BENCH_STAGE_BREAK\n%s\n' \
+      "$stage_bogus" >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$stage_bogus" | grep -q 'PINNED_LANE_BENCH_STAGE_BREAK'; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the unknown staging value refusal did not name PINNED_LANE_BENCH_STAGE_BREAK\n%s\n' \
+      "$stage_bogus" >&2
+    exit 1
+  fi
+  if printf '%s\n' "$stage_bogus" | grep -q '^pinnedbench|load='; then
+    printf 'pinned-lane-bench: SELF-TEST FAILED: the unknown staging value emitted a measurement row\n%s\n' \
+      "$stage_bogus" >&2
+    exit 1
+  fi
+  printf 'pinned-lane-bench: SELF-TEST PASSED: the healthy cycle validates with staging=producerSpinReady, no-ready exits 2 kind=producerNotReady, drop-push-at=2 exits 2 kind=stagedProducerDrop itemId=2, and an unknown value is refused naming the variable\n'
   exit 0
 fi
 
@@ -1159,7 +1289,7 @@ run_owner_work() {
       "$owner_work" "$baseline_run_sha" "$baseline_base_sha" "$baseline_harness_sha" "$baseline_rounds" \
       "$loadavg_value"
   fi
-  printf 'pinnedbenchthreshold|mode=owner-work|rule=delta=baseNsPerDelivery-candidateNsPerDelivery|deltaPositiveRequiredPairs=8|median>IQR|median=5th of nine sorted|q1=3rd|q3=7th|iqr=q3-q1|oneSidedExactP=10/512|timedPhase=oneMonotonicStartAndEnd|warmupItems=%s|measuredItems=%s|ownerWork=%s|gate=oneOpPrefixMutexWindow|context=workOnlyNsPerCycle,gateOnlyNsPerCycle,deliveryShareNsPerDelivery\n' \
+  printf 'pinnedbenchthreshold|mode=owner-work|rule=delta=baseNsPerDelivery-candidateNsPerDelivery|deltaPositiveRequiredPairs=8|median>IQR|median=5th of nine sorted|q1=3rd|q3=7th|iqr=q3-q1|oneSidedExactP=10/512|timedPhase=oneMonotonicStartAndEnd|warmupItems=%s|measuredItems=%s|ownerWork=%s|gate=oneOpPrefixMutexWindow|staging=producerSpinReady|context=workOnlyNsPerCycle,gateOnlyNsPerCycle,deliveryShareNsPerDelivery\n' \
     "$warmup_items" "$items" "$owner_work"
   for (( pair = 1; pair <= pairs; pair++ )); do
     if (( pair % 2 == 1 )); then

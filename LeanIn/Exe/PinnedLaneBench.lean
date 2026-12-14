@@ -35,14 +35,18 @@ the slope `(I100000 - I10000) / 90000` cancels the process-startup constant.
 One off-owner producer has at most one delivery in flight. Each cycle is a fixed structural gate over W
 dependent integer operations (each step's operand is the previous step's result, so no step can be hoisted or
 run in parallel): the owner performs a one-operation prefix, opens that item's window under the gate's state
-mutex and signals, performs the remaining W-1 operations, closes the window under the same mutex, and takes
-the exact item with one `takePinned`. The producer waits for that exact window, acquires the same mutex,
-re-verifies the window is still open, and pushes the exact ID while holding it. The acknowledgement of item n
-is published under the same mutex that opens item n+1's window, so it lies after take n and before push n+1 by
-construction. The owner never spins in a poll loop and never waits on a condition; only the producer may
-briefly block on the state mutex while the owner holds it. A producer that misses the window is a setup
-failure (exit 2) naming the item — no sample is ever retried, excluded or partly summarized — and a take that
-finds the lane empty is likewise a setup failure.
+mutex and signals, performs the remaining W-1 operations, waits for the producer's accepted action under the
+same mutex, closes the window, and takes the exact item with one `takePinned`. The producer signals readiness
+under the gate mutex before the measured timer starts, then spins at the gate: each attempt acquires the same
+mutex, re-verifies the exact item's window is open and pushes the exact ID while holding it, then publishes
+`readyFor` for the next item in the same critical section. `openWindow` refuses an item the producer is not
+ready for (`producerNotReady`), and `closeWindow` waits for the accept or a terminal producer defect
+(`stagedProducerDrop`, or `producerFailed` carrying the producer's failure message), so a healthy run cannot
+close an unaccepted window. The
+acknowledgement of item n is published under the same mutex that opens item n+1's window, so it lies after
+take n and before push n+1 by construction. Any setup defect exits 2 with a `pinnedbenchpairingerror` record
+naming the kind and item — no sample is ever retried, excluded or partly summarized — and a take that finds
+the lane empty is likewise a setup failure.
 
 The measured window is one monotonic span from the first measured work chunk to the last take, again with no
 per-item clock reads; `--warmup-items M` runs M untimed cycles first, and `--warmup-seconds`/`--sample-seconds`
@@ -52,10 +56,18 @@ cap the warm-up and measured phases exactly as in the component mode.
 monotonic span, reported as `nsPerCycle`. It calibrates the work's own cost.
 
 `--gate-only` runs the same W window, one-operation prefix, open/signal, producer entry and close for the same
-count with no executor, push or take: the producer only enters the open window and is counted, exactly once
-per cycle. One monotonic span, reported as `nsPerCycle`; a missed window or an entry count other than the fixed
-cycle count is a setup failure. Gate-only minus work-only is the gate's estimated overhead, and the measured
-phase's per-delivery figure minus gate-only is its delivery share; both are context, never gates.
+count with no executor, push or take: the producer signals readiness and spins at the gate, its one accepted
+action is the entry itself, the owner's ready wait lies before the timed span, and its close waits for the
+accept; exactly one entry per cycle is counted. One monotonic span, reported as `nsPerCycle`; a missing ready
+signal, an unaccepted window or an entry count other than the fixed cycle count is a setup failure. Gate-only
+minus work-only is the gate's estimated overhead, and the measured phase's per-delivery figure minus gate-only
+is its delivery share; both are context, never gates.
+
+`PINNED_LANE_BENCH_STAGE_BREAK` is the driver's staged-break seam for the owner-work producer, read only in
+owner-work mode: `no-ready` withholds the ready signal so the owner's ready wait refuses with
+`producerNotReady`; `drop-push-at=<k>` withholds item k's push so `closeWindow` refuses with
+`stagedProducerDrop|itemId=k`; any other value is a loud refusal naming the variable. Both staged breaks exit
+2 and never emit a measurement row.
 
 `--trace-ack` with `--items 2` runs the two-delivery protocol and prints only the observed event order —
 `push1 < take1 < ack1 < push2 < take2 < ack2` — with no performance figure. It validates the ordering that
@@ -68,9 +80,10 @@ Each measured batch prints one `pinnedbench|load=…` record carrying `items`, `
 `unmatched=0`, the single `elapsedNs`, and `nsPerDelivery` or `nsPerCycle` over the fixed count. The
 owner-work record names its gate counts per phase — `warmupWindows`/`warmupEntries` for the warm-up,
 `measuredWindows`/`measuredEntries` for the measured phase, and `totalWindows`/`totalEntries` for their sum —
-so no count can be read as belonging to the other phase. A setup defect prints one
-`pinnedbenchpairingerror|load=…|kind=…|…` record and exits 2. Exit 0 is a completed batch; exit 1 is a runtime
-failure; exit 2 is a setup failure, never a measurement.
+so no count can be read as belonging to the other phase. The owner-work and gate-only records carry
+`staging=producerSpinReady`, naming the handshake-plus-spin producer staging that brackets the delivery. A
+setup defect prints one `pinnedbenchpairingerror|load=…|kind=…|…` record and exits 2. Exit 0 is a completed
+batch; exit 1 is a runtime failure; exit 2 is a setup failure, never a measurement.
 -/
 
 namespace LeanIn.Exe.PinnedLaneBench
@@ -158,21 +171,39 @@ private def dependentWork (steps : Nat) (seed : UInt64) : UInt64 := Id.run do
     acc := acc * 1664525 + 1013904223
   return acc
 
-/-- The owner-work protocol's shared state. `running` opens and closes the phase. At most one window is open
-at a time: `windowsOpened` counts the windows opened so far, so a producer can tell a window that has not
-opened yet from one that has already closed; `windowItem` names the item whose window is open, and
+/-- A staged break of the owner-work producer, used to affirm the staging detectors. `none` is the healthy
+producer; `noReady` withholds the ready handshake; `dropPushAt k` withholds the push for item `k`. -/
+private inductive StagedBreak where
+  | none
+  | noReady
+  | dropPushAt (k : Nat)
+  deriving Inhabited
+
+/-- The owner-work protocol's shared state. `running` opens and closes the phase. `producerReady` records the
+producer's handshake under the gate mutex, and `readyFor` names the item whose window the producer is
+committed to spin for, advanced in the same critical section that accepts a push. `droppedAt` records a
+staged withheld push, and `producerFailed`/`producerRefused` record a producer failure (with its message in
+`producerFailedMsg`) or a refused ready handshake, so the owner's waits surface either as a setup defect. At
+most one window is open at a time:
+`windowsOpened` counts the windows opened so far; `windowItem` names the item whose window is open, and
 `windowAccepted` records whether the producer's one action inside it was accepted. `acked` is the highest
 acknowledged item, published under the same mutex that opens the next window; `entries` counts accepted
 producer actions; `trace` collects the event order only in the acknowledgement-trace path. -/
 private structure WorkState where
-  running        : Bool := false
-  acked          : Nat := 0
-  windowsOpened  : Nat := 0
-  windowOpen     : Bool := false
-  windowItem     : Nat := 0
-  windowAccepted : Bool := false
-  entries        : Nat := 0
-  trace          : Array String := #[]
+  running           : Bool := false
+  producerReady     : Bool := false
+  readyFor          : Nat := 0
+  droppedAt         : Nat := 0
+  producerFailed    : Bool := false
+  producerFailedMsg : String := ""
+  producerRefused   : Bool := false
+  acked             : Nat := 0
+  windowsOpened     : Nat := 0
+  windowOpen        : Bool := false
+  windowItem        : Nat := 0
+  windowAccepted    : Bool := false
+  entries           : Nat := 0
+  trace             : Array String := #[]
 
 /-- Append one event label to the trace, in the same mutex that orders the protocol's transitions. Used only
 by the acknowledgement-trace path. -/
@@ -181,14 +212,19 @@ private def recordEvent (st : Std.Mutex WorkState) (label : String) : IO Unit :=
     let s ← get
     set { s with trace := s.trace.push label }
 
-/-- The owner's gate open: acknowledge the previous item and open this item's window in one critical section,
-then signal the producer. Because the acknowledgement is published here, before the window the next push
-requires, the producer's next push cannot be recorded before it. The fixed one-operation prefix has already
-run, so the work is provably under way when the window opens. -/
-private def openWindow (st : Std.Mutex WorkState) (cv : Std.Condvar) (traceAck : Bool)
-    (id : Nat) : IO Unit :=
+/-- The owner's gate open: assert that the producer is ready for this exact item, acknowledge the previous
+item and open this item's window in one critical section, then signal the producer. Because the
+acknowledgement is published here, before the window the next push requires, the producer's next push cannot
+be recorded before it. The fixed one-operation prefix has already run, so the work is provably under way when
+the window opens. A producer that never signaled ready, or is no longer committed to this item, is refused as
+`producerNotReady` before the window is advertised. -/
+private def openWindow (st : Std.Mutex WorkState) (cv : Std.Condvar) (load : String)
+    (traceAck : Bool) (id : Nat) : IO Unit :=
   st.atomically do
     let s ← get
+    unless s.producerReady && s.readyFor == id do
+      setupDefect load "producerNotReady"
+        s!"itemId={id}|phase=open|producerReady={s.producerReady}|readyFor={s.readyFor}"
     let s := { s with acked := id - 1, windowsOpened := s.windowsOpened + 1, windowOpen := true,
                       windowItem := id, windowAccepted := false }
     let s :=
@@ -198,16 +234,26 @@ private def openWindow (st : Std.Mutex WorkState) (cv : Std.Condvar) (traceAck :
     set s
     cv.notifyAll
 
-/-- The owner's gate close, under the same mutex the window was opened with: take the window down and report
-whether the producer's action was accepted inside it. A window closed without an accepted action is a missed
-schedule, reported by the caller as a setup failure, never retried or excluded. -/
-private def closeWindow (st : Std.Mutex WorkState) (cv : Std.Condvar) : IO Bool :=
-  st.atomically do
-    let s ← get
-    let accepted := s.windowOpen && s.windowAccepted
-    set { s with windowOpen := false, windowItem := 0, windowAccepted := false }
-    cv.notifyAll
-    return accepted
+/-- The owner's gate close, under the same mutex the window was opened with: wait for the producer's action
+to be accepted, or for a terminal producer defect to be recorded, then take the window down. The wait is the
+structural backstop: the close can no longer complete with the window unaccepted. A staged drop is a setup
+failure naming `stagedProducerDrop|itemId=k`; a failed producer is a setup failure naming `producerFailed`. -/
+private def closeWindow (st : Std.Mutex WorkState) (cv : Std.Condvar) (load : String) : IO Unit :=
+  st.atomicallyOnce cv
+    (pred := do
+      let s ← get
+      return s.windowAccepted || s.droppedAt != 0 || s.producerFailed)
+    (k := do
+      let s ← get
+      if s.windowAccepted then
+        set { s with windowOpen := false, windowItem := 0, windowAccepted := false }
+        cv.notifyAll
+        return ()
+      else if s.droppedAt != 0 then
+        setupDefect load "stagedProducerDrop" s!"itemId={s.droppedAt}|phase=close"
+      else
+        setupDefect load "producerFailed"
+          s!"itemId={s.windowItem}|phase=close|producerFailedMsg={s.producerFailedMsg}")
 
 /-- Publish the last item's acknowledgement and stop the phase in one critical section. -/
 private def finishPhase (st : Std.Mutex WorkState) (cv : Std.Condvar) (traceAck : Bool)
@@ -241,75 +287,140 @@ private def settleWarmup (st : Std.Mutex WorkState) (cv : Std.Condvar)
     return (s.windowsOpened, s.entries)
 
 /-- What one producer attempt at one item's window found. `entered` means the producer's action ran while the
-window for that item was open, under the same mutex the owner opened it with; `missed` means the window
-closed first; `stopped` means the phase ended. -/
-private inductive WindowOutcome where
+window for that item was open, under the same mutex the owner opened it with; `stopped` means the phase
+ended; `dropped` means a staged withheld push was recorded; `failed` means the producer recorded a failure. -/
+private inductive SpinOutcome where
   | entered
-  | missed
   | stopped
+  | dropped
+  | failed
 
-/-- One producer attempt at item `id`'s window: park until the phase opens that exact window (after the
-previous item's acknowledgement), ends, or closes it unobserved, then run `accept` under the same mutex the
-window was opened with. The predicate is re-checked under the lock, so the producer never polls and never acts
-outside an open window; `missed` is returned rather than waiting for a later window, so a missed schedule
-cannot be retried. -/
-private def windowAttempt (st : Std.Mutex WorkState) (cv : Std.Condvar) (id : Nat)
-    (accept : WorkState → IO WorkState) : IO WindowOutcome :=
-  st.atomicallyOnce cv
-    (pred := do
-      let s ← get
-      return !s.running || (s.windowOpen && s.windowItem == id && s.acked + 1 == id)
-        || id <= s.windowsOpened)
-    (k := do
-      let s ← get
-      if !s.running then
-        return WindowOutcome.stopped
-      else if s.windowOpen && s.windowItem == id && s.acked + 1 == id then
-        set (← accept s)
-        return WindowOutcome.entered
-      else
-        return WindowOutcome.missed)
+/-- One producer attempt at item `id`'s window under the gate mutex: re-check the exact window predicate,
+run `accept` and publish the accept, the entry count and `readyFor := id + 1` in the same critical section,
+or return `none` to retry immediately. `some .stopped`, `some .dropped` and `some .failed` end the spin. -/
+private def spinAttempt (st : Std.Mutex WorkState) (cv : Std.Condvar) (id : Nat)
+    (accept : WorkState → IO WorkState) : IO (Option SpinOutcome) :=
+  st.atomically do
+    let s ← get
+    if !s.running then
+      return some .stopped
+    else if s.producerFailed then
+      return some .failed
+    else if s.droppedAt != 0 then
+      return some .dropped
+    else if s.windowOpen && s.windowItem == id && s.acked + 1 == id then
+      let s' ← accept s
+      set { s' with windowAccepted := true, entries := s'.entries + 1, readyFor := id + 1 }
+      cv.notifyAll
+      return some .entered
+    else
+      return none
 
-/-- The one off-owner producer. It waits for item `seq + 1`'s exact window and pushes that ID only while
-holding the gate mutex with the window open, so the push cannot linearize after the owner's close. The trace
+/-- Spin at the gate until item `id`'s exact window is accepted, or the phase ends, or a terminal producer
+flag is recorded. Each attempt acquires and releases the gate mutex and retries immediately: no condvar wait,
+no sleep and no clock read in the loop, so the producer is runnable at the gate from the ready signal on. -/
+private def spinForWindow (st : Std.Mutex WorkState) (cv : Std.Condvar) (id : Nat)
+    (accept : WorkState → IO WorkState) : IO SpinOutcome := do
+  let mut outcome : SpinOutcome := .stopped
+  let mut waiting := true
+  while waiting do
+    match ← spinAttempt st cv id accept with
+    | some o =>
+        outcome := o
+        waiting := false
+    | none => pure ()
+  return outcome
+
+/-- Wait for the phase to open, then perform the producer's ready handshake under the gate mutex: either
+signal `producerReady` with `readyFor := 1`, or, for a staged `no-ready` break, record `producerRefused` and
+stop. Returns whether the producer should keep running. -/
+private def producerHandshake (st : Std.Mutex WorkState) (cv : Std.Condvar)
+    (staged : StagedBreak) : IO Bool := do
+  st.atomicallyOnce cv (pred := do return (← get).running) (k := do return ())
+  match staged with
+  | .noReady =>
+      st.atomically do
+        let s ← get
+        set { s with producerRefused := true }
+        cv.notifyAll
+      return false
+  | _ =>
+      st.atomically do
+        let s ← get
+        set { s with producerReady := true, readyFor := 1 }
+        cv.notifyAll
+      return true
+
+/-- The producer loop shared by the measured cycle and the gate-only calibration: ready handshake, then spin
+at the gate for each item's exact window, running `accept` under the gate mutex while it is open. A staged
+`drop-push-at=k` records `droppedAt := k` under the gate mutex and stops before item `k`'s push. Returns the
+number of accepted actions. -/
+private def producerLoop (st : Std.Mutex WorkState) (cv : Std.Condvar) (total : Nat)
+    (staged : StagedBreak) (accept : Nat → WorkState → IO WorkState) : IO Nat := do
+  let ready ← producerHandshake st cv staged
+  unless ready do
+    return 0
+  let mut seq : Nat := 0
+  let mut count : Nat := 0
+  while seq < total do
+    let id := seq + 1
+    let dropHere :=
+      match staged with
+      | .dropPushAt k => id == k
+      | _ => false
+    if dropHere then
+      st.atomically do
+        let s ← get
+        set { s with droppedAt := id }
+        cv.notifyAll
+      seq := total
+    else
+      match ← spinForWindow st cv id (accept id) with
+      | .entered =>
+          seq := seq + 1
+          count := count + 1
+      | .stopped => seq := total
+      | .dropped => seq := total
+      | .failed => seq := total
+  return count
+
+/-- Wrap a producer body so any exception records `producerFailed` under the gate mutex, notifies the owner
+and returns normally; the owner's next wait then reports `producerFailed` as a setup defect instead of the
+join hanging. -/
+private def guardProducer (st : Std.Mutex WorkState) (cv : Std.Condvar)
+    (body : IO Unit) : IO Unit := do
+  try
+    body
+  catch e =>
+    st.atomically do
+      let s ← get
+      set { s with producerFailed := true, producerFailedMsg := toString e }
+      cv.notifyAll
+
+/-- The one off-owner producer: handshake, then spin at the gate and push item `id` only while holding the
+gate mutex with that exact window open, so the push cannot linearize after the owner's close. The trace
 records the push before the push, so the event order cannot claim a push that did not precede the take that
-follows it. A stop (or a reached total) ends it. `pushes` records how many pushes completed, for the owner's
-structural count check after the join. -/
+follows it. `pushes` records how many pushes completed, for the owner's structural count check after the
+join. -/
 private def workProducer (e : Sched.Executor UInt64 256) (st : Std.Mutex WorkState)
-    (cv : Std.Condvar) (total : Nat) (traceAck : Bool) (pushes : IO.Ref Nat) : IO Unit := do
-  st.atomicallyOnce cv (pred := do return (← get).running) (k := do return ())
-  let mut seq : Nat := 0
-  while seq < total do
-    let id := seq + 1
-    let outcome ← windowAttempt st cv id fun s => do
-      let s :=
-        if traceAck then
-          { s with trace := s.trace.push s!"push{id}" }
-        else s
-      e.pushPinnedRaw 0 (UInt64.ofNat id)
-      pure { s with windowAccepted := true, entries := s.entries + 1 }
-    match outcome with
-    | .entered => seq := seq + 1
-    | .missed  => seq := total
-    | .stopped => seq := total
-  pushes.set seq
+    (cv : Std.Condvar) (total : Nat) (traceAck : Bool) (pushes : IO.Ref Nat)
+    (staged : StagedBreak) : IO Unit := do
+  let count ← producerLoop st cv total staged fun id s => do
+    let s :=
+      if traceAck then
+        { s with trace := s.trace.push s!"push{id}" }
+      else s
+    e.pushPinnedRaw 0 (UInt64.ofNat id)
+    pure s
+  pushes.set count
 
-/-- The gate-only producer: the same wait for an exact window as the measured cycle, but its one accepted
-action is the entry itself, counted under the gate mutex for the caller's exact structural check. No executor,
-no push and no take. -/
+/-- The gate-only producer: the same ready handshake and spin at the gate as the measured cycle, but its one
+accepted action is the entry itself, counted under the gate mutex for the caller's exact structural check. No
+executor, no push and no take. -/
 private def gateProducer (st : Std.Mutex WorkState) (cv : Std.Condvar)
-    (total : Nat) (entries : IO.Ref Nat) : IO Unit := do
-  st.atomicallyOnce cv (pred := do return (← get).running) (k := do return ())
-  let mut seq : Nat := 0
-  while seq < total do
-    let id := seq + 1
-    let outcome ← windowAttempt st cv id fun s =>
-      pure { s with windowAccepted := true, entries := s.entries + 1 }
-    match outcome with
-    | .entered => seq := seq + 1
-    | .missed  => seq := total
-    | .stopped => seq := total
-  entries.set seq
+    (total : Nat) (entries : IO.Ref Nat) (staged : StagedBreak) : IO Unit := do
+  let count ← producerLoop st cv total staged fun _ s => pure s
+  entries.set count
 
 /-- What one owner-work run observed: the measured window and the warm-up window in nanoseconds, the final
 dependent-work digest (which keeps every cycle's work live), the measured and warm-up window/entry counts for
@@ -325,10 +436,11 @@ private structure WorkResult where
   warmupEntries   : Nat := 0
   trace           : Array String := #[]
 
-/-- **One owner-work run.** The owner opens the phase and immediately begins the cycle:
-`warmupItems + measuredItems` times, a one-operation prefix, the item's window opened under the gate mutex,
-the remaining W-1 operations, the window closed under the same mutex, and one `takePinned` with an exact-ID
-check. The producer pushes item `n + 1` inside that item's open window while holding the same mutex, so the
+/-- **One owner-work run.** The owner opens the phase, waits for the producer's ready handshake under the gate
+mutex before the warm-up timer starts, and then begins the cycle: `warmupItems + measuredItems` times, a
+one-operation prefix, the item's window opened under the gate mutex, the remaining W-1 operations, the close
+waited until the producer's action is accepted, and one `takePinned` with an exact-ID check. The producer
+spins at the gate and pushes item `n + 1` inside that item's open window while holding the same mutex, so the
 push is provably inside the owner's work; the acknowledgement of item n is published when item n+1's window
 opens, after take n and before push n+1. At the warm-up boundary the last warm-up acknowledgement is published
 under the same mutex before the measured timer starts, so no item crosses the boundary. The measured window
@@ -336,7 +448,7 @@ ends immediately after the last take, before that delivery's acknowledgement. A 
 follow; the push, acknowledgement, window and entry counts must equal the fixed total, and the warm-up and
 measured parts must each equal their own fixed count. -/
 private def ownerWorkRun (ownerWork warmupItems measuredItems : Nat)
-    (traceAck : Bool) : IO WorkResult := do
+    (traceAck : Bool) (staged : StagedBreak) : IO WorkResult := do
   let load := "owner-work"
   let total := warmupItems + measuredItems
   let remainingWork := ownerWork - 1
@@ -344,12 +456,26 @@ private def ownerWorkRun (ownerWork warmupItems measuredItems : Nat)
   let st ← Std.Mutex.new ({} : WorkState)
   let cv ← Std.Condvar.new
   let pushes ← IO.mkRef (0 : Nat)
-  let producer ← IO.asTask (workProducer e st cv total traceAck pushes)
+  let producer ← IO.asTask
+    (guardProducer st cv (workProducer e st cv total traceAck pushes staged))
     _root_.Task.Priority.dedicated
   st.atomically do
     let s ← get
     set { s with running := true }
     cv.notifyAll
+  st.atomicallyOnce cv
+    (pred := do
+      let s ← get
+      return s.producerReady || s.producerFailed || s.producerRefused)
+    (k := do
+      let s ← get
+      if s.producerFailed then
+        setupDefect load "producerFailed"
+          s!"phase=ready|producerFailedMsg={s.producerFailedMsg}"
+      else if s.producerRefused then
+        setupDefect load "producerNotReady" "phase=ready"
+      else
+        return ())
   let warmupStart ← IO.monoNanosNow
   let mut k : Nat := 0
   let mut digest : UInt64 := 0
@@ -370,11 +496,9 @@ private def ownerWorkRun (ownerWork warmupItems measuredItems : Nat)
       measuredStart := now
     -- The fixed one-operation prefix: the owner is provably inside the cycle's work before the window opens.
     digest := dependentWork 1 digest
-    openWindow st cv traceAck id
+    openWindow st cv load traceAck id
     digest := dependentWork remainingWork digest
-    unless (← closeWindow st cv) do
-      setupDefect load "windowMissed"
-        s!"itemId={id}|phase={phase}|prefix=1|remaining={remainingWork}"
+    closeWindow st cv load
     match ← e.takePinned 0 with
     | some got =>
         let expected := UInt64.ofNat id
@@ -418,9 +542,10 @@ private def ownerWorkRun (ownerWork warmupItems measuredItems : Nat)
 /-- **The owner-work point.** Run the cycle, cap the two phases, and print one record: the measured window
 over the fixed measured count, with the measured and warm-up window/entry counts recorded separately and
 their sum as the structural total, so no count can be read as belonging to the other phase. -/
-private def ownerWorkSample (ownerWork warmupItems measuredItems : Nat) (caps : Caps) : IO Unit := do
+private def ownerWorkSample (ownerWork warmupItems measuredItems : Nat) (caps : Caps)
+    (staged : StagedBreak) : IO Unit := do
   announceArm "owner-work"
-  let res ← ownerWorkRun ownerWork warmupItems measuredItems false
+  let res ← ownerWorkRun ownerWork warmupItems measuredItems false staged
   if 0 < warmupItems then
     checkCap "owner-work" "warmup" warmupItems caps.warmupNs res.warmupNs
   checkCap "owner-work" "measured" measuredItems caps.budgetNs res.measuredNs
@@ -428,7 +553,7 @@ private def ownerWorkSample (ownerWork warmupItems measuredItems : Nat) (caps : 
     ++ s!"|attempted={measuredItems}|matched={measuredItems}|unmatched=0"
     ++ s!"|elapsedNs={res.measuredNs}|nsPerDelivery={res.measuredNs / measuredItems}"
     ++ s!"|pairing=exactId|inFlight=1|producer=foreign"
-    ++ s!"|gate=oneOpPrefixMutexWindow|prefix=1|remaining={ownerWork - 1}"
+    ++ s!"|gate=oneOpPrefixMutexWindow|staging=producerSpinReady|prefix=1|remaining={ownerWork - 1}"
     ++ s!"|warmupWindows={res.warmupWindows}|warmupEntries={res.warmupEntries}"
     ++ s!"|measuredWindows={res.windows}|measuredEntries={res.entries}"
     ++ s!"|totalWindows={res.warmupWindows + res.windows}"
@@ -454,31 +579,46 @@ private def workOnlySample (ownerWork items : Nat) : IO UInt32 := do
 
 /-- **The gate-only calibration.** The measured cycle's W=4096 window — one-operation prefix, open and
 signal under the gate mutex, the remaining operations, close under the same mutex — with no executor, push or
-take: the producer only enters the open window and is counted, exactly once per cycle. One monotonic span; a
-missed window or an entry count other than the fixed cycle count is a setup failure. Context, not a gate. -/
-private def gateOnlySample (ownerWork items : Nat) : IO UInt32 := do
+take: the producer signals readiness, spins at the gate and its one accepted action is the entry itself,
+counted exactly once per cycle; the owner's ready wait lies before the timed span and its close waits for the
+accept. One monotonic span; a missing ready signal, an unaccepted window or an entry count other than the
+fixed cycle count is a setup failure. Context, not a gate. -/
+private def gateOnlySample (ownerWork items : Nat) (staged : StagedBreak) : IO UInt32 := do
   let load := "owner-work-gate-only"
   let remainingWork := ownerWork - 1
   announceArm load
   let st ← Std.Mutex.new ({} : WorkState)
   let cv ← Std.Condvar.new
   let entries ← IO.mkRef (0 : Nat)
-  let producer ← IO.asTask (gateProducer st cv items entries) _root_.Task.Priority.dedicated
+  let producer ← IO.asTask
+    (guardProducer st cv (gateProducer st cv items entries staged))
+    _root_.Task.Priority.dedicated
   st.atomically do
     let s ← get
     set { s with running := true }
     cv.notifyAll
+  st.atomicallyOnce cv
+    (pred := do
+      let s ← get
+      return s.producerReady || s.producerFailed || s.producerRefused)
+    (k := do
+      let s ← get
+      if s.producerFailed then
+        setupDefect load "producerFailed"
+          s!"phase=ready|producerFailedMsg={s.producerFailedMsg}"
+      else if s.producerRefused then
+        setupDefect load "producerNotReady" "phase=ready"
+      else
+        return ())
   let start ← IO.monoNanosNow
   let mut digest : UInt64 := 0
   let mut k : Nat := 0
   while k < items do
     let id := k + 1
     digest := dependentWork 1 digest
-    openWindow st cv false id
+    openWindow st cv load false id
     digest := dependentWork remainingWork digest
-    unless (← closeWindow st cv) do
-      setupDefect load "windowMissed"
-        s!"itemId={id}|phase=gateOnly|prefix=1|remaining={remainingWork}"
+    closeWindow st cv load
     k := k + 1
   let stop ← IO.monoNanosNow
   finishPhase st cv false items
@@ -499,7 +639,7 @@ private def gateOnlySample (ownerWork items : Nat) : IO UInt32 := do
   IO.println (s!"pinnedbench|load={load}|ownerWork={ownerWork}|items={items}"
     ++ s!"|cycles={items}|cycleWindows={s.windowsOpened}|cycleEntries={s.entries}|cycleAcked={s.acked}"
     ++ s!"|elapsedNs={elapsed}|nsPerCycle={elapsed / items}"
-    ++ s!"|gate=oneOpPrefixMutexWindow|prefix=1|remaining={remainingWork}"
+    ++ s!"|gate=oneOpPrefixMutexWindow|staging=producerSpinReady|prefix=1|remaining={remainingWork}"
     ++ s!"|timedPhase=oneMonotonicStartAndEnd|workDigest={digest}")
   return 0
 
@@ -507,11 +647,11 @@ private def gateOnlySample (ownerWork items : Nat) : IO UInt32 := do
 order with no performance figure. The expected order is the protocol's own claim: `push1` before `take1`
 before `ack1` before `push2`, and each owner work chunk between two takes. A different order is a setup
 failure naming what was observed. -/
-private def traceAckRun (ownerWork items : Nat) : IO UInt32 := do
+private def traceAckRun (ownerWork items : Nat) (staged : StagedBreak) : IO UInt32 := do
   unless items == 2 do
     setupDefect "owner-work" "unexpectedItems" s!"items={items}|expected=2"
   announceArm "owner-work-trace"
-  let res ← ownerWorkRun ownerWork 0 items true
+  let res ← ownerWorkRun ownerWork 0 items true staged
   let expected := "push1>take1>ack1>push2>take2>ack2"
   let observed := String.intercalate ">" res.trace.toList
   if observed != expected then
@@ -612,6 +752,26 @@ private def runComponent (o : Options) (mode : String) : IO UInt32 := do
   componentSample mode o.warmupItems o.items caps
   return 0
 
+/-- The staged-break env seam: unset is the healthy producer, `no-ready` withholds the ready handshake and
+`drop-push-at=<k>` withholds item `k`'s push. Any other value is refused naming the variable rather than
+silently ignored. -/
+private def parseStagedBreak : IO StagedBreak := do
+  let bad (v : String) : IO StagedBreak :=
+    throw (IO.userError
+      s!"pinned bench: PINNED_LANE_BENCH_STAGE_BREAK='{v}' is not a staging break; expected no-ready or drop-push-at=<positive item>")
+  match ← IO.getEnv "PINNED_LANE_BENCH_STAGE_BREAK" with
+  | none => return .none
+  | some v =>
+      if v == "no-ready" then
+        return .noReady
+      else
+        match v.splitOn "drop-push-at=" with
+        | ["", kStr] =>
+            match String.toNat? kStr with
+            | some k => if k == 0 then bad v else return .dropPushAt k
+            | none => bad v
+        | _ => bad v
+
 /-- The owner-work mode: the timed cycle, its work-only or gate-only calibration, or the two-item
 acknowledgement trace. Each variant refuses the flags that would be silently unused in it. -/
 private def runOwnerWork (o : Options) (ownerWork : Nat) : IO UInt32 := do
@@ -619,6 +779,7 @@ private def runOwnerWork (o : Options) (ownerWork : Nat) : IO UInt32 := do
     throw (IO.userError "pinned bench: --owner-work must be positive")
   if o.workOnly && o.gateOnly then
     throw (IO.userError "pinned bench: --work-only and --gate-only are separate owner-work calibrations")
+  let staged ← parseStagedBreak
   if o.workOnly || o.gateOnly then
     if o.traceAck then
       throw (IO.userError
@@ -630,15 +791,20 @@ private def runOwnerWork (o : Options) (ownerWork : Nat) : IO UInt32 := do
     if o.items == 0 then
       throw (IO.userError "pinned bench: --items must be positive")
     if o.workOnly then
+      match staged with
+      | .none => pure ()
+      | _ =>
+          throw (IO.userError
+            "pinned bench: PINNED_LANE_BENCH_STAGE_BREAK stages the producer, which --work-only does not run")
       workOnlySample ownerWork o.items
     else
-      gateOnlySample ownerWork o.items
+      gateOnlySample ownerWork o.items staged
   else if o.traceAck then
     if o.warmupItems != 0 then
       throw (IO.userError "pinned bench: --trace-ack runs exactly two deliveries, so it takes no --warmup-items")
     if o.warmupSeconds.isSome || o.sampleSeconds.isSome then
       throw (IO.userError "pinned bench: --trace-ack reports no phase, so it takes no second cap")
-    traceAckRun ownerWork o.items
+    traceAckRun ownerWork o.items staged
   else
     if o.items == 0 then
       throw (IO.userError "pinned bench: --items must be positive")
@@ -648,7 +814,7 @@ private def runOwnerWork (o : Options) (ownerWork : Nat) : IO UInt32 := do
       throw (IO.userError
         "pinned bench: --warmup-seconds caps a warm-up, but --warmup-items is 0; give a warm-up count or drop the cap")
     let caps : Caps := { warmupNs := warmupCaps, budgetNs := budgetCaps }
-    ownerWorkSample ownerWork o.warmupItems o.items caps
+    ownerWorkSample ownerWork o.warmupItems o.items caps staged
     return 0
 
 /-- **The cap-inspection mode.** With no measurement, convert both cap flags through the same parser and
