@@ -1,0 +1,216 @@
+# Per-delivery signal watcher contract
+
+The per-delivery signal watcher family is the parallel, re-armable signal surface beside the legacy
+single-waiter path. `Runtime.Io.armSignalWatcher (signum : Nat)` arms one watcher for exactly one delivery
+of `signum` on the calling thread's carrier loop — or on the default context when the thread owns no loop —
+and yields a `Runtime.Io.SignalWatcher` handle; `SignalWatcher.await` resolves that handle exactly once with
+`.ok signum` when the signal is delivered, or with a typed `.error` naming the failing operation
+(`uv_signal_init` or `uv_signal_start`) and its signed status when the native setup failed. A refusal at
+creation or submission resolves the arm step with `.error` and yields no handle. Each arm allocates a fresh
+one-shot shim slot, so a re-arm is simply a new arm, N watchers of one signal on one loop all observe the
+same delivery, and a signal delivered while no watcher is armed is a kernel-semantics miss rather than a
+delivery queued for the next arm.
+
+The family is additive: the legacy single-waiter path (`Runtime.awaitSignal`, `Io.signalWatchWith`, the
+released `signalWatch`, and the teardown refusal) is untouched and remains the caller-serialized one-shot
+route it was.
+
+## Interface boundary
+
+Every scenario drives the public per-delivery watcher entry on one carrier loop through the `controls`
+executable's `--signal <scenario>` mode; no scenario inspects the watcher registry, the shim's slot table,
+the carrier's internals or a test-only hook. The scenario arms and awaits a watcher as a task spawned on
+the carrier, and synchronizes arming by the carrier's public `loopObservations` completed-poll count
+(the two-advance idiom the per-carrier contracts use), never a sleep and never a live clock. The only
+signal sender is a dedicated in-process raiser thread created by the mode, which calls the public
+`Runtime.Io.npUvRaise` path once released from a mutex/condition-variable gate. No external system is
+reached: no network, no external signal sender, no language model, no live clock.
+
+## Running
+
+From the repository root, through the pinned dev shell:
+
+```bash
+nix develop -c bash tests/signal-contract.sh SG1
+nix develop -c bash tests/signal-contract.sh SG2
+nix develop -c bash tests/signal-contract.sh SG3
+```
+
+The selector names the scenario; no argument selects `SG1`. The driver runs the public `controls`
+executable in its `--signal <scenario>` record mode and reads its single
+`record:signal|case=<scenario>|` record from stdout, binding each assertion to the record's own named
+field. It adds no test-only seam. The control reports observations: once it has produced its scenario
+record it exits successfully, and every claim about those observations is asserted here, at its own named
+assertion. An outcome that does not hold therefore fails the selected scenario's `Then` (exit `1`); only
+a missing or malformed record, a non-running executable, or a watchdog expiry is a setup condition (exit
+`2`). No scenario reaches a network service, a language model or a live clock: every synchronization is an
+in-process mutex/condition-variable event or a bounded poll-advance spin, the signal is self-raised from
+the registered thread, and every raise uses SIGWINCH (28 on Linux), whose default disposition is ignore,
+so a raise landing while no watcher is armed is survivable and its loss is the kernel-semantics
+observation.
+
+Exit status: `0` the selected scenario's `Then` holds; `1` the selected scenario's own `Then` does not
+hold; `2` a setup condition before the assertion — the executable did not run or did not print its
+baseline header, a required scenario record or named field is absent or repeated, an invocation exceeded
+its watchdog, or the selector is unknown.
+
+Every invocation runs under an external `timeout`. The bound exists to turn a hang into a report, not to
+assert anything about a clock. If it expires, the driver exits `2` and prints `setup timeout, last stage:
+<name>`, using the `<name>` of the last stage marker the control flushed before it was stopped. A process
+killed mid-await cannot emit a partial final record, so only its last flushed stage is available; a
+bounded wait is never counted as a `Then` that failed or a `Then` that held.
+
+## Output grammar
+
+The control writes three kinds of line, and only the first is a record:
+
+- **Record.** Exactly `record:signal|case=<scenario>|<key>=<value>|...`: one line, fields joined by `|`
+  with no trailing `|`, each value free of `|` and of a newline, and each `<key>` present exactly once. It
+  is printed last, after every observation it names has been taken, and it is the only line the driver
+  selects: `grep "^record:signal|case=<scenario>|"`, then the defensive `|stage=`, `|failed=` and
+  `|setupError=` filters. Zero records, or more than one, is a setup condition (`2`), never a `Then` that
+  failed or held.
+- **Stage marker.** Exactly `signal|case=<scenario>|stage=<name>`, with `<name>` matching
+  `[A-Za-z][A-Za-z0-9]*`, flushed when the control reaches the named stage. It is progress, not an
+  assertion, and it is never selected as a record. SG1 flushes `start`, `armed`, `advanced`, `raised` and
+  `resolved`; SG2 flushes `start`, `armed`, `advanced`, `raised`, `controlResolved`, `gapRaised`,
+  `rearmed`, `gapChecked`, `finalRaised` and `finalResolved`; SG3 flushes `start`, `armed`, `advanced`,
+  `raised` and `resolved`.
+- **Failure marker.** Exactly `signal|case=<scenario>|failed=<text>` when the control could not complete
+  the scenario. It is not a record — no `Then` was observed — so the driver reports setup (`2`) and prints
+  the marker, never a red or a pass.
+
+A marker line that ever carried the record prefix is still rejected: the marker fields are filtered from
+the selected lines as defence in depth, so a `stage=`, `failed=` or `setupError=` field can never be bound
+as the scenario's record.
+
+## Shared base observation (Reachability: new surface, SG1–SG3)
+
+The nominated base is `854e362edb1e89d7e9318335ea93c66afa296386` (dag/0.17.0 tip). The intended boundary —
+a per-delivery, re-armable signal watcher with N watchers on one signal, driven at the public controls
+executable — is genuinely absent at that base under any name. Base observation, from an isolated
+`git archive 854e362edb1e89d7e9318335ea93c66afa296386 | tar -x -C <temp dir>` checkout:
+
+- **Absent runtime surface.** In the base `LeanIn/Runtime/Io.lean`, the counts of `armSignalWatcher`,
+  `awaitSignalOnce`, `SignalWatcher`, `np_uv_ctx_signal_watcher` and `np_uv_raise` are all zero; the base
+  `c/netuv.c` likewise has no `np_uv_ctx_signal_watcher` or `np_uv_raise`.
+- **Absent controls mode.** The base `LeanIn/Test/Control.lean` `runMode` dispatch has no `--signal` arm
+  (its named scenario modes end at `--registry-cancel` before the options it then carries). Running the
+  base `controls --signal SG1` exits `0` after printing the baseline header and the default control
+  suite, with zero `record:signal|` lines and zero `signal|case=SG1|` stage markers — no scenario is
+  exposed.
+- **Equivalent-exposure affirmative control.** The same instrument (a symbol count on the same file and
+  the same public controls executable) finds the legacy single-waiter route where it exists at base:
+  `signalWatch|awaitSignal` matches 16 lines and `SignalWaiter` 34 lines in `LeanIn/Runtime/Io.lean`;
+  `Runtime.awaitSignal` is defined at `LeanIn/Runtime/Leaf.lean:252`; and base `Io.lean:1614-1616` states
+  the legacy limit: "One watcher per loop, and the caller serializes it … Overlapping submissions are not
+  supported". That legacy route is pinned green at the same base revision through the public executable:
+  `nix develop -c bash tests/executor-contract.sh SC17` exits `0` (three invocations, each reporting
+  `signal=ok:15` driving the stop), and `nix develop -c bash tests/per-carrier-loop-contract.sh SC35`
+  exits `0` (its records show `sc35Control|completions=1`, `sc35Result|signal=ok:0`, and one worker-0
+  `signalWaiter` row with `signum := 15`, `disposition := ...refused`, `resolutionCount := 1`). SC35 is
+  the per-carrier-loop fixture's selector; `executor-contract.sh`'s selector list runs SC1–SC18 and
+  SC21–SC27 and has no SC35, so its documented home is `tests/per-carrier-loop-contract.sh`. The legacy
+  route cannot express re-arm or N watchers on one loop, so it is the equivalent-exposure check and not
+  the intended boundary. No `--signal` mode exists at base, so every SG invocation at base is a setup
+  condition (no `record:signal` line), which is neither a red nor a pass. The three contracts are
+  therefore accepted only when pinned and green on the final bytes; no reconstructed cut and no waiver is
+  used.
+
+## Shared mock shape
+
+No external system is reached. Each scenario runs one fresh `Executor` with one carrier
+(`Sched.Executor.new LeanIn.Task.Item 256 1` via `Runtime.startCarriers e 1`, the `controls --signal`
+mode). The watcher arm+await runs as a task spawned on that carrier. The raiser is a dedicated in-process
+thread parked on a `Std.Mutex`/`Std.Condvar` gate; once released it calls `npUvRaise 28` from inside the
+thread and reports the return code to the mode, which treats a nonzero return as a setup failure. Arming
+is synchronized by spinning the mode on the carrier's public `loopObservations` completed-poll count until
+it advances two bounded polls past the arming stage — never a sleep and never a live clock; an armed
+per-delivery watcher keeps the carrier's shift polling, so the count advances. Every outcome assertion
+binds a watcher's own settled value and its own resolution count to that watcher's named field, not to a
+token's presence in the record.
+
+## SG1 — a delivery resolves a parked watcher exactly once
+
+**Actor.** The controls process as a public runtime client.
+
+**Boundary.** `nix develop -c bash tests/signal-contract.sh SG1`, invoking
+`lake exe controls --signal SG1`.
+
+**Given.** One fresh one-carrier executor; one spawned carrier task calls
+`Runtime.Io.armSignalWatcher 28` and awaits the returned `SignalWatcher` with `SignalWatcher.await`,
+recording its settled value and its resolution count in its own cells. The task signals an armed event
+once the arm step yields the handle, the mode advances the carrier's poll count by two bounded polls, and
+a dedicated raiser thread is ready to call `npUvRaise 28`.
+
+**When.** The mode records whether the watcher's result cell was still empty after the poll advance
+(`parkedBefore`), releases the raiser thread once to raise SIGWINCH from inside that thread, then spins
+boundedly until the watcher's result cell is populated and reads the settled value and resolution count.
+
+**Then.** Exactly one record with
+`record:signal|case=SG1|resolve=ok:28|resolutions=1|parkedBefore=1`. `resolve` is bound to the awaited
+task's actual settled value (`ok:28`, the delivered SIGWINCH signum, not a pending or error outcome);
+`resolutions=1` is that watcher's own resolution count; and `parkedBefore=1` shows the await was parked
+before the raise was released, so the delivery resolved an armed watcher rather than a raise arriving
+after the fact.
+
+**Why.** The per-delivery watcher must resolve an armed, parked await exactly once with the delivered
+signum when the signal arrives from another thread.
+
+**Base observation.** New surface at base `854e362`; see the shared base observation.
+
+## SG2 — re-arm gap honesty
+
+**Actor.** The controls process as a public runtime client.
+
+**Boundary.** `nix develop -c bash tests/signal-contract.sh SG2`, same invocation shape.
+
+**Given.** One fresh one-carrier executor and a sequence of arms against the same signum SIGWINCH (28),
+whose default disposition is ignore so a raise in the unarmed window is survivable. Each arm is a spawned
+carrier task calling `armSignalWatcher 28` and `SignalWatcher.await`, with its own result cell and
+resolution counter; each raise comes from a dedicated in-process raiser thread after the mode has
+advanced the carrier's poll count by two bounded polls.
+
+**When.** In one run, in order: (1) arm W1, poll-advance, raise → W1's outcome and resolution count;
+(2) after W1 has settled and no watcher is armed, raise SIGWINCH again; (3) arm W2, poll-advance, then
+advance four further bounded polls with no raise and read W2's resolution count; (4) raise SIGWINCH
+again and read W2's settled outcome and final resolution count.
+
+**Then.** Exactly one record with
+`record:signal|case=SG2|controlResolve=ok:28|gapResolutions=0|finalResolve=ok:28|finalResolutions=1`.
+The affirmative control is first: `controlResolve=ok:28` is W1's settled value from the same arm/poll-
+advance/raise detector the absence claim uses, proving the raise route and arming both work in this run.
+After the unarmed gap raise, the rearmed W2 records `gapResolutions=0` through the bounded no-raise
+window — the gap raise was not retroactively delivered — and then `finalResolve=ok:28` with
+`finalResolutions=1`, exactly one resolution after both raises.
+
+**Why.** A signal delivered while no watcher is armed must not be queued for a later arm; the next arm
+observes only the next delivery, and exactly once.
+
+**Base observation.** New surface at base `854e362`; see the shared base observation.
+
+## SG3 — N watchers on one signal all observe one delivery
+
+**Actor.** The controls process as a public runtime client.
+
+**Boundary.** `nix develop -c bash tests/signal-contract.sh SG3`, same invocation shape.
+
+**Given.** One fresh one-carrier executor; two separate spawned carrier tasks each arm their own
+`SignalWatcher` for SIGWINCH (28) on the same carrier loop — `armSignalWatcher 28` and
+`SignalWatcher.await` — each with its own result cell and resolution counter. Both arms are independent
+handles, not one shared waiter. A dedicated raiser thread is ready to raise SIGWINCH once.
+
+**When.** The mode waits until both arms have signalled armed, advances the carrier's poll count by two
+bounded polls, releases the raiser thread once to raise SIGWINCH, spins boundedly until both watcher
+result cells are populated, and reads each watcher's own settled value and resolution count.
+
+**Then.** Exactly one record with
+`record:signal|case=SG3|watcherA=ok:28|watcherB=ok:28|count=2`. `watcherA` and `watcherB` bind each
+watcher's own settled value (`ok:28`) to its own field, and `count` is the sum of the two watchers'
+resolution counts. Because both settled values are bound, each watcher resolved at least once; with
+`count=2` both therefore resolved exactly once from the single delivery.
+
+**Why.** The per-delivery family promises N watchers on one signal on one loop, each observing the whole
+delivery once, unlike the legacy one-watcher-per-loop route.
+
+**Base observation.** New surface at base `854e362`; see the shared base observation.
