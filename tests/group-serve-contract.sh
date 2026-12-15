@@ -387,9 +387,17 @@ expect_exact_handler_error() {
 # --- the caller and the peer, under the fixture's temporary directory ——————————————————————————————————————
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent in $repo_root"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent in $repo_root"
-[[ -d .lake/packages ]] ||
-  setup_error ".lake/packages is absent; resolved local dependencies are required and this fixture does not fetch" \
-    "run from a tree whose dependencies are already resolved"
+# A manifest that declares no packages needs no resolved package set: Lake creates `.lake/packages` only
+# when it resolves dependencies, so such a checkout needs only a built `.lake`.
+if grep -Eq '"packages"[[:space:]]*:[[:space:]]*\[\]' lake-manifest.json; then
+  [[ -d .lake ]] ||
+    setup_error ".lake is absent; build this checkout first" \
+      "a built checkout is required and this fixture does not fetch"
+else
+  [[ -d .lake/packages ]] ||
+    setup_error ".lake/packages is absent; resolved local dependencies are required and this fixture does not fetch" \
+      "run from a tree whose dependencies are already resolved"
+fi
 command -v python3 >/dev/null 2>&1 ||
   setup_error "python3 is absent; the local loopback peer needs it"
 
