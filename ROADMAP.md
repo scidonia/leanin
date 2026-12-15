@@ -334,9 +334,9 @@ The release is cut after the slate lands and the full gate is green; the final p
 - **A3/A4 placement.** Both are per-task locks and were queued behind A2; they do not depend on S1/L1/L2. The c/netuv.c and Task/Basic.lean overlap is serialized, and L2 uses a new C file to stay out of that chain.
 - **Full gate.** The wave gates run the item's evidence; the release gate runs the full suite: `nix develop -c lake build`, `nix develop -c lake build controls`, and the contract shells (carrier-start-hook, pinned readiness/lane/API/cross-executor, join-set JS1-JS6 and PARSER, stop-drain, pool-owner-cell, join-fast-path, spawn-id, pinned-private-lane, queue-scaling, ring-capacity) on the collector tip.
 
-## Next release (0.14.0 line, not this cycle)
+## Next release (0.14.1 shipped; 0.15.0 in progress)
 
-The IO breadth work was 0.14.0's first workstream and shipped: subprocesses (#130), the pipe/Unix-socket enabling work (#129) and the buffered stream seam (#132/#133) landed with it, plus the accept-time pinning work (#131, #153, #154, #155). The release record is [`docs/releases/0.14.0.md`](docs/releases/0.14.0.md). UDP (#128) stays unscheduled; QUIC belongs downstream.
+The 0.14.1 patch line shipped the fixture repairs, rehome robustness, listener close, and the #162 pinned-cell and pool-wake fixes; its record is [`docs/releases/0.14.1.md`](docs/releases/0.14.1.md). The 0.15.0 line — async-def awaitability (#140) and the stream seam's next half — is in progress under draft PR `#160`. UDP (#128) stays unscheduled; QUIC belongs downstream.
 
 ## Documentation
 
