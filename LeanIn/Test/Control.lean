@@ -17,6 +17,7 @@ public import LeanIn.Task.Sync
 public import LeanIn.Task.Registry
 public import LeanIn.Net.Transport
 public import LeanIn.Net.Tcp
+public import LeanIn.Net.Udp
 public import LeanIn.Async.Service
 
 public section
@@ -11183,6 +11184,1039 @@ private def deadlineCancelDc6 : IO UInt32 := do
   return 0
 
 
+/-! ## Signals as executor events (`--signal SG1`…`SG7`)
+
+The controls client for the per-delivery signal watcher family: one record line
+`record:signal|case=<SG-id>|<key>=<value>|...` printed last, progress markers
+`signal|case=<SG-id>|stage=<name>` flushed as each stage is reached, and a `failed=` marker when a setup
+step cannot complete. The shared staging is one executor with one carrier, the watcher arm+await spawned as
+a task on that carrier, and a dedicated raiser thread parked on a mutex/condition-variable gate that performs
+one `npUvRaise` from inside the thread once the mode releases it. Arming is synchronised by the SC28
+poll-count-advance idiom — two completed bounded polls of the carrier's own loop after the arming step
+records its `armed` event — never a sleep and never a live clock: an armed per-delivery watcher keeps the
+carrier's shift in its bounded poll (the idle step's armed-watcher check), so the loop's completed poll count
+advances and the mode spins until two advances past the arming event. Delivery signum is SIGWINCH (28 on
+Linux), whose default disposition is ignore, so the unarmed-window raise is survivable and its loss is the
+kernel-semantics observation. -/
+
+/-- The delivery signum the signal scenarios self-raise: SIGWINCH (28 on Linux), whose default disposition
+is ignore. -/
+private def signalWinch : Nat := 28
+
+/-- One-shot event: a flag under a lock and a condition variable to park on, signalled under the same lock
+the waiter re-checks it under. -/
+private structure SignalEvent where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def SignalEvent.new : IO SignalEvent := do
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def SignalEvent.signal (ev : SignalEvent) : IO Unit := do
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def SignalEvent.wait (ev : SignalEvent) : IO Unit := do
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+private def SignalEvent.isSet (ev : SignalEvent) : IO Bool :=
+  ev.state.atomically do pure (← get)
+
+/-- One scenario's ordered observation log: each event takes the next value of one monotone sequence
+counter under the same lock that appends it, so a relation between "delivery resolved", "scope
+cancelled", "stop started/returned" and "watcher retired" is read from the recorded order rather than
+from a clock or a constant. -/
+private structure SignalOrder where
+  state : Std.Mutex (Nat × List (Nat × String))
+
+private def SignalOrder.new : IO SignalOrder := do
+  return { state := ← Std.Mutex.new ((0 : Nat), ([] : List (Nat × String))) }
+
+private def SignalOrder.add (o : SignalOrder) (name : String) : IO Unit :=
+  o.state.atomically do
+    let (next, xs) ← get
+    set (next + 1, xs ++ [(next, name)])
+
+private def SignalOrder.snapshot (o : SignalOrder) : IO (List (Nat × String)) :=
+  o.state.atomically do pure (← get).2
+
+/-- Whether `first` was logged before `second` (both present). -/
+private def signalOrderBefore (events : List (Nat × String)) (first second : String) : Bool :=
+  match events.find? (fun p => p.2 == first), events.find? (fun p => p.2 == second) with
+  | some (i, _), some (j, _) => i < j
+  | _, _ => false
+
+/-- Bounded spin, with no delay, until `ready` holds: a blocked or lost event yields `false` and a
+recorded pending field rather than a sleep or an unbounded wait. -/
+private def signalWaitFlag (maxSpins : Nat) (ready : IO Bool) : IO Bool := do
+  let mut ok ← ready
+  let mut spins := 0
+  while !ok && spins < maxSpins do
+    ok ← ready
+    spins := spins + 1
+  return ok
+
+/-- A stage marker on stdout, flushed as written, so a watchdog kill leaves the last stage reached. -/
+private def signalStage (scenario name : String) : IO Unit := do
+  IO.println s!"signal|case={scenario}|stage={name}"
+  (← IO.getStdout).flush
+
+/-- An awaited signal outcome as its record value: the delivered signum `ok:<n>` or the typed error. -/
+private def signalOutcomeText : Except IO.Error Int → String
+  | .ok n => s!"ok:{n}"
+  | .error err => s!"error:{err}"
+
+/-- One watcher's observation cell: the settled outcome, its resolution count, and the arming/settlement
+events the mode synchronises on. -/
+private structure SignalWatchState where
+  result      : Std.Mutex (Option (Except IO.Error Int))
+  resolutions : Std.Mutex Nat
+  armed       : SignalEvent
+  settled     : SignalEvent
+
+private def SignalWatchState.new : IO SignalWatchState := do
+  return { result := ← Std.Mutex.new (none : Option (Except IO.Error Int)),
+           resolutions := ← Std.Mutex.new (0 : Nat),
+           armed := ← SignalEvent.new,
+           settled := ← SignalEvent.new }
+
+private def SignalWatchState.settle (s : SignalWatchState) (value : Except IO.Error Int) : IO Unit := do
+  s.result.atomically do set (some value)
+  s.resolutions.atomically do modify (· + 1)
+  SignalEvent.signal s.settled
+
+private def SignalWatchState.resultNow (s : SignalWatchState) : IO (Option (Except IO.Error Int)) :=
+  s.result.atomically do pure (← get)
+
+private def SignalWatchState.resolutionCount (s : SignalWatchState) : IO Nat :=
+  s.resolutions.atomically do pure (← get)
+
+/-- The arm+await body spawned on a carrier: arm one per-delivery watcher for `signum` on the carrier's own
+loop (recording `armed` once the start submission is queued), then await its single delivery and record the
+settled outcome and resolution count. -/
+private def signalWatcherBody (signum : Nat)
+    (state : SignalWatchState) : LeanIn.Task.Async (Except IO.Error Int) := do
+  match ← Runtime.Io.armSignalWatcher signum with
+  | .error err =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let _ ← LeanIn.Task.Async.ofIO (state.settle (.error err))
+      pure (.error err)
+  | .ok w =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let value ← Runtime.Io.SignalWatcher.await w
+      let _ ← LeanIn.Task.Async.ofIO (state.settle value)
+      pure value
+
+/-- The registered raiser: a dedicated thread parked on a mutex/condition-variable gate until the mode
+releases it, then one `npUvRaise signum` from that thread. -/
+private structure SignalRaiser where
+  releaseGate : Std.Mutex Bool
+  releaseCv   : Std.Condvar
+  done        : Std.Mutex (Option UInt32)
+  doneCv      : Std.Condvar
+  task        : _root_.Task (Except IO.Error UInt32)
+
+private def SignalRaiser.start (signum : Nat) : IO SignalRaiser := do
+  let releaseGate ← Std.Mutex.new false
+  let releaseCv ← Std.Condvar.new
+  let done ← Std.Mutex.new (none : Option UInt32)
+  let doneCv ← Std.Condvar.new
+  let task ← IO.asTask (do
+      releaseGate.atomicallyOnce releaseCv (pred := do return (← get)) (k := pure ())
+      let rc ← Runtime.Io.npUvRaise signum.toUInt32
+      done.atomically do
+        set (some rc)
+        doneCv.notifyAll
+      return rc) _root_.Task.Priority.dedicated
+  return { releaseGate, releaseCv, done, doneCv, task }
+
+private def SignalRaiser.fire (r : SignalRaiser) : IO UInt32 := do
+  r.releaseGate.atomically do
+    set true
+    r.releaseCv.notifyAll
+  r.done.atomicallyOnce r.doneCv (pred := do return (← get).isSome) (k := pure ())
+  match ← IO.wait r.task with
+  | .ok rc => return rc
+  | .error err => throw err
+
+/-- A carrier's completed-bounded-poll count, read from the public carrier capability. -/
+private def signalPollCount (carriers : Runtime.Carriers 256) (worker : Nat) : IO Nat := do
+  let rows ← carriers.loopObservations
+  match rows.find? (fun row => row.workerIndex == worker) with
+  | some row => return row.pollCount
+  | none => throw (IO.userError s!"controls --signal: no carrier row for worker {worker}")
+
+/-- Spin, with no delay, until the worker's completed poll count has advanced `advances` past `before`;
+bounded, so a stalled loop fails loudly instead of spinning forever. -/
+private def signalAwaitPollAdvances (carriers : Runtime.Carriers 256) (worker : Nat)
+    (before advances : Nat) : IO Unit := do
+  let target := before + advances
+  let mut seen := before
+  let mut spins := 0
+  while seen < target && spins < 5000000 do
+    seen ← signalPollCount carriers worker
+    spins := spins + 1
+  if seen < target then
+    throw (IO.userError
+      s!"controls --signal: worker {worker}'s pollCount did not reach {target} (read {seen})")
+
+/-- Spin, with no delay and bounded by completed poll advances and iterations, until `ready` holds or the
+loop made no progress. Returns whether `ready` held. -/
+private def signalAwaitReady (carriers : Runtime.Carriers 256) (worker maxAdvances : Nat)
+    (ready : IO Bool) : IO Bool := do
+  let mut ok ← ready
+  let mut advances := 0
+  while !ok && advances < maxAdvances do
+    let before ← signalPollCount carriers worker
+    let mut seen := before
+    let mut spins := 0
+    while !ok && seen == before && spins < 2000000 do
+      ok ← ready
+      if !ok then
+        seen ← signalPollCount carriers worker
+        spins := spins + 1
+    if !ok then
+      if seen == before then
+        advances := maxAdvances
+      else
+        advances := advances + 1
+  return ok
+
+/-- Run one signal scenario on a fresh executor with one carrier: one record line printed last on success,
+or a flushed `failed=` marker and a nonzero exit when a setup step cannot complete. -/
+private def runSignalScenario (caseId : String)
+    (body : Runtime.Executor 256 → Runtime.Carriers 256 → IO (Except String String)) :
+    IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← Runtime.startCarriers e 1
+  let outcome ← try
+      body e carriers
+    catch err =>
+      pure (.error s!"{err}")
+  let mut joinFailure : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err =>
+    joinFailure := some s!"{err}"
+  match outcome with
+  | .error msg =>
+      IO.println s!"signal|case={caseId}|failed={msg}"
+      return 1
+  | .ok record =>
+      match joinFailure with
+      | some msg =>
+          IO.println s!"signal|case={caseId}|failed=carrier join: {msg}"
+          return 1
+      | none =>
+          IO.println record
+          return 0
+
+/-- **SG1 — delivery resolves a parked watcher.** One self-raised SIGWINCH resolves the arming task's
+awaited watcher exactly once with 28, with the await parked before the raise. -/
+private def signalSG1 : IO UInt32 :=
+  runSignalScenario "SG1" fun e carriers => do
+    signalStage "SG1" "start"
+    let state ← SignalWatchState.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch state)
+    SignalEvent.wait state.armed
+    signalStage "SG1" "armed"
+    let before ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before 2
+    signalStage "SG1" "advanced"
+    let resultBefore ← state.resultNow
+    let parkedBefore := match resultBefore with | none => 1 | some _ => 0
+    let raiser ← SignalRaiser.start signalWinch
+    let rc ← raiser.fire
+    if rc != 0 then
+      return .error s!"npUvRaise({signalWinch}) returned {rc}"
+    signalStage "SG1" "raised"
+    let _ ← signalAwaitReady carriers 0 50 (do return (← state.resultNow).isSome)
+    signalStage "SG1" "resolved"
+    match ← state.resultNow with
+    | some value =>
+        let resolutions ← state.resolutionCount
+        return .ok s!"record:signal|case=SG1|resolve={signalOutcomeText value}|resolutions={resolutions}|parkedBefore={parkedBefore}"
+    | none =>
+        let resolutions ← state.resolutionCount
+        return .ok s!"record:signal|case=SG1|resolve=pending|resolutions={resolutions}|parkedBefore={parkedBefore}"
+
+/-- **SG2 — re-arm gap honesty.** The affirmative control resolves an armed watcher with a raise; a second
+raise while unarmed is lost; the rearmed watcher stays unresolved through a bounded settle window and then
+resolves exactly once on the post-arm raise. -/
+private def signalSG2 : IO UInt32 :=
+  runSignalScenario "SG2" fun e carriers => do
+    signalStage "SG2" "start"
+    -- (1) affirmative control first: arm W1, poll-advance, raise -> controlResolve.
+    let w1 ← SignalWatchState.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch w1)
+    SignalEvent.wait w1.armed
+    signalStage "SG2" "armed"
+    let before1 ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before1 2
+    signalStage "SG2" "advanced"
+    let raiser1 ← SignalRaiser.start signalWinch
+    let rc1 ← raiser1.fire
+    if rc1 != 0 then
+      return .error s!"npUvRaise({signalWinch}) control returned {rc1}"
+    signalStage "SG2" "raised"
+    let _ ← signalAwaitReady carriers 0 50 (do return (← w1.resultNow).isSome)
+    let controlResolve ← match ← w1.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    signalStage "SG2" "controlResolved"
+    -- (2) raise again while no watcher is armed; SIGWINCH's SIG_DFL ignore makes it survivable.
+    let raiserGap ← SignalRaiser.start signalWinch
+    let rcGap ← raiserGap.fire
+    if rcGap != 0 then
+      return .error s!"npUvRaise({signalWinch}) gap returned {rcGap}"
+    signalStage "SG2" "gapRaised"
+    -- (3) arm W2, poll-advance, then a bounded settle window with no raise.
+    let w2 ← SignalWatchState.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch w2)
+    SignalEvent.wait w2.armed
+    signalStage "SG2" "rearmed"
+    let before2 ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before2 2
+    let beforeWindow ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 beforeWindow 4
+    let gapResolutions ← w2.resolutionCount
+    signalStage "SG2" "gapChecked"
+    -- (4) the post-arm raise -> finalResolve, finalResolutions.
+    let settledAtWindow := (← w2.resultNow).isSome
+    let raiserFinal ← SignalRaiser.start signalWinch
+    let rcFinal ← raiserFinal.fire
+    if rcFinal != 0 then
+      return .error s!"npUvRaise({signalWinch}) final returned {rcFinal}"
+    signalStage "SG2" "finalRaised"
+    if !settledAtWindow then
+      let _ ← signalAwaitReady carriers 0 50 (do return (← w2.resultNow).isSome)
+    signalStage "SG2" "finalResolved"
+    let finalResolve ← match ← w2.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let finalResolutions ← w2.resolutionCount
+    return .ok s!"record:signal|case=SG2|controlResolve={controlResolve}|gapResolutions={gapResolutions}|finalResolve={finalResolve}|finalResolutions={finalResolutions}"
+
+/-- The initiated-stop delivery signum: SIGTERM (15 on Linux), delivered to the armed triggering watcher so
+its resolving task triggers the stop. -/
+private def signalTerm : Nat := 15
+
+/-- The SG4 triggering watcher body: arm one SIGTERM per-delivery watcher on the carrier, await its delivery,
+record the settled outcome and its resolution count, log `deliveryResolved` when the awaitable settled with a
+positive delivered signum (or `triggerNonDelivery` otherwise), cancel the root scope, log `scopeCancelled`,
+trigger the stop (`Runtime.Io.stop`, which aborts every carrier loop and retires the still-armed watcher), log
+`stopReturned`, and signal `done`. The done event is signalled on every exit so the mode reports a
+pending/error record instead of hanging. -/
+private def signalStopTriggerBody (signum : Nat) (state : SignalWatchState)
+    (rootScope : Runtime.Scope) (order : SignalOrder) (done : SignalEvent) :
+    LeanIn.Task.Async (Except IO.Error Int) := do
+  match ← Runtime.Io.armSignalWatcher signum with
+  | .error err =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let _ ← LeanIn.Task.Async.ofIO (state.settle (.error err))
+      let _ ← LeanIn.Task.Async.ofIO (order.add "triggerNonDelivery")
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal done)
+      pure (.error err)
+  | .ok w =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let value ← Runtime.Io.SignalWatcher.await w
+      let delivered := match value with
+        | .ok n => decide (n > 0)
+        | .error _ => false
+      let _ ← LeanIn.Task.Async.ofIO (state.settle value)
+      let _ ← LeanIn.Task.Async.ofIO
+        (order.add (if delivered then "deliveryResolved" else "triggerNonDelivery"))
+      let _ ← LeanIn.Task.Async.ofIO (Runtime.Scope.cancelNow rootScope)
+      let _ ← LeanIn.Task.Async.ofIO (order.add "scopeCancelled")
+      let _ ← LeanIn.Task.Async.ofIO (order.add "stopStarting")
+      let _ ← LeanIn.Task.Async.ofIO (Runtime.Io.stop)
+      let _ ← LeanIn.Task.Async.ofIO (order.add "stopReturned")
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal done)
+      pure value
+
+/-- A watcher body for a delivery-only watcher: arm one per-delivery watcher for `signum` on the carrier and
+await its settlement, logging `deliveryResolved` when the awaitable settled with a positive delivered signum
+(or `triggerNonDelivery` otherwise), so an ordering relation is read from the observed settlement sequence. -/
+private def signalDeliveryBody (signum : Nat) (state : SignalWatchState)
+    (order : SignalOrder) : LeanIn.Task.Async (Except IO.Error Int) := do
+  match ← Runtime.Io.armSignalWatcher signum with
+  | .error err =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let _ ← LeanIn.Task.Async.ofIO (state.settle (.error err))
+      let _ ← LeanIn.Task.Async.ofIO (order.add "triggerNonDelivery")
+      pure (.error err)
+  | .ok w =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let value ← Runtime.Io.SignalWatcher.await w
+      let delivered := match value with
+        | .ok n => decide (n > 0)
+        | .error _ => false
+      let _ ← LeanIn.Task.Async.ofIO (state.settle value)
+      let _ ← LeanIn.Task.Async.ofIO
+        (order.add (if delivered then "deliveryResolved" else "triggerNonDelivery"))
+      pure value
+
+/-- The SG4 still-armed watcher body: arm one per-delivery watcher for `signum` on the same carrier and await
+its settlement. It logs `retirementResolved` when the awaitable settled with the teardown sentinel `ok:0` (or
+`victimNonRetirement` otherwise), so the record's ordering relation is read from the observed settlement
+sequence. -/
+private def signalStopVictimBody (signum : Nat) (state : SignalWatchState)
+    (order : SignalOrder) : LeanIn.Task.Async (Except IO.Error Int) := do
+  match ← Runtime.Io.armSignalWatcher signum with
+  | .error err =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let _ ← LeanIn.Task.Async.ofIO (state.settle (.error err))
+      let _ ← LeanIn.Task.Async.ofIO (order.add "victimNonRetirement")
+      pure (.error err)
+  | .ok w =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let value ← Runtime.Io.SignalWatcher.await w
+      let retired := match value with
+        | .ok n => decide (n == 0)
+        | .error _ => false
+      let _ ← LeanIn.Task.Async.ofIO (state.settle value)
+      let _ ← LeanIn.Task.Async.ofIO
+        (order.add (if retired then "retirementResolved" else "victimNonRetirement"))
+      pure value
+
+/-- **SG4 — stop-path retirement under drain-settlement ordering.** One self-raised SIGTERM resolves the
+triggering watcher's awaitable with `ok:15`; the resolving task cancels the root scope and triggers the stop
+(`Runtime.Io.stop`), whose carrier-loop abort retires a second still-armed SIGWINCH watcher exactly once with
+`ok:0`. The record binds the triggering watcher's own settled value and count, the still-armed watcher's own
+retired value and count, and the ordering relations between delivery resolution, root-scope cancellation and
+the stop's retirement (`deliverBeforeRetire`, `scopeAfterResolve`). -/
+private def signalSG4 : IO UInt32 :=
+  runSignalScenario "SG4" fun e carriers => do
+    signalStage "SG4" "start"
+    let trigger ← SignalWatchState.new
+    let victim ← SignalWatchState.new
+    let order ← SignalOrder.new
+    let done ← SignalEvent.new
+    let rootScope ← Runtime.Scope.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal
+      (signalStopTriggerBody signalTerm trigger rootScope order done)
+    SignalEvent.wait trigger.armed
+    let _ ← Runtime.spawn e Runtime.Priority.normal
+      (signalStopVictimBody signalWinch victim order)
+    SignalEvent.wait victim.armed
+    signalStage "SG4" "armed"
+    let before ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before 2
+    signalStage "SG4" "advanced"
+    let retireArmed ← SignalEvent.isSet victim.armed
+    let raiser ← SignalRaiser.start signalTerm
+    let rc ← raiser.fire
+    if rc != 0 then
+      return .error s!"npUvRaise({signalTerm}) returned {rc}"
+    signalStage "SG4" "raised"
+    let _ ← signalWaitFlag 50000000 (do
+      return (← SignalEvent.isSet done) && (← victim.resultNow).isSome)
+    signalStage "SG4" "settled"
+    let events ← order.snapshot
+    let deliverBeforeRetire := signalOrderBefore events "deliveryResolved" "retirementResolved"
+    let scopeAfterResolve := signalOrderBefore events "deliveryResolved" "scopeCancelled"
+    let scopeCancelled ← Runtime.Scope.cancelled? rootScope
+    let stopReturned ← SignalEvent.isSet done
+    let deliverResolve ← match ← trigger.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let deliverResolutions ← trigger.resolutionCount
+    let retireResolve ← match ← victim.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let retireResolutions ← victim.resolutionCount
+    return .ok s!"record:signal|case=SG4|deliverResolve={deliverResolve}|deliverResolutions={deliverResolutions}|deliverBeforeRetire={if deliverBeforeRetire then "yes" else "no"}|scopeCancelled={if scopeCancelled then "yes" else "no"}|scopeAfterResolve={if scopeAfterResolve then "yes" else "no"}|retireArmed={if retireArmed then "yes" else "no"}|retireResolve={retireResolve}|retireResolutions={retireResolutions}|stopReturned={if stopReturned then "yes" else "no"}"
+
+/-- The SG6 retirement-control signum: SIGURG (23 on Linux), whose default disposition is ignore and which the
+scenario never raises. -/
+private def signalUrg : Nat := 23
+
+/-- **SG6 — foreign-stop drain settlement.** One carrier arms W1 for SIGWINCH (28) and W2 for SIGURG (23,
+never raised). A dedicated raiser thread raises SIGWINCH strictly before the main thread — a non-owner of the
+carrier loop — calls `Runtime.Io.stop`. The foreign stopper wakes the loop and waits for one completed
+poll-and-dispatch pass before taking the remaining entries, so W1's delivery resolves with `ok:28` before
+retirement cancels it, while W2 is retired exactly once with the teardown sentinel `ok:0`. `deliverBeforeStop`
+is derived from the monotone settlement log (`deliveryResolved` before `retirementResolved`). -/
+private def signalSG6 : IO UInt32 :=
+  runSignalScenario "SG6" fun e carriers => do
+    signalStage "SG6" "start"
+    let w1 ← SignalWatchState.new
+    let w2 ← SignalWatchState.new
+    let order ← SignalOrder.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalDeliveryBody signalWinch w1 order)
+    SignalEvent.wait w1.armed
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalStopVictimBody signalUrg w2 order)
+    SignalEvent.wait w2.armed
+    signalStage "SG6" "armed"
+    let before ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before 2
+    signalStage "SG6" "advanced"
+    let raiser ← SignalRaiser.start signalWinch
+    let rc ← raiser.fire
+    if rc != 0 then
+      return .error s!"npUvRaise({signalWinch}) returned {rc}"
+    signalStage "SG6" "raised"
+    Runtime.Io.stop
+    let stopReturned := true
+    signalStage "SG6" "stopped"
+    let _ ← signalWaitFlag 50000000 (do
+      return (← w1.resultNow).isSome && (← w2.resultNow).isSome)
+    signalStage "SG6" "settled"
+    let events ← order.snapshot
+    let deliverBeforeStop := signalOrderBefore events "deliveryResolved" "retirementResolved"
+    let deliverResolve ← match ← w1.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let deliverResolutions ← w1.resolutionCount
+    let retireResolve ← match ← w2.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let retireResolutions ← w2.resolutionCount
+    return .ok s!"record:signal|case=SG6|deliverResolve={deliverResolve}|deliverResolutions={deliverResolutions}|deliverBeforeStop={if deliverBeforeStop then "yes" else "no"}|retireResolve={retireResolve}|retireResolutions={retireResolutions}|stopReturned={if stopReturned then "yes" else "no"}"
+
+/-- **SG7 — default-context delivery witness.** A per-delivery watcher armed by a step on a thread with no
+carrier loop — the calling thread of `Runtime.blockOnWith`'s driver, with a listener bound so the default
+context exists and is the arm target — is delivered by a self-raised SIGWINCH after the armed event. The
+driver's idle hook applies and polls the default context, keeps the executor cycling with a no-op item, and
+bounds the drive with a spin-counted finished predicate, so a driver that does not treat the armed watcher
+as work returns with `defaultResolve=pending` instead of parking; with the driver fix the delivery resolves
+`ok:28` exactly once. -/
+private def signalSG7 : IO UInt32 := do
+  signalStage "SG7" "start"
+  let outcome : Except String String ← try
+      let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+      let _listener ← Runtime.Listener.bind (Runtime.loopback 0)
+      let state ← SignalWatchState.new
+      let cyclesRef ← IO.mkRef (0 : Nat)
+      let appliedEvent ← SignalEvent.new
+      let goRaise ← SignalEvent.new
+      let raiseRcRef ← Std.Mutex.new (none : Option UInt32)
+      let maxCycles : Nat := 64
+      let _watcher ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch state)
+      let raiserTask ← IO.asTask (do
+          SignalEvent.wait state.armed
+          SignalEvent.wait goRaise
+          let rc ← Runtime.Io.npUvRaise signalWinch.toUInt32
+          raiseRcRef.atomically do set (some rc)) _root_.Task.Priority.dedicated
+      let idle : IO Bool := do
+          let drove ← Runtime.Io.driveOnce true
+          if drove && !(← SignalEvent.isSet appliedEvent) then
+            SignalEvent.signal appliedEvent
+            unless ← SignalEvent.isSet goRaise do SignalEvent.signal goRaise
+          let n ← cyclesRef.modifyGet fun n => (n + 1, n + 1)
+          if n >= maxCycles then
+            unless ← SignalEvent.isSet goRaise do SignalEvent.signal goRaise
+          -- Keep the executor cycling when the native driver had nothing to do, so the bounded finished
+          -- predicate is re-checked instead of the driver parking on the executor's condition variable.
+          let _ ← Runtime.spawn e Runtime.Priority.normal (pure ())
+          pure true
+      let finished : IO Bool := do
+          if (← state.resultNow).isSome then return true
+          return (← cyclesRef.get) >= maxCycles
+      Runtime.Io.takeover
+      try
+        Runtime.blockOnWith e IO.monoNanosNow idle finished
+      finally
+        Runtime.Io.releaseDriver
+      match ← IO.wait raiserTask with
+      | .error err => pure (.error s!"SG7: raiser failed: {err}")
+      | .ok _ =>
+          match ← raiseRcRef.atomically do pure (← get) with
+          | none => pure (.error "SG7: the raiser never ran")
+          | some rc =>
+              if rc != 0 then
+                pure (.error s!"npUvRaise({signalWinch}) returned {rc}")
+              else
+                let defaultResolve ← match ← state.resultNow with
+                  | some value => pure (signalOutcomeText value)
+                  | none => pure "pending"
+                let defaultResolutions ← state.resolutionCount
+                pure (.ok s!"record:signal|case=SG7|defaultResolve={defaultResolve}|defaultResolutions={defaultResolutions}|driveReturned=yes")
+    catch err =>
+      pure (.error s!"{err}")
+  match outcome with
+  | .error msg =>
+      IO.println s!"signal|case=SG7|failed={msg}"
+      return 1
+  | .ok record =>
+      signalStage "SG7" "done"
+      IO.println record
+      return 0
+
+/-- **SG3 — N watchers, one signal.** Two separate arms for SIGWINCH on the same carrier both resolve exactly
+once from a single delivery. -/
+private def signalSG3 : IO UInt32 :=
+  runSignalScenario "SG3" fun e carriers => do
+    signalStage "SG3" "start"
+    let wa ← SignalWatchState.new
+    let wb ← SignalWatchState.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch wa)
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch wb)
+    SignalEvent.wait wa.armed
+    SignalEvent.wait wb.armed
+    signalStage "SG3" "armed"
+    let before ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before 2
+    signalStage "SG3" "advanced"
+    let raiser ← SignalRaiser.start signalWinch
+    let rc ← raiser.fire
+    if rc != 0 then
+      return .error s!"npUvRaise({signalWinch}) returned {rc}"
+    signalStage "SG3" "raised"
+    let _ ← signalAwaitReady carriers 0 50 (do
+      let a ← wa.resultNow
+      let b ← wb.resultNow
+      return a.isSome && b.isSome)
+    signalStage "SG3" "resolved"
+    let va ← match ← wa.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let vb ← match ← wb.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let ca ← wa.resolutionCount
+    let cb ← wb.resolutionCount
+    return .ok s!"record:signal|case=SG3|watcherA={va}|watcherB={vb}|count={ca + cb}"
+
+/-! ### SG5 — bounded-channel signal stream (overflow drop-with-counter and re-arm-gap loss)
+
+The stream wrapper's two documented lies observed at the public boundary. Each phase runs on a fresh
+one-carrier executor (so no other watcher of the signum can keep libuv's signal handler registered),
+synchronises arming with the carrier's completed-poll count, and synchronises each raise with the
+wrapper's public `receivedCount`: the raise is made from the dedicated in-process raiser thread and
+the mode waits until the armed loop has observed the delivery and queued its fresh re-arm, then
+advances the carrier's poll count so the re-arm submission is applied before the next raise.
+
+Overflow phase (capacity 1): capacity + N raises land while armed with no subscriber draining; the
+first is admitted and the N later ones are dropped by the wrapper's drop-with-counter policy, so the
+published drop counter reads exactly N and `delivered + drops` equals the raises that landed while
+armed. A subscriber then receives the one queued delivery through `SignalChannel.recv`.
+
+Gap phase (capacities 1 and 4): a subscriber parked on `SignalChannel.recv` receives the first
+delivery and raises SIGWINCH synchronously from its own carrier step, after the loop has queued its
+fresh re-arm submission but before the carrier's next loop poll applies it; the raise lands in the
+re-arm gap and the kernel drops it. The bounded poll window shows the wrapper observed no second
+delivery and its drop counter is still 0 (the gap loss is not a wrapper drop); a post-gap raise then
+delivers the affirmative-control delivery. -/
+
+/-- Run one SG5 phase on its own fresh one-carrier executor, always tearing the carriers down. -/
+private def signalWithCarrier {α : Type}
+    (body : Runtime.Executor 256 → Runtime.Carriers 256 → IO (Except String α)) :
+    IO (Except String α) := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← Runtime.startCarriers e 1
+  let outcome ← try
+      body e carriers
+    catch err =>
+      pure (.error s!"{err}")
+  let mut joinFailure : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err =>
+    joinFailure := some s!"{err}"
+  match outcome, joinFailure with
+  | .error msg, _ => pure (.error msg)
+  | .ok _, some msg => pure (.error s!"carrier join: {msg}")
+  | .ok v, none => pure (.ok v)
+
+/-- Open a `SignalChannel` on the carrier of `e` by running its public `Runtime.Io.signalChannel`
+constructor as a task, waiting boundedly for the constructor to yield its handle. -/
+private def signalChannelOpen (e : Runtime.Executor 256) (signum capacity : Nat) :
+    IO (Except String Runtime.Io.SignalChannel) := do
+  let slot ← Std.Mutex.new (none : Option (Except IO.Error Runtime.Io.SignalChannel))
+  let doneEv ← SignalEvent.new
+  let body : LeanIn.Task.Async Unit := do
+    let r ← Runtime.Io.signalChannel signum capacity
+    let _ ← LeanIn.Task.Async.ofIO do
+      slot.atomically do set (some r)
+      SignalEvent.signal doneEv
+    pure ()
+  let _ ← Runtime.spawn e Runtime.Priority.normal body
+  let ok ← signalWaitFlag 50000000 (do return (← SignalEvent.isSet doneEv))
+  if !ok then
+    return .error "controls --signal SG5: the stream constructor did not return"
+  match ← slot.atomically do pure (← get) with
+  | some (.ok s) => return .ok s
+  | some (.error err) => return .error s!"signalChannel({signum}, {capacity}) failed: {err}"
+  | none => return .error "controls --signal SG5: the stream constructor produced no result"
+
+/-- Draining subscriber body: await `count` deliveries through the public `SignalChannel.recv`. -/
+private partial def signalChannelDrainLoop (s : Runtime.Io.SignalChannel) (remaining : Nat)
+    (acc : List Nat) : LeanIn.Task.Async (Except String (List Nat)) := do
+  match remaining with
+  | 0 => pure (.ok acc.reverse)
+  | n + 1 =>
+      match ← Runtime.Io.SignalChannel.recv s with
+      | .value v => signalChannelDrainLoop s n (v :: acc)
+      | .empty => pure (.error "SignalChannel.recv reported empty")
+      | .closed => pure (.error "SignalChannel.recv reported closed while draining")
+
+/-- Spawn a subscriber that drains `count` deliveries through `SignalChannel.recv` and return them. -/
+private def signalChannelDrain (e : Runtime.Executor 256) (s : Runtime.Io.SignalChannel)
+    (count : Nat) : IO (List Nat) := do
+  let slot ← Std.Mutex.new (none : Option (Except String (List Nat)))
+  let doneEv ← SignalEvent.new
+  let body : LeanIn.Task.Async Unit := do
+    let r ← signalChannelDrainLoop s count []
+    let _ ← LeanIn.Task.Async.ofIO do
+      slot.atomically do set (some r)
+      SignalEvent.signal doneEv
+    pure ()
+  let _ ← Runtime.spawn e Runtime.Priority.normal body
+  let ok ← signalWaitFlag 50000000 (do return (← SignalEvent.isSet doneEv))
+  if !ok then
+    throw (IO.userError "SG5: the channel drain did not complete")
+  match ← slot.atomically do pure (← get) with
+  | some (.ok vals) => return vals
+  | some (.error msg) => throw (IO.userError msg)
+  | none => throw (IO.userError "SG5: the channel drain produced no result")
+
+/-- **SG5 overflow phase**: one bounded stream of capacity 1 receives 1 admitted and 3 overflow
+raises while no subscriber drains; the drop counter must read 3 and the subscriber then drains the
+one queued SIGWINCH delivery. -/
+private def signalSG5OverflowPhase : IO (Except String (List (String × String))) :=
+  signalWithCarrier fun e carriers => do
+    signalStage "SG5" "overflowStart"
+    let cap := 1
+    let extras := 3
+    let total := cap + extras
+    let s ← match ← signalChannelOpen e signalWinch cap with
+      | .ok s => pure s
+      | .error msg => throw (IO.userError msg)
+    signalStage "SG5" "overflowOpened"
+    let before0 ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before0 2
+    signalStage "SG5" "overflowArmed"
+    for i in List.range total do
+      let raiser ← SignalRaiser.start signalWinch
+      let rc ← raiser.fire
+      if rc != 0 then
+        throw (IO.userError s!"npUvRaise({signalWinch}) overflow raise {i} returned {rc}")
+      let want := i + 1
+      let seen ← signalAwaitReady carriers 0 100 (do return (← s.receivedCount) >= want)
+      if !seen then
+        throw (IO.userError
+          s!"SG5: overflow delivery {want} was not observed by the stream (received {← s.receivedCount})")
+      let before ← signalPollCount carriers 0
+      signalAwaitPollAdvances carriers 0 before 2
+    signalStage "SG5" "overflowFilled"
+    let received ← s.receivedCount
+    let drops ← s.dropCount
+    let values ← signalChannelDrain e s cap
+    signalStage "SG5" "overflowDrained"
+    let valuesText := String.intercalate "," (values.map toString)
+    return .ok [ ("overflowCap", toString cap),
+                 ("overflowRaises", toString total),
+                 ("overflowReceived", toString received),
+                 ("overflowDrops", toString drops),
+                 ("overflowDelivered", toString values.length),
+                 ("overflowValues", valuesText) ]
+
+/-- The gap-phase subscriber: receive the first delivery through `SignalChannel.recv`, raise
+SIGWINCH synchronously from this carrier step (after the loop queued its re-arm submission, before
+the carrier's next loop poll applies it), then park on a second receive for the post-gap delivery. -/
+private def signalGapConsumerBody (s : Runtime.Io.SignalChannel)
+    (firstVal secondVal : Std.Mutex (Option Nat))
+    (consumed : Std.Mutex Nat)
+    (raiseRc : Std.Mutex (Option UInt32))
+    (gapRaised : SignalEvent) : LeanIn.Task.Async Unit := do
+  match ← Runtime.Io.SignalChannel.recv s with
+  | .value v =>
+      let _ ← LeanIn.Task.Async.ofIO do
+        firstVal.atomically do set (some v)
+        consumed.atomically do modify (· + 1)
+      let rc ← LeanIn.Task.Async.ofIO (Runtime.Io.npUvRaise signalWinch.toUInt32)
+      let _ ← LeanIn.Task.Async.ofIO do
+        raiseRc.atomically do set (some rc)
+        SignalEvent.signal gapRaised
+      match ← Runtime.Io.SignalChannel.recv s with
+      | .value v2 =>
+          let _ ← LeanIn.Task.Async.ofIO do
+            secondVal.atomically do set (some v2)
+            consumed.atomically do modify (· + 1)
+          pure ()
+      | _ => pure ()
+  | _ => pure ()
+
+/-- One gap trial's observations: first and post-gap deliveries, the gap raise's return code, and
+the bounded-window readings that make the gap loss distinct from a wrapper drop. -/
+private structure SignalGapTrial where
+  cap : Nat
+  first : Nat
+  gapRaiseRc : UInt32
+  windowReceived : Nat
+  windowDrops : Nat
+  windowConsumed : Nat
+  second : Nat
+  finalReceived : Nat
+  finalDrops : Nat
+
+/-- **SG5 gap phase at `cap`**: a raise in the re-arm gap is kernel-lost and not counted in the drop
+counter, observed at the public boundary with an attended window and a post-gap affirmative control. -/
+private def signalSG5GapPhase (cap : Nat) : IO (Except String SignalGapTrial) :=
+  signalWithCarrier fun e carriers => do
+    let s ← match ← signalChannelOpen e signalWinch cap with
+      | .ok s => pure s
+      | .error msg => throw (IO.userError msg)
+    let before0 ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before0 2
+    signalStage "SG5" s!"gap{cap}Armed"
+    let firstVal ← Std.Mutex.new (none : Option Nat)
+    let secondVal ← Std.Mutex.new (none : Option Nat)
+    let consumed ← Std.Mutex.new (0 : Nat)
+    let raiseRc ← Std.Mutex.new (none : Option UInt32)
+    let gapRaised ← SignalEvent.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal
+      (signalGapConsumerBody s firstVal secondVal consumed raiseRc gapRaised)
+    let raiser1 ← SignalRaiser.start signalWinch
+    let rc1 ← raiser1.fire
+    if rc1 != 0 then
+      throw (IO.userError s!"npUvRaise({signalWinch}) gap-trial first returned {rc1}")
+    let firstSeen ← signalWaitFlag 50000000
+      (do return (← firstVal.atomically do pure (← get)).isSome)
+    let gapSeen ← signalWaitFlag 50000000 (do return (← SignalEvent.isSet gapRaised))
+    if !firstSeen || !gapSeen then
+      throw (IO.userError s!"SG5 gap{cap}: the first delivery and gap raise did not complete")
+    let first ← match ← firstVal.atomically do pure (← get) with
+      | some v => pure v
+      | none => throw (IO.userError s!"SG5 gap{cap}: no first delivery value")
+    let gapRc ← match ← raiseRc.atomically do pure (← get) with
+      | some rc => pure rc
+      | none => throw (IO.userError s!"SG5 gap{cap}: no gap raise return code")
+    signalStage "SG5" s!"gap{cap}GapRaised"
+    let beforeW ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 beforeW 2
+    let windowReceived ← s.receivedCount
+    let windowDrops ← s.dropCount
+    let windowConsumed ← consumed.atomically do pure (← get)
+    signalStage "SG5" s!"gap{cap}WindowChecked"
+    let raiser2 ← SignalRaiser.start signalWinch
+    let rc2 ← raiser2.fire
+    if rc2 != 0 then
+      throw (IO.userError s!"npUvRaise({signalWinch}) gap-trial final returned {rc2}")
+    let gotSecond ← signalAwaitReady carriers 0 100
+      (do return (← secondVal.atomically do pure (← get)).isSome)
+    if !gotSecond then
+      throw (IO.userError s!"SG5 gap{cap}: the post-gap delivery was not received")
+    let second ← match ← secondVal.atomically do pure (← get) with
+      | some v => pure v
+      | none => throw (IO.userError s!"SG5 gap{cap}: no post-gap delivery value")
+    let finalReceived ← s.receivedCount
+    let finalDrops ← s.dropCount
+    signalStage "SG5" s!"gap{cap}Delivered"
+    return .ok { cap := cap, first := first, gapRaiseRc := gapRc,
+                 windowReceived := windowReceived, windowDrops := windowDrops,
+                 windowConsumed := windowConsumed, second := second,
+                 finalReceived := finalReceived, finalDrops := finalDrops }
+
+/-- The gap trial's record fields, prefixed `gap<cap>`, with the gap-loss reading (`windowReceived`,
+`windowDrops`, `windowConsumed`) kept distinct from the delivered counts. -/
+private def signalGapFields (cap : Nat) (t : SignalGapTrial) : List (String × String) :=
+  let p := s!"gap{cap}"
+  [ (p ++ "Cap", toString t.cap),
+    (p ++ "First", toString t.first),
+    (p ++ "GapRaiseRc", toString t.gapRaiseRc),
+    (p ++ "WindowReceived", toString t.windowReceived),
+    (p ++ "WindowDrops", toString t.windowDrops),
+    (p ++ "WindowConsumed", toString t.windowConsumed),
+    (p ++ "Second", toString t.second),
+    (p ++ "FinalReceived", toString t.finalReceived),
+    (p ++ "FinalDrops", toString t.finalDrops) ]
+
+/-- **SG5 — bounded-channel wrapper's two documented lies.** The drop-with-counter overflow policy
+(capacity 1, 4 raises landing while armed: 1 admitted + 3 wrapped drops, counter reads 3) and the
+re-arm-gap loss at capacities 1 and 4 (a raise in the gap is kernel-lost, wrapper received and drop
+counters unchanged, and a post-gap raise still delivers). -/
+private def signalSG5 : IO UInt32 := do
+  signalStage "SG5" "start"
+  let overflow ← signalSG5OverflowPhase
+  match overflow with
+  | .error msg =>
+      IO.println s!"signal|case=SG5|failed={msg}"
+      return 1
+  | .ok overflowFields =>
+      let gap1 ← signalSG5GapPhase 1
+      match gap1 with
+      | .error msg =>
+          IO.println s!"signal|case=SG5|failed={msg}"
+          return 1
+      | .ok trial1 =>
+          let gap4 ← signalSG5GapPhase 4
+          match gap4 with
+          | .error msg =>
+              IO.println s!"signal|case=SG5|failed={msg}"
+              return 1
+          | .ok trial4 =>
+              signalStage "SG5" "done"
+              let fields := overflowFields ++ signalGapFields 1 trial1 ++ signalGapFields 4 trial4
+              IO.println ("record:signal|case=SG5|" ++
+                String.intercalate "|" (fields.map fun kv => s!"{kv.1}={kv.2}"))
+              return 0
+/-! ## UDP datagram contract (`--udp-contract`) — UD1…UD3 -/
+
+/-- Lower-case hexadecimal of a payload's bytes, in order. -/
+private def udpHex (bytes : ByteArray) : String := Id.run do
+  let digits := "0123456789abcdef".toList.toArray
+  let mut out := ""
+  for b in bytes.toList do
+    let hi := digits[(b.toNat / 16)]!
+    let lo := digits[(b.toNat % 16)]!
+    out := (out.push hi).push lo
+  return out
+
+/-- The host rendering of a socket address for the datagram record. -/
+private def udpAddrHost (a : Std.Net.SocketAddress) : String :=
+  match a with
+  | .v4 x =>
+      let o := x.addr.octets
+      s!"{o[0]!}.{o[1]!}.{o[2]!}.{o[3]!}"
+  | .v6 x =>
+      let segs := x.addr.segments.toArray
+      String.intercalate ":" (segs.toList.map toString)
+
+/-- The port rendering of a socket address for the datagram record. -/
+private def udpAddrPort (a : Std.Net.SocketAddress) : Nat :=
+  match a with
+  | .v4 x => x.port.toNat
+  | .v6 x => x.port.toNat
+
+/-- Keep a record field value free of the record's delimiter and a newline. -/
+private def udpField (s : String) : String :=
+  (s.replace "|" "/").replace "\n" " "
+
+/-- Run one IO action as an error value so a closed handle's IO refusal is observable in the record. -/
+private def udpTryIO {α : Type} (act : IO α) : IO (Except IO.Error α) := do
+  try pure (.ok (← act)) catch e => pure (.error e)
+
+/-- **UD1** — a datagram submitted by a bound client arrives at its loopback peer intact, with the sender's
+endpoint. The receive is armed before the send is submitted; both handles are closed before the run returns. -/
+private def udpContractUD1 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let line ← IO.mkRef ""
+  let started ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let payload : ByteArray := "leanin-udp-round-trip".toUTF8
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let receiver ← LeanIn.Net.Udp.«open» (Runtime.loopback 0)
+    let sender ← LeanIn.Net.Udp.«open» (Runtime.loopback 0)
+    let rAddr ← monadLift (receiver.localAddr : IO Std.Net.SocketAddress)
+    let sAddr ← monadLift (sender.localAddr : IO Std.Net.SocketAddress)
+    let recvTask ← LeanIn.Task.MonadAsync.spawn (do
+      monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) started : BaseIO Unit)
+      receiver.recvFrom 64)
+    let _ ← Runtime.awaitPromiseE hooks started
+    sender.sendTo payload rAddr
+    let res ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await recvTask)
+    match res with
+    | .error err =>
+        line.set s!"record:udp|case=UD1|failureVoice={udpField (toString err)}"
+    | .ok none =>
+        line.set "record:udp|case=UD1|recv=none|failureVoice=none"
+    | .ok (some d) =>
+        line.set s!"record:udp|case=UD1|recv=some|sentPayloadHex={udpHex payload}|sentPayloadLen={payload.size}|payloadHex={udpHex d.payload}|payloadLen={d.payload.size}|srcHost={udpAddrHost d.source}|srcPort={udpAddrPort d.source}|senderHost={udpAddrHost sAddr}|senderPort={udpAddrPort sAddr}|truncated={d.truncated}|datagramSize={d.datagramSize}|failureVoice=none"
+    receiver.close
+    sender.close
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"record:udp|case=UD1|failureVoice={udpField (toString err)}"
+  | .ok () =>
+      let rec ← line.get
+      if rec.isEmpty then IO.println "record:udp|case=UD1|failureVoice=missing record"
+      else IO.println rec
+  return 0
+
+/-- **UD2** — a datagram larger than the receiver's `maxSize` reports truncation honestly: the payload is the
+first `maxSize` bytes, `truncated` is true, and `datagramSize` is the sender's actual size. -/
+private def udpContractUD2 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let line ← IO.mkRef ""
+  let started ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let payload : ByteArray := "0123456789abcdef0123456789abcdef01234567".toUTF8
+  let maxSize := 8
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let receiver ← LeanIn.Net.Udp.«open» (Runtime.loopback 0)
+    let sender ← LeanIn.Net.Udp.«open» (Runtime.loopback 0)
+    let rAddr ← monadLift (receiver.localAddr : IO Std.Net.SocketAddress)
+    let sAddr ← monadLift (sender.localAddr : IO Std.Net.SocketAddress)
+    let recvTask ← LeanIn.Task.MonadAsync.spawn (do
+      monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) started : BaseIO Unit)
+      receiver.recvFrom maxSize)
+    let _ ← Runtime.awaitPromiseE hooks started
+    sender.sendTo payload rAddr
+    let res ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await recvTask)
+    match res with
+    | .error err =>
+        line.set s!"record:udp|case=UD2|failureVoice={udpField (toString err)}"
+    | .ok none =>
+        line.set "record:udp|case=UD2|recv=none|failureVoice=none"
+    | .ok (some d) =>
+        line.set s!"record:udp|case=UD2|recv=some|sentPayloadHex={udpHex payload}|sentPayloadLen={payload.size}|maxSize={maxSize}|payloadHex={udpHex d.payload}|payloadLen={d.payload.size}|srcHost={udpAddrHost d.source}|srcPort={udpAddrPort d.source}|senderHost={udpAddrHost sAddr}|senderPort={udpAddrPort sAddr}|truncated={d.truncated}|datagramSize={d.datagramSize}|failureVoice=none"
+    receiver.close
+    sender.close
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"record:udp|case=UD2|failureVoice={udpField (toString err)}"
+  | .ok () =>
+      let rec ← line.get
+      if rec.isEmpty then IO.println "record:udp|case=UD2|failureVoice=missing record"
+      else IO.println rec
+  return 0
+
+/-- **UD3** — a closed socket fails loudly. A live send and live `localAddr` on the same handle are the
+affirmative control; after `close` settles, `sendTo`, `recvFrom` and `localAddr` each report a typed error whose
+voice names the operation and the closed state, and `recvFrom` reports the failure rather than `none`. -/
+private def udpContractUD3 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let line ← IO.mkRef ""
+  let payload : ByteArray := "live-send".toUTF8
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let sender ← LeanIn.Net.Udp.«open» (Runtime.loopback 0)
+    let liveLocal ← monadLift (udpTryIO (sender.localAddr : IO Std.Net.SocketAddress))
+    let (liveLocalResult, liveLocalVoice, liveHost, livePort) :=
+      match liveLocal with
+      | .ok a => ("ok", "none", udpAddrHost a, toString (udpAddrPort a))
+      | .error err => ("error", udpField (toString err), "", "0")
+    let target ← match liveLocal with
+      | .ok a => pure a
+      | .error _ => pure (Runtime.loopback 0)
+    let liveSend ← try
+        let _ ← sender.sendTo payload target
+        pure (none : Option IO.Error)
+      catch err => pure (some err)
+    let (liveSendResult, liveSendVoice) :=
+      match liveSend with
+      | none => ("ok", "none")
+      | some err => ("error", udpField (toString err))
+    sender.close
+    let closedSend ← try
+        let _ ← sender.sendTo payload target
+        pure ("ok", (none : Option IO.Error))
+      catch err => pure ("error", some err)
+    let closedRecv ← try
+        match ← sender.recvFrom 64 with
+        | some _ => pure ("ok", (none : Option IO.Error))
+        | none => pure ("none", (none : Option IO.Error))
+      catch err => pure ("error", some err)
+    let closedLocal ← monadLift (udpTryIO (sender.localAddr : IO Std.Net.SocketAddress))
+    let (localResult, localVoice) :=
+      match closedLocal with
+      | .ok _ => ("ok", "none")
+      | .error err => ("error", udpField (toString err))
+    let (sendResult, sendErr) := closedSend
+    let (recvResult, recvErr) := closedRecv
+    let sendVoice := match sendErr with | some err => udpField (toString err) | none => "none"
+    let recvVoice := match recvErr with | some err => udpField (toString err) | none => "none"
+    line.set s!"record:udp|case=UD3|liveSendResult={liveSendResult}|liveSendVoice={liveSendVoice}|liveLocalResult={liveLocalResult}|liveLocalVoice={liveLocalVoice}|liveLocalHost={liveHost}|liveLocalPort={livePort}|sendResult={sendResult}|sendVoice={sendVoice}|recvResult={recvResult}|recvVoice={recvVoice}|localResult={localResult}|localVoice={localVoice}|failureVoice=none"
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"record:udp|case=UD3|failureVoice={udpField (toString err)}"
+  | .ok () =>
+      let rec ← line.get
+      if rec.isEmpty then IO.println "record:udp|case=UD3|failureVoice=missing record"
+      else IO.println rec
+  return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -11279,6 +12313,25 @@ def runMode (args : List String) : IO UInt32 := do
     | "RC6" :: _ => return ← registryCancelRC6
     | _ =>
       IO.eprintln "controls --registry-cancel takes RC1, RC2, RC3, RC4, RC5 or RC6"
+      return 2
+  | "--signal" :: rest =>
+    match rest with
+    | [] | "SG1" :: _ => return ← signalSG1
+    | "SG2" :: _ => return ← signalSG2
+    | "SG3" :: _ => return ← signalSG3
+    | "SG4" :: _ => return ← signalSG4
+    | "SG5" :: _ => return ← signalSG5
+    | "SG6" :: _ => return ← signalSG6
+    | "SG7" :: _ => return ← signalSG7
+    | _ =>
+      IO.eprintln "controls --signal takes SG1, SG2, SG3, SG4, SG5, SG6 or SG7"
+  | "--udp-contract" :: rest =>
+    match rest with
+    | "UD1" :: _ => return ← udpContractUD1
+    | "UD2" :: _ => return ← udpContractUD2
+    | "UD3" :: _ => return ← udpContractUD3
+    | _ =>
+      IO.eprintln "controls --udp-contract takes UD1, UD2 or UD3"
       return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=
