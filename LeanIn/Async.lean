@@ -15,8 +15,8 @@ public section
 /-!
 # `async` — split-at-`await`, liveness-driven state machines, with control flow
 
-`async def name (c : Conn) (x : T) … : R (raises E)? := do …` compiles a connection-loop body into a per-function state
-machine. The body is lowered **recursively**: pure code is inlined into the current state's step, each `await`
+`async def name (c : Conn) (x : T) … : R := do …` (with an optional `raises E` clause after the result type)
+compiles a connection-loop body into a per-function state machine. The body is lowered **recursively**: pure code is inlined into the current state's step, each `await`
 suspends the current state, and `if`/`match`/`while`/`recurse` become transitions between states. A **liveness
 analysis** decides which variables each state carries as fields (those bound before and used after a
 suspension). The first parameter `(c : Conn)` is the connection — a constant step parameter; **every further
@@ -37,7 +37,8 @@ Grammar:
 - `try B catch e => H` / `try B catch _ => H` — the body compiles with its fail routing redirected to the
   handler's entry state; `e` has the machine family's raise type `ε` (`IO.Error` when the declaration omits
   `raises`), a `throw` in the handler re-raises to the enclosing fail channel, nested `try`s shadow within
-  their body, and a `throw` in a `close` tail remains terminal — an enclosing `try` never sees it.
+  their body, and a `throw` in a `close` tail remains terminal — an enclosing `try` never sees it; a `try` inside
+  a close tail is refused.
 - `recurse` — jump back to state 0 (must end a path). A close ends a path too; only pure statements may
   follow it, and they run after the socket goes (a completion signal is the use). `halt` ends a path as a
   return — the machine stops; a result-bearing machine delivers its `CompletionOf.done` (or `fail` for a

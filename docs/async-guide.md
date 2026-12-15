@@ -6,7 +6,7 @@ This page describes the compiled surface on `main`, including the result-bearing
 
 ## The shape
 
-There is one declaration form: `async def name (c : C) … : T := do …`. The public `name` returns `Task.EAsync IO.Error T`; the compiler generates the internal runner and its completion. There is no author-written `onDone`.
+There is one declaration form: `async def name (c : C) … : T := do …`, with an optional `raises E` clause before `:=` selecting the machine family's raise type. Without `raises`, the public `name` returns `Task.EAsync IO.Error T`; with `raises E` it returns `Task.EAsync E T`. The compiler generates the internal runner and its completion. There is no author-written `onDone`.
 
 ```lean
 async def readSeven (src : LeanIn.Runtime.Conn) : ByteArray := do
@@ -14,20 +14,21 @@ async def readSeven (src : LeanIn.Runtime.Conn) : ByteArray := do
   return chunk
 ```
 
-The generated internal runner is `name.run`; it takes a `LeanIn.Async.Completion T` (`done` and `fail`) after the authored parameters. A compiled machine calls another with `await (name.run …)`, and the classifier fills that completion; the caller sees the result `T`, not an `Except`.
+The generated internal runner is `name.run`; it takes a `LeanIn.Async.CompletionOf ε T` (`done` and `fail`) after the authored parameters, where `ε` is the machine family's raise type (`IO.Error` when `raises` is omitted; `Completion T` is then the abbrev `CompletionOf IO.Error T`). A compiled machine calls another with `await (name.run …)`, and the classifier fills that completion; the caller sees the result `T`, not an `Except`. A machine-call await shares the caller's raise type: a callee declaring a different raise type is refused at the await.
 
 - The first parameter after the name is the **carried value** — a connection for a connection loop, a listener for an accept loop — and its declared type is the type the generated `step` and `run` take.
 - The remaining parameters are threaded through the machine's states. A parameter the body does not rebind keeps its value across `recurse`; one bound by `let … := await …` advances.
 - A machine ends a path in `recurse` (re-entering with the current fields), `halt`, a close, `return`, or `throw`. The compiler rejects a path that can fall off the end.
+- `try B catch e => H` (or `catch _ => H`) is control flow over the failure channel: it catches a `throw` or await fail-slot delivery raised in `B`, runs `H` with `e : ε`, then continues after the `try`. A `throw` in `H` re-raises, nested `try`s shadow within their body, and a `throw` in a `close` tail stays terminal and is not caught (a `try` inside the tail is refused).
 - The receiver and size written in the `await` are the ones lowered. `await (Io.recvRaw src 7)` reads at most seven bytes from `src`; it is not rewritten to the machine's carried connection or to a default size.
 - A send's result is `Except IO.Error Unit`: `let r := await (Io.sendRaw c bs)` binds it, and `await (Io.sendRaw c bs)` discards it and continues. Binding changes what the body can inspect, not whether the path runs.
 - Layouts are otherwise not observable.
 
 ## Result-bearing declarations
 
-`async def name (c : C) … : T := do …` is the compiler-owned-result form. The public `name` returns `Task.EAsync IO.Error T`; `return e` delivers `.ok e` through a generated completion parameter the author never names. The internal `name.run` takes a `LeanIn.Async.Completion T` — `done` and `fail` — so a machine-to-machine call `await (name.run c …)` keeps the payload `T`, and a failure from the callee is delivered to the caller's own failure channel. `name.spawn push …` yields a `RawCell (Except IO.Error T)`.
+`async def name (c : C) … : T := do …` (with optional `raises E`) is the compiler-owned-result form. The public `name` returns `Task.EAsync ε T` (`IO.Error` without `raises`, `E` with it); `return e` delivers `.ok e` through a generated completion parameter the author never names. The internal `name.run` takes a `LeanIn.Async.CompletionOf ε T` — `done` and `fail`, with `Completion T` the `IO.Error` abbrev — so a machine-to-machine call `await (name.run c …)` keeps the payload `T`, and a failure from the callee is delivered to the caller's own failure channel; the callee must share the caller's raise type `ε`. `name.spawn push …` yields a `RawCell (Except ε T)`.
 
-A result-bearing declaration is called from `IO` or from `Runtime.run`, and from a compiled machine with `await (name.run …)`; the result payload is `T`, not `Except`. An uncaught `throw` is delivered as `.error` and ends the path; a path that never reaches `return`, `throw`, or another terminal never resolves.
+A result-bearing declaration is called from `IO` or from `Runtime.run`, and from a compiled machine with `await (name.run …)`; the result payload is `T`, not `Except`. An uncaught `throw` is delivered as `.error` and ends the path; a `try`/`catch` body catches a failure in its extent before it reaches the fail channel. A path that never reaches `return`, `throw`, or another terminal never resolves.
 
 ```lean
 async def immediate (u : Unit) : Nat := do
@@ -38,7 +39,7 @@ async def afterTimer (u : Unit) (clock : LeanIn.Runtime.Clock) : Nat := do
   return 43
 ```
 
-`tests/async-result.sh` runs an immediate return and a return after a timer. This cut is the first proposal slice: results and `return` exist, and the public call is ordinary typed code. Result-bearing machine-to-machine calls, compiler-owned failure delivery for an unhandled `throw`, and the scope API remain in the handoff.
+`tests/async-result.sh` runs an immediate return and a return after a timer. Results, `return`, machine-to-machine calls and compiler-owned failure delivery are present; the typed-raise and `try`/`catch` surface is pinned by `tests/vm-errors-contract.md` (VE4–VE6).
 
 ## The effect set
 
@@ -56,13 +57,13 @@ These are the forms that compile. Anything else in `await` position is rejected 
 | `Foo.spawn push c …`                                    | `RawCell payload` (the child's completion handle) |
 | `RawCell.await h`                                       | the cell's value                                  |
 | `RawCell.new` / `RawCell.resolve cell v`                | `RawCell α` / `Unit`                              |
-| `VM.selectRaw h0 h1`                                    | `Nat × α` (the winning index and value)           |
+| `Runtime.selectRaw h0 h1`                               | `Nat × α` (the winning index and value)           |
 | `VM.runAsync m`                                         | the interpreted machine's result                  |
 | `LeanIn.Async.Machine.awaitOp` / `LeanIn.Async.awaitOp` | the selected `Awaitable` result type              |
 
 A machine call compiles to the callee's `run` with the caller's continuation as its last argument — no cell, no carrier hop — so both machines' state layouts stay in that one call. `spawn` hands back a `RawCell`, and `RawCell.await` on it is the join.
 
-The machine handed to `VM.runAsync` may be a `VM.requestScope`: the await then yields that machine's `Outcome` — a value, an ordinary error, or a transport abort — and the caller matches on the three cases. The scope is inside the machine, so the compiled form is still the same syntactic `VM.runAsync m` and the compiler needs no new effect (D23). The scoped-service checks (`tests/scope-cancel.sh`, `tests/drain-deadline.sh`, `tests/stop-deadline.sh`) are what exercise it now that the HTTP driver that first put it to work is gone.
+The machine handed to `VM.runAsync` may be a `VM.requestScope`: the await then yields that machine's `OutcomeOf ε` (with `Outcome` the `IO.Error` abbrev) — a value, an ordinary error of the machine's raise type, or a transport abort whose reason stays `IO.Error` — and the caller matches on the three cases. The scope is inside the machine, so the compiled form is still the same syntactic `VM.runAsync m` and the compiler needs no new effect (D23). The scoped-service checks (`tests/scope-cancel.sh`, `tests/drain-deadline.sh`, `tests/stop-deadline.sh`) are what exercise it now that the HTTP driver that first put it to work is gone.
 
 ### Awaiting an operation from another package
 
@@ -96,7 +97,7 @@ Cancellation is not added by the neutral await form. For LeanIn transport operat
 - `failingHandler` and `outerFailing`, whose uncaught `throw` arrives as `.error` on the public `EAsync` and on the awaiting machine's failure channel;
 - `serviceEcho`, a handler adapted with `LeanIn.Async.Service.Handler.machine` and accepted, published and drained through the service shell.
 
-The generated names are the public surface: `name.run` (the runner the classifier calls, taking a `LeanIn.Async.Completion` last), `name.spawn` (the push-taking spawner returning a `RawCell`), and the state type name `name.St`. The constructors and fields of that state type are internal and may change between cuts; the hand-written code depends only on the runner, the spawner, and the result type. A path that never reaches `return`, `throw`, or another terminal never resolves its completion.
+The generated names are the public surface: `name.run` (the runner the classifier calls, taking a `LeanIn.Async.CompletionOf ε` last; `Completion` is the `IO.Error` abbrev), `name.spawn` (the push-taking spawner returning a `RawCell`), and the state type name `name.St`. The constructors and fields of that state type are internal and may change between cuts; the hand-written code depends only on the runner, the spawner, and the result type. A path that never reaches `return`, `throw`, or another terminal never resolves its completion.
 
 Run the check — it builds the external package from its own directory, then drives every machine, and one service, on a `HarnessClock`; no live clock, no network:
 
@@ -140,7 +141,7 @@ let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
 let push := LeanIn.Runtime.sharedPush e
 ```
 
-A result-bearing call needs no push of its own: `name args` is a `Task.EAsync`, and `LeanIn.Runtime.run e (name args)` drives it to `Except IO.Error T`. `push` is the executor's inject for `spawn`, `acceptRaw`, and the internal runner when a long-lived machine is started without awaiting a terminal.
+A result-bearing call needs no push of its own: `name args` is a `Task.EAsync ε T`, and `LeanIn.Runtime.run e (name args)` drives it to `Except ε T` (`IO.Error` by default). `push` is the executor's inject for `spawn`, `acceptRaw`, and the internal runner when a long-lived machine is started without awaiting a terminal.
 
 ## A complete server, worked through
 
@@ -220,7 +221,7 @@ The accept loop chooses between this and the close-after-one machine; both are s
 | job                               | primitive in this page                      |
 | --------------------------------- | ------------------------------------------- |
 | fan out and join a specific child | `Foo.spawn push c …` then `RawCell.await h` |
-| take the first of two completions | `VM.selectRaw h0 h1`                        |
+| take the first of two completions | `Runtime.selectRaw h0 h1`                   |
 | bound a read                      | `Io.recvTimeoutRaw c clock.schedule d size` |
 | wait a stated interval            | `Io.sleepRaw clock.schedule d`              |
 | keep a connection alive           | `recurse` with the connection carried       |
@@ -248,7 +249,9 @@ A send returns its `Except IO.Error Unit` whether or not the body binds it: an u
 
 - An `await` on an unserialized form: `async: unsupported effect`.
 - A machine call whose name is not a compiled machine's tagged `run`, or whose arity is wrong.
+- A machine-call await whose callee has a different raise type: `async: machine-call await … crosses raise types …` — cross families through the value channel (`Task.EAsync` / `attempt`).
 - A spawn whose target is not the generated spawner of a tagged run.
+- A `try` inside a `close` tail: ``async: only pure statements or a completion may follow `closeRaw` ``.
 - A `let` pattern: `async: destructuring let is not supported` — bind a name and project.
 - A path that can fall off the end: `async: a path does not end in recurse, a close, or halt`.
 - A field whose type cannot be determined, or whose ascription mismatches: `has type Unit but is expected to have type Nat`.
@@ -264,8 +267,9 @@ nix develop -c bash tests/async-diagnostics.sh
 - The effect set is closed except for the two public extensions: a pending computation through `LeanIn.Async.awaitOp push op`, and another compiled machine through its generated `run`/`spawn`. Anything else is `async: unsupported effect`; a body needing a different dynamic effect can still await a `VM.runAsync` of the interpreted machine, at the cost of an interpreter step.
 - The service shell's cancellation is cooperative: it settles the entry and resolves the stop handle, but a handler that never awaits or polls that handle keeps running uncounted, and drain does not wait for it. The `IO` bridge runs its action inside the entry's first step on whichever carrier fires it — the dispatcher's local slot, a thief's ring take after displacement, or any carrier's shared-inject take — and blocks that carrier for the action's duration. Publication is the caller's effect; the shell starts it and counts it, and does not retry it.
 - Machine calls take one continuation last; `select` is over two cells of one type (no heterogeneous race).
-- A declaration's public `name` is an `EAsync` value; compiled code calls its internal `name.run`, which the classifier fills with a `Completion`. `await (name …)` on the public value is not a classified effect.
-- A result-bearing machine resolves on `return` or `throw`. A `throw` becomes `.error` on the public `EAsync`; it is not a catchable local exception in this compiled subset.
+- A declaration's public `name` is an `EAsync` value; compiled code calls its internal `name.run`, which the classifier fills with a `CompletionOf ε`. `await (name …)` on the public value is not a classified effect. A machine-call await between different raise families is refused at compile time; cross families through the value channel (`Task.EAsync` / `attempt`).
+- A result-bearing machine resolves on `return` or an uncaught `throw`. An uncaught `throw` becomes `.error` on the public `EAsync`. A `try body catch e => handler` catches a `throw` or await fail-slot delivery inside its body extent; the handler sees `e : ε`, a throw in the handler re-raises, and nested `try`s shadow. A `throw` in a `close` tail stays terminal and an enclosing `try` does not catch it; a `try` inside the close tail is refused at elaboration. A `VMOf` machine awaited via `VM.runAsync` whose raise nobody catches throws at the await site as an `IO` exception, so a compiled `try` does not catch it — wrap the await in `attempt` to receive the failure in the value.
+- The generator's fail routing covers while and for loops inside a try extent, including handler-only-live variables in the loop-head and post-loop states (VE5 pins the throwing-loop, awaiting-loop and post-loop-rest shapes). A `while` inside a try extent whose handler-only-live variable was dropped from the loop state formerly failed elaboration with `Unknown identifier`; the routed-aware liveness fix and the four contrast shapes are pinned in VE5. Shapes outside the supported grammar fail as elaboration errors, never silently: a `try` in a close tail and a cross-family machine-call await are both refused at elaboration.
 - A running handler is not cancelled by a scope of its own: closing a connection ends the I/O but not a suspended computation. A **peer-I/O failure** does end the request: a failed body read, a stall, a peer close mid-body or a failed response send is a VM abort, which a `VM.requestScope` around the machine turns into an `aborted` outcome, so the connection closes as a transport error with nothing further attempted — bytes already sent stand — instead of sitting parked on a read whose peer is gone (D23). That is not arbitrary cancellation — a handler parked on a leaf nothing falsifies still never returns, and no child computation is cancelled.
 - `defuncEcho` is single-carrier: the accept loop, the connection's effects and its resumes run on one thread. The runtime's multi-carrier entries (`Runtime.Net.runCarriersWait`, `Runtime.Net.serveGroupCarriers`) serve with `workers=N`; the compiled example deliberately stays single-carrier.
 - A spawned connection's outcome is not supervised by the example's loop (the handle is discarded): each connection's failure is handled at that connection's own boundary — an unbound send discards its failure result and does not end the path (the loop still closes the failed connection) — and reaches no other connection. A loop that must observe its children awaits their handles; a child that can end without resolving one (an end of stream before its continuation is reached) makes that wait unbounded, which is why this loop does not.
