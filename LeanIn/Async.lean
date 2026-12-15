@@ -66,7 +66,22 @@ without an ascription. An awaited machine `Foo.spawnAwait push c args` — also 
 machine's `run` and provenance-tagged like the spawn — starts the callee through the executor's inject and
 delivers its result to the caller's own continuation (the callee's completion slot *is* the caller's resume;
 no cell): a bound result is typed the machine's result `R`, and the one-raise-type-per-family boundary
-applies exactly as to a machine-call await. An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
+applies exactly as to a machine-call await. A first-class timer `await (LeanIn.Runtime.timerRaw push clock d cancel cell v)`
+arms a one-shot timer that resolves `cell` with `v` at the deadline — first-wins, so the timer composes with
+`selectRaw` and the shared-cell race as a direct arm, no wrapper machine needed for the timer arm — and binds
+the returned retirement action (`IO Unit`; an in-step effect that does not suspend: running it removes the
+wheel entry exactly once, whether before or after the fire, and setting the `cancel` token first makes an
+already-taken fire inert). A deadline race `await (LeanIn.Runtime.timeoutRaw push clock d body)` bounds a
+Tier-1 body — a machine call, a spawn-await, an `awaitOp`/channel operation, a `sleepRaw`, or a
+`RawCell.await` — against the deadline through one first-wins cell: a body win reads `some v` and retires the
+timer's wheel entry eagerly (both arrival orders converge on one fire-or-retire outcome), a deadline win reads
+`none` while the loser settles via its own path with nothing withdrawn; a bound result is typed `Option α`
+with `α` from the body's mapping (`Option (Except ε R)` for a machine call or spawn-await, `Option Unit` for a
+sleep, the op's result type for a channel operation, the cell's element for a join) and an ascription still
+wins. Bodies whose suspend policy is value-shaping (`recvRaw`, `sendRaw`/`sendAllRaw`, the `Op.*` forms) are
+refused with the effect named — stage the suspension's result in a `RawCell` and race it against a `timerRaw`
+arm instead, or spawn a runner machine that performs the suspension under its full policy and resolves a
+staged cell. An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
 cell binds `Except ε R` from that spawn; any other join keeps the ascribe-or-fail path, and awaiting the
 public machine name `Foo c args` remains unclassified. Field types are inferred
 without a general elaboration pass: a threaded parameter keeps its signature
@@ -426,6 +441,8 @@ private inductive Bind where
   | spawnCell (elem : Term)       -- awaited `Foo.spawn` ⇒ `RawCell (Except ε R)`
   | spawnJoin (elem : Term)       -- awaited `RawCell.await` on a spawn cell ⇒ `Except ε R`
   | spawnAwaitRes (r : Term)      -- awaited `Foo.spawnAwait` ⇒ the machine's result `R`
+  | timerRetire                   -- awaited `timerRaw` ⇒ `IO Unit`, the retirement action
+  | timeoutRes (elem : Term)      -- awaited `timeoutRaw` ⇒ `Option elem`, the race result
   | typed (ty : Term)             -- a pure binding with an ascription ⇒ its type
   | pureB                         -- pure-bound ⇒ inferred from use
 
@@ -503,6 +520,39 @@ private meta def completionRaiseType? (t : Lean.Expr) : Option Lean.Expr :=
     else none
   | none => none
 
+/-- The machine's result type `R` of a compiled machine's `run`, read from its own completion parameter
+type `LeanIn.Async.CompletionOf ε R` — the same `R` the sibling spawn's cell element wraps. -/
+private meta def machineRunResultTypeOf? (env : Environment) (decl : Name) : Option Lean.Expr := do
+  let some info := env.find? decl | none
+  match lastParamType info.type with
+  | some t =>
+    match t.getAppFn.constName? with
+    | some n =>
+      if n == ``LeanIn.Async.CompletionOf then
+        let args := t.getAppArgs
+        if args.size == 2 then some args[1]! else none
+      else none
+    | none => none
+  | none => none
+
+/-- Internal term syntax the machine compiler emits for a `timeout` over a machine call: the elaborator
+reads the machine's result `R` — the second argument of the `run`'s own completion parameter type
+`LeanIn.Async.CompletionOf ε R` — so the race's bound result and the body's completion record carry the
+exact type without an annotation at the surface. -/
+syntax (name := machineRunResultType) "%machineRunResult" ident : term
+
+@[term_elab machineRunResultType]
+meta def elabMachineRunResultType : Lean.Elab.Term.TermElab := fun stx _ => do
+  let name := stx[1].getId.eraseMacroScopes
+  let env ← getEnv
+  let decl := if env.contains name then name else mkPrivateName env name
+  unless LeanIn.Async.machineAttr.hasTag env decl do
+    throwError s!"internal: `{decl}` is not the run of a compiled machine"
+  let some resTy := machineRunResultTypeOf? env decl
+    | throwError s!"internal: the machine call `{decl}` does not end in a completion parameter \
+        `LeanIn.Async.CompletionOf ε R`"
+  pure resTy
+
 /-- The effect an `await` runs, classified so the generator knows its resume shape and result type. -/
 private inductive Eff where
   | recv (conn : Term) (size : Option Term)  -- `Io.recvRaw c [sz]` → `some` ByteArray continues / `none` closes
@@ -517,6 +567,8 @@ private inductive Eff where
   | runMachineResult (fn : Term) (args : List Term)  -- a result machine's `run` → its `Completion` payload
   | spawn (push : Term) (fn : Term) (args : List Term) (res : Term)  -- `Foo.spawn push a …` → the machine's completion cell
   | spawnAwait (push : Term) (fn : Term) (args : List Term) (res : Term)  -- `Foo.spawnAwait push a …` → the machine's result `R`
+  | timerRaw (push : Term) (clock : Term) (d : Term) (cancel : Term) (cell : Term) (v : Term)  -- `LeanIn.Runtime.timerRaw push clock d cancel cell v` → the retirement action (`IO Unit`; in-step)
+  | timeout (push : Term) (clock : Term) (d : Term) (body : Eff) (elem? : Option Term)  -- `LeanIn.Runtime.timeoutRaw push clock d body` → the race result `Option α` (α from the body's mapping, when known)
   | join (h : Term)             -- `RawCell.await h` → the cell's value
   | newCell                     -- `RawCell.new` → a fresh completion cell
   | resolve (cell : Term) (v : Term)  -- `RawCell.resolve cell v` → first-wins resolution
@@ -530,6 +582,9 @@ private inductive Eff where
   | opSendAll (ops : Term) (data : Term)                     -- `Async.Op.sendAll ops d`
   | opClose (ops : Term)                                     -- `Async.Op.close ops`
   | unknown
+
+/-- The `unknown` effect inhabits `Eff`, so the recursive classifier can be a `partial` definition. -/
+private instance : Inhabited Eff := ⟨.unknown⟩
 
 /-- Strip a `Term.paren` wrapper: `(e)` becomes `e`. -/
 private meta partial def unparen (s : Syntax) : Syntax :=
@@ -590,7 +645,64 @@ private meta def classifyChannelOp (ctx : Ctx) (push : Syntax) (op : Syntax) : M
     | none => pure none
   | _ => pure none
 
-private meta def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
+/-- The name an effect is known by, for a diagnostic that must name the effect it saw. -/
+private meta def effLabel : Eff → String
+  | .recv .. => "recvRaw"
+  | .stallRead .. => "recvStallRaw"
+  | .recvTimeout .. => "recvTimeoutRaw"
+  | .sleep .. => "sleepRaw"
+  | .runVM .. => "runAsync"
+  | .awaitOp .. => "awaitOp"
+  | .chanRecvOp .. => "channel recv"
+  | .chanSendOp .. => "channel send"
+  | .runMachine .. | .runMachineResult .. => "a machine call"
+  | .spawn .. => "spawn"
+  | .spawnAwait .. => "spawnAwait"
+  | .timerRaw .. => "timerRaw"
+  | .timeout .. => "timeout"
+  | .join .. => "RawCell.await"
+  | .newCell => "RawCell.new"
+  | .resolve .. => "RawCell.resolve"
+  | .select .. => "selectRaw"
+  | .accept .. => "acceptRaw"
+  | .sendAll .. => "sendAllRaw"
+  | .send .. => "sendRaw"
+  | .close .. => "closeRaw"
+  | .opRead .. => "Op.read"
+  | .opSend .. => "Op.send"
+  | .opSendAll .. => "Op.sendAll"
+  | .opClose .. => "Op.close"
+  | .unknown => "unknown"
+
+/-- Whether a classified effect is a Tier-1 `timeout` body: the shapes whose completion redirection is
+mechanical, so the plain completion form can be handed to `deadlineRaw`'s `start`. The value-shaping
+suspend policies (`recvRaw`'s end-of-stream close, `sendRaw`/`sendAllRaw`'s failure policy, the `Op.*`
+interface forms) are not Tier-1 in this cut — the compositional route (a runner machine that performs the
+suspension under its full policy and resolves a staged cell, raced against a `timerRaw` arm) covers them. -/
+private meta def timeoutBodyTier1? : Eff → Bool
+  | .runMachine .. | .runMachineResult .. | .spawnAwait .. => true
+  | .awaitOp .. | .chanRecvOp .. | .chanSendOp .. => true
+  | .sleep .. | .join .. => true
+  | _ => false
+
+/-- The race's element type `α` a Tier-1 `timeout` body delivers to `start`'s completion, when the
+classifier can read it off the body — the bound value is `Option α`, and an ascription still wins. A
+continuation-form machine call's payload type and a plain `awaitOp`'s result type are unknown here, and a
+`RawCell.await` body's element is read off an in-scope typed spawn cell at bind time. -/
+private meta def timeoutBodyElemType? (ctx : Ctx) (body : Eff) : MacroM (Option Term) := do
+  match body with
+  | .runMachineResult fn _ =>
+    let candidates := [ctx.ns ++ fn.raw.getId, fn.raw.getId]
+    match (candidates.map (declaredName ctx.env)).find? ctx.env.contains with
+    | some resolved => some <$> `(Except $(ctx.raiseTy) (%machineRunResult $(mkIdent resolved)))
+    | none => pure none
+  | .spawnAwait _ _ _ res => some <$> `(Except $(ctx.raiseTy) $res)
+  | .sleep .. => some <$> `(Unit)
+  | .chanRecvOp _ _ (some elem) => some <$> `(LeanIn.Task.Sync.RecvResult $elem)
+  | .chanSendOp .. => some <$> `(LeanIn.Task.Sync.SendResult)
+  | _ => pure none
+
+private meta partial def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
   match unparen e with
   -- The runtime-neutral operations: the generic machine names these, and the interface it receives implements
   -- them. Each is lowered to the same call with the generated continuation appended.
@@ -625,6 +737,24 @@ private meta def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
   | `(LeanIn.Runtime.Io.sendAllRaw $c $d) => pure (.sendAll ⟨c⟩ ⟨d⟩)
   | `(LeanIn.Runtime.Io.sendRaw $c $d) => pure (.send ⟨c⟩ ⟨d⟩)
   | `(LeanIn.Runtime.Io.closeRaw $c) => pure (.close ⟨c⟩)
+  -- The first-class timer: arm a one-shot timer that resolves `cell` with `v` at the deadline, first-wins,
+  -- and bind its retirement action (`IO Unit`) — an in-step effect like `newCell`/`resolve`, not a suspension.
+  | `(LeanIn.Runtime.timerRaw $push $clock $d $cancel $cell $v) =>
+    pure (.timerRaw ⟨push⟩ ⟨clock⟩ ⟨d⟩ ⟨cancel⟩ ⟨cell⟩ ⟨v⟩)
+  -- The deadline race: bound a Tier-1 suspension against a deadline through one first-wins cell. The body
+  -- is classified by this classifier; a Tier-1 body lowers to its plain completion form (`deadlineRaw`
+  -- itself delivers both arms' resolutions executor-side), and anything else is refused with the effect
+  -- named and the compositional route.
+  | `(LeanIn.Runtime.timeoutRaw $push $clock $d $body) => do
+    let bodyEff ← classify ctx body
+    unless timeoutBodyTier1? bodyEff do
+      Macro.throwError s!"async: the `timeout` body classifies to `{effLabel bodyEff}`, which is not a Tier-1 \
+        suspension in this cut — a `timeout` bounds a machine call, a spawn-await, an `awaitOp`/channel \
+        operation, a `sleepRaw`, or a `RawCell.await`; stage the suspension's result in a `RawCell` and race \
+        that cell against a `timerRaw` arm (the machine-form select idiom), or spawn a runner machine that \
+        performs the suspension under its full policy and resolves a staged cell"
+    let elem? ← timeoutBodyElemType? ctx bodyEff
+    pure (.timeout ⟨push⟩ ⟨clock⟩ ⟨d⟩ bodyEff elem?)
   -- A machine call: any `*.run` application — but only a machine's: the name must resolve to a declaration
   -- beside a generated `.St`, its ordinary arguments must be complete (the continuation is the one
   -- parameter the generator fills, last), and that last parameter must be a function.
@@ -709,9 +839,13 @@ private meta def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
 
 /-- The `(callee, callee raise type)` pairs of the machine-call awaits in a body term that end in a
 completion, for the one-raise-type-per-family boundary check. -/
-private meta def machineCallCheckTerm (ctx : Ctx) (e : Syntax) :
+private meta partial def machineCallCheckTerm (ctx : Ctx) (e : Syntax) :
     MacroM (List (Name × Expr)) := do
   match unparen e with
+  | `(LeanIn.Runtime.timeoutRaw $_push $_clock $_d $body) =>
+    -- The one-raise-type-per-family boundary reaches through a `timeout`: the body's machine-call
+    -- awaits carry the same check as the awaits themselves.
+    machineCallCheckTerm ctx body
   | `($fn:ident $args*) =>
     let _ := args
     if fn.getId.getString! == "run" then
@@ -911,6 +1045,8 @@ private meta def fieldTypeFor (ctx : Ctx) (f : Name) (b : Bind) (rest : List Ite
   | .spawnCell elem => `(LeanIn.Runtime.RawCell $elem)
   | .spawnJoin elem => pure elem
   | .spawnAwaitRes r => pure r
+  | .timerRetire => `(IO Unit)
+  | .timeoutRes elem => `(Option $elem)
   | .typed ty => pure ty
   | .conn => Macro.throwError s!"async: the connection `{f}` cannot be a state field"
   | .pureB =>
@@ -978,9 +1114,73 @@ private meta def resultBind (scope : List (Name × Bind)) (eff : Eff) : Bind :=
   | .chanRecvOp _ _ none => .pureB
   | .spawn _ _ _ res => .spawnCell res
   | .spawnAwait _ _ _ res => .spawnAwaitRes res
+  | .timerRaw .. => .timerRetire
+  | .timeout _ _ _ (.join h) _ =>
+    -- The race's element is the joined cell's element when the handle is an in-scope typed spawn cell;
+    -- otherwise unknown, exactly as a bare join binds.
+    match joinResultBind scope h with
+    | .spawnJoin res => .timeoutRes res
+    | _ => .pureB
+  | .timeout _ _ _ _ (some elem) => .timeoutRes elem
+  | .timeout .. => .pureB
   | .join h => joinResultBind scope h
   | .runMachine .. | .runMachineResult .. | .awaitOp .. => .pureB
   | _ => .pureB
+
+/-- The caller's fail routing for a `timeout` body's `awaitOp` fail slot — the same routing the direct
+`awaitOp` lowering uses (the catch route's jump with the mapped error, else the machine's completion fail,
+else `throw`). -/
+private meta def timeoutFailTerm (ctx : Ctx) : MacroM Term := do
+  match ctx.failTo with
+  | some route => do
+    let eId := mkIdent (freshFailArg route)
+    let eTerm : Term := ⟨eId.raw⟩
+    let mapped ← `(LeanIn.Runtime.IntoRaise.ofIOError $eTerm)
+    let jump ← jumpToCatch ctx route mapped
+    `(fun $eId => $jump)
+  | none => match ctx.done with
+    | some c => `(fun e => ($(mkIdent c)).fail (LeanIn.Runtime.IntoRaise.ofIOError e))
+    | none => `(fun e => throw e)
+
+/-- The `start` form a Tier-1 `timeout` body lowers to: the body's plain completion form with the race's
+completion in the callee's done/continuation slot — `deadlineRaw` itself wraps both arms' resolutions as
+executor steps, so the forms stay plain. The race's completion is ascribed to the body's element type `α`
+where the classifier knows it, so the completion record's `.ok`/`.error` resolve without relying on
+postponed elaboration. `sleepRaw`'s resume is a bare `IO Unit` action (`Runtime/Io.lean`), not a value
+continuation, so the sleep body's start feeds it `k ()` — the race's element stays `Unit`. -/
+private meta def timeoutStartTerm (ctx : Ctx) (body : Eff) : MacroM Term := do
+  match body with
+  | .runMachine fn args =>
+    let argTs := args.toArray
+    `(fun k => $fn $argTs* k)
+  | .runMachineResult fn args =>
+    let argTs := args.toArray
+    let candidates := [ctx.ns ++ fn.raw.getId, fn.raw.getId]
+    match (candidates.map (declaredName ctx.env)).find? ctx.env.contains with
+    | some resolved => do
+      let r ← `(%machineRunResult $(mkIdent resolved))
+      let elem ← `(Except $(ctx.raiseTy) $r)
+      `(fun (k : $elem → IO Unit) => $fn $argTs*
+        ({ done := fun v => k (.ok v), fail := fun e => k (.error e) } :
+          LeanIn.Async.CompletionOf $(ctx.raiseTy) $r))
+    | none =>
+      `(fun k => $fn $argTs*
+        ({ done := fun v => k (.ok v), fail := fun e => k (.error e) } :
+          LeanIn.Async.CompletionOf $(ctx.raiseTy) _))
+  | .spawnAwait push fn args res => do
+    let argTs := args.toArray
+    let elem ← `(Except $(ctx.raiseTy) $res)
+    `(fun (k : $elem → IO Unit) => $fn $push $argTs*
+      ({ done := fun v => k (.ok v), fail := fun e => k (.error e) } :
+        LeanIn.Async.CompletionOf $(ctx.raiseTy) $res))
+  | .awaitOp push op | .chanRecvOp push op _ | .chanSendOp push op =>
+    let fail ← timeoutFailTerm ctx
+    `(fun k => LeanIn.Async.Machine.awaitOp $push $op k $fail)
+  | .sleep sched d =>
+    `(fun (k : Unit) => LeanIn.Runtime.Io.sleepRaw $sched $d (k ()))
+  | .join h =>
+    `(fun k => LeanIn.Runtime.RawCell.await $h k)
+  | _ => Macro.throwError "async: internal: the `timeout` body is not Tier-1"
 
 /-- The suspension for one effect, with continuation `cont`. A source ascription (`let x : T := await …`)
 applies to the binder itself, so a mismatched ascription fails at elaboration whether the value is live into a
@@ -1163,6 +1363,25 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
       `(LeanIn.Async.Op.sendAll $ops $data $k)
     | none =>
       `(LeanIn.Async.Op.sendAll $ops $data (fun _ => $cont))
+  | .timerRaw push clock d cancel cell v =>
+    -- A first-class timer arm: it arms the timer and binds the retirement action — an in-step effect
+    -- like `newCell`/`resolve`, no suspension. The retired entry leaves the cell unresolved; the caller
+    -- owns the cell's fate.
+    match bnd with
+    | some bv =>
+      let k ← annot bv
+      `(LeanIn.Runtime.timerRaw $push $clock $d $cancel $cell $v >>= $k)
+    | none =>
+      `(LeanIn.Runtime.timerRaw $push $clock $d $cancel $cell $v >>= fun _ => $cont)
+  | .timeout push clock d body _ =>
+    -- The deadline race: arm the deadline, start the body with the completion `deadlineRaw` hands it
+    -- (both arms' resolutions are delivered executor-side by `deadlineRaw` itself), then park on the
+    -- race's first-wins cell. The bound value is the race result `Option α`.
+    let bv := bnd.getD `v
+    let k ← annot bv
+    let start ← timeoutStartTerm ctx body
+    `(LeanIn.Runtime.deadlineRaw $push $clock $d $start >>= fun __asyncTimeoutCell =>
+      LeanIn.Runtime.RawCell.await __asyncTimeoutCell $k)
   | _ => Macro.throwError "async: unsupported effect"
 
 /-- Whether a path's last item is a terminal — `recurse`, `break`, `continue`, `halt`, or a close — so
