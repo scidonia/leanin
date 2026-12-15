@@ -303,7 +303,7 @@ On ordinary completion the finalizer runs before the value is delivered; a teard
 of the body's value or channel error, while a body channel error is preserved unchanged when the teardown
 succeeded. Cancelling the enclosing task mid-body runs the finalizer exactly once through the settlement
 protocol and the cell settles with the cancellation value only after the teardown is accounted. A failed
-launch is delivered as `.error spawnError` on the success channel; the bracket's channel is `IO.Error`. The
+launch is delivered as the typed `SpawnError` value on the success channel: `withSpawn` returns `EAsync IO.Error (Except SpawnError α)`. The
 covered failure shapes are `EAsync` channel-value errors and task cancellation; a raw IO-lift step-`throw` in
 the body is outside the guarantee because `Async.finally` calls `body.step` with no exception handler, so the
 finalizer would not run.
