@@ -15,6 +15,20 @@ The family is additive: the legacy single-waiter path (`Runtime.awaitSignal`, `I
 released `signalWatch`, and the teardown refusal) is untouched and remains the caller-serialized one-shot
 route it was.
 
+The bounded-channel wrapper — `Runtime.Io.signalChannel`, `SignalChannel.recv`,
+`SignalChannel.dropCount` and `SignalChannel.receivedCount` — sits over the per-delivery primitive: an
+armed loop re-arms after each delivery and offers the delivery to a bounded `Task.Sync.Channel`, and
+subscribers await deliveries through the channel. **The two documented lies** — this is not a lossless
+stream of every signal:
+
+1. **The re-arm gap is lossy regardless of capacity.** A signal delivered between one delivery's
+   settlement and the next arm is lost by the kernel and is never queued, even when the channel is
+   empty and has room to spare. It never reached the wrapper and is not counted in the drop counter.
+2. **Overflow policy is drop-with-counter.** A delivery arriving while the bounded channel is full is
+   dropped and the drop counter increments (`SignalChannel.dropCount`); the counter is observable and
+   nothing errors. The drop counter counts wrapper-overflow drops only; the honest accounting is
+   therefore `delivered + wrapperDrops` over raises that landed while armed, never over all raises.
+
 ## Interface boundary
 
 Every scenario drives the public per-delivery watcher entry on one carrier loop through the `controls`
@@ -35,6 +49,7 @@ nix develop -c bash tests/signal-contract.sh SG1
 nix develop -c bash tests/signal-contract.sh SG2
 nix develop -c bash tests/signal-contract.sh SG3
 nix develop -c bash tests/signal-contract.sh SG4
+nix develop -c bash tests/signal-contract.sh SG5
 nix develop -c bash tests/signal-contract.sh SG6
 ```
 
@@ -77,8 +92,11 @@ The control writes three kinds of line, and only the first is a record:
   assertion, and it is never selected as a record. SG1 flushes `start`, `armed`, `advanced`, `raised` and
   `resolved`; SG2 flushes `start`, `armed`, `advanced`, `raised`, `controlResolved`, `gapRaised`,
   `rearmed`, `gapChecked`, `finalRaised` and `finalResolved`; SG3 flushes `start`, `armed`, `advanced`,
-  `raised` and `resolved`; SG4 flushes `start`, `armed`, `advanced`, `raised` and `settled`; SG6 flushes
-  `start`, `armed`, `advanced`, `raised`, `stopped` and `settled`.
+  `raised` and `resolved`; SG4 flushes `start`, `armed`, `advanced`, `raised` and `settled`; SG5 flushes
+  `start`, `overflowStart`, `overflowOpened`, `overflowArmed`, `overflowFilled`, `overflowDrained`,
+  `gap1Armed`, `gap1GapRaised`, `gap1WindowChecked`, `gap1Delivered`, `gap4Armed`, `gap4GapRaised`,
+  `gap4WindowChecked`, `gap4Delivered` and `done`; SG6 flushes `start`, `armed`, `advanced`, `raised`,
+  `stopped` and `settled`.
 - **Failure marker.** Exactly `signal|case=<scenario>|failed=<text>` when the control could not complete
   the scenario. It is not a record — no `Then` was observed — so the driver reports setup (`2`) and prints
   the marker, never a red or a pass.
@@ -87,13 +105,14 @@ A marker line that ever carried the record prefix is still rejected: the marker 
 the selected lines as defence in depth, so a `stage=`, `failed=` or `setupError=` field can never be bound
 as the scenario's record.
 
-## Shared base observation (Reachability: new surface, SG1–SG4)
+## Shared base observation (Reachability: new surface, SG1–SG5)
 
-The nominated base is `854e362edb1e89d7e9318335ea93c66afa296386` (dag/0.17.0 tip). The intended boundary —
-a per-delivery, re-armable signal watcher with N watchers on one signal and a stop path that retires a
-still-armed per-delivery watcher under drain-settlement ordering, driven at the public controls executable
-— is genuinely absent at that base under any name. Base observation, from an isolated
-`git archive 854e362edb1e89d7e9318335ea93c66afa296386 | tar -x -C <temp dir>` checkout:
+The nominated base is `854e362edb1e89d7e9318335ea93c66afa296386` (dag/0.17.0 tip). The intended boundaries
+— a per-delivery, re-armable signal watcher with N watchers on one signal, a stop path that retires a
+still-armed per-delivery watcher under drain-settlement ordering, and a bounded-channel signal wrapper
+with a drop counter — are genuinely absent at that base under any name, driven at the public controls
+executable. Base observation, from an isolated `git archive 854e362edb1e89d7e9318335ea93c66afa296386 |
+tar -x -C <temp dir>` checkout:
 
 - **Absent runtime surface.** In the base `LeanIn/Runtime/Io.lean`, the counts of `armSignalWatcher`,
   `awaitSignalOnce`, `SignalWatcher`, `np_uv_ctx_signal_watcher` and `np_uv_raise` are all zero; the base
@@ -126,10 +145,17 @@ still-armed per-delivery watcher under drain-settlement ordering, driven at the 
   settlement. SC35's green teardown record at base — `sc35Row` with the worker-0 `signalWaiter` refused,
   `resolutionCount := 1`, and `sc35Result|signal=ok:0` — is the equivalent-exposure affirmative control
   for that legacy refusal. It has no per-delivery registered watcher to retire, no delivery-wins-before-
-  retirement ordering log, and no watcher-triggered scope-cancel/stop flow. No `--signal` mode exists at
-  base, so every SG invocation at base is a setup condition (no `record:signal` line), which is neither a
-  red nor a pass. The four contracts are therefore accepted only when pinned and green on the final
-  bytes; no reconstructed cut and no waiver is used.
+  retirement ordering log, and no watcher-triggered scope-cancel/stop flow.
+- **No signal-fed bounded channel at base (SG5's boundary).** At base `854e362`, exact-identifier
+  searches across `LeanIn` find zero occurrences of `signalChannel`, `SignalChannel`, `dropCount` and
+  `receivedCount`; no signal-fed bounded channel or wrapper exists under any name. The
+  equivalent-exposure affirmative control is `Task.Sync.Channel` in base `LeanIn/Task/Sync.lean`: a
+  bounded channel primitive exists at base (`Channel` is defined there; `Channel.new α cap` refuses
+  capacity zero and `trySend`/`recv`/`close` manage the bounded queue), but it has no signal feed, and
+  the legacy single-waiter route has no stream shape either (the SC17/SC35 exposure above). No
+  `--signal` mode exists at base, so every SG invocation at base is a setup condition (no
+  `record:signal` line), which is neither a red nor a pass. The five new-surface contracts are therefore
+  accepted only when pinned and green on the final bytes; no reconstructed cut and no waiver is used.
 
 ## Shared mock shape
 
@@ -279,6 +305,52 @@ refusal (`abortAllAfterGuard` settling `SignalWaiter` with `.refused` and `.ok 0
 by `nix develop -c bash tests/per-carrier-loop-contract.sh SC35` (exit `0`; `sc35Row` worker-0
 `signalWaiter` refused with `signum := 15`, `resolutionCount := 1`; `sc35Result|signal=ok:0`). See the
 shared base observation.
+
+## SG5 — bounded-channel wrapper: drop-with-counter overflow and re-arm-gap loss
+
+**Actor.** The controls process as a public runtime client.
+
+**Boundary.** `nix develop -c bash tests/signal-contract.sh SG5`, invoking
+`lake exe controls --signal SG5`; the public `Runtime.Io.signalChannel`, `SignalChannel.recv`,
+`SignalChannel.dropCount` and `SignalChannel.receivedCount`.
+
+**Given.** Fresh one-carrier executor phases with all raises self-raised as SIGWINCH (28) from
+registered in-process raiser threads; no external systems. The overflow phase opens a stream of capacity
+1 with no subscriber draining: it advances the carrier's poll count by two bounded polls, then raises
+four times, synchronizing after each raise on `receivedCount` reaching the accumulated raise count plus
+two more bounded poll advances so each raise lands while the stream is armed and its re-arm has
+completed; it then reads `receivedCount` and `dropCount` and drains the queued value through
+`SignalChannel.recv`. Two gap trials run at capacities 1 and 4: each opens and arms a stream, spawns a
+subscriber task whose first `SignalChannel.recv` takes the first delivery and then, synchronously in
+that carrier step after the wrapper's item has queued its re-arm submission and before the carrier's
+next loop poll applies it, raises SIGWINCH once for the re-arm-gap raise (recording its return code) and
+parks on a second `recv`; after two bounded poll advances the mode reads the attended window readings
+`receivedCount`, `dropCount` and the subscriber's consumed count; a post-gap raise from a registered
+raiser thread then supplies the affirmative control and the trial reads the second value, final
+`receivedCount` and final `dropCount`.
+
+**When.** The mode runs the overflow phase and then the gap trials at capacities 1 and 4, each on its
+own fresh executor, and prints one record after all three phases complete.
+
+**Then.** Exactly one record with
+`record:signal|case=SG5|overflowCap=1|overflowRaises=4|overflowReceived=4|overflowDrops=3|overflowDelivered=1|overflowValues=28|gap1Cap=1|gap1First=28|gap1GapRaiseRc=0|gap1WindowReceived=1|gap1WindowDrops=0|gap1WindowConsumed=1|gap1Second=28|gap1FinalReceived=2|gap1FinalDrops=0|gap4Cap=4|gap4First=28|gap4GapRaiseRc=0|gap4WindowReceived=1|gap4WindowDrops=0|gap4WindowConsumed=1|gap4Second=28|gap4FinalReceived=2|gap4FinalDrops=0`.
+The overflow phase binds `overflowRaises=4` raises landing while armed to `overflowReceived=4`, with
+`overflowDrops=3` and `overflowDelivered=1` satisfying the honest accounting `delivered + wrapperDrops =
+1 + 3 = 4` (both equal to the armed raises and the observed count), `overflowValues=28` binding the one
+admitted delivery's value, and no error raised on overflow. At each gap capacity, `gap<k>First=28` and
+`gap<k>GapRaiseRc=0` show the first delivery and a successful in-process gap raise; the window readings
+`gap<k>WindowReceived=1`, `gap<k>WindowDrops=0` and `gap<k>WindowConsumed=1` show the gap raise was
+kernel-lost and NOT counted in the drop counter or received count (only the first delivery was observed
+and consumed); and the affirmative control `gap<k>Second=28`, `gap<k>FinalReceived=2`,
+`gap<k>FinalDrops=0` shows the post-gap raise delivered through the same stream with no drops.
+
+**Why.** The wrapper's two documented lies are pinned distinctly: overflow is drop-with-counter under
+the honest accounting `delivered + wrapperDrops` over armed raises, while a raise in the re-arm gap is
+lost by the kernel and never counted by the wrapper at either capacity.
+
+**Base observation.** New surface at base `854e362`; see the shared base observation (zero
+`signalChannel`/`SignalChannel`/`dropCount`/`receivedCount` symbols at base; `Task.Sync.Channel` is the
+equivalent exposure, a bounded channel with no signal feed).
 
 ## SG6 — foreign-stop drain settlement
 

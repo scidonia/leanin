@@ -5,14 +5,17 @@
 # watcher is armed is not retroactively delivered to a later arm, N watchers armed for one signal on
 # one carrier loop all observe the same delivery, the stop path retires a still-armed per-delivery
 # watcher under drain-settlement ordering after a delivery resolves its own watcher and triggers the
-# stop, and a foreign stopper processes a delivery raised before it begins before retiring the remaining
-# armed watchers while retiring a never-raised watcher exactly once. See tests/signal-contract.md.
+# stop, the bounded-channel wrapper drops overflow with an observable counter while losing re-arm-gap
+# raises uncounted, and a foreign stopper processes a delivery raised before it begins before retiring
+# the remaining armed watchers while retiring a never-raised watcher exactly once. See
+# tests/signal-contract.md.
 #
 # Select one scenario, from the repository root:
 #   nix develop -c bash tests/signal-contract.sh SG1
 #   nix develop -c bash tests/signal-contract.sh SG2
 #   nix develop -c bash tests/signal-contract.sh SG3
 #   nix develop -c bash tests/signal-contract.sh SG4
+#   nix develop -c bash tests/signal-contract.sh SG5
 #   nix develop -c bash tests/signal-contract.sh SG6
 #
 # No argument selects SG1. The shell drives `lake exe controls --signal <scenario>`, which arms and
@@ -276,6 +279,73 @@ check_sg4() {
     "$scopeAfterResolve" "$retireArmed" "$retireResolve" "$retireResolutions" "$stopReturned"
 }
 
+check_sg5() {
+  local rec cap overflowCap overflowRaises overflowReceived overflowDrops overflowDelivered
+  local overflowValues total
+  rec="$(record_of SG5)"
+  for key in overflowCap overflowRaises overflowReceived overflowDrops overflowDelivered overflowValues; do
+    require_field SG5 "$rec" "$key"
+  done
+  for cap in 1 4; do
+    for key in Cap First GapRaiseRc WindowReceived WindowDrops WindowConsumed Second FinalReceived FinalDrops; do
+      require_field SG5 "$rec" "gap${cap}${key}"
+    done
+  done
+  overflowCap="$(field "$rec" overflowCap)"
+  overflowRaises="$(field "$rec" overflowRaises)"
+  overflowReceived="$(field "$rec" overflowReceived)"
+  overflowDrops="$(field "$rec" overflowDrops)"
+  overflowDelivered="$(field "$rec" overflowDelivered)"
+  overflowValues="$(field "$rec" overflowValues)"
+  require_count SG5 "$rec" overflowCap
+  require_count SG5 "$rec" overflowRaises
+  require_count SG5 "$rec" overflowReceived
+  require_count SG5 "$rec" overflowDrops
+  require_count SG5 "$rec" overflowDelivered
+  require_count SG5 "$rec" overflowValues
+  expect_field SG5 "$rec" overflowCap 1
+  expect_field SG5 "$rec" overflowRaises 4
+  expect_field SG5 "$rec" overflowReceived 4
+  expect_field SG5 "$rec" overflowDrops 3
+  expect_field SG5 "$rec" overflowDelivered 1
+  expect_field SG5 "$rec" overflowValues 28
+  # The honest accounting of the wrapper's overflow policy: delivered + wrapper-drops equals the raises
+  # that landed while armed (and the loop's own observed count), never a subset of them.
+  total=$((overflowDelivered + overflowDrops))
+  if [ "$total" -ne "$overflowRaises" ] || [ "$total" -ne "$overflowReceived" ]; then
+    fail "SG5 Then: overflowDelivered + overflowDrops = ${overflowDelivered} + ${overflowDrops} = ${total}, expected overflowRaises=${overflowRaises} and overflowReceived=${overflowReceived}" \
+      "record=[$rec]"
+  fi
+  for cap in 1 4; do
+    require_count SG5 "$rec" "gap${cap}Cap"
+    require_count SG5 "$rec" "gap${cap}First"
+    require_count SG5 "$rec" "gap${cap}GapRaiseRc"
+    require_count SG5 "$rec" "gap${cap}WindowReceived"
+    require_count SG5 "$rec" "gap${cap}WindowDrops"
+    require_count SG5 "$rec" "gap${cap}WindowConsumed"
+    require_count SG5 "$rec" "gap${cap}Second"
+    require_count SG5 "$rec" "gap${cap}FinalReceived"
+    require_count SG5 "$rec" "gap${cap}FinalDrops"
+    expect_field SG5 "$rec" "gap${cap}Cap" "$cap"
+    expect_field SG5 "$rec" "gap${cap}First" 28
+    expect_field SG5 "$rec" "gap${cap}GapRaiseRc" 0
+    expect_field SG5 "$rec" "gap${cap}WindowReceived" 1
+    expect_field SG5 "$rec" "gap${cap}WindowDrops" 0
+    expect_field SG5 "$rec" "gap${cap}WindowConsumed" 1
+    expect_field SG5 "$rec" "gap${cap}Second" 28
+    expect_field SG5 "$rec" "gap${cap}FinalReceived" 2
+    expect_field SG5 "$rec" "gap${cap}FinalDrops" 0
+  done
+  printf 'SG5 Then holds — overflowRaises=%s overflowReceived=%s overflowDrops=%s overflowDelivered=%s overflowValues=%s | gap1: gapRaiseRc=%s windowReceived=%s windowDrops=%s windowConsumed=%s second=%s finalReceived=%s finalDrops=%s | gap4: gapRaiseRc=%s windowReceived=%s windowDrops=%s windowConsumed=%s second=%s finalReceived=%s finalDrops=%s\n' \
+    "$overflowRaises" "$overflowReceived" "$overflowDrops" "$overflowDelivered" "$overflowValues" \
+    "$(field "$rec" gap1GapRaiseRc)" "$(field "$rec" gap1WindowReceived)" "$(field "$rec" gap1WindowDrops)" \
+    "$(field "$rec" gap1WindowConsumed)" "$(field "$rec" gap1Second)" "$(field "$rec" gap1FinalReceived)" \
+    "$(field "$rec" gap1FinalDrops)" \
+    "$(field "$rec" gap4GapRaiseRc)" "$(field "$rec" gap4WindowReceived)" "$(field "$rec" gap4WindowDrops)" \
+    "$(field "$rec" gap4WindowConsumed)" "$(field "$rec" gap4Second)" "$(field "$rec" gap4FinalReceived)" \
+    "$(field "$rec" gap4FinalDrops)"
+}
+
 check_sg6() {
   local rec deliverResolve deliverResolutions deliverBeforeStop retireResolve retireResolutions stopReturned
   rec="$(record_of SG6)"
@@ -320,12 +390,16 @@ case "$scenario" in
     run_case SG4
     check_sg4
     ;;
+  SG5)
+    run_case SG5
+    check_sg5
+    ;;
   SG6)
     run_case SG6
     check_sg6
     ;;
   *)
-    setup_error "unknown scenario '${scenario}'; select SG1, SG2, SG3, SG4 or SG6"
+    setup_error "unknown scenario '${scenario}'; select SG1, SG2, SG3, SG4, SG5 or SG6"
     ;;
 esac
 
