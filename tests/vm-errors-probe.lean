@@ -16,6 +16,10 @@ A client driver program for `tests/vm-errors-contract.sh`. It declares its own t
 * `VE3` — the abort channel stays `IO.Error` at every raise type: an abort bypasses `tryE` and
   `attempt`, is handled by `tryAbort`/`requestScope`, is tagged `OutcomeOf.aborted` with its
   `IO.Error` reason, and fails loudly unscoped.
+* `VE4` — ε reaches the completion record without re-encoding: a same-family machine-call await
+  delivers the callee's typed `SessionError` constructor into the caller's `CompletionOf` fail
+  slot, an operation await maps a leaf `IO.Error` once through `IntoRaise.ofIOError`, and a legacy
+  no-`raises` machine keeps the `Task.EAsync IO.Error` entry.
 
 The machines have no transport or timer leaves; nothing here reaches a socket, a clock or another
 external system. Each record line's fields are the probe's own observations, printed as
@@ -193,6 +197,114 @@ def caseVE3 : IO UInt32 := do
   (← IO.getStdout).flush
   return 0
 
+/-- The completion-record raise vocabulary: a client raise type distinct from `ConverseError`. -/
+inductive SessionError where
+  | settlementRefused
+  | opFailureMapped
+
+/-- Mapping raw `IO.Error` failures into `SessionError` marks the mapped constructor, so the probe
+can tell the generated fail slot mapped an operation failure once through `IntoRaise.ofIOError`. -/
+instance : LeanIn.Runtime.IntoRaise SessionError where
+  ofIOError _ := .opFailureMapped
+
+/-- The exit side of `SessionError`: render each constructor for a top-level runner. -/
+instance : LeanIn.Runtime.OutOfRaise SessionError where
+  toIOError
+    | .settlementRefused => .userError "SessionError.settlementRefused"
+    | .opFailureMapped => .userError "SessionError.opFailureMapped"
+
+/-- A pure pending operation awaited through `Machine.awaitOp`; its failure is a raw `IO.Error`
+delivered to the machine's generated fail slot, with no socket or clock. -/
+inductive Ve4Pending where
+  | leafFailure
+
+/-- A pure `Awaitable` instance for `Ve4Pending`: the leaf failure reaches the machine through the
+await's fail channel. -/
+instance : LeanIn.Async.Machine.Awaitable Unit Ve4Pending Unit where
+  await _ _ _ fail := fail (IO.userError "vmerrors: leaf-delivered IO.Error")
+
+/-- A typed callee: throws its family's `SessionError` constructor. -/
+async def ve4Callee (c : Unit) : Unit raises SessionError := do
+  throw SessionError.settlementRefused
+
+/-- A typed caller: awaits the same-ε callee by machine call, so the callee's fail slot flows into
+the caller's `CompletionOf SessionError Unit` fail slot without re-encoding. -/
+async def ve4Caller (c : Unit) : Unit raises SessionError := do
+  await (ve4Callee.run ())
+  return ()
+
+/-- An operation await in the `SessionError` family: the leaf `IO.Error` failure enters the
+generated fail slot and maps once through `IntoRaise.ofIOError`. -/
+async def ve4OpMachine (c : Unit) : Unit raises SessionError := do
+  await (LeanIn.Async.Machine.awaitOp () Ve4Pending.leafFailure)
+  return ()
+
+/-- A legacy machine with no `raises` clause: its public entry remains
+`Task.EAsync IO.Error Unit`. -/
+async def ve4Legacy (c : Unit) : Unit := do
+  return ()
+
+/-- Compile assertions for the generated surfaces named by the VE4 boundary: public entries,
+`CompletionOf E R` runner parameter, and `spawn`'s `RawCell (Except E R)`. -/
+def ve4CallerEntry : LeanIn.Task.EAsync SessionError Unit := ve4Caller ()
+def ve4LegacyEntry : LeanIn.Task.EAsync IO.Error Unit := ve4Legacy ()
+def ve4RunnerSurface : Unit → LeanIn.Async.CompletionOf SessionError Unit → IO Unit :=
+  ve4Caller.run
+def ve4SpawnSurface : (LeanIn.Task.Item → BaseIO Unit) → Unit →
+    IO (LeanIn.Runtime.RawCell (Except SessionError Unit)) := ve4Caller.spawn
+
+/-- Run a generated runner entry through its `CompletionOf ε α` parameter and return whichever
+completion channel fired. -/
+def runCompletion {ε α : Type} (start : LeanIn.Async.CompletionOf ε α → IO Unit) :
+    IO (Except ε α) := do
+  let out ← IO.mkRef (none : Option (Except ε α))
+  start { done := fun v => out.set (some (.ok v)), fail := fun e => out.set (some (.error e)) }
+  match ← out.get with
+  | some r => return r
+  | none => throw (IO.userError "vmerrors: the machine resolved neither completion channel")
+
+/-- Read the entry family from a public `Task.EAsync` entry's own type. -/
+def sessionErrorFamily (_ : LeanIn.Task.EAsync SessionError Unit) : String := "SessionError"
+
+/-- Read the entry shape from a public `Task.EAsync` entry's own type. -/
+def taskEntryTag {ε α : Type} (_ : LeanIn.Task.EAsync ε α) : String := "EAsync"
+
+/-- Read the legacy surface's raise type from its public `Task.EAsync` entry's own type. -/
+def legacyFamily (_ : LeanIn.Task.EAsync IO.Error Unit) : String := "IO.Error"
+
+/-- VE4: ε reaches the completion record without re-encoding. -/
+def caseVE4 : IO UInt32 := do
+  -- (a) Same-family machine-call await: the caller's completion fail slot receives the callee's
+  -- typed constructor unchanged.
+  let calleeResult ← runCompletion (ve4Caller.run ())
+  let calleeCrosses :=
+    match calleeResult with
+    | .error SessionError.settlementRefused => true
+    | _ => false
+  -- (b) Operation await whose leaf IO.Error enters the generated fail slot and maps once through
+  -- IntoRaise.ofIOError into the machine's SessionError.
+  let opResult ← runCompletion (ve4OpMachine.run ())
+  let opFailMapped :=
+    match opResult with
+    | .error SessionError.opFailureMapped => true
+    | _ => false
+  -- (c) Legacy no-raises machine stays at the IO.Error surface; its run still completes.
+  let legacyResult ← runCompletion (ve4Legacy.run ())
+  let legacyRan :=
+    match legacyResult with
+    | .ok () => true
+    | _ => false
+  let raisesField := sessionErrorFamily (ve4Caller ())
+  let entryField := taskEntryTag (ve4Caller ())
+  let legacyField := legacyFamily (ve4Legacy ())
+  let ok := calleeCrosses && opFailMapped && legacyRan &&
+    raisesField == "SessionError" && entryField == "EAsync" && legacyField == "IO.Error"
+  let calleeField := yesNo calleeCrosses
+  let opField := yesNo opFailMapped
+  IO.println s!"vmerrors|case=VE4|raises={raisesField}|entry={entryField}|callee-raise-crosses={calleeField}|op-fail-mapped={opField}|legacy-machine={legacyField}|ok={yesNo ok}"
+  (← IO.getStdout).flush
+  return 0
+
 end VmErrorsProbe
 
 public def main (args : List String) : IO UInt32 := do
@@ -201,9 +313,10 @@ public def main (args : List String) : IO UInt32 := do
     match caseId with
     | "VE1" => VmErrorsProbe.caseVE1
     | "VE3" => VmErrorsProbe.caseVE3
+    | "VE4" => VmErrorsProbe.caseVE4
     | other =>
       IO.eprintln s!"vmerrors: unknown case {other}"
       return 2
   | _ =>
-    IO.eprintln "usage: lake env lean --run tests/vm-errors-probe.lean VE1|VE3"
+    IO.eprintln "usage: lake env lean --run tests/vm-errors-probe.lean VE1|VE3|VE4"
     return 2

@@ -64,6 +64,22 @@ and the fixture reads each field from its own named field: an abort passes `tryE
 
 **Why.** The parameterization keeps the combinators in `namespace VM` but moves the constructors to `VMOf`; the `VM` abbrev resolves dot-forms under expected type, so a surviving fully-qualified constructor name outside `VM.lean` is a site that cannot elaborate, and a second old-named inductive would be a forbidden dual path. The census is the pinned evidence that the sweep is complete and the single inductive/abbrev pair is the compat surface.
 
+### VE4 — ε reaches the completion record without re-encoding
+
+**Actor.** The probe program, `tests/vm-errors-probe.lean`, third case: a client declaring `raises SessionError` on an `async def` machine.
+
+**Boundary.** One invocation of `nix develop -c bash tests/vm-errors-contract.sh VE4`, which elaborates the probe through `nix develop -c lake env lean tests/vm-errors-probe.lean` (no loader), runs the VE4 case through the interpreter loader idiom, and elaborates the dedicated expected-refusal probe `tests/vm-errors-probe-crossE.lean` through `nix develop -c lake env lean tests/vm-errors-probe-crossE.lean`. The boundary is the generated async-def surface: the public entry `Task.EAsync E R`, the runner's `CompletionOf E R` parameter, `spawn`'s `RawCell (Except E R)`, and a machine-call await between two machines of the same family.
+
+**Given.** A client `SessionError` type with `settlementRefused` and `opFailureMapped` constructors, its `IntoRaise`/`OutOfRaise` instances, a pure `Awaitable Unit Ve4Pending Unit` whose `await` delivers a leaf `IO.Error` to the fail channel, and machines over pure leaves. The cross-raise probe declares `SessionError` and `ConverseError` and two machines whose raise types differ.
+
+**When.** The probe runs a caller `async def ... raises SessionError` that machine-call awaits a same-family callee `async def ... raises SessionError` whose body throws `SessionError.settlementRefused`, driving the caller's generated `CompletionOf SessionError Unit` runner; runs an `async def ... raises SessionError` whose body awaits `LeanIn.Async.Machine.awaitOp () Ve4Pending.leafFailure` and whose `Awaitable` instance delivers the failing `IO.Error` to the generated fail slot; and elaborates a machine declared without `raises` against the public entry ascribed to `LeanIn.Task.EAsync IO.Error Unit`. It also elaborates `tests/vm-errors-probe-crossE.lean`, where a caller raising `SessionError` machine-call awaits a callee raising `ConverseError`.
+
+**Then.** The probe prints
+`vmerrors|case=VE4|raises=SessionError|entry=EAsync|callee-raise-crosses=yes|op-fail-mapped=yes|legacy-machine=IO.Error|ok=yes`
+and the fixture reads each value from its own named field: the caller's `CompletionOf SessionError Unit` fail slot receives the callee's `SessionError.settlementRefused` constructor unchanged, matched by constructor rather than by string (`callee-raise-crosses=yes`); the awaited operation's leaf `IO.Error` reaches the fail slot mapped once through `IntoRaise.ofIOError` to `SessionError.opFailureMapped` (`op-fail-mapped=yes`); the no-`raises` machine's public entry is `LeanIn.Task.EAsync IO.Error Unit` (`legacy-machine=IO.Error`) and still runs; the caller's public entry is `Task.EAsync SessionError Unit` (`raises=SessionError`, `entry=EAsync`); and `ok=yes`. The cross-raise probe fails to elaborate with a refusal naming both raise types and the one-raise-type-per-family boundary; a passing elaboration fails the Then.
+
+**Why.** The raise type must flow through the completion record unchanged: a typed raise crosses a machine-call await without re-encoding, an `IO.Error` operation failure maps into ε once at the generated fail slot, a legacy machine keeps `IO.Error`, and a cross-family machine-call await is refused loudly rather than silently re-encoded.
+
 ## Base observations at 2383ea7
 
 The pre-boundary revision for this slice is `2383ea7`. The observations below were made in a throwaway extraction of that revision (`git archive 2383ea7 | tar -x`), leaving the item worktree untouched.
@@ -135,3 +151,46 @@ At `2383ea7`, the constructor census over `LeanIn/**/*.lean` outside `LeanIn/Run
 `LeanIn/Test/Control.lean:5517:    (LeanIn.Runtime.VM.tryE (LeanIn.Runtime.VM.abort sentinel : LeanIn.Runtime.VM Unit) fun _ => return ())`
 
 The corrected dual-path pattern matches no line at base (`Runtime/VM.lean` has `inductive VM`, not `inductive VMOf` or `abbrev VM`), and the old-name count `^inductive VM ` over `LeanIn/Runtime/VM.lean` is `1`. In the throwaway extraction of `2383ea7`, `nix develop -c bash tests/vm-errors-contract.sh VE2` therefore exits `1` with the constructor census assertion naming exactly that hit — the Then fires before the build-evidence half.
+
+### VE4 — pre-fix refusal of a typed `async def` throw
+
+At `2383ea7` the generator hardcodes `Completion`'s fail channel to `IO.Error`, and the `raises` clause does not exist. The equivalent machine written against that surface is `probe-old-b.lean`:
+
+```lean
+module
+
+public import LeanIn
+public import LeanIn.Async
+
+open LeanIn
+
+public section
+
+inductive ConverseError where
+  | teardownWithOpenStretch
+
+async def probeAsyncThrow (u : Unit) : Unit := do
+  let unused := u
+  throw ConverseError.teardownWithOpenStretch
+
+end
+```
+
+Command, from the throwaway extraction of `2383ea7`:
+
+`nix develop -c lake env lean probe-old-b.lean`
+
+Exit status: `1`. Lean's diagnostic (on stdout; stderr carried only nix link warnings) is:
+
+```
+probe-old-b.lean:15:8: error: Application type mismatch: The argument
+  ConverseError.teardownWithOpenStretch
+has type
+  ConverseError
+but is expected to have type
+  IO.Error
+in the application
+  __asyncDone.fail ConverseError.teardownWithOpenStretch
+```
+
+The typed throw reaches the generated completion's `__asyncDone.fail` slot, which accepts only `IO.Error` at base; neither `tests/vm-errors-probe.lean`'s `raises` clause nor `tests/vm-errors-probe-crossE.lean` can elaborate at that revision, so VE4's record line does not exist and its Then fails at the record-line assertion on unfixed production.

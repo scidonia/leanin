@@ -22,6 +22,7 @@
 #   nix develop -c bash tests/vm-errors-contract.sh VE1
 #   nix develop -c bash tests/vm-errors-contract.sh VE2
 #   nix develop -c bash tests/vm-errors-contract.sh VE3
+#   nix develop -c bash tests/vm-errors-contract.sh VE4
 
 set -euo pipefail
 
@@ -33,9 +34,9 @@ cd "$repo_root" || {
 
 scenario="${1:-}"
 case "$scenario" in
-  VE1 | VE2 | VE3) ;;
+  VE1 | VE2 | VE3 | VE4) ;;
   *)
-    printf 'usage: %s VE1|VE2|VE3\n' "$0" >&2
+    printf 'usage: %s VE1|VE2|VE3|VE4\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -204,6 +205,92 @@ ve3_detector_controls() {
     fi
   done
   printf 'VE3 control: the detector accepted a well-formed record and rejected each no/absent field, an aborted reason tagged with the raise type, an error tag instead of aborted, an empty outcome tag, a missing field, an extra field, a reordered field, a duplicated field and an empty value\n'
+}
+
+# ve4_ok <record> — the VE4 observations as a detector: the record is exactly the six fields, the
+# caller's raise type and entry shape are SessionError and EAsync, the callee's typed constructor
+# crosses the same-ε machine-call await unchanged, the awaited leaf IO.Error maps once through
+# IntoRaise into the fail slot, the legacy no-raises machine keeps IO.Error, and ok is yes. Every
+# value is taken from its own named field.
+ve4_ok() {
+  local rec="$1" raises entry callee op legacy ok
+  record_is "$rec" raises entry callee-raise-crosses op-fail-mapped legacy-machine ok || return 1
+  raises="$(field raises "$rec")" || return 1
+  entry="$(field entry "$rec")" || return 1
+  callee="$(field callee-raise-crosses "$rec")" || return 1
+  op="$(field op-fail-mapped "$rec")" || return 1
+  legacy="$(field legacy-machine "$rec")" || return 1
+  ok="$(field ok "$rec")" || return 1
+  [ "$raises" = "SessionError" ] || return 1
+  [ "$entry" = "EAsync" ] || return 1
+  [ "$callee" = "yes" ] || return 1
+  [ "$op" = "yes" ] || return 1
+  [ "$legacy" = "IO.Error" ] || return 1
+  [ "$ok" = "yes" ]
+}
+
+ve4_detector_controls() {
+  local near
+  ve4_ok "raises=SessionError|entry=EAsync|callee-raise-crosses=yes|op-fail-mapped=yes|legacy-machine=IO.Error|ok=yes" ||
+    setup_error "VE4: the detector rejected a well-formed record" \
+      "the detector's own control, not the VE4 Then"
+  for near in \
+    'raises=ConverseError|entry=EAsync|callee-raise-crosses=yes|op-fail-mapped=yes|legacy-machine=IO.Error|ok=yes' \
+    'raises=IO.Error|entry=EAsync|callee-raise-crosses=yes|op-fail-mapped=yes|legacy-machine=IO.Error|ok=yes' \
+    'raises=SessionError|entry=EIO|callee-raise-crosses=yes|op-fail-mapped=yes|legacy-machine=IO.Error|ok=yes' \
+    'raises=SessionError|entry=EAsync|callee-raise-crosses=no|op-fail-mapped=yes|legacy-machine=IO.Error|ok=yes' \
+    'raises=SessionError|entry=EAsync|callee-raise-crosses=SessionError.opFailureMapped|op-fail-mapped=yes|legacy-machine=IO.Error|ok=yes' \
+    'raises=SessionError|entry=EAsync|callee-raise-crosses=yes|op-fail-mapped=no|legacy-machine=IO.Error|ok=yes' \
+    'raises=SessionError|entry=EAsync|callee-raise-crosses=yes|op-fail-mapped=IO.Error|legacy-machine=IO.Error|ok=yes' \
+    'raises=SessionError|entry=EAsync|callee-raise-crosses=yes|op-fail-mapped=yes|legacy-machine=SessionError|ok=yes' \
+    'raises=SessionError|entry=EAsync|callee-raise-crosses=yes|op-fail-mapped=yes|legacy-machine=IO.Error|ok=no' \
+    'raises=SessionError|entry=EAsync|callee-raise-crosses=yes|op-fail-mapped=yes|legacy-machine=IO.Error' \
+    'raises=SessionError|entry=EAsync|callee-raise-crosses=yes|op-fail-mapped=yes|legacy-machine=IO.Error|ok=yes|extra=x' \
+    'entry=EAsync|raises=SessionError|callee-raise-crosses=yes|op-fail-mapped=yes|legacy-machine=IO.Error|ok=yes' \
+    'raises=SessionError|raises=SessionError|entry=EAsync|callee-raise-crosses=yes|op-fail-mapped=yes|legacy-machine=IO.Error|ok=yes' \
+    'raises=|entry=EAsync|callee-raise-crosses=yes|op-fail-mapped=yes|legacy-machine=IO.Error|ok=yes'; do
+    if ve4_ok "$near"; then
+      setup_error "VE4: the detector accepted a near miss" \
+        "record: [$near]" \
+        "the detector's own control, not the VE4 Then"
+    fi
+  done
+  printf 'VE4 control: the detector accepted a well-formed record and rejected a wrong raise type, a wrong entry tag, a wrong crossed-raise constructor, an unmapped IO.Error or no mapping in the fail slot, a wrong legacy tag, ok=no, a missing or extra field, a reordered field, a duplicated field and an empty value\n'
+}
+
+# ve4_cross_ok <flat output> — the cross-raise refusal's detector: the diagnostic balances the
+# caller's SessionError against the callee's ConverseError in the raise-type relation and states the
+# one-raise-type-per-family boundary. Token presence without the relation or the boundary is rejected.
+ve4_cross_ok() {
+  local flat="$1"
+  case "$flat" in
+    *'async: machine-call await'*'crosses raise types:'*'raises `SessionError` while the callee raises `ConverseError`'*) ;;
+    *) return 1 ;;
+  esac
+  case "$flat" in
+    *"a machine-call await shares the caller's completion and so requires one raise type per machine family"*) ;;
+    *) return 1 ;;
+  esac
+}
+
+ve4_cross_detector_controls() {
+  local good near
+  good="error: async: machine-call await \`x\` crosses raise types: \`crossCaller\` raises \`SessionError\` while the callee raises \`ConverseError\` — a machine-call await shares the caller's completion and so requires one raise type per machine family; cross families through the value channel (\`Task.EAsync\` / \`attempt\`) instead"
+  ve4_cross_ok "$good" ||
+    setup_error "VE4: the cross-refusal detector rejected a well-formed diagnostic" \
+      "the detector's own control, not the VE4 Then"
+  for near in \
+    "error: async: machine-call await \`x\` crosses raise types: \`crossCaller\` raises \`ConverseError\` while the callee raises \`SessionError\` — a machine-call await shares the caller's completion and so requires one raise type per machine family" \
+    "error: async: machine-call await \`x\` crosses raise types: \`crossCaller\` raises \`SessionError\` — a machine-call await shares the caller's completion and so requires one raise type per machine family" \
+    "error: async: machine-call await \`x\` crosses raise types: \`crossCaller\` raises \`SessionError\` while the callee raises \`ConverseError\`" \
+    "error: \`SessionError\` and \`ConverseError\` crossed; cross families through the value channel"; do
+    if ve4_cross_ok "$near"; then
+      setup_error "VE4: the cross-refusal detector accepted a near miss" \
+        "diagnostic: [$near]" \
+        "the detector's own control, not the VE4 Then"
+    fi
+  done
+  printf 'VE4 cross control: the cross-refusal detector accepted a well-formed diagnostic and rejected swapped raise types, a missing raise type, a missing boundary statement and tokens without the relation\n'
 }
 
 # vm_ctor_pattern — every fully-qualified VM constructor name the compat sweep removes outside
@@ -379,6 +466,40 @@ check_ve3() {
   printf 'VE3 ok: vmerrors|case=VE3|%s — aborts bypass tryE/attempt, are handled by tryAbort/requestScope, are tagged aborted with an IO.Error reason, and fail loudly unscoped\n' "$record_line"
 }
 
+check_ve4() {
+  local status=0 cross_out="" cross_flat=""
+  build_library VE4
+  elaborate_probe VE4
+  build_loader VE4
+  run_probe_case VE4 VE4
+  extract_record VE4 VE4
+  ve4_detector_controls
+  if ! ve4_ok "$record_line"; then
+    then_failed "VE4 Then: the completion-ε record does not hold" \
+      "record: vmerrors|case=VE4|$record_line" \
+      "expected raises=SessionError, entry=EAsync, callee-raise-crosses=yes, op-fail-mapped=yes, legacy-machine=IO.Error and ok=yes, each in its own named field"
+  fi
+
+  ve4_cross_detector_controls
+  status=0
+  cross_out="$(timeout "$build_watchdog_seconds" lake env lean tests/vm-errors-probe-crossE.lean 2>&1)" || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "VE4: the cross-raise probe elaboration did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$status" -eq 0 ]; then
+    then_failed "VE4 Then: the cross-raise machine-call await elaborated instead of being refused" \
+      "expected a nonzero elaboration refusal from tests/vm-errors-probe-crossE.lean" \
+      "output: $(printf '%s' "$cross_out" | head -c 600)"
+  fi
+  cross_flat="$(tr '\n' ' ' <<<"$cross_out" | tr -s ' ')"
+  if ! ve4_cross_ok "$cross_flat"; then
+    then_failed "VE4 Then: the cross-raise refusal does not name both raise types and the one-raise-type-per-family boundary" \
+      "expected: the diagnostic binds raises SessionError against callee raises ConverseError and states the boundary" \
+      "output: $(printf '%s' "$cross_out" | head -c 800)"
+  fi
+  printf 'VE4 ok: vmerrors|case=VE4|%s — the typed raise crosses a same-ε machine-call await unchanged, the awaited leaf IO.Error maps once through IntoRaise at the fail slot, the legacy machine keeps Task.EAsync IO.Error, and a cross-ε machine-call await is refused naming both raise types and the boundary\n' "$record_line"
+}
+
 check_ve2() {
   local status=0 census_raw hit_text dual_raw old_raw old_count line vmof_line="" vmb_line=""
   local -a hit_lines=() dual_lines=()
@@ -470,4 +591,5 @@ case "$scenario" in
   VE1) check_ve1 ;;
   VE2) check_ve2 ;;
   VE3) check_ve3 ;;
+  VE4) check_ve4 ;;
 esac

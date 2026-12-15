@@ -13,6 +13,10 @@ suspends on, and the completion it ends through. This module states both in term
 naming the LeanIn runtime, so a second backend — `LeanIn.Async.StdAsync` — drives the same generated
 `run` while remembering nothing of `LeanIn.Runtime`, `LeanIn.Task` or the scheduler.
 
+The completion's failure channel is parameterized by the machine family's raise type `ε`: a machine
+declaring `raises E` ends through `CompletionOf E α`, while the `Completion α` abbrev keeps the
+`IO.Error`-raised shape every existing caller uses.
+
 A compiled body can also await a pending computation. `Machine.awaitOp` is that awaiting form stated
 neutrally: the route and the pending computation are the backend's, selected by an `Awaitable` instance, so
 the same body can be driven by the LeanIn executor or by `Std.Async`. The LeanIn instance is the existing
@@ -24,19 +28,25 @@ The LeanIn adapter stays where it was: `LeanIn.Async.Op.leanIn` builds the inter
 
 namespace LeanIn.Async
 
-/-- The two terminal channels of a compiled machine: a successful result and an ordinary failure. The
-callback syntax exposes this continuation directly; a result-bearing `async def` hides it behind the public
-entry its backend generates. -/
-structure Completion (α : Type) where
+/-- The two terminal channels of a compiled machine: a successful result and a raise of the machine's
+raise type `ε`. The callback syntax exposes this continuation directly; a result-bearing `async def`
+hides it behind the public entry its backend generates. -/
+structure CompletionOf (ε : Type) (α : Type) where
   /-- Deliver the machine's result. -/
   done : α → IO Unit
-  /-- Deliver the machine's ordinary failure. -/
-  fail : IO.Error → IO Unit
+  /-- Deliver the machine's ordinary failure, in the machine family's raise type. -/
+  fail : ε → IO Unit
+
+/-- The `IO.Error`-raised completion, the compat surface for existing callers. -/
+abbrev Completion (α : Type) := CompletionOf IO.Error α
 
 /-- A compiled machine's neutral entry: the connection is the effect interface and the machine ends through
-`Completion`. A generated `run` with its own parameters applied has this shape when the declaration's
+`CompletionOf ε`. A generated `run` with its own parameters applied has this shape when the declaration's
 connection parameter is `LeanIn.Async.Op.Interface`. -/
-abbrev MachineEntry (α : Type) := Op.Interface → Completion α → IO Unit
+abbrev MachineEntryOf (ε : Type) (α : Type) := Op.Interface → CompletionOf ε α → IO Unit
+
+/-- The `IO.Error`-raised machine entry, the compat surface for existing callers. -/
+abbrev MachineEntry (α : Type) := MachineEntryOf IO.Error α
 
 namespace Machine
 
