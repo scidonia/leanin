@@ -34,6 +34,7 @@ From the repository root, through the pinned dev shell:
 nix develop -c bash tests/signal-contract.sh SG1
 nix develop -c bash tests/signal-contract.sh SG2
 nix develop -c bash tests/signal-contract.sh SG3
+nix develop -c bash tests/signal-contract.sh SG4
 ```
 
 The selector names the scenario; no argument selects `SG1`. The driver runs the public `controls`
@@ -75,7 +76,7 @@ The control writes three kinds of line, and only the first is a record:
   assertion, and it is never selected as a record. SG1 flushes `start`, `armed`, `advanced`, `raised` and
   `resolved`; SG2 flushes `start`, `armed`, `advanced`, `raised`, `controlResolved`, `gapRaised`,
   `rearmed`, `gapChecked`, `finalRaised` and `finalResolved`; SG3 flushes `start`, `armed`, `advanced`,
-  `raised` and `resolved`.
+  `raised` and `resolved`; SG4 flushes `start`, `armed`, `advanced`, `raised` and `settled`.
 - **Failure marker.** Exactly `signal|case=<scenario>|failed=<text>` when the control could not complete
   the scenario. It is not a record — no `Then` was observed — so the driver reports setup (`2`) and prints
   the marker, never a red or a pass.
@@ -84,11 +85,12 @@ A marker line that ever carried the record prefix is still rejected: the marker 
 the selected lines as defence in depth, so a `stage=`, `failed=` or `setupError=` field can never be bound
 as the scenario's record.
 
-## Shared base observation (Reachability: new surface, SG1–SG3)
+## Shared base observation (Reachability: new surface, SG1–SG4)
 
 The nominated base is `854e362edb1e89d7e9318335ea93c66afa296386` (dag/0.17.0 tip). The intended boundary —
-a per-delivery, re-armable signal watcher with N watchers on one signal, driven at the public controls
-executable — is genuinely absent at that base under any name. Base observation, from an isolated
+a per-delivery, re-armable signal watcher with N watchers on one signal and a stop path that retires a
+still-armed per-delivery watcher under drain-settlement ordering, driven at the public controls executable
+— is genuinely absent at that base under any name. Base observation, from an isolated
 `git archive 854e362edb1e89d7e9318335ea93c66afa296386 | tar -x -C <temp dir>` checkout:
 
 - **Absent runtime surface.** In the base `LeanIn/Runtime/Io.lean`, the counts of `armSignalWatcher`,
@@ -112,10 +114,20 @@ executable — is genuinely absent at that base under any name. Base observation
   the per-carrier-loop fixture's selector; `executor-contract.sh`'s selector list runs SC1–SC18 and
   SC21–SC27 and has no SC35, so its documented home is `tests/per-carrier-loop-contract.sh`. The legacy
   route cannot express re-arm or N watchers on one loop, so it is the equivalent-exposure check and not
-  the intended boundary. No `--signal` mode exists at base, so every SG invocation at base is a setup
-  condition (no `record:signal` line), which is neither a red nor a pass. The three contracts are
-  therefore accepted only when pinned and green on the final bytes; no reconstructed cut and no waiver is
-  used.
+  the intended boundary.
+- **No stop-path per-delivery retirement at base (SG4's boundary).** Base `LeanIn/Runtime/Io.lean` has no
+  `retireSignal`, no per-delivery watcher registry and no stop-path retirement of one (the counts of
+  `retireSignal`, `SignalWatcher` and `armSignalWatcher` are all zero). What the base stop path offers is
+  the legacy still-armed single-waiter teardown refusal: `CarrierLoop.abortAllAfterGuard` settles a
+  still-armed `SignalWaiter` with the `.refused` disposition and the typed teardown sentinel `.ok 0`
+  through `resolveSignalWaiterOf`, and the default `stop` carries the same still-armed `.ok 0`
+  settlement. SC35's green teardown record at base — `sc35Row` with the worker-0 `signalWaiter` refused,
+  `resolutionCount := 1`, and `sc35Result|signal=ok:0` — is the equivalent-exposure affirmative control
+  for that legacy refusal. It has no per-delivery registered watcher to retire, no delivery-wins-before-
+  retirement ordering log, and no watcher-triggered scope-cancel/stop flow. No `--signal` mode exists at
+  base, so every SG invocation at base is a setup condition (no `record:signal` line), which is neither a
+  red nor a pass. The four contracts are therefore accepted only when pinned and green on the final
+  bytes; no reconstructed cut and no waiver is used.
 
 ## Shared mock shape
 
@@ -214,3 +226,54 @@ resolution counts. Because both settled values are bound, each watcher resolved 
 delivery once, unlike the legacy one-watcher-per-loop route.
 
 **Base observation.** New surface at base `854e362`; see the shared base observation.
+
+## SG4 — stop-path retirement under drain-settlement ordering
+
+**Actor.** The controls process as a public runtime client.
+
+**Boundary.** `nix develop -c bash tests/signal-contract.sh SG4`, invoking
+`lake exe controls --signal SG4`; the public `Runtime.Io.armSignalWatcher` / `SignalWatcher.await`,
+`Runtime.Scope.cancelNow`, and `Runtime.Io.stop`.
+
+**Given.** One fresh one-carrier executor; two spawned carrier tasks each arm their own per-delivery
+watcher and await it. The triggering task arms a watcher for SIGTERM (15); the victim task arms a watcher
+for SIGWINCH (28) on the same carrier and stays armed. Both tasks signal their armed events; the mode
+advances the carrier's poll count by two bounded polls and reads `retireArmed` from the victim's armed
+event before releasing the raiser. One dedicated in-process raiser thread is ready to raise SIGTERM from
+inside that thread; no external signal sender is used, and SIGTERM is raised with the triggering watcher
+armed so libuv's handler intercepts it.
+
+**When.** The mode releases the raiser thread once to raise SIGTERM. The triggering watcher's await
+resolves with the delivered signum and its resolving task logs `deliveryResolved` in the monotone
+`SignalOrder` log, cancels the root scope with `Runtime.Scope.cancelNow` and logs `scopeCancelled`, then
+calls `Runtime.Io.stop`, which aborts the carrier loop and retires the still-armed victim watcher; it logs
+`stopReturned`. The victim's own await resolves with the teardown sentinel and logs `retirementResolved`.
+The mode spins boundedly until both the done event and the victim's result cell are observed, reads the
+ordering log, derives `deliverBeforeRetire` (the `deliveryResolved` event precedes `retirementResolved`)
+and `scopeAfterResolve` (the `deliveryResolved` event precedes `scopeCancelled`) from that observed
+sequence rather than from constants, and reads the root scope's cancelled state, the stop's returned
+flag, and both watchers' own settled values and resolution counts.
+
+**Then.** Exactly one record with
+`record:signal|case=SG4|deliverResolve=ok:15|deliverResolutions=1|deliverBeforeRetire=yes|scopeCancelled=yes|scopeAfterResolve=yes|retireArmed=yes|retireResolve=ok:0|retireResolutions=1|stopReturned=yes`.
+`deliverResolve=ok:15` binds the triggering watcher's own settled value to the delivered SIGTERM signum and
+`deliverResolutions=1` binds that watcher's own count to exactly one settlement. `retireArmed=yes` is the
+victim's armed state read before the raise, `retireResolve=ok:0` binds the victim's own settled value to
+the teardown sentinel, and `retireResolutions=1` binds that watcher's own count to exactly one settlement,
+so both watchers' exactly-once claims are bound to their own fields. `deliverBeforeRetire=yes` and
+`scopeAfterResolve=yes` are the derived ordering relations from the recorded monotone settlement log, so a
+run in which retirement wins the race or scope cancellation precedes the resolution records `no` and fails
+this `Then`. `scopeCancelled=yes` and `stopReturned=yes` show the initiated-stop flow ran to completion.
+
+**Why.** A delivery that resolves during the drain must win before the stop's retirement cancels the
+watcher, the resolving task cancels the root scope after that resolution, and the stop retires a
+still-armed watcher exactly once with the teardown sentinel — the initiated-stop flow and drain-settlement
+ordering the per-delivery family promises.
+
+**Base observation.** New surface at base `854e362`: base has no per-delivery watcher to retire and no
+stop-path per-delivery retirement (base `Io.lean` has zero `retireSignal`/`SignalWatcher`/
+`armSignalWatcher` symbols); the base stop path offers only the legacy still-armed single-waiter teardown
+refusal (`abortAllAfterGuard` settling `SignalWaiter` with `.refused` and `.ok 0`), pinned green at base
+by `nix develop -c bash tests/per-carrier-loop-contract.sh SC35` (exit `0`; `sc35Row` worker-0
+`signalWaiter` refused with `signum := 15`, `resolutionCount := 1`; `sc35Result|signal=ok:0`). See the
+shared base observation.
