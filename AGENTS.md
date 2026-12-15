@@ -45,6 +45,7 @@
 
 - The TCP client contract is `tests/tcp-client-contract.md` with `tests/tcp-client-contract.sh`: the client under test is `LeanIn.Net.Tcp`, behind the public `tcpClient` executable. Run `nix develop -c bash tests/tcp-client-contract.sh TC1` (also TC2–TC8) after `nix develop -c lake build tcpClient`. It drives the executable against a local Python echo fixture and the refused-connect path; no external network is used.
 - The placement-verb contract is `tests/placement-verb-contract.md` with `tests/placement-verb-contract.sh`: run `nix develop -c bash tests/placement-verb-contract.sh PV1` (also PV2–PV4). It pins `Runtime.Pinned.placeOn`'s strict and reroute-to-shared policies at the public boundary — PV1 the multi-step route binding to the named worker, PV2 thrown-vs-except settlement, PV3 the settlement set, PV4 the close-race exactly-once closed settlement — over a recorded base-absence observation for the verb's new surface.
+- The UDP datagram contract is `tests/udp-contract.md` with `tests/udp-contract.sh`: the shared core under test is `LeanIn.Net.Udp`, driven at the public `controls` mode `--udp-contract` for UD1–UD3 (`nix develop -c bash tests/udp-contract.sh UD1`, also UD2, UD3), and the pinned datagram client `LeanIn.Net.Udp.PinnedClient` for UD4–UD5 through the pinned-idiom route probe and a temporary native driver (route absent reports status 3; a run's statuses are 0/1/2/3/124/137). It drives local loopback only; exit 2 is setup, exit 1 the scenario's own Then.
 
 ## Performance records
 

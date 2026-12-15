@@ -15,12 +15,15 @@ The scenarios drive the public `controls` executable in its `--udp-contract <sce
 nix develop -c bash tests/udp-contract.sh UD1
 nix develop -c bash tests/udp-contract.sh UD2
 nix develop -c bash tests/udp-contract.sh UD3
+nix develop -c bash tests/udp-contract.sh UD4
+nix develop -c bash tests/udp-contract.sh UD5
 nix develop -c bash tests/udp-contract.sh PARSER
 ```
 
-`PARSER` is a self-test of the record reader alone: it runs no control. Scenario ids come from the driver's
-usage string (`UD1`, `UD2`, `UD3`). This pair currently covers the shared datagram core; the pinned datagram
-variant's scenarios join the pair with that surface.
+`PARSER` is a self-test of the record reader alone: it runs no control. Scenario ids come from the drivers'
+usage strings (`UD1`–`UD3` from `controls --udp-contract`, `UD4`–`UD5` from the temporary native driver's
+`<UD4|UD5>` selector). UD1–UD3 cover the shared datagram core at the public `controls` mode; UD4–UD5 cover the
+pinned datagram client through the pinned-idiom route probe and temporary native driver described below.
 
 ## Exit status
 
@@ -29,7 +32,7 @@ variant's scenarios join the pair with that surface.
 | `0` | the scenario passed |
 | `1` | the scenario's own `Then` failed: a required field is missing or empty, a value reports the other outcome, a payload is not bound to its own hex length, a relation between fields does not hold, or a required error voice does not match the exact closed-handle sentence |
 | `2` | setup only: no scenario id or an unknown one, the controls executable did not run or did not print its baseline header, no record line or more than one, a malformed record field, a premise the scenario cannot express, or a same-run detector control that failed to fire |
-| `3` | the intended public route is absent at this revision — reserved for the pinned-route probe; UD1–UD3 drive the public controls mode directly and never exit 3 |
+| `3` | the intended public route is absent at this revision — the pinned-route probe of UD4/UD5 reports the absent module or absent pinned route names; UD1–UD3 drive the public controls mode directly and never exit 3 |
 | `124` | the subject outlived the bounded invocation (watchdog expiry; neither `Then` nor setup) |
 | `137` | the subject was terminated by `SIGKILL` (neither `Then` nor setup) |
 
@@ -169,6 +172,128 @@ result; `live_success_ok` accepts the live success reading and rejects the close
 fails to fire is setup (exit `2`).
 
 **Base observation:** new surface at `854e362`; see the shared base observation above.
+
+## Pinned-idiom fixture (UD4–UD5)
+
+UD4 and UD5 use the pinned-idiom fixture from `tests/uds-pinned-contract.sh`: the fixture first compiles a
+route probe that names `LeanIn.Net.Udp.PinnedClient` and its operations (`open`, `sendTo`, `recvFrom`,
+`close`, `localAddr`). The probe runs before the object-facet build and the temporary driver link; the exact
+absent-module or absent-route diagnostics report the intended public route absent at this revision (status
+`3`), and any other diagnostic is setup (status `2`). Once the probe accepts the route, the fixture builds the
+`LeanIn.Net.Udp` object facet alongside the existing `tcpClient` target, compiles a temporary native driver
+from stdin against the built tree (loading the built interpreter library for `AtomicUInt64`), and links it
+through the `tcpClient` link response file after removing that executable's own root object and appending the
+UDP module's object. No tracked executable and no Lake target is added. The driver prints exactly one
+`record:udp|case=UD4|…` or `record:udp|case=UD5|…` line on stdout; the fixture reads it with `parse_record` and
+binds every assertion to the record's own named field. A driver exit of `0` is the only one whose record is
+asserted; `124` and `137` are reported apart as watchdog expiry and SIGKILL, `2` is the driver's own fixture
+setup failure, and any other exit produced no classified record and is setup.
+
+Both scenarios drive local loopback only and reach no external peer or network service: the two
+`LeanIn.Net.Udp.PinnedClient` handles live in the driver process, pinned to the executor's worker lanes, and
+the receive is armed before the send it observes is submitted. No assertion reads a live clock; a watchdog
+only bounds the invocation. UD4 parses the record's round-trip fields and its owner-lane fields; UD5 parses
+the per-operation owner-refusal sentence with the `lane_refusal_parse` idiom (the same anchored sentence
+shape as the UDS pinned contract) so the voice, the attempt worker index, the owner worker index and the whole
+sentence are bound.
+
+## Slice-2 base observation (Reachability: new surface, UD4–UD5)
+
+UD4 and UD5 share the base observation at `854e362edb1e89d7e9318335ea93c66afa296386` recorded above: the
+intended boundary is absent under any name, with the equivalent-exposure detectors and their affirmative
+controls green. They additionally re-observe at slice 2's own pre-state, after slice 1 has landed: the
+pinned-idiom route probe reports status `3` because the pinned datagram route names are absent while the
+shared `LeanIn.Net.Udp` core now exists, so the pinned boundary's absence is distinguished from the shared
+core's presence. No reconstructed cut or waiver is used, and the approved contracts are pinned green on the
+final bytes.
+
+## Shared mock shape (UD4–UD5)
+
+No external system is reached. UD4 and UD5 open two `LeanIn.Net.Udp.PinnedClient` handles inside the temporary
+native driver, pinned to the executor's worker lanes, both bound on `127.0.0.1` with ephemeral ports; the
+receiver's `recvFrom 64` is armed before the send it observes is submitted, and each receives from no other
+peer. UD5 adds an off-owner attempt on another worker of the same executor and an owner-lane control send to
+the same receiver, ordered without a clock: the receive is armed first, the off-owner attempt refuses without
+submitting, then the owner control send delivers the one datagram the receive observes.
+
+## UD4 — a pinned datagram client delivers on its owner lane
+
+**Actor:** the temporary native driver compiled against the built tree (the `uds-pinned-contract.sh` idiom:
+link objects from stdin through the `tcpClient` link response file, no tracked executable, no Lake target),
+driving `LeanIn.Net.Udp.PinnedClient`.
+
+**Boundary:** the pinned route itself — `PinnedClient` opened on a pinned worker lane, completions delivered
+on that one dispatch lane regardless of which thread submitted them (the QUIC-consumer shape Q7 names).
+
+**Given:** the route probe accepted the pinned route names (any other probe diagnostic is setup, exit `2`);
+the driver pinned the client's operations to one executor worker (worker `0`); two pinned clients are bound on
+loopback; the receive is armed before the send.
+
+**When:** the driver submits one `sendTo` from one pinned client to the other and completes one `recvFrom`.
+
+**Then:** the driver's single record reports the round-trip fields as UD1 (`recv=some`, `failureVoice=none`,
+`payloadHex` byte-identical to `sentPayloadHex` with both lengths bound to their own hex fields, `srcHost` /
+`srcPort` equal to the sender's bound `senderHost` / `senderPort`, `truncated=false`, `datagramSize` equal to
+the payload byte count) **and** the owner-lane fields: `ownerWorker` is the pinned owner worker index observed
+on the opening step and `deliverWorker` is the worker index observed when the receive completion resumes the
+driver, both bound as decimal integers and equal (`deliverWorker = ownerWorker = 0`), with no `foreignLane`
+field in the record.
+
+**Why:** Q7 — the pinned variant exists because one dispatch lane seeing all completions is the consumer's
+architecture; this pins that shape on datagrams, and binding both worker indexes as integers rejects a token
+or a foreign-lane delivery.
+
+**Fields bound:** `recv`, `failureVoice`, `sentPayloadHex`, `sentPayloadLen`, `payloadHex`, `payloadLen`,
+`srcHost`, `srcPort`, `senderHost`, `senderPort`, `truncated`, `datagramSize`, `ownerWorker`, `deliverWorker`.
+
+**Same-run detector controls:** `hex_len_ok`, `hex_equal_ok`, `field_is_false`, `field_is_none` and
+`is_decimal` each carry positive and negative controls in the same invocation; the absence detector
+`field_absent_ok` accepts a synthetic record without `foreignLane` and rejects the same record carrying
+`foreignLane=1`. A control that fails to fire is setup (exit `2`), never a `Then`.
+
+**Base observation:** see the slice-2 base observation above (shared base at `854e362` plus the status-`3`
+probe at slice 2's pre-state).
+
+## UD5 — a pinned datagram operation off its owner lane refuses with its exact voice
+
+**Actor:** the same temporary native driver, now firing one pinned datagram operation from a step whose lane
+is not the owner (another worker of the same executor, worker `1`).
+
+**Boundary:** the owner gate at the public pinned route — the refusal the operation itself reports.
+
+**Given:** as UD4; the off-owner step fires on another worker of the same executor and carries no owner-stop
+capability for the operation's owner lane.
+
+**When:** the off-owner step submits one pinned datagram operation (`sendTo` with the attempt payload) to the
+armed receiver.
+
+**Then:** the operation refuses with the exact per-operation owner-refusal sentence in the established shape
+(`Udp.PinnedClient.sendTo: the step is firing on worker 1, not the owner worker 0 (or it is on another
+executor)`), parsed by `lane_refusal_parse` so the voice, the attempt worker index and the owner worker index
+are all bound and equal to the record's `foreignLane` and `ownerWorker` fields; `sendResult=error` and the
+whole sentence is anchored. The driver then completes an owner-lane control round-trip on the same armed
+receiver and reports no delivery for the refused attempt: the received `payloadHex` is byte-identical to the
+control `sentPayloadHex` and differs from `attemptPayloadHex`, with every length derived from its own hex
+field, `truncated=false`, `datagramSize` equal to the control payload length, and the source equal to the
+sender's bound endpoint. The detector's control in the same run rejects synthetic defective sentences (wrong
+operation voice, missing owner index, near-miss trailing period) and accepts the well-formed sentence for each
+of the three operation voices.
+
+**Why:** the pinned surface's safety promise — a foreign lane must never deliver or observe another lane's
+datagram state.
+
+**Fields bound:** `recv`, `failureVoice`, `sentPayloadHex`, `sentPayloadLen`, `payloadHex`, `payloadLen`,
+`attemptPayloadHex`, `attemptPayloadLen`, `srcHost`, `srcPort`, `senderHost`, `senderPort`, `truncated`,
+`datagramSize`, `ownerWorker`, `foreignLane`, `sendResult`, `sendVoice`, `deliverWorker`.
+
+**Same-run detector controls:** `lane_refusal_parse` accepts each of the exact `sendTo`, `recvFrom` and
+`close` sentences with bound attempt and owner indexes and rejects another operation's voice, a sentence
+missing the owner index and a near-miss sentence; `hex_len_ok`, `hex_equal_ok`, `field_is_false`,
+`field_is_none` and `is_decimal` carry their positive and negative controls in the same run. A control that
+fails to fire is setup (exit `2`), never a `Then`.
+
+**Base observation:** see the slice-2 base observation above (shared base at `854e362` plus the status-`3`
+probe at slice 2's pre-state).
 
 ## PARSER — record-reader self-test
 
