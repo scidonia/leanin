@@ -58,7 +58,15 @@ cancellation of operations on an already-returned `Process` does not signal that
 cancelled before the delivery claim stays cleanup-only, `SIGKILL`-attempted and tracked until reap; from the
 instant the delivery claim returns true with the completed-settlement reservation held, a later cancellation
 loses and the caller receives the handle; a cancellation that finalizes before the claim returns true leaves
-any live child cleanup-owned and the caller sees cancellation; callers kill returned children explicitly. -/
+any live child cleanup-owned and the caller sees cancellation; callers kill returned children explicitly.
+
+`withSpawn` and `withSpawnPinned` are the scoped forms: the launch runs on an internal task with its own
+token, and on every exit path of the body — a normal return, an `EAsync` channel-value error, and task
+cancellation — the bracket kills the delivered child with signal 9 and awaits its reap before it returns. A
+failed launch is delivered as the typed `SpawnError` value on the success channel, and a kill refusal carrying
+the documented already-terminated ESRCH render is tolerated while the reap still completes through the retained
+termination result. `Runtime.Scope.cancelNow` and a VM abort on their own dispatch no teardown; a raw
+IO-lift step-`throw` in the body is outside the guarantee. -/
 
 namespace LeanIn.Net.Process
 
@@ -192,6 +200,159 @@ public def kill (process : Process) (signal : Nat := 9) : LeanIn.Task.EAsync IO.
   if signal == 0 || signal > 64 then
     throw (.userError s!"Process.kill: signal {signal} is outside the supported 1..64 range")
   LeanIn.Runtime.Io.processKill process signal.toUInt32
+
+/-- The value an internal launch task settles with: the launch's outer `IO.Error` channel around its typed
+`SpawnError` result. -/
+private abbrev LaunchValue := Except IO.Error (Except SpawnError Process)
+
+/-- Carry a launch whose channel is `SpawnError` as an inner-`Except` value on an `IO.Error` channel. -/
+private def captureSpawn {α : Type} (a : LeanIn.Task.EAsync SpawnError α) :
+    LeanIn.Task.EAsync IO.Error (Except SpawnError α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+/-- Await a plain join cell asynchronously. -/
+private def awaitJoinCell {α : Type} (j : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => do
+    match ← LeanIn.Task.Join.value? j with
+    | some v => k v ctx
+    | none => LeanIn.Task.Join.onReady j ctx k⟩
+
+/-- Re-expose an `EAsync IO.Error` action as an `Async` that throws its channel error, so a finalizer step that
+fails is reported through the cleanup token's step-failure handler rather than a channel value. -/
+private def asThrowing {α : Type} (a : LeanIn.Task.EAsync IO.Error α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => a.step (fun r ctx' =>
+    match r with
+    | .ok v => k v ctx'
+    | .error e => throw e) ctx⟩
+
+/-- The documented prefix of the kill refusal for a child that has already exited or been reaped. The numeric
+libuv status that follows it is platform-rendered. -/
+private def alreadyTerminated (e : IO.Error) : Bool :=
+  (toString e).startsWith "signalling a child process failed: ESRCH"
+
+/-- Kill a delivered child with SIGKILL and await its reap. A kill refusal carrying the documented
+already-terminated render is tolerated and the reap still waits on the retained termination result; any other
+kill failure skips the wait and fails the teardown. -/
+private def teardownProcess (p : Process) : LeanIn.Task.EAsync IO.Error Unit := do
+  let killOutcome : Except IO.Error Unit ←
+    try
+      LeanIn.Net.Process.kill p 9
+      pure (.ok ())
+    catch e =>
+      if alreadyTerminated e then pure (.ok ())
+      else pure (.error e)
+  match killOutcome with
+  | .error e => throw e
+  | .ok () =>
+      let _ ← LeanIn.Net.Process.wait p
+      pure ()
+
+/-- The launch task's body: run the launch on the internal task's fresh token, publish a delivered handle to
+`slot` before completing, and return the launch outcome as the task's value. -/
+private def launchAct (slot : IO.Ref (Option Process))
+    (launch : LeanIn.Task.EAsync IO.Error (Except SpawnError Process)) :
+    LeanIn.Task.Async LaunchValue :=
+  ⟨fun k ctx => launch.step (fun r ctx' => do
+      match r with
+      | .ok (.ok p) => slot.set (some p)
+      | _ => pure ()
+      k r ctx') ctx⟩
+
+/-- The sentinel value an internal launch task settles with when its token is cancelled. -/
+private def cancelledLaunch : LaunchValue :=
+  .error (.userError "Process.withSpawn: the internal launch was cancelled")
+
+/-- Run the body on the caller's token after the internal launch task settles. The publication cell is resolved
+before the first suspension so a finalizer started concurrently can always await the internal task. -/
+private def bracketBody {α : Type} (slot : IO.Ref (Option Process))
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task LaunchValue)))
+    (launch : LeanIn.Task.EAsync IO.Error (Except SpawnError Process))
+    (body : Process → LeanIn.Task.EAsync IO.Error α) :
+    LeanIn.Task.EAsync IO.Error (Except SpawnError α) := do
+  let t ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (launchAct slot launch))
+  let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+  let _ ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve pubCell push (some t)))
+  let v ← LeanIn.Task.Async.await t
+  match v with
+  | .ok p =>
+      let r ← body p
+      pure (.ok r)
+  | .error sp => pure (.error sp)
+
+/-- The finalizer: await the published internal task, cancel its token, await its settlement, and tear down only
+the handle the launch delivered into the slot. -/
+private def reap (slot : IO.Ref (Option Process))
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task LaunchValue))) :
+    LeanIn.Task.Async Unit := do
+  match ← awaitJoinCell pubCell with
+  | none => pure ()
+  | some t =>
+      let push ← LeanIn.Task.Async.resumeShared
+      let _ ← LeanIn.Task.Async.ofIO
+        (LeanIn.Task.Task.cancel t push cancelledLaunch)
+      let _ ← LeanIn.Task.Async.await t
+      let delivered ← LeanIn.Task.Async.ofIO slot.get
+      match delivered with
+      | none => pure ()
+      | some p => asThrowing (teardownProcess p)
+
+/-- **Run `body` over a child process, killing and reaping the child on every exit path.** The launch runs on an
+internal task with its own token, so a cancelled caller cannot lose its cancellation claim to the launch's
+completed-settlement reservation; the caller's token stays cancellable throughout the body. The body receives
+the delivered handle and runs on the caller's token.
+
+On ordinary completion the finalizer runs before the value is delivered; a teardown failure is thrown instead
+of the body's value or channel error, while a body channel error is preserved unchanged when the teardown
+succeeded. Cancelling the enclosing task mid-body runs the finalizer exactly once through the settlement
+protocol and the cell settles with the cancellation value only after the teardown is accounted. A failed
+launch is delivered as the typed `SpawnError` value on the success channel: `withSpawn` returns `EAsync IO.Error (Except SpawnError α)`. The
+covered failure shapes are `EAsync` channel-value errors and task cancellation; a raw IO-lift step-`throw` in
+the body is outside the guarantee because `Async.finally` calls `body.step` with no exception handler, so the
+finalizer would not run.
+
+The teardown kills with signal 9 and awaits the reap; a kill refusal carrying the documented already-terminated
+render (`signalling a child process failed: ESRCH`) is tolerated and the reap still completes through the
+retained termination result. `Runtime.Scope.cancelNow` and a VM abort on their own flip the token flag only and
+dispatch no finalizer, so they are outside the guarantee. -/
+public def withSpawn (file : String) (args : Array String := #[]) (cwd : String := "")
+    (env : Option (Array (String × String)) := none)
+    (body : Process → LeanIn.Task.EAsync IO.Error α) :
+    LeanIn.Task.EAsync IO.Error (Except SpawnError α) :=
+  ⟨fun k ctx => do
+    let slot ← IO.mkRef (none : Option Process)
+    let pubCell ← LeanIn.Task.Join.new
+      (α := Option (LeanIn.Task.Task LaunchValue))
+    let launch := captureSpawn (spawn file args cwd env)
+    let wrapped := LeanIn.Task.Async.«finally»
+      (bracketBody slot pubCell launch body)
+      (reap slot pubCell)
+    wrapped.step k ctx⟩
+
+/-- **Run `body` over a child process launched pinned to the calling step's owner route.** The composition and
+teardown are `withSpawn`'s, with the launch delegated to `spawnPinned`, so the pinned validation and its
+`Process.spawnPinned: ...` refusals are inherited verbatim and the born-pinned stdio ends arrive on the
+delivered handle. The internal launch task lands on the calling step's context route; on an executor whose
+shift drains only the pinned lane, the bracket step must fire under a pinned-routed context so the launch task
+is drained there. `kill` takes the shared route, so the finalizer can tear the child down from its non-owner
+dispatch; a born-pinned wait wakes through the owner lane's pinned route recorded at launch when it parks, and
+an already-retained terminal result resumes the waiter inline, so the teardown wait's wake lane is
+scheduler-dependent. The same exit-path guarantees, typed launch failure, already-terminated tolerance, and
+covered-failure boundaries as `withSpawn` apply; `Runtime.Scope.cancelNow` and VM abort on their own dispatch
+no finalizer. -/
+public def withSpawnPinned (file : String) (args : Array String := #[]) (cwd : String := "")
+    (env : Option (Array (String × String)) := none)
+    (body : Process → LeanIn.Task.EAsync IO.Error α) :
+    LeanIn.Task.EAsync IO.Error (Except SpawnError α) :=
+  ⟨fun k ctx => do
+    let slot ← IO.mkRef (none : Option Process)
+    let pubCell ← LeanIn.Task.Join.new
+      (α := Option (LeanIn.Task.Task LaunchValue))
+    let launch := captureSpawn (spawnPinned file args cwd env)
+    let wrapped := LeanIn.Task.Async.«finally»
+      (bracketBody slot pubCell launch body)
+      (reap slot pubCell)
+    wrapped.step k ctx⟩
 
 /-- The child's decimal pid. -/
 public def pid (process : Process) : UInt32 := LeanIn.Runtime.processPid process

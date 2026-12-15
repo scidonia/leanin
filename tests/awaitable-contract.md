@@ -1,4 +1,4 @@
-# Awaitable channel receives, sends, spawn-and-join and mixed racing in compiled machines
+# Awaitable channel receives, sends, spawn-and-join, mixed racing and `select!` in compiled machines
 
 A compiled `async def` machine awaits `LeanIn.Task.Sync.Channel.recv` and `Channel.send` through
 `LeanIn.Async.awaitOp` and binds the result without an ascription: the compiler learns the receive's
@@ -11,17 +11,22 @@ composed from those classified operations: two wrapper machines funnel their res
 first-wins `RawCell` and the racing body joins the winner and both wrappers. These checks pin that surface at
 the public `awaitcontrols` executable, whose probe modes run the machines as the root computation of
 `Runtime.runVirtual` against a fresh single-carrier executor and a fresh `HarnessClock`, and read the
-`awaitable|scenario=...` record the executable prints.
+`awaitable|scenario=...` record the executable prints. The `select!` scenarios drive the macro's expansion
+in plain compiler-free `EAsync` bodies over a channel receive and a timer (SE1, SE2), consume a three-branch
+`select!` helper from a compiled machine body through the ascribed `awaitOp` route (SE3), and cancel a
+selecting task parked inside a two-branch `select!`, observing its handle cell and both still-live losers
+(SE4).
 
 Command: `nix develop -c bash tests/awaitable-contract.sh AC1` (likewise `AC2`, `AJ1`, `AR1`, `AR2`, `AA1`,
-`AA2`, `AA3`), from the repository root.
+`AA2`, `AA3`, `SE1`, `SE2`, `SE3`, `SE4`), from the repository root.
 
 ## The fixture
 
 The script builds `awaitcontrols` and runs one mode of `lake exe awaitcontrols`: `--chan-recv-typed` for AC1,
 `--chan-send-typed` for AC2, `--spawn-join-typed` for AJ1, `--race-timer-first` for AR1,
-`--race-loser-consumes` for AR2, `--affinity-serve` for AA1, `--affinity-close` for AA2, and
-`--cancel-not-withdrawn` for AA3. For AC1, AC2
+`--race-loser-consumes` for AR2, `--affinity-serve` for AA1, `--affinity-close` for AA2,
+`--cancel-not-withdrawn` for AA3, `--select-timer-first` for SE1, `--select-channel-first` for SE2,
+`--select-three-branch` for SE3, and `--select-cancel-losers` for SE4. For AC1, AC2
 and AJ1 each mode runs three machines in the same
 invocation: the un-ascribed machine under test, the ascribed control with the result type written outside
 the awaited operation or join, and a third machine on the same spelling — for AC1 and AC2 the other channel
@@ -39,7 +44,17 @@ mode runs one machine parked on an awaited typed receive against a metered singl
 step parks the receive, a FIFO sentinel spawned after it opens the parked gate, the probe cancels the handle
 with its own cancellation value, and a foreign stock-task thread then `trySend`s the payload to the still-parked
 receive; the probe records the delivered receive, the body's completion flag, the handle cell and `tryRecv`
-after the serve.
+after the serve. The select modes run `select!` bodies whose branches carry distinct value types: SE1 and
+SE2 run plain compiler-free `EAsync IO.Error` root bodies over one fresh capacity-one channel and harness
+clock, with one branch recording a `RecvResult Nat` receive and one branch a `Unit` timer; SE1 leaves the
+channel empty and sends the payload only after the timer wins, while SE2 preloads the channel and advances
+the harness clock after the channel wins. SE3 runs a compiled `async def` machine that awaits a
+three-branch `select!` helper through the ascribed `awaitOp` route, keeps the report live across a second
+`sleepRaw` suspension, and renders a channel receive, a timer and a nested `async def` machine application
+by their own value types. SE4 spawns a plain `EAsync` selecting body as the root of one `Handle.spawn`
+computation on a metered single-carrier executor, parks it inside a two-branch `select!` behind a FIFO
+sentinel, cancels the handle with its own cancellation value, then serves the channel loser from a foreign
+stock-task thread and advances the harness clock for the timer loser.
 
 The script addresses record fields by name, never by position, and derives the received or consumed value
 from the record's own `payload` field rather than retyping it. Each scenario also runs a same-run checker
@@ -52,7 +67,14 @@ values stay plausible thread ids while the continuation-on-carrier relation brea
 replaced with `recv=value:<payload>`, the wrong outcome shape with every token still present; for AA3 the
 record's `handleCell` is replaced with the body's completion shape `ok:value:<payload>`, and separately its
 `channelAfter` is replaced with `value:<payload>` (the waiter-skipped shape), each near-miss keeping the
-payload and value tokens present elsewhere. Those controls validate the checker, not the library.
+payload and value tokens present elsewhere; for SE1 a `loserRecv` value is changed to a value other than
+the payload while `value:` and the payload token remain present elsewhere; for SE2 the `winner` field is
+replaced with the losing timer's `timed` rendering; for SE3 the `machineLoser` field is replaced with the
+channel branch's `value:<payload>` rendering, a shape an `Except IO.Error Nat` branch cannot produce; for
+SE4 the `handleCell` field is replaced with the body's completion shape `ok:value:<payload>`, and
+separately its `loserRecv` is replaced with the `error` reading of a losing receive that never recorded a
+delivered result (the waiter-skipped reading), with the payload token still present elsewhere. Those
+controls validate the checker, not the library.
 
 No scenario reaches a network service, a model, or a live clock: the channel and machines are in-process,
 the harness clock is in-memory and stepped by the probe, and the record is the probe's own annotation of the
@@ -414,12 +436,231 @@ message is consumed by the still-parked waiter rather than left for a later rece
 showed completion winning, whose channel still held the message, or whose body never received it breaks that
 promise.
 
+## SE1 — a two-branch `select!` over an empty channel and a timer selects the timer and leaves the losing receive live
+
+**Actor.** The `select!` macro's expansion, exercised by the `awaitcontrols` executable's
+`--select-timer-first` mode: the plain compiler-free `EAsync IO.Error` root body `se1Body`, whose two
+branches are a recording channel receive and a one-tick harness-clock timer.
+
+**Boundary.** One invocation of `nix develop -c bash tests/awaitable-contract.sh SE1`, which builds and runs
+`lake exe awaitcontrols --select-timer-first` and reads the single record
+`awaitable|scenario=SE1|payload=...|winner=...|send=...|loserRecv=...`.
+
+**Given.** One fresh single-carrier executor, one fresh harness clock and one capacity-one open empty
+`Channel Nat`, plus a `Join Unit` loser completion cell and an empty `Option (RecvResult Nat)` ref.
+`se1Body` runs `select!` with two branches: `r ← recordingRecv ch loserRef (Join.resolve loserDone push ())`
+whose handler receives the channel branch's own `RecvResult Nat` value and returns `SelectWinner.recv r`,
+and `_ ← clock.sleep 1` whose handler receives the timer branch's own `Unit` value and returns
+`SelectWinner.timed`; `recordingRecv` awaits `Channel.recv ch`, records the delivered `RecvResult Nat` in
+`loserRef` after it returns and resolves `loserDone`. The channel is empty, so the timer is the first-ready
+branch and wins, while the losing receive stays parked. After the winner the body sends the probe payload
+`41` through the typed `Channel.send` spelling (`Channel.send ch probePayload`), awaits `loserDone`, and
+reads `loserRef`.
+
+**When.** The executable runs `se1Body` as the root computation of `Runtime.runVirtual` and prints the
+scenario's single record.
+
+**Then.** Exactly one `awaitable|scenario=SE1|` record exists with the fields `scenario`, `payload`,
+`winner`, `send` and `loserRecv`:
+
+| field | requirement |
+| --- | --- |
+| `payload` | `41` |
+| `winner` | `timed` |
+| `send` | `sent` |
+| `loserRecv` | `value:` followed by the record's own `payload` field |
+
+`winner=timed` is the timer branch's rendering: the channel was empty and the timer became ready first, and
+the handler received the timer branch's `Unit` type rather than the channel's. `send=sent` is the typed
+send's committed result after the winner. `loserRecv` is the losing channel branch's recorded delivered
+result: the still-parked receive consumed the message sent after the winner and delivered it as
+`value:` followed by the payload, the channel branch's own `RecvResult Nat` rendering. A wrong branch shape
+cannot produce a passing record because the two handlers render their own value types (`Unit` as `timed`,
+`RecvResult Nat` as `value:<n>`). A field-order permutation must be accepted, and a record whose `loserRecv`
+names a value other than its own `payload` while `value:` and the payload token remain present elsewhere
+must be rejected.
+
+**Why.** A two-branch `select!` over an empty channel and a timer should select the timer and leave the
+losing receive alive to consume a later message, with each handler bound at its branch's own value type; a
+record that selected the channel, delivered a different value to the loser, or failed to record the loser's
+consumption breaks that promise.
+
+## SE2 — a two-branch `select!` over a preloaded channel and a timer selects the channel and leaves the losing timer live
+
+**Actor.** The `select!` macro's expansion, exercised by the `awaitcontrols` executable's
+`--select-channel-first` mode: the plain compiler-free `EAsync IO.Error` root body `se2Body`, whose two
+branches are a preloaded channel receive and a recording one-tick harness-clock timer.
+
+**Boundary.** One invocation of `nix develop -c bash tests/awaitable-contract.sh SE2`, which builds and runs
+`lake exe awaitcontrols --select-channel-first` and reads the single record
+`awaitable|scenario=SE2|payload=...|winner=...|timerLoser=...`.
+
+**Given.** One fresh single-carrier executor, one fresh harness clock and one capacity-one open `Channel Nat`
+preloaded through `trySend` with the probe payload `41` before the select, plus a `Join Unit` timer
+completion cell and a Boolean ref initially `false`. `se2Body` runs `select!` with two branches:
+`r ← LeanIn.Task.Sync.Channel.recv ch` whose handler receives the channel branch's own `RecvResult Nat`
+value and returns `SelectWinner.recv r`, and `_ ← recordingTimer clock 1 timerDoneRef (Join.resolve
+timerDone push ())` whose handler receives the timer branch's own `Unit` value and returns
+`SelectWinner.timed`; `recordingTimer` awaits `clock.sleep 1`, sets the completion ref `true` after it
+returns and resolves `timerDone`. The channel already holds the payload, so the receive is first-ready and
+wins, while the losing timer stays live. After the winner the body explicitly advances the fresh harness
+clock through `HarnessClock.advance`, awaits `timerDone` when the advance reports a fired timer, and reads
+the completion ref.
+
+**When.** The executable runs `se2Body` as the root computation of `Runtime.runVirtual` and prints the
+scenario's single record.
+
+**Then.** Exactly one `awaitable|scenario=SE2|` record exists with the fields `scenario`, `payload`,
+`winner` and `timerLoser`:
+
+| field | requirement |
+| --- | --- |
+| `payload` | `41` |
+| `winner` | `value:` followed by the record's own `payload` field |
+| `timerLoser` | `done` |
+
+`winner` is the channel branch's rendering: the preloaded receive completed first and its handler received
+the branch's own `RecvResult Nat` value, delivering `value:` followed by the payload the probe placed in
+the channel. `timerLoser=done` is the losing timer branch's completion after the harness clock advance, so
+the non-selected branch stayed live and fired when its deadline passed. The branch handlers render their
+own value types (`RecvResult Nat` as `value:<n>`, `Unit` as `timed`), so swapped branch shapes cannot
+produce a passing record. A field-order permutation must be accepted, and a record whose `winner` is
+replaced with the losing timer's `timed` rendering must be rejected.
+
+**Why.** A two-branch `select!` over an already-ready channel receive and a timer should select the channel
+and deliver the received payload at the channel branch's own type while leaving the losing timer alive to
+fire on advance; a record that preferred the timer, delivered a different value, or reported the losing
+timer pending breaks that promise.
+
+## SE3 — a three-branch `select!` over channel, timer and machine preserves each branch's value type through the machine-body route
+
+**Actor.** The compiled `async def` machine `se3Machine`, exercised by the `awaitcontrols` executable's
+`--select-three-branch` mode: it consumes the `select!`-using helper `sel3Helper` through
+`let out : Sel3Report := await (LeanIn.Async.awaitOp push (sel3Helper ...))` with the result ascribed, then
+suspends once more on `sleepRaw` and returns the report.
+
+**Boundary.** One invocation of `nix develop -c bash tests/awaitable-contract.sh SE3`, which builds and runs
+`lake exe awaitcontrols --select-three-branch` and reads the single record
+`awaitable|scenario=SE3|payload=...|winner=...|send=...|channelLoser=...|machineLoser=...`.
+
+**Given.** One fresh single-carrier executor, one fresh harness clock and one capacity-one open empty
+`Channel Nat`, plus completion cells and refs for the channel and machine losers. The plain compiler-free
+helper `sel3Helper` runs `select!` with three branches: `r ← recordingRecv ch channelLoserRef
+(Join.resolve channelLoserDone push ())` whose handler receives the channel branch's own `RecvResult Nat`
+value and returns `SelectWinner.recv r`; `_ ← clock.sleep 1` whose handler receives the timer branch's own
+`Unit` value and returns `SelectWinner.timed`; and `r ← se3MachineBranch () push clock machineRef
+machineDone` whose handler receives the machine branch's own `Except IO.Error Nat` value and returns
+`SelectWinner.machine r`. `se3MachineBranch` is a nested `async def` machine that sleeps two ticks on the
+harness clock, records `.ok probePayload` and resolves `machineDone` after the sleep, and returns the
+payload. The channel is empty and the machine sleeps past the one-tick timer, so the timer wins. After the
+winner the helper sends the probe payload `41` through the typed `Channel.send` spelling, awaits
+`channelLoserDone`, advances the harness clock, awaits `machineDone`, and reads both loser refs. The
+compiled machine `se3Machine` consumes the helper through the ascribed `awaitOp` binding, keeps the report
+live across a second `sleepRaw` suspension of one tick, and returns it.
+
+**When.** The executable runs `se3Machine` as the root computation of `Runtime.runVirtual` and prints the
+scenario's single record.
+
+**Then.** Exactly one `awaitable|scenario=SE3|` record exists with the fields `scenario`, `payload`,
+`winner`, `send`, `channelLoser` and `machineLoser`:
+
+| field | requirement |
+| --- | --- |
+| `payload` | `41` |
+| `winner` | `timed` |
+| `send` | `sent` |
+| `channelLoser` | `value:` followed by the record's own `payload` field |
+| `machineLoser` | `ok:` followed by the record's own `payload` field |
+
+`winner=timed` is the one-tick timer branch's rendering. `send=sent` is the helper's typed send after the
+winner. `channelLoser` is the losing channel branch's delivered result: its still-parked receive consumed
+the post-winner message and delivered `value:` followed by the payload at its own `RecvResult Nat` type.
+`machineLoser=ok:` followed by the payload is the losing nested-machine branch's completed result at its
+own `Except IO.Error Nat` type after the clock advance, recorded by `se3MachineBranch` itself. Each field
+is rendered by its branch's own value type (`Unit` as `timed`, `RecvResult Nat` as `value:<n>`, `Except
+IO.Error Nat` as `ok:<n>` or `error:<message>`), so the record shows all three branch types preserved. A
+field-order permutation must be accepted, and a record whose `machineLoser` is replaced with the channel
+branch's `value:<payload>` rendering — a shape an `Except IO.Error Nat` branch cannot produce, with the
+payload token still present elsewhere — must be rejected.
+
+**Why.** A three-branch `select!` over channel, timer and machine should expand to the homogeneous select
+with the right-associated `Sum` wrapping, deliver each branch's own value type to its handler, and remain
+consumable from a compiled machine body through the ascribed `awaitOp` route with the report live across
+another suspension; a record that lost a branch's type, delivered a different payload, or showed a loser
+stalled breaks that promise.
+
+## SE4 — cancelling a selecting task settles its handle cell and leaves every loser live
+
+**Actor.** The selecting task `se4SelectBody` (a plain `EAsync IO.Error Unit` body spawned as the root of
+one `Runtime.Handle.spawn` computation and parked inside a two-branch `select!`), cancelled by the probe
+with its own cancellation value, exercised by the `awaitcontrols` executable's `--select-cancel-losers`
+mode.
+
+**Boundary.** One invocation of `nix develop -c bash tests/awaitable-contract.sh SE4`, which builds and runs
+`lake exe awaitcontrols --select-cancel-losers` and reads the single record
+`awaitable|scenario=SE4|payload=...|handleCell=...|loserRecv=...|timerLoser=...`.
+
+**Given.** One fresh metered single-carrier executor with one carrier, one fresh harness clock and one
+capacity-one open empty `Channel Nat`, plus gates for start, parked, send, served and timer, and refs for
+the channel loser's receive and the timer loser's completion. `se4SelectBody` opens the start gate and then
+parks inside `select!` with two branches: `r ← recordingRecv ch loserRef servedGate.open` whose handler
+receives the channel branch's own `RecvResult Nat` value and returns `SelectWinner.recv r`, and
+`_ ← recordingTimer clock 1 timerDoneRef timerGate.open` whose handler receives the timer branch's own
+`Unit` value and returns `SelectWinner.timed`; `recordingRecv` records the delivered result in `loserRef`
+and opens `servedGate` after it returns, and `recordingTimer` sets the completion ref `true` and opens
+`timerGate` after its sleep returns. The body is the root of one `Handle.spawn` computation and a FIFO
+sentinel is spawned after it on the same single carrier, so the sentinel runs only after the body's first
+step has parked the select and opens the parked gate. The probe waits on the start and parked gates,
+cancels the handle with
+`LeanIn.Task.Task.cancel handle push (.error (IO.userError "se4-cancelled"))`, releases a foreign stock
+`IO.asTask` dedicated worker through the send gate to `Channel.trySend ch probePayload push`, waits on
+`servedGate`, advances the harness clock and waits on `timerGate` when the advance reports a fired timer,
+and waits for the foreign task; it then reads `Join.value? handle.cell`, the channel loser's ref and the
+timer loser's ref. The foreign thread's outcome guards all three readings, and the carrier is stopped and
+joined on the probe's exit path. Every ordering is gate-controlled; no sleep, live clock or network decides
+it.
+
+**When.** The executable runs `se4SelectBody` as a root computation of `Handle.spawn`, cancels the handle
+after the select parks, releases the foreign thread to serve the payload, advances the harness clock, and
+prints the scenario's single record.
+
+**Then.** Exactly one `awaitable|scenario=SE4|` record exists with the fields `scenario`, `payload`,
+`handleCell`, `loserRecv` and `timerLoser`:
+
+| field | requirement |
+| --- | --- |
+| `payload` | `41` |
+| `handleCell` | `error:se4-cancelled` |
+| `loserRecv` | `value:` followed by the record's own `payload` field |
+| `timerLoser` | `done` |
+
+`handleCell=error:se4-cancelled` is the handle cell's first-wins settlement: cancellation won with the
+cancellation value the probe passed, while the select's own completion never settled the cell — the
+completion-won shape would be `ok:unit` or `ok:value:` followed by the record's own `payload`.
+`loserRecv` is the losing channel branch's recorded delivered result: the still-parked receive was served
+the message the foreign thread sent after the cancel and delivered `value:` followed by the payload, so the
+channel loser stayed live. `timerLoser=done` is the losing timer branch's completion after the harness
+clock advance, so the timer loser also stayed live. An `error` in any field fails the assertion — the
+probe's failure path emits the full record shape with `error` values and exits 0, so the shell Then detects
+it. A field-order permutation must be accepted; replacing `handleCell=error:se4-cancelled` with
+`handleCell=ok:value:` followed by the record's own `payload` — the body's completion shape, with the
+payload and value tokens still present elsewhere — must be rejected; and replacing `loserRecv=value:`
+followed by the record's own `payload` with `loserRecv=error` — the waiter-skipped reading in which the
+losing receive never recorded a delivered result, with the payload token still present elsewhere — must be
+rejected.
+
+**Why.** Cancelling the task that is parked inside a `select!` should settle its handle cell with the
+caller's cancellation value first-wins over the select while every loser stays live: the channel loser still
+consumes a later message and the timer loser still fires when the harness clock advances; a record whose
+handle showed completion winning, whose channel loser did not record the later message, or whose timer loser
+never fired breaks that promise.
+
 ## Exit codes
 
 | status | meaning |
 | --- | --- |
 | 0 | every assertion of the selected scenario holds |
-| 1 | the selected scenario's own Then failed: `payload` is not `41`, a delivered receive result is not `value:` followed by the record's own `payload`, a send result is not `sent`, a joined result is not `ok:` or `error:aj1-callee-failed-` followed by the record's own `payload`, a race winner is not `timed`, a race timer wrapper is not `ok:unit`, a race channel wrapper is not `ok:closed` (AR1) or `ok:value:` followed by the record's own `payload` (AR2), a race record carries an `error` outcome field, an affinity thread id is not a nonzero decimal or `continuationTid` does not equal `carrierTid` or `senderTid` equals `carrierTid`, an affinity receive result is not `value:` followed by the record's own `payload` (AA1) or `closed` (AA2), an affinity record carries an `error` outcome field, a cancelled body's receive result is not `value:` followed by the record's own `payload`, its completion flag is not `yes`, its handle cell is not `error:aa3-cancelled`, or its channel-after probe is not `empty` |
+| 1 | the selected scenario's own Then failed: `payload` is not `41`, a delivered receive result is not `value:` followed by the record's own `payload`, a send result is not `sent`, a joined result is not `ok:` or `error:aj1-callee-failed-` followed by the record's own `payload`, a race winner is not `timed`, a race timer wrapper is not `ok:unit`, a race channel wrapper is not `ok:closed` (AR1) or `ok:value:` followed by the record's own `payload` (AR2), a race record carries an `error` outcome field, an affinity thread id is not a nonzero decimal or `continuationTid` does not equal `carrierTid` or `senderTid` equals `carrierTid`, an affinity receive result is not `value:` followed by the record's own `payload` (AA1) or `closed` (AA2), an affinity record carries an `error` outcome field, a cancelled body's receive result is not `value:` followed by the record's own `payload`, its completion flag is not `yes`, its handle cell is not `error:aa3-cancelled`, or its channel-after probe is not `empty`, a select! winner is not `timed` (SE1, SE3) or `value:` followed by the record's own `payload` (SE2), a select! send result is not `sent` (SE1, SE3), a select! losing channel receive is not `value:` followed by the record's own `payload` (SE1, SE3, SE4), a select! losing timer is not `done` (SE2, SE4), a nested machine branch is not `ok:` followed by the record's own `payload` (SE3), or a cancelled selecting task's handle cell is not `error:se4-cancelled` (SE4) |
 | 2 | setup failure: the target did not build, the executable did not run or exited nonzero, the record is absent, repeated or malformed, a field order permutation was rejected, a mutated result was accepted, or the watchdog expired |
 
 ## Limits
@@ -471,5 +712,13 @@ promise.
   handle.cell`. The cancel-before-root-fires ordering is out of scope: cancelling before the machine's root item
   fires skips the body — a different outcome the gates exclude by cancelling only after the parked gate — so
   this scenario does not assert what a receiver observes when the body never runs.
+- SE1-SE4 exercise `select!` only at the arities and operand mix each scenario names: two-branch channel-or-
+  timer selects in plain compiler-free `EAsync` bodies (SE1, SE2), one three-branch channel/timer/nested-
+  machine select consumed from a compiled machine body through the ascribed `awaitOp` route (SE3), and one
+  cancelled two-branch selecting task on a metered single-carrier executor (SE4). They do not assert
+  single-branch rejection or its diagnostic, malformed branch patterns, hygiene of repeated binder names,
+  four or more branches, an all-`EAsync` branch set in an `EAsync`-resolved do-block, tie-breaking between
+  branches already ready together, a channel-won timer-loser race beyond SE2's explicit advance, or
+  loser cancellation (the losers stay live).
 - The record is the probe executable's own annotation. These outcomes can falsify the behavior they pin and
   cannot establish that the surface is adequate.

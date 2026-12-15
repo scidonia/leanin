@@ -2056,6 +2056,479 @@ private def pp4Mode (self tmp : String) : IO (Except ScenarioFailure Unit) := do
         | .ok () => pure result
   catch err => pure (.error (.scenario (toString err)))
 
+/-! ## SS1-SS4 — scoped spawn contract drivers -/
+
+/-- A block child whose spawn record carries the scenario's own route and case. -/
+private def spawnBlockLabeled (route label self fifo : String) :
+    LeanIn.Task.EAsync IO.Error LeanIn.Net.Process.Process := do
+  let r ← spawnC self #["child", "block", fifo] "" none
+  match ← describeSpawn route label r with
+  | some p => pure p
+  | none => throw (.userError "processTest: the block child was not spawned")
+
+/-- One manual spawn-without-bracket control on a fresh carrier loop: spawn a block child, optionally record a
+body-error annotation without waiting or killing, attempt the release and require its refusal to name the
+spawned pid, then kill, wait, and retry the release with the FIFO writer held throughout. -/
+private def manualBlockLeakControl (route label self tmp : String) (annotate : Bool) :
+    IO (Except ScenarioFailure Unit) := do
+  let fifo := tmp ++ "/block.fifo"
+  try
+    IO.FS.withFile ⟨fifo⟩ .readWrite fun _writer => do
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let lp ← LeanIn.Runtime.Io.CarrierLoop.new
+      lp.bootstrap
+      LeanIn.Runtime.Io.registerCarrierLoop lp
+      match ← LeanIn.Runtime.runOn lp e (spawnBlockLabeled route label self fifo) with
+      | .error err => do
+          try lp.shutdownAndFree catch _ => pure ()
+          pure (.error (.scenario s!"the {label} control spawn program failed: {err}"))
+      | .ok p => do
+          let pid := LeanIn.Net.Process.pid p
+          if annotate then
+            say s!"process|bracket|route={route}|case={label}|result=error"
+          let refused? : Option IO.Error ←
+            try
+              lp.shutdownAndFree
+              pure none
+            catch err => pure (some err)
+          match refused? with
+          | none =>
+              pure (.error (.scenario
+                s!"the {label} release succeeded while its child was live"))
+          | some err => do
+              let message := sanitize (toString err)
+              say s!"process|release|route={route}|case={label}|attempt=1|result=refused|pid={pid}|message={message}"
+              match ← LeanIn.Runtime.runOn lp e (killWaitProg route label p) with
+              | .error err2 =>
+                  pure (.error (.scenario s!"kill/wait after the refusal failed: {err2}"))
+              | .ok () => do
+                  let retry? : Option IO.Error ←
+                    try
+                      lp.shutdownAndFree
+                      pure none
+                    catch err3 => pure (some err3)
+                  match retry? with
+                  | none => do
+                      say s!"process|release|route={route}|case={label}|attempt=2|result=ok"
+                      pure (.ok ())
+                  | some err3 =>
+                      pure (.error (.scenario s!"the retried release failed: {err3}"))
+  catch err => pure (.error (.scenario (toString err)))
+
+/-- Run scenario phases in order, stopping at the first failed one. -/
+private def runPhases (phases : List (IO (Except ScenarioFailure Unit))) :
+    IO (Except ScenarioFailure Unit) := do
+  let mut result : Except ScenarioFailure Unit := .ok ()
+  for phase in phases do
+    match result with
+    | .error _ => pure ()
+    | .ok () =>
+        match ← phase with
+        | .error f => result := .error f
+        | .ok () => pure ()
+  pure result
+
+/-! ## SS1 — the happy path reaps, on both routes, with the ESRCH render pinned by same-run observation -/
+
+private def ss1Phase0 (self tmp : String) : IO (Except ScenarioFailure Unit) :=
+  manualBlockLeakControl "carrier" "control" self tmp false
+
+private def ss1Phase1 (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  let fifo := tmp ++ "/block.fifo"
+  try
+    IO.FS.withFile ⟨fifo⟩ .readWrite fun _writer => do
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let lp ← LeanIn.Runtime.Io.CarrierLoop.new
+      lp.bootstrap
+      LeanIn.Runtime.Io.registerCarrierLoop lp
+      let prog : LeanIn.Task.EAsync IO.Error Unit := do
+        let r ← LeanIn.Net.Process.withSpawn self #["child", "block", fifo] "" none (fun _ => pure ())
+        match r with
+        | .ok () => monadLift (say "process|bracket|route=carrier|case=no-wait|result=ok")
+        | .error (.refused message) =>
+            throw (IO.userError s!"processTest: the bracket launch was refused: {message}")
+        | .error (.spawnFailed status name) =>
+            throw (IO.userError s!"processTest: the bracket launch failed ({status}) for {name}")
+      match ← LeanIn.Runtime.runOn lp e prog with
+      | .error err => do
+          try lp.shutdownAndFree catch _ => pure ()
+          pure (.error (.scenario s!"the carrier bracket program failed: {err}"))
+      | .ok () => do
+          let refused? : Option IO.Error ←
+            try
+              lp.shutdownAndFree
+              pure none
+            catch err => pure (some err)
+          match refused? with
+          | none => do
+              say "process|release|route=carrier|case=no-wait|attempt=1|result=ok"
+              pure (.ok ())
+          | some err =>
+              pure (.error (.scenario
+                s!"the no-wait release refused after the bracket returned: {err}"))
+  catch err => pure (.error (.scenario (toString err)))
+
+private def ss1Phase2a (self : String) : IO (Except ScenarioFailure Unit) := do
+  try
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let lp ← LeanIn.Runtime.Io.CarrierLoop.new
+    lp.bootstrap
+    LeanIn.Runtime.Io.registerCarrierLoop lp
+    let prog : LeanIn.Task.EAsync IO.Error Unit := do
+      let r ← spawnC self #["child", "exit", "7"] "" none
+      match ← describeSpawn "carrier" "render" r with
+      | none => throw (.userError "processTest: the render child was not spawned")
+      | some p => do
+          let t ← LeanIn.Net.Process.wait p
+          monadLift (say (terminationRecord "carrier" "render" t))
+          let refused ← try
+              let _ ← LeanIn.Net.Process.kill p 9
+              pure false
+            catch err =>
+              monadLift (say
+                s!"process|kill|route=carrier|case=render|signal=9|result=refused|message={sanitize (toString err)}")
+              pure true
+          unless refused do
+            throw (.userError "processTest: kill after the child exited was not refused")
+    match ← LeanIn.Runtime.runOn lp e prog with
+    | .error err => do
+        try lp.shutdownAndFree catch _ => pure ()
+        pure (.error (.scenario s!"the render program failed: {err}"))
+    | .ok () => do
+        let failed? : Option IO.Error ←
+          try
+            lp.shutdownAndFree
+            pure none
+          catch err => pure (some err)
+        match failed? with
+        | some err => pure (.error (.scenario s!"the render phase release failed: {err}"))
+        | none => pure (.ok ())
+  catch err => pure (.error (.scenario (toString err)))
+
+private def ss1Phase2b (self : String) : IO (Except ScenarioFailure Unit) := do
+  try
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let lp ← LeanIn.Runtime.Io.CarrierLoop.new
+    lp.bootstrap
+    LeanIn.Runtime.Io.registerCarrierLoop lp
+    let prog : LeanIn.Task.EAsync IO.Error Unit := do
+      let body : LeanIn.Net.Process.Process → LeanIn.Task.EAsync IO.Error Unit := fun p => do
+        let t ← LeanIn.Net.Process.wait p
+        monadLift (say (terminationRecord "carrier" "self-reap" t))
+      let r ← LeanIn.Net.Process.withSpawn self #["child", "exit", "7"] "" none body
+      match r with
+      | .ok () => monadLift (say "process|bracket|route=carrier|case=self-reap|result=ok")
+      | .error (.refused message) =>
+          throw (IO.userError s!"processTest: the self-reap launch was refused: {message}")
+      | .error (.spawnFailed status name) =>
+          throw (IO.userError
+            s!"processTest: the self-reap launch failed ({status}) for {name}")
+    match ← LeanIn.Runtime.runOn lp e prog with
+    | .error err => do
+        try lp.shutdownAndFree catch _ => pure ()
+        pure (.error (.scenario s!"the self-reap program failed: {err}"))
+    | .ok () => do
+        let failed? : Option IO.Error ←
+          try
+            lp.shutdownAndFree
+            pure none
+          catch err => pure (some err)
+        match failed? with
+        | some err => pure (.error (.scenario s!"the self-reap release failed: {err}"))
+        | none => do
+            say "process|release|route=carrier|case=self-reap|attempt=1|result=ok"
+            pure (.ok ())
+  catch err => pure (.error (.scenario (toString err)))
+
+private def ss1Phase3 (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  let fifo := tmp ++ "/block.fifo"
+  try
+    IO.FS.withFile ⟨fifo⟩ .readWrite fun _writer => do
+      let prog : LeanIn.Task.EAsync IO.Error Unit := do
+        let r ← LeanIn.Net.Process.withSpawn self #["child", "block", fifo] "" none (fun _ => pure ())
+        match r with
+        | .ok () => monadLift (say "process|bracket|route=default|case=no-wait|result=ok")
+        | .error (.refused message) =>
+            throw (IO.userError s!"processTest: the default bracket launch was refused: {message}")
+        | .error (.spawnFailed status name) =>
+            throw (IO.userError
+              s!"processTest: the default bracket launch failed ({status}) for {name}")
+      match ← runDefault prog with
+      | .error f => pure (.error f)
+      | .ok () => do
+          let refused? : Option IO.Error ←
+            try
+              LeanIn.Runtime.Io.stop
+              pure none
+            catch err => pure (some err)
+          match refused? with
+          | none => do
+              say "process|release|route=default|case=no-wait|attempt=1|result=ok"
+              pure (.ok ())
+          | some err =>
+              pure (.error (.scenario
+                s!"the default no-wait release refused after the bracket returned: {err}"))
+  catch err => pure (.error (.scenario (toString err)))
+
+private def ss1Mode (self tmp : String) : IO (Except ScenarioFailure Unit) :=
+  runPhases [ss1Phase0 self tmp, ss1Phase1 self tmp, ss1Phase2a self, ss1Phase2b self,
+    ss1Phase3 self tmp]
+
+/-! ## SS2 — a body error before any wait still reaps, and the error is preserved -/
+
+private def ss2Phase0 (self tmp : String) : IO (Except ScenarioFailure Unit) :=
+  manualBlockLeakControl "carrier" "probe" self tmp true
+
+private def ss2Phase1 (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  let fifo := tmp ++ "/block.fifo"
+  try
+    IO.FS.withFile ⟨fifo⟩ .readWrite fun _writer => do
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let lp ← LeanIn.Runtime.Io.CarrierLoop.new
+      lp.bootstrap
+      LeanIn.Runtime.Io.registerCarrierLoop lp
+      let prog : LeanIn.Task.EAsync IO.Error Unit := do
+        let body : LeanIn.Net.Process.Process → LeanIn.Task.EAsync IO.Error Unit :=
+          fun _ => throw (IO.userError "ss2-body-sentinel")
+        let bracket : LeanIn.Task.EAsync IO.Error
+            (Except LeanIn.Net.Process.SpawnError Unit) :=
+          LeanIn.Net.Process.withSpawn self #["child", "block", fifo] "" none body
+        let errorRecorded ← try
+            let _ ← bracket
+            pure false
+          catch err =>
+            monadLift (say
+              s!"process|bracket|route=carrier|case=body-error|result=error|message={sanitize (toString err)}")
+            pure true
+        unless errorRecorded do
+          throw (IO.userError "processTest: the bracket body error did not surface on the channel")
+      match ← LeanIn.Runtime.runOn lp e prog with
+      | .error err => do
+          try lp.shutdownAndFree catch _ => pure ()
+          pure (.error (.scenario s!"the body-error bracket program failed: {err}"))
+      | .ok () => do
+          let refused? : Option IO.Error ←
+            try
+              lp.shutdownAndFree
+              pure none
+            catch err => pure (some err)
+          match refused? with
+          | none => do
+              say "process|release|route=carrier|case=body-error|attempt=1|result=ok"
+              pure (.ok ())
+          | some err =>
+              pure (.error (.scenario
+                s!"the body-error release refused after the bracket returned: {err}"))
+  catch err => pure (.error (.scenario (toString err)))
+
+private def ss2Mode (self tmp : String) : IO (Except ScenarioFailure Unit) :=
+  runPhases [ss2Phase0 self tmp, ss2Phase1 self tmp]
+
+/-! ## SS3 — cancelling the enclosing task mid-body still reaps, exactly once -/
+
+private def ss3Phase0 (self tmp : String) : IO (Except ScenarioFailure Unit) :=
+  manualBlockLeakControl "carrier" "control" self tmp false
+
+private def ss3Phase1 (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  let fifo := tmp ++ "/block.fifo"
+  try
+    IO.FS.withFile ⟨fifo⟩ .readWrite fun _writer => do
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let lp ← LeanIn.Runtime.Io.CarrierLoop.new
+      lp.bootstrap
+      LeanIn.Runtime.Io.registerCarrierLoop lp
+      let parkedCell ← LeanIn.Task.Join.new (α := Unit)
+      let chan ← LeanIn.Task.Sync.Channel.new Unit 1
+      let prog : LeanIn.Task.EAsync IO.Error Unit := do
+        let bracketAct : LeanIn.Task.EAsync IO.Error Unit := do
+          let body : LeanIn.Net.Process.Process → LeanIn.Task.EAsync IO.Error Unit := fun _ => do
+            monadLift (say "process|bracket|route=carrier|case=parked|result=parked")
+            ioE (LeanIn.Task.Join.resolve parkedCell (LeanIn.Runtime.sharedPush e) ())
+            let r ← (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv chan) :
+              LeanIn.Task.EAsync IO.Error (LeanIn.Task.Sync.RecvResult Unit))
+            match r with
+            | .closed => throw (.userError "processTest: the parked channel closed instead of parking")
+            | .empty => throw (.userError "processTest: the blocking receive reported empty instead of parking")
+            | .value _ => throw (.userError "processTest: the parked channel delivered a value")
+          let r ← LeanIn.Net.Process.withSpawn self #["child", "block", fifo] "" none body
+          match r with
+          | .ok () => throw (.userError "processTest: the cancelled bracket completed normally")
+          | .error (.refused message) =>
+              throw (.userError s!"processTest: the bracket launch was refused: {message}")
+          | .error (.spawnFailed status name) =>
+              throw (.userError s!"processTest: the bracket launch failed ({status}) for {name}")
+        let task ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn bracketAct)
+        let _ ← awaitJoin parkedCell
+        let sentinel : Except IO.Error Unit := .error (.userError "ss3-cancelled")
+        monadLift (LeanIn.Task.Task.cancel task (LeanIn.Runtime.sharedPush e) sentinel)
+        let settled ← awaitJoin task.cell
+        match settled with
+        | .ok () =>
+            throw (.userError "processTest: the cancelled bracket settled with a value")
+        | .error err =>
+            monadLift (say
+              s!"process|bracket|route=carrier|case=cancel|result=cancelled|value={sanitize (toString err)}")
+      match ← LeanIn.Runtime.runOn lp e prog with
+      | .error err => do
+          try lp.shutdownAndFree catch _ => pure ()
+          pure (.error (.scenario s!"the cancel bracket program failed: {err}"))
+      | .ok () => do
+          let refused? : Option IO.Error ←
+            try
+              lp.shutdownAndFree
+              pure none
+            catch err => pure (some err)
+          match refused? with
+          | none => do
+              say "process|release|route=carrier|case=cancel|attempt=1|result=ok"
+              pure (.ok ())
+          | some err =>
+              pure (.error (.scenario
+                s!"the release refused after the cancelled bracket settled: {err}"))
+  catch err => pure (.error (.scenario (toString err)))
+
+private def ss3Mode (self tmp : String) : IO (Except ScenarioFailure Unit) :=
+  runPhases [ss3Phase0 self tmp, ss3Phase1 self tmp]
+
+/-! ## SS4 — the pinned variant reaps on its owner lane; pinned validation is delegated verbatim -/
+
+/-- Phase B: a genuinely loop-less firing on a fresh executor with no carriers started, driven by a fresh
+helper thread that never owns a CarrierLoop. The thread enters lane 1 through `withLane`, runs the
+`withSpawnPinned` actor step inline under an owner-capable pinned-routed context, and drains lane 1's pinned
+queue with `fireWith 1` until the bracket's outcome arrives. -/
+private def ss4PhaseB (self : String) : IO (Except ScenarioFailure Unit) := do
+  try
+    let eB ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+    let outcomeRef ← IO.mkRef
+      (none : Option (Except IO.Error (Except LeanIn.Net.Process.SpawnError Unit)))
+    let done ← Latch.new
+    let failure ← IO.mkRef (none : Option String)
+    let thread ← IO.asTask (do
+        try
+          LeanIn.Sched.LaneProvenance.withLane
+              (LeanIn.Sched.Executor.ownerInstanceId eB) 1 do
+            let cancel ← LeanIn.Task.Cancel.new
+            let stopCap := LeanIn.Sched.Executor.ownerStop eB
+              (LeanIn.Sched.Executor.workerId eB 1)
+            let ctx := LeanIn.Task.Ctx.at cancel
+              (fun n it => lanePush eB n it) (lanePush eB 1)
+              (fun n it => LeanIn.Sched.Executor.tryPushPinnedRaw eB n it)
+              (LeanIn.Sched.Executor.ownerToken eB) {} 1 none (some stopCap)
+              (LeanIn.Runtime.ownerIdentities eB)
+            let bracket := LeanIn.Net.Process.withSpawnPinned self #["child", "exit", "0"] "" none
+              (fun _ => pure ())
+            bracket.step (fun r _ => outcomeRef.set (some r)) ctx
+            let mut rounds : Nat := 0
+            let mut finished := false
+            while !finished && rounds < 1024 do
+              rounds := rounds + 1
+              match ← LeanIn.Sched.Executor.takePinned eB 1 with
+              | some it => it.fireWith 1
+              | none => pure ()
+              match ← outcomeRef.get with
+              | some _ => finished := true
+              | none => pure ()
+        catch err => failure.set (some (toString err))
+        done.signal) _root_.Task.Priority.dedicated
+    done.wait
+    let threadOutcome ← IO.wait thread
+    match ← failure.get with
+    | some msg => pure (.error (.scenario s!"the loop-less actor failed: {msg}"))
+    | none =>
+        match threadOutcome with
+        | .error err =>
+            pure (.error (.scenario s!"the loop-less actor thread failed: {err}"))
+        | .ok () => do
+            match ← outcomeRef.get with
+            | none =>
+                pure (.error (.scenario
+                  "the loop-less bracket attempt produced no outcome"))
+            | some r =>
+                match r with
+                | .ok (.error (.refused message)) => do
+                    say s!"process|bracket|route=pinned|case=no-carrier-loop|result=refused|message={sanitize message}"
+                    pure (.ok ())
+                | .ok (.error (.spawnFailed status name)) =>
+                    pure (.error (.scenario
+                      s!"the loop-less bracket attempt failed to spawn ({status}) for {name}"))
+                | .ok (.ok _) =>
+                    pure (.error (.scenario
+                      "the loop-less bracket attempt produced a process"))
+                | .error err =>
+                    pure (.error (.scenario
+                      s!"the loop-less bracket attempt errored on its channel: {err}"))
+  catch err => pure (.error (.scenario (toString err)))
+
+private def ss4Mode (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  let fifo := tmp ++ "/block.fifo"
+  try
+    IO.FS.withFile ⟨fifo⟩ .readWrite fun _writer => do
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+      let owner ← startOwnerCarrier e 1
+      let phaseAAct : LeanIn.Task.EAsync IO.Error Unit := do
+        let body : LeanIn.Net.Process.Process → LeanIn.Task.EAsync IO.Error Unit := fun p => do
+          let lane? ← currentLaneIndexE e
+          let laneText := match lane? with
+            | some n => toString n
+            | none => "-"
+          monadLift (say s!"process|bracket|route=pinned|case=body|lane={laneText}")
+          monadLift (say
+            s!"process|spawn|route=pinned|case=body|result=ok|pid={LeanIn.Net.Process.pid p}|lane={laneText}")
+          pure ()
+        let r ← LeanIn.Net.Process.withSpawnPinned self #["child", "block", fifo] "" none body
+        match r with
+        | .ok () => monadLift (say "process|bracket|route=pinned|case=body|result=ok")
+        | .error (.refused message) =>
+            throw (IO.userError s!"processTest: the pinned bracket launch was refused: {message}")
+        | .error (.spawnFailed status name) =>
+            throw (IO.userError
+              s!"processTest: the pinned bracket launch failed ({status}) for {name}")
+      let (phaseAItem, phaseARun) ← makeOwnerLaneItem e 1 phaseAAct
+      match ← LeanIn.Sched.Executor.tryPushPinnedRaw e 1
+          (LeanIn.Task.Item.sendable phaseAItem).val with
+      | .accepted => pure ()
+      | .refused => throw (IO.userError "processTest: the phase-A owner item was refused")
+      awaitLaneRun phaseARun
+      match ← ss4PhaseB self with
+      | .error f => do
+          owner.stop.set true
+          owner.freed.set true
+          let dummy := LeanIn.Task.Item.ofAction (pure ())
+          let _ ← LeanIn.Sched.Executor.tryPushPinnedRaw e 1
+            (LeanIn.Task.Item.sendable dummy).val
+          let _ ← IO.wait owner.thread
+          pure (.error f)
+      | .ok () => do
+          let releaseAct : LeanIn.Task.EAsync IO.Error Unit := do
+            let failed? : Option IO.Error ← ioE (try
+                owner.lp.shutdownAndFree
+                pure none
+              catch err => pure (some err))
+            match failed? with
+            | some err =>
+                throw (.userError
+                  s!"processTest: the pinned teardown release refused: {err}")
+            | none => do
+                ioE (owner.freed.set true)
+                ioE (owner.stop.set true)
+                monadLift (say "process|release|route=pinned|case=teardown|attempt=1|result=ok")
+          let (releaseItem, releaseRun) ← makeOwnerLaneItem e 1 releaseAct
+          match ← LeanIn.Sched.Executor.tryPushPinnedRaw e 1
+              (LeanIn.Task.Item.sendable releaseItem).val with
+          | .accepted => pure ()
+          | .refused =>
+              throw (IO.userError "processTest: the release owner item was refused")
+          awaitLaneRun releaseRun
+          let threadOutcome ← IO.wait owner.thread
+          match ← owner.failure.get with
+          | some msg => pure (.error (.scenario s!"the owner carrier failed: {msg}"))
+          | none =>
+              match threadOutcome with
+              | .error err =>
+                  pure (.error (.scenario s!"the owner carrier thread failed: {err}"))
+              | .ok () => pure (.ok ())
+  catch err => pure (.error (.scenario (toString err)))
+
 end ProcessTest
 
 public def main (args : List String) : IO UInt32 := do
@@ -2080,7 +2553,11 @@ public def main (args : List String) : IO UInt32 := do
   | ["p2b", tmp, self] => ProcessTest.finish "p2b" (← ProcessTest.p2bMode self tmp)
   | ["pp3", tmp, self] => ProcessTest.finish "pp3" (← ProcessTest.pp3Mode self tmp)
   | ["pp4", tmp, self] => ProcessTest.finish "pp4" (← ProcessTest.pp4Mode self tmp)
+  | ["ss1", tmp, self] => ProcessTest.finish "ss1" (← ProcessTest.ss1Mode self tmp)
+  | ["ss2", tmp, self] => ProcessTest.finish "ss2" (← ProcessTest.ss2Mode self tmp)
+  | ["ss3", tmp, self] => ProcessTest.finish "ss3" (← ProcessTest.ss3Mode self tmp)
+  | ["ss4", tmp, self] => ProcessTest.finish "ss4" (← ProcessTest.ss4Mode self tmp)
   | _ =>
       IO.eprintln
-        "processTest: usage: processTest c1|c2|c3|c4|c5|c6|c7|c8|c9|p1|p1b|p1c|p2|p2b|pp3|pp4 <report-dir> <self>"
+        "processTest: usage: processTest c1|c2|c3|c4|c5|c6|c7|c8|c9|p1|p1b|p1c|p2|p2b|pp3|pp4|ss1|ss2|ss3|ss4 <report-dir> <self>"
       return 2
