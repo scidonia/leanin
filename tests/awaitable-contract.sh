@@ -3,7 +3,7 @@
 # Awaitable channel receives, sends, spawn-and-join and mixed racing in compiled machines. See
 # tests/awaitable-contract.md.
 #
-# Five scenarios. The compiled `async def` probe machines are run by the public `awaitcontrols` executable
+# Eight scenarios. The compiled `async def` probe machines are run by the public `awaitcontrols` executable
 # as the root computation of `Runtime.runVirtual` against a fresh single-carrier executor and a fresh
 # in-memory harness clock, and the shell binds each compared value to the record's named field. Nothing here
 # reads a channel representation or a machine's internal state: every observation is a delivered result
@@ -25,6 +25,9 @@
 #        continuation runs on the serving carrier thread, never on the completing thread
 #   AA2  a foreign thread's close settles the parked awaited receive .closed and the continuation still
 #        runs on the serving carrier thread, never on the completing thread
+#   AA3  cancelling a parked awaited receive's handle does not withdraw the wait: the body is still served
+#        the message and completes, the handle cell keeps the cancellation value first-wins, and tryRecv
+#        after the serve finds the channel empty
 #
 # Usage, from the repository root:
 #   nix develop -c bash tests/awaitable-contract.sh AC1
@@ -50,9 +53,9 @@ readonly watchdog="${LEANIN_AWAITABLE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_AWAITABLE_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  AC1 | AC2 | AJ1 | AR1 | AR2 | AA1 | AA2) ;;
+  AC1 | AC2 | AJ1 | AR1 | AR2 | AA1 | AA2 | AA3) ;;
   *)
-    printf 'usage: %s AC1|AC2|AJ1|AR1|AR2|AA1|AA2\n' "$0" >&2
+    printf 'usage: %s AC1|AC2|AJ1|AR1|AR2|AA1|AA2|AA3\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -396,6 +399,34 @@ check_aa2_rows() {
     record_failure "AA2: the awaited receive delivered '$recv', expected 'closed'"
 }
 
+# check_aa3_rows <file> — the AA3 Then against the record in <file>.
+check_aa3_rows() {
+  local file="$1" row payload recvServed completed handleCell channelAfter
+  row="$(single_tag_row "$file" awaitable)"
+  record_shape_is "$row" awaitable scenario payload recvServed bodyCompleted handleCell channelAfter ||
+    setup_error "AA3: the record is not the fixture's shape" \
+      "expected awaitable|scenario|payload|recvServed|bodyCompleted|handleCell|channelAfter with nonempty fields: [$row]"
+  payload="$(field "$row" payload)" || setup_error "AA3: the record has no single nonempty payload field" "record: [$row]"
+  recvServed="$(field "$row" recvServed)" || setup_error "AA3: the record has no single nonempty recvServed field" "record: [$row]"
+  completed="$(field "$row" bodyCompleted)" || setup_error "AA3: the record has no single nonempty bodyCompleted field" "record: [$row]"
+  handleCell="$(field "$row" handleCell)" || setup_error "AA3: the record has no single nonempty handleCell field" "record: [$row]"
+  channelAfter="$(field "$row" channelAfter)" || setup_error "AA3: the record has no single nonempty channelAfter field" "record: [$row]"
+  [ "$(field "$row" scenario)" = "AA3" ] ||
+    setup_error "AA3: the record names scenario '$(field "$row" scenario)'" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "AA3: payload is not a decimal observation" "record: [$row]"
+  [ "$payload" = "41" ] ||
+    record_failure "AA3: the record's payload was '$payload', expected '41'"
+  [ "$recvServed" = "value:$payload" ] ||
+    record_failure "AA3: the cancelled body's receive delivered '$recvServed', expected 'value:$payload' (the record's own payload)"
+  [ "$completed" = "yes" ] ||
+    record_failure "AA3: the body's completion flag was '$completed', expected 'yes'"
+  [ "$handleCell" = "error:aa3-cancelled" ] ||
+    record_failure "AA3: the handle cell settled to '$handleCell', expected 'error:aa3-cancelled'"
+  [ "$channelAfter" = "empty" ] ||
+    record_failure "AA3: tryRecv after the serve reported '$channelAfter', expected 'empty'"
+}
+
 # write_tid_swap_control <dest> — a copy of the affinity record whose continuationTid and senderTid values
 # are swapped: both values stay nonzero plausible thread ids and both tokens stay present, while the
 # continuationTid = carrierTid relation is broken.
@@ -433,6 +464,45 @@ write_aa2_shape_control() {
   mutated="${row/recv=closed/recv=value:$payload}"
   [ "$mutated" != "$row" ] ||
     setup_error "$scenario control: the recv-field mutation changed nothing" "record: [$row]"
+  printf '%s\n' "$mutated" >"$dest"
+}
+
+# write_aa3_handle_control <dest> — a copy of the AA3 record whose handleCell field is the body's completion
+# shape `ok:value:<payload>` instead of the cancellation value, with the payload and value tokens still
+# present elsewhere in the record.
+write_aa3_handle_control() {
+  local dest="$1" row payload handle mutated
+  row="$(single_tag_row "$out" awaitable)"
+  payload="$(field "$row" payload)" ||
+    setup_error "$scenario control: the record has no single nonempty payload field" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "$scenario control: payload is not a decimal observation" "record: [$row]"
+  handle="$(field "$row" handleCell)" ||
+    setup_error "$scenario control: the record has no single nonempty handleCell field" "record: [$row]"
+  [ "$handle" = "error:aa3-cancelled" ] ||
+    setup_error "$scenario control: the record's handleCell is not 'error:aa3-cancelled'" "record: [$row]"
+  mutated="${row/handleCell=$handle/handleCell=ok:value:$payload}"
+  [ "$mutated" != "$row" ] ||
+    setup_error "$scenario control: the handleCell-field mutation changed nothing" "record: [$row]"
+  printf '%s\n' "$mutated" >"$dest"
+}
+
+# write_aa3_channel_control <dest> — a copy of the AA3 record whose channelAfter field is the waiter-skipped
+# shape `value:<payload>` instead of `empty`, with the payload and value tokens still present elsewhere.
+write_aa3_channel_control() {
+  local dest="$1" row payload channel mutated
+  row="$(single_tag_row "$out" awaitable)"
+  payload="$(field "$row" payload)" ||
+    setup_error "$scenario control: the record has no single nonempty payload field" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "$scenario control: payload is not a decimal observation" "record: [$row]"
+  channel="$(field "$row" channelAfter)" ||
+    setup_error "$scenario control: the record has no single nonempty channelAfter field" "record: [$row]"
+  [ "$channel" = "empty" ] ||
+    setup_error "$scenario control: the record's channelAfter is not 'empty'" "record: [$row]"
+  mutated="${row/channelAfter=$channel/channelAfter=value:$payload}"
+  [ "$mutated" != "$row" ] ||
+    setup_error "$scenario control: the channelAfter-field mutation changed nothing" "record: [$row]"
   printf '%s\n' "$mutated" >"$dest"
 }
 
@@ -530,6 +600,27 @@ run_aa2() {
   fi
 }
 
+run_aa3() {
+  build_and_run --cancel-not-withdrawn
+  check_aa3_rows "$out"
+  [ "${#failures[@]}" -eq 0 ] || return 0
+  write_control permute handleCell "$tmp/aa3-permute.txt"
+  if ! capture_check check_aa3_rows "$tmp/aa3-permute.txt"; then
+    setup_error "AA3: the checker rejected a field-order permutation of a well-formed record set" \
+      "the parser must address records by field, not by position"
+  fi
+  write_aa3_handle_control "$tmp/aa3-handle-nearmiss.txt"
+  if capture_check check_aa3_rows "$tmp/aa3-handle-nearmiss.txt"; then
+    setup_error "AA3: the checker accepted a record whose handleCell names the body's completion shape" \
+      "the handle assertion must require error:aa3-cancelled and must not be satisfied by ok:value:<payload> tokens present elsewhere"
+  fi
+  write_aa3_channel_control "$tmp/aa3-channel-nearmiss.txt"
+  if capture_check check_aa3_rows "$tmp/aa3-channel-nearmiss.txt"; then
+    setup_error "AA3: the checker accepted a record whose channelAfter names value:<payload> instead of empty" \
+      "the consumption assertion must bind the still-parked waiter's consumption to empty, not merely the presence of value: and the payload token"
+  fi
+}
+
 run_ac1() {
   build_and_run --chan-recv-typed
   check_ac1_rows "$out"
@@ -623,6 +714,7 @@ case "$scenario" in
   AR2) run_ar2 ;;
   AA1) run_aa1 ;;
   AA2) run_aa2 ;;
+  AA3) run_aa3 ;;
 esac
 
 report_failures

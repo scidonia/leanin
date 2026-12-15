@@ -14,13 +14,14 @@ the public `awaitcontrols` executable, whose probe modes run the machines as the
 `awaitable|scenario=...` record the executable prints.
 
 Command: `nix develop -c bash tests/awaitable-contract.sh AC1` (likewise `AC2`, `AJ1`, `AR1`, `AR2`, `AA1`,
-`AA2`), from the repository root.
+`AA2`, `AA3`), from the repository root.
 
 ## The fixture
 
 The script builds `awaitcontrols` and runs one mode of `lake exe awaitcontrols`: `--chan-recv-typed` for AC1,
 `--chan-send-typed` for AC2, `--spawn-join-typed` for AJ1, `--race-timer-first` for AR1,
-`--race-loser-consumes` for AR2, `--affinity-serve` for AA1, and `--affinity-close` for AA2. For AC1, AC2
+`--race-loser-consumes` for AR2, `--affinity-serve` for AA1, `--affinity-close` for AA2, and
+`--cancel-not-withdrawn` for AA3. For AC1, AC2
 and AJ1 each mode runs three machines in the same
 invocation: the un-ascribed machine under test, the ascribed control with the result type written outside
 the awaited operation or join, and a third machine on the same spelling — for AC1 and AC2 the other channel
@@ -33,7 +34,12 @@ clock, awaits the shared first-wins cell, and then closes the channel (AR1) or s
 before joining both wrappers' completion cells. The affinity modes run one machine parked on an awaited typed
 receive against a metered single-carrier executor: its first step parks the receive, a FIFO sentinel spawned
 after it opens the parked gate, and a foreign stock-task thread then wakes it — `trySend` for AA1, `close` for
-AA2 — while the probe records the carrier's, the sender's and the continuation's thread ids.
+AA2 — while the probe records the carrier's, the sender's and the continuation's thread ids. The cancellation
+mode runs one machine parked on an awaited typed receive against a metered single-carrier executor: its first
+step parks the receive, a FIFO sentinel spawned after it opens the parked gate, the probe cancels the handle
+with its own cancellation value, and a foreign stock-task thread then `trySend`s the payload to the still-parked
+receive; the probe records the delivered receive, the body's completion flag, the handle cell and `tryRecv`
+after the serve.
 
 The script addresses record fields by name, never by position, and derives the received or consumed value
 from the record's own `payload` field rather than retyping it. Each scenario also runs a same-run checker
@@ -43,8 +49,10 @@ the payload while every expected prefix and the payload token remain present els
 the `winner` field is replaced with the loser's `msg:value:<payload>` shape while the payload token remains
 present elsewhere; for AA1 and AA2 the record's `continuationTid` and `senderTid` values are swapped so both
 values stay plausible thread ids while the continuation-on-carrier relation breaks; for AA2 `recv=closed` is
-replaced with `recv=value:<payload>`, the wrong outcome shape with every token still present. Those controls
-validate the checker, not the library.
+replaced with `recv=value:<payload>`, the wrong outcome shape with every token still present; for AA3 the
+record's `handleCell` is replaced with the body's completion shape `ok:value:<payload>`, and separately its
+`channelAfter` is replaced with `value:<payload>` (the waiter-skipped shape), each near-miss keeping the
+payload and value tokens present elsewhere. Those controls validate the checker, not the library.
 
 No scenario reaches a network service, a model, or a live clock: the channel and machines are in-process,
 the harness clock is in-memory and stepped by the probe, and the record is the probe's own annotation of the
@@ -349,12 +357,69 @@ own `payload` — the wrong outcome shape with every token present — must be r
 the receiving carrier rather than leaving it hanging or closing it inline on the closing thread; a record
 that reported a value or a completion on the closer's thread breaks that promise.
 
+## AA3 — a cancelled awaiting body's parked recv is still served; nothing was withdrawn
+
+**Actor.** The compiled machine `aaCancelledRecv`, run as the root of one `Runtime.Handle.spawn` with the FIFO
+sentinel parking pattern and cancelled with the probe's own cancellation value, driven by
+`awaitcontrols --cancel-not-withdrawn`.
+
+**Boundary.** One invocation of `nix develop -c bash tests/awaitable-contract.sh AA3`, which builds and runs
+`lake exe awaitcontrols --cancel-not-withdrawn` and reads the single record
+`awaitable|scenario=AA3|payload=...|recvServed=...|bodyCompleted=...|handleCell=...|channelAfter=...`.
+
+**Given.** One fresh metered single-carrier executor and one capacity-one open empty `Channel Nat`.
+`aaCancelledRecv` opens the start gate, binds `let r := await (awaitOp push (Channel.recv ch))` un-ascribed
+with `(ch : Channel Nat)` a threaded parameter, records the delivered `RecvResult` into a probe ref and sets a
+completion flag in another, opens the completion gate and returns `r`. The machine is spawned as the root of
+one `Handle.spawn` computation and a FIFO sentinel is spawned after it on the same single carrier, so the
+sentinel runs only after the machine's first step has parked the receive and opens the parked gate. The probe
+waits on the start and parked gates, cancels the handle with
+`LeanIn.Task.Task.cancel handle (Runtime.sharedPush e) (.error (IO.userError "aa3-cancelled"))`, and then
+releases a foreign stock `IO.asTask` dedicated worker through the send gate to call
+`Channel.trySend ch 41 push`. The body opens the completion gate on its own completion path, and the probe
+waits on it before reading the refs, `Join.value? handle.cell` and `Channel.tryRecv ch push`. Every ordering
+is gate-controlled; cancellation follows the parked gate; no sleep, live clock or network decides it.
+
+**When.** The executable runs the machine as a root computation of `Handle.spawn`, cancels the handle after the
+receive parks, releases the foreign thread to serve the payload, and prints the scenario's single record.
+
+**Then.** Exactly one `awaitable|scenario=AA3|` record exists with the fields `scenario`, `payload`,
+`recvServed`, `bodyCompleted`, `handleCell` and `channelAfter`:
+
+| field | requirement |
+| --- | --- |
+| `payload` | `41` |
+| `recvServed` | `value:` followed by the record's own `payload` field |
+| `bodyCompleted` | `yes` |
+| `handleCell` | `error:aa3-cancelled` |
+| `channelAfter` | `empty` |
+
+`recvServed` is the result the parked receive delivered to the cancelled body: the message was still served
+to it even though its handle had been cancelled. `bodyCompleted=yes` is the body's own completion path running
+after the serve. `handleCell=error:aa3-cancelled` is the handle cell's first-wins settlement: cancellation won
+with the cancellation value the probe passed, and the body's completion lost — the completion-won shape would
+be `ok:value:` followed by the record's own `payload`. `channelAfter=empty` is `tryRecv` after the serve: the
+still-parked waiter consumed the message, whereas a skipped waiter would leave `value:` followed by the
+record's own `payload`. Every assertion is a relation between the record's own fields. An `error` in any field
+fails the assertion — the error path emits the full record shape with `error` values and exits 0, so the shell
+Then detects it. A field-order permutation must be accepted; replacing `handleCell=error:aa3-cancelled` with
+`handleCell=ok:value:` followed by the record's own `payload` — the body's completion shape, with the payload
+and value tokens still present elsewhere — must be rejected; and replacing `channelAfter=empty` with
+`channelAfter=value:` followed by the record's own `payload` — the waiter-skipped shape, with the tokens still
+present elsewhere — must be rejected.
+
+**Why.** Cancellation does not withdraw a parked awaited channel wait: the body still runs to completion and
+is served the message, its completion loses first-wins to the cancellation value on the handle cell, and the
+message is consumed by the still-parked waiter rather than left for a later receiver; a record whose handle
+showed completion winning, whose channel still held the message, or whose body never received it breaks that
+promise.
+
 ## Exit codes
 
 | status | meaning |
 | --- | --- |
 | 0 | every assertion of the selected scenario holds |
-| 1 | the selected scenario's own Then failed: `payload` is not `41`, a delivered receive result is not `value:` followed by the record's own `payload`, a send result is not `sent`, a joined result is not `ok:` or `error:aj1-callee-failed-` followed by the record's own `payload`, a race winner is not `timed`, a race timer wrapper is not `ok:unit`, a race channel wrapper is not `ok:closed` (AR1) or `ok:value:` followed by the record's own `payload` (AR2), a race record carries an `error` outcome field, an affinity thread id is not a nonzero decimal or `continuationTid` does not equal `carrierTid` or `senderTid` equals `carrierTid`, an affinity receive result is not `value:` followed by the record's own `payload` (AA1) or `closed` (AA2), or an affinity record carries an `error` outcome field |
+| 1 | the selected scenario's own Then failed: `payload` is not `41`, a delivered receive result is not `value:` followed by the record's own `payload`, a send result is not `sent`, a joined result is not `ok:` or `error:aj1-callee-failed-` followed by the record's own `payload`, a race winner is not `timed`, a race timer wrapper is not `ok:unit`, a race channel wrapper is not `ok:closed` (AR1) or `ok:value:` followed by the record's own `payload` (AR2), a race record carries an `error` outcome field, an affinity thread id is not a nonzero decimal or `continuationTid` does not equal `carrierTid` or `senderTid` equals `carrierTid`, an affinity receive result is not `value:` followed by the record's own `payload` (AA1) or `closed` (AA2), an affinity record carries an `error` outcome field, a cancelled body's receive result is not `value:` followed by the record's own `payload`, its completion flag is not `yes`, its handle cell is not `error:aa3-cancelled`, or its channel-after probe is not `empty` |
 | 2 | setup failure: the target did not build, the executable did not run or exited nonzero, the record is absent, repeated or malformed, a field order permutation was rejected, a mutated result was accepted, or the watchdog expired |
 
 ## Limits
@@ -393,5 +458,13 @@ that reported a value or a completion on the closer's thread breaks that promise
 - The race wrapper idiom's own ascriptions (the shared `RawCell Race` binding and the shared-cell
   `RawCell.await` binding) are outside these checks' assertions; AR1 and AR2 pin only the typed un-ascribed
   receive and spawn-and-join spellings the wrappers and racing bodies drive and the delivered race outcomes.
+- AA3 asserts the no-withdrawal consequence only for one single-await machine parked on an awaited typed
+  receive against one metered single-carrier executor, cancelled after the parked gate and then served by one
+  foreign stock-task thread's `trySend`, with every ordering gate-controlled. It does not assert a multi-carrier
+  executor, a second simultaneous waiter, cancellation of a computation that has no parked receive, a carrier
+  stop or shutdown while the wait is parked, or the handle awaited through `Async.await` beyond `Join.value?
+  handle.cell`. The cancel-before-root-fires ordering is out of scope: cancelling before the machine's root item
+  fires skips the body — a different outcome the gates exclude by cancelling only after the parked gate — so
+  this scenario does not assert what a receiver observes when the body never runs.
 - The record is the probe executable's own annotation. These outcomes can falsify the behavior they pin and
   cannot establish that the surface is adequate.

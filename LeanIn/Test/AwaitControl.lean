@@ -114,6 +114,22 @@ async def aaParkedRecv (u : Unit) (ch : LeanIn.Task.Sync.Channel Nat)
   recordTid continuationTid
   return r
 
+/-- The cancelled awaiting machine: opens the start gate before its single awaited typed receive,
+records the delivered `RecvResult` and a completed flag into probe refs, opens the completion gate, and
+returns the result. -/
+async def aaCancelledRecv (u : Unit) (ch : LeanIn.Task.Sync.Channel Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (openStart : IO Unit) (openDone : IO Unit)
+    (recvServed : IO.Ref (Option (LeanIn.Task.Sync.RecvResult Nat)))
+    (completed : IO.Ref Bool) :
+    LeanIn.Task.Sync.RecvResult Nat := do
+  openStart
+  let r := await (LeanIn.Async.awaitOp push (Channel.recv ch))
+  recvServed.set (some r)
+  completed.set true
+  openDone
+  return r
+
 /-- A result-bearing callee for the spawn-and-join probes: deliver its threaded payload. -/
 async def ajChild (c : Unit) (payload : Nat) : Nat := do
   return payload
@@ -368,6 +384,81 @@ private def runAr2 : IO UInt32 := do
       send=error|timerWrapper=error|channelWrapper=error"
   return 0
 
+/-- **AA3** — the cancelled-body probe: spawns the grounded waiting machine as the root of one
+`Handle.spawn` computation with a FIFO sentinel after it, cancels the handle after `parkedGate`, then
+releases a foreign stock-task thread to `trySend` the payload. Observes the body's recorded receive result
+and completion flag, the handle cell (the cancellation value, first-wins over the body's completion), and
+`tryRecv` after the serve, which distinguishes a still-parked waiter consuming the message (`.empty`) from
+a skipped waiter (`.value payload`). The completion gate is opened by the body itself so the probe never
+polls, and every ordering is decided by a gate. -/
+private def runAa3 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 1
+  let h := Runtime.handle e
+  let carriers ← Runtime.startCarriers e 1
+  let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+  let startGate ← Gate.new
+  let parkedGate ← Gate.new
+  let sendGate ← Gate.new
+  let doneGate ← Gate.new
+  let recvServedRef ← IO.mkRef (none : Option (LeanIn.Task.Sync.RecvResult Nat))
+  let completedRef ← IO.mkRef false
+  let push := Runtime.sharedPush e
+  let (handleCell?, channelAfter?, foreignOk) ←
+    try
+      try
+        let handle ← Runtime.Handle.spawn h Runtime.Priority.normal
+          (aaCancelledRecv () ch push startGate.open doneGate.open recvServedRef completedRef)
+        let sentinel : LeanIn.Task.EAsync IO.Error Unit := do
+          monadLift (parkedGate.open : IO Unit)
+        let _ ← Runtime.Handle.spawn h Runtime.Priority.normal sentinel
+        startGate.wait
+        parkedGate.wait
+        LeanIn.Task.Task.cancel handle push (.error (IO.userError "aa3-cancelled"))
+        let foreignTask ← IO.asTask (do
+          sendGate.wait
+          let _ ← LeanIn.Task.Sync.Channel.trySend ch probePayload push
+          pure ()) _root_.Task.Priority.dedicated
+        sendGate.open
+        doneGate.wait
+        let foreignOutcome ← IO.wait foreignTask
+        let foreignOk := match foreignOutcome with
+          | .error _ => false
+          | .ok () => true
+        let handleCell ← LeanIn.Task.Join.value? handle.cell
+        let channelAfter ← LeanIn.Task.Sync.Channel.tryRecv ch push
+        pure (handleCell, some channelAfter, foreignOk)
+      finally
+        try
+          carriers.stop
+        finally
+          carriers.join
+    catch err =>
+      IO.eprintln s!"awaitcontrols: AA3 probe failed: {err}"
+      pure (none, none, false)
+  let recvServed? ← recvServedRef.get
+  let completed ← completedRef.get
+  let recvServedText : String :=
+    match recvServed? with
+    | some r => recvResultText r
+    | none => "error"
+  let handleCellText : String :=
+    match handleCell? with
+    | none => "error"
+    | some (.error err) => s!"error:{err}"
+    | some (.ok r) => s!"ok:{recvResultText r}"
+  let channelAfterText : String :=
+    match channelAfter? with
+    | none => "error"
+    | some r => recvResultText r
+  let bodyCompletedText := if completed then "yes" else "no"
+  let recvServedText := if foreignOk then recvServedText else "error"
+  let handleCellText := if foreignOk then handleCellText else "error"
+  let channelAfterText := if foreignOk then channelAfterText else "error"
+  IO.println s!"awaitable|scenario=AA3|payload={probePayload}|\
+    recvServed={recvServedText}|bodyCompleted={bodyCompletedText}|\
+    handleCell={handleCellText}|channelAfter={channelAfterText}"
+  return 0
+
 /-- Keep a failing computation's `Except` as a value on the wrapper's success channel. -/
 private def captureE {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
     LeanIn.Task.EAsync IO.Error (Except IO.Error α) :=
@@ -477,9 +568,11 @@ public def runAwaitControls (args : List String) : IO UInt32 := do
   | "--race-loser-consumes" :: _ => runAr2
   | "--affinity-serve" :: _ => runAffinityProbe "AA1" false
   | "--affinity-close" :: _ => runAffinityProbe "AA2" true
+  | "--cancel-not-withdrawn" :: _ => runAa3
   | _ =>
     IO.eprintln "awaitcontrols: expected --chan-recv-typed, --chan-send-typed, --spawn-join-typed, \
-      --race-timer-first, --race-loser-consumes, --affinity-serve, or --affinity-close"
+      --race-timer-first, --race-loser-consumes, --affinity-serve, --affinity-close, or \
+      --cancel-not-withdrawn"
     return 2
 
 end LeanIn.Test
