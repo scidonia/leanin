@@ -334,9 +334,9 @@ The release is cut after the slate lands and the full gate is green; the final p
 - **A3/A4 placement.** Both are per-task locks and were queued behind A2; they do not depend on S1/L1/L2. The c/netuv.c and Task/Basic.lean overlap is serialized, and L2 uses a new C file to stay out of that chain.
 - **Full gate.** The wave gates run the item's evidence; the release gate runs the full suite: `nix develop -c lake build`, `nix develop -c lake build controls`, and the contract shells (carrier-start-hook, pinned readiness/lane/API/cross-executor, join-set JS1-JS6 and PARSER, stop-drain, pool-owner-cell, join-fast-path, spawn-id, pinned-private-lane, queue-scaling, ring-capacity) on the collector tip.
 
-## Next release (0.14.1 shipped; 0.15.0 in progress)
+## Next release (0.15.0 shipped)
 
-The 0.14.1 patch line shipped the fixture repairs, rehome robustness, listener close, and the #162 pinned-cell and pool-wake fixes; its record is [`docs/releases/0.14.1.md`](docs/releases/0.14.1.md). The 0.15.0 line — async-def awaitability (#140) and the stream seam's next half — is in progress under draft PR `#160`. UDP (#128) stays unscheduled; QUIC belongs downstream.
+The 0.15.0 feature line shipped async-def awaitability (#140), the stream seam's next half (#156), spawn ownership linearization (#150), the UDS pathname lifecycle (#146), the placement verb (#157), the mutex census (#126/#137), the RV2-RV4 public seams (#110), and the retention instrument repair (#136); its record is [`docs/releases/0.15.0.md`](docs/releases/0.15.0.md). Filed follow-ups: the #171 teardown/scoped-spawn item opens the next line, with #167/#168/#169/#170 (select ergonomics and cancellation), #163/#164/#166 (test debt and CI flake) queued. UDP (#128) stays unscheduled; QUIC belongs downstream.
 
 ## Documentation
 
