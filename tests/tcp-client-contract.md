@@ -2,7 +2,7 @@
 
 The public executable is `tcpClient`. These checks use local Python fixtures; no external network is involved. The executable is built separately with `nix develop -c lake build tcpClient`.
 
-Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8` for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. `PH1`–`PH4` are the pinned-host scenarios, driven like `TC1`–`TC8` and numbered outside the `T` series. `PS1` is the pinned transport's `recvSized?` scenario; `PS2` and `PS3` drive the `recv?` field of `PinnedClient.connectedStream`. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that completed.
+Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8` for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. `PH1`–`PH4` are the pinned-host scenarios, driven like `TC1`–`TC8` and numbered outside the `T` series. `PS1` is the pinned transport's `recvSized?` scenario; `PS2` and `PS3` drive the `recv?` field of `PinnedClient.connectedStream`. `PB1` and `PB2` are the born-pinned outbound body route's done and lost arms. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that completed.
 
 ## TC1 — T1: a client exchange crosses the native connect path
 
@@ -275,6 +275,58 @@ and exits 0. `stop=none` binds the parked read's outer-`none` stop outcome, and 
 
 **Carrier guarantee.** A stop or deadline winner of the `recv?` field consumes nothing only where the carrier's read path is slot-backed: the TCP client and pinned-client carriers hold that guarantee (TC7, PS3), while the pipe carrier holds it for a deadline winner only — a stop winner there drops the abandoned read's in-flight bytes, as `Runtime.Conn.recv?`'s docstring records.
 
+## PB1 — a done episode: born-pinned dial, many-dispatch body, close on exit
+
+**Actor:** the `tcpClient` executable in its `pinnedbody` mode, on its own scheduler with one carrier (`Runtime.startCarriers e 1`), its main step on worker 0's pinned lane, exchanging with one local Python loopback echo peer (the `TC1` fixture idiom).
+
+**When:** the caller invokes the mode once against the peer's ephemeral port; the driver dials `Runtime.connectPinned e addr 5000 body` from worker 0's lane, the body performs three sequential echo rounds through `PinnedConn.send`/`PinnedConn.recv` on the one `PinnedConn` handle the route hands it — each round places a handler dispatch on worker 0's pinned lane, parks on the read and resumes, so three dispatches occur on one handle — and then returns `.ok`.
+
+**Then:** it prints exactly one client record line
+
+```
+tcpClient|pinnedbody|outcome=done|ownerWorker=0|rounds=3|received1Hex=<hex of round 1 echo>|received2Hex=<hex of round 2 echo>|received3Hex=<hex of round 3 echo>
+```
+
+and exits 0, while the peer prints its own record line
+
+```
+peer|pinnedbody|rounds=3|round1Hex=<hex of round 1>|round2Hex=<hex of round 2>|round3Hex=<hex of round 3>|peerClosed=yes
+```
+
+The shell parses both records' `key=value` fields separated by `|`, rejecting a field without that form, an empty or malformed key, and a repeated key; field order is not significant, and the detector binds each named field. It binds the parsed fields: `outcome=done` is the done arm of the two-arm outcome, parsed as a field value; `ownerWorker=0` is the lane the dial verified and the body ran on; `rounds=3` is the client's many-dispatch handle count; each round's `receivedNHex` equals the peer's `roundNHex` and the fixed round payload's hex (`pb1-round1`, `pb1-round2`, `pb1-round3`) byte-for-byte; the peer's `rounds=3` shows the same three payloads received and echoed; and `peerClosed=yes` is the peer's observation that the client disconnected after the body's exit — body exit means connection close on the done arm. A record carrying a `failure` field, `outcome` parsing as anything but `done`, `ownerWorker` other than `0`, a byte mismatch in any round, `rounds` other than 3, or a peer record that does not show the close after three rounds fails.
+
+**Base observation and affirmative control:** at `6903deb`, the intended external boundary — dial born-pinned, run a body on the owner carrier, two-arm outcome — is genuinely absent under any name: a probe naming only `LeanIn.Runtime.connectPinned`, `LeanIn.Runtime.PinnedBodyExit`, and its `done`/`lost` constructors fails with unknown-identifier diagnostics for exactly those names, while `PinnedConn.serve` is private, `Conn.servePinned` deliberately refuses a connection constructed on a pinned owner route, and `PinnedClient.connect*` yields owner-gated handles with no body route. In the same run the unpinned `TC1` and pinned-handle `PH1` routes pass with the same fixture machinery, the affirmative controls that the record parsing and echo exchange work at that base.
+
+**Why:** the done arm is only useful if the dial is born pinned on the verified owner lane, the handle survives many dispatches for the whole episode, and the route closes the connection when the body ends on its own — the consumer's "body ended, connection done" arm, distinguishable from a redial.
+
+**Limits:** one episode, three rounds, one carrier; no off-owner attempt and no deadline dial; the peer is loopback only and no assertion reads a live clock; a watchdog bounds a hang and establishes neither timing nor causality.
+
+## PB2 — a lost episode: the staged connection loss is the redial arm with its typed cause
+
+**Actor:** the `tcpClient` executable in its `pinnedbodylost` mode, on the same scheduler and carrier shape as `PB1`, exchanging with one local Python loopback peer that completes exactly one echo round and then closes the socket (the staged loss is the peer's own scripted action, deterministic, not a race).
+
+**When:** the caller invokes the mode once against the peer's ephemeral port; the driver dials `Runtime.connectPinned e addr 5000 body` from worker 0's lane, the body performs round 1 through `PinnedConn.send`/`PinnedConn.recv`, then its round-2 `PinnedConn.recv` observes the staged end of stream and the body returns its failure on the pinned `MonadExcept IO.Error` channel with a cause naming the read that observed the close.
+
+**Then:** it prints exactly one client record line
+
+```
+tcpClient|pinnedbodylost|outcome=lost|ownerWorker=0|rounds=1|received1Hex=<hex of round 1 echo>|cause=pinnedbodylost: the round-2 read observed the peer's staged close after round 1
+```
+
+and exits 0, while the peer prints its own record line
+
+```
+peer|pinnedbodylost|rounds=1|round1Hex=<hex of round 1>|closedAfter=1
+```
+
+The shell parses both records' `key=value` fields separated by `|`, rejecting a field without that form, an empty or malformed key, and a repeated key; field order is not significant, and the detector binds each named field. It binds: `outcome=lost` is the lost arm, parsed as a field value; `cause` equals the driver's exact typed cause literal and names the round-2 read that observed the staged close; `rounds=1` on the client line is bound to the peer's `closedAfter=1`; `rounds=1` is the client's completed-round count; `ownerWorker=0` is the lane the dial verified; and `received1Hex` equals the peer's `round1Hex` and the fixed round-1 payload `pb2-round1`'s hex byte-for-byte. A record whose `outcome` parses as `done`, whose `cause` field is absent or does not name the staged read, whose `rounds` is not 1, or that carries a `failure` field fails.
+
+**Base observation and affirmative control:** at `6903deb`, the intended external boundary is genuinely absent under any name for the same reason as `PB1` — the probe naming `LeanIn.Runtime.connectPinned` and `LeanIn.Runtime.PinnedBodyExit` fails with unknown-identifier diagnostics for exactly those names, `PinnedConn.serve` is private, `Conn.servePinned` refuses a born-pinned connection, and `PinnedClient.connect*` exposes no body route. The unpinned `TC1` and pinned-handle `PH1` routes pass in the same base run as the affirmative controls for the fixture and record parsing.
+
+**Why:** the two-outcome distinction is the consumer's redial decision: the same route that reports `done` for a body that ended on its own must report `lost` with the typed cause when the connection dies under the body — never a boolean, never a swallowed failure.
+
+**Limits:** the staged loss is a peer-side close, so the route's close-on-exit on the lost arm is client-side and this staging cannot observe it from the peer; the done arm's close is peer-observed in `PB1`, and the route closes unconditionally on both arms, so the lost arm's close is covered by that rule plus `PB1`'s symmetric observation rather than asserted here. No deadline dial, no timeout arm, no live-clock assertion.
+
 ## Running
 
 ```
@@ -287,6 +339,8 @@ nix develop -c bash tests/tcp-client-contract.sh PH4
 nix develop -c bash tests/tcp-client-contract.sh PS1
 nix develop -c bash tests/tcp-client-contract.sh PS2
 nix develop -c bash tests/tcp-client-contract.sh PS3
+nix develop -c bash tests/tcp-client-contract.sh PB1
+nix develop -c bash tests/tcp-client-contract.sh PB2
 ```
 
 The checks run on Linux loopback. They observe the public executable's stdout and exit status; they do not observe libuv internals, and they do not establish behavior under a real network partition or an OS-level connect timeout.
