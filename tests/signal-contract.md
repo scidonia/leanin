@@ -341,9 +341,11 @@ own fresh executor, and prints one record after all three phases complete.
 **Then.** Exactly one record with
 `record:signal|case=SG5|overflowCap=1|overflowRaises=4|overflowReceived=4|overflowDrops=3|overflowDelivered=1|overflowValues=28|gap1Cap=1|gap1First=28|gap1GapRaiseRc=0|gap1WindowReceived=1|gap1WindowDrops=0|gap1WindowConsumed=1|gap1Second=28|gap1FinalReceived=2|gap1FinalDrops=0|gap4Cap=4|gap4First=28|gap4GapRaiseRc=0|gap4WindowReceived=1|gap4WindowDrops=0|gap4WindowConsumed=1|gap4Second=28|gap4FinalReceived=2|gap4FinalDrops=0`.
 The overflow phase binds `overflowRaises=4` raises landing while armed to `overflowReceived=4`, with
-`overflowDrops=3` and `overflowDelivered=1` satisfying the honest accounting `delivered + wrapperDrops =
-1 + 3 = 4` (both equal to the armed raises and the observed count), `overflowValues=28` binding the one
-admitted delivery's value, and no error raised on overflow. At each gap capacity, `gap<k>First=28` and
+`overflowDrops=3` and `overflowDelivered=1` satisfying the honest accounting: accepted +
+dropped-because-full + refused-because-closing = raises that landed while armed; on this open stream
+that reduces to `delivered + wrapperDrops = 1 + 3 = 4` (both equal to the armed raises and the observed
+count), `overflowValues=28` binding the one admitted delivery's value, and no error raised on
+overflow. At each gap capacity, `gap<k>First=28` and
 `gap<k>GapRaiseRc=0` show the first delivery and a successful in-process gap raise; the window readings
 `gap<k>WindowReceived=1`, `gap<k>WindowDrops=0` and `gap<k>WindowConsumed=1` show the gap raise was
 kernel-lost and NOT counted in the drop counter or received count (only the first delivery was observed
@@ -351,8 +353,9 @@ and consumed); and the affirmative control `gap<k>Second=28`, `gap<k>FinalReceiv
 `gap<k>FinalDrops=0` shows the post-gap raise delivered through the same stream with no drops.
 
 **Why.** The wrapper's two documented lies are pinned distinctly: overflow is drop-with-counter under
-the honest accounting `delivered + wrapperDrops` over armed raises, while a raise in the re-arm gap is
-lost by the kernel and never counted by the wrapper at either capacity.
+the honest accounting accepted + dropped-because-full + refused-because-closing = raises that landed
+while armed (on an open stream this reduces to `delivered + wrapperDrops = armed raises`); a raise lost
+in the re-arm gap is lost by the kernel and counted in neither, at either capacity.
 
 **Base observation.** New surface at base `854e362`; see the shared base observation (zero
 `signalChannel`/`SignalChannel`/`dropCount`/`receivedCount` symbols at base; `Task.Sync.Channel` is the
