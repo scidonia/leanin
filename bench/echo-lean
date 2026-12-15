@@ -1,0 +1,42 @@
+#!/bin/sh
+#
+# Launch the LeanIn defuncEcho server on the given loopback port.
+#
+# Usage: bench/echo-lean <port> <mode>    (mode: async | cps | vm)
+#
+# The repository's `defuncEcho` executable is reused when present. A missing binary is built on demand
+# when BUILD=1 is set in the environment.
+
+set -eu
+
+if [ "$#" -ne 2 ]; then
+  printf 'usage: echo-lean <port> <mode> (mode: async, cps, vm)\n' >&2
+  exit 2
+fi
+
+port="$1"
+mode="$2"
+case "$mode" in
+  async | cps | vm) ;;
+  *)
+    printf 'echo-lean: unknown mode %s (expected async, cps or vm)\n' "$mode" >&2
+    exit 2
+    ;;
+esac
+
+root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+bin="$root/.lake/build/bin/defuncEcho"
+
+if [ ! -x "$bin" ] && [ "${BUILD:-0}" = "1" ]; then
+  printf 'echo-lean: building defuncEcho\n' >&2
+  (cd "$root" && nix develop -c lake build defuncEcho) >&2
+fi
+
+if [ ! -x "$bin" ]; then
+  printf 'echo-lean: missing executable %s (set BUILD=1 to build it)\n' "$bin" >&2
+  exit 2
+fi
+
+commit="$(git -C "$root" rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
+printf 'lean-serve|port=%s|mode=%s|commit=%s\n' "$port" "$mode" "$commit" >&2
+exec "$bin" "$port" "$mode"
