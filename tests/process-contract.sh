@@ -8,6 +8,7 @@
 #   nix develop -c bash tests/process-contract.sh C5
 #   nix develop -c bash tests/process-contract.sh C6
 #   nix develop -c bash tests/process-contract.sh C7
+#   nix develop -c bash tests/process-contract.sh C8
 #   nix develop -c bash tests/process-contract.sh C9
 #   nix develop -c bash tests/process-contract.sh PP1
 #   nix develop -c bash tests/process-contract.sh PP1B
@@ -97,7 +98,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3|PP4>"
+    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3|PP4>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" \
@@ -839,6 +840,193 @@ c9() {
     then_failed "C9: the valid spawn did not precede its own wait"
 }
 
+c8() {
+  local out="$tmp/c8.out" err="$tmp/c8.err" rc rec
+  local route kase res pid attempt sig message
+  local w_staged w_reached w_cancel w_released w_spawn w_kill w_wait w_release
+  local c_spawn c_kill c_wait c_release
+
+  bounded "$SELF" c8 "$tmp" "$SELF" >"$out" 2>"$err"
+  rc=$?
+  subject_status C8 "$rc" "$out" "$err"
+
+  # Window phase — the gate handshake frames the cancellation window.
+  rec="$(single_line "$out" "process|gate|route=default|case=window|staged=" C8)"
+  record_is "$(fields_of "$rec")" route case staged ||
+    then_failed "C8: the window staged gate record has the wrong shape: $rec"
+  bound_field route route "$rec" "C8 window staged gate"
+  bound_field kase case "$rec" "C8 window staged gate"
+  bound_field res staged "$rec" "C8 window staged gate"
+  [ "$route" = default ] || then_failed "C8: the window staged gate record names route [$route]"
+  [ "$kase" = window ] || then_failed "C8: the window staged gate record names case [$kase]"
+  [ "$res" = 1 ] || then_failed "C8: the window gate was not staged: $rec"
+
+  rec="$(single_line "$out" "process|gate|route=default|case=window|reached=" C8)"
+  record_is "$(fields_of "$rec")" route case reached ||
+    then_failed "C8: the window reached gate record has the wrong shape: $rec"
+  bound_field route route "$rec" "C8 window reached gate"
+  bound_field kase case "$rec" "C8 window reached gate"
+  bound_field res reached "$rec" "C8 window reached gate"
+  [ "$route" = default ] || then_failed "C8: the window reached gate record names route [$route]"
+  [ "$kase" = window ] || then_failed "C8: the window reached gate record names case [$kase]"
+  [ "$res" = 1 ] ||
+    then_failed "C8: the spawn-delivery continuation did not park at the staged gate: $rec"
+
+  rec="$(single_line "$out" "process|cancel|route=default|case=window|" C8)"
+  record_is "$(fields_of "$rec")" route case result ||
+    then_failed "C8: the window cancel record has the wrong shape: $rec"
+  bound_field route route "$rec" "C8 window cancel"
+  bound_field kase case "$rec" "C8 window cancel"
+  bound_field res result "$rec" "C8 window cancel"
+  [ "$route" = default ] || then_failed "C8: the window cancel record names route [$route]"
+  [ "$kase" = window ] || then_failed "C8: the window cancel record names case [$kase]"
+  [ "$res" = submitted ] || then_failed "C8: the window cancel was not submitted: $rec"
+
+  rec="$(single_line "$out" "process|gate|route=default|case=window|released=" C8)"
+  record_is "$(fields_of "$rec")" route case released ||
+    then_failed "C8: the window released gate record has the wrong shape: $rec"
+  bound_field route route "$rec" "C8 window released gate"
+  bound_field kase case "$rec" "C8 window released gate"
+  bound_field res released "$rec" "C8 window released gate"
+  [ "$route" = default ] || then_failed "C8: the window released gate record names route [$route]"
+  [ "$kase" = window ] || then_failed "C8: the window released gate record names case [$kase]"
+  [ "$res" = 1 ] || then_failed "C8: the window gate was not released: $rec"
+
+  rec="$(single_line "$out" "process|spawn|route=default|case=window|" C8)"
+  record_is "$(fields_of "$rec")" route case result pid ||
+    then_failed "C8: the window spawn record has the wrong shape: $rec"
+  bound_field route route "$rec" "C8 window spawn"
+  bound_field kase case "$rec" "C8 window spawn"
+  bound_field res result "$rec" "C8 window spawn"
+  bound_field pid pid "$rec" "C8 window spawn"
+  [ "$route" = default ] || then_failed "C8: the window spawn record names route [$route]"
+  [ "$kase" = window ] || then_failed "C8: the window spawn record names case [$kase]"
+  [ "$res" = ok ] ||
+    then_failed "C8: the window spawn did not deliver a handle after the cancel: $rec"
+  require_decimal "$pid" "C8 window spawn pid"
+
+  rec="$(single_line "$out" "process|kill|route=default|case=window|" C8)"
+  record_is "$(fields_of "$rec")" route case signal result ||
+    then_failed "C8: the window kill record has the wrong shape: $rec"
+  bound_field route route "$rec" "C8 window kill"
+  bound_field kase case "$rec" "C8 window kill"
+  bound_field sig signal "$rec" "C8 window kill"
+  bound_field res result "$rec" "C8 window kill"
+  [ "$route" = default ] || then_failed "C8: the window kill record names route [$route]"
+  [ "$kase" = window ] || then_failed "C8: the window kill record names case [$kase]"
+  [ "$sig" = 9 ] || then_failed "C8: the window kill used signal [$sig]"
+  [ "$res" = ok ] || then_failed "C8: the window kill was refused: $rec"
+
+  rec="$(single_line "$out" "process|wait|route=default|case=window|" C8)"
+  record_is "$(fields_of "$rec")" route case result signal ||
+    then_failed "C8: the window wait record has the wrong shape: $rec"
+  bound_field route route "$rec" "C8 window wait"
+  bound_field kase case "$rec" "C8 window wait"
+  bound_field res result "$rec" "C8 window wait"
+  bound_field sig signal "$rec" "C8 window wait"
+  [ "$route" = default ] || then_failed "C8: the window wait record names route [$route]"
+  [ "$kase" = window ] || then_failed "C8: the window wait record names case [$kase]"
+  [ "$res" = signalled ] ||
+    then_failed "C8: the window child did not report a signal termination: $rec"
+  [ "$sig" = 9 ] || then_failed "C8: the window child reported signal [$sig]"
+
+  rec="$(single_line "$out" "process|release|route=default|case=window|" C8)"
+  record_is "$(fields_of "$rec")" route case attempt result ||
+    then_failed "C8: the window release record has the wrong shape: $rec"
+  bound_field route route "$rec" "C8 window release"
+  bound_field kase case "$rec" "C8 window release"
+  bound_field attempt attempt "$rec" "C8 window release"
+  bound_field res result "$rec" "C8 window release"
+  [ "$route" = default ] || then_failed "C8: the window release record names route [$route]"
+  [ "$kase" = window ] || then_failed "C8: the window release record names case [$kase]"
+  [ "$res" = ok ] || then_failed "C8: the window release did not succeed: $rec"
+  require_decimal "$attempt" "C8 window release attempt"
+  { [ "$attempt" -ge 1 ] && [ "$attempt" -le 64 ]; } ||
+    then_failed "C8: the window release attempt count [$attempt] is outside 1..64"
+  if grep -q -E '^process\|release\|route=default\|case=window\|.*message=Io: child process cleanup for pid ' "$out"; then
+    then_failed "C8: a window release refusal carried the cleanup-only wording where the caller-owned child was delivered: $(grep -m1 -E '^process\|release\|route=default\|case=window\|' "$out")"
+  fi
+
+  # Control phase — the gate unstaged, the same record kinds parsed by the same detectors.
+  rec="$(single_line "$out" "process|spawn|route=default|case=control|" C8)"
+  record_is "$(fields_of "$rec")" route case result pid ||
+    then_failed "C8: the control spawn record has the wrong shape: $rec"
+  bound_field route route "$rec" "C8 control spawn"
+  bound_field kase case "$rec" "C8 control spawn"
+  bound_field res result "$rec" "C8 control spawn"
+  bound_field pid pid "$rec" "C8 control spawn"
+  [ "$route" = default ] || then_failed "C8: the control spawn record names route [$route]"
+  [ "$kase" = control ] || then_failed "C8: the control spawn record names case [$kase]"
+  [ "$res" = ok ] || then_failed "C8: the control child was not spawned: $rec"
+  require_decimal "$pid" "C8 control spawn pid"
+
+  rec="$(single_line "$out" "process|kill|route=default|case=control|" C8)"
+  record_is "$(fields_of "$rec")" route case signal result ||
+    then_failed "C8: the control kill record has the wrong shape: $rec"
+  bound_field route route "$rec" "C8 control kill"
+  bound_field kase case "$rec" "C8 control kill"
+  bound_field sig signal "$rec" "C8 control kill"
+  bound_field res result "$rec" "C8 control kill"
+  [ "$route" = default ] || then_failed "C8: the control kill record names route [$route]"
+  [ "$kase" = control ] || then_failed "C8: the control kill record names case [$kase]"
+  [ "$sig" = 9 ] || then_failed "C8: the control kill used signal [$sig]"
+  [ "$res" = ok ] || then_failed "C8: the control kill was refused: $rec"
+
+  rec="$(single_line "$out" "process|wait|route=default|case=control|" C8)"
+  record_is "$(fields_of "$rec")" route case result signal ||
+    then_failed "C8: the control wait record has the wrong shape: $rec"
+  bound_field route route "$rec" "C8 control wait"
+  bound_field kase case "$rec" "C8 control wait"
+  bound_field res result "$rec" "C8 control wait"
+  bound_field sig signal "$rec" "C8 control wait"
+  [ "$route" = default ] || then_failed "C8: the control wait record names route [$route]"
+  [ "$kase" = control ] || then_failed "C8: the control wait record names case [$kase]"
+  [ "$res" = signalled ] ||
+    then_failed "C8: the control child did not report a signal termination: $rec"
+  [ "$sig" = 9 ] || then_failed "C8: the control child reported signal [$sig]"
+
+  rec="$(single_line "$out" "process|release|route=default|case=control|" C8)"
+  record_is "$(fields_of "$rec")" route case attempt result ||
+    then_failed "C8: the control release record has the wrong shape: $rec"
+  bound_field route route "$rec" "C8 control release"
+  bound_field kase case "$rec" "C8 control release"
+  bound_field attempt attempt "$rec" "C8 control release"
+  bound_field res result "$rec" "C8 control release"
+  [ "$route" = default ] || then_failed "C8: the control release record names route [$route]"
+  [ "$kase" = control ] || then_failed "C8: the control release record names case [$kase]"
+  [ "$res" = ok ] || then_failed "C8: the control release did not succeed: $rec"
+  require_decimal "$attempt" "C8 control release attempt"
+  { [ "$attempt" -ge 1 ] && [ "$attempt" -le 64 ]; } ||
+    then_failed "C8: the control release attempt count [$attempt] is outside 1..64"
+
+  if grep -q -E '^process\|gate\|route=default\|case=control\|' "$out"; then
+    then_failed "C8: a control-phase gate record appeared with the gate unstaged: $(grep -m1 -E '^process\|gate\|route=default\|case=control\|' "$out")"
+  fi
+
+  w_staged="$(line_no "$out" "process|gate|route=default|case=window|staged=")"
+  w_reached="$(line_no "$out" "process|gate|route=default|case=window|reached=")"
+  w_cancel="$(line_no "$out" "process|cancel|route=default|case=window|")"
+  w_released="$(line_no "$out" "process|gate|route=default|case=window|released=")"
+  w_spawn="$(line_no "$out" "process|spawn|route=default|case=window|")"
+  w_kill="$(line_no "$out" "process|kill|route=default|case=window|")"
+  w_wait="$(line_no "$out" "process|wait|route=default|case=window|")"
+  w_release="$(line_no "$out" "process|release|route=default|case=window|")"
+  c_spawn="$(line_no "$out" "process|spawn|route=default|case=control|")"
+  c_kill="$(line_no "$out" "process|kill|route=default|case=control|")"
+  c_wait="$(line_no "$out" "process|wait|route=default|case=control|")"
+  c_release="$(line_no "$out" "process|release|route=default|case=control|")"
+  { [ "$w_staged" -lt "$w_reached" ] && [ "$w_reached" -lt "$w_cancel" ] &&
+      [ "$w_cancel" -lt "$w_released" ] && [ "$w_released" -lt "$w_spawn" ] &&
+      [ "$w_spawn" -lt "$w_kill" ] && [ "$w_kill" -lt "$w_wait" ] &&
+      [ "$w_wait" -lt "$w_release" ]; } ||
+    then_failed "C8: the window records did not follow staged, reached, cancel, released, spawn, kill, wait, release"
+  { [ "$w_release" -lt "$c_spawn" ] && [ "$c_spawn" -lt "$c_kill" ] &&
+      [ "$c_kill" -lt "$c_wait" ] && [ "$c_wait" -lt "$c_release" ]; } ||
+    then_failed "C8: the control records did not follow the window phase as spawn, kill, wait, release"
+
+  line_count_is "$out" 12 C8
+}
+
 # --- pinned-process scenarios --------------------------------------------------------------------
 
 pp1() {
@@ -1526,6 +1714,7 @@ C4) c4 ;;
 C5) c5 ;;
 C6) c6 ;;
 C7) c7 ;;
+C8) c8 ;;
 C9) c9 ;;
 PP1) pp1 ;;
 PP1B) pp1b ;;
@@ -1536,7 +1725,7 @@ PP3) pp3 ;;
 PP4) pp4 ;;
 *)
   setup_error "unknown scenario id: $scenario" \
-    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3|PP4>"
+    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3|PP4>"
   ;;
 esac
 
