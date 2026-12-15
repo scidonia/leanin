@@ -185,6 +185,70 @@ after delivery rather than in place of it.
 **Limits:** the scenario observes the adapter's returned bytes, its end-of-stream branch, and the public closes.
 It does not inspect the native pipe close path or establish when the child's descriptors were released.
 
+## C8 — a spawn cancelled between the delivery claim and handle delivery still settles coherently
+
+**Actor:** a Lean application caller on the default route (no registered carrier loop), driving `processTest
+c8 <report-dir> <self>`; the documented test-support gate verbs (`stageSpawnDeliveryGate`,
+`releaseSpawnDeliveryGate`, `spawnDeliveryGateReached`, `clearSpawnDeliveryGate`) are driven by the same driver
+program from its own thread.
+
+**Boundary:** the shell's invocation `nix develop -c bash tests/process-contract.sh C8`, which runs
+`.lake/build/bin/processTest c8` under the watchdog; the scenario never calls native bindings or internals.
+
+**Given:** the FIFO-blocked `child block` fixture with its writer held through the sequence; a two-worker
+executor whose worker 1 runs the spawn steps with no registered carrier loop so the default libuv context is
+selected, while the driver thread pumps that context with `Runtime.Io.driveOnce`; the gate unstaged, then
+staged for the window phase.
+
+**When:** in two phases in one run. Window phase: the driver stages the gate, pushes the spawn of `child block`
+on worker 1, pumps and polls `spawnDeliveryGateReached` until the continuation reports it parked between the
+delivery claim and the handle delivery, cancels the spawn task with the cancellation marker, releases the gate,
+and awaits the spawn outcome; on a delivered handle it kills with signal 9, waits, and retries the default-context
+release in a bounded loop; on a cancellation outcome it records the release refusal observed in that state.
+Control phase: with the gate unstaged the driver spawns the same `child block` child on the default route, kills
+it, waits, releases, and checks `spawnDeliveryGateReached` remains false throughout.
+
+**Then:** the stdout records show, in order:
+
+* `process|gate|route=default|case=window|staged=1`;
+* `process|gate|route=default|case=window|reached=1`;
+* `process|cancel|route=default|case=window|result=submitted`;
+* `process|gate|route=default|case=window|released=1`;
+* `process|spawn|route=default|case=window|result=ok|pid=<decimal>`;
+* `process|kill|route=default|case=window|signal=9|result=ok`;
+* `process|wait|route=default|case=window|result=signalled|signal=9`;
+* `process|release|route=default|case=window|attempt=<decimal>|result=ok`, with the attempt count a decimal in
+  1..64 naming the last bounded-retry attempt;
+* the control phase's `process|spawn|route=default|case=control|result=ok|pid=<decimal>`,
+  `process|kill|route=default|case=control|signal=9|result=ok`,
+  `process|wait|route=default|case=control|result=signalled|signal=9` and
+  `process|release|route=default|case=control|attempt=<decimal>|result=ok`, with the control release after the
+  control wait.
+
+`reached=1` precedes the cancel record, which precedes `released=1`, which precedes the window spawn record; no
+window kill or wait precedes the window spawn record; the window spawn and control spawn pids are decimal values
+bound from their own records; the control release follows the control wait. The record set is parsed
+structurally throughout; a missing, repeated, malformed, empty or out-of-order record or field, a pid or attempt
+that is not decimal, a spawn record reporting `spawnFailed` or `refused` instead of `ok`, a window release
+refusal carrying the cleanup-only wording `Io: child process cleanup for pid ...` where the caller-owned child
+was delivered (a wrong revocation), a release `result=ok` before the window wait, a control-phase gate record,
+or a `reached=1` at the control phase fails the `Then`.
+
+**Base observation:** at `4b14906` the delivery window is real but not deterministically reachable without a
+seam. With the documented test-support gate staged — the hook parks the unpinned continuation strictly after
+`claimSpawnDelivery` returned true and strictly before its `k` delivery, and changes no ownership behavior —
+the strand is deterministic: the cancellation lands after the caller-owned flip and finalizes the outcome cell
+first, so the delivery loses and the caller records `process|spawn|route=default|case=window|result=cancelled`
+with a default-context release refusal naming the live caller-owned child. The red is therefore observed on
+`4b14906 + seam + scenario`, before the ownership fix; the seam is a test-support surface, not a consumer
+contract.
+
+**Limits:** the scenario observes the driver's public outcomes, the records emitted around the gate, and the
+release outcomes and wording. The test-support seam is a fault-injection point for the post-claim window and is
+not a consumer contract; the scenario does not inspect native signal delivery or the reap path beyond the
+release refusal turning to success, and the watchdog bounds a hang only, never the `Then`. The fixture invokes
+the absolute `$SELF` path, so it does not test PATH search.
+
 ## C9 — the default context preserves the carrier route's outcomes
 
 **Actor:** a Lean application caller with no registered carrier loop.
@@ -360,9 +424,9 @@ statuses. It does not inspect the wake's internal route, the executor's lane que
 watchdog bounds a hang only, never the `Then`. It does not assert `kill`; the documented shared-route `kill`
 choice is observed by PP2B.
 
-## PP2 — cancelling a pinned launch before handle delivery leaves a cleanup-only child
+## PP2 — cancelling a pinned launch before the delivery claim leaves a cleanup-only child
 
-**Actor:** the owner-lane launching step whose pinned launch is cancelled before handle delivery, the
+**Actor:** the owner-lane launching step whose pinned launch is cancelled before the delivery claim, the
 owner-lane release items, and the driver observing from its own lane. No public handle of the cancelled child
 ever exists.
 
@@ -385,7 +449,7 @@ pinned `child block` child, kills it with signal `9`, waits, and releases.
 **Then:** the stdout records show, in order:
 
 * `process|spawn|route=pinned|case=cancel|result=submitted` with no `pid` field, the launch having been
-  cancelled before delivery;
+  cancelled before the delivery claim;
 * `process|release|route=pinned|case=cancel|attempt=1|result=refused|pid=<decimal>|message=<text>` where the
   message contains that `pid` field's decimal and matches the cleanup-only production wording `Io: child
   process cleanup for pid <pid> is in progress; retry after reap`; the caller-owned wording `Io: the loop

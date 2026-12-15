@@ -43,17 +43,20 @@ ownership information they expose.
 
 A bind never unlinks an existing path. If the name is already occupied, the bind fails and whatever occupies it
 is left byte-for-byte untouched, because the name is the caller's until a bind succeeds. Once a bind succeeds
-libuv owns the name: the queued native close removes the pathname when the owner loop applies it. `close` stays
+the listener owns the name: the queued native close removes the bound path only when it still resolves to the
+identity the bind recorded, when the owner loop applies the close. `close` stays
 queue-based like every other listener close and does not itself drain the loop. At the public `Runtime.runOn`
 completion boundary, that driver's post-completion non-blocking iterations apply the queued close before
-`runOn` returns, so the pathname is absent there with no additional drive. That is not an immediate-rebind
-promise: the route guarantees absence at that boundary, not that a new bind at the same name is accepted at
-that moment.
+`runOn` returns, so when the entry still resolves to the recorded identity the pathname is absent there with
+no additional drive. After a clean applied close, binding the same path again succeeds immediately: the
+removal has already taken the path and retired the listening handle, so the new bind takes the fresh-bind path
+with no stale-file refusal and no manual cleanup step.
 
-The removal is by name, not by identity. libuv unlinks the pathname it stored at bind time and does not check
-that the entry now at that name is the one the listener created, so an entry created or replaced there while
-the listener is still live may also be removed when the close is applied. A caller must not rely on such a
-replacement entry being preserved.
+The removal is by identity. The bind records the bound entry's identity observed with `stat` after the bind,
+and the applied close unlinks the path only when the entry still resolves to that recorded identity. An entry
+created or replaced at the name while the listener is still live is therefore left untouched when the close is
+applied; a caller can rely on such a replacement entry being preserved. A missing entry is already cleaned,
+and an entry that does not match the recorded identity, or cannot be stat'ed, is left alone.
 -/
 
 namespace LeanIn.Net.Unix
@@ -98,7 +101,8 @@ private def Listener.toImpl (l : Listener) : ListenerImpl := listenerSpec.toImpl
 /-- **The `Listener` capability over filesystem-path endpoints.** `bind` validates the path and binds it on
 the calling thread's carrier loop (or the default context when the thread owns no loop), `sockName` returns
 the bound bytes unchanged, `accept` is the established runtime accept, and `close` is the queue-based listener
-close whose applied native close removes the path. -/
+close whose applied native close removes the bound path when it still resolves to the bind's recorded
+identity. -/
 def listener : LeanIn.Net.Listener IO.Error Listener Runtime.Conn ByteArray where
   bind := fun path => do
     let inner ← liftIOError (Runtime.Io.startPipeListener path)

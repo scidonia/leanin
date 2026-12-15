@@ -30,7 +30,7 @@ Three constructors share the `Handler` namespace, and they differ in where a con
 
 ## The TCP serving entry point
 
-`Runtime.serveShared` is the connection serving entry point, running on a caller-owned loop with its own drain accounting: admitted bodies are added to a `Task.Registry` and `joinAllFirstError` waits for them ([Net:1716-1719](../../LeanIn/Runtime/Net.lean#L1716-L1719), [1732-1735](../../LeanIn/Runtime/Net.lean#L1732-L1735)). It gives its body a `Conn`, not a `Req` ([Net:1760-1763](../../LeanIn/Runtime/Net.lean#L1760-L1763), [1796-1799](../../LeanIn/Runtime/Net.lean#L1796-L1799)), and there is no adapter between that entry point and a Service. Nested client `IO` on `serveShared` gets no caller-thread affinity promise ([Net:1774-1779](../../LeanIn/Runtime/Net.lean#L1774-L1779)).
+`Runtime.serveShared` is the connection serving entry point, running on a caller-owned loop with its own drain accounting: admitted bodies are added to a `Task.Registry` and `joinAllFirstError` waits for them ([Net:1916–1919](../../LeanIn/Runtime/Net.lean#L1916-L1919), [1732-1735](../../LeanIn/Runtime/Net.lean#L1786-L1789)). It gives its body a `Conn`, not a `Req` ([Net:1960–1963](../../LeanIn/Runtime/Net.lean#L1960-L1963), [1796-1799](../../LeanIn/Runtime/Net.lean#L1850-L1853)), and there is no adapter between that entry point and a Service. Nested client `IO` on `serveShared` gets no caller-thread affinity promise ([Net:1974–1979](../../LeanIn/Runtime/Net.lean#L1974-L1979)).
 
 ### From the systems side
 

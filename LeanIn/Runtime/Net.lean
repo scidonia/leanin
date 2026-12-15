@@ -98,6 +98,62 @@ def Listener.tryAccept (l : Listener) : IO (Option Conn) :=
 def Conn.recv (c : Conn) (_hooks : Hooks) (size : UInt64 := 65536) : Task.EAsync IO.Error (Option ByteArray) :=
   Io.recv c size
 
+/-- **The cancelable receive.** One bounded socket read submitted through `Io.recvTimeoutRaw` and raced against
+the caller's `stop` with `Runtime.race` (the `ReadSlot.recv?` watcher idiom): a completion winner reports the
+read's own outcome — `some none` at end of stream, `some (some bytes)` for data, or the read's `IO.Error` — and a
+stop winner reports outer `none`. The deadline is armed through `recvTimeoutRaw`'s own timer and, when it wins,
+reports `IO.userError "Runtime.Conn: the receive deadline expired"` on the `IO.Error` channel; a deadline winner
+consumes nothing, because `recvTimeoutRaw`'s first-wins guard withdraws the parked read and resumes `none`, and
+only a read that completed before the timer fired delivers bytes. With `deadline = none` the same single
+`recvTimeoutRaw` path runs with a no-op scheduler (`fun _ _ _ => pure ()`), so it degenerates to the plain read
+whose completion resolves the cell while the stop watcher still races it.
+
+**The abandoned-read caveat.** This carrier has no slot and no readiness wait, and a raw registration has no
+cancellation-to-settlement observer, so a stop winner leaves the underlying read in flight; when it later
+completes, its bytes are consumed from the socket into an outcome nobody observes — dropped. This is the same
+caveat class the `Transport` module doc records for canceling a parked socket read. When a deadline was also
+supplied, the deadline later fires inside `recvTimeoutRaw` and withdraws the parked read, so the abandoned
+registration does not linger past the deadline; with no deadline the registration completes when data next
+arrives. -/
+def Conn.recv? (c : Conn) (hooks : Hooks) (clock : Clock) (stop : Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync IO.Error (Option (Option ByteArray)) := do
+  let outcomeCell ← monadLift (Task.Join.new : IO (Task.Join (Except IO.Error (Option ByteArray))))
+  let doneCell ← monadLift (Task.Join.new : IO (Task.Join Unit))
+  let doneToken ← monadLift Task.Cancel.new
+  let shared ← Task.EAsync.ofAsync Task.Async.resumeShared
+  let schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit → IO Unit :=
+    match deadline with
+    | some _ => clock.schedule
+    | none => fun _ _ _ => pure ()
+  let resume : Option (Except IO.Error (Option ByteArray)) → IO Unit := fun r => do
+    let outcome : Except IO.Error (Option ByteArray) :=
+      match r with
+      | some (.ok data) => .ok data
+      | some (.error e) => .error e
+      | none => .error (.userError "Runtime.Conn: the receive deadline expired")
+    Task.Join.resolveFirst outcomeCell shared outcome
+    Task.Join.resolveFirst doneCell shared ()
+  let _ ← monadLift
+    (Io.recvTimeoutRaw c schedule (deadline.getD (Std.Time.Millisecond.Offset.ofNat 0)) 65536 resume)
+  let hDone : Task.Task Unit := ⟨doneCell, doneToken⟩
+  let stopTask : Task.Async Unit := do
+    let _ ← Task.Async.await stop
+    pure ()
+  let hStop ← Task.EAsync.ofAsync (Task.Async.spawn stopTask)
+  let (winner, _) ← Task.EAsync.ofAsync (Runtime.race hooks () hDone [hStop])
+  if winner = 0 then
+    let outcomeToken ← monadLift Task.Cancel.new
+    let outcome ← Task.EAsync.ofAsync
+      (Task.Async.await
+        (show Task.Task (Except IO.Error (Option ByteArray)) from ⟨outcomeCell, outcomeToken⟩))
+    match outcome with
+    | .ok none => return some none
+    | .ok (some bytes) => return some (some bytes)
+    | .error e => throw e
+  else
+    return none
+
 /-- Send one buffer. -/
 def Conn.send (c : Conn) (_hooks : Hooks) (data : ByteArray) : Task.EAsync IO.Error Unit :=
   Io.send c data
@@ -185,6 +241,11 @@ private structure PinnedEnv where
   owner's executor refused was not enqueued, so the answer cannot be the `.ok ()` that means admitted. No
   default: a route that stores the outcome must be given the verb that reports it. -/
   admissionPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- Enqueue an item on a chosen worker's pinned lane of this connection's executor, reporting the executor's
+  admission decision. The worker index resolves the way the executor resolves its own lanes (modulo the carrier
+  count), and a refusal leaves the target lane untouched. No default: only a construction site holding the
+  executor supplies it. -/
+  pinnedPush : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
   /-- Whether the recorded owner's route is still available, read before a request from another carrier is
   enqueued. A stopped executor keeps its lane values, but no carrier will take an item from them, so a request
   that would land there answers an error instead of leaving a request nothing can settle. No default: a route
@@ -481,7 +542,8 @@ namespace PinnedConn
 in this file constructs one only after installing that worker's delivery route on the connection. -/
 private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.OwnerToken)
     (cleanupPush ownerPush : Task.Item → BaseIO Unit)
-    (admissionPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission) (routeLive : IO Bool)
+    (admissionPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission)
+    (pinnedPush : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission) (routeLive : IO Bool)
     (onStopItem : Task.Item → BaseIO (Option Nat))
     (commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
     (commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
@@ -492,6 +554,7 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     cleanupPush := cleanupPush
     ownerPush := ownerPush
     admissionPush := admissionPush
+    pinnedPush := pinnedPush
     routeLive := routeLive
     onStopItem := onStopItem
     commitStop := commitStop
@@ -820,7 +883,120 @@ def awaitShared {α : Type} (s : Shared (Except IO.Error α)) : Pinned α :=
       (Shared.toAsync s).step
         (fun r _ => env.cleanupPush (Task.Item.ofDeferred ctx fun ctx'' => k r ctx'')) ctx⟩
 
+/-- **How a placement on a chosen worker's pinned lane behaves when that lane refuses the enqueue.** -/
+inductive PlacementPolicy where
+  /-- Fail loudly with a typed error when the target lane refuses. The default. -/
+  | strict
+  /-- On a refused lane placement, enqueue the body through the calling step's shared route instead. -/
+  | rerouteShared
+
+/-- **Run this body on worker `worker`'s pinned lane, resume here.**
+
+The body's first step is enqueued on worker `worker`'s pinned lane of the handler's own executor, resolved the
+way the executor resolves its own lanes (modulo the carrier count). The body runs there as a lane task; its
+later steps follow the route table at the worker that fires them, as every runtime step's do. When the body
+settles with `r : Except IO.Error α`, the calling step resumes exactly once on the connection owner's lane with
+`r`. That resumption follows `Pinned.awaitShared`'s owner-lane contract and is implemented on the standing close
+arbitration (`onStopItem`/`commitStop`) that `Pinned.await` uses: a close that wins settles the caller once with
+the typed closed error on the returned `Except`, and the losing completion enqueues nothing.
+
+Under the default `strict` policy a refused lane placement raises a typed `IO.Error.userError` naming
+`Pinned.placeOn` through the pinned error channel (catchable with `Pinned.handle`), the body's step is never
+enqueued and never runs, and the calling step continues on its own carrier; one first-wins settlement arbitrates
+the refusal with the close. Under `rerouteShared` the same body item is enqueued through the calling step's
+shared route (`ctx.resumeShared`) instead, so the placement is forfeited visibly and the body runs wherever that
+delivery takes it.
+
+The verb takes no executor: it targets the executor the connection's route was constructed on, and it never
+consults the writable `worker`/`workerKnown` metadata pair. A mailbox-to-lane source variant is not offered. -/
+def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
+    (body : Task.EAsync IO.Error α) : Pinned (Except IO.Error α) :=
+  Pinned.ofRun fun env =>
+    ⟨fun k ctx => do
+      -- One first-wins cell shared by the three settlements of this call — the close's closed item, the body's
+      -- outcome and the strict arm's refusal — so exactly one of them calls `k` on any interleaving.
+      let settled ← Std.Mutex.new false
+      let claim : IO Bool := settled.atomically do
+        let done ← get
+        if done then return false
+        set true
+        return true
+      let resultItem (r : Except IO.Error α) : Task.Item :=
+        Task.Item.ofDeferred ctx fun ctx'' => do
+          if ← claim then k (.ok r) ctx'' else pure ()
+      let closedItem : Task.Item :=
+        Task.Item.ofDeferred ctx fun ctx'' => do
+          if ← claim then k (.ok (.error closedError)) ctx'' else pure ()
+      match ← env.onStopItem closedItem with
+      | none =>
+          -- The close already took its registrations, so no stop settlement can be installed. No body has been
+          -- enqueued yet; settle closed on this carrier as the verb's value.
+          if ← claim then k (.ok (.error closedError)) ctx else pure ()
+      | some stopId =>
+          let bodyCancel ← Task.Cancel.new
+          -- The first step is a root item, so its action reads the firing worker's route and rebinds at the
+          -- firing index: the body's first step names the lane that fires it, and its later steps follow the
+          -- route table at the worker that fires them rather than a captured caller route.
+          let bodyItem : Task.Item :=
+            Task.Item.ofIndexed (some bodyCancel) (fun i =>
+              body.step (fun r _ => do
+                -- The body's outcome publishes through the one-shot stop registration: accepted retires the
+                -- registration and queues the result on the owner's lane; refused means the close took the
+                -- registration and already queued the closed settlement.
+                let _ ← env.commitStop stopId (resultItem r)
+                pure ())
+                ({ ctx.rebind i with cancel := bodyCancel }))
+          match ← env.pinnedPush worker bodyItem with
+          | .accepted => pure ()
+          | .refused =>
+              match policy with
+              | .strict =>
+                  let refusalError : IO.Error :=
+                    .userError s!"Pinned.placeOn: worker {worker}'s pinned lane refused the placement \
+                      because its executor stopped accepting pinned work"
+                  let refusalItem : Task.Item :=
+                    Task.Item.ofDeferred ctx fun ctx'' => do
+                      if ← claim then k (.error refusalError) ctx'' else pure ()
+                  -- The commit transition is the one-shot retirement: accepted retires the registration and
+                  -- queues the refusal item; refused means the stop took the registration, so this arm
+                  -- publishes nothing and the stop's closed item settles the step. The refusal itself is thrown
+                  -- inline on this carrier, and the shared cell keeps the queued item from settling twice.
+                  match ← env.commitStop stopId refusalItem with
+                  | .accepted =>
+                      if ← claim then k (.error refusalError) ctx else pure ()
+                  | .refused => pure ()
+              | .rerouteShared =>
+                  let _ ← ctx.resumeShared bodyItem
+                  pure ()⟩
+
 end Pinned
+
+/-- **The `ConnectedStream` shape for a pinned connection.** Same field names and outcome shapes as
+`ConnectedStream`, but typed over `Pinned` instead of `Task.EAsync ε`: the error channel is fixed at the pinned
+channel, `IO.Error`, because `Pinned`'s representation fixes it (`Pinned.run : PinnedEnv →
+Task.EAsync IO.Error α`), so a second type parameter could never vary.
+
+`recv?` is deliberately omitted: the landed field's outcome contract (outer `none` is the caller's stop;
+expiry reports a typed `.deadline` on `ε`) calls for a stop-raced read, and the pinned route has none —
+`PinnedConn.recvTimeout` races deadline against read only, and `Io.recvTimeoutRaw` takes no stop handle.
+Offering `recv?` here would either give the same shape a different outer-`none` meaning under the same shape or
+fabricate a stop; `recvTimeout` remains a direct `PinnedConn` operation, and the twin reader deliberately offers
+no cancelable read either.
+
+Every field is a connection-bound pinned operation, so it keeps that operation's owner-lane boundary: a step
+that is not the connection's owner is refused through the landed `laneRefusal` two-case guard before the socket
+is touched, and no field adds a refusal rule or a crossing to the shared side. -/
+structure PinnedStream (α : Type) where
+  /-- Receive up to a requested number of bytes; `none` is end of stream, which is not a failure. -/
+  read : α → UInt64 → Pinned (Option ByteArray)
+  /-- Send one buffer and report the whole buffer's size (`bytes.size`): `write` reports the whole buffer
+  because native TCP writes are unbuffered. -/
+  write : α → ByteArray → Pinned Nat
+  /-- Flush the connection; the pinned route has no buffered writes to flush, so this completes with no
+  socket operation. -/
+  flush : α → Pinned Unit
+  /-- Close the connection's socket. -/
+  close : α → Pinned Unit
 
 namespace PinnedConn
 
@@ -847,6 +1023,20 @@ def recv (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) 
     PinnedConn.requireOwner pc "PinnedConn.recv"
     Io.recv (PinnedConn.raw pc) size
 
+/-- **Receive raw, pinned.** End of stream is `none`, which is not a failure. The completion follows the
+connection's recorded delivery route (`Conn.deliver`): the accepting worker's pinned lane for a
+`Runtime.serveGroupCarriers` connection, and inline on the delivering loop thread when no route is recorded (the
+legacy client shape). This does not use the awaited `Join`-cell path. Nothing wider is promised: no owner
+placement independent of the recorded serving route, no claim about reuseport route selection or distribution,
+and no owner check beyond `requireOwner`'s existing step-identity discipline. A raw failure is delivered as an
+error through the pinned error channel (catchable with `Pinned.handle`), not as a success-type value. This
+operation is additive; `Io.recvRaw` and every existing `PinnedConn` operation keep their signatures and
+behavior. -/
+def recvRaw (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) :=
+  Pinned.ofRun fun _ => do
+    PinnedConn.requireOwner pc "PinnedConn.recvRaw"
+    ⟨fun k ctx => Io.recvRaw (PinnedConn.raw pc) size fun r => k r ctx⟩
+
 /-- **Receive with a deadline, pinned.** `none` when the deadline elapses first; `some result` for the read's
 own outcome. The timer belongs to the caller's clock, as `Io.recvTimeoutRaw` specifies, and the read's
 completion and the expiry race under that operation's first-wins guard. -/
@@ -859,6 +1049,46 @@ def recvTimeout (pc : PinnedConn) (clock : Clock) (d : Std.Time.Millisecond.Offs
         | none => .ok none
         | some (.ok data) => .ok (some data)
         | some (.error e) => .error e) ctx)⟩
+
+/-- **Receive with a deadline armed after the read is submitted, pinned.** `none` when the deadline elapses
+first; `some result` for the read's own outcome (end of stream is `some none`, not a failure). The deadline is
+armed only after the read submission is admitted, and a refused or unavailable submission is delivered as an
+error through the pinned error channel (catchable with `Pinned.handle`) with no timer armed. Both the read
+completion and the expiry follow the connection's recorded delivery route (`Conn.deliver` for the loop-made
+completion, `Conn.deliverForeign` with typed foreign admission for the off-loop timer fire): the accepting
+worker's pinned lane for a `Runtime.serveGroupCarriers` connection, and inline on the delivering thread when no
+route is recorded (the legacy client shape). No owner placement independent of the recorded serving route, no
+reuseport route-selection or distribution claim, and no owner check beyond `requireOwner`'s existing
+step-identity discipline is promised. This operation and its `Io` seam are additive; `Io.recvTimeoutRaw`,
+`PinnedConn.recvTimeout` and every other existing operation keep their signatures and behavior. -/
+def recvTimeoutRawAfterSubmit (pc : PinnedConn)
+    (schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit → IO Unit)
+    (d : Std.Time.Millisecond.Offset) (size : UInt64 := 65536) :
+    Pinned (Option (Option ByteArray)) :=
+  Pinned.ofRun fun _ => do
+    PinnedConn.requireOwner pc "PinnedConn.recvTimeoutRawAfterSubmit"
+    ⟨fun k ctx => Io.recvTimeoutRawAfterSubmit (PinnedConn.raw pc) schedule d size
+      (fun r => k (match r with
+        | none => .ok none
+        | some (.ok data) => .ok (some data)
+        | some (.error e) => .error e) ctx)⟩
+
+/-- **Receive with a registration acknowledgement, pinned.** `onRegistered` runs after the read's partition
+entry exists and its native submission was accepted, and before the read parks (the `recvCore` ordering); the
+callback receives only that acknowledgement — no task, cell, token, context or route is exposed. End of stream
+is `none`, which is not a failure. The completion takes the awaited `Join`-cell delivery path, as `recv` does:
+the connection's recorded delivery route (the accepting worker's pinned lane for a
+`Runtime.serveGroupCarriers` connection, inline on the delivering loop thread when no route is recorded — the
+legacy client shape). Nothing wider is promised: no owner placement independent of the recorded serving route,
+no reuseport route-selection or distribution claim, and no owner check beyond `requireOwner`'s existing
+step-identity discipline. A raw failure is delivered as an error through the pinned error channel (catchable
+with `Pinned.handle`), not as a success-type value. This operation is additive; `Io.recvOnRegistered` and every
+existing `PinnedConn` operation keep their signatures and behavior. -/
+def recvOnRegistered (pc : PinnedConn) (size : UInt64 := 65536) (onRegistered : IO Unit) :
+    Pinned (Option ByteArray) :=
+  Pinned.ofRun fun _ => do
+    PinnedConn.requireOwner pc "PinnedConn.recvOnRegistered"
+    Io.recvOnRegistered (PinnedConn.raw pc) size onRegistered
 
 /-- The peer's address, read-only and pinned, when the shim can report it. -/
 def peerAddr (pc : PinnedConn) : Pinned (Option Std.Net.SocketAddress) :=
@@ -890,6 +1120,17 @@ def close (pc : PinnedConn) : Pinned Unit :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.close"
     monadLift (Io.close (PinnedConn.raw pc))
+
+/-- **The pinned stream dictionary over a `PinnedConn`.** Each field is the landed owner-gated operation
+verbatim: `read` is `PinnedConn.recv`, `write` is `PinnedConn.send` reporting the whole buffer because native
+TCP writes are unbuffered, `flush` completes without a socket operation, and `close` is `PinnedConn.close`. The
+dictionary adds no guard, no completion route and no monad crossing; each field refuses and resumes exactly as
+its direct operation does. -/
+def stream : PinnedStream PinnedConn where
+  read  := fun pc size => recv pc size
+  write := fun pc bytes => do send pc bytes; pure bytes.size
+  flush := fun _ => Pinned.ret ()
+  close := fun pc => close pc
 
 /-- The loop that currently owns the connection, read-only, pinned: the accepting loop before a move and the target loop after one. It is a loop's identity, not a worker index. -/
 def acceptedLoopId? (pc : PinnedConn) : Pinned (Option Nat) :=
@@ -971,6 +1212,114 @@ def awaitLeaf {α : Type} (pc : PinnedConn)
           register fun outcome => firstOnly (k (.ok outcome) ctx)⟩
 
 end PinnedConn
+
+/-- The shared short-read collection loop's read-ahead floor, for both readers. -/
+private def fillReadAhead : Nat := 4096
+
+/-- **The shared short-read collection loop** behind `BufReader.fill` and `PinnedBufReader.read`. Read
+`request` bytes into `acc`, looping over the supplied read while it returns short reads; bytes delivered past
+the request are put back through `putBack` for the next read. A completed request returns exactly those bytes;
+end of stream returns the bytes collected so far, or `none` when none were collected. The three effects are
+parameters, so the loop is monad-generic and neither the landed `ConnectedStream` record nor any dictionary
+changes shape. -/
+def fillCore {m : Type → Type} [Monad m]
+    (read : UInt64 → m (Option ByteArray))
+    (takeUnread : Nat → m ByteArray)
+    (putBack : ByteArray → m Unit)
+    (request : Nat) (acc : ByteArray) : m (Option ByteArray) := do
+  let taken ← takeUnread (request - acc.size)
+  let filled := acc ++ taken
+  if _hfull : request ≤ filled.size then
+    return some filled
+  else
+    let ask : UInt64 := (max (request - filled.size) fillReadAhead).toUInt64
+    match ← read ask with
+    | none => return (if filled.isEmpty then none else some filled)
+    | some chunk =>
+        if _hzero : chunk.size = 0 then
+          return (if filled.isEmpty then none else some filled)
+        else
+          let room := request - filled.size
+          let n := min room chunk.size
+          let consumed := chunk.extract 0 n
+          putBack (chunk.extract n chunk.size)
+          let next := filled ++ consumed
+          if _hnext : request ≤ next.size then
+            return some next
+          else
+            fillCore read takeUnread putBack request next
+termination_by request - acc.size
+decreasing_by
+  have hfilled : filled.size < request := Nat.lt_of_not_le _hfull
+  have hacc : acc.size < request := by
+    have hle : acc.size ≤ filled.size := by
+      have hsz : filled.size = acc.size + taken.size := ByteArray.size_append
+      omega
+    omega
+  have hn : 0 < n := by
+    have hroom : 0 < room := Nat.sub_pos_of_lt hfilled
+    have hpos : 0 < chunk.size := Nat.pos_of_ne_zero _hzero
+    exact Nat.lt_min.mpr ⟨hroom, hpos⟩
+  have hcons : consumed.size = n := by
+    rw [ByteArray.size_extract]
+    have hle : n ≤ chunk.size := Nat.min_le_right room chunk.size
+    rw [Nat.min_eq_left hle, Nat.sub_zero]
+  have hlt : acc.size < next.size := by
+    have hle : acc.size ≤ filled.size := by
+      have hsz : filled.size = acc.size + taken.size := ByteArray.size_append
+      omega
+    have hsz : next.size = filled.size + consumed.size := ByteArray.size_append
+    have _hc : 0 < consumed.size := by omega
+    omega
+  exact Nat.sub_lt_sub_left hacc hlt
+
+/-- **The pinned twin of the buffered reader.** Same shape and retention contract as the landed `BufReader`: it
+reads the requested bytes across however many short `PinnedStream.read` calls the stream produces, and keeps
+bytes delivered past the request in `unread` for the next read. It deliberately offers no cancelable read: the
+pinned record omits `recv?` (see `PinnedStream`), so there is no stop-raced read to twin. -/
+structure PinnedBufReader (α : Type) where
+  /-- The stream this reader draws bytes from. -/
+  stream : PinnedStream α
+  /-- The carrier `stream` reads from. -/
+  carrier : α
+  /-- The one retained suffix: bytes the underlying stream delivered past a caller's request. -/
+  unread : IO.Ref ByteArray
+
+/-- File-local: lift an infallible `BaseIO` effect into `Pinned`, through `MonadLift BaseIO (EAsync IO.Error)`. -/
+private def pinnedBase {α : Type} (act : BaseIO α) : Pinned α :=
+  Pinned.ofRun fun _ => monadLift act
+
+/-- File-local twin of the landed `takeUnread` body, in `Pinned`. -/
+private def pinnedTakeUnread {α : Type} (r : PinnedBufReader α) (count : Nat) : Pinned ByteArray :=
+  pinnedBase do
+    let suffix ← r.unread.get
+    let n := min count suffix.size
+    r.unread.set (suffix.extract n suffix.size)
+    pure (suffix.extract 0 n)
+
+namespace PinnedBufReader
+
+/-- Start a reader over `stream` at `carrier`, with no retained bytes. -/
+def create {α : Type} (stream : PinnedStream α) (carrier : α) :
+    Pinned (PinnedBufReader α) :=
+  Pinned.ofRun fun _ => do
+    let unread ← monadLift (IO.mkRef ByteArray.empty)
+    pure { stream, carrier, unread }
+
+/-- The byte-request read, mirroring `BufReader.read`: the request is served from `unread` first, refills loop
+over `PinnedStream.read` while it returns short reads, bytes past the request stay in `unread`, and `none` only
+when the stream ends with nothing left to return. -/
+def read {α : Type} (r : PinnedBufReader α) (size : UInt64) : Pinned (Option ByteArray) :=
+  match size.toNat with
+  | 0 => pure (some ByteArray.empty)
+  | n + 1 =>
+      fillCore
+        (read := fun ask => r.stream.read r.carrier ask)
+        (takeUnread := fun count => pinnedTakeUnread r count)
+        (putBack := fun chunk => pinnedBase (r.unread.set chunk))
+        (n + 1) ByteArray.empty
+
+end PinnedBufReader
 
 namespace Shared
 
@@ -1830,7 +2179,7 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
   | .ok () => pure ()
   let pc := PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker) (pinnedForeignAdmissionPush e worker)
-    routeLive
+    (pinnedForeignAdmissionPush e) routeLive
     (Sched.Executor.OwnerStop.register cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
@@ -1841,6 +2190,7 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
       cleanupPush := pinnedForeignPush e worker
       ownerPush := pinnedOwnerPush e worker
       admissionPush := pinnedForeignAdmissionPush e worker
+      pinnedPush := pinnedForeignAdmissionPush e
       routeLive := routeLive
       onStopItem := Sched.Executor.OwnerStop.register cap
       commitStop := Sched.Executor.OwnerStop.commit cap
@@ -2028,7 +2378,7 @@ def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 
   let routeLive : IO Bool := do return !(← e.isStopping)
   pure (PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
-    (pinnedForeignAdmissionPush e worker) routeLive
+    (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
     (Sched.Executor.OwnerStop.register cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
@@ -2466,7 +2816,7 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
       (PinnedConn.serve (groupReportPinned e group worker body)
         (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
           (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
-          (pinnedForeignAdmissionPush e worker) routeLive
+          (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
           (Sched.Executor.OwnerStop.register cap)
           (Sched.Executor.OwnerStop.commit cap)
           (Sched.Executor.OwnerStop.commitOwner cap)
@@ -2476,6 +2826,7 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
         cleanupPush := pinnedForeignPush e worker
         ownerPush := pinnedOwnerPush e worker
         admissionPush := pinnedForeignAdmissionPush e worker
+        pinnedPush := pinnedForeignAdmissionPush e
         routeLive := routeLive
         onStopItem := Sched.Executor.OwnerStop.register cap
         commitStop := Sched.Executor.OwnerStop.commit cap

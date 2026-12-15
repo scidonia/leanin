@@ -280,9 +280,12 @@ empty array on failure. -/
 
 /-- Bind `path` as a filesystem-namespace listening path on `ctx` and install the pipe accept callback. The
 name is a NUL-free path of at most 107 bytes; a name outside that shape is refused here rather than truncated
-at the native boundary. Returns 1 when `ctx` now owns a listening pipe, 0 on refusal or bind failure. The
-bound path belongs to libuv, which removes it when the loop applies the handle's close; nothing is unlinked on
-a failed bind, so a path already occupied by a caller's file is left byte-for-byte intact. -/
+at the native boundary. Returns 1 when `ctx` now owns a listening pipe, 0 on refusal or bind failure. The shim
+creates and binds the socket itself (`socket`/`bind`/`listen`) and records the bound entry's identity with
+`stat` after the bind; the descriptor is adopted with `uv_pipe_open`, so libuv performs no pathname unlink on
+close, and the applied close unlinks the bound path only when it still resolves to that recorded identity.
+Nothing is unlinked on a failed bind, so a path already occupied by a caller's file is left byte-for-byte
+intact. -/
 @[extern "np_uv_ctx_start_pipe"] private opaque npUvCtxStartPipe (ctx : UInt64) (path : @& ByteArray) :
   IO UInt32
 
@@ -722,7 +725,8 @@ private structure PendingSpawn where
 the spawn result is read and only becomes `callerOwned` when its continuation atomically claims and delivers the
 `Process` handle under the table lock; cancellation before that point, a failed post-fork launch and a
 construction failure all place the child in `cleanupOnly`, where the runtime owns its bounded `SIGKILL`
-cleanup until libuv reaps it. -/
+cleanup until libuv reaps it. The `.callerOwned` flip is committed by the delivery claim's completed-settlement
+reservation, so a claim that loses its reservation revokes back to `.cleanupOnly`. -/
 private inductive ProcessOwnership where
   | awaitingDelivery (owner : Task.Cancel)
   | callerOwned
@@ -1489,6 +1493,20 @@ private def takeDefaultPumpFault : IO (Option IO.Error) :=
     let fault ← get
     set (none : Option IO.Error)
     pure fault
+
+/-- One staged park of the unpinned spawn-delivery continuation. `armed` is consumed by the delivery hook when
+it fires, `reached` records that the hook actually consumed it, and `«open»` releases a parked continuation. A
+mutex-guarded single-shot gate beside `defaultPumpFault`; it is a test-support state, not consumer surface. -/
+private structure SpawnDeliveryGate where
+  armed   : Bool := false
+  reached : Bool := false
+  «open»  : Bool := false
+deriving Inhabited
+
+private initialize spawnDeliveryGateState : Std.Mutex SpawnDeliveryGate ←
+  Std.Mutex.new ({} : SpawnDeliveryGate)
+
+private initialize spawnDeliveryGateCv : Std.Condvar ← Std.Condvar.new
 
 /-- The running pump thread's OS thread id, and `none` when no pump is running — before the task's body has
 begun, and again once it has exited. The pump task writes it and a carrier reads it through `Io.pumpTid?`, so it
@@ -3420,36 +3438,8 @@ private def preClaimSpawnDelivery (table : Std.Mutex Table) (id : UInt32)
     | none =>
         pure (!(← owner.isSet))
 
-/-- Atomically claim and deliver `id`'s child to its continuation under the table lock. `true` is caller
-ownership; `false` leaves the entry cleanup-only (or the child already reaped while the owner was canceled), so
-the continuation calls no `k` and attempts cleanup. -/
-private def claimSpawnDelivery (table : Std.Mutex Table) (id : UInt32)
-    (owner : Task.Cancel) : IO Bool :=
-  table.atomically do
-    let t ← get
-    let (found, rest) := takeLiveProcess t.liveProcs id
-    match found with
-    | some p =>
-        match p.ownership with
-        | .awaitingDelivery powner =>
-            if ← powner.isSet then
-              let p' := { p with ownership := .cleanupOnly }
-              set { t with liveProcs := rest ++ [p'] }
-              pure false
-            else
-              let p' := { p with ownership := .callerOwned }
-              set { t with liveProcs := rest ++ [p'] }
-              pure true
-        | .callerOwned =>
-            set { t with liveProcs := rest ++ [p] }
-            pure true
-        | .cleanupOnly =>
-            set { t with liveProcs := rest ++ [p] }
-            pure false
-    | none =>
-        pure (!(← owner.isSet))
-
-/-- Turn a live child cleanup-only after its continuation failed before delivery. -/
+/-- Turn a live child cleanup-only after its continuation failed before delivery, or after the delivery claim's
+completed-settlement reservation lost to a finalized cancellation. -/
 private def markSpawnCleanup (table : Std.Mutex Table) (id : UInt32) : IO Unit :=
   table.atomically do
     let t ← get
@@ -3461,6 +3451,63 @@ private def markSpawnCleanup (table : Std.Mutex Table) (id : UInt32) : IO Unit :
           | _ => { p with ownership := .cleanupOnly }
         set { t with liveProcs := rest ++ [p'] }
     | none => pure ()
+
+/-- Best-effort report of a secondary terminal failure taken over by a commit-point reservation, never
+replacing the spawn's primary outcome. -/
+private def reportSpawnSecondaryFailure (failure : IO.Error) : IO Unit :=
+  -- Best-effort: a failing stderr must never escape and replace the spawn's primary outcome.
+  try
+    IO.eprintln s!"Io.Process.spawn: terminal completion action failed: {failure}"
+  catch _error => pure ()
+
+/-- Atomically claim `id`'s child for delivery under the table lock, returning the delivery decision together
+with whether that claim needs a completed-settlement reservation. `true` delivery is caller ownership; `false`
+leaves the entry cleanup-only (or the child already reaped while the owner was canceled), so the continuation
+calls no `k` and attempts cleanup. A fresh `.callerOwned` flip is committed by reserving the task's completed
+settlement outside the table lock; a reservation that loses the settlement (a cancellation finalized between
+the flip and the reservation) revokes the entry back to `.cleanupOnly` and returns `false`. From the instant
+this function returns `true` with the reservation held, a later cancellation loses and the caller receives the
+handle; a cancellation that finalizes before the claim returns `true` leaves any live child cleanup-owned and
+the caller sees cancellation. -/
+private def claimSpawnDelivery (table : Std.Mutex Table) (id : UInt32)
+    (owner : Task.Cancel) : IO Bool := do
+  let (deliver, needsReservation) ← table.atomically do
+    let t ← get
+    let (found, rest) := takeLiveProcess t.liveProcs id
+    match found with
+    | some p =>
+        match p.ownership with
+        | .awaitingDelivery powner =>
+            if ← powner.isSet then
+              let p' := { p with ownership := .cleanupOnly }
+              set { t with liveProcs := rest ++ [p'] }
+              pure (false, false)
+            else
+              let p' := { p with ownership := .callerOwned }
+              set { t with liveProcs := rest ++ [p'] }
+              pure (true, true)
+        | .callerOwned =>
+            set { t with liveProcs := rest ++ [p] }
+            pure (true, false)
+        | .cleanupOnly =>
+            set { t with liveProcs := rest ++ [p] }
+            pure (false, false)
+    | none =>
+        pure (!(← owner.isSet), false)
+  if !needsReservation then
+    return deliver
+  let (won, afterFailure, deferredFailure) ← Task.Cancel.reserveCompleted owner none
+  match afterFailure with
+  | some e => reportSpawnSecondaryFailure e
+  | none => pure ()
+  match deferredFailure with
+  | some e => reportSpawnSecondaryFailure e
+  | none => pure ()
+  if won then
+    return deliver
+  else
+    markSpawnCleanup table id
+    return false
 
 /-- **A spawn submission's result.** The shim stores the seven-word outcome by token because the spawn status,
 process identity, pid, three connection identities and direct cleanup kill status do not fit the event record;
@@ -4505,6 +4552,52 @@ staged for a run that did not take it is not thrown by a later pump. This is a t
 deterministic coverage of the default pump's failure settlement, not a consumer contract. -/
 def clearDefaultPumpFault : IO Unit :=
   defaultPumpFault.atomically do set (none : Option IO.Error)
+
+/-- **Test-support seam: arm the spawn-delivery gate.** Resets the reached and open state and arms the gate so
+the next unpinned `Process.spawn` continuation that reaches the delivery hook parks after the delivery claim
+and before the handle is delivered. Single-shot: the hook consumes the armed state when it fires. This is a
+test-support surface for deterministic coverage of the post-claim delivery window, not a consumer contract. -/
+def stageSpawnDeliveryGate : IO Unit :=
+  spawnDeliveryGateState.atomically do
+    set ({ armed := true, reached := false, «open» := false } : SpawnDeliveryGate)
+
+/-- **Test-support seam: release a parked spawn-delivery hook.** Sets the gate open and wakes any parked
+continuation so it delivers its already-claimed handle. This is a test-support surface for deterministic
+coverage of the post-claim delivery window, not a consumer contract. -/
+def releaseSpawnDeliveryGate : IO Unit :=
+  spawnDeliveryGateState.atomically do
+    let s ← get
+    set { s with «open» := true }
+    spawnDeliveryGateCv.notifyAll
+
+/-- **Test-support seam: read whether the spawn-delivery hook has fired.** Reports whether the current staged
+gate was consumed by a parked continuation. This is a test-support surface for deterministic coverage of the
+post-claim delivery window, not a consumer contract. -/
+def spawnDeliveryGateReached : IO Bool :=
+  spawnDeliveryGateState.atomically do pure (← get).reached
+
+/-- **Test-support seam: disarm and reset the spawn-delivery gate.** Clears armed, reached and open so a stage
+left by a failed run cannot park a later run. This is a test-support surface for deterministic coverage of the
+post-claim delivery window, not a consumer contract. -/
+def clearSpawnDeliveryGate : IO Unit :=
+  spawnDeliveryGateState.atomically do
+    set ({} : SpawnDeliveryGate)
+
+/-- Consume an armed spawn-delivery gate in one critical section and wait until it opens, if it was armed. An
+unstaged gate returns immediately, so every existing spawn route is unaffected. -/
+private def spawnDeliveryGatePark : IO Unit := do
+  let parked ← spawnDeliveryGateState.atomically do
+    let s ← get
+    if s.armed then
+      set { s with armed := false, reached := true }
+      spawnDeliveryGateCv.notifyAll
+      pure true
+    else
+      pure false
+  if parked then
+    spawnDeliveryGateState.atomicallyOnce spawnDeliveryGateCv
+      (pred := do return (← get).«open»)
+      (k := pure ())
 
 /-- **Retire one timer by identity.** If it is still queued or wheeled it is removed and its cancellation
 continuation runs; if the driver has already taken it as due, the caller has set the token, so the driver runs
@@ -7088,6 +7181,91 @@ def recvTimeoutRaw (c : Conn)
       if ← get then pure false else do set true; pure true
     if first then resume (some r))
 
+/-- **Submit one raw read and report the admission outcome.** The two admission paths are `recvRawTicket`'s:
+the default context registers through `registerRawCtx` and submits with `npUvReadT` (withdrawing and closing on
+a refused submission), and a connection on a carrier loop registers through `tryRegisterRawCtx` and submits
+through the loop's `admitRead` (which withdraws and closes on a denied admission). Refusals that belong to the
+submission are already withdrawn and cleaned up here; the caller delivers the returned error and arms no timer.
+The `complete` continuation is the registration's raw completion, registered only before a submission is
+admitted. -/
+private def submitRawReadAfter (c : Conn) (size : UInt64) (ticket : UInt64)
+    (complete : Except IO.Error Result → IO Unit) : IO (Except IO.Error Unit) := do
+  let ci := c.toImpl
+  if ci.ctx == 0 then
+    registerRawCtx ci.ctx ci.id .read ticket complete
+    if (← npUvReadT ci.id size ticket) != 0 then
+      pure (.ok ())
+    else
+      withdrawRawTicket ci.id .read ticket
+      closeOnRefusal ci "a refused read submission"
+      pure (.error (.userError "Io.recvTimeoutRawAfterSubmit: the loop refused a read submission"))
+  else
+    match ← carrierLoopForCtx? ci.ctx with
+    | none => pure (.error loopGoneError)
+    | some l =>
+        l.admitRead (tryRegisterRawCtx ci.ctx ci.id .read ticket complete)
+          (npUvCtxReadT ci.ctx ci.id size ticket)
+          (do
+            withdrawRawCtx ci.ctx ci.id .read ticket
+            closeOnRefusal ci "a refused read submission")
+
+/-- **Receive with a deadline, raw, armed after submission**: like `recvTimeoutRaw`, but the deadline is armed
+only after the read submission has been admitted. The first to fire wins: a completed read cancels the timer
+and resumes `some` of its outcome -- `.ok` with the read (end of stream is `.ok none`, not a failure), `.error`
+with its failure -- and the expiry withdraws the parked read and resumes `none` (stalled), matching
+`recvTimeoutRaw`'s resume type. The `won` cell is the same first-wins guard: the read's completion and the
+timer's fire can race on different threads, so a read that completes between the admitted submission and the
+arming wins the guard and the later fire does nothing.
+
+The read completion is a loop-made completion delivered through the connection's recorded delivery route
+(`Conn.deliver`): the accepting worker's pinned lane for a `Runtime.serveGroupCarriers` connection, or inline on
+the loop thread when no route is recorded (the legacy client shape). The timer's fire and every refusal are
+delivered off the owning loop through `Conn.deliverForeign` with typed foreign admission. A refused submission
+is withdrawn and closed by the helper before it returns (`closeOnRefusal` on both admission paths, as
+`recvRawTicket` refuses), and its error is then delivered through the foreign route; a submission whose owning
+loop is unavailable is refused before any registration exists, so its `loopGoneError` is delivered through the
+foreign route with nothing to withdraw and no close owed, like `recvRawTicket`'s own unavailable path. Neither
+arms a timer.
+
+Nothing wider is promised: no owner placement independent of the connection's recorded serving route, no claim
+about reuseport route selection or distribution, and no owner check beyond the caller's existing step-identity
+discipline (`PinnedConn`'s `requireOwner`). Raw failures are delivered as errors through the pinned error channel
+(catchable with `Pinned.handle`), not as success-type values. Existing behavior is unchanged: `recvRawTicket`,
+`recvRaw` and `recvTimeoutRaw` keep their bytes and behavior, and this operation does not call `recvRawTicket`;
+its private submission helper mirrors those register/withdraw/refusal shapes, so the raw completion registry sees
+only shapes it already has. -/
+def recvTimeoutRawAfterSubmit (c : Conn)
+    (schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit → IO Unit)
+    (d : Std.Time.Millisecond.Offset) (size : UInt64)
+    (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO Unit := do
+  let ci := c.toImpl
+  let ticket ← match ← freshTicket with
+    | some t => pure t
+    | none =>
+        c.deliverForeign (resume (some (.error
+          (.userError "Io.recvTimeoutRawAfterSubmit: the registration-ticket space is exhausted"))))
+        return
+  let won ← Std.Mutex.new false
+  let timerCancel ← Task.Cancel.new
+  let complete : Except IO.Error Result → IO Unit := fun r => c.deliver do
+    Task.Cancel.set timerCancel
+    let first ← won.atomically do
+      if ← get then pure false else do set true; pure true
+    if first then
+      resume (some (match r with
+        | .ok (.read data) => .ok data
+        | .ok _            => .error (.userError "Io.recvTimeoutRawAfterSubmit: the loop delivered a mismatched completion")
+        | .error e         => .error e))
+  match ← submitRawReadAfter c size ticket complete with
+  | .error e => c.deliverForeign (resume (some (.error e)))
+  | .ok () =>
+      schedule d timerCancel (do
+        let first ← won.atomically do
+          if ← get then pure false else do set true; pure true
+        if first then do
+          withdrawRawCtx ci.ctx ci.id .read ticket
+          c.deliverForeign (resume none))
+
 /-- **Send all chunks, raw**: a vectored write without the `Join` cell. The completion follows the connection's
 recorded shared route when it has one; otherwise it runs inline on the loop thread. A refused submission resumes
 an error rather than dropping the continuation, exactly as `sendRaw`. -/
@@ -7405,6 +7583,7 @@ def processSpawn (file : String) (args : Array String) (cwd : String)
                   | .ok handle =>
                       let deliver ← claimSpawnDelivery table id owner
                       if deliver then
+                        spawnDeliveryGatePark
                         k (.ok (.ok handle)) ctx'
                       else
                         let _ ← tryCleanupKill loopCtx table id
@@ -7434,7 +7613,10 @@ stdio connections and their delivery routes are pinned.
 The one-shot `Sched.Executor.OwnerStop` settlement is registered before the parked entry can exist, so the
 stop section and the launch completion settle the parked cell exactly once. The parked entry still records
 `owner := some owner`, so task cancellation withdraws it on the same shared path and the child stays
-cleanup-only, SIGKILL-attempted and tracked until reap, exactly as on the unpinned route. On a successful
+cleanup-only, SIGKILL-attempted and tracked until reap; cancellation shares the unpinned commit-point
+semantics: from the instant the delivery claim returns true with the completed-settlement reservation held,
+a later cancellation loses and the caller receives the handle, and a cancellation that finalizes before the
+claim returns true leaves any live child cleanup-owned and the caller sees cancellation. On a successful
 launch the three stdio ends are built `pinned` with the owner identity record and their pinned delivery routes
 are published through `Conn.setDelivery` before the handle is returned; the handle carries the same owner
 identity for its termination wake. -/

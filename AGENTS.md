@@ -40,6 +40,7 @@
 ## Native clients
 
 - The TCP client contract is `tests/tcp-client-contract.md` with `tests/tcp-client-contract.sh`: the client under test is `LeanIn.Net.Tcp`, behind the public `tcpClient` executable. Run `nix develop -c bash tests/tcp-client-contract.sh TC1` (also TC2–TC8) after `nix develop -c lake build tcpClient`. It drives the executable against a local Python echo fixture and the refused-connect path; no external network is used.
+- The placement-verb contract is `tests/placement-verb-contract.md` with `tests/placement-verb-contract.sh`: run `nix develop -c bash tests/placement-verb-contract.sh PV1` (also PV2–PV4). It pins `Runtime.Pinned.placeOn`'s strict and reroute-to-shared policies at the public boundary — PV1 the multi-step route binding to the named worker, PV2 thrown-vs-except settlement, PV3 the settlement set, PV4 the close-race exactly-once closed settlement — over a recorded base-absence observation for the verb's new surface.
 
 ## Performance records
 

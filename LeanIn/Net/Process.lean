@@ -42,13 +42,20 @@ three stdio ends are constructed on the pinned owner route, carry the owner iden
 delivery routes published before the handle is returned; an awaited operation on such an end is refused with
 the established owner error when the calling step's current firing identity is not that owner lane, while a
 connection with no owner record (every unpinned connection) is unchanged. Cancellation semantics are the same
-on both routes: a native-success launch cancelled before handle delivery stays cleanup-only, `SIGKILL`-attempted
-and tracked until reap, and cancelling operations on an already-returned `Process` does not signal its child.
+on both routes: a launch cancelled before the delivery claim stays cleanup-only, `SIGKILL`-attempted and
+tracked until reap; from the instant the delivery claim returns true with the completed-settlement reservation
+held, a later cancellation loses and the caller receives the handle; a cancellation that finalizes before the
+claim returns true leaves any live child cleanup-owned and the caller sees cancellation; and cancelling
+operations on an already-returned `Process` does not signal its child.
 
 A loop that still owns a live child refuses `CarrierLoop.shutdownAndFree` and `Runtime.Io.stop` with a retryable
 error naming the child's pid, before it stops or clears anything: a caller-owned child is killed and awaited,
 while a cleanup-only child refuses with retry-after-reap; the runtime never blocks waiting for a child, and
-cancellation of operations on an already-returned `Process` does not signal that child; a native-success spawn cancelled before handle delivery is cleanup-only, `SIGKILL`-attempted and tracked until reap; callers kill returned children explicitly. -/
+cancellation of operations on an already-returned `Process` does not signal that child; a native-success spawn
+cancelled before the delivery claim stays cleanup-only, `SIGKILL`-attempted and tracked until reap; from the
+instant the delivery claim returns true with the completed-settlement reservation held, a later cancellation
+loses and the caller receives the handle; a cancellation that finalizes before the claim returns true leaves
+any live child cleanup-owned and the caller sees cancellation; callers kill returned children explicitly. -/
 
 namespace LeanIn.Net.Process
 
@@ -151,9 +158,12 @@ carrier loop is refused locally with a `Process.spawnPinned: ...` message, befor
 launch is submitted on the calling carrier's loop, its completion and its termination wake are delivered on
 the owner lane, and the returned process's three stdio ends have their pinned delivery routes published before
 the handle is returned and refuse an awaited operation attempted off that owner lane with the established owner
-error. `wait` wakes on the owner lane; `kill` stays on the shared route. Cancellation keeps the unpinned
-semantics: a native-success launch cancelled before handle delivery is cleanup-only, `SIGKILL`-attempted and
-tracked until reap, and cancelling a returned handle's operations never signals the child. -/
+error. `wait` wakes on the owner lane; `kill` stays on the shared route. Cancellation shares the unpinned
+commit-point semantics: a launch cancelled before the delivery claim stays cleanup-only, `SIGKILL`-attempted
+and tracked until reap; from the instant the delivery claim returns true with the completed-settlement
+reservation held, a later cancellation loses and the caller receives the handle; a cancellation that
+finalizes before the claim returns true leaves any live child cleanup-owned and the caller sees cancellation;
+and cancelling a returned handle's operations never signals the child. -/
 public def spawnPinned (file : String) (args : Array String := #[]) (cwd : String := "")
     (env : Option (Array (String × String)) := none) :
     LeanIn.Task.EAsync SpawnError Process := do

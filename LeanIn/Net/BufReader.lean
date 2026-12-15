@@ -1,6 +1,7 @@
 module
 
 public import LeanIn.Net.Transport
+import LeanIn.Runtime.Net
 
 public section
 /-!
@@ -40,10 +41,6 @@ structure BufReader (ε : Type) (α : Type) where
 
 namespace BufReader
 
-/-- The fewest bytes requested from the underlying stream in one refill. A small caller request still reads
-ahead, so the bytes past that request are retained for the next read instead of costing another native read. -/
-private def readAheadBytes : Nat := 4096
-
 /-- An action without an error channel lifted into the reader's failure channel. Its result cannot fail, so
 nothing is added to `ε`. -/
 private def liftBase {ε α : Type} (act : BaseIO α) : Task.EAsync ε α :=
@@ -68,17 +65,53 @@ none were collected. A filled request is returned even when the stream has more 
 was put in `unread` for the next call. -/
 private def fill {ε α : Type} (r : BufReader ε α) (request : Nat) (acc : ByteArray) :
     Task.EAsync ε (Option ByteArray) := do
+  LeanIn.Runtime.fillCore
+    (read := fun ask => r.stream.read r.carrier ask)
+    (takeUnread := fun count => liftBase (takeUnread r count))
+    (putBack := fun chunk => liftBase (r.unread.set chunk))
+    request acc
+
+/-- Read up to `size` bytes. Fewer bytes are returned only when the stream ends first, and `none` only when it
+ends with nothing left to return. Bytes the stream delivered past `size` remain available to the next read. -/
+def read (r : BufReader ε α) (size : UInt64) : Task.EAsync ε (Option ByteArray) :=
+  match size.toNat with
+  | 0 => pure (some ByteArray.empty)
+  | n + 1 => fill r (n + 1) ByteArray.empty
+
+/-- Put collected bytes back ahead of the retained suffix, so a stopped or failed request leaves the suffix
+intact for the next read. -/
+private def restore {ε α : Type} (r : BufReader ε α) (bytes : ByteArray) : BaseIO Unit := do
+  let rest ← r.unread.get
+  r.unread.set (bytes ++ rest)
+
+/-- The `fill` loop over the carrier's cancelable read: every refill is one bounded wait through `recv?`
+carrying the caller's stop and deadline, while suffix handling, end-of-stream and zero-chunk stop rules are
+`fill`'s. Collected bytes are restored to the suffix when the field reports the caller's stop or fails. -/
+private def fill? {ε α : Type} (r : BufReader ε α)
+    (recv? : Runtime.Hooks → Runtime.Clock → α → Task.Task Unit →
+      Option Std.Time.Millisecond.Offset → Task.EAsync ε (Option (Option ByteArray)))
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stop : Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) (request : Nat) (acc : ByteArray) :
+    Task.EAsync ε (Option (Option ByteArray)) := do
   let taken ← liftBase (takeUnread r (request - acc.size))
   let filled := acc ++ taken
   if _hfull : request ≤ filled.size then
-    return some filled
+    return some (some filled)
   else
-    let ask : UInt64 := (max (request - filled.size) readAheadBytes).toUInt64
-    match ← r.stream.read r.carrier ask with
-    | none => return (if filled.isEmpty then none else some filled)
-    | some chunk =>
+    let step ← try
+        recv? hooks clock r.carrier stop deadline
+      catch e => do
+        liftBase (restore r filled)
+        throw e
+    match step with
+    | none => do
+        liftBase (restore r filled)
+        return none
+    | some none =>
+        return (if filled.isEmpty then some none else some (some filled))
+    | some (some chunk) =>
         if _hzero : chunk.size = 0 then
-          return (if filled.isEmpty then none else some filled)
+          return (if filled.isEmpty then some none else some (some filled))
         else
           let room := request - filled.size
           let n := min room chunk.size
@@ -86,9 +119,9 @@ private def fill {ε α : Type} (r : BufReader ε α) (request : Nat) (acc : Byt
           liftBase (r.unread.set (chunk.extract n chunk.size))
           let next := filled ++ consumed
           if _hnext : request ≤ next.size then
-            return some next
+            return some (some next)
           else
-            fill r request next
+            fill? r recv? hooks clock stop deadline request next
 termination_by request - acc.size
 decreasing_by
   have hfilled : filled.size < request := Nat.lt_of_not_le _hfull
@@ -114,12 +147,34 @@ decreasing_by
     omega
   exact Nat.sub_lt_sub_left hacc hlt
 
-/-- Read up to `size` bytes. Fewer bytes are returned only when the stream ends first, and `none` only when it
-ends with nothing left to return. Bytes the stream delivered past `size` remain available to the next read. -/
-def read (r : BufReader ε α) (size : UInt64) : Task.EAsync ε (Option ByteArray) :=
-  match size.toNat with
-  | 0 => pure (some ByteArray.empty)
-  | n + 1 => fill r (n + 1) ByteArray.empty
+/-- **A cancelable buffered read**: `read` over the carrier's optional `ConnectedStream.recv?` field.
+
+When the field is present, the retained suffix serves the request first — bytes available come back
+immediately with no carrier wait, so no stop or deadline is observed when the suffix alone suffices — and
+each refill is one bounded wait through the field carrying the caller's `hooks`, `clock`, `stop` and
+`deadline`. The field's outcome shape is preserved: outer `none` is the caller's stop, `some none` is end of
+stream, `some (some bytes)` is data, and a carrier failure is thrown on `ε`. A stop or failure restores bytes
+already collected for the request to the suffix, so the next read returns them. Suffix retention and the
+end-of-stream and zero-chunk stop rules are `fill`'s.
+
+When the carrier does not offer `recv?` (`none`), the request falls back to the plain `read` path
+unconditionally: it serves the request regardless of whether a stop or deadline was supplied, and there is no
+refusal branch. On such a carrier the stop and deadline are not observed until the underlying plain read
+completes; outer `none` from a stop and a deadline failure are outcomes only a carrier offering the field
+reports. The fallback returns `some` of whatever `read` returns (`some none` at end of stream with nothing
+left, `some (some bytes)` for data, or the plain read's failure). -/
+def read? (r : BufReader ε α) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) (size : UInt64) :
+    Task.EAsync ε (Option (Option ByteArray)) :=
+  match ConnectedStream.recv? r.stream with
+  | none => do
+      match ← r.read size with
+      | none => return some none
+      | some bytes => return some (some bytes)
+  | some recv? =>
+      match size.toNat with
+      | 0 => pure (some (some ByteArray.empty))
+      | n + 1 => fill? r recv? hooks clock stop deadline (n + 1) ByteArray.empty
 
 end BufReader
 

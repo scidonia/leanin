@@ -23,9 +23,10 @@ missing object; these object-facet builds are the driver run's own setup, not a 
 tracked is added and no Lake target or executable changes.
 
 Run one scenario with `nix develop -c bash tests/uds-pinned-contract.sh UP1`,
-`nix develop -c bash tests/uds-pinned-contract.sh UP2`, or `nix develop -c bash tests/uds-pinned-contract.sh UP3`,
-from the repository root. This pair covers `UP1`, `UP2` and `UP3`. The script's exit status classifies a run
-exactly:
+`nix develop -c bash tests/uds-pinned-contract.sh UP2`, `nix develop -c bash tests/uds-pinned-contract.sh UP3`,
+`nix develop -c bash tests/uds-pinned-contract.sh UP4`, `nix develop -c bash tests/uds-pinned-contract.sh UP5`,
+or `nix develop -c bash tests/uds-pinned-contract.sh UP6`, from the repository root. These scenarios cover `UP1`,
+`UP2`, `UP3`, `UP4`, `UP5` and `UP6`. The script's exit status classifies a run exactly:
 
 | status | classification |
 | --- | --- |
@@ -44,7 +45,9 @@ that scenario's public surface: for `UP1`, `Unix.connectPinned`, `Runtime.Pinned
 `UP3`, `Io.connectPipePinnedChecked`. A build or probe failure whose diagnostics are exactly the absent module or
 the absent route names is the route's absence,
 which status `3` reports; any other build, probe, link or loader error is setup (`2`), because it would not
-establish the absence. Once the probe accepts the route, the driver's own elaboration is part of the scenario's
+establish the absence. For `UP4` and `UP5`, the probe names `Runtime.PinnedStream` and
+`Runtime.PinnedConn.stream`; for `UP6`, it names `Runtime.PinnedBufReader` (with `create`/`read`) over that pair.
+Once the probe accepts the route, the driver's own elaboration is part of the scenario's
 `Then`: a driver that does not elaborate fails with `1`, not `2`. `124` and `137` are neither a `Then` nor a setup
 failure: the subject produced no record to assert against. The invocation is bounded by `LEANIN_WATCHDOG` seconds
 (default `60`) and each build by `LEANIN_BUILD_WATCHDOG` seconds (default `300`); a watchdog bounds a hang and
@@ -221,3 +224,130 @@ entry still work for connections that were not born pinned.
 echo exchange over `Pipe.connectedStream`, and the immediate-return serve of one fresh accepted unpinned
 connection. It does not exercise connection movement between loops, a second serve, or the service's
 close-on-exit behavior beyond the no-op body returning. The pinned connect's liveness peer asserts no bytes.
+
+## UP4 — an on-lane consumer drives pinned read/write/EOS through the record
+
+**Actor:** a downstream Lean driver whose consumer is one generic function over the record —
+`def driveStream {α : Type} (st : PinnedStream α) (carrier : α) : Pinned …` — taking `PinnedStream PinnedConn`
+at the call site (`driveStream PinnedConn.stream pc`) and never naming the direct operations; the consumer runs
+inside a `Unix.servePinned` body pinned on the accepting carrier (worker 0), with one local Python `AF_UNIX`
+peer as the connecting client.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-pinned-contract.sh UP4`. The driver serves one
+accepted connection through `Unix.servePinned` on worker 0 of a two-worker executor; the fixture observes the
+driver's `uds|UP4|…` record and the peer's `udsPeer|UP4|…` record.
+
+**Given:** a Python peer that connects to the fresh path listener, sends two distinct fixed segments in order,
+then waits for the consumer's reply, sends a third distinct segment, and closes; one executor with two workers;
+a fixed reply buffer.
+
+**When:** the consumer reads the first two segments through `st.read` (accumulating each to its exact expected
+length across however many short reads arrive), writes one reply through `st.write`, reads the third segment,
+then reads once more after the peer has closed.
+
+**Then:** `served=ok`; `ownerWorker=0`; `seg1Hex` equals the peer's `sent1Hex` byte-for-byte with `seg1Len`
+derived from `seg1Hex` (likewise `seg2Hex`/`sent2Hex`, `seg3Hex`/`sent3Hex`) — the distinct payloads bind the
+order, each accumulation must equal its own segment exactly; `writeReported` equals `writtenLen`, the byte count
+derived from the driver's own `writtenHex`, binding `write`'s whole-buffer completion report; the peer's
+`receivedHex` equals `writtenHex` with its own derived length; `eosRead=none` — end of stream reads as `none`,
+not an error, and only after the third segment was read and the peer closed. A `failure` field, any hex/length
+mismatch across the two records, or a `writeReported` that is not the whole-buffer count fails.
+
+**Relation and bindings:** (a) consumer-read ↔ peer-sent — operand 1 `segNHex` from the driver's record,
+operand 2 `sentNHex` from the peer's record, bound byte-for-byte with lengths derived from the hex, never
+retyped; (b) consumer-write ↔ peer-received — `writtenHex` ↔ `receivedHex`, same derivation; (c) `write`'s
+return ↔ its own buffer — `writeReported` ↔ `writtenLen`.
+
+**Base state:** at revision `887e627` `LeanIn.Runtime.PinnedStream` and
+`LeanIn.Runtime.PinnedConn.stream` exist nowhere in the tree under any name, so UP4's probe names only those
+identifiers, the diagnostics are exactly the unknown-identifier rejections for them, and the fixture reports
+status `3` with no record produced. The same probe machinery accepts the landed routes (UP1/UP2's probe lists
+compile at that revision), so the detector demonstrably finds existing routes. The equivalent exposure at that
+revision is the direct owner-gated operations the dictionary's fields are verbatim (`PinnedConn.recv`/`send`),
+exercised by the landed UP1/UP2 owner-route scenarios.
+
+**Limits:** the scenario exercises one accepted connection, one request/reply echo across three fixed segments,
+and one end-of-stream read after the peer closes. It does not exercise the `flush`/`close` fields, a second
+connection, or a deadline; the peer's own record binds its three sent segments and the single received reply.
+
+## UP5 — off-lane steps are refused through the record's fields per the landed two-case rule
+
+**Actor:** a downstream Lean driver: an owner pinned serve body on worker 0 of executor `e` (two workers) holds
+the served connection (echo peer attached); two off-lane pinned serve bodies — one on worker 1 of `e`, one on
+worker 0 of a distinct live executor `e2` (one worker) — the landed two-live-executor idiom (UP1's
+accept-socket-peer structure keeps the bodies open), each calling through the record's fields on the stored
+handle: the worker-1 body calls `st.read`, the `e2` body calls `st.write`.
+
+**Boundary:** `nix develop -c bash tests/uds-pinned-contract.sh UP5`.
+
+**When:** the owner body performs one on-lane exchange through the record (the affirmative control — a
+`st.read`+`st.write` echo that must succeed in the same run), stores the handle, and the two off-lane bodies fire
+their attempts while the owner body stays open.
+
+**Then (parsed fields):** `ownerEcho=ok` with the echo hex bound to the peer's sent bytes; `offWorkerRead=refused`
+with a refusal text that is the exact landed sentence
+`PinnedConn.recv: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)` — the
+direct operation's voice, which is itself the evidence that the record's field adds no rule; the parsed attempt
+index binds `offWorkerLane` (`1`) and the parsed owner binds `ownerWorker` (`0`); `offExecWrite=refused` with the
+exact sentence `PinnedConn.send: the step is firing on worker 0, not the owner worker 0 (or it is on another
+executor)`, whose parsed attempt index (`0`) numerically equals `ownerWorker` yet is refused — the two-key
+(token + index) distinction `laneOwns` enforces; the driver derives a `case` field from the refusal text
+(`case=worker` for both attempts) and the fixture asserts `case=worker`, distinguishing the **absent-firing-identity**
+case from the **different-worker/executor** case on parsed record fields — the whole-sentence parser rejects the
+rule's other arm (`…the step carries no current firing identity, so the owner lane cannot be checked`), and the
+same-run synthetic control proves that rejection live. A `failure` field, a successful off-lane call, a refusal in the
+`none`-arm voice, or a parsed index that does not bind the declared lanes fails.
+
+**Base state:** the same probe pair as UP4, so the same absence observation at `887e627`; the landed UP1/UP2
+owner-route refusals through the direct operations are the equivalent exposure there, and the landed probe
+lists' acceptance is the affirmative control.
+
+**The absent-firing-identity arm — design limit:** through the record's fields the `none` arm has **no drivable
+actor**. Every step that can execute a `PinnedStream` field is a pinned-body step fired on a carrier, which
+carries a present firing identity (`Pinned.run` is private; every serve route fires its body on a carrier;
+deliveries to the owner lane are fired by the owner worker), while the identity-less actors — compiled machine
+steps whose `executorToken` is `none` and `Ctx.unbound` callbacks — cannot run a `Pinned` value at all. The rule's
+`none` arm is therefore asserted as a case distinction on parsed fields plus a live same-run control, not driven;
+this is a scenario limit, not a narrowed contract: the outcome (refused by the same guard, the two cases
+distinguished) is met by the exact-sentence assertions and the control.
+
+**Limits:** the scenario asserts the on-lane echo, the two exact operation-voice refusal sentences from the two
+off-lane lanes, the parsed attempt/owner indices, and the `case=worker` classification; the accept-socket peers
+carry no asserted payload and the owner body stays open until both attempts are recorded.
+
+## UP6 — the twin reader over the record: short reads, retention, EOS
+
+**Actor:** a downstream Lean driver: the consumer in the `Unix.servePinned` body (worker 0) builds
+`PinnedBufReader.create PinnedConn.stream pc` and reads only through `PinnedBufReader.read`.
+
+**Boundary:** `nix develop -c bash tests/uds-pinned-contract.sh UP6`.
+
+**Given:** a Python peer that `sendall`s one fixed 10000-byte payload (bytes generated from a running counter, so
+any misordering or duplication changes the hex) in one call, then closes; one executor with two workers; a fresh
+listener path.
+
+**When:** the consumer reads 9000 bytes in one `PinnedBufReader.read` call (the request is larger than one
+underlying chunk, so `fillCore` loops over several short underlying reads), then reads 100 bytes, then drains
+with repeated `read 4096` calls until `none`.
+
+**Then:** `readerServed=ok`; `ownerWorker=0`; `bigHex` equals the peer's `sentHex` window `[0, 9000)` byte-for-byte
+with `bigLen` derived from `bigHex` — the in-order accumulation across short underlying reads; `sliceHex` equals
+the `sentHex` window `[9000, 9100)` with `sliceLen` derived — **the retention assertion**: the bytes the
+underlying read delivered past the 9000-byte request stayed in `unread` and served the next read exactly (a lost
+suffix would make this read hit the socket and return the 1000-byte remainder, failing the exact window);
+`tailHex` equals the `[9100, 10000)` window and the drain ends with `eosAfterDrain=none` — end of stream reads as
+`none` only once the retained suffix and the whole payload were drained. A `failure` field, any window mismatch
+against `sentHex`, or an `eos` other than `none` fails.
+
+**Relation and bindings:** every operand pair binds to the peer's own `sentHex` (operand 2) and the driver's
+per-read fields (operand 1), windowed on the same record pair, lengths derived from hex byte counts.
+
+**Base state:** the probe names `LeanIn.Runtime.PinnedBufReader` over the UP4 pair, so the same absence
+observation at `887e627`. The equivalent exposure there additionally includes the landed `BufReader` over the
+EAsync client route (`tests/buf-reader.md`/`.sh`; BR1-BR6 run green on the current `BufReader.lean`) — the
+retention behavior exists at base for the EAsync route, not the pinned one. The landed probe lists' acceptance
+is the affirmative control, as in UP4.
+
+**Limits:** the scenario exercises one accepted connection, one generated 10000-byte payload, the 9000/100/drain
+read sequence, and the end-of-stream read after the drain. It does not exercise a zero-size read, a cancelable
+read (the pinned record deliberately offers none), or concurrent readers.
