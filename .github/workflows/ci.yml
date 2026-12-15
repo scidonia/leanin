@@ -62,3 +62,5 @@ jobs:
         run: bash tests/handler-service-contract.sh all
       - name: the external handler package
         run: bash tests/handler-package.sh
+      - name: the stop-deadline contract
+        run: bash tests/stop-deadline.sh
