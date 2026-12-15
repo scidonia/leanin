@@ -417,9 +417,11 @@ private def startFifoWriter (fifo : String) (release : Latch) :
   let ready ← Latch.new
   let thread : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       try
-        IO.FS.withFile ⟨fifo⟩ .write fun _writer => do
+        IO.FS.withFile ⟨fifo⟩ .write fun writer => do
           ready.signal
           release.wait
+          let _ ← writer.flush
+          pure ()
         pure ()
       catch err =>
         ready.signal
@@ -886,6 +888,240 @@ private def c7Program (self : String) : LeanIn.Task.EAsync IO.Error Unit := do
       let t ← LeanIn.Net.Process.wait p
       monadLift (say (terminationRecord route "eof" t))
 
+/-! ## C8 — a spawn cancelled between the delivery claim and handle delivery still settles coherently -/
+
+/-- A bare executor worker that takes only worker `worker`'s pinned lane and registers no carrier loop, so a
+spawn step fired there selects the default libuv context. Used as the control thread for the spawn-delivery
+window; the driver thread drives worker 0 and pumps the default context. -/
+private partial def c8BareWorker {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
+    (stop : IO.Ref Bool) : IO Unit := do
+  let mut go := true
+  while go do
+    match ← LeanIn.Sched.Executor.takePinned e worker with
+    | some it =>
+        LeanIn.Sched.LaneProvenance.withLane
+          (LeanIn.Sched.Executor.ownerInstanceId e) worker do
+          it.fireWith worker
+    | none =>
+        if ← stop.get then
+          go := false
+        else if ← LeanIn.Sched.Executor.isStopping e then
+          go := false
+        else do
+          let _ ← LeanIn.Sched.Executor.park e worker
+
+/-- Drive the C8 window and control phases on worker `0` with the default context pumped by `driveOnce`. -/
+private def c8Driver {cap : Nat} (e : LeanIn.Runtime.Executor cap) (self fifo : String) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let route := "default"
+  -- A gate left armed by an earlier failed run must not park the control phase.
+  ioE LeanIn.Runtime.Io.clearSpawnDeliveryGate
+  ioE LeanIn.Runtime.Io.stageSpawnDeliveryGate
+  monadLift (say "process|gate|route=default|case=window|staged=1")
+  let outcomeCell ← ioE (LeanIn.Task.Join.new
+    (α := Except IO.Error (Except LeanIn.Net.Process.SpawnError LeanIn.Net.Process.Process)))
+  let spawnCancel ← ioE LeanIn.Task.Cancel.new
+  let spawnAct := spawnC self #["child", "block", fifo] "" none
+  let spawnItem := LeanIn.Task.Item.ofIndexed (some spawnCancel) fun i => do
+    let ctx := LeanIn.Task.Ctx.at spawnCancel
+      (fun n it => lanePush e n it)
+      (lanePush e 1)
+      (fun n it => LeanIn.Sched.Executor.tryPushPinnedRaw e n it)
+      (LeanIn.Sched.Executor.ownerToken e) {} i none none
+      (LeanIn.Runtime.ownerIdentities e)
+    try
+      spawnAct.step (fun r _ =>
+        LeanIn.Task.settleCompleted ⟨outcomeCell, spawnCancel⟩
+          (LeanIn.Runtime.sharedPush e) r) ctx
+    catch err =>
+      let failure : Except IO.Error
+          (Except LeanIn.Net.Process.SpawnError LeanIn.Net.Process.Process) :=
+        .error err
+      LeanIn.Task.settleCompleted ⟨outcomeCell, spawnCancel⟩
+        (LeanIn.Runtime.sharedPush e) failure
+  match ← monadLift (LeanIn.Sched.Executor.tryPushPinnedRaw e 1
+      (LeanIn.Task.Item.sendable spawnItem).val) with
+  | .accepted => pure ()
+  | .refused => throw (.userError "processTest: worker 1 refused the window spawn item")
+  -- Bounded setup poll: pump the default context and let the worker thread consume the parked completion.
+  let mut reached ← ioE LeanIn.Runtime.Io.spawnDeliveryGateReached
+  let mut turns : Nat := 0
+  while !reached && turns < 20 do
+    turns := turns + 1
+    let _ ← ioE (LeanIn.Runtime.Io.driveOnce false)
+    let mut inner : Nat := 0
+    while !reached && inner < 50 do
+      inner := inner + 1
+      reached ← ioE LeanIn.Runtime.Io.spawnDeliveryGateReached
+      if !reached then
+        ioE (IO.sleep 1)
+  unless reached do
+    throw (.userError "processTest setup: the spawn delivery gate was not reached within its bound")
+  monadLift (say "process|gate|route=default|case=window|reached=1")
+  let writerRelease ← ioE Latch.new
+  let writer ← ioE (startFifoWriter fifo writerRelease)
+  let markerText := "processTest: the window spawn task was cancelled before handle delivery"
+  let outcomeTask : LeanIn.Task.Task
+      (Except IO.Error (Except LeanIn.Net.Process.SpawnError LeanIn.Net.Process.Process)) :=
+    ⟨outcomeCell, spawnCancel⟩
+  monadLift (LeanIn.Task.Task.cancel outcomeTask
+    (LeanIn.Runtime.sharedPush e) (.error (IO.Error.userError markerText)))
+  monadLift (say "process|cancel|route=default|case=window|result=submitted")
+  ioE LeanIn.Runtime.Io.releaseSpawnDeliveryGate
+  monadLift (say "process|gate|route=default|case=window|released=1")
+  let outcome ← awaitJoin outcomeCell
+  match outcome with
+  | .ok (.ok p) => do
+      let pid := LeanIn.Net.Process.pid p
+      monadLift (say s!"process|spawn|route={route}|case=window|result=ok|pid={pid}")
+      let _ ← LeanIn.Net.Process.kill p 9
+      monadLift (say s!"process|kill|route={route}|case=window|signal=9|result=ok")
+      let t ← LeanIn.Net.Process.wait p
+      monadLift (say (terminationRecord route "window" t))
+      let mut attempt := 0
+      let mut released := false
+      let mut lastError := ""
+      while !released && attempt < 64 do
+        attempt := attempt + 1
+        let r : Except IO.Error Unit ← ioE (try
+          LeanIn.Runtime.Io.stop
+          pure (.ok ())
+        catch err => pure (.error err))
+        match r with
+        | .ok () => released := true
+        | .error err => lastError := toString err
+      unless released do
+        throw (.userError
+          s!"processTest: the default context did not release within 64 attempts: {lastError}")
+      monadLift (say s!"process|release|route={route}|case=window|attempt={attempt}|result=ok")
+      ioE writerRelease.signal
+      ioE (joinFifoWriter writer)
+      -- Control phase: with the gate unstaged the same parser finds the same four record kinds.
+      ioE LeanIn.Runtime.Io.clearSpawnDeliveryGate
+      let controlReached ← ioE LeanIn.Runtime.Io.spawnDeliveryGateReached
+      if controlReached then
+        throw (.userError "processTest: the unstaged spawn delivery gate reported reached")
+      let control ← spawnC self #["child", "block", fifo] "" none
+      let controlProcess ← match control with
+        | .ok cp => pure cp
+        | .error (.spawnFailed status name) => do
+            monadLift (say
+              s!"process|spawn|route={route}|case=control|result=spawnFailed|status={status}|name={name}")
+            throw (.userError "processTest: the control child failed to spawn")
+        | .error (.refused message) => do
+            monadLift (say
+              s!"process|spawn|route={route}|case=control|result=refused|message={sanitize message}")
+            throw (.userError "processTest: the control child was refused")
+      monadLift (say
+        s!"process|spawn|route={route}|case=control|result=ok|pid={LeanIn.Net.Process.pid controlProcess}")
+      let controlRelease ← ioE Latch.new
+      let controlWriter ← ioE (startFifoWriter fifo controlRelease)
+      let _ ← LeanIn.Net.Process.kill controlProcess 9
+      monadLift (say s!"process|kill|route={route}|case=control|signal=9|result=ok")
+      let controlTerm ← LeanIn.Net.Process.wait controlProcess
+      monadLift (say (terminationRecord route "control" controlTerm))
+      let mut controlAttempt := 0
+      let mut controlReleased := false
+      let mut controlLast := ""
+      while !controlReleased && controlAttempt < 64 do
+        controlAttempt := controlAttempt + 1
+        let r : Except IO.Error Unit ← ioE (try
+          LeanIn.Runtime.Io.stop
+          pure (.ok ())
+        catch err => pure (.error err))
+        match r with
+        | .ok () => controlReleased := true
+        | .error err => controlLast := toString err
+      unless controlReleased do
+        throw (.userError
+          s!"processTest: the control release did not succeed within 64 attempts: {controlLast}")
+      monadLift (say
+        s!"process|release|route={route}|case=control|attempt={controlAttempt}|result=ok")
+      let controlReachedAfter ← ioE LeanIn.Runtime.Io.spawnDeliveryGateReached
+      if controlReachedAfter then
+        throw (.userError "processTest: the unstaged spawn delivery gate fired during the control phase")
+      ioE (IO.eprintln "processTest|c8|note=control-gate-reached=false")
+      ioE controlRelease.signal
+      ioE (joinFifoWriter controlWriter)
+  | .ok (.error (.spawnFailed status name)) => do
+      monadLift (say
+        s!"process|spawn|route={route}|case=window|result=spawnFailed|status={status}|name={name}")
+      ioE writerRelease.signal
+      ioE (joinFifoWriter writer)
+      throw (.userError "processTest: the window child failed to spawn")
+  | .ok (.error (.refused message)) => do
+      monadLift (say
+        s!"process|spawn|route={route}|case=window|result=refused|message={sanitize message}")
+      ioE writerRelease.signal
+      ioE (joinFifoWriter writer)
+      throw (.userError "processTest: the window child was refused")
+  | .error err => do
+      unless toString err == markerText do
+        throw (.userError s!"processTest: the window spawn failed with an unexpected error: {err}")
+      monadLift (say s!"process|spawn|route={route}|case=window|result=cancelled")
+      let refusal? : Option IO.Error ← ioE (try
+        LeanIn.Runtime.Io.stop
+        pure none
+      catch e => pure (some e))
+      match refusal? with
+      | none =>
+          monadLift (say s!"process|release|route={route}|case=window|attempt=1|result=ok")
+      | some e => do
+          let raw := toString e
+          let message := sanitize raw
+          let pid := match firstDecimalRun raw with
+            | some digits => digits
+            | none => "-"
+          monadLift (say
+            s!"process|release|route={route}|case=window|attempt=1|result=refused|pid={pid}|message={message}")
+      ioE writerRelease.signal
+      ioE (joinFifoWriter writer)
+      -- The FIFO release lets the cancelled child exit on EOF; reap it and release the default context so the
+      -- driver exits with the recorded cancellation outcome. This teardown emits no further records.
+      let mut teardownAttempt := 0
+      let mut tornDown := false
+      while !tornDown && teardownAttempt < 64 do
+        teardownAttempt := teardownAttempt + 1
+        let _ ← ioE (LeanIn.Runtime.Io.driveOnce false)
+        let r : Except IO.Error Unit ← ioE (try
+          LeanIn.Runtime.Io.stop
+          pure (.ok ())
+        catch err => pure (.error err))
+        match r with
+        | .ok () => tornDown := true
+        | .error _ => ioE (IO.sleep 1)
+      unless tornDown do
+        throw (.userError
+          "processTest setup: the cancelled child was not reaped for the default-context teardown")
+
+/-- Run the C8 window and control phases against the default context and a bare worker thread. -/
+private def c8Program (self tmp : String) : IO (Except ScenarioFailure Unit) := do
+  let fifo := tmp ++ "/block.fifo"
+  try
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+    let stop ← IO.mkRef false
+    let workerThread ← IO.asTask (c8BareWorker e 1 stop) _root_.Task.Priority.dedicated
+    let result : Except IO.Error Unit ← try
+        LeanIn.Runtime.runWith e (pure 0) (LeanIn.Runtime.Io.driveOnce false)
+          (c8Driver e self fifo)
+      catch err => pure (.error err)
+    stop.set true
+    let dummy := LeanIn.Task.Item.ofAction (pure ())
+    let _ ← LeanIn.Sched.Executor.tryPushPinnedRaw e 1
+      (LeanIn.Task.Item.sendable dummy).val
+    let workerOutcome ← IO.wait workerThread
+    let mapError (err : IO.Error) : ScenarioFailure :=
+      let text := toString err
+      if text.startsWith "processTest setup:" then .setup text else .scenario text
+    match result with
+    | .error err => pure (.error (mapError err))
+    | .ok () =>
+        match workerOutcome with
+        | .error err =>
+            pure (.error (.scenario s!"the c8 worker thread failed: {err}"))
+        | .ok () => pure (.ok ())
+  catch err => pure (.error (.scenario (toString err)))
+
 /-! ## C9 — the default context preserves the carrier route's outcomes -/
 
 private def c9RouteProgram (self tmp : String) :
@@ -1229,7 +1465,7 @@ private def p1cMode (self tmp : String) : IO (Except ScenarioFailure Unit) := do
       catch err => pure (.error (.scenario (toString err))))
   catch err => pure (.error (.scenario (toString err)))
 
-/-! ## PP2 — cancel before handle delivery leaves a cleanup-only child -/
+/-! ## PP2 — cancel before the delivery claim leaves a cleanup-only child -/
 
 private def p2Program (self tmp : String) : IO (Except ScenarioFailure Unit) := do
   let fifo := tmp ++ "/block.fifo"
@@ -1835,6 +2071,7 @@ public def main (args : List String) : IO UInt32 := do
   | ["c5", tmp, self] => ProcessTest.finish "c5" (← ProcessTest.c5Program self tmp)
   | ["c6", _tmp, self] => ProcessTest.runCarrierScenario "c6" (ProcessTest.c6Program self)
   | ["c7", _tmp, self] => ProcessTest.runCarrierScenario "c7" (ProcessTest.c7Program self)
+  | ["c8", tmp, self] => ProcessTest.finish "c8" (← ProcessTest.c8Program self tmp)
   | ["c9", tmp, self] => ProcessTest.finish "c9" (← ProcessTest.c9Program self tmp)
   | ["p1", _tmp, self] => ProcessTest.finish "p1" (← ProcessTest.p1Mode self)
   | ["p1b", _tmp, self] => ProcessTest.finish "p1b" (← ProcessTest.p1bMode self)
@@ -1845,5 +2082,5 @@ public def main (args : List String) : IO UInt32 := do
   | ["pp4", tmp, self] => ProcessTest.finish "pp4" (← ProcessTest.pp4Mode self tmp)
   | _ =>
       IO.eprintln
-        "processTest: usage: processTest c1|c2|c3|c4|c5|c6|c7|c9|p1|p1b|p1c|p2|p2b|pp3|pp4 <report-dir> <self>"
+        "processTest: usage: processTest c1|c2|c3|c4|c5|c6|c7|c8|c9|p1|p1b|p1c|p2|p2b|pp3|pp4 <report-dir> <self>"
       return 2

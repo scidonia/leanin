@@ -725,7 +725,8 @@ private structure PendingSpawn where
 the spawn result is read and only becomes `callerOwned` when its continuation atomically claims and delivers the
 `Process` handle under the table lock; cancellation before that point, a failed post-fork launch and a
 construction failure all place the child in `cleanupOnly`, where the runtime owns its bounded `SIGKILL`
-cleanup until libuv reaps it. -/
+cleanup until libuv reaps it. The `.callerOwned` flip is committed by the delivery claim's completed-settlement
+reservation, so a claim that loses its reservation revokes back to `.cleanupOnly`. -/
 private inductive ProcessOwnership where
   | awaitingDelivery (owner : Task.Cancel)
   | callerOwned
@@ -1492,6 +1493,20 @@ private def takeDefaultPumpFault : IO (Option IO.Error) :=
     let fault ← get
     set (none : Option IO.Error)
     pure fault
+
+/-- One staged park of the unpinned spawn-delivery continuation. `armed` is consumed by the delivery hook when
+it fires, `reached` records that the hook actually consumed it, and `«open»` releases a parked continuation. A
+mutex-guarded single-shot gate beside `defaultPumpFault`; it is a test-support state, not consumer surface. -/
+private structure SpawnDeliveryGate where
+  armed   : Bool := false
+  reached : Bool := false
+  «open»  : Bool := false
+deriving Inhabited
+
+private initialize spawnDeliveryGateState : Std.Mutex SpawnDeliveryGate ←
+  Std.Mutex.new ({} : SpawnDeliveryGate)
+
+private initialize spawnDeliveryGateCv : Std.Condvar ← Std.Condvar.new
 
 /-- The running pump thread's OS thread id, and `none` when no pump is running — before the task's body has
 begun, and again once it has exited. The pump task writes it and a carrier reads it through `Io.pumpTid?`, so it
@@ -3423,36 +3438,8 @@ private def preClaimSpawnDelivery (table : Std.Mutex Table) (id : UInt32)
     | none =>
         pure (!(← owner.isSet))
 
-/-- Atomically claim and deliver `id`'s child to its continuation under the table lock. `true` is caller
-ownership; `false` leaves the entry cleanup-only (or the child already reaped while the owner was canceled), so
-the continuation calls no `k` and attempts cleanup. -/
-private def claimSpawnDelivery (table : Std.Mutex Table) (id : UInt32)
-    (owner : Task.Cancel) : IO Bool :=
-  table.atomically do
-    let t ← get
-    let (found, rest) := takeLiveProcess t.liveProcs id
-    match found with
-    | some p =>
-        match p.ownership with
-        | .awaitingDelivery powner =>
-            if ← powner.isSet then
-              let p' := { p with ownership := .cleanupOnly }
-              set { t with liveProcs := rest ++ [p'] }
-              pure false
-            else
-              let p' := { p with ownership := .callerOwned }
-              set { t with liveProcs := rest ++ [p'] }
-              pure true
-        | .callerOwned =>
-            set { t with liveProcs := rest ++ [p] }
-            pure true
-        | .cleanupOnly =>
-            set { t with liveProcs := rest ++ [p] }
-            pure false
-    | none =>
-        pure (!(← owner.isSet))
-
-/-- Turn a live child cleanup-only after its continuation failed before delivery. -/
+/-- Turn a live child cleanup-only after its continuation failed before delivery, or after the delivery claim's
+completed-settlement reservation lost to a finalized cancellation. -/
 private def markSpawnCleanup (table : Std.Mutex Table) (id : UInt32) : IO Unit :=
   table.atomically do
     let t ← get
@@ -3464,6 +3451,63 @@ private def markSpawnCleanup (table : Std.Mutex Table) (id : UInt32) : IO Unit :
           | _ => { p with ownership := .cleanupOnly }
         set { t with liveProcs := rest ++ [p'] }
     | none => pure ()
+
+/-- Best-effort report of a secondary terminal failure taken over by a commit-point reservation, never
+replacing the spawn's primary outcome. -/
+private def reportSpawnSecondaryFailure (failure : IO.Error) : IO Unit :=
+  -- Best-effort: a failing stderr must never escape and replace the spawn's primary outcome.
+  try
+    IO.eprintln s!"Io.Process.spawn: terminal completion action failed: {failure}"
+  catch _error => pure ()
+
+/-- Atomically claim `id`'s child for delivery under the table lock, returning the delivery decision together
+with whether that claim needs a completed-settlement reservation. `true` delivery is caller ownership; `false`
+leaves the entry cleanup-only (or the child already reaped while the owner was canceled), so the continuation
+calls no `k` and attempts cleanup. A fresh `.callerOwned` flip is committed by reserving the task's completed
+settlement outside the table lock; a reservation that loses the settlement (a cancellation finalized between
+the flip and the reservation) revokes the entry back to `.cleanupOnly` and returns `false`. From the instant
+this function returns `true` with the reservation held, a later cancellation loses and the caller receives the
+handle; a cancellation that finalizes before the claim returns `true` leaves any live child cleanup-owned and
+the caller sees cancellation. -/
+private def claimSpawnDelivery (table : Std.Mutex Table) (id : UInt32)
+    (owner : Task.Cancel) : IO Bool := do
+  let (deliver, needsReservation) ← table.atomically do
+    let t ← get
+    let (found, rest) := takeLiveProcess t.liveProcs id
+    match found with
+    | some p =>
+        match p.ownership with
+        | .awaitingDelivery powner =>
+            if ← powner.isSet then
+              let p' := { p with ownership := .cleanupOnly }
+              set { t with liveProcs := rest ++ [p'] }
+              pure (false, false)
+            else
+              let p' := { p with ownership := .callerOwned }
+              set { t with liveProcs := rest ++ [p'] }
+              pure (true, true)
+        | .callerOwned =>
+            set { t with liveProcs := rest ++ [p] }
+            pure (true, false)
+        | .cleanupOnly =>
+            set { t with liveProcs := rest ++ [p] }
+            pure (false, false)
+    | none =>
+        pure (!(← owner.isSet), false)
+  if !needsReservation then
+    return deliver
+  let (won, afterFailure, deferredFailure) ← Task.Cancel.reserveCompleted owner none
+  match afterFailure with
+  | some e => reportSpawnSecondaryFailure e
+  | none => pure ()
+  match deferredFailure with
+  | some e => reportSpawnSecondaryFailure e
+  | none => pure ()
+  if won then
+    return deliver
+  else
+    markSpawnCleanup table id
+    return false
 
 /-- **A spawn submission's result.** The shim stores the seven-word outcome by token because the spawn status,
 process identity, pid, three connection identities and direct cleanup kill status do not fit the event record;
@@ -4508,6 +4552,52 @@ staged for a run that did not take it is not thrown by a later pump. This is a t
 deterministic coverage of the default pump's failure settlement, not a consumer contract. -/
 def clearDefaultPumpFault : IO Unit :=
   defaultPumpFault.atomically do set (none : Option IO.Error)
+
+/-- **Test-support seam: arm the spawn-delivery gate.** Resets the reached and open state and arms the gate so
+the next unpinned `Process.spawn` continuation that reaches the delivery hook parks after the delivery claim
+and before the handle is delivered. Single-shot: the hook consumes the armed state when it fires. This is a
+test-support surface for deterministic coverage of the post-claim delivery window, not a consumer contract. -/
+def stageSpawnDeliveryGate : IO Unit :=
+  spawnDeliveryGateState.atomically do
+    set ({ armed := true, reached := false, «open» := false } : SpawnDeliveryGate)
+
+/-- **Test-support seam: release a parked spawn-delivery hook.** Sets the gate open and wakes any parked
+continuation so it delivers its already-claimed handle. This is a test-support surface for deterministic
+coverage of the post-claim delivery window, not a consumer contract. -/
+def releaseSpawnDeliveryGate : IO Unit :=
+  spawnDeliveryGateState.atomically do
+    let s ← get
+    set { s with «open» := true }
+    spawnDeliveryGateCv.notifyAll
+
+/-- **Test-support seam: read whether the spawn-delivery hook has fired.** Reports whether the current staged
+gate was consumed by a parked continuation. This is a test-support surface for deterministic coverage of the
+post-claim delivery window, not a consumer contract. -/
+def spawnDeliveryGateReached : IO Bool :=
+  spawnDeliveryGateState.atomically do pure (← get).reached
+
+/-- **Test-support seam: disarm and reset the spawn-delivery gate.** Clears armed, reached and open so a stage
+left by a failed run cannot park a later run. This is a test-support surface for deterministic coverage of the
+post-claim delivery window, not a consumer contract. -/
+def clearSpawnDeliveryGate : IO Unit :=
+  spawnDeliveryGateState.atomically do
+    set ({} : SpawnDeliveryGate)
+
+/-- Consume an armed spawn-delivery gate in one critical section and wait until it opens, if it was armed. An
+unstaged gate returns immediately, so every existing spawn route is unaffected. -/
+private def spawnDeliveryGatePark : IO Unit := do
+  let parked ← spawnDeliveryGateState.atomically do
+    let s ← get
+    if s.armed then
+      set { s with armed := false, reached := true }
+      spawnDeliveryGateCv.notifyAll
+      pure true
+    else
+      pure false
+  if parked then
+    spawnDeliveryGateState.atomicallyOnce spawnDeliveryGateCv
+      (pred := do return (← get).«open»)
+      (k := pure ())
 
 /-- **Retire one timer by identity.** If it is still queued or wheeled it is removed and its cancellation
 continuation runs; if the driver has already taken it as due, the caller has set the token, so the driver runs
@@ -7408,6 +7498,7 @@ def processSpawn (file : String) (args : Array String) (cwd : String)
                   | .ok handle =>
                       let deliver ← claimSpawnDelivery table id owner
                       if deliver then
+                        spawnDeliveryGatePark
                         k (.ok (.ok handle)) ctx'
                       else
                         let _ ← tryCleanupKill loopCtx table id
@@ -7437,7 +7528,10 @@ stdio connections and their delivery routes are pinned.
 The one-shot `Sched.Executor.OwnerStop` settlement is registered before the parked entry can exist, so the
 stop section and the launch completion settle the parked cell exactly once. The parked entry still records
 `owner := some owner`, so task cancellation withdraws it on the same shared path and the child stays
-cleanup-only, SIGKILL-attempted and tracked until reap, exactly as on the unpinned route. On a successful
+cleanup-only, SIGKILL-attempted and tracked until reap; cancellation shares the unpinned commit-point
+semantics: from the instant the delivery claim returns true with the completed-settlement reservation held,
+a later cancellation loses and the caller receives the handle, and a cancellation that finalizes before the
+claim returns true leaves any live child cleanup-owned and the caller sees cancellation. On a successful
 launch the three stdio ends are built `pinned` with the owner identity record and their pinned delivery routes
 are published through `Conn.setDelivery` before the handle is returned; the handle carries the same owner
 identity for its termination wake. -/
