@@ -106,11 +106,14 @@ only when pinned and green on the final bytes; no reconstructed cut and no waive
 
 ## Shared mock shape
 
-No external system is reached. RC1, RC2, RC3, RC5 and RC6 use `Runtime.Hooks.new`, one-carrier
+No external system is reached. RC1, RC2, RC5 and RC6 use `Runtime.Hooks.new`, one-carrier
 `Sched.Executor.new LeanIn.Task.Item 256 1`, `Runtime.run e program`, `IO.Promise` gates holding members that
-must stay pending, and per-member `IO.mkRef (0 : Nat)` cleanup counters read per member and never totaled. RC4
-uses a two-worker metered executor (`Sched.Executor.newMetered LeanIn.Task.Item 256 2`) with the public
-`Runtime.serveGroupCarriers` route and one plain loopback client connected from the same process. Every
+must stay pending, and per-member `IO.mkRef (0 : Nat)` cleanup counters read per member and never totaled. RC3
+uses the same `Runtime.Hooks.new`, gates and counters on a two-carrier executor driven through the P-carrier
+entry `Runtime.runCarriers e 2 program` (the `runtimeCarriers` mode's idiom), so member completion steps can run
+on the second carrier while the arm's cancel loop runs on the first. RC4 uses a two-worker metered executor
+(`Sched.Executor.newMetered LeanIn.Task.Item 256 2`) with the public `Runtime.serveGroupCarriers` route and one
+plain loopback client connected from the same process. Every
 outcome assertion binds a member identity to its cause: a member is identified by the gate the driver releases
 or by the registry/child role the scenario assigns it, and its recorded outcome is read from that member's own
 saved handle and own counter field, never from an aggregate.
@@ -172,29 +175,34 @@ counted where the report says it is.
 
 ## RC3 — a member's cancellation path runs exactly once under concurrent completion
 
-**Actor.** A driver racing one `cancelAll` against many members completing in the same window.
+**Actor.** A driver racing one `cancelAll` against many members completing concurrently.
 
 **Boundary.** `nix develop -c bash tests/registry-cancel-contract.sh RC3`, same invocation shape.
 
 **Given.** Twenty members, each parked behind its own gate with its own cleanup counter and a body that would
-return a distinct value.
+return a distinct value, on a two-carrier executor driven through the P-carrier entry the `runtimeCarriers` mode
+uses (`Runtime.runCarriers e 2 program`), so member completion steps can run on a second carrier while the arm's
+cancel loop runs on the first.
 
-**When.** In one window, the driver resolves all twenty gates and then calls `Registry.cancelAll r push 0`
-without awaiting in between — the completion steps and the cancellation requests are enqueued together on the
-one carrier, and which side reaches a given member first is scheduling-dependent. The driver then awaits every
-saved handle and reads all twenty counters. Twenty independent member windows stand in for cross-run
-repetition; no window's outcome is asserted against a winner.
+**When.** The driver waits for all twenty started signals; in one window it resolves all twenty gates and then
+calls `Registry.cancelAll r push 0` without awaiting in between. With two carriers, a member's completion step
+can interleave with the arm's probe-to-request window on the other carrier — the concurrent completion the plan
+criterion names. Which members race, and which side wins each window, is scheduling-dependent. The driver then
+awaits every saved handle and reads all twenty counters. Twenty independent member windows stand in for
+cross-run repetition; no window's outcome is asserted against a winner.
 
 **Then.** Exactly one record with
-`record:registrycancel|case=RC3|bodySettled=20|cleanups=<twenty entries, each 1>|failure=none|cancelled=<n>|completed=<n>`.
-The exactly-once fields hold for every member: `bodySettled=20` (each handle was awaited exactly once without a
-hang or a second settlement), every entry of `cleanups` is exactly `1` (read per member, in spawn order, never
-totaled), and `failure=none`. The report's `cancelled` and `completed` fields are recorded for diagnosis and
-never asserted: a member completing inside the probe-to-request window is classified by whichever side of the
-first-wins claim won, and exactly-once holds under either winner.
+`record:registrycancel|case=RC3|bodySettled=20|cleanups=<twenty entries, each 1>|failure=none|cancelled=<n>|completed=<n>`,
+and every assertion is race-invariant: `bodySettled=20` (each handle resolved exactly once, no hang, no second
+settlement), every entry of `cleanups` exactly `1` (read per member, in spawn order, never totaled),
+`failure=none`, and `cancelled + completed = 20` — the shell computes the sum from the two recorded report
+fields and asserts it equals the snapshot membership, because each member is counted exactly once (probe
+unsettled ⇒ `cancelled`, probe settled ⇒ `completed`), whichever side wins its window. The individual
+classification fields are recorded and never asserted.
 
 **Why.** The claim protocol gives exactly-once settlement and exactly-once cleanup regardless of which writer
-wins; the contract pins exactly that and refuses to promise what scheduling decides.
+wins, and the probe-vs-completion window is now actually exercised; the contract pins exactly the race-invariant
+claims and refuses to promise what scheduling decides.
 
 **Base observation.** New surface at base `078051bc`; see the shared base observation.
 

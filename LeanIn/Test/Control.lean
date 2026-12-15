@@ -10496,13 +10496,15 @@ private def registryCancelRC2 : IO UInt32 := do
   | .error err => IO.println s!"registrycancel|case=RC2|failed={err}"; return 1
   | .ok () => IO.println (← line.get); return 0
 
-/-- **RC3.** Twenty members park on their own gates; in one window the driver resolves all twenty gates and
-immediately calls the public arm without awaiting in between. Every saved handle is then awaited and every
-per-member cleanup counter read. Which side wins each member's window is scheduling-dependent, so the report's
-`cancelled`/`completed` fields are recorded for diagnosis only. -/
+/-- **RC3.** Twenty members park on their own gates on a two-carrier executor driven through the P-carrier
+entry `Runtime.runCarriers`; in one window the driver resolves all twenty gates and immediately calls the
+public arm without awaiting in between, so member completion steps can run on the other carrier while the arm's
+cancel loop runs on the first. Every saved handle is then awaited and every per-member cleanup counter read.
+Which side wins each member's window is scheduling-dependent, so the report's `cancelled`/`completed` fields are
+recorded for diagnosis only; the contract asserts the race-invariant exactly-once fields and their sum. -/
 private def registryCancelRC3 : IO UInt32 := do
   let hooks ← Runtime.Hooks.new
-  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let e ← Runtime.Executor.newMetered 256 2
   let r ← LeanIn.Task.Registry.new (α := Nat)
   let specs ← (List.range 20).mapM fun i => do
     let gate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
@@ -10510,36 +10512,41 @@ private def registryCancelRC3 : IO UInt32 := do
     let cleanups ← IO.mkRef (0 : Nat)
     pure ({ gate := gate, started := started, cleanups := cleanups, own := 10 + i } :
       RegistryCancelMemberSpec)
-  let line ← IO.mkRef ""
-  let program : LeanIn.Task.EAsync IO.Error Unit := do
+  let program : LeanIn.Task.Async String := do
     let hs ← specs.mapM fun spec =>
-      LeanIn.Task.EAsync.ofAsync
-        (LeanIn.Task.Registry.spawn r
-          (registryCancelMember hooks spec.gate spec.started spec.cleanups spec.own))
+      LeanIn.Task.Registry.spawn r
+        (registryCancelMember hooks spec.gate spec.started spec.cleanups spec.own)
     for spec in specs do
-      let _ ← Runtime.awaitPromiseE hooks spec.started
+      let _ ← Runtime.awaitPromise hooks spec.started
     monadLift (registryCancelStage "RC3" "gated")
-    -- One window: all twenty completions are enqueued, then the arm runs without awaiting in between.
+    -- One window: all twenty completions are enqueued on the shared route, then the arm runs without
+    -- awaiting in between; on two carriers a completion step can interleave with the arm's probe-to-request
+    -- window on the other carrier.
     for spec in specs do
       monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) spec.gate : BaseIO Unit)
     monadLift (registryCancelStage "RC3" "released")
-    let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+    let push ← LeanIn.Task.Async.push
     let report ← monadLift
       (LeanIn.Task.Registry.cancelAll r push 0 : IO LeanIn.Task.Registry.CancelReport)
     monadLift (registryCancelStage "RC3" "cancelled")
     let mut bodySettled := 0
     for h in hs do
-      let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h)
+      let _ ← LeanIn.Task.Async.await h
       bodySettled := bodySettled + 1
     let mut counts : List Nat := []
     for spec in specs do
-      let c ← spec.cleanups.get
+      let c ← monadLift (spec.cleanups.get : IO Nat)
       counts := counts ++ [c]
     monadLift (registryCancelStage "RC3" "read")
-    line.set s!"record:registrycancel|case=RC3|bodySettled={bodySettled}|cleanups={registryCancelNats counts}|failure={registryCancelFailure report.failure?}|cancelled={report.cancelled}|completed={report.completed}"
-  match ← Runtime.run e program with
-  | .error err => IO.println s!"registrycancel|case=RC3|failed={err}"; return 1
-  | .ok () => IO.println (← line.get); return 0
+    return s!"record:registrycancel|case=RC3|bodySettled={bodySettled}|cleanups={registryCancelNats counts}|failure={registryCancelFailure report.failure?}|cancelled={report.cancelled}|completed={report.completed}"
+  let outcome ← try
+      some <$> Runtime.runCarriers e 2 program
+    catch err =>
+      IO.println s!"registrycancel|case=RC3|failed={err}"
+      pure none
+  match outcome with
+  | none => return 1
+  | some (_, rec) => IO.println rec; return 0
 
 /-- Lift an `EAsync` computation into a pinned body through the shared crossing, as the runtime's pinned
 handlers do (`ProcessTest`'s `pinnedAsync` shape). -/

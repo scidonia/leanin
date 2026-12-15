@@ -325,7 +325,7 @@ check_rc2() {
 }
 
 check_rc3() {
-  local rec bodySettled cleanups failure cancelled completed
+  local rec bodySettled cleanups failure cancelled completed total
   rec="$(record_of RC3)"
   for key in bodySettled cleanups failure cancelled completed; do
     require_field RC3 "$rec" "$key"
@@ -341,10 +341,16 @@ check_rc3() {
   expect_field RC3 "$rec" bodySettled 20
   expect_cleanup_once RC3 "$rec" cleanups 20
   expect_field RC3 "$rec" failure none
-  # The classification fields are recorded for diagnosis only and never asserted: which side of the
-  # probe-to-request window a member completes in is scheduling-dependent.
-  printf 'RC3 Then holds — bodySettled=%s cleanups=%s failure=%s (diagnostic cancelled=%s completed=%s)\n' \
-    "$bodySettled" "$cleanups" "$failure" "$cancelled" "$completed"
+  # The individual classification fields are recorded for diagnosis only and never asserted: which side of
+  # the probe-to-request window a member completes in is scheduling-dependent. Their sum is race-invariant:
+  # every member of the twenty-member snapshot is counted exactly once.
+  total=$((cancelled + completed))
+  if [ "$total" -ne 20 ]; then
+    fail "RC3 Then: cancelled + completed = ${cancelled} + ${completed} = ${total}, expected the 20-member snapshot membership" \
+      "record=[$rec]"
+  fi
+  printf 'RC3 Then holds — bodySettled=%s cleanups=%s failure=%s cancelled=%s completed=%s (cancelled+completed=%s)\n' \
+    "$bodySettled" "$cleanups" "$failure" "$cancelled" "$completed" "$total"
 }
 
 check_rc4() {
