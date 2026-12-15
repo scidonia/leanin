@@ -57,7 +57,11 @@
  * three connection identities and the direct post-fork cleanup kill status), 20 = a child exited (conn = the
  * process id, arg = the terminating signal or 0, ticket = the exit status; libuv's child reaper has already run,
  * so the child is reaped), 21 = a kill submission completed (conn = the process id, arg = the negated libuv
- * status, ticket = the kill registration). Read
+ * status, ticket = the kill registration), 22 = a per-delivery signal watcher's result (arg = 0 when the
+ * watcher delivered, with the signum in conn; 1 when `uv_signal_init` failed; 2 when `uv_signal_start` failed;
+ * a failure carries its negative status in conn; ticket = the watcher token, whose slot is released once the
+ * result arrives). Per-delivery watcher operations are submissions of kind 18 (`SUB_SIGNAL_WATCHER`), kept
+ * separate from the legacy signal submission and kind-7 event paths. Read
  * end-of-stream arrives from libuv as `UV_EOF` (-4095) rather than as a zero length, and the shim normalizes it
  * to 0 so that a closed peer is not reported as a failure. A failed accept on the standard listener path is
  * deliberately *not* an event: it is the client's own departure, and there is no connection to report. The
@@ -166,6 +170,14 @@
 #define EV_PROCESS_SPAWN 19
 #define EV_PROCESS_EXIT 20
 #define EV_PROCESS_KILL 21
+/* UDP datagram family. The event kinds 22..27 and submission kinds 18..20 and 22 are disjoint from every kind
+   above and from EV_SIGNAL (7, defined below): no existing event or submission uses these values. */
+#define EV_UDP_BIND 23
+#define EV_UDP_BIND_FAIL 24
+#define EV_UDP_SEND 25
+#define EV_UDP_RECV 26
+#define EV_UDP_RECV_NONE 27
+#define EV_UDP_CLOSE 28
 
 #define SUB_READ 1
 #define MAX_BUF (256 * 1024)
@@ -185,6 +197,12 @@
 #define SUB_REHOME_COMMIT 15
 #define SUB_PROCESS_SPAWN 16
 #define SUB_PROCESS_KILL 17
+/* UDP datagram submissions (18, 19, 20, 22); disjoint from every submission kind above (1..17). Value 21 is
+   unused. */
+#define SUB_UDP_BIND 19
+#define SUB_UDP_SEND 20
+#define SUB_UDP_RECV 21
+#define SUB_UDP_CLOSE 22
 
 /* Why a rehome was refused. These are the argument of `EV_REHOME_FAIL`, so the Lean side can report a distinct
    failure instead of a generic one. The export's own return values are separate admission codes: 1 queued,
@@ -279,6 +297,43 @@ static uv_handle_t *conn_handle(conn_t *c) {
   return c->pipe != NULL ? (uv_handle_t *)c->pipe : (uv_handle_t *)&c->handle;
 }
 
+/* **A UDP datagram socket the loop owns.** Kept beside the connection table so a datagram handle is never a
+   stream connection: its own slot table, generation-bearing identity, poll watcher and close callback. The
+   receive path arms one datagram per submission with a buffer sized to the caller's `maxSize` (bounded by the
+   largest possible UDP payload), stops the watcher on delivery, and reports the sender's actual datagram size
+   and truncation flag from `recvmsg(MSG_TRUNC)` on Linux. On a platform without `MSG_TRUNC` the fallback arms
+   a cap-sized buffer and computes the sender's actual size and truncation honestly from the full receive,
+   clamping only the payload to the caller's `maxSize`. */
+#define MAX_UDP 256
+typedef struct udp_send udp_send_t;
+typedef struct {
+  int used;
+  int closing;
+  uint32_t id;
+  int fd;
+  uv_poll_t poll;
+  int poll_active;
+  int recv_armed;
+  uint64_t recv_ticket;
+  size_t recv_want;
+  char *recv_buf;
+  size_t recv_buf_len;
+  int rec_valid;
+  uint64_t rec_valid_ticket;
+  char *rec_payload;
+  size_t rec_len;
+  uint64_t rec_datagram_size;
+  int rec_truncated;
+  unsigned char rec_src[19];
+  size_t rec_src_len;
+  udp_send_t *send_head;
+  udp_send_t *send_tail;
+  unsigned char bound[19];
+  size_t bound_len;
+  uint64_t close_ticket;
+  loop_ctx *owner;
+} udp_t;
+
 /* **One child process the loop owns.** A `uv_process_t` is not a stream, so it is not a `conn_t`: it has its
    own slot table, its own generation-bearing identity and its own close callback. The slot is allocated and its
    handle initialized only on the loop's own thread, in `apply_submit`; `on_process_exit` records the terminal
@@ -337,6 +392,7 @@ typedef struct {
   char **env;
   int envc;
   char *cwd;         /* NULL inherits the calling process's working directory */
+  int stdio_fd[3];   /* SUB_PROCESS_SPAWN: caller-owned descriptor wired to the child's stdio slot, -1 for a pipe */
 } submit_t;
 
 typedef struct { uv_write_t req; conn_t *c; char *p; uint64_t ticket; uint32_t id; } write_req_t;
@@ -794,6 +850,8 @@ struct loop_ctx {
   int signal_ref; /* one live-use reference while the signal watcher exists */
   int signal_repeating;
   conn_t conns[MAX_CONN];
+  /* UDP datagram handles, kept apart from the stream connection table. */
+  udp_t udps[MAX_UDP];
   /* Per-slot peer snapshot, indexed like `conns`. Its publish, clear and copy all take `sub_lock`, so a
      foreign reader copies a coherent record without touching connection state. */
   peer_snap_t peers[MAX_CONN];
@@ -1762,6 +1820,8 @@ static void apply_submits(loop_ctx *ctx);
 static void close_all(loop_ctx *ctx);
 static void discard_server(loop_ctx *ctx);
 static int destroy_loop(loop_ctx *ctx);
+static void apply_udp_submit(loop_ctx *ctx, submit_t *s);
+static void close_udp_all(loop_ctx *ctx);
 
 static conn_t *slot_alloc(loop_ctx *ctx) {
   for (int i = 0; i < MAX_CONN; i++)
@@ -2029,6 +2089,16 @@ static int spawn_stdio_pipe(loop_ctx *ctx, uv_stdio_container_t *stdio, int chil
   stdio->data.stream = (uv_stream_t *)p;
   *id_out = c->id;
   return 0;
+}
+
+/* **Wire one child standard channel to a caller-owned descriptor.** `uv_spawn` dups `fd` into the child's slot;
+   the shim allocates no connection slot and no pipe, so the descriptor is never the shim's to close and the
+   reported connection identity is 0 (the no-connection sentinel). */
+static void spawn_stdio_inherit(uv_stdio_container_t *stdio, int fd, uint32_t *id_out) {
+  memset(stdio, 0, sizeof(*stdio));
+  stdio->flags = UV_INHERIT_FD;
+  stdio->data.fd = fd;
+  *id_out = 0;
 }
 
 static void on_server_close(uv_handle_t *h) {
@@ -3052,6 +3122,373 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolved(uint64_t handle, uint32_t token) {
   CTX_RETURN(lean_io_result_mk_ok(arr));
 }
 
+/* **Signal-watcher region: per-delivery signal watchers and `np_uv_raise`.**
+   This is a separate, additive counterpart to the legacy single-waiter path (`SUB_SIGNAL`/`EV_SIGNAL`, kind 7),
+   which stays unchanged. Each delivery uses its own slot holding one `uv_signal_t` armed for exactly one
+   delivery; the slot is settled once and released by `np_uv_ctx_signal_watcher_free` (or by teardown). All
+   native operations are submissions applied on the loop thread. A small process-wide mutex guards the
+   per-context slot tables and the monotonic watcher-token source.
+
+   Event kind 22 (`EV_SIGNAL_WATCHER`) is the watcher family's result record, with the 64-bit watcher token in
+   the ticket word so a delivery matches its exact watcher:
+     arg = 0: the watcher delivered; conn is the delivered signum (positive), ticket = watcher token.
+     arg = 1: `uv_signal_init` failed; conn is the signed negative libuv status, ticket = watcher token.
+     arg = 2: `uv_signal_start` failed (or a start was applied to a slot that is not fresh); conn is the signed
+              negative libuv status, ticket = watcher token. */
+#define EV_SIGNAL_WATCHER 22
+#define SUB_SIGNAL_WATCHER 18
+
+#define SW_OP_START 1
+#define SW_OP_STOP 2
+#define SW_OP_FREE 3
+
+#define SW_STATE_NEW 0
+#define SW_STATE_ARMED 1
+#define SW_STATE_SETTLED 2
+#define SW_STATE_STOPPED 3
+#define SW_STATE_FAILED 4
+
+#define SW_MAX_SLOTS 128
+
+typedef struct signal_watcher_handle signal_watcher_handle;
+typedef struct signal_watcher_slot signal_watcher_slot;
+typedef struct signal_watcher_table signal_watcher_table;
+
+struct signal_watcher_slot {
+  int used;
+  int state;
+  uint64_t token;
+  uint32_t signum;
+  signal_watcher_handle *handle;
+};
+
+struct signal_watcher_table {
+  loop_ctx *ctx;
+  int live;
+  signal_watcher_slot slots[SW_MAX_SLOTS];
+  signal_watcher_table *next;
+};
+
+struct signal_watcher_handle {
+  uv_signal_t handle;
+  uint64_t token;
+  uint32_t signum;
+  loop_ctx *ctx;
+  signal_watcher_slot *slot;
+};
+
+static uv_once_t g_sw_once = UV_ONCE_INIT;
+static uv_mutex_t g_sw_lock;
+static int g_sw_lock_up;
+static signal_watcher_table *g_sw_tables;
+static uint64_t g_sw_next_token = 1;
+static int g_sw_tokens_exhausted;
+
+static void sw_init_lock(void) {
+  g_sw_lock_up = (uv_mutex_init(&g_sw_lock) == 0);
+}
+
+static int sw_ready(void) {
+  uv_once(&g_sw_once, sw_init_lock);
+  return g_sw_lock_up;
+}
+
+static signal_watcher_table *sw_table_find_locked(loop_ctx *ctx) {
+  for (signal_watcher_table *t = g_sw_tables; t != NULL; t = t->next)
+    if (t->ctx == ctx) return t;
+  return NULL;
+}
+
+static void sw_table_remove_locked(signal_watcher_table *t) {
+  signal_watcher_table **pp = &g_sw_tables;
+  while (*pp != NULL && *pp != t) pp = &(*pp)->next;
+  if (*pp == t) *pp = t->next;
+  free(t);
+}
+
+static signal_watcher_slot *sw_slot_find_locked(loop_ctx *ctx, uint64_t token,
+                                                signal_watcher_table **out_table) {
+  if (token == 0) return NULL;
+  signal_watcher_table *t = sw_table_find_locked(ctx);
+  if (t == NULL) return NULL;
+  for (int i = 0; i < SW_MAX_SLOTS; i++) {
+    signal_watcher_slot *s = &t->slots[i];
+    if (s->used && s->token == token) {
+      if (out_table != NULL) *out_table = t;
+      return s;
+    }
+  }
+  return NULL;
+}
+
+static void on_signal_watcher_close(uv_handle_t *h);
+
+static void sw_close_handle(signal_watcher_handle *wh) {
+  if (wh == NULL) return;
+  wh->slot = NULL;
+  uv_signal_stop(&wh->handle);
+  uv_close((uv_handle_t *)&wh->handle, on_signal_watcher_close);
+}
+
+static void on_signal_watcher_close(uv_handle_t *h) {
+  signal_watcher_handle *wh = (signal_watcher_handle *)h->data;
+  free(wh);
+}
+
+static void on_signal_watcher(uv_signal_t *h, int signum) {
+  signal_watcher_handle *wh = (signal_watcher_handle *)((uv_handle_t *)h)->data;
+  if (wh == NULL) return;
+  /* One delivery per slot: stop the watcher here; `free`/teardown closes the stopped handle. */
+  uv_signal_stop(h);
+  signal_watcher_slot *slot = wh->slot;
+  if (slot != NULL && sw_ready()) {
+    uv_mutex_lock(&g_sw_lock);
+    if (slot->used && slot->token == wh->token && slot->handle == wh) {
+      slot->state = SW_STATE_SETTLED;
+    }
+    uv_mutex_unlock(&g_sw_lock);
+  }
+  push_ev(wh->ctx, EV_SIGNAL_WATCHER, (uint64_t)signum, 0, wh->token);
+}
+
+static void sw_apply_start(loop_ctx *ctx, uint64_t token) {
+  signal_watcher_slot *slot = NULL;
+  uint32_t signum = 0;
+  int bad = 0;
+  uv_mutex_lock(&g_sw_lock);
+  slot = sw_slot_find_locked(ctx, token, NULL);
+  if (slot == NULL) {
+    uv_mutex_unlock(&g_sw_lock);
+    return;
+  }
+  if (slot->state != SW_STATE_NEW) bad = 1;
+  else signum = slot->signum;
+  uv_mutex_unlock(&g_sw_lock);
+  if (bad) {
+    push_ev(ctx, EV_SIGNAL_WATCHER, (uint64_t)(int64_t)UV_EINVAL, 2, token);
+    return;
+  }
+  signal_watcher_handle *wh = malloc(sizeof(*wh));
+  if (wh == NULL) {
+    uv_mutex_lock(&g_sw_lock);
+    slot = sw_slot_find_locked(ctx, token, NULL);
+    if (slot != NULL) slot->state = SW_STATE_FAILED;
+    uv_mutex_unlock(&g_sw_lock);
+    push_ev(ctx, EV_SIGNAL_WATCHER, (uint64_t)(int64_t)UV_ENOMEM, 1, token);
+    return;
+  }
+  memset(wh, 0, sizeof(*wh));
+  int init = uv_signal_init(ctx->loop, &wh->handle);
+  if (init < 0) {
+    free(wh);
+    uv_mutex_lock(&g_sw_lock);
+    slot = sw_slot_find_locked(ctx, token, NULL);
+    if (slot != NULL) slot->state = SW_STATE_FAILED;
+    uv_mutex_unlock(&g_sw_lock);
+    push_ev(ctx, EV_SIGNAL_WATCHER, (uint64_t)(int64_t)init, 1, token);
+    return;
+  }
+  wh->handle.data = wh;
+  wh->token = token;
+  wh->signum = signum;
+  wh->ctx = ctx;
+  wh->slot = NULL;
+  int start = uv_signal_start(&wh->handle, on_signal_watcher, (int)signum);
+  if (start < 0) {
+    uv_close((uv_handle_t *)&wh->handle, on_signal_watcher_close);
+    uv_mutex_lock(&g_sw_lock);
+    slot = sw_slot_find_locked(ctx, token, NULL);
+    if (slot != NULL) {
+      slot->state = SW_STATE_FAILED;
+      slot->handle = NULL;
+    }
+    uv_mutex_unlock(&g_sw_lock);
+    push_ev(ctx, EV_SIGNAL_WATCHER, (uint64_t)(int64_t)start, 2, token);
+    return;
+  }
+  int armed = 0;
+  uv_mutex_lock(&g_sw_lock);
+  slot = sw_slot_find_locked(ctx, token, NULL);
+  if (slot != NULL && slot->state == SW_STATE_NEW) {
+    slot->handle = wh;
+    wh->slot = slot;
+    slot->state = SW_STATE_ARMED;
+    armed = 1;
+  }
+  uv_mutex_unlock(&g_sw_lock);
+  if (!armed) sw_close_handle(wh);
+}
+
+static void sw_apply_stop(loop_ctx *ctx, uint64_t token) {
+  signal_watcher_handle *wh = NULL;
+  signal_watcher_slot *slot = NULL;
+  uv_mutex_lock(&g_sw_lock);
+  slot = sw_slot_find_locked(ctx, token, NULL);
+  if (slot != NULL) {
+    wh = slot->handle;
+    slot->handle = NULL;
+    if (slot->state == SW_STATE_NEW || slot->state == SW_STATE_ARMED)
+      slot->state = SW_STATE_STOPPED;
+  }
+  uv_mutex_unlock(&g_sw_lock);
+  if (slot != NULL && wh != NULL) sw_close_handle(wh);
+}
+
+static void sw_apply_free(loop_ctx *ctx, uint64_t token) {
+  signal_watcher_handle *wh = NULL;
+  signal_watcher_table *t = NULL;
+  uv_mutex_lock(&g_sw_lock);
+  signal_watcher_slot *slot = sw_slot_find_locked(ctx, token, &t);
+  if (slot != NULL) {
+    wh = slot->handle;
+    slot->handle = NULL;
+    slot->used = 0;
+    slot->token = 0;
+    slot->signum = 0;
+    slot->state = 0;
+    if (t != NULL) {
+      if (t->live > 0) t->live--;
+      if (t->live == 0) sw_table_remove_locked(t);
+    }
+  }
+  uv_mutex_unlock(&g_sw_lock);
+  if (wh != NULL) sw_close_handle(wh);
+}
+
+static void signal_watcher_apply_submit(loop_ctx *ctx, submit_t *s) {
+  uint64_t token = s->ticket;
+  int op = (int)s->n;
+  if (!sw_ready()) return;
+  if (op == SW_OP_START) sw_apply_start(ctx, token);
+  else if (op == SW_OP_STOP) sw_apply_stop(ctx, token);
+  else if (op == SW_OP_FREE) sw_apply_free(ctx, token);
+}
+
+/* Close and release every watcher slot of `ctx` during teardown; the close callbacks free the detached handle
+   objects, and the table is removed before this returns. The caller is the loop's teardown driver. */
+static void signal_watcher_close_all(loop_ctx *ctx) {
+  signal_watcher_handle *handles[SW_MAX_SLOTS];
+  int n = 0;
+  if (!sw_ready()) return;
+  uv_mutex_lock(&g_sw_lock);
+  signal_watcher_table *t = sw_table_find_locked(ctx);
+  if (t != NULL) {
+    for (int i = 0; i < SW_MAX_SLOTS; i++) {
+      signal_watcher_slot *s = &t->slots[i];
+      if (!s->used) continue;
+      if (s->handle != NULL && n < SW_MAX_SLOTS) handles[n++] = s->handle;
+      s->handle = NULL;
+      s->used = 0;
+      s->token = 0;
+      s->signum = 0;
+      s->state = 0;
+    }
+    sw_table_remove_locked(t);
+  }
+  uv_mutex_unlock(&g_sw_lock);
+  for (int i = 0; i < n; i++) sw_close_handle(handles[i]);
+}
+
+/* Create one fresh per-delivery watcher slot for `signum` on this context and return its nonzero token, or 0
+   when the context/loop cannot accept it or the table is full. The slot holds no native handle until `start`. */
+LEAN_EXPORT lean_object *np_uv_ctx_signal_watcher_new(uint64_t handle, uint32_t signum) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint64(0));
+  ensure_ctx_locks(ctx);
+  if (!ctx->mutex_up) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint64(0)));
+  uv_mutex_lock(&ctx->sub_lock);
+  int live = ctx->loop != NULL && !(ctx != &g_default_ctx && ctx->stopping);
+  uv_mutex_unlock(&ctx->sub_lock);
+  if (!live || !sw_ready()) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint64(0)));
+  uint64_t token = 0;
+  uv_mutex_lock(&g_sw_lock);
+  if (!g_sw_tokens_exhausted) {
+    signal_watcher_table *t = sw_table_find_locked(ctx);
+    if (t == NULL) {
+      t = calloc(1, sizeof(*t));
+      if (t != NULL) {
+        t->ctx = ctx;
+        t->next = g_sw_tables;
+        g_sw_tables = t;
+      }
+    }
+    if (t != NULL) {
+      for (int i = 0; i < SW_MAX_SLOTS; i++) {
+        signal_watcher_slot *s = &t->slots[i];
+        if (s->used) continue;
+        uint64_t next = g_sw_next_token;
+        if (next == 0) {
+          g_sw_tokens_exhausted = 1;
+          break;
+        }
+        token = next;
+        if (next == UINT64_MAX) {
+          g_sw_tokens_exhausted = 1;
+          g_sw_next_token = 0;
+        } else {
+          g_sw_next_token = next + 1;
+        }
+        s->used = 1;
+        s->state = SW_STATE_NEW;
+        s->token = token;
+        s->signum = signum;
+        s->handle = NULL;
+        t->live++;
+        break;
+      }
+      if (token == 0 && t->live == 0) sw_table_remove_locked(t);
+    }
+  }
+  uv_mutex_unlock(&g_sw_lock);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint64(token)));
+}
+
+/* Arm one watcher slot for exactly one delivery; returns 1 when queued, 0 when the token is not this context's
+   or the loop refused the submission. Setup failures arrive as event 22 with the slot's token. */
+LEAN_EXPORT lean_object *np_uv_ctx_signal_watcher_start(uint64_t handle, uint64_t token) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!sw_ready() || token == 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  int found = 0;
+  uv_mutex_lock(&g_sw_lock);
+  found = sw_slot_find_locked(ctx, token, NULL) != NULL;
+  uv_mutex_unlock(&g_sw_lock);
+  if (!found) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  int queued = push_submit(ctx, SUB_SIGNAL_WATCHER, 0, token, NULL, SW_OP_START, 0);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)queued)));
+}
+
+/* Retire one watcher slot's native watcher before a delivery; returns 1 when queued, 0 when refused. */
+LEAN_EXPORT lean_object *np_uv_ctx_signal_watcher_stop(uint64_t handle, uint64_t token) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!sw_ready() || token == 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  int found = 0;
+  uv_mutex_lock(&g_sw_lock);
+  found = sw_slot_find_locked(ctx, token, NULL) != NULL;
+  uv_mutex_unlock(&g_sw_lock);
+  if (!found) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  int queued = push_submit(ctx, SUB_SIGNAL_WATCHER, 0, token, NULL, SW_OP_STOP, 0);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)queued)));
+}
+
+/* Release one watcher slot and close its stopped handle; returns 1 when queued, 0 when refused. */
+LEAN_EXPORT lean_object *np_uv_ctx_signal_watcher_free(uint64_t handle, uint64_t token) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!sw_ready() || token == 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  int found = 0;
+  uv_mutex_lock(&g_sw_lock);
+  found = sw_slot_find_locked(ctx, token, NULL) != NULL;
+  uv_mutex_unlock(&g_sw_lock);
+  if (!found) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  int queued = push_submit(ctx, SUB_SIGNAL_WATCHER, 0, token, NULL, SW_OP_FREE, 0);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)queued)));
+}
+
+/* Deliver `signum` to the calling thread through C `raise()`. Returns 0 on success, nonzero when `raise`
+   failed. */
+LEAN_EXPORT lean_object *np_uv_raise(uint32_t signum) {
+  int rc = raise((int)signum);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)rc));
+}
+
 /* A signal the Lean side asked to watch: the callback only records it, and the loop thread that drains the
    queue delivers it. Each context has its own watcher handle, so two contexts may watch different signals
    independently; watching a signal that another copy of libuv also handles is the shared-disposition caveat
@@ -3091,6 +3528,12 @@ static void rehome_target_refused(loop_ctx *ctx, submit_t *s, uint64_t reason) {
 }
 
 static void apply_submit(loop_ctx *ctx, submit_t *s) {
+  /* Signal-watcher region: apply per-delivery signal watcher submissions on the loop thread. */
+  if (s->kind == SUB_SIGNAL_WATCHER) { signal_watcher_apply_submit(ctx, s); return; }
+  if (s->kind >= SUB_UDP_BIND && s->kind <= SUB_UDP_CLOSE) {
+    apply_udp_submit(ctx, s);
+    return;
+  }
   if (s->kind == SUB_REHOME_COMMIT) {
     /* The target adopted the descriptor; close the source handle here, on its own loop, and only after the
        target already owns the duplicated socket. A slot that no longer holds this identity has already been
@@ -3551,8 +3994,12 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     uint32_t conn_ids[3] = {0, 0, 0};
     int sp = 0;
     for (int i = 0; i < 3 && sp == 0; i++) {
-      sp = spawn_stdio_pipe(ctx, &stdio[i], i == 0, &conn_ids[i]);
-      if (sp == 0) pipes[i] = (uv_pipe_t *)stdio[i].data.stream;
+      if (s->stdio_fd[i] >= 0) {
+        spawn_stdio_inherit(&stdio[i], s->stdio_fd[i], &conn_ids[i]);
+      } else {
+        sp = spawn_stdio_pipe(ctx, &stdio[i], i == 0, &conn_ids[i]);
+        if (sp == 0) pipes[i] = (uv_pipe_t *)stdio[i].data.stream;
+      }
     }
     if (sp != 0) {
       /* No child exists yet: close whatever parent ends were initialized and release their slots. */
@@ -3972,6 +4419,8 @@ static void close_all(loop_ctx *ctx) {
   }
   if (ctx->wheel_timer_up) { uv_close((uv_handle_t *)&ctx->wheel_timer, NULL); ctx->wheel_timer_up = 0; }
   if (ctx->signal_up) { uv_close((uv_handle_t *)&ctx->signal, on_signal_close); ctx->signal_up = 0; }
+  /* Signal-watcher region: close surviving per-delivery signal watchers on teardown. */
+  signal_watcher_close_all(ctx);
   if (ctx->listening) {
     close_listening_handle(ctx);
     ctx->listening = 0;
@@ -3980,6 +4429,7 @@ static void close_all(loop_ctx *ctx) {
   for (int i = 0; i < MAX_CONN; i++)
     if (ctx->conns[i].used && !uv_is_closing(conn_handle(&ctx->conns[i])))
       uv_close(conn_handle(&ctx->conns[i]), on_close);
+  close_udp_all(ctx);
   /* Process handles are deliberately not closed here. A live `uv_process_t` must be reaped by libuv before it
      may be closed, and closing it early is a zombie this shim could not reap later. The Lean loop-release guard
      refuses before a stop while a child is live, so a teardown that reaches here owns only handles that are
@@ -5132,13 +5582,16 @@ static char *dup_lean_string(lean_object *s) {
 /* **Start a child process on `handle`'s loop.** `file` is the executable, `args` the arguments after the
    program name (the shim builds `argv[0]` from `file`), `cwd` the working directory or the empty string
    to inherit, and `env` either a NUL-terminated vector of `KEY=VALUE` strings (`hasEnv` 1, replacing the inherited
-   environment entirely) or inherited (`hasEnv` 0). The call only queues a spawn record under the loop's
+   environment entirely) or inherited (`hasEnv` 0). `stdioIn`/`stdioOut`/`stdioErr` name a caller-owned descriptor
+   for the child's standard channel, or `0xFFFFFFFF` for the shim pipe; the caller owns such a descriptor forever
+   and the shim creates no connection slot for it. The call only queues a spawn record under the loop's
    submission lock: the calling step only queues the spawn; the loop-driving thread, which may be a carrier
    thread, invokes `uv_spawn` and owns/retires the process handle. A spawn whose result slot cannot be reserved is
    refused before any child exists. Returns 1 when queued and 0 when refused; refusal starts and owns no child. */
 LEAN_EXPORT lean_object *np_uv_ctx_process_spawn_t(uint64_t handle, lean_object *file, lean_object *args,
-                                                   lean_object *cwd, lean_object *env, uint32_t hasEnv,
-                                                   uint32_t token, uint64_t ticket) {
+                                                   lean_object *cwd, lean_object *env,
+                                                   uint32_t stdinFd, uint32_t stdoutFd, uint32_t stderrFd,
+                                                   uint32_t hasEnv, uint32_t token, uint64_t ticket) {
   CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   size_t nargs = lean_array_size(args);
   size_t nenv = lean_array_size(env);
@@ -5147,6 +5600,12 @@ LEAN_EXPORT lean_object *np_uv_ctx_process_spawn_t(uint64_t handle, lean_object 
   if (nargs > 0x7FFFFFFE || nenv > 0x7FFFFFFE) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   submit_t payload;
   memset(&payload, 0, sizeof payload);
+  uint32_t stdio_words[3] = { stdinFd, stdoutFd, stderrFd };
+  for (int i = 0; i < 3; i++) {
+    /* `0xFFFFFFFF` is the none sentinel: that slot keeps the shim's pipe. Anything else is the caller's
+       descriptor, wired by `uv_spawn`'s inherit path with no shim connection slot. */
+    payload.stdio_fd[i] = stdio_words[i] == 0xFFFFFFFFu ? -1 : (int)(int32_t)stdio_words[i];
+  }
   payload.argc = (int)nargs + 1;
   payload.file = dup_lean_string(file);
   payload.argv = calloc((size_t)payload.argc + 1, sizeof(char *));
@@ -5222,6 +5681,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_process_spawn_t(uint64_t handle, lean_object 
   s->env = payload.env;
   s->envc = payload.envc;
   s->cwd = payload.cwd;
+  for (int i = 0; i < 3; i++) s->stdio_fd[i] = payload.stdio_fd[i];
   s->fd = -1;
   if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
   uv_mutex_unlock(&ctx->sub_lock);
@@ -5769,4 +6229,729 @@ LEAN_EXPORT lean_object *np_uv_ctx_free_counted(uint64_t handle) {
   uint64_t started, late;
   uint32_t result = ctx_free_impl(handle, &started, &late);
   return lean_io_result_mk_ok(ctx_free_counted_result(result, started, late));
+}
+
+/* **Per-thread CPU affinity.** `sched_setaffinity(0, ...)` and `sched_getaffinity(0, ...)` act on the calling
+   thread, so the verb and the start hook both reach the mask of the thread that calls the shim. The set export
+   takes CPU indices and reports 0 applied, 1 when the platform has no affinity syscall, or 1000 + errno when a
+   syscall fails; an empty set is not special-cased, so it reaches the syscall and fails with EINVAL. The get
+   export reports the applied set as ascending CPU indices, or the empty array when the platform cannot report it
+   (a live mask is never empty, so the empty array is the unavailable marker Lean decodes into its typed refusal).
+   Everything below is guarded; the unsupported branch keeps the same ABI and reports status 1 / empty. */
+#if defined(__linux__)
+#include <sched.h>
+
+LEAN_EXPORT lean_object *np_uv_affinity_set(lean_object *cpus) {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  size_t n = lean_array_size(cpus);
+  for (size_t i = 0; i < n; i++) {
+    uint32_t cpu = lean_unbox_uint32(lean_array_get_core(cpus, i));
+    if (cpu >= (uint32_t)CPU_SETSIZE)
+      return lean_io_result_mk_ok(lean_box_uint32(1000u + (uint32_t)EINVAL));
+    CPU_SET(cpu, &set);
+  }
+  if (sched_setaffinity(0, sizeof(set), &set) != 0)
+    return lean_io_result_mk_ok(lean_box_uint32(1000u + (uint32_t)errno));
+  return lean_io_result_mk_ok(lean_box_uint32(0));
+}
+
+LEAN_EXPORT lean_object *np_uv_affinity_get(void) {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) != 0)
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(0));
+  for (int i = 0; i < CPU_SETSIZE; i++) {
+    if (CPU_ISSET(i, &set))
+      arr = lean_array_push(arr, lean_box_uint32((uint32_t)i));
+  }
+  return lean_io_result_mk_ok(arr);
+}
+#else
+LEAN_EXPORT lean_object *np_uv_affinity_set(lean_object *cpus) {
+  (void)cpus;
+  return lean_io_result_mk_ok(lean_box_uint32(1));
+}
+
+LEAN_EXPORT lean_object *np_uv_affinity_get(void) {
+  return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+}
+#endif
+
+/* ====================================================================================================
+ * UDP datagram family (`np_uv_udp_*`)
+ *
+ * Only the new UDP family lives in this appended section (plus its two hooks in `apply_submit` and
+ * `close_all` and its `udps` table field in `loop_ctx`). Event kinds 23..28 and submission kinds 19..21 and
+ * 22 are disjoint from every existing kind in this file (shifted +1 against the item tree: the signal
+ * family, merged first, holds event kind 22 and submission kind 18). A UDP handle is a POSIX nonblocking datagram socket owned
+ * by the loop thread and watched with a `uv_poll_t`: sends copy the payload into a request the shim owns
+ * (the `np_uv_write` discipline), and each submitted receive arms exactly one datagram with a buffer sized to
+ * the caller's `maxSize`, stops on delivery and reports the sender's actual datagram size and the truncation
+ * flag. The receive syscall passes `MSG_TRUNC` on Linux, where `recvmsg` returns the real datagram length even
+ * when the buffer is shorter (`UV_UDP_PARTIAL`-class honesty); on a platform without `MSG_TRUNC` the fallback
+ * arms a cap-sized buffer and computes the sender's actual size and truncation honestly from the full receive,
+ * clamping only the delivered payload to the caller's `maxSize`. No libuv `uv_udp_t` callback is used because
+ * libuv reports only the truncated length, not the sender's size.
+ * ==================================================================================================== */
+
+struct udp_send {
+  udp_send_t *next;
+  char *p;
+  size_t n;
+  struct sockaddr_storage addr;
+  socklen_t alen;
+  uint64_t ticket;
+};
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+static void on_udp_poll(uv_poll_t *h, int status, int events);
+static void on_udp_close(uv_handle_t *h);
+
+static void udp_update_poll(udp_t *u) {
+  int events = 0;
+  if (u->recv_armed) events |= UV_READABLE;
+  if (u->send_head != NULL) events |= UV_WRITABLE;
+  if (events == 0) {
+    if (u->poll_active) { uv_poll_stop(&u->poll); u->poll_active = 0; }
+  } else {
+    int status = uv_poll_start(&u->poll, events, on_udp_poll);
+    if (status == 0) {
+      u->poll_active = 1;
+    } else if (u->recv_armed) {
+      /* A failed poll start must not leave the armed receive parked forever: settle it with the native
+         poll-start failure through the same error-event path the submit arms use. */
+      uint64_t ticket = u->recv_ticket;
+      u->recv_armed = 0;
+      u->recv_ticket = 0;
+      u->recv_want = 0;
+      free(u->recv_buf);
+      u->recv_buf = NULL;
+      u->recv_buf_len = 0;
+      push_ev(u->owner, EV_UDP_RECV, (uint64_t)u->id, (uint64_t)(int64_t)status, ticket);
+    }
+  }
+}
+
+/* Deliver one queued send when the socket accepts it. A short datagram send is reported as an I/O failure:
+   a UDP send either carries the whole datagram or reports an error. */
+static void udp_do_sends(udp_t *u) {
+  loop_ctx *ctx = u->owner;
+  while (u->send_head != NULL) {
+    udp_send_t *req = u->send_head;
+    const char *base = req->p != NULL ? req->p : "";
+    ssize_t r;
+    do {
+      r = sendto(u->fd, base, req->n, MSG_DONTWAIT | MSG_NOSIGNAL, (const struct sockaddr *)&req->addr,
+                 req->alen);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+      int status = uv_translate_sys_error(errno);
+      u->send_head = req->next;
+      if (u->send_head == NULL) u->send_tail = NULL;
+      free(req->p);
+      push_ev(ctx, EV_UDP_SEND, (uint64_t)u->id, (uint64_t)(int64_t)status, req->ticket);
+      free(req);
+      continue;
+    }
+    u->send_head = req->next;
+    if (u->send_head == NULL) u->send_tail = NULL;
+    int status = ((size_t)r == req->n) ? 0 : (int)UV_EIO;
+    free(req->p);
+    push_ev(ctx, EV_UDP_SEND, (uint64_t)u->id, (uint64_t)(int64_t)status, req->ticket);
+    free(req);
+  }
+}
+
+/* Read one datagram into the armed receive's buffer, sized to the caller's `maxSize`. With Linux `MSG_TRUNC`
+   the return value is the sender's actual datagram length even when only `want` bytes were copied, and
+   `truncated` is true whenever the datagram exceeded `want`; a zero-length datagram is a legitimate delivery.
+   Without `MSG_TRUNC` the fallback arms a cap-sized buffer, so `n` is the sender's actual length and the same
+   `actual`/`truncated` facts are computed honestly from the full receive. */
+static void udp_do_recv(udp_t *u) {
+  loop_ctx *ctx = u->owner;
+  size_t want = u->recv_want;
+  struct iovec iov;
+  iov.iov_base = u->recv_buf;
+#ifdef MSG_TRUNC
+  iov.iov_len = want;
+#else
+  /* The buffer is cap-sized above the largest UDP payload, so the full datagram is received and `n` is the
+     sender's actual length; the payload copy below is clamped to `want`. */
+  iov.iov_len = u->recv_buf_len;
+#endif
+  struct msghdr msg;
+  memset(&msg, 0, sizeof msg);
+  struct sockaddr_storage ss;
+  memset(&ss, 0, sizeof ss);
+  msg.msg_name = &ss;
+  msg.msg_namelen = sizeof ss;
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  ssize_t n;
+  int rflags = 0;
+#ifdef MSG_TRUNC
+  rflags |= MSG_TRUNC;
+#endif
+  do {
+    n = recvmsg(u->fd, &msg, rflags | MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  if (n < 0) {
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return; /* spurious readiness: stay armed */
+    int status = uv_translate_sys_error(errno);
+    uint64_t ticket = u->recv_ticket;
+    free(u->recv_buf);
+    u->recv_buf = NULL;
+    u->recv_buf_len = 0;
+    u->recv_want = 0;
+    u->recv_armed = 0;
+    u->recv_ticket = 0;
+    push_ev(ctx, EV_UDP_RECV, (uint64_t)u->id, (uint64_t)(int64_t)status, ticket);
+    return;
+  }
+  size_t copied = (size_t)n;
+  if (copied > want) copied = want;
+#ifdef MSG_TRUNC
+  uint64_t actual = (uint64_t)n;
+  int truncated = (n > (ssize_t)want) ? 1 : 0;
+#else
+  /* The buffer is cap-sized, so `n` is the sender's actual datagram length; `copied` stays clamped to the
+     caller's `maxSize` above and feeds `rec_len`. */
+  uint64_t actual = (uint64_t)n;
+  int truncated = (n > (ssize_t)want) ? 1 : 0;
+#endif
+  uint64_t ticket = u->recv_ticket;
+  unsigned char src[19];
+  memset(src, 0, sizeof src);
+  size_t srclen = 0;
+  if (msg.msg_namelen > 0)
+    srclen = pack_sockaddr_bytes((const struct sockaddr *)&ss, src);
+  if (u->rec_valid) {
+    free(u->rec_payload);
+    u->rec_payload = NULL;
+    u->rec_valid = 0;
+    u->rec_len = 0;
+  }
+  u->rec_payload = u->recv_buf;
+  u->rec_len = copied;
+  u->recv_buf = NULL;
+  u->recv_buf_len = 0;
+  u->recv_want = 0;
+  u->rec_valid = 1;
+  u->rec_valid_ticket = ticket;
+  u->rec_datagram_size = actual;
+  u->rec_truncated = truncated;
+  memcpy(u->rec_src, src, sizeof src);
+  u->rec_src_len = srclen;
+  u->recv_armed = 0;
+  u->recv_ticket = 0;
+  push_ev(ctx, EV_UDP_RECV, (uint64_t)u->id, 0, ticket);
+}
+
+static void on_udp_poll(uv_poll_t *h, int status, int events) {
+  udp_t *u = (udp_t *)h->data;
+  if (u == NULL || !u->used) return;
+  loop_ctx *ctx = u->owner;
+  if (status < 0) {
+    if (u->recv_armed) {
+      uint64_t ticket = u->recv_ticket;
+      free(u->recv_buf);
+      u->recv_buf = NULL;
+      u->recv_buf_len = 0;
+      u->recv_want = 0;
+      u->recv_armed = 0;
+      u->recv_ticket = 0;
+      push_ev(ctx, EV_UDP_RECV, (uint64_t)u->id, (uint64_t)(int64_t)status, ticket);
+    }
+    while (u->send_head != NULL) {
+      udp_send_t *req = u->send_head;
+      u->send_head = req->next;
+      if (u->send_head == NULL) u->send_tail = NULL;
+      free(req->p);
+      push_ev(ctx, EV_UDP_SEND, (uint64_t)u->id, (uint64_t)(int64_t)status, req->ticket);
+      free(req);
+    }
+    if (u->used && !u->closing) udp_update_poll(u);
+    return;
+  }
+  if ((events & UV_READABLE) && u->recv_armed) udp_do_recv(u);
+  if ((events & UV_WRITABLE) && u->send_head != NULL) udp_do_sends(u);
+  if (u->used && !u->closing) udp_update_poll(u);
+}
+
+static udp_t *udp_slot_alloc(loop_ctx *ctx) {
+  for (int i = 0; i < MAX_UDP; i++) {
+    udp_t *u = &ctx->udps[i];
+    if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+    int free_slot = !u->used;
+    if (free_slot) {
+      uint32_t gen = next_generation();
+      uint32_t id = (gen << 12) | (uint32_t)i;
+      memset(u, 0, sizeof(*u));
+      u->used = 1;
+      u->id = id;
+      u->fd = -1;
+      u->owner = ctx;
+      u->poll.data = u;
+    }
+    if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+    if (free_slot) return u;
+  }
+  return NULL;
+}
+
+static void udp_slot_release_uninitialized(loop_ctx *ctx, udp_t *u) {
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  u->used = 0;
+  u->id = 0;
+  u->owner = NULL;
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+}
+
+static void on_udp_close(uv_handle_t *h) {
+  uv_poll_t *p = (uv_poll_t *)h;
+  udp_t *u = (udp_t *)p->data;
+  loop_ctx *ctx = u->owner;
+  uint32_t id = u->id;
+  uint64_t ticket = u->close_ticket;
+  free(u->recv_buf);
+  u->recv_buf = NULL;
+  u->recv_buf_len = 0;
+  if (u->rec_valid) {
+    free(u->rec_payload);
+    u->rec_payload = NULL;
+    u->rec_valid = 0;
+    u->rec_len = 0;
+  }
+  while (u->send_head != NULL) {
+    udp_send_t *req = u->send_head;
+    u->send_head = req->next;
+    free(req->p);
+    free(req);
+  }
+  u->send_tail = NULL;
+  if (u->fd >= 0) {
+    close(u->fd);
+    u->fd = -1;
+  }
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  u->used = 0;
+  u->closing = 0;
+  u->id = 0;
+  u->owner = NULL;
+  u->close_ticket = 0;
+  u->bound_len = 0;
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  push_ev(ctx, EV_UDP_CLOSE, (uint64_t)id, 0, ticket);
+  ctx_cb_release(ctx);
+}
+
+static void udp_start_close(loop_ctx *ctx, udp_t *u, uint64_t ticket) {
+  if (u->closing) {
+    push_ev(ctx, EV_UDP_CLOSE, (uint64_t)u->id, 0, ticket);
+    return;
+  }
+  u->closing = 1;
+  u->close_ticket = ticket;
+  if (u->recv_armed) {
+    uint64_t rt = u->recv_ticket;
+    u->recv_armed = 0;
+    u->recv_ticket = 0;
+    u->recv_want = 0;
+    free(u->recv_buf);
+    u->recv_buf = NULL;
+    u->recv_buf_len = 0;
+    push_ev(ctx, EV_UDP_RECV_NONE, (uint64_t)u->id, 0, rt);
+  }
+  if (u->rec_valid) {
+    free(u->rec_payload);
+    u->rec_payload = NULL;
+    u->rec_valid = 0;
+    u->rec_len = 0;
+  }
+  while (u->send_head != NULL) {
+    udp_send_t *req = u->send_head;
+    u->send_head = req->next;
+    free(req->p);
+    push_ev(ctx, EV_UDP_SEND, (uint64_t)u->id, (uint64_t)(int64_t)UV_ECANCELED, req->ticket);
+    free(req);
+  }
+  u->send_tail = NULL;
+  if (u->poll_active) {
+    uv_poll_stop(&u->poll);
+    u->poll_active = 0;
+  }
+  if (u->fd >= 0) {
+    close(u->fd);
+    u->fd = -1;
+  }
+  uv_close((uv_handle_t *)&u->poll, on_udp_close);
+}
+
+static void close_udp_all(loop_ctx *ctx) {
+  for (int i = 0; i < MAX_UDP; i++) {
+    udp_t *u = &ctx->udps[i];
+    if (u->used && !uv_is_closing((uv_handle_t *)&u->poll))
+      udp_start_close(ctx, u, 0);
+  }
+}
+
+static void udp_apply_bind(loop_ctx *ctx, submit_t *s) {
+  int family = s->family;
+  if ((family != 4 && family != 6) || s->ticket == 0) {
+    push_ev(ctx, EV_UDP_BIND_FAIL, s->token, (uint64_t)(int64_t)UV_EINVAL, s->ticket);
+    return;
+  }
+  int fd = socket(family == 6 ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    push_ev(ctx, EV_UDP_BIND_FAIL, s->token, (uint64_t)(int64_t)uv_translate_sys_error(errno), s->ticket);
+    return;
+  }
+  int br;
+  if (family == 6) {
+    struct sockaddr_in6 a;
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6;
+    a.sin6_port = htons((uint16_t)s->want);
+    memcpy(&a.sin6_addr, s->a6, 16);
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+    br = bind(fd, (const struct sockaddr *)&a, sizeof a);
+  } else {
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)s->want);
+    memcpy(&a.sin_addr, s->a6, 4);
+    br = bind(fd, (const struct sockaddr *)&a, sizeof a);
+  }
+  if (br != 0) {
+    int status = uv_translate_sys_error(errno);
+    close(fd);
+    push_ev(ctx, EV_UDP_BIND_FAIL, s->token, (uint64_t)(int64_t)status, s->ticket);
+    return;
+  }
+  struct sockaddr_storage bound;
+  memset(&bound, 0, sizeof bound);
+  socklen_t blen = sizeof bound;
+  unsigned char packed[19];
+  memset(packed, 0, sizeof packed);
+  size_t pn = 0;
+  if (getsockname(fd, (struct sockaddr *)&bound, &blen) == 0)
+    pn = pack_sockaddr_bytes((const struct sockaddr *)&bound, packed);
+  udp_t *u = udp_slot_alloc(ctx);
+  if (u == NULL) {
+    close(fd);
+    push_ev(ctx, EV_UDP_BIND_FAIL, s->token, (uint64_t)(int64_t)UV_ENOMEM, s->ticket);
+    return;
+  }
+  int init = uv_poll_init(ctx->loop, &u->poll, fd);
+  if (init != 0) {
+    close(fd);
+    udp_slot_release_uninitialized(ctx, u);
+    push_ev(ctx, EV_UDP_BIND_FAIL, s->token, (uint64_t)(int64_t)init, s->ticket);
+    return;
+  }
+  u->poll.data = u;
+  u->fd = fd;
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  memcpy(u->bound, packed, pn);
+  u->bound_len = pn;
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  ctx_cb_acquire(ctx);
+  push_ev(ctx, EV_UDP_BIND, (uint64_t)u->id, s->token, s->ticket);
+}
+
+static void udp_apply_send(loop_ctx *ctx, submit_t *s) {
+  uint32_t idx = s->conn;
+  udp_t *u = idx < MAX_UDP ? &ctx->udps[idx] : NULL;
+  int live = u != NULL && u->used && u->id == s->id && !u->closing && u->fd >= 0;
+  if (!live || (s->family != 4 && s->family != 6)) {
+    int status = live ? (int)UV_EINVAL : (int)UV_ECANCELED;
+    free(s->p);
+    push_ev(ctx, EV_UDP_SEND, (uint64_t)s->id, (uint64_t)(int64_t)status, s->ticket);
+    return;
+  }
+  udp_send_t *req = (udp_send_t *)malloc(sizeof(*req));
+  if (req == NULL) {
+    free(s->p);
+    push_ev(ctx, EV_UDP_SEND, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, s->ticket);
+    return;
+  }
+  memset(req, 0, sizeof(*req));
+  req->p = s->p;
+  req->n = s->n;
+  req->ticket = s->ticket;
+  if (s->family == 6) {
+    struct sockaddr_in6 *a = (struct sockaddr_in6 *)&req->addr;
+    a->sin6_family = AF_INET6;
+    a->sin6_port = htons((uint16_t)s->want);
+    memcpy(&a->sin6_addr, s->a6, 16);
+    req->alen = sizeof(*a);
+  } else {
+    struct sockaddr_in *a = (struct sockaddr_in *)&req->addr;
+    a->sin_family = AF_INET;
+    a->sin_port = htons((uint16_t)s->want);
+    memcpy(&a->sin_addr, s->a6, 4);
+    req->alen = sizeof(*a);
+  }
+  if (u->send_tail != NULL) u->send_tail->next = req;
+  else u->send_head = req;
+  u->send_tail = req;
+  udp_do_sends(u);
+  if (u->used && !u->closing) udp_update_poll(u);
+}
+
+static void udp_apply_recv(loop_ctx *ctx, submit_t *s) {
+  uint32_t idx = s->conn;
+  udp_t *u = idx < MAX_UDP ? &ctx->udps[idx] : NULL;
+  int live = u != NULL && u->used && u->id == s->id && !u->closing && u->fd >= 0;
+  if (!live) {
+    /* A receive submitted to a closing or already-closed handle is settled as `none`, the socket's terminal
+       state; a receive already armed when close is applied is settled by `udp_start_close` the same way. */
+    push_ev(ctx, EV_UDP_RECV_NONE, (uint64_t)s->id, 0, s->ticket);
+    return;
+  }
+  if (u->recv_armed) {
+    push_ev(ctx, EV_UDP_RECV, (uint64_t)u->id, (uint64_t)(int64_t)UV_EBUSY, s->ticket);
+    return;
+  }
+  if (u->rec_valid) {
+    free(u->rec_payload);
+    u->rec_payload = NULL;
+    u->rec_valid = 0;
+    u->rec_len = 0;
+  }
+  size_t max_size = s->want;
+  size_t want = max_size > 65536 ? 65536 : max_size;
+#ifdef MSG_TRUNC
+  size_t alloc_len = want == 0 ? 1 : want;
+#else
+  /* Without MSG_TRUNC the kernel cannot report the datagram's true length into a short buffer, so the
+     fallback arms the cap-sized buffer for every `maxSize` including 0 (above the largest UDP payload the
+     kernel can deliver), so `n` is always the sender's actual length; a zero-length datagram still yields
+     `n = 0`, `truncated = false` honestly. `u->recv_want = want` stays the caller's `maxSize` clamp. */
+  size_t alloc_len = 65536;
+#endif
+  char *buf = (char *)malloc(alloc_len);
+  if (buf == NULL) {
+    push_ev(ctx, EV_UDP_RECV, (uint64_t)u->id, (uint64_t)(int64_t)UV_ENOMEM, s->ticket);
+    return;
+  }
+  u->recv_buf = buf;
+  u->recv_buf_len = alloc_len;
+  u->recv_want = want;
+  u->recv_ticket = s->ticket;
+  u->recv_armed = 1;
+  udp_update_poll(u);
+}
+
+static void udp_apply_close(loop_ctx *ctx, submit_t *s) {
+  uint32_t idx = s->conn;
+  udp_t *u = idx < MAX_UDP ? &ctx->udps[idx] : NULL;
+  if (u != NULL && u->used && u->id == s->id) udp_start_close(ctx, u, s->ticket);
+  else push_ev(ctx, EV_UDP_CLOSE, (uint64_t)s->id, 0, s->ticket);
+}
+
+static void apply_udp_submit(loop_ctx *ctx, submit_t *s) {
+  switch (s->kind) {
+    case SUB_UDP_BIND:      udp_apply_bind(ctx, s); break;
+    case SUB_UDP_SEND:      udp_apply_send(ctx, s); break;
+    case SUB_UDP_RECV:      udp_apply_recv(ctx, s); break;
+    case SUB_UDP_CLOSE:     udp_apply_close(ctx, s); break;
+    default: break;
+  }
+}
+
+/* Queue one already-built UDP submission. The prototype's payload pointer (if any) moves into the queue on
+   success; on refusal this returns 0 and the caller frees it. */
+static int udp_queue(loop_ctx *ctx, const submit_t *proto) {
+  ensure_ctx_locks(ctx);
+  if (!ctx->mutex_up) return 0;
+  uv_mutex_lock(&ctx->sub_lock);
+  if (ctx->loop == NULL || !submit_room(ctx) || (ctx != &g_default_ctx && ctx->stopping)) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    return 0;
+  }
+  submit_t *s = &ctx->sub[ctx->sub_n++];
+  *s = *proto;
+  s->epoch = ctx->epoch;
+  s->fd = -1;
+  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  uv_mutex_unlock(&ctx->sub_lock);
+  return 1;
+}
+
+static int udp_copy_addr(lean_object *addr, uint32_t family, unsigned char out[16]) {
+  size_t n = lean_sarray_size(addr);
+  if (family == 4) {
+    if (n != 4) return 0;
+    memcpy(out, lean_sarray_cptr(addr), 4);
+    return 1;
+  }
+  if (family == 6) {
+    if (n != 16) return 0;
+    memcpy(out, lean_sarray_cptr(addr), 16);
+    return 1;
+  }
+  return 0;
+}
+
+LEAN_EXPORT lean_object *np_uv_udp_bind_t(uint64_t handle, uint32_t family, lean_object *addr,
+                                          uint32_t port, uint32_t token, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  submit_t proto;
+  memset(&proto, 0, sizeof proto);
+  if (!udp_copy_addr(addr, family, proto.a6)) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  proto.kind = SUB_UDP_BIND;
+  proto.family = (int)family;
+  proto.want = (size_t)port;
+  proto.token = token;
+  proto.ticket = ticket;
+  int ok = udp_queue(ctx, &proto);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)(ok ? 1 : 0))));
+}
+
+LEAN_EXPORT lean_object *np_uv_udp_bind(uint64_t handle, uint32_t family, lean_object *addr,
+                                        uint32_t port, uint32_t token) {
+  return np_uv_udp_bind_t(handle, family, addr, port, token, 0);
+}
+
+LEAN_EXPORT lean_object *np_uv_udp_send_t(uint64_t handle, uint32_t id, lean_object *bytes,
+                                          uint32_t family, lean_object *addr, uint32_t port,
+                                          uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  submit_t proto;
+  memset(&proto, 0, sizeof proto);
+  if (!udp_copy_addr(addr, family, proto.a6)) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  size_t n = lean_sarray_size(bytes);
+  char *p = NULL;
+  if (n > 0) {
+    p = (char *)malloc(n);
+    if (p == NULL) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+    memcpy(p, lean_sarray_cptr(bytes), n);
+  }
+  proto.kind = SUB_UDP_SEND;
+  proto.conn = id & CONN_IDX_MASK;
+  proto.id = id;
+  proto.ticket = ticket;
+  proto.family = (int)family;
+  proto.want = (size_t)port;
+  proto.p = p;
+  proto.n = n;
+  int ok = udp_queue(ctx, &proto);
+  if (!ok) free(p);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)(ok ? 1 : 0))));
+}
+
+LEAN_EXPORT lean_object *np_uv_udp_send(uint64_t handle, uint32_t id, lean_object *bytes,
+                                        uint32_t family, lean_object *addr, uint32_t port) {
+  return np_uv_udp_send_t(handle, id, bytes, family, addr, port, 0);
+}
+
+LEAN_EXPORT lean_object *np_uv_udp_recv_t(uint64_t handle, uint32_t id, uint64_t max_size,
+                                          uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  submit_t proto;
+  memset(&proto, 0, sizeof proto);
+  proto.kind = SUB_UDP_RECV;
+  proto.conn = id & CONN_IDX_MASK;
+  proto.id = id;
+  proto.ticket = ticket;
+  proto.want = (size_t)max_size;
+  int ok = udp_queue(ctx, &proto);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)(ok ? 1 : 0))));
+}
+
+LEAN_EXPORT lean_object *np_uv_udp_recv(uint64_t handle, uint32_t id, uint64_t max_size) {
+  return np_uv_udp_recv_t(handle, id, max_size, 0);
+}
+
+LEAN_EXPORT lean_object *np_uv_udp_close_t(uint64_t handle, uint32_t id, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  submit_t proto;
+  memset(&proto, 0, sizeof proto);
+  proto.kind = SUB_UDP_CLOSE;
+  proto.conn = id & CONN_IDX_MASK;
+  proto.id = id;
+  proto.ticket = ticket;
+  int ok = udp_queue(ctx, &proto);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)(ok ? 1 : 0))));
+}
+
+LEAN_EXPORT lean_object *np_uv_udp_close(uint64_t handle, uint32_t id) {
+  return np_uv_udp_close_t(handle, id, 0);
+}
+
+LEAN_EXPORT lean_object *np_uv_udp_bound(uint64_t handle, uint32_t id) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  unsigned char packed[19];
+  memset(packed, 0, sizeof packed);
+  size_t n = 0;
+  uint32_t idx = id & CONN_IDX_MASK;
+  ensure_ctx_locks(ctx);
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  udp_t *u = idx < MAX_UDP ? &ctx->udps[idx] : NULL;
+  if (u != NULL && u->used && u->id == id && u->bound_len != 0 && u->bound_len <= sizeof packed) {
+    n = u->bound_len;
+    memcpy(packed, u->bound, n);
+  }
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  lean_object *arr = lean_alloc_sarray(1, n, n);
+  if (n != 0) memcpy(lean_sarray_cptr(arr), packed, n);
+  CTX_RETURN(lean_io_result_mk_ok(arr));
+}
+
+/* Take the completed receive for `(id, ticket)` and pack it for Lean: an 8-byte little-endian sender datagram
+   size, a truncation byte, a packed-source length byte, the packed source address (7 or 19 bytes), then the
+   copied payload bytes. The result is cleared and its native buffer released here; an absent or mismatched
+   result is the empty array. */
+LEAN_EXPORT lean_object *np_uv_udp_recv_result(uint64_t handle, uint32_t id, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  uint64_t dsize = 0;
+  int truncated = 0;
+  unsigned char src[19];
+  memset(src, 0, sizeof src);
+  size_t srclen = 0;
+  char *payload = NULL;
+  size_t plen = 0;
+  int found = 0;
+  uint32_t idx = id & CONN_IDX_MASK;
+  ensure_ctx_locks(ctx);
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  udp_t *u = idx < MAX_UDP ? &ctx->udps[idx] : NULL;
+  if (u != NULL && u->used && u->id == id && u->rec_valid && u->rec_valid_ticket == ticket) {
+    found = 1;
+    dsize = u->rec_datagram_size;
+    truncated = u->rec_truncated;
+    srclen = u->rec_src_len;
+    if (srclen > sizeof src) srclen = sizeof src;
+    memcpy(src, u->rec_src, srclen);
+    payload = u->rec_payload;
+    plen = u->rec_len;
+    u->rec_payload = NULL;
+    u->rec_len = 0;
+    u->rec_valid = 0;
+    u->rec_valid_ticket = 0;
+  }
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  if (!found) {
+    free(payload);
+    CTX_RETURN(lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
+  }
+  size_t total = 10 + srclen + plen;
+  lean_object *arr = lean_alloc_sarray(1, total, total);
+  unsigned char *dst = lean_sarray_cptr(arr);
+  put_u64le(dst, dsize);
+  dst[8] = (unsigned char)(truncated ? 1 : 0);
+  dst[9] = (unsigned char)srclen;
+  if (srclen != 0) memcpy(dst + 10, src, srclen);
+  if (plen != 0 && payload != NULL) memcpy(dst + 10 + srclen, payload, plen);
+  free(payload);
+  CTX_RETURN(lean_io_result_mk_ok(arr));
 }

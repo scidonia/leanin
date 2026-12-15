@@ -623,7 +623,7 @@ FIFO descriptor opened `.readWrite` before each spawn and held across the bracke
 **When:** in four ordered phases in one run. Phase 0 (affirmative control, carrier): with the FIFO writer held,
 manual `Process.spawn` of `child block`, then attempt the loop release and observe the refusal naming the pid,
 then kill with signal `9`, wait, and retry the release. Phase 1 (carrier, body does not wait): with the FIFO
-writer held, `Process.withSpawn self #["child","block",fifo] "" none (fun _ => pure ())`, then the bracket's
+writer held, `Process.withSpawn self #["child","block",fifo] "" none none none none (fun _ => pure ())`, then the bracket's
 return value and a first-attempt release. Phase 2 (carrier, self-reap and render observation): (2a) manual spawn
 of `child exit 7`, wait for `exited 7`, then `Process.kill` the same handle again and record the refusal's exact
 message; (2b) `withSpawn` of `child exit 7` whose body waits on the child, records the wait, and returns, then
@@ -680,7 +680,7 @@ attempts of each phase.
 `Process.spawn` of `child block` with the FIFO writer held, a recorded body-error annotation
 `process|bracket|route=carrier|case=probe|result=error` without killing or waiting, then the release attempt;
 after the refusal, kill with signal `9`, wait, and retry the release so the run continues. Phase 1 (bracket
-error path, a fresh executor and loop, held FIFO): `Process.withSpawn self #["child","block",fifo] "" none
+error path, a fresh executor and loop, held FIFO): `Process.withSpawn self #["child","block",fifo] "" none none none none
 (fun _ => throw (IO.userError "ss2-body-sentinel"))` — a channel-value error of the `MonadExcept` route,
 delivered before any wait or kill.
 
@@ -729,7 +729,7 @@ a parked-marker cell; the FIFO descriptor is held throughout.
 
 **When:** in two phases in one run. Phase 0 (affirmative control, own loop): the manual block-child control as
 in SS1 phase 0 — refusal naming the pid, kill, wait, retry release. Phase 1 (bracket task): the bracket task
-runs `withSpawn self #["child","block",fifo] "" none (fun _ => record park; resolve marker; park)` on
+runs `withSpawn self #["child","block",fifo] "" none none none none (fun _ => record park; resolve marker; park)` on
 `child block`; the driver awaits the parked marker, cancels the bracket task with the sentinel, awaits the
 task cell and records its settled value, then attempts the loop release with the FIFO writer still held.
 

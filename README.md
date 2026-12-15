@@ -87,6 +87,7 @@ nix develop -c lake build capabilityTest  # the listener/connector capability fi
 nix develop -c bash tests/executor-contract.sh SC1    # one scenario (SC1–SC18, SC21–SC27)
 nix develop -c bash tests/bridge-contract.sh BT1      # one native trace scenario (BT1..BT3)
 nix develop -c bash tests/tcp-client-contract.sh TC1  # the TCP client's fixture-backed exchange (TC1–TC9)
+nix develop -c bash tests/signal-contract.sh SG1      # the per-delivery signal watcher and channel wrapper (SG1–SG7)
 
 nix fmt                                 # treefmt over nix, shell, markdown and TOML
 ```
@@ -126,7 +127,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/interface.md`](docs/interface.md)                           | The fixed interface: one spec, two implementations                                                                                   |
 | [`docs/tokio-workplan.md`](docs/tokio-workplan.md)                 | The eighteen deliverables of the current milestone, with the evidence each requires                                                  |
 | [`docs/nats-transport-plan.md`](docs/nats-transport-plan.md)       | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next                                         |
-| [`docs/transport.md`](docs/transport.md)                           | The TCP and pinned carriers' cancellation and close semantics, with the limits and non-goals                                         |
+| [`docs/transport.md`](docs/transport.md)                           | The TCP and pinned carriers' cancellation and close semantics, the datagram surface (`LeanIn.Net.Udp`, shared and pinned), with the limits and non-goals                                         |
 | [`docs/proof-strategy.md`](docs/proof-strategy.md)                 | Property ladder, three-layer architecture, trusted base, the hard parts                                                              |
 | [`docs/primitive-theory.md`](docs/primitive-theory.md)             | What the externs guarantee: axioms, discharge, control tests                                                                         |
 | [`docs/tokio-map.md`](docs/tokio-map.md)                           | What we are taking from Tokio, component by component, with line anchors                                                             |
@@ -137,7 +138,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/reading-list.md`](docs/reading-list.md)                     | Annotated primary sources for proving scheduler facts, with verification status                                                      |
 | [`docs/evidence.md`](docs/evidence.md)                             | Every measured and read-first-hand fact, with commands and anchors                                                                   |
 | [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)                       | Measured performance, its instruments, and the shapes where we are worse                                                             |
-| [`docs/introduction.md`](docs/introduction.md)                     | The first-principles introduction and design series, from mental model to using LeanIn                                               |
+| [`docs/introduction.md`](docs/introduction.md)                     | The first-principles introduction and design series, from mental model to signals                                                      |
 
 ## Reference material
 
