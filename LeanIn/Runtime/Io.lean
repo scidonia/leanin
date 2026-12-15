@@ -2848,8 +2848,14 @@ subscribers await deliveries through the channel with `SignalChannel.recv`.
 2. **Overflow policy is drop-with-counter.** A delivery arriving while the bounded channel is full is
    dropped and the drop counter increments (`SignalChannel.dropCount`); the counter is observable and
    nothing errors. The drop counter counts wrapper-overflow drops only: a raise landing in the re-arm
-   gap never reached the wrapper and is **not** counted in it. The honest accounting is therefore
-   `delivered + wrapperDrops` over raises that landed while armed, never over all raises. -/
+   gap never reached the wrapper and is **not** counted in it.
+
+Each delivery that lands while the stream is armed is counted once in `receivedCount`, whatever the
+loop does with it: accepted into the channel, dropped because the channel was full (also counted in
+`dropCount`), or refused because the stream was closing. The accounting is therefore accepted +
+dropped-because-full + refused-because-closing = raises that landed while armed; on an open stream
+this reduces to delivered + wrapperDrops = armed raises, and a raise lost in the re-arm gap never
+reached the wrapper and is counted in neither. -/
 structure SignalChannel where
   private mk ::
   /-- The bounded delivery channel subscribers receive through. -/
@@ -2858,9 +2864,12 @@ structure SignalChannel where
   private signum : Nat
   /-- The channel capacity the stream was created with. -/
   private capacity : Nat
-  /-- Deliveries observed at the moment they land, whatever the loop does next — offered to the channel
-  (accepted, dropped because full, or refused because the stream was closing); a gap-loss never
-  increments it. -/
+  /-- Each delivery that lands while the stream is armed is counted once in `receivedCount`, whatever
+  the loop does with it: accepted into the channel, dropped because the channel was full (also counted
+  in `dropCount`), or refused because the stream was closing. The accounting is therefore accepted +
+  dropped-because-full + refused-because-closing = raises that landed while armed; on an open stream
+  this reduces to delivered + wrapperDrops = armed raises, and a raise lost in the re-arm gap never
+  reached the wrapper and is counted in neither. -/
   private received : Std.Mutex Nat
   /-- Deliveries dropped because the bounded channel was full (wrapper-overflow drops only). -/
   private dropped : Std.Mutex Nat
@@ -2915,8 +2924,15 @@ resolves this step with `.error` and starts no loop.
    empty and has room to spare. It never reached the wrapper and is not counted in the drop counter.
 2. **Overflow policy is drop-with-counter.** A delivery arriving while the bounded channel is full is
    dropped and the drop counter increments (`SignalChannel.dropCount`); the counter is observable and
-   nothing errors. The drop counter counts wrapper-overflow drops only; the honest accounting is
-   `delivered + wrapperDrops` over raises that landed while armed, never over all raises. -/
+   nothing errors. The drop counter counts wrapper-overflow drops only: a raise landing in the re-arm
+   gap never reached the wrapper and is not counted in it.
+
+Each delivery that lands while the stream is armed is counted once in `receivedCount`, whatever the
+loop does with it: accepted into the channel, dropped because the channel was full (also counted in
+`dropCount`), or refused because the stream was closing. The accounting is therefore accepted +
+dropped-because-full + refused-because-closing = raises that landed while armed; on an open stream
+this reduces to delivered + wrapperDrops = armed raises, and a raise lost in the re-arm gap never
+reached the wrapper and is counted in neither. -/
 def signalChannel (signum capacity : Nat) : Task.Async (Except IO.Error SignalChannel) := do
   let channelResult : Except IO.Error (Task.Sync.Channel Nat) ←
     Task.Async.ofIO (try
@@ -2950,9 +2966,12 @@ it never reached the wrapper. -/
 def SignalChannel.dropCount (s : SignalChannel) : IO Nat :=
   s.dropped.atomically do pure (← get)
 
-/-- **How many deliveries the armed loop observed**: counts a delivery at the moment it lands,
-whatever the loop does next — offered to the channel (accepted, dropped because full, or refused
-because the stream was closing); a gap-loss never increments it. -/
+/-- **How many deliveries the armed loop observed.** Each delivery that lands while the stream is
+armed is counted once in `receivedCount`, whatever the loop does with it: accepted into the channel,
+dropped because the channel was full (also counted in `dropCount`), or refused because the stream was
+closing. The accounting is therefore accepted + dropped-because-full + refused-because-closing = raises
+that landed while armed; on an open stream this reduces to delivered + wrapperDrops = armed raises,
+and a raise lost in the re-arm gap never reached the wrapper and is counted in neither. -/
 def SignalChannel.receivedCount (s : SignalChannel) : IO Nat :=
   s.received.atomically do pure (← get)
 

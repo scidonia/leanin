@@ -18,18 +18,22 @@ route it was.
 The bounded-channel wrapper — `Runtime.Io.signalChannel`, `SignalChannel.recv`,
 `SignalChannel.dropCount` and `SignalChannel.receivedCount` — sits over the per-delivery primitive: an
 armed loop re-arms after each delivery and offers the delivery to a bounded `Task.Sync.Channel`, and
-subscribers await deliveries through the channel. `SignalChannel.receivedCount` counts a delivery at
-the moment it lands, whatever the loop does next — a stream-end refusal after a landed delivery still
-counts. **The two documented lies** — this is not a lossless
-stream of every signal:
+subscribers await deliveries through the channel. Each delivery that lands while the stream is armed is
+counted once in `receivedCount`, whatever the loop does with it: accepted into the channel, dropped
+because the channel was full (also counted in `dropCount`), or refused because the stream was closing.
+The accounting is therefore accepted + dropped-because-full + refused-because-closing = raises that
+landed while armed; on an open stream this reduces to delivered + wrapperDrops = armed raises, and a
+raise lost in the re-arm gap never reached the wrapper and is counted in neither. **The two documented
+lies** — this is not a lossless stream of every signal:
 
 1. **The re-arm gap is lossy regardless of capacity.** A signal delivered between one delivery's
    settlement and the next arm is lost by the kernel and is never queued, even when the channel is
    empty and has room to spare. It never reached the wrapper and is not counted in the drop counter.
 2. **Overflow policy is drop-with-counter.** A delivery arriving while the bounded channel is full is
    dropped and the drop counter increments (`SignalChannel.dropCount`); the counter is observable and
-   nothing errors. The drop counter counts wrapper-overflow drops only; the honest accounting is
-   therefore `delivered + wrapperDrops` over raises that landed while armed, never over all raises.
+   nothing errors. The drop counter counts wrapper-overflow drops only; the honest accounting on an
+   open stream is therefore `delivered + wrapperDrops` over raises that landed while armed, never over
+   all raises.
 
 ## Interface boundary
 
