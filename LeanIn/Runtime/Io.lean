@@ -1127,7 +1127,8 @@ private def checkConnOwner (ci : ConnImpl) (ctx : Task.Ctx) (what : String) :
       else pure (some (connOwnerRefusal what lane? owner.2))
 
 /-- **A child process the runtime launched.** Its native identity on the loop that owns it, its pid, the loop
-table it belongs to, the termination state its `wait` registers with, and the three adopted stdio connections.
+table it belongs to, the termination state its `wait` registers with, and the three stdio ends: `some` is an
+adopted pipe connection, `none` a caller-owned inherited descriptor with no shim connection.
 Everything here is private to this file: callers see an opaque handle and reach it through `LeanIn.Net.Process`.
 -/
 private structure ProcessHandleImpl where
