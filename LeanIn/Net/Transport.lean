@@ -118,11 +118,11 @@ structure ConnectedStream (ε : Type) (α : Type) where
   flush : α → Task.EAsync ε Unit
   /-- Release the stream. A refusal is reported as a failure, not hidden as success. -/
   close : α → Task.EAsync ε Unit
-  /-- **The optional cancelable read.** `none` means the carrier cannot honor a stop or deadline race; a
-  caller that supplies either to such a carrier is refused rather than silently left uncancelable. When
-  present, the outcome shapes are `Transport.recv?`'s: outer `none` is the caller's stop, `some none` is end
-  of stream, `some (some bytes)` is data, and expiry reports on the carrier's own error channel `ε` — a
-  typed `.deadline` where the carrier's channel has one. -/
+  /-- `none` means the carrier offers no cancelable read: there is no field to call, so nothing is refused
+  here — a caller-level wrapper over the record defines its own behavior for such a carrier (for example
+  `BufReader` falls back to plain `read`). When present, the outcome shapes are `Transport.recv?`'s: outer
+  `none` is the caller's stop, `some none` is end of stream, `some (some bytes)` is data, and expiry reports
+  on the carrier's own error channel `ε` — a typed `.deadline` where the carrier's channel has one. -/
   recv? : Option (Runtime.Hooks → Runtime.Clock → α →
     Task.Task Unit → Option Std.Time.Millisecond.Offset →
     Task.EAsync ε (Option (Option ByteArray))) := none

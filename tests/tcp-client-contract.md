@@ -273,6 +273,8 @@ and exits 0. `stop=none` binds the parked read's outer-`none` stop outcome, and 
 
 **Limits:** the shell observes the executable's stdout and exit status; it does not inspect the slot internals. The fixture sends only after the trigger line that follows the stop result, so no branch depends on thread scheduling.
 
+**Carrier guarantee.** A stop or deadline winner of the `recv?` field consumes nothing only where the carrier's read path is slot-backed: the TCP client and pinned-client carriers hold that guarantee (TC7, PS3), while the pipe carrier holds it for a deadline winner only — a stop winner there drops the abandoned read's in-flight bytes, as `Runtime.Conn.recv?`'s docstring records.
+
 ## Running
 
 ```

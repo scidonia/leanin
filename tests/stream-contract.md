@@ -226,6 +226,8 @@ leg's bytes bound to the peer's scripted value `kept`, binding that the stop and
 The fixture rejects a missing or repeated stop record, `advance=no`, a wrong outcome, and any other `after`
 value.
 
+**Carrier guarantee.** A stop or deadline winner of the `recv?` field consumes nothing only where the carrier's read path is slot-backed: the TCP client and pinned-client dictionaries hold that guarantee (CS11's stop case, PS3), while the pipe carrier holds it for a deadline winner — the raw primitive withdraws the parked read — and not for a stop winner: a pipe-carrier stop winner drops the abandoned read's in-flight bytes, as `Runtime.Conn.recv?`'s docstring records, so CS9 binds only the outer-`none` stop outcome there.
+
 ## CS10 — the default field is none on the fixture's stub dictionary
 
 **Actor:** a downstream Lean application caller inspecting the public `ConnectedStream` record of the fixture's
