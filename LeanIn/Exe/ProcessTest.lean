@@ -2398,7 +2398,7 @@ helper thread that never owns a CarrierLoop. The thread enters lane 1 through `w
 queue with `fireWith 1` until the bracket's outcome arrives. -/
 private def ss4PhaseB (self : String) : IO (Except ScenarioFailure Unit) := do
   try
-    let eB ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let eB ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
     let outcomeRef ← IO.mkRef
       (none : Option (Except IO.Error (Except LeanIn.Net.Process.SpawnError Unit)))
     let done ← Latch.new
