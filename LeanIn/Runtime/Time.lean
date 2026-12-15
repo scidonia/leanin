@@ -120,7 +120,8 @@ def withTimeout (c : Clock) (d : Std.Time.Millisecond.Offset) (a : Task.Async α
 
 /-- One deadline race's timer retirement slot: the retirement action the clock returned and whether the
 computation already won before that action was known. Whichever route arrives second invokes the retirement,
-so a winning computation retires its timer exactly once whether or not the arm had returned. -/
+so the timer is retired at most once and both arrival orders converge on the same single fire-or-retire
+outcome the timer's own token decides. -/
 private structure DeadlineRetirement where
   /-- The retirement action from `Clock.scheduleCancel`, once the arm has returned. -/
   retire : Option (IO Unit) := none
@@ -171,8 +172,8 @@ def withDeadline (hooks : Hooks) (c : Clock) (d : Std.Time.Millisecond.Offset) (
     | none => pure ()
     Task.Join.resolveFirst cell push (some v))
   -- The fire cancels the loser through the full protocol before announcing the deadline's win; the
-  -- retirement continuation runs when the timer is retired without firing, which on a computation win is
-  -- after the cell already holds `some v`, so it has nothing left to settle.
+  -- retirement continuation runs when the timer is retired without firing. On a computation win it has
+  -- nothing left to settle, whether the win preceded this arm's return or followed it.
   let retire ← c.scheduleCancel d deadlineCancel
     (do
       cancel hooks computation shared ()
