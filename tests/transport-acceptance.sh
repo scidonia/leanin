@@ -9,10 +9,9 @@
 # The aggregate run builds the socket executables, then runs each carrier contract fixture with every scenario
 # ID and prints one result line per group. STANDALONE builds `controls` and `tcpClient` and runs the standalone
 # runtime contracts serially; it is the selector CI invokes, and it runs neither the manual TCP group nor the
-# claim group. PC1, RV2–RV4, PA1 and PA10 are excluded from that selector:
-# PC1's own Then would fail under the owner-loop rule; RV2–RV4 need public raw-receive or registration seams
-# the pinned group body does not expose (issue #110); PA1 and PA10 target unavailable or stale fixture APIs.
-# They are reported as excluded rows, never run and never counted. RV1, RV5 and RV6 do run in that selector. AP1 cleans the
+# claim group. PC1, PA1 and PA10 are excluded from that selector: PC1's own Then would fail under the
+# owner-loop rule; PA1 and PA10 target unavailable or stale fixture APIs. They are reported as excluded rows,
+# never run and never counted. RV1–RV6 all run in that selector. AP1 cleans the
 # package's Lean library outputs,
 # rebuilds `LeanIn`, and compiles three temporary downstream consumer files. The aggregate run's fixtures are
 # manual and loopback-only.
@@ -313,22 +312,17 @@ run_standalone() {
   run_group runtime tests/service-runtime-contract.sh 3 R1 R2 R3
   record $?
 
-  # PC1, RV2–RV4, PA1 and PA10 are excluded from this gate: PC1's own Then fails with an owner-loop driving
-  # refusal, RV2–RV4 need public raw-receive or registration seams the pinned group body does not expose
-  # (issue #110), and PA1 and PA10 are unavailable or stale fixture APIs. They are reported as excluded rows
-  # with the reason each cannot run, never invoked, and never counted in groups= or scenarios=.
+  # PC1, PA1 and PA10 are excluded from this gate: PC1's own Then fails with an owner-loop driving refusal,
+  # and PA1 and PA10 are unavailable or stale fixture APIs. They are reported as excluded rows with the reason
+  # each cannot run, never invoked, and never counted in groups= or scenarios=.
   # tests/transport-acceptance.md records the mismatch for each.
   note "transport-acceptance|standalone|PC1|excluded|reason=PC1 Then refused by owner-loop driving: Io.CarrierLoop: a loop is driven only by its owning carrier thread (related #103/#79)"
-  note "transport-acceptance|standalone|RV2|excluded|reason=RV2 needs a raw Runtime.Io.recvRaw completion, but serveGroupCarriers admits PinnedConn -> Pinned Unit and PinnedConn exposes no raw receive operation; issue #110"
-  note "transport-acceptance|standalone|RV3|excluded|reason=RV3 needs an after-submission barrier, but recvTimeoutRaw schedules the deadline before recvRawTicket submits the read and PinnedConn.recvTimeout exposes no registration hook; issue #110"
-  note "transport-acceptance|standalone|RV4|excluded|reason=RV4 needs recvOnRegistered's registration acknowledgement and handler context, which PinnedConn.awaitLeaf does not expose; issue #110"
   note "transport-acceptance|standalone|PA1|excluded|reason=fixture targets unavailable LeanIn.Runtime.Scope.toImpl"
   note "transport-acceptance|standalone|PA10|excluded|reason=generated caller does not compile: signals are IO Unit where IO String is expected, and it lacks MonadStateOf Nat and MonadLiftT BaseIO Runtime.Pinned"
 
-  # RV1, RV5 and RV6 compile against the current public surface and run here; the blocked RV2-RV4 rows above
-  # are not invoked.
+  # RV1–RV6 compile against the current public surface and run here.
   local selector
-  for selector in RV1 RV5 RV6; do
+  for selector in RV1 RV2 RV3 RV4 RV5 RV6; do
     run_group "standalone|$selector" tests/raw-vm-multi-carrier-contract.sh 1 "$selector"
     record $?
   done
@@ -366,8 +360,8 @@ run_standalone() {
   done
 
   case "$status" in
-  0) note "transport-acceptance|standalone|result|ok|groups=10|scenarios=56|excluded=6" ;;
-  *) note "transport-acceptance|standalone|result|failed|exit=$status|excluded=6" ;;
+  0) note "transport-acceptance|standalone|result|ok|groups=10|scenarios=59|excluded=3" ;;
+  *) note "transport-acceptance|standalone|result|failed|exit=$status|excluded=3" ;;
   esac
   return "$status"
 }

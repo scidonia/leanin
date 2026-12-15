@@ -12,7 +12,7 @@ The group route is the accepted side's pinned default; an ordinary/exclusive con
 
 `PinnedConn` is an opaque token: it has no public constructor or eliminator, so a handler holds one and reaches the socket only through the pinned operations this file defines. A handler is a `Pinned` computation, not a raw `IO` one; the failure channel it carries is `IO.Error`, and `Pinned.handle` is the pinned computation's `tryCatch`, which lets a handler catch an operation's failure inside the body (SC4, SC5).
 
-The body's operations that this contract covers are `recv`, `send`, `close`, `peerAddr`, `acceptedLoopId?` and the callback registration `awaitLeaf`. Their public docstrings in `Net.lean` state the declaration shapes and what each operation does; the sections below state only what the accepted-connection scenarios observe with them.
+The body's operations that this contract covers are `recv`, `send`, `close`, `peerAddr`, `acceptedLoopId?` and the callback registration `awaitLeaf`. Their public docstrings in `Net.lean` state the declaration shapes and what each operation does; the sections below state only what the accepted-connection scenarios observe with them. The pinned connection's other receive operations are `recvTimeout`, `recvRaw`, `recvTimeoutRawAfterSubmit` and `recvOnRegistered`; `Net.lean` states their shapes and guarantees, and [`tests/raw-vm-multi-carrier-contract.md`](../tests/raw-vm-multi-carrier-contract.md) observes `recvRaw`, `recvTimeoutRawAfterSubmit` and `recvOnRegistered` in RV2–RV4.
 
 ## The group handler runs on the accepting loop
 

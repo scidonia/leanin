@@ -7181,6 +7181,91 @@ def recvTimeoutRaw (c : Conn)
       if ← get then pure false else do set true; pure true
     if first then resume (some r))
 
+/-- **Submit one raw read and report the admission outcome.** The two admission paths are `recvRawTicket`'s:
+the default context registers through `registerRawCtx` and submits with `npUvReadT` (withdrawing and closing on
+a refused submission), and a connection on a carrier loop registers through `tryRegisterRawCtx` and submits
+through the loop's `admitRead` (which withdraws and closes on a denied admission). Refusals that belong to the
+submission are already withdrawn and cleaned up here; the caller delivers the returned error and arms no timer.
+The `complete` continuation is the registration's raw completion, registered only before a submission is
+admitted. -/
+private def submitRawReadAfter (c : Conn) (size : UInt64) (ticket : UInt64)
+    (complete : Except IO.Error Result → IO Unit) : IO (Except IO.Error Unit) := do
+  let ci := c.toImpl
+  if ci.ctx == 0 then
+    registerRawCtx ci.ctx ci.id .read ticket complete
+    if (← npUvReadT ci.id size ticket) != 0 then
+      pure (.ok ())
+    else
+      withdrawRawTicket ci.id .read ticket
+      closeOnRefusal ci "a refused read submission"
+      pure (.error (.userError "Io.recvTimeoutRawAfterSubmit: the loop refused a read submission"))
+  else
+    match ← carrierLoopForCtx? ci.ctx with
+    | none => pure (.error loopGoneError)
+    | some l =>
+        l.admitRead (tryRegisterRawCtx ci.ctx ci.id .read ticket complete)
+          (npUvCtxReadT ci.ctx ci.id size ticket)
+          (do
+            withdrawRawCtx ci.ctx ci.id .read ticket
+            closeOnRefusal ci "a refused read submission")
+
+/-- **Receive with a deadline, raw, armed after submission**: like `recvTimeoutRaw`, but the deadline is armed
+only after the read submission has been admitted. The first to fire wins: a completed read cancels the timer
+and resumes `some` of its outcome -- `.ok` with the read (end of stream is `.ok none`, not a failure), `.error`
+with its failure -- and the expiry withdraws the parked read and resumes `none` (stalled), matching
+`recvTimeoutRaw`'s resume type. The `won` cell is the same first-wins guard: the read's completion and the
+timer's fire can race on different threads, so a read that completes between the admitted submission and the
+arming wins the guard and the later fire does nothing.
+
+The read completion is a loop-made completion delivered through the connection's recorded delivery route
+(`Conn.deliver`): the accepting worker's pinned lane for a `Runtime.serveGroupCarriers` connection, or inline on
+the loop thread when no route is recorded (the legacy client shape). The timer's fire and every refusal are
+delivered off the owning loop through `Conn.deliverForeign` with typed foreign admission. A refused submission
+is withdrawn and closed by the helper before it returns (`closeOnRefusal` on both admission paths, as
+`recvRawTicket` refuses), and its error is then delivered through the foreign route; a submission whose owning
+loop is unavailable is refused before any registration exists, so its `loopGoneError` is delivered through the
+foreign route with nothing to withdraw and no close owed, like `recvRawTicket`'s own unavailable path. Neither
+arms a timer.
+
+Nothing wider is promised: no owner placement independent of the connection's recorded serving route, no claim
+about reuseport route selection or distribution, and no owner check beyond the caller's existing step-identity
+discipline (`PinnedConn`'s `requireOwner`). Raw failures are delivered as errors through the pinned error channel
+(catchable with `Pinned.handle`), not as success-type values. Existing behavior is unchanged: `recvRawTicket`,
+`recvRaw` and `recvTimeoutRaw` keep their bytes and behavior, and this operation does not call `recvRawTicket`;
+its private submission helper mirrors those register/withdraw/refusal shapes, so the raw completion registry sees
+only shapes it already has. -/
+def recvTimeoutRawAfterSubmit (c : Conn)
+    (schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit → IO Unit)
+    (d : Std.Time.Millisecond.Offset) (size : UInt64)
+    (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO Unit := do
+  let ci := c.toImpl
+  let ticket ← match ← freshTicket with
+    | some t => pure t
+    | none =>
+        c.deliverForeign (resume (some (.error
+          (.userError "Io.recvTimeoutRawAfterSubmit: the registration-ticket space is exhausted"))))
+        return
+  let won ← Std.Mutex.new false
+  let timerCancel ← Task.Cancel.new
+  let complete : Except IO.Error Result → IO Unit := fun r => c.deliver do
+    Task.Cancel.set timerCancel
+    let first ← won.atomically do
+      if ← get then pure false else do set true; pure true
+    if first then
+      resume (some (match r with
+        | .ok (.read data) => .ok data
+        | .ok _            => .error (.userError "Io.recvTimeoutRawAfterSubmit: the loop delivered a mismatched completion")
+        | .error e         => .error e))
+  match ← submitRawReadAfter c size ticket complete with
+  | .error e => c.deliverForeign (resume (some (.error e)))
+  | .ok () =>
+      schedule d timerCancel (do
+        let first ← won.atomically do
+          if ← get then pure false else do set true; pure true
+        if first then do
+          withdrawRawCtx ci.ctx ci.id .read ticket
+          c.deliverForeign (resume none))
+
 /-- **Send all chunks, raw**: a vectored write without the `Join` cell. The completion follows the connection's
 recorded shared route when it has one; otherwise it runs inline on the loop thread. A refused submission resumes
 an error rather than dropping the continuation, exactly as `sendRaw`. -/
