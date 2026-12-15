@@ -8454,6 +8454,129 @@ def processSpawnPinned (file : String) (args : Array String) (cwd : String)
                   "Process.spawnPinned: the loop delivered a mismatched completion")) ctx'
             | .error e => k (.error e) ctx') ctx⟩
 
+/-- The affinity no-carrier refusal voice for self-stdio adoption. Byte-identical to `affinityNoCarrierMessage`
+(`LeanIn/Runtime/Io.lean:8944`), which is declared later in this file and outside the owned spawn-adoption region,
+so this constant is duplicated here to keep the declaration order. The two must stay identical: `isAffinityNoCarrier`
+matches on message text and the self-stdio refusal keeps the affinity voice. -/
+private def selfStdioNoCarrierMessage : String := "Io: the calling thread owns no carrier loop"
+
+/-- The `IO.Error` form of `selfStdioNoCarrierMessage`. -/
+private def selfStdioNoCarrierError : IO.Error := .userError selfStdioNoCarrierMessage
+
+/-- Duplicate standard descriptor `fd` for adoption. The exported shim function raises a native duplicate
+failure as an `IO.Error`; the returned descriptor is the only one the adoption owns and the original descriptor
+stays with the process. -/
+@[extern "np_uv_stdio_dup"] private opaque npUvStdioDup (fd : UInt32) : IO UInt32
+
+/-- The lock guarding the adopted self-stdout connection (`fd 1`). The cell stays `none` until the entry is
+first called, so a program that never adopts performs no duplicate and no native adoption. On success it holds
+the singleton connection every later call returns; on refusal it stays `none`. The real descriptor 1 is owned by
+the process and is never handed to `adoptPipe` or closed by the runtime, while the duplicate adopted from it is
+owned by the adoption (its native handle closes it, or `adoptPipe`'s refusal paths close it) and is never lost
+unaccounted. Adopting sets the shared open file description nonblocking, so the flag applies process-wide to
+the real channel for programs that adopt. -/
+private initialize selfStdoutCell : Std.Mutex (Option Conn) ← Std.Mutex.new none
+
+/-- The lock guarding the adopted self-stdin connection (`fd 0`). The cell stays `none` until the entry is
+first called, so a program that never adopts performs no duplicate and no native adoption. On success it holds
+the singleton connection every later call returns; on refusal it stays `none`. The real descriptor 0 is owned by
+the process and is never handed to `adoptPipe` or closed by the runtime, while the duplicate adopted from it is
+owned by the adoption (its native handle closes it, or `adoptPipe`'s refusal paths close it) and is never lost
+unaccounted. Adopting sets the shared open file description nonblocking, so the flag applies process-wide to
+the real channel for programs that adopt. -/
+private initialize selfStdinCell : Std.Mutex (Option Conn) ← Std.Mutex.new none
+
+/-- The lock guarding the adopted self-stderr connection (`fd 2`). The cell stays `none` until the entry is
+first called, so a program that never adopts performs no duplicate and no native adoption. On success it holds
+the singleton connection every later call returns; on refusal it stays `none`. The real descriptor 2 is owned by
+the process and is never handed to `adoptPipe` or closed by the runtime, while the duplicate adopted from it is
+owned by the adoption (its native handle closes it, or `adoptPipe`'s refusal paths close it) and is never lost
+unaccounted. Adopting sets the shared open file description nonblocking, so the flag applies process-wide to
+the real channel for programs that adopt. -/
+private initialize selfStderrCell : Std.Mutex (Option Conn) ← Std.Mutex.new none
+
+/-- **Adopt one standard descriptor on the calling thread's own carrier loop.** Internal runtime plumbing used by
+the public self-stdio surface in `LeanIn.Runtime` (`LeanIn/Runtime/Net.lean`); not a supported consumer entry
+and has no stability promise. The first call resolves
+`currentCarrierLoop?`; a thread with no carrier loop receives the affinity no-carrier refusal and nothing is
+duplicated or adopted. Otherwise the real descriptor is duplicated through `npUvStdioDup` and only the
+duplicate is handed to `adoptPipe`, which adopts it as a connection on that loop through the existing
+`SUB_PIPE_OPEN` path. The cell stores the returned connection; every later call returns the stored connection
+without a further duplicate or adoption.
+
+Ownership: the real descriptor `fd` (`0`, `1` or `2`) belongs to the process. It is never handed to `adoptPipe`
+and never closed by the runtime. The duplicate belongs to the adoption from the moment it is created: `adoptPipe`'s
+pre-submit refusal paths close it, a refused or failed native submission releases it in the shim, and a
+successful adoption's native handle owns it until close or loop teardown. This entry closes the duplicate only
+when a concurrent first use lost to a connection another call already stored; on every refusal path it does not
+close it again, and the cell stays `none` with the real descriptor untouched.
+
+A successful adoption opens the duplicate with `uv_pipe_open`, which sets the descriptor nonblocking; `dup`
+shares the open file description, so the standard channel is nonblocking for the whole process from then on.
+This boundary is inherent to async adoption and affects only programs that adopt a self end. -/
+private def adoptSelfStdio (fd : UInt32) (cell : Std.Mutex (Option Conn)) :
+    Task.EAsync IO.Error Conn :=
+  ⟨fun k ctx => do
+    match ← cell.atomically do pure (← get) with
+    | some conn => k (.ok conn) ctx
+    | none =>
+      match ← currentCarrierLoop? with
+      | none => k (.error selfStdioNoCarrierError) ctx
+      | some loop =>
+        let dupResult : Except IO.Error UInt32 ←
+          try
+            pure (.ok (← npUvStdioDup fd))
+          catch e =>
+            pure (.error e)
+        match dupResult with
+        | .error e =>
+            k (.error (.userError
+              s!"Io.selfStdio: could not duplicate standard descriptor {fd}: {e}")) ctx
+        | .ok dup =>
+            (adoptPipe dup loop).step (fun r ctx' => do
+              match r with
+              | .error e =>
+                  -- The duplicate is already released: adoptPipe closes it on every pre-submit refusal and the
+                  -- shim releases it on a refused or failed native submission. The entry closes nothing here,
+                  -- so no refusal path double-closes, and the real descriptor stays untouched.
+                  k (.error e) ctx'
+              | .ok conn =>
+                  let stored? ← cell.atomically do
+                    match ← get with
+                    | some existing => pure (some existing)
+                    | none =>
+                        set (some conn)
+                        pure (none : Option Conn)
+                  match stored? with
+                  | none => k (.ok conn) ctx'
+                  | some existing =>
+                      -- A concurrent first use stored its connection first. Release this redundant duplicate
+                      -- adoption (never the real descriptor) and hand every caller the stored connection.
+                      let closeResult : Except IO.Error Unit ←
+                        try
+                          close conn
+                          pure (.ok ())
+                        catch e =>
+                          pure (.error e)
+                      match closeResult with
+                      | .ok () => k (.ok existing) ctx'
+                      | .error e => k (.error e) ctx') ctx⟩
+
+/-- Internal runtime plumbing used by the public self-stdio surface in `LeanIn.Runtime`
+(`LeanIn/Runtime/Net.lean`); not a supported consumer entry and has no stability promise. Adopts the process's
+own stdout (`fd 1`) lazily through its singleton cell. -/
+def selfStdoutEntry : Task.EAsync IO.Error Conn := adoptSelfStdio 1 selfStdoutCell
+
+/-- Internal runtime plumbing used by the public self-stdio surface in `LeanIn.Runtime`
+(`LeanIn/Runtime/Net.lean`); not a supported consumer entry and has no stability promise. Adopts the process's
+own stdin (`fd 0`) lazily through its singleton cell. -/
+def selfStdinEntry : Task.EAsync IO.Error Conn := adoptSelfStdio 0 selfStdinCell
+
+/-- Internal runtime plumbing used by the public self-stdio surface in `LeanIn.Runtime`
+(`LeanIn/Runtime/Net.lean`); not a supported consumer entry and has no stability promise. Adopts the process's
+own stderr (`fd 2`) lazily through its singleton cell. -/
+def selfStderrEntry : Task.EAsync IO.Error Conn := adoptSelfStdio 2 selfStderrCell
+
 /-- **Await a child's termination.** The wait registers its own context and route with the process identity,
 so the loop's exit event settles it on the waiting computation's executor, including a wait from another
 executor than the launch's. The termination state was created with the launch and retains the terminal result,

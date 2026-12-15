@@ -2101,6 +2101,44 @@ static void spawn_stdio_inherit(uv_stdio_container_t *stdio, int fd, uint32_t *i
   *id_out = 0;
 }
 
+/* **Duplicate one standard descriptor for adoption.** Returns a fresh duplicate of `fd` as the Lean `IO`
+   result. The duplicate is owned by the caller; `fd` itself is never closed, replaced, or otherwise touched
+   here. A non-positive result from `dup` is refused rather than returned: descriptor 0 is the real standard
+   input slot and would let a later close reach a process descriptor, and a negative result is the syscall's
+   failure. A refused duplicate of descriptor 0 is released before the error is returned; a failed release is
+   reported in place of the refusal, carrying the close status so a lost descriptor is never reported as
+   success. The negative-`fd` check mirrors the other descriptor exports' refusal of a caller value that cannot
+   name a descriptor. */
+LEAN_EXPORT lean_object *np_uv_stdio_dup(uint32_t fd) {
+  int32_t sfd = (int32_t)fd;
+  if (sfd < 0) {
+    char msg[96];
+    snprintf(msg, sizeof msg,
+      "np_uv_stdio_dup: descriptor %d is not a valid standard descriptor", (int)sfd);
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
+  }
+  int out = dup((int)sfd);
+  if (out == 0) {
+    int cr = close_owned_fd(out);
+    if (cr != 0) {
+      char msg[192];
+      snprintf(msg, sizeof msg,
+        "np_uv_stdio_dup: refusing descriptor 0 and releasing it failed: %s (%d)",
+        uv_err_name(cr), cr);
+      return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
+    }
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(
+      "np_uv_stdio_dup: refusing a non-positive duplicated descriptor")));
+  }
+  if (out < 0) {
+    int status = uv_translate_sys_error(errno);
+    char msg[192];
+    snprintf(msg, sizeof msg, "np_uv_stdio_dup: %s (%d)", uv_err_name(status), status);
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
+  }
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)out));
+}
+
 static void on_server_close(uv_handle_t *h) {
   loop_ctx *ctx = (loop_ctx *)h->data;
   /* Clear the flag before dropping the reference: the free path may be waiting on it and release the storage
