@@ -18,6 +18,10 @@ The additional modes are the public boundaries `tests/tcp-client-contract.sh` dr
 * `ps1 <port>` — the pinned transport's `recvSized?` path: a sized prefix and the retained suffix, a stop
   before payload leaves it unconsumed, and a typed deadline, plus the same choreography on the unpinned
   `Tcp.transport` as an affirmative control.
+* `ps2 <port>` — the `recv?` field of `PinnedClient.connectedStream` over real pinned ends: data-first on one
+  connection, then a typed `.deadline` on a silent second connection.
+* `ps3 <port>` — the `recv?` field of `PinnedClient.connectedStream` stop-first: a parked read loses to stop
+  without consuming, and the next call receives the payload the peer sends after the stop.
 -/
 
 open LeanIn
@@ -543,6 +547,131 @@ private def runPS1 (port : UInt16) : IO UInt32 := do
   IO.println s!"tcpClient|PS1|pinnedSizedSome={pinnedSome}|unpinnedSizedSome={unpinnedSome}|b1Stop={stop1Val}|b1Prefix={prefixVal}|b1Suffix={suffixVal}|b2Stop={stop2Val}|b2Payload={payload2Val}|b3Deadline={deadlineVal}|ctlPrefix={ctlPrefixVal}|ctlSuffix={ctlSuffixVal}"
   return 0
 
+/-- The `recv?` field of `PinnedClient.connectedStream`, or a typed failure when the dictionary does not
+advertise it. `Tcp.PinnedClient.connectedStream` is the subject, not `Transport.recv?`. -/
+private def pinnedStreamRecv? :
+    EA (Runtime.Hooks → Runtime.Clock → LeanIn.Net.Tcp.PinnedClient →
+      LeanIn.Task.Task Unit → Option Std.Time.Millisecond.Offset →
+      EA (Option (Option ByteArray))) :=
+  match LeanIn.Net.ConnectedStream.recv?
+      (LeanIn.Net.Tcp.PinnedClient.connectedStream :
+        LeanIn.Net.ConnectedStream LeanIn.Net.Error LeanIn.Net.Tcp.PinnedClient) with
+  | some read? => pure read?
+  | none => throw (.io "tcpClient: PinnedClient.connectedStream does not advertise recv?")
+
+/-- PS2: data-first and a typed `.deadline` through `PinnedClient.connectedStream`'s `recv?` field over two
+fresh pinned connections. Branch 1 sends `ps2-data\n`, the fixture replies with its scripted payload, and the
+field returns `some (some bytes)`. Branch 2 sends `ps2-deadline\n` and the fixture stays silent; the field's
+100 ms deadline expires as the typed `.deadline` error on the `Net.Error` channel. One owner-loop computation. -/
+private def runPS2 (port : UInt16) : IO UInt32 := do
+  let resolver := loopbackResolver port
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← Runtime.startCarriers e 1
+  let dataVal ← Std.Mutex.new (none : Option String)
+  let deadlineVal ← Std.Mutex.new (none : Option String)
+  let modeError ← Std.Mutex.new (none : Option String)
+  let doneEvent ← Event.new
+  pushActor e 0 (do
+      let read? ← pinnedStreamRecv?
+      let hooks ← ioNet Runtime.Hooks.new
+      let clock := Runtime.Clock.live hooks
+      -- Branch 1: data-first through the dictionary field on a fresh pinned connection.
+      let pc1 ← LeanIn.Net.Tcp.PinnedClient.connectHost "pinned.test" port 10000 resolver
+      let _ ← LeanIn.Net.Tcp.PinnedClient.send pc1 "ps2-data\n".toUTF8
+      let stop1 ← ioNet neverStop
+      match ← read? hooks clock pc1 stop1 none with
+      | some (some bytes) =>
+          ioNet (putOpt dataVal (String.fromUTF8! bytes))
+      | some none => throw (.io "tcpClient: PS2 recv? reported end of stream instead of data")
+      | none => throw (.io "tcpClient: PS2 recv? reported stop instead of data")
+      let _ ← LeanIn.Net.Tcp.PinnedClient.close pc1
+      -- Branch 2: a fresh silent connection whose field read expires as the typed `.deadline`.
+      let pc2 ← LeanIn.Net.Tcp.PinnedClient.connectHost "pinned.test" port 10000 resolver
+      let _ ← LeanIn.Net.Tcp.PinnedClient.send pc2 "ps2-deadline\n".toUTF8
+      let stop2 ← ioNet neverStop
+      let deadline : Option Std.Time.Millisecond.Offset :=
+        some (Std.Time.Millisecond.Offset.ofNat 100)
+      match ← captureNet (read? hooks clock pc2 stop2 deadline) with
+      | .error .deadline =>
+          ioNet (putOpt deadlineVal (modeErrorName (.deadline : LeanIn.Net.Error)))
+      | .error err =>
+          throw (.io s!"tcpClient: PS2 deadline read failed with {modeErrorName err}, not deadline")
+      | .ok _ =>
+          throw (.io "tcpClient: PS2 deadline read completed instead of timing out")
+      let _ ← LeanIn.Net.Tcp.PinnedClient.close pc2)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err => putOpt modeError (modeErrorName err)
+      doneEvent.signal)
+  doneEvent.wait
+  carriers.stop
+  carriers.join
+  Runtime.Io.stop
+  if let some name ← takeOpt modeError then
+    IO.eprintln s!"tcpClient|error={name}"
+    return 1
+  let dataText := (← takeOpt dataVal).getD "none"
+  let deadlineText := (← takeOpt deadlineVal).getD "none"
+  IO.println s!"tcpClient|PS2|data={dataText}|deadline={deadlineText}"
+  return 0
+
+/-- PS3: stop-first through `PinnedClient.connectedStream`'s `recv?` field. A read parked before its stop
+resolves reports outer `none`; the peer sends its payload only after the `ps3-stop-resolved\n` trigger line,
+and the next dictionary read receives every byte (slot-backed determinism). One owner-loop computation. -/
+private def runPS3 (port : UInt16) : IO UInt32 := do
+  let resolver := loopbackResolver port
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← Runtime.startCarriers e 1
+  let stopVal ← Std.Mutex.new (none : Option String)
+  let afterVal ← Std.Mutex.new (none : Option String)
+  let modeError ← Std.Mutex.new (none : Option String)
+  let doneEvent ← Event.new
+  pushActor e 0 (do
+      let read? ← pinnedStreamRecv?
+      let hooks ← ioNet Runtime.Hooks.new
+      let clock := Runtime.Clock.live hooks
+      let pc ← LeanIn.Net.Tcp.PinnedClient.connectHost "pinned.test" port 10000 resolver
+      let stopCell ← ioNet LeanIn.Task.Join.new
+      let stopToken ← ioNet LeanIn.Task.Cancel.new
+      let stop : LeanIn.Task.Task Unit := ⟨stopCell, stopToken⟩
+      let signal ← ioNet LeanIn.Task.Join.new
+      let h ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
+        (signalBefore signal (read? hooks clock pc stop none)))
+      awaitSignal signal
+      let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+      ioNet (LeanIn.Task.Join.resolveFirst stopCell push ())
+      let first ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h)
+      match first with
+      | .ok none => ioNet (putOpt stopVal "none")
+      | .ok _ => throw (.io "tcpClient: PS3 parked recv? did not report the stop")
+      | .error err =>
+          throw (.io s!"tcpClient: PS3 parked recv? failed: {modeErrorName err}")
+      let _ ← LeanIn.Net.Tcp.PinnedClient.send pc "ps3-stop-resolved\n".toUTF8
+      let stop2 ← ioNet neverStop
+      match ← read? hooks clock pc stop2 none with
+      | some (some bytes) =>
+          ioNet (putOpt afterVal (String.fromUTF8! bytes))
+      | some none => throw (.io "tcpClient: PS3 read after the stop reached end of stream")
+      | none => throw (.io "tcpClient: PS3 read after the stop reported stop")
+      let _ ← LeanIn.Net.Tcp.PinnedClient.close pc)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err => putOpt modeError (modeErrorName err)
+      doneEvent.signal)
+  doneEvent.wait
+  carriers.stop
+  carriers.join
+  Runtime.Io.stop
+  if let some name ← takeOpt modeError then
+    IO.eprintln s!"tcpClient|error={name}"
+    return 1
+  let stopText := (← takeOpt stopVal).getD "none"
+  let afterText := (← takeOpt afterVal).getD "none"
+  IO.println s!"tcpClient|PS3|stop={stopText}|after={afterText}"
+  return 0
+
 private def runStop (port : UInt16) : IO UInt32 :=
   runTyped do
     let c ← LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)
@@ -688,6 +817,10 @@ public def main (args : List String) : IO UInt32 := do
       return ← runPinnedHostEmpty ((p.toNat?.getD 0).toUInt16)
   | "ps1" :: p :: _ =>
       return ← runPS1 ((p.toNat?.getD 0).toUInt16)
+  | "ps2" :: p :: _ =>
+      return ← runPS2 ((p.toNat?.getD 0).toUInt16)
+  | "ps3" :: p :: _ =>
+      return ← runPS3 ((p.toNat?.getD 0).toUInt16)
   | "stop" :: p :: _ =>
       return ← runStop ((p.toNat?.getD 0).toUInt16)
   | "close" :: p :: _ =>

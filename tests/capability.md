@@ -69,9 +69,9 @@ time or on a live-clock deadline.
 **Boundary:** the public executable through `nix develop -c bash tests/capability.sh CAP2`; the shell fixture
 observes the exit status and stdout. The fake and its state are in process; no socket and no clock is reached.
 
-**Given:** the fake is assigned `ConnectedStream IO.Error Fake` and provides only `read`, `write`, `flush` and
-`close`. Its scripted state starts with the chunks `abcdefgh` and `ijkl`, a four-byte read cap, and a four-byte
-write cap, and records its write calls, flush calls and closed state.
+**Given:** the fake is assigned `ConnectedStream IO.Error Fake` and provides `read`, `write`, `flush` and
+`close`, with the optional `recv?` field at its `none` default. Its scripted state starts with the chunks
+`abcdefgh` and `ijkl`, a four-byte read cap, and a four-byte write cap, and records its write calls, flush calls and closed state.
 
 **When:** the caller invokes the mode once.
 

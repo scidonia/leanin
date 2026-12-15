@@ -2,6 +2,7 @@ module
 
 public import LeanIn.Net.Transport
 public import LeanIn.Runtime.Io
+import LeanIn.Runtime.Net
 
 public section
 /-!
@@ -43,6 +44,7 @@ def connectedStream : ConnectedStream IO.Error Runtime.Conn where
     return bytes.size
   flush := fun _ => pure ()
   close := fun c => Runtime.Io.closeWait c
+  recv? := some (fun hooks clock c stop deadline => LeanIn.Runtime.Conn.recv? c hooks clock stop deadline)
 
 end LeanIn.Net.Pipe
 
