@@ -7,6 +7,7 @@
 #   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU3
 #   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU4
 #   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU5
+#   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU6
 #
 # Each scenario invokes one mode of the public test-only bufReaderTest executable over a deterministic
 # in-process fake. It reaches no network, language model or live clock. Its exit statuses classify a run:
@@ -55,7 +56,7 @@ cd "$repo_root" || setup_error "cannot enter the repository root: $repo_root"
 
 [ "$#" -ge 1 ] ||
   setup_error "expected at least one scenario id" \
-    "usage: nix develop -c bash tests/bufreader-recvuntil-contract.sh <RU1|RU2|RU3|RU4|RU5> [<id>...]"
+    "usage: nix develop -c bash tests/bufreader-recvuntil-contract.sh <RU1|RU2|RU3|RU4|RU5|RU6> [<id>...]"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build bufReaderTest"
 
@@ -522,6 +523,223 @@ ru5() {
   note "RU5|ok|$rec"
 }
 
+ru6() {
+  local out rc rec rec_until rec_none
+  local recv_until_field delimiter1 max_len1 first_outcome first_read first_read_size
+  local first_suffix first_suffix_size first_chunk delimiter2 max_len2 second_outcome
+  local second_read second_read_size second_suffix_size second_chunk
+  local delimiter3 max_len3 third_outcome third_read_size third_suffix third_suffix_size third_chunk
+  local delimiter4 max_len4 fourth_outcome fourth_read fourth_read_size fourth_suffix_size fourth_chunk
+  local stop_id hooks_marker clock_now field_calls
+  local call1_hooks call1_clock call1_stop call1_res call1_deadline
+  local call2_hooks call2_clock call2_stop call2_res call2_deadline
+  local call3_hooks call3_clock call3_stop call3_res call3_deadline
+  local call4_hooks call4_clock call4_stop call4_res call4_deadline
+  local field_route under_reads none_field_calls none_chunk none_stop_id none_hooks none_clock none_deadline
+
+  # field-until: the wired dictionary's recvUntil? passes four legs through with carrier-side retention.
+  out="$(bounded "$EXE" field-until 2>"$tmp/ru6-field-until.err")"
+  rc=$?
+  subject_status RU6 "$rc" "$out" "$tmp/ru6-field-until.err"
+  rec_until="$(record_of "$out" 'bufReaderTest|field-until|')" ||
+    setup_error "RU6: stdout did not carry exactly one bufReaderTest|field-until| record" "stdout: [$out]"
+  rec="$rec_until"
+  assign_field recv_until_field recvUntilField "$rec" "RU6 field-until record"
+  assign_field delimiter1 delimiter1 "$rec" "RU6 field-until record"
+  assign_field max_len1 maxLen1 "$rec" "RU6 field-until record"
+  assign_field first_outcome firstOutcome "$rec" "RU6 field-until record"
+  assign_field first_read firstRead "$rec" "RU6 field-until record"
+  assign_field first_read_size firstReadSize "$rec" "RU6 field-until record"
+  assign_field first_suffix firstSuffix "$rec" "RU6 field-until record"
+  assign_field first_suffix_size firstSuffixSize "$rec" "RU6 field-until record"
+  assign_field first_chunk firstChunkDeliveries "$rec" "RU6 field-until record"
+  assign_field delimiter2 delimiter2 "$rec" "RU6 field-until record"
+  assign_field max_len2 maxLen2 "$rec" "RU6 field-until record"
+  assign_field second_outcome secondOutcome "$rec" "RU6 field-until record"
+  assign_field second_read secondRead "$rec" "RU6 field-until record"
+  assign_field second_read_size secondReadSize "$rec" "RU6 field-until record"
+  assign_field second_suffix_size secondSuffixSize "$rec" "RU6 field-until record"
+  assign_field second_chunk secondChunkDeliveries "$rec" "RU6 field-until record"
+  assign_field delimiter3 delimiter3 "$rec" "RU6 field-until record"
+  assign_field max_len3 maxLen3 "$rec" "RU6 field-until record"
+  assign_field third_outcome thirdOutcome "$rec" "RU6 field-until record"
+  assign_field third_read_size thirdReadSize "$rec" "RU6 field-until record"
+  assign_field third_suffix thirdSuffix "$rec" "RU6 field-until record"
+  assign_field third_suffix_size thirdSuffixSize "$rec" "RU6 field-until record"
+  assign_field third_chunk thirdChunkDeliveries "$rec" "RU6 field-until record"
+  assign_field delimiter4 delimiter4 "$rec" "RU6 field-until record"
+  assign_field max_len4 maxLen4 "$rec" "RU6 field-until record"
+  assign_field fourth_outcome fourthOutcome "$rec" "RU6 field-until record"
+  assign_field fourth_read fourthRead "$rec" "RU6 field-until record"
+  assign_field fourth_read_size fourthReadSize "$rec" "RU6 field-until record"
+  assign_field fourth_suffix_size fourthSuffixSize "$rec" "RU6 field-until record"
+  assign_field fourth_chunk fourthChunkDeliveries "$rec" "RU6 field-until record"
+  assign_field stop_id stopId "$rec" "RU6 field-until record"
+  assign_field hooks_marker hooksMarker "$rec" "RU6 field-until record"
+  assign_field clock_now clockNow "$rec" "RU6 field-until record"
+  assign_field field_calls fieldCalls "$rec" "RU6 field-until record"
+  assign_field call1_hooks call1Hooks "$rec" "RU6 field-until record"
+  assign_field call1_clock call1Clock "$rec" "RU6 field-until record"
+  assign_field call1_stop call1Stop "$rec" "RU6 field-until record"
+  assign_field call1_res call1StopResolved "$rec" "RU6 field-until record"
+  assign_field call1_deadline call1Deadline "$rec" "RU6 field-until record"
+  assign_field call2_hooks call2Hooks "$rec" "RU6 field-until record"
+  assign_field call2_clock call2Clock "$rec" "RU6 field-until record"
+  assign_field call2_stop call2Stop "$rec" "RU6 field-until record"
+  assign_field call2_res call2StopResolved "$rec" "RU6 field-until record"
+  assign_field call2_deadline call2Deadline "$rec" "RU6 field-until record"
+  assign_field call3_hooks call3Hooks "$rec" "RU6 field-until record"
+  assign_field call3_clock call3Clock "$rec" "RU6 field-until record"
+  assign_field call3_stop call3Stop "$rec" "RU6 field-until record"
+  assign_field call3_res call3StopResolved "$rec" "RU6 field-until record"
+  assign_field call3_deadline call3Deadline "$rec" "RU6 field-until record"
+  assign_field call4_hooks call4Hooks "$rec" "RU6 field-until record"
+  assign_field call4_clock call4Clock "$rec" "RU6 field-until record"
+  assign_field call4_stop call4Stop "$rec" "RU6 field-until record"
+  assign_field call4_res call4StopResolved "$rec" "RU6 field-until record"
+  assign_field call4_deadline call4Deadline "$rec" "RU6 field-until record"
+  [ "$recv_until_field" = "some" ] ||
+    then_failed "RU6 field-until: recvUntilField=[$recv_until_field] is not some on the wired dictionary (record: $rec)"
+  [ "$delimiter1" = "X" ] ||
+    then_failed "RU6 field-until: delimiter1=[$delimiter1] is not X (record: $rec)"
+  require_nat "$max_len1" "RU6 field-until maxLen1"
+  [ "$max_len1" = "10" ] ||
+    then_failed "RU6 field-until: maxLen1=[$max_len1] is not 10 (record: $rec)"
+  [ "$first_outcome" = "found" ] ||
+    then_failed "RU6 field-until: firstOutcome=[$first_outcome] is not found (record: $rec)"
+  [ "$first_read" = "abcX" ] ||
+    then_failed "RU6 field-until: firstRead=[$first_read] is not abcX (record: $rec)"
+  require_nat "$first_read_size" "RU6 field-until firstReadSize"
+  [ "$first_read_size" = "${#first_read}" ] ||
+    then_failed "RU6 field-until: firstReadSize=[$first_read_size] disagrees with firstRead [$first_read] (record: $rec)"
+  [ "$first_read_size" = "4" ] ||
+    then_failed "RU6 field-until: firstReadSize=[$first_read_size] is not 4 (record: $rec)"
+  [ "$first_suffix" = "def" ] ||
+    then_failed "RU6 field-until: firstSuffix=[$first_suffix] is not the carrier-retained suffix def (record: $rec)"
+  require_nat "$first_suffix_size" "RU6 field-until firstSuffixSize"
+  [ "$first_suffix_size" = "3" ] ||
+    then_failed "RU6 field-until: firstSuffixSize=[$first_suffix_size] is not 3 (record: $rec)"
+  require_nat "$first_chunk" "RU6 field-until firstChunkDeliveries"
+  [ "$first_chunk" = "1" ] ||
+    then_failed "RU6 field-until: firstChunkDeliveries=[$first_chunk] is not 1 (record: $rec)"
+  [ "$delimiter2" = "f" ] ||
+    then_failed "RU6 field-until: delimiter2=[$delimiter2] is not f (record: $rec)"
+  require_nat "$max_len2" "RU6 field-until maxLen2"
+  [ "$max_len2" = "10" ] ||
+    then_failed "RU6 field-until: maxLen2=[$max_len2] is not 10 (record: $rec)"
+  [ "$second_outcome" = "found" ] ||
+    then_failed "RU6 field-until: secondOutcome=[$second_outcome] is not found (record: $rec)"
+  [ "$second_read" = "def" ] ||
+    then_failed "RU6 field-until: secondRead=[$second_read] is not the retained suffix def (record: $rec)"
+  require_nat "$second_read_size" "RU6 field-until secondReadSize"
+  [ "$second_read_size" = "3" ] ||
+    then_failed "RU6 field-until: secondReadSize=[$second_read_size] is not 3 (record: $rec)"
+  require_nat "$second_suffix_size" "RU6 field-until secondSuffixSize"
+  [ "$second_suffix_size" = "0" ] ||
+    then_failed "RU6 field-until: secondSuffixSize=[$second_suffix_size] is not 0 (record: $rec)"
+  require_nat "$second_chunk" "RU6 field-until secondChunkDeliveries"
+  [ "$second_chunk" = "0" ] ||
+    then_failed "RU6 field-until: secondChunkDeliveries=[$second_chunk] so the second leg did not use the carrier-side suffix (record: $rec)"
+  [ "$delimiter3" = "Z" ] ||
+    then_failed "RU6 field-until: delimiter3=[$delimiter3] is not Z (record: $rec)"
+  require_nat "$max_len3" "RU6 field-until maxLen3"
+  [ "$max_len3" = "3" ] ||
+    then_failed "RU6 field-until: maxLen3=[$max_len3] is not 3 (record: $rec)"
+  [ "$third_outcome" = "capped" ] ||
+    then_failed "RU6 field-until: thirdOutcome=[$third_outcome] is not the typed capped outcome (record: $rec)"
+  require_nat "$third_read_size" "RU6 field-until thirdReadSize"
+  [ "$third_read_size" = "0" ] ||
+    then_failed "RU6 field-until: thirdReadSize=[$third_read_size] is not 0 (record: $rec)"
+  [ "$third_suffix" = "ghij" ] ||
+    then_failed "RU6 field-until: thirdSuffix=[$third_suffix] is not the restored suffix ghij (record: $rec)"
+  require_nat "$third_suffix_size" "RU6 field-until thirdSuffixSize"
+  [ "$third_suffix_size" = "4" ] ||
+    then_failed "RU6 field-until: thirdSuffixSize=[$third_suffix_size] is not 4 (record: $rec)"
+  require_nat "$third_chunk" "RU6 field-until thirdChunkDeliveries"
+  [ "$third_chunk" = "1" ] ||
+    then_failed "RU6 field-until: thirdChunkDeliveries=[$third_chunk] is not 1 (record: $rec)"
+  [ "$delimiter4" = "Z" ] ||
+    then_failed "RU6 field-until: delimiter4=[$delimiter4] is not Z (record: $rec)"
+  require_nat "$max_len4" "RU6 field-until maxLen4"
+  [ "$max_len4" = "20" ] ||
+    then_failed "RU6 field-until: maxLen4=[$max_len4] is not 20 (record: $rec)"
+  [ "$fourth_outcome" = "eof" ] ||
+    then_failed "RU6 field-until: fourthOutcome=[$fourth_outcome] is not eof (record: $rec)"
+  [ "$fourth_read" = "ghijklmn" ] ||
+    then_failed "RU6 field-until: fourthRead=[$fourth_read] is not the restored-plus-refilled span ghijklmn (record: $rec)"
+  require_nat "$fourth_read_size" "RU6 field-until fourthReadSize"
+  [ "$fourth_read_size" = "${#fourth_read}" ] ||
+    then_failed "RU6 field-until: fourthReadSize=[$fourth_read_size] disagrees with fourthRead [$fourth_read] (record: $rec)"
+  [ "$fourth_read_size" = "8" ] ||
+    then_failed "RU6 field-until: fourthReadSize=[$fourth_read_size] is not 8 (record: $rec)"
+  require_nat "$fourth_suffix_size" "RU6 field-until fourthSuffixSize"
+  [ "$fourth_suffix_size" = "0" ] ||
+    then_failed "RU6 field-until: fourthSuffixSize=[$fourth_suffix_size] is not 0 (record: $rec)"
+  require_nat "$fourth_chunk" "RU6 field-until fourthChunkDeliveries"
+  [ "$fourth_chunk" = "1" ] ||
+    then_failed "RU6 field-until: fourthChunkDeliveries=[$fourth_chunk] is not 1 (record: $rec)"
+  require_nat "$field_calls" "RU6 field-until fieldCalls"
+  [ "$field_calls" = "4" ] ||
+    then_failed "RU6 field-until: fieldCalls=[$field_calls] is not 4 (record: $rec)"
+  require_nat "$stop_id" "RU6 field-until stopId"
+  [ "$hooks_marker" = "4242" ] ||
+    then_failed "RU6 field-until: hooksMarker=[$hooks_marker] is not 4242 (record: $rec)"
+  [ "$clock_now" = "4241" ] ||
+    then_failed "RU6 field-until: clockNow=[$clock_now] is not 4241 (record: $rec)"
+  [ "$call1_hooks" = "4242" ] && [ "$call1_clock" = "4241" ] &&
+    [ "$call1_stop" = "$stop_id" ] && [ "$call1_res" = "no" ] && [ "$call1_deadline" = "1000" ] ||
+    then_failed "RU6 field-until: call1 did not receive the caller's context [hooks=$call1_hooks clock=$call1_clock stop=$call1_stop resolved=$call1_res deadline=$call1_deadline] (record: $rec)"
+  [ "$call2_hooks" = "4242" ] && [ "$call2_clock" = "4241" ] &&
+    [ "$call2_stop" = "$stop_id" ] && [ "$call2_res" = "no" ] && [ "$call2_deadline" = "2000" ] ||
+    then_failed "RU6 field-until: call2 did not receive the caller's context [hooks=$call2_hooks clock=$call2_clock stop=$call2_stop resolved=$call2_res deadline=$call2_deadline] (record: $rec)"
+  [ "$call3_hooks" = "4242" ] && [ "$call3_clock" = "4241" ] &&
+    [ "$call3_stop" = "$stop_id" ] && [ "$call3_res" = "no" ] && [ "$call3_deadline" = "3000" ] ||
+    then_failed "RU6 field-until: call3 did not receive the caller's context [hooks=$call3_hooks clock=$call3_clock stop=$call3_stop resolved=$call3_res deadline=$call3_deadline] (record: $rec)"
+  [ "$call4_hooks" = "4242" ] && [ "$call4_clock" = "4241" ] &&
+    [ "$call4_stop" = "$stop_id" ] && [ "$call4_res" = "no" ] && [ "$call4_deadline" = "4000" ] ||
+    then_failed "RU6 field-until: call4 did not receive the caller's context [hooks=$call4_hooks clock=$call4_clock stop=$call4_stop resolved=$call4_res deadline=$call4_deadline] (record: $rec)"
+
+  # field-none: the stub dictionary's none is an honest refusal that consumes nothing.
+  out="$(bounded "$EXE" field-none 2>"$tmp/ru6-field-none.err")"
+  rc=$?
+  subject_status RU6 "$rc" "$out" "$tmp/ru6-field-none.err"
+  rec_none="$(record_of "$out" 'bufReaderTest|field-none|')" ||
+    setup_error "RU6: stdout did not carry exactly one bufReaderTest|field-none| record" "stdout: [$out]"
+  rec="$rec_none"
+  assign_field recv_until_field recvUntilField "$rec" "RU6 field-none record"
+  assign_field field_route fieldRoute "$rec" "RU6 field-none record"
+  assign_field none_stop_id stopId "$rec" "RU6 field-none record"
+  assign_field none_hooks hooksMarker "$rec" "RU6 field-none record"
+  assign_field none_clock clockNow "$rec" "RU6 field-none record"
+  assign_field none_deadline deadline "$rec" "RU6 field-none record"
+  assign_field under_reads underlyingReads "$rec" "RU6 field-none record"
+  assign_field none_field_calls fieldCalls "$rec" "RU6 field-none record"
+  assign_field none_chunk chunkDeliveries "$rec" "RU6 field-none record"
+  [ "$recv_until_field" = "none" ] ||
+    then_failed "RU6 field-none: recvUntilField=[$recv_until_field] is not none on the stub dictionary (record: $rec)"
+  [ "$field_route" = "refused" ] ||
+    then_failed "RU6 field-none: fieldRoute=[$field_route] is not the honest none refusal (record: $rec)"
+  require_nat "$none_stop_id" "RU6 field-none stopId"
+  [ "$none_hooks" = "4242" ] ||
+    then_failed "RU6 field-none: hooksMarker=[$none_hooks] is not 4242 (record: $rec)"
+  [ "$none_clock" = "4241" ] ||
+    then_failed "RU6 field-none: clockNow=[$none_clock] is not 4241 (record: $rec)"
+  [ "$none_deadline" = "1000" ] ||
+    then_failed "RU6 field-none: deadline=[$none_deadline] is not 1000 (record: $rec)"
+  require_nat "$under_reads" "RU6 field-none underlyingReads"
+  [ "$under_reads" = "0" ] ||
+    then_failed "RU6 field-none: underlyingReads=[$under_reads] so the refusal consumed a plain read (record: $rec)"
+  require_nat "$none_field_calls" "RU6 field-none fieldCalls"
+  [ "$none_field_calls" = "0" ] ||
+    then_failed "RU6 field-none: fieldCalls=[$none_field_calls] so the refusal made a field call (record: $rec)"
+  require_nat "$none_chunk" "RU6 field-none chunkDeliveries"
+  [ "$none_chunk" = "0" ] ||
+    then_failed "RU6 field-none: chunkDeliveries=[$none_chunk] so the refusal consumed a chunk (record: $rec)"
+  # Affirmative control: the same record-boundary field match is some in field-until and none here, in one run.
+  note "RU6|ok|$rec_until"
+  note "RU6|ok|$rec_none"
+}
+
 for scenario in "$@"; do
   case "$scenario" in
   RU1) ru1 ;;
@@ -529,7 +747,8 @@ for scenario in "$@"; do
   RU3) ru3 ;;
   RU4) ru4 ;;
   RU5) ru5 ;;
-  *) setup_error "unknown scenario '$scenario'" "known: RU1 RU2 RU3 RU4 RU5" ;;
+  RU6) ru6 ;;
+  *) setup_error "unknown scenario '$scenario'" "known: RU1 RU2 RU3 RU4 RU5 RU6" ;;
   esac
   note "recv-until-contract: $scenario passed"
 done

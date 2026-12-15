@@ -162,6 +162,22 @@ structure ConnectedStream (ε : Type) (α : Type) where
   recv? : Option (Runtime.Hooks → Runtime.Clock → α →
     Task.Task Unit → Option Std.Time.Millisecond.Offset →
     Task.EAsync ε (Option (Option ByteArray))) := none
+  /-- **The optional delimiter-delimited cancelable read.** `none` means the carrier cannot honor a
+  delimiter-delimited read: it has no put-back, so honoring one without dropping or double-buffering
+  over-delivered bytes would need carrier-internal buffering like `recvSized?`'s suffix; a caller that
+  requires one must refuse rather than silently looping unsized reads (`recvSized?`'s refusal rule). When
+  present, the call reads bytes up to and including the first occurrence of the delimiter, never more than
+  `maxLen`, and reports the shared `RecvUntilResult` outcomes: `found` carries the consumed slice ending with
+  the delimiter, `capped` reports that `maxLen` bytes were scanned without a delimiter with every scanned
+  byte restored ahead of the retained suffix, and `eof` carries the bytes collected before end of stream.
+  The outer shape is `recv?`'s: outer `none` is the caller's stop with the scanned bytes restored, `some
+  none` is end of stream with nothing collected, and `some (some r)` carries the result. Scanned-but-
+  unreturned bytes stay in the carrier's own suffix, and a later read of either shape drains it first
+  (`recvSized?`'s retention rule). A stop restores the scanned bytes, and expiry reports on `ε` like
+  `recv?`'s. The delimiter and byte sequence are compared byte-exact. -/
+  recvUntil? : Option (Runtime.Hooks → Runtime.Clock → α → ByteArray → UInt64 →
+    Task.Task Unit → Option Std.Time.Millisecond.Offset →
+    Task.EAsync ε (Option (Option RecvUntilResult))) := none
 
 /-- **A parked computation's wake cell, and the shared route that can wake it from plain `IO`.**
 

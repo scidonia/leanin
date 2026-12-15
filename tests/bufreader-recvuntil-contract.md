@@ -11,17 +11,22 @@ restored), and `eof` (end of stream before the delimiter; collected bytes return
 stream with nothing collected, and `some (some r)` carries the result.
 
 The test-only `bufReaderTest` executable is the downstream consumer these scenarios drive. Its
-`until-straddle`, `until-cap`, `until-suffix`, `until-stop` and `readline-strip` modes each print one
-structured stdout `bufReaderTest|<mode>|field=value` record. `until-straddle` names the scripted source,
-delimiter, `found` outcome, returned bytes and size, the underlying read count and short-read flag, and
-every underlying delivery. `until-cap` binds both legs — the capped first call and the bigger-cap retry —
-with their outcomes, returned bytes and sizes, and underlying read counts. `until-suffix` binds the
-delimiter hit and the follow-up plain read with its size, EOF flag, and underlying read counts.
-`until-stop` binds the stop leg's outcome, field-call and plain-read counts and per-call
-hook/clock/stop/stop-resolved observations, then the plain continuation leg's outcome, bytes, size,
-field-call and plain-read counts. `readline-strip` binds three line legs and a plain suffix read, with
-each line's bytes rendered escaped (`\n`, `\r`, backslash doubled, other non-printables as `\xNN`) so the
-record stays on one line; the fixture compares that escaped literal form.
+`until-straddle`, `until-cap`, `until-suffix`, `until-stop`, `readline-strip`, `field-until` and
+`field-none` modes each print one structured stdout `bufReaderTest|<mode>|field=value` record.
+`until-straddle` names the scripted source, delimiter, `found` outcome, returned bytes and size, the
+underlying read count and short-read flag, and every underlying delivery. `until-cap` binds both legs —
+the capped first call and the bigger-cap retry — with their outcomes, returned bytes and sizes, and
+underlying read counts. `until-suffix` binds the delimiter hit and the follow-up plain read with its
+size, EOF flag, and underlying read counts. `until-stop` binds the stop leg's outcome, field-call and
+plain-read counts and per-call hook/clock/stop/stop-resolved observations, then the plain continuation
+leg's outcome, bytes, size, field-call and plain-read counts. `readline-strip` binds three line legs and
+a plain suffix read, with each line's bytes rendered escaped (`\n`, `\r`, backslash doubled, other
+non-printables as `\xNN`) so the record stays on one line; the fixture compares that escaped literal
+form. `field-until` binds the connected-stream record's `recvUntil?` field match (`some`) and four
+direct field legs with outcomes, returned bytes and sizes, carrier-side suffix contents and sizes, chunk
+deliveries, and per-call hook/clock/stop/stop-resolved/deadline observations. `field-none` binds the
+stub record's `recvUntil?` match (`none`), the refusal marker, the supplied caller context, and the
+read/field/chunk counts.
 `tests/bufreader-recvuntil-contract.sh` parses the named fields and owns the assertions.
 
 On a fresh checkout, build the test executable before running any scenario:
@@ -31,8 +36,8 @@ nix develop -c lake build bufReaderTest
 ```
 
 Run one scenario from the repository root with `nix develop -c bash tests/bufreader-recvuntil-contract.sh RU1`
-(likewise `RU2`, `RU3`, `RU4`, `RU5`; several scenario ids may be passed in one invocation). The script's exit
-status classifies the run:
+(likewise `RU2`, `RU3`, `RU4`, `RU5`, `RU6`; several scenario ids may be passed in one invocation). The
+script's exit status classifies the run:
 
 | status | classification |
 | --- | --- |
@@ -56,8 +61,11 @@ reads it answered, whether any returned fewer bytes than were asked for, and the
 It never retains bytes past a request, so retention observed through the reader is the reader's own. RU5
 extends the fake with a scripted cancelable `recv?` field and the `dataThenStop` step, which serves its bytes
 and resolves the caller's stop cell so the next field call observes the resolved stop; the field records the
-hooks, clock, stop id, stop-resolved state and deadline handed to each call. No scenario reaches the network,
-a language model or a live clock.
+hooks, clock, stop id, stop-resolved state and deadline handed to each call. RU6 drives two dictionaries over
+the fake: a wired one whose `recvUntil?` field scans scripted chunks with its own carrier-side suffix cell
+over the library's public `findDelimiter` and records each call's hooks, clock, stop id, stop-resolved state
+and deadline, and a stub dictionary whose `recvUntil?` is its `none` default while plain `read` serves its
+scripted chunk. No scenario reaches the network, a language model or a live clock.
 
 ## RU1 — a delimiter straddling fill boundaries is found, with its bytes in separate deliveries
 
@@ -208,6 +216,62 @@ returns bytes, drops the scanned `ab`, or forces the continuation to lose order 
 **Why:** the stop-race arm of `recvUntil?` must preserve the three-outcome shape, consume nothing on a stop
 winner, and restore the scanned bytes so the next call continues correctly — the `read?` pair's semantics
 carried to the delimiter scan.
+
+## RU6 — a wired carrier's field passes outcomes through; an unwired carrier's `none` stays an honest refusal
+
+**Actor:** a downstream application caller asking the connected-stream record itself for the
+delimiter-delimited read — first on a carrier that offers the field, then on one that does not.
+
+**Boundary:** `nix develop -c bash tests/bufreader-recvuntil-contract.sh RU6`, which runs
+`bufReaderTest field-until` and `bufReaderTest field-none` in one invocation; the scenario does not call
+carrier internals.
+
+**Given:** two dictionaries over the same in-process fake. The wired dictionary offers `recvUntil?` over
+scripted chunks `abcXdef`, `ghij`, `klmn`, with the fake's own suffix cell for retention and cap
+restoration and each call recorded with hooks, clock, stop id, stop-resolved state and deadline. The stub
+dictionary leaves `recvUntil?` at its `none` default while plain `read` still serves its scripted chunk
+`abcdef`. Caller supplies hooks marker `4242`, clock marker `4241`, a fresh stop, and deadlines
+`1000`/`2000`/`3000`/`4000` across the four wired legs.
+
+**When:** the caller runs the shell contract command.
+
+**Then:** the `bufReaderTest|field-until|...` record has `recvUntilField=some` and: leg 1 —
+`delimiter1=X`, `maxLen1=10`, `firstOutcome=found`, `firstRead=abcX`, `firstReadSize` equals the length of
+`firstRead` (`4`), `firstSuffix=def`, `firstSuffixSize=3`, `firstChunkDeliveries=1` (the over-delivered
+bytes are retained in the **carrier's own** suffix cell); leg 2 — `delimiter2=f`, `maxLen2=10`,
+`secondOutcome=found`, `secondRead=def`, `secondReadSize=3`, `secondSuffixSize=0`,
+`secondChunkDeliveries=0` (the follow-up was served from that retained carrier-side suffix with no new
+chunk delivery); leg 3 — `delimiter3=Z`, `maxLen3=3`, `thirdOutcome=capped`,
+`thirdReadSize=0`, `thirdSuffix=ghij`, `thirdSuffixSize=4`, `thirdChunkDeliveries=1` (the cap restored
+every scanned byte intact into the carrier's suffix cell); leg 4 — `delimiter4=Z`, `maxLen4=20`,
+`fourthOutcome=eof`, `fourthRead=ghijklmn`, `fourthReadSize` equals the length of `fourthRead` (`8`),
+`fourthSuffixSize=0`, `fourthChunkDeliveries=1` (the continuation consumed the restored suffix and one
+further chunk into end of stream). Across the legs: `fieldCalls=4`; every per-call observation binds the
+caller's context — `call{i}Hooks=4242`, `call{i}Clock=4241`, `call{i}Stop` equal to the record's `stopId`,
+`call{i}StopResolved=no`, and `call{i}Deadline` equal to `1000`, `2000`, `3000`, `4000` respectively. An
+outcome reshaped in passthrough, a cap that drops or reorders the carrier-buffered bytes, a retention that
+lands anywhere but the carrier's suffix, or a call that loses the caller's hooks/clock/stop/deadline fails.
+
+The `bufReaderTest|field-none|...` record has `recvUntilField=none` and `fieldRoute=refused` — the caller
+asked the record for the field, got `none`, and refused without substituting an unsized read — with
+`underlyingReads=0`, `fieldCalls=0`, `chunkDeliveries=0` (the refusal consumed nothing: no plain read, no
+field call, no chunk delivery) and the supplied `stopId`, `hooksMarker=4242`, `clockNow=4241` and
+`deadline=1000` recorded. In the same run, the record-boundary match that returns `none` here returns
+`some` in `field-until`'s record (`recvUntilField=some`), so the detector that finds the refusal is shown
+finding the wired field in the same invocation.
+
+**Limit:** the wired fake is driver-authored scan code over the library's public `findDelimiter`: it pins
+the field's type shape, outcome passthrough, and none-honesty — it does not exercise the
+`Tcp.Client`/`Tcp.PinnedClient` wirings against a socket, which would need the socket echo fixture
+territory outside this contract pair; those wirings are verified by compilation and reviewer inspection.
+The field route's resolved-stop leg is not staged here: the fake implements it (outer `none`), the
+reader-level stop race for the delimiter path is pinned by RU5, and the four legs all run with an
+unresolved stop. The empty-delimiter and other degenerate rules stated in the field docstring are not
+scenario-pinned.
+
+**Why:** the field route is `recvSized?`-style honesty: a wired carrier's outcomes pass through with the
+caller's context intact and carrier-side retention, and an unwired carrier's `none` stays an honest refusal
+that consumes nothing — no silent fallback inside the field route.
 
 ## What these scenarios do and do not show
 

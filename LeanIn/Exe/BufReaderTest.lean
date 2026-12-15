@@ -7,10 +7,11 @@ import LeanIn.Net.Pipe
 # The test-only consumer for the buffered reader
 
 `lake exe bufReaderTest <mode>` drives `LeanIn.Net.BufReader` over a deterministic in-process fake that serves
-scripted byte chunks through `ConnectedStream`, except that `pipe-assemble` and `pipe-stop` drive real adopted
-`Pipe` socketpair ends through `Runtime.Conn` on a harness-clock virtual wheel. No mode reaches an external
-network or reads a live clock: the pipe ends are local, and the harness clock supplies virtual instants rather
-than a live clock read for assertions.
+scripted byte chunks through `ConnectedStream`, except that `field-until` and `field-none` drive the
+connected-stream record's optional `recvUntil?` field directly, and `pipe-assemble` and `pipe-stop` drive real
+adopted `Pipe` socketpair ends through `Runtime.Conn` on a harness-clock virtual wheel. No mode reaches an
+external network or reads a live clock: the pipe ends are local, and the harness clock supplies virtual
+instants rather than a live clock read for assertions.
 
 * `short-read` — one ten-byte request over a fake capped at three bytes per underlying read, so the reader must
   collect the scripted source across four short reads.
@@ -50,6 +51,14 @@ than a live clock read for assertions.
   ending the source without `\n`; each leg records its outcome, returned bytes (control bytes escaped) and
   size, plus a plain next read after a found hit served from the retained suffix with no further underlying
   read.
+* `field-until` — the connected-stream record's optional `recvUntil?` field, offered by a fake that
+  implements it over its scripted chunks and its own suffix cell: legs bind a found hit with its over-delivered
+  suffix retained in the carrier cell, a follow-up served from that suffix with no new chunk delivery, a cap
+  that restores its scanned bytes ahead of the suffix, and a continuation from the restored suffix into end of
+  stream with the collected bytes; the record also carries the fake's per-call hooks, clock, stop and deadline
+  observations.
+* `field-none` — a stub connected stream whose `recvUntil?` field is `none`: a caller asking the record for a
+  delimiter-delimited read observes the refusal honestly, with no silent fallback and no underlying read.
 * `pipe-assemble` — one reader over a real adopted pipe end assembles a six-byte request across two underlying
   field reads (the peer writes `abc`, then writes `def` when the harness clock reaches the scheduled virtual
   instant).
@@ -106,6 +115,15 @@ private structure FakeState where
   recvCalls : Nat := 0
   /-- The hooks/clock/stop/deadline each cancelable field call was handed, in order. -/
   recvLog : List RecvObs := []
+  /-- The fake carrier's own suffix cell for the delimiter-delimited field: bytes delivered past a hit or
+  restored on a cap, held by the fake rather than the caller. -/
+  suffix : ByteArray := ByteArray.empty
+  /-- The hooks/clock/stop/deadline each delimiter-delimited field call was handed, in order. -/
+  untilLog : List RecvObs := []
+  /-- How many delimiter-delimited field calls the caller issued. -/
+  untilCalls : Nat := 0
+  /-- How many scripted chunks the delimiter-delimited field has drawn from `pending`. -/
+  untilDeliveries : Nat := 0
 
 private structure Fake where
   state : IO.Ref FakeState
@@ -186,6 +204,105 @@ private def fieldStream : ConnectedStream IO.Error Fake where
   flush := Fake.flush
   close := Fake.close
   recv? := some Fake.recv?
+
+/-- Put bytes back ahead of the fake carrier's own suffix cell, preserving stream order. -/
+private def Fake.prependSuffix (f : Fake) (bytes : ByteArray) : Task.EAsync IO.Error Unit := do
+  if !bytes.isEmpty then
+    let s ← ioAct f.state.get
+    ioAct (f.state.set { s with suffix := bytes ++ s.suffix })
+
+/-- The fake's delimiter scan over its own suffix cell and scripted chunks: drain the suffix first in bounded
+windows, fall back to the next scripted chunk when the suffix is empty, retain over-delivered bytes after a
+hit ahead of the suffix, and restore all scanned bytes ahead of it on a cap. -/
+private partial def Fake.scanUntil (f : Fake) (delim : ByteArray) (maxLen : Nat)
+    (acc : ByteArray) : Task.EAsync IO.Error (Option (Option RecvUntilResult)) := do
+  let room := maxLen - acc.size
+  if room == 0 then
+    Fake.prependSuffix f acc
+    return some (some .capped)
+  else do
+    let next ← ioAct do
+      let s ← f.state.get
+      if !s.suffix.isEmpty then
+        let n := min room s.suffix.size
+        let chunk := s.suffix.extract 0 n
+        let rest := s.suffix.extract n s.suffix.size
+        f.state.set { s with suffix := rest }
+        pure (some chunk)
+      else
+        match s.pending with
+        | [] => pure none
+        | chunk :: rest =>
+            f.state.set { s with pending := rest, untilDeliveries := s.untilDeliveries + 1 }
+            pure (some chunk)
+    match next with
+    | none =>
+        if acc.isEmpty then return some none
+        else return some (some (.eof acc))
+    | some chunk =>
+        if chunk.isEmpty then
+          if acc.isEmpty then return some none
+          else return some (some (.eof acc))
+        else do
+          let n := min room chunk.size
+          let consumed := chunk.extract 0 n
+          let leftover := chunk.extract n chunk.size
+          let combined := acc ++ consumed
+          let start := acc.size - (delim.size - 1)
+          match findDelimiter delim combined start with
+          | some e =>
+              Fake.prependSuffix f (combined.extract e combined.size ++ leftover)
+              return some (some (.found (combined.extract 0 e)))
+          | none =>
+              if combined.size >= maxLen then
+                Fake.prependSuffix f (combined ++ leftover)
+                return some (some .capped)
+              else
+                Fake.prependSuffix f leftover
+                Fake.scanUntil f delim maxLen combined
+
+/-- The fake's optional delimiter-delimited field: records the hooks, clock, stop and deadline of each call,
+honors a resolved stop with outer `none`, and otherwise scans its scripted chunks and own suffix cell. -/
+private def Fake.recvUntil? (hooks : Runtime.Hooks) (clock : Runtime.Clock) (f : Fake)
+    (delim : ByteArray) (maxLen : UInt64) (stop : Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync IO.Error (Option (Option RecvUntilResult)) := do
+  let hooksMarker ← ioAct hooks.since.get
+  let clockNow ← ioAct clock.now
+  let cancelled ← ioAct (Task.Cancel.isSet stop.token)
+  let resolved ← ioAct (Task.Join.value? stop.cell)
+  let stopResolved := cancelled || resolved.isSome
+  let obs : RecvObs :=
+    { hooksMarker, clockNow, stopId := Task.Cancel.id stop.token, stopResolved
+      deadline := deadlineText deadline }
+  let s ← ioAct f.state.get
+  ioAct (f.state.set { s with
+    untilCalls := s.untilCalls + 1
+    untilLog := s.untilLog ++ [obs] })
+  if stopResolved then
+    return none
+  else if delim.size == 0 then
+    return some (some (.found ByteArray.empty))
+  else if maxLen == 0 then
+    return some (some .capped)
+  else
+    Fake.scanUntil f delim maxLen.toNat ByteArray.empty
+
+private def fieldUntilStream : ConnectedStream IO.Error Fake where
+  read := Fake.read
+  write := Fake.write
+  flush := Fake.flush
+  close := Fake.close
+  recvUntil? := some Fake.recvUntil?
+
+/-- The stub connected-stream dictionary whose optional `recvUntil?` field is `none`; its plain `read` still
+serves the scripted chunks. -/
+private def noneUntilStream : ConnectedStream IO.Error Fake where
+  read := Fake.read
+  write := Fake.write
+  flush := Fake.flush
+  close := Fake.close
+  recvUntil? := none
 
 /-- A read result as a record value: the bytes themselves, or `eof` when the reader reported end of stream. -/
 private def render : Option ByteArray → String
@@ -487,6 +604,60 @@ private def runReadlineStrip : IO UInt32 :=
     let s4 ← ioAct state.get
     ioAct (IO.println s!"bufReaderTest|readline-strip|source={escapeBytes "alpha\r\nXYZbe\rta\nlast\r".toUTF8}|maxLen=32|line1Outcome={untilOutcomeName line1}|line1Read={untilOutcomeEscaped line1}|line1ReadSize={untilOutcomeSize line1}|line1Underlying={s1.reads}|nextRequest=3|nextRead={renderEscaped nextRead}|nextReadSize={readSize nextRead}|nextEof={eofFlag nextRead}|nextUnderlying={s2.reads - s1.reads}|line2Outcome={untilOutcomeName line2}|line2Read={untilOutcomeEscaped line2}|line2ReadSize={untilOutcomeSize line2}|line2Underlying={s3.reads - s2.reads}|line3Outcome={untilOutcomeName line3}|line3Read={untilOutcomeEscaped line3}|line3ReadSize={untilOutcomeSize line3}|line3Underlying={s4.reads - s3.reads}|underlyingReads={s4.reads}")
 
+private def runFieldUntil : IO UInt32 := do
+  let state ← IO.mkRef ({ pending :=
+      ["abcXdef".toUTF8, "ghij".toUTF8, "klmn".toUTF8], readCap := 4096 } : FakeState)
+  let fake : Fake := ⟨state⟩
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let prog : Task.EAsync IO.Error Unit := do
+    let stream : ConnectedStream IO.Error Fake := fieldUntilStream
+    let hooks ← markHooks 4242
+    let clock := markerClock 4241
+    let (_, _, stop, stopId) ← freshStop
+    let d1 := Std.Time.Millisecond.Offset.ofNat 1000
+    let d2 := Std.Time.Millisecond.Offset.ofNat 2000
+    let d3 := Std.Time.Millisecond.Offset.ofNat 3000
+    let d4 := Std.Time.Millisecond.Offset.ofNat 4000
+    match stream.recvUntil? with
+    | none => throw (.userError "bufReaderTest field-until: the fake offers no recvUntil? field")
+    | some field => do
+        let first ← field hooks clock fake "X".toUTF8 10 stop (some d1)
+        let s1 ← ioAct state.get
+        let second ← field hooks clock fake "f".toUTF8 10 stop (some d2)
+        let s2 ← ioAct state.get
+        let third ← field hooks clock fake "Z".toUTF8 3 stop (some d3)
+        let s3 ← ioAct state.get
+        let fourth ← field hooks clock fake "Z".toUTF8 20 stop (some d4)
+        let s4 ← ioAct state.get
+        ioAct (IO.println s!"bufReaderTest|field-until|recvUntilField=some|delimiter1=X|maxLen1=10|firstOutcome={untilResultName first}|firstRead={untilResultText first}|firstReadSize={untilResultSize first}|firstSuffix={String.fromUTF8! s1.suffix}|firstSuffixSize={s1.suffix.size}|firstChunkDeliveries={s1.untilDeliveries}|delimiter2=f|maxLen2=10|secondOutcome={untilResultName second}|secondRead={untilResultText second}|secondReadSize={untilResultSize second}|secondSuffixSize={s2.suffix.size}|secondChunkDeliveries={s2.untilDeliveries - s1.untilDeliveries}|delimiter3=Z|maxLen3=3|thirdOutcome={untilResultName third}|thirdReadSize={untilResultSize third}|thirdSuffix={String.fromUTF8! s3.suffix}|thirdSuffixSize={s3.suffix.size}|thirdChunkDeliveries={s3.untilDeliveries - s2.untilDeliveries}|delimiter4=Z|maxLen4=20|fourthOutcome={untilResultName fourth}|fourthRead={untilResultText fourth}|fourthReadSize={untilResultSize fourth}|fourthSuffixSize={s4.suffix.size}|fourthChunkDeliveries={s4.untilDeliveries - s3.untilDeliveries}|stopId={stopId}|hooksMarker=4242|clockNow=4241|deadline1=1000|deadline2=2000|deadline3=3000|deadline4=4000|fieldCalls={s4.untilCalls}{obsFields s4.untilLog}")
+  let outcome : Except IO.Error Unit ← Runtime.run e prog
+  Runtime.Io.stop
+  match outcome with
+  | .ok () => return 0
+  | .error err => IO.eprintln s!"bufReaderTest|error={err}"; return 1
+
+private def runFieldNone : IO UInt32 := do
+  let state ← IO.mkRef ({ pending := ["abcdef".toUTF8], readCap := 4096 } : FakeState)
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let prog : Task.EAsync IO.Error Unit := do
+    let stream : ConnectedStream IO.Error Fake := noneUntilStream
+    let hooks ← markHooks 4242
+    let clock := markerClock 4241
+    let (_, _, _, stopId) ← freshStop
+    match stream.recvUntil? with
+    | none => do
+        let hooksMarker ← ioAct hooks.since.get
+        let clockNow ← ioAct clock.now
+        let s ← ioAct state.get
+        ioAct (IO.println s!"bufReaderTest|field-none|source=abcdef|delimiter=de|maxLen=10|recvUntilField=none|fieldRoute=refused|stopId={stopId}|hooksMarker={hooksMarker}|clockNow={clockNow}|deadline=1000|underlyingReads={s.reads}|fieldCalls={s.untilCalls}|chunkDeliveries={s.untilDeliveries}")
+    | some _ =>
+        throw (.userError "bufReaderTest field-none: the stub dictionary unexpectedly offers recvUntil?")
+  let outcome : Except IO.Error Unit ← Runtime.run e prog
+  Runtime.Io.stop
+  match outcome with
+  | .ok () => return 0
+  | .error err => IO.eprintln s!"bufReaderTest|error={err}"; return 1
+
 private def runFallback : IO UInt32 :=
   runWithFake ["abcdefgh".toUTF8] 3 fun state reader => do
     let hooks ← markHooks 4242
@@ -661,8 +832,10 @@ public def main (args : List String) : IO UInt32 := do
   | ["until-suffix"] => runUntilSuffix
   | ["until-stop"] => runUntilStop
   | ["readline-strip"] => runReadlineStrip
+  | ["field-until"] => runFieldUntil
+  | ["field-none"] => runFieldNone
   | ["pipe-assemble"] => runPipeMode pipeAssembleProgram
   | ["pipe-stop"] => runPipeMode pipeStopProgram
   | _ =>
-      IO.eprintln "usage: bufReaderTest (short-read | retain | eof | field-read | field-eof | field-zero | field-stop | field-deadline | fallback | until-straddle | until-cap | until-suffix | until-stop | readline-strip | pipe-assemble | pipe-stop)"
+      IO.eprintln "usage: bufReaderTest (short-read | retain | eof | field-read | field-eof | field-zero | field-stop | field-deadline | fallback | until-straddle | until-cap | until-suffix | until-stop | readline-strip | field-until | field-none | pipe-assemble | pipe-stop)"
       return 2
