@@ -18,9 +18,9 @@ The scheduler's closest comparison is Tokio's multi-thread flavour: a per-worker
 
 ### From the Lean side
 
-`select` and `join` are ordinary combinators over handles, and `select` detects readiness without cancelling anything ([interface:268–278](interface.md#L268-L278)). `LeanIn/Theory/Bridge.lean` — the bridge — is the layer connecting the pure model's theorems to the native runtime operations, by axiomatizing their contracts rather than proving them from the native code ([09 — Proofs](design/09-proofs.md) covers it in full). `#print axioms` lists axiom dependencies only, while explicit hypotheses remain separate ([Bridge:19–23](../LeanIn/Theory/Bridge.lean#L19-L23), [465–467](../LeanIn/Theory/Bridge.lean#L465-L467)).
+`select` and `join` are ordinary combinators over handles, and `select` detects readiness without cancelling anything ([interface:270–280](interface.md#L270-L280)). `LeanIn/Theory/Bridge.lean` — the bridge — is the layer connecting the pure model's theorems to the native runtime operations, by axiomatizing their contracts rather than proving them from the native code ([09 — Proofs](design/09-proofs.md) covers it in full). `#print axioms` lists axiom dependencies only, while explicit hypotheses remain separate ([Bridge:19–23](../LeanIn/Theory/Bridge.lean#L19-L23), [465–467](../LeanIn/Theory/Bridge.lean#L465-L467)).
 
-The one explicit hypothesis this section names is `Rep.NonAliasing`: the bridge's hypothesis that two *represented* mutexes a theorem relates map to two *distinct* model locks, `r.lockOf m₁ ≠ r.lockOf m₂` ([Bridge:142](../LeanIn/Theory/Bridge.lean#L142)). It is a hypothesis rather than a proved, globally-true law because the native representation can't give a global one: distinctness is only known for objects that are simultaneously live, and a freed mutex's address can be reused by a later allocation, so a theorem needs only that *the two mutexes it actually relates* are distinct — not that every mutex is distinct from every other mutex everywhere. Per-operation refinement is argued, gated on the missing serializability lemma ([interface:675–678](interface.md#L675-L678)).
+The one explicit hypothesis this section names is `Rep.NonAliasing`: the bridge's hypothesis that two *represented* mutexes a theorem relates map to two *distinct* model locks, `r.lockOf m₁ ≠ r.lockOf m₂` ([Bridge:142](../LeanIn/Theory/Bridge.lean#L142)). It is a hypothesis rather than a proved, globally-true law because the native representation can't give a global one: distinctness is only known for objects that are simultaneously live, and a freed mutex's address can be reused by a later allocation, so a theorem needs only that *the two mutexes it actually relates* are distinct — not that every mutex is distinct from every other mutex everywhere. Per-operation refinement is argued, gated on the missing serializability lemma ([interface:677–680](interface.md#L677-L680)).
 
 ## Reading path
 
@@ -37,6 +37,7 @@ This introduction opens a twelve-page series. The chapters build on each other, 
 1. [08 — Service](design/08-service.md): accept, handler, publish and drain.
 1. [09 — Proofs](design/09-proofs.md): the model, the bridge and the current proof status.
 1. [10 — Using](design/10-using.md): the caller-owned serving entry point.
+1. [11 — Signals](design/11-signals.md): the re-armable per-delivery signal watcher family and the bounded-channel wrapper — carrier-local placement, the two documented lies, stop-path retirement and signal dispositions.
 
 ## Where the detail lives
 
