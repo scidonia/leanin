@@ -75,13 +75,25 @@ owner-work mode: `no-ready` withholds the ready signal so the owner's ready wait
 the owner-work cycle relies on: the second push exists only after the first take's acknowledgement, and each
 owner work chunk lies between two takes. A different order is a setup failure (exit 2).
 
-## Pool step: `--pool-step --iterations N`
+## Pool step: `--pool-step --iterations N [--workers W]`
 
 The fixed pool-step workload is one executor with one carrier, running `N` spawn+await tasks through
 `Runtime.run`: a task body that does nothing is spawned `N` times and the handles are awaited in order, one
 monotonic span around the whole program (default `N = 10 000`). `--warmup-items M` runs `M` untimed steps
 first; `--warmup-seconds` and `--sample-seconds` cap those two phases exactly as in the component mode, and a
 phase that overruns its cap is a setup failure. No per-item clock is read.
+
+With `--workers W` (`W >= 2`) the multi-worker variant runs a fixed steal/flush workload on an executor with
+`W` workers: the producer places two items into victim worker `0`'s ring ahead of the owner's take, thief
+worker `1` calls `Executor.stealInto 1 0` and takes the ring item, and four owner `Executor.takeReport`s
+alternate `Executor.spawnInto` slot items so the fourth take flushes the spent slot to the shared list; the
+flushed item is drained from the inject before the next step. Every step records one real steal and one real
+flush, and the run reports the `steals` and `flushes` counts; a positive step count with either count zero is
+a setup defect (exit 2). The multi-worker callgrind child passes `--separate-callers=1`, so its
+`victimCellMutexPerStep` bucket attributes the victim cell's mutex path (the `OwnerCell` mutex/state verbs
+and the `BaseMutex` lock/unlock and state references called from the steal/flush/owner-take paths) rather
+than leaving that path in the unassigned shared-primitive bucket, while `stealFlushPerStep` holds the
+steal/flush wrapper symbols themselves.
 
 The driver develops the instruction attribution itself, from callgrind over the production path: it runs the
 same executable as a child under `valgrind --tool=callgrind` at `N` steps and at a `0`-step baseline (the
@@ -99,24 +111,28 @@ and the ring/deque data they call), `tickPerStep`, `stealFlushPerStep`, `injectP
 `joinCancelSpawnPerStep` (Join, Cancel, task machinery and the spawn-id counter),
 `itemAllocApplyPerStep` (item construction/firing and Lean allocation, RC and apply), plus
 `mutexPrimitivesPerStep` (the shared `BaseMutex`/`Std.Mutex`/condvar primitives, which pool, inject and task
-locks all call and so are reported separately rather than misattributed) and `otherPerStep` as the remainder.
-`totalInstructions` is the startup-cancelled instruction total for the `N` steps, `totalPerStep` is that over
-`N`, and `steps` is `N`.
+locks all call and so are reported separately rather than misattributed) and `otherPerStep` as the remainder;
+the multi-worker record adds `victimCellMutexPerStep` for the victim cell's mutex path and `steals`/`flushes`
+for its recorded counts. `totalInstructions` is the startup-cancelled instruction total for the `N` steps,
+`totalPerStep` is that over `N`, and `steps` is `N`.
 
 ## Pool pair: `--pool-pair`
 
-`--pool-pair` measures the owner submit/take pair's cost in ONE invocation with three interleaved arms:
+`--pool-pair` measures the owner submit/take pair's cost in ONE invocation with four interleaved arms:
 `production` is the owner path through the executor's per-worker cell (`OwnerCell.lockOwner`/`getOwner`/
 `setOwner`/`unlockOwner` around `Pool.submit` and `Pool.take`, with the cell already shared the way a running
 executor's cell is reachable from a thief); `baseMutex` is a bare `Std.BaseMutex` taking two lock/unlock pairs
-per owner pair (one per pool transaction); and `privateRef` is the same pool submit/take pair through a
-private `IO.Ref` with no lock. The last two are instrument calibration arms bounding what a lock-free owner
-path could save; they are never production claims. Order alternates forward and reverse on odd and even pairs,
+per owner pair (one per pool transaction); `privateRef` is the same pool submit/take pair through a
+private `IO.Ref` with no lock; and `thief` prefills a victim cell's ring outside its timed span and performs
+one `Executor.stealInto` per op against that populated victim cell. `baseMutex` and `privateRef` are
+instrument calibration arms bounding what a lock-free owner path could save; they are never production
+claims. Order alternates forward and reverse on odd and even pairs,
 `--iterations N` owns the per-arm ops per pair (default `20 000`), `--pairs P` the interleaved pair count
 (default 9), and `--warmup-items`/`--warmup-seconds`/`--sample-seconds` follow the shared convention. Each arm
 span is one monotonic start/end reading; the record prints each arm's minimum and median elapsed and
-nanosecond-per-pair values, and ratios computed only inside this run: `minRatio...` from the minima and
-`medianRatio...` from the medians. A production or private-ref pool left non-empty is a setup failure.
+nanosecond-per-pair (nanosecond-per-steal for `thief`) values, and ratios computed only inside this run:
+`minRatio...` from the minima and `medianRatio...` from the medians, including the thief arm against the
+production owner pair. A production, private-ref or thief-victim pool left non-empty is a setup failure.
 
 ## Records and exit status
 
@@ -737,6 +753,64 @@ private def poolStepAttributionWorkload (steps : Nat) : IO Unit := do
   let _ ← LeanIn.Runtime.run e (poolStepProgram steps)
   pure ()
 
+/-! ### Pool step: the multi-worker steal/flush workload -/
+
+/-- One multi-worker step drives the victim worker's cell mutex on both cross-worker paths. Worker `0` is the
+victim and worker `1` the thief (any executor with at least two workers has both cells). A producer places two
+items into the victim's ring before the owner takes, so the thief's `Executor.stealInto` always finds the ring
+populated; the owner then spawns one LIFO slot item per take, four times, so the slot allowance reaches its cap
+with the slot occupied and the fourth `Executor.takeReport` flushes it to the shared list (the flush's item is
+then drained so the step ends with the composition empty). Returns whether this step's steal and flush both
+happened. -/
+private def poolStepMultiStep (e : Sched.Executor UInt64 256) (k : Nat) : IO (Bool × Bool) := do
+  e.submitInto 0 (UInt64.ofNat (k * 8 + 1))
+  e.submitInto 0 (UInt64.ofNat (k * 8 + 2))
+  let stolen ← e.stealInto 1 0
+  let stole := stolen.isSome
+  e.spawnInto 0 (UInt64.ofNat (k * 8 + 3))
+  let _ ← e.takeReport
+  e.spawnInto 0 (UInt64.ofNat (k * 8 + 4))
+  let _ ← e.takeReport
+  e.spawnInto 0 (UInt64.ofNat (k * 8 + 5))
+  let _ ← e.takeReport
+  e.spawnInto 0 (UInt64.ofNat (k * 8 + 6))
+  let report ← e.takeReport
+  let flushed := report.served == Sched.Served.flushed
+  let _ ← e.popInject
+  return (stole, flushed)
+
+/-- Run `steps` multi-worker steal/flush steps on an existing executor and return the observed steal and flush
+counts. -/
+private def poolStepMultiRun (e : Sched.Executor UInt64 256) (steps : Nat) : IO (Nat × Nat) := do
+  let mut steals : Nat := 0
+  let mut flushes : Nat := 0
+  for k in [0:steps] do
+    let (stole, flushed) ← poolStepMultiStep e k
+    if stole then steals := steals + 1
+    if flushed then flushes := flushes + 1
+  return (steals, flushes)
+
+/-- **One timed multi-worker pool-step run**: a fresh executor with `workers` workers, then one monotonic span
+around the steal/flush workload. Executor construction lies outside the span. -/
+private def poolStepMultiPhase (workers steps : Nat) : IO (Nat × Nat × Nat) := do
+  let e ← Sched.Executor.new UInt64 256 workers
+  let start ← IO.monoNanosNow
+  let (steals, flushes) ← poolStepMultiRun e steps
+  let stop ← IO.monoNanosNow
+  return (stop - start, steals, flushes)
+
+/-- The multi-worker callgrind child workload: constructor plus the uncapped workload, with no clock. A
+positive step count must record a real steal and a real flush; a zero count exits as a setup defect so the
+attribution cannot silently profile a blind workload. The `0`-step baseline runs no step and is exempt. -/
+private def poolStepMultiAttributionWorkload (workers steps : Nat) : IO Unit := do
+  let e ← Sched.Executor.new UInt64 256 workers
+  let (steals, flushes) ← poolStepMultiRun e steps
+  if 0 < steps then
+    if steals == 0 then
+      setupDefect "pool-step" "zeroSteals" s!"steps={steps}|workers={workers}"
+    if flushes == 0 then
+      setupDefect "pool-step" "zeroFlushes" s!"steps={steps}|workers={workers}"
+
 private def callgrindChildEnv : String := "PINNED_LANE_BENCH_CALLGRIND_CHILD"
 
 private def hasSubstr (s sub : String) : Bool :=
@@ -748,21 +822,30 @@ private def underValgrind : IO Bool := do
   | none => return false
   | some v => return hasSubstr v "vgpreload"
 
-/-- Run the same executable as a child under callgrind at `steps` spawn+await steps, marked so the child runs
-only the workload. A missing or failing profiler is a setup failure naming what was attempted. -/
-private def runCallgrindChild (exe : System.FilePath) (out : System.FilePath) (steps : Nat) : IO Unit := do
-  let args : Array String :=
-    #["--tool=callgrind", s!"--callgrind-out-file={out.toString}", "--quiet",
-      exe.toString, "--pinned-lane-bench", "--pool-step", "--iterations", toString steps]
+/-- Run the same executable as a child under callgrind at `steps` spawn+await steps (or multi-worker
+steal/flush steps when `workers > 1`), marked so the child runs only the workload. The multi-worker profile
+separates callers so the victim-cell mutex bucket can assign a `BaseMutex` primitive to the cell path that
+called it. A missing or failing profiler is a setup failure naming what was attempted. -/
+private def runCallgrindChild (exe : System.FilePath) (out : System.FilePath)
+    (steps workers : Nat) : IO Unit := do
+  let mut args : Array String :=
+    #["--tool=callgrind", s!"--callgrind-out-file={out.toString}", "--quiet"]
+  if 1 < workers then
+    args := args.push "--separate-callers=1"
+  args := args ++
+    #[exe.toString, "--pinned-lane-bench", "--pool-step", "--iterations", toString steps]
+  if 1 < workers then
+    args := args ++ #["--workers", toString workers]
   let procOut ←
     try
       IO.Process.output ({ cmd := "valgrind", args := args, env := #[(callgrindChildEnv, some "1")] })
     catch e =>
       IO.eprintln s!"pinned bench: valgrind could not be started: {e}"
-      setupDefect "pool-step" "valgrindSpawnFailed" s!"steps={steps}"
+      setupDefect "pool-step" "valgrindSpawnFailed" s!"steps={steps}|workers={workers}"
   if procOut.exitCode != 0 then
     if !procOut.stderr.isEmpty then IO.eprintln procOut.stderr
-    setupDefect "pool-step" "callgrindFailed" s!"steps={steps}|exitCode={procOut.exitCode}"
+    setupDefect "pool-step" "callgrindFailed"
+      s!"steps={steps}|workers={workers}|exitCode={procOut.exitCode}"
 
 /-- Annotate one callgrind profile with function-level self costs spanning the whole file. -/
 private def annotateCallgrind (out : System.FilePath) : IO String := do
@@ -813,6 +896,7 @@ private inductive AttributionBucket where
   | poolOwnerVerbs
   | tick
   | stealFlush
+  | victimCellMutex
   | inject
   | joinCancelSpawn
   | itemAllocApply
@@ -821,11 +905,33 @@ private inductive AttributionBucket where
 private def containsAny (name : String) (subs : List String) : Bool :=
   subs.any (fun sub => hasSubstr name sub)
 
+/-- Whether a callgrind symbol belongs to the victim pool cell's mutex path. In the multi-worker attribution
+profile the callee names carry a `'caller` suffix (`--separate-callers=1`), so the `OwnerCell` mutex and state
+verbs, and every `BaseMutex` lock/unlock or state reference called from the victim-cell paths, are recognised
+by the cell-path names rather than folded into the unassigned shared-primitive bucket. The steal/flush wrapper
+symbols themselves stay in `stealFlushPerStep`, so the two buckets split the path without double counting. -/
+private def isVictimCellMutexSymbol (name : String) : Bool :=
+  if containsAny name ["Sched_OwnerCell_", "ownerCellSpec"] then
+    true
+  else if containsAny name
+      ["lean_io_basemutex_lock", "lean_io_basemutex_unlock", "Basemutex_lock", "Basemutex_unlock",
+       "BaseMutex_lock", "BaseMutex_unlock", "lean_st_ref_get", "lean_st_ref_set", "lean_st_ref_swap"] then
+    containsAny name
+      ["OwnerCell", "ownerCellSpec", "Executor_stealInto", "Executor_takeOrdinaryReport",
+       "Executor_takeOrdinary", "Executor_submitLocalRaw", "Executor_submitLocal", "Executor_submitInto",
+       "Executor_spawnLocalRaw", "Executor_spawnLocal", "Executor_spawnInto", "Executor_tickFor",
+       "Executor_tick"]
+  else
+    false
+
 /-- Classify one production symbol into the plan's M1 buckets by the names Lean and the C shim emit. The
-order is the specificity order: tick, steal/flush and the inject sections are separated before the generic
-`Pool`/`Executor` owner-verb families, and the task bucket is separated before the item/RC one. -/
-private def bucketOfFunction (name : String) : Option AttributionBucket :=
-  if containsAny name ["Executor_tickFor", "Executor_tick", "Pool_tick"] then
+order is the specificity order: the multi-worker victim-cell mutex bucket, tick, steal/flush and the inject
+sections are separated before the generic `Pool`/`Executor` owner-verb families, and the task bucket is
+separated before the item/RC one. -/
+private def bucketOfFunction (multiWorker : Bool) (name : String) : Option AttributionBucket :=
+  if multiWorker && isVictimCellMutexSymbol name then
+    some .victimCellMutex
+  else if containsAny name ["Executor_tickFor", "Executor_tick", "Pool_tick"] then
     some .tick
   else if containsAny name ["Executor_stealInto", "Pool_flushSlot"] then
     some .stealFlush
@@ -865,14 +971,15 @@ private def bucketOfFunction (name : String) : Option AttributionBucket :=
     none
 
 private structure InstructionBuckets where
-  total          : Nat := 0
-  poolOwnerVerbs : Nat := 0
-  tick           : Nat := 0
-  stealFlush     : Nat := 0
-  inject         : Nat := 0
-  joinCancelSpawn : Nat := 0
-  itemAllocApply : Nat := 0
-  mutexPrimitives : Nat := 0
+  total            : Nat := 0
+  poolOwnerVerbs   : Nat := 0
+  tick             : Nat := 0
+  stealFlush       : Nat := 0
+  victimCellMutex  : Nat := 0
+  inject           : Nat := 0
+  joinCancelSpawn  : Nat := 0
+  itemAllocApply   : Nat := 0
+  mutexPrimitives  : Nat := 0
 deriving Inhabited
 
 private def addToBucket (b : InstructionBuckets) (bucket : Option AttributionBucket) (n : Nat) :
@@ -881,6 +988,7 @@ private def addToBucket (b : InstructionBuckets) (bucket : Option AttributionBuc
   | some .poolOwnerVerbs => { b with poolOwnerVerbs := b.poolOwnerVerbs + n }
   | some .tick => { b with tick := b.tick + n }
   | some .stealFlush => { b with stealFlush := b.stealFlush + n }
+  | some .victimCellMutex => { b with victimCellMutex := b.victimCellMutex + n }
   | some .inject => { b with inject := b.inject + n }
   | some .joinCancelSpawn => { b with joinCancelSpawn := b.joinCancelSpawn + n }
   | some .itemAllocApply => { b with itemAllocApply := b.itemAllocApply + n }
@@ -888,13 +996,13 @@ private def addToBucket (b : InstructionBuckets) (bucket : Option AttributionBuc
   | none => b
 
 /-- Sum one annotated profile's self costs into buckets, with `total` from the `PROGRAM TOTALS` row. -/
-private def parseAnnotate (text : String) : InstructionBuckets :=
+private def parseAnnotate (multiWorker : Bool) (text : String) : InstructionBuckets :=
   text.splitOn "\n" |>.foldl (fun acc line =>
     match parseAnnotateRow line with
     | none => acc
     | some (n, name) =>
         if name == "PROGRAM TOTALS" then { acc with total := n }
-        else addToBucket acc (bucketOfFunction name) n) {}
+        else addToBucket acc (bucketOfFunction multiWorker name) n) {}
 
 private def natDelta (a b : Nat) : Nat := if b ≤ a then a - b else 0
 
@@ -903,6 +1011,7 @@ private def bucketDelta (big base : InstructionBuckets) : InstructionBuckets whe
   poolOwnerVerbs := natDelta big.poolOwnerVerbs base.poolOwnerVerbs
   tick := natDelta big.tick base.tick
   stealFlush := natDelta big.stealFlush base.stealFlush
+  victimCellMutex := natDelta big.victimCellMutex base.victimCellMutex
   inject := natDelta big.inject base.inject
   joinCancelSpawn := natDelta big.joinCancelSpawn base.joinCancelSpawn
   itemAllocApply := natDelta big.itemAllocApply base.itemAllocApply
@@ -911,77 +1020,149 @@ private def bucketDelta (big base : InstructionBuckets) : InstructionBuckets whe
 /-- **The callgrind attribution.** Profile the production path at `steps` and at `0` in two child runs of
 this same executable, annotate both, and take the delta so process startup, executor construction and the
 runtime's fixed program setup cancel. Both children run uncapped. -/
-private def callgrindAttribution (steps : Nat) : IO InstructionBuckets := do
+private def callgrindAttribution (steps workers : Nat) : IO InstructionBuckets := do
   let exe ← IO.appPath
+  let multiWorker := 1 < workers
   let big ← IO.FS.withTempFile fun _ out => do
-    runCallgrindChild exe out steps
+    runCallgrindChild exe out steps workers
     let annotated ← annotateCallgrind out
-    return parseAnnotate annotated
+    return parseAnnotate multiWorker annotated
   let base ← IO.FS.withTempFile fun _ out => do
-    runCallgrindChild exe out 0
+    runCallgrindChild exe out 0 workers
     let annotated ← annotateCallgrind out
-    return parseAnnotate annotated
+    return parseAnnotate multiWorker annotated
   return bucketDelta big base
 
 /-- **The pool-step point.** Time one measured spawn+await batch (after an optional untimed warm-up batch),
 cap both phases, then attribute instructions through the callgrind slope and print one record carrying the
-wall figure and every bucket. An enclosing callgrind profile takes the no-nested-profiler branch: the
-workload runs uncapped once and the wall record is printed without instruction buckets, because the enclosing
-profile is where those instructions are counted. -/
-private def poolStepSample (warmupItems measuredItems : Nat) (caps : Caps) : IO Unit := do
+wall figure and every bucket. With `--workers N` (`N >= 2`) the multi-worker steal/flush workload replaces
+the spawn+await workload; it reports its recorded steal and flush counts and defects if either is zero, and
+its victim-cell mutex bucket attributes the steal/flush cell-mutex path explicitly. An enclosing callgrind
+profile takes the no-nested-profiler branch: the workload runs uncapped once and the wall record is printed
+without instruction buckets, because the enclosing profile is where those instructions are counted. -/
+private def poolStepSample (workers warmupItems measuredItems : Nat) (caps : Caps) : IO Unit := do
   announceArm "pool-step"
-  if 0 < warmupItems then
-    let warmupElapsed ← poolStepPhase warmupItems
-    checkCap "pool-step" "warmup" warmupItems caps.warmupNs warmupElapsed
-  let elapsed ← poolStepPhase measuredItems
-  checkCap "pool-step" "measured" measuredItems caps.budgetNs elapsed
-  if ← underValgrind then
+  if workers == 1 then
+    if 0 < warmupItems then
+      let warmupElapsed ← poolStepPhase warmupItems
+      checkCap "pool-step" "warmup" warmupItems caps.warmupNs warmupElapsed
+    let elapsed ← poolStepPhase measuredItems
+    checkCap "pool-step" "measured" measuredItems caps.budgetNs elapsed
+    if ← underValgrind then
+      IO.println (s!"pinnedbench|load=pool-step|steps={measuredItems}|items={measuredItems}"
+        ++ s!"|attempted={measuredItems}|matched={measuredItems}|unmatched=0"
+        ++ s!"|elapsedNs={elapsed}|nsPerStep={elapsed / measuredItems}"
+        ++ s!"|timedPhase=oneMonotonicStartAndEnd|instructionSource=externalCallgrind")
+      (← IO.getStdout).flush
+      return
+    let b ← callgrindAttribution measuredItems workers
+    let per : Nat → Nat := fun n => n / measuredItems
+    let namedSum := b.poolOwnerVerbs + b.tick + b.stealFlush + b.inject + b.joinCancelSpawn +
+      b.itemAllocApply + b.mutexPrimitives
+    let otherTotal := if namedSum ≤ b.total then b.total - namedSum else 0
     IO.println (s!"pinnedbench|load=pool-step|steps={measuredItems}|items={measuredItems}"
       ++ s!"|attempted={measuredItems}|matched={measuredItems}|unmatched=0"
       ++ s!"|elapsedNs={elapsed}|nsPerStep={elapsed / measuredItems}"
-      ++ s!"|timedPhase=oneMonotonicStartAndEnd|instructionSource=externalCallgrind")
+      ++ s!"|timedPhase=oneMonotonicStartAndEnd"
+      ++ s!"|instructionSource=callgrindSlope|callgrindSteps={measuredItems}|callgrindBaselineSteps=0"
+      ++ s!"|totalInstructions={b.total}|totalPerStep={per b.total}"
+      ++ s!"|poolOwnerVerbsPerStep={per b.poolOwnerVerbs}"
+      ++ s!"|tickPerStep={per b.tick}"
+      ++ s!"|stealFlushPerStep={per b.stealFlush}"
+      ++ s!"|injectPerStep={per b.inject}"
+      ++ s!"|joinCancelSpawnPerStep={per b.joinCancelSpawn}"
+      ++ s!"|itemAllocApplyPerStep={per b.itemAllocApply}"
+      ++ s!"|mutexPrimitivesPerStep={per b.mutexPrimitives}"
+      ++ s!"|otherPerStep={per otherTotal}"
+      ++ s!"|bucketBasis=callgrindSelfCostSymbolBuckets")
     (← IO.getStdout).flush
-    return
-  let b ← callgrindAttribution measuredItems
-  let per : Nat → Nat := fun n => n / measuredItems
-  let namedSum := b.poolOwnerVerbs + b.tick + b.stealFlush + b.inject + b.joinCancelSpawn +
-    b.itemAllocApply + b.mutexPrimitives
-  let otherTotal := if namedSum ≤ b.total then b.total - namedSum else 0
-  IO.println (s!"pinnedbench|load=pool-step|steps={measuredItems}|items={measuredItems}"
-    ++ s!"|attempted={measuredItems}|matched={measuredItems}|unmatched=0"
-    ++ s!"|elapsedNs={elapsed}|nsPerStep={elapsed / measuredItems}"
-    ++ s!"|timedPhase=oneMonotonicStartAndEnd"
-    ++ s!"|instructionSource=callgrindSlope|callgrindSteps={measuredItems}|callgrindBaselineSteps=0"
-    ++ s!"|totalInstructions={b.total}|totalPerStep={per b.total}"
-    ++ s!"|poolOwnerVerbsPerStep={per b.poolOwnerVerbs}"
-    ++ s!"|tickPerStep={per b.tick}"
-    ++ s!"|stealFlushPerStep={per b.stealFlush}"
-    ++ s!"|injectPerStep={per b.inject}"
-    ++ s!"|joinCancelSpawnPerStep={per b.joinCancelSpawn}"
-    ++ s!"|itemAllocApplyPerStep={per b.itemAllocApply}"
-    ++ s!"|mutexPrimitivesPerStep={per b.mutexPrimitives}"
-    ++ s!"|otherPerStep={per otherTotal}"
-    ++ s!"|bucketBasis=callgrindSelfCostSymbolBuckets")
-  (← IO.getStdout).flush
+  else
+    if 0 < warmupItems then
+      let (warmupElapsed, _, _) ← poolStepMultiPhase workers warmupItems
+      checkCap "pool-step" "warmup" warmupItems caps.warmupNs warmupElapsed
+    let (elapsed, steals, flushes) ← poolStepMultiPhase workers measuredItems
+    checkCap "pool-step" "measured" measuredItems caps.budgetNs elapsed
+    if steals == 0 then
+      setupDefect "pool-step" "zeroSteals" s!"steps={measuredItems}|workers={workers}"
+    if flushes == 0 then
+      setupDefect "pool-step" "zeroFlushes" s!"steps={measuredItems}|workers={workers}"
+    if ← underValgrind then
+      IO.println (s!"pinnedbench|load=pool-step|steps={measuredItems}|items={measuredItems}"
+        ++ s!"|workers={workers}|steals={steals}|flushes={flushes}"
+        ++ s!"|attempted={measuredItems}|matched={measuredItems}|unmatched=0"
+        ++ s!"|elapsedNs={elapsed}|nsPerStep={elapsed / measuredItems}"
+        ++ s!"|timedPhase=oneMonotonicStartAndEnd|instructionSource=externalCallgrind")
+      (← IO.getStdout).flush
+      return
+    let b ← callgrindAttribution measuredItems workers
+    let per : Nat → Nat := fun n => n / measuredItems
+    let namedSum := b.poolOwnerVerbs + b.tick + b.stealFlush + b.victimCellMutex + b.inject +
+      b.joinCancelSpawn + b.itemAllocApply + b.mutexPrimitives
+    let otherTotal := if namedSum ≤ b.total then b.total - namedSum else 0
+    IO.println (s!"pinnedbench|load=pool-step|steps={measuredItems}|items={measuredItems}"
+      ++ s!"|workers={workers}|steals={steals}|flushes={flushes}"
+      ++ s!"|attempted={measuredItems}|matched={measuredItems}|unmatched=0"
+      ++ s!"|elapsedNs={elapsed}|nsPerStep={elapsed / measuredItems}"
+      ++ s!"|timedPhase=oneMonotonicStartAndEnd"
+      ++ s!"|instructionSource=callgrindSlope|callgrindSteps={measuredItems}|callgrindBaselineSteps=0"
+      ++ s!"|callerAttribution=separateCallers1"
+      ++ s!"|totalInstructions={b.total}|totalPerStep={per b.total}"
+      ++ s!"|poolOwnerVerbsPerStep={per b.poolOwnerVerbs}"
+      ++ s!"|tickPerStep={per b.tick}"
+      ++ s!"|stealFlushPerStep={per b.stealFlush}"
+      ++ s!"|victimCellMutexPerStep={per b.victimCellMutex}"
+      ++ s!"|injectPerStep={per b.inject}"
+      ++ s!"|joinCancelSpawnPerStep={per b.joinCancelSpawn}"
+      ++ s!"|itemAllocApplyPerStep={per b.itemAllocApply}"
+      ++ s!"|mutexPrimitivesPerStep={per b.mutexPrimitives}"
+      ++ s!"|otherPerStep={per otherTotal}"
+      ++ s!"|bucketBasis=callgrindSelfCostSymbolBuckets")
+    (← IO.getStdout).flush
 
-/-! ### Pool pair: owner-path ceiling in one invocation -/
+/-! ### Pool pair: owner-path ceiling and thief cost in one invocation -/
 
 private inductive PairArm where
   | production
   | baseMutex
   | privateRef
+  | thief
 
 private def pairArmName : PairArm → String
   | .production => "production"
   | .baseMutex => "baseMutex"
   | .privateRef => "privateRef"
+  | .thief => "thief"
 
-/-- **One arm's timed span**: `ops` owner submit/take pairs. The production arm takes the executor's own
-per-worker `OwnerCell` with the direct owner verbs and a `Pool.submit`/`Pool.take` pair; the bare-mutex
-calibration takes two `Std.BaseMutex` lock/unlock pairs (one per pool transaction of the owner pair); the
-private-ref calibration runs the same pool pair through a private `IO.Ref` with no lock. One monotonic span
-per arm, no per-item clock. -/
+/-- The thief victim ring's capacity, chosen so a measured span can prefill `--iterations` items (default
+20 000) before the single monotonic start reading; the capacity is a type constant and allocates nothing. -/
+private def poolPairThiefCap : Nat := 1_000_000
+
+/-- Prefill the thief arm's victim ring with `ops` items outside its timed span, through the cell's direct
+owner verbs, so every timed `Executor.stealInto` takes one item from a populated victim cell. The victim is
+worker `1` of the thief executor and the thief is worker `0`; a count over the configured capacity is refused
+as a setup defect rather than silently overflowing the ring. -/
+private def poolPairPopulateVictim (victim : Sched.Executor UInt64 poolPairThiefCap)
+    (ops : Nat) : IO Unit := do
+  if poolPairThiefCap < ops then
+    setupDefect "pool-pair" "victimCapacity"
+      s!"iterations={ops}|victimCapacity={poolPairThiefCap}"
+  let cell := victim.cell 1
+  cell.lockOwner
+  let p ← cell.getOwner
+  let mut q := p
+  for k in [0:ops] do
+    q := (q.submit (UInt64.ofNat (k + 1))).2
+  cell.setOwner q
+  cell.unlockOwner
+
+/-- **One arm's timed span**: `ops` owner submit/take pairs, or `ops` single-item steals for the thief arm.
+The production arm takes the executor's own per-worker `OwnerCell` with the direct owner verbs and a
+`Pool.submit`/`Pool.take` pair; the bare-mutex calibration takes two `Std.BaseMutex` lock/unlock pairs (one
+per pool transaction of the owner pair); the private-ref calibration runs the same pool pair through a
+private `IO.Ref` with no lock; the thief arm prefills its victim cell outside the span and then performs one
+`Executor.stealInto` per op against that populated victim cell. One monotonic span per arm, no per-item clock. -/
 private def poolPairArmOnce (arm : PairArm) (e : Sched.Executor UInt64 256)
+    (victim : Sched.Executor UInt64 poolPairThiefCap)
     (mtx : Std.BaseMutex) (ref : IO.Ref (Sched.Pool UInt64 256)) (ops : Nat) : IO Nat := do
   match arm with
   | .production =>
@@ -1020,6 +1201,16 @@ private def poolPairArmOnce (arm : PairArm) (e : Sched.Executor UInt64 256)
         ref.set r.2
       let stop ← IO.monoNanosNow
       return stop - start
+  | .thief =>
+      poolPairPopulateVictim victim ops
+      let start ← IO.monoNanosNow
+      for _ in [0:ops] do
+        match ← victim.stealInto 0 1 with
+        | some _ => pure ()
+        | none =>
+            setupDefect "pool-pair" "emptyVictim" s!"iterations={ops}"
+      let stop ← IO.monoNanosNow
+      return stop - start
 
 private def insertNat (x : Nat) : List Nat → List Nat
   | [] => [x]
@@ -1041,12 +1232,15 @@ private def minAndMedian (xs : List Nat) : Nat × Nat :=
 private def ratioString (a b : Nat) : String :=
   if b == 0 then "0" else toString (a.toFloat / b.toFloat)
 
-/-- **The pool-pair point.** One invocation, three interleaved arms over `pairs` alternating forward/reverse
-orders, `iterations` owner pairs per arm span, optional per-arm warm-up and phase caps. Prints per-arm minima
-and medians and same-run ratios; the calibration arms are instrument constants. -/
+/-- **The pool-pair point.** One invocation, four interleaved arms over `pairs` alternating forward/reverse
+orders: the owner production pair, the bare-mutex and private-ref calibration arms, and the thief arm (one
+`Executor.stealInto` per op against a populated victim cell). `iterations` ops per arm span, optional per-arm
+warm-up and phase caps. Prints per-arm minima and medians and same-run ratios, including the thief arm's
+ns/steal and its ratios against the owner pair; the calibration arms are instrument constants. -/
 private def poolPairRun (iterations pairs warmupItems : Nat) (caps : Caps) : IO UInt32 := do
   announceArm "pool-pair"
   let e ← Sched.Executor.new UInt64 256 1
+  let victim ← Sched.Executor.new UInt64 poolPairThiefCap 2
   let mtx ← Std.BaseMutex.new
   let ref ← IO.mkRef (Sched.emptyPool UInt64 256)
   -- A running executor's pool cell is reachable from a thief's thread; touch the cell from another thread so
@@ -1059,41 +1253,49 @@ private def poolPairRun (iterations pairs warmupItems : Nat) (caps : Caps) : IO 
   match ← IO.wait touch with
   | .ok _ => pure ()
   | .error ex => throw ex
-  let arms : Array PairArm := #[.production, .baseMutex, .privateRef]
+  let arms : Array PairArm := #[.production, .baseMutex, .privateRef, .thief]
   if 0 < warmupItems then
     for arm in arms do
-      let warmupElapsed ← poolPairArmOnce arm e mtx ref warmupItems
+      let warmupElapsed ← poolPairArmOnce arm e victim mtx ref warmupItems
       checkCap "pool-pair" s!"warmup-{pairArmName arm}" warmupItems caps.warmupNs warmupElapsed
   let mut prodVals : List Nat := []
   let mut baseVals : List Nat := []
   let mut refVals : List Nat := []
+  let mut thiefVals : List Nat := []
   for round in [1:pairs + 1] do
     let order := if round % 2 == 1 then arms else arms.reverse
     let mut prod := 0
     let mut base := 0
     let mut priv := 0
+    let mut thief := 0
     for arm in order do
-      let elapsed ← poolPairArmOnce arm e mtx ref iterations
+      let elapsed ← poolPairArmOnce arm e victim mtx ref iterations
       checkCap "pool-pair" s!"round-{round}-{pairArmName arm}" iterations caps.budgetNs elapsed
       match arm with
       | .production => prod := elapsed
       | .baseMutex => base := elapsed
       | .privateRef => priv := elapsed
+      | .thief => thief := elapsed
     prodVals := prodVals ++ [prod]
     baseVals := baseVals ++ [base]
     refVals := refVals ++ [priv]
+    thiefVals := thiefVals ++ [thief]
   let p ← (e.cell 0).inspect pure
   unless p.inFlight == 0 do
     setupDefect "pool-pair" "unbalancedPool" s!"productionInFlight={p.inFlight}"
   let pr ← ref.get
   unless pr.inFlight == 0 do
     setupDefect "pool-pair" "unbalancedPool" s!"privateRefInFlight={pr.inFlight}"
+  let pv ← (victim.cell 1).inspect pure
+  unless pv.inFlight == 0 do
+    setupDefect "pool-pair" "unbalancedPool" s!"thiefVictimInFlight={pv.inFlight}"
   let (prodMin, prodMed) := minAndMedian prodVals
   let (baseMin, baseMed) := minAndMedian baseVals
   let (refMin, refMed) := minAndMedian refVals
+  let (thiefMin, thiefMed) := minAndMedian thiefVals
   let perPair : Nat → Nat := fun elapsed => elapsed / iterations
   let line := s!"pinnedbench|load=pool-pair|iterations={iterations}|pairs={pairs}"
-    ++ s!"|warmupItems={warmupItems}|arms=3|order=alternatingForwardReverse"
+    ++ s!"|warmupItems={warmupItems}|arms=4|order=alternatingForwardReverse"
     ++ s!"|timedSpan=oneMonotonicStartAndEnd"
     ++ s!"|productionMinElapsedNs={prodMin}|productionMedianElapsedNs={prodMed}"
     ++ s!"|productionMinNsPerPair={perPair prodMin}|productionMedianNsPerPair={perPair prodMed}"
@@ -1101,12 +1303,18 @@ private def poolPairRun (iterations pairs warmupItems : Nat) (caps : Caps) : IO 
     ++ s!"|baseMutexMinNsPerPair={perPair baseMin}|baseMutexMedianNsPerPair={perPair baseMed}"
     ++ s!"|privateRefMinElapsedNs={refMin}|privateRefMedianElapsedNs={refMed}"
     ++ s!"|privateRefMinNsPerPair={perPair refMin}|privateRefMedianNsPerPair={perPair refMed}"
+    ++ s!"|thiefMinElapsedNs={thiefMin}|thiefMedianElapsedNs={thiefMed}"
+    ++ s!"|thiefMinNsPerSteal={perPair thiefMin}|thiefMedianNsPerSteal={perPair thiefMed}"
     ++ s!"|minRatioProductionOverBaseMutex={ratioString prodMin baseMin}"
     ++ s!"|medianRatioProductionOverBaseMutex={ratioString prodMed baseMed}"
     ++ s!"|minRatioProductionOverPrivateRef={ratioString prodMin refMin}"
     ++ s!"|medianRatioProductionOverPrivateRef={ratioString prodMed refMed}"
     ++ s!"|minRatioBaseMutexOverPrivateRef={ratioString baseMin refMin}"
     ++ s!"|medianRatioBaseMutexOverPrivateRef={ratioString baseMed refMed}"
+    ++ s!"|minRatioThiefOverProduction={ratioString thiefMin prodMin}"
+    ++ s!"|medianRatioThiefOverProduction={ratioString thiefMed prodMed}"
+    ++ s!"|minRatioProductionOverThief={ratioString prodMin thiefMin}"
+    ++ s!"|medianRatioProductionOverThief={ratioString prodMed thiefMed}"
     ++ s!"|calibrationBasis=instrumentConstants|ratioBasis=minimaAndMediansFromSameRun"
   IO.println line
   (← IO.getStdout).flush
@@ -1126,6 +1334,7 @@ private structure Options where
   items          : Nat := 3000
   itemsSpecified : Bool := false
   pairs          : Option Nat := none
+  workers        : Option Nat := none
   warmupSeconds  : Option Nat := none
   sampleSeconds  : Option Nat := none
 
@@ -1168,13 +1377,16 @@ private partial def parseArgs (o : Options) : List String → IO Options
   | "--pairs" :: v :: rest => do
       let n ← natOf "--pairs" v
       parseArgs { o with pairs := some n } rest
+  | "--workers" :: v :: rest => do
+      let n ← natOf "--workers" v
+      parseArgs { o with workers := some n } rest
   | "--work-only" :: rest => parseArgs { o with workOnly := true } rest
   | "--gate-only" :: rest => parseArgs { o with gateOnly := true } rest
   | "--trace-ack" :: rest => parseArgs { o with traceAck := true } rest
   | "--show-caps" :: rest => parseArgs { o with showCaps := true } rest
   | a :: _ =>
       throw (IO.userError
-        s!"pinned bench: unknown or incomplete argument {a}; expected --component-take owner-take|foreign-take, --owner-work W, --pool-step, --pool-pair, --pairs P, --iterations N, --items N, --warmup-items N, --warmup-seconds N, --sample-seconds N, --work-only, --gate-only, --trace-ack or --show-caps")
+        s!"pinned bench: unknown or incomplete argument {a}; expected --component-take owner-take|foreign-take, --owner-work W, --pool-step, --pool-pair, --pairs P, --workers N, --iterations N, --items N, --warmup-items N, --warmup-seconds N, --sample-seconds N, --work-only, --gate-only, --trace-ack or --show-caps")
 
 /-- A cap flag must be positive and is converted from seconds to the nanoseconds `checkCap` compares: a
 zero-second cap cannot contain any batch, so it is a mistyped option rather than a bound. -/
@@ -1190,6 +1402,8 @@ private def positiveSeconds (flag : String) (value : Option Nat) : IO (Option Na
 /-- The component mode: one route, an optional warm-up, one timed batch. Work-only, gate-only and trace flags
 do not belong here and are refused instead of ignored. -/
 private def runComponent (o : Options) (mode : String) : IO UInt32 := do
+  if o.workers.isSome then
+    throw (IO.userError "pinned bench: --workers belongs to --pool-step, not --component-take")
   if o.workOnly then
     throw (IO.userError "pinned bench: --work-only belongs to --owner-work, not --component-take")
   if o.gateOnly then
@@ -1232,6 +1446,8 @@ private def parseStagedBreak : IO StagedBreak := do
 /-- The owner-work mode: the timed cycle, its work-only or gate-only calibration, or the two-item
 acknowledgement trace. Each variant refuses the flags that would be silently unused in it. -/
 private def runOwnerWork (o : Options) (ownerWork : Nat) : IO UInt32 := do
+  if o.workers.isSome then
+    throw (IO.userError "pinned bench: --workers belongs to --pool-step, not --owner-work")
   if o.pairs.isSome then
     throw (IO.userError "pinned bench: --pairs belongs to --pool-pair, not --owner-work")
   if ownerWork == 0 then
@@ -1288,10 +1504,18 @@ private def runPoolStep (o : Options) : IO UInt32 := do
     throw (IO.userError "pinned bench: --trace-ack belongs to --owner-work, not --pool-step")
   if o.pairs.isSome then
     throw (IO.userError "pinned bench: --pairs belongs to --pool-pair, not --pool-step")
+  let workers := o.workers.getD 1
+  if 1 < workers then
+    pure ()
+  else if o.workers.isSome then
+    throw (IO.userError "pinned bench: --workers selects the multi-worker pool-step variant and needs at least 2 workers; omit --workers for the single-worker workload")
   let steps := if o.itemsSpecified then o.items else 10000
   match ← IO.getEnv callgrindChildEnv with
   | some _ =>
-      poolStepAttributionWorkload steps
+      if 1 < workers then
+        poolStepMultiAttributionWorkload workers steps
+      else
+        poolStepAttributionWorkload steps
       return 0
   | none =>
       if steps == 0 then
@@ -1302,12 +1526,14 @@ private def runPoolStep (o : Options) : IO UInt32 := do
         throw (IO.userError
           "pinned bench: --warmup-seconds caps a warm-up, but --warmup-items is 0; give a warm-up count or drop the cap")
       let caps : Caps := { warmupNs := warmupCaps, budgetNs := budgetCaps }
-      poolStepSample o.warmupItems steps caps
+      poolStepSample workers o.warmupItems steps caps
       return 0
 
 /-- The pool-pair mode: one invocation, three interleaved arms. Work-only, gate-only and trace flags do not
 belong here and are refused. -/
 private def runPoolPair (o : Options) : IO UInt32 := do
+  if o.workers.isSome then
+    throw (IO.userError "pinned bench: --workers belongs to --pool-step, not --pool-pair")
   if o.workOnly then
     throw (IO.userError "pinned bench: --work-only belongs to --owner-work, not --pool-pair")
   if o.gateOnly then
@@ -1342,6 +1568,8 @@ private def showCaps (o : Options) : IO UInt32 := do
     throw (IO.userError "pinned bench: --show-caps inspects the caps only; it does not take --pool-pair")
   if o.pairs.isSome then
     throw (IO.userError "pinned bench: --show-caps inspects the caps only; it does not take --pairs")
+  if o.workers.isSome then
+    throw (IO.userError "pinned bench: --show-caps inspects the caps only; it does not take --workers")
   if o.workOnly || o.gateOnly then
     throw (IO.userError
       "pinned bench: --show-caps inspects the caps only; it does not take --work-only or --gate-only")
@@ -1379,6 +1607,6 @@ def run (args : List String) : IO UInt32 := do
         if o.poolStep then runPoolStep o
         else if o.poolPair then runPoolPair o
         else throw (IO.userError
-          "pinned bench: expected --component-take owner-take|foreign-take --iterations N, --owner-work W --items N, --pool-step --iterations N or --pool-pair")
+          "pinned bench: expected --component-take owner-take|foreign-take --iterations N, --owner-work W --items N, --pool-step --iterations N [--workers N] or --pool-pair")
 
 end LeanIn.Exe.PinnedLaneBench

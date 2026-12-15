@@ -22,14 +22,19 @@
 #                      --iterations N` (default N = 10,000) that times one N-step spawn+await workload
 #                      in-process and attributes its instructions from callgrind over the production
 #                      path, printing one record with the wall figure and the M1 buckets plus total and
-#                      steps. Optional `--warmup-items`, `--warmup-seconds` and `--sample-seconds` follow
-#                      the driver's cap convention.
+#                      steps. Optional `--workers N` (N >= 2) selects the multi-worker steal/flush
+#                      workload, which reports its steal and flush counts and the victim-cell mutex
+#                      bucket and exits as a setup defect if either count is zero. Optional
+#                      `--warmup-items`, `--warmup-seconds` and `--sample-seconds` follow the driver's
+#                      cap convention.
 #
 #   --pool-pair        the pool-pair ceiling mode: one invocation of `--pinned-lane-bench --pool-pair`
 #                      that interleaves the production owner cell pair, a bare `Std.BaseMutex` lock/unlock
-#                      calibration and a private `IO.Ref` calibration in alternating order, printing
-#                      per-arm minima and medians and same-run ratios. `--iterations` (default 20,000),
-#                      `--pairs` (default 9) and the warm-up/cap flags are passed through.
+#                      calibration, a private `IO.Ref` calibration and a thief arm (one
+#                      `Executor.stealInto` against a populated victim cell) in alternating order,
+#                      printing per-arm minima and medians and same-run ratios, including ns/steal and
+#                      ratios against the owner pair. `--iterations` (default 20,000), `--pairs`
+#                      (default 9) and the warm-up/cap flags are passed through.
 #
 #   --owner-work 4096  the retention comparison. The same binary layout as above, but each invocation runs
 #                      the synthetic W=4096 owner-work cycle: one off-owner producer with one delivery in
@@ -115,7 +120,7 @@ usage:
     --pairs 9 --warmup-items 500 --items 3000 --warmup-seconds 1 --sample-seconds 3
 
   tests/pinned-lane-bench.sh --pool-step --bin ABS --commit SHA \
-    [--iterations N] [--warmup-items N] [--warmup-seconds N] [--sample-seconds N]
+    [--iterations N] [--workers N] [--warmup-items N] [--warmup-seconds N] [--sample-seconds N]
 
   tests/pinned-lane-bench.sh --pool-pair --bin ABS --commit SHA \
     [--iterations N] [--pairs P] [--warmup-items N] [--warmup-seconds N] [--sample-seconds N]
@@ -136,8 +141,10 @@ pairs and median(delta)>IQR(delta). The calibrations and the delivery share are 
 
 --pool-step runs one attribution invocation and validates its one `pinnedbench|load=pool-step` record:
 the wall figure over the fixed steps, the callgrind slope's total and every M1 bucket present and numeric.
+With `--workers N` (N >= 2) it validates the multi-worker record's `workers`, nonzero `steals` and
+`flushes`, and `victimCellMutexPerStep` bucket.
 --pool-pair runs one interleaved invocation and validates its one `pinnedbench|load=pool-pair` record:
-three arms, per-arm minima and medians, and the same-run ratio fields.
+four arms (including the thief arm with ns/steal), per-arm minima and medians, and the same-run ratio fields.
 
 Exit 0 is a completed comparison (read the summary verdict); exit 1 is a failed measurement; exit 2 is a
 setup error (including a driver staging defect such as producerNotReady or stagedProducerDrop), never a
@@ -912,6 +919,7 @@ candidate_bin=""
 candidate_commit=""
 baseline_run=""
 pairs=""
+workers=""
 warmup_items=""
 iterations=""
 items=""
@@ -933,6 +941,7 @@ while [ "$#" -gt 0 ]; do
     --candidate-commit) expect_value "$@"; candidate_commit=$2; shift 2 ;;
     --baseline-run) expect_value "$@"; baseline_run=$2; shift 2 ;;
     --pairs) expect_value "$@"; pairs=$2; shift 2 ;;
+    --workers) expect_value "$@"; workers=$2; shift 2 ;;
     --warmup-items) expect_value "$@"; warmup_items=$2; shift 2 ;;
     --iterations) expect_value "$@"; iterations=$2; shift 2 ;;
     --items) expect_value "$@"; items=$2; shift 2 ;;
@@ -962,10 +971,15 @@ if [ "$pool_step_mode" = true ] || [ "$pool_pair_mode" = true ]; then
     setup_error "--commit must be a full 40- or 64-character hex id, got '$component_commit'"
   if [ "$pool_step_mode" = true ]; then
     [ -z "$pairs" ] || setup_error "--pool-step takes no --pairs; --pairs belongs to --pool-pair"
+    if [ -n "$workers" ]; then
+      is_uint "$workers" && [ "$workers" -ge 2 ] ||
+        setup_error "--pool-step --workers selects the multi-worker variant and needs at least 2 workers, got '$workers'"
+    fi
     if [ -z "$iterations" ]; then iterations=10000; fi
     is_uint "$iterations" && [ "$iterations" -gt 0 ] ||
       setup_error "--pool-step needs a positive --iterations, got '$iterations'"
   else
+    [ -z "$workers" ] || setup_error "--workers belongs to --pool-step, not --pool-pair"
     if [ -z "$iterations" ]; then iterations=20000; fi
     if [ -z "$pairs" ]; then pairs=9; fi
     is_uint "$iterations" && [ "$iterations" -gt 0 ] ||
@@ -989,6 +1003,7 @@ if [ "$pool_step_mode" = true ] || [ "$pool_pair_mode" = true ]; then
       setup_error "--sample-seconds must be positive, got '$sample_seconds'"
   fi
 elif [ "$component_mode" = true ]; then
+  [ -z "$workers" ] || setup_error "--workers belongs to --pool-step, not --component-entry"
   [ -z "$owner_work" ] || setup_error "--component-entry and --owner-work are separate modes; give one"
   [ -z "$baseline_run" ] ||
     setup_error "--baseline-run belongs to --owner-work, not --component-entry"
@@ -1013,6 +1028,7 @@ elif [ "$component_mode" = true ]; then
   is_uint "$sample_seconds" && [ "$sample_seconds" -eq 3 ] ||
     setup_error "the frozen protocol caps the measured batch at three seconds, got --sample-seconds '${sample_seconds}'"
 else
+  [ -z "$workers" ] || setup_error "--workers belongs to --pool-step, not --owner-work"
   [ -n "$owner_work" ] ||
     setup_error "expected --component-entry, --owner-work 4096, --pool-step or --pool-pair; no mode was selected"
   [ -z "$component_bin" ] && [ -z "$component_commit" ] ||
@@ -1207,7 +1223,7 @@ run_component_entry() {
 # globals. The fixed count, the wall figure over it, the callgrind slope's total over steps, and every M1
 # bucket must be present and numeric; a missing or inconsistent field is a setup failure (exit 2).
 validate_pool_step() {
-  local label=$1 captured=$2 expected_items=$3 count line key
+  local label=$1 captured=$2 expected_items=$3 expected_workers=$4 count line key
   count=$(printf '%s\n' "$captured" | grep -c '^pinnedbench|load=pool-step|' || true)
   [ "$count" -eq 1 ] || setup_error "$label printed $count pool-step measured records, expected exactly 1"
   line=$(printf '%s\n' "$captured" | grep -m1 '^pinnedbench|load=pool-step|' || true)
@@ -1236,19 +1252,30 @@ validate_pool_step() {
       joinCancelSpawnPerStep itemAllocApplyPerStep mutexPrimitivesPerStep otherPerStep; do
     require_uint_field 1 "$label" "$line" "$key"
   done
+  if [ -n "${expected_workers:-}" ]; then
+    require_uint_field 1 "$label" "$line" workers
+    [ "$field_value" -eq "$expected_workers" ] ||
+      setup_error "$label recorded workers=$field_value, expected $expected_workers"
+    require_field 1 "$label" "$line" callerAttribution separateCallers1
+    require_uint_field 1 "$label" "$line" steals
+    [ "$field_value" -gt 0 ] || setup_error "$label recorded steals=0 for the multi-worker workload"
+    require_uint_field 1 "$label" "$line" flushes
+    [ "$field_value" -gt 0 ] || setup_error "$label recorded flushes=0 for the multi-worker workload"
+    require_uint_field 1 "$label" "$line" victimCellMutexPerStep
+  fi
 }
 
 # Validate the one pool-pair record and leave the per-arm minima and medians in the `pool_pair_*` globals.
-# Three arms, alternating order, the requested iterations and pair count, per-arm elapsed and ns-per-pair
-# figures consistent with the count, and the same-run ratio fields numeric.
+# Four arms, alternating order, the requested iterations and pair count, per-arm elapsed and ns-per-pair
+# (or ns-per-steal for the thief arm) figures consistent with the count, and the same-run ratio fields numeric.
 validate_pool_pair() {
   local label=$1 captured=$2 expected_iterations=$3 expected_pairs=$4 count line key arm suffix
-  local min_el min_pair med_el med_pair
+  local min_el min_pair med_el med_pair per_suffix
   count=$(printf '%s\n' "$captured" | grep -c '^pinnedbench|load=pool-pair|' || true)
   [ "$count" -eq 1 ] || setup_error "$label printed $count pool-pair measured records, expected exactly 1"
   line=$(printf '%s\n' "$captured" | grep -m1 '^pinnedbench|load=pool-pair|' || true)
   require_field 1 "$label" "$line" load pool-pair
-  require_field 1 "$label" "$line" arms 3
+  require_field 1 "$label" "$line" arms 4
   require_field 1 "$label" "$line" order alternatingForwardReverse
   require_field 1 "$label" "$line" warmupItems "$warmup_items"
   require_uint_field 1 "$label" "$line" iterations
@@ -1257,26 +1284,29 @@ validate_pool_pair() {
   require_uint_field 1 "$label" "$line" pairs
   [ "$field_value" -eq "$expected_pairs" ] ||
     setup_error "$label recorded pairs=$field_value, expected $expected_pairs"
-  for arm in production baseMutex privateRef; do
-    for suffix in MinElapsedNs MedianElapsedNs MinNsPerPair MedianNsPerPair; do
+  for arm in production baseMutex privateRef thief; do
+    if [ "$arm" = thief ]; then per_suffix=Steal; else per_suffix=Pair; fi
+    for suffix in MinElapsedNs MedianElapsedNs "MinNsPer${per_suffix}" "MedianNsPer${per_suffix}"; do
       require_uint_field 1 "$label" "$line" "${arm}${suffix}"
     done
     field "$line" "${arm}MinElapsedNs" "$label"
     min_el=$field_value
-    field "$line" "${arm}MinNsPerPair" "$label"
+    field "$line" "${arm}MinNsPer${per_suffix}" "$label"
     min_pair=$field_value
     [ "$min_pair" -eq $(( min_el / expected_iterations )) ] ||
-      setup_error "$label reports ${arm}MinNsPerPair=$min_pair, not ${arm}MinElapsedNs=$min_el over iterations=$expected_iterations"
+      setup_error "$label reports ${arm}MinNsPer${per_suffix}=$min_pair, not ${arm}MinElapsedNs=$min_el over iterations=$expected_iterations"
     field "$line" "${arm}MedianElapsedNs" "$label"
     med_el=$field_value
-    field "$line" "${arm}MedianNsPerPair" "$label"
+    field "$line" "${arm}MedianNsPer${per_suffix}" "$label"
     med_pair=$field_value
     [ "$med_pair" -eq $(( med_el / expected_iterations )) ] ||
-      setup_error "$label reports ${arm}MedianNsPerPair=$med_pair, not ${arm}MedianElapsedNs=$med_el over iterations=$expected_iterations"
+      setup_error "$label reports ${arm}MedianNsPer${per_suffix}=$med_pair, not ${arm}MedianElapsedNs=$med_el over iterations=$expected_iterations"
   done
   for key in minRatioProductionOverBaseMutex medianRatioProductionOverBaseMutex \
       minRatioProductionOverPrivateRef medianRatioProductionOverPrivateRef \
-      minRatioBaseMutexOverPrivateRef medianRatioBaseMutexOverPrivateRef; do
+      minRatioBaseMutexOverPrivateRef medianRatioBaseMutexOverPrivateRef \
+      minRatioThiefOverProduction medianRatioThiefOverProduction \
+      minRatioProductionOverThief medianRatioProductionOverThief; do
     field "$line" "$key" "$label"
     printf '%s' "$field_value" | grep -Eq '^-?[0-9]+([.][0-9]+)?$' ||
       setup_error "$label ratio $key is missing or not numeric: '${field_value}'"
@@ -1287,11 +1317,14 @@ validate_pool_pair() {
   field "$line" baseMutexMedianNsPerPair "$label"; pool_pair_base_med=$field_value
   field "$line" privateRefMinNsPerPair "$label"; pool_pair_ref_min=$field_value
   field "$line" privateRefMedianNsPerPair "$label"; pool_pair_ref_med=$field_value
+  field "$line" thiefMinNsPerSteal "$label"; pool_pair_thief_min=$field_value
+  field "$line" thiefMedianNsPerSteal "$label"; pool_pair_thief_med=$field_value
 }
 
 run_pool_step() {
   local -a args=(--pinned-lane-bench --pool-step --iterations "$iterations")
   local before after out status host_load
+  if [ -n "$workers" ]; then args+=(--workers "$workers"); fi
   if [ "$warmup_items" -gt 0 ]; then args+=(--warmup-items "$warmup_items"); fi
   if [ -n "$warmup_seconds" ]; then args+=(--warmup-seconds "$warmup_seconds"); fi
   if [ -n "$sample_seconds" ]; then args+=(--sample-seconds "$sample_seconds"); fi
@@ -1310,7 +1343,7 @@ run_pool_step() {
   printf 'pinnedbenchrun|pair=1|mode=pool-step|arm=pool-step|commit=%s|binarySha256=%s|bin=%s|args=%s|loadavgBefore=%s|loadavgAfter=%s\n' \
     "$component_commit" "$component_sha" "$component_bin" "${args[*]}" "$before" "$after"
   printf '%s\n' "$out"
-  validate_pool_step "pool-step" "$out" "$iterations"
+  validate_pool_step "pool-step" "$out" "$iterations" "$workers"
   printf 'pinnedbenchcoverage|pair=1|mode=pool-step|load=pool-step|steps=%s|elapsedNs=%s|nsPerStep=%s|totalInstructions=%s|totalPerStep=%s|bucketBasis=callgrindSelfCostSymbolBuckets\n' \
     "$iterations" "$pool_step_elapsed" "$pool_step_ns" "$pool_step_total" "$pool_step_total_per"
   printf 'pinnedbenchsummary|mode=pool-step|status=attribution|steps=%s|nsPerStep=%s|totalInstructions=%s|totalPerStep=%s\n' \
@@ -1339,9 +1372,9 @@ run_pool_pair() {
     "$component_commit" "$component_sha" "$component_bin" "${args[*]}" "$before" "$after"
   printf '%s\n' "$out"
   validate_pool_pair "pool-pair" "$out" "$iterations" "$pairs"
-  printf 'pinnedbenchcoverage|pair=1|mode=pool-pair|load=pool-pair|iterations=%s|pairs=%s|productionMinNsPerPair=%s|productionMedianNsPerPair=%s|baseMutexMinNsPerPair=%s|baseMutexMedianNsPerPair=%s|privateRefMinNsPerPair=%s|privateRefMedianNsPerPair=%s\n' \
+  printf 'pinnedbenchcoverage|pair=1|mode=pool-pair|load=pool-pair|iterations=%s|pairs=%s|productionMinNsPerPair=%s|productionMedianNsPerPair=%s|baseMutexMinNsPerPair=%s|baseMutexMedianNsPerPair=%s|privateRefMinNsPerPair=%s|privateRefMedianNsPerPair=%s|thiefMinNsPerSteal=%s|thiefMedianNsPerSteal=%s\n' \
     "$iterations" "$pairs" "$pool_pair_prod_min" "$pool_pair_prod_med" "$pool_pair_base_min" \
-    "$pool_pair_base_med" "$pool_pair_ref_min" "$pool_pair_ref_med"
+    "$pool_pair_base_med" "$pool_pair_ref_min" "$pool_pair_ref_med" "$pool_pair_thief_min" "$pool_pair_thief_med"
   printf 'pinnedbenchsummary|mode=pool-pair|status=ceiling|iterations=%s|pairs=%s|productionMinNsPerPair=%s|productionMedianNsPerPair=%s\n' \
     "$iterations" "$pairs" "$pool_pair_prod_min" "$pool_pair_prod_med"
 }

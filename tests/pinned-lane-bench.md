@@ -100,7 +100,7 @@ nix develop -c env PINNED_LANE_BENCH_STAGE_TEST=1 bash tests/pinned-lane-bench.s
 
 ## Pool-mutex modes
 
-### Pool step — `--pool-step`
+### Pool step — `--pool-step [--workers N]`
 
 `--pool-step --iterations N` runs one executor with `N` spawn+await tasks through `Runtime.run` (default
 `N = 10 000`), timed by one monotonic span, and develops its instruction attribution from callgrind over that
@@ -113,39 +113,61 @@ never the profiled children; a phase overrun is a setup failure. Running the mod
 callgrind profile takes the no-nested-profiler branch and prints the wall record with
 `instructionSource=externalCallgrind`.
 
+`--workers N` (with `N >= 2`) selects the multi-worker variant. Its step drives a multi-worker executor's
+victim worker `0` and thief worker `1`: a producer places two items into the victim's ring, the thief calls
+`Executor.stealInto 1 0` and takes the ring item, and four owner `Executor.takeReport`s alternate
+`Executor.spawnInto` slot items so the fourth take flushes the spent slot to the shared list; the flushed
+item is drained from the inject before the next step. Every step therefore records one real steal and one
+real flush, and the run reports its `steals` and `flushes` counts. A positive step count that records zero
+steals, or zero flushes, is a setup defect (exit 2) rather than a measurement, so a blind zero-bucket workload
+cannot recur. The multi-worker callgrind child runs with `--separate-callers=1`, and the record's
+`victimCellMutexPerStep` bucket explicitly attributes the victim cell's mutex path — `OwnerCell` mutex/state
+verbs and the `BaseMutex` lock/unlock and state references called from the steal/flush/owner-take victim-cell
+paths — rather than leaving them in the unassigned shared-primitive bucket; `stealFlushPerStep` keeps the
+steal/flush wrapper symbols themselves.
+
 ```
 nix develop -c lake exe controls --pinned-lane-bench --pool-step --iterations 200
+nix develop -c lake exe controls --pinned-lane-bench --pool-step --workers 2 --iterations 200
 ```
 
 Exit 0 with one `pinnedbench|load=pool-step` record carrying `steps=N`, `items=N`, `totalInstructions`,
 `totalPerStep`, every bucket `...PerStep` field, `instructionSource=callgrindSlope` and
-`bucketBasis=callgrindSelfCostSymbolBuckets`. A missing `valgrind` or `callgrind_annotate`, a failing child,
+`bucketBasis=callgrindSelfCostSymbolBuckets`. The multi-worker record additionally carries `workers=N`,
+nonzero `steals` and `flushes`, `callerAttribution=separateCallers1`, and `victimCellMutexPerStep`. A missing
+`valgrind` or `callgrind_annotate`, a failing child, a zero steal or flush count in the multi-worker variant,
 or a non-positive `--iterations` is a refusal or a setup failure, never a measurement row.
 
 ### Pool pair — `--pool-pair`
 
-`--pool-pair` runs three interleaved arms in ONE invocation: the production owner cell pair
+`--pool-pair` runs four interleaved arms in ONE invocation: the production owner cell pair
 (`OwnerCell.lockOwner`/`getOwner`/`setOwner`/`unlockOwner` around `Pool.submit` and `Pool.take`), a bare
-`Std.BaseMutex` lock/unlock calibration (two lock/unlock pairs per owner pair), and a private `IO.Ref`
-calibration carrying the same pool submit/take pair. The arm order alternates forward and reverse across the
-`--pairs` interleaved pairs (default 9) and each arm times `--iterations` owner pairs per span (default
-20 000) with one monotonic span. The record prints each arm's minimum and median elapsed and per-pair values,
-and ratios computed only from this invocation's own minima and medians; the two calibration arms are
-instrument constants, not production claims.
+`Std.BaseMutex` lock/unlock calibration (two lock/unlock pairs per owner pair), a private `IO.Ref`
+calibration carrying the same pool submit/take pair, and a thief arm that prefills a victim cell's ring
+outside the timed span and performs one `Executor.stealInto` per op against that populated victim cell. The
+arm order alternates forward and reverse across the `--pairs` interleaved pairs (default 9) and each arm
+times `--iterations` ops per span (default 20 000) with one monotonic span. The record prints each arm's
+minimum and median elapsed and per-pair (per-steal for the thief arm) values, and ratios computed only from
+this invocation's own minima and medians, including the thief arm's ratios against the production owner
+pair; the two calibration arms are instrument constants, not production claims.
 
 ```
 nix develop -c lake exe controls --pinned-lane-bench --pool-pair --iterations 2000 --pairs 3
 ```
 
-Exit 0 with one `pinnedbench|load=pool-pair` record carrying `arms=3`, `order=alternatingForwardReverse`,
-the per-arm `...MinElapsedNs`, `...MedianElapsedNs`, `...MinNsPerPair` and `...MedianNsPerPair` fields, and
-the six same-run ratio fields. A production or private-ref pool left non-empty is a setup failure.
+Exit 0 with one `pinnedbench|load=pool-pair` record carrying `arms=4`, `order=alternatingForwardReverse`,
+the per-arm `...MinElapsedNs`, `...MedianElapsedNs`, `...MinNsPerPair` and `...MedianNsPerPair` fields for
+the three owner/calibration arms, the thief arm's `thiefMinNsPerSteal` and `thiefMedianNsPerSteal` fields,
+and the same-run ratio fields including `minRatioThiefOverProduction`, `medianRatioThiefOverProduction`,
+`minRatioProductionOverThief` and `medianRatioProductionOverThief`. A production, private-ref or thief-victim
+pool left non-empty is a setup failure.
 
 ### Mode separation
 
 `--pool-step`, `--pool-pair`, `--component-take` and `--owner-work` are separate modes: combining any two,
-adding another mode's option (such as `--pairs` on `--pool-step`), an unknown flag, or `--work-only` /
-`--gate-only` / `--trace-ack` outside `--owner-work` is refused rather than ignored.
+adding another mode's option (such as `--pairs` on `--pool-step`, or `--workers` outside `--pool-step`), an
+unknown flag, or `--work-only` / `--gate-only` / `--trace-ack` outside `--owner-work` is refused rather than
+ignored.
 
 ## Falsify versus establish
 
@@ -166,8 +188,13 @@ placement on all hosts. The record's `staging=producerSpinReady`, binary SHA-256
 `gitHead`/commit fields are the provenance that pins what was measured.
 
 The pool-step attribution measures instructions of the production code path under callgrind; callgrind
-serialises threads, so it attributes instructions, not live contention. Its buckets are self-cost symbol
-sums, so a shared primitive called by several sites (the mutex primitives) is reported in its own bucket
-rather than assigned to one site. The pool-pair calibration arms bound what a lock-free owner path could
-save; they never measure a production claim, and their ratios are meaningful only within the invocation that
-printed them.
+serialises threads, so it attributes instructions, not live contention. In single-worker mode its buckets are
+self-cost symbol sums, so a shared primitive called by several sites (the mutex primitives) is reported in
+its own bucket rather than assigned to one site. The multi-worker mode is the explicit exception for the pool
+cell: its callgrind child separates callers (`--separate-callers=1`), and `victimCellMutexPerStep` attributes
+the steal/flush/owner-take path's victim cell mutex (its `OwnerCell` mutex/state verbs and the `BaseMutex`
+lock/unlock and state references called from those paths) rather than folding that mutex share into the
+shared-primitive bucket, while `stealFlushPerStep` keeps the steal/flush wrapper symbols. The pool-pair
+calibration arms bound what a lock-free owner path could save; the thief arm prices one `Executor.stealInto`
+against a populated victim cell; neither measures a production claim, and their ratios are meaningful only
+within the invocation that printed them.
