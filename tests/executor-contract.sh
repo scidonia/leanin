@@ -4672,27 +4672,37 @@ async def amChunkSA (c : LeanIn.Runtime.Conn) (payload : ByteArray) : ByteArray 
 -- until the child's terminal step fires the parent's own continuation as the child's onDone.
 async def amSpawnAwait (c : LeanIn.Runtime.Conn) (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do
   let sel := await (LeanIn.Runtime.Io.recvRaw c 65536)
-  let first : ByteArray :=
-    if sel == "1".toUTF8 then
-      await (amChunkSA.spawnAwait push c "AAA".toUTF8)
-    else
-      await (amChunkSA.spawnAwait push c "BBB".toUTF8)
-  (do
-    let tid ← IO.getTID
-    IO.println s!"sc28|resumeTid={tid}"
-    (← IO.getStdout).flush)
-  let second : ByteArray :=
-    if sel == "1".toUTF8 then
-      await (amChunkSA.spawnAwait push c "BBB".toUTF8)
-    else
-      await (amChunkSA.spawnAwait push c "AAA".toUTF8)
-  (do
-    let tid ← IO.getTID
-    IO.println s!"sc28|resumeTid={tid}"
-    (← IO.getStdout).flush)
-  await (LeanIn.Runtime.Io.sendAllRaw c #[first, second])
-  let closed := await (LeanIn.Runtime.Io.closeRaw c)
-  if closed then return () else throw (IO.userError "amSpawnAwait: the loop refused the close")
+  -- await is recognized only as a do-item, so the selector's two await orders are two branches, each
+  -- carrying its own remainder (the amSpawn idiom): selector 0 awaits BBB then AAA, selector 1 the
+  -- reverse.
+  if sel == "1".toUTF8 then
+    let first : ByteArray := await (amChunkSA.spawnAwait push c "AAA".toUTF8)
+    (do
+      let tid ← IO.getTID
+      IO.println s!"sc28|resumeTid={tid}"
+      (← IO.getStdout).flush)
+    let second : ByteArray := await (amChunkSA.spawnAwait push c "BBB".toUTF8)
+    (do
+      let tid ← IO.getTID
+      IO.println s!"sc28|resumeTid={tid}"
+      (← IO.getStdout).flush)
+    await (LeanIn.Runtime.Io.sendAllRaw c #[first, second])
+    let closed := await (LeanIn.Runtime.Io.closeRaw c)
+    if closed then return () else throw (IO.userError "amSpawnAwait: the loop refused the close")
+  else
+    let first : ByteArray := await (amChunkSA.spawnAwait push c "BBB".toUTF8)
+    (do
+      let tid ← IO.getTID
+      IO.println s!"sc28|resumeTid={tid}"
+      (← IO.getStdout).flush)
+    let second : ByteArray := await (amChunkSA.spawnAwait push c "AAA".toUTF8)
+    (do
+      let tid ← IO.getTID
+      IO.println s!"sc28|resumeTid={tid}"
+      (← IO.getStdout).flush)
+    await (LeanIn.Runtime.Io.sendAllRaw c #[first, second])
+    let closed := await (LeanIn.Runtime.Io.closeRaw c)
+    if closed then return () else throw (IO.userError "amSpawnAwait: the loop refused the close")
 
 def detached : LeanIn.Async.Completion Unit :=
   { done := fun _ => pure (), fail := fun e => IO.eprintln s!"sc28: {e}" }
