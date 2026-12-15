@@ -10336,6 +10336,285 @@ private def joinSetJ6 : IO UInt32 := do
   | .error err => IO.println s!"joinset|case=JS6|failed={err}"; return 1
   | .ok () => IO.println (← line.get); return 0
 
+private def renderRecvResult : LeanIn.Task.Sync.RecvResult Nat → String
+  | .value v => s!"value:{v}"
+  | .empty => "empty"
+  | .closed => "closed"
+
+private def renderOption {α : Type} (render : α → String) : Option α → String
+  | none => "none"
+  | some v => s!"some:{render v}"
+
+/-- **DC1 — the deadline wins and the loser's registrations are retired.**
+
+A loser body records `start`, parks on `Runtime.awaitPromiseE hooks p`, and would record `after` when that
+park completes. The deadline is at virtual instant 10; a sentinel spawned after the race starts sleeps to
+instant 2 and reads `Runtime.Hooks.size hooks` while the loser is parked. The root records the registry size
+after the win, resolves `p`, then sleeps past instant 50 and records `done`. The affirmative control runs
+`recordAfter` for real on a separate clean clock and reads the marker with the same containment test before
+the list is cleared. Nothing here reads a live clock, sleeps for real or touches the loop.
+
+Diagnostic: `lake exe controls --deadline-cancel-dc1`. -/
+private def deadlineCancelDc1 : IO UInt32 := do
+  let events ← IO.mkRef ([] : List String)
+  let recordAfter : LeanIn.Task.Async Unit :=
+    LeanIn.Task.Async.ofIO (events.modify (· ++ ["after"]) : IO Unit)
+  let hcControl ← Runtime.HarnessClock.new
+  let cControl := Runtime.HarnessClock.clock hcControl
+  let eControl ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let _ ← Runtime.runVirtual hcControl eControl (do
+    Runtime.sleep cControl 5
+    recordAfter)
+  let afterDetectedWhenPresent := (← events.get).contains "after"
+  events.set []
+  let hooks ← Runtime.Hooks.new
+  let p ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let sizeWhenLiveRef ← IO.mkRef (0 : Nat)
+  let sizeAfterWinRef ← IO.mkRef (0 : Nat)
+  let doneRef ← IO.mkRef false
+  let outcomeRef ← IO.mkRef "error"
+  let loser : LeanIn.Task.Async Unit := do
+    events.modify (· ++ ["start"])
+    let _ ← Runtime.awaitPromiseE hooks p
+    recordAfter
+  let program : LeanIn.Task.Async Unit := do
+    let raceHandle ← LeanIn.Task.Async.spawn (Runtime.withDeadline hooks clock 10 loser)
+    let _ ← LeanIn.Task.Async.spawn (do
+      Runtime.sleep clock 2
+      let sz ← LeanIn.Task.Async.ofIO (Runtime.Hooks.size hooks)
+      sizeWhenLiveRef.set sz)
+    let outcome ← LeanIn.Task.Async.await raceHandle
+    let sizeAfterWin ← LeanIn.Task.Async.ofIO (Runtime.Hooks.size hooks)
+    sizeAfterWinRef.set sizeAfterWin
+    outcomeRef.set (renderOption (fun (_ : Unit) => "unit") outcome)
+    let _ ← LeanIn.Task.Async.ofIO ((IO.Promise.resolve (.ok ()) p) : IO Unit)
+    Runtime.sleep clock 40
+    doneRef.set true
+  let _ ← Runtime.runVirtual hc e program
+  let recorded ← events.get
+  let started := recorded.contains "start"
+  let after := recorded.contains "after"
+  let outcome ← outcomeRef.get
+  let sizeWhenLive ← sizeWhenLiveRef.get
+  let sizeAfterWin ← sizeAfterWinRef.get
+  let done ← doneRef.get
+  IO.println s!"deadlineCancel|scenario=DC1|outcome={outcome}|start={started}|after={after}|afterDetectedWhenPresent={afterDetectedWhenPresent}|sizeWhenLive={sizeWhenLive}|sizeAfterWin={sizeAfterWin}|done={done}"
+  return 0
+
+/-- **DC2 — the task wins and the deadline's wheel entry is retired eagerly.**
+
+The winner sleeps to virtual instant 2 and records its own value `41`; the deadline is at instant 10. The
+root reads `HarnessClock.pending` while both the winner's sleep and the deadline are armed, awaits the race,
+reads `HarnessClock.pending` again before any further advance, then sleeps past instant 10 and records `done`.
+The `pendingWhenArmed` reading is the affirmative control for the same reader that must see the entry gone.
+
+Diagnostic: `lake exe controls --deadline-cancel-dc2`. -/
+private def deadlineCancelDc2 : IO UInt32 := do
+  let winnerRecorded ← IO.mkRef (0 : Nat)
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let pendingArmedRef ← IO.mkRef (0 : Nat)
+  let pendingAfterRef ← IO.mkRef (0 : Nat)
+  let outcomeRef ← IO.mkRef "error"
+  let doneRef ← IO.mkRef false
+  let winner : LeanIn.Task.Async Nat := do
+    let v := 41
+    winnerRecorded.set v
+    Runtime.sleep clock 2
+    pure v
+  let hooks ← Runtime.Hooks.new
+  let program : LeanIn.Task.Async Unit := do
+    let raceHandle ← LeanIn.Task.Async.spawn (Runtime.withDeadline hooks clock 10 winner)
+    Runtime.sleep clock 0
+    let armed ← LeanIn.Task.Async.ofIO (Runtime.HarnessClock.pending hc)
+    pendingArmedRef.set armed
+    let outcome ← LeanIn.Task.Async.await raceHandle
+    let afterWin ← LeanIn.Task.Async.ofIO (Runtime.HarnessClock.pending hc)
+    pendingAfterRef.set afterWin
+    outcomeRef.set (renderOption (fun v => toString v) outcome)
+    Runtime.sleep clock 20
+    doneRef.set true
+  let _ ← Runtime.runVirtual hc e program
+  let outcome ← outcomeRef.get
+  let winnerValue ← winnerRecorded.get
+  let pendingWhenArmed ← pendingArmedRef.get
+  let pendingAfterWin ← pendingAfterRef.get
+  let done ← doneRef.get
+  IO.println s!"deadlineCancel|scenario=DC2|outcome={outcome}|winnerValue={winnerValue}|pendingWhenArmed={pendingWhenArmed}|pendingAfterWin={pendingAfterWin}|done={done}"
+  return 0
+
+/-- **DC3 — loser cancellation runs the body's cleanup path exactly once.**
+
+The loser body parks on `Runtime.awaitPromiseE hooks p` inside `Task.Async.«finally»`; its finalizer parks on
+`q`, records `fin` into the count and resolves `p`. After the race returns `none`, the root records
+`sizeBeforeFin`, releases `q`, awaits `p` through a separate root `Hooks` instance, advances, and records
+`finCount` and `sizeAfterFin`.
+
+Diagnostic: `lake exe controls --deadline-cancel-dc3`. -/
+private def deadlineCancelDc3 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let finHooks ← Runtime.Hooks.new
+  let p ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let q ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let finCountRef ← IO.mkRef (0 : Nat)
+  let beforeRef ← IO.mkRef (0 : Nat)
+  let afterRef ← IO.mkRef (0 : Nat)
+  let outcomeRef ← IO.mkRef "error"
+  let rootHooks ← Runtime.Hooks.new
+  let finRun : LeanIn.Task.Async Unit := do
+    let _ ← Runtime.awaitPromiseE finHooks q
+    finCountRef.modify (· + 1)
+    let _ ← LeanIn.Task.Async.ofIO ((IO.Promise.resolve (.ok ()) p) : IO Unit)
+  let loser : LeanIn.Task.Async Unit :=
+    LeanIn.Task.Async.«finally» (do
+      let _ ← Runtime.awaitPromiseE hooks p
+      pure ()) finRun
+  let program : LeanIn.Task.Async Unit := do
+    let outcome ← Runtime.withDeadline hooks clock 10 loser
+    outcomeRef.set (renderOption (fun (_ : Unit) => "unit") outcome)
+    let before ← LeanIn.Task.Async.ofIO (Runtime.Hooks.size hooks)
+    beforeRef.set before
+    let _ ← LeanIn.Task.Async.ofIO ((IO.Promise.resolve (.ok ()) q) : IO Unit)
+    let _ ← Runtime.awaitPromiseE rootHooks p
+    Runtime.sleep clock 5
+    let after ← LeanIn.Task.Async.ofIO (Runtime.Hooks.size hooks)
+    afterRef.set after
+    Runtime.sleep clock 25
+  let _ ← Runtime.runVirtual hc e program
+  let outcome ← outcomeRef.get
+  let finCount ← finCountRef.get
+  let sizeBeforeFin ← beforeRef.get
+  let sizeAfterFin ← afterRef.get
+  IO.println s!"deadlineCancel|scenario=DC3|outcome={outcome}|finCount={finCount}|sizeBeforeFin={sizeBeforeFin}|sizeAfterFin={sizeAfterFin}"
+  return 0
+
+/-- **DC4 — a parked loser settles through its own path and nothing is withdrawn.**
+
+The loser spawns a child that runs `Channel.recv ch` and parks awaiting that child; after the deadline wins
+at instant 10 the root sends `41`, yields on the harness clock, then reads `tryRecv` and whether the loser
+recorded a post-receive marker.
+
+Diagnostic: `lake exe controls --deadline-cancel-dc4`. -/
+private def deadlineCancelDc4 : IO UInt32 := do
+  let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+  let hooks ← Runtime.Hooks.new
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := Runtime.sharedPush e
+  let events ← IO.mkRef ([] : List String)
+  let outcomeRef ← IO.mkRef "error"
+  let channelAfterRef ← IO.mkRef "error"
+  let loser : LeanIn.Task.Async Unit := do
+    events.modify (· ++ ["start"])
+    let recvTask ← LeanIn.Task.Async.spawn (LeanIn.Task.Sync.Channel.recv ch)
+    let _ ← LeanIn.Task.Async.await recvTask
+    events.modify (· ++ ["postRecv"])
+  let program : LeanIn.Task.Async Unit := do
+    let outcome ← Runtime.withDeadline hooks clock 10 loser
+    outcomeRef.set (renderOption (fun (_ : Unit) => "unit") outcome)
+    let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.trySend ch 41 push)
+    Runtime.sleep clock 5
+    let after ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.tryRecv ch push)
+    channelAfterRef.set (renderRecvResult after)
+  let _ ← Runtime.runVirtual hc e program
+  let outcome ← outcomeRef.get
+  let recorded ← events.get
+  let started := recorded.contains "start"
+  let postRecv := recorded.contains "postRecv"
+  let channelAfter ← channelAfterRef.get
+  IO.println s!"deadlineCancel|scenario=DC4|outcome={outcome}|start={started}|channelAfter={channelAfter}|postRecv={postRecv}"
+  return 0
+
+/-- **DC5 — a mid-leaf loser finishes and its result is discarded.**
+
+The loser parks on `Runtime.awaitTaskE hooks leafTask`; the leaf is a stock `IO.asTask` gated on a promise and
+records `leafRan` in its own body after the gate resolves. After the race returns `none` the root resolves the
+gate, joins the leaf through a separate root `Hooks` instance, advances past its wake, and records the loser's
+events and `done`.
+
+Diagnostic: `lake exe controls --deadline-cancel-dc5`. -/
+private def deadlineCancelDc5 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let rootHooks ← Runtime.Hooks.new
+  let g ← (IO.Promise.new : IO (IO.Promise Unit))
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let events ← IO.mkRef ([] : List String)
+  let leafRanRef ← IO.mkRef false
+  let outcomeRef ← IO.mkRef "error"
+  let doneRef ← IO.mkRef false
+  let leafTask ← IO.asTask (do
+      let _ ← IO.wait (IO.Promise.result? g)
+      leafRanRef.set true
+      pure (.ok (42 : Nat) : Except IO.Error Nat)) _root_.Task.Priority.dedicated
+  let loser : LeanIn.Task.Async Unit := do
+    events.modify (· ++ ["start"])
+    let _ ← Runtime.awaitTaskE hooks leafTask
+    events.modify (· ++ ["postLeaf"])
+  let program : LeanIn.Task.Async Unit := do
+    let outcome ← Runtime.withDeadline hooks clock 10 loser
+    outcomeRef.set (renderOption (fun (_ : Unit) => "unit") outcome)
+    let _ ← LeanIn.Task.Async.ofIO ((IO.Promise.resolve () g) : IO Unit)
+    let _ ← Runtime.awaitTaskE rootHooks leafTask
+    Runtime.sleep clock 5
+    doneRef.set true
+  let _ ← Runtime.runVirtual hc e program
+  let outcome ← outcomeRef.get
+  let recorded ← events.get
+  let started := recorded.contains "start"
+  let leafRan ← leafRanRef.get
+  let postLeaf := recorded.contains "postLeaf"
+  let done ← doneRef.get
+  IO.println s!"deadlineCancel|scenario=DC5|outcome={outcome}|start={started}|leafRan={leafRan}|postLeaf={postLeaf}|done={done}"
+  return 0
+
+/-- **DC6 — the deadline race composes inside a spawned body.**
+
+The root records `rootBefore`, spawns a child through `Task.Async.spawn`, and joins it. The child records
+`childStart`, races a loser sleeping to instant 30 against a deadline at instant 10, suspends once more after
+the race returns, and returns that outcome; the root records `rootAfter` after the join.
+
+Diagnostic: `lake exe controls --deadline-cancel-dc6`. -/
+private def deadlineCancelDc6 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let childStartRef ← IO.mkRef false
+  let rootBeforeRef ← IO.mkRef false
+  let rootAfterRef ← IO.mkRef false
+  let outcomeRef ← IO.mkRef "error"
+  let loser : LeanIn.Task.Async Nat := do
+    Runtime.sleep clock 30
+    pure 42
+  let child : LeanIn.Task.Async (Option Nat) := do
+    childStartRef.set true
+    let outcome ← Runtime.withDeadline hooks clock 10 loser
+    Runtime.sleep clock 5
+    return outcome
+  let program : LeanIn.Task.Async Unit := do
+    rootBeforeRef.set true
+    let handle ← LeanIn.Task.Async.spawn child
+    let outcome ← LeanIn.Task.Async.await handle
+    rootAfterRef.set true
+    outcomeRef.set (renderOption (fun v => toString v) outcome)
+  let _ ← Runtime.runVirtual hc e program
+  let childOutcome ← outcomeRef.get
+  let childStart ← childStartRef.get
+  let rootBefore ← rootBeforeRef.get
+  let rootAfter ← rootAfterRef.get
+  IO.println s!"deadlineCancel|scenario=DC6|childOutcome={childOutcome}|childStart={childStart}|rootBefore={rootBefore}|rootAfter={rootAfter}"
+  return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -10366,6 +10645,12 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-machine-time" :: _ => return ← runtimeMachineTime
   | "--runtime-time" :: _ => return ← runtimeTime
   | "--runtime-time-loser" :: _ => return ← runtimeTimeLoser
+  | "--deadline-cancel-dc1" :: _ => return ← deadlineCancelDc1
+  | "--deadline-cancel-dc2" :: _ => return ← deadlineCancelDc2
+  | "--deadline-cancel-dc3" :: _ => return ← deadlineCancelDc3
+  | "--deadline-cancel-dc4" :: _ => return ← deadlineCancelDc4
+  | "--deadline-cancel-dc5" :: _ => return ← deadlineCancelDc5
+  | "--deadline-cancel-dc6" :: _ => return ← deadlineCancelDc6
   | "--runtime-read-deadline" :: rest => return ← runtimeReadDeadline rest
   | "--transport-slot-contract" :: _ => return ← transportSlotContract
   | "--transport-read-size" :: _ => return ← transportReadSizeContract
