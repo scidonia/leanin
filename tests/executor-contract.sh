@@ -2695,7 +2695,7 @@ check_sc16() {
     priority_ok "${pri#priority|}" || o3bad=1
     [ "$o1bad" -eq 0 ] ||
       fail "SC16 Then: the handle that became ready second won" \
-        "observed: winner=$winner readyOrder=$readyOrder"
+        "observed: left=$left right=$right winner=$winner readyOrder=$readyOrder loserValue=$loserValue joined=$joined"
     [ "$o2bad" -eq 0 ] ||
       fail "SC16 Then: race did not cancel its loser, or its registration was not retired" \
         "observed: winner=$rwinner loser=$rloser loserOutcome=$rlo loserRanOn=$rlr loserFinal=$rlf pendingBefore=$rpb pendingAfter=$rpa winnerRan=$rwr"
@@ -3358,6 +3358,7 @@ check_sc18() {
   bound_field emptyVictimRingBefore emptyVictimRingBefore "$steal" "SC18 Then"
   bound_field slotStolen slotStolen "$steal" "SC18 Then"
   bound_field slotVictimSlotBefore slotVictimSlotBefore "$steal" "SC18 Then"
+  bound_field thiefRingAfter thiefRingAfter "$steal" "SC18 Then"
   bound_field thiefSlotAfter thiefSlotAfter "$steal" "SC18 Then"
 
   # The three clauses are evaluated on their own named fields, in clause order, and every one is evaluated so
@@ -3374,10 +3375,10 @@ check_sc18() {
   observed: p=$p carriers=$carriersStart carrierCount1=$carrierCount1 distinctCarriers=$distinctCarriers spawnTid=$spawnTid ranTids=$ranTids carrierTids=$carrierTids")
   [ "$o2bad" -eq 0 ] ||
     then_lines+=("SC18 Then: a thief took more than one element from the victim's ring
-  observed: victimRingBefore=$victimRingBefore victimRingAfter=$victimRingAfter victimSlotBefore=$victimSlotBefore victimSlotAfter=$victimSlotAfter slotStolen=$slotStolen slotVictimSlotBefore=$slotVictimSlotBefore stolen=$stolen thiefSlotAfter=$thiefSlotAfter stolenFromEmpty=$stolenFromEmpty")
+  observed: victimRingBefore=$victimRingBefore victimRingAfter=$victimRingAfter victimSlotBefore=$victimSlotBefore victimSlotAfter=$victimSlotAfter slotStolen=$slotStolen slotVictimSlotBefore=$slotVictimSlotBefore stolen=$stolen thiefSlotAfter=$thiefSlotAfter stolenFromEmpty=$stolenFromEmpty emptyVictimRingBefore=$emptyVictimRingBefore thiefRingAfter=$thiefRingAfter")
   [ "$o3bad" -eq 0 ] ||
     then_lines+=("SC18 Then: not every carrier was parked when the push arrived
-  observed: p=$p parkedBefore=$parkedBefore readyBefore=$readyBefore ranTid=$ranTid inWorkerTids=$inWorkerTids wokeRounds=$wokeRounds ran1=$ran1 ran2=$ran2 inFlightAfter=$inFlightAfter pendingHooks=$pendingHooks")
+  observed: p=$p parkedBefore=$parkedBefore readyBefore=$readyBefore ranTid=$ranTid inWorkerTids=$inWorkerTids wokeRounds=$wokeRounds ran1=$ran1 ran2=$ran2 inFlightAfter=$inFlightAfter pendingHooks=$pendingHooks spawnTid=$spawnTid bound=$bound scaleN=$scaleN remaining=$remaining")
   if [ "${#then_lines[@]}" -ne 0 ]; then
     local line
     for line in "${then_lines[@]}"; do printf '%s\n' "$line" >&2; done
