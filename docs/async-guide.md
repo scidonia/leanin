@@ -57,7 +57,7 @@ These are the forms that compile. Anything else in `await` position is rejected 
 | `Foo.spawn push c …`                                    | `RawCell payload` (the child's completion handle) |
 | `RawCell.await h`                                       | the cell's value                                  |
 | `RawCell.new` / `RawCell.resolve cell v`                | `RawCell α` / `Unit`                              |
-| `Runtime.selectRaw h0 h1`                               | `Nat × α` (the winning index and value)           |
+| `VM.selectRaw h0 h1`                                    | `Nat × α` (the winning index and value)           |
 | `VM.runAsync m`                                         | the interpreted machine's result                  |
 | `LeanIn.Async.Machine.awaitOp` / `LeanIn.Async.awaitOp` | the selected `Awaitable` result type              |
 
@@ -188,7 +188,7 @@ async def helloBody (c : LeanIn.Runtime.Conn) (push : LeanIn.Task.Item → BaseI
     await (helloAfter.spawn push c clock 1 "hello".toUTF8)
   let hSlow : LeanIn.Runtime.RawCell (Except IO.Error ByteArray) :=
     await (helloAfter.spawn push c clock 25 "slow".toUTF8)
-  let winner : Nat × Except IO.Error ByteArray := await (LeanIn.Runtime.selectRaw hFast hSlow)
+  let winner : Nat × Except IO.Error ByteArray := await (LeanIn.Runtime.VM.selectRaw hFast hSlow)
   match winner.2 with
   | .ok body => return body
   | .error e => throw e
@@ -221,7 +221,7 @@ The accept loop chooses between this and the close-after-one machine; both are s
 | job                               | primitive in this page                      |
 | --------------------------------- | ------------------------------------------- |
 | fan out and join a specific child | `Foo.spawn push c …` then `RawCell.await h` |
-| take the first of two completions | `Runtime.selectRaw h0 h1`                   |
+| take the first of two completions | `VM.selectRaw h0 h1`                        |
 | bound a read                      | `Io.recvTimeoutRaw c clock.schedule d size` |
 | wait a stated interval            | `Io.sleepRaw clock.schedule d`              |
 | keep a connection alive           | `recurse` with the connection carried       |

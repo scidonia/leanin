@@ -155,7 +155,7 @@ baseline `0`. No `Pinned.spawn` scheduling order is assumed.
 
 **API semantics.** `.ok` means the request was accepted/enqueued, or the task was already terminal and the request was an idempotent no-op; it never promises completion. An unavailable/closed route returns `.error` before any stale native access and leaves the old owner queue unchanged. The first-request `targetDelta` is the only expected pre-fix red; the duplicate and stale controls are evidence, not red.
 
-**Run gate.** A single global `Io.stop` teardown follows all public routes; no per-route stop sits between them. Before any PA10 snapshot/run, the planner must prove Net-owned close/rejection is serialized before completion triggers `shutdownAndFree`, and every PA10 D7/native wake is guarded. Until that proof is recorded, the scenario is not executed.
+**Run gate.** A single global `Io.stop` teardown follows all public routes; no per-route stop sits between them. Before any PA10 snapshot/run, the plan must record proof that Net-owned close/rejection is serialized before completion triggers `shutdownAndFree`, and every PA10 D7/native wake is guarded. Until that proof is recorded, the scenario is not executed.
 
 **Expected pre-fix own-Then failure.** On the authorized Net-only API-bearing reconstruction, the isolated target cut removes only publication of the foreign owner-lane wake; the request is accepted into the captured owner's owner-only lane and cancellation, finalizer, and settlement behavior are unchanged. All controls above must pass first. Then `targetDelta = 0` is reported as PA10's sole own-Then red; the fixed implementation has `targetDelta = 1`. A control/setup/gate failure or hang is not a red.
 
