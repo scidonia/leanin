@@ -70,8 +70,7 @@ The winner is `select`'s winner — the first branch to become ready, with list 
 branches already resolved at the call — and no fairness or winner-order promise is added. The non-selected
 branches keep running: `select` cancels nothing and the spawned children are ordinary spawned computations,
 so a losing branch is not stopped — a losing channel receive stays parked and consumes a later message, a
-losing timer still fires when its deadline passes. A caller that wants the losers gone settles or cancels the
-children itself. -/
+losing timer still fires when its deadline passes. -/
 @[macro selectTerm] meta def expandSelect : Macro := fun stx =>
   withFreshMacroScope do
     let arms := stx.getArgs[1]!.getArgs
