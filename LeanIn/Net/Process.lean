@@ -187,9 +187,11 @@ public def spawn (file : String) (args : Array String := #[]) (cwd : String := "
           | .ok (.error (status, name)) => throw (.spawnFailed status name)
           | .ok (.ok handle) => pure handle
 
-/-- **Launch a child process pinned to the calling step's owner route.** The parameter shape and the local
-NUL and `=` validation are `spawn`'s, so a malformed input is the same `.refused` before any loop work and a
-libuv launch failure is the same `.spawnFailed` carrying the status and executable name.
+/-- **Launch a child process pinned to the calling step's owner route.** The parameter shape is `spawn`'s
+original four parameters without the stdio fd options (a pinned spawn keeps its three pipe-backed ends and
+passes all-`none` to the runtime), and the local NUL and `=` validation are `spawn`'s, so a malformed input is
+the same `.refused` before any loop work and a libuv launch failure is the same `.spawnFailed` carrying the
+status and executable name.
 
 The launch requires the calling step's owner-route capability: the step must carry the owner's settlement
 capability and a current firing identity naming that lane, and its carrier loop must be the thread's own loop
