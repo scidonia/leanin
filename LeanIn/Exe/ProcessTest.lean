@@ -27,6 +27,8 @@ Child modes:
   driver holds that writer through kill and reap, so a failed driver releases the child by EOF;
 * `child echo` — write one fixed banner on stderr, then echo every byte read from stdin to stdout until stdin
   ends;
+* `child echo3 <nbytes>` — read exactly `nbytes` from stdin, write them back to stdout, write one fixed banner
+  on stderr, and exit 0;
 * `child env <report> <key>...` — write one `env|<key>|<1|0>|<value>` line per key to the report file, reading
   each value from the child's own environment.
 
@@ -48,6 +50,9 @@ Driver records, one line each and flushed:
 * `process|stdio|route=<route>|case=<label>|op=write|channel=stdin|bytes=<hex>|accepted=<decimal>`;
 * `process|stdio|route=<route>|case=<label>|op=close|channel=<channel>|result=ok`;
 * `process|stdio|route=<route>|case=<label>|op=eof|channel=<channel>|after=<decimal>|chunks=<decimal>`.
+* `process|spawn|route=<route>|case=<label>|result=ok|pid=<decimal>|stdin=<some|none>|stdout=<some|none>|stderr=<some|none>`
+  — the sf modes bind each stdio accessor's kind on the spawn record (`some` managed pipe, `none` caller-owned
+  inherited descriptor); the sf modes take the inherited descriptor number as their last argument.
 
 An invalid environment entry is refused locally with the `result=refused` record; a spawn failure or a produced
 process for that entry makes the driver exit nonzero. An operation refused while the driver records it is
@@ -199,6 +204,12 @@ private def readUntilEof (stream : Stream) (conn : LeanIn.Runtime.Conn) :
 private def concatChunks (chunks : Array ByteArray) : ByteArray :=
   chunks.toList.foldl (fun acc chunk => acc ++ chunk) ByteArray.empty
 
+/-- Require a managed pipe end from a spawn that requested `none` for that channel. -/
+private def requireConn (what : String) :
+    Option LeanIn.Runtime.Conn → LeanIn.Task.EAsync IO.Error LeanIn.Runtime.Conn
+  | some c => pure c
+  | none => throw (.userError s!"processTest: the {what} pipe end was absent on a pipe-backed spawn")
+
 private structure EnvObservation where
   key : String
   present : Bool
@@ -263,6 +274,32 @@ private def childEcho : IO UInt32 := do
       out.write chunk
       out.flush
   return 0
+
+/-- Read exactly `nbytes` from stdin, write them back to stdout, write the fixed banner on stderr, and exit 0. A
+missing byte at end of stream or an unparsable count is a child setup failure. -/
+private def childEcho3 (nText : String) : IO UInt32 := do
+  match nText.toNat? with
+  | none =>
+      IO.eprintln s!"processTest child: invalid echo3 byte count [{nText}]"
+      return 2
+  | some n => do
+      let inp ← IO.getStdin
+      let out ← IO.getStdout
+      let mut remaining := n
+      let mut buf := ByteArray.empty
+      while remaining > 0 do
+        let chunk ← inp.read remaining.toUSize
+        if chunk.isEmpty then
+          IO.eprintln s!"processTest child: echo3 reached EOF with {remaining} bytes missing"
+          return 2
+        buf := buf ++ chunk
+        remaining := remaining - chunk.size
+      out.write buf
+      out.flush
+      let err ← IO.getStderr
+      err.write stderrBanner.toUTF8
+      err.flush
+      return 0
 
 private def childEnvReport (path : String) (keys : List String) : IO UInt32 := do
   let mut out := ""
@@ -835,9 +872,9 @@ private def c6Program (self : String) : LeanIn.Task.EAsync IO.Error Unit := do
   match ← describeSpawn route "roundtrip" r with
   | none => throw (.userError "processTest: the stdio child was not spawned")
   | some p => do
-      let stdinC := LeanIn.Net.Process.stdin p
-      let stdoutC := LeanIn.Net.Process.stdout p
-      let stderrC := LeanIn.Net.Process.stderr p
+      let stdinC ← requireConn "stdin" (LeanIn.Net.Process.stdin p)
+      let stdoutC ← requireConn "stdout" (LeanIn.Net.Process.stdout p)
+      let stderrC ← requireConn "stderr" (LeanIn.Net.Process.stderr p)
       let stream := LeanIn.Net.Pipe.connectedStream
       let accepted ← writeAll stream stdinC stdioPayload
       monadLift (say
@@ -862,9 +899,9 @@ private def c7Program (self : String) : LeanIn.Task.EAsync IO.Error Unit := do
   match ← describeSpawn route "eof" r with
   | none => throw (.userError "processTest: the stdio child was not spawned")
   | some p => do
-      let stdinC := LeanIn.Net.Process.stdin p
-      let stdoutC := LeanIn.Net.Process.stdout p
-      let stderrC := LeanIn.Net.Process.stderr p
+      let stdinC ← requireConn "stdin" (LeanIn.Net.Process.stdin p)
+      let stdoutC ← requireConn "stdout" (LeanIn.Net.Process.stdout p)
+      let stderrC ← requireConn "stderr" (LeanIn.Net.Process.stderr p)
       let stream := LeanIn.Net.Pipe.connectedStream
       let accepted ← writeAll stream stdinC stdioPayload
       monadLift (say
@@ -1173,9 +1210,9 @@ private def p1OwnerProgram {cap : Nat} (e : LeanIn.Runtime.Executor cap) (self :
   match ← describePinnedSpawn "owner" lane? r with
   | none => throw (IO.userError "processTest: the pinned echo child was not spawned")
   | some p => do
-      let stdinC := LeanIn.Net.Process.stdin p
-      let stdoutC := LeanIn.Net.Process.stdout p
-      let stderrC := LeanIn.Net.Process.stderr p
+      let stdinC ← requireConn "stdin" (LeanIn.Net.Process.stdin p)
+      let stdoutC ← requireConn "stdout" (LeanIn.Net.Process.stdout p)
+      let stderrC ← requireConn "stderr" (LeanIn.Net.Process.stderr p)
       let stream := LeanIn.Net.Pipe.connectedStream
       let accepted ← writeAll stream stdinC stdioPayload
       monadLift (say
@@ -1339,7 +1376,7 @@ private def p1bOwnerProgram {cap : Nat} (e : LeanIn.Runtime.Executor cap) (self 
   match ← describePinnedSpawn "owner" lane? r with
   | none => throw (IO.userError "processTest: the pinned echo child was not spawned")
   | some p => do
-      let stdinC := LeanIn.Net.Process.stdin p
+      let stdinC ← requireConn "stdin" (LeanIn.Net.Process.stdin p)
       let offAct : LeanIn.Task.EAsync IO.Error Unit := do
         let stream := LeanIn.Net.Pipe.connectedStream
         let accepted? : Option Nat ←
@@ -1909,8 +1946,8 @@ private def pp3OwnerProgram {cap : Nat} (e : LeanIn.Runtime.Executor cap) (self 
   match ← describeSpawn "carrier" "promote" r with
   | none => throw (.userError "processTest: the carrier echo child was not spawned")
   | some p => do
-      let stdinC := LeanIn.Net.Process.stdin p
-      let stdoutC := LeanIn.Net.Process.stdout p
+      let stdinC ← requireConn "stdin" (LeanIn.Net.Process.stdin p)
+      let stdoutC ← requireConn "stdout" (LeanIn.Net.Process.stdout p)
       servePinnedAttempt e "carrier" "promote" stdoutC (pp3PromoteBody stdinC)
       let stream := LeanIn.Net.Pipe.connectedStream
       stream.close stdinC
@@ -1922,8 +1959,8 @@ private def pp3OwnerProgram {cap : Nat} (e : LeanIn.Runtime.Executor cap) (self 
   match ← describePinnedSpawn "pinned-refusal" lane? r2 with
   | none => throw (.userError "processTest: the pinned echo child was not spawned")
   | some p => do
-      let stdinC := LeanIn.Net.Process.stdin p
-      let stdoutC := LeanIn.Net.Process.stdout p
+      let stdinC ← requireConn "stdin" (LeanIn.Net.Process.stdin p)
+      let stdoutC ← requireConn "stdout" (LeanIn.Net.Process.stdout p)
       servePinnedAttempt e "pinned" "pinned-refusal" stdoutC
         (pp3NoopBody "pinned" "pinned-refusal")
       let stream := LeanIn.Net.Pipe.connectedStream
@@ -1945,7 +1982,8 @@ route. -/
 private def pp3DefaultFinish (p : LeanIn.Net.Process.Process) :
     LeanIn.Task.EAsync IO.Error Unit := do
   let stream := LeanIn.Net.Pipe.connectedStream
-  stream.close (LeanIn.Net.Process.stdin p)
+  let stdinC ← requireConn "stdin" (LeanIn.Net.Process.stdin p)
+  stream.close stdinC
   let t ← LeanIn.Net.Process.wait p
   monadLift (say (terminationRecord "default" "default-unpromoted" t))
 
@@ -1957,9 +1995,9 @@ private def pp3Body {cap : Nat} (e : LeanIn.Runtime.Executor cap) (self : String
       match ← runDefault (pp3DefaultSpawn self) with
       | .error f => pure (.error f)
       | .ok p => do
-          let serveProg : LeanIn.Task.EAsync IO.Error Unit :=
-            servePinnedAttempt e "default" "default-unpromoted"
-              (LeanIn.Net.Process.stdout p)
+          let serveProg : LeanIn.Task.EAsync IO.Error Unit := do
+            let stdoutC ← requireConn "stdout" (LeanIn.Net.Process.stdout p)
+            servePinnedAttempt e "default" "default-unpromoted" stdoutC
               (pp3NoopBody "default" "default-unpromoted")
           match ← runCarrierProgram e serveProg with
           | .error f => pure (.error f)
@@ -2142,7 +2180,7 @@ private def ss1Phase1 (self tmp : String) : IO (Except ScenarioFailure Unit) := 
       lp.bootstrap
       LeanIn.Runtime.Io.registerCarrierLoop lp
       let prog : LeanIn.Task.EAsync IO.Error Unit := do
-        let r ← LeanIn.Net.Process.withSpawn self #["child", "block", fifo] "" none (fun _ => pure ())
+        let r ← LeanIn.Net.Process.withSpawn self #["child", "block", fifo] "" none none none none (fun _ => pure ())
         match r with
         | .ok () => monadLift (say "process|bracket|route=carrier|case=no-wait|result=ok")
         | .error (.refused message) =>
@@ -2215,7 +2253,7 @@ private def ss1Phase2b (self : String) : IO (Except ScenarioFailure Unit) := do
       let body : LeanIn.Net.Process.Process → LeanIn.Task.EAsync IO.Error Unit := fun p => do
         let t ← LeanIn.Net.Process.wait p
         monadLift (say (terminationRecord "carrier" "self-reap" t))
-      let r ← LeanIn.Net.Process.withSpawn self #["child", "exit", "7"] "" none body
+      let r ← LeanIn.Net.Process.withSpawn self #["child", "exit", "7"] "" none none none none body
       match r with
       | .ok () => monadLift (say "process|bracket|route=carrier|case=self-reap|result=ok")
       | .error (.refused message) =>
@@ -2245,7 +2283,7 @@ private def ss1Phase3 (self tmp : String) : IO (Except ScenarioFailure Unit) := 
   try
     IO.FS.withFile ⟨fifo⟩ .readWrite fun _writer => do
       let prog : LeanIn.Task.EAsync IO.Error Unit := do
-        let r ← LeanIn.Net.Process.withSpawn self #["child", "block", fifo] "" none (fun _ => pure ())
+        let r ← LeanIn.Net.Process.withSpawn self #["child", "block", fifo] "" none none none none (fun _ => pure ())
         match r with
         | .ok () => monadLift (say "process|bracket|route=default|case=no-wait|result=ok")
         | .error (.refused message) =>
@@ -2292,7 +2330,7 @@ private def ss2Phase1 (self tmp : String) : IO (Except ScenarioFailure Unit) := 
           fun _ => throw (IO.userError "ss2-body-sentinel")
         let bracket : LeanIn.Task.EAsync IO.Error
             (Except LeanIn.Net.Process.SpawnError Unit) :=
-          LeanIn.Net.Process.withSpawn self #["child", "block", fifo] "" none body
+          LeanIn.Net.Process.withSpawn self #["child", "block", fifo] "" none none none none body
         let errorRecorded ← try
             let _ ← bracket
             pure false
@@ -2350,7 +2388,7 @@ private def ss3Phase1 (self tmp : String) : IO (Except ScenarioFailure Unit) := 
             | .closed => throw (.userError "processTest: the parked channel closed instead of parking")
             | .empty => throw (.userError "processTest: the blocking receive reported empty instead of parking")
             | .value _ => throw (.userError "processTest: the parked channel delivered a value")
-          let r ← LeanIn.Net.Process.withSpawn self #["child", "block", fifo] "" none body
+          let r ← LeanIn.Net.Process.withSpawn self #["child", "block", fifo] "" none none none none body
           match r with
           | .ok () => throw (.userError "processTest: the cancelled bracket completed normally")
           | .error (.refused message) =>
@@ -2529,6 +2567,122 @@ private def ss4Mode (self tmp : String) : IO (Except ScenarioFailure Unit) := do
               | .ok () => pure (.ok ())
   catch err => pure (.error (.scenario (toString err)))
 
+/-! ## SF1–SF3 — caller-owned stdio descriptor options -/
+
+private def slotKind : Option LeanIn.Runtime.Conn → String
+  | some _ => "some"
+  | none => "none"
+
+/-- Emit an sf spawn record binding each stdio accessor's kind: `some` for a managed pipe end, `none` for a
+caller-owned inherited descriptor. -/
+private def describeFdSpawn (route label : String)
+    (r : Except LeanIn.Net.Process.SpawnError LeanIn.Net.Process.Process) :
+    LeanIn.Task.EAsync IO.Error (Option LeanIn.Net.Process.Process) := do
+  match r with
+  | .ok p =>
+      let stdinKind := slotKind (LeanIn.Net.Process.stdin p)
+      let stdoutKind := slotKind (LeanIn.Net.Process.stdout p)
+      let stderrKind := slotKind (LeanIn.Net.Process.stderr p)
+      monadLift (say
+        s!"process|spawn|route={route}|case={label}|result=ok|pid={LeanIn.Net.Process.pid p}|stdin={stdinKind}|stdout={stdoutKind}|stderr={stderrKind}")
+      pure (some p)
+  | .error (.spawnFailed status name) =>
+      monadLift (say
+        s!"process|spawn|route={route}|case={label}|result=spawnFailed|status={status}|name={name}")
+      pure none
+  | .error (.refused message) =>
+      monadLift (say
+        s!"process|spawn|route={route}|case={label}|result=refused|message={sanitize message}")
+      pure none
+
+/-- One echo roundtrip over the given caller-owned descriptor options: bind the three accessors' kinds on the
+spawn record, check they match the requested slots, write the fixed payload through the pipe-backed stdin, read
+the fixed banner through the pipe-backed stderr, close stdin, and require a zero exit. -/
+private def sfRoundtrip (route label self : String)
+    (stdinFd stdoutFd stderrFd : Option Nat)
+    (expectStdin expectStdout expectStderr : Bool) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let r ← capture (LeanIn.Net.Process.spawn self #["child", "echo"] "" none
+    stdinFd stdoutFd stderrFd)
+  match ← describeFdSpawn route label r with
+  | none => throw (.userError s!"processTest: the {label} echo child was not spawned")
+  | some p => do
+      let stdinEnd := LeanIn.Net.Process.stdin p
+      let stdoutEnd := LeanIn.Net.Process.stdout p
+      let stderrEnd := LeanIn.Net.Process.stderr p
+      if stdinEnd.isSome != expectStdin || stdoutEnd.isSome != expectStdout ||
+          stderrEnd.isSome != expectStderr then
+        throw (.userError s!"processTest: the {label} stdio kinds did not match the requested options")
+      match stdinEnd, stderrEnd with
+      | some stdinC, some stderrC => do
+          let stream := LeanIn.Net.Pipe.connectedStream
+          let accepted ← writeAll stream stdinC stdioPayload
+          monadLift (say
+            s!"process|stdio|route={route}|case={label}|op=write|channel=stdin|bytes={hexBytes stdioPayload}|accepted={accepted}")
+          let errChunks ← readChunks stream stderrC 8 stderrBanner.toUTF8.size
+          let errBytes := concatChunks errChunks
+          monadLift (say
+            s!"process|stdio|route={route}|case={label}|op=bytes|channel=stderr|bytes={hexBytes errBytes}")
+          if errBytes != stderrBanner.toUTF8 then
+            throw (.userError s!"processTest: the {label} stderr banner did not match")
+          stream.close stdinC
+          let t ← LeanIn.Net.Process.wait p
+          monadLift (say (terminationRecord route label t))
+          match t with
+          | .exited 0 => pure ()
+          | _ => throw (.userError s!"processTest: the {label} echo child did not exit 0")
+      | _, _ =>
+          throw (.userError s!"processTest: the {label} managed pipe ends were absent")
+
+private def sf1Program (self : String) (fd : Nat) : LeanIn.Task.EAsync IO.Error Unit := do
+  sfRoundtrip "default" "sf1" self none (some fd) none true false true
+  sfRoundtrip "default" "sf1-reuse" self none (some fd) none true false true
+
+private def sf2Program (self : String) (fd : Nat) : LeanIn.Task.EAsync IO.Error Unit := do
+  sfRoundtrip "default" "sf2" self none (some fd) none true false true
+
+private def sf3Program (self : String) (fd : Nat) : LeanIn.Task.EAsync IO.Error Unit := do
+  let r ← capture (LeanIn.Net.Process.spawn self
+    #["child", "echo3", toString stdioPayload.size] "" none (some fd) (some fd) (some fd))
+  match ← describeFdSpawn "default" "sf3" r with
+  | none => throw (.userError "processTest: the sf3 echo3 child was not spawned")
+  | some p => do
+      if (LeanIn.Net.Process.stdin p).isSome || (LeanIn.Net.Process.stdout p).isSome ||
+          (LeanIn.Net.Process.stderr p).isSome then
+        throw (.userError "processTest: the sf3 handle exposed a managed pipe end")
+      let t ← LeanIn.Net.Process.wait p
+      monadLift (say (terminationRecord "default" "sf3" t))
+      match t with
+      | .exited 0 => pure ()
+      | _ => throw (.userError "processTest: the sf3 echo3 child did not exit 0")
+
+private def parseFdNumber (text : String) : Except ScenarioFailure Nat :=
+  match text.toNat? with
+  | some fd => .ok fd
+  | none => .error (.setup s!"the descriptor number [{text}] is not a natural number")
+
+/-- Run a default-route sf program and release the default context its spawns used before returning. -/
+private def runDefaultStopped {α : Type} (prog : LeanIn.Task.EAsync IO.Error α) :
+    IO (Except ScenarioFailure α) := do
+  let r ← runDefault prog
+  try LeanIn.Runtime.Io.stop catch _err => pure ()
+  pure r
+
+private def sf1Mode (self fdText : String) : IO (Except ScenarioFailure Unit) :=
+  match parseFdNumber fdText with
+  | .error f => pure (.error f)
+  | .ok fd => runDefaultStopped (sf1Program self fd)
+
+private def sf2Mode (self fdText : String) : IO (Except ScenarioFailure Unit) :=
+  match parseFdNumber fdText with
+  | .error f => pure (.error f)
+  | .ok fd => runDefaultStopped (sf2Program self fd)
+
+private def sf3Mode (self fdText : String) : IO (Except ScenarioFailure Unit) :=
+  match parseFdNumber fdText with
+  | .error f => pure (.error f)
+  | .ok fd => runDefaultStopped (sf3Program self fd)
+
 end ProcessTest
 
 public def main (args : List String) : IO UInt32 := do
@@ -2536,6 +2690,7 @@ public def main (args : List String) : IO UInt32 := do
   | ["child", "exit", status] => ProcessTest.childExit status
   | ["child", "block", fifo] => ProcessTest.childBlock fifo
   | ["child", "echo"] => ProcessTest.childEcho
+  | ["child", "echo3", nbytes] => ProcessTest.childEcho3 nbytes
   | "child" :: "env" :: report :: keys => ProcessTest.childEnvReport report keys
   | ["c1", tmp, self] => ProcessTest.finish "c1" (← ProcessTest.c1Program self tmp)
   | ["c2", _tmp, self] => ProcessTest.runCarrierScenario "c2" (ProcessTest.c2Program self)
@@ -2557,7 +2712,10 @@ public def main (args : List String) : IO UInt32 := do
   | ["ss2", tmp, self] => ProcessTest.finish "ss2" (← ProcessTest.ss2Mode self tmp)
   | ["ss3", tmp, self] => ProcessTest.finish "ss3" (← ProcessTest.ss3Mode self tmp)
   | ["ss4", tmp, self] => ProcessTest.finish "ss4" (← ProcessTest.ss4Mode self tmp)
+  | ["sf1", _tmp, self, fd] => ProcessTest.finish "sf1" (← ProcessTest.sf1Mode self fd)
+  | ["sf2", _tmp, self, fd] => ProcessTest.finish "sf2" (← ProcessTest.sf2Mode self fd)
+  | ["sf3", _tmp, self, fd] => ProcessTest.finish "sf3" (← ProcessTest.sf3Mode self fd)
   | _ =>
       IO.eprintln
-        "processTest: usage: processTest c1|c2|c3|c4|c5|c6|c7|c8|c9|p1|p1b|p1c|p2|p2b|pp3|pp4|ss1|ss2|ss3|ss4 <report-dir> <self>"
+        "processTest: usage: processTest c1|c2|c3|c4|c5|c6|c7|c8|c9|p1|p1b|p1c|p2|p2b|pp3|pp4|ss1|ss2|ss3|ss4 <report-dir> <self>; processTest sf1|sf2|sf3 <report-dir> <self> <fd>"
       return 2

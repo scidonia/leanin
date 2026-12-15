@@ -13,9 +13,11 @@ committed step yields until the loop reports the result.
 
 A successful launch is a `Process`, an opaque handle. `pid` reports the child's decimal pid, `wait` awaits one
 `Termination` (`exited` with the child's own status, or `signalled` with the signal number), and `kill` delivers
-a signal to a live child. `stdin`, `stdout` and `stderr` are pure accessors to the child's three adopted
-connections; pair them with `LeanIn.Net.Pipe.connectedStream` to read and write bytes through the existing pipe
-path, exactly as for any other adopted end.
+a signal to a live child. `stdin`, `stdout` and `stderr` are pure accessors returning `some` for a managed pipe
+end and `none` for a caller-owned inherited descriptor; pair a `some` with `LeanIn.Net.Pipe.connectedStream` to
+read and write bytes through the existing pipe path, exactly as any other adopted end. `spawn`'s stdio ends each
+optionally carry a caller-owned fd (`stdinFd`/`stdoutFd`/`stderrFd`, `none` = the managed pipe); the runtime
+never closes a caller-owned fd.
 
 The environment is explicit:
 
@@ -79,7 +81,8 @@ number. The two are distinct values. -/
 abbrev Termination := LeanIn.Runtime.ProcessTermination
 
 /-- A launched child process. The representation is private to the runtime: this module exposes the pid, the
-three stdio connections, `wait` and `kill`, and nothing that could construct or corrupt a handle. -/
+stdio ends (a managed pipe connection, or `none` for a caller-owned inherited descriptor), `wait` and `kill`,
+and nothing that could construct or corrupt a handle. -/
 abbrev Process := LeanIn.Runtime.ProcessHandle
 
 /-- Capture a typed runtime failure as a value on the launch's own channel. A local loop or registration
@@ -127,6 +130,26 @@ private def spawnProblem (what : String) (file : String) (args : Array String) (
   else
     envProblem what env
 
+/-- The first supplied descriptor that cannot fit the ABI's signed 32-bit descriptor, naming the option. A
+value at or above `2^31` would truncate rather than name a descriptor; whether a well-formed descriptor is open
+is the kernel's answer, reported natively as `.spawnFailed`. -/
+private def fdProblem (what name : String) : Option Nat → Option String
+  | none => none
+  | some fd =>
+      if fd ≥ 2^31 then
+        some s!"{what}: {name} {fd} is outside the descriptor range (< 2^31)"
+      else
+        none
+
+/-- The first stdio descriptor option the ABI cannot carry, in option order. -/
+private def stdioFdProblem (what : String) (stdinFd stdoutFd stderrFd : Option Nat) : Option String :=
+  match fdProblem what "stdinFd" stdinFd with
+  | some message => some message
+  | none =>
+      match fdProblem what "stdoutFd" stdoutFd with
+      | some message => some message
+      | none => fdProblem what "stderrFd" stderrFd
+
 /-- Encode `some pairs` as the exact child environment, keeping the last value of a repeated key. The
 duplicate is removed rather than forwarded: libuv passes the vector straight to the child, and a typical
 lookup returns the first entry, which would make the contract's last-wins rule false at the child. -/
@@ -141,26 +164,37 @@ private def encodeEnv (pairs : Array (String × String)) : Array String :=
   out.reverse.toArray
 
 /-- **Launch a child process asynchronously.** `file` is the executable, `args` the arguments after its name,
-`cwd` the working directory (the empty string inherits the parent's), and `env` the child environment as above.
-A NUL byte in `file`, any argument, `cwd`, or an environment key or value, or `=` in an environment key, is
-refused locally before any loop or native submission. The launch is submitted to the calling carrier's loop, or
-the default context when the thread owns no loop; the call yields until that loop reports the launch's outcome,
-so a live child never blocks the caller. -/
+`cwd` the working directory (the empty string inherits the parent's), `env` the child environment as above, and
+`stdinFd`/`stdoutFd`/`stderrFd` each optionally name a caller-owned descriptor wired to that standard channel;
+`none` keeps the managed pipe, byte-for-byte the established behavior. A caller-owned descriptor is never closed
+by the runtime: the child receives a dup and the parent keeps ownership on every path. A supplied descriptor at
+or above `2^31` is refused locally, naming the option. A NUL byte in `file`, any argument, `cwd`, or an
+environment key or value, or `=` in an environment key, is refused locally before any loop or native submission.
+A well-formed descriptor that is not open fails natively as `.spawnFailed` carrying libuv's status. The launch
+is submitted to the calling carrier's loop, or the default context when the thread owns no loop; the call yields
+until that loop reports the launch's outcome, so a live child never blocks the caller. -/
 public def spawn (file : String) (args : Array String := #[]) (cwd : String := "")
-    (env : Option (Array (String × String)) := none) :
+    (env : Option (Array (String × String)) := none)
+    (stdinFd stdoutFd stderrFd : Option Nat := none) :
     LeanIn.Task.EAsync SpawnError Process := do
   match spawnProblem "Process.spawn" file args cwd env with
   | some message => throw (.refused message)
   | none =>
-      let encoded := env.map encodeEnv
-      match ← captureLaunch (LeanIn.Runtime.Io.processSpawn file args cwd encoded) with
-      | .error e => throw (.refused (toString e))
-      | .ok (.error (status, name)) => throw (.spawnFailed status name)
-      | .ok (.ok handle) => pure handle
+      match stdioFdProblem "Process.spawn" stdinFd stdoutFd stderrFd with
+      | some message => throw (.refused message)
+      | none =>
+          let encoded := env.map encodeEnv
+          match ← captureLaunch
+              (LeanIn.Runtime.Io.processSpawn file args cwd encoded stdinFd stdoutFd stderrFd) with
+          | .error e => throw (.refused (toString e))
+          | .ok (.error (status, name)) => throw (.spawnFailed status name)
+          | .ok (.ok handle) => pure handle
 
-/-- **Launch a child process pinned to the calling step's owner route.** The parameter shape and the local
-NUL and `=` validation are `spawn`'s, so a malformed input is the same `.refused` before any loop work and a
-libuv launch failure is the same `.spawnFailed` carrying the status and executable name.
+/-- **Launch a child process pinned to the calling step's owner route.** The parameter shape is `spawn`'s
+original four parameters without the stdio fd options (a pinned spawn keeps its three pipe-backed ends and
+passes all-`none` to the runtime), and the local NUL and `=` validation are `spawn`'s, so a malformed input is
+the same `.refused` before any loop work and a libuv launch failure is the same `.spawnFailed` carrying the
+status and executable name.
 
 The launch requires the calling step's owner-route capability: the step must carry the owner's settlement
 capability and a current firing identity naming that lane, and its carrier loop must be the thread's own loop
@@ -317,13 +351,14 @@ retained termination result. `Runtime.Scope.cancelNow` and a VM abort on their o
 dispatch no finalizer, so they are outside the guarantee. -/
 public def withSpawn (file : String) (args : Array String := #[]) (cwd : String := "")
     (env : Option (Array (String × String)) := none)
+    (stdinFd stdoutFd stderrFd : Option Nat := none)
     (body : Process → LeanIn.Task.EAsync IO.Error α) :
     LeanIn.Task.EAsync IO.Error (Except SpawnError α) :=
   ⟨fun k ctx => do
     let slot ← IO.mkRef (none : Option Process)
     let pubCell ← LeanIn.Task.Join.new
       (α := Option (LeanIn.Task.Task LaunchValue))
-    let launch := captureSpawn (spawn file args cwd env)
+    let launch := captureSpawn (spawn file args cwd env stdinFd stdoutFd stderrFd)
     let wrapped := LeanIn.Task.Async.«finally»
       (bracketBody slot pubCell launch body)
       (reap slot pubCell)
@@ -357,14 +392,17 @@ public def withSpawnPinned (file : String) (args : Array String := #[]) (cwd : S
 /-- The child's decimal pid. -/
 public def pid (process : Process) : UInt32 := LeanIn.Runtime.processPid process
 
-/-- The child's stdin (the parent's write end). Use it with `LeanIn.Net.Pipe.connectedStream`. -/
-public def stdin (process : Process) : LeanIn.Runtime.Conn := LeanIn.Runtime.processStdin process
+/-- The child's stdin (the parent's write end), `some` for the managed pipe end and `none` for a caller-owned
+inherited descriptor. Use `some` with `LeanIn.Net.Pipe.connectedStream`. -/
+public def stdin (process : Process) : Option LeanIn.Runtime.Conn := LeanIn.Runtime.processStdin process
 
-/-- The child's stdout (the parent's read end). Use it with `LeanIn.Net.Pipe.connectedStream`. -/
-public def stdout (process : Process) : LeanIn.Runtime.Conn := LeanIn.Runtime.processStdout process
+/-- The child's stdout (the parent's read end), `some` for the managed pipe end and `none` for a caller-owned
+inherited descriptor. Use `some` with `LeanIn.Net.Pipe.connectedStream`. -/
+public def stdout (process : Process) : Option LeanIn.Runtime.Conn := LeanIn.Runtime.processStdout process
 
-/-- The child's stderr (the parent's read end). Use it with `LeanIn.Net.Pipe.connectedStream`. -/
-public def stderr (process : Process) : LeanIn.Runtime.Conn := LeanIn.Runtime.processStderr process
+/-- The child's stderr (the parent's read end), `some` for the managed pipe end and `none` for a caller-owned
+inherited descriptor. Use `some` with `LeanIn.Net.Pipe.connectedStream`. -/
+public def stderr (process : Process) : Option LeanIn.Runtime.Conn := LeanIn.Runtime.processStderr process
 
 end LeanIn.Net.Process
 
