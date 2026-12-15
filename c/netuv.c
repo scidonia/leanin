@@ -5770,3 +5770,52 @@ LEAN_EXPORT lean_object *np_uv_ctx_free_counted(uint64_t handle) {
   uint32_t result = ctx_free_impl(handle, &started, &late);
   return lean_io_result_mk_ok(ctx_free_counted_result(result, started, late));
 }
+
+/* **Per-thread CPU affinity.** `sched_setaffinity(0, ...)` and `sched_getaffinity(0, ...)` act on the calling
+   thread, so the verb and the start hook both reach the mask of the thread that calls the shim. The set export
+   takes CPU indices and reports 0 applied, 1 when the platform has no affinity syscall, or 1000 + errno when a
+   syscall fails; an empty set is not special-cased, so it reaches the syscall and fails with EINVAL. The get
+   export reports the applied set as ascending CPU indices, or the empty array when the platform cannot report it
+   (a live mask is never empty, so the empty array is the unavailable marker Lean decodes into its typed refusal).
+   Everything below is guarded; the unsupported branch keeps the same ABI and reports status 1 / empty. */
+#if defined(__linux__)
+#include <sched.h>
+
+LEAN_EXPORT lean_object *np_uv_affinity_set(lean_object *cpus) {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  size_t n = lean_array_size(cpus);
+  for (size_t i = 0; i < n; i++) {
+    uint32_t cpu = lean_unbox_uint32(lean_array_get_core(cpus, i));
+    if (cpu >= (uint32_t)CPU_SETSIZE)
+      return lean_io_result_mk_ok(lean_box_uint32(1000u + (uint32_t)EINVAL));
+    CPU_SET(cpu, &set);
+  }
+  if (sched_setaffinity(0, sizeof(set), &set) != 0)
+    return lean_io_result_mk_ok(lean_box_uint32(1000u + (uint32_t)errno));
+  return lean_io_result_mk_ok(lean_box_uint32(0));
+}
+
+LEAN_EXPORT lean_object *np_uv_affinity_get(void) {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) != 0)
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(0));
+  for (int i = 0; i < CPU_SETSIZE; i++) {
+    if (CPU_ISSET(i, &set))
+      arr = lean_array_push(arr, lean_box_uint32((uint32_t)i));
+  }
+  return lean_io_result_mk_ok(arr);
+}
+#else
+LEAN_EXPORT lean_object *np_uv_affinity_set(lean_object *cpus) {
+  (void)cpus;
+  return lean_io_result_mk_ok(lean_box_uint32(1));
+}
+
+LEAN_EXPORT lean_object *np_uv_affinity_get(void) {
+  return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+}
+#endif
+

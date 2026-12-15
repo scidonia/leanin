@@ -6275,6 +6275,129 @@ def carrierStartHookContract (scenario : String) : IO UInt32 := do
     IO.eprintln "controls --carrier-start-hook takes CSH1 or CSH2"
     return 2
 
+/-! ### Per-carrier CPU affinity contract — `tests/affinity-contract.md`. -/
+
+/-- One observed affinity event: its kind (`pin` or `spawn`), the thread that recorded it, and the read-back
+CPU set rendered as comma-separated decimal indices. -/
+private abbrev AffinityEvent := String × UInt64 × String
+
+/-- The shared affinity log both records are appended to, under one mutex, with a waiter woken from the same
+critical section that appended the event its predicate reads. -/
+private structure AffinityLog where
+  events : Std.Mutex (List AffinityEvent)
+  cv     : Std.Condvar
+
+private def AffinityLog.new : IO AffinityLog := do
+  return { events := ← Std.Mutex.new ([] : List AffinityEvent), cv := ← Std.Condvar.new }
+
+private def renderAffinityCpus (cpus : List Nat) : String :=
+  String.intercalate "," (cpus.map toString)
+
+/-- Append one event, recording the thread that ran the read-back. -/
+private def AffinityLog.record (log : AffinityLog) (kind : String) (cpus : List Nat) : IO Unit := do
+  let tid ← IO.getTID
+  log.events.atomically do
+    set ((← get) ++ [(kind, tid, renderAffinityCpus cpus)])
+    log.cv.notifyAll
+
+/-- Wait, by the log's own predicate, until `n` events of `kind` have been recorded. No clock is read: the wait
+is the event list's condition variable and the predicate re-checks the list under its lock. -/
+private def AffinityLog.waitFor (log : AffinityLog) (kind : String) (n : Nat) : IO Unit :=
+  log.events.atomicallyOnce log.cv
+    (pred := do return n <= (← get).countP (fun e => e.1 == kind))
+    (k := pure ())
+
+/-- Print the selected scenario's skip record and answer true when the host exposes fewer than two CPUs in its
+allowed set (or cannot report the set), so a scenario never silently passes on a single-CPU host. -/
+private def affinityHostSkip (scenario : String) : IO Bool := do
+  let allowed ← try
+      pure (some (← LeanIn.Runtime.Io.getCarrierAffinity))
+    catch _ =>
+      IO.println s!"carrierAffinity|scenario={scenario}|skip|cpus=0|reason=CPU affinity unavailable"
+      pure none
+  match allowed with
+  | none => return true
+  | some cpus =>
+    if cpus.length < 2 then
+      IO.println s!"carrierAffinity|scenario={scenario}|skip|cpus={cpus.length}|reason=host exposes fewer than 2 CPUs"
+      return true
+    return false
+
+/-- **AA1 — the verb pins the calling carrier, read-back equality.** One carrier on worker 0 drains a pinned
+item pre-staged on its lane; the item sets CPU 0 through the verb and reads the applied set back on the same
+thread. The control thread waits for the `pin` record, stops and joins, then prints the carriers' `tids`. -/
+private def carrierAffinityAA1 : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 5
+  let log ← AffinityLog.new
+  e.pushPinnedRaw 0
+    (LeanIn.Task.Item.sendable (LeanIn.Task.Item.ofAction do
+      LeanIn.Runtime.Io.setCarrierAffinity [0]
+      let cpus ← LeanIn.Runtime.Io.getCarrierAffinity
+      log.record "pin" cpus)).val
+  let carriers ← LeanIn.Runtime.startCarriersWith e 0 1 (fun _ => pure ())
+  log.waitFor "pin" 1
+  carriers.stop
+  carriers.join
+  let events ← log.events.atomically do return (← get)
+  let tids ← carriers.tids
+  for (kind, tid, cpus) in events do
+    IO.println s!"carrierAffinity|scenario=AA1|{kind}|tid={tid}|cpus={cpus}"
+  IO.println s!"carrierAffinity|scenario=AA1|tids|tids={String.intercalate "," (tids.map toString)}"
+  return 0
+
+/-- **AA2 — the verb on a non-carrier thread refuses with the typed voice.** No executor and no carrier: the
+control thread calls the verb, catches the refusal, and records the predicate result and render beside the
+stable expected message. -/
+private def carrierAffinityAA2 : IO UInt32 := do
+  let mut matched := false
+  let mut message := ""
+  try
+    LeanIn.Runtime.Io.setCarrierAffinity [0]
+  catch err =>
+    matched := LeanIn.Runtime.Io.isAffinityNoCarrier err
+    message := err.toString
+  IO.println s!"carrierAffinity|scenario=AA2|refuse|matched={matched}|message={message}|expected={LeanIn.Runtime.Io.affinityNoCarrierMessage}"
+  return 0
+
+/-- **AA3 — spawn-time pinning via the start hook option.** Three carriers on workers 0–2 launch through
+`startCarriersWith` with `pinnedStartHook [0] hookBody`; each hook body records its own thread and read-back and
+holds at the gate while the control thread waits for all three `spawn` records, then stops and joins. -/
+private def carrierAffinityAA3 : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 5
+  let log ← AffinityLog.new
+  let release ← Event.new
+  let carriers ← LeanIn.Runtime.startCarriersWith e 0 3
+    (LeanIn.Runtime.Io.pinnedStartHook [0] (fun _worker => do
+      let cpus ← LeanIn.Runtime.Io.getCarrierAffinity
+      log.record "spawn" cpus
+      Event.wait release))
+  log.waitFor "spawn" 3
+  Event.signal release
+  carriers.stop
+  carriers.join
+  let events ← log.events.atomically do return (← get)
+  let tids ← carriers.tids
+  for (kind, tid, cpus) in events do
+    IO.println s!"carrierAffinity|scenario=AA3|{kind}|tid={tid}|cpus={cpus}"
+  IO.println s!"carrierAffinity|scenario=AA3|tids|tids={String.intercalate "," (tids.map toString)}"
+  return 0
+
+/-- The `--carrier-affinity` entry: run `AA1`, `AA2` or `AA3`. -/
+def carrierAffinity (scenario : String) : IO UInt32 := do
+  match scenario with
+  | "AA1" =>
+    if ← affinityHostSkip "AA1" then return 0
+    carrierAffinityAA1
+  | "AA2" =>
+    if ← affinityHostSkip "AA2" then return 0
+    carrierAffinityAA2
+  | "AA3" =>
+    if ← affinityHostSkip "AA3" then return 0
+    carrierAffinityAA3
+  | _ =>
+    IO.eprintln "controls --carrier-affinity takes AA1, AA2 or AA3"
+    return 2
+
 /-- One arm's service, reduced to the operations the driver calls. The arm fixes the body and the route by
 building its own service — `Service.newLocal` for the affine arms, `Service.new` for the ordinary one — so the
 driver is the same for every arm and the service shapes stay distinct types. -/
@@ -11117,6 +11240,8 @@ def runMode (args : List String) : IO UInt32 := do
     return ← StopDrain.stopDrainContract (rest.head?.getD "")
   | "--carrier-start-hook" :: rest =>
     return ← ServiceAffinity.carrierStartHookContract (rest.head?.getD "")
+  | "--carrier-affinity" :: rest =>
+    return ← ServiceAffinity.carrierAffinity (rest.head?.getD "")
   | "--runtime-connect" :: _ => return ← runtimeConnect
   | "--per-loop-context" :: _ => return ← perLoopContext
   | "--runtime-drain" :: _ => return ← runtimeDrain
