@@ -19,6 +19,8 @@
 #   nix develop -c bash tests/tcp-client-contract.sh PS3   # pinned stream dictionary recv? stop-first
 #   nix develop -c bash tests/tcp-client-contract.sh PB1   # born-pinned body route, done arm
 #   nix develop -c bash tests/tcp-client-contract.sh PB2   # born-pinned body route, lost arm
+#   nix develop -c bash tests/tcp-client-contract.sh PB3   # born-pinned body route, foreign-identity refusal
+#   nix develop -c bash tests/tcp-client-contract.sh PB4   # born-pinned body route, reusable closure retry
 #
 # The fixture is local only. A watchdog bounds a hang; it does not establish timing or causality.
 set -u -o pipefail
@@ -1133,6 +1135,286 @@ with open(os.environ["PB2_PEER_RECORD"], "w") as f:
   note "PB2|ok|$output|peer=$peer"
 }
 
+pb3() {
+  local port output rc peer
+  PB3_PAYLOAD='pb-refuse-control' PB3_PEER_RECORD="$tmp/pb3.peer" python3 -u -c '
+import os, socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(8)
+print(s.getsockname()[1], flush=True)
+accepted = 0
+first = b""
+closed = False
+s.settimeout(0.5)
+while True:
+    try:
+        c, _ = s.accept()
+    except socket.timeout:
+        break
+    accepted += 1
+    c.settimeout(2.0)
+    buf = b""
+    try:
+        while True:
+            chunk = c.recv(4096)
+            if not chunk:
+                closed = True
+                break
+            buf += chunk
+            c.sendall(chunk)
+    except socket.timeout:
+        pass
+    c.close()
+    if not first and buf:
+        first = buf
+s.close()
+fields = [f"accepted={accepted}"]
+if first:
+    fields.append(f"round1Hex={first.hex()}")
+fields.append("peerClosed=" + ("yes" if closed else "no"))
+with open(os.environ["PB3_PEER_RECORD"], "w") as f:
+    f.write("peer|pinnedbodyrefuse|" + "|".join(fields) + "\n")
+' >"$tmp/pb3.port" 2>"$tmp/pb3.fixture.err" &
+  server_pid=$!
+  port="$(echo_port "$tmp/pb3.port")" || setup_error "the PB3 refusal fixture did not report its port"
+  output="$(bounded "$EXE" pinnedbodyrefuse "$port" 2>"$tmp/pb3.client.err")"
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    setup_error "the PB3 invocation outlived the watchdog" \
+      "stdout: [$output]" "stderr: [$(tr '\n' ' ' <"$tmp/pb3.client.err")]" \
+      "fixture: [$(tr '\n' ' ' <"$tmp/pb3.fixture.err")]"
+  fi
+  [ "$rc" -eq 0 ] || {
+    note "PB3 exit=$rc stdout=[$output] stderr=[$(tr '\n' ' ' <"$tmp/pb3.client.err")]"
+    return 1
+  }
+  if ! wait_peer_record "$tmp/pb3.peer" "$server_pid"; then
+    note "PB3 peer fixture did not record its observation: [$(tr '\n' ' ' <"$tmp/pb3.fixture.err")]"
+    return 1
+  fi
+  wait "$server_pid" 2>/dev/null || true
+  server_pid=""
+  case "$output" in
+    '' | *$'\n'*) note "PB3 did not print exactly one client record line: [$output]"; return 1 ;;
+  esac
+  peer="$(cat "$tmp/pb3.peer" 2>/dev/null || true)"
+  case "$peer" in
+    '' | *$'\n'*) note "PB3 peer did not print exactly one record line: [$peer]"; return 1 ;;
+  esac
+
+  pb_parse_record "$output" 'tcpClient|pinnedbodyrefuse|' "PB3 client record" || return 1
+  pb_no_failure "PB3 client record" || return 1
+  pb_require outcome "PB3 client record" || return 1
+  [ "$PB_VALUE" = refused ] || { note "PB3 outcome expected [refused], got [$PB_VALUE] in [$output]"; return 1; }
+  pb_require refusalType "PB3 client record" || return 1
+  [ "$PB_VALUE" = local ] || { note "PB3 refusalType expected [local], got [$PB_VALUE] in [$output]"; return 1; }
+  pb_require refusalDetail "PB3 client record" || return 1
+  [ "$PB_VALUE" = 'Runtime.connectPinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership' ] || {
+    note "PB3 refusalDetail unexpected: [$PB_VALUE] in [$output]"
+    return 1
+  }
+  pb_require bodyRuns "PB3 client record" || return 1
+  [ "$PB_VALUE" = 0 ] || { note "PB3 bodyRuns expected [0], got [$PB_VALUE] in [$output]"; return 1; }
+  pb_require control "PB3 client record" || return 1
+  [ "$PB_VALUE" = done ] || { note "PB3 control expected [done], got [$PB_VALUE] in [$output]"; return 1; }
+  pb_require controlEcho "PB3 client record" || return 1
+  [ "$PB_VALUE" = pb-refuse-control ] || { note "PB3 controlEcho expected [pb-refuse-control], got [$PB_VALUE] in [$output]"; return 1; }
+  local control_echo="$PB_VALUE"
+
+  local expected
+  expected="$(pb_hex_of 'pb-refuse-control')"
+  [ -n "$expected" ] || setup_error "PB3 expected payload hex is empty"
+  pb_require controlEchoHex "PB3 client record" || return 1
+  pb_hex_ok "$PB_VALUE" || { note "PB3 controlEchoHex is not lowercase hex: [$PB_VALUE]"; return 1; }
+  [ "$PB_VALUE" = "$expected" ] || {
+    note "PB3 controlEchoHex [$PB_VALUE] does not equal control payload hex [$expected]"
+    return 1
+  }
+  [ "$PB_VALUE" = "$(pb_hex_of "$control_echo")" ] || {
+    note "PB3 controlEchoHex [$PB_VALUE] does not equal controlEcho bytes [$control_echo]"
+    return 1
+  }
+  local client_hex="$PB_VALUE"
+
+  pb_parse_record "$peer" 'peer|pinnedbodyrefuse|' "PB3 peer record" || return 1
+  pb_require accepted "PB3 peer record" || return 1
+  [ "$PB_VALUE" = 1 ] || { note "PB3 peer accepted expected [1], got [$PB_VALUE] in [$peer]"; return 1; }
+  pb_require round1Hex "PB3 peer record" || return 1
+  pb_hex_ok "$PB_VALUE" || { note "PB3 peer round1Hex is not lowercase hex: [$PB_VALUE]"; return 1; }
+  [ "$PB_VALUE" = "$expected" ] || {
+    note "PB3 peer round1Hex [$PB_VALUE] does not equal control payload hex [$expected]"
+    return 1
+  }
+  [ "$PB_VALUE" = "$client_hex" ] || {
+    note "PB3 peer round1Hex [$PB_VALUE] does not equal client controlEchoHex [$client_hex]"
+    return 1
+  }
+  pb_require peerClosed "PB3 peer record" || return 1
+  [ "$PB_VALUE" = yes ] || { note "PB3 peerClosed expected [yes], got [$PB_VALUE] in [$peer]"; return 1; }
+  note "PB3|ok|$output|peer=$peer"
+}
+
+pb4() {
+  local port output rc peer
+  PB4_PAYLOAD1='pb4-episode1' PB4_PAYLOAD2='pb4-episode2' PB4_PEER_RECORD="$tmp/pb4.peer" python3 -u -c '
+import os, socket
+p1 = os.environ["PB4_PAYLOAD1"].encode()
+p2 = os.environ["PB4_PAYLOAD2"].encode()
+def read_exact(c, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = c.recv(n - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(2)
+print(s.getsockname()[1], flush=True)
+c1, _ = s.accept()
+c1.settimeout(5.0)
+b1 = read_exact(c1, len(p1))
+if b1:
+    c1.sendall(b1)
+c1.close()
+c2, _ = s.accept()
+c2.settimeout(5.0)
+b2 = read_exact(c2, len(p2))
+if b2:
+    c2.sendall(b2)
+closed = False
+try:
+    while True:
+        chunk = c2.recv(4096)
+        if not chunk:
+            closed = True
+            break
+except socket.timeout:
+    pass
+c2.close()
+s.close()
+fields = [
+    f"conn1Rounds={1 if b1 else 0}",
+    f"conn1Round1Hex={b1.hex()}",
+    "conn1ClosedAfter=1",
+    f"conn2Rounds={1 if b2 else 0}",
+    f"conn2Round1Hex={b2.hex()}",
+    "conn2PeerClosed=" + ("yes" if closed else "no"),
+]
+with open(os.environ["PB4_PEER_RECORD"], "w") as f:
+    f.write("peer|pinnedbodyretry|" + "|".join(fields) + "\n")
+' >"$tmp/pb4.port" 2>"$tmp/pb4.fixture.err" &
+  server_pid=$!
+  port="$(echo_port "$tmp/pb4.port")" || setup_error "the PB4 retry fixture did not report its port"
+  output="$(bounded "$EXE" pinnedbodyretry "$port" 2>"$tmp/pb4.client.err")"
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    setup_error "the PB4 invocation outlived the watchdog" \
+      "stdout: [$output]" "stderr: [$(tr '\n' ' ' <"$tmp/pb4.client.err")]" \
+      "fixture: [$(tr '\n' ' ' <"$tmp/pb4.fixture.err")]"
+  fi
+  [ "$rc" -eq 0 ] || {
+    note "PB4 exit=$rc stdout=[$output] stderr=[$(tr '\n' ' ' <"$tmp/pb4.client.err")]"
+    return 1
+  }
+  if ! wait_peer_record "$tmp/pb4.peer" "$server_pid"; then
+    note "PB4 peer fixture did not record its observation: [$(tr '\n' ' ' <"$tmp/pb4.fixture.err")]"
+    return 1
+  fi
+  wait "$server_pid" 2>/dev/null || true
+  server_pid=""
+  case "$output" in
+    '' | *$'\n'*) note "PB4 did not print exactly one client record line: [$output]"; return 1 ;;
+  esac
+  peer="$(cat "$tmp/pb4.peer" 2>/dev/null || true)"
+  case "$peer" in
+    '' | *$'\n'*) note "PB4 peer did not print exactly one record line: [$peer]"; return 1 ;;
+  esac
+
+  pb_parse_record "$output" 'tcpClient|pinnedbodyretry|' "PB4 client record" || return 1
+  pb_no_failure "PB4 client record" || return 1
+  pb_require episode1 "PB4 client record" || return 1
+  [ "$PB_VALUE" = lost ] || { note "PB4 episode1 expected [lost], got [$PB_VALUE] in [$output]"; return 1; }
+  pb_require episode1Cause "PB4 client record" || return 1
+  [ "$PB_VALUE" = "pinnedbodyretry: the episode 1 second read observed the peer's staged close" ] || {
+    note "PB4 episode1Cause unexpected: [$PB_VALUE] in [$output]"
+    return 1
+  }
+
+  local expected1 expected2
+  expected1="$(pb_hex_of 'pb4-episode1')"
+  expected2="$(pb_hex_of 'pb4-episode2')"
+  [ -n "$expected1" ] || setup_error "PB4 expected episode 1 payload hex is empty"
+  [ -n "$expected2" ] || setup_error "PB4 expected episode 2 payload hex is empty"
+
+  pb_require episode1EchoHex "PB4 client record" || return 1
+  pb_hex_ok "$PB_VALUE" || { note "PB4 episode1EchoHex is not lowercase hex: [$PB_VALUE]"; return 1; }
+  [ "$PB_VALUE" = "$expected1" ] || {
+    note "PB4 episode1EchoHex [$PB_VALUE] does not equal episode 1 payload hex [$expected1]"
+    return 1
+  }
+  local client_hex1="$PB_VALUE"
+
+  pb_require episode2 "PB4 client record" || return 1
+  [ "$PB_VALUE" = done ] || { note "PB4 episode2 expected [done], got [$PB_VALUE] in [$output]"; return 1; }
+  pb_require episode2ValueHex "PB4 client record" || return 1
+  pb_hex_ok "$PB_VALUE" || { note "PB4 episode2ValueHex is not lowercase hex: [$PB_VALUE]"; return 1; }
+  [ "$PB_VALUE" = "$expected2" ] || {
+    note "PB4 episode2ValueHex [$PB_VALUE] does not equal episode 2 payload hex [$expected2]"
+    return 1
+  }
+  local client_hex2="$PB_VALUE"
+  pb_require episode2EchoHex "PB4 client record" || return 1
+  pb_hex_ok "$PB_VALUE" || { note "PB4 episode2EchoHex is not lowercase hex: [$PB_VALUE]"; return 1; }
+  [ "$PB_VALUE" = "$expected2" ] || {
+    note "PB4 episode2EchoHex [$PB_VALUE] does not equal episode 2 payload hex [$expected2]"
+    return 1
+  }
+  [ "$PB_VALUE" = "$client_hex2" ] || {
+    note "PB4 episode2EchoHex [$PB_VALUE] does not equal episode2ValueHex [$client_hex2]"
+    return 1
+  }
+  pb_require sessionState "PB4 client record" || return 1
+  [ "$PB_VALUE" = 2 ] || { note "PB4 sessionState expected [2], got [$PB_VALUE] in [$output]"; return 1; }
+  pb_require episodes "PB4 client record" || return 1
+  [ "$PB_VALUE" = 2 ] || { note "PB4 episodes expected [2], got [$PB_VALUE] in [$output]"; return 1; }
+
+  pb_parse_record "$peer" 'peer|pinnedbodyretry|' "PB4 peer record" || return 1
+  pb_require conn1Rounds "PB4 peer record" || return 1
+  [ "$PB_VALUE" = 1 ] || { note "PB4 peer conn1Rounds expected [1], got [$PB_VALUE] in [$peer]"; return 1; }
+  pb_require conn1Round1Hex "PB4 peer record" || return 1
+  pb_hex_ok "$PB_VALUE" || { note "PB4 peer conn1Round1Hex is not lowercase hex: [$PB_VALUE]"; return 1; }
+  [ "$PB_VALUE" = "$expected1" ] || {
+    note "PB4 peer conn1Round1Hex [$PB_VALUE] does not equal episode 1 payload hex [$expected1]"
+    return 1
+  }
+  [ "$PB_VALUE" = "$client_hex1" ] || {
+    note "PB4 peer conn1Round1Hex [$PB_VALUE] does not equal client episode1EchoHex [$client_hex1]"
+    return 1
+  }
+  pb_require conn1ClosedAfter "PB4 peer record" || return 1
+  [ "$PB_VALUE" = 1 ] || { note "PB4 peer conn1ClosedAfter expected [1], got [$PB_VALUE] in [$peer]"; return 1; }
+  pb_require conn2Rounds "PB4 peer record" || return 1
+  [ "$PB_VALUE" = 1 ] || { note "PB4 peer conn2Rounds expected [1], got [$PB_VALUE] in [$peer]"; return 1; }
+  pb_require conn2Round1Hex "PB4 peer record" || return 1
+  pb_hex_ok "$PB_VALUE" || { note "PB4 peer conn2Round1Hex is not lowercase hex: [$PB_VALUE]"; return 1; }
+  [ "$PB_VALUE" = "$expected2" ] || {
+    note "PB4 peer conn2Round1Hex [$PB_VALUE] does not equal episode 2 payload hex [$expected2]"
+    return 1
+  }
+  [ "$PB_VALUE" = "$client_hex2" ] || {
+    note "PB4 peer conn2Round1Hex [$PB_VALUE] does not equal client episode2ValueHex [$client_hex2]"
+    return 1
+  }
+  pb_require conn2PeerClosed "PB4 peer record" || return 1
+  [ "$PB_VALUE" = yes ] || { note "PB4 peer conn2PeerClosed expected [yes], got [$PB_VALUE] in [$peer]"; return 1; }
+  note "PB4|ok|$output|peer=$peer"
+}
+
 for id in "$@"; do
   case "$id" in
     TC1) tc1 || failures=$((failures + 1)) ;;
@@ -1153,11 +1435,13 @@ for id in "$@"; do
     PS3) ps3 || failures=$((failures + 1)) ;;
     PB1) pb1 || failures=$((failures + 1)) ;;
     PB2) pb2 || failures=$((failures + 1)) ;;
-    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4, PS1-PS3, PB1-PB2" ;;
+    PB3) pb3 || failures=$((failures + 1)) ;;
+    PB4) pb4 || failures=$((failures + 1)) ;;
+    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4, PS1-PS3, PB1-PB4" ;;
   esac
 done
 
 if [ "$#" -eq 0 ]; then
-  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4, PS1-PS3, PB1-PB2"
+  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4, PS1-PS3, PB1-PB4"
 fi
 exit "$failures"
