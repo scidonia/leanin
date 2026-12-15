@@ -1783,6 +1783,15 @@ namespace Io
 retires it. The table is what operations park on and what `dispatch` resolves; it is *not* the loop's driver. -/
 private initialize loopRef : IO.Ref (Option (Std.Mutex Table)) ← IO.mkRef none
 
+/-- Completed ctx-0 dispatch passes: one increment per dispatch that drained a ctx-0 event batch. The
+default-context foreign-stopper retirement window waits for one completed pass before retiring its
+remaining watchers, so a delivery already fired before the stop is dispatched first. -/
+private initialize defaultDispatchPasses : Std.Mutex Nat ← Std.Mutex.new (0 : Nat)
+
+/-- Count one completed ctx-0 dispatch pass. -/
+private def noteDefaultDispatchPass : IO Unit :=
+  defaultDispatchPasses.atomically do modify (fun n => n + 1)
+
 /-- **What a cancellation did to parked resolutions.** The counters are read from a control on the calling
 thread while the loop may deliver on another, so they live under a lock. They count the withdrawal's own steps:
 registrations removed, native submissions removed before they could be applied, native cancellations submitted
@@ -2084,7 +2093,9 @@ structure CarrierLoop where
   private signalWaiterOutcome : Std.Mutex (Option SignalWaiterObservation)
   /-- The next connect token submitted on this loop. -/
   private connectNext : IO.Ref UInt32
-  /-- Bounded polls the owner has run on this context. Diagnostic only: nothing reads it to make a decision. -/
+  /-- Completed bounded poll-and-dispatch passes the owner has run on this context. The foreign-stopper
+  retirement window reads this completed count, so a poll advance names a dispatch that has already
+  run; it is also reported by the per-loop observation. -/
   private polls : Std.Mutex Nat
   /-- The clock this loop's wheel reads: the live one until the first harness arm installs that clock's
   identity token and reading, after which the loop accepts deadlines only from that clock. A loop's wheel has
@@ -2193,8 +2204,10 @@ private def CarrierLoop.wheelNow (l : CarrierLoop) : IO Nat := do
   | some (_, now) => now
   | none          => IO.monoNanosNow
 
-/-- How many times this loop's owner has run one bounded poll of its context (`np_uv_ctx_run_nowait` or
-`np_uv_ctx_run_once_timeout`). Diagnostic only: no decision reads it. -/
+/-- How many completed bounded poll-and-dispatch passes this loop's owner has run on its context
+(`np_uv_ctx_run_nowait` or `np_uv_ctx_run_once_timeout`, each counted after its dispatch pass). The
+foreign-stopper retirement window reads this completed count, so one advance means the wake's dispatch
+pass has finished; it is also reported by the per-loop observation. -/
 def CarrierLoop.pollCount (l : CarrierLoop) : IO Nat :=
   l.polls.atomically do pure (← get)
 
@@ -2203,8 +2216,9 @@ observation. Read-only: it changes no loop state and no decision reads it. -/
 def CarrierLoop.signalWaiterObservation (l : CarrierLoop) : IO (Option SignalWaiterObservation) :=
   l.signalWaiterOutcome.atomically do pure (← get)
 
-/-- Count one bounded poll the owner just ran. The increment happens after the native call returns, so the
-count names completed polls. -/
+/-- Count one completed poll-and-dispatch pass of the owner: the increment happens after the native poll
+and the dispatch of the events it recorded, so the completed count the foreign-stopper retirement
+window reads cannot precede that dispatch. -/
 private def CarrierLoop.notePoll (l : CarrierLoop) : IO Unit :=
   l.polls.atomically do modify (fun n => n + 1)
 
@@ -2705,6 +2719,8 @@ private def signalWatcherDrainPending (ctx : UInt64) : IO Unit := do
     i := i + 5
     if kind.toNat == 22 then
       signalWatcherEvent ctx conn arg ticket
+  if ctx == 0 then
+    noteDefaultDispatchPass
 
 /-- **Retire the per-delivery watchers armed on `ctx` at loop stop.** When `drainPending` is set the
 queued watcher deliveries are settled first, so a delivery that fired before retirement resolves the
@@ -4234,6 +4250,7 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutc
     match table? with
     | some table => dispatch 0 table signalWaiterRef none (← npUvCtxEventsTicketed 0)
     | none => pure ()
+    noteDefaultDispatchPass
     return (if active == 2 then .stopped else .drove)
   let wheelDue ← wheelRef.atomically do return (← get).minKey?
   let stallDue ← stallNext?
@@ -4283,6 +4300,7 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutc
   match table? with
   | some table => dispatch 0 table signalWaiterRef none (← npUvCtxEventsTicketed 0)
   | none => pure ()
+  noteDefaultDispatchPass
   return (if active == 2 then .stopped else .drove)
 
 /-- `driveOnceDefaultOutcome` as the `Bool` `Io.driveOnce` returns: `true` after a drive that did something,
@@ -4350,10 +4368,10 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
     if ← Task.Cancel.isSet t.cancel then t.onCancel else t.fire
   if !due.isEmpty then
     let active ← npUvCtxRunNowait l.handle
-    l.notePoll
     match ← l.tableRef.get with
     | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle)
     | none => pure ()
+    l.notePoll
     return active != 2
   let wheelDue ← l.wheel.atomically do return (← get).minKey?
   let stallDue ← l.stallRef.atomically do pure (stallNextDeadline? (← get))
@@ -4385,7 +4403,6 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
     | some d => if d > now then (min capMs (max 1 ((d - now) / 1000000))).toUInt32 else 1
     | none => if nothing then 0 else (min capMs 1000).toUInt32
   let active ← npUvCtxRunOnceTimeout l.handle timeoutMs
-  l.notePoll
   -- Dispatch into the table this drive already read for its idle test: only the owner drives the loop, and
   -- the one writer of `tableRef` (`shutdownAndFree`) runs on the owner's way out, so the reference cannot
   -- change between that read and this dispatch. The table's contents are read under their own lock inside
@@ -4393,6 +4410,7 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
   match table? with
   | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle)
   | none => pure ()
+  l.notePoll
   return active != 2
 
 /-- **Begin stopping this loop and drain the committed deliveries still reserved on it.** Marking `stopping`
@@ -4471,10 +4489,10 @@ whatever it recorded into the loop's own table. -/
 def CarrierLoop.bootstrap (l : CarrierLoop) : IO Unit := do
   l.requireOwner
   let _ ← npUvCtxRunNowait l.handle
-  l.notePoll
   match ← l.tableRef.get with
   | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle)
   | none => pure ()
+  l.notePoll
 
 /-- **Stop and release this carrier's loop.** A bound loop refuses an off-owner call before the stop, any Lean
 bookkeeping or the native free, so the owner can retry. The owner aborts what is parked, asks the context to
@@ -5230,6 +5248,16 @@ def stop : IO Unit := do
   -- retires the entries.
   if ← signalWatcherArmed 0 then
     if (← driverActive?) && !(← defaultLeaseOwnedHere) then
+      -- A foreign driver session owns the default loop: wake it and wait boundedly for one completed
+      -- ctx-0 dispatch pass, so a delivery already fired is dispatched before retirement cancels the
+      -- remaining entries. A delivery firing after that pass is the documented cancel race.
+      let before ← defaultDispatchPasses.atomically do pure (← get)
+      npUvWheelWake
+      let mut seen := before
+      let mut spins := 0
+      while seen == before && spins < 5000000 do
+        seen ← defaultDispatchPasses.atomically do pure (← get)
+        spins := spins + 1
       retireSignalWatchersOn 0 false
     else
       withDefaultLease (retireSignalWatchersOn 0 true)

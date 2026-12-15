@@ -11060,7 +11060,7 @@ private def deadlineCancelDc6 : IO UInt32 := do
   return 0
 
 
-/-! ## Signals as executor events (`--signal SG1`…`SG4`)
+/-! ## Signals as executor events (`--signal SG1`…`SG4`, `SG6`)
 
 The controls client for the per-delivery signal watcher family: one record line
 `record:signal|case=<SG-id>|<key>=<value>|...` printed last, progress markers
@@ -11412,8 +11412,30 @@ private def signalStopTriggerBody (signum : Nat) (state : SignalWatchState)
       let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal done)
       pure value
 
-/-- The SG4 still-armed watcher body: arm one SIGWINCH per-delivery watcher on the same carrier and await its
-settlement. It logs `retirementResolved` when the awaitable settled with the teardown sentinel `ok:0` (or
+/-- A watcher body for a delivery-only watcher: arm one per-delivery watcher for `signum` on the carrier and
+await its settlement, logging `deliveryResolved` when the awaitable settled with a positive delivered signum
+(or `triggerNonDelivery` otherwise), so an ordering relation is read from the observed settlement sequence. -/
+private def signalDeliveryBody (signum : Nat) (state : SignalWatchState)
+    (order : SignalOrder) : LeanIn.Task.Async (Except IO.Error Int) := do
+  match ← Runtime.Io.armSignalWatcher signum with
+  | .error err =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let _ ← LeanIn.Task.Async.ofIO (state.settle (.error err))
+      let _ ← LeanIn.Task.Async.ofIO (order.add "triggerNonDelivery")
+      pure (.error err)
+  | .ok w =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let value ← Runtime.Io.SignalWatcher.await w
+      let delivered := match value with
+        | .ok n => decide (n > 0)
+        | .error _ => false
+      let _ ← LeanIn.Task.Async.ofIO (state.settle value)
+      let _ ← LeanIn.Task.Async.ofIO
+        (order.add (if delivered then "deliveryResolved" else "triggerNonDelivery"))
+      pure value
+
+/-- The SG4 still-armed watcher body: arm one per-delivery watcher for `signum` on the same carrier and await
+its settlement. It logs `retirementResolved` when the awaitable settled with the teardown sentinel `ok:0` (or
 `victimNonRetirement` otherwise), so the record's ordering relation is read from the observed settlement
 sequence. -/
 private def signalStopVictimBody (signum : Nat) (state : SignalWatchState)
@@ -11482,6 +11504,53 @@ private def signalSG4 : IO UInt32 :=
       | none => pure "pending"
     let retireResolutions ← victim.resolutionCount
     return .ok s!"record:signal|case=SG4|deliverResolve={deliverResolve}|deliverResolutions={deliverResolutions}|deliverBeforeRetire={if deliverBeforeRetire then "yes" else "no"}|scopeCancelled={if scopeCancelled then "yes" else "no"}|scopeAfterResolve={if scopeAfterResolve then "yes" else "no"}|retireArmed={if retireArmed then "yes" else "no"}|retireResolve={retireResolve}|retireResolutions={retireResolutions}|stopReturned={if stopReturned then "yes" else "no"}"
+
+/-- The SG6 retirement-control signum: SIGURG (23 on Linux), whose default disposition is ignore and which the
+scenario never raises. -/
+private def signalUrg : Nat := 23
+
+/-- **SG6 — foreign-stop drain settlement.** One carrier arms W1 for SIGWINCH (28) and W2 for SIGURG (23,
+never raised). A dedicated raiser thread raises SIGWINCH strictly before the main thread — a non-owner of the
+carrier loop — calls `Runtime.Io.stop`. The foreign stopper wakes the loop and waits for one completed
+poll-and-dispatch pass before taking the remaining entries, so W1's delivery resolves with `ok:28` before
+retirement cancels it, while W2 is retired exactly once with the teardown sentinel `ok:0`. `deliverBeforeStop`
+is derived from the monotone settlement log (`deliveryResolved` before `retirementResolved`). -/
+private def signalSG6 : IO UInt32 :=
+  runSignalScenario "SG6" fun e carriers => do
+    signalStage "SG6" "start"
+    let w1 ← SignalWatchState.new
+    let w2 ← SignalWatchState.new
+    let order ← SignalOrder.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalDeliveryBody signalWinch w1 order)
+    SignalEvent.wait w1.armed
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalStopVictimBody signalUrg w2 order)
+    SignalEvent.wait w2.armed
+    signalStage "SG6" "armed"
+    let before ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before 2
+    signalStage "SG6" "advanced"
+    let raiser ← SignalRaiser.start signalWinch
+    let rc ← raiser.fire
+    if rc != 0 then
+      return .error s!"npUvRaise({signalWinch}) returned {rc}"
+    signalStage "SG6" "raised"
+    Runtime.Io.stop
+    let stopReturned := true
+    signalStage "SG6" "stopped"
+    let _ ← signalWaitFlag 50000000 (do
+      return (← w1.resultNow).isSome && (← w2.resultNow).isSome)
+    signalStage "SG6" "settled"
+    let events ← order.snapshot
+    let deliverBeforeStop := signalOrderBefore events "deliveryResolved" "retirementResolved"
+    let deliverResolve ← match ← w1.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let deliverResolutions ← w1.resolutionCount
+    let retireResolve ← match ← w2.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let retireResolutions ← w2.resolutionCount
+    return .ok s!"record:signal|case=SG6|deliverResolve={deliverResolve}|deliverResolutions={deliverResolutions}|deliverBeforeStop={if deliverBeforeStop then "yes" else "no"}|retireResolve={retireResolve}|retireResolutions={retireResolutions}|stopReturned={if stopReturned then "yes" else "no"}"
 
 /-- **SG3 — N watchers, one signal.** Two separate arms for SIGWINCH on the same carrier both resolve exactly
 once from a single delivery. -/
@@ -11619,8 +11688,9 @@ def runMode (args : List String) : IO UInt32 := do
     | "SG2" :: _ => return ← signalSG2
     | "SG3" :: _ => return ← signalSG3
     | "SG4" :: _ => return ← signalSG4
+    | "SG6" :: _ => return ← signalSG6
     | _ =>
-      IO.eprintln "controls --signal takes SG1, SG2, SG3 or SG4"
+      IO.eprintln "controls --signal takes SG1, SG2, SG3, SG4 or SG6"
       return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=
