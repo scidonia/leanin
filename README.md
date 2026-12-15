@@ -87,6 +87,7 @@ nix develop -c lake build capabilityTest  # the listener/connector capability fi
 nix develop -c bash tests/executor-contract.sh SC1    # one scenario (SC1–SC18, SC21–SC27)
 nix develop -c bash tests/bridge-contract.sh BT1      # one native trace scenario (BT1..BT3)
 nix develop -c bash tests/tcp-client-contract.sh TC1  # the TCP client's fixture-backed exchange (TC1–TC9)
+nix develop -c bash tests/signal-contract.sh SG1      # the per-delivery signal watcher and channel wrapper (SG1–SG7)
 
 nix fmt                                 # treefmt over nix, shell, markdown and TOML
 ```
@@ -137,7 +138,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/reading-list.md`](docs/reading-list.md)                     | Annotated primary sources for proving scheduler facts, with verification status                                                      |
 | [`docs/evidence.md`](docs/evidence.md)                             | Every measured and read-first-hand fact, with commands and anchors                                                                   |
 | [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)                       | Measured performance, its instruments, and the shapes where we are worse                                                             |
-| [`docs/introduction.md`](docs/introduction.md)                     | The first-principles introduction and design series, from mental model to using LeanIn                                               |
+| [`docs/introduction.md`](docs/introduction.md)                     | The first-principles introduction and design series, from mental model to signals                                                      |
 
 ## Reference material
 

@@ -57,7 +57,11 @@
  * three connection identities and the direct post-fork cleanup kill status), 20 = a child exited (conn = the
  * process id, arg = the terminating signal or 0, ticket = the exit status; libuv's child reaper has already run,
  * so the child is reaped), 21 = a kill submission completed (conn = the process id, arg = the negated libuv
- * status, ticket = the kill registration). Read
+ * status, ticket = the kill registration), 22 = a per-delivery signal watcher's result (arg = 0 when the
+ * watcher delivered, with the signum in conn; 1 when `uv_signal_init` failed; 2 when `uv_signal_start` failed;
+ * a failure carries its negative status in conn; ticket = the watcher token, whose slot is released once the
+ * result arrives). Per-delivery watcher operations are submissions of kind 18 (`SUB_SIGNAL_WATCHER`), kept
+ * separate from the legacy signal submission and kind-7 event paths. Read
  * end-of-stream arrives from libuv as `UV_EOF` (-4095) rather than as a zero length, and the shim normalizes it
  * to 0 so that a closed peer is not reported as a failure. A failed accept on the standard listener path is
  * deliberately *not* an event: it is the client's own departure, and there is no connection to report. The
@@ -3063,6 +3067,373 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolved(uint64_t handle, uint32_t token) {
   CTX_RETURN(lean_io_result_mk_ok(arr));
 }
 
+/* **Signal-watcher region: per-delivery signal watchers and `np_uv_raise`.**
+   This is a separate, additive counterpart to the legacy single-waiter path (`SUB_SIGNAL`/`EV_SIGNAL`, kind 7),
+   which stays unchanged. Each delivery uses its own slot holding one `uv_signal_t` armed for exactly one
+   delivery; the slot is settled once and released by `np_uv_ctx_signal_watcher_free` (or by teardown). All
+   native operations are submissions applied on the loop thread. A small process-wide mutex guards the
+   per-context slot tables and the monotonic watcher-token source.
+
+   Event kind 22 (`EV_SIGNAL_WATCHER`) is the watcher family's result record, with the 64-bit watcher token in
+   the ticket word so a delivery matches its exact watcher:
+     arg = 0: the watcher delivered; conn is the delivered signum (positive), ticket = watcher token.
+     arg = 1: `uv_signal_init` failed; conn is the signed negative libuv status, ticket = watcher token.
+     arg = 2: `uv_signal_start` failed (or a start was applied to a slot that is not fresh); conn is the signed
+              negative libuv status, ticket = watcher token. */
+#define EV_SIGNAL_WATCHER 22
+#define SUB_SIGNAL_WATCHER 18
+
+#define SW_OP_START 1
+#define SW_OP_STOP 2
+#define SW_OP_FREE 3
+
+#define SW_STATE_NEW 0
+#define SW_STATE_ARMED 1
+#define SW_STATE_SETTLED 2
+#define SW_STATE_STOPPED 3
+#define SW_STATE_FAILED 4
+
+#define SW_MAX_SLOTS 128
+
+typedef struct signal_watcher_handle signal_watcher_handle;
+typedef struct signal_watcher_slot signal_watcher_slot;
+typedef struct signal_watcher_table signal_watcher_table;
+
+struct signal_watcher_slot {
+  int used;
+  int state;
+  uint64_t token;
+  uint32_t signum;
+  signal_watcher_handle *handle;
+};
+
+struct signal_watcher_table {
+  loop_ctx *ctx;
+  int live;
+  signal_watcher_slot slots[SW_MAX_SLOTS];
+  signal_watcher_table *next;
+};
+
+struct signal_watcher_handle {
+  uv_signal_t handle;
+  uint64_t token;
+  uint32_t signum;
+  loop_ctx *ctx;
+  signal_watcher_slot *slot;
+};
+
+static uv_once_t g_sw_once = UV_ONCE_INIT;
+static uv_mutex_t g_sw_lock;
+static int g_sw_lock_up;
+static signal_watcher_table *g_sw_tables;
+static uint64_t g_sw_next_token = 1;
+static int g_sw_tokens_exhausted;
+
+static void sw_init_lock(void) {
+  g_sw_lock_up = (uv_mutex_init(&g_sw_lock) == 0);
+}
+
+static int sw_ready(void) {
+  uv_once(&g_sw_once, sw_init_lock);
+  return g_sw_lock_up;
+}
+
+static signal_watcher_table *sw_table_find_locked(loop_ctx *ctx) {
+  for (signal_watcher_table *t = g_sw_tables; t != NULL; t = t->next)
+    if (t->ctx == ctx) return t;
+  return NULL;
+}
+
+static void sw_table_remove_locked(signal_watcher_table *t) {
+  signal_watcher_table **pp = &g_sw_tables;
+  while (*pp != NULL && *pp != t) pp = &(*pp)->next;
+  if (*pp == t) *pp = t->next;
+  free(t);
+}
+
+static signal_watcher_slot *sw_slot_find_locked(loop_ctx *ctx, uint64_t token,
+                                                signal_watcher_table **out_table) {
+  if (token == 0) return NULL;
+  signal_watcher_table *t = sw_table_find_locked(ctx);
+  if (t == NULL) return NULL;
+  for (int i = 0; i < SW_MAX_SLOTS; i++) {
+    signal_watcher_slot *s = &t->slots[i];
+    if (s->used && s->token == token) {
+      if (out_table != NULL) *out_table = t;
+      return s;
+    }
+  }
+  return NULL;
+}
+
+static void on_signal_watcher_close(uv_handle_t *h);
+
+static void sw_close_handle(signal_watcher_handle *wh) {
+  if (wh == NULL) return;
+  wh->slot = NULL;
+  uv_signal_stop(&wh->handle);
+  uv_close((uv_handle_t *)&wh->handle, on_signal_watcher_close);
+}
+
+static void on_signal_watcher_close(uv_handle_t *h) {
+  signal_watcher_handle *wh = (signal_watcher_handle *)h->data;
+  free(wh);
+}
+
+static void on_signal_watcher(uv_signal_t *h, int signum) {
+  signal_watcher_handle *wh = (signal_watcher_handle *)((uv_handle_t *)h)->data;
+  if (wh == NULL) return;
+  /* One delivery per slot: stop the watcher here; `free`/teardown closes the stopped handle. */
+  uv_signal_stop(h);
+  signal_watcher_slot *slot = wh->slot;
+  if (slot != NULL && sw_ready()) {
+    uv_mutex_lock(&g_sw_lock);
+    if (slot->used && slot->token == wh->token && slot->handle == wh) {
+      slot->state = SW_STATE_SETTLED;
+    }
+    uv_mutex_unlock(&g_sw_lock);
+  }
+  push_ev(wh->ctx, EV_SIGNAL_WATCHER, (uint64_t)signum, 0, wh->token);
+}
+
+static void sw_apply_start(loop_ctx *ctx, uint64_t token) {
+  signal_watcher_slot *slot = NULL;
+  uint32_t signum = 0;
+  int bad = 0;
+  uv_mutex_lock(&g_sw_lock);
+  slot = sw_slot_find_locked(ctx, token, NULL);
+  if (slot == NULL) {
+    uv_mutex_unlock(&g_sw_lock);
+    return;
+  }
+  if (slot->state != SW_STATE_NEW) bad = 1;
+  else signum = slot->signum;
+  uv_mutex_unlock(&g_sw_lock);
+  if (bad) {
+    push_ev(ctx, EV_SIGNAL_WATCHER, (uint64_t)(int64_t)UV_EINVAL, 2, token);
+    return;
+  }
+  signal_watcher_handle *wh = malloc(sizeof(*wh));
+  if (wh == NULL) {
+    uv_mutex_lock(&g_sw_lock);
+    slot = sw_slot_find_locked(ctx, token, NULL);
+    if (slot != NULL) slot->state = SW_STATE_FAILED;
+    uv_mutex_unlock(&g_sw_lock);
+    push_ev(ctx, EV_SIGNAL_WATCHER, (uint64_t)(int64_t)UV_ENOMEM, 1, token);
+    return;
+  }
+  memset(wh, 0, sizeof(*wh));
+  int init = uv_signal_init(ctx->loop, &wh->handle);
+  if (init < 0) {
+    free(wh);
+    uv_mutex_lock(&g_sw_lock);
+    slot = sw_slot_find_locked(ctx, token, NULL);
+    if (slot != NULL) slot->state = SW_STATE_FAILED;
+    uv_mutex_unlock(&g_sw_lock);
+    push_ev(ctx, EV_SIGNAL_WATCHER, (uint64_t)(int64_t)init, 1, token);
+    return;
+  }
+  wh->handle.data = wh;
+  wh->token = token;
+  wh->signum = signum;
+  wh->ctx = ctx;
+  wh->slot = NULL;
+  int start = uv_signal_start(&wh->handle, on_signal_watcher, (int)signum);
+  if (start < 0) {
+    uv_close((uv_handle_t *)&wh->handle, on_signal_watcher_close);
+    uv_mutex_lock(&g_sw_lock);
+    slot = sw_slot_find_locked(ctx, token, NULL);
+    if (slot != NULL) {
+      slot->state = SW_STATE_FAILED;
+      slot->handle = NULL;
+    }
+    uv_mutex_unlock(&g_sw_lock);
+    push_ev(ctx, EV_SIGNAL_WATCHER, (uint64_t)(int64_t)start, 2, token);
+    return;
+  }
+  int armed = 0;
+  uv_mutex_lock(&g_sw_lock);
+  slot = sw_slot_find_locked(ctx, token, NULL);
+  if (slot != NULL && slot->state == SW_STATE_NEW) {
+    slot->handle = wh;
+    wh->slot = slot;
+    slot->state = SW_STATE_ARMED;
+    armed = 1;
+  }
+  uv_mutex_unlock(&g_sw_lock);
+  if (!armed) sw_close_handle(wh);
+}
+
+static void sw_apply_stop(loop_ctx *ctx, uint64_t token) {
+  signal_watcher_handle *wh = NULL;
+  signal_watcher_slot *slot = NULL;
+  uv_mutex_lock(&g_sw_lock);
+  slot = sw_slot_find_locked(ctx, token, NULL);
+  if (slot != NULL) {
+    wh = slot->handle;
+    slot->handle = NULL;
+    if (slot->state == SW_STATE_NEW || slot->state == SW_STATE_ARMED)
+      slot->state = SW_STATE_STOPPED;
+  }
+  uv_mutex_unlock(&g_sw_lock);
+  if (slot != NULL && wh != NULL) sw_close_handle(wh);
+}
+
+static void sw_apply_free(loop_ctx *ctx, uint64_t token) {
+  signal_watcher_handle *wh = NULL;
+  signal_watcher_table *t = NULL;
+  uv_mutex_lock(&g_sw_lock);
+  signal_watcher_slot *slot = sw_slot_find_locked(ctx, token, &t);
+  if (slot != NULL) {
+    wh = slot->handle;
+    slot->handle = NULL;
+    slot->used = 0;
+    slot->token = 0;
+    slot->signum = 0;
+    slot->state = 0;
+    if (t != NULL) {
+      if (t->live > 0) t->live--;
+      if (t->live == 0) sw_table_remove_locked(t);
+    }
+  }
+  uv_mutex_unlock(&g_sw_lock);
+  if (wh != NULL) sw_close_handle(wh);
+}
+
+static void signal_watcher_apply_submit(loop_ctx *ctx, submit_t *s) {
+  uint64_t token = s->ticket;
+  int op = (int)s->n;
+  if (!sw_ready()) return;
+  if (op == SW_OP_START) sw_apply_start(ctx, token);
+  else if (op == SW_OP_STOP) sw_apply_stop(ctx, token);
+  else if (op == SW_OP_FREE) sw_apply_free(ctx, token);
+}
+
+/* Close and release every watcher slot of `ctx` during teardown; the close callbacks free the detached handle
+   objects, and the table is removed before this returns. The caller is the loop's teardown driver. */
+static void signal_watcher_close_all(loop_ctx *ctx) {
+  signal_watcher_handle *handles[SW_MAX_SLOTS];
+  int n = 0;
+  if (!sw_ready()) return;
+  uv_mutex_lock(&g_sw_lock);
+  signal_watcher_table *t = sw_table_find_locked(ctx);
+  if (t != NULL) {
+    for (int i = 0; i < SW_MAX_SLOTS; i++) {
+      signal_watcher_slot *s = &t->slots[i];
+      if (!s->used) continue;
+      if (s->handle != NULL && n < SW_MAX_SLOTS) handles[n++] = s->handle;
+      s->handle = NULL;
+      s->used = 0;
+      s->token = 0;
+      s->signum = 0;
+      s->state = 0;
+    }
+    sw_table_remove_locked(t);
+  }
+  uv_mutex_unlock(&g_sw_lock);
+  for (int i = 0; i < n; i++) sw_close_handle(handles[i]);
+}
+
+/* Create one fresh per-delivery watcher slot for `signum` on this context and return its nonzero token, or 0
+   when the context/loop cannot accept it or the table is full. The slot holds no native handle until `start`. */
+LEAN_EXPORT lean_object *np_uv_ctx_signal_watcher_new(uint64_t handle, uint32_t signum) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint64(0));
+  ensure_ctx_locks(ctx);
+  if (!ctx->mutex_up) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint64(0)));
+  uv_mutex_lock(&ctx->sub_lock);
+  int live = ctx->loop != NULL && !(ctx != &g_default_ctx && ctx->stopping);
+  uv_mutex_unlock(&ctx->sub_lock);
+  if (!live || !sw_ready()) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint64(0)));
+  uint64_t token = 0;
+  uv_mutex_lock(&g_sw_lock);
+  if (!g_sw_tokens_exhausted) {
+    signal_watcher_table *t = sw_table_find_locked(ctx);
+    if (t == NULL) {
+      t = calloc(1, sizeof(*t));
+      if (t != NULL) {
+        t->ctx = ctx;
+        t->next = g_sw_tables;
+        g_sw_tables = t;
+      }
+    }
+    if (t != NULL) {
+      for (int i = 0; i < SW_MAX_SLOTS; i++) {
+        signal_watcher_slot *s = &t->slots[i];
+        if (s->used) continue;
+        uint64_t next = g_sw_next_token;
+        if (next == 0) {
+          g_sw_tokens_exhausted = 1;
+          break;
+        }
+        token = next;
+        if (next == UINT64_MAX) {
+          g_sw_tokens_exhausted = 1;
+          g_sw_next_token = 0;
+        } else {
+          g_sw_next_token = next + 1;
+        }
+        s->used = 1;
+        s->state = SW_STATE_NEW;
+        s->token = token;
+        s->signum = signum;
+        s->handle = NULL;
+        t->live++;
+        break;
+      }
+      if (token == 0 && t->live == 0) sw_table_remove_locked(t);
+    }
+  }
+  uv_mutex_unlock(&g_sw_lock);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint64(token)));
+}
+
+/* Arm one watcher slot for exactly one delivery; returns 1 when queued, 0 when the token is not this context's
+   or the loop refused the submission. Setup failures arrive as event 22 with the slot's token. */
+LEAN_EXPORT lean_object *np_uv_ctx_signal_watcher_start(uint64_t handle, uint64_t token) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!sw_ready() || token == 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  int found = 0;
+  uv_mutex_lock(&g_sw_lock);
+  found = sw_slot_find_locked(ctx, token, NULL) != NULL;
+  uv_mutex_unlock(&g_sw_lock);
+  if (!found) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  int queued = push_submit(ctx, SUB_SIGNAL_WATCHER, 0, token, NULL, SW_OP_START, 0);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)queued)));
+}
+
+/* Retire one watcher slot's native watcher before a delivery; returns 1 when queued, 0 when refused. */
+LEAN_EXPORT lean_object *np_uv_ctx_signal_watcher_stop(uint64_t handle, uint64_t token) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!sw_ready() || token == 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  int found = 0;
+  uv_mutex_lock(&g_sw_lock);
+  found = sw_slot_find_locked(ctx, token, NULL) != NULL;
+  uv_mutex_unlock(&g_sw_lock);
+  if (!found) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  int queued = push_submit(ctx, SUB_SIGNAL_WATCHER, 0, token, NULL, SW_OP_STOP, 0);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)queued)));
+}
+
+/* Release one watcher slot and close its stopped handle; returns 1 when queued, 0 when refused. */
+LEAN_EXPORT lean_object *np_uv_ctx_signal_watcher_free(uint64_t handle, uint64_t token) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  if (!sw_ready() || token == 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  int found = 0;
+  uv_mutex_lock(&g_sw_lock);
+  found = sw_slot_find_locked(ctx, token, NULL) != NULL;
+  uv_mutex_unlock(&g_sw_lock);
+  if (!found) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  int queued = push_submit(ctx, SUB_SIGNAL_WATCHER, 0, token, NULL, SW_OP_FREE, 0);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)queued)));
+}
+
+/* Deliver `signum` to the calling thread through C `raise()`. Returns 0 on success, nonzero when `raise`
+   failed. */
+LEAN_EXPORT lean_object *np_uv_raise(uint32_t signum) {
+  int rc = raise((int)signum);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)rc));
+}
+
 /* A signal the Lean side asked to watch: the callback only records it, and the loop thread that drains the
    queue delivers it. Each context has its own watcher handle, so two contexts may watch different signals
    independently; watching a signal that another copy of libuv also handles is the shared-disposition caveat
@@ -3102,6 +3473,8 @@ static void rehome_target_refused(loop_ctx *ctx, submit_t *s, uint64_t reason) {
 }
 
 static void apply_submit(loop_ctx *ctx, submit_t *s) {
+  /* Signal-watcher region: apply per-delivery signal watcher submissions on the loop thread. */
+  if (s->kind == SUB_SIGNAL_WATCHER) { signal_watcher_apply_submit(ctx, s); return; }
   if (s->kind == SUB_REHOME_COMMIT) {
     /* The target adopted the descriptor; close the source handle here, on its own loop, and only after the
        target already owns the duplicated socket. A slot that no longer holds this identity has already been
@@ -3987,6 +4360,8 @@ static void close_all(loop_ctx *ctx) {
   }
   if (ctx->wheel_timer_up) { uv_close((uv_handle_t *)&ctx->wheel_timer, NULL); ctx->wheel_timer_up = 0; }
   if (ctx->signal_up) { uv_close((uv_handle_t *)&ctx->signal, on_signal_close); ctx->signal_up = 0; }
+  /* Signal-watcher region: close surviving per-delivery signal watchers on teardown. */
+  signal_watcher_close_all(ctx);
   if (ctx->listening) {
     close_listening_handle(ctx);
     ctx->listening = 0;
