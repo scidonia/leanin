@@ -26,6 +26,7 @@ public import LeanIn.Sched.Pool
 public import LeanIn.Sched.Scheduler
 public import LeanIn.Task.Basic
 public import LeanIn.Task.Error
+public import LeanIn.Task.Select
 public import LeanIn.Task.Registry
 public import LeanIn.Task.Send
 public import LeanIn.Task.Set
