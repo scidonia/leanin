@@ -3820,7 +3820,7 @@ def signalWatch (signum : Nat) (repeating : Bool) (cell : Task.Join (Except IO.E
 /-! ## UDP datagram bindings
 
 The native `np_uv_udp_*` family carries datagram handles: bind, send, recv with an allocation sized to the
-caller's `maxSize`, recv-stop, close, and the two result readers (the bound address and a completed receive's
+caller's `maxSize`, close, and the two result readers (the bound address and a completed receive's
 payload, source address, sender's actual datagram size and truncation flag). The receive path arms exactly one
 datagram per submitted receive and the kernel reports truncation honestly; the bindings route a new handle's
 submission to the calling thread's own carrier loop where it has one and to the default context otherwise,
@@ -3845,8 +3845,6 @@ mirroring `npUvConnect`/`npUvRunNowait`. An established handle's operations name
 
 @[extern "np_uv_udp_recv_t"] private opaque npUvUdpRecvT (ctx : UInt64) (id : UInt32)
   (maxSize : UInt64) (ticket : UInt64) : IO UInt32
-
-@[extern "np_uv_udp_recv_stop"] private opaque npUvUdpRecvStopT (ctx : UInt64) (id : UInt32) : IO UInt32
 
 @[extern "np_uv_udp_close"] private opaque npUvUdpClosePlain (ctx : UInt64) (id : UInt32) : IO UInt32
 
@@ -3891,12 +3889,6 @@ def npUvUdpRecv (id : UInt32) (maxSize : UInt64) (ticket : UInt64) : IO UInt32 :
   let ctx ← udpRouteCtx
   if ticket == 0 then npUvUdpRecvPlain ctx id maxSize
   else npUvUdpRecvT ctx id maxSize ticket
-
-/-- **Stop an armed datagram receive** on the calling thread's own loop when it has one and on the default
-context otherwise. -/
-def npUvUdpRecvStop (id : UInt32) : IO UInt32 := do
-  let ctx ← udpRouteCtx
-  npUvUdpRecvStopT ctx id
 
 /-- **Submit a datagram close** on the calling thread's own loop when it has one and on the default context
 otherwise. -/
@@ -8175,13 +8167,6 @@ def UdpSocket.recvFrom (s : UdpSocket) (maxSize : Nat) :
                       "Io.UdpSocket.recvFrom: the loop delivered a mismatched completion"))
                 | .error e => pure (.error e)
               k out ctx') ctx⟩
-
-/-- **Stop an armed datagram receive** without completing it. Used when a caller abandons a receive it no
-longer waits on; the owning loop disarms the watcher and releases its buffer. -/
-def UdpSocket.recvStop (s : UdpSocket) : IO Unit := do
-  let impl := UdpSocket.toImpl s
-  unless (← npUvUdpRecvStopT impl.ctx impl.id) != 0 do
-    throw (IO.userError "Io.UdpSocket.recvStop: the loop refused a datagram receive-stop submission")
 
 /-- **Close a UDP datagram socket**, awaiting the native close acknowledgement. An armed receive is settled as
 `none` before the close completes. -/

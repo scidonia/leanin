@@ -166,8 +166,8 @@
 #define EV_PROCESS_SPAWN 19
 #define EV_PROCESS_EXIT 20
 #define EV_PROCESS_KILL 21
-/* UDP datagram family. The event kinds 22..27 and submission kinds 18..22 are disjoint from every kind above
-   and from EV_SIGNAL (7, defined below): no existing event or submission uses these values. */
+/* UDP datagram family. The event kinds 22..27 and submission kinds 18..20 and 22 are disjoint from every kind
+   above and from EV_SIGNAL (7, defined below): no existing event or submission uses these values. */
 #define EV_UDP_BIND 22
 #define EV_UDP_BIND_FAIL 23
 #define EV_UDP_SEND 24
@@ -193,11 +193,11 @@
 #define SUB_REHOME_COMMIT 15
 #define SUB_PROCESS_SPAWN 16
 #define SUB_PROCESS_KILL 17
-/* UDP datagram submissions; disjoint from every submission kind above (1..17). */
+/* UDP datagram submissions (18, 19, 20, 22); disjoint from every submission kind above (1..17). Value 21 is
+   unused. */
 #define SUB_UDP_BIND 18
 #define SUB_UDP_SEND 19
 #define SUB_UDP_RECV 20
-#define SUB_UDP_RECV_STOP 21
 #define SUB_UDP_CLOSE 22
 
 /* Why a rehome was refused. These are the argument of `EV_REHOME_FAIL`, so the Lean side can report a distinct
@@ -5835,8 +5835,8 @@ LEAN_EXPORT lean_object *np_uv_ctx_free_counted(uint64_t handle) {
  * UDP datagram family (`np_uv_udp_*`)
  *
  * Only the new UDP family lives in this appended section (plus its two hooks in `apply_submit` and
- * `close_all` and its `udps` table field in `loop_ctx`). Event kinds 22..27 and submission kinds 18..22 are
- * disjoint from every existing kind in this file. A UDP handle is a POSIX nonblocking datagram socket owned
+ * `close_all` and its `udps` table field in `loop_ctx`). Event kinds 22..27 and submission kinds 18..20 and
+ * 22 are disjoint from every existing kind in this file. A UDP handle is a POSIX nonblocking datagram socket owned
  * by the loop thread and watched with a `uv_poll_t`: sends copy the payload into a request the shim owns
  * (the `np_uv_write` discipline), and each submitted receive arms exactly one datagram with a buffer sized to
  * the caller's `maxSize`, stops on delivery and reports the sender's actual datagram size and the truncation
@@ -5870,7 +5870,21 @@ static void udp_update_poll(udp_t *u) {
   if (events == 0) {
     if (u->poll_active) { uv_poll_stop(&u->poll); u->poll_active = 0; }
   } else {
-    if (uv_poll_start(&u->poll, events, on_udp_poll) == 0) u->poll_active = 1;
+    int status = uv_poll_start(&u->poll, events, on_udp_poll);
+    if (status == 0) {
+      u->poll_active = 1;
+    } else if (u->recv_armed) {
+      /* A failed poll start must not leave the armed receive parked forever: settle it with the native
+         poll-start failure through the same error-event path the submit arms use. */
+      uint64_t ticket = u->recv_ticket;
+      u->recv_armed = 0;
+      u->recv_ticket = 0;
+      u->recv_want = 0;
+      free(u->recv_buf);
+      u->recv_buf = NULL;
+      u->recv_buf_len = 0;
+      push_ev(u->owner, EV_UDP_RECV, (uint64_t)u->id, (uint64_t)(int64_t)status, ticket);
+    }
   }
 }
 
@@ -6288,21 +6302,6 @@ static void udp_apply_recv(loop_ctx *ctx, submit_t *s) {
   udp_update_poll(u);
 }
 
-static void udp_apply_recv_stop(loop_ctx *ctx, submit_t *s) {
-  uint32_t idx = s->conn;
-  udp_t *u = idx < MAX_UDP ? &ctx->udps[idx] : NULL;
-  if (u == NULL || !u->used || u->id != s->id) return;
-  if (u->recv_armed) {
-    u->recv_armed = 0;
-    u->recv_ticket = 0;
-    u->recv_want = 0;
-    free(u->recv_buf);
-    u->recv_buf = NULL;
-    u->recv_buf_len = 0;
-  }
-  if (u->used && !u->closing) udp_update_poll(u);
-}
-
 static void udp_apply_close(loop_ctx *ctx, submit_t *s) {
   uint32_t idx = s->conn;
   udp_t *u = idx < MAX_UDP ? &ctx->udps[idx] : NULL;
@@ -6315,7 +6314,6 @@ static void apply_udp_submit(loop_ctx *ctx, submit_t *s) {
     case SUB_UDP_BIND:      udp_apply_bind(ctx, s); break;
     case SUB_UDP_SEND:      udp_apply_send(ctx, s); break;
     case SUB_UDP_RECV:      udp_apply_recv(ctx, s); break;
-    case SUB_UDP_RECV_STOP: udp_apply_recv_stop(ctx, s); break;
     case SUB_UDP_CLOSE:     udp_apply_close(ctx, s); break;
     default: break;
   }
@@ -6423,17 +6421,6 @@ LEAN_EXPORT lean_object *np_uv_udp_recv_t(uint64_t handle, uint32_t id, uint64_t
 
 LEAN_EXPORT lean_object *np_uv_udp_recv(uint64_t handle, uint32_t id, uint64_t max_size) {
   return np_uv_udp_recv_t(handle, id, max_size, 0);
-}
-
-LEAN_EXPORT lean_object *np_uv_udp_recv_stop(uint64_t handle, uint32_t id) {
-  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
-  submit_t proto;
-  memset(&proto, 0, sizeof proto);
-  proto.kind = SUB_UDP_RECV_STOP;
-  proto.conn = id & CONN_IDX_MASK;
-  proto.id = id;
-  int ok = udp_queue(ctx, &proto);
-  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)(ok ? 1 : 0))));
 }
 
 LEAN_EXPORT lean_object *np_uv_udp_close_t(uint64_t handle, uint32_t id, uint64_t ticket) {

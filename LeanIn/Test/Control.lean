@@ -11320,7 +11320,7 @@ def runMode (args : List String) : IO UInt32 := do
       return 2
   | "--udp-contract" :: rest =>
     match rest with
-    | [] | "UD1" :: _ => return ← udpContractUD1
+    | "UD1" :: _ => return ← udpContractUD1
     | "UD2" :: _ => return ← udpContractUD2
     | "UD3" :: _ => return ← udpContractUD3
     | _ =>
