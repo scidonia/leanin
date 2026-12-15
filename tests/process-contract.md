@@ -606,3 +606,205 @@ shape, missing `waiter`, or wrong status fails here.
 recorded firing lane. It does not inspect the executor's admission fields, the fallback push, or elapsed time;
 the watchdog bounds a hang only, never the `Then`. It does not assert which route delivered the wake
 internally.
+
+## SS1 — the happy path reaps, on both routes, with the ESRCH render pinned by same-run observation
+
+**Actor:** an application caller launching children inside `Process.withSpawn` on a carrier loop (phases 0–2,
+each its own executor and `CarrierLoop`, released at phase end) and on the default context pumped by
+`Runtime.Io.driveOnce` (phase 3).
+
+**Boundary:** `processTest ss1 <tmp> <self>`; the shell invocation is
+`nix develop -c bash tests/process-contract.sh SS1`, and the scenario never calls the native bindings or runtime
+internals.
+
+**Given:** the local `child block` and `child exit 7` fixture modes, with the FIFO-blocked phases holding the
+FIFO descriptor opened `.readWrite` before each spawn and held across the bracket and the release attempt.
+
+**When:** in four ordered phases in one run. Phase 0 (affirmative control, carrier): with the FIFO writer held,
+manual `Process.spawn` of `child block`, then attempt the loop release and observe the refusal naming the pid,
+then kill with signal `9`, wait, and retry the release. Phase 1 (carrier, body does not wait): with the FIFO
+writer held, `Process.withSpawn self #["child","block",fifo] "" none (fun _ => pure ())`, then the bracket's
+return value and a first-attempt release. Phase 2 (carrier, self-reap and render observation): (2a) manual spawn
+of `child exit 7`, wait for `exited 7`, then `Process.kill` the same handle again and record the refusal's exact
+message; (2b) `withSpawn` of `child exit 7` whose body waits on the child, records the wait, and returns, then
+release the loop. Phase 3 (default route): with the FIFO writer held, `withSpawn` of `child block` on the
+default route pumped by `Runtime.Io.driveOnce`, then the bracket's return value and `Runtime.Io.stop`.
+
+**Then:** the stdout records show, in order:
+
+* phase 0: `process|spawn|route=carrier|case=control|result=ok|pid=<decimal>`, then
+  `process|release|route=carrier|case=control|attempt=1|result=refused|pid=<decimal>|message=<text>` whose `pid`
+  equals the spawn record's pid and whose message equals
+  `Io: the loop still owns live child process <pid>; kill it and await its termination (reaping) before releasing the loop`,
+  then `process|kill|route=carrier|case=control|signal=9|result=ok`,
+  `process|wait|route=carrier|case=control|result=signalled|signal=9`, and
+  `process|release|route=carrier|case=control|attempt=2|result=ok`;
+* phase 1: `process|bracket|route=carrier|case=no-wait|result=ok`, then
+  `process|release|route=carrier|case=no-wait|attempt=1|result=ok` with the FIFO writer held throughout;
+* phase 2a: `process|spawn|route=carrier|case=render|result=ok|pid=<decimal>`,
+  `process|wait|route=carrier|case=render|result=exited|status=7`, then
+  `process|kill|route=carrier|case=render|signal=9|result=refused|message=signalling a child process failed: ESRCH (-3)`
+  — the production render that `alreadyTerminated` prefix-matches, pinned by this same-run observation;
+* phase 2b: `process|wait|route=carrier|case=self-reap|result=exited|status=7`, then
+  `process|bracket|route=carrier|case=self-reap|result=ok`, then
+  `process|release|route=carrier|case=self-reap|attempt=1|result=ok`;
+* phase 3: `process|bracket|route=default|case=no-wait|result=ok`, then
+  `process|release|route=default|case=no-wait|attempt=1|result=ok` with the FIFO writer held throughout.
+
+The record set is parsed structurally; a release refusal in any bracket phase, a wrong status or render, or any
+missing, repeated, malformed, empty or out-of-order record or field fails the `Then`. The phase-0 control is the
+same-run affirmative control for the refusal detector, and the held FIFO writer makes the successful release
+attributable to the bracket's teardown in phases 1 and 3.
+
+**Base observation:** `new surface`. No `withSpawn` exists at `078051bc` under any name: the symbol-absence
+grep finds 0 in `LeanIn/Net/Process.lean`, and the same detector finds `withClient` in `LeanIn/Net/Tcp.lean`
+and `spawn`/`spawnPinned` in `LeanIn/Net/Process.lean` as affirmative controls. The equivalent exposure — the
+manual spawn-without-wait idiom holds a live caller-owned child that refuses release — is the C5 scenario's
+recorded green at base and is re-proven inside the final SS1 run by its phase-0 control. The final contract is
+pinned green on the final bytes.
+
+**Limits:** the scenario observes the typed outcomes, the release outcomes and the production render text. It
+does not inspect the teardown's internal records (it emits none), the native signal path or elapsed time; the
+watchdog bounds a hang only, never the `Then`.
+
+## SS2 — a body error before any wait still reaps, and the error is preserved
+
+**Actor:** an application caller whose bracket body fails before waiting on or killing the child.
+
+**Boundary:** `processTest ss2 <tmp> <self>`; `nix develop -c bash tests/process-contract.sh SS2`.
+
+**Given:** the local `child block` fixture with the FIFO descriptor held across the spawn, bracket and release
+attempts of each phase.
+
+**When:** in two phases in one run. Phase 0 (affirmative control, own loop): the un-bracketed leak — manual
+`Process.spawn` of `child block` with the FIFO writer held, a recorded body-error annotation
+`process|bracket|route=carrier|case=probe|result=error` without killing or waiting, then the release attempt;
+after the refusal, kill with signal `9`, wait, and retry the release so the run continues. Phase 1 (bracket
+error path, a fresh executor and loop, held FIFO): `Process.withSpawn self #["child","block",fifo] "" none
+(fun _ => throw (IO.userError "ss2-body-sentinel"))` — a channel-value error of the `MonadExcept` route,
+delivered before any wait or kill.
+
+**Then:** the stdout records show, in order:
+
+* phase 0: `process|spawn|route=carrier|case=probe|result=ok|pid=<decimal>`,
+  `process|bracket|route=carrier|case=probe|result=error`,
+  `process|release|route=carrier|case=probe|attempt=1|result=refused|pid=<decimal>|message=<text>` whose `pid`
+  equals the spawn record's pid and whose message equals the caller-owned refusal wording naming that pid,
+  `process|kill|route=carrier|case=probe|signal=9|result=ok`,
+  `process|wait|route=carrier|case=probe|result=signalled|signal=9`, and
+  `process|release|route=carrier|case=probe|attempt=2|result=ok`;
+* phase 1: `process|bracket|route=carrier|case=body-error|result=error|message=ss2-body-sentinel` — the body's
+  own error returned from the bracket, not replaced and not swallowed — followed by
+  `process|release|route=carrier|case=body-error|attempt=1|result=ok` with the FIFO writer held throughout, so
+  the teardown reaped despite the body error.
+
+Phase 0's refusal, bound to its own spawn record's pid, is the same-run affirmative control for the
+release-refusal detector whose absence phase 1 asserts. The record set is parsed structurally; a missing,
+repeated, malformed, empty or out-of-order record or field, a different message, or a refusal in phase 1 fails
+the `Then`.
+
+**Base observation:** `new surface` (same symbol-absence observation and affirmative controls as SS1). The
+equivalent-exposure evidence is a standalone probe run against `078051bc` using only base-existing public API:
+it opens a `child block` FIFO writer, spawns and deliberately leaves the child live with a body-error
+annotation and no wait or kill, observes the first release attempt refused with
+`Io: the loop still owns live child process <pid>; kill it and await its termination (reaping) before releasing the loop`
+naming the spawned pid, then kills, waits and observes the retry release succeed (exit 0). This is the
+equivalent-exposure observation, not an assertion-level red of the final SS2 (whose bracket symbols cannot
+exist at base); the final SS2 bytes are accepted by their pinned green run.
+
+**Limits:** the asserted and covered error shape is the EAsync channel-value error. A raw IO-lift step-`throw`
+in the body is outside the guarantee (`Async.finally` calls `body.step` unguarded) and SS2 does not observe it;
+the docs state that boundary.
+
+## SS3 — cancelling the enclosing task mid-body still reaps, exactly once
+
+**Actor:** a driver that runs the bracket in a spawned task and cancels it while the body is parked.
+
+**Boundary:** `processTest ss3 <tmp> <self>`; `nix develop -c bash tests/process-contract.sh SS3`.
+
+**Given:** the `p2b`-style idiom: `Async.spawn` of the bracket task from a context carrying an owner-stop
+capability (runtime-built contexts carry it), `Task.cancel` with a typed sentinel value, `awaitJoin` on cells;
+the body parks on `Task.Sync.Channel.recv` of a channel nothing sends to after recording its park and resolving
+a parked-marker cell; the FIFO descriptor is held throughout.
+
+**When:** in two phases in one run. Phase 0 (affirmative control, own loop): the manual block-child control as
+in SS1 phase 0 — refusal naming the pid, kill, wait, retry release. Phase 1 (bracket task): the bracket task
+runs `withSpawn self #["child","block",fifo] "" none (fun _ => record park; resolve marker; park)` on
+`child block`; the driver awaits the parked marker, cancels the bracket task with the sentinel, awaits the
+task cell and records its settled value, then attempts the loop release with the FIFO writer still held.
+
+**Then:** the stdout records show, in order:
+
+* phase 0: the control's `process|spawn|route=carrier|case=control|result=ok|pid=<decimal>`,
+  `process|release|route=carrier|case=control|attempt=1|result=refused|pid=<decimal>|message=<text>` (pid bound
+  to the spawn record, caller-owned wording), `process|kill|route=carrier|case=control|signal=9|result=ok`,
+  `process|wait|route=carrier|case=control|result=signalled|signal=9`, and
+  `process|release|route=carrier|case=control|attempt=2|result=ok`;
+* phase 1: `process|bracket|route=carrier|case=parked|result=parked`, preceding
+  `process|bracket|route=carrier|case=cancel|result=cancelled|value=ss3-cancelled` (the settled task-cell value
+  equal to the sentinel passed to `Task.cancel`), preceding
+  `process|release|route=carrier|case=cancel|attempt=1|result=ok` with the FIFO writer held — the child was
+  killed and reaped before the bracket task's cell settled, so the teardown is attributable to the bracket
+  alone.
+
+Exactly-once is the counted-cleanup protocol's structural property (one registration, one batch, the cell
+settles only after the slot is accounted); the single release success is its observable. No "no second kill or
+wait record" claim is made — the internal teardown emits no records. The record set is parsed structurally; a
+missing, repeated, malformed, empty or out-of-order record or field, a value other than the sentinel, or a
+refusal at the release fails the `Then`.
+
+**Base observation:** `new surface` (same base-absence observation and affirmative controls as SS1).
+
+**Limits:** this scenario evidences the task-cancellation settlement protocol only; `Runtime.Scope.cancelNow`
+and a VM abort are a flag flip that dispatches no finalizer and are not covered. The pre-body launch window is
+the launch's own commit-point semantics, stated in the docs. The scenario does not inspect the finalizer's
+internal choreography or elapsed time; the watchdog bounds a hang only, never the `Then`.
+
+## SS4 — the pinned variant reaps on its owner lane; pinned validation is delegated verbatim
+
+**Actor (phase A, reap):** an owner-lane step on the `p2b`-style executor (`startOwnerCarrier e 1`, owner
+lane = worker 1, shift drains `takePinned` only), firing the bracket with a firedLane-style pinned-routed
+context so the internal launch lands on the pinned lane and no item strands in the ordinary pool. The FIFO
+descriptor is held by the driver throughout.
+
+**Actor (phase B, refusal):** a genuinely loop-less firing on a separate executor with no carriers started,
+driven by a fresh dedicated helper thread on which no `CarrierLoop` is ever registered. The carrier-loop
+registry is per thread id and global across executors and the pinned preflight accepts any registered loop on
+the current thread, so this is never the phase-A driver thread. The helper thread enters lane 1 via
+`LaneProvenance.withLane`, runs the `withSpawnPinned` actor step inline under a `Ctx.at` carrying worker 1's
+owner capability and the lane's push as its routes, and drains `takePinned e 1` with `fireWith 1` until the
+bracket's outcome appears.
+
+**Boundary:** `processTest ss4 <tmp> <self>`; `nix develop -c bash tests/process-contract.sh SS4`.
+
+**When:** (1) phase A: the owner-lane item runs
+`withSpawnPinned self #["child","block",fifo] "" none (fun p => record lane; pure ())`; (2) phase B: the
+loop-less actor attempts `withSpawnPinned self #["child","exit","0"] "" none (fun _ => pure ())`; (3) phase A:
+the owner lane attempts the release.
+
+**Then:** the stdout records show, in order:
+
+* `process|bracket|route=pinned|case=body|lane=<owner>` — the body's firing lane, bound to the run's owner
+  worker index (worker `1`);
+* `process|spawn|route=pinned|case=body|result=ok|pid=<decimal>|lane=<owner>` — the phase-A successful pinned
+  spawn's record, the same-run affirmative control for the refused attempt's spawn-record absence detector;
+* `process|bracket|route=pinned|case=body|result=ok` — the bracket returned the body's value;
+* `process|bracket|route=pinned|case=no-carrier-loop|result=refused|message=Process.spawnPinned: a pinned spawn requires an owning carrier loop`
+  with no `pid` — the byte-exact wording `spawnPinned` itself produces, and a `process|spawn|` record for this
+  refused attempt does not exist (the refusal precedes any native submission, so no real child was spawned);
+  the same per-case spawn-record detector finds phase A's `case=body` spawn record, proving the absence detector
+  finds the record shape when present;
+* `process|release|route=pinned|case=teardown|attempt=1|result=ok` with the FIFO writer held — the pinned
+  teardown reaped the child.
+
+The record set is parsed structurally; a missing, repeated, malformed, empty or out-of-order record or field, a
+wrong body lane or spawn lane, a refusal with different wording or a `pid`, a spawn record for the refused
+attempt, or a refused release fails the `Then`.
+
+**Base observation:** `new surface` (same base-absence observation and affirmative controls as SS1).
+
+**Limits:** the teardown wait's wake lane is unasserted — a pinned wait whose terminal result is already
+retained resumes inline on the registering step, so any firing-lane observation of the bracket's return is
+scheduler-dependent; the owner-lane wake fact for a parked wait stays PP1C's registration-gated evidence and
+PP4's, which the docs cite. The teardown's wait is internal to the bracket, so that choreography cannot be
+reproduced from public records.

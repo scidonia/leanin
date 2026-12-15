@@ -17,6 +17,10 @@
 #   nix develop -c bash tests/process-contract.sh PP2B
 #   nix develop -c bash tests/process-contract.sh PP3
 #   nix develop -c bash tests/process-contract.sh PP4
+#   nix develop -c bash tests/process-contract.sh SS1
+#   nix develop -c bash tests/process-contract.sh SS2
+#   nix develop -c bash tests/process-contract.sh SS3
+#   nix develop -c bash tests/process-contract.sh SS4
 #
 # The fixture is local only: it drives the test-only `processTest` executable, which spawns children from its own
 # `child` modes. The children are named by an absolute executable path, so a supplied environment that replaces
@@ -98,7 +102,7 @@ subject_status() {
 
 [ "$#" -eq 1 ] ||
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3|PP4>"
+    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3|PP4|SS1|SS2|SS3|SS4>"
 scenario="$1"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" \
@@ -1706,6 +1710,490 @@ pp4() {
   [ "$waiter" = 0 ] || then_failed "PP4: the wait record named waiter lane [$waiter] rather than 0"
 }
 
+# --- scoped-spawn scenarios --------------------------------------------------------------------
+
+ss1() {
+  local out="$tmp/ss1.out" err="$tmp/ss1.err" rc rec
+  local route kase res pid attempt sig message status expected
+  local n_ctrl_spawn n_ctrl_rel1 n_ctrl_kill n_ctrl_wait n_ctrl_rel2
+  local n_p1_bracket n_p1_rel n_p2a_spawn n_p2a_wait n_p2a_kill
+  local n_p2b_wait n_p2b_bracket n_p2b_rel n_p3_bracket n_p3_rel
+
+  bounded "$SELF" ss1 "$tmp" "$SELF" >"$out" 2>"$err"
+  rc=$?
+  subject_status SS1 "$rc" "$out" "$err"
+  line_count_is "$out" 15 SS1
+
+  # Phase 0 — the un-bracketed control's refusal is the same-run affirmative control for the release guard.
+  rec="$(single_line "$out" "process|spawn|route=carrier|case=control|" SS1)"
+  record_is "$(fields_of "$rec")" route case result pid ||
+    then_failed "SS1: the control spawn record has the wrong shape: $rec"
+  bound_field route route "$rec" "SS1 control spawn"
+  bound_field kase case "$rec" "SS1 control spawn"
+  bound_field res result "$rec" "SS1 control spawn"
+  bound_field pid pid "$rec" "SS1 control spawn"
+  [ "$route" = carrier ] || then_failed "SS1: the control spawn record names route [$route]"
+  [ "$kase" = control ] || then_failed "SS1: the control spawn record names case [$kase]"
+  [ "$res" = ok ] || then_failed "SS1: the control child was not spawned: $rec"
+  require_decimal "$pid" "SS1 control spawn pid"
+  local control_pid="$pid"
+
+  rec="$(single_line "$out" "process|release|route=carrier|case=control|attempt=1|" SS1)"
+  record_is "$(fields_of "$rec")" route case attempt result pid message ||
+    then_failed "SS1: the control release refusal has the wrong shape: $rec"
+  bound_field attempt attempt "$rec" "SS1 control release refusal"
+  bound_field res result "$rec" "SS1 control release refusal"
+  bound_field pid pid "$rec" "SS1 control release refusal"
+  bound_field message message "$rec" "SS1 control release refusal"
+  [ "$attempt" = 1 ] || then_failed "SS1: the control refusal did not name attempt 1"
+  [ "$res" = refused ] ||
+    then_failed "SS1: the control release did not refuse while the child was live: $rec"
+  [ "$pid" = "$control_pid" ] ||
+    then_failed "SS1: the control refusal named pid [$pid] rather than the launched [$control_pid]"
+  expected="Io: the loop still owns live child process $control_pid; kill it and await its termination (reaping) before releasing the loop"
+  [ "$message" = "$expected" ] ||
+    then_failed "SS1: the control refusal did not carry the caller-owned wording for pid $control_pid: $rec"
+
+  rec="$(single_line "$out" "process|kill|route=carrier|case=control|" SS1)"
+  record_is "$(fields_of "$rec")" route case signal result ||
+    then_failed "SS1: the control kill record has the wrong shape: $rec"
+  bound_field sig signal "$rec" "SS1 control kill"
+  bound_field res result "$rec" "SS1 control kill"
+  [ "$sig" = 9 ] || then_failed "SS1: the control kill used signal [$sig]"
+  [ "$res" = ok ] || then_failed "SS1: the control kill was refused: $rec"
+
+  rec="$(single_line "$out" "process|wait|route=carrier|case=control|" SS1)"
+  record_is "$(fields_of "$rec")" route case result signal ||
+    then_failed "SS1: the control wait record has the wrong shape: $rec"
+  bound_field res result "$rec" "SS1 control wait"
+  bound_field sig signal "$rec" "SS1 control wait"
+  [ "$res" = signalled ] || then_failed "SS1: the control child did not report a signal: $rec"
+  [ "$sig" = 9 ] || then_failed "SS1: the control child reported signal [$sig]"
+
+  rec="$(single_line "$out" "process|release|route=carrier|case=control|attempt=2|" SS1)"
+  record_is "$(fields_of "$rec")" route case attempt result ||
+    then_failed "SS1: the control retry release has the wrong shape: $rec"
+  bound_field attempt attempt "$rec" "SS1 control retry release"
+  bound_field res result "$rec" "SS1 control retry release"
+  [ "$attempt" = 2 ] || then_failed "SS1: the control retry did not name attempt 2"
+  [ "$res" = ok ] || then_failed "SS1: the control retried release did not succeed: $rec"
+
+  # Phase 1 — the bracket's normal return reaped the child while the FIFO writer was held.
+  rec="$(single_line "$out" "process|bracket|route=carrier|case=no-wait|" SS1)"
+  record_is "$(fields_of "$rec")" route case result ||
+    then_failed "SS1: the no-wait bracket record has the wrong shape: $rec"
+  bound_field route route "$rec" "SS1 no-wait bracket"
+  bound_field kase case "$rec" "SS1 no-wait bracket"
+  bound_field res result "$rec" "SS1 no-wait bracket"
+  [ "$route" = carrier ] || then_failed "SS1: the no-wait bracket record names route [$route]"
+  [ "$kase" = no-wait ] || then_failed "SS1: the no-wait bracket record names case [$kase]"
+  [ "$res" = ok ] || then_failed "SS1: the carrier-route bracket did not return ok: $rec"
+
+  rec="$(single_line "$out" "process|release|route=carrier|case=no-wait|attempt=1|" SS1)"
+  record_is "$(fields_of "$rec")" route case attempt result ||
+    then_failed "SS1: the no-wait release record has the wrong shape: $rec"
+  bound_field attempt attempt "$rec" "SS1 no-wait release"
+  bound_field res result "$rec" "SS1 no-wait release"
+  [ "$attempt" = 1 ] || then_failed "SS1: the no-wait release did not name attempt 1"
+  [ "$res" = ok ] ||
+    then_failed "SS1: the loop release refused after the carrier-route bracket returned: $rec"
+
+  # Phase 2a — the same-run observation pins the production ESRCH render.
+  rec="$(single_line "$out" "process|spawn|route=carrier|case=render|" SS1)"
+  record_is "$(fields_of "$rec")" route case result pid ||
+    then_failed "SS1: the render spawn record has the wrong shape: $rec"
+  bound_field res result "$rec" "SS1 render spawn"
+  bound_field pid pid "$rec" "SS1 render spawn"
+  [ "$res" = ok ] || then_failed "SS1: the render child was not spawned: $rec"
+  require_decimal "$pid" "SS1 render spawn pid"
+
+  rec="$(single_line "$out" "process|wait|route=carrier|case=render|" SS1)"
+  record_is "$(fields_of "$rec")" route case result status ||
+    then_failed "SS1: the render wait record has the wrong shape: $rec"
+  bound_field res result "$rec" "SS1 render wait"
+  bound_field status status "$rec" "SS1 render wait"
+  [ "$res" = exited ] || then_failed "SS1: the render child did not exit normally: $rec"
+  [ "$status" = 7 ] || then_failed "SS1: the render child exited [$status] rather than 7"
+
+  rec="$(single_line "$out" "process|kill|route=carrier|case=render|" SS1)"
+  record_is "$(fields_of "$rec")" route case signal result message ||
+    then_failed "SS1: the render kill refusal has the wrong shape: $rec"
+  bound_field sig signal "$rec" "SS1 render kill refusal"
+  bound_field res result "$rec" "SS1 render kill refusal"
+  bound_field message message "$rec" "SS1 render kill refusal"
+  [ "$sig" = 9 ] || then_failed "SS1: the render kill used signal [$sig]"
+  [ "$res" = refused ] ||
+    then_failed "SS1: kill after the render child exited was not refused: $rec"
+  [ "$message" = "signalling a child process failed: ESRCH (-3)" ] ||
+    then_failed "SS1: the render kill refusal wording was [$message]"
+
+  # Phase 2b — the body reaps its own child; the teardown's ESRCH refusal is tolerated.
+  rec="$(single_line "$out" "process|wait|route=carrier|case=self-reap|" SS1)"
+  record_is "$(fields_of "$rec")" route case result status ||
+    then_failed "SS1: the self-reap wait record has the wrong shape: $rec"
+  bound_field res result "$rec" "SS1 self-reap wait"
+  bound_field status status "$rec" "SS1 self-reap wait"
+  [ "$res" = exited ] || then_failed "SS1: the self-reap child did not exit normally: $rec"
+  [ "$status" = 7 ] || then_failed "SS1: the self-reap child exited [$status] rather than 7"
+
+  rec="$(single_line "$out" "process|bracket|route=carrier|case=self-reap|" SS1)"
+  record_is "$(fields_of "$rec")" route case result ||
+    then_failed "SS1: the self-reap bracket record has the wrong shape: $rec"
+  bound_field res result "$rec" "SS1 self-reap bracket"
+  [ "$res" = ok ] || then_failed "SS1: the self-reap bracket did not return ok: $rec"
+
+  rec="$(single_line "$out" "process|release|route=carrier|case=self-reap|attempt=1|" SS1)"
+  record_is "$(fields_of "$rec")" route case attempt result ||
+    then_failed "SS1: the self-reap release record has the wrong shape: $rec"
+  bound_field attempt attempt "$rec" "SS1 self-reap release"
+  bound_field res result "$rec" "SS1 self-reap release"
+  [ "$attempt" = 1 ] || then_failed "SS1: the self-reap release did not name attempt 1"
+  [ "$res" = ok ] || then_failed "SS1: the self-reap release did not succeed: $rec"
+
+  # Phase 3 — the default route's bracket reaped the child while the FIFO writer was held.
+  rec="$(single_line "$out" "process|bracket|route=default|case=no-wait|" SS1)"
+  record_is "$(fields_of "$rec")" route case result ||
+    then_failed "SS1: the default no-wait bracket record has the wrong shape: $rec"
+  bound_field route route "$rec" "SS1 default no-wait bracket"
+  bound_field kase case "$rec" "SS1 default no-wait bracket"
+  bound_field res result "$rec" "SS1 default no-wait bracket"
+  [ "$route" = default ] || then_failed "SS1: the default bracket record names route [$route]"
+  [ "$kase" = no-wait ] || then_failed "SS1: the default bracket record names case [$kase]"
+  [ "$res" = ok ] || then_failed "SS1: the default-route bracket did not return ok: $rec"
+
+  rec="$(single_line "$out" "process|release|route=default|case=no-wait|attempt=1|" SS1)"
+  record_is "$(fields_of "$rec")" route case attempt result ||
+    then_failed "SS1: the default no-wait release record has the wrong shape: $rec"
+  bound_field attempt attempt "$rec" "SS1 default no-wait release"
+  bound_field res result "$rec" "SS1 default no-wait release"
+  [ "$attempt" = 1 ] || then_failed "SS1: the default release did not name attempt 1"
+  [ "$res" = ok ] ||
+    then_failed "SS1: the default context release refused after the bracket returned: $rec"
+
+  n_ctrl_spawn="$(line_no "$out" "process|spawn|route=carrier|case=control|")"
+  n_ctrl_rel1="$(line_no "$out" "process|release|route=carrier|case=control|attempt=1|")"
+  n_ctrl_kill="$(line_no "$out" "process|kill|route=carrier|case=control|")"
+  n_ctrl_wait="$(line_no "$out" "process|wait|route=carrier|case=control|")"
+  n_ctrl_rel2="$(line_no "$out" "process|release|route=carrier|case=control|attempt=2|")"
+  n_p1_bracket="$(line_no "$out" "process|bracket|route=carrier|case=no-wait|")"
+  n_p1_rel="$(line_no "$out" "process|release|route=carrier|case=no-wait|attempt=1|")"
+  n_p2a_spawn="$(line_no "$out" "process|spawn|route=carrier|case=render|")"
+  n_p2a_wait="$(line_no "$out" "process|wait|route=carrier|case=render|")"
+  n_p2a_kill="$(line_no "$out" "process|kill|route=carrier|case=render|")"
+  n_p2b_wait="$(line_no "$out" "process|wait|route=carrier|case=self-reap|")"
+  n_p2b_bracket="$(line_no "$out" "process|bracket|route=carrier|case=self-reap|")"
+  n_p2b_rel="$(line_no "$out" "process|release|route=carrier|case=self-reap|attempt=1|")"
+  n_p3_bracket="$(line_no "$out" "process|bracket|route=default|case=no-wait|")"
+  n_p3_rel="$(line_no "$out" "process|release|route=default|case=no-wait|attempt=1|")"
+  { [ "$n_ctrl_spawn" -lt "$n_ctrl_rel1" ] && [ "$n_ctrl_rel1" -lt "$n_ctrl_kill" ] &&
+      [ "$n_ctrl_kill" -lt "$n_ctrl_wait" ] && [ "$n_ctrl_wait" -lt "$n_ctrl_rel2" ] &&
+      [ "$n_ctrl_rel2" -lt "$n_p1_bracket" ] && [ "$n_p1_bracket" -lt "$n_p1_rel" ] &&
+      [ "$n_p1_rel" -lt "$n_p2a_spawn" ] && [ "$n_p2a_spawn" -lt "$n_p2a_wait" ] &&
+      [ "$n_p2a_wait" -lt "$n_p2a_kill" ] && [ "$n_p2a_kill" -lt "$n_p2b_wait" ] &&
+      [ "$n_p2b_wait" -lt "$n_p2b_bracket" ] && [ "$n_p2b_bracket" -lt "$n_p2b_rel" ] &&
+      [ "$n_p2b_rel" -lt "$n_p3_bracket" ] && [ "$n_p3_bracket" -lt "$n_p3_rel" ]; } ||
+    then_failed "SS1: the records did not follow the control, carrier no-wait, render, self-reap and default phases in order"
+}
+
+ss2() {
+  local out="$tmp/ss2.out" err="$tmp/ss2.err" rc rec
+  local route kase res pid attempt sig message status expected
+  local n_probe_spawn n_probe_bracket n_probe_rel1 n_probe_kill n_probe_wait n_probe_rel2
+  local n_body_bracket n_body_rel
+
+  bounded "$SELF" ss2 "$tmp" "$SELF" >"$out" 2>"$err"
+  rc=$?
+  subject_status SS2 "$rc" "$out" "$err"
+  line_count_is "$out" 8 SS2
+
+  # Phase 0 — the un-bracketed probe leak is the affirmative control for the refusal detector.
+  rec="$(single_line "$out" "process|spawn|route=carrier|case=probe|" SS2)"
+  record_is "$(fields_of "$rec")" route case result pid ||
+    then_failed "SS2: the probe spawn record has the wrong shape: $rec"
+  bound_field res result "$rec" "SS2 probe spawn"
+  bound_field pid pid "$rec" "SS2 probe spawn"
+  [ "$res" = ok ] || then_failed "SS2: the probe child was not spawned: $rec"
+  require_decimal "$pid" "SS2 probe spawn pid"
+  local probe_pid="$pid"
+
+  rec="$(single_line "$out" "process|bracket|route=carrier|case=probe|" SS2)"
+  record_is "$(fields_of "$rec")" route case result ||
+    then_failed "SS2: the probe annotation has the wrong shape: $rec"
+  bound_field res result "$rec" "SS2 probe annotation"
+  [ "$res" = error ] ||
+    then_failed "SS2: the probe body-error annotation was not recorded: $rec"
+
+  rec="$(single_line "$out" "process|release|route=carrier|case=probe|attempt=1|" SS2)"
+  record_is "$(fields_of "$rec")" route case attempt result pid message ||
+    then_failed "SS2: the probe release refusal has the wrong shape: $rec"
+  bound_field attempt attempt "$rec" "SS2 probe release refusal"
+  bound_field res result "$rec" "SS2 probe release refusal"
+  bound_field pid pid "$rec" "SS2 probe release refusal"
+  bound_field message message "$rec" "SS2 probe release refusal"
+  [ "$attempt" = 1 ] || then_failed "SS2: the probe refusal did not name attempt 1"
+  [ "$res" = refused ] ||
+    then_failed "SS2: the probe release did not refuse while the child was live: $rec"
+  [ "$pid" = "$probe_pid" ] ||
+    then_failed "SS2: the probe refusal named pid [$pid] rather than the launched [$probe_pid]"
+  expected="Io: the loop still owns live child process $probe_pid; kill it and await its termination (reaping) before releasing the loop"
+  [ "$message" = "$expected" ] ||
+    then_failed "SS2: the probe refusal did not carry the caller-owned wording for pid $probe_pid: $rec"
+
+  rec="$(single_line "$out" "process|kill|route=carrier|case=probe|" SS2)"
+  record_is "$(fields_of "$rec")" route case signal result ||
+    then_failed "SS2: the probe kill record has the wrong shape: $rec"
+  bound_field sig signal "$rec" "SS2 probe kill"
+  bound_field res result "$rec" "SS2 probe kill"
+  [ "$sig" = 9 ] || then_failed "SS2: the probe kill used signal [$sig]"
+  [ "$res" = ok ] || then_failed "SS2: the probe kill was refused: $rec"
+
+  rec="$(single_line "$out" "process|wait|route=carrier|case=probe|" SS2)"
+  record_is "$(fields_of "$rec")" route case result signal ||
+    then_failed "SS2: the probe wait record has the wrong shape: $rec"
+  bound_field res result "$rec" "SS2 probe wait"
+  bound_field sig signal "$rec" "SS2 probe wait"
+  [ "$res" = signalled ] || then_failed "SS2: the probe child did not report a signal: $rec"
+  [ "$sig" = 9 ] || then_failed "SS2: the probe child reported signal [$sig]"
+
+  rec="$(single_line "$out" "process|release|route=carrier|case=probe|attempt=2|" SS2)"
+  record_is "$(fields_of "$rec")" route case attempt result ||
+    then_failed "SS2: the probe retry release has the wrong shape: $rec"
+  bound_field attempt attempt "$rec" "SS2 probe retry release"
+  bound_field res result "$rec" "SS2 probe retry release"
+  [ "$attempt" = 2 ] || then_failed "SS2: the probe retry did not name attempt 2"
+  [ "$res" = ok ] || then_failed "SS2: the probe retried release did not succeed: $rec"
+
+  # Phase 1 — the bracket's body error is delivered unchanged and its teardown reaped the child.
+  rec="$(single_line "$out" "process|bracket|route=carrier|case=body-error|" SS2)"
+  record_is "$(fields_of "$rec")" route case result message ||
+    then_failed "SS2: the body-error bracket record has the wrong shape: $rec"
+  bound_field res result "$rec" "SS2 body-error bracket"
+  bound_field message message "$rec" "SS2 body-error bracket"
+  [ "$res" = error ] ||
+    then_failed "SS2: the bracket did not surface the body error: $rec"
+  [ "$message" = ss2-body-sentinel ] ||
+    then_failed "SS2: the bracket surfaced message [$message] rather than the body sentinel"
+
+  rec="$(single_line "$out" "process|release|route=carrier|case=body-error|attempt=1|" SS2)"
+  record_is "$(fields_of "$rec")" route case attempt result ||
+    then_failed "SS2: the body-error release record has the wrong shape: $rec"
+  bound_field attempt attempt "$rec" "SS2 body-error release"
+  bound_field res result "$rec" "SS2 body-error release"
+  [ "$attempt" = 1 ] || then_failed "SS2: the body-error release did not name attempt 1"
+  [ "$res" = ok ] ||
+    then_failed "SS2: the loop release refused after the body-error bracket returned: $rec"
+
+  n_probe_spawn="$(line_no "$out" "process|spawn|route=carrier|case=probe|")"
+  n_probe_bracket="$(line_no "$out" "process|bracket|route=carrier|case=probe|")"
+  n_probe_rel1="$(line_no "$out" "process|release|route=carrier|case=probe|attempt=1|")"
+  n_probe_kill="$(line_no "$out" "process|kill|route=carrier|case=probe|")"
+  n_probe_wait="$(line_no "$out" "process|wait|route=carrier|case=probe|")"
+  n_probe_rel2="$(line_no "$out" "process|release|route=carrier|case=probe|attempt=2|")"
+  n_body_bracket="$(line_no "$out" "process|bracket|route=carrier|case=body-error|")"
+  n_body_rel="$(line_no "$out" "process|release|route=carrier|case=body-error|attempt=1|")"
+  { [ "$n_probe_spawn" -lt "$n_probe_bracket" ] && [ "$n_probe_bracket" -lt "$n_probe_rel1" ] &&
+      [ "$n_probe_rel1" -lt "$n_probe_kill" ] && [ "$n_probe_kill" -lt "$n_probe_wait" ] &&
+      [ "$n_probe_wait" -lt "$n_probe_rel2" ] && [ "$n_probe_rel2" -lt "$n_body_bracket" ] &&
+      [ "$n_body_bracket" -lt "$n_body_rel" ]; } ||
+    then_failed "SS2: the records did not follow the probe control, then the body-error bracket and release"
+}
+
+ss3() {
+  local out="$tmp/ss3.out" err="$tmp/ss3.err" rc rec
+  local route kase res pid attempt sig message value expected
+  local n_ctrl_spawn n_ctrl_rel1 n_ctrl_kill n_ctrl_wait n_ctrl_rel2
+  local n_parked n_cancel n_rel
+
+  bounded "$SELF" ss3 "$tmp" "$SELF" >"$out" 2>"$err"
+  rc=$?
+  subject_status SS3 "$rc" "$out" "$err"
+  line_count_is "$out" 8 SS3
+
+  # Phase 0 — the un-bracketed control's refusal is the affirmative control for the release guard.
+  rec="$(single_line "$out" "process|spawn|route=carrier|case=control|" SS3)"
+  record_is "$(fields_of "$rec")" route case result pid ||
+    then_failed "SS3: the control spawn record has the wrong shape: $rec"
+  bound_field res result "$rec" "SS3 control spawn"
+  bound_field pid pid "$rec" "SS3 control spawn"
+  [ "$res" = ok ] || then_failed "SS3: the control child was not spawned: $rec"
+  require_decimal "$pid" "SS3 control spawn pid"
+  local control_pid="$pid"
+
+  rec="$(single_line "$out" "process|release|route=carrier|case=control|attempt=1|" SS3)"
+  record_is "$(fields_of "$rec")" route case attempt result pid message ||
+    then_failed "SS3: the control release refusal has the wrong shape: $rec"
+  bound_field attempt attempt "$rec" "SS3 control release refusal"
+  bound_field res result "$rec" "SS3 control release refusal"
+  bound_field pid pid "$rec" "SS3 control release refusal"
+  bound_field message message "$rec" "SS3 control release refusal"
+  [ "$attempt" = 1 ] || then_failed "SS3: the control refusal did not name attempt 1"
+  [ "$res" = refused ] ||
+    then_failed "SS3: the control release did not refuse while the child was live: $rec"
+  [ "$pid" = "$control_pid" ] ||
+    then_failed "SS3: the control refusal named pid [$pid] rather than the launched [$control_pid]"
+  expected="Io: the loop still owns live child process $control_pid; kill it and await its termination (reaping) before releasing the loop"
+  [ "$message" = "$expected" ] ||
+    then_failed "SS3: the control refusal did not carry the caller-owned wording for pid $control_pid: $rec"
+
+  rec="$(single_line "$out" "process|kill|route=carrier|case=control|" SS3)"
+  record_is "$(fields_of "$rec")" route case signal result ||
+    then_failed "SS3: the control kill record has the wrong shape: $rec"
+  bound_field sig signal "$rec" "SS3 control kill"
+  bound_field res result "$rec" "SS3 control kill"
+  [ "$sig" = 9 ] || then_failed "SS3: the control kill used signal [$sig]"
+  [ "$res" = ok ] || then_failed "SS3: the control kill was refused: $rec"
+
+  rec="$(single_line "$out" "process|wait|route=carrier|case=control|" SS3)"
+  record_is "$(fields_of "$rec")" route case result signal ||
+    then_failed "SS3: the control wait record has the wrong shape: $rec"
+  bound_field res result "$rec" "SS3 control wait"
+  bound_field sig signal "$rec" "SS3 control wait"
+  [ "$res" = signalled ] || then_failed "SS3: the control child did not report a signal: $rec"
+  [ "$sig" = 9 ] || then_failed "SS3: the control child reported signal [$sig]"
+
+  rec="$(single_line "$out" "process|release|route=carrier|case=control|attempt=2|" SS3)"
+  record_is "$(fields_of "$rec")" route case attempt result ||
+    then_failed "SS3: the control retry release has the wrong shape: $rec"
+  bound_field attempt attempt "$rec" "SS3 control retry release"
+  bound_field res result "$rec" "SS3 control retry release"
+  [ "$attempt" = 2 ] || then_failed "SS3: the control retry did not name attempt 2"
+  [ "$res" = ok ] || then_failed "SS3: the control retried release did not succeed: $rec"
+
+  # Phase 1 — the parked bracket is cancelled, its cell settles with the sentinel, and release succeeds.
+  rec="$(single_line "$out" "process|bracket|route=carrier|case=parked|" SS3)"
+  record_is "$(fields_of "$rec")" route case result ||
+    then_failed "SS3: the parked bracket record has the wrong shape: $rec"
+  bound_field res result "$rec" "SS3 parked bracket"
+  [ "$res" = parked ] || then_failed "SS3: the bracket body did not record its park: $rec"
+
+  rec="$(single_line "$out" "process|bracket|route=carrier|case=cancel|" SS3)"
+  record_is "$(fields_of "$rec")" route case result value ||
+    then_failed "SS3: the cancelled bracket record has the wrong shape: $rec"
+  bound_field res result "$rec" "SS3 cancelled bracket"
+  bound_field value value "$rec" "SS3 cancelled bracket"
+  [ "$res" = cancelled ] ||
+    then_failed "SS3: the bracket task did not settle as cancelled: $rec"
+  [ "$value" = ss3-cancelled ] ||
+    then_failed "SS3: the settled cancellation value was [$value] rather than the sentinel ss3-cancelled"
+
+  rec="$(single_line "$out" "process|release|route=carrier|case=cancel|attempt=1|" SS3)"
+  record_is "$(fields_of "$rec")" route case attempt result ||
+    then_failed "SS3: the cancelled bracket release record has the wrong shape: $rec"
+  bound_field attempt attempt "$rec" "SS3 cancelled bracket release"
+  bound_field res result "$rec" "SS3 cancelled bracket release"
+  [ "$attempt" = 1 ] || then_failed "SS3: the cancelled bracket release did not name attempt 1"
+  [ "$res" = ok ] ||
+    then_failed "SS3: the loop release refused after the cancelled bracket settled: $rec"
+
+  n_ctrl_spawn="$(line_no "$out" "process|spawn|route=carrier|case=control|")"
+  n_ctrl_rel1="$(line_no "$out" "process|release|route=carrier|case=control|attempt=1|")"
+  n_ctrl_kill="$(line_no "$out" "process|kill|route=carrier|case=control|")"
+  n_ctrl_wait="$(line_no "$out" "process|wait|route=carrier|case=control|")"
+  n_ctrl_rel2="$(line_no "$out" "process|release|route=carrier|case=control|attempt=2|")"
+  n_parked="$(line_no "$out" "process|bracket|route=carrier|case=parked|")"
+  n_cancel="$(line_no "$out" "process|bracket|route=carrier|case=cancel|")"
+  n_rel="$(line_no "$out" "process|release|route=carrier|case=cancel|attempt=1|")"
+  { [ "$n_ctrl_spawn" -lt "$n_ctrl_rel1" ] && [ "$n_ctrl_rel1" -lt "$n_ctrl_kill" ] &&
+      [ "$n_ctrl_kill" -lt "$n_ctrl_wait" ] && [ "$n_ctrl_wait" -lt "$n_ctrl_rel2" ] &&
+      [ "$n_ctrl_rel2" -lt "$n_parked" ] && [ "$n_parked" -lt "$n_cancel" ] &&
+      [ "$n_cancel" -lt "$n_rel" ]; } ||
+    then_failed "SS3: the records did not follow the control, then parked, cancelled and release"
+}
+
+# The same per-case spawn-record detector used for SS4's phase-A affirmative control and phase-B absence.
+ss4_spawn_records() {
+  local file="$1" label="$2"
+  grep -c -F "process|spawn|route=pinned|case=$label|" "$file" || true
+}
+
+ss4() {
+  local out="$tmp/ss4.out" err="$tmp/ss4.err" rc rec
+  local route kase res pid lane message attempt
+  local owner_lane ctrl_spawns refused_spawns
+  local n_lane n_spawn n_body n_refuse n_release
+
+  bounded "$SELF" ss4 "$tmp" "$SELF" >"$out" 2>"$err"
+  rc=$?
+  subject_status SS4 "$rc" "$out" "$err"
+  line_count_is "$out" 5 SS4
+
+  # Phase A — the body's firing lane on the owner lane (worker 1).
+  rec="$(single_line "$out" "process|bracket|route=pinned|case=body|lane=" SS4)"
+  record_is "$(fields_of "$rec")" route case lane ||
+    then_failed "SS4: the body lane record has the wrong shape: $rec"
+  bound_field route route "$rec" "SS4 body lane"
+  bound_field kase case "$rec" "SS4 body lane"
+  bound_field owner_lane lane "$rec" "SS4 body lane"
+  [ "$route" = pinned ] || then_failed "SS4: the body lane record names route [$route]"
+  [ "$kase" = body ] || then_failed "SS4: the body lane record names case [$kase]"
+  require_decimal "$owner_lane" "SS4 body lane"
+  [ "$owner_lane" = 1 ] ||
+    then_failed "SS4: the body fired on lane [$owner_lane] rather than the owner worker 1"
+
+  # Phase A's successful pinned spawn is the affirmative control for the refusal-absence detector.
+  rec="$(single_line "$out" "process|spawn|route=pinned|case=body|" SS4)"
+  record_is "$(fields_of "$rec")" route case result pid lane ||
+    then_failed "SS4: the body spawn record has the wrong shape: $rec"
+  bound_field route route "$rec" "SS4 body spawn"
+  bound_field kase case "$rec" "SS4 body spawn"
+  bound_field res result "$rec" "SS4 body spawn"
+  bound_field pid pid "$rec" "SS4 body spawn"
+  bound_field lane lane "$rec" "SS4 body spawn"
+  [ "$route" = pinned ] || then_failed "SS4: the body spawn record names route [$route]"
+  [ "$kase" = body ] || then_failed "SS4: the body spawn record names case [$kase]"
+  [ "$res" = ok ] || then_failed "SS4: the body spawn record did not report a delivered child: $rec"
+  require_decimal "$pid" "SS4 body spawn pid"
+  require_decimal "$lane" "SS4 body spawn lane"
+  [ "$lane" = "$owner_lane" ] ||
+    then_failed "SS4: the body spawn record named lane [$lane] rather than the body's [$owner_lane]"
+
+  rec="$(single_line "$out" "process|bracket|route=pinned|case=body|result=" SS4)"
+  record_is "$(fields_of "$rec")" route case result ||
+    then_failed "SS4: the body result record has the wrong shape: $rec"
+  bound_field route route "$rec" "SS4 body result"
+  bound_field kase case "$rec" "SS4 body result"
+  bound_field res result "$rec" "SS4 body result"
+  [ "$route" = pinned ] || then_failed "SS4: the body result record names route [$route]"
+  [ "$kase" = body ] || then_failed "SS4: the body result record names case [$kase]"
+  [ "$res" = ok ] || then_failed "SS4: the pinned bracket did not return ok: $rec"
+
+  # Phase B — the loop-less actor's delegation refusal carries the exact spawnPinned wording and no pid.
+  rec="$(single_line "$out" "process|bracket|route=pinned|case=no-carrier-loop|" SS4)"
+  record_is "$(fields_of "$rec")" route case result message ||
+    then_failed "SS4: the no-carrier-loop refusal has the wrong shape: $rec"
+  bound_field res result "$rec" "SS4 no-carrier-loop refusal"
+  bound_field message message "$rec" "SS4 no-carrier-loop refusal"
+  [ "$res" = refused ] ||
+    then_failed "SS4: the loop-less pinned attempt was not refused: $rec"
+  [ "$message" = "Process.spawnPinned: a pinned spawn requires an owning carrier loop" ] ||
+    then_failed "SS4: the loop-less refusal wording was [$message]"
+
+  ctrl_spawns="$(ss4_spawn_records "$out" body)"
+  refused_spawns="$(ss4_spawn_records "$out" no-carrier-loop)"
+  [ "$ctrl_spawns" = 1 ] ||
+    then_failed "SS4: the spawn-record detector did not find phase A's successful spawn record (found $ctrl_spawns)"
+  [ "$refused_spawns" = 0 ] ||
+    then_failed "SS4: a spawn record exists for the refused loop-less attempt: $(grep -m1 -F 'process|spawn|route=pinned|case=no-carrier-loop|' "$out")"
+
+  rec="$(single_line "$out" "process|release|route=pinned|case=teardown|attempt=1|" SS4)"
+  record_is "$(fields_of "$rec")" route case attempt result ||
+    then_failed "SS4: the pinned teardown release record has the wrong shape: $rec"
+  bound_field attempt attempt "$rec" "SS4 pinned teardown release"
+  bound_field res result "$rec" "SS4 pinned teardown release"
+  [ "$attempt" = 1 ] || then_failed "SS4: the pinned teardown release did not name attempt 1"
+  [ "$res" = ok ] ||
+    then_failed "SS4: the pinned owner-loop release refused after the bracket returned: $rec"
+
+  n_lane="$(line_no "$out" "process|bracket|route=pinned|case=body|lane=")"
+  n_spawn="$(line_no "$out" "process|spawn|route=pinned|case=body|")"
+  n_body="$(line_no "$out" "process|bracket|route=pinned|case=body|result=")"
+  n_refuse="$(line_no "$out" "process|bracket|route=pinned|case=no-carrier-loop|")"
+  n_release="$(line_no "$out" "process|release|route=pinned|case=teardown|attempt=1|")"
+  { [ "$n_lane" -lt "$n_spawn" ] && [ "$n_spawn" -lt "$n_body" ] &&
+      [ "$n_body" -lt "$n_refuse" ] && [ "$n_refuse" -lt "$n_release" ]; } ||
+    then_failed "SS4: the records did not follow the body lane, phase-A spawn control, body result, loop-less refusal and release"
+}
+
 case "$scenario" in
 C1) c1 ;;
 C2) c2 ;;
@@ -1723,9 +2211,13 @@ PP2) pp2 ;;
 PP2B) pp2b ;;
 PP3) pp3 ;;
 PP4) pp4 ;;
+SS1) ss1 ;;
+SS2) ss2 ;;
+SS3) ss3 ;;
+SS4) ss4 ;;
 *)
   setup_error "unknown scenario id: $scenario" \
-    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3|PP4>"
+    "usage: nix develop -c bash tests/process-contract.sh <C1|C2|C3|C4|C5|C6|C7|C8|C9|PP1|PP1B|PP1C|PP2|PP2B|PP3|PP4|SS1|SS2|SS3|SS4>"
   ;;
 esac
 
