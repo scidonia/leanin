@@ -21,7 +21,7 @@
 #   --pool-step        the pool-step attribution mode: one invocation of `--pinned-lane-bench --pool-step
 #                      --iterations N` (default N = 10,000) that times one N-step spawn+await workload
 #                      in-process and attributes its instructions from callgrind over the production
-#                      path, printing one record with the wall figure and the M1 buckets plus total and
+#                      path, printing one record with the wall figure and the attribution buckets plus total and
 #                      steps. Optional `--workers N` (N >= 2) selects the multi-worker steal/flush
 #                      workload, which reports its steal and flush counts and the victim-cell mutex
 #                      bucket and exits as a setup defect if either count is zero. Optional
@@ -140,7 +140,7 @@ reports retention=keep|revert from its own paired deltas: delta=base-candidate p
 pairs and median(delta)>IQR(delta). The calibrations and the delivery share are context, not a gate.
 
 --pool-step runs one attribution invocation and validates its one `pinnedbench|load=pool-step` record:
-the wall figure over the fixed steps, the callgrind slope's total and every M1 bucket present and numeric.
+the wall figure over the fixed steps, the callgrind slope's total and every attribution bucket present and numeric.
 With `--workers N` (N >= 2) it validates the multi-worker record's `workers`, nonzero `steals` and
 `flushes`, and `victimCellMutexPerStep` bucket.
 --pool-pair runs one interleaved invocation and validates its one `pinnedbench|load=pool-pair` record:
@@ -1220,8 +1220,8 @@ run_component_entry() {
 # ---------------------------------------------------------------------------------------------------------
 
 # Validate the one pool-step record a driver invocation prints and leave its figures in the `pool_step_*`
-# globals. The fixed count, the wall figure over it, the callgrind slope's total over steps, and every M1
-# bucket must be present and numeric; a missing or inconsistent field is a setup failure (exit 2).
+# globals. The fixed count, the wall figure over it, the callgrind slope's total over steps, and every
+# attribution bucket must be present and numeric; a missing or inconsistent field is a setup failure (exit 2).
 validate_pool_step() {
   local label=$1 captured=$2 expected_items=$3 expected_workers=$4 count line key
   count=$(printf '%s\n' "$captured" | grep -c '^pinnedbench|load=pool-step|' || true)

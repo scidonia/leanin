@@ -1320,7 +1320,9 @@ private def poolPairRun (iterations pairs warmupItems : Nat) (caps : Caps) : IO 
   (← IO.getStdout).flush
   return 0
 
-/-- The driver's flag surface: one component route or one owner-work run, and nothing else. -/
+/-- The driver's flag surface: one component route, one owner-work run, one pool-step run (single- or
+multi-worker), or one pool-pair run; the modes stay separate and a flag belonging to another mode is
+refused. -/
 private structure Options where
   componentTake  : Option String := none
   ownerWork      : Option Nat := none
@@ -1529,7 +1531,8 @@ private def runPoolStep (o : Options) : IO UInt32 := do
       poolStepSample workers o.warmupItems steps caps
       return 0
 
-/-- The pool-pair mode: one invocation, three interleaved arms. Work-only, gate-only and trace flags do not
+/-- The pool-pair mode: one invocation, four interleaved arms (production, baseMutex, privateRef, and the
+thief). Work-only, gate-only and trace flags do not
 belong here and are refused. -/
 private def runPoolPair (o : Options) : IO UInt32 := do
   if o.workers.isSome then

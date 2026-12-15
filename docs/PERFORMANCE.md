@@ -669,23 +669,23 @@ Host load average 0.69–0.74 across all invocations.
 | measurement | command |
 | ----------- | ------- |
 | single-worker attribution and wall | `nix develop -c lake exe controls --pinned-lane-bench --pool-step --iterations 10000` |
-| paired owner-pair ceiling | `nix develop -c lake exe controls --pinned-lane-bench --pool-pair` (three arms: production owner cell, bare `Std.BaseMutex`, private `IO.Ref`; 9 interleaved pairs × 20 000 iterations per arm, the mode's defaults) |
+| paired owner-pair ceiling | `nix develop -c lake exe controls --pinned-lane-bench --pool-pair` (at `8e8d88e` the mode had three arms: production owner cell, bare `Std.BaseMutex`, private `IO.Ref`; 9 interleaved pairs × 20 000 iterations per arm, the mode's defaults) |
 
-The `--pool-step` mode runs the same production path twice under `valgrind --tool=callgrind`, at 10 000 steps and at a 0-step baseline, annotates both profiles with `callgrind_annotate --auto=no --threshold=100`, and reports the slope between the two request counts as instructions per step. The buckets at commit `8e8d88e` (instructions per step, 10 000 steps):
+The `--pool-step` mode runs the same production path twice under `valgrind --tool=callgrind`, at 10 000 steps and at a 0-step baseline, annotates both profiles with `callgrind_annotate --auto=no --threshold=100`, and reports the slope between the two step counts as instructions per step. The record fields at commit `8e8d88e` (instructions per step, 10 000 steps):
 
-| bucket | instructions/step at `8e8d88e` |
-| ------ | ------------------------------ |
-| `itemAllocApply` | 21 201 |
-| `joinCancelSpawn` | 3 299 |
-| `poolOwnerVerbs` | 2 864 |
-| `mutexPrimitives` | 1 475 |
-| `other` | 2 475 |
-| `inject` | 241 |
-| `tick` | 53 |
-| `stealFlush` | 0 |
+| record field | instructions/step at `8e8d88e` |
+| ------------ | ------------------------------ |
+| `itemAllocApplyPerStep` | 21 201 |
+| `joinCancelSpawnPerStep` | 3 299 |
+| `poolOwnerVerbsPerStep` | 2 864 |
+| `mutexPrimitivesPerStep` | 1 475 |
+| `otherPerStep` | 2 475 |
+| `injectPerStep` | 241 |
+| `tickPerStep` | 53 |
+| `stealFlushPerStep` | 0 |
 | `totalPerStep` | 31 611 |
 
-Wall time at commit `8e8d88e`: 3 567 ns/step. The single-worker `stealFlush` bucket is 0 by construction of that shape (one worker, owner path only), not evidence that steal/flush is negligible.
+Wall time at commit `8e8d88e`: 3 567 ns/step. The single-worker `stealFlushPerStep` field is 0 by construction of that shape (one worker, owner path only), not evidence that steal/flush is negligible.
 
 `--pool-pair` at commit `8e8d88e`, arm minima over the interleaved pairs: production owner pair 136–138 ns/pair, bare `Std.BaseMutex` lock/unlock 13–14 ns/pair, private `IO.Ref` pool pair 80–81 ns/pair. Same-run minimum ratios at `8e8d88e`: production/baseMutex 9.90–9.98, production/privateRef 1.69–1.70. Repeating the paired invocation twice gave an arm-minima spread of 0.74–1.94%, inside §1's ±30% band.
 
@@ -701,20 +701,20 @@ Host load average 1.03–1.08.
 
 The multi-worker callgrind child separates callers (`--separate-callers=1`) so the victim's cell mutex is its own bucket, and the same 10 000-step/0-step slope gives instructions per step. The workload shape at `10fda8d`: 10 000 steps, 2 workers, steals = 10 000, flushes = 10 000, unmatched = 0 — every step steals and flushes, a fully-saturated theft shape and an adversarial upper bound, not a typical workload. The nonzero-steal control passed.
 
-| bucket (multi-worker, `10fda8d`) | instructions/step |
-| -------------------------------- | ----------------- |
-| `itemAllocApply` | 6 261 |
-| `poolOwnerVerbs` | 5 281 |
-| `victimCellMutex` | 3 081 |
-| `inject` | 2 707 |
-| `mutexPrimitives` | 2 135 |
-| `stealFlush` | 189 |
-| `tick` | 19 |
-| `other` | 1 021 |
-| `joinCancelSpawn` | 0 |
+| record field (multi-worker, `10fda8d`) | instructions/step |
+| -------------------------------------- | ----------------- |
+| `itemAllocApplyPerStep` | 6 261 |
+| `poolOwnerVerbsPerStep` | 5 281 |
+| `victimCellMutexPerStep` | 3 081 |
+| `injectPerStep` | 2 707 |
+| `mutexPrimitivesPerStep` | 2 135 |
+| `stealFlushPerStep` | 189 |
+| `tickPerStep` | 19 |
+| `otherPerStep` | 1 021 |
+| `joinCancelSpawnPerStep` | 0 |
 | `totalPerStep` | 20 695 |
 
-Wall time for the multi-worker run at commit `10fda8d`: 3 050 ns/step. The single-worker rerun at the same commit `10fda8d` read 3 383 ns/step and 31 611 instructions/step, with buckets consistent with the first pass (`8e8d88e`: `itemAllocApply` 21 201, `joinCancelSpawn` 3 299, `poolOwnerVerbs` 2 864, `mutexPrimitives` 1 475, `other` 2 475, `inject` 241, `tick` 53, `stealFlush` 0, `totalPerStep` 31 611). Wall across the two single-worker readings is 3 383–3 567 ns/step.
+Wall time for the multi-worker run at commit `10fda8d`: 3 050 ns/step. The single-worker rerun at the same commit `10fda8d` read 3 383 ns/step and 31 611 instructions/step, with fields consistent with the first pass (`8e8d88e`: `itemAllocApplyPerStep` 21 201, `joinCancelSpawnPerStep` 3 299, `poolOwnerVerbsPerStep` 2 864, `mutexPrimitivesPerStep` 1 475, `otherPerStep` 2 475, `injectPerStep` 241, `tickPerStep` 53, `stealFlushPerStep` 0, `totalPerStep` 31 611). Wall across the two single-worker readings is 3 383–3 567 ns/step.
 
 `--pool-pair` arm minima at commit `10fda8d` (two runs): production owner pair 131–137 ns/pair, bare `Std.BaseMutex` 13 ns/pair, private `IO.Ref` 80–84 ns/pair, thief steal 62–63 ns/steal. Same-run minimum ratios at `10fda8d`: production/baseMutex 9.85–9.96, production/privateRef 1.63–1.64, thief/production 0.46–0.47. The two repeats' arm-minima spread was 0–4.76%, inside §1's ±30% band.
 
@@ -722,12 +722,12 @@ Wall time for the multi-worker run at commit `10fda8d`: 3 050 ns/step. The singl
 
 At `8e8d88e` the bound is 136 − 81 ≈ 56 ns/pair against a 3 567 ns step (≈1.6%); at `10fda8d` it is 137 − 84 ≈ 53 ns and 131 − 80 ≈ 51 ns/pair against a 3 383 ns step (≈1.5–1.6%). The bounded saving is 51–56 ns/pair, below the 2% gate at both revisions, and only same-run ratios are quoted. The owner path therefore stays as it is: the per-worker `OwnerCell` mutex is kept; the code-change branch of the decision rule is not triggered.
 
-Cross-worker paths keep their locks per the design intent stated in scidonia/leanin#137 (issue comment 7621715391). The thief/flush cost is now attributed rather than assumed: a steal through the victim's cell costs 62–63 ns/steal at `10fda8d` (0.46–0.47 of the production owner pair in the same run), and under the saturated two-worker shape at `10fda8d` the victim cell mutex reaches 14.9% of instructions (3 081 of 20 695 per step).
+Cross-worker paths keep their locks per the design intent stated in scidonia/leanin#137 (issue comment 7621715391). The thief/flush cost is now attributed rather than assumed: a steal through the victim's cell costs 62–63 ns/steal at `10fda8d` (0.46–0.47 of the production owner pair in the same run), and under the saturated two-worker shape at `10fda8d` the `victimCellMutexPerStep` share reaches 14.9% of instructions (3 081 of 20 695 per step).
 
 ### Caveats
 
 - Callgrind serializes threads, so the instruction buckets are instruction shares, not live contention.
-- `poolOwnerVerbs` includes the `Pool` ring operations themselves, not only the lock; the lock-only bound is the pair comparison (private `IO.Ref` arm against production), not the instruction share.
+- `poolOwnerVerbsPerStep` includes the `Pool` ring operations themselves, not only the lock; the lock-only bound is the pair comparison (private `IO.Ref` arm against production), not the instruction share.
 - The multi-worker shape is fully-saturated theft — every step steals and flushes — an adversarial upper bound, not a typical workload; the victim-cell 14.9% share belongs to that shape.
 - The `--pool-pair` arms are synthetic owner-heavy shapes and their calibration arms (`Std.BaseMutex`, private `IO.Ref`) are instrument constants, not production claims.
 - All ratios are same-run, computed inside the invocation that printed both numbers.
