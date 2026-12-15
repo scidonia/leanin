@@ -2,7 +2,7 @@
 
 The public executable is `tcpClient`. These checks use local Python fixtures; no external network is involved. The executable is built separately with `nix develop -c lake build tcpClient`.
 
-Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8` for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. `PH1`–`PH4` are the pinned-host scenarios, driven like `TC1`–`TC8` and numbered outside the `T` series. `PS1` is the pinned transport's `recvSized?` scenario; `PS2` and `PS3` drive the `recv?` field of `PinnedClient.connectedStream`. `PB1` and `PB2` are the born-pinned outbound body route's done and lost arms; `PB3` is the producer's foreign-identity refusal with its owner-lane control; `PB4` is one reusable body closure across two episodes. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that completed.
+Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8` for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. `PH1`–`PH4` are the pinned-host scenarios, driven like `TC1`–`TC8` and numbered outside the `T` series. `PS1` is the pinned transport's `recvSized?` scenario; `PS2` and `PS3` drive the `recv?` field of `PinnedClient.connectedStream`. `PB1` and `PB2` are the born-pinned outbound body route's done and lost arms; `PB3` is the producer's foreign-identity refusal with its owner-lane control; `PB4` is one reusable body closure across two episodes. `PRS1` is the raw pinned route's stop-raced receive: its data, end-of-stream, stop and error outcomes through one record. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that completed.
 
 ## TC1 — T1: a client exchange crosses the native connect path
 
@@ -379,6 +379,43 @@ The shell parses both records' `key=value` fields separated by `|`, rejecting a 
 
 **Limits:** two episodes, one staged loss shape (peer-side close after one round, as `PB2`); the mode's own shape pre-check makes a non-staged outcome emit `failure=` rather than a misleading record; no backoff/timing assertion; no live-clock assertion.
 
+## PRS1 — the raw pinned route's stop-raced receive settles data, end of stream, stop and error through the executable
+
+**Actor:** the `tcpClient` executable in its `pinnedrecvstop` mode, on its own scheduler with one carrier per episode, exchanging with one local Python loopback peer over four sequential connections.
+
+**When:** the caller invokes `tcpClient pinnedrecvstop <port>`. Before the episodes, the mode inspects `(PinnedConn.stream pc).recv?` at its declared type and records whether the field is `some` as `streamRecvSome`. It then runs four `Runtime.connectPinned` episodes, each body sending its trigger line first:
+
+1. `pinnedrecv-data\n`: the peer replies with the fixed payload `prs1-data` as one write; the body parks in `PinnedConn.recv?` and the read completes with `some (some bytes)`.
+2. `pinnedrecv-stop\n`: the body spawns a child whose first step can run only after the `recv?` step has registered its close settlement, submitted the read and parked; the driver stops the owner executor only after the child's arming signal, and the parked receive reports the outer-`none` stop outcome. The peer sends nothing and waits for the connection's end.
+3. `pinnedrecv-eos\n`: the peer closes gracefully (`SHUT_WR` then close) with no payload, and the read completes with `some none`.
+4. `pinnedrecv-err\n`: the peer sets `SO_LINGER` to `{1, 0}` and closes abortively with no data in flight; the read's `IO.Error` travels the pinned error channel, the body catches it with `Pinned.handle`, and returns its non-empty detail.
+
+The mode prints one record line and exits 0; any non-conforming episode outcome prints a `failure=` record and exits 1.
+
+**Then:** it prints exactly one record line
+
+```
+tcpClient|pinnedrecvstop|streamRecvSome=yes|dataOutcome=done|dataRecv=data|dataHex=<hex of "prs1-data">|stopOutcome=done|stopRecv=stop|stopArmed=yes|eosOutcome=done|eosRecv=eof|errOutcome=done|errCaught=yes|errDetail=<non-empty>|ownerWorker=0
+```
+
+and exits 0. The shell parses the record into named fields with the same `key=value` split the PB records use, rejecting a field without that form, an empty or malformed key, and a repeated key; field order is not significant, and the detector binds each named field: `streamRecvSome=yes` is the declared-type inspection of the `PinnedStream.recv?` field and its `PinnedConn.stream` wiring; `dataOutcome=done` and `dataRecv=data` bind episode 1's completed body and its `some (some bytes)` classification; `dataHex` is lowercase hex equal byte-for-byte to the fixed payload `prs1-data` that the peer sends only after `pinnedrecv-data\n`; `stopOutcome=done` and `stopRecv=stop` bind episode 2's body completing after the parked read's outer-`none` stop outcome, distinguished from `some none` and data; `stopArmed=yes` is the driver's observation of the body's arming signal before the executor stop; `eosOutcome=done` and `eosRecv=eof` bind episode 3's `some none` end of stream after the peer's graceful close; `errOutcome=done`, `errCaught=yes` and a non-empty `errDetail` bind episode 4's caught pinned-channel error and prove the catch completed the body rather than losing it; and `ownerWorker=0` is the dial's verified owner lane. The absence of a `failure=` field is asserted, so a record produced by any non-conforming episode shape fails the check.
+
+**Base observation and affirmative control:** at `2383ea7`, the intended external boundary — a stop-raced receive on the raw `PinnedConn` route — is genuinely absent under any name: the archive's `TcpClient.lean` has no `pinnedrecvstop` mode, no declaration of `LeanIn.Runtime.PinnedConn.recv?` exists in `Net.lean`, and `Net.lean`'s `PinnedStream` omission docstring states that the pinned route offers no stop-raced read and that `PinnedConn.recvTimeout` races deadline against read only taking no stop handle. In the same base session, `PB1` runs green on the same binary as the affirmative control for the fixture, record parsing and exchange machinery, and `TC7` and `PS3` are the equivalent-boundary controls under other names: the unpinned `Tcp.Client.recv?` stop path and the pinned-client stream dictionary's `recv?` field exist at that revision. At `2383ea7`, invoking `pinnedrecvstop <port>` falls through to the default exchange mode, which takes the mode word as its port and the refusal is immediate; the check fails at its own exit/record assertion and no `tcpClient|pinnedrecvstop|` record is produced.
+
+**Why:** a caller running a body on the raw pinned route needs a receive that races the read against the owner executor's close with the same outcome shapes as the unpinned stop-raced read — data and end of stream as read completions, outer `none` for the stop winner, and the read's failure on the pinned error channel — and the stream dictionary must carry the field.
+
+**Loser classes:**
+
+| Winner | Loser | Loser class |
+| --- | --- | --- |
+| Read completion (data or EOS) | the stop registration | retired by the completion's first-wins `commitStop`; a later close no longer settles this call |
+| Stop (owner executor close) | the in-flight read | **abandoned-read caveat** (`Conn.recv?`'s class, `Net.lean:103-110`): the read stays in flight, later completes, and its bytes are consumed from the socket and dropped; the one-shot commit refuses the read's outcome |
+| Close wins, read completes anyway | the read's result | read finishes its leaf, bytes consumed and discarded; the first-wins claim discards the result |
+
+**Race-window invariant:** the stop arm drives park-then-close: the body spawns a child whose first step can run only after the `recv?` step has registered its close settlement, submitted the read and parked, and the driver stops the executor only after that arming signal. A lost-wake window — a close firing without taking the registration while the step is parked — would leave the body parked forever; the observable failure is the watchdog bounding the invocation, so the stop arm's watchdog-bounded completion is the liveness observation and `stopRecv=stop` is the settlement-correctness observation. The reverse interleaving, a stop already taken before `recv?` registers, is covered by the refused-registration-inline path and yields the same outer-`none` outcome; this fixture does not stage that path.
+
+**Limits:** the stop arm's stop is the owner executor's close — the only stop the pinned route offers; the field shape carries no caller-supplied stop handle by construction (`Net.lean` `PinnedStream` docstring), so no caller-stop-handle arm exists to drive. The abandoned-read side is not peer-observable in this fixture: a stop winner's later-completing read consumes bytes nobody observes, and the peer cannot see the drop; the caveat's recording is verified by inspection of the `recv?` docstring and `Conn.recv?`'s (`Net.lean:~1028-1093`, `:103-110`), not by the executable. No live clock is read for any assertion; a watchdog bounds a hang and establishes neither timing nor causality, and the stop arm's completion within the watchdog is the lost-wake liveness observation, not a timing value. The error arm asserts the caught channel (`errCaught=yes`, non-empty `errDetail`, `done` not `lost`), not exact errno prose; the EOS arm's FIN and the error arm's `SO_LINGER`-0 RST are deterministic Linux-loopback peer actions with no data in flight. The near-miss self-test is synthetic, built from record syntax; loopback only; no real-network partition or OS-level timeout claim. The doc-echo surfaces (`Net.lean` `PinnedStream`/`PinnedBufReader` docstrings, `docs/interface.md:239` region, `docs/design/04-pinning.md:34`) are inspection anchors of the landed bytes, not executable assertions.
+
 ## Running
 
 ```
@@ -395,6 +432,7 @@ nix develop -c bash tests/tcp-client-contract.sh PB1
 nix develop -c bash tests/tcp-client-contract.sh PB2
 nix develop -c bash tests/tcp-client-contract.sh PB3
 nix develop -c bash tests/tcp-client-contract.sh PB4
+nix develop -c bash tests/tcp-client-contract.sh PRS1
 ```
 
 The checks run on Linux loopback. They observe the public executable's stdout and exit status; they do not observe libuv internals, and they do not establish behavior under a real network partition or an OS-level connect timeout.

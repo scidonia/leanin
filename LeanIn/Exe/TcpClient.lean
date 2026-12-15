@@ -32,6 +32,13 @@ The additional modes are the public boundaries `tests/tcp-client-contract.sh` dr
 * `pinnedbodyretry <port>` — an outer unpinned retry loop runs two episodes with one reusable body closure over
   a scripted peer: the first episode is staged-lost, the second completes, and the closure's session state shows
   survival across the redial.
+* `pinnedrecvstop <port>` — four `Runtime.connectPinned` episodes exercising `PinnedConn.recv?` on the raw
+  pinned route, plus a declared-type inspection of the stream dictionary's `recv?` field: the first parks in
+  the receive while the peer sends its scripted payload, so the read completion wins with `some (some bytes)`;
+  the second parks in the receive and the driver closes the owner executor while it is parked, so the stop wins
+  with outer `none`; the third observes a graceful peer close as `some none`; the fourth observes an abortive
+  peer close as a read `IO.Error` caught on the pinned error channel with `Pinned.handle`. Each arm runs on its
+  own fresh executor and carrier.
 -/
 
 open LeanIn
@@ -431,6 +438,12 @@ private def connectFailureDetail : Runtime.Io.ConnectFailure → String
   | .failed m  => m
   | .local m   => m
 
+/-- Classify a pinned stop-raced receive outcome for the `pinnedrecvstop` record. -/
+private def pinnedRecvKind : Option (Option ByteArray) → String
+  | none          => "stop"
+  | some none     => "eof"
+  | some (some _) => "data"
+
 /-- Keep a connect-and-run producer's failure on its own typed `ConnectFailure` channel instead of mapping it. -/
 private def captureConnectPinned {α : Type}
     (a : LeanIn.Task.EAsync Runtime.Io.ConnectFailure α) :
@@ -691,6 +704,222 @@ private def runPinnedBodyRefuse (port : UInt16) : IO UInt32 := do
     IO.eprintln s!"tcpClient|pinnedbodyrefuse|failure=the refused body ran {bodyRuns} time(s)"
     return 1
   IO.println s!"tcpClient|pinnedbodyrefuse|outcome=refused|refusalType={refusalType}|refusalDetail={refusalDetail}|bodyRuns={bodyRuns}|control=done|controlEcho={controlEcho}|controlEchoHex={modeHex controlEcho.toUTF8}"
+  return 0
+
+/-- PRS: the four outcomes of the stop-raced receive on the raw `PinnedConn` route over four
+`Runtime.connectPinned` episodes, each on its own fresh executor and carrier, preceded by a declared-type
+inspection of `PinnedConn.stream`'s `recv?` field. Episode 1 (`pinnedrecv-data\n`) parks in `recv?` while the
+peer sends its scripted payload; the read completes first and the body returns `some (some bytes)`. Episode 2
+(`pinnedrecv-stop\n`) spawns a child before entering `recv?`, so the child's signal runs only after the receive
+step has registered its close settlement, submitted the read and parked; the driver then closes the owner
+executor while the read is parked, and the stop wins with outer `none`. Episode 3 (`pinnedrecv-eos\n`) parks
+in `recv?` while the peer closes gracefully, so the read completes with `some none`. Episode 4
+(`pinnedrecv-err\n`) parks in `recv?` while the peer closes abortively, and the body catches the read's
+`IO.Error` with `Pinned.handle` and returns its detail; the body's `done` arm proves the catch completed it.
+The record binds the stream field inspection, all four exit arms and receive classes, the payload hex, the stop
+arm's arming observation, and the caught error detail. -/
+private def runPinnedRecvStop (port : UInt16) : IO UInt32 := do
+  -- Declared-type inspection of the stream dictionary's additive stop-raced field, before any episode.
+  let streamRecv? :
+      Option (Runtime.PinnedConn → UInt64 → Runtime.Pinned (Option (Option ByteArray))) :=
+    (Runtime.PinnedConn.stream : Runtime.PinnedStream Runtime.PinnedConn).recv?
+  let streamRecvSome := match streamRecv? with
+    | some _ => "yes"
+    | none   => "no"
+  -- Episode 1: read completion first.
+  let dataOutcomeCell ← Std.Mutex.new (none : Option String)
+  let dataRecvCell ← Std.Mutex.new (none : Option (Option (Option ByteArray)))
+  let dataCauseCell ← Std.Mutex.new (none : Option String)
+  let dataModeError ← Std.Mutex.new (none : Option String)
+  let dataDone ← Event.new
+  let eData ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let cData ← Runtime.startCarriers eData 1
+  pushActor eData 0 (do
+      let result ← mapConnectPinned (Runtime.connectPinned (α := Option (Option ByteArray)) eData
+        (Runtime.loopback port) 5000
+        (fun pc => do
+          Runtime.PinnedConn.send pc "pinnedrecv-data\n".toUTF8
+          let received ← Runtime.PinnedConn.recv? pc 4096
+          pure (.ok received)))
+      match result with
+      | .done received => ioNet do
+          putOpt dataOutcomeCell "done"
+          putOpt dataRecvCell received
+          dataDone.signal
+      | .lost cause => ioNet do
+          putOpt dataOutcomeCell "lost"
+          putOpt dataCauseCell (causeText cause)
+          dataDone.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err => putOpt dataModeError (modeErrorName err)
+      dataDone.signal)
+  dataDone.wait
+  cData.stop
+  cData.join
+  -- Episode 2: owner executor close while the receive is parked.
+  let stopOutcomeCell ← Std.Mutex.new (none : Option String)
+  let stopRecvCell ← Std.Mutex.new (none : Option (Option (Option ByteArray)))
+  let stopCauseCell ← Std.Mutex.new (none : Option String)
+  let stopModeError ← Std.Mutex.new (none : Option String)
+  let stopArmed ← Event.new
+  let stopDone ← Event.new
+  let eStop ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let cStop ← Runtime.startCarriers eStop 1
+  pushActor eStop 0 (do
+      let result ← mapConnectPinned (Runtime.connectPinned (α := Option (Option ByteArray)) eStop
+        (Runtime.loopback port) 5000
+        (fun pc => do
+          Runtime.PinnedConn.send pc "pinnedrecv-stop\n".toUTF8
+          -- The child's first step is queued before `recv?` runs and can be taken only after this step has
+          -- registered the close settlement, submitted the read and parked, so its signal arms the driver's
+          -- executor stop strictly after the read is armed.
+          let _trigger ← Runtime.Pinned.spawn (do
+            match ← Runtime.Pinned.placeOn 0 .strict
+                (show LeanIn.Task.EAsync IO.Error Unit from ioErr do
+                  stopArmed.signal) with
+            | .ok () => pure ()
+            | .error _ => pure ())
+          let received ← Runtime.PinnedConn.recv? pc 4096
+          pure (.ok received)))
+      match result with
+      | .done received => ioNet do
+          putOpt stopOutcomeCell "done"
+          putOpt stopRecvCell received
+          stopDone.signal
+      | .lost cause => ioNet do
+          putOpt stopOutcomeCell "lost"
+          putOpt stopCauseCell (causeText cause)
+          stopDone.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err => putOpt stopModeError (modeErrorName err)
+      stopDone.signal)
+  stopArmed.wait
+  eStop.stop
+  stopDone.wait
+  cStop.join
+  -- Episode 3: clean end of stream from a graceful peer close.
+  let eosOutcomeCell ← Std.Mutex.new (none : Option String)
+  let eosRecvCell ← Std.Mutex.new (none : Option (Option (Option ByteArray)))
+  let eosCauseCell ← Std.Mutex.new (none : Option String)
+  let eosModeError ← Std.Mutex.new (none : Option String)
+  let eosDone ← Event.new
+  let eEos ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let cEos ← Runtime.startCarriers eEos 1
+  pushActor eEos 0 (do
+      let result ← mapConnectPinned (Runtime.connectPinned (α := Option (Option ByteArray)) eEos
+        (Runtime.loopback port) 5000
+        (fun pc => do
+          Runtime.PinnedConn.send pc "pinnedrecv-eos\n".toUTF8
+          let received ← Runtime.PinnedConn.recv? pc 4096
+          pure (.ok received)))
+      match result with
+      | .done received => ioNet do
+          putOpt eosOutcomeCell "done"
+          putOpt eosRecvCell received
+          eosDone.signal
+      | .lost cause => ioNet do
+          putOpt eosOutcomeCell "lost"
+          putOpt eosCauseCell (causeText cause)
+          eosDone.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err => putOpt eosModeError (modeErrorName err)
+      eosDone.signal)
+  eosDone.wait
+  cEos.stop
+  cEos.join
+  -- Episode 4: read failure on the pinned error channel, caught by the body with Pinned.handle.
+  let errOutcomeCell ← Std.Mutex.new (none : Option String)
+  let errDetailCell ← Std.Mutex.new (none : Option String)
+  let errCauseCell ← Std.Mutex.new (none : Option String)
+  let errModeError ← Std.Mutex.new (none : Option String)
+  let errDone ← Event.new
+  let eErr ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let cErr ← Runtime.startCarriers eErr 1
+  pushActor eErr 0 (do
+      let result ← mapConnectPinned (Runtime.connectPinned (α := String) eErr
+        (Runtime.loopback port) 5000
+        (fun pc => do
+          Runtime.PinnedConn.send pc "pinnedrecv-err\n".toUTF8
+          match ← Runtime.Pinned.handle
+              (show Runtime.Pinned (Except IO.Error (Option (Option ByteArray))) from do
+                let received ← Runtime.PinnedConn.recv? pc 4096
+                pure (.ok received))
+              (fun e => pure (.error e)) with
+          | .error e => pure (.ok (causeText e))
+          | .ok received =>
+              throw (.userError
+                s!"pinnedrecvstop: the error-episode receive completed with {pinnedRecvKind received} instead of failing")))
+      match result with
+      | .done detail => ioNet do
+          putOpt errOutcomeCell "done"
+          putOpt errDetailCell detail
+          errDone.signal
+      | .lost cause => ioNet do
+          putOpt errOutcomeCell "lost"
+          putOpt errCauseCell (causeText cause)
+          errDone.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err => putOpt errModeError (modeErrorName err)
+      errDone.signal)
+  errDone.wait
+  cErr.stop
+  cErr.join
+  Runtime.Io.stop
+  if let some name ← takeOpt dataModeError then
+    IO.eprintln s!"tcpClient|pinnedrecvstop|failure=data episode transport error {name}"
+    return 1
+  if let some name ← takeOpt stopModeError then
+    IO.eprintln s!"tcpClient|pinnedrecvstop|failure=stop episode transport error {name}"
+    return 1
+  let dataOutcome := (← takeOpt dataOutcomeCell).getD "missing"
+  let stopOutcome := (← takeOpt stopOutcomeCell).getD "missing"
+  let dataRecv := (← takeOpt dataRecvCell).getD (none : Option (Option ByteArray))
+  let stopRecv := (← takeOpt stopRecvCell).getD (none : Option (Option ByteArray))
+  let dataKind := pinnedRecvKind dataRecv
+  let stopKind := pinnedRecvKind stopRecv
+  let dataHex := match dataRecv with
+    | some (some bytes) => modeHex bytes
+    | _ => ""
+  let dataCause := (← takeOpt dataCauseCell).getD ""
+  let stopCause := (← takeOpt stopCauseCell).getD ""
+  if dataOutcome != "done" || dataKind != "data" then
+    IO.eprintln s!"tcpClient|pinnedrecvstop|failure=data episode outcome={dataOutcome}|kind={dataKind}|cause={dataCause}"
+    return 1
+  if stopOutcome != "done" || stopKind != "stop" then
+    IO.eprintln s!"tcpClient|pinnedrecvstop|failure=stop episode outcome={stopOutcome}|kind={stopKind}|cause={stopCause}"
+    return 1
+  if let some name ← takeOpt eosModeError then
+    IO.eprintln s!"tcpClient|pinnedrecvstop|failure=eos episode transport error {name}"
+    return 1
+  if let some name ← takeOpt errModeError then
+    IO.eprintln s!"tcpClient|pinnedrecvstop|failure=error episode transport error {name}"
+    return 1
+  let eosOutcome := (← takeOpt eosOutcomeCell).getD "missing"
+  let errOutcome := (← takeOpt errOutcomeCell).getD "missing"
+  let eosRecv := (← takeOpt eosRecvCell).getD (none : Option (Option ByteArray))
+  let eosKind := pinnedRecvKind eosRecv
+  let eosCause := (← takeOpt eosCauseCell).getD ""
+  let errDetailStored ← takeOpt errDetailCell
+  let errCauseStored ← takeOpt errCauseCell
+  let errDetail := match errDetailStored with
+    | some detail => detail
+    | none => errCauseStored.getD ""
+  let errCaught := if errOutcome == "done" then "yes" else "no"
+  if eosOutcome != "done" || eosKind != "eof" then
+    IO.eprintln s!"tcpClient|pinnedrecvstop|failure=eos episode outcome={eosOutcome}|kind={eosKind}|cause={eosCause}"
+    return 1
+  if errOutcome != "done" || errCaught != "yes" || errDetail.isEmpty then
+    IO.eprintln s!"tcpClient|pinnedrecvstop|failure=error episode outcome={errOutcome}|caught={errCaught}|detail={errDetail}"
+    return 1
+  IO.println s!"tcpClient|pinnedrecvstop|streamRecvSome={streamRecvSome}|dataOutcome=done|dataRecv=data|dataHex={dataHex}|stopOutcome=done|stopRecv=stop|stopArmed=yes|eosOutcome=done|eosRecv=eof|errOutcome=done|errCaught=yes|errDetail={errDetail}|ownerWorker=0"
   return 0
 
 /-- PB4: two episodes through one reusable body closure and one outer unpinned retry loop. The peer completes the
@@ -1241,6 +1470,8 @@ public def main (args : List String) : IO UInt32 := do
       return ← runPinnedBodyRefuse ((p.toNat?.getD 0).toUInt16)
   | "pinnedbodyretry" :: p :: _ =>
       return ← runPinnedBodyRetry ((p.toNat?.getD 0).toUInt16)
+  | "pinnedrecvstop" :: p :: _ =>
+      return ← runPinnedRecvStop ((p.toNat?.getD 0).toUInt16)
   | "ps1" :: p :: _ =>
       return ← runPS1 ((p.toNat?.getD 0).toUInt16)
   | "ps2" :: p :: _ =>

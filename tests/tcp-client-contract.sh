@@ -21,6 +21,7 @@
 #   nix develop -c bash tests/tcp-client-contract.sh PB2   # born-pinned body route, lost arm
 #   nix develop -c bash tests/tcp-client-contract.sh PB3   # born-pinned body route, foreign-identity refusal
 #   nix develop -c bash tests/tcp-client-contract.sh PB4   # born-pinned body route, reusable closure retry
+#   nix develop -c bash tests/tcp-client-contract.sh PRS1  # raw pinned stop-raced receive, four outcomes
 #
 # The fixture is local only. A watchdog bounds a hang; it does not establish timing or causality.
 set -u -o pipefail
@@ -1415,6 +1416,181 @@ with open(os.environ["PB4_PEER_RECORD"], "w") as f:
   note "PB4|ok|$output|peer=$peer"
 }
 
+# --- PRS record detector and self-test -----------------------------------------------------------
+
+# prs_ok accepts a tcpClient|pinnedrecvstop| record when every field matches the stop-raced receive's
+# outcome contract and carries no failure= field. It parses with the PB record rules, so a field without
+# key=value form, an empty or malformed key, or a repeated key is rejected.
+prs_ok() { # <record> <what>
+  local rec="$1" what="$2" expected
+  pb_parse_record "$rec" 'tcpClient|pinnedrecvstop|' "$what" || return 1
+  pb_no_failure "$what" || return 1
+  pb_require streamRecvSome "$what" || return 1
+  [ "$PB_VALUE" = yes ] || { note "$what streamRecvSome expected [yes], got [$PB_VALUE] in [$rec]"; return 1; }
+  pb_require dataOutcome "$what" || return 1
+  [ "$PB_VALUE" = done ] || { note "$what dataOutcome expected [done], got [$PB_VALUE] in [$rec]"; return 1; }
+  pb_require dataRecv "$what" || return 1
+  [ "$PB_VALUE" = data ] || { note "$what dataRecv expected [data], got [$PB_VALUE] in [$rec]"; return 1; }
+  expected="$(pb_hex_of 'prs1-data')"
+  [ -n "$expected" ] || setup_error "PRS1 expected payload hex is empty"
+  pb_require dataHex "$what" || return 1
+  pb_hex_ok "$PB_VALUE" || { note "$what dataHex is not lowercase hex: [$PB_VALUE]"; return 1; }
+  [ "$PB_VALUE" = "$expected" ] || {
+    note "$what dataHex [$PB_VALUE] does not equal the prs1-data payload hex [$expected]"
+    return 1
+  }
+  pb_require stopOutcome "$what" || return 1
+  [ "$PB_VALUE" = done ] || { note "$what stopOutcome expected [done], got [$PB_VALUE] in [$rec]"; return 1; }
+  pb_require stopRecv "$what" || return 1
+  [ "$PB_VALUE" = stop ] || { note "$what stopRecv expected [stop], got [$PB_VALUE] in [$rec]"; return 1; }
+  pb_require stopArmed "$what" || return 1
+  [ "$PB_VALUE" = yes ] || { note "$what stopArmed expected [yes], got [$PB_VALUE] in [$rec]"; return 1; }
+  pb_require eosOutcome "$what" || return 1
+  [ "$PB_VALUE" = done ] || { note "$what eosOutcome expected [done], got [$PB_VALUE] in [$rec]"; return 1; }
+  pb_require eosRecv "$what" || return 1
+  [ "$PB_VALUE" = eof ] || { note "$what eosRecv expected [eof], got [$PB_VALUE] in [$rec]"; return 1; }
+  pb_require errOutcome "$what" || return 1
+  [ "$PB_VALUE" = done ] || { note "$what errOutcome expected [done], got [$PB_VALUE] in [$rec]"; return 1; }
+  pb_require errCaught "$what" || return 1
+  [ "$PB_VALUE" = yes ] || { note "$what errCaught expected [yes], got [$PB_VALUE] in [$rec]"; return 1; }
+  pb_require errDetail "$what" || return 1
+  pb_require ownerWorker "$what" || return 1
+  [ "$PB_VALUE" = 0 ] || { note "$what ownerWorker expected [0], got [$PB_VALUE] in [$rec]"; return 1; }
+  return 0
+}
+
+prs_expect_reject() { # <label> <record>
+  if prs_ok "$2" "PRS1 self-test $1" >/dev/null 2>&1; then
+    setup_error "PRS1 detector accepted near-miss: $1" "record: [$2]"
+  fi
+}
+
+prs_selftest() {
+  local good wrong_hex expected
+  expected="$(pb_hex_of 'prs1-data')"
+  wrong_hex="$(pb_hex_of 'prs1-datb')"
+  [ -n "$expected" ] || setup_error "PRS1 expected payload hex is empty"
+  [ "$wrong_hex" != "$expected" ] || setup_error "PRS1 self-test wrong payload hex collides with prs1-data"
+  good="tcpClient|pinnedrecvstop|streamRecvSome=yes|dataOutcome=done|dataRecv=data|dataHex=$expected|stopOutcome=done|stopRecv=stop|stopArmed=yes|eosOutcome=done|eosRecv=eof|errOutcome=done|errCaught=yes|errDetail=scripted error detail|ownerWorker=0"
+  prs_ok "$good" "PRS1 self-test control" >/dev/null 2>&1 ||
+    setup_error "PRS1 detector rejected its well-formed control record" "record: [$good]"
+  prs_expect_reject "dataRecv=eof" "${good/dataRecv=data/dataRecv=eof}"
+  prs_expect_reject "dataRecv=stop" "${good/dataRecv=data/dataRecv=stop}"
+  prs_expect_reject "stopRecv=eof" "${good/stopRecv=stop/stopRecv=eof}"
+  prs_expect_reject "stopRecv=data" "${good/stopRecv=stop/stopRecv=data}"
+  prs_expect_reject "eosRecv=stop" "${good/eosRecv=eof/eosRecv=stop}"
+  prs_expect_reject "eosRecv=data" "${good/eosRecv=eof/eosRecv=data}"
+  prs_expect_reject "errCaught=no" "${good/errCaught=yes/errCaught=no}"
+  prs_expect_reject "stopArmed=no" "${good/stopArmed=yes/stopArmed=no}"
+  prs_expect_reject "stopArmed missing" "${good/|stopArmed=yes/}"
+  prs_expect_reject "streamRecvSome=no" "${good/streamRecvSome=yes/streamRecvSome=no}"
+  prs_expect_reject "dataHex wrong" "${good/dataHex=$expected/dataHex=$wrong_hex}"
+  prs_expect_reject "ownerWorker=1" "${good/ownerWorker=0/ownerWorker=1}"
+  prs_expect_reject "dataOutcome=lost" "${good/dataOutcome=done/dataOutcome=lost}"
+  prs_expect_reject "stopOutcome=lost" "${good/stopOutcome=done/stopOutcome=lost}"
+  prs_expect_reject "eosOutcome=lost" "${good/eosOutcome=done/eosOutcome=lost}"
+  prs_expect_reject "errOutcome=lost" "${good/errOutcome=done/errOutcome=lost}"
+  prs_expect_reject "errDetail empty" "${good/errDetail=scripted error detail/errDetail=}"
+  prs_expect_reject "repeated key" "$good|ownerWorker=0"
+  prs_expect_reject "malformed key" "$good|bogus"
+  prs_expect_reject "failure record" "tcpClient|pinnedrecvstop|failure=boom"
+  prs_expect_reject "failure field on record" "$good|failure=boom"
+  return 0
+}
+
+prs1() {
+  local port output rc fixture_err
+  prs_selftest
+  PRS1_PAYLOAD='prs1-data' python3 -u -c '
+import os, socket, struct
+payload = os.environ["PRS1_PAYLOAD"].encode()
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(4)
+s.settimeout(2.0)
+print(s.getsockname()[1], flush=True)
+
+def accept():
+    try:
+        return s.accept()[0]
+    except socket.timeout:
+        raise RuntimeError("peer timed out waiting for a connection")
+
+def trigger(c):
+    c.settimeout(1.0)
+    buf = b""
+    while b"\n" not in buf:
+        try:
+            chunk = c.recv(64)
+        except socket.timeout:
+            raise RuntimeError("peer timed out waiting for the trigger line")
+        if not chunk:
+            raise RuntimeError("peer closed before its trigger line")
+        buf += chunk
+    return buf.split(b"\n", 1)[0]
+
+def wait_close(c):
+    c.settimeout(1.0)
+    try:
+        while c.recv(64):
+            pass
+    except socket.timeout:
+        pass
+    c.close()
+
+c = accept()
+if trigger(c) != b"pinnedrecv-data":
+    raise RuntimeError("data trigger mismatch")
+c.sendall(payload)
+wait_close(c)
+
+c = accept()
+if trigger(c) != b"pinnedrecv-stop":
+    raise RuntimeError("stop trigger mismatch")
+wait_close(c)
+
+c = accept()
+if trigger(c) != b"pinnedrecv-eos":
+    raise RuntimeError("eos trigger mismatch")
+c.shutdown(socket.SHUT_WR)
+c.close()
+
+c = accept()
+if trigger(c) != b"pinnedrecv-err":
+    raise RuntimeError("err trigger mismatch")
+c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+c.close()
+s.close()
+' >"$tmp/prs1.port" 2>"$tmp/prs1.fixture.err" &
+  server_pid=$!
+  port="$(echo_port "$tmp/prs1.port")" || setup_error "the PRS1 fixture did not report its port"
+  output="$(bounded "$EXE" pinnedrecvstop "$port" 2>"$tmp/prs1.client.err")"
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    setup_error "the PRS1 invocation outlived the watchdog" \
+      "stdout: [$output]" "stderr: [$(tr '\n' ' ' <"$tmp/prs1.client.err")]" \
+      "fixture: [$(tr '\n' ' ' <"$tmp/prs1.fixture.err")]"
+  fi
+  kill "$server_pid" 2>/dev/null || true
+  wait "$server_pid" 2>/dev/null || true
+  server_pid=""
+  if [ "$rc" -ne 0 ]; then
+    note "PRS1 exit=$rc stdout=[$output] stderr=[$(tr '\n' ' ' <"$tmp/prs1.client.err")] fixture=[$(tr '\n' ' ' <"$tmp/prs1.fixture.err")]"
+    return 1
+  fi
+  fixture_err="$(tr '\n' ' ' <"$tmp/prs1.fixture.err")"
+  if [ -n "$fixture_err" ]; then
+    note "PRS1 fixture did not complete cleanly: [$fixture_err]"
+    return 1
+  fi
+  case "$output" in
+    '' | *$'\n'*) note "PRS1 did not print exactly one client record line: [$output]"; return 1 ;;
+  esac
+  prs_ok "$output" "PRS1 client record" || return 1
+  note "PRS1|ok|$output"
+}
+
 for id in "$@"; do
   case "$id" in
     TC1) tc1 || failures=$((failures + 1)) ;;
@@ -1437,11 +1613,12 @@ for id in "$@"; do
     PB2) pb2 || failures=$((failures + 1)) ;;
     PB3) pb3 || failures=$((failures + 1)) ;;
     PB4) pb4 || failures=$((failures + 1)) ;;
-    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4, PS1-PS3, PB1-PB4" ;;
+    PRS1) prs1 || failures=$((failures + 1)) ;;
+    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4, PS1-PS3, PB1-PB4, PRS1" ;;
   esac
 done
 
 if [ "$#" -eq 0 ]; then
-  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4, PS1-PS3, PB1-PB4"
+  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4, PS1-PS3, PB1-PB4, PRS1"
 fi
 exit "$failures"

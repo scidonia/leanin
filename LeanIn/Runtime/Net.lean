@@ -985,12 +985,13 @@ end Pinned
 channel, `IO.Error`, because `Pinned`'s representation fixes it (`Pinned.run : PinnedEnv →
 Task.EAsync IO.Error α`), so a second type parameter could never vary.
 
-`recv?` is deliberately omitted: the landed field's outcome contract (outer `none` is the caller's stop;
-expiry reports a typed `.deadline` on `ε`) calls for a stop-raced read, and the pinned route has none —
-`PinnedConn.recvTimeout` races deadline against read only, and `Io.recvTimeoutRaw` takes no stop handle.
-Offering `recv?` here would either give the same shape a different outer-`none` meaning under the same shape or
-fabricate a stop; `recvTimeout` remains a direct `PinnedConn` operation, and the twin reader deliberately offers
-no cancelable read either.
+`recv?`, when present, is the stop-raced receive of the route: its field shape carries no stop handle, clock or
+deadline because the pinned route's stop is the owner executor's close arbitration, not a caller-supplied stop
+handle; its outcome contract matches `Conn.recv?`'s — outer `none` is the stop winner (the owner executor's
+close), `some none` is end of stream, `some (some bytes)` is data, and a read failure travels on the pinned
+`IO.Error` channel. `none` means the carrier offers no stop-raced read, so there is no field to call and nothing
+is refused here; `PinnedConn.stream` wires `PinnedConn.recv?` into the field. `PinnedConn.recvTimeout` remains a
+direct `PinnedConn` operation, and the twin reader deliberately offers no cancelable read.
 
 Every field is a connection-bound pinned operation, so it keeps that operation's owner-lane boundary: a step
 that is not the connection's owner is refused through the landed `laneRefusal` two-case guard before the socket
@@ -998,6 +999,12 @@ is touched, and no field adds a refusal rule or a crossing to the shared side. -
 structure PinnedStream (α : Type) where
   /-- Receive up to a requested number of bytes; `none` is end of stream, which is not a failure. -/
   read : α → UInt64 → Pinned (Option ByteArray)
+  /-- **Stop-raced receive**, when the carrier offers one: the caller supplies only the request size, because
+  the pinned route's stop is the owner executor's close arbitration rather than a stop handle. The outcome is
+  `PinnedConn.recv?`'s: outer `none` is the stop winner, `some none` is end of stream, `some (some bytes)` is
+  data, and a read failure travels on the pinned `IO.Error` channel. `none` means the carrier offers no
+  stop-raced read. -/
+  recv? : Option (α → UInt64 → Pinned (Option (Option ByteArray))) := none
   /-- Send one buffer and report the whole buffer's size (`bytes.size`): `write` reports the whole buffer
   because native TCP writes are unbuffered. -/
   write : α → ByteArray → Pinned Nat
@@ -1031,6 +1038,58 @@ def recv (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) 
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.recv"
     Io.recv (PinnedConn.raw pc) size
+
+/-- **The stop-raced receive, pinned.** One read submitted through `Io.recvRaw`, raced against the owner
+executor's close on the standing `PinnedEnv.onStopItem`/`commitStop` arbitration that `Pinned.sleep`,
+`Pinned.await` and `PinnedConn.awaitLeaf` use. The outcome contract matches unpinned `Conn.recv?`: outer `none`
+is the stop winner (here the owner executor's close), `some none` is end of stream, `some (some bytes)` is data,
+and the read's `IO.Error` travels the pinned error channel, catchable with `Pinned.handle`.
+
+The closed settlement item is registered before the read is submitted and before the step can park, so there is
+no window in which a close can fire without taking the registration; a refused registration means the close
+already took its registrations, so the stop outcome is returned inline without submitting a read. The read's
+completion commits its result item through the same registration, first-wins against the close in one
+transition; a refused commit means the close already owns the settlement, and the read's result is dropped. The
+parked cell is stateful, so a completion landing between the arm and the park is read rather than lost — there
+is no lost-wake window in either order.
+
+**The abandoned-read caveat.** In `Conn.recv?`'s class: a stop winner leaves the underlying read in flight,
+because the raw read registration has no stop-to-cancellation observer and the close does not withdraw it; when
+that read later completes, its bytes are consumed from the socket into an outcome nobody observes — dropped.
+The read registration's own outcome is refused by the one-shot commit because the close already placed the
+closed settlement. -/
+def recv? (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option (Option ByteArray)) :=
+  Pinned.ofRun fun env => do
+    PinnedConn.requireOwner pc "PinnedConn.recv?"
+    ⟨fun k ctx => do
+      let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error (Option (Option ByteArray)))))
+      -- The closed settlement is registered before the read is submitted and before this step can park: the
+      -- stop section places the closed item on the owner's lane, which publishes the stop outcome and enqueues
+      -- any parked awaiter on that owner's own queue. A refused registration means the close already took its
+      -- registrations, so this call settles stop inline instead of submitting a read nothing could settle.
+      let closedItem : Task.Item :=
+        Task.Item.ofIndexed none (fun i => do
+          let _ ← Task.Join.resolveFirst? cell (ctx.routeAt i) (.ok none)
+          pure ())
+      let some stopId ← env.onStopItem closedItem | k (.ok none) ctx
+      -- The read completion may arrive on whichever thread the connection's delivery route runs it on. A
+      -- settlement commits its result item through the close registration: the commit retires the registration
+      -- and queues the item on the owner's lane, while a refusal means the stop section already placed the
+      -- closed item. Nothing is published here, so the cell is written only by the item that won the
+      -- arbitration.
+      let settle (outcome : Except IO.Error (Option (Option ByteArray))) : IO Unit := do
+        let item : Task.Item :=
+          Task.Item.ofIndexed none (fun i => do
+            let _ ← Task.Join.resolveFirst? cell (ctx.routeAt i) outcome
+            pure ())
+        let _ ← env.commitStop stopId item
+        pure ()
+      let _ ← Io.recvRaw (PinnedConn.raw pc) size (fun r => settle (match r with
+        | .ok data => .ok (some data)
+        | .error e => .error e))
+      (Task.Async.await (show Task.Task (Except IO.Error (Option (Option ByteArray))) from
+        ⟨cell, ctx.cancel⟩)).step
+        (fun r ctx' => k r ctx') ctx⟩
 
 /-- **Receive raw, pinned.** End of stream is `none`, which is not a failure. The completion follows the
 connection's recorded delivery route (`Conn.deliver`): the accepting worker's pinned lane for a
@@ -1131,12 +1190,14 @@ def close (pc : PinnedConn) : Pinned Unit :=
     monadLift (Io.close (PinnedConn.raw pc))
 
 /-- **The pinned stream dictionary over a `PinnedConn`.** Each field is the landed owner-gated operation
-verbatim: `read` is `PinnedConn.recv`, `write` is `PinnedConn.send` reporting the whole buffer because native
-TCP writes are unbuffered, `flush` completes without a socket operation, and `close` is `PinnedConn.close`. The
+verbatim: `read` is `PinnedConn.recv`, `recv?` is `some (PinnedConn.recv?)` — the stop-raced receive settled
+against the owner executor's close — `write` is `PinnedConn.send` reporting the whole buffer because native TCP
+writes are unbuffered, `flush` completes without a socket operation, and `close` is `PinnedConn.close`. The
 dictionary adds no guard, no completion route and no monad crossing; each field refuses and resumes exactly as
 its direct operation does. -/
 def stream : PinnedStream PinnedConn where
   read  := fun pc size => recv pc size
+  recv? := some (fun pc size => PinnedConn.recv? pc size)
   write := fun pc bytes => do send pc bytes; pure bytes.size
   flush := fun _ => Pinned.ret ()
   close := fun pc => close pc
@@ -1284,8 +1345,9 @@ decreasing_by
 
 /-- **The pinned twin of the buffered reader.** Same shape and retention contract as the landed `BufReader`: it
 reads the requested bytes across however many short `PinnedStream.read` calls the stream produces, and keeps
-bytes delivered past the request in `unread` for the next read. It deliberately offers no cancelable read: the
-pinned record omits `recv?` (see `PinnedStream`), so there is no stop-raced read to twin. -/
+bytes delivered past the request in `unread` for the next read. It deliberately offers no cancelable read: no
+current caller needs a cancelable buffered read, and a twin over the stream's `recv?` field is a trivial
+follow-on composition, not part of this reader's contract. -/
 structure PinnedBufReader (α : Type) where
   /-- The stream this reader draws bytes from. -/
   stream : PinnedStream α
