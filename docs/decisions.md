@@ -477,7 +477,7 @@ ______________________________________________________________________
 
 **What it decides.** The carrier-local path is the default for the server and service surface: an accepted connection's raw and awaited completions, and the continuations of the step that handles it, run on the accepting carrier's own loop and queue. A task that leaves its carrier is a separate, explicit surface.
 
-**Later history.** `Conn.rehome` can move a fresh accepted connection to a target loop before I/O; after the move, that target loop is the connection's current owner ([interface:216](interface.md#L216), [Net:116–125](../LeanIn/Runtime/Net.lean#L116%E2%80%93L125), [Net:1743–1746](../LeanIn/Runtime/Net.lean#L1743%E2%80%93L1746)).
+**Later history.** `Conn.rehome` can move a fresh accepted connection to a target loop before I/O; after the move, that target loop is the connection's current owner ([interface:216](interface.md#L216), [Net:116–125](../LeanIn/Runtime/Net.lean#L116%E2%80%93L125), [Net:1743–1746](../LeanIn/Runtime/Net.lean#L1797%E2%80%93L1746)).
 
 Three rules follow.
 
