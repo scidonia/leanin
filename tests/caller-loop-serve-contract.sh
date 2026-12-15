@@ -4,6 +4,16 @@
 #
 #   nix develop -c bash tests/caller-loop-serve-contract.sh CL1
 #   nix develop -c bash tests/caller-loop-serve-contract.sh CL2
+#   nix develop -c bash tests/caller-loop-serve-contract.sh CL3
+#
+# CL3 pins the owner-route maker gate from outside in four arms in one invocation: arm A pushes through the owner
+# route from a thread bound to worker 0's lane and takes the item; arm B drives a raw-exit group teardown whose
+# own-listener accept abort is delivered through the owner route on the leaving carrier's restored lane binding,
+# and takes the delivered settlement; arm C pushes through the owner route from an unbound thread on a live,
+# non-stopping executor and expects the process to end with the declared refusal message and exit status and no
+# taken-item record; arm D pushes through the owner route from an unbound thread while the executor is stopping
+# and takes the appended item. Each arm is its own invocation of the compiled caller; the declared refusal
+# message and exit status are evaluated from the tree under test rather than retyped.
 #
 # CL2 serves one connection through `Runtime.serveShared`: the handler writes `poolSubmitted`, submits a pool job
 # and awaits it; the job waits for `poolSubmitted`, polls the public off-carrier metrics until the serving driver
@@ -44,9 +54,9 @@ cd "$repo_root" || {
 
 readonly scenario="${1:-}"
 case "$scenario" in
-CL1 | CL2) ;;
+CL1 | CL2 | CL3) ;;
 *)
-  printf 'setup error: usage: %s CL1|CL2\n' "$0" >&2
+  printf 'setup error: usage: %s CL1|CL2|CL3\n' "$0" >&2
   exit 2
   ;;
 esac
@@ -68,6 +78,8 @@ wait_bound="${LEANIN_CL1_WAIT_BOUND:-20}"
 cl2_client_bound="${LEANIN_CL2_CLIENT_BOUND:-60}"
 cl2_marker_bound="${LEANIN_CL2_MARKER_BOUND:-10}"
 cl2_reply_window="${LEANIN_CL2_REPLY_WINDOW:-5}"
+cl3_arm_bound="${LEANIN_CL3_ARM_BOUND:-60}"
+cl3_client_bound="${LEANIN_CL3_CLIENT_BOUND:-30}"
 
 tmp="$(mktemp -d)" || {
   printf 'setup error: cannot create a temporary directory\n' >&2
@@ -75,10 +87,15 @@ tmp="$(mktemp -d)" || {
 }
 caller_pid=""
 peer_pid=""
+client_pid=""
 cleanup() {
   if [ -n "${caller_pid:-}" ]; then
     kill -TERM "$caller_pid" 2>/dev/null || true
     wait "$caller_pid" 2>/dev/null || true
+  fi
+  if [ -n "${client_pid:-}" ]; then
+    kill -TERM "$client_pid" 2>/dev/null || true
+    wait "$client_pid" 2>/dev/null || true
   fi
   if [ -n "${peer_pid:-}" ]; then
     kill -TERM "$peer_pid" 2>/dev/null || true
@@ -792,7 +809,7 @@ fi
 printf '%s|ok|loopOwnerTid=%s|handlerTid=%s|clientOperationTid=%s|response=%s|announceError=%s|reboundAddress=%s\n' \
   "$scenario" "$loop_owner" "$handler_tid" "$client_tid" "$peer_response" "$announce_error" "$rebound_address"
 
-else
+elif [ "$scenario" = CL2 ]; then
 
 # --- CL2: a pool submit from a handler on the serving loop —————————————————————————————————————————————————
 marker_dir="$tmp/cl2-markers"
@@ -1129,5 +1146,399 @@ timeout)
     "client record: [$client_line]"
   ;;
 esac
+
+else
+
+# --- CL3: the owner-route maker gate, both sides ————————————————————————————————————————————————————————————
+marker_dir="$tmp/cl3-markers"
+mkdir -p "$marker_dir" || setup_error "could not create the fixture marker directory"
+
+# The declared refusal identity, evaluated against the tree under test. The constants are read from the compiled
+# module itself, never retyped; a tree that declares neither constant answers the unknown identifier, which is
+# recorded as the absence of the refusal form rather than reported as a setup fault.
+cat >"$tmp/CL3Constants.lean" <<'LEAN'
+import LeanIn.Sched.Executor
+#eval IO.println s!"cl3|constant|message={LeanIn.Sched.Executor.foreignMakerRefusalMessage}|exit={LeanIn.Sched.Executor.foreignMakerRefusalExitCode}"
+LEAN
+constants_status=0
+bounded_build lake env lean "$tmp/CL3Constants.lean" >"$tmp/cl3-constants.out" 2>"$tmp/cl3-constants.err" ||
+  constants_status=$?
+constants_present=0
+expected_message=""
+expected_exit=""
+if [ "$constants_status" -eq 0 ]; then
+  constants_records="$(grep -c '^cl3|constant|' "$tmp/cl3-constants.out" 2>/dev/null || true)"
+  [ "$constants_records" -eq 1 ] ||
+    setup_error "the constant evaluation wrote $constants_records constant records, expected 1" \
+      "output: $(tr '\n' ' ' <"$tmp/cl3-constants.out" | cut -c1-400)"
+  constants_line="$(grep '^cl3|constant|' "$tmp/cl3-constants.out" | head -n 1)"
+  constants_payload="${constants_line#cl3|constant|}"
+  record_is "$constants_payload" message exit ||
+    setup_error "the constant record is not message/exit" "record: [$constants_line]"
+  expected_message="$(field message "$constants_payload")" ||
+    setup_error "the constant record has no single message field" "record: [$constants_line]"
+  expected_exit="$(field exit "$constants_payload")" ||
+    setup_error "the constant record has no single exit field" "record: [$constants_line]"
+  case "$expected_exit" in
+  '' | *[!0-9]*) setup_error "the declared refusal exit [$expected_exit] is not numeric" \
+      "record: [$constants_line]" ;;
+  esac
+  constants_present=1
+else
+  # Lean reports elaboration diagnostics on stdout, so the absence check reads both captured streams.
+  cat "$tmp/cl3-constants.out" "$tmp/cl3-constants.err" >"$tmp/cl3-constants.log"
+  if grep -q 'unknownIdentifier' "$tmp/cl3-constants.log" &&
+    { grep -q 'foreignMakerRefusalMessage' "$tmp/cl3-constants.log" ||
+      grep -q 'foreignMakerRefusalExitCode' "$tmp/cl3-constants.log"; }; then
+    constants_present=0
+  else
+    setup_error "evaluating the refusal constants failed for an unexpected reason" \
+      "log: $(tail -n 20 "$tmp/cl3-constants.log" | tr '\n' ' ')"
+  fi
+fi
+
+# --- arm A: the owner-thread affirmative control ————————————————————————————————————————————————————————————
+armA_out="$tmp/cl3-armA.out"
+armA_err="$tmp/cl3-armA.err"
+armA_status=0
+timeout -k 5 "$cl3_arm_bound" "$caller_exe" armA >"$armA_out" 2>"$armA_err" || armA_status=$?
+[ "$armA_status" -eq 124 ] &&
+  setup_error "arm A did not finish within ${cl3_arm_bound}s" \
+    "caller output: $(tr '\n' ' ' <"$armA_out" | cut -c1-400)" \
+    "caller stderr: $(tr '\n' ' ' <"$armA_err" | cut -c1-400)"
+if [ "$armA_status" -ne 0 ]; then
+  then_failed "arm A's owner-thread push did not return: the caller exited $armA_status" \
+    "a push from a thread bound with LaneProvenance.withLane e.ownerInstanceId 0 must be accepted" \
+    "caller stderr: $(tail -n 5 "$armA_err" | tr '\n' ' ')" \
+    "caller output: $(tr '\n' ' ' <"$armA_out" | cut -c1-400)"
+fi
+[ -s "$armA_err" ] &&
+  then_failed "arm A's owner-thread push wrote to stderr: $(tail -n 5 "$armA_err" | tr '\n' ' ')" \
+    "the owner-thread push must be accepted with no refusal"
+while IFS= read -r line; do
+  case "$line" in
+  '' | 'cl3|arm=A|'*) : ;;
+  *) setup_error "arm A wrote an unrecognized record" "line: [$line]" ;;
+  esac
+done <"$armA_out"
+armA_records="$(grep -c '^cl3|arm=A|' "$armA_out" 2>/dev/null || true)"
+[ "$armA_records" -eq 1 ] ||
+  setup_error "arm A wrote $armA_records result records, expected 1" \
+    "caller output: $(tr '\n' ' ' <"$armA_out" | cut -c1-400)"
+armA_line="$(grep '^cl3|arm=A|' "$armA_out" | head -n 1)"
+armA_payload="${armA_line#cl3|arm=A|}"
+record_is "$armA_payload" beforePush pushed taken ||
+  setup_error "arm A's result record is not the declared field list" "record: [$armA_line]"
+armA_before="$(field beforePush "$armA_payload")" ||
+  setup_error "arm A's result record has no single beforePush field" "record: [$armA_line]"
+armA_pushed="$(field pushed "$armA_payload")" ||
+  setup_error "arm A's result record has no single pushed field" "record: [$armA_line]"
+armA_taken="$(field taken "$armA_payload")" ||
+  setup_error "arm A's result record has no single taken field" "record: [$armA_line]"
+case "$armA_pushed" in
+'' | *[!0-9]*) setup_error "arm A's pushed value [$armA_pushed] is not numeric" "record: [$armA_line]" ;;
+esac
+[ "$armA_before" = none ] ||
+  then_failed "the take detector found an item before arm A's push: beforePush=$armA_before" \
+    "the fresh lane must read empty before the owner-route push" \
+    "record: [$armA_line]"
+[ "$armA_taken" = "$armA_pushed" ] ||
+  then_failed "arm A's take returned [$armA_taken], not the pushed item [$armA_pushed]" \
+    "the owner-thread push through the owner route must leave the pushed item takeable" \
+    "record: [$armA_line]"
+printf '%s control A: the owner-thread push of %s was taken by the same take detector\n' \
+  "$scenario" "$armA_taken"
+
+# --- arm D: the stopping-carve-out control ————————————————————————————————————————————————————————————————————
+armD_out="$tmp/cl3-armD.out"
+armD_err="$tmp/cl3-armD.err"
+armD_status=0
+timeout -k 5 "$cl3_arm_bound" "$caller_exe" armD >"$armD_out" 2>"$armD_err" || armD_status=$?
+[ "$armD_status" -eq 124 ] &&
+  setup_error "arm D did not finish within ${cl3_arm_bound}s" \
+    "caller output: $(tr '\n' ' ' <"$armD_out" | cut -c1-400)" \
+    "caller stderr: $(tr '\n' ' ' <"$armD_err" | cut -c1-400)"
+if [ "$armD_status" -ne 0 ]; then
+  then_failed "arm D's stopping-carve-out push did not return: the caller exited $armD_status" \
+    "an unbound-thread push through the owner route while the executor is stopping must append unchanged" \
+    "caller stderr: $(tail -n 5 "$armD_err" | tr '\n' ' ')" \
+    "caller output: $(tr '\n' ' ' <"$armD_out" | cut -c1-400)"
+fi
+[ -s "$armD_err" ] &&
+  then_failed "arm D's stopping-carve-out push wrote to stderr: $(tail -n 5 "$armD_err" | tr '\n' ' ')" \
+    "the stopping carve-out must append with no refusal"
+while IFS= read -r line; do
+  case "$line" in
+  '' | 'cl3|arm=D|'*) : ;;
+  *) setup_error "arm D wrote an unrecognized record" "line: [$line]" ;;
+  esac
+done <"$armD_out"
+armD_records="$(grep -c '^cl3|arm=D|' "$armD_out" 2>/dev/null || true)"
+[ "$armD_records" -eq 1 ] ||
+  setup_error "arm D wrote $armD_records result records, expected 1" \
+    "caller output: $(tr '\n' ' ' <"$armD_out" | cut -c1-400)"
+armD_line="$(grep '^cl3|arm=D|' "$armD_out" | head -n 1)"
+armD_payload="${armD_line#cl3|arm=D|}"
+record_is "$armD_payload" beforePush stopping pushed taken ||
+  setup_error "arm D's result record is not the declared field list" "record: [$armD_line]"
+armD_before="$(field beforePush "$armD_payload")" ||
+  setup_error "arm D's result record has no single beforePush field" "record: [$armD_line]"
+armD_stopping="$(field stopping "$armD_payload")" ||
+  setup_error "arm D's result record has no single stopping field" "record: [$armD_line]"
+armD_pushed="$(field pushed "$armD_payload")" ||
+  setup_error "arm D's result record has no single pushed field" "record: [$armD_line]"
+armD_taken="$(field taken "$armD_payload")" ||
+  setup_error "arm D's result record has no single taken field" "record: [$armD_line]"
+case "$armD_pushed" in
+'' | *[!0-9]*) setup_error "arm D's pushed value [$armD_pushed] is not numeric" "record: [$armD_line]" ;;
+esac
+[ "$armD_before" = none ] ||
+  then_failed "the take detector found an item before arm D's push: beforePush=$armD_before" \
+    "the fresh lane must read empty before the stopping-carve-out push" \
+    "record: [$armD_line]"
+[ "$armD_stopping" = 1 ] ||
+  then_failed "the executor was not stopping when arm D pushed: stopping=$armD_stopping" \
+    "the carve-out applies only while the executor is stopping" \
+    "record: [$armD_line]"
+[ "$armD_taken" = "$armD_pushed" ] ||
+  then_failed "arm D's take returned [$armD_taken], not the pushed item [$armD_pushed]" \
+    "an unbound-thread push while stopping must append unchanged and be takeable" \
+    "record: [$armD_line]"
+printf '%s control D: the stopping-carve-out push of %s was taken by the same take detector\n' \
+  "$scenario" "$armD_taken"
+
+# --- arm B: the restored-binding teardown delivery ———————————————————————————————————————————————————————————
+announce_b="$tmp/cl3-announceB"
+armB_out="$tmp/cl3-armB.out"
+armB_err="$tmp/cl3-armB.err"
+rm -f "$announce_b" "$armB_out" "$armB_err"
+timeout -k 5 "$cl3_arm_bound" "$caller_exe" armB "$announce_b" >"$armB_out" 2>"$armB_err" &
+caller_pid=$!
+
+b_port=""
+b_announced=""
+b_complete=0
+b_deadline=$((SECONDS + announce_bound))
+while [ "$SECONDS" -lt "$b_deadline" ]; do
+  if [ -s "$announce_b" ] && [ -z "$(tail -c 1 "$announce_b" 2>/dev/null)" ]; then
+    b_announced="$(head -n 1 "$announce_b" 2>/dev/null)"
+    b_complete=1
+    if parse_observable_addr "$b_announced"; then
+      b_port="$addr_port"
+    fi
+    break
+  fi
+  kill -0 "$caller_pid" 2>/dev/null || break
+  sleep 0.02
+done
+if [ -z "$b_port" ] && [ "$b_complete" -eq 1 ]; then
+  then_failed "arm B's announce wrote [$b_announced], which is not a loopback address with a numeric port" \
+    "the announced address is the route's own output, so a value that does not parse is the scenario's Then"
+fi
+if [ -z "$b_port" ]; then
+  kill -TERM "$caller_pid" 2>/dev/null || true
+  wait "$caller_pid" 2>/dev/null
+  b_status=$?
+  caller_pid=""
+  if grep -q '^cl3|arm=B|' "$armB_out" 2>/dev/null; then
+    then_failed "arm B's raw-exit route exited $b_status before announcing an address" \
+      "record: [$(grep '^cl3|arm=B|' "$armB_out" | head -n 1)]" \
+      "caller stderr: $(tail -n 5 "$armB_err" | tr '\n' ' ')"
+  fi
+  setup_error "arm B's route published no loopback address within ${announce_bound}s" \
+    "caller output: $(tr '\n' ' ' <"$armB_out" 2>/dev/null | cut -c1-400)" \
+    "caller stderr: $(tail -n 5 "$armB_err" 2>/dev/null | tr '\n' ' ')"
+fi
+
+client_status=0
+timeout "$cl3_client_bound" python3 - "$b_port" >"$tmp/cl3-client.out" 2>"$tmp/cl3-client.err" <<'PY' || client_status=$?
+import socket
+import sys
+
+sock = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=30)
+try:
+    print("cl3Client|connected=1", flush=True)
+finally:
+    sock.close()
+PY
+if [ "$client_status" -eq 124 ]; then
+  setup_error "arm B's loopback client did not finish within ${cl3_client_bound}s" \
+    "client stderr: $(tail -n 5 "$tmp/cl3-client.err" | tr '\n' ' ')"
+fi
+[ "$client_status" -eq 0 ] ||
+  then_failed "the announced listener refused arm B's loopback client connection" \
+    "the route announced a bound address, so refusing the connection is its behaviour, not a setup fault" \
+    "announced address: [$b_announced]" \
+    "client stderr: $(tail -n 5 "$tmp/cl3-client.err" | tr '\n' ' ')"
+grep -q '^cl3Client|connected=1$' "$tmp/cl3-client.out" ||
+  setup_error "arm B's loopback client produced no connection record" \
+    "client output: $(tr '\n' ' ' <"$tmp/cl3-client.out" | cut -c1-400)"
+
+wait "$caller_pid"
+armB_status=$?
+caller_pid=""
+[ "$armB_status" -eq 124 ] &&
+  setup_error "arm B did not finish within ${cl3_arm_bound}s" \
+    "caller output: $(tr '\n' ' ' <"$armB_out" | cut -c1-400)" \
+    "caller stderr: $(tr '\n' ' ' <"$armB_err" | cut -c1-400)"
+if [ "$armB_status" -ne 0 ]; then
+  then_failed "arm B's raw-exit teardown aborted the caller with exit $armB_status instead of returning its pair" \
+    "the leaving carrier's teardown delivery through the owner route runs under the restored lane binding" \
+    "caller stderr: $(tail -n 5 "$armB_err" | tr '\n' ' ')" \
+    "caller output: $(tr '\n' ' ' <"$armB_out" | cut -c1-400)"
+fi
+[ -s "$armB_err" ] &&
+  then_failed "arm B's raw-exit teardown wrote to stderr: $(tail -n 5 "$armB_err" | tr '\n' ' ')" \
+    "the teardown delivery must succeed with no refusal"
+while IFS= read -r line; do
+  case "$line" in
+  '' | 'cl3|arm=B|'*) : ;;
+  *) setup_error "arm B wrote an unrecognized record" "line: [$line]" ;;
+  esac
+done <"$armB_out"
+armB_records="$(grep -c '^cl3|arm=B|' "$armB_out" 2>/dev/null || true)"
+[ "$armB_records" -eq 1 ] ||
+  setup_error "arm B wrote $armB_records result records, expected 1" \
+    "caller output: $(tr '\n' ' ' <"$armB_out" | cut -c1-400)"
+armB_line="$(grep '^cl3|arm=B|' "$armB_out" | head -n 1)"
+armB_payload="${armB_line#cl3|arm=B|}"
+record_is "$armB_payload" beforeRoute outer carriers inner taken ||
+  setup_error "arm B's result record is not the declared field list" "record: [$armB_line]"
+armB_before="$(field beforeRoute "$armB_payload")" ||
+  setup_error "arm B's result record has no single beforeRoute field" "record: [$armB_line]"
+armB_outer="$(field outer "$armB_payload")" ||
+  setup_error "arm B's result record has no single outer field" "record: [$armB_line]"
+armB_carriers="$(field carriers "$armB_payload")" ||
+  setup_error "arm B's result record has no single carriers field" "record: [$armB_line]"
+armB_inner="$(field inner "$armB_payload")" ||
+  setup_error "arm B's result record has no single inner field" "record: [$armB_line]"
+armB_taken="$(field taken "$armB_payload")" ||
+  setup_error "arm B's result record has no single taken field" "record: [$armB_line]"
+[ "$armB_before" = none ] ||
+  then_failed "the take detector found an item on the lane before arm B's route: beforeRoute=$armB_before" \
+    "the fresh lane must read empty before the teardown delivery" \
+    "record: [$armB_line]"
+[ "$armB_outer" = returned ] ||
+  then_failed "arm B's raw-exit route raised instead of returning its existing pair: outer=$armB_outer" \
+    "the route reports a raw carrier exit in the inner error of the pair it returns" \
+    "record: [$armB_line]"
+[ "$armB_carriers" = 1 ] ||
+  then_failed "arm B's route returned carriers=$armB_carriers, not the one carrier it started" \
+    "record: [$armB_line]"
+[ "$armB_inner" = error ] ||
+  then_failed "arm B's route returned inner=$armB_inner, not the raw carrier exit's error" \
+    "record: [$armB_line]"
+[ "$armB_taken" = some ] ||
+  then_failed "arm B's teardown delivery left no takeable item on the lane: taken=$armB_taken" \
+    "the leaving carrier's owner-route abort of the parked own-listener accept must append under the restored binding" \
+    "record: [$armB_line]"
+printf '%s arm B: the raw-exit teardown returned its pair and its owner-route delivery was taken\n' "$scenario"
+
+# --- arm C: the foreign push on a live, non-stopping executor ————————————————————————————————————————————————
+armC_out="$tmp/cl3-armC.out"
+armC_err="$tmp/cl3-armC.err"
+armC_status=0
+timeout -k 5 "$cl3_arm_bound" "$caller_exe" armC "$marker_dir" >"$armC_out" 2>"$armC_err" || armC_status=$?
+[ "$armC_status" -eq 124 ] &&
+  setup_error "arm C did not finish within ${cl3_arm_bound}s; a refusal is a process exit, not a hang" \
+    "caller output: $(tr '\n' ' ' <"$armC_out" | cut -c1-400)" \
+    "caller stderr: $(tr '\n' ' ' <"$armC_err" | cut -c1-400)"
+marker_is armCPush ||
+  setup_error "arm C's push marker is absent or malformed" \
+    "the caller did not reach the push; a failure before the push is a setup defect, not the scenario's Then" \
+    "caller status: $armC_status" \
+    "caller output: $(tr '\n' ' ' <"$armC_out" | cut -c1-400)" \
+    "caller stderr: $(tr '\n' ' ' <"$armC_err" | cut -c1-400)"
+
+probe_line=""
+result_line=""
+while IFS= read -r line; do
+  case "$line" in
+  '') : ;;
+  'cl3|probe|arm=C|'*)
+    [ -z "$probe_line" ] ||
+      setup_error "arm C wrote more than one probe record" "line: [$line]"
+    probe_line="$line"
+    ;;
+  'cl3|arm=C|'*)
+    [ -z "$result_line" ] ||
+      setup_error "arm C wrote more than one result record" "line: [$line]"
+    result_line="$line"
+    ;;
+  *) setup_error "arm C wrote an unrecognized record" "line: [$line]" ;;
+  esac
+done <"$armC_out"
+[ -n "$probe_line" ] ||
+  setup_error "arm C wrote no probe record before its push" \
+    "caller output: $(tr '\n' ' ' <"$armC_out" | cut -c1-400)"
+probe_payload="${probe_line#cl3|probe|arm=C|}"
+record_is "$probe_payload" beforePush item ||
+  setup_error "arm C's probe record is not the declared field list" "record: [$probe_line]"
+probe_before="$(field beforePush "$probe_payload")" ||
+  setup_error "arm C's probe record has no single beforePush field" "record: [$probe_line]"
+probe_item="$(field item "$probe_payload")" ||
+  setup_error "arm C's probe record has no single item field" "record: [$probe_line]"
+case "$probe_item" in
+'' | *[!0-9]*) setup_error "arm C's probe item [$probe_item] is not numeric" "record: [$probe_line]" ;;
+esac
+[ "$probe_before" = none ] ||
+  then_failed "the take detector found an item before arm C's push: beforePush=$probe_before" \
+    "the fresh lane must read empty before the foreign push" \
+    "record: [$probe_line]"
+
+if [ -n "$result_line" ]; then
+  result_payload="${result_line#cl3|arm=C|}"
+  record_is "$result_payload" afterPush taken ||
+    setup_error "arm C's result record is not the declared field list" "record: [$result_line]"
+  result_after="$(field afterPush "$result_payload")" ||
+    setup_error "arm C's result record has no single afterPush field" "record: [$result_line]"
+  result_taken="$(field taken "$result_payload")" ||
+    setup_error "arm C's result record has no single taken field" "record: [$result_line]"
+  if [ "$constants_present" -eq 1 ]; then
+    then_failed "arm C's foreign push on a live, non-stopping executor returned [$result_after] with taken=$result_taken instead of terminating the process" \
+      "the push from a thread with no lane binding must be refused at the point of cause" \
+      "expected exit: [$expected_exit]" \
+      "expected stderr: [$expected_message]" \
+      "observed exit: [$armC_status]" \
+      "observed stderr: [$(tail -n 5 "$armC_err" | tr '\n' ' ')]" \
+      "record: [$result_line]"
+  fi
+  then_failed "the tree declares no refusal message/exit constants (unknown identifier) and arm C's foreign push returned instead of refusing" \
+    "no refusal exists on this route under any name at this tree" \
+    "observed exit: [$armC_status]" \
+    "observed stderr: [$(tail -n 5 "$armC_err" | tr '\n' ' ')]" \
+    "record: [$result_line]" \
+    "probe: [$probe_line]"
+fi
+
+if [ "$constants_present" -eq 0 ]; then
+  then_failed "the tree declares no refusal message/exit constants (unknown identifier), and arm C exited $armC_status without a taken-item record" \
+    "the refusal form is absent on this tree" \
+    "observed stderr: [$(tail -n 5 "$armC_err" | tr '\n' ' ')]" \
+    "caller output: $(tr '\n' ' ' <"$armC_out" | cut -c1-400)"
+fi
+
+[ "$armC_status" -eq "$expected_exit" ] ||
+  then_failed "arm C's process exit status was $armC_status, not Executor.foreignMakerRefusalExitCode [$expected_exit]" \
+    "the refusal must terminate the process with the declared exit status" \
+    "expected stderr: [$expected_message]" \
+    "observed stderr: [$(tail -n 5 "$armC_err" | tr '\n' ' ')]" \
+    "caller output: $(tr '\n' ' ' <"$armC_out" | cut -c1-400)"
+printf '%s\n' "$expected_message" >"$tmp/cl3-refusal.expected"
+if ! cmp -s "$armC_err" "$tmp/cl3-refusal.expected"; then
+  then_failed "arm C's stderr was not exactly Executor.foreignMakerRefusalMessage followed by a newline" \
+    "expected bytes: $(wc -c <"$tmp/cl3-refusal.expected" | tr -d ' ')" \
+    "expected: [$expected_message]" \
+    "observed bytes: $(wc -c <"$armC_err" | tr -d ' ')" \
+    "observed: [$(sed -n 'l' "$armC_err" 2>/dev/null | tr '\n' ' ')]" \
+    "caller output: $(tr '\n' ' ' <"$armC_out" | cut -c1-400)"
+fi
+# The item non-delivery is the absence of the arm result record the same detector reads in arms A, B and D: the
+# probe shows the lane empty before the push and no taken record follows it.
+printf '%s arm C: the foreign push ended the process with exit %s and the declared message; no taken-item record followed\n' \
+  "$scenario" "$armC_status"
+
+printf '%s|ok|armA=%s|armB=%s|armC=refused|armD=%s\n' \
+  "$scenario" "$armA_taken" "$armB_taken" "$armD_taken"
 
 fi

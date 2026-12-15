@@ -834,20 +834,53 @@ take takes only its own lane and stores the readiness word inside that section; 
 only the parker's own word, under the shared cell's lock.
 -/
 
-/-- **Enqueue on worker `i`'s pinned lane from its owner**: the private append, and nothing else.
+/-- The message `Executor.pushPinnedOwnerRaw` writes to stderr when it refuses a foreign maker on a live
+executor; one constant so the verb, the contract detector and the docs name the same text. -/
+def Executor.foreignMakerRefusalMessage : String :=
+  "Executor.pushPinnedOwnerRaw: owner-made push owes no wake; a foreign maker is not this worker's registered driver"
 
-The owner is the carrier running the step that makes this push, so it will take the lane itself: no readiness
-word is set and no waiter is notified. That is the whole point of the verb — a pinned step's own re-enqueue
-marks the payload multi-threaded and appends it to the cell's owner-only FIFO, acquiring no mutex and entering
-neither the readiness nor the broadcast path.
+/-- The process exit status `Executor.pushPinnedOwnerRaw` terminates with when it refuses a foreign maker on a
+live executor, beside the message that identifies the refusal. -/
+def Executor.foreignMakerRefusalExitCode : UInt8 := 1
 
-Safe for a caller that is worker `i`'s carrier, and for the group-teardown route cleanup, which resumes a
-parked accept from the leaving carrier's own thread and may push onto a cell whose owner has already
-destroyed it — that late push is refused by drop at the C tombstone boundary. A delivery that may arrive
-from another thread and must be admitted or refused as a value takes `tryPushPinnedRaw` instead, which
-reports whether the executor admitted it. -/
-def Executor.pushPinnedOwnerRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit :=
-  LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell i) x
+/-- Refuse a foreign maker's push on a live executor: append nothing, report the fixed message on stderr and
+terminate the process with the fixed status. `BaseIO` has no exception channel, so the refusal is the loud
+process-level failure the runtime can perform at the point of cause. -/
+private def Executor.refuseForeignMaker : BaseIO Unit := do
+  let _ : Except IO.Error Unit ← EIO.toBaseIO (show IO Unit from do
+    IO.eprintln Executor.foreignMakerRefusalMessage
+    (← IO.getStderr).flush
+    IO.Process.exit Executor.foreignMakerRefusalExitCode)
+  pure ()
+
+/-- **Enqueue on worker `i`'s pinned lane from its registered driver**: the private append, and nothing else.
+
+The maker invariant: only the calling thread registered as worker `i`'s driver for this executor instance —
+`Executor.isOwnerMaker`, the lane registration naming both this executor's instance id and `i`'s normalized
+index (the D19/D22 maker-keyed rule) — may use this verb. The owner-made push owes no wake: the owner is the
+carrier running the step that makes this push, and it will take the lane itself, so no readiness word is set
+and no waiter is notified. That is the whole point of the verb — a pinned step's own re-enqueue marks the
+payload multi-threaded and appends it to the cell's owner-only FIFO, acquiring no mutex and entering neither
+the readiness nor the broadcast path.
+
+**The refusal guards the live executor.** A call from a foreign maker while the executor is not stopping is
+refused at the point of cause: it appends nothing and terminates the process after writing
+`Executor.foreignMakerRefusalMessage` to stderr and flushing it, with exit status
+`Executor.foreignMakerRefusalExitCode`. While the executor is stopping, an unbound caller keeps the base
+behavior and appends — the stop-path teardown reaches (`Io.stop` → `CarrierLoop.abortAll` settling the route's
+captured push, and the leaving carrier's exit cleanup) are admitted unchanged. A delivery that may arrive from
+another thread while the executor is live takes `tryPushPinnedRaw`, which reports whether the executor admitted
+it. A push onto a cell whose owner has already destroyed it is refused by drop at the C tombstone boundary. -/
+def Executor.pushPinnedOwnerRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
+  if ← e.isOwnerMaker i then
+    LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell i) x
+  else
+    -- The same flag read as `Executor.isStopping`, kept in `BaseIO` so the gate needs no error channel.
+    let stopping ← e.inject.atomically do return (← get).stopping
+    if stopping then
+      LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell i) x
+    else
+      Executor.refuseForeignMaker
 
 /-- **Enqueue on worker `i`'s pinned lane from any thread**, and make the target live: the cell's submission
 section first, then the shared cell for the notification alone.

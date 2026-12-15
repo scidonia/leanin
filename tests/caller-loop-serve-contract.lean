@@ -2,6 +2,7 @@ module
 
 import LeanIn
 import LeanIn.Net.Tcp
+import LeanIn.Sched.LaneProvenance
 
 /-!
 # Serving one request on the caller's own carrier loop
@@ -498,6 +499,104 @@ private def runPoolBlockCase (announcePath markerDir : String) : IO UInt32 := do
       LeanIn.Runtime.Io.stop
       return 0
 
+/-- CL3 arm A: the owner-thread affirmative control. A fresh lane is read empty by the take detector, then the
+owner route is pushed from a thread bound with `LaneProvenance.withLane e.ownerInstanceId 0` — the same lane
+binding the refusal detector reads — and the same take detector must find the pushed item. -/
+private def runArmA : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new Nat 256 1
+  let before ← e.takePinned 0
+  let beforeText : String := match before with
+    | some _ => "some"
+    | none   => "none"
+  let item : Nat := 101
+  LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
+    e.pushPinnedOwnerRaw 0 item
+  let taken ← e.takePinned 0
+  let takenText : String := match taken with
+    | some x => toString x
+    | none   => "none"
+  say s!"cl3|arm=A|beforePush={beforeText}|pushed={item}|taken={takenText}"
+  return 0
+
+/-- CL3 arm B: the restored-binding teardown delivery. A one-worker group route serves one pinned handler that
+raises a raw error after the accept loop has parked its next accept. The raw exception ends the carrier shift
+without a drain, so the leaving carrier's onExit cleanup aborts that parked accept through the owner route on
+the lane's own thread — under the approved `withLane` restore. With the cell still live, the pushed settlement
+is takeable afterwards with the same take detector used in arms A and D. -/
+private def runArmB (announcePath : String) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let before ← e.takePinned 0
+  let beforeText : String := match before with
+    | some _ => "some"
+    | none   => "none"
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit := fun addr _ =>
+    IO.FS.writeFile ⟨announcePath⟩ (toString addr ++ "\n")
+  let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
+    let _ ← LeanIn.Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun _resume => do
+      throw (IO.userError "CL3_TEARDOWN_RAW_EXIT"))
+    pure ()
+  let server ← IO.asTask
+    (LeanIn.Runtime.serveGroupCarriers e hooks 1 (LeanIn.Runtime.loopback 0) none true announce body)
+    _root_.Task.Priority.dedicated
+  let outer ← IO.wait server
+  let taken ← e.takePinned 0
+  let takenText : String := match taken with
+    | some _ => "some"
+    | none   => "none"
+  match outer with
+  | .ok (carriers, outcome) =>
+      let inner : String := match outcome with
+        | .ok ()     => "ok"
+        | .error _   => "error"
+      say (s!"cl3|arm=B|beforeRoute={beforeText}|outer=returned|carriers={carriers.count}"
+        ++ s!"|inner={inner}|taken={takenText}")
+  | .error _ =>
+      say s!"cl3|arm=B|beforeRoute={beforeText}|outer=raised|carriers=-|inner=-|taken={takenText}"
+  return 0
+
+/-- CL3 arm C: the foreign push on a live, non-stopping executor. The calling thread carries no lane binding.
+The arm reads the fresh lane empty, records its probe, writes the `armCPush` marker, and pushes through the
+owner route. On a tree that refuses the foreign maker the process ends at the push, so the taken-item record
+below is never written; on a tree without the refusal the push returns and the take reports the item. -/
+private def runArmC (markerDir : String) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new Nat 256 1
+  let before ← e.takePinned 0
+  let beforeText : String := match before with
+    | some _ => "some"
+    | none   => "none"
+  let item : Nat := 104
+  say s!"cl3|probe|arm=C|beforePush={beforeText}|item={item}"
+  IO.FS.writeFile ⟨markerDir ++ "/armCPush"⟩ "armCPush\n"
+  e.pushPinnedOwnerRaw 0 item
+  let taken ← e.takePinned 0
+  let takenText : String := match taken with
+    | some x => toString x
+    | none   => "none"
+  say s!"cl3|arm=C|afterPush=returned|taken={takenText}"
+  return 0
+
+/-- CL3 arm D: the stopping-carve-out control. A fresh executor is stopped through the public `stop`, then an
+unbound-thread push through the owner route is appended unchanged and the take detector finds that item. -/
+private def runArmD : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new Nat 256 1
+  let before ← e.takePinned 0
+  let beforeText : String := match before with
+    | some _ => "some"
+    | none   => "none"
+  e.stop
+  let stopping ← e.isStopping
+  let stoppingText : String := if stopping then "1" else "0"
+  let item : Nat := 103
+  e.pushPinnedOwnerRaw 0 item
+  let taken ← e.takePinned 0
+  let takenText : String := match taken with
+    | some x => toString x
+    | none   => "none"
+  say (s!"cl3|arm=D|beforePush={beforeText}|stopping={stoppingText}"
+    ++ s!"|pushed={item}|taken={takenText}")
+  return 0
+
 end CallerLoopServeContract
 
 /-- `caller-loop-serve-contract <peer-port> <announce-file>`, or
@@ -506,6 +605,10 @@ public def main (args : List String) : IO UInt32 :=
   match args with
   | "poolblock" :: announcePath :: markerDir :: _ =>
       CallerLoopServeContract.runPoolBlockCase announcePath markerDir
+  | "armA" :: _ => CallerLoopServeContract.runArmA
+  | "armB" :: announcePath :: _ => CallerLoopServeContract.runArmB announcePath
+  | "armC" :: markerDir :: _ => CallerLoopServeContract.runArmC markerDir
+  | "armD" :: _ => CallerLoopServeContract.runArmD
   | peer :: announcePath :: _ =>
       match peer.toNat? with
       | some port => CallerLoopServeContract.runCase port.toUInt16 announcePath
@@ -513,5 +616,5 @@ public def main (args : List String) : IO UInt32 :=
           IO.eprintln "caller-loop-serve-contract: the peer port is not a number"
           return 2
   | _ => do
-      IO.eprintln "usage: caller-loop-serve-contract <peer-port> <announce-file> | caller-loop-serve-contract poolblock <announce-file> <marker-dir>"
+      IO.eprintln "usage: caller-loop-serve-contract <peer-port> <announce-file> | caller-loop-serve-contract poolblock <announce-file> <marker-dir> | caller-loop-serve-contract armA|armB <announce-file>|armC <marker-dir>|armD"
       return 2

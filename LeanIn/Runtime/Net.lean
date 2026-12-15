@@ -8,6 +8,7 @@ public import LeanIn.Runtime.Scope
 public import LeanIn.Task.Error
 public import LeanIn.Task.Registry
 public import LeanIn.Task.Sync
+import LeanIn.Sched.LaneProvenance
 
 
 public section
@@ -2895,9 +2896,10 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
   -- is what closes the source and every sibling listener on that path: the leaving carrier still owns its loop,
   -- and `abortAccepts` reaches each member's parked accept through that member's own lane. That resume may
   -- enqueue onto a cell the owner has already destroyed; the tombstone absorbs it by drop.
-  let c ← startCarriersFromOnExit e 0 p (fun worker => do
-    group.abortAccepts e worker
-    group.closeAll)
+  let c ← startCarriersFromOnExit e 0 p (fun worker =>
+    LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId ((e.workerId worker).index) do
+      group.abortAccepts e worker
+      group.closeAll)
   -- The wait raises what a carrier's own exit reported — a raw exception ends that carrier's thread and the
   -- join raises it. The route reports that failure through the result shape it already returns, so the caller
   -- reads the same `IO.Error` from the pair's `Except` instead of from a throw.
