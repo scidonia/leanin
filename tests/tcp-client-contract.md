@@ -2,7 +2,7 @@
 
 The public executable is `tcpClient`. These checks use local Python fixtures; no external network is involved. The executable is built separately with `nix develop -c lake build tcpClient`.
 
-Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8` for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. `PH1`–`PH4` are the pinned-host scenarios, driven like `TC1`–`TC8` and numbered outside the `T` series. `PS1` is the pinned transport's `recvSized?` scenario. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that completed.
+Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8` for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. `PH1`–`PH4` are the pinned-host scenarios, driven like `TC1`–`TC8` and numbered outside the `T` series. `PS1` is the pinned transport's `recvSized?` scenario; `PS2` and `PS3` drive the `recv?` field of `PinnedClient.connectedStream`. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that completed.
 
 ## TC1 — T1: a client exchange crosses the native connect path
 
@@ -233,6 +233,46 @@ and exits 0. The shell parses the `tcpClient|PS1|` record into named fields and 
 
 **Limits:** the shell observes the executable's stdout and exit status; it does not inspect either slot's internals. The 12-byte payload exceeds the size-4 read, so `b1Suffix` and `ctlSuffix` are non-empty by construction and a run where either sized read returned the whole chunk cannot pass; the fixture sends only after the trigger line that follows each stop's result, so no branch depends on thread scheduling. The deadline branch asserts the typed error name, not elapsed time, and the fixture stays silent; the watchdog bounds a hang and is not an assertion.
 
+## PS2 — the pinned stream dictionary's cancelable read returns data and reports the typed deadline
+
+**Actor:** the `tcpClient` executable in its `ps2` mode, on its own scheduler (`Sched.Executor.new LeanIn.Task.Item 256 2`, one carrier started via `Runtime.startCarriers e 1`), driving the `recv?` field of the public `Tcp.PinnedClient.connectedStream` dictionary over two fresh pinned connections in one owner-loop computation, to the local Python fixture.
+
+**When:** branch 1 sends `ps2-data\n`, the fixture replies with its scripted payload, and the dictionary's field reads with a never-resolved stop and no deadline. Branch 2 opens a fresh pinned connection, sends `ps2-deadline\n`, and reads with a never-resolved stop and a 100 ms deadline while the fixture stays silent.
+
+**Then:** the mode prints exactly
+
+```
+tcpClient|PS2|data=pinned-data|deadline=deadline
+```
+
+and exits 0. The `data` field is bound to the fixture's scripted payload passed to its peer, and `deadline` is the typed `Net.Error` constructor name `deadline`, not a prose message. The fixture requires the exact record, rejecting a missing data outcome, a stop or end-of-stream data leg, and any deadline detail other than `deadline`.
+
+**Base observation and affirmative control:** at `4b14906`, `ConnectedStream` (`LeanIn/Net/Transport.lean:111`) declares only `read`, `write`, `flush` and `close`, so the pinned dictionary carries no cancelable read field; the outcome is absent under any name at that base. The equivalent exposure under another name is the `Transport.recv?` path on both TCP transports exercised by TC7 and PS1, whose typed stop and deadline outcomes are the affirmative controls for the same detector.
+
+**Why:** a caller that races the pinned stream's read against stop and a deadline needs the dictionary field to return data and report the typed `.deadline` on the carrier's own error channel.
+
+**Limits:** the shell observes the executable's stdout and exit status; it does not inspect the slot internals. The deadline branch asserts the typed error name, not elapsed time, and the fixture stays silent; the watchdog bounds a hang and is not an assertion.
+
+## PS3 — the pinned stream dictionary's stop winner leaves the peer's bytes for the next read
+
+**Actor:** the `tcpClient` executable in its `ps3` mode, on its own scheduler (`Sched.Executor.new LeanIn.Task.Item 256 2`, one carrier started via `Runtime.startCarriers e 1`), driving the `recv?` field of the public `Tcp.PinnedClient.connectedStream` dictionary over one pinned connection in one owner-loop computation, to the local Python fixture.
+
+**When:** the mode starts a dictionary read inside a `signalBefore`/`awaitSignal` wrapper so it is parked before resolving its stop, the read reports outer `none`, and the mode then sends the trigger line `ps3-stop-resolved\n`. The fixture sends its scripted payload only after that trigger, and the mode performs a second dictionary read with a never-resolved stop.
+
+**Then:** the mode prints exactly
+
+```
+tcpClient|PS3|stop=none|after=after-payload
+```
+
+and exits 0. `stop=none` binds the parked read's outer-`none` stop outcome, and `after` is bound to the fixture's scripted payload sent after the trigger, showing the stopped read consumed nothing and the next read receives every byte (slot-backed determinism, mirroring TC7 through the dictionary).
+
+**Base observation and affirmative control:** at `4b14906`, `ConnectedStream` (`LeanIn/Net/Transport.lean:111`) declares only `read`, `write`, `flush` and `close`, so the pinned dictionary carries no cancelable read field; the outcome is absent under any name at that base. The equivalent exposure under another name is the `Transport.recv?` path on both TCP transports exercised by TC7 and PS1, whose stop-wins-without-consumption outcome is the affirmative control for the same detector.
+
+**Why:** a stop that loses the bytes it was parked on is a silent defect; the next read after a stop winner must observe the peer's later bytes.
+
+**Limits:** the shell observes the executable's stdout and exit status; it does not inspect the slot internals. The fixture sends only after the trigger line that follows the stop result, so no branch depends on thread scheduling.
+
 ## Running
 
 ```
@@ -243,6 +283,8 @@ nix develop -c bash tests/tcp-client-contract.sh PH2
 nix develop -c bash tests/tcp-client-contract.sh PH3
 nix develop -c bash tests/tcp-client-contract.sh PH4
 nix develop -c bash tests/tcp-client-contract.sh PS1
+nix develop -c bash tests/tcp-client-contract.sh PS2
+nix develop -c bash tests/tcp-client-contract.sh PS3
 ```
 
 The checks run on Linux loopback. They observe the public executable's stdout and exit status; they do not observe libuv internals, and they do not establish behavior under a real network partition or an OS-level connect timeout.

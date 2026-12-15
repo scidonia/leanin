@@ -2,6 +2,7 @@ module
 
 import LeanIn
 import LeanIn.Net.Tcp
+import LeanIn.Net.Pipe
 
 /-!
 # The test-only consumer for the connected-stream contract
@@ -19,10 +20,22 @@ structured `streamContract|...|field=value` record, and `tests/stream-contract.s
   a 64-byte request (each is a short read), writes the sync line directly, writes `hello world` through a
   test-only capping wrapper that accepts at most four bytes per call, flushes, closes, and reads once more,
   reporting whether that post-close read is refused, reaches EOF, or returns data.
+* `tcp-recv <port>` — drives the `recv?` field of `Tcp.connectedStream` over three fresh loopback
+  connections: the peer sends its payload immediately on the first connection and the field returns it; on the
+  second the peer stays silent and the field's 100 ms deadline expires as the typed `.deadline` name; on the
+  third the consumer starts a parked field read, resolves its stop to observe outer `none`, sends
+  `stop-resolved\n`, and receives the peer's subsequent payload through a plain read, showing nothing was
+  consumed.
 * `pinned <port>` — connects through `PinnedClient.connect` on its owning carrier loop and drives the
   `PinnedClient.connectedStream` record against an echo peer: write `ping`, flush, accumulate the four `pong`
   bytes through a consumer-side one-byte read cap, close, then read once more to observe `.closed`. The whole
   sequence is one owner-loop computation, because the pinned handle's operations are owner-only.
+* `pipe` — drives `Pipe.connectedStream`'s `recv?` field over adopted local pipe ends across fresh pairs:
+  data-first returns `some (some bytes)`, deadline-first reports `IO.userError "Runtime.Conn: the receive
+  deadline expired"` on the `IO.Error` channel, and stop-first reports outer `none` and then, after the
+  harness clock's deadline withdraws the parked read, receives the peer's later bytes through a plain read.
+* `stub` — projects the `recv?` field of the fixture's stub dictionary (the scripted fake at its default) and
+  records whether it is `none` or `some`.
 
 No mode reaches an external network or a live clock beyond the repository's local loopback fixture.
 -/
@@ -189,6 +202,24 @@ private def capReads {ε α : Type} (stream : ConnectedStream ε α) (cap : Nat)
 
 private def yesNo (b : Bool) : String := if b then "yes" else "no"
 
+private def tcpNeverStop : IO (Task.Task Unit) := do
+  let cell ← (Task.Join.new : IO (Task.Join Unit))
+  let token ← Task.Cancel.new
+  return ⟨cell, token⟩
+
+/-- Resolve `signal` and then run `op` in the same step, so the continuation of an awaited signal runs only
+after `op` has parked or completed. -/
+private def signalBefore (signal : Task.Join Unit) (op : Task.Async α) : Task.Async α :=
+  ⟨fun k ctx => do
+    Task.Join.resolveFirst signal ctx.resumeShared ()
+    op.step k ctx⟩
+
+private def awaitSignal (signal : Task.Join Unit) : Task.EAsync LeanIn.Net.Error Unit := do
+  let token ← netAct Task.Cancel.new
+  let _ ← Task.EAsync.ofAsync
+    (Task.Async.await (show Task.Task Unit from ⟨signal, token⟩))
+  pure ()
+
 /-! ## The fake consumer -/
 
 private def freshFake (closeRefused : Bool) : IO FakeState :=
@@ -283,6 +314,65 @@ private def runTcp (port : UInt16) : IO UInt32 := do
   | .ok () => return 0
   | .error err => IO.eprintln s!"streamContract|tcp|error={netName err}"; return 1
 
+/-- CS11: the `recv?` field of the re-typed `Tcp.connectedStream` over real loopback connections: the first
+peer sends immediately, the second stays silent for the deadline, and the third sends after `stop-resolved\n`. -/
+private def runTcpRecv (port : UInt16) : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let prog : Task.EAsync LeanIn.Net.Error Unit := do
+    let stream : ConnectedStream LeanIn.Net.Error LeanIn.Net.Tcp.Client := LeanIn.Net.Tcp.connectedStream
+    match LeanIn.Net.ConnectedStream.recv? stream with
+    | none => throw (.io "streamContract tcp-recv: Tcp.connectedStream does not advertise recv?")
+    | some read? => do
+        let hooks ← netAct Runtime.Hooks.new
+        let clock := Runtime.Clock.live hooks
+        -- Data-first: the peer sends its payload immediately on the first connection.
+        let dc ← toNet (LeanIn.Net.Tcp.connect (LeanIn.Runtime.loopback port))
+        let dStop ← netAct tcpNeverStop
+        match ← read? hooks clock dc dStop none with
+        | some (some bytes) =>
+            netAct (IO.println s!"streamContract|tcp-recv|case=data|outcome=data|bytes={String.fromUTF8! bytes}")
+        | some none => throw (.io "streamContract tcp-recv data leg: end of stream")
+        | none => throw (.io "streamContract tcp-recv data leg: stop")
+        let _ ← stream.close dc
+        -- Deadline-first on a silent connection: the typed Net.Error constructor name.
+        let tc ← toNet (LeanIn.Net.Tcp.connect (LeanIn.Runtime.loopback port))
+        let tStop ← netAct tcpNeverStop
+        let deadline : Option Std.Time.Millisecond.Offset :=
+          some (Std.Time.Millisecond.Offset.ofNat 100)
+        match ← capture (read? hooks clock tc tStop deadline) with
+        | .error err =>
+            netAct (IO.println s!"streamContract|tcp-recv|case=deadline|outcome=error|detail={netName err}")
+        | .ok _ => throw (.io "streamContract tcp-recv deadline leg: completed instead of timing out")
+        let _ ← stream.close tc
+        -- Stop-first with nothing consumed: a parked field read reports outer none, then the peer sends its
+        -- payload after `stop-resolved\n` and a plain dictionary read receives it.
+        let sc ← toNet (LeanIn.Net.Tcp.connect (LeanIn.Runtime.loopback port))
+        let stopCell ← netAct LeanIn.Task.Join.new
+        let stopToken ← netAct LeanIn.Task.Cancel.new
+        let stop : LeanIn.Task.Task Unit := ⟨stopCell, stopToken⟩
+        let signal ← netAct LeanIn.Task.Join.new
+        let h ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn
+          (signalBefore signal (read? hooks clock sc stop none)))
+        awaitSignal signal
+        let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+        netAct (LeanIn.Task.Join.resolveFirst stopCell push ())
+        let first ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h)
+        match first with
+        | .ok none => pure ()
+        | .ok _ => throw (.io "streamContract tcp-recv stop leg: did not report the stop")
+        | .error err => throw (.io s!"streamContract tcp-recv stop leg failed: {netName err}")
+        let _ ← toNet (LeanIn.Net.Tcp.send sc "stop-resolved\n".toUTF8)
+        match ← stream.read sc 64 with
+        | some bytes =>
+            netAct (IO.println s!"streamContract|tcp-recv|case=stop|outcome=stop|after={String.fromUTF8! bytes}")
+        | none => throw (.io "streamContract tcp-recv stop leg: a later read reached end of stream")
+        let _ ← stream.close sc
+  let outcome : Except LeanIn.Net.Error Unit ← Runtime.run e prog
+  Runtime.Io.stop
+  match outcome with
+  | .ok () => return 0
+  | .error err => IO.eprintln s!"streamContract|tcp-recv|error={netName err}"; return 1
+
 /-! ## The pinned-client consumer -/
 
 /-- The pinned-client sequence as one owner-loop computation: connect, write `ping`, flush, accumulate exactly
@@ -328,12 +418,208 @@ private def runPinned (port : UInt16) : IO UInt32 := do
         IO.println s!"streamContract|pinned|{String.intercalate "|" fields.toList}"
         return 0
 
+/-! ## The pipe and stub-projection consumers -/
+
+/-- A one-shot completion latch for the dedicated pipe loop's publication. -/
+private structure PipeLatch where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def PipeLatch.new : IO PipeLatch := do
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def PipeLatch.signal (l : PipeLatch) : IO Unit :=
+  l.state.atomically do
+    set true
+    l.cv.notifyAll
+
+private def PipeLatch.wait (l : PipeLatch) : IO Unit :=
+  l.state.atomicallyOnce l.cv (pred := do return (← get)) (k := pure ())
+
+/-- One carrier loop on a dedicated thread, bound and registered there, with its wheel on a virtual time base
+so `driveOnce` reads no live clock. -/
+private structure PipeLoop where
+  lp    : IO.Ref (Option LeanIn.Runtime.Io.CarrierLoop)
+  done  : Std.Mutex Bool
+  ready : PipeLatch
+  task  : _root_.Task (Except IO.Error Unit)
+
+private def startPipeLoop : IO PipeLoop := do
+  let lpRef ← IO.mkRef (none : Option LeanIn.Runtime.Io.CarrierLoop)
+  let done ← Std.Mutex.new false
+  let ready ← PipeLatch.new
+  let task ← IO.asTask (do
+      try
+        let lp ← LeanIn.Runtime.Io.CarrierLoop.new
+        try
+          lp.bootstrap
+          LeanIn.Runtime.Io.registerCarrierLoop lp
+          let clockId ← LeanIn.Runtime.Io.WheelClockId.fresh
+          let dummyCancel ← LeanIn.Task.Cancel.new
+          match ← LeanIn.Runtime.Io.armOnOwnCarrierLoop? clockId (pure 0) 0 dummyCancel
+              (pure ()) (pure ()) (pure 0) with
+          | some (_, retire) => retire
+          | none =>
+              throw (.userError
+                "streamContract pipe: the dedicated carrier loop was not registered for its virtual clock")
+          lpRef.set (some lp)
+          ready.signal
+          let mut go := true
+          while go do
+            let _ ← lp.driveOnce false
+            go := !(← done.atomically do return (← get))
+        finally
+          lp.shutdownAndFree
+      catch e =>
+        ready.signal
+        throw e) _root_.Task.Priority.dedicated
+  return { lp := lpRef, done := done, ready := ready, task := task }
+
+private def stopPipeLoop (h : PipeLoop) : IO (Option IO.Error) := do
+  h.done.atomically do set true
+  let stopFailure : Option IO.Error ←
+    match ← h.lp.get with
+    | some lp =>
+        try
+          LeanIn.Runtime.Io.wakeCarrierLoop lp
+          pure none
+        catch e => pure (some e)
+    | none => pure none
+  match ← IO.wait h.task with
+  | .ok _    => pure stopFailure
+  | .error e => pure (some e)
+
+private def pipeNeverStop : IO (Task.Task Unit) := do
+  let cell ← (Task.Join.new : IO (Task.Join Unit))
+  let token ← Task.Cancel.new
+  return ⟨cell, token⟩
+
+/-- Drive `Pipe.connectedStream`'s optional `recv?` field. The dictionary is the subject; a dictionary without
+the field fails loudly rather than falling back. -/
+private def pipeRecv? (stream : ConnectedStream IO.Error LeanIn.Runtime.Conn)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (c : LeanIn.Runtime.Conn)
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync IO.Error (Option (Option ByteArray)) :=
+  match LeanIn.Net.ConnectedStream.recv? stream with
+  | some read? => read? hooks clock c stop deadline
+  | none => Task.EAsync.fail (.userError "streamContract pipe: Pipe.connectedStream does not offer recv?")
+
+private def pipeProgram (lp : LeanIn.Runtime.Io.CarrierLoop) (hc : Runtime.HarnessClock)
+    (clock : Runtime.Clock) : Task.EAsync IO.Error Unit := do
+  let stream : ConnectedStream IO.Error LeanIn.Runtime.Conn := LeanIn.Net.Pipe.connectedStream
+  let hooks ← ioAct Runtime.Hooks.new
+  let shared ← Task.EAsync.ofAsync Task.Async.resumeShared
+  let deadline := Std.Time.Millisecond.Offset.ofNat 1000
+
+  -- Data-first: the peer's bytes are already in the socket, and the dictionary's cancelable read returns them.
+  let (dLeft, dRight) ← ioAct LeanIn.Net.Pipe.pair
+  let dPeer ← LeanIn.Net.Pipe.End.adopt dLeft lp
+  let dClient ← LeanIn.Net.Pipe.End.adopt dRight lp
+  let dWritten ← stream.write dPeer "hello".toUTF8
+  unless dWritten == 5 do
+    throw (.userError s!"streamContract pipe data: write accepted {dWritten}")
+  let dStop ← ioAct pipeNeverStop
+  match ← capture (pipeRecv? stream hooks clock dClient dStop none) with
+  | .ok (some (some bytes)) =>
+      ioAct (IO.println s!"streamContract|pipe|case=data|outcome=data|bytes={String.fromUTF8! bytes}")
+  | .ok none => throw (.userError "streamContract pipe data: recv? reported stop")
+  | .ok (some none) => throw (.userError "streamContract pipe data: recv? reported end of stream")
+  | .error e => throw (.userError s!"streamContract pipe data: recv? failed: {e}")
+  let _ ← stream.close dPeer
+  let _ ← stream.close dClient
+
+  -- Deadline-first: the peer is silent until the harness clock advances to the armed deadline, which reports the
+  -- stable D4 message; a later plain read still receives the peer's bytes, so the expiry consumed nothing.
+  let (tLeft, tRight) ← ioAct LeanIn.Net.Pipe.pair
+  let tPeer ← LeanIn.Net.Pipe.End.adopt tLeft lp
+  let tClient ← LeanIn.Net.Pipe.End.adopt tRight lp
+  let tStop ← ioAct pipeNeverStop
+  match ← capture (pipeRecv? stream hooks clock tClient tStop (some deadline)) with
+  | .ok (some (some _)) => throw (.userError "streamContract pipe deadline: recv? returned data")
+  | .ok none => throw (.userError "streamContract pipe deadline: recv? reported stop")
+  | .ok (some none) => throw (.userError "streamContract pipe deadline: recv? reported end of stream")
+  | .error e => do
+      let _ ← stream.write tPeer "kept".toUTF8
+      let after ← match ← stream.read tClient 64 with
+        | none => throw (.userError "streamContract pipe deadline: a later read reported end of stream")
+        | some bytes => pure bytes
+      ioAct (IO.println
+        s!"streamContract|pipe|case=deadline|outcome=error|detail={toString e}|after={String.fromUTF8! after}")
+  let _ ← stream.close tPeer
+  let _ ← stream.close tClient
+
+  -- Stop-first: stop and deadline are both supplied and the peer is silent, so the already-resolved stop wins and
+  -- reports outer `none`. The harness clock then fires the armed deadline, withdrawing the parked read while no
+  -- data is in flight; the peer sends afterwards and a plain read receives the bytes.
+  let (sLeft, sRight) ← ioAct LeanIn.Net.Pipe.pair
+  let sPeer ← LeanIn.Net.Pipe.End.adopt sLeft lp
+  let sClient ← LeanIn.Net.Pipe.End.adopt sRight lp
+  let sCell ← ioAct (Task.Join.new : IO (Task.Join Unit))
+  let sToken ← ioAct Task.Cancel.new
+  let _ ← ioAct (Task.Join.resolveFirst sCell shared ())
+  let sStop : Task.Task Unit := ⟨sCell, sToken⟩
+  match ← capture (pipeRecv? stream hooks clock sClient sStop (some deadline)) with
+  | .ok none => do
+      let advanced ← ioAct (Runtime.HarnessClock.advance hc)
+      unless advanced do
+        throw (.userError "streamContract pipe stop: the harness clock had no deadline to advance")
+      let _ ← stream.write sPeer "kept".toUTF8
+      let after ← match ← stream.read sClient 64 with
+        | none => throw (.userError "streamContract pipe stop: a later read reported end of stream")
+        | some bytes => pure bytes
+      ioAct (IO.println
+        s!"streamContract|pipe|case=stop|outcome=stop|advance={yesNo advanced}|after={String.fromUTF8! after}")
+  | .ok (some _) => throw (.userError "streamContract pipe stop: recv? returned data or end of stream")
+  | .error e => throw (.userError s!"streamContract pipe stop: recv? failed: {e}")
+  let _ ← stream.close sPeer
+  let _ ← stream.close sClient
+  pure ()
+
+private def runPipe : IO UInt32 := do
+  let loop ← startPipeLoop
+  loop.ready.wait
+  match ← loop.lp.get with
+  | none => do
+      let stopFailure ← stopPipeLoop loop
+      IO.eprintln s!"streamContract|pipe|error=the carrier loop did not publish (teardown={stopFailure})"
+      return 1
+  | some lp => do
+      let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+      let hc ← Runtime.HarnessClock.new
+      let clock := Runtime.HarnessClock.clock hc
+      let outcome : Except IO.Error Unit ← Runtime.runVirtual hc e (pipeProgram lp hc clock)
+      Runtime.Io.stop
+      let stopFailure ← stopPipeLoop loop
+      match stopFailure, outcome with
+      | some err, _ =>
+          IO.eprintln s!"streamContract|pipe|error=loop teardown: {err}"
+          return 1
+      | none, .error err =>
+          IO.eprintln s!"streamContract|pipe|error={err}"
+          return 1
+      | none, .ok () => return 0
+
+/-- The stub projection: the fixture's scripted fake carries the field at its default, so the exe reports the
+projection `recv? = none` without any production carrier left unwired for the example. -/
+private def runStub : IO UInt32 := do
+  let stream : ConnectedStream IO.Error Fake := fakeStream
+  match LeanIn.Net.ConnectedStream.recv? stream with
+  | none =>
+      IO.println "streamContract|stub|recv?=none"
+      return 0
+  | some _ =>
+      IO.println "streamContract|stub|recv?=some"
+      return 0
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | ["fake"] => runFake false
   | ["fake-close-refused"] => runFake true
   | ["tcp", port] => runTcp ((port.toNat?.getD 0).toUInt16)
+  | ["tcp-recv", port] => runTcpRecv ((port.toNat?.getD 0).toUInt16)
   | ["pinned", port] => runPinned ((port.toNat?.getD 0).toUInt16)
+  | ["pipe"] => runPipe
+  | ["stub"] => runStub
   | _ =>
-      IO.eprintln "usage: streamContract (fake | fake-close-refused | tcp <port> | pinned <port>)"
+      IO.eprintln "usage: streamContract (fake | fake-close-refused | tcp <port> | tcp-recv <port> | pinned <port> | pipe | stub)"
       return 2

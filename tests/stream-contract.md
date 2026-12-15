@@ -5,15 +5,17 @@ The subject is `LeanIn.Net.ConnectedStream ε α`, the error-parameterized conne
 `flush`, and `close`; the carrier's own error type `ε` is preserved rather than collapsed to one fixed channel.
 `LeanIn.Net.Tcp.connectedStream` and `LeanIn.Net.Tcp.PinnedClient.connectedStream` adapt the two native TCP
 handles, and the test-only `streamContract` executable is the downstream consumer these scenarios drive. The
-`fake`, `tcp`, and `pinned` modes each print one structured stdout `streamContract|...|field=value`
+`fake`, `tcp`, `pinned`, and `stub` modes each print one structured stdout `streamContract|...|field=value`
 record; `fake-close-refused` prints a close record on stdout and a separate refusal error record on stderr.
-`tests/stream-contract.sh` parses the named fields and owns the assertions.
+`pipe` and `tcp-recv` print one record per case; `tests/stream-contract.sh` parses the named fields and owns
+the assertions.
 
 On a fresh checkout, build the test executable before running any scenario:
 `nix develop -c lake build streamContract`.
 
 Run one scenario with `nix develop -c bash tests/stream-contract.sh CS1` (likewise `CS2`, `CS3`, `CS4`, `CS5`,
-`CS6`), from the repository root. The script's exit status classifies the run exactly:
+`CS6`, `CS7`, `CS8`, `CS9`, `CS10`, `CS11`), from the repository root. The script's exit status classifies the
+run exactly:
 
 | status | classification |
 | --- | --- |
@@ -32,11 +34,13 @@ setup failures; a peer that does not finish within the fixture's bounded wait is
 ## The fixture
 
 CS1-CS3 drive the deterministic in-process fake: two scripted byte chunks, a four-byte read cap, and a four-byte
-write cap, with close refusing subsequent operations. CS4, CS5 and CS6 start temporary Python peers on an IPv4
-loopback address and read back the peer's own structured record and completion marker from the fixture's
+write cap, with close refusing subsequent operations. CS4, CS5, CS6 and CS11 start temporary Python peers on an
+IPv4 loopback address and read back the peer's own structured record and completion marker from the fixture's
 trap-cleaned temporary directory. A peer field that records bytes received from the client (`sync`, `payload`,
 `request`) may be present but empty when the client sent nothing; that empty capture reaches the scenario's
-comparison and fails there rather than being read as a fixture failure. No scenario reaches an external network
+comparison and fails there rather than being read as a fixture failure. CS7-CS9 drive the `pipe` mode over real
+adopted socketpair ends with the harness clock as the only timing source; CS10 drives the `stub` projection
+over the fixture's fake dictionary whose fields are at their defaults. No scenario reaches an external network
 or a live clock.
 
 Native TCP writes are all-or-error and report the whole submitted length. The three short writes in CS4 are
@@ -164,6 +168,106 @@ requiring respectively `abcdefghijkl` and `hello world`; the peer's `sync` field
 and at least two client read calls are required. The post-close read is an error on the dictionary's
 `LeanIn.Net.Error` channel, and `detail` is the typed constructor name `closed`, not an `IO.Error` message
 string; the contract rejects `refused=no`, `detail=eof`, `detail=data`, and any other detail text.
+
+## CS7 — the pipe dictionary's cancelable read returns the peer's scripted data
+
+**Actor:** a downstream Lean application caller using the test-only `streamContract` executable.
+
+**Boundary:** the supported shell contract command, which launches the executable's `pipe` mode; the primary
+path crosses the public `Pipe.connectedStream` record's optional `recv?` field over a real adopted
+`Runtime.Conn` end, not a direct call of the underlying definition.
+
+**Given:** the peer end of a fresh pipe pair writes `hello`; the caller supplies a never-resolved stop and no
+deadline to the dictionary's field.
+
+**When:** the caller runs `nix develop -c bash tests/stream-contract.sh CS7`.
+
+**Then:** the single `streamContract|pipe|case=data|...` record has the declared `case`/`outcome`/`bytes`
+shape, with `case=data`, `outcome=data`, and `bytes` bound to the peer's scripted send `hello`. The fixture
+requires the exact record shape and rejects a missing or repeated data record, a wrong outcome, any bytes
+other than the scripted send, and any extra or missing field.
+
+## CS8 — the pipe dictionary's cancelable read reports the exact deadline expiry without consuming bytes
+
+**Actor:** a downstream Lean application caller using the test-only `streamContract` executable.
+
+**Boundary:** the supported shell contract command in `pipe` mode, crossing `Pipe.connectedStream`'s `recv?`
+over a real adopted `Runtime.Conn` end with the harness clock armed before the peer sends.
+
+**Given:** the peer end is silent; the caller supplies a never-resolved stop and the harness clock's armed
+deadline. After the expiry the peer writes `kept`, which a plain read through the same dictionary retrieves.
+
+**When:** the caller runs `nix develop -c bash tests/stream-contract.sh CS8`.
+
+**Then:** the single parsed `streamContract|pipe|case=deadline|...` record has exactly the
+`case`/`outcome`/`detail`/`after` shape with `case=deadline`, `outcome=error`,
+`detail=Runtime.Conn: the receive deadline expired` (the exact D4 message), and `after=kept`, where `after` is
+the bytes the plain read retrieved after the expiry. The fixture's deadline-message detector requires that
+exact value and rejects a prefix or suffix near miss; its same-run affirmative control matches the exact
+message.
+
+## CS9 — the pipe dictionary's stop winner leaves the later peer bytes unconsumed
+
+**Actor:** a downstream Lean application caller using the test-only `streamContract` executable.
+
+**Boundary:** the supported shell contract command in `pipe` mode, crossing `Pipe.connectedStream`'s `recv?`
+over a real adopted `Runtime.Conn` end with both stop and deadline supplied.
+
+**Given:** the peer end is silent until the stop has won; the caller supplies an already-resolved stop and an
+armed 1000 ms deadline on the harness clock. After the stop report, the harness clock advances past the armed
+deadline, withdrawing the parked read while no data is in flight, and the peer then writes `kept`.
+
+**When:** the caller runs `nix develop -c bash tests/stream-contract.sh CS9`.
+
+**Then:** the single parsed `streamContract|pipe|case=stop|...` record has exactly the
+`case`/`outcome`/`advance`/`after` shape with `case=stop`, `outcome=stop`, `advance=yes`, and `after=kept`.
+`advance=yes` binds that the withdraw step ran after the stop win, and `after` is the post-settle delivery
+leg's bytes bound to the peer's scripted value `kept`, binding that the stop and withdraw consumed nothing.
+The fixture rejects a missing or repeated stop record, `advance=no`, a wrong outcome, and any other `after`
+value.
+
+## CS10 — the default field is none on the fixture's stub dictionary
+
+**Actor:** a downstream Lean application caller inspecting the public `ConnectedStream` record of the fixture's
+stub dictionary.
+
+**Boundary:** the supported shell contract command in `stub` mode, through
+`nix develop -c bash tests/stream-contract.sh CS10`; the dictionary's fields are at their defaults, so no
+production carrier is left unwired for the example.
+
+**Given:** the fixture's stub dictionary is the scripted fake with no `recv?` field supplied.
+
+**When:** the caller runs the `stub` mode.
+
+**Then:** the one `streamContract|stub|recv?=none` record has the declared `recv?` field with the exact value
+`none`. The fixture's absence detector requires that exact record shape and value; its same-run affirmative
+control on a well-formed `recv?=some` record reports presence rather than absence, and near misses (a
+duplicate, extra, empty or wrong-case field, or a wrong record prefix) are rejected. The equivalent exposure
+in the executable surface is the `tcpClient` modes that refuse when a transport does not advertise
+`recvSized?` (`LeanIn/Exe/TcpClient.lean:417`, `:511`).
+
+## CS11 — the re-typed TCP stream dictionary's cancelable read returns data, reports the typed deadline, and leaves stop-won bytes for a later read
+
+**Actor:** a downstream application caller using the public `Tcp.connectedStream` dictionary through the
+test-only `streamContract` executable's `tcp-recv` mode.
+
+**Boundary:** the test executable through `nix develop -c bash tests/stream-contract.sh CS11`, against the
+fixture's temporary IPv4 loopback peer, driving the dictionary's `recv?` field over three fresh connections.
+
+**Given:** the peer sends `abcdefgh` on the first connection, stays silent on the second until the client
+closes, and on the third waits for the client's trigger line `stop-resolved\n` before sending
+`after-payload`.
+
+**When:** the caller runs `tcp-recv <port>`: the data leg reads through the dictionary's field, the deadline
+leg arms a deadline on the silent peer, and the stop leg resolves its stop before sending the trigger line and
+then performs a plain read through the same dictionary.
+
+**Then:** the three records have their exact declared shapes: `case=data|outcome=data|bytes=…` with `bytes`
+bound to the peer's scripted `sent` value `abcdefgh`; `case=deadline|outcome=error|detail=deadline` with
+`detail` bound to the typed `Net.Error` constructor name `deadline`; and `case=stop|outcome=stop|after=…` with
+outer `none` on the stop and `after` bound to the peer's post-trigger bytes `after-payload`, establishing that
+the stop winner consumed nothing. The fixture requires each case record exactly once and rejects any other
+field value or shape.
 
 ## Close scope
 

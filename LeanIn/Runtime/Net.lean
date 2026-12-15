@@ -98,6 +98,62 @@ def Listener.tryAccept (l : Listener) : IO (Option Conn) :=
 def Conn.recv (c : Conn) (_hooks : Hooks) (size : UInt64 := 65536) : Task.EAsync IO.Error (Option ByteArray) :=
   Io.recv c size
 
+/-- **The cancelable receive.** One bounded socket read submitted through `Io.recvTimeoutRaw` and raced against
+the caller's `stop` with `Runtime.race` (the `ReadSlot.recv?` watcher idiom): a completion winner reports the
+read's own outcome — `some none` at end of stream, `some (some bytes)` for data, or the read's `IO.Error` — and a
+stop winner reports outer `none`. The deadline is armed through `recvTimeoutRaw`'s own timer and, when it wins,
+reports `IO.userError "Runtime.Conn: the receive deadline expired"` on the `IO.Error` channel; a deadline winner
+consumes nothing, because `recvTimeoutRaw`'s first-wins guard withdraws the parked read and resumes `none`, and
+only a read that completed before the timer fired delivers bytes. With `deadline = none` the same single
+`recvTimeoutRaw` path runs with a no-op scheduler (`fun _ _ _ => pure ()`), so it degenerates to the plain read
+whose completion resolves the cell while the stop watcher still races it.
+
+**The abandoned-read caveat.** This carrier has no slot and no readiness wait, and a raw registration has no
+cancellation-to-settlement observer, so a stop winner leaves the underlying read in flight; when it later
+completes, its bytes are consumed from the socket into an outcome nobody observes — dropped. This is the same
+caveat class the `Transport` module doc records for canceling a parked socket read. When a deadline was also
+supplied, the deadline later fires inside `recvTimeoutRaw` and withdraws the parked read, so the abandoned
+registration does not linger past the deadline; with no deadline the registration completes when data next
+arrives. -/
+def Conn.recv? (c : Conn) (hooks : Hooks) (clock : Clock) (stop : Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync IO.Error (Option (Option ByteArray)) := do
+  let outcomeCell ← monadLift (Task.Join.new : IO (Task.Join (Except IO.Error (Option ByteArray))))
+  let doneCell ← monadLift (Task.Join.new : IO (Task.Join Unit))
+  let doneToken ← monadLift Task.Cancel.new
+  let shared ← Task.EAsync.ofAsync Task.Async.resumeShared
+  let schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit → IO Unit :=
+    match deadline with
+    | some _ => clock.schedule
+    | none => fun _ _ _ => pure ()
+  let resume : Option (Except IO.Error (Option ByteArray)) → IO Unit := fun r => do
+    let outcome : Except IO.Error (Option ByteArray) :=
+      match r with
+      | some (.ok data) => .ok data
+      | some (.error e) => .error e
+      | none => .error (.userError "Runtime.Conn: the receive deadline expired")
+    Task.Join.resolveFirst outcomeCell shared outcome
+    Task.Join.resolveFirst doneCell shared ()
+  let _ ← monadLift
+    (Io.recvTimeoutRaw c schedule (deadline.getD (Std.Time.Millisecond.Offset.ofNat 0)) 65536 resume)
+  let hDone : Task.Task Unit := ⟨doneCell, doneToken⟩
+  let stopTask : Task.Async Unit := do
+    let _ ← Task.Async.await stop
+    pure ()
+  let hStop ← Task.EAsync.ofAsync (Task.Async.spawn stopTask)
+  let (winner, _) ← Task.EAsync.ofAsync (Runtime.race hooks () hDone [hStop])
+  if winner = 0 then
+    let outcomeToken ← monadLift Task.Cancel.new
+    let outcome ← Task.EAsync.ofAsync
+      (Task.Async.await
+        (show Task.Task (Except IO.Error (Option ByteArray)) from ⟨outcomeCell, outcomeToken⟩))
+    match outcome with
+    | .ok none => return some none
+    | .ok (some bytes) => return some (some bytes)
+    | .error e => throw e
+  else
+    return none
+
 /-- Send one buffer. -/
 def Conn.send (c : Conn) (_hooks : Hooks) (data : ByteArray) : Task.EAsync IO.Error Unit :=
   Io.send c data

@@ -2292,6 +2292,7 @@ def connectedStream : ConnectedStream LeanIn.Net.Error Client where
     return bytes.size
   flush := fun _ => pure ()
   close := fun c => mapCarrierIO (closeWith c Runtime.Io.loopGoneError)
+  recv? := some (fun hooks clock c stop deadline => LeanIn.Net.Tcp.recv? c hooks clock stop deadline)
 
 /-- **Whether the last close's recovery aborted a still-parked native read.** Diagnostic for the
 close-recovery scenario, like `ReadSlot.readyCount`; it is not carrier surface and no carrier branches on it. -/
@@ -2955,6 +2956,7 @@ def connectedStream : ConnectedStream LeanIn.Net.Error PinnedClient where
     return bytes.size
   flush := fun _ => pure ()
   close := fun pc => close pc
+  recv? := some (fun hooks clock pc stop deadline => LeanIn.Net.Tcp.PinnedClient.recv? pc hooks clock stop deadline)
 
 end PinnedClient
 

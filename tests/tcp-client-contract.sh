@@ -15,6 +15,8 @@
 #   nix develop -c bash tests/tcp-client-contract.sh PH3   # pinned host deadline, lookup + attempt
 #   nix develop -c bash tests/tcp-client-contract.sh PH4   # pinned host empty resolution
 #   nix develop -c bash tests/tcp-client-contract.sh PS1   # pinned transport recvSized?
+#   nix develop -c bash tests/tcp-client-contract.sh PS2   # pinned stream dictionary recv? data/deadline
+#   nix develop -c bash tests/tcp-client-contract.sh PS3   # pinned stream dictionary recv? stop-first
 #
 # The fixture is local only. A watchdog bounds a hang; it does not establish timing or causality.
 set -u -o pipefail
@@ -753,6 +755,106 @@ s.close()
   note "PS1|ok|$output"
 }
 
+ps2() {
+  local port output rc payload="pinned-data" expected
+  PS2_PAYLOAD="$payload" python3 -u -c '
+import os, socket
+payload = os.environ["PS2_PAYLOAD"].encode()
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(2)
+print(s.getsockname()[1], flush=True)
+
+def trigger(c):
+    buf = b""
+    while b"\n" not in buf:
+        chunk = c.recv(64)
+        if not chunk:
+            raise RuntimeError("peer closed before its trigger line")
+        buf += chunk
+    return buf.split(b"\n", 1)[0]
+
+def wait_close(c):
+    while c.recv(64):
+        pass
+    c.close()
+
+c, _ = s.accept()
+if trigger(c) != b"ps2-data":
+    raise RuntimeError("branch 1 trigger mismatch")
+c.sendall(payload)
+wait_close(c)
+
+c, _ = s.accept()
+if trigger(c) != b"ps2-deadline":
+    raise RuntimeError("branch 2 trigger mismatch")
+wait_close(c)
+s.close()
+' >"$tmp/ps2.port" 2>"$tmp/ps2.err" &
+  server_pid=$!
+  port="$(echo_port "$tmp/ps2.port")" || setup_error "the PS2 fixture did not report its port"
+  output="$(bounded "$EXE" ps2 "$port" 2>&1)"
+  rc=$?
+  kill "$server_pid" 2>/dev/null || true
+  wait "$server_pid" 2>/dev/null || true
+  server_pid=""
+  if [ "$rc" -ne 0 ]; then
+    note "PS2 exit=$rc output=$output fixture=$(tr '\n' ' ' <"$tmp/ps2.err")"
+    return 1
+  fi
+  expected="tcpClient|PS2|data=$payload|deadline=deadline"
+  [ "$output" = "$expected" ] || {
+    note "PS2 unexpected output: [$output] expected [$expected]"
+    return 1
+  }
+  note "PS2|ok|$output"
+}
+
+ps3() {
+  local port output rc payload="after-payload" expected
+  PS3_PAYLOAD="$payload" python3 -u -c '
+import os, socket
+payload = os.environ["PS3_PAYLOAD"].encode()
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+print(s.getsockname()[1], flush=True)
+c, _ = s.accept()
+buf = b""
+while b"\n" not in buf:
+    chunk = c.recv(64)
+    if not chunk:
+        raise RuntimeError("peer closed before its trigger line")
+    buf += chunk
+if buf.split(b"\n", 1)[0] != b"ps3-stop-resolved":
+    raise RuntimeError("stop trigger mismatch")
+c.sendall(payload)
+while c.recv(64):
+    pass
+c.close()
+s.close()
+' >"$tmp/ps3.port" 2>"$tmp/ps3.err" &
+  server_pid=$!
+  port="$(echo_port "$tmp/ps3.port")" || setup_error "the PS3 fixture did not report its port"
+  output="$(bounded "$EXE" ps3 "$port" 2>&1)"
+  rc=$?
+  kill "$server_pid" 2>/dev/null || true
+  wait "$server_pid" 2>/dev/null || true
+  server_pid=""
+  if [ "$rc" -ne 0 ]; then
+    note "PS3 exit=$rc output=$output fixture=$(tr '\n' ' ' <"$tmp/ps3.err")"
+    return 1
+  fi
+  expected="tcpClient|PS3|stop=none|after=$payload"
+  [ "$output" = "$expected" ] || {
+    note "PS3 unexpected output: [$output] expected [$expected]"
+    return 1
+  }
+  note "PS3|ok|$output"
+}
+
 ph4() {
   local output rc
   output="$(bounded "$EXE" pinnedhostempty 9 2>&1)"
@@ -781,11 +883,13 @@ for id in "$@"; do
     PH3) ph3 || failures=$((failures + 1)) ;;
     PH4) ph4 || failures=$((failures + 1)) ;;
     PS1) ps1 || failures=$((failures + 1)) ;;
-    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4, PS1" ;;
+    PS2) ps2 || failures=$((failures + 1)) ;;
+    PS3) ps3 || failures=$((failures + 1)) ;;
+    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4, PS1-PS3" ;;
   esac
 done
 
 if [ "$#" -eq 0 ]; then
-  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4, PS1"
+  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4, PS1-PS3"
 fi
 exit "$failures"
