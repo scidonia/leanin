@@ -19,13 +19,14 @@ import asyncio
 import multiprocessing
 import sys
 import time
+from typing import NoReturn
 
 
 class ClientError(Exception):
     pass
 
 
-def fail(message: str) -> "NoReturn":
+def fail(message: str) -> NoReturn:
     raise ClientError(message)
 
 

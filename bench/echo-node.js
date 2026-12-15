@@ -26,6 +26,10 @@ const server = net.createServer((socket) => {
   socket.on('end', () => {
     socket.end();
   });
+  socket.on('error', (err) => {
+    console.error(`echo-node: socket error: ${err.message}`);
+    socket.destroy();
+  });
 });
 
 server.listen(port, '127.0.0.1');

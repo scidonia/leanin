@@ -12,7 +12,9 @@
 #   nix develop -c bash bench/run.sh
 #
 # Environment knobs: ROUNDS (cycles, default 3), CONNS (8), REQS (10000), PAYLOAD (1024 bytes),
-# BUILD=1 (rebuild defuncEcho), LEAN_PORT (8391), NODE_PORT (8392), CLIENT_TIMEOUT (120 s).
+# BUILD=1 (rebuild defuncEcho), LEAN_PORT (8391), NODE_PORT (8392), CLIENT_TIMEOUT (120 s),
+# NODE_KILL=1 (contract self-check: kills the first node server once it listens, forcing the
+# unpaired-run failure path that the session contract must name and fail on).
 
 set -uo pipefail
 
@@ -107,7 +109,7 @@ run_session() { # <i> <arm> <kind: leanin|node> <leanin-mode>
   fi
 
   if [ "$ready" = "1" ]; then
-    timeout "$CLIENT_TIMEOUT" python3 "$root/bench/echo-client.py" \
+    timeout -k 5 "$CLIENT_TIMEOUT" python3 "$root/bench/echo-client.py" \
       127.0.0.1 "$port" "$CONNS" "$REQS" "$PAYLOAD" \
       >"$client_out" 2>"$client_err"
     client_status=$?
