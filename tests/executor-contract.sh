@@ -4591,6 +4591,663 @@ check_sc24() {
   printf 'SC24 ok: delayed answer at at=%s==delay, carrying the request; stall ended at at=%s==stall with nothing written — both at the harness clock'"'"'s stated instants\n' "$at" "$at2"
 }
 
+# --- SC28–SC31 — machine effects: spawn-await, multi-carrier spawn-await, machine-form select with the
+# first-class timer, and general timeout —————————————————————————————————————————————————————————————————
+# New surfaces: tests/executor-contract.md records each scenario's new-surface reachability at base
+# adb0b09, so a run against a tree without the effects cannot pass — the fixture documents the boundary,
+# it does not fake it. The embedded linked callers follow the tests/clock-seam-contract.sh idiom: the
+# fixture writes the Lean source into a scratch directory, compiles it to C with
+# `lake env lean --load-dynlib … --stdin -c` (the interpreter loader carries the built AtomicUInt64 object
+# and the socket shim's symbols), and links it with the tcpClient link response minus the executable's own
+# root object. Every step here is setup: a caller that did not compile or link produced no record to
+# assert on — and at a revision without the machine effects the compile fails on the missing surface
+# (`spawnAwait` / `timerRaw` / `timeoutRaw`), which is the recorded base observation, a setup error and
+# never the Then.
+effect_caller_prepare() { # <src> <exe> <scratch-prefix>
+  local src="$1" exe="$2" pre="$3"
+  local atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+  local netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+  local rsp="$repo_root/.lake/build/bin/tcpClient.rsp"
+  timeout 1800 lake build LeanIn.Runtime.AtomicUInt64:c.o.export netuv >"$pre.build.log" 2>&1 ||
+    setup_error "$pre: the loader's native dependencies did not build" "$(tail -n 20 "$pre.build.log")"
+  [ -f "$atomic_obj" ] ||
+    setup_error "$pre: missing interpreter object: $atomic_obj" \
+      "run: lake build LeanIn.Runtime.AtomicUInt64"
+  [ -f "$netuv_lib" ] ||
+    setup_error "$pre: missing socket shim archive: $netuv_lib" "run: lake build netuv"
+  timeout 300 ${CC:-cc} -shared -fPIC -o "$pre.loader.so" "$atomic_obj" "$netuv_lib" -luv \
+    >"$pre.loader.log" 2>&1 ||
+    setup_error "$pre: the fixture's interpreter library did not build" "$(tail -n 20 "$pre.loader.log")"
+  timeout 1800 lake build tcpClient >"$pre.exe-build.log" 2>&1 ||
+    setup_error "$pre: the tcpClient executable did not build" "$(tail -n 30 "$pre.exe-build.log")"
+  [ -f "$rsp" ] ||
+    setup_error "$pre: missing link response file: $rsp" "run: nix develop -c lake build tcpClient"
+  grep -v 'LeanIn/Exe/TcpClient\.c\.o\.export' "$rsp" >"$pre.link.rsp" ||
+    setup_error "$pre: could not read the link response file: $rsp"
+  timeout 1800 lake env lean --load-dynlib="$pre.loader.so" --stdin -c "$pre.c" \
+    <"$src" >"$pre.compile.log" 2>&1 ||
+    setup_error "$pre: the caller did not compile" "$(tail -n 40 "$pre.compile.log")"
+  [ -s "$pre.c" ] ||
+    setup_error "$pre: the caller produced no C output" "expected a nonempty $pre.c"
+  timeout 600 lake env leanc -o "$exe" "$pre.c" "@$pre.link.rsp" >"$pre.link.log" 2>&1 ||
+    setup_error "$pre: the caller did not link" "$(tail -n 30 "$pre.link.log")"
+}
+
+# port_owned <port> <scenario> — refuse a port owned before this invocation's server starts; never kill
+# the owner.
+port_owned() {
+  local port="$1" scenario="$2"
+  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+    exec 3>&- 3<&-
+    setup_error "$scenario: port $port is already owned before the server starts" \
+      "a leftover or unrelated listener; the check does not kill what it did not start"
+  fi
+}
+
+check_sc28() {
+  local tmp=/tmp/sc28 status_a status_b control pid i ready bounded_a bounded_b body_a body_b accept_tid main_tid dedicated_tid k
+  local -a child_tids resume_tids
+  rm -rf "$tmp"; mkdir -p "$tmp"
+  cat >"$tmp/caller.lean" <<'LEAN'
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.Clock
+import LeanIn.Sched.Executor
+import LeanIn.Async
+
+open LeanIn
+
+namespace Sc28Caller
+
+-- A spawn-awaited child: report the thread its terminal step runs on, deliver the payload.
+async def amChunkSA (c : LeanIn.Runtime.Conn) (payload : ByteArray) : ByteArray := do
+  (do
+    let tid ← IO.getTID
+    IO.println s!"sc28|childStepTid={tid}"
+    (← IO.getStdout).flush)
+  return payload
+
+-- The served parent: read one selector byte, spawn-await two children (the selector orders the two
+-- await calls), echo the joined bytes in await order, close. Each spawn-await suspends the parent
+-- until the child's terminal step fires the parent's own continuation as the child's onDone.
+async def amSpawnAwait (c : LeanIn.Runtime.Conn) (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do
+  let sel := await (LeanIn.Runtime.Io.recvRaw c 65536)
+  let first : ByteArray :=
+    if sel == "1".toUTF8 then
+      await (amChunkSA.spawnAwait push c "AAA".toUTF8)
+    else
+      await (amChunkSA.spawnAwait push c "BBB".toUTF8)
+  (do
+    let tid ← IO.getTID
+    IO.println s!"sc28|resumeTid={tid}"
+    (← IO.getStdout).flush)
+  let second : ByteArray :=
+    if sel == "1".toUTF8 then
+      await (amChunkSA.spawnAwait push c "BBB".toUTF8)
+    else
+      await (amChunkSA.spawnAwait push c "AAA".toUTF8)
+  (do
+    let tid ← IO.getTID
+    IO.println s!"sc28|resumeTid={tid}"
+    (← IO.getStdout).flush)
+  await (LeanIn.Runtime.Io.sendAllRaw c #[first, second])
+  let closed := await (LeanIn.Runtime.Io.closeRaw c)
+  if closed then return () else throw (IO.userError "amSpawnAwait: the loop refused the close")
+
+def detached : LeanIn.Async.Completion Unit :=
+  { done := fun _ => pure (), fail := fun e => IO.eprintln s!"sc28: {e}" }
+
+partial def acceptLoop (e : LeanIn.Sched.Executor LeanIn.Task.Item 256)
+    (hooks : Runtime.Hooks) (l : Runtime.Listener) : LeanIn.Task.EAsync IO.Error Unit := do
+  let c ← Runtime.Listener.accept l hooks
+  monadLift (amSpawnAwait.run c (Runtime.sharedPush e) detached)
+  acceptLoop e hooks l
+
+def run : IO UInt32 := do
+  let port : UInt16 := 8398
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  IO.println s!"sc28|mainTid={← IO.getTID}"
+  let dt ← IO.asTask IO.getTID Task.Priority.dedicated
+  IO.println s!"sc28|dedicatedTid={(← IO.wait dt).toOption.getD 0}"
+  (← IO.getStdout).flush
+  let prog : LeanIn.Task.EAsync IO.Error Unit := do
+    let l ← monadLift (Runtime.Listener.bind (Runtime.loopback port))
+    let tid ← monadLift IO.getTID
+    monadLift do
+      IO.println s!"sc28|acceptTid={tid}"
+      (← IO.getStdout).flush
+    acceptLoop e hooks l
+  let _ : Except IO.Error Unit ← Runtime.run e prog
+  return 0
+
+end Sc28Caller
+
+def main : IO UInt32 := Sc28Caller.run
+LEAN
+  effect_caller_prepare "$tmp/caller.lean" "$tmp/sc28caller" "$tmp/caller" || exit 2
+  port_owned 8398 SC28
+  pid=""
+  "$tmp/sc28caller" >"$tmp/server.log" 2>&1 &
+  pid=$!
+  trap '[ -n "${pid:-}" ] && { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true; }' EXIT
+  ready=0
+  for i in $(seq 1 40); do
+    if (exec 3<>/dev/tcp/127.0.0.1/8398) 2>/dev/null; then exec 3>&- 3<&-; ready=1; break; fi
+    sleep 0.25
+  done
+  [ "$ready" = 1 ] || {
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true
+    setup_error "SC28: the caller did not listen on 8398 in time" "log: $(tail -n 5 "$tmp/server.log")"
+  }
+  ec_client 8398 0 5 "$tmp/body0"; status_a=$?
+  ec_client 8398 1 5 "$tmp/body1"; status_b=$?
+  ec_client 8398 "" 1 "$tmp/ctl"; control=$?
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true
+  trap - EXIT
+  [ "$control" = 124 ] ||
+    setup_error "SC28: the client's own bound did not fire on an unanswered connection" \
+      "control exit=$control, body=[$(cat "$tmp/ctl")]" \
+      "the detector the assertion reads must report a timeout somewhere in this invocation"
+  body_a="$(cat "$tmp/body0")"; body_b="$(cat "$tmp/body1")"
+  if [ "$status_a" = 124 ]; then bounded_a=yes; else bounded_a=no; fi
+  if [ "$status_b" = 124 ]; then bounded_b=yes; else bounded_b=no; fi
+  [ "$bounded_a" = no ] && [ "$bounded_b" = no ] ||
+    fail "SC28 Then (O1): a spawn-await never completed (bounded 0=$bounded_a 1=$bounded_b)" \
+      "the child boots were pushed but the parked parent was not resumed: a boot never reached the executor, or a completion never resumed the parent" \
+      "observed: [0]=[$body_a] [1]=[$body_b]"
+  [ "$body_a" = "BBBAAA" ] ||
+    fail "SC28 Then (O2): awaiting the BBB child first did not yield the await order" \
+      "expected BBBAAA — the first awaited child's payload (BBB) then the second's (AAA)" \
+      "observed: [$body_a]"
+  [ "$body_b" = "AAABBB" ] ||
+    fail "SC28 Then (O2): awaiting the AAA child first did not reverse the payloads" \
+      "expected AAABBB — the same payloads, the await order swapped; a completion-order or value-sorting collector cannot produce both orders" \
+      "observed: [$body_b]"
+  mapfile -t child_tids < <(grep -o 'sc28|childStepTid=[0-9]*' "$tmp/server.log" | cut -d= -f2)
+  mapfile -t resume_tids < <(grep -o 'sc28|resumeTid=[0-9]*' "$tmp/server.log" | cut -d= -f2)
+  accept_tid="$(grep -o 'sc28|acceptTid=[0-9]*' "$tmp/server.log" | head -1 | cut -d= -f2)"
+  main_tid="$(grep -o 'sc28|mainTid=[0-9]*' "$tmp/server.log" | head -1 | cut -d= -f2)"
+  dedicated_tid="$(grep -o 'sc28|dedicatedTid=[0-9]*' "$tmp/server.log" | head -1 | cut -d= -f2)"
+  [ "${#child_tids[@]}" -eq 4 ] && [ "${#resume_tids[@]}" -eq 4 ] &&
+    [ -n "$accept_tid" ] && [ -n "$main_tid" ] && [ -n "$dedicated_tid" ] ||
+    setup_error "SC28: the tid records are not four childStepTid, four resumeTid, acceptTid, mainTid and dedicatedTid" \
+      "childStepTid: ${#child_tids[@]}, resumeTid: ${#resume_tids[@]}, acceptTid: [${accept_tid:-}], mainTid: [${main_tid:-}], dedicatedTid: [${dedicated_tid:-}]" \
+      "a defect of the invocation, not the SC28 Then"
+  [ "$dedicated_tid" != "$main_tid" ] ||
+    setup_error "SC28: the tid detector cannot distinguish threads in this run" \
+      "mainTid=$main_tid dedicatedTid=$dedicated_tid"
+  for k in 0 1 2 3; do
+    [ "${resume_tids[$k]}" = "${child_tids[$k]}" ] ||
+      fail "SC28 Then (O3): the parent did not resume on the awaited child's own completion thread (call $((k + 1)))" \
+        "childStepTid=${child_tids[$k]} resumeTid=${resume_tids[$k]} — a resume through a cell or a carrier hop lands elsewhere" \
+        "the direct-continuation resume promises resume thread == child completion thread"
+  done
+  for k in 0 1 2 3; do
+    [ "${child_tids[$k]}" = "$main_tid" ] && [ "${resume_tids[$k]}" = "$main_tid" ] ||
+      fail "SC28 Then (O4): the composition left the single-carrier driver thread (call $((k + 1)))" \
+        "childStepTid=${child_tids[$k]} resumeTid=${resume_tids[$k]} acceptTid=$accept_tid mainTid=$main_tid dedicatedTid=$dedicated_tid" \
+        "in the single-carrier driver the accept loop, the child boots and every resume are one thread; a hop to another thread is a delivery, not a resume"
+  done
+  [ "$accept_tid" = "$main_tid" ] ||
+    fail "SC28 Then (O4): the accept loop left the single-carrier driver thread" \
+      "acceptTid=$accept_tid mainTid=$main_tid"
+  printf 'SC28 ok: stream in await order (0->BBBAAA, 1->AAABBB, bounded=no); resume thread == child completion thread on all four calls == the single-carrier driver; detector control dedicatedTid=%s differs\n' "$dedicated_tid"
+}
+
+# sc29_client <port> <out-file> — 8 sequential echo connections, byte-compared; the detector O1 reads.
+sc29_client() {
+  python3 - "$1" >"$2" 2>"$2.err" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+n = 8
+ok = 0
+for i in range(n):
+    payload = f"sc29-{i}".encode()
+    try:
+        s = socket.create_connection(('127.0.0.1', port), timeout=10)
+        s.settimeout(10)
+        s.sendall(payload)
+        buf = b''
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            buf += d
+        s.close()
+    except OSError as e:
+        sys.stdout.write(f"sc29client|conn={i}|ok=0|err={e}\n")
+        continue
+    good = 1 if buf == payload else 0
+    ok += good
+    sys.stdout.write(f"sc29client|conn={i}|ok={good}|got={len(buf)}\n")
+sys.stdout.write(f"sc29client|ok={ok}/{n}\n")
+sys.exit(0 if ok == n else 1)
+PY
+}
+
+check_sc29() {
+  local tmp=/tmp/sc29 pid i ready cst wst line held outcome tids tids_csv distinct k tid found
+  local -a child_tids resume_tids parked_vals tid_arr
+  rm -rf "$tmp"; mkdir -p "$tmp"
+  cat >"$tmp/caller.lean" <<'LEAN'
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.Multi
+import LeanIn.Runtime.Clock
+import LeanIn.Sched.Executor
+import LeanIn.Async
+
+open LeanIn
+
+namespace Sc29Caller
+
+-- The spawn-awaited child: sleep past the parent's park on the live clock, then complete while the
+-- parent is suspended at the spawn-await await; the completing step reads the executor's parked count
+-- and reports it, so the record shows the completion arrived at a parked wait.
+async def amSAChild (c : Unit) (clock : LeanIn.Runtime.Clock)
+    (e : LeanIn.Sched.Executor LeanIn.Task.Item 256) (payload : ByteArray) : ByteArray := do
+  let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 20)
+  (do
+    let tid ← IO.getTID
+    let (_, parked) ← e.observe
+    IO.println s!"sc29|childStepTid={tid}|parentParked={parked}"
+    (← IO.getStdout).flush)
+  return payload
+
+-- The served machine: read one request, spawn-await the child, report the resume tid, echo, close.
+async def amSpawnAwaitServed (c : LeanIn.Runtime.Conn) (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock) (e : LeanIn.Sched.Executor LeanIn.Task.Item 256) : Unit := do
+  let req := await (LeanIn.Runtime.Io.recvRaw c 65536)
+  let r : ByteArray := await (amSAChild.spawnAwait push () clock e req)
+  (do
+    let tid ← IO.getTID
+    IO.println s!"sc29|resumeTid={tid}"
+    (← IO.getStdout).flush)
+  await (LeanIn.Runtime.Io.sendAllRaw c #[r])
+  let closed := await (LeanIn.Runtime.Io.closeRaw c)
+  if closed then return () else throw (IO.userError "amSpawnAwaitServed: the loop refused the close")
+
+-- args: <port> <workers> — serve 8 sequential connections under runCarriersWait: bind and accept on the
+-- listener carrier, the connection bodies spawned on the shared inject (serveNJoinShared), and report
+-- the carriers' tid set, the held count and the served outcome after the join.
+def run (args : List String) : IO UInt32 := do
+  let portNat := ((args.head?).bind (fun a => a.toNat?)).getD 8399
+  let port : UInt16 := portNat.toUInt16
+  let workers := ((args.getD 1 "3").toNat?).getD 3
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 workers
+  let clock : LeanIn.Runtime.Clock := Runtime.Clock.live hooks
+  let push := Runtime.sharedPush e
+  let prog : LeanIn.Task.EAsync IO.Error Unit := do
+    let l ← monadLift (Runtime.Listener.bind (Runtime.loopback port))
+    let addr ← monadLift (Runtime.Listener.sockName l)
+    monadLift do
+      IO.println s!"sc29|listening={addr}"
+      (← IO.getStdout).flush
+    Runtime.serveNJoinShared hooks e l 8
+      (fun c => amSpawnAwaitServed c push clock e)
+  let (carriers, outcome) ← Runtime.runCarriersWait e workers prog
+  let tids ← carriers.tids
+  let (held, _) ← e.observe
+  let outcomeText :=
+    match outcome with
+    | .ok _ => "ok"
+    | .error err => s!"error:{err}"
+  IO.println s!"sc29|carrierTids={tids}|heldAfter={held}|outcome={outcomeText}"
+  (← IO.getStdout).flush
+  match outcome with
+  | .ok _ => return 0
+  | .error _ => return 1
+
+end Sc29Caller
+
+def main (args : List String) : IO UInt32 := Sc29Caller.run args
+LEAN
+  effect_caller_prepare "$tmp/caller.lean" "$tmp/sc29caller" "$tmp/caller" || exit 2
+  # run_sc29_arm <port> <workers> <tag>
+  run_sc29_arm() {
+    local port="$1" workers="$2" tag="$3"
+    port_owned "$port" SC29
+    pid=""
+    timeout 120 "$tmp/sc29caller" "$port" "$workers" >"$tmp/$tag.log" 2>&1 &
+    pid=$!
+    trap '[ -n "${pid:-}" ] && { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true; }' EXIT
+    ready=0
+    for i in $(seq 1 40); do
+      if grep -q 'sc29|listening=' "$tmp/$tag.log" 2>/dev/null; then ready=1; break; fi
+      sleep 0.25
+    done
+    [ "$ready" = 1 ] || {
+      kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true; trap - EXIT
+      setup_error "SC29 ($tag): the caller did not announce its listener in time" \
+        "log: $(tail -n 5 "$tmp/$tag.log")"
+    }
+    sc29_client "$port" "$tmp/$tag.client"; cst=$?
+    wait "$pid"; wst=$?
+    trap - EXIT; pid=""
+    [ "$wst" = 124 ] &&
+      setup_error "SC29 ($tag): the caller did not finish within its bound — a bounded wait, not a check result" \
+        "the exchanges never completed, so no record is asserted either way" \
+        "log: $(tail -n 5 "$tmp/$tag.log")"
+    [ "$wst" -ne 0 ] &&
+      setup_error "SC29 ($tag): the caller exited $wst before producing its closing record" \
+        "log: $(tail -n 5 "$tmp/$tag.log")"
+    [ "$cst" -gt 1 ] &&
+      setup_error "SC29 ($tag): the client failed before producing a verdict (exit $cst)" \
+        "client stderr: $(tail -n 5 "$tmp/$tag.client.err" 2>/dev/null)"
+    # O1: every exchange answered exactly once, byte-for-byte.
+    [ "$(tail -1 "$tmp/$tag.client")" = "sc29client|ok=8/8" ] &&
+      [ "$(grep -c 'ok=0' "$tmp/$tag.client")" -eq 0 ] ||
+      fail "SC29 Then (O1) [$tag]: an exchange lost or doubled its answer" \
+        "client: $(tail -n 3 "$tmp/$tag.client")"
+    # The records, shape-checked before they are read: eight childStepTid+parentParked, eight resumeTid.
+    mapfile -t child_tids < <(grep -o 'sc29|childStepTid=[0-9]*' "$tmp/$tag.log" | cut -d= -f2)
+    mapfile -t parked_vals < <(grep -o 'parentParked=[0-9]*' "$tmp/$tag.log" | cut -d= -f2)
+    mapfile -t resume_tids < <(grep -o 'sc29|resumeTid=[0-9]*' "$tmp/$tag.log" | cut -d= -f2)
+    [ "${#child_tids[@]}" -eq 8 ] && [ "${#parked_vals[@]}" -eq 8 ] && [ "${#resume_tids[@]}" -eq 8 ] ||
+      setup_error "SC29 ($tag): the tid records are not eight childStepTid+parentParked and eight resumeTid" \
+        "childStepTid: ${#child_tids[@]}, parentParked: ${#parked_vals[@]}, resumeTid: ${#resume_tids[@]}" \
+        "a defect of the invocation, not the SC29 Then"
+    line="$(grep '^sc29|carrierTids=' "$tmp/$tag.log" | head -1)"
+    bound_field held heldAfter "$line" "SC29 ($tag) closing record"
+    bound_field outcome outcome "$line" "SC29 ($tag) closing record"
+    tids="$(field carrierTids "$line")" ||
+      setup_error "SC29 ($tag): the closing record has no single carrierTids field" "record: [$line]"
+    tids_csv="$(printf '%s' "$tids" | tr -d '[] ')"
+    IFS=',' read -r -a tid_arr <<<"$tids_csv"
+    distinct="$(printf '%s\n' "${tid_arr[@]}" | sort -u | grep -c '^')"
+    [ "$distinct" -eq "$workers" ] ||
+      fail "SC29 Then (O4 control) [$tag]: the carrier-count detector did not read $workers carriers" \
+        "carrierTids=$tids distinct=$distinct"
+    # O2: resume thread == child completion thread, at a parked wait, inside the carriers' tid set.
+    for k in 0 1 2 3 4 5 6 7; do
+      [ "${resume_tids[$k]}" = "${child_tids[$k]}" ] ||
+        fail "SC29 Then (O2) [$tag]: the parent did not resume on the child's own completion thread (exchange $((k + 1)))" \
+          "childStepTid=${child_tids[$k]} resumeTid=${resume_tids[$k]}"
+      [ "${parked_vals[$k]}" -ge 1 ] ||
+        fail "SC29 Then (O2) [$tag]: the completion did not arrive at a parked wait (exchange $((k + 1)))" \
+          "parentParked=${parked_vals[$k]} — the parent is suspended at the spawn-await await, so a zero reading means it was not parked"
+      found=no
+      for tid in "${tid_arr[@]}"; do [ "$tid" = "${resume_tids[$k]}" ] && found=yes; done
+      [ "$found" = yes ] ||
+        fail "SC29 Then (O2) [$tag]: a resume tid is not one of the carriers' recorded tids (exchange $((k + 1)))" \
+          "resumeTid=${resume_tids[$k]} carrierTids=$tids"
+    done
+    # O3: the run returned with nothing held and the served outcome ok.
+    [ "$held" = "0" ] ||
+      fail "SC29 Then (O3) [$tag]: the run returned with work held" "heldAfter=$held"
+    [ "$outcome" = "ok" ] ||
+      fail "SC29 Then (O3) [$tag]: the served outcome was not ok" "outcome=$outcome"
+  }
+  run_sc29_arm 8399 3 three
+  run_sc29_arm 8400 1 one
+  printf 'SC29 ok: 8/8 byte-exact exchanges on 3 carriers and on the P=1 control; every resume == its child completion tid, at a parked wait, inside the carriers'"'"' tid set; heldAfter=0, outcome=ok on both arms\n'
+}
+
+check_sc30() {
+  local tmp=/tmp/sc30 out status line tf mf w
+  local -a recs
+  rm -rf "$tmp"; mkdir -p "$tmp"
+  cat >"$tmp/caller.lean" <<'LEAN'
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Clock
+import LeanIn.Runtime.Net
+import LeanIn.Sched.Executor
+import LeanIn.Async
+
+open LeanIn
+
+namespace Sc30Caller
+
+private def offset (ms : Nat) : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat ms
+
+-- The machine-completion arm: a spawned wrapper child that sleeps the stated virtual delay on the
+-- harness clock, then resolves the shared first-wins cell with its payload.
+async def amSelTimerChild (c : Unit) (clock : LeanIn.Runtime.Clock)
+    (resultCell : LeanIn.Runtime.RawCell ByteArray) (payload : ByteArray) : Unit := do
+  let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 20)
+  await (LeanIn.Runtime.RawCell.resolve resultCell payload)
+  return ()
+
+-- The racing body: one shared first-wins cell; the machine arm is a spawned wrapper child, the timer
+-- arm is the first-class timer armed directly (no wrapper machine). The winner is read once, the
+-- child's own outcome is joined (the loser's fate), the timer's retirement action is run, and the
+-- pending count and instant are read at the record.
+async def amSelectTimer (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (hc : LeanIn.Runtime.HarnessClock) (clock : LeanIn.Runtime.Clock)
+    (cancel : LeanIn.Task.Cancel) (timerMs : Nat) : ByteArray := do
+  let resultCell : LeanIn.Runtime.RawCell ByteArray := await (LeanIn.Runtime.RawCell.new)
+  let childCell := await (amSelTimerChild.spawn push () clock resultCell "MACHINE".toUTF8)
+  let retire := await (LeanIn.Runtime.timerRaw push clock (offset timerMs) cancel resultCell "TIMER".toUTF8)
+  let winner : ByteArray := await (LeanIn.Runtime.RawCell.await resultCell)
+  let childOutcome : Except IO.Error Unit := await (LeanIn.Runtime.RawCell.await childCell)
+  let outcomeText :=
+    match childOutcome with
+    | .ok _ => "ok:unit"
+    | .error e => s!"error:{e}"
+  (do
+    let _retired ← retire
+    let pending ← Runtime.HarnessClock.pending hc
+    let now ← Runtime.HarnessClock.now hc
+    IO.println s!"sc30|winner={winner}|childOutcome={outcomeText}|pendingAfter={pending}|now={now}|timerMs={timerMs}"
+    (← IO.getStdout).flush)
+  return winner
+
+-- One clause on its own executor, harness clock and virtual driver.
+def runClause (timerMs : Nat) : IO Unit := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let cancel ← LeanIn.Task.Cancel.new
+  let push := Runtime.sharedPush e
+  let _winner ← Runtime.runVirtual hc e (amSelectTimer () push hc clock cancel timerMs)
+
+def run : IO UInt32 := do
+  runClause 5
+  runClause 50
+  return 0
+
+end Sc30Caller
+
+def main : IO UInt32 := Sc30Caller.run
+LEAN
+  effect_caller_prepare "$tmp/caller.lean" "$tmp/sc30caller" "$tmp/caller" || exit 2
+  out="$(timeout 120 "$tmp/sc30caller")"; status=$?
+  if [ "$status" = 124 ]; then
+    setup_error "SC30: the caller did not finish within its bound — a bounded wait, not a check result" \
+      "the clauses never completed, so no record is asserted either way" \
+      "output: $(printf '%s' "$out" | head -c 800)"
+  fi
+  [ "$status" -eq 0 ] ||
+    setup_error "SC30: the caller exited $status before producing both clause records" \
+      "output: $(printf '%s' "$out" | head -c 800)"
+  mapfile -t recs < <(grep '^sc30|' <<<"$out")
+  [ "${#recs[@]}" -eq 2 ] ||
+    setup_error "SC30: the clause records are not exactly two sc30| records" \
+      "saw ${#recs[@]}" "a defect of the invocation, not the SC30 Then"
+  for line in "${recs[@]}"; do
+    w="$(field timerMs "$line")" ||
+      setup_error "SC30: a clause record has no single timerMs field" "record: [$line]"
+    case "$w" in
+      5) tf="$line" ;;
+      50) mf="$line" ;;
+      *) setup_error "SC30: a clause record names an unexpected timerMs" "record: [$line]" ;;
+    esac
+  done
+  [ -n "$tf" ] && [ -n "$mf" ] ||
+    setup_error "SC30: the timer-first (timerMs=5) or machine-first (timerMs=50) record is missing" \
+      "records: ${recs[*]}"
+  # O1: timer-first — the timer wins at its instant; the machine arm is the loser, settling via its own
+  # path with its own joined outcome, and the clock is drained at the record.
+  [ "$(field winner "$tf")" = "TIMER" ] ||
+    fail "SC30 Then (O1): the timer arm did not win the timer-first clause" "record: [$tf]"
+  [ "$(field childOutcome "$tf")" = "ok:unit" ] ||
+    fail "SC30 Then (O1): the losing machine arm's own outcome is missing or failed" \
+      "record: [$tf] — the loser finishes via its own path later and its joined outcome is recorded"
+  [ "$(field pendingAfter "$tf")" = "0" ] ||
+    fail "SC30 Then (O1): the timer-first clause left a timer pending at the record" "record: [$tf]"
+  [ "$(field now "$tf")" = "20000000" ] ||
+    fail "SC30 Then (O1): the timer-first clause did not end at the loser's own instant" \
+      "record: [$tf] — the run held until the child's 20 ms settle, the harness clock's nanoseconds"
+  # O2: machine-first — the machine wins at its own instant; the timer's entry is retired before its due
+  # (pendingAfter read at the record, before the 50 ms due), the fire inert.
+  [ "$(field winner "$mf")" = "MACHINE" ] ||
+    fail "SC30 Then (O2): the machine arm did not win the machine-first clause" "record: [$mf]"
+  [ "$(field pendingAfter "$mf")" = "0" ] ||
+    fail "SC30 Then (O2): the timer's wheel entry was not retired by the machine win" \
+      "record: [$mf] — pendingAfter is read at the record, before the timer's 50 ms due"
+  [ "$(field now "$mf")" = "20000000" ] ||
+    fail "SC30 Then (O2): the machine-first clause did not end at the machine's own instant" \
+      "record: [$mf] — the run returned at 20 ms without reaching the timer's 50 ms due"
+  [ "$(field childOutcome "$mf")" = "ok:unit" ] ||
+    fail "SC30 Then (O2): the winning machine arm's own outcome is missing or failed" "record: [$mf]"
+  # Control: the winner field is a reading — the two clauses must read different winners.
+  [ "$(field winner "$tf")" != "$(field winner "$mf")" ] ||
+    fail "SC30 Then (control): both clauses read the same winner, so the winner field is not a reading" \
+      "timer-first: [$tf] machine-first: [$mf]"
+  printf 'SC30 ok: timer-first read winner=TIMER with the machine arm settling ok:unit via its own path (pendingAfter=0, now=20000000); machine-first read winner=MACHINE with the timer retired before its due (pendingAfter=0, now=20000000)\n'
+}
+
+check_sc31() {
+  local tmp=/tmp/sc31 out status line dw bw markers
+  local -a recs
+  rm -rf "$tmp"; mkdir -p "$tmp"
+  cat >"$tmp/caller.lean" <<'LEAN'
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Clock
+import LeanIn.Runtime.Net
+import LeanIn.Sched.Executor
+import LeanIn.Async
+
+open LeanIn
+
+namespace Sc31Caller
+
+private def offset (ms : Nat) : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat ms
+
+-- The bounded suspension: a machine call whose child sleeps the stated delay on the harness clock and
+-- completes with its payload, reporting its own terminal step (the loser-path marker).
+async def amSlowChild (c : Unit) (clock : LeanIn.Runtime.Clock) (childMs : Nat)
+    (payload : ByteArray) : ByteArray := do
+  let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule (offset childMs))
+  (do
+    let tid ← IO.getTID
+    IO.println s!"sc31|childDone={tid}"
+    (← IO.getStdout).flush)
+  return payload
+
+-- The body: bound the machine-form suspension with `await (LeanIn.Runtime.timeoutRaw push clock d body)`,
+-- record the instant the race returned and the pending count at that same point (before the grace,
+-- and in the body-wins clause before the timer's due), then continue through a stated grace — the
+-- loser's own path is given room — and print the clause record.
+async def amTimeoutBody (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (hc : LeanIn.Runtime.HarnessClock) (clock : LeanIn.Runtime.Clock)
+    (wonAtRef : Std.Mutex (Option Nat)) (pendingRef : Std.Mutex (Option Nat))
+    (timeoutMs : Nat) (childMs : Nat) : Option (Except IO.Error ByteArray) := do
+  let res : Option (Except IO.Error ByteArray) :=
+    await (LeanIn.Runtime.timeoutRaw push clock (offset timeoutMs)
+      (amSlowChild.run () clock childMs "PAYLOAD".toUTF8))
+  (do
+    let wonAt ← Runtime.HarnessClock.now hc
+    let pending ← Runtime.HarnessClock.pending hc
+    wonAtRef.atomically do set (some wonAt)
+    pendingRef.atomically do set (some pending))
+  let _grace : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 30)
+  let outcomeText :=
+    match res with
+    | none => "none"
+    | some (.ok bs) => if bs == "PAYLOAD".toUTF8 then "some:PAYLOAD" else s!"some:other:{bs.size}"
+    | some (.error e) => s!"error:{e}"
+  let clause := if childMs > timeoutMs then "deadlineWins" else "bodyWins"
+  (do
+    let wonAtOpt ← wonAtRef.atomically do get
+    let pendingOpt ← pendingRef.atomically do get
+    let now ← Runtime.HarnessClock.now hc
+    IO.println s!"sc31|clause={clause}|outcome={outcomeText}|wonAt={wonAtOpt.getD 0}|pendingAfter={pendingOpt.getD 0}|now={now}|timeoutMs={timeoutMs}|childMs={childMs}"
+    (← IO.getStdout).flush)
+  return res
+
+-- One clause on its own executor, harness clock and virtual driver.
+def runClause (timeoutMs : Nat) (childMs : Nat) : IO Unit := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let push := Runtime.sharedPush e
+  let wonAtRef ← Std.Mutex.new (none : Option Nat)
+  let pendingRef ← Std.Mutex.new (none : Option Nat)
+  let _res ← Runtime.runVirtual hc e
+    (amTimeoutBody () push hc clock wonAtRef pendingRef timeoutMs childMs)
+
+def run : IO UInt32 := do
+  runClause 5 20
+  runClause 5 2
+  return 0
+
+end Sc31Caller
+
+def main : IO UInt32 := Sc31Caller.run
+LEAN
+  effect_caller_prepare "$tmp/caller.lean" "$tmp/sc31caller" "$tmp/caller" || exit 2
+  out="$(timeout 120 "$tmp/sc31caller")"; status=$?
+  if [ "$status" = 124 ]; then
+    setup_error "SC31: the caller did not finish within its bound — a bounded wait, not a check result" \
+      "the clauses never completed, so no record is asserted either way" \
+      "output: $(printf '%s' "$out" | head -c 800)"
+  fi
+  [ "$status" -eq 0 ] ||
+    setup_error "SC31: the caller exited $status before producing both clause records" \
+      "output: $(printf '%s' "$out" | head -c 800)"
+  # The loser-path markers: one child per clause, each completing exactly once.
+  markers="$(grep -c '^sc31|childDone=' <<<"$out")"
+  [ "$markers" -eq 2 ] ||
+    fail "SC31 Then (O3): the children did not each complete exactly once" \
+      "childDone markers: $markers, expected 2 (one child per clause)" \
+      "a doubled marker is a second settle of a raced child; a missing one is a loser that never settled via its own path"
+  mapfile -t recs < <(grep '^sc31|' <<<"$out")
+  [ "${#recs[@]}" -eq 2 ] ||
+    setup_error "SC31: the clause records are not exactly two sc31| records" \
+      "saw ${#recs[@]}" "a defect of the invocation, not the SC31 Then"
+  for line in "${recs[@]}"; do
+    w="$(field clause "$line")" ||
+      setup_error "SC31: a clause record has no single clause field" "record: [$line]"
+    case "$w" in
+      deadlineWins) dw="$line" ;;
+      bodyWins) bw="$line" ;;
+      *) setup_error "SC31: a clause record names an unexpected clause" "record: [$line]" ;;
+    esac
+  done
+  [ -n "$dw" ] && [ -n "$bw" ] ||
+    setup_error "SC31: the deadlineWins or bodyWins record is missing" "records: ${recs[*]}"
+  # O1: the deadline wins at its instant; the loser is not interrupted (its sleep entry still pending at
+  # the deadline instant), nothing withdrawn, and the body continued through the stated grace.
+  [ "$(field outcome "$dw")" = "none" ] ||
+    fail "SC31 Then (O1): the deadline-wins clause did not read none" "record: [$dw]"
+  [ "$(field wonAt "$dw")" = "5000000" ] ||
+    fail "SC31 Then (O1): the deadline-wins clause did not return at the deadline's stated instant" \
+      "record: [$dw] — the harness clock's nanoseconds for the 5 ms offset"
+  [ "$(field pendingAfter "$dw")" = "1" ] ||
+    fail "SC31 Then (O1): the loser's own sleep entry was not still pending at the deadline instant" \
+      "record: [$dw] — the loser is not interrupted and its registration is not withdrawn"
+  [ "$(field now "$dw")" = "35000000" ] ||
+    fail "SC31 Then (O1): the body did not continue through the stated grace" \
+      "record: [$dw] — the grace ends at 35 ms, the harness clock's nanoseconds"
+  # O2: the body wins at the child's own instant, with the timer's entry retired before its due.
+  [ "$(field outcome "$bw")" = "some:PAYLOAD" ] ||
+    fail "SC31 Then (O2): the body-wins clause did not carry the child's payload" "record: [$bw]"
+  [ "$(field wonAt "$bw")" = "2000000" ] ||
+    fail "SC31 Then (O2): the body-wins clause did not return at the child's own instant" \
+      "record: [$bw] — the harness clock's nanoseconds for the 2 ms child delay"
+  [ "$(field pendingAfter "$bw")" = "0" ] ||
+    fail "SC31 Then (O2): the timer's wheel entry was not retired eagerly by the body win" \
+      "record: [$bw] — pendingAfter is read before the timer's 5 ms due"
+  # Control: the outcomes differ, and the asserted instants are distinct numbers.
+  [ "$(field outcome "$dw")" != "$(field outcome "$bw")" ] ||
+    fail "SC31 Then (control): both clauses read the same outcome, so the outcome field is not a reading" \
+      "deadlineWins: [$dw] bodyWins: [$bw]"
+  printf 'SC31 ok: deadline-wins read none at wonAt=5000000 with the loser'"'"'s sleep entry still pending (pendingAfter=1) and the body through the grace to now=35000000; body-wins read some:PAYLOAD at wonAt=2000000 with the timer retired before its due (pendingAfter=0); one childDone marker per clause\n'
+}
+
 case "${1:-}" in
 SC1) check_sc1 ;;
 SC2) check_sc2 ;;
@@ -4617,8 +5274,12 @@ SC25) check_sc25 ;;
 SC26) check_sc26 ;;
 SC27) check_sc27 ;;
 SC24) check_sc24 ;;
+SC28) check_sc28 ;;
+SC29) check_sc29 ;;
+SC30) check_sc30 ;;
+SC31) check_sc31 ;;
 *)
-  printf 'usage: bash tests/executor-contract.sh SC1|SC2|SC3|SC4|SC5|SC6|SC7|SC8|SC9|SC10|SC11|SC12|SC13|SC14|SC15|SC16|SC17|SC18|SC21|SC22|SC23|SC24|SC25|SC26|SC27\n' >&2
+  printf 'usage: bash tests/executor-contract.sh SC1|SC2|SC3|SC4|SC5|SC6|SC7|SC8|SC9|SC10|SC11|SC12|SC13|SC14|SC15|SC16|SC17|SC18|SC21|SC22|SC23|SC24|SC25|SC26|SC27|SC28|SC29|SC30|SC31\n' >&2
   exit 2
   ;;
 esac
