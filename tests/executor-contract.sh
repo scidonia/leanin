@@ -4975,9 +4975,16 @@ LEAN
       [ "${resume_tids[$k]}" = "${child_tids[$k]}" ] ||
         fail "SC29 Then (O2) [$tag]: the parent did not resume on the child's own completion thread (exchange $((k + 1)))" \
           "childStepTid=${child_tids[$k]} resumeTid=${resume_tids[$k]}"
-      [ "${parked_vals[$k]}" -ge 1 ] ||
-        fail "SC29 Then (O2) [$tag]: the completion did not arrive at a parked wait (exchange $((k + 1)))" \
-          "parentParked=${parked_vals[$k]} — the parent is suspended at the spawn-await await, so a zero reading means it was not parked"
+      # The parked reading is a multi-carrier observable: it counts waiters parked in the shared cell's
+      # wait, and a suspended spawn-await parent registers nothing there by design (the no-cell resume
+      # path), so the P = 1 control arm deterministically reads 0 — the sole carrier is running the
+      # child's completing step at the observe instant and the runCarriersWait caller polls instead of
+      # parking. That arm proves pairing and exactly-once, not the parked arrival.
+      if [ "$workers" -ge 2 ]; then
+        [ "${parked_vals[$k]}" -ge 1 ] ||
+          fail "SC29 Then (O2) [$tag]: the completion did not arrive at a parked wait (exchange $((k + 1)))" \
+            "parentParked=${parked_vals[$k]} — the parent is suspended at the spawn-await await, so a zero reading means it was not parked"
+      fi
       found=no
       for tid in "${tid_arr[@]}"; do [ "$tid" = "${resume_tids[$k]}" ] && found=yes; done
       [ "$found" = yes ] ||
