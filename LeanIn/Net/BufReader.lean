@@ -176,6 +176,219 @@ def read? (r : BufReader ε α) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
       | 0 => pure (some (some ByteArray.empty))
       | n + 1 => fill? r recv? hooks clock stop deadline (n + 1) ByteArray.empty
 
+/-- The bounded scanner shared by `recvUntil` and `recvUntil?`. `refill room` supplies the next underlying
+chunk, or a `β` halt (the caller's stop), or end of stream. Bytes are consumed from `unread` in windows of
+`min (maxLen - acc.size) suffix.size`; a suffix beyond the cap window stays in `unread`. After each window the
+search restarts at `acc.size - (delim.size - 1)` clamped at 0, so a delimiter straddling a fill boundary is found
+without KMP. On `found` the bytes after the delimiter are put back ahead of the retained suffix; on `capped` all
+scanned bytes are restored ahead of the retained suffix; on `eof` the collected bytes are returned without
+restoration, and a stop or failure restores all scanned bytes. -/
+private def scanUntil {ε α β : Type} (r : BufReader ε α) (delim : ByteArray) (maxLen : Nat)
+    (refill : Nat → Task.EAsync ε (Except β (Option ByteArray)))
+    (acc : ByteArray) : Task.EAsync ε (Except β RecvUntilResult) := do
+  let room := maxLen - acc.size
+  if hroom : room = 0 then
+    liftBase (restore r acc)
+    return .ok .capped
+  else
+    let suffix ← liftBase r.unread.get
+    if hsuf : suffix.size = 0 then
+      let outcome ← try
+          refill room
+        catch e => do
+          liftBase (restore r acc)
+          throw e
+      match outcome with
+      | .error b => do
+          liftBase (restore r acc)
+          return .error b
+      | .ok none => return .ok (.eof acc)
+      | .ok (some chunk) =>
+          if hchunk : chunk.size = 0 then
+            return .ok (.eof acc)
+          else
+            let n := min room chunk.size
+            let consumed := chunk.extract 0 n
+            let leftover := chunk.extract n chunk.size
+            liftBase (r.unread.set leftover)
+            let start := acc.size - (delim.size - 1)
+            match findDelimiter delim (acc ++ consumed) start with
+            | some e => do
+                liftBase (restore r ((acc ++ consumed).extract e (acc ++ consumed).size))
+                return .ok (.found ((acc ++ consumed).extract 0 e))
+            | none =>
+                if hnext : (acc ++ consumed).size < maxLen then
+                  have hpos : 0 < n := by
+                    have hroompos : 0 < room := Nat.pos_of_ne_zero hroom
+                    have hsrcpos : 0 < chunk.size := Nat.pos_of_ne_zero hchunk
+                    exact Nat.lt_min.mpr ⟨hroompos, hsrcpos⟩
+                  have hcons : consumed.size = n := by
+                    rw [ByteArray.size_extract]
+                    have hle : n ≤ chunk.size := Nat.min_le_right room chunk.size
+                    rw [Nat.min_eq_left hle, Nat.sub_zero]
+                  have hnextgt : acc.size < (acc ++ consumed).size := by
+                    have hsz : (acc ++ consumed).size = acc.size + consumed.size := ByteArray.size_append
+                    omega
+                  have hdecr : maxLen - (acc ++ consumed).size < maxLen - acc.size := by omega
+                  scanUntil r delim maxLen refill (acc ++ consumed)
+                else do
+                  liftBase (restore r (acc ++ consumed))
+                  return .ok .capped
+    else
+      let n := min room suffix.size
+      let consumed := suffix.extract 0 n
+      liftBase (r.unread.set (suffix.extract n suffix.size))
+      let start := acc.size - (delim.size - 1)
+      match findDelimiter delim (acc ++ consumed) start with
+      | some e => do
+          liftBase (restore r ((acc ++ consumed).extract e (acc ++ consumed).size))
+          return .ok (.found ((acc ++ consumed).extract 0 e))
+      | none =>
+          if hnext : (acc ++ consumed).size < maxLen then
+            have hpos : 0 < n := by
+              have hroompos : 0 < room := Nat.pos_of_ne_zero hroom
+              have hsrcpos : 0 < suffix.size := Nat.pos_of_ne_zero hsuf
+              exact Nat.lt_min.mpr ⟨hroompos, hsrcpos⟩
+            have hcons : consumed.size = n := by
+              rw [ByteArray.size_extract]
+              have hle : n ≤ suffix.size := Nat.min_le_right room suffix.size
+              rw [Nat.min_eq_left hle, Nat.sub_zero]
+            have hnextgt : acc.size < (acc ++ consumed).size := by
+              have hsz : (acc ++ consumed).size = acc.size + consumed.size := ByteArray.size_append
+              omega
+            have hdecr : maxLen - (acc ++ consumed).size < maxLen - acc.size := by omega
+            scanUntil r delim maxLen refill (acc ++ consumed)
+          else do
+            liftBase (restore r (acc ++ consumed))
+            return .ok .capped
+termination_by maxLen - acc.size
+decreasing_by
+  all_goals exact hdecr
+
+/-- Render the optional result shape: an end of stream with nothing collected is `some none`, and every other
+result is `some (some r)`. -/
+private def recvUntilOption (res : RecvUntilResult) : Option (Option RecvUntilResult) :=
+  match res with
+  | .eof bytes => if bytes.isEmpty then some none else some (some (.eof bytes))
+  | other => some (some other)
+
+/-- **A delimiter-delimited buffered read**: read until `delim` appears inclusively, returning the consumed slice
+including the delimiter, bounded by `maxLen` bytes including the delimiter. A completed hit returns `found` and
+retains the over-delivered bytes after the delimiter ahead of the existing suffix. Reaching `maxLen` without a
+delimiter returns `capped` after restoring every scanned byte ahead of the retained suffix, so a retry with a
+larger `maxLen` continues from the original position and returns the complete span. End of stream returns `eof`
+with the collected bytes, which are not restored.
+
+The scan consumes the retained suffix first in bounded windows and refills through the stream's plain `read`
+with the reader's read-ahead (a floor of 4096, `max room 4096`), so `maxLen` bounds the returned slice rather
+than the underlying read size. A delimiter whose bytes straddle fill boundaries is found by rescanning the
+bounded tail after each fill. An empty delimiter returns `found` with no bytes before any read; `maxLen = 0` with
+a nonempty delimiter returns `capped` immediately without moving bytes; a delimiter longer than `maxLen` can
+never fit, so a call with it never reports an error: it caps at `maxLen`, or reports `eof` if the stream ends
+first. The scan compares bytes directly, with no string or UTF-8 coercion. -/
+def recvUntil (r : BufReader ε α) (delim : ByteArray) (maxLen : Nat) :
+    Task.EAsync ε RecvUntilResult := do
+  if delim.size == 0 then
+    return .found ByteArray.empty
+  else if maxLen == 0 then
+    return .capped
+  else
+    let result ← scanUntil (β := Empty) r delim maxLen
+      (fun room => do
+        let ask : UInt64 := (max room 4096).toUInt64
+        match ← r.stream.read r.carrier ask with
+        | none => return (.ok none : Except Empty (Option ByteArray))
+        | some chunk => return (.ok (some chunk) : Except Empty (Option ByteArray)))
+      ByteArray.empty
+    match result with
+    | .ok res => return res
+    | .error e => nomatch e
+
+/-- **A cancelable delimiter-delimited read**: `recvUntil` over the carrier's optional `ConnectedStream.recv?`
+field, with the established three-outcome outer shape. When the field is present, the retained suffix serves the
+scan first and each refill is one bounded wait through the field carrying the caller's `hooks`, `clock`, `stop`
+and `deadline`; outer `none` is the caller's stop, with every scanned byte restored ahead of the retained
+suffix, `some none` is end of stream with nothing collected, and `some (some r)` is the result. On `found` the
+bytes after the delimiter are retained; on `capped` all scanned bytes are restored; on `eof` the collected bytes
+are returned without restoration. A failed field call restores the scanned bytes and throws on `ε`.
+
+When the carrier does not offer `recv?` (`none`), the read falls back to the plain `recvUntil` path
+unconditionally, with no refusal branch: stop and deadline are not observed until the plain read completes. An
+empty delimiter returns `found` immediately before any read; `maxLen = 0` with a nonempty delimiter returns
+`capped` immediately. -/
+def recvUntil? (r : BufReader ε α) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset)
+    (delim : ByteArray) (maxLen : Nat) :
+    Task.EAsync ε (Option (Option RecvUntilResult)) := do
+  if delim.size == 0 then
+    return some (some (.found ByteArray.empty))
+  else if maxLen == 0 then
+    return some (some .capped)
+  else
+    match ConnectedStream.recv? r.stream with
+    | none => do
+        let res ← r.recvUntil delim maxLen
+        return recvUntilOption res
+    | some recv? => do
+        let result ← scanUntil (β := Unit) r delim maxLen
+          (fun _room => do
+            match ← recv? hooks clock r.carrier stop deadline with
+            | none => return (.error () : Except Unit (Option ByteArray))
+            | some none => return (.ok none : Except Unit (Option ByteArray))
+            | some (some chunk) => return (.ok (some chunk) : Except Unit (Option ByteArray)))
+          ByteArray.empty
+        match result with
+        | .error () => return none
+        | .ok res => return recvUntilOption res
+
+/-- Strip the line break from a `recvUntil` hit on the `\n` delimiter: drop the single trailing `\n`, then
+drop at most one `\r` immediately preceding it (`\r\r\n` leaves one `\r`). A bare `\r` — one not followed by
+`\n`, mid-line or at end of stream — is never stripped. -/
+private def stripLineBreak (bytes : ByteArray) : ByteArray :=
+  if bytes.size == 0 then
+    bytes
+  else if bytes.get! (bytes.size - 1) == 0x0A then
+    let body := bytes.size - 1
+    if body > 0 && bytes.get! (body - 1) == 0x0D then
+      bytes.extract 0 (body - 1)
+    else
+      bytes.extract 0 body
+  else
+    bytes
+
+/-- The line payload reading of `RecvUntilResult`: `found` carries the stripped line, `eof` carries the bytes
+as-is (no `\n` to strip, so no `\r` stripped), and `capped` stays `capped`. -/
+private def stripLineResult (res : RecvUntilResult) : RecvUntilResult :=
+  match res with
+  | .found bytes => .found (stripLineBreak bytes)
+  | .eof bytes => .eof bytes
+  | .capped => .capped
+
+/-- **A line read**: `recvUntil` with the single-byte `\n` (`0x0A`) delimiter and the caller's `maxLen`. The
+result reuses `RecvUntilResult`, with the payload reading for a line: `found` carries the line with the single
+trailing `\n` dropped and at most one `\r` immediately preceding it dropped (`\r\r\n` leaves one `\r`); a bare
+`\r` — mid-line or at end of stream — is never stripped; `eof` carries the bytes collected before end of stream
+as-is; and `capped` is visible, with every scanned byte restored, so a partial line never masquerades as a
+line. `maxLen` still bounds the underlying scan including the `\n`. -/
+def readLine (r : BufReader ε α) (maxLen : Nat) :
+    Task.EAsync ε RecvUntilResult := do
+  let res ← r.recvUntil (ByteArray.mk #[0x0A]) maxLen
+  return stripLineResult res
+
+/-- **A cancelable line read**: `readLine` over `recvUntil?`, passing the caller's `hooks`, `clock`, `stop`
+and `deadline` through unchanged. The outer shape is `recvUntil?`'s: outer `none` is the caller's stop (all
+scanned bytes restored), `some none` is end of stream with nothing collected, and `some (some r)` is the
+result with the line payload reading — `found` carries the stripped line, `eof` carries the bytes as-is, and
+`capped` stays `capped` (visible and restored). When the carrier has no `recv?`, the fallback rule is
+`recvUntil?`'s. -/
+def readLine? (r : BufReader ε α) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) (maxLen : Nat) :
+    Task.EAsync ε (Option (Option RecvUntilResult)) := do
+  match ← r.recvUntil? hooks clock stop deadline (ByteArray.mk #[0x0A]) maxLen with
+  | none => return none
+  | some none => return some none
+  | some (some res) => return some (some (stripLineResult res))
+
 end BufReader
 
 end LeanIn.Net

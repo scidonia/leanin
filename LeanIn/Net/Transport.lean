@@ -69,6 +69,42 @@ read never asks a carrier for more than an ordinary read already could. -/
 def normalizeReadSize (size : UInt64) : UInt64 :=
   if size == 0 || size > 65536 then 65536 else size
 
+/-- **The outcome of a delimiter-delimited read.** `found` carries the consumed slice ending with the
+delimiter; `capped` reports that `maxLen` bytes were scanned without a delimiter; `eof` carries the bytes
+collected before end of stream. `capped` is distinct from an empty read and from `eof`, so a caller can tell a
+cap from end of stream or data. -/
+inductive RecvUntilResult where
+  /-- The delimiter was found: the consumed bytes, ending with the delimiter and no larger than `maxLen`. -/
+  | found (bytes : ByteArray)
+  /-- The scan reached `maxLen` bytes without a full delimiter occurrence; no bytes are returned. -/
+  | capped
+  /-- End of stream arrived before the delimiter: the bytes collected so far. -/
+  | eof (bytes : ByteArray)
+
+/-- Whether `delim` occurs in `bytes` starting at `i`, compared byte for byte. -/
+private def delimiterMatchesAt (delim bytes : ByteArray) (i j : Nat) : Bool :=
+  if j < delim.size then
+    if i + j < bytes.size then
+      if delim.get! j == bytes.get! (i + j) then delimiterMatchesAt delim bytes i (j + 1) else false
+    else false
+  else true
+termination_by delim.size - j
+decreasing_by omega
+
+/-- **End index of the first full delimiter occurrence at or after `start`.** The scan is byte-exact — only
+`ByteArray` bytes are compared, with no string or UTF-8 coercion — and returns the index just past the matched
+delimiter, or `none` when no full occurrence fits within `bytes`. An empty delimiter matches at `start` when
+`start` is within `bytes`. -/
+def findDelimiter (delim bytes : ByteArray) (start : Nat := 0) : Option Nat :=
+  let rec go (i fuel : Nat) : Option Nat :=
+    match fuel with
+    | 0 => none
+    | fuel + 1 =>
+        if i + delim.size > bytes.size then none
+        else if delimiterMatchesAt delim bytes i 0 then some (i + delim.size)
+        else go (i + 1) fuel
+  go start (bytes.size + 1)
+
 /-- **A carrier's four operations**, one dictionary passed explicitly. `α` is the carrier's own value — a
 connected socket or a TLS stream — and every operation reports on `LeanIn.Net.Error`. -/
 structure Transport (α : Type) where
@@ -126,6 +162,22 @@ structure ConnectedStream (ε : Type) (α : Type) where
   recv? : Option (Runtime.Hooks → Runtime.Clock → α →
     Task.Task Unit → Option Std.Time.Millisecond.Offset →
     Task.EAsync ε (Option (Option ByteArray))) := none
+  /-- **The optional delimiter-delimited cancelable read.** `none` means the carrier cannot honor a
+  delimiter-delimited read: it has no put-back, so honoring one without dropping or double-buffering
+  over-delivered bytes would need carrier-internal buffering like `recvSized?`'s suffix; a caller that
+  requires one must refuse rather than silently looping unsized reads (`recvSized?`'s refusal rule). When
+  present, the call reads bytes up to and including the first occurrence of the delimiter, never more than
+  `maxLen`, and reports the shared `RecvUntilResult` outcomes: `found` carries the consumed slice ending with
+  the delimiter, `capped` reports that `maxLen` bytes were scanned without a delimiter with every scanned
+  byte restored ahead of the retained suffix, and `eof` carries the bytes collected before end of stream.
+  The outer shape is `recv?`'s: outer `none` is the caller's stop with the scanned bytes restored, `some
+  none` is end of stream with nothing collected, and `some (some r)` carries the result. Scanned-but-
+  unreturned bytes stay in the carrier's own suffix, and a later read of either shape drains it first
+  (`recvSized?`'s retention rule). A stop restores the scanned bytes, and expiry reports on `ε` like
+  `recv?`'s. The delimiter and byte sequence are compared byte-exact. -/
+  recvUntil? : Option (Runtime.Hooks → Runtime.Clock → α → ByteArray → UInt64 →
+    Task.Task Unit → Option Std.Time.Millisecond.Offset →
+    Task.EAsync ε (Option (Option RecvUntilResult))) := none
 
 /-- **A parked computation's wake cell, and the shared route that can wake it from plain `IO`.**
 
