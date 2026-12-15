@@ -10336,6 +10336,448 @@ private def joinSetJ6 : IO UInt32 := do
   | .error err => IO.println s!"joinset|case=JS6|failed={err}"; return 1
   | .ok () => IO.println (← line.get); return 0
 
+
+/-! ## Registry membership cancellation (`Registry.cancelAll`) — RC1…RC6 -/
+
+/-- A cancellation value's label for an awaited member outcome: `v` when the handle settled with the arm's
+cancellation value, otherwise the member's own value. -/
+private def registryCancelLabel (v o : Nat) : String :=
+  if o == v then "v" else toString o
+
+/-- A member's own value's label: `own` when the awaited outcome is the member's own would-be value. -/
+private def registryCancelOwnLabel (own o : Nat) : String :=
+  if o == own then "own" else toString o
+
+/-- The report's optional first failure as a record field value. -/
+private def registryCancelFailure (f : Option IO.Error) : String :=
+  match f with
+  | none => "none"
+  | some e => s!"some:{toString e}"
+
+/-- Comma-separated decimal values, one entry per member. -/
+private def registryCancelNats (xs : List Nat) : String :=
+  String.intercalate "," (xs.map toString)
+
+/-- Comma-separated boolean flags, one entry per member. -/
+private def registryCancelBools (xs : List Bool) : String :=
+  String.intercalate "," (xs.map (fun b => if b then "true" else "false"))
+
+/-- A stage marker on stdout, flushed as it is written, in the join-set driver's grammar. -/
+private def registryCancelStage (scenario name : String) : IO Unit := do
+  IO.println s!"registrycancel|case={scenario}|stage={name}"
+  (← IO.getStdout).flush
+
+/-- A gated member: announces startup, parks on its own gate, then returns its own value; its outer
+`Async.finally` increments that member's own cleanup counter. -/
+private def registryCancelMember (hooks : Runtime.Hooks)
+    (gate started : IO.Promise (Except IO.Error Unit)) (cleanups : IO.Ref Nat) (own : Nat) :
+    LeanIn.Task.Async Nat :=
+  LeanIn.Task.Async.«finally»
+    ((do
+      monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) started : BaseIO Unit)
+      let _ ← Runtime.awaitPromise hooks gate
+      return own) : LeanIn.Task.Async Nat)
+    (LeanIn.Task.Async.ofIO (cleanups.modify (· + 1)))
+
+/-- A gated member without a counted cleanup, for the pinned-body composition. -/
+private def registryCancelPlainMember (hooks : Runtime.Hooks)
+    (gate started : IO.Promise (Except IO.Error Unit)) (own : Nat) :
+    LeanIn.Task.Async Nat := do
+  monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) started : BaseIO Unit)
+  let _ ← Runtime.awaitPromise hooks gate
+  return own
+
+/-- One of RC3's twenty race-window members. -/
+private structure RegistryCancelMemberSpec where
+  gate : IO.Promise (Except IO.Error Unit)
+  started : IO.Promise (Except IO.Error Unit)
+  cleanups : IO.Ref Nat
+  own : Nat
+
+/-- **RC1.** Three gated members are cancelled through the public registry arm. The report's counts, each
+member's token, each awaited handle's outcome and each own cleanup counter are read per member, and the
+registry's size is read after the arm and before a drain returns. -/
+private def registryCancelRC1 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let r ← LeanIn.Task.Registry.new (α := Nat)
+  let g0 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let g1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let g2 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let s0 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let s1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let s2 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let c0 ← IO.mkRef (0 : Nat)
+  let c1 ← IO.mkRef (0 : Nat)
+  let c2 ← IO.mkRef (0 : Nat)
+  let line ← IO.mkRef ""
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let h0 ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Registry.spawn r (registryCancelMember hooks g0 s0 c0 10))
+    let h1 ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Registry.spawn r (registryCancelMember hooks g1 s1 c1 20))
+    let h2 ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Registry.spawn r (registryCancelMember hooks g2 s2 c2 30))
+    let _ ← Runtime.awaitPromiseE hooks s0
+    let _ ← Runtime.awaitPromiseE hooks s1
+    let _ ← Runtime.awaitPromiseE hooks s2
+    monadLift (registryCancelStage "RC1" "gated")
+    let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+    let report ← monadLift
+      (LeanIn.Task.Registry.cancelAll r push 0 : IO LeanIn.Task.Registry.CancelReport)
+    monadLift (registryCancelStage "RC1" "cancelled")
+    let t0 ← monadLift (h0.token.isSet : BaseIO Bool)
+    let t1 ← monadLift (h1.token.isSet : BaseIO Bool)
+    let t2 ← monadLift (h2.token.isSet : BaseIO Bool)
+    let o0 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h0)
+    let o1 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h1)
+    let o2 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h2)
+    let cl0 ← c0.get
+    let cl1 ← c1.get
+    let cl2 ← c2.get
+    let sizeAfter ← monadLift (LeanIn.Task.Registry.size r : IO Nat)
+    monadLift (registryCancelStage "RC1" "read")
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Registry.drain r)
+    monadLift (registryCancelStage "RC1" "drained")
+    line.set s!"record:registrycancel|case=RC1|cancelled={report.cancelled}|completed={report.completed}|failure={registryCancelFailure report.failure?}|tokens={registryCancelBools [t0, t1, t2]}|outcomes={registryCancelLabel 0 o0},{registryCancelLabel 0 o1},{registryCancelLabel 0 o2}|cleanups={registryCancelNats [cl0, cl1, cl2]}|sizeAfter={sizeAfter}|drained=yes"
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"registrycancel|case=RC1|failed={err}"; return 1
+  | .ok () => IO.println (← line.get); return 0
+
+/-- **RC2.** One member is settled with its own value 30 before the arm runs; the other two stay parked.
+The arm's classification, the completed member's token and kept value, and the two parked members' tokens and
+cancellation outcomes are read per member from their own saved handles. -/
+private def registryCancelRC2 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let r ← LeanIn.Task.Registry.new (α := Nat)
+  let g0 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let g1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let g2 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let s0 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let s1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let s2 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let c0 ← IO.mkRef (0 : Nat)
+  let c1 ← IO.mkRef (0 : Nat)
+  let c2 ← IO.mkRef (0 : Nat)
+  let line ← IO.mkRef ""
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let h0 ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Registry.spawn r (registryCancelMember hooks g0 s0 c0 10))
+    let h1 ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Registry.spawn r (registryCancelMember hooks g1 s1 c1 20))
+    let h2 ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Registry.spawn r (registryCancelMember hooks g2 s2 c2 30))
+    let _ ← Runtime.awaitPromiseE hooks s0
+    let _ ← Runtime.awaitPromiseE hooks s1
+    let _ ← Runtime.awaitPromiseE hooks s2
+    monadLift (registryCancelStage "RC2" "gated")
+    -- The completed member: release its gate and publicly await its saved handle, so it is fully settled
+    -- with its own value 30 before the arm's probe.
+    monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) g2 : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h2)
+    monadLift (registryCancelStage "RC2" "completedSettled")
+    let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+    let report ← monadLift
+      (LeanIn.Task.Registry.cancelAll r push 0 : IO LeanIn.Task.Registry.CancelReport)
+    monadLift (registryCancelStage "RC2" "cancelled")
+    let t0 ← monadLift (h0.token.isSet : BaseIO Bool)
+    let t1 ← monadLift (h1.token.isSet : BaseIO Bool)
+    let t2 ← monadLift (h2.token.isSet : BaseIO Bool)
+    let o0 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h0)
+    let o1 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h1)
+    let o2 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h2)
+    let cl0 ← c0.get
+    let cl1 ← c1.get
+    let cl2 ← c2.get
+    monadLift (registryCancelStage "RC2" "read")
+    line.set s!"record:registrycancel|case=RC2|cancelled={report.cancelled}|completed={report.completed}|failure={registryCancelFailure report.failure?}|completedToken={registryCancelBools [t2]}|completedValue={o2}|tokens={registryCancelBools [t0, t1]}|outcomes={registryCancelLabel 0 o0},{registryCancelLabel 0 o1}|cleanups={registryCancelNats [cl0, cl1, cl2]}"
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"registrycancel|case=RC2|failed={err}"; return 1
+  | .ok () => IO.println (← line.get); return 0
+
+/-- **RC3.** Twenty members park on their own gates on a two-carrier executor driven through the P-carrier
+entry `Runtime.runCarriers`; in one window the driver resolves all twenty gates and immediately calls the
+public arm without awaiting in between, so member completion steps can run on the other carrier while the arm's
+cancel loop runs on the first. Every saved handle is then awaited and every per-member cleanup counter read.
+Which side wins each member's window is scheduling-dependent, so the report's `cancelled`/`completed` fields are
+recorded for diagnosis only; the contract asserts the race-invariant exactly-once fields and their sum. -/
+private def registryCancelRC3 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Runtime.Executor.newMetered 256 2
+  let r ← LeanIn.Task.Registry.new (α := Nat)
+  let specs ← (List.range 20).mapM fun i => do
+    let gate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+    let started ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+    let cleanups ← IO.mkRef (0 : Nat)
+    pure ({ gate := gate, started := started, cleanups := cleanups, own := 10 + i } :
+      RegistryCancelMemberSpec)
+  let program : LeanIn.Task.Async String := do
+    let hs ← specs.mapM fun spec =>
+      LeanIn.Task.Registry.spawn r
+        (registryCancelMember hooks spec.gate spec.started spec.cleanups spec.own)
+    for spec in specs do
+      let _ ← Runtime.awaitPromise hooks spec.started
+    monadLift (registryCancelStage "RC3" "gated")
+    -- One window: all twenty completions are enqueued on the shared route, then the arm runs without
+    -- awaiting in between; on two carriers a completion step can interleave with the arm's probe-to-request
+    -- window on the other carrier.
+    for spec in specs do
+      monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) spec.gate : BaseIO Unit)
+    monadLift (registryCancelStage "RC3" "released")
+    let push ← LeanIn.Task.Async.push
+    let report ← monadLift
+      (LeanIn.Task.Registry.cancelAll r push 0 : IO LeanIn.Task.Registry.CancelReport)
+    monadLift (registryCancelStage "RC3" "cancelled")
+    let mut bodySettled := 0
+    for h in hs do
+      let _ ← LeanIn.Task.Async.await h
+      bodySettled := bodySettled + 1
+    let mut counts : List Nat := []
+    for spec in specs do
+      let c ← monadLift (spec.cleanups.get : IO Nat)
+      counts := counts ++ [c]
+    monadLift (registryCancelStage "RC3" "read")
+    return s!"record:registrycancel|case=RC3|bodySettled={bodySettled}|cleanups={registryCancelNats counts}|failure={registryCancelFailure report.failure?}|cancelled={report.cancelled}|completed={report.completed}"
+  let outcome ← try
+      some <$> Runtime.runCarriers e 2 program
+    catch err =>
+      IO.println s!"registrycancel|case=RC3|failed={err}"
+      pure none
+  match outcome with
+  | none => return 1
+  | some (_, rec) => IO.println rec; return 0
+
+/-- Lift an `EAsync` computation into a pinned body through the shared crossing, as the runtime's pinned
+handlers do (`ProcessTest`'s `pinnedAsync` shape). -/
+private def registryPinnedAsync {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
+    Runtime.Pinned α :=
+  Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync a)
+
+/-- **RC4.** A two-worker metered executor serves the public group route on an ephemeral loopback address;
+one same-process loopback client admits the handler. The handler's pinned body spawns two gated members into a
+fresh registry, reads its own route with `Async.push`, calls the public arm, awaits both saved handles, and
+records the pinned body's report and outcomes into an `IO.Ref` through the owner-only IO helper; the caller
+reads it after the route's join and prints the record. -/
+private def registryCancelRC4 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let gateA ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let gateB ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let startedA ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let startedB ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let resultRef ← IO.mkRef
+    "pinnedBodyCaller=no|cancelled=-|completed=-|failure=-|outcomes=-"
+  let announceM ← Std.BaseMutex.new
+  let announceCv ← Std.Condvar.new
+  let announceCell ← IO.mkRef (none : Option Std.Net.SocketAddress)
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+    Std.BaseMutex.lock announceM
+    announceCell.set (some addr)
+    Std.Condvar.notifyAll announceCv
+    Std.BaseMutex.unlock announceM
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let prog : LeanIn.Task.EAsync IO.Error String := do
+      let reg ← monadLift (LeanIn.Task.Registry.new (α := Nat) :
+        IO (LeanIn.Task.Registry Nat))
+      let hA ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Registry.spawn reg
+          (registryCancelPlainMember hooks gateA startedA 10))
+      let hB ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Registry.spawn reg
+          (registryCancelPlainMember hooks gateB startedB 20))
+      let _ ← Runtime.awaitPromiseE hooks startedA
+      let _ ← Runtime.awaitPromiseE hooks startedB
+      monadLift (registryCancelStage "RC4" "gated")
+      let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+      let report ← monadLift
+        (LeanIn.Task.Registry.cancelAll reg push 0 :
+          IO LeanIn.Task.Registry.CancelReport)
+      monadLift (registryCancelStage "RC4" "cancelled")
+      let oA ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await hA)
+      let oB ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await hB)
+      return s!"pinnedBodyCaller=yes|cancelled={report.cancelled}|completed={report.completed}|failure={registryCancelFailure report.failure?}|outcomes={registryCancelLabel 0 oA},{registryCancelLabel 0 oB}"
+    let recordObservation : Runtime.Pinned Unit := do
+      let text ← registryPinnedAsync prog
+      ownerIO pc (resultRef.set text)
+    let _ ← Runtime.Pinned.handle recordObservation (fun _ => pure ())
+    pure ()
+  let server ← IO.asTask (do
+    try
+      let (_, outcome) ← Runtime.serveGroupCarriers e hooks 2 (Runtime.loopback 0) (some 1) true
+        announce body
+      match outcome with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))) _root_.Task.Priority.dedicated
+  Std.BaseMutex.lock announceM
+  Std.Condvar.waitUntil announceCv announceM (do return (← announceCell.get).isSome)
+  let addr? ← announceCell.get
+  Std.BaseMutex.unlock announceM
+  match addr? with
+  | none =>
+      IO.println "registrycancel|case=RC4|setupError=no announced loopback address"
+      return 2
+  | some addr =>
+      let client ← IO.asTask (do
+        Std.Async.Async.block do
+          let c ← Std.Async.TCP.Socket.Client.mk
+          c.connect addr
+          c.shutdown) _root_.Task.Priority.dedicated
+      let routeOutcome ← IO.wait server
+      let _ ← IO.wait client
+      let routeJoined := match routeOutcome with
+        | .ok (.ok ()) => "ok"
+        | .ok (.error _) => "error"
+        | .error _ => "error"
+      let fields ← resultRef.get
+      IO.println s!"record:registrycancel|case=RC4|{fields}|routeJoined={routeJoined}"
+      return 0
+
+/-- **RC5.** A fresh empty registry's arm returns clean counts and leaves the registry usable (`size` zero, a
+drain returns), while a non-empty control registry in the same run reports its own cancellation count through
+the same arm and record path. -/
+private def registryCancelRC5 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let emptyReg ← LeanIn.Task.Registry.new (α := Nat)
+  let controlReg ← LeanIn.Task.Registry.new (α := Nat)
+  let gC ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let sC ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let line ← IO.mkRef ""
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let hC ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Registry.spawn controlReg
+        (registryCancelPlainMember hooks gC sC 10))
+    let _ ← Runtime.awaitPromiseE hooks sC
+    monadLift (registryCancelStage "RC5" "gated")
+    let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+    let report ← monadLift
+      (LeanIn.Task.Registry.cancelAll emptyReg push 0 :
+        IO LeanIn.Task.Registry.CancelReport)
+    let sizeAfter ← monadLift (LeanIn.Task.Registry.size emptyReg : IO Nat)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Registry.drain emptyReg)
+    monadLift (registryCancelStage "RC5" "emptyDone")
+    let controlReport ← monadLift
+      (LeanIn.Task.Registry.cancelAll controlReg push 0 :
+        IO LeanIn.Task.Registry.CancelReport)
+    monadLift (registryCancelStage "RC5" "cancelled")
+    -- Hygiene for the control member; its own token is the affirmative control's subject, not a Then field.
+    monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) gC : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await hC)
+    monadLift (registryCancelStage "RC5" "read")
+    line.set s!"record:registrycancel|case=RC5|cancelled={report.cancelled}|completed={report.completed}|failure={registryCancelFailure report.failure?}|sizeAfter={sizeAfter}|drained=yes|controlCancelled={controlReport.cancelled}"
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"registrycancel|case=RC5|failed={err}"; return 1
+  | .ok () => IO.println (← line.get); return 0
+
+/-- **RC6.** M1 and M3 are in `r1`; M2 is in `r2`. M1 and M2 spawn children C1 and C2 into their registries
+before the arm; M3's counted cleanup spawns C3 into `r1` only because of the cancellation, strictly after the
+snapshot. The arm on `r1` cancels C1 like any snapshot member, leaves C3 and `r2`'s members untouched, and
+reports only `r1`'s snapshot membership. -/
+private def registryCancelRC6 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let r1 ← LeanIn.Task.Registry.new (α := Nat)
+  let r2 ← LeanIn.Task.Registry.new (α := Nat)
+  let gM1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let gM2 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let gM3 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let gC1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let gC2 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let sM1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let sM2 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let sM3 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let sC1 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let sC2 ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let cleanupM3 ← IO.mkRef (0 : Nat)
+  let hC1Ref ← IO.mkRef (none : Option (LeanIn.Task.Task Nat))
+  let hC2Ref ← IO.mkRef (none : Option (LeanIn.Task.Task Nat))
+  let hC3Ref ← IO.mkRef (none : Option (LeanIn.Task.Task Nat))
+  let line ← IO.mkRef ""
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let c1Body : LeanIn.Task.Async Nat := do
+      monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) sC1 : BaseIO Unit)
+      let _ ← Runtime.awaitPromise hooks gC1
+      return 100
+    let c2Body : LeanIn.Task.Async Nat := do
+      monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) sC2 : BaseIO Unit)
+      let _ ← Runtime.awaitPromise hooks gC2
+      return 200
+    let c3Body : LeanIn.Task.Async Nat := do
+      return 300
+    let m1Body : LeanIn.Task.Async Nat := do
+      let c1 ← LeanIn.Task.Registry.spawn r1 c1Body
+      monadLift (hC1Ref.set (some c1) : IO Unit)
+      monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) sM1 : BaseIO Unit)
+      let _ ← Runtime.awaitPromise hooks gM1
+      return 10
+    let m2Body : LeanIn.Task.Async Nat := do
+      let c2 ← LeanIn.Task.Registry.spawn r2 c2Body
+      monadLift (hC2Ref.set (some c2) : IO Unit)
+      monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) sM2 : BaseIO Unit)
+      let _ ← Runtime.awaitPromise hooks gM2
+      return 20
+    let m3Body : LeanIn.Task.Async Nat := do
+      monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) sM3 : BaseIO Unit)
+      let _ ← Runtime.awaitPromise hooks gM3
+      return 30
+    let m3Final : LeanIn.Task.Async Unit := do
+      monadLift (cleanupM3.modify (· + 1) : IO Unit)
+      let c3 ← LeanIn.Task.Registry.spawn r1 c3Body
+      monadLift (hC3Ref.set (some c3) : IO Unit)
+    let hM1 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Registry.spawn r1 m1Body)
+    let hM3 ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Registry.spawn r1 (LeanIn.Task.Async.«finally» m3Body m3Final))
+    let hM2 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Registry.spawn r2 m2Body)
+    let _ ← Runtime.awaitPromiseE hooks sM1
+    let _ ← Runtime.awaitPromiseE hooks sC1
+    let _ ← Runtime.awaitPromiseE hooks sM2
+    let _ ← Runtime.awaitPromiseE hooks sC2
+    let _ ← Runtime.awaitPromiseE hooks sM3
+    monadLift (registryCancelStage "RC6" "gated")
+    let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+    let report ← monadLift
+      (LeanIn.Task.Registry.cancelAll r1 push 0 : IO LeanIn.Task.Registry.CancelReport)
+    monadLift (registryCancelStage "RC6" "cancelled")
+    let hC1? ← hC1Ref.get
+    let hC1 ← match hC1? with
+      | some h => pure h
+      | none => throw (.userError "registry-cancel RC6: child C1 handle missing")
+    let hC2? ← hC2Ref.get
+    let hC2 ← match hC2? with
+      | some h => pure h
+      | none => throw (.userError "registry-cancel RC6: child C2 handle missing")
+    -- Token flags are read after the arm and before any gate release.
+    let tC1 ← monadLift (hC1.token.isSet : BaseIO Bool)
+    let tM2 ← monadLift (hM2.token.isSet : BaseIO Bool)
+    let tC2 ← monadLift (hC2.token.isSet : BaseIO Bool)
+    let _ ← monadLift (hM1.token.isSet : BaseIO Bool)
+    let _ ← monadLift (hM3.token.isSet : BaseIO Bool)
+    monadLift (registryCancelStage "RC6" "tokensRead")
+    -- The r1 members settle through the arm; awaiting M3 waits for its cleanup to reach terminal, so the
+    -- child C3 its cleanup registered exists by then.
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await hM1)
+    let oC1 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await hC1)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await hM3)
+    let hC3? ← hC3Ref.get
+    let hC3 ← match hC3? with
+      | some h => pure h
+      | none => throw (.userError "registry-cancel RC6: child C3 handle missing after M3's cleanup")
+    let tC3 ← monadLift (hC3.token.isSet : BaseIO Bool)
+    let oC3 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await hC3)
+    -- Hygiene: r2's members were not the arm's target; release their gates and await them so none stays parked.
+    monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) gM2 : BaseIO Unit)
+    monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) gC2 : BaseIO Unit)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await hM2)
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await hC2)
+    let m3Cleanup ← cleanupM3.get
+    monadLift (registryCancelStage "RC6" "read")
+    line.set s!"record:registrycancel|case=RC6|cancelled={report.cancelled}|completed={report.completed}|failure={registryCancelFailure report.failure?}|nestedBeforeToken={registryCancelBools [tC1]}|nestedBeforeValue={registryCancelLabel 0 oC1}|nestedAfterToken={registryCancelBools [tC3]}|nestedAfterValue={registryCancelOwnLabel 300 oC3}|otherRegistryToken={registryCancelBools [tC2]}|otherRegistryOwnToken={registryCancelBools [tM2]}|m3Cleanup={m3Cleanup}"
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"registrycancel|case=RC6|failed={err}"; return 1
+  | .ok () => IO.println (← line.get); return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -10413,6 +10855,17 @@ def runMode (args : List String) : IO UInt32 := do
     | "JS6" :: _ => return ← joinSetJ6
     | _ =>
       IO.eprintln "controls --join-set takes JS1, JS2, JS3, JS4, JS5 or JS6"
+      return 2
+  | "--registry-cancel" :: rest =>
+    match rest with
+    | [] | "RC1" :: _ => return ← registryCancelRC1
+    | "RC2" :: _ => return ← registryCancelRC2
+    | "RC3" :: _ => return ← registryCancelRC3
+    | "RC4" :: _ => return ← registryCancelRC4
+    | "RC5" :: _ => return ← registryCancelRC5
+    | "RC6" :: _ => return ← registryCancelRC6
+    | _ =>
+      IO.eprintln "controls --registry-cancel takes RC1, RC2, RC3, RC4, RC5 or RC6"
       return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=
