@@ -1,0 +1,408 @@
+#!/usr/bin/env bash
+# Delimiter-delimited buffered-reader contract checks: see tests/bufreader-recvuntil-contract.md.
+#
+#   nix develop -c lake build bufReaderTest
+#   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU1
+#   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU2
+#   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU3
+#   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU5
+#
+# Each scenario invokes one mode of the public test-only bufReaderTest executable over a deterministic
+# in-process fake. It reaches no network, language model or live clock. Its exit statuses classify a run:
+#   0   the scenario passed
+#   1   the scenario's own Then failed: a parsed field does not stand in the required relation
+#   2   setup only: the build executable is missing, the driver exited nonzero, or stdout did not carry exactly
+#       one well-formed subject record with every required nonempty field
+#   124 the subject outlived the bounded invocation (watchdog expiry; neither Then nor setup)
+#   137 the subject was terminated by SIGKILL (neither Then nor setup)
+set -u -o pipefail
+export LC_ALL=C
+
+readonly WATCHDOG="${LEANIN_WATCHDOG:-60}"
+readonly EXE=".lake/build/bin/bufReaderTest"
+
+setup_error() {
+  printf 'recv-until-contract: SETUP ERROR: %s\n' "$1" >&2
+  shift
+  local detail
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 2
+}
+
+note() { printf '%s\n' "$*"; }
+bounded() { timeout "$WATCHDOG" "$@"; }
+then_failed() { printf '%s\n' "$1"; exit 1; }
+
+watchdog_expired() { # <scenario> <detail>...
+  printf 'recv-until-contract: WATCHDOG EXPIRED: %s: the subject did not finish within %ss; this is neither a Then nor a setup failure\n' "$1" "$WATCHDOG" >&2
+  shift
+  local detail
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 124
+}
+
+sigkill_terminated() { # <scenario> <detail>...
+  printf 'recv-until-contract: TERMINATED: %s: the subject was terminated by SIGKILL; this is neither a Then nor a setup failure\n' "$1" >&2
+  shift
+  local detail
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 137
+}
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root" || setup_error "cannot enter the repository root: $repo_root"
+
+[ "$#" -ge 1 ] ||
+  setup_error "expected at least one scenario id" \
+    "usage: nix develop -c bash tests/bufreader-recvuntil-contract.sh <RU1|RU2|RU3|RU5> [<id>...]"
+
+[ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build bufReaderTest"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+# --- record reading ------------------------------------------------------------------------------
+
+# tokens <record> — the |-separated fields of a record, one per line.
+tokens() { printf '%s\n' "$1" | tr '|' '\n'; }
+
+# field <key> <record> — the record's single nonempty `key=` value. Absent, repeated or empty fails, so a value
+# is never bound from a neighbouring field or a repeat of the key.
+field() {
+  local key="$1" rec="$2" tok n=0 val=""
+  while IFS= read -r tok; do
+    case "$tok" in
+    "$key="*)
+      n=$((n + 1))
+      val="${tok#"$key="}"
+      ;;
+    esac
+  done < <(tokens "$rec")
+  [ "$n" -eq 1 ] && [ -n "$val" ] || return 1
+  printf '%s' "$val"
+}
+
+# record_of <output> <prefix> — the one structured record on that stream, or nonzero when the output is not
+# exactly one line carrying the prefix.
+record_of() {
+  local output="$1" prefix="$2"
+  local -a lines=()
+  mapfile -t lines <<<"$output"
+  [ "${#lines[@]}" -eq 1 ] && [[ "${lines[0]}" == "$prefix"* ]] || return 1
+  printf '%s' "${lines[0]}"
+}
+
+# assign_field <variable> <key> <record> <what> — bind the record's single nonempty `key` value. A missing,
+# repeated or empty field is a malformed record, so it is a setup failure rather than a Then result.
+assign_field() {
+  local var="$1" key="$2" rec="$3" what="$4" val
+  val="$(field "$key" "$rec")" ||
+    setup_error "$what has no single nonempty $key field" "record: [$rec]"
+  printf -v "$var" '%s' "$val"
+}
+
+# require_nat <value> <what> — a record count must be a decimal number before it addresses or sizes bytes.
+require_nat() {
+  case "$1" in
+  '' | *[!0-9]*) setup_error "$2 is not a decimal count: [$1]" ;;
+  *) : ;;
+  esac
+}
+
+# subject_status <scenario> <rc> <stdout> <stderr file> — a zero subject exit proceeds to the scenario's own
+# Then. A watchdog expiry or SIGKILL termination is reported distinctly; GNU timeout's own execution errors
+# (125-127) and every other nonzero exit are setup failures, because no record was produced to assert against.
+subject_status() {
+  local id="$1" rc="$2" out="$3" errfile="$4" err
+  err="$(cat "$errfile" 2>/dev/null || true)"
+  case "$rc" in
+  0) return 0 ;;
+  124) watchdog_expired "$id" "stdout: [$out]" "stderr: [$err]" ;;
+  137) sigkill_terminated "$id" "stdout: [$out]" "stderr: [$err]" ;;
+  125 | 126 | 127)
+    setup_error "$id: GNU timeout could not run the subject (exit $rc)" "stdout: [$out]" "stderr: [$err]"
+    ;;
+  *)
+    setup_error "$id: the subject exited $rc without producing a record" "stdout: [$out]" "stderr: [$err]"
+    ;;
+  esac
+}
+
+# --- scenarios -----------------------------------------------------------------------------------
+
+ru1() {
+  local out rc rec source delimiter outcome read read_size under_reads under_short
+  local tok key value index pos delivery joined expected_count
+  local -a delivery_values=()
+  out="$(bounded "$EXE" until-straddle 2>"$tmp/ru1.err")"
+  rc=$?
+  subject_status RU1 "$rc" "$out" "$tmp/ru1.err"
+  rec="$(record_of "$out" 'bufReaderTest|until-straddle|')" ||
+    setup_error "RU1: stdout did not carry exactly one bufReaderTest|until-straddle| record" "stdout: [$out]"
+  assign_field source source "$rec" "RU1 record"
+  assign_field delimiter delimiter "$rec" "RU1 record"
+  assign_field outcome outcome "$rec" "RU1 record"
+  assign_field read read "$rec" "RU1 record"
+  assign_field read_size readSize "$rec" "RU1 record"
+  assign_field under_reads underlyingReads "$rec" "RU1 record"
+  assign_field under_short underlyingShort "$rec" "RU1 record"
+  [ "$source" = "abcde" ] ||
+    then_failed "RU1: source=[$source] is not the scripted source abcde (record: $rec)"
+  [ "$delimiter" = "cde" ] ||
+    then_failed "RU1: delimiter=[$delimiter] is not the scripted delimiter cde (record: $rec)"
+  [ "$outcome" = "found" ] ||
+    then_failed "RU1: outcome=[$outcome] is not found (record: $rec)"
+  [ "$read" = "$source" ] ||
+    then_failed "RU1: read=[$read] is not the whole parsed source [$source] (record: $rec)"
+  case "$read" in
+  *"$delimiter") : ;;
+  *) then_failed "RU1: read=[$read] does not end with the delimiter [$delimiter] (record: $rec)" ;;
+  esac
+  require_nat "$read_size" "RU1 readSize"
+  [ "$read_size" = "${#read}" ] ||
+    then_failed "RU1: readSize=[$read_size] disagrees with the returned bytes [$read] (record: $rec)"
+  [ "$read_size" = "5" ] ||
+    then_failed "RU1: readSize=[$read_size] is not 5 (record: $rec)"
+  require_nat "$under_reads" "RU1 underlyingReads"
+  [ "$under_reads" -ge 2 ] ||
+    then_failed "RU1: underlyingReads=[$under_reads] so the delimiter did not straddle underlying reads (record: $rec)"
+  [ "$under_short" = "yes" ] ||
+    then_failed "RU1: underlyingShort=[$under_short] so the source was not delivered through short reads (record: $rec)"
+
+  while IFS= read -r tok; do
+    case "$tok" in
+    delivery*=*)
+      key="${tok%%=*}"
+      value="${tok#*=}"
+      index="${key#delivery}"
+      require_nat "$index" "RU1 $key index"
+      [ "$index" -ge 1 ] ||
+        setup_error "RU1 record has a nonpositive delivery index: [$key]" "record: [$rec]"
+      [ -n "$value" ] ||
+        setup_error "RU1 record has an empty $key field" "record: [$rec]"
+      pos=$(( ${#delivery_values[@]} + 1 ))
+      [ "$index" = "$pos" ] ||
+        setup_error "RU1 delivery fields are not numbered contiguously from 1: found $key at position $pos" "record: [$rec]"
+      delivery_values+=("$value")
+      ;;
+    esac
+  done < <(tokens "$rec")
+  joined=""
+  for value in "${delivery_values[@]}"; do
+    case "$value" in
+    *"$delimiter"*)
+      then_failed "RU1: delivery [$value] contains the whole delimiter [$delimiter] in one underlying read (record: $rec)"
+      ;;
+    esac
+    joined="$joined$value"
+  done
+  expected_count="${#delivery_values[@]}"
+  [ "$expected_count" -gt 0 ] ||
+    setup_error "RU1 record carries no delivery fields" "record: [$rec]"
+  [ "$joined" = "$source" ] ||
+    then_failed "RU1: deliveries [$joined] do not concatenate to the parsed source [$source] (record: $rec)"
+  note "RU1|ok|$rec"
+}
+
+ru2() {
+  local out rc rec source delimiter max_len1 first_outcome under_first max_len2
+  local second_outcome second_read second_read_size under_second
+  out="$(bounded "$EXE" until-cap 2>"$tmp/ru2.err")"
+  rc=$?
+  subject_status RU2 "$rc" "$out" "$tmp/ru2.err"
+  rec="$(record_of "$out" 'bufReaderTest|until-cap|')" ||
+    setup_error "RU2: stdout did not carry exactly one bufReaderTest|until-cap| record" "stdout: [$out]"
+  assign_field source source "$rec" "RU2 record"
+  assign_field delimiter delimiter "$rec" "RU2 record"
+  assign_field max_len1 maxLen1 "$rec" "RU2 record"
+  assign_field first_outcome firstOutcome "$rec" "RU2 record"
+  assign_field under_first underlyingAfterFirst "$rec" "RU2 record"
+  assign_field max_len2 maxLen2 "$rec" "RU2 record"
+  assign_field second_outcome secondOutcome "$rec" "RU2 record"
+  assign_field second_read secondRead "$rec" "RU2 record"
+  assign_field second_read_size secondReadSize "$rec" "RU2 record"
+  assign_field under_second underlyingAfterSecond "$rec" "RU2 record"
+  [ "$source" = "abcde" ] ||
+    then_failed "RU2: source=[$source] is not the scripted source abcde (record: $rec)"
+  [ "$delimiter" = "de" ] ||
+    then_failed "RU2: delimiter=[$delimiter] is not the scripted delimiter de (record: $rec)"
+  require_nat "$max_len1" "RU2 maxLen1"
+  [ "$max_len1" = "3" ] ||
+    then_failed "RU2: maxLen1=[$max_len1] is not the caller's first cap 3 (record: $rec)"
+  [ "$first_outcome" = "capped" ] ||
+    then_failed "RU2: firstOutcome=[$first_outcome] is not the typed capped outcome (record: $rec)"
+  require_nat "$under_first" "RU2 underlyingAfterFirst"
+  [ "$under_first" -ge 1 ] ||
+    then_failed "RU2: underlyingAfterFirst=[$under_first] so the capped scan never reached the carrier (record: $rec)"
+  require_nat "$max_len2" "RU2 maxLen2"
+  [ "$max_len2" = "10" ] ||
+    then_failed "RU2: maxLen2=[$max_len2] is not the caller's retry cap 10 (record: $rec)"
+  [ "$second_outcome" = "found" ] ||
+    then_failed "RU2: secondOutcome=[$second_outcome] is not found on the bigger-cap retry (record: $rec)"
+  [ "$second_read" = "$source" ] ||
+    then_failed "RU2: secondRead=[$second_read] is not the full parsed source [$source] from the original start (record: $rec)"
+  case "$second_read" in
+  *"$delimiter") : ;;
+  *) then_failed "RU2: secondRead=[$second_read] does not end with the delimiter [$delimiter] (record: $rec)" ;;
+  esac
+  require_nat "$second_read_size" "RU2 secondReadSize"
+  [ "$second_read_size" = "${#second_read}" ] ||
+    then_failed "RU2: secondReadSize=[$second_read_size] disagrees with the returned bytes [$second_read] (record: $rec)"
+  [ "$second_read_size" = "5" ] ||
+    then_failed "RU2: secondReadSize=[$second_read_size] is not 5 (record: $rec)"
+  require_nat "$under_second" "RU2 underlyingAfterSecond"
+  [ "$under_second" = "$under_first" ] ||
+    then_failed "RU2: underlyingAfterSecond=[$under_second] differs from underlyingAfterFirst=[$under_first], so the retry re-read the carrier instead of using the restored bytes (record: $rec)"
+  note "RU2|ok|$rec"
+}
+
+ru3() {
+  local out rc rec source delimiter outcome read read_size under_first
+  local next_request next_read next_eof next_under under_next expected suffix
+  out="$(bounded "$EXE" until-suffix 2>"$tmp/ru3.err")"
+  rc=$?
+  subject_status RU3 "$rc" "$out" "$tmp/ru3.err"
+  rec="$(record_of "$out" 'bufReaderTest|until-suffix|')" ||
+    setup_error "RU3: stdout did not carry exactly one bufReaderTest|until-suffix| record" "stdout: [$out]"
+  assign_field source source "$rec" "RU3 record"
+  assign_field delimiter delimiter "$rec" "RU3 record"
+  assign_field outcome outcome "$rec" "RU3 record"
+  assign_field read read "$rec" "RU3 record"
+  assign_field read_size readSize "$rec" "RU3 record"
+  assign_field under_first underlyingAfterFirst "$rec" "RU3 record"
+  assign_field next_request nextRequest "$rec" "RU3 record"
+  assign_field next_read nextRead "$rec" "RU3 record"
+  assign_field next_eof nextEof "$rec" "RU3 record"
+  assign_field next_under nextUnderlying "$rec" "RU3 record"
+  assign_field under_next underlyingAfterNext "$rec" "RU3 record"
+  [ "$source" = "abcXdef" ] ||
+    then_failed "RU3: source=[$source] is not the scripted source abcXdef (record: $rec)"
+  [ "$delimiter" = "X" ] ||
+    then_failed "RU3: delimiter=[$delimiter] is not the scripted delimiter X (record: $rec)"
+  [ "$outcome" = "found" ] ||
+    then_failed "RU3: outcome=[$outcome] is not found (record: $rec)"
+  expected="${source%%"$delimiter"*}$delimiter"
+  [ "$read" = "$expected" ] ||
+    then_failed "RU3: read=[$read] is not the parsed source prefix through the delimiter [$expected] (record: $rec)"
+  case "$read" in
+  *"$delimiter") : ;;
+  *) then_failed "RU3: read=[$read] does not end with the delimiter [$delimiter] (record: $rec)" ;;
+  esac
+  require_nat "$read_size" "RU3 readSize"
+  [ "$read_size" = "${#read}" ] ||
+    then_failed "RU3: readSize=[$read_size] disagrees with the returned bytes [$read] (record: $rec)"
+  [ "$read_size" = "4" ] ||
+    then_failed "RU3: readSize=[$read_size] is not 4 (record: $rec)"
+  require_nat "$under_first" "RU3 underlyingAfterFirst"
+  [ "$under_first" -ge 1 ] ||
+    then_failed "RU3: underlyingAfterFirst=[$under_first] so the delimiter read never reached the carrier (record: $rec)"
+  require_nat "$next_request" "RU3 nextRequest"
+  [ "$next_request" = "3" ] ||
+    then_failed "RU3: nextRequest=[$next_request] is not the caller's three-byte follow-up request (record: $rec)"
+  suffix="${source#*"$delimiter"}"
+  [ "$next_read" = "$suffix" ] ||
+    then_failed "RU3: nextRead=[$next_read] is not the source suffix [$suffix] after the delimiter (record: $rec)"
+  [ "$next_eof" = "no" ] ||
+    then_failed "RU3: nextEof=[$next_eof] while the retained suffix bytes were returned (record: $rec)"
+  require_nat "$next_under" "RU3 nextUnderlying"
+  [ "$next_under" = "0" ] ||
+    then_failed "RU3: nextUnderlying=[$next_under] so the follow-up read reached the carrier instead of the retained suffix (record: $rec)"
+  require_nat "$under_next" "RU3 underlyingAfterNext"
+  [ "$under_next" = "$under_first" ] ||
+    then_failed "RU3: underlyingAfterNext=[$under_next] differs from underlyingAfterFirst=[$under_first], so the suffix was re-fetched (record: $rec)"
+  note "RU3|ok|$rec"
+}
+
+ru5() {
+  local out rc rec source delimiter stop_id hooks_marker clock_now
+  local first_outcome first_field_calls first_plain_reads
+  local second_outcome second_read second_read_size second_field_calls second_plain_reads
+  local expected
+  local call1_hooks call1_clock call1_stop call1_res
+  local call2_hooks call2_clock call2_stop call2_res
+  out="$(bounded "$EXE" until-stop 2>"$tmp/ru5.err")"
+  rc=$?
+  subject_status RU5 "$rc" "$out" "$tmp/ru5.err"
+  rec="$(record_of "$out" 'bufReaderTest|until-stop|')" ||
+    setup_error "RU5: stdout did not carry exactly one bufReaderTest|until-stop| record" "stdout: [$out]"
+  assign_field source source "$rec" "RU5 record"
+  assign_field delimiter delimiter "$rec" "RU5 record"
+  assign_field stop_id stopId "$rec" "RU5 record"
+  assign_field hooks_marker hooksMarker "$rec" "RU5 record"
+  assign_field clock_now clockNow "$rec" "RU5 record"
+  assign_field first_outcome firstOutcome "$rec" "RU5 record"
+  assign_field first_field_calls firstFieldCalls "$rec" "RU5 record"
+  assign_field first_plain_reads firstPlainReads "$rec" "RU5 record"
+  assign_field second_outcome secondOutcome "$rec" "RU5 record"
+  assign_field second_read secondRead "$rec" "RU5 record"
+  assign_field second_read_size secondReadSize "$rec" "RU5 record"
+  assign_field second_field_calls secondFieldCalls "$rec" "RU5 record"
+  assign_field second_plain_reads secondPlainReads "$rec" "RU5 record"
+  assign_field call1_hooks call1Hooks "$rec" "RU5 record"
+  assign_field call1_clock call1Clock "$rec" "RU5 record"
+  assign_field call1_stop call1Stop "$rec" "RU5 record"
+  assign_field call1_res call1StopResolved "$rec" "RU5 record"
+  assign_field call2_hooks call2Hooks "$rec" "RU5 record"
+  assign_field call2_clock call2Clock "$rec" "RU5 record"
+  assign_field call2_stop call2Stop "$rec" "RU5 record"
+  assign_field call2_res call2StopResolved "$rec" "RU5 record"
+  [ "$source" = "abcdef" ] ||
+    then_failed "RU5: source=[$source] is not the scripted source abcdef (record: $rec)"
+  [ "$delimiter" = "de" ] ||
+    then_failed "RU5: delimiter=[$delimiter] is not the scripted delimiter de (record: $rec)"
+  [ "$first_outcome" = "stop" ] ||
+    then_failed "RU5: firstOutcome=[$first_outcome] is not the outer stop outcome (record: $rec)"
+  require_nat "$first_field_calls" "RU5 firstFieldCalls"
+  require_nat "$first_plain_reads" "RU5 firstPlainReads"
+  [ "$first_field_calls" = "2" ] ||
+    then_failed "RU5: firstFieldCalls=[$first_field_calls] is not the two field calls the stop choreography stages (record: $rec)"
+  [ "$first_plain_reads" = "0" ] ||
+    then_failed "RU5: firstPlainReads=[$first_plain_reads] so the race was observed away from the field (record: $rec)"
+  [ "$call1_res" = "no" ] ||
+    then_failed "RU5: call1StopResolved=[$call1_res] while the first call was to deliver data (record: $rec)"
+  [ "$call2_res" = "yes" ] ||
+    then_failed "RU5: call2StopResolved=[$call2_res] while the second call was to observe the resolved stop (record: $rec)"
+  [ "$hooks_marker" = "4242" ] ||
+    then_failed "RU5: hooksMarker=[$hooks_marker] is not the supplied marker 4242 (record: $rec)"
+  [ "$clock_now" = "4241" ] ||
+    then_failed "RU5: clockNow=[$clock_now] is not the supplied clock marker 4241 (record: $rec)"
+  [ "$call1_hooks" = "$hooks_marker" ] && [ "$call2_hooks" = "$hooks_marker" ] ||
+    then_failed "RU5: calls did not both receive the caller's hooks marker [call1=$call1_hooks call2=$call2_hooks marker=$hooks_marker] (record: $rec)"
+  [ "$call1_clock" = "$clock_now" ] && [ "$call2_clock" = "$clock_now" ] ||
+    then_failed "RU5: calls did not both receive the caller's clock marker [call1=$call1_clock call2=$call2_clock clock=$clock_now] (record: $rec)"
+  [ "$call1_stop" = "$stop_id" ] && [ "$call2_stop" = "$stop_id" ] ||
+    then_failed "RU5: calls did not both receive the caller's stop id [call1=$call1_stop call2=$call2_stop stopId=$stop_id] (record: $rec)"
+  [ "$second_outcome" = "found" ] ||
+    then_failed "RU5: secondOutcome=[$second_outcome] is not found on the plain continuation (record: $rec)"
+  expected="${source%%"$delimiter"*}$delimiter"
+  [ "$second_read" = "$expected" ] ||
+    then_failed "RU5: secondRead=[$second_read] is not the source prefix through the delimiter [$expected], so the restored span was lost or reordered (record: $rec)"
+  case "$second_read" in
+  *"$delimiter") : ;;
+  *) then_failed "RU5: secondRead=[$second_read] does not end with the delimiter [$delimiter] (record: $rec)" ;;
+  esac
+  require_nat "$second_read_size" "RU5 secondReadSize"
+  [ "$second_read_size" = "${#second_read}" ] ||
+    then_failed "RU5: secondReadSize=[$second_read_size] disagrees with the returned bytes [$second_read] (record: $rec)"
+  [ "$second_read_size" = "5" ] ||
+    then_failed "RU5: secondReadSize=[$second_read_size] is not 5 (record: $rec)"
+  require_nat "$second_field_calls" "RU5 secondFieldCalls"
+  require_nat "$second_plain_reads" "RU5 secondPlainReads"
+  [ "$second_field_calls" = "$first_field_calls" ] ||
+    then_failed "RU5: secondFieldCalls=[$second_field_calls] differs from firstFieldCalls=[$first_field_calls], so the continuation consulted the field (record: $rec)"
+  [ "$second_plain_reads" -ge 1 ] ||
+    then_failed "RU5: secondPlainReads=[$second_plain_reads] so the continuation did not use the plain-read path (record: $rec)"
+  note "RU5|ok|$rec"
+}
+
+for scenario in "$@"; do
+  case "$scenario" in
+  RU1) ru1 ;;
+  RU2) ru2 ;;
+  RU3) ru3 ;;
+  RU5) ru5 ;;
+  *) setup_error "unknown scenario '$scenario'" "known: RU1 RU2 RU3 RU5" ;;
+  esac
+  note "recv-until-contract: $scenario passed"
+done
+exit 0

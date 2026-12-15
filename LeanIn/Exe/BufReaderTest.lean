@@ -36,6 +36,16 @@ than a live clock read for assertions.
 * `fallback` — the same reader over the stub dictionary (no `recv?` field) serves data and EOF through plain
   `read` while a resolved stop and a deadline are supplied, recording the stop, hooks, clock, deadline, plain
   read count and field-call count.
+* `until-straddle` — a delimiter-delimited read whose delimiter bytes arrive in separate underlying reads (a
+  two-byte per-read cap splits the three-byte delimiter across the second and third deliveries), recording the
+  source, delimiter, cap, `found` outcome, returned bytes and size, and each underlying delivery.
+* `until-cap` — a cap-exceeded delimiter read returns `capped`, restores the scanned bytes ahead of the suffix,
+  and a retry with a bigger cap returns the complete span from the original position, recording both legs.
+* `until-suffix` — over-delivered bytes after a delimiter hit are retained and served by the next read with no
+  further underlying read, recording both legs.
+* `until-stop` — a resolved stop turns a mid-scan refill into the outer `none` outcome with the scanned bytes
+  restored; the next plain `recvUntil` returns the full span, recording both legs and the field-call
+  observations.
 * `pipe-assemble` — one reader over a real adopted pipe end assembles a six-byte request across two underlying
   field reads (the peer writes `abc`, then writes `def` when the harness clock reaches the scheduled virtual
   instant).
@@ -55,9 +65,11 @@ private def ioAct {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
 
 private def yesNo (b : Bool) : String := if b then "yes" else "no"
 
-/-- One scripted outcome of the fake's cancelable read field. -/
+/-- One scripted outcome of the fake's cancelable read field. `dataThenStop` serves its bytes and resolves the
+caller's stop cell, so the next field call observes the resolved stop. -/
 private inductive RecvStep where
   | data (bytes : ByteArray)
+  | dataThenStop (bytes : ByteArray)
   | eof
   | error (message : String)
 
@@ -84,6 +96,8 @@ private structure FakeState where
   sawShort : Bool := false
   /-- Scripted cancelable field outcomes still to serve, in order. -/
   recvScript : List RecvStep := []
+  /-- The bytes each plain underlying read delivered, in order. -/
+  readLog : List ByteArray := []
   /-- How many cancelable field calls the reader has issued. -/
   recvCalls : Nat := 0
   /-- The hooks/clock/stop/deadline each cancelable field call was handed, in order. -/
@@ -106,7 +120,8 @@ private def Fake.read (f : Fake) (size : UInt64) : Task.EAsync IO.Error (Option 
       ioAct (f.state.set { s with
         pending := pending
         reads := s.reads + 1
-        sawShort := s.sawShort || n < size.toNat })
+        sawShort := s.sawShort || n < size.toNat
+        readLog := s.readLog ++ [out] })
       return (some out)
 
 private def Fake.write (_ : Fake) (_ : ByteArray) : Task.EAsync IO.Error Nat :=
@@ -148,6 +163,10 @@ private def Fake.recv? (hooks : Runtime.Hooks) (clock : Runtime.Clock) (f : Fake
           recvScript := rest })
         match step with
         | .data bytes => return some (some bytes)
+        | .dataThenStop bytes => do
+            let push ← Task.EAsync.ofAsync Task.Async.push
+            ioAct (Task.Join.resolveFirst stop.cell push ())
+            return some (some bytes)
         | .eof => return some none
         | .error message => throw (IO.userError message)
 
@@ -194,6 +213,41 @@ private def outcomeSize : Option (Option ByteArray) → Nat
 private def outcomeEof : Option (Option ByteArray) → String
   | some none => "yes"
   | _ => "no"
+
+private def untilOutcomeName : RecvUntilResult → String
+  | .found _ => "found"
+  | .capped => "capped"
+  | .eof _ => "eof"
+
+private def untilOutcomeText : RecvUntilResult → String
+  | .found bytes => String.fromUTF8! bytes
+  | .eof bytes => String.fromUTF8! bytes
+  | .capped => "capped"
+
+private def untilOutcomeSize : RecvUntilResult → Nat
+  | .found bytes => bytes.size
+  | .eof bytes => bytes.size
+  | .capped => 0
+
+private def untilResultName : Option (Option RecvUntilResult) → String
+  | none => "stop"
+  | some none => "eof"
+  | some (some r) => untilOutcomeName r
+
+private def untilResultText : Option (Option RecvUntilResult) → String
+  | some (some r) => untilOutcomeText r
+  | _ => ""
+
+private def untilResultSize : Option (Option RecvUntilResult) → Nat
+  | some (some r) => untilOutcomeSize r
+  | _ => 0
+
+private def readFields (log : List ByteArray) : String :=
+  let rec go (i : Nat) (xs : List ByteArray) (acc : String) : String :=
+    match xs with
+    | [] => acc
+    | b :: rest => go (i + 1) rest (acc ++ s!"|delivery{i}={String.fromUTF8! b}")
+  go 1 log ""
 
 /-- A clock whose reading is a fixed marker, so a recorded reading binds the clock value that was handed to the
 field without consulting any live clock. -/
@@ -361,6 +415,41 @@ private def runFieldDeadline : IO UInt32 :=
       let third ← reader.read? hooks clock stop none 2
       let s3 ← ioAct state.get
       ioAct (IO.println s!"bufReaderTest|field-deadline|source=abcdef|request1=4|firstOutcome={outcomeName first}|firstRead={outcomeText first}|firstReadSize={outcomeSize first}|firstEof={outcomeEof first}|underlyingAfterFirst={s1.recvCalls}|request2=4|secondOutcome={secondOutcome}|secondRead={secondRead}|secondReadSize={secondSize}|secondEof={secondEofFlag}|secondDetail={secondDetail}|underlyingAfterSecond={s2.recvCalls}|request3=2|thirdOutcome={outcomeName third}|thirdRead={outcomeText third}|thirdReadSize={outcomeSize third}|thirdEof={outcomeEof third}|underlyingAfterThird={s3.recvCalls}|stopId={stopId}|hooksMarker=4242|clockNow=4241|deadline1=1000|deadline2=2000{obsFields s3.recvLog}")
+
+private def runUntilStraddle : IO UInt32 :=
+  runWithFake ["abcde".toUTF8] 2 fun state reader => do
+    let result ← reader.recvUntil "cde".toUTF8 10
+    let s ← ioAct state.get
+    ioAct (IO.println s!"bufReaderTest|until-straddle|source=abcde|delimiter=cde|maxLen=10|outcome={untilOutcomeName result}|read={untilOutcomeText result}|readSize={untilOutcomeSize result}|underlyingReads={s.reads}|underlyingShort={yesNo s.sawShort}{readFields s.readLog}")
+
+private def runUntilCap : IO UInt32 :=
+  runWithFake ["abcde".toUTF8] 4096 fun state reader => do
+    let first ← reader.recvUntil "de".toUTF8 3
+    let s1 ← ioAct state.get
+    let second ← reader.recvUntil "de".toUTF8 10
+    let s2 ← ioAct state.get
+    ioAct (IO.println s!"bufReaderTest|until-cap|source=abcde|delimiter=de|maxLen1=3|firstOutcome={untilOutcomeName first}|underlyingAfterFirst={s1.reads}|maxLen2=10|secondOutcome={untilOutcomeName second}|secondRead={untilOutcomeText second}|secondReadSize={untilOutcomeSize second}|underlyingAfterSecond={s2.reads}")
+
+private def runUntilSuffix : IO UInt32 :=
+  runWithFake ["abcXdef".toUTF8] 4096 fun state reader => do
+    let first ← reader.recvUntil "X".toUTF8 10
+    let s1 ← ioAct state.get
+    let next ← reader.read 3
+    let s2 ← ioAct state.get
+    ioAct (IO.println s!"bufReaderTest|until-suffix|source=abcXdef|delimiter=X|maxLen=10|outcome={untilOutcomeName first}|read={untilOutcomeText first}|readSize={untilOutcomeSize first}|underlyingAfterFirst={s1.reads}|nextRequest=3|nextRead={render next}|nextReadSize={readSize next}|nextEof={eofFlag next}|nextUnderlying={s2.reads - s1.reads}|underlyingAfterNext={s2.reads}")
+
+private def runUntilStop : IO UInt32 :=
+  runWithFieldFake ["cdef".toUTF8] 4096 [.dataThenStop "ab".toUTF8]
+    fun state reader => do
+      let hooks ← markHooks 4242
+      let clock := markerClock 4241
+      let (_, _, stop, stopId) ← freshStop
+      let d := Std.Time.Millisecond.Offset.ofNat 1000
+      let first ← reader.recvUntil? hooks clock stop (some d) "de".toUTF8 10
+      let s1 ← ioAct state.get
+      let second ← reader.recvUntil "de".toUTF8 10
+      let s2 ← ioAct state.get
+      ioAct (IO.println s!"bufReaderTest|until-stop|source=abcdef|delimiter=de|maxLen=10|stopId={stopId}|hooksMarker=4242|clockNow=4241|deadline=1000|firstOutcome={untilResultName first}|firstFieldCalls={s1.recvCalls}|firstPlainReads={s1.reads}|secondOutcome={untilOutcomeName second}|secondRead={untilOutcomeText second}|secondReadSize={untilOutcomeSize second}|secondFieldCalls={s2.recvCalls}|secondPlainReads={s2.reads}|underlyingReads={s2.reads}{obsFields s2.recvLog}")
 
 private def runFallback : IO UInt32 :=
   runWithFake ["abcdefgh".toUTF8] 3 fun state reader => do
@@ -531,8 +620,12 @@ public def main (args : List String) : IO UInt32 := do
   | ["field-stop"] => runFieldStop
   | ["field-deadline"] => runFieldDeadline
   | ["fallback"] => runFallback
+  | ["until-straddle"] => runUntilStraddle
+  | ["until-cap"] => runUntilCap
+  | ["until-suffix"] => runUntilSuffix
+  | ["until-stop"] => runUntilStop
   | ["pipe-assemble"] => runPipeMode pipeAssembleProgram
   | ["pipe-stop"] => runPipeMode pipeStopProgram
   | _ =>
-      IO.eprintln "usage: bufReaderTest (short-read | retain | eof | field-read | field-eof | field-zero | field-stop | field-deadline | fallback | pipe-assemble | pipe-stop)"
+      IO.eprintln "usage: bufReaderTest (short-read | retain | eof | field-read | field-eof | field-zero | field-stop | field-deadline | fallback | until-straddle | until-cap | until-suffix | until-stop | pipe-assemble | pipe-stop)"
       return 2
