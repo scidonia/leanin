@@ -2860,10 +2860,6 @@ structure SignalChannel where
   private mk ::
   /-- The bounded delivery channel subscribers receive through. -/
   private channel : Task.Sync.Channel Nat
-  /-- The signal the armed loop watches. -/
-  private signum : Nat
-  /-- The channel capacity the stream was created with. -/
-  private capacity : Nat
   /-- Each delivery that lands while the stream is armed is counted once in `receivedCount`, whatever
   the loop does with it: accepted into the channel, dropped because the channel was full (also counted
   in `dropCount`), or refused because the stream was closing. The accounting is therefore accepted +
@@ -2947,8 +2943,7 @@ def signalChannel (signum capacity : Nat) : Task.Async (Except IO.Error SignalCh
           let received ← Task.Async.ofIO (Std.Mutex.new (0 : Nat))
           let dropped ← Task.Async.ofIO (Std.Mutex.new (0 : Nat))
           let stream : SignalChannel :=
-            { channel := channel, signum := signum, capacity := capacity,
-              received := received, dropped := dropped }
+            { channel := channel, received := received, dropped := dropped }
           let _ ← Task.Async.spawn (signalChannelLoop signum stream w)
           pure (.ok stream)
 
