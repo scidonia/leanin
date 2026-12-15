@@ -213,12 +213,13 @@ shares the open file description with the real descriptor, `uv_pipe_open` sets t
 whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
 performs no adoption at all.
 
-`selfStdout` is write-side-only: reading your own output channel has no sensible consumer, so its stream view is
-the existing `LeanIn.Net.Pipe.connectedStream` record with the optional `recv?` field cleared (`recv? = none`);
-no second record type or dictionary is introduced. Each send is one `uv_write`, and libuv queues concurrent
-writes on the stream in FIFO whole-request order, so concurrent senders interleave whole sends and a send's
-payload is never split by another send. Grouping separate sends into one logical line or record is the caller's
-discipline; the runtime guarantees whole sends, not grouping across separate sends. -/
+`selfStdout` is the same full stream record as every other carrier: pair the returned connection with
+`LeanIn.Net.Pipe.connectedStream`, whose `recv?` field is present, but reading your own output channel has no
+sensible consumer, so that cancelable-read field is available and not expected to be driven on this end. The
+record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
+queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
+sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. -/
 def selfStdout : Task.EAsync IO.Error Conn :=
   Io.selfStdoutEntry
 
@@ -248,12 +249,13 @@ shares the open file description with the real descriptor, `uv_pipe_open` sets t
 whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
 performs no adoption at all.
 
-`selfStderr` is write-side-only: reading your own error channel has no sensible consumer, so its stream view is
-the existing `LeanIn.Net.Pipe.connectedStream` record with the optional `recv?` field cleared (`recv? = none`);
-no second record type or dictionary is introduced. Each send is one `uv_write`, and libuv queues concurrent
-writes on the stream in FIFO whole-request order, so concurrent senders interleave whole sends and a send's
-payload is never split by another send. Grouping separate sends into one logical line or record is the caller's
-discipline; the runtime guarantees whole sends, not grouping across separate sends. -/
+`selfStderr` is the same full stream record as every other carrier: pair the returned connection with
+`LeanIn.Net.Pipe.connectedStream`, whose `recv?` field is present, but reading your own error channel has no
+sensible consumer, so that cancelable-read field is available and not expected to be driven on this end. The
+record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
+queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
+sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. -/
 def selfStderr : Task.EAsync IO.Error Conn :=
   Io.selfStderrEntry
 
