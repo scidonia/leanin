@@ -924,10 +924,10 @@ private def isVictimCellMutexSymbol (name : String) : Bool :=
   else
     false
 
-/-- Classify one production symbol into the plan's M1 buckets by the names Lean and the C shim emit. The
-order is the specificity order: the multi-worker victim-cell mutex bucket, tick, steal/flush and the inject
-sections are separated before the generic `Pool`/`Executor` owner-verb families, and the task bucket is
-separated before the item/RC one. -/
+/-- Classify one production symbol into the attribution buckets documented in this file's `--pool-step`
+section, by the names Lean and the C shim emit. The order is the specificity order: the multi-worker
+victim-cell mutex bucket, tick, steal/flush and the inject sections are separated before the generic
+`Pool`/`Executor` owner-verb families, and the task bucket is separated before the item/RC one. -/
 private def bucketOfFunction (multiWorker : Bool) (name : String) : Option AttributionBucket :=
   if multiWorker && isVictimCellMutexSymbol name then
     some .victimCellMutex
