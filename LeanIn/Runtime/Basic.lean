@@ -181,9 +181,11 @@ private def callerRootPush (e : Executor cap) (session : Option Nat) : Task.Item
 the LIFO slot and `.normal` in the ring — so the lane keeps the mechanism `SC16` asserts. A `.high` task is
 served sooner, never promised to run.
 
-The push is worker `0`'s own queue and the calling thread is worker `0`'s stand-in (the `Runtime.blockOn`
-convention), so the push is owner-made when the driver makes it; a spawn from a thread that owns no queue is
-`Handle.spawn`, which takes the shared route. -/
+The push is worker `0`'s own queue. It owes no wake only when the calling thread is worker `0`'s registered
+driver or stand-in: the runtime's firing-lane registration (`LeanIn/Sched/LaneProvenance`) names this executor
+instance and worker `0`'s normalized index. A push from any other thread is foreign to that queue; it
+publishes worker `0`'s local-ready word and broadcasts, so a parked driver is woken and takes it. A spawn from
+a thread that owns no queue can instead use `Handle.spawn`, which takes the shared route. -/
 def spawn (e : Executor cap) (prio : Priority) (a : Task.Async α) : IO (Task.Task α) := do
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new

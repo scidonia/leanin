@@ -61,8 +61,10 @@ shared-by-design set is the two seam completions (`Runtime/Leaf.lean`'s leaf con
 `Runtime/Blocking.lean`'s blocking completion), the harness clock's fire (`Runtime/Clock.lean`),
 `Runtime.Handle.spawn`, the root pushes of `Runtime.run`/`runWith`/`runCarriers`, and the start of a finalizer
 registered through `Async.«finally»`, which a cancellation dispatches from whichever thread runs the cancel.
-`Runtime.spawn` and the child a step starts (`Async.spawn`) push on the *spawning* worker's own route, which
-that worker is running when it makes the push.
+`Runtime.spawn` and the child a step starts (`Async.spawn`) push on the *spawning* worker's own route; the
+push owes no wake only when the calling thread is that worker's registered driver (`LaneProvenance`'s lane
+registration), and a foreign maker's push publishes that worker's local-ready word and broadcasts
+(`Executor.signalLocalReady`), so a parked owner is woken.
 
 **The pinned-timer exception.** A `Pinned.sleep` timer fire does not use `env.cleanupPush`: it registers a
 one-shot `OwnerStop` before arming, and its timer result commits through that registration against the stop's
