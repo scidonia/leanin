@@ -11,7 +11,7 @@ public section
 `awaitable|scenario=AR2|`, the affinity modes print `awaitable|scenario=AA1|` or `awaitable|scenario=AA2|`, the cancellation mode prints
 `awaitable|scenario=AA3|`, the select modes print `awaitable|scenario=SE1|`,
 `awaitable|scenario=SE2|`, `awaitable|scenario=SE3|` or `awaitable|scenario=SE4|`, and each
-`exits 0; an unknown mode exits 2. -/
+exits 0; an unknown mode exits 2. -/
 def main (args : List String) : IO UInt32 :=
   LeanIn.Test.runAwaitControls args
 
