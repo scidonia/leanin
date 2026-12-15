@@ -62,7 +62,11 @@ threaded parameter whose declared type is `LeanIn.Task.Sync.Channel α` (the typ
 environment); otherwise the result type stays unknown and only an ascription pins it. A spawned machine `Foo.spawn push c args` — recognized by the spawn provenance tag — binds its completion cell at the machine's
 result type `LeanIn.Runtime.RawCell (Except ε R)`, where `Except ε R` is read from the spawn declaration's own
 `IO (LeanIn.Runtime.RawCell (Except ε R))` type, so the cell crosses suspensions as a typed field
-without an ascription. An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
+without an ascription. An awaited machine `Foo.spawnAwait push c args` — also generated beside every
+machine's `run` and provenance-tagged like the spawn — starts the callee through the executor's inject and
+delivers its result to the caller's own continuation (the callee's completion slot *is* the caller's resume;
+no cell): a bound result is typed the machine's result `R`, and the one-raise-type-per-family boundary
+applies exactly as to a machine-call await. An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
 cell binds `Except ε R` from that spawn; any other join keeps the ascribe-or-fail path, and awaiting the
 public machine name `Foo c args` remains unclassified. Field types are inferred
 without a general elaboration pass: a threaded parameter keeps its signature
@@ -163,6 +167,22 @@ private meta def spawnResultTypeOf? (env : Environment) (decl : Name) : Option E
   if !(isConst exTy ``Except) || exArgs.size != 2 then none else
   some exTy
 
+/-- The name without its last component, when one exists — the machine a generated `Foo.spawnAwait`
+spells beside. -/
+private meta def dropLastComponent? : Name → Option Name
+  | .str p _ => some p
+  | _ => none
+
+/-- The machine's result type `R` of a generated `spawnAwait` declaration, read from the sibling spawn's
+own type `IO (LeanIn.Runtime.RawCell (Except ε R))` — the `Except`'s second argument. -/
+private meta def spawnAwaitResultTypeOf? (env : Environment) (decl : Name) : Option Expr := do
+  let some machineName := dropLastComponent? decl | none
+  let spawnDecl :=
+    if env.contains (machineName ++ `spawn) then machineName ++ `spawn
+    else mkPrivateName env (machineName ++ `spawn)
+  let some exTy := spawnResultTypeOf? env spawnDecl | none
+  exTy.getAppArgs[1]?
+
 /-- Internal term syntax the machine compiler emits for a spawn's cell element type: the elaborator reads
 `Except ε R` from the spawn declaration's own `IO (RawCell (Except ε R))` type in the environment, so the
 generated state field carries the exact result type without an annotation at the surface. -/
@@ -179,6 +199,25 @@ meta def elabSpawnResultType : Lean.Elab.Term.TermElab := fun stx _ => do
     | throwError s!"internal: the spawn `{decl}` does not return \
         `IO (LeanIn.Runtime.RawCell (Except ε R))`"
   pure cellElem
+
+/-- Internal term syntax the machine compiler emits for a spawn-await's result type: the elaborator reads
+the machine's result `R` — the `Except`'s second argument in the sibling spawn's own
+`IO (LeanIn.Runtime.RawCell (Except ε R))` type in the environment — so the generated state field carries
+the exact result type without an annotation at the surface. -/
+syntax (name := spawnAwaitResultType) "%spawnAwaitResult" ident : term
+
+@[term_elab spawnAwaitResultType]
+meta def elabSpawnAwaitResultType : Lean.Elab.Term.TermElab := fun stx _ => do
+  let name := stx[1].getId.eraseMacroScopes
+  let env ← getEnv
+  let decl := if env.contains name then name else mkPrivateName env name
+  unless LeanIn.Async.spawnAttr.hasTag env decl do
+    throwError s!"internal: `{decl}` is not the spawn-await of a compiled machine"
+  let some resTy := spawnAwaitResultTypeOf? env decl
+    | throwError s!"internal: the spawn-await `{decl}` cannot read its machine's result type — \
+        the sibling spawn beside it does not return \
+        `IO (LeanIn.Runtime.RawCell (Except ε R))`"
+  pure resTy
 
 /-- A parsed do-item: a node in the body's tree. `contStmt` is internal — a hoisted continuation marker. -/
 private inductive Item where
@@ -386,6 +425,7 @@ private inductive Bind where
   | chanRecvRes (elem : Term)     -- awaited `Channel.recv` through `awaitOp` ⇒ `RecvResult elem`
   | spawnCell (elem : Term)       -- awaited `Foo.spawn` ⇒ `RawCell (Except ε R)`
   | spawnJoin (elem : Term)       -- awaited `RawCell.await` on a spawn cell ⇒ `Except ε R`
+  | spawnAwaitRes (r : Term)      -- awaited `Foo.spawnAwait` ⇒ the machine's result `R`
   | typed (ty : Term)             -- a pure binding with an ascription ⇒ its type
   | pureB                         -- pure-bound ⇒ inferred from use
 
@@ -476,6 +516,7 @@ private inductive Eff where
   | runMachine (fn : Term) (args : List Term)  -- `Foo.run a b …` → the callee's callback payload
   | runMachineResult (fn : Term) (args : List Term)  -- a result machine's `run` → its `Completion` payload
   | spawn (push : Term) (fn : Term) (args : List Term) (res : Term)  -- `Foo.spawn push a …` → the machine's completion cell
+  | spawnAwait (push : Term) (fn : Term) (args : List Term) (res : Term)  -- `Foo.spawnAwait push a …` → the machine's result `R`
   | join (h : Term)             -- `RawCell.await h` → the cell's value
   | newCell                     -- `RawCell.new` → a fresh completion cell
   | resolve (cell : Term) (v : Term)  -- `RawCell.resolve cell v` → first-wins resolution
@@ -637,6 +678,32 @@ private meta def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
               `IO (LeanIn.Runtime.RawCell (Except ε R))`"
         let res ← `(%spawnResultType $(mkIdent resolved))
         pure (.spawn ⟨args[0]!⟩ ⟨fn⟩ (List.drop 1 args.toList) res)
+    else if fn.getId.getString! == "spawnAwait" then do
+      -- A spawn-awaited machine: the generator emits `Foo.spawnAwait` beside every callable `Foo.run`
+      -- next to its `spawn`, so the surface exists exactly where the sibling `spawn` is tagged. The
+      -- first argument is the executor's push; the completion is the one parameter the generator fills,
+      -- last, with the caller's own continuation.
+      let candidates := [ctx.ns ++ fn.getId, fn.getId]
+      match (candidates.map (declaredName ctx.env)).find? ctx.env.contains with
+      | none =>
+        Macro.throwError s!"async: unknown spawn-await `{fn.getId}` — a machine's spawnAwait is generated beside its tagged `run`, and nothing named either candidate exists"
+      | some resolved =>
+        -- Provenance only: the tag is written by the generator beside its own `run`, so a hand-written
+        -- `Foo.spawnAwait` is rejected even when a compiled `Foo.run` exists.
+        unless LeanIn.Async.spawnAttr.hasTag ctx.env resolved do
+          Macro.throwError s!"async: `{resolved}` is not the spawn-await of a compiled machine (it is not tagged with `spawnAttr`) — a spawn-await is generated by `async` beside the `run` it spawns"
+        let some info := ctx.env.find? resolved
+          | Macro.throwError s!"async: internal: `{resolved}` exists and does not"
+        let (pis, _) := piShape info.type
+        unless args.size + 1 == pis do
+          Macro.throwError s!"async: the spawn-await `{resolved}` takes {pis - 1} arguments before its completion, but {args.size} were supplied"
+        -- The machine's result type `R`, read off the sibling spawn's own
+        -- `IO (LeanIn.Runtime.RawCell (Except ε R))` type.
+        let some _ := spawnAwaitResultTypeOf? ctx.env resolved
+          | Macro.throwError s!"async: the spawn-await `{resolved}` cannot read its machine's result type — the sibling spawn beside it does not return \
+              `IO (LeanIn.Runtime.RawCell (Except ε R))`"
+        let res ← `(%spawnAwaitResult $(mkIdent resolved))
+        pure (.spawnAwait ⟨args[0]!⟩ ⟨fn⟩ (List.drop 1 args.toList) res)
     else pure .unknown
   | _ => pure .unknown
 
@@ -652,6 +719,25 @@ private meta def machineCallCheckTerm (ctx : Ctx) (e : Syntax) :
       match (candidates.map (declaredName ctx.env)).find? ctx.env.contains with
       | some resolved =>
         if LeanIn.Async.machineAttr.hasTag ctx.env resolved then
+          match ctx.env.find? resolved with
+          | some info =>
+            match lastParamType info.type with
+            | some t =>
+              match completionRaiseType? t with
+              | some calleeRaise => pure [(resolved, calleeRaise)]
+              | none => pure []
+            | none => pure []
+          | none => pure []
+        else pure []
+      | none => pure []
+    else if fn.getId.getString! == "spawnAwait" then
+      -- The same cross-family boundary a machine-call await carries, learned from the spawn-await's own
+      -- completion parameter: the callee's raise type must be the caller's, one per machine family.
+      let _ := args
+      let candidates := [ctx.ns ++ fn.getId, fn.getId]
+      match (candidates.map (declaredName ctx.env)).find? ctx.env.contains with
+      | some resolved =>
+        if LeanIn.Async.spawnAttr.hasTag ctx.env resolved then
           match ctx.env.find? resolved with
           | some info =>
             match lastParamType info.type with
@@ -824,6 +910,7 @@ private meta def fieldTypeFor (ctx : Ctx) (f : Name) (b : Bind) (rest : List Ite
   | .chanRecvRes elem => `(LeanIn.Task.Sync.RecvResult $elem)
   | .spawnCell elem => `(LeanIn.Runtime.RawCell $elem)
   | .spawnJoin elem => pure elem
+  | .spawnAwaitRes r => pure r
   | .typed ty => pure ty
   | .conn => Macro.throwError s!"async: the connection `{f}` cannot be a state field"
   | .pureB =>
@@ -890,6 +977,7 @@ private meta def resultBind (scope : List (Name × Bind)) (eff : Eff) : Bind :=
   | .chanRecvOp _ _ (some elem) => .chanRecvRes elem
   | .chanRecvOp _ _ none => .pureB
   | .spawn _ _ _ res => .spawnCell res
+  | .spawnAwait _ _ _ res => .spawnAwaitRes res
   | .join h => joinResultBind scope h
   | .runMachine .. | .runMachineResult .. | .awaitOp .. => .pureB
   | _ => .pureB
@@ -984,6 +1072,24 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
         | some c => `(fun e => ($(mkIdent c)).fail e)
         | none => `(fun e => throw e)
     `($fn $argTs*
+      ({ done := $k, fail := $fail } : LeanIn.Async.CompletionOf $(ctx.raiseTy) _))
+  | .spawnAwait push fn args _ =>
+    -- A spawn-awaited machine: the caller's own continuation is the completion the generator fills, so
+    -- the child's terminal step calls it inline on its completing thread — the parent suspends here and
+    -- nothing returns a handle. The fail slot is the caller's fail routing, one raise type per family.
+    let bv := bnd.getD `v
+    let argTs := args.toArray
+    let k ← annot bv
+    let fail ← match ctx.failTo with
+      | some route => do
+        let eId := mkIdent (freshFailArg route)
+        let eTerm : Term := ⟨eId.raw⟩
+        let jump ← jumpToCatch ctx route eTerm
+        `(fun $eId => $jump)
+      | none => match ctx.done with
+        | some c => `(fun e => ($(mkIdent c)).fail e)
+        | none => `(fun e => throw e)
+    `($fn $push $argTs*
       ({ done := $k, fail := $fail } : LeanIn.Async.CompletionOf $(ctx.raiseTy) _))
   | .spawn push fn args _ =>
     -- A spawned machine: the spawner allocates the completion cell, pushes the machine's first step onto
@@ -1465,8 +1571,20 @@ elab_rules : command
     ($(mkIdent c.getId) : $cty) $binders* :
       IO (LeanIn.Runtime.RawCell (Except $raiseTy $res)) := $body)
   Lean.Elab.Command.elabCommand spawnCmd
+  -- The spawn-awaiter: the child starts through the executor's inject and its terminal step calls the
+  -- caller's own completion inline on its completing thread — no cell in the resume path.
+  let spawnAwaitn := mkIdent ((n.getId ++ `spawnAwait).eraseMacroScopes)
+  let spawnAwaitBody ← `(do
+    ($pushId (LeanIn.Task.Item.ofAction
+      ($runn $(mkIdent c.getId) $ids* $doneId))))
+  let spawnAwaitCmd ← `(def $spawnAwaitn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+    ($pushId : LeanIn.Task.Item → BaseIO Unit)
+    ($(mkIdent c.getId) : $cty) $binders* ($doneId : $doneTy) : IO Unit := $spawnAwaitBody)
+  Lean.Elab.Command.elabCommand spawnAwaitCmd
   modifyEnv fun env =>
     LeanIn.Async.spawnAttr.ext.addEntry env (declaredName env (ctx.ns ++ (n.getId ++ `spawn)))
+  modifyEnv fun env =>
+    LeanIn.Async.spawnAttr.ext.addEntry env (declaredName env (ctx.ns ++ (n.getId ++ `spawnAwait)))
   modifyEnv fun env =>
     LeanIn.Async.machineAttr.ext.addEntry env (declaredName env (ctx.ns ++ (n.getId ++ `run)))
 
