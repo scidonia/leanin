@@ -435,8 +435,13 @@ promise.
   `tests/async-diagnostics/chan-recv-unlearnable.lean`, not by a runtime scenario here.
 - The scenarios assert only the delivered result of a single receive or send per machine, the value the probe
   sent, the same-run ascribed controls, and, in AJ1, the joined success value and thrown callee error across a
-  second suspension. They do not assert capacity-full refusal, close semantics, cancellation, continuation
-  affinity, or raced channel-or-timer waiting outside AR1/AR2.
+  second suspension. Continuation affinity and the close and cancellation arms of an awaited typed receive are
+  asserted by AA1-AA3 (AA3 pinning the no-withdrawal clause: a cancelled body's parked recv is still served,
+  its body still completes, and the later message is consumed), and AR1/AR2 cover the race loser arms
+  (close-settled and post-race-send consumed). What remains unasserted is capacity-full refusal, tie-breaking
+  between race sides that are both already resolved, wrapper-level continuation affinity or cancellation, the
+  cancel-before-root-fires ordering, multi-carrier placement, and the further limits each scenario's own
+  section names.
 - AA1 and AA2 assert continuation affinity only for one awaited typed receive against one single-carrier
   metered executor, woken from one foreign stock-task thread by `trySend` (AA1) or `close` (AA2), with the
   ordering fixed by gates rather than timing. They assert the record's own `continuationTid = carrierTid`
