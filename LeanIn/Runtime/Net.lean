@@ -204,6 +204,61 @@ the close-specific `IO.Error` and the descriptor is never duplicated or adopted.
 def Conn.rehome (c : Conn) (target : Io.CarrierLoop) : Task.EAsync IO.Error Conn :=
   Io.rehome c target
 
+/-- **The process's own standard output as an async connection.** The first awaiting call adopts descriptor `1`
+on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
+the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
+again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
+`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
+whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
+performs no adoption at all.
+
+`selfStdout` is the same full stream record as every other carrier: pair the returned connection with
+`LeanIn.Net.Pipe.connectedStream`, whose `recv?` field is present, but reading your own output channel has no
+sensible consumer, so that cancelable-read field is available and not expected to be driven on this end. The
+record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
+queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
+sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. -/
+def selfStdout : Task.EAsync IO.Error Conn :=
+  Io.selfStdoutEntry
+
+/-- **The process's own standard input as an async connection.** The first awaiting call adopts descriptor `0`
+on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
+the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
+again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
+`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
+whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
+performs no adoption at all.
+
+`selfStdin` is the full stream record: pair the returned connection with `LeanIn.Net.Pipe.connectedStream`,
+whose `recv?` field is present, so cancelable reads are available on the input channel. A send on the returned
+connection, when used, follows the same whole-send rule as the output channels: one send is one `uv_write`, libuv
+queues concurrent writes in FIFO whole-request order, and grouping across separate sends is caller discipline
+rather than a runtime guarantee. -/
+def selfStdin : Task.EAsync IO.Error Conn :=
+  Io.selfStdinEntry
+
+/-- **The process's own standard error as an async connection.** The first awaiting call adopts descriptor `2`
+on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
+the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
+again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
+`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
+whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
+performs no adoption at all.
+
+`selfStderr` is the same full stream record as every other carrier: pair the returned connection with
+`LeanIn.Net.Pipe.connectedStream`, whose `recv?` field is present, but reading your own error channel has no
+sensible consumer, so that cancelable-read field is available and not expected to be driven on this end. The
+record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
+queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
+sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. -/
+def selfStderr : Task.EAsync IO.Error Conn :=
+  Io.selfStderrEntry
+
 /-! ## The pinned boundary
 
 A pinned computation belongs to the carrier that owns its connection. Its representation is one runtime step
