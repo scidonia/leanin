@@ -11060,7 +11060,7 @@ private def deadlineCancelDc6 : IO UInt32 := do
   return 0
 
 
-/-! ## Signals as executor events (`--signal SG1`…`SG3`)
+/-! ## Signals as executor events (`--signal SG1`…`SG4`)
 
 The controls client for the per-delivery signal watcher family: one record line
 `record:signal|case=<SG-id>|<key>=<value>|...` printed last, progress markers
@@ -11095,6 +11095,43 @@ private def SignalEvent.signal (ev : SignalEvent) : IO Unit := do
 
 private def SignalEvent.wait (ev : SignalEvent) : IO Unit := do
   ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+private def SignalEvent.isSet (ev : SignalEvent) : IO Bool :=
+  ev.state.atomically do pure (← get)
+
+/-- One scenario's ordered observation log: each event takes the next value of one monotone sequence
+counter under the same lock that appends it, so a relation between "delivery resolved", "scope
+cancelled", "stop started/returned" and "watcher retired" is read from the recorded order rather than
+from a clock or a constant. -/
+private structure SignalOrder where
+  state : Std.Mutex (Nat × List (Nat × String))
+
+private def SignalOrder.new : IO SignalOrder := do
+  return { state := ← Std.Mutex.new ((0 : Nat), ([] : List (Nat × String))) }
+
+private def SignalOrder.add (o : SignalOrder) (name : String) : IO Unit :=
+  o.state.atomically do
+    let (next, xs) ← get
+    set (next + 1, xs ++ [(next, name)])
+
+private def SignalOrder.snapshot (o : SignalOrder) : IO (List (Nat × String)) :=
+  o.state.atomically do pure (← get).2
+
+/-- Whether `first` was logged before `second` (both present). -/
+private def signalOrderBefore (events : List (Nat × String)) (first second : String) : Bool :=
+  match events.find? (fun p => p.2 == first), events.find? (fun p => p.2 == second) with
+  | some (i, _), some (j, _) => i < j
+  | _, _ => false
+
+/-- Bounded spin, with no delay, until `ready` holds: a blocked or lost event yields `false` and a
+recorded pending field rather than a sleep or an unbounded wait. -/
+private def signalWaitFlag (maxSpins : Nat) (ready : IO Bool) : IO Bool := do
+  let mut ok ← ready
+  let mut spins := 0
+  while !ok && spins < maxSpins do
+    ok ← ready
+    spins := spins + 1
+  return ok
 
 /-- A stage marker on stdout, flushed as written, so a watchdog kill leaves the last stage reached. -/
 private def signalStage (scenario name : String) : IO Unit := do
@@ -11338,6 +11375,114 @@ private def signalSG2 : IO UInt32 :=
     let finalResolutions ← w2.resolutionCount
     return .ok s!"record:signal|case=SG2|controlResolve={controlResolve}|gapResolutions={gapResolutions}|finalResolve={finalResolve}|finalResolutions={finalResolutions}"
 
+/-- The initiated-stop delivery signum: SIGTERM (15 on Linux), delivered to the armed triggering watcher so
+its resolving task triggers the stop. -/
+private def signalTerm : Nat := 15
+
+/-- The SG4 triggering watcher body: arm one SIGTERM per-delivery watcher on the carrier, await its delivery,
+record the settled outcome and its resolution count, log `deliveryResolved` when the awaitable settled with a
+positive delivered signum (or `triggerNonDelivery` otherwise), cancel the root scope, log `scopeCancelled`,
+trigger the stop (`Runtime.Io.stop`, which aborts every carrier loop and retires the still-armed watcher), log
+`stopReturned`, and signal `done`. The done event is signalled on every exit so the mode reports a
+pending/error record instead of hanging. -/
+private def signalStopTriggerBody (signum : Nat) (state : SignalWatchState)
+    (rootScope : Runtime.Scope) (order : SignalOrder) (done : SignalEvent) :
+    LeanIn.Task.Async (Except IO.Error Int) := do
+  match ← Runtime.Io.armSignalWatcher signum with
+  | .error err =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let _ ← LeanIn.Task.Async.ofIO (state.settle (.error err))
+      let _ ← LeanIn.Task.Async.ofIO (order.add "triggerNonDelivery")
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal done)
+      pure (.error err)
+  | .ok w =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let value ← Runtime.Io.SignalWatcher.await w
+      let delivered := match value with
+        | .ok n => decide (n > 0)
+        | .error _ => false
+      let _ ← LeanIn.Task.Async.ofIO (state.settle value)
+      let _ ← LeanIn.Task.Async.ofIO
+        (order.add (if delivered then "deliveryResolved" else "triggerNonDelivery"))
+      let _ ← LeanIn.Task.Async.ofIO (Runtime.Scope.cancelNow rootScope)
+      let _ ← LeanIn.Task.Async.ofIO (order.add "scopeCancelled")
+      let _ ← LeanIn.Task.Async.ofIO (order.add "stopStarting")
+      let _ ← LeanIn.Task.Async.ofIO (Runtime.Io.stop)
+      let _ ← LeanIn.Task.Async.ofIO (order.add "stopReturned")
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal done)
+      pure value
+
+/-- The SG4 still-armed watcher body: arm one SIGWINCH per-delivery watcher on the same carrier and await its
+settlement. It logs `retirementResolved` when the awaitable settled with the teardown sentinel `ok:0` (or
+`victimNonRetirement` otherwise), so the record's ordering relation is read from the observed settlement
+sequence. -/
+private def signalStopVictimBody (signum : Nat) (state : SignalWatchState)
+    (order : SignalOrder) : LeanIn.Task.Async (Except IO.Error Int) := do
+  match ← Runtime.Io.armSignalWatcher signum with
+  | .error err =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let _ ← LeanIn.Task.Async.ofIO (state.settle (.error err))
+      let _ ← LeanIn.Task.Async.ofIO (order.add "victimNonRetirement")
+      pure (.error err)
+  | .ok w =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let value ← Runtime.Io.SignalWatcher.await w
+      let retired := match value with
+        | .ok n => decide (n == 0)
+        | .error _ => false
+      let _ ← LeanIn.Task.Async.ofIO (state.settle value)
+      let _ ← LeanIn.Task.Async.ofIO
+        (order.add (if retired then "retirementResolved" else "victimNonRetirement"))
+      pure value
+
+/-- **SG4 — stop-path retirement under drain-settlement ordering.** One self-raised SIGTERM resolves the
+triggering watcher's awaitable with `ok:15`; the resolving task cancels the root scope and triggers the stop
+(`Runtime.Io.stop`), whose carrier-loop abort retires a second still-armed SIGWINCH watcher exactly once with
+`ok:0`. The record binds the triggering watcher's own settled value and count, the still-armed watcher's own
+retired value and count, and the ordering relations between delivery resolution, root-scope cancellation and
+the stop's retirement (`deliverBeforeRetire`, `scopeAfterResolve`). -/
+private def signalSG4 : IO UInt32 :=
+  runSignalScenario "SG4" fun e carriers => do
+    signalStage "SG4" "start"
+    let trigger ← SignalWatchState.new
+    let victim ← SignalWatchState.new
+    let order ← SignalOrder.new
+    let done ← SignalEvent.new
+    let rootScope ← Runtime.Scope.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal
+      (signalStopTriggerBody signalTerm trigger rootScope order done)
+    SignalEvent.wait trigger.armed
+    let _ ← Runtime.spawn e Runtime.Priority.normal
+      (signalStopVictimBody signalWinch victim order)
+    SignalEvent.wait victim.armed
+    signalStage "SG4" "armed"
+    let before ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before 2
+    signalStage "SG4" "advanced"
+    let retireArmed ← SignalEvent.isSet victim.armed
+    let raiser ← SignalRaiser.start signalTerm
+    let rc ← raiser.fire
+    if rc != 0 then
+      return .error s!"npUvRaise({signalTerm}) returned {rc}"
+    signalStage "SG4" "raised"
+    let _ ← signalWaitFlag 50000000 (do
+      return (← SignalEvent.isSet done) && (← victim.resultNow).isSome)
+    signalStage "SG4" "settled"
+    let events ← order.snapshot
+    let deliverBeforeRetire := signalOrderBefore events "deliveryResolved" "retirementResolved"
+    let scopeAfterResolve := signalOrderBefore events "deliveryResolved" "scopeCancelled"
+    let scopeCancelled ← Runtime.Scope.cancelled? rootScope
+    let stopReturned ← SignalEvent.isSet done
+    let deliverResolve ← match ← trigger.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let deliverResolutions ← trigger.resolutionCount
+    let retireResolve ← match ← victim.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let retireResolutions ← victim.resolutionCount
+    return .ok s!"record:signal|case=SG4|deliverResolve={deliverResolve}|deliverResolutions={deliverResolutions}|deliverBeforeRetire={if deliverBeforeRetire then "yes" else "no"}|scopeCancelled={if scopeCancelled then "yes" else "no"}|scopeAfterResolve={if scopeAfterResolve then "yes" else "no"}|retireArmed={if retireArmed then "yes" else "no"}|retireResolve={retireResolve}|retireResolutions={retireResolutions}|stopReturned={if stopReturned then "yes" else "no"}"
+
 /-- **SG3 — N watchers, one signal.** Two separate arms for SIGWINCH on the same carrier both resolve exactly
 once from a single delivery. -/
 private def signalSG3 : IO UInt32 :=
@@ -11473,8 +11618,9 @@ def runMode (args : List String) : IO UInt32 := do
     | [] | "SG1" :: _ => return ← signalSG1
     | "SG2" :: _ => return ← signalSG2
     | "SG3" :: _ => return ← signalSG3
+    | "SG4" :: _ => return ← signalSG4
     | _ =>
-      IO.eprintln "controls --signal takes SG1, SG2 or SG3"
+      IO.eprintln "controls --signal takes SG1, SG2, SG3 or SG4"
       return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=
