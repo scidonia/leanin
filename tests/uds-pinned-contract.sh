@@ -4,6 +4,9 @@
 #   nix develop -c bash tests/uds-pinned-contract.sh UP1
 #   nix develop -c bash tests/uds-pinned-contract.sh UP2
 #   nix develop -c bash tests/uds-pinned-contract.sh UP3
+#   nix develop -c bash tests/uds-pinned-contract.sh UP4
+#   nix develop -c bash tests/uds-pinned-contract.sh UP5
+#   nix develop -c bash tests/uds-pinned-contract.sh UP6
 #
 # The fixture builds the link objects it consumes — the `:o` facet of the Unix-domain module and of the pipe
 # module, which building the modules themselves does not produce — together with the tcpClient target, compiles a
@@ -93,11 +96,11 @@ driver_status() {
 }
 
 [ "$#" -eq 1 ] ||
-  setup_error "expected one scenario id" "usage: nix develop -c bash tests/uds-pinned-contract.sh <UP1|UP2|UP3>"
+  setup_error "expected one scenario id" "usage: nix develop -c bash tests/uds-pinned-contract.sh <UP1|UP2|UP3|UP4|UP5|UP6>"
 scenario="$1"
 case "$scenario" in
-UP1 | UP2 | UP3) : ;;
-*) setup_error "unknown scenario '$scenario'" "known: UP1, UP2, UP3" ;;
+UP1 | UP2 | UP3 | UP4 | UP5 | UP6) : ;;
+*) setup_error "unknown scenario '$scenario'" "known: UP1, UP2, UP3, UP4, UP5, UP6" ;;
 esac
 
 tmp="$(mktemp -d)"
@@ -235,19 +238,54 @@ assert_hex_len() {
     then_failed "$what length [$len] is not the byte count $bytes of its own hex payload"
 }
 
-# parse_lane_refusal <text> <what> — parse the `PinnedConn.<op>` owner refusal voice into PARSED_ATTEMPT and
-# PARSED_OWNER. The whole sentence is matched, so a different route's refusal text or an absent-identity variant
-# fails rather than yielding a plausible owner index.
+# hex_len_ok <hex> <len> — the predicate form of assert_hex_len, returning 1 rather than exiting so scenario
+# field-binding predicates and their same-run controls share the exact relation.
+hex_len_ok() {
+  local hex="$1" len="$2" bytes
+  case "$hex" in
+  *[!0-9a-fA-F]*) return 1 ;;
+  esac
+  [ $(( ${#hex} % 2 )) -eq 0 ] || return 1
+  bytes=$(( ${#hex} / 2 ))
+  [ "$len" = "$bytes" ]
+}
+
+# lane_refusal_parse <voice> <text> — parse an exact `PinnedConn.<op>` owner refusal sentence into PARSED_ATTEMPT
+# and PARSED_OWNER, returning 1 when the voice or the sentence does not match. The whole sentence is matched, so
+# a different route's voice or the absent-identity arm fails rather than yielding a plausible owner index.
 PARSED_ATTEMPT=""
 PARSED_OWNER=""
-parse_lane_refusal() {
-  local text="$1" what="$2"
-  if [[ "$text" =~ ^PinnedConn\.send:\ the\ step\ is\ firing\ on\ worker\ ([0-9]+),\ not\ the\ owner\ worker\ ([0-9]+)\ \(or\ it\ is\ on\ another\ executor\)$ ]]; then
-    PARSED_ATTEMPT="${BASH_REMATCH[1]}"
-    PARSED_OWNER="${BASH_REMATCH[2]}"
-  else
-    then_failed "$what refusal text is not the PinnedConn owner-refusal voice: [$text]"
+lane_refusal_parse() {
+  local voice="$1" text="$2"
+  PARSED_ATTEMPT=""
+  PARSED_OWNER=""
+  case "$voice" in
+  PinnedConn.send)
+    [[ "$text" =~ ^PinnedConn\.send:\ the\ step\ is\ firing\ on\ worker\ ([0-9]+),\ not\ the\ owner\ worker\ ([0-9]+)\ \(or\ it\ is\ on\ another\ executor\)$ ]] ||
+      return 1
+    ;;
+  PinnedConn.recv)
+    [[ "$text" =~ ^PinnedConn\.recv:\ the\ step\ is\ firing\ on\ worker\ ([0-9]+),\ not\ the\ owner\ worker\ ([0-9]+)\ \(or\ it\ is\ on\ another\ executor\)$ ]] ||
+      return 1
+    ;;
+  *) return 1 ;;
+  esac
+  PARSED_ATTEMPT="${BASH_REMATCH[1]}"
+  PARSED_OWNER="${BASH_REMATCH[2]}"
+  return 0
+}
+
+# parse_lane_refusal_voice <voice> <text> <what> — assert the exact operation-voice owner refusal sentence.
+parse_lane_refusal_voice() {
+  local voice="$1" text="$2" what="$3"
+  if ! lane_refusal_parse "$voice" "$text"; then
+    then_failed "$what refusal text is not the $voice owner-refusal voice: [$text]"
   fi
+}
+
+# parse_lane_refusal <text> <what> — the landed send-voice entry point kept for UP1/UP2.
+parse_lane_refusal() {
+  parse_lane_refusal_voice "PinnedConn.send" "$1" "$2"
 }
 
 # --- build inputs, route probe, and the temporary driver -----------------------------------------
@@ -279,6 +317,31 @@ probe_absent() {
       *"unknown identifier"*"LeanIn.Runtime.Io.connectPipePinnedChecked"*) [ "$id" = UP3 ] || return 1 ;;
       *"invalid field"*"LeanIn.Runtime.Io.connectPipePinnedChecked"*) [ "$id" = UP3 ] || return 1 ;;
       *"unknown constant"*"LeanIn.Runtime.Io.connectPipePinnedChecked"*) [ "$id" = UP3 ] || return 1 ;;
+      *"Unknown identifier \`LeanIn.Runtime.PinnedStream\`"*) [ "$id" = UP4 ] || [ "$id" = UP5 ] || [ "$id" = UP6 ] || return 1 ;;
+      *"unknown identifier"*"LeanIn.Runtime.PinnedStream"*) [ "$id" = UP4 ] || [ "$id" = UP5 ] || [ "$id" = UP6 ] || return 1 ;;
+      *"invalid field"*"LeanIn.Runtime.PinnedStream"*) [ "$id" = UP4 ] || [ "$id" = UP5 ] || [ "$id" = UP6 ] || return 1 ;;
+      *"unknown constant"*"LeanIn.Runtime.PinnedStream"*) [ "$id" = UP4 ] || [ "$id" = UP5 ] || [ "$id" = UP6 ] || return 1 ;;
+      *"Unknown constant"*"LeanIn.Runtime.PinnedStream"*) [ "$id" = UP4 ] || [ "$id" = UP5 ] || [ "$id" = UP6 ] || return 1 ;;
+      *"Unknown identifier \`LeanIn.Runtime.PinnedConn.stream\`"*) [ "$id" = UP4 ] || [ "$id" = UP5 ] || [ "$id" = UP6 ] || return 1 ;;
+      *"unknown identifier"*"LeanIn.Runtime.PinnedConn.stream"*) [ "$id" = UP4 ] || [ "$id" = UP5 ] || [ "$id" = UP6 ] || return 1 ;;
+      *"invalid field"*"LeanIn.Runtime.PinnedConn.stream"*) [ "$id" = UP4 ] || [ "$id" = UP5 ] || [ "$id" = UP6 ] || return 1 ;;
+      *"unknown constant"*"LeanIn.Runtime.PinnedConn.stream"*) [ "$id" = UP4 ] || [ "$id" = UP5 ] || [ "$id" = UP6 ] || return 1 ;;
+      *"Unknown constant"*"LeanIn.Runtime.PinnedConn.stream"*) [ "$id" = UP4 ] || [ "$id" = UP5 ] || [ "$id" = UP6 ] || return 1 ;;
+      *"Unknown identifier \`LeanIn.Runtime.PinnedBufReader\`"*) [ "$id" = UP6 ] || return 1 ;;
+      *"unknown identifier"*"LeanIn.Runtime.PinnedBufReader"*) [ "$id" = UP6 ] || return 1 ;;
+      *"invalid field"*"LeanIn.Runtime.PinnedBufReader"*) [ "$id" = UP6 ] || return 1 ;;
+      *"unknown constant"*"LeanIn.Runtime.PinnedBufReader"*) [ "$id" = UP6 ] || return 1 ;;
+      *"Unknown constant"*"LeanIn.Runtime.PinnedBufReader"*) [ "$id" = UP6 ] || return 1 ;;
+      *"Unknown identifier \`LeanIn.Runtime.PinnedBufReader.create\`"*) [ "$id" = UP6 ] || return 1 ;;
+      *"unknown identifier"*"LeanIn.Runtime.PinnedBufReader.create"*) [ "$id" = UP6 ] || return 1 ;;
+      *"invalid field"*"LeanIn.Runtime.PinnedBufReader.create"*) [ "$id" = UP6 ] || return 1 ;;
+      *"unknown constant"*"LeanIn.Runtime.PinnedBufReader.create"*) [ "$id" = UP6 ] || return 1 ;;
+      *"Unknown constant"*"LeanIn.Runtime.PinnedBufReader.create"*) [ "$id" = UP6 ] || return 1 ;;
+      *"Unknown identifier \`LeanIn.Runtime.PinnedBufReader.read\`"*) [ "$id" = UP6 ] || return 1 ;;
+      *"unknown identifier"*"LeanIn.Runtime.PinnedBufReader.read"*) [ "$id" = UP6 ] || return 1 ;;
+      *"invalid field"*"LeanIn.Runtime.PinnedBufReader.read"*) [ "$id" = UP6 ] || return 1 ;;
+      *"unknown constant"*"LeanIn.Runtime.PinnedBufReader.read"*) [ "$id" = UP6 ] || return 1 ;;
+      *"Unknown constant"*"LeanIn.Runtime.PinnedBufReader.read"*) [ "$id" = UP6 ] || return 1 ;;
       *"Unknown identifier \`LeanIn.Net.Unix.servePinned\`"*) [ "$id" = UP2 ] || return 1 ;;
       *"unknown identifier"*"LeanIn.Net.Unix.servePinned"*) [ "$id" = UP2 ] || return 1 ;;
       *"invalid field"*"LeanIn.Net.Unix.servePinned"*) [ "$id" = UP2 ] || return 1 ;;
@@ -351,6 +414,37 @@ private def probeConnectPipePinnedChecked (path : ByteArray) :
   LeanIn.Runtime.Io.connectPipePinnedChecked path 5000
 LEAN
     ;;
+  UP4 | UP5)
+    cat >"$tmp/RouteProbe.lean" <<'LEAN'
+import LeanIn
+import LeanIn.Net.Unix
+
+open LeanIn
+
+private def probePinnedStream (pc : LeanIn.Runtime.PinnedConn) :
+    LeanIn.Runtime.PinnedStream LeanIn.Runtime.PinnedConn :=
+  LeanIn.Runtime.PinnedConn.stream
+
+private def probePinnedStreamRead (pc : LeanIn.Runtime.PinnedConn)
+    (st : LeanIn.Runtime.PinnedStream LeanIn.Runtime.PinnedConn) :
+    LeanIn.Runtime.Pinned (Option ByteArray) :=
+  st.read pc 1
+LEAN
+    ;;
+  UP6)
+    cat >"$tmp/RouteProbe.lean" <<'LEAN'
+import LeanIn
+import LeanIn.Net.Unix
+
+open LeanIn
+
+private def probePinnedBufReader (st : LeanIn.Runtime.PinnedStream LeanIn.Runtime.PinnedConn)
+    (pc : LeanIn.Runtime.PinnedConn) :
+    LeanIn.Runtime.Pinned (Option ByteArray) := do
+  let r ← LeanIn.Runtime.PinnedBufReader.create st pc
+  LeanIn.Runtime.PinnedBufReader.read r 1
+LEAN
+    ;;
   esac
   bounded_build lake env lean --load-dynlib="$tmp/lp-atomic.so" --stdin -c "$tmp/RouteProbe.c" \
     <"$tmp/RouteProbe.lean" >"$log" 2>&1
@@ -399,8 +493,9 @@ unix_surface() {
   route_probe "$id"
 }
 
-driver_source() {
-  cat >"$1" <<'LEAN'
+driver_source() { # <output> <scenario>
+  local out="$1" id="$2"
+  cat >"$out" <<'LEAN'
 import LeanIn
 import LeanIn.Net.Pipe
 import LeanIn.Net.Unix
@@ -897,12 +992,312 @@ private def runUp2 (path0 path1 : ByteArray) : IO UInt32 := do
   stopJoin fields carriers
   say s!"uds|UP2|{String.intercalate "|" (← fields.get)}"
   return 0
+LEAN
+  case "$id" in
+  UP4 | UP5 | UP6)
+    cat >>"$out" <<'LEAN'
+
+/-! ## UP4 — on-lane consumer through the record -/
+
+private def up4Seg1 : ByteArray := "up4-seg1:alpha-0123456789\n".toUTF8
+private def up4Seg2 : ByteArray := "up4-seg2:beta-fedcba9876543210\n".toUTF8
+private def up4Seg3 : ByteArray := "up4-seg3:gamma-abcdef0123456789\n".toUTF8
+private def up4Reply : ByteArray := "up4-reply:ok!\n".toUTF8
+
+/-- Accumulate exactly `want` bytes across however many short reads the stream produces, asking only for the
+remaining count so a read cannot consume bytes belonging to a later segment. -/
+private partial def readExact {α : Type} (st : LeanIn.Runtime.PinnedStream α) (carrier : α)
+    (want : Nat) (acc : ByteArray) : LeanIn.Runtime.Pinned ByteArray := do
+  if want ≤ acc.size then return acc
+  match ← st.read carrier (want - acc.size).toUInt64 with
+  | none => return acc
+  | some chunk =>
+      if chunk.size == 0 then return acc
+      else readExact st carrier want (acc ++ chunk)
+
+private structure StreamDriveResult where
+  seg1 : ByteArray
+  seg2 : ByteArray
+  seg3 : ByteArray
+  writeReported : Nat
+  eos : Option ByteArray
+
+/-- The on-lane consumer, generic over the stream record: it names only `read` and `write` on `PinnedStream`. -/
+private def driveStream {α : Type} (st : LeanIn.Runtime.PinnedStream α) (carrier : α) :
+    LeanIn.Runtime.Pinned StreamDriveResult := do
+  let seg1 ← readExact st carrier up4Seg1.size ByteArray.empty
+  let seg2 ← readExact st carrier up4Seg2.size ByteArray.empty
+  let wrote ← st.write carrier up4Reply
+  let seg3 ← readExact st carrier up4Seg3.size ByteArray.empty
+  let eos ← st.read carrier (1 : UInt64)
+  return { seg1 := seg1, seg2 := seg2, seg3 := seg3, writeReported := wrote, eos := eos }
+
+private def up4Body (fields : IO.Ref (List String)) :
+    LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
+  let result ← driveStream LeanIn.Runtime.PinnedConn.stream pc
+  ownerIO pc do
+    addField fields "ownerWorker=0"
+    addField fields ("seg1Hex=" ++ hexBytes result.seg1)
+    addField fields ("seg1Len=" ++ toString result.seg1.size)
+    addField fields ("seg2Hex=" ++ hexBytes result.seg2)
+    addField fields ("seg2Len=" ++ toString result.seg2.size)
+    addField fields ("seg3Hex=" ++ hexBytes result.seg3)
+    addField fields ("seg3Len=" ++ toString result.seg3.size)
+    addField fields ("writtenHex=" ++ hexBytes up4Reply)
+    addField fields ("writtenLen=" ++ toString up4Reply.size)
+    addField fields ("writeReported=" ++ toString result.writeReported)
+    match result.eos with
+    | none => addField fields "eosRead=none"
+    | some chunk => addField fields ("eosRead=some:" ++ hexBytes chunk)
+
+private def up4Program {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (path0 : ByteArray) (fields : IO.Ref (List String)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let l ← LeanIn.Net.Unix.listener.bind path0
+  let hooks ← liftIO LeanIn.Runtime.Hooks.new
+  let serveTask ← liftIO (LeanIn.Runtime.spawnCallerLane e
+    (LeanIn.Net.Unix.servePinned e hooks l 1 (up4Body fields)))
+  let serveResult ← awaitTaskResult serveTask
+  match serveResult with
+  | .ok () => liftIO (addField fields "served=ok")
+  | .error err => liftIO (addFailure fields ("serve:" ++ errorKind err ++ ":" ++ errorText err))
+  let _ ← try LeanIn.Net.Unix.listener.close l catch _ => pure ()
+  pure ()
+
+private def runUp4 (path0 : ByteArray) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← LeanIn.Runtime.startCarriers e 2
+  let fields ← IO.mkRef ([] : List String)
+  let done ← Latch.new
+  let guarded : LeanIn.Task.EAsync IO.Error Unit := do
+    try
+      up4Program e path0 fields
+    catch err =>
+      liftIO (addFailure fields (errorKind err ++ ":" ++ errorText err))
+    liftIO done.signal
+  let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+  done.wait
+  stopJoin fields carriers
+  say s!"uds|UP4|{String.intercalate "|" (← fields.get)}"
+  return 0
+
+/-! ## UP5 — off-lane refusal through the record -/
+
+private def up5Request : ByteArray := "up5-echo-request\n".toUTF8
+private def up5AttemptPayload : ByteArray := "up5-offlane\n".toUTF8
+
+private def refusalCase (text : String) : String :=
+  if (text.splitOn "the step is firing on worker ").length > 1 then "worker"
+  else if (text.splitOn "the step carries no current firing identity").length > 1 then "noIdentity"
+  else "other"
+
+private def combinedRefusalCase (a b : Option String) : String :=
+  match a, b with
+  | some x, some y =>
+      let cx := refusalCase x
+      let cy := refusalCase y
+      if cx == "worker" && cy == "worker" then "worker"
+      else if cx == "noIdentity" || cy == "noIdentity" then "noIdentity"
+      else if cx == cy then cx else "mixed"
+  | _, _ => "missing"
+
+private partial def readRecordLine {α : Type} (st : LeanIn.Runtime.PinnedStream α) (carrier : α)
+    (acc : ByteArray) : LeanIn.Runtime.Pinned ByteArray := do
+  if acc.toList.any (fun b => b == (10 : UInt8)) then return acc
+  match ← st.read carrier (65536 : UInt64) with
+  | none => return acc
+  | some bs => readRecordLine st carrier (acc ++ bs)
+
+private def up5OwnerBody {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (pcRef : IO.Ref (Option LeanIn.Runtime.PinnedConn))
+    (fields : IO.Ref (List String))
+    (readyCell : LeanIn.Task.Join (Except IO.Error Unit))
+    (doneGate : DoneGate) : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
+  let st := LeanIn.Runtime.PinnedConn.stream
+  let data ← readRecordLine st pc ByteArray.empty
+  let wrote ← st.write pc data
+  ownerIO pc do
+    pcRef.set (some pc)
+    addField fields "ownerEcho=ok"
+    addField fields ("ownerReplyHex=" ++ hexBytes data)
+    addField fields ("ownerReplyLen=" ++ toString data.size)
+    addField fields ("ownerWriteReported=" ++ toString wrote)
+    addField fields "ownerWorker=0"
+    addField fields "offWorkerLane=1"
+    addField fields "offExecLane=0"
+  ownerIO pc (LeanIn.Task.Join.resolveFirst readyCell (lanePush e 0) (.ok ()))
+  let _ ← LeanIn.Runtime.PinnedConn.awaitLeaf pc (fun resume => doneGate.register resume)
+
+private def up5AttemptBody (pcRef : IO.Ref (Option LeanIn.Runtime.PinnedConn))
+    (fields : IO.Ref (List String)) (textRef : IO.Ref (Option String))
+    (tag : String) (isRead : Bool) :
+    LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun ownPc => do
+  let pc? ← ownerIO ownPc pcRef.get
+  match pc? with
+  | none => ownerIO ownPc (addField fields (tag ++ "=missing"))
+  | some pc =>
+      let st := LeanIn.Runtime.PinnedConn.stream
+      try
+        if isRead then
+          let _ ← st.read pc (16 : UInt64)
+          ownerIO ownPc (addField fields (tag ++ "=ok"))
+        else
+          let _ ← st.write pc up5AttemptPayload
+          ownerIO ownPc (addField fields (tag ++ "=ok"))
+      catch err =>
+        let text := errorText err
+        ownerIO ownPc do
+          addField fields (tag ++ "=refused")
+          addField fields (tag ++ "RefusalKind=" ++ errorKind err)
+          addField fields (tag ++ "RefusalText=" ++ text)
+          addField fields (tag ++ "RefusalOwner=" ++ natText (parseOwnerFromRefusal text))
+          addField fields (tag ++ "RefusalAttemptLane=" ++ natText (parseAttemptLaneFromRefusal text))
+          textRef.set (some text)
+
+private def up5Program {cap : Nat} (e e2 : LeanIn.Runtime.Executor cap)
+    (path0 path1 path2 : ByteArray) (fields : IO.Ref (List String)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let l ← LeanIn.Net.Unix.listener.bind path0
+  let hooks ← liftIO LeanIn.Runtime.Hooks.new
+  let pcRef ← liftIO (IO.mkRef (none : Option LeanIn.Runtime.PinnedConn))
+  let readyCell ← liftIO (LeanIn.Task.Join.new (α := Except IO.Error Unit))
+  let doneGate ← liftIO DoneGate.new
+  let offWorkerTextRef ← liftIO (IO.mkRef (none : Option String))
+  let offExecTextRef ← liftIO (IO.mkRef (none : Option String))
+  let serveTask ← liftIO (LeanIn.Runtime.spawnCallerLane e
+    (LeanIn.Net.Unix.servePinned e hooks l 1
+      (up5OwnerBody e pcRef fields readyCell doneGate)))
+  let readyCancel ← liftIO LeanIn.Task.Cancel.new
+  let readyTask : LeanIn.Task.Task (Except IO.Error Unit) := ⟨readyCell, readyCancel⟩
+  let _ ← LeanIn.Task.Async.await readyTask
+  runOnLaneOn e 1 (acceptAndServe e 1 path1
+    (up5AttemptBody pcRef fields offWorkerTextRef "offWorkerRead" true))
+  runOnLaneOn e2 0 (acceptAndServe e2 0 path2
+    (up5AttemptBody pcRef fields offExecTextRef "offExecWrite" false))
+  let wt ← liftIO offWorkerTextRef.get
+  let et ← liftIO offExecTextRef.get
+  liftIO (addField fields ("case=" ++ combinedRefusalCase wt et))
+  liftIO doneGate.signal
+  let serveResult ← awaitTaskResult serveTask
+  match serveResult with
+  | .ok () => pure ()
+  | .error err => liftIO (addFailure fields ("ownerServe:" ++ errorKind err ++ ":" ++ errorText err))
+  let _ ← try LeanIn.Net.Unix.listener.close l catch _ => pure ()
+  pure ()
+
+private def runUp5 (path0 path1 path2 : ByteArray) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let e2 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← LeanIn.Runtime.startCarriers e 2
+  let carriers2 ← LeanIn.Runtime.startCarriers e2 1
+  let fields ← IO.mkRef ([] : List String)
+  let done ← Latch.new
+  let guarded : LeanIn.Task.EAsync IO.Error Unit := do
+    try
+      up5Program e e2 path0 path1 path2 fields
+    catch err =>
+      liftIO (addFailure fields (errorKind err ++ ":" ++ errorText err))
+    liftIO done.signal
+  let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+  done.wait
+  stopJoin fields carriers
+  stopJoin fields carriers2
+  say s!"uds|UP5|{String.intercalate "|" (← fields.get)}"
+  return 0
+
+/-! ## UP6 — twin reader short reads, retention, EOS -/
+
+private def optHex : Option ByteArray → String
+  | some bs => hexBytes bs
+  | none => "none"
+
+private def optLen : Option ByteArray → String
+  | some bs => toString bs.size
+  | none => "-"
+
+private partial def drainReader {α : Type} (r : LeanIn.Runtime.PinnedBufReader α) (acc : ByteArray) :
+    LeanIn.Runtime.Pinned (ByteArray × String) := do
+  match ← LeanIn.Runtime.PinnedBufReader.read r (4096 : UInt64) with
+  | none => return (acc, "none")
+  | some bs =>
+      if bs.size == 0 then return (acc, "some-empty")
+      else drainReader r (acc ++ bs)
+
+private def up6Body (fields : IO.Ref (List String)) :
+    LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
+  let st := LeanIn.Runtime.PinnedConn.stream
+  let reader ← LeanIn.Runtime.PinnedBufReader.create st pc
+  let big? ← LeanIn.Runtime.PinnedBufReader.read reader (9000 : UInt64)
+  let slice? ← LeanIn.Runtime.PinnedBufReader.read reader (100 : UInt64)
+  let (tail, eos) ← drainReader reader ByteArray.empty
+  ownerIO pc do
+    let total := (big?.getD ByteArray.empty) ++ (slice?.getD ByteArray.empty) ++ tail
+    addField fields "ownerWorker=0"
+    addField fields ("bigHex=" ++ optHex big?)
+    addField fields ("bigLen=" ++ optLen big?)
+    addField fields ("sliceHex=" ++ optHex slice?)
+    addField fields ("sliceLen=" ++ optLen slice?)
+    addField fields ("tailHex=" ++ hexBytes tail)
+    addField fields ("tailLen=" ++ toString tail.size)
+    addField fields ("totalHex=" ++ hexBytes total)
+    addField fields ("totalLen=" ++ toString total.size)
+    addField fields ("eosAfterDrain=" ++ eos)
+
+private def up6Program {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (path0 : ByteArray) (fields : IO.Ref (List String)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let l ← LeanIn.Net.Unix.listener.bind path0
+  let hooks ← liftIO LeanIn.Runtime.Hooks.new
+  let serveTask ← liftIO (LeanIn.Runtime.spawnCallerLane e
+    (LeanIn.Net.Unix.servePinned e hooks l 1 (up6Body fields)))
+  let serveResult ← awaitTaskResult serveTask
+  match serveResult with
+  | .ok () => liftIO (addField fields "readerServed=ok")
+  | .error err => liftIO (addFailure fields ("readerServe:" ++ errorKind err ++ ":" ++ errorText err))
+  let _ ← try LeanIn.Net.Unix.listener.close l catch _ => pure ()
+  pure ()
+
+private def runUp6 (path0 : ByteArray) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← LeanIn.Runtime.startCarriers e 2
+  let fields ← IO.mkRef ([] : List String)
+  let done ← Latch.new
+  let guarded : LeanIn.Task.EAsync IO.Error Unit := do
+    try
+      up6Program e path0 fields
+    catch err =>
+      liftIO (addFailure fields (errorKind err ++ ":" ++ errorText err))
+    liftIO done.signal
+  let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+  done.wait
+  stopJoin fields carriers
+  say s!"uds|UP6|{String.intercalate "|" (← fields.get)}"
+  return 0
+LEAN
+    ;;
+  esac
+  cat >>"$out" <<'LEAN'
 
 end UdsPinnedContract
 
 public def main (args : List String) : IO UInt32 :=
   let bytes (s : String) : ByteArray := s.toUTF8
   match args with
+LEAN
+  if [ "$id" = UP4 ] || [ "$id" = UP5 ] || [ "$id" = UP6 ]; then
+    cat >>"$out" <<'LEAN'
+  | ["UP4", path0] =>
+      UdsPinnedContract.runUp4 (bytes path0)
+  | ["UP5", path0, path1, path2] =>
+      UdsPinnedContract.runUp5 (bytes path0) (bytes path1) (bytes path2)
+  | ["UP6", path0] =>
+      UdsPinnedContract.runUp6 (bytes path0)
+  | _ => do
+      IO.eprintln "usage: udsPinnedContract UP4 <path0> | UP5 <path0> <path1> <path2> | UP6 <path0>"
+      return 2
+LEAN
+  else
+    cat >>"$out" <<'LEAN'
   | ["UP1", echoPath, path0, path1, path2] =>
       UdsPinnedContract.runUp1 (bytes echoPath) (bytes path0) (bytes path1) (bytes path2)
   | ["UP2", path0, path1] =>
@@ -913,6 +1308,7 @@ public def main (args : List String) : IO UInt32 :=
       IO.eprintln "usage: udsPinnedContract UP1 <echoPath> <path0> <path1> <path2> | UP2 <path0> <path1> | UP3 <pathPinned> <pathEcho> <pathAccept>"
       return 2
 LEAN
+  fi
 }
 
 # build_and_link <scenario> — the existing targets the driver runs against, the interpreter library the compile
@@ -963,7 +1359,7 @@ build_and_link() {
   [ -f "$pipe_obj" ] || setup_error "missing link input: $pipe_obj" "run: nix develop -c lake build LeanIn.Net.Pipe:o"
   link_extra+=("$pipe_obj")
 
-  driver_source "$tmp/UdsPinnedDriver.lean"
+  driver_source "$tmp/UdsPinnedDriver.lean" "$id"
   bounded_build lake env lean --load-dynlib="$tmp/lp-atomic.so" --stdin -c "$tmp/UdsPinnedDriver.c" \
     <"$tmp/UdsPinnedDriver.lean" >"$tmp/driver-lean.log" 2>&1
   local rc=$?
@@ -1359,9 +1755,577 @@ up2() {
   note "UP2|ok|$rec|$peer_out"
 }
 
+# --- UP4-UP6 checks and peers --------------------------------------------------------------------
+
+# up4_relations_ok <sent1> <sent2> <sent3> <received> — the UP4 field-binding predicate over the current FIELDS:
+# the three consumer-read segments bind the peer's sent segments, the writer's returned count binds the byte
+# count of its own written hex, and the peer receives exactly that written hex.
+up4_relations_ok() {
+  local sent1="$1" sent2="$2" sent3="$3" received="$4"
+  local seg1 seg2 seg3 written written_len wrote
+  [ -z "${FIELDS[failure]+present}" ] || return 1
+  [ "${FIELDS[served]-}" = ok ] || return 1
+  [ "${FIELDS[ownerWorker]-}" = 0 ] || return 1
+  [ "${FIELDS[eosRead]-}" = none ] || return 1
+  seg1="${FIELDS[seg1Hex]-}"
+  seg2="${FIELDS[seg2Hex]-}"
+  seg3="${FIELDS[seg3Hex]-}"
+  written="${FIELDS[writtenHex]-}"
+  [ -n "$seg1" ] && [ -n "$seg2" ] && [ -n "$seg3" ] && [ -n "$written" ] || return 1
+  [ "$seg1" = "$sent1" ] || return 1
+  [ "$seg2" = "$sent2" ] || return 1
+  [ "$seg3" = "$sent3" ] || return 1
+  hex_len_ok "$seg1" "${FIELDS[seg1Len]-}" || return 1
+  hex_len_ok "$seg2" "${FIELDS[seg2Len]-}" || return 1
+  hex_len_ok "$seg3" "${FIELDS[seg3Len]-}" || return 1
+  hex_len_ok "$written" "${FIELDS[writtenLen]-}" || return 1
+  [ "$written" = "$received" ] || return 1
+  wrote="${FIELDS[writeReported]-}"
+  written_len="${FIELDS[writtenLen]-}"
+  [ "$wrote" = "$written_len" ] || return 1
+}
+
+up4_control() {
+  local good='uds|UP4|served=ok|ownerWorker=0|seg1Hex=6162|seg1Len=2|seg2Hex=6364|seg2Len=2|seg3Hex=6566|seg3Len=2|writtenHex=6f6b|writtenLen=2|writeReported=2|eosRead=none'
+  local sent1=6162 sent2=6364 sent3=6566 received=6f6b near rc
+  if ! ( parse_record "$good" 'uds|UP4|' 'the UP4 relations control record' >/dev/null 2>&1 ); then
+    setup_error "the UP4 relations detector control's well-formed record did not parse"
+  fi
+  (
+    parse_record "$good" 'uds|UP4|' 'the UP4 relations control record'
+    up4_relations_ok "$sent1" "$sent2" "$sent3" "$received"
+  ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] ||
+    setup_error "the UP4 relations detector rejected a well-formed record" \
+      "detector exit: [$rc]" \
+      "a detector that rejects a conforming record is a false control, not the scenario's Then"
+  for near in \
+    "${good/seg1Hex=6162/seg1Hex=6163}" \
+    "${good/writeReported=2/writeReported=3}"; do
+    if ! ( parse_record "$near" 'uds|UP4|' 'the UP4 relations control record' >/dev/null 2>&1 ); then
+      setup_error "the UP4 relations detector control's synthetic record did not parse" "record: [$near]"
+    fi
+    (
+      parse_record "$near" 'uds|UP4|' 'the UP4 relations control record'
+      up4_relations_ok "$sent1" "$sent2" "$sent3" "$received"
+    ) >/dev/null 2>&1
+    rc=$?
+    [ "$rc" -eq 1 ] ||
+      setup_error "the UP4 relations detector did not reject a synthetic defective record" \
+        "record: [$near] detector exit: [$rc]" \
+        "a detector that fails to fire on a defective record is a false control, not the scenario's Then"
+  done
+}
+
+# up5_relations_ok — the UP5 field-binding predicate over the current FIELDS: both refusals are the exact
+# operation-voice sentences with the declared lanes, the parsed indices bind the declared fields, and `case=worker`
+# distinguishes the different-worker sentence from the absent-identity arm.
+up5_relations_ok() {
+  local owner_worker=0 off_worker_lane=1 off_exec_lane=0
+  local ow_text oe_text ow_attempt ow_owner oe_attempt oe_owner
+  [ -z "${FIELDS[failure]+present}" ] || return 1
+  [ "${FIELDS[ownerEcho]-}" = ok ] || return 1
+  [ "${FIELDS[ownerWorker]-}" = "$owner_worker" ] || return 1
+  [ "${FIELDS[offWorkerLane]-}" = "$off_worker_lane" ] || return 1
+  [ "${FIELDS[offExecLane]-}" = "$off_exec_lane" ] || return 1
+  [ "${FIELDS[case]-}" = worker ] || return 1
+  [ "${FIELDS[offWorkerRead]-}" = refused ] || return 1
+  [ "${FIELDS[offExecWrite]-}" = refused ] || return 1
+  [ "${FIELDS[offExecLane]-}" = "${FIELDS[ownerWorker]-}" ] || return 1
+  hex_len_ok "${FIELDS[ownerReplyHex]-}" "${FIELDS[ownerReplyLen]-}" || return 1
+  [ -n "${FIELDS[ownerReplyHex]-}" ] || return 1
+  ow_text="${FIELDS[offWorkerReadRefusalText]-}"
+  oe_text="${FIELDS[offExecWriteRefusalText]-}"
+  lane_refusal_parse PinnedConn.recv "$ow_text" || return 1
+  ow_attempt="$PARSED_ATTEMPT"
+  ow_owner="$PARSED_OWNER"
+  lane_refusal_parse PinnedConn.send "$oe_text" || return 1
+  oe_attempt="$PARSED_ATTEMPT"
+  oe_owner="$PARSED_OWNER"
+  [ "$ow_attempt" = "$off_worker_lane" ] || return 1
+  [ "$ow_owner" = "$owner_worker" ] || return 1
+  [ "$oe_attempt" = "$off_exec_lane" ] || return 1
+  [ "$oe_owner" = "$owner_worker" ] || return 1
+  [ "${FIELDS[offWorkerReadRefusalAttemptLane]-}" = "$ow_attempt" ] || return 1
+  [ "${FIELDS[offWorkerReadRefusalOwner]-}" = "$ow_owner" ] || return 1
+  [ "${FIELDS[offExecWriteRefusalAttemptLane]-}" = "$oe_attempt" ] || return 1
+  [ "${FIELDS[offExecWriteRefusalOwner]-}" = "$oe_owner" ] || return 1
+  return 0
+}
+
+up5_control() {
+  local good='uds|UP5|ownerEcho=ok|ownerWorker=0|offWorkerLane=1|offExecLane=0|case=worker|ownerReplyHex=6162|ownerReplyLen=2|offWorkerRead=refused|offWorkerReadRefusalText=PinnedConn.recv: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)|offWorkerReadRefusalOwner=0|offWorkerReadRefusalAttemptLane=1|offExecWrite=refused|offExecWriteRefusalText=PinnedConn.send: the step is firing on worker 0, not the owner worker 0 (or it is on another executor)|offExecWriteRefusalOwner=0|offExecWriteRefusalAttemptLane=0'
+  local ow_voice='PinnedConn.recv: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)'
+  local ow_none='PinnedConn.recv: the step carries no current firing identity, so the owner lane cannot be checked'
+  local ow_swap='PinnedConn.recv: the step is firing on worker 0, not the owner worker 1 (or it is on another executor)'
+  local ow_wrong='Conn.servePinned: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)'
+  local near_none near_swap near_wrong near rc
+  if ! ( parse_record "$good" 'uds|UP5|' 'the UP5 relations control record' >/dev/null 2>&1 ); then
+    setup_error "the UP5 relations detector control's well-formed record did not parse"
+  fi
+  (
+    parse_record "$good" 'uds|UP5|' 'the UP5 relations control record'
+    up5_relations_ok
+  ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] ||
+    setup_error "the UP5 relations detector rejected a well-formed record" \
+      "detector exit: [$rc]" \
+      "a detector that rejects a conforming record is a false control, not the scenario's Then"
+  near_none="${good/offWorkerReadRefusalText=$ow_voice/offWorkerReadRefusalText=$ow_none}"
+  near_none="${near_none/case=worker/case=noIdentity}"
+  near_swap="${good/offWorkerReadRefusalText=$ow_voice/offWorkerReadRefusalText=$ow_swap}"
+  near_swap="${near_swap/offWorkerReadRefusalOwner=0/offWorkerReadRefusalOwner=1}"
+  near_swap="${near_swap/offWorkerReadRefusalAttemptLane=1/offWorkerReadRefusalAttemptLane=0}"
+  near_wrong="${good/offWorkerReadRefusalText=$ow_voice/offWorkerReadRefusalText=$ow_wrong}"
+  for near in "$near_none" "$near_swap" "$near_wrong"; do
+    if ! ( parse_record "$near" 'uds|UP5|' 'the UP5 relations control record' >/dev/null 2>&1 ); then
+      setup_error "the UP5 relations detector control's synthetic record did not parse" "record: [$near]"
+    fi
+    (
+      parse_record "$near" 'uds|UP5|' 'the UP5 relations control record'
+      up5_relations_ok
+    ) >/dev/null 2>&1
+    rc=$?
+    [ "$rc" -eq 1 ] ||
+      setup_error "the UP5 relations detector did not reject a synthetic defective record" \
+        "record: [$near] detector exit: [$rc]" \
+        "a detector that fails to fire on a defective record is a false control, not the scenario's Then"
+  done
+}
+
+# up6_windows_ok <sentHex> — the UP6 window-binding predicate over the current FIELDS: each read window binds
+# the peer's sent bytes at its scenario position, the total binds the whole payload, and every length field is
+# the byte count of its own hex.
+up6_windows_ok() {
+  local sent="$1"
+  local big_hex=$((9000 * 2)) slice_hex=$((100 * 2))
+  local total big slice tail
+  [ -z "${FIELDS[failure]+present}" ] || return 1
+  [ "${FIELDS[readerServed]-}" = ok ] || return 1
+  [ "${FIELDS[ownerWorker]-}" = 0 ] || return 1
+  [ "${FIELDS[eosAfterDrain]-}" = none ] || return 1
+  [ -n "$sent" ] || return 1
+  [ $(( ${#sent} % 2 )) -eq 0 ] || return 1
+  [ "${#sent}" -eq $((10000 * 2)) ] || return 1
+  total="${FIELDS[totalHex]-}"
+  big="${FIELDS[bigHex]-}"
+  slice="${FIELDS[sliceHex]-}"
+  tail="${FIELDS[tailHex]-}"
+  [ -n "$total" ] && [ -n "$big" ] && [ -n "$slice" ] && [ -n "$tail" ] || return 1
+  hex_len_ok "$big" "${FIELDS[bigLen]-}" || return 1
+  hex_len_ok "$slice" "${FIELDS[sliceLen]-}" || return 1
+  hex_len_ok "$tail" "${FIELDS[tailLen]-}" || return 1
+  hex_len_ok "$total" "${FIELDS[totalLen]-}" || return 1
+  [ "$total" = "$sent" ] || return 1
+  [ "$total" = "${big}${slice}${tail}" ] || return 1
+  [ "$big" = "${sent:0:$big_hex}" ] || return 1
+  [ "$slice" = "${sent:$big_hex:$slice_hex}" ] || return 1
+  [ "$tail" = "${sent:$((big_hex + slice_hex))}" ] || return 1
+  return 0
+}
+
+up6_control() {
+  local sent big slice tail total flipped total_alt good near_swap near_total near_len near rc
+  printf -v sent 'ab%.0s' {1..10000}
+  big="${sent:0:18000}"
+  slice="${sent:18000:200}"
+  tail="${sent:18200}"
+  total="$sent"
+  flipped="${total:0:1}"
+  if [ "$flipped" = a ]; then flipped=b; else flipped=a; fi
+  total_alt="${flipped}${total:1}"
+  good="uds|UP6|readerServed=ok|ownerWorker=0|bigHex=$big|bigLen=9000|sliceHex=$slice|sliceLen=100|tailHex=$tail|tailLen=900|totalHex=$total|totalLen=10000|eosAfterDrain=none"
+  near_swap="uds|UP6|readerServed=ok|ownerWorker=0|bigHex=$big|bigLen=9000|sliceHex=$tail|sliceLen=900|tailHex=$slice|tailLen=100|totalHex=$total|totalLen=10000|eosAfterDrain=none"
+  near_total="uds|UP6|readerServed=ok|ownerWorker=0|bigHex=$big|bigLen=9000|sliceHex=$slice|sliceLen=100|tailHex=$tail|tailLen=900|totalHex=$total_alt|totalLen=10000|eosAfterDrain=none"
+  near_len="uds|UP6|readerServed=ok|ownerWorker=0|bigHex=$big|bigLen=8999|sliceHex=$slice|sliceLen=100|tailHex=$tail|tailLen=900|totalHex=$total|totalLen=10000|eosAfterDrain=none"
+  if ! ( parse_record "$good" 'uds|UP6|' 'the UP6 window control record' >/dev/null 2>&1 ); then
+    setup_error "the UP6 window detector control's well-formed record did not parse"
+  fi
+  (
+    parse_record "$good" 'uds|UP6|' 'the UP6 window control record'
+    up6_windows_ok "$sent"
+  ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] ||
+    setup_error "the UP6 window detector rejected a well-formed record" \
+      "detector exit: [$rc]" \
+      "a detector that rejects a conforming record is a false control, not the scenario's Then"
+  for near in "$near_swap" "$near_total" "$near_len"; do
+    if ! ( parse_record "$near" 'uds|UP6|' 'the UP6 window control record' >/dev/null 2>&1 ); then
+      setup_error "the UP6 window detector control's synthetic record did not parse"
+    fi
+    (
+      parse_record "$near" 'uds|UP6|' 'the UP6 window control record'
+      up6_windows_ok "$sent"
+    ) >/dev/null 2>&1
+    rc=$?
+    [ "$rc" -eq 1 ] ||
+      setup_error "the UP6 window detector did not reject a synthetic defective record" \
+        "detector exit: [$rc]" \
+        "a detector that fails to fire on a defective record is a false control, not the scenario's Then"
+  done
+}
+
+start_up4_client() { # <sock> <out> <err>
+  local sock="$1" out="$2" err="$3"
+  bounded python3 -u -c '
+import socket, sys, time
+path = sys.argv[1]
+seg1 = b"up4-seg1:alpha-0123456789\n"
+seg2 = b"up4-seg2:beta-fedcba9876543210\n"
+seg3 = b"up4-seg3:gamma-abcdef0123456789\n"
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+last = None
+for _ in range(3000):
+    try:
+        s.connect(path)
+        last = None
+        break
+    except OSError as e:
+        last = e
+        time.sleep(0.01)
+if last is not None:
+    raise last
+s.sendall(seg1)
+s.sendall(seg2)
+received = b""
+while not received.endswith(b"\n"):
+    b = s.recv(4096)
+    if not b:
+        break
+    received += b
+s.sendall(seg3)
+s.close()
+print("udsPeer|UP4|sent1Hex=%s|sent1Len=%d|sent2Hex=%s|sent2Len=%d|sent3Hex=%s|sent3Len=%d|receivedHex=%s|receivedLen=%d"
+      % (seg1.hex(), len(seg1), seg2.hex(), len(seg2), seg3.hex(), len(seg3),
+         received.hex(), len(received)))
+' "$sock" >"$out" 2>"$err" &
+  peer_pids+=("$!")
+}
+
+start_up5_client() { # <sock> <out> <err>
+  local sock="$1" out="$2" err="$3"
+  bounded python3 -u -c '
+import socket, sys, time
+path = sys.argv[1]
+data = b"up5-echo-request\n"
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+last = None
+for _ in range(3000):
+    try:
+        s.connect(path)
+        last = None
+        break
+    except OSError as e:
+        last = e
+        time.sleep(0.01)
+if last is not None:
+    raise last
+s.sendall(data)
+received = b""
+while not received.endswith(b"\n"):
+    b = s.recv(4096)
+    if not b:
+        break
+    received += b
+s.close()
+print("udsPeer|UP5|sentHex=%s|sentLen=%d|receivedHex=%s|receivedLen=%d"
+      % (data.hex(), len(data), received.hex(), len(received)))
+' "$sock" >"$out" 2>"$err" &
+  peer_pids+=("$!")
+}
+
+start_up6_client() { # <sock> <out> <err>
+  local sock="$1" out="$2" err="$3"
+  bounded python3 -u -c '
+import socket, sys, time
+path = sys.argv[1]
+data = bytes(((i * 37 + 11) % 256) for i in range(10000))
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+last = None
+for _ in range(3000):
+    try:
+        s.connect(path)
+        last = None
+        break
+    except OSError as e:
+        last = e
+        time.sleep(0.01)
+if last is not None:
+    raise last
+s.sendall(data)
+s.close()
+print("udsPeer|UP6|sentHex=%s|sentLen=%d" % (data.hex(), len(data)))
+' "$sock" >"$out" 2>"$err" &
+  peer_pids+=("$!")
+}
+
+up4() {
+  local path0="$tmp/up4.sock"
+  local out rc rec peer_out peer_rc peer_pid
+  local served owner_worker eos_read write_reported
+  local seg1_hex seg1_len seg2_hex seg2_len seg3_hex seg3_len written_hex written_len
+  local peer_sent1 peer_sent1_len peer_sent2 peer_sent2_len peer_sent3 peer_sent3_len
+  local peer_received peer_received_len
+
+  up4_control
+  start_up4_client "$path0" "$tmp/up4.peer" "$tmp/up4.peer.err"
+  peer_pid="${peer_pids[${#peer_pids[@]}-1]}"
+
+  out="$(bounded "$driver" UP4 "$path0" 2>"$tmp/up4.err")"
+  rc=$?
+  driver_status "the UP4 driver" "$rc" "$out" "$tmp/up4.err"
+  rec="$(only_record "$out" "uds|UP4|" "the UP4 driver")"
+  parse_record "$rec" "uds|UP4|" "the UP4 driver record"
+  require_no_failure "the UP4 driver record"
+  bound_field served served "the UP4 driver record"
+  [ "$served" = ok ] ||
+    then_failed "UP4: the served field is [$served], not ok (record: $rec)"
+  bound_field owner_worker ownerWorker "the UP4 driver record"
+  [ "$owner_worker" = 0 ] ||
+    then_failed "UP4: ownerWorker is [$owner_worker], not the accepting carrier worker 0 (record: $rec)"
+  bound_field seg1_hex seg1Hex "the UP4 driver record"
+  bound_field seg1_len seg1Len "the UP4 driver record"
+  bound_field seg2_hex seg2Hex "the UP4 driver record"
+  bound_field seg2_len seg2Len "the UP4 driver record"
+  bound_field seg3_hex seg3Hex "the UP4 driver record"
+  bound_field seg3_len seg3Len "the UP4 driver record"
+  bound_field written_hex writtenHex "the UP4 driver record"
+  bound_field written_len writtenLen "the UP4 driver record"
+  bound_field write_reported writeReported "the UP4 driver record"
+  bound_field eos_read eosRead "the UP4 driver record"
+  assert_hex_len "$seg1_hex" "$seg1_len" "UP4 seg1"
+  assert_hex_len "$seg2_hex" "$seg2_len" "UP4 seg2"
+  assert_hex_len "$seg3_hex" "$seg3_len" "UP4 seg3"
+  assert_hex_len "$written_hex" "$written_len" "UP4 written"
+  [ -n "$seg1_hex" ] && [ -n "$seg2_hex" ] && [ -n "$seg3_hex" ] && [ -n "$written_hex" ] ||
+    then_failed "UP4: the consumer read or wrote an empty payload (record: $rec)"
+  [ "$eos_read" = none ] ||
+    then_failed "UP4: end of stream read as [$eos_read], not none (record: $rec)"
+
+  wait "$peer_pid"
+  peer_rc=$?
+  [ "$peer_rc" -eq 0 ] ||
+    then_failed "UP4: the peer did not complete its side (exit $peer_rc): $(cat "$tmp/up4.peer.err")"
+  peer_out="$(cat "$tmp/up4.peer")"
+  parse_record "$(only_record "$peer_out" "udsPeer|UP4|" "the UP4 peer")" \
+    "udsPeer|UP4|" "the UP4 peer record"
+  bound_field peer_sent1 sent1Hex "the UP4 peer record"
+  bound_field peer_sent1_len sent1Len "the UP4 peer record"
+  bound_field peer_sent2 sent2Hex "the UP4 peer record"
+  bound_field peer_sent2_len sent2Len "the UP4 peer record"
+  bound_field peer_sent3 sent3Hex "the UP4 peer record"
+  bound_field peer_sent3_len sent3Len "the UP4 peer record"
+  bound_field peer_received receivedHex "the UP4 peer record"
+  bound_field peer_received_len receivedLen "the UP4 peer record"
+  assert_hex_len "$peer_sent1" "$peer_sent1_len" "UP4 peer sent1"
+  assert_hex_len "$peer_sent2" "$peer_sent2_len" "UP4 peer sent2"
+  assert_hex_len "$peer_sent3" "$peer_sent3_len" "UP4 peer sent3"
+  assert_hex_len "$peer_received" "$peer_received_len" "UP4 peer received"
+  [ "$seg1_hex" = "$peer_sent1" ] ||
+    then_failed "UP4: seg1 [$seg1_hex] does not bind the peer's sent1 [$peer_sent1]"
+  [ "$seg2_hex" = "$peer_sent2" ] ||
+    then_failed "UP4: seg2 [$seg2_hex] does not bind the peer's sent2 [$peer_sent2]"
+  [ "$seg3_hex" = "$peer_sent3" ] ||
+    then_failed "UP4: seg3 [$seg3_hex] does not bind the peer's sent3 [$peer_sent3]"
+  [ "$written_hex" = "$peer_received" ] ||
+    then_failed "UP4: written [$written_hex] does not bind the peer's received [$peer_received]"
+  [ "$write_reported" = "$written_len" ] ||
+    then_failed "UP4: writeReported [$write_reported] is not the written byte count [$written_len]"
+  parse_record "$rec" "uds|UP4|" "the UP4 driver record"
+  if ! up4_relations_ok "$peer_sent1" "$peer_sent2" "$peer_sent3" "$peer_received"; then
+    then_failed "UP4: the driver record does not satisfy the UP4 field relations (record: $rec)"
+  fi
+  note "UP4|ok|$rec|$peer_out"
+}
+
+up5() {
+  local path0="$tmp/up5-echo.sock" path1="$tmp/up5-accept1.sock" path2="$tmp/up5-accept2.sock"
+  local out rc rec peer_out peer_rc echo_pid acc1_pid acc2_pid
+  local owner_echo owner_worker owner_reply_hex owner_reply_len owner_write_reported
+  local off_worker_lane off_exec_lane refusal_case
+  local off_worker_read off_exec_write off_worker_text off_exec_text
+  local off_worker_owner off_worker_attempt off_exec_owner off_exec_attempt
+  local parsed_attempt parsed_owner expected_text
+  local peer_sent peer_sent_len peer_received peer_received_len
+
+  up5_control
+  start_up5_client "$path0" "$tmp/up5.peer" "$tmp/up5.peer.err"
+  echo_pid="${peer_pids[${#peer_pids[@]}-1]}"
+  start_accept_client "$path1" "$tmp/up5-accept1.peer" "$tmp/up5-accept1.peer.err"
+  acc1_pid="${peer_pids[${#peer_pids[@]}-1]}"
+  start_accept_client "$path2" "$tmp/up5-accept2.peer" "$tmp/up5-accept2.peer.err"
+  acc2_pid="${peer_pids[${#peer_pids[@]}-1]}"
+
+  out="$(bounded "$driver" UP5 "$path0" "$path1" "$path2" 2>"$tmp/up5.err")"
+  rc=$?
+  driver_status "the UP5 driver" "$rc" "$out" "$tmp/up5.err"
+  rec="$(only_record "$out" "uds|UP5|" "the UP5 driver")"
+  parse_record "$rec" "uds|UP5|" "the UP5 driver record"
+  require_no_failure "the UP5 driver record"
+  bound_field owner_echo ownerEcho "the UP5 driver record"
+  [ "$owner_echo" = ok ] ||
+    then_failed "UP5: the owner-lane echo reported [$owner_echo], not ok (record: $rec)"
+  bound_field owner_worker ownerWorker "the UP5 driver record"
+  [ "$owner_worker" = 0 ] ||
+    then_failed "UP5: ownerWorker is [$owner_worker], not the accepting carrier worker 0 (record: $rec)"
+  bound_field off_worker_lane offWorkerLane "the UP5 driver record"
+  bound_field off_exec_lane offExecLane "the UP5 driver record"
+  [ "$off_worker_lane" != "$owner_worker" ] ||
+    then_failed "UP5: the off-worker lane [$off_worker_lane] is not a different worker index from the owner [$owner_worker]"
+  [ "$off_exec_lane" = "$owner_worker" ] ||
+    then_failed "UP5: the cross-executor attempt lane [$off_exec_lane] is not the equal worker index [$owner_worker]"
+  bound_field refusal_case case "the UP5 driver record"
+  [ "$refusal_case" = worker ] ||
+    then_failed "UP5: the refusal case field is [$refusal_case], not worker (record: $rec)"
+  bound_field owner_reply_hex ownerReplyHex "the UP5 driver record"
+  bound_field owner_reply_len ownerReplyLen "the UP5 driver record"
+  assert_hex_len "$owner_reply_hex" "$owner_reply_len" "UP5 owner reply"
+  [ -n "$owner_reply_hex" ] || then_failed "UP5: the owner echo read no bytes (record: $rec)"
+  bound_field owner_write_reported ownerWriteReported "the UP5 driver record"
+  [ "$owner_write_reported" = "$owner_reply_len" ] ||
+    then_failed "UP5: ownerWriteReported [$owner_write_reported] is not the echoed byte count [$owner_reply_len]"
+
+  bound_field off_worker_read offWorkerRead "the UP5 driver record"
+  [ "$off_worker_read" = refused ] ||
+    then_failed "UP5: the off-worker read reported [$off_worker_read], not refused (record: $rec)"
+  bound_field off_worker_text offWorkerReadRefusalText "the UP5 driver record"
+  parse_lane_refusal_voice "PinnedConn.recv" "$off_worker_text" "UP5 off-worker read"
+  parsed_attempt="$PARSED_ATTEMPT"
+  parsed_owner="$PARSED_OWNER"
+  [ "$parsed_attempt" = "$off_worker_lane" ] ||
+    then_failed "UP5: the off-worker refusal names attempt worker [$parsed_attempt], not [$off_worker_lane]"
+  [ "$parsed_owner" = "$owner_worker" ] ||
+    then_failed "UP5: the off-worker refusal names owner worker [$parsed_owner], not [$owner_worker]"
+  expected_text="PinnedConn.recv: the step is firing on worker ${off_worker_lane}, not the owner worker ${owner_worker} (or it is on another executor)"
+  [ "$off_worker_text" = "$expected_text" ] ||
+    then_failed "UP5: the off-worker refusal text [$off_worker_text] is not the exact landed sentence [$expected_text]"
+  bound_field off_worker_owner offWorkerReadRefusalOwner "the UP5 driver record"
+  bound_field off_worker_attempt offWorkerReadRefusalAttemptLane "the UP5 driver record"
+  [ "$off_worker_owner" = "$parsed_owner" ] ||
+    then_failed "UP5: offWorkerReadRefusalOwner [$off_worker_owner] does not bind the parsed owner [$parsed_owner]"
+  [ "$off_worker_attempt" = "$parsed_attempt" ] ||
+    then_failed "UP5: offWorkerReadRefusalAttemptLane [$off_worker_attempt] does not bind the parsed attempt [$parsed_attempt]"
+
+  bound_field off_exec_write offExecWrite "the UP5 driver record"
+  [ "$off_exec_write" = refused ] ||
+    then_failed "UP5: the cross-executor write reported [$off_exec_write], not refused (record: $rec)"
+  bound_field off_exec_text offExecWriteRefusalText "the UP5 driver record"
+  parse_lane_refusal_voice "PinnedConn.send" "$off_exec_text" "UP5 cross-executor write"
+  parsed_attempt="$PARSED_ATTEMPT"
+  parsed_owner="$PARSED_OWNER"
+  [ "$parsed_attempt" = "$off_exec_lane" ] ||
+    then_failed "UP5: the cross-executor refusal names attempt worker [$parsed_attempt], not [$off_exec_lane]"
+  [ "$parsed_owner" = "$owner_worker" ] ||
+    then_failed "UP5: the cross-executor refusal names owner worker [$parsed_owner], not [$owner_worker]"
+  expected_text="PinnedConn.send: the step is firing on worker ${off_exec_lane}, not the owner worker ${owner_worker} (or it is on another executor)"
+  [ "$off_exec_text" = "$expected_text" ] ||
+    then_failed "UP5: the cross-executor refusal text [$off_exec_text] is not the exact landed sentence [$expected_text]"
+  bound_field off_exec_owner offExecWriteRefusalOwner "the UP5 driver record"
+  bound_field off_exec_attempt offExecWriteRefusalAttemptLane "the UP5 driver record"
+  [ "$off_exec_owner" = "$parsed_owner" ] ||
+    then_failed "UP5: offExecWriteRefusalOwner [$off_exec_owner] does not bind the parsed owner [$parsed_owner]"
+  [ "$off_exec_attempt" = "$parsed_attempt" ] ||
+    then_failed "UP5: offExecWriteRefusalAttemptLane [$off_exec_attempt] does not bind the parsed attempt [$parsed_attempt]"
+
+  wait "$echo_pid"
+  peer_rc=$?
+  [ "$peer_rc" -eq 0 ] ||
+    then_failed "UP5: the echo peer did not complete its side (exit $peer_rc): $(cat "$tmp/up5.peer.err")"
+  peer_out="$(cat "$tmp/up5.peer")"
+  parse_record "$(only_record "$peer_out" "udsPeer|UP5|" "the UP5 peer")" \
+    "udsPeer|UP5|" "the UP5 peer record"
+  bound_field peer_sent sentHex "the UP5 peer record"
+  bound_field peer_sent_len sentLen "the UP5 peer record"
+  bound_field peer_received receivedHex "the UP5 peer record"
+  bound_field peer_received_len receivedLen "the UP5 peer record"
+  assert_hex_len "$peer_sent" "$peer_sent_len" "UP5 peer sent"
+  assert_hex_len "$peer_received" "$peer_received_len" "UP5 peer received"
+  [ -n "$peer_sent" ] || then_failed "UP5: the peer sent no bytes"
+  [ "$owner_reply_hex" = "$peer_sent" ] ||
+    then_failed "UP5: the owner echo [$owner_reply_hex] does not bind the peer's sent bytes [$peer_sent]"
+  [ "$peer_received" = "$peer_sent" ] ||
+    then_failed "UP5: the peer received [$peer_received] and sent [$peer_sent], which differ"
+  wait "$acc1_pid"
+  peer_rc=$?
+  [ "$peer_rc" -eq 0 ] ||
+    then_failed "UP5: the first accept-socket peer did not connect (exit $peer_rc): $(cat "$tmp/up5-accept1.peer.err")"
+  wait "$acc2_pid"
+  peer_rc=$?
+  [ "$peer_rc" -eq 0 ] ||
+    then_failed "UP5: the second accept-socket peer did not connect (exit $peer_rc): $(cat "$tmp/up5-accept2.peer.err")"
+  parse_record "$rec" "uds|UP5|" "the UP5 driver record"
+  if ! up5_relations_ok; then
+    then_failed "UP5: the driver record does not satisfy the UP5 field relations (record: $rec)"
+  fi
+  note "UP5|ok|$rec|$peer_out"
+}
+
+up6() {
+  local path0="$tmp/up6.sock"
+  local out rc rec peer_out peer_rc peer_pid
+  local reader_served owner_worker eos_after
+  local big_hex big_len slice_hex slice_len tail_hex tail_len total_hex total_len
+  local peer_sent peer_sent_len
+
+  up6_control
+  start_up6_client "$path0" "$tmp/up6.peer" "$tmp/up6.peer.err"
+  peer_pid="${peer_pids[${#peer_pids[@]}-1]}"
+
+  out="$(bounded "$driver" UP6 "$path0" 2>"$tmp/up6.err")"
+  rc=$?
+  driver_status "the UP6 driver" "$rc" "$out" "$tmp/up6.err"
+  rec="$(only_record "$out" "uds|UP6|" "the UP6 driver")"
+  parse_record "$rec" "uds|UP6|" "the UP6 driver record"
+  require_no_failure "the UP6 driver record"
+  bound_field reader_served readerServed "the UP6 driver record"
+  [ "$reader_served" = ok ] ||
+    then_failed "UP6: readerServed is [$reader_served], not ok (record: $rec)"
+  bound_field owner_worker ownerWorker "the UP6 driver record"
+  [ "$owner_worker" = 0 ] ||
+    then_failed "UP6: ownerWorker is [$owner_worker], not the accepting carrier worker 0 (record: $rec)"
+  bound_field eos_after eosAfterDrain "the UP6 driver record"
+  [ "$eos_after" = none ] ||
+    then_failed "UP6: end of stream after the drain was [$eos_after], not none (record: $rec)"
+  bound_field big_hex bigHex "the UP6 driver record"
+  bound_field big_len bigLen "the UP6 driver record"
+  bound_field slice_hex sliceHex "the UP6 driver record"
+  bound_field slice_len sliceLen "the UP6 driver record"
+  bound_field tail_hex tailHex "the UP6 driver record"
+  bound_field tail_len tailLen "the UP6 driver record"
+  bound_field total_hex totalHex "the UP6 driver record"
+  bound_field total_len totalLen "the UP6 driver record"
+  assert_hex_len "$big_hex" "$big_len" "UP6 big"
+  assert_hex_len "$slice_hex" "$slice_len" "UP6 slice"
+  assert_hex_len "$tail_hex" "$tail_len" "UP6 tail"
+  assert_hex_len "$total_hex" "$total_len" "UP6 total"
+
+  wait "$peer_pid"
+  peer_rc=$?
+  [ "$peer_rc" -eq 0 ] ||
+    then_failed "UP6: the peer did not complete its side (exit $peer_rc): $(cat "$tmp/up6.peer.err")"
+  peer_out="$(cat "$tmp/up6.peer")"
+  parse_record "$(only_record "$peer_out" "udsPeer|UP6|" "the UP6 peer")" \
+    "udsPeer|UP6|" "the UP6 peer record"
+  bound_field peer_sent sentHex "the UP6 peer record"
+  bound_field peer_sent_len sentLen "the UP6 peer record"
+  assert_hex_len "$peer_sent" "$peer_sent_len" "UP6 peer sent"
+  [ -n "$peer_sent" ] || then_failed "UP6: the peer sent no bytes"
+  parse_record "$rec" "uds|UP6|" "the UP6 driver record"
+  if ! up6_windows_ok "$peer_sent"; then
+    then_failed "UP6: the reader record does not bind its read windows to the peer's sent bytes (record: $rec)"
+  fi
+  note "UP6|ok|$rec|$peer_out"
+}
+
 build_and_link "$scenario"
 case "$scenario" in
 UP1) up1 ;;
 UP2) up2 ;;
 UP3) up3 ;;
+UP4) up4 ;;
+UP5) up5 ;;
+UP6) up6 ;;
 esac

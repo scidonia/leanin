@@ -1,6 +1,7 @@
 module
 
 public import LeanIn.Net.Transport
+import LeanIn.Runtime.Net
 
 public section
 /-!
@@ -40,10 +41,6 @@ structure BufReader (ε : Type) (α : Type) where
 
 namespace BufReader
 
-/-- The fewest bytes requested from the underlying stream in one refill. A small caller request still reads
-ahead, so the bytes past that request are retained for the next read instead of costing another native read. -/
-private def readAheadBytes : Nat := 4096
-
 /-- An action without an error channel lifted into the reader's failure channel. Its result cannot fail, so
 nothing is added to `ε`. -/
 private def liftBase {ε α : Type} (act : BaseIO α) : Task.EAsync ε α :=
@@ -68,51 +65,11 @@ none were collected. A filled request is returned even when the stream has more 
 was put in `unread` for the next call. -/
 private def fill {ε α : Type} (r : BufReader ε α) (request : Nat) (acc : ByteArray) :
     Task.EAsync ε (Option ByteArray) := do
-  let taken ← liftBase (takeUnread r (request - acc.size))
-  let filled := acc ++ taken
-  if _hfull : request ≤ filled.size then
-    return some filled
-  else
-    let ask : UInt64 := (max (request - filled.size) readAheadBytes).toUInt64
-    match ← r.stream.read r.carrier ask with
-    | none => return (if filled.isEmpty then none else some filled)
-    | some chunk =>
-        if _hzero : chunk.size = 0 then
-          return (if filled.isEmpty then none else some filled)
-        else
-          let room := request - filled.size
-          let n := min room chunk.size
-          let consumed := chunk.extract 0 n
-          liftBase (r.unread.set (chunk.extract n chunk.size))
-          let next := filled ++ consumed
-          if _hnext : request ≤ next.size then
-            return some next
-          else
-            fill r request next
-termination_by request - acc.size
-decreasing_by
-  have hfilled : filled.size < request := Nat.lt_of_not_le _hfull
-  have hacc : acc.size < request := by
-    have hle : acc.size ≤ filled.size := by
-      have hsz : filled.size = acc.size + taken.size := ByteArray.size_append
-      omega
-    omega
-  have hn : 0 < n := by
-    have hroom : 0 < room := Nat.sub_pos_of_lt hfilled
-    have hpos : 0 < chunk.size := Nat.pos_of_ne_zero _hzero
-    exact Nat.lt_min.mpr ⟨hroom, hpos⟩
-  have hcons : consumed.size = n := by
-    rw [ByteArray.size_extract]
-    have hle : n ≤ chunk.size := Nat.min_le_right room chunk.size
-    rw [Nat.min_eq_left hle, Nat.sub_zero]
-  have hlt : acc.size < next.size := by
-    have hle : acc.size ≤ filled.size := by
-      have hsz : filled.size = acc.size + taken.size := ByteArray.size_append
-      omega
-    have hsz : next.size = filled.size + consumed.size := ByteArray.size_append
-    have _hc : 0 < consumed.size := by omega
-    omega
-  exact Nat.sub_lt_sub_left hacc hlt
+  LeanIn.Runtime.fillCore
+    (read := fun ask => r.stream.read r.carrier ask)
+    (takeUnread := fun count => liftBase (takeUnread r count))
+    (putBack := fun chunk => liftBase (r.unread.set chunk))
+    request acc
 
 /-- Read up to `size` bytes. Fewer bytes are returned only when the stream ends first, and `none` only when it
 ends with nothing left to return. Bytes the stream delivered past `size` remain available to the next read. -/
