@@ -7,7 +7,8 @@ public section
 
 /-- Entry point for the `awaitcontrols` executable: the typed-channel probe modes print their
 `awaitable|scenario=AC1|` or `awaitable|scenario=AC2|` record, the typed spawn-and-join mode prints
-`awaitable|scenario=AJ1|`, and each exits 0; an unknown mode exits 2. -/
+`awaitable|scenario=AJ1|`, the mixed race modes print `awaitable|scenario=AR1|` or
+`awaitable|scenario=AR2|`, and each exits 0; an unknown mode exits 2. -/
 def main (args : List String) : IO UInt32 :=
   LeanIn.Test.runAwaitControls args
 

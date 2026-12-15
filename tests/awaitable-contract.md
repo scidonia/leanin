@@ -1,4 +1,4 @@
-# Awaitable channel receives, sends and spawn-and-join in compiled machines
+# Awaitable channel receives, sends, spawn-and-join and mixed racing in compiled machines
 
 A compiled `async def` machine awaits `LeanIn.Task.Sync.Channel.recv` and `Channel.send` through
 `LeanIn.Async.awaitOp` and binds the result without an ascription: the compiler learns the receive's
@@ -6,30 +6,38 @@ A compiled `async def` machine awaits `LeanIn.Task.Sync.Channel.recv` and `Chann
 send result, so the binding stays live across a second suspension without a type annotation. A compiled
 machine also nests a spawned `async def`: it binds the spawned cell and joins it through
 `RawCell.await` without an ascription, the compiler learning the cell's `Except IO.Error R` from the spawn
-declaration, and the joined result stays live across a second suspension. These checks pin that surface at
+declaration, and the joined result stays live across a second suspension. A mixed channel-or-timer race is
+composed from those classified operations: two wrapper machines funnel their result into one shared
+first-wins `RawCell` and the racing body joins the winner and both wrappers. These checks pin that surface at
 the public `awaitcontrols` executable, whose probe modes run the machines as the root computation of
 `Runtime.runVirtual` against a fresh single-carrier executor and a fresh `HarnessClock`, and read the
 `awaitable|scenario=...` record the executable prints.
 
-Command: `nix develop -c bash tests/awaitable-contract.sh AC1` (likewise `AC2`, `AJ1`), from the repository
-root.
+Command: `nix develop -c bash tests/awaitable-contract.sh AC1` (likewise `AC2`, `AJ1`, `AR1`, `AR2`), from the
+repository root.
 
 ## The fixture
 
 The script builds `awaitcontrols` and runs one mode of `lake exe awaitcontrols`: `--chan-recv-typed` for AC1,
-`--chan-send-typed` for AC2, and `--spawn-join-typed` for AJ1. Every mode runs three machines in the same
+`--chan-send-typed` for AC2, `--spawn-join-typed` for AJ1, `--race-timer-first` for AR1, and
+`--race-loser-consumes` for AR2. For AC1, AC2 and AJ1 each mode runs three machines in the same
 invocation: the un-ascribed machine under test, the ascribed control with the result type written outside
 the awaited operation or join, and a third machine on the same spelling — for AC1 and AC2 the other channel
 direction through the namespace-open spelling, for AJ1 the failing callee through the same un-ascribed
 spawn-and-join path. Each machine exercises the channel or spawned computation once and then suspends once
 more on `sleepRaw` against the fresh harness clock, so the bound result is live across a second suspension and
-is returned to the driver, which renders the delivered outcome into the record.
+is returned to the driver, which renders the delivered outcome into the record. The race modes run one racing
+body that spawns both wrapper machines against one fresh capacity-one empty channel and one fresh harness
+clock, awaits the shared first-wins cell, and then closes the channel (AR1) or sends one message (AR2)
+before joining both wrappers' completion cells.
 
-The script addresses record fields by name, never by position, and derives the received value from the
-record's own `payload` field rather than retyping it. Each scenario also runs a same-run checker control: the
-record's field order is reversed and must still be accepted, and the result field is then changed to a value
-that is not the payload while every expected token remains present elsewhere in the record and the scenario
-must reject the result. Those controls validate the checker, not the library.
+The script addresses record fields by name, never by position, and derives the received or consumed value
+from the record's own `payload` field rather than retyping it. Each scenario also runs a same-run checker
+control: the record's field order is reversed and must still be accepted, and a near-miss record is then
+rejected — for AC1, AC2, AJ1 and AR2 a result field's trailing payload is changed to a value other than the
+payload while every expected prefix and the payload token remain present elsewhere in the record; for AR1
+the `winner` field is replaced with the loser's `msg:value:<payload>` shape while the payload token remains
+present elsewhere. Those controls validate the checker, not the library.
 
 No scenario reaches a network service, a model, or a live clock: the channel and machines are in-process,
 the harness clock is in-memory and stepped by the probe, and the record is the probe's own annotation of the
@@ -159,12 +167,101 @@ type through the join instead of requiring an explicit cell and result ascriptio
 the success value and the callee's error; a join that loses either, or delivers a different payload, breaks
 that promise.
 
+## AR1 — the timer wins the mixed race and closing the channel settles the loser wrapper
+
+**Actor.** The compiled machines `raceChannelWrapper`, `raceTimerWrapper` and `raceTimerFirstBody`, driven by
+`awaitcontrols --race-timer-first`.
+
+**Boundary.** One invocation of `nix develop -c bash tests/awaitable-contract.sh AR1`, which builds and runs
+`lake exe awaitcontrols --race-timer-first` and reads the single record
+`awaitable|scenario=AR1|payload=...|winner=...|timerWrapper=...|channelWrapper=...`.
+
+**Given.** One fresh single-carrier executor, fresh harness clock and capacity-one open empty
+`Channel Nat`. The racing body creates one shared first-wins `RawCell Race`, spawns
+`raceChannelWrapper` and `raceTimerWrapper` through the typed spawn-and-join spelling, and awaits the
+shared cell. `raceChannelWrapper` awaits `awaitOp push (Channel.recv ch)` through the un-ascribed
+namespace-open typed spelling and resolves the shared cell with `.msg r`; `raceTimerWrapper` sleeps one tick
+on the supplied harness clock and resolves the cell with `.timed`. No message is sent, the timer is the only
+resolvable side, and the racing body then closes the channel and joins both wrappers' completion cells.
+
+**When.** The executable runs `raceTimerFirstBody` as the root computation of `Runtime.runVirtual` and prints
+the scenario's single record.
+
+**Then.** Exactly one `awaitable|scenario=AR1|` record exists with the fields `scenario`, `payload`,
+`winner`, `timerWrapper` and `channelWrapper`:
+
+| field | requirement |
+| --- | --- |
+| `payload` | `41` |
+| `winner` | `timed` |
+| `timerWrapper` | `ok:unit` |
+| `channelWrapper` | `ok:closed` |
+
+`winner` is the shared cell's resolution: the timer side won, deterministically, because the channel is
+empty and no message is sent. `timerWrapper` is the winning wrapper's joined result. `channelWrapper` is the
+losing wrapper's joined result: its still-parked receive was settled `.closed` by the body's
+`Channel.close`, which also shows it consumed nothing before the close. An `error` in any outcome field fails
+the assertion — the error path prints the full record shape with `error` values and exits 0, so the shell
+Then detects it. A field-order permutation must be accepted, and a record whose `winner` is the loser's
+shape `msg:value:` followed by the record's own `payload` — with `value:` and the payload token still present
+elsewhere — must be rejected.
+
+**Why.** Racing a channel receive against a timer through one shared first-wins cell should deterministically
+report the timer when the channel is empty, and closing the channel should settle the still-parked losing
+receive `.closed` instead of leaving its wrapper hanging; a racing body that reported the channel as winner,
+or a loser that never saw the close, breaks that promise.
+
+## AR2 — the raced-losing channel waiter consumes a later message
+
+**Actor.** The compiled machines `raceChannelWrapper`, `raceTimerWrapper` and `raceLoserConsumesBody`, driven
+by `awaitcontrols --race-loser-consumes`.
+
+**Boundary.** One invocation of `nix develop -c bash tests/awaitable-contract.sh AR2`, which builds and runs
+`lake exe awaitcontrols --race-loser-consumes` and reads the single record
+`awaitable|scenario=AR2|payload=...|winner=...|send=...|timerWrapper=...|channelWrapper=...`.
+
+**Given.** One fresh single-carrier executor, fresh harness clock and capacity-one open empty
+`Channel Nat`. The racing body creates one shared first-wins `RawCell Race`, spawns the same
+`raceChannelWrapper` and `raceTimerWrapper` through the typed spawn-and-join spelling, awaits the shared
+cell, and after the winner is resolved sends `probePayload` through the un-ascribed typed
+`Channel.send` spelling before joining both wrappers' completion cells. No message is sent before the shared
+cell resolves, so the timer wins deterministically and the message is delivered only to the still-parked
+losing receive.
+
+**When.** The executable runs `raceLoserConsumesBody` as the root computation of `Runtime.runVirtual` and
+prints the scenario's single record.
+
+**Then.** Exactly one `awaitable|scenario=AR2|` record exists with the fields `scenario`, `payload`,
+`winner`, `send`, `timerWrapper` and `channelWrapper`:
+
+| field | requirement |
+| --- | --- |
+| `payload` | `41` |
+| `winner` | `timed` |
+| `send` | `sent` |
+| `timerWrapper` | `ok:unit` |
+| `channelWrapper` | `ok:value:` followed by the record's own `payload` field |
+
+`winner` is unchanged by the later send. `send` is the post-race typed send's committed result.
+`timerWrapper` is the winning wrapper's joined result. `channelWrapper` is the losing wrapper's joined
+result and carries the message the racing body sent after the winner was resolved: the consumption happens
+in the loser wrapper's own outcome, not in the racing body's result. An `error` in any outcome field fails
+the assertion — the error path prints the full record shape with `error` values and exits 0, so the shell
+Then detects it. A field-order permutation must be accepted, and a record whose `channelWrapper` ends in a
+value other than the record's own `payload` — for example `ok:value:` followed by payload plus one, with the
+prefix and the payload token still present elsewhere — must be rejected.
+
+**Why.** An awaited channel wait is not withdrawn when its wrapper loses a race, so a message sent after the
+race is consumed by the still-parked loser and appears in its own joined outcome; a contract that hid that
+consumption, or bound the loser's value to something other than the message actually sent, would misstate
+the consequence.
+
 ## Exit codes
 
 | status | meaning |
 | --- | --- |
 | 0 | every assertion of the selected scenario holds |
-| 1 | the selected scenario's own Then failed: `payload` is not `41`, a delivered receive result is not `value:` followed by the record's own `payload`, a send result is not `sent`, or a joined result is not `ok:` or `error:aj1-callee-failed-` followed by the record's own `payload` |
+| 1 | the selected scenario's own Then failed: `payload` is not `41`, a delivered receive result is not `value:` followed by the record's own `payload`, a send result is not `sent`, a joined result is not `ok:` or `error:aj1-callee-failed-` followed by the record's own `payload`, a race winner is not `timed`, a race timer wrapper is not `ok:unit`, a race channel wrapper is not `ok:closed` (AR1) or `ok:value:` followed by the record's own `payload` (AR2), or a race record carries an `error` outcome field |
 | 2 | setup failure: the target did not build, the executable did not run or exited nonzero, the record is absent, repeated or malformed, a field order permutation was rejected, a mutated result was accepted, or the watchdog expired |
 
 ## Limits
@@ -181,11 +278,20 @@ that promise.
 - The scenarios assert only the delivered result of a single receive or send per machine, the value the probe
   sent, the same-run ascribed controls, and, in AJ1, the joined success value and thrown callee error across a
   second suspension. They do not assert capacity-full refusal, close semantics, cancellation, continuation
-  affinity, or raced channel-or-timer waiting.
+  affinity, or raced channel-or-timer waiting outside AR1/AR2.
+- AR1 and AR2 assert the mixed channel-or-timer race only with the channel empty and no message sent before
+  the shared first-wins cell resolves, so the timer wins deterministically and no delivery-order or
+  thread-scheduling race is observed; they cover the timer-wins arm, one close settling the losing wrapper
+  `.closed`, and one post-race send consumed by the losing wrapper. They do not assert a channel-won race, a
+  post-race message with several senders or receivers, capacity-full refusal, the error path's stderr text, or
+  continuation affinity or cancellation of the wrapper machines.
 - Spawn-and-join is exercised only for a result-bearing `async def` spawned through its generated `.spawn`
   and joined through `RawCell.await`, with both the cell handle and the joined result un-ascribed in the
   machines under test and covering the `.ok` path and a throwing callee's `.error` path. Awaiting the public
   `Foo` name, joining a cell not produced by the spawn term in scope, and cancellation or affinity of a
   parked join are not asserted here.
+- The race wrapper idiom's own ascriptions (the shared `RawCell Race` binding and the shared-cell
+  `RawCell.await` binding) are outside these checks' assertions; AR1 and AR2 pin only the typed un-ascribed
+  receive and spawn-and-join spellings the wrappers and racing bodies drive and the delivered race outcomes.
 - The record is the probe executable's own annotation. These outcomes can falsify the behavior they pin and
   cannot establish that the surface is adequate.

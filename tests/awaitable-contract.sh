@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# Awaitable channel receives, sends and spawn-and-join in compiled machines. See tests/awaitable-contract.md.
+# Awaitable channel receives, sends, spawn-and-join and mixed racing in compiled machines. See
+# tests/awaitable-contract.md.
 #
-# Three scenarios. The compiled `async def` probe machines are run by the public `awaitcontrols` executable
+# Five scenarios. The compiled `async def` probe machines are run by the public `awaitcontrols` executable
 # as the root computation of `Runtime.runVirtual` against a fresh single-carrier executor and a fresh
 # in-memory harness clock, and the shell binds each compared value to the record's named field. Nothing here
 # reads a channel representation or a machine's internal state: every observation is a delivered result
@@ -16,6 +17,10 @@
 #   AJ1  an un-ascribed spawn-and-join carries the spawned machine's result type through the join and
 #        delivers the callee's success and error payloads after a second suspension; the ascribed join runs
 #        in the same invocation as control
+#   AR1  the timer wins a mixed channel-or-timer race through one shared first-wins cell, and closing the
+#        channel settles the still-parked losing receive wrapper's outcome .closed
+#   AR2  after the timer wins the same race, a message sent to the channel is consumed by the still-parked
+#        losing receive wrapper and appears in its own joined outcome while the winner stays timed
 #
 # Usage, from the repository root:
 #   nix develop -c bash tests/awaitable-contract.sh AC1
@@ -41,9 +46,9 @@ readonly watchdog="${LEANIN_AWAITABLE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_AWAITABLE_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  AC1 | AC2 | AJ1) ;;
+  AC1 | AC2 | AJ1 | AR1 | AR2) ;;
   *)
-    printf 'usage: %s AC1|AC2|AJ1\n' "$0" >&2
+    printf 'usage: %s AC1|AC2|AJ1|AR1|AR2\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -264,6 +269,78 @@ check_ac2_rows() {
     record_failure "AC2: the namespace-open un-ascribed receive delivered '$recv', expected 'value:$payload' (the record's own payload)"
 }
 
+# check_ar1_rows <file> — the AR1 Then against the record in <file>.
+check_ar1_rows() {
+  local file="$1" row payload winner timer channel
+  row="$(single_tag_row "$file" awaitable)"
+  record_shape_is "$row" awaitable scenario payload winner timerWrapper channelWrapper ||
+    setup_error "AR1: the record is not the fixture's shape" \
+      "expected awaitable|scenario|payload|winner|timerWrapper|channelWrapper with nonempty fields: [$row]"
+  payload="$(field "$row" payload)" || setup_error "AR1: the record has no single nonempty payload field" "record: [$row]"
+  winner="$(field "$row" winner)" || setup_error "AR1: the record has no single nonempty winner field" "record: [$row]"
+  timer="$(field "$row" timerWrapper)" || setup_error "AR1: the record has no single nonempty timerWrapper field" "record: [$row]"
+  channel="$(field "$row" channelWrapper)" || setup_error "AR1: the record has no single nonempty channelWrapper field" "record: [$row]"
+  [ "$(field "$row" scenario)" = "AR1" ] ||
+    setup_error "AR1: the record names scenario '$(field "$row" scenario)'" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "AR1: payload is not a decimal observation" "record: [$row]"
+  [ "$payload" = "41" ] ||
+    record_failure "AR1: the record's payload was '$payload', expected '41'"
+  [ "$winner" = "timed" ] ||
+    record_failure "AR1: the race winner was '$winner', expected 'timed'"
+  [ "$timer" = "ok:unit" ] ||
+    record_failure "AR1: the timer wrapper delivered '$timer', expected 'ok:unit'"
+  [ "$channel" = "ok:closed" ] ||
+    record_failure "AR1: the channel wrapper delivered '$channel', expected 'ok:closed'"
+}
+
+# check_ar2_rows <file> — the AR2 Then against the record in <file>.
+check_ar2_rows() {
+  local file="$1" row payload winner send timer channel
+  row="$(single_tag_row "$file" awaitable)"
+  record_shape_is "$row" awaitable scenario payload winner send timerWrapper channelWrapper ||
+    setup_error "AR2: the record is not the fixture's shape" \
+      "expected awaitable|scenario|payload|winner|send|timerWrapper|channelWrapper with nonempty fields: [$row]"
+  payload="$(field "$row" payload)" || setup_error "AR2: the record has no single nonempty payload field" "record: [$row]"
+  winner="$(field "$row" winner)" || setup_error "AR2: the record has no single nonempty winner field" "record: [$row]"
+  send="$(field "$row" send)" || setup_error "AR2: the record has no single nonempty send field" "record: [$row]"
+  timer="$(field "$row" timerWrapper)" || setup_error "AR2: the record has no single nonempty timerWrapper field" "record: [$row]"
+  channel="$(field "$row" channelWrapper)" || setup_error "AR2: the record has no single nonempty channelWrapper field" "record: [$row]"
+  [ "$(field "$row" scenario)" = "AR2" ] ||
+    setup_error "AR2: the record names scenario '$(field "$row" scenario)'" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "AR2: payload is not a decimal observation" "record: [$row]"
+  [ "$payload" = "41" ] ||
+    record_failure "AR2: the record's payload was '$payload', expected '41'"
+  [ "$winner" = "timed" ] ||
+    record_failure "AR2: the race winner was '$winner', expected 'timed'"
+  [ "$send" = "sent" ] ||
+    record_failure "AR2: the post-race send reported '$send', expected 'sent'"
+  [ "$timer" = "ok:unit" ] ||
+    record_failure "AR2: the timer wrapper delivered '$timer', expected 'ok:unit'"
+  [ "$channel" = "ok:value:$payload" ] ||
+    record_failure "AR2: the channel wrapper delivered '$channel', expected 'ok:value:$payload' (the record's own payload)"
+}
+
+# write_ar1_loser_control <dest> — a copy of the AR1 record whose winner field is the loser's
+# `msg:value:<payload>` shape while the payload token remains present elsewhere in the record.
+write_ar1_loser_control() {
+  local dest="$1" row payload winner mutated
+  row="$(single_tag_row "$out" awaitable)"
+  payload="$(field "$row" payload)" ||
+    setup_error "$scenario control: the record has no single nonempty payload field" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "$scenario control: payload is not a decimal observation" "record: [$row]"
+  winner="$(field "$row" winner)" ||
+    setup_error "$scenario control: the record has no single nonempty winner field" "record: [$row]"
+  [ "$winner" = "timed" ] ||
+    setup_error "$scenario control: the record's winner is not 'timed'" "record: [$row]"
+  mutated="${row/winner=timed/winner=msg:value:$payload}"
+  [ "$mutated" != "$row" ] ||
+    setup_error "$scenario control: the winner-field mutation changed nothing" "record: [$row]"
+  printf '%s\n' "$mutated" >"$dest"
+}
+
 # write_control <mode> <result-field> <dest> — a permuted or mutated copy of the scenario's record.
 # The mutation keeps the result's prefix and the payload token present elsewhere in the record and changes
 # only the named result field's trailing payload to a value other than the payload.
@@ -329,6 +406,38 @@ run_ac2() {
   fi
 }
 
+run_ar1() {
+  build_and_run --race-timer-first
+  check_ar1_rows "$out"
+  [ "${#failures[@]}" -eq 0 ] || return 0
+  write_control permute winner "$tmp/ar1-permute.txt"
+  if ! capture_check check_ar1_rows "$tmp/ar1-permute.txt"; then
+    setup_error "AR1: the checker rejected a field-order permutation of a well-formed record set" \
+      "the parser must address records by field, not by position"
+  fi
+  write_ar1_loser_control "$tmp/ar1-loser-mutate.txt"
+  if capture_check check_ar1_rows "$tmp/ar1-loser-mutate.txt"; then
+    setup_error "AR1: the checker accepted a record whose winner names the loser's msg:value shape" \
+      "the race assertion must bind the winner to 'timed' while the payload token stays present elsewhere"
+  fi
+}
+
+run_ar2() {
+  build_and_run --race-loser-consumes
+  check_ar2_rows "$out"
+  [ "${#failures[@]}" -eq 0 ] || return 0
+  write_control permute channelWrapper "$tmp/ar2-permute.txt"
+  if ! capture_check check_ar2_rows "$tmp/ar2-permute.txt"; then
+    setup_error "AR2: the checker rejected a field-order permutation of a well-formed record set" \
+      "the parser must address records by field, not by position"
+  fi
+  write_control mutate channelWrapper "$tmp/ar2-mutate.txt"
+  if capture_check check_ar2_rows "$tmp/ar2-mutate.txt"; then
+    setup_error "AR2: the checker accepted a record whose channelWrapper no longer names the payload" \
+      "the loser-consumes assertion must bind the consumed value to the record's own payload field"
+  fi
+}
+
 run_aj1() {
   build_and_run --spawn-join-typed
   check_aj1_rows "$out"
@@ -354,6 +463,8 @@ case "$scenario" in
   AC1) run_ac1 ;;
   AC2) run_ac2 ;;
   AJ1) run_aj1 ;;
+  AR1) run_ar1 ;;
+  AR2) run_ar2 ;;
 esac
 
 report_failures

@@ -207,6 +207,133 @@ private def runAj1 : IO UInt32 := do
     ascribedJoin={outcomeText joinResultText ascribed}"
   return 0
 
+/-- The result of the mixed channel-or-timer race: either the channel receive's typed result or the
+timer's win. -/
+inductive Race where
+  | msg (r : LeanIn.Task.Sync.RecvResult Nat)
+  | timed
+  deriving Repr, BEq
+
+/-- The channel wrapper of the race idiom: awaits the channel receive through the un-ascribed typed
+spelling and resolves the shared first-wins cell with the received result. -/
+async def raceChannelWrapper (c : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (ch : LeanIn.Task.Sync.Channel Nat) (winner : LeanIn.Runtime.RawCell Race) :
+    LeanIn.Task.Sync.RecvResult Nat := do
+  let r := await (LeanIn.Async.awaitOp push (Channel.recv ch))
+  await (LeanIn.Runtime.RawCell.resolve winner (.msg r))
+  return r
+
+/-- The timer wrapper of the race idiom: awaits `sleepRaw` on the supplied clock and resolves the shared
+first-wins cell with `.timed`. -/
+async def raceTimerWrapper (c : Unit) (clock : LeanIn.Runtime.Clock)
+    (winner : LeanIn.Runtime.RawCell Race) : Unit := do
+  let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 1)
+  await (LeanIn.Runtime.RawCell.resolve winner .timed)
+  return ()
+
+/-- What a raced body observes: the shared first-wins winner and both wrappers' own spawned outcomes,
+joined after the race returns (with the post-race send result when one was issued). -/
+structure RaceReport where
+  winner : Race
+  channelOutcome : Except IO.Error (LeanIn.Task.Sync.RecvResult Nat)
+  timerOutcome : Except IO.Error Unit
+  sendOutcome : Option LeanIn.Task.Sync.SendResult
+
+/-- The racing body for AR1: creates the shared first-wins cell, spawns both wrappers, awaits the winner,
+then closes the channel so the still-parked loser recv settles `.closed`, and joins both wrappers'
+completion cells. -/
+async def raceTimerFirstBody (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock) (ch : LeanIn.Task.Sync.Channel Nat) : RaceReport := do
+  let winnerCell : LeanIn.Runtime.RawCell Race := await (LeanIn.Runtime.RawCell.new)
+  let chanCell := await (raceChannelWrapper.spawn push () push ch winnerCell)
+  let timerCell := await (raceTimerWrapper.spawn push () clock winnerCell)
+  let winner : Race := await (LeanIn.Runtime.RawCell.await winnerCell)
+  LeanIn.Task.Sync.Channel.close ch
+  let channelOutcome := await (LeanIn.Runtime.RawCell.await chanCell)
+  let timerOutcome := await (LeanIn.Runtime.RawCell.await timerCell)
+  return { winner := winner, channelOutcome := channelOutcome
+           timerOutcome := timerOutcome, sendOutcome := none }
+
+/-- The racing body for AR2: creates the shared first-wins cell, spawns both wrappers, awaits the winner,
+then sends a message to the channel and joins both wrappers' completion cells, so the still-parked loser
+recv consumes the message. -/
+async def raceLoserConsumesBody (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock) (ch : LeanIn.Task.Sync.Channel Nat) : RaceReport := do
+  let winnerCell : LeanIn.Runtime.RawCell Race := await (LeanIn.Runtime.RawCell.new)
+  let chanCell := await (raceChannelWrapper.spawn push () push ch winnerCell)
+  let timerCell := await (raceTimerWrapper.spawn push () clock winnerCell)
+  let winner : Race := await (LeanIn.Runtime.RawCell.await winnerCell)
+  let sent := await (LeanIn.Async.awaitOp push (Channel.send ch probePayload))
+  let channelOutcome := await (LeanIn.Runtime.RawCell.await chanCell)
+  let timerOutcome := await (LeanIn.Runtime.RawCell.await timerCell)
+  return { winner := winner, channelOutcome := channelOutcome
+           timerOutcome := timerOutcome, sendOutcome := some sent }
+
+/-- Render a race winner as the probe record's outcome text. -/
+private def raceText : Race → String
+  | .timed => "timed"
+  | .msg r => s!"msg:{recvResultText r}"
+
+/-- Render a channel wrapper's joined outcome as the probe record's outcome text. -/
+private def raceChannelOutcomeText : Except IO.Error (LeanIn.Task.Sync.RecvResult Nat) → String
+  | .ok r => s!"ok:{recvResultText r}"
+  | .error _ => "error"
+
+/-- Render the timer wrapper's joined outcome as the probe record's outcome text. -/
+private def raceTimerOutcomeText : Except IO.Error Unit → String
+  | .ok () => "ok:unit"
+  | .error _ => "error"
+
+/-- Render the optional post-race send result as the probe record's outcome text. -/
+private def raceSendOutcomeText : Option LeanIn.Task.Sync.SendResult → String
+  | none => "none"
+  | some s => sendResultText s
+
+/-- Drive a racing body against a fresh single-carrier executor, harness clock and capacity-one channel. -/
+private def runRaceProbe
+    (machine : Unit → (LeanIn.Task.Item → BaseIO Unit) → LeanIn.Runtime.Clock →
+      LeanIn.Task.Sync.Channel Nat → LeanIn.Task.EAsync IO.Error RaceReport) :
+    IO (Except IO.Error RaceReport) := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+  let push := Runtime.sharedPush e
+  Runtime.runVirtual hc e (machine () push clock ch)
+
+/-- **AR1** — the mixed channel-or-timer race probe: the timer wins before any message, the body records
+the winner, and a foreign close settles the loser wrapper's parked receive `.closed` in its own joined
+outcome. -/
+private def runAr1 : IO UInt32 := do
+  match ← runRaceProbe raceTimerFirstBody with
+  | .ok r =>
+    IO.println s!"awaitable|scenario=AR1|payload={probePayload}|\
+      winner={raceText r.winner}|\
+      timerWrapper={raceTimerOutcomeText r.timerOutcome}|\
+      channelWrapper={raceChannelOutcomeText r.channelOutcome}"
+  | .error err =>
+    IO.eprintln s!"awaitcontrols: AR1 race failed: {err}"
+    IO.println s!"awaitable|scenario=AR1|payload={probePayload}|winner=error|\
+      timerWrapper=error|channelWrapper=error"
+  return 0
+
+/-- **AR2** — the raced-loser consumption probe: the timer wins, a message is sent afterwards, the
+winner is unchanged, and the loser wrapper's joined outcome shows it consumed the message while the
+timer wrapper's own outcome stays its win. -/
+private def runAr2 : IO UInt32 := do
+  match ← runRaceProbe raceLoserConsumesBody with
+  | .ok r =>
+    IO.println s!"awaitable|scenario=AR2|payload={probePayload}|\
+      winner={raceText r.winner}|\
+      send={raceSendOutcomeText r.sendOutcome}|\
+      timerWrapper={raceTimerOutcomeText r.timerOutcome}|\
+      channelWrapper={raceChannelOutcomeText r.channelOutcome}"
+  | .error err =>
+    IO.eprintln s!"awaitcontrols: AR2 race failed: {err}"
+    IO.println s!"awaitable|scenario=AR2|payload={probePayload}|winner=error|\
+      send=error|timerWrapper=error|channelWrapper=error"
+  return 0
+
 /-- **AC2** — the typed channel send probe: the un-ascribed send, the ascribed control, and the typed
 receive side, all driven through the public executor entry point. -/
 private def runAc2 : IO UInt32 := do
@@ -230,8 +357,11 @@ public def runAwaitControls (args : List String) : IO UInt32 := do
   | "--chan-recv-typed" :: _ => runAc1
   | "--chan-send-typed" :: _ => runAc2
   | "--spawn-join-typed" :: _ => runAj1
+  | "--race-timer-first" :: _ => runAr1
+  | "--race-loser-consumes" :: _ => runAr2
   | _ =>
-    IO.eprintln "awaitcontrols: expected --chan-recv-typed, --chan-send-typed, or --spawn-join-typed"
+    IO.eprintln "awaitcontrols: expected --chan-recv-typed, --chan-send-typed, --spawn-join-typed, \
+      --race-timer-first, or --race-loser-consumes"
     return 2
 
 end LeanIn.Test
