@@ -18,7 +18,9 @@ route it was.
 The bounded-channel wrapper — `Runtime.Io.signalChannel`, `SignalChannel.recv`,
 `SignalChannel.dropCount` and `SignalChannel.receivedCount` — sits over the per-delivery primitive: an
 armed loop re-arms after each delivery and offers the delivery to a bounded `Task.Sync.Channel`, and
-subscribers await deliveries through the channel. **The two documented lies** — this is not a lossless
+subscribers await deliveries through the channel. `SignalChannel.receivedCount` counts a delivery at
+the moment it lands, whatever the loop does next — a stream-end refusal after a landed delivery still
+counts. **The two documented lies** — this is not a lossless
 stream of every signal:
 
 1. **The re-arm gap is lossy regardless of capacity.** A signal delivered between one delivery's

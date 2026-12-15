@@ -2858,7 +2858,9 @@ structure SignalChannel where
   private signum : Nat
   /-- The channel capacity the stream was created with. -/
   private capacity : Nat
-  /-- Deliveries the armed loop observed (accepted into the channel or dropped because it was full). -/
+  /-- Deliveries observed at the moment they land, whatever the loop does next — offered to the channel
+  (accepted, dropped because full, or refused because the stream was closing); a gap-loss never
+  increments it. -/
   private received : Std.Mutex Nat
   /-- Deliveries dropped because the bounded channel was full (wrapper-overflow drops only). -/
   private dropped : Std.Mutex Nat
@@ -2882,6 +2884,7 @@ private partial def signalChannelLoop (signum : Nat) (s : SignalChannel)
         let push ← Task.Async.push
         let offered : Nat := n.toNat
         let res ← Task.Async.ofIO (Task.Sync.Channel.trySend s.channel offered push)
+        let _ ← Task.Async.ofIO (signalChannelBump s.received)
         match res with
         | .closed =>
             Task.Async.ofIO (Task.Sync.Channel.close s.channel)
@@ -2891,7 +2894,6 @@ private partial def signalChannelLoop (signum : Nat) (s : SignalChannel)
               else pure ()
             match ← armSignalWatcher signum with
             | .ok w' =>
-                let _ ← Task.Async.ofIO (signalChannelBump s.received)
                 signalChannelLoop signum s w'
             | .error _ =>
                 Task.Async.ofIO (Task.Sync.Channel.close s.channel)
@@ -2948,8 +2950,9 @@ it never reached the wrapper. -/
 def SignalChannel.dropCount (s : SignalChannel) : IO Nat :=
   s.dropped.atomically do pure (← get)
 
-/-- **How many deliveries the armed loop observed** (accepted into the channel or dropped because
-the channel was full). A raise lost in the re-arm gap is never observed and does not count here. -/
+/-- **How many deliveries the armed loop observed**: counts a delivery at the moment it lands,
+whatever the loop does next — offered to the channel (accepted, dropped because full, or refused
+because the stream was closing); a gap-loss never increments it. -/
 def SignalChannel.receivedCount (s : SignalChannel) : IO Nat :=
   s.received.atomically do pure (← get)
 
