@@ -3892,6 +3892,16 @@ private def signalWatcherTake (ctx token : UInt64) : IO (Option SignalWatcherEnt
     set { st with registries := rs' }
     pure hit
 
+/-- Whether `ctx`'s per-delivery watcher registry holds any armed watcher entry. The idle step reads it
+so an armed watcher keeps the carrier loop's bounded poll running until its delivery arrives, as
+`signalArmed` does for the legacy waiter. -/
+private def signalWatcherArmed (ctx : UInt64) : IO Bool :=
+  signalWatcherRegistry.atomically do
+    let st ← get
+    match st.registries.find? (fun p => p.1 == ctx) with
+    | some (_, es) => pure (!es.isEmpty)
+    | none => pure false
+
 /-- Decode one kind-22 watcher record into the awaited typed outcome: `arg = 0` delivered with the
 signum in `conn`, `arg = 1` a failed `uv_signal_init`, `arg = 2` a failed `uv_signal_start`, each failure
 carrying its signed negative status in `conn`. A malformed record is a shim/Lean contract violation and
@@ -4266,6 +4276,7 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
     | x, none => x
     | some a, some b => some (if a ≤ b then a else b)
   let signalArmed ← l.signalWaiter.atomically do pure (← get).isSome
+  let watchersArmed ← signalWatcherArmed l.handle
   let table? ← l.tableRef.get
   -- A live child keeps the owner driving even when nothing is parked: its exit event is what resolves the
   -- termination cell a `wait` is awaiting.
@@ -4274,9 +4285,9 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
       | none => pure true
       | some table => table.atomically do
           let t ← get
-          pure (t.parked.isEmpty && !t.processLive && !signalArmed)
+          pure (t.parked.isEmpty && !t.processLive && !signalArmed && !watchersArmed)
     else
-      pure (table?.isNone && !signalArmed)
+      pure (table?.isNone && !signalArmed && !watchersArmed)
   let ticketedRaw ← npRawCtxLiveT l.handle
   let rawLive ← if ticketedRaw then pure true else npRawCtxLive l.handle
   let resolveLive ← npUvCtxResolveLive l.handle

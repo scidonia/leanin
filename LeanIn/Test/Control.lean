@@ -11060,6 +11060,319 @@ private def deadlineCancelDc6 : IO UInt32 := do
   return 0
 
 
+/-! ## Signals as executor events (`--signal SG1`…`SG3`)
+
+The controls client for the per-delivery signal watcher family: one record line
+`record:signal|case=<SG-id>|<key>=<value>|...` printed last, progress markers
+`signal|case=<SG-id>|stage=<name>` flushed as each stage is reached, and a `failed=` marker when a setup
+step cannot complete. The shared staging is one executor with one carrier, the watcher arm+await spawned as
+a task on that carrier, and a dedicated raiser thread parked on a mutex/condition-variable gate that performs
+one `npUvRaise` from inside the thread once the mode releases it. Arming is synchronised by the SC28
+poll-count-advance idiom — two completed bounded polls of the carrier's own loop after the arming step
+records its `armed` event — never a sleep and never a live clock: an armed per-delivery watcher keeps the
+carrier's shift in its bounded poll (the idle step's armed-watcher check), so the loop's completed poll count
+advances and the mode spins until two advances past the arming event. Delivery signum is SIGWINCH (28 on
+Linux), whose default disposition is ignore, so the unarmed-window raise is survivable and its loss is the
+kernel-semantics observation. -/
+
+/-- The delivery signum the signal scenarios self-raise: SIGWINCH (28 on Linux), whose default disposition
+is ignore. -/
+private def signalWinch : Nat := 28
+
+/-- One-shot event: a flag under a lock and a condition variable to park on, signalled under the same lock
+the waiter re-checks it under. -/
+private structure SignalEvent where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def SignalEvent.new : IO SignalEvent := do
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def SignalEvent.signal (ev : SignalEvent) : IO Unit := do
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def SignalEvent.wait (ev : SignalEvent) : IO Unit := do
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+/-- A stage marker on stdout, flushed as written, so a watchdog kill leaves the last stage reached. -/
+private def signalStage (scenario name : String) : IO Unit := do
+  IO.println s!"signal|case={scenario}|stage={name}"
+  (← IO.getStdout).flush
+
+/-- An awaited signal outcome as its record value: the delivered signum `ok:<n>` or the typed error. -/
+private def signalOutcomeText : Except IO.Error Int → String
+  | .ok n => s!"ok:{n}"
+  | .error err => s!"error:{err}"
+
+/-- One watcher's observation cell: the settled outcome, its resolution count, and the arming/settlement
+events the mode synchronises on. -/
+private structure SignalWatchState where
+  result      : Std.Mutex (Option (Except IO.Error Int))
+  resolutions : Std.Mutex Nat
+  armed       : SignalEvent
+  settled     : SignalEvent
+
+private def SignalWatchState.new : IO SignalWatchState := do
+  return { result := ← Std.Mutex.new (none : Option (Except IO.Error Int)),
+           resolutions := ← Std.Mutex.new (0 : Nat),
+           armed := ← SignalEvent.new,
+           settled := ← SignalEvent.new }
+
+private def SignalWatchState.settle (s : SignalWatchState) (value : Except IO.Error Int) : IO Unit := do
+  s.result.atomically do set (some value)
+  s.resolutions.atomically do modify (· + 1)
+  SignalEvent.signal s.settled
+
+private def SignalWatchState.resultNow (s : SignalWatchState) : IO (Option (Except IO.Error Int)) :=
+  s.result.atomically do pure (← get)
+
+private def SignalWatchState.resolutionCount (s : SignalWatchState) : IO Nat :=
+  s.resolutions.atomically do pure (← get)
+
+/-- The arm+await body spawned on a carrier: arm one per-delivery watcher for `signum` on the carrier's own
+loop (recording `armed` once the start submission is queued), then await its single delivery and record the
+settled outcome and resolution count. -/
+private def signalWatcherBody (signum : Nat)
+    (state : SignalWatchState) : LeanIn.Task.Async (Except IO.Error Int) := do
+  match ← Runtime.Io.armSignalWatcher signum with
+  | .error err =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let _ ← LeanIn.Task.Async.ofIO (state.settle (.error err))
+      pure (.error err)
+  | .ok w =>
+      let _ ← LeanIn.Task.Async.ofIO (SignalEvent.signal state.armed)
+      let value ← Runtime.Io.SignalWatcher.await w
+      let _ ← LeanIn.Task.Async.ofIO (state.settle value)
+      pure value
+
+/-- The registered raiser: a dedicated thread parked on a mutex/condition-variable gate until the mode
+releases it, then one `npUvRaise signum` from that thread. -/
+private structure SignalRaiser where
+  releaseGate : Std.Mutex Bool
+  releaseCv   : Std.Condvar
+  done        : Std.Mutex (Option UInt32)
+  doneCv      : Std.Condvar
+  task        : _root_.Task (Except IO.Error UInt32)
+
+private def SignalRaiser.start (signum : Nat) : IO SignalRaiser := do
+  let releaseGate ← Std.Mutex.new false
+  let releaseCv ← Std.Condvar.new
+  let done ← Std.Mutex.new (none : Option UInt32)
+  let doneCv ← Std.Condvar.new
+  let task ← IO.asTask (do
+      releaseGate.atomicallyOnce releaseCv (pred := do return (← get)) (k := pure ())
+      let rc ← Runtime.Io.npUvRaise signum.toUInt32
+      done.atomically do
+        set (some rc)
+        doneCv.notifyAll
+      return rc) _root_.Task.Priority.dedicated
+  return { releaseGate, releaseCv, done, doneCv, task }
+
+private def SignalRaiser.fire (r : SignalRaiser) : IO UInt32 := do
+  r.releaseGate.atomically do
+    set true
+    r.releaseCv.notifyAll
+  r.done.atomicallyOnce r.doneCv (pred := do return (← get).isSome) (k := pure ())
+  match ← IO.wait r.task with
+  | .ok rc => return rc
+  | .error err => throw err
+
+/-- A carrier's completed-bounded-poll count, read from the public carrier capability. -/
+private def signalPollCount (carriers : Runtime.Carriers 256) (worker : Nat) : IO Nat := do
+  let rows ← carriers.loopObservations
+  match rows.find? (fun row => row.workerIndex == worker) with
+  | some row => return row.pollCount
+  | none => throw (IO.userError s!"controls --signal: no carrier row for worker {worker}")
+
+/-- Spin, with no delay, until the worker's completed poll count has advanced `advances` past `before`;
+bounded, so a stalled loop fails loudly instead of spinning forever. -/
+private def signalAwaitPollAdvances (carriers : Runtime.Carriers 256) (worker : Nat)
+    (before advances : Nat) : IO Unit := do
+  let target := before + advances
+  let mut seen := before
+  let mut spins := 0
+  while seen < target && spins < 5000000 do
+    seen ← signalPollCount carriers worker
+    spins := spins + 1
+  if seen < target then
+    throw (IO.userError
+      s!"controls --signal: worker {worker}'s pollCount did not reach {target} (read {seen})")
+
+/-- Spin, with no delay and bounded by completed poll advances and iterations, until `ready` holds or the
+loop made no progress. Returns whether `ready` held. -/
+private def signalAwaitReady (carriers : Runtime.Carriers 256) (worker maxAdvances : Nat)
+    (ready : IO Bool) : IO Bool := do
+  let mut ok ← ready
+  let mut advances := 0
+  while !ok && advances < maxAdvances do
+    let before ← signalPollCount carriers worker
+    let mut seen := before
+    let mut spins := 0
+    while !ok && seen == before && spins < 2000000 do
+      ok ← ready
+      if !ok then
+        seen ← signalPollCount carriers worker
+        spins := spins + 1
+    if !ok then
+      if seen == before then
+        advances := maxAdvances
+      else
+        advances := advances + 1
+  return ok
+
+/-- Run one signal scenario on a fresh executor with one carrier: one record line printed last on success,
+or a flushed `failed=` marker and a nonzero exit when a setup step cannot complete. -/
+private def runSignalScenario (caseId : String)
+    (body : Runtime.Executor 256 → Runtime.Carriers 256 → IO (Except String String)) :
+    IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← Runtime.startCarriers e 1
+  let outcome ← try
+      body e carriers
+    catch err =>
+      pure (.error s!"{err}")
+  let mut joinFailure : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err =>
+    joinFailure := some s!"{err}"
+  match outcome with
+  | .error msg =>
+      IO.println s!"signal|case={caseId}|failed={msg}"
+      return 1
+  | .ok record =>
+      match joinFailure with
+      | some msg =>
+          IO.println s!"signal|case={caseId}|failed=carrier join: {msg}"
+          return 1
+      | none =>
+          IO.println record
+          return 0
+
+/-- **SG1 — delivery resolves a parked watcher.** One self-raised SIGWINCH resolves the arming task's
+awaited watcher exactly once with 28, with the await parked before the raise. -/
+private def signalSG1 : IO UInt32 :=
+  runSignalScenario "SG1" fun e carriers => do
+    signalStage "SG1" "start"
+    let state ← SignalWatchState.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch state)
+    SignalEvent.wait state.armed
+    signalStage "SG1" "armed"
+    let before ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before 2
+    signalStage "SG1" "advanced"
+    let resultBefore ← state.resultNow
+    let parkedBefore := match resultBefore with | none => 1 | some _ => 0
+    let raiser ← SignalRaiser.start signalWinch
+    let rc ← raiser.fire
+    if rc != 0 then
+      return .error s!"npUvRaise({signalWinch}) returned {rc}"
+    signalStage "SG1" "raised"
+    let _ ← signalAwaitReady carriers 0 50 (do return (← state.resultNow).isSome)
+    signalStage "SG1" "resolved"
+    match ← state.resultNow with
+    | some value =>
+        let resolutions ← state.resolutionCount
+        return .ok s!"record:signal|case=SG1|resolve={signalOutcomeText value}|resolutions={resolutions}|parkedBefore={parkedBefore}"
+    | none =>
+        let resolutions ← state.resolutionCount
+        return .ok s!"record:signal|case=SG1|resolve=pending|resolutions={resolutions}|parkedBefore={parkedBefore}"
+
+/-- **SG2 — re-arm gap honesty.** The affirmative control resolves an armed watcher with a raise; a second
+raise while unarmed is lost; the rearmed watcher stays unresolved through a bounded settle window and then
+resolves exactly once on the post-arm raise. -/
+private def signalSG2 : IO UInt32 :=
+  runSignalScenario "SG2" fun e carriers => do
+    signalStage "SG2" "start"
+    -- (1) affirmative control first: arm W1, poll-advance, raise -> controlResolve.
+    let w1 ← SignalWatchState.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch w1)
+    SignalEvent.wait w1.armed
+    signalStage "SG2" "armed"
+    let before1 ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before1 2
+    signalStage "SG2" "advanced"
+    let raiser1 ← SignalRaiser.start signalWinch
+    let rc1 ← raiser1.fire
+    if rc1 != 0 then
+      return .error s!"npUvRaise({signalWinch}) control returned {rc1}"
+    signalStage "SG2" "raised"
+    let _ ← signalAwaitReady carriers 0 50 (do return (← w1.resultNow).isSome)
+    let controlResolve ← match ← w1.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    signalStage "SG2" "controlResolved"
+    -- (2) raise again while no watcher is armed; SIGWINCH's SIG_DFL ignore makes it survivable.
+    let raiserGap ← SignalRaiser.start signalWinch
+    let rcGap ← raiserGap.fire
+    if rcGap != 0 then
+      return .error s!"npUvRaise({signalWinch}) gap returned {rcGap}"
+    signalStage "SG2" "gapRaised"
+    -- (3) arm W2, poll-advance, then a bounded settle window with no raise.
+    let w2 ← SignalWatchState.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch w2)
+    SignalEvent.wait w2.armed
+    signalStage "SG2" "rearmed"
+    let before2 ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before2 2
+    let beforeWindow ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 beforeWindow 4
+    let gapResolutions ← w2.resolutionCount
+    signalStage "SG2" "gapChecked"
+    -- (4) the post-arm raise -> finalResolve, finalResolutions.
+    let settledAtWindow := (← w2.resultNow).isSome
+    let raiserFinal ← SignalRaiser.start signalWinch
+    let rcFinal ← raiserFinal.fire
+    if rcFinal != 0 then
+      return .error s!"npUvRaise({signalWinch}) final returned {rcFinal}"
+    signalStage "SG2" "finalRaised"
+    if !settledAtWindow then
+      let _ ← signalAwaitReady carriers 0 50 (do return (← w2.resultNow).isSome)
+    signalStage "SG2" "finalResolved"
+    let finalResolve ← match ← w2.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let finalResolutions ← w2.resolutionCount
+    return .ok s!"record:signal|case=SG2|controlResolve={controlResolve}|gapResolutions={gapResolutions}|finalResolve={finalResolve}|finalResolutions={finalResolutions}"
+
+/-- **SG3 — N watchers, one signal.** Two separate arms for SIGWINCH on the same carrier both resolve exactly
+once from a single delivery. -/
+private def signalSG3 : IO UInt32 :=
+  runSignalScenario "SG3" fun e carriers => do
+    signalStage "SG3" "start"
+    let wa ← SignalWatchState.new
+    let wb ← SignalWatchState.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch wa)
+    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch wb)
+    SignalEvent.wait wa.armed
+    SignalEvent.wait wb.armed
+    signalStage "SG3" "armed"
+    let before ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before 2
+    signalStage "SG3" "advanced"
+    let raiser ← SignalRaiser.start signalWinch
+    let rc ← raiser.fire
+    if rc != 0 then
+      return .error s!"npUvRaise({signalWinch}) returned {rc}"
+    signalStage "SG3" "raised"
+    let _ ← signalAwaitReady carriers 0 50 (do
+      let a ← wa.resultNow
+      let b ← wb.resultNow
+      return a.isSome && b.isSome)
+    signalStage "SG3" "resolved"
+    let va ← match ← wa.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let vb ← match ← wb.resultNow with
+      | some value => pure (signalOutcomeText value)
+      | none => pure "pending"
+    let ca ← wa.resolutionCount
+    let cb ← wb.resolutionCount
+    return .ok s!"record:signal|case=SG3|watcherA={va}|watcherB={vb}|count={ca + cb}"
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -11154,6 +11467,14 @@ def runMode (args : List String) : IO UInt32 := do
     | "RC6" :: _ => return ← registryCancelRC6
     | _ =>
       IO.eprintln "controls --registry-cancel takes RC1, RC2, RC3, RC4, RC5 or RC6"
+      return 2
+  | "--signal" :: rest =>
+    match rest with
+    | [] | "SG1" :: _ => return ← signalSG1
+    | "SG2" :: _ => return ← signalSG2
+    | "SG3" :: _ => return ← signalSG3
+    | _ =>
+      IO.eprintln "controls --signal takes SG1, SG2 or SG3"
       return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=
