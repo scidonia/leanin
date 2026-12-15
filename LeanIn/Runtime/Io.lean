@@ -214,6 +214,15 @@ completion's bytes are still that connection's, before the next read on it can s
 /-- The libuv name of an error code — `ECONNRESET`, `ECANCELED` — for a failure a caller can read. -/
 @[extern "np_uv_err_name"] opaque npUvErrName (code : UInt32) : IO String
 
+/-- Set the calling thread's CPU affinity to the indices in `cpus`. Returns 0 on success, 1 when the platform
+has no `sched_setaffinity`, and `1000 + errno` when the syscall fails; an empty set reaches the syscall and fails
+with `EINVAL` rather than being handled specially here. -/
+@[extern "np_uv_affinity_set"] opaque npUvAffinitySet (cpus : @& Array UInt32) : IO UInt32
+
+/-- The calling thread's applied CPU affinity, as ascending CPU indices, or the empty array when the platform
+cannot report it. A live mask is never empty, so the empty array is the unavailable marker. -/
+@[extern "np_uv_affinity_get"] opaque npUvAffinityGet : IO (Array UInt32)
+
 /-! **Per-context exports.** Each binding below drives the loop context named by `ctx`; a handle of `0` names the
 default context and is therefore what each legacy binding above calls. A context made by `npUvCtxNew` carries its
 own loop, handles, submission and event queues, connection slots and resolver and signal state
@@ -8045,4 +8054,87 @@ def End.dispose (e : End) : IO Unit := do
 
 end LeanIn.Net.Pipe
 
+namespace LeanIn.Runtime.Io
+
+/-- **No carrier to pin.** The refusal `setCarrierAffinity` reports when the calling thread owns no carrier
+loop. A start hook runs before its carrier loop registers, so a hook that needs to pin uses `pinnedStartHook`. -/
+def affinityNoCarrierMessage : String := "Io: the calling thread owns no carrier loop"
+
+/-- The `IO.Error` form of `affinityNoCarrierMessage`. -/
+def affinityNoCarrierError : IO.Error := .userError affinityNoCarrierMessage
+
+/-- Whether `e` is the no-carrier refusal. -/
+def isAffinityNoCarrier (e : IO.Error) : Bool :=
+  match e with
+  | .userError m => m == affinityNoCarrierMessage
+  | _ => false
+
+/-- **CPU affinity unavailable.** The refusal the affinity operations report when the platform cannot set or
+report the calling thread's CPU set. -/
+def affinityUnavailableMessage : String := "Io: CPU affinity is unavailable on this platform"
+
+/-- The `IO.Error` form of `affinityUnavailableMessage`. -/
+def affinityUnavailableError : IO.Error := .userError affinityUnavailableMessage
+
+/-- Whether `e` is the unavailable refusal. -/
+def isAffinityUnavailable (e : IO.Error) : Bool :=
+  match e with
+  | .userError m => m == affinityUnavailableMessage
+  | _ => false
+
+/-- Decode the shim's set status: `0` applied, `1` unavailable, any other value a failed syscall named by the
+status the shim returns (`1000 + errno`). -/
+private def decodeAffinitySetStatus (status : UInt32) : IO Unit := do
+  if status == 0 then
+    pure ()
+  else if status == 1 then
+    throw affinityUnavailableError
+  else
+    throw (.userError s!"Io: setting CPU affinity failed with status {status}")
+
+/-- The UInt32 CPU indices of `cpus`, refusing an index that does not fit rather than truncating it. -/
+private def affinityCpuIndices (cpus : List Nat) : IO (Array UInt32) := do
+  let mut out : Array UInt32 := #[]
+  for c in cpus do
+    if c > 0xFFFFFFFF then
+      throw (.userError s!"Io: CPU index {c} does not fit in a UInt32")
+    out := out.push c.toUInt32
+  return out
+
+/-- **Pin the calling carrier thread to `cpus`.** Refuses `affinityNoCarrierError` when the calling thread owns
+no carrier loop — a start hook runs before its carrier loop registers and therefore cannot call this verb; it
+uses `pinnedStartHook` instead. Refuses `affinityUnavailableError` when the platform has no affinity syscall;
+any other nonzero shim status raises a `userError` naming it. An empty `cpus` list reaches the syscall and fails
+with `EINVAL` through that same decode. -/
+def setCarrierAffinity (cpus : List Nat) : IO Unit := do
+  match ← currentCarrierLoop? with
+  | none => throw affinityNoCarrierError
+  | some _ => pure ()
+  let status ← npUvAffinitySet (← affinityCpuIndices cpus)
+  decodeAffinitySetStatus status
+
+/-- **Read the calling thread's applied CPU set.** Calling-thread-scoped, so no carrier ownership is required.
+Reports exactly the set the kernel holds for this thread, as ascending CPU indices. Refuses
+`affinityUnavailableError` when the platform cannot report it — the shim's empty array, which a live mask never
+is. -/
+def getCarrierAffinity : IO (List Nat) := do
+  let cpus ← npUvAffinityGet
+  if cpus.isEmpty then
+    throw affinityUnavailableError
+  return cpus.toList.map (fun c => c.toNat)
+
+/-- **The spawn-time hook body that pins a carrier before its first work.** Compose with
+`Runtime.startCarriersWith`: `pinnedStartHook cpus onStart` pins the calling thread to `cpus` through the raw
+shim — a start hook runs before `bindOwner`/`registerCarrierLoop`, so `setCarrierAffinity` would refuse there by
+design — and then runs `onStart worker`. A pin failure throws and fails that carrier alone, surfacing through
+`Carriers.join`. -/
+def pinnedStartHook (cpus : List Nat) (onStart : Nat → IO Unit) : Nat → IO Unit :=
+  fun worker => do
+    let status ← npUvAffinitySet (← affinityCpuIndices cpus)
+    decodeAffinitySetStatus status
+    onStart worker
+
+end LeanIn.Runtime.Io
+
 end
+
