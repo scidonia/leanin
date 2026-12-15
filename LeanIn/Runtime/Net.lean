@@ -1005,6 +1005,19 @@ channel receiver through its own retry/close hook, a parked read through its rec
 registration withdrawn by the race. Detached loser children keep running on the owner lane until their own
 operations settle, and their late outcome is discarded by the same claim.
 
+**One native read slot on the connection.** The rule below is about the connection's single native read slot, not
+about the pinned lane: a raw read admitted on one connection is single-slot at the native layer, while raw read
+registrations themselves never replace one another — they stay ticketed in the registry, with an overflow pool of
+4096 entries alongside it. Because the race withdraws no arm and offers no withdrawal verb, a losing read's
+registration stays live until it is withdrawn or the connection closes. A fresh read admitted while a loser is
+still parked — a re-issued race with a fresh connection read arm, or a plain re-read — is allowed and retickets
+the connection's read slot to itself: bytes, end of stream and socket errors arriving from then on are delivered
+to the newest read, and the earlier parked read never completes. Without a newer read the loser remains the
+current ticket, so the next bytes, end of stream or error complete it and its outcome is discarded as above. A
+queued socket-error event still closes the connection even when its ticket was already superseded. Repeated
+un-withdrawn losers accumulate in the context's overflow pool until the connection closes and its entries go
+with it.
+
 **Race-window invariants.** Both arms are spawned (their first steps enqueued) and their arm bodies are placed
 on the owner's pinned lane before the race registers and parks; both arm cells are stateful and observed with
 `Task.Join.onReady`, so a completion that lands in the arm-to-park window is either seen immediately or
@@ -1128,7 +1141,17 @@ is no lost-wake window in either order.
 because the raw read registration has no stop-to-cancellation observer and the close does not withdraw it; when
 that read later completes, its bytes are consumed from the socket into an outcome nobody observes — dropped.
 The read registration's own outcome is refused by the one-shot commit because the close already placed the
-closed settlement. -/
+closed settlement.
+
+The connection's native read layer holds a single read slot, and registrations on it are ticketed: registering
+another raw read never replaces this read's registration, but admitting a fresh read — another `recv?` or
+`recv` call, or a new race with a fresh connection read arm — retickets the read slot to the newer read. Bytes,
+end of stream and socket errors arriving after that admission are delivered to the newest read, and the older
+parked read never completes; its raw registration stays live in the ticketed registry until the connection
+closes, since no withdrawal verb exists, and repeated un-withdrawn reads accumulate in the context's overflow
+pool (4096 entries) with the connection's entries. Without a newer read the parked read stays the current ticket
+and the next bytes, end of stream or error complete it, with its outcome dropped when the stop already won. A
+queued socket-error event closes the connection even when its ticket was already superseded. -/
 def recv? (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option (Option ByteArray)) :=
   Pinned.ofRun fun env => do
     PinnedConn.requireOwner pc "PinnedConn.recv?"
