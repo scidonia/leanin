@@ -13,7 +13,7 @@ nix develop -c bash tests/group-listener-lifetime-contract.sh F5G3
 nix develop -c bash tests/group-listener-lifetime-contract.sh F5G4
 ```
 
-Exit status: `0` the selected scenario's `Then` holds; `1` the selected scenario's own `Then` does not hold; `2` a setup error before the assertion (the controls executable did not build, the caller did not compile or link, the caller exited without one complete record, the route published no address for the caller to act on, the handler marker is absent, the observed outer error is not the raw-exit scenario's own sentinel, or the caller did not finish within the watchdog). A watchdog expiry is a setup error, never evidence.
+Exit status: `0` the selected scenario's `Then` holds; `1` the selected scenario's own `Then` does not hold — in the no-result scenarios F5G3/F5G4, a caller that dies before printing its `gl|scenario=` record (as on the recorded teardown panic) fails the scenario's own `Then`, which reads that record; `2` a setup error before the assertion (the controls executable did not build, the caller did not compile or link, a raw-exit caller or a caller that exited `0` left no complete record, the route published no address for the caller to act on, the handler marker is absent, the observed outer error is not the raw-exit scenario's own sentinel, or the caller did not finish within the watchdog). A watchdog expiry is a setup error, never evidence.
 
 ## Records
 
@@ -78,7 +78,7 @@ gl|scenario=F5G3|outer=raised|errorText=<text>
 
 **Then.** The outer task result is a normal return of `(carriers, outcome)`; `carriers.count` is `1`; and `outcome` is `.error _`, parsed from the returned pair. No error message or error identity is asserted: the route reports that a carrier left without a recorded result, whatever error its cleanup produced.
 
-**Expected failure on the unfixed route.** On exact base the carrier exits before the route records a result, and the route raises the existing no-result error instead of returning the pair. F5G3's own `Then` fails on the missing returned pair. A missing announcement, a build or startup failure, or a watchdog expiry is a setup failure, not this failure.
+**Expected failure on the unfixed route.** On exact base the caller dies on the teardown panic (`INTERNAL PANIC: PinnedCell: an owner push reached a destroyed cell`) before printing the `gl|scenario=F5G3|` record the `Then` reads, so F5G3's own `Then` fails: there is no returned pair to read a carrier count or an inner `.error` from. The fixture's assertion branch names the missing record, quotes the ready line and the panic, and exits `1` (recorded verbatim at base `d70aa71f1f3507cbbd90848af5bf00548165bc35`). A missing announcement, a build or startup failure, or a watchdog expiry is a setup failure, not this failure.
 
 **Fixed-route expectation.** The route returns its existing pair with one carrier and an inner `.error`.
 
@@ -96,7 +96,7 @@ gl|scenario=F5G3|outer=raised|errorText=<text>
 
 **Then.** The outer task result is a normal return of `(carriers, outcome)`; `carriers.count` is `1`; and `outcome` is `.error _`, parsed from the returned pair. No error message or error identity is asserted.
 
-**Expected failure on the unfixed route.** On exact base the carrier exits before the route records a result, and the route raises the existing no-result error instead of returning the pair. F5G4's own `Then` fails on the missing returned pair. A missing announcement, a build or startup failure, or a watchdog expiry is a setup failure, not this failure.
+**Expected failure on the unfixed route.** On exact base the caller dies on the teardown panic (`INTERNAL PANIC: PinnedCell: an owner push reached a destroyed cell`) before printing the `gl|scenario=F5G4|` record the `Then` reads, so F5G4's own `Then` fails: there is no returned pair to read a carrier count or an inner `.error` from. The fixture's assertion branch names the missing record, quotes the ready line and the panic, and exits `1` (recorded verbatim at base `d70aa71f1f3507cbbd90848af5bf00548165bc35`). A missing announcement, a build or startup failure, or a watchdog expiry is a setup failure, not this failure.
 
 **Fixed-route expectation.** The route returns its existing pair with one carrier and an inner `.error`.
 

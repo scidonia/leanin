@@ -1673,7 +1673,8 @@ def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carri
   return (c, v)
 
 /-- The owner-only pinned verb for a worker: the lane alone, no readiness bit and no wake, because the owner
-is the caller. -/
+is the caller — or the group-teardown route cleanup resuming a parked accept, whose late push onto an
+already-destroyed cell is refused by drop at the C tombstone boundary. -/
 private def pinnedOwnerPush (e : Executor cap) (worker : Nat) : Task.Item → BaseIO Unit :=
   fun it => Sched.Executor.pushPinnedOwnerRaw e worker (Task.Item.sendable it).val
 
@@ -2541,7 +2542,8 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
   -- The carriers this route starts retire the whole listener group from their own threads as they leave, before
   -- each loop context is released. A raw exception ends a carrier's shift before any group callback runs, so this
   -- is what closes the source and every sibling listener on that path: the leaving carrier still owns its loop,
-  -- and `abortAccepts` reaches each member's parked accept through that member's own lane.
+  -- and `abortAccepts` reaches each member's parked accept through that member's own lane. That resume may
+  -- enqueue onto a cell the owner has already destroyed; the tombstone absorbs it by drop.
   let c ← startCarriersFromOnExit e 0 p (fun worker => do
     group.abortAccepts e worker
     group.closeAll)

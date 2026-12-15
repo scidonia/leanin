@@ -8443,6 +8443,73 @@ private def cfGateRelease (m : Std.BaseMutex) (cv : Std.Condvar) (entered settle
     | some resume => resume (.value ())
     | none => pure ()
 
+/-- Wait for a gated finalizer to enter, resume the handler's parked step once, and release the finalizer once.
+A child that settled before the finalizer entered is left unreleased, matching `cfGateRelease`. The handler's
+resume is committed before the finalizer's, so the handler reaches its accessor poll while the finalizer still
+holds its counted slot; publication then wakes the parked accessor. -/
+private def cfGateStage (m : Std.BaseMutex) (cv : Std.Condvar) (entered settled : IO.Ref Bool)
+    (handlerResume : IO.Ref (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit)))
+    (finalizerResume : IO.Ref (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))) : IO Unit := do
+  Std.BaseMutex.lock m
+  Std.Condvar.waitUntil cv m (do return (← entered.get) || (← settled.get))
+  let e ← entered.get
+  let s ← settled.get
+  if !e || s then
+    Std.BaseMutex.unlock m
+    return
+  Std.Condvar.waitUntil cv m (do return (← handlerResume.get).isSome || (← settled.get))
+  let h? ← handlerResume.get
+  let settledNow ← settled.get
+  let r? ← finalizerResume.get
+  Std.BaseMutex.unlock m
+  if settledNow then
+    return
+  match h? with
+  | some resume => resume (.value ())
+  | none => pure ()
+  match r? with
+  | some resume => resume (.value ())
+  | none => pure ()
+
+/-- Park the handler's step until the gate coordinator resumes it once the gated finalizer has entered. -/
+private def cfGateHandlerWait (m : Std.BaseMutex) (cv : Std.Condvar)
+    (handlerResume : IO.Ref (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit)))
+    (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
+  let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+    Std.BaseMutex.lock m
+    handlerResume.set (some resume)
+    Std.Condvar.notifyAll cv
+    Std.BaseMutex.unlock m)
+  pure ()
+
+/-- The worker index whose carrier thread this is, mapped through the executor's per-carrier meters. -/
+private def cfWorkerOf (e : Sched.Executor LeanIn.Task.Item 256) : IO (Option Nat) := do
+  let tid := (← IO.getTID).toNat
+  match ← e.metrics with
+  | some cs =>
+      let tids := cs.map (fun c => c.tid.toNat)
+      let rec go (i : Nat) : List Nat → Option Nat
+        | [] => none
+        | t :: rest => if t == tid then some i else go (i + 1) rest
+      pure (go 0 tids)
+  | none => pure none
+
+private def cfBumpDeliveries (m : Std.Mutex Nat) : IO Unit :=
+  m.atomically do modify (· + 1)
+
+private def cfReadDeliveries (m : Std.Mutex Nat) : IO Nat :=
+  m.atomically do get
+
+/-- Await the child's public cleanup accessor through the shared route and return its result as an `Except`.
+`delivered` runs on the step that receives the accessor's value, before the result is handed back. -/
+private def cfAwaitCleanup {α : Type} (child : Runtime.PinnedTask α)
+    (delivered : IO Unit) : Runtime.Pinned (Except IO.Error Unit) :=
+  Runtime.Pinned.awaitShared
+    (Runtime.Shared.ofEAsync (do
+      let r ← LeanIn.Task.EAsync.ofAsync (Runtime.PinnedTask.awaitCleanup child)
+      monadLift delivered
+      pure r))
+
 /-- Run one pinned cancellation-finalizer record on one pinned connection. -/
 private def cancelFinalizerPinned (scenario : String) : IO UInt32 := do
   let addrCell ← IO.mkRef (none : Option Std.Net.SocketAddress)
@@ -8460,9 +8527,14 @@ private def cancelFinalizerPinned (scenario : String) : IO UInt32 := do
   let gateEntered ← IO.mkRef false
   let gateSettled ← IO.mkRef false
   let gateResume ← IO.mkRef (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let gateHandlerResume ← IO.mkRef (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
   let gateWaiter? ←
     if scenario == "CF2" then
       some <$> IO.asTask (cfGateRelease gateM gateCv gateEntered gateSettled gateResume)
+        _root_.Task.Priority.dedicated
+    else if scenario == "CF6b" || scenario == "CF6c" || scenario == "CF9b" || scenario == "CF9c" then
+      some <$> IO.asTask
+        (cfGateStage gateM gateCv gateEntered gateSettled gateHandlerResume gateResume)
         _root_.Task.Priority.dedicated
     else pure none
   let startedRef ← IO.mkRef false
@@ -8471,6 +8543,11 @@ private def cancelFinalizerPinned (scenario : String) : IO UInt32 := do
   let finalsRef ← IO.mkRef (0 : Nat)
   let bodyTidRef ← IO.mkRef (0 : Nat)
   let finalTidRef ← IO.mkRef (0 : Nat)
+  let e ←
+    if scenario == "CF6b" then
+      Sched.Executor.newMetered LeanIn.Task.Item 256 1
+    else
+      Sched.Executor.new LeanIn.Task.Item 256 1
   let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc =>
     match scenario with
     | "CF1" => do
@@ -8588,9 +8665,127 @@ private def cancelFinalizerPinned (scenario : String) : IO UInt32 := do
           let c ← finalsRef.get
           IO.println
             s!"cf|case=CF9f|finalizerCount={c}|outcome={cfKind first}|outcomeError={cfErrorText first}|afterCancel={cfKind second}|afterCancelError={cfErrorText second}|cleanupOutcome={cfKind cleanup}"
+    | "CF4" => do
+        let deliveriesM ← cfOwnerIO pc (Std.Mutex.new (0 : Nat))
+        let childBody : Runtime.Pinned Unit := do
+          cfSignalStart pc startedRef startResumeRef
+          Runtime.Pinned.sleep cfFakeClock 1000
+        let fin : Runtime.Pinned Unit := do
+          cfOwnerIO pc (finalsRef.modify (· + 1))
+          throw (.userError "cf: CF4 finalizer failed")
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally childBody fin)
+        cfAwaitStart pc startedRef startResumeRef
+        Runtime.Pinned.cancel child (IO.userError "cf: CF4 child cancelled")
+        let cell ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.await child
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        let cleanup ← cfAwaitCleanup child (cfBumpDeliveries deliveriesM)
+        cfOwnerIO pc do
+          let c ← finalsRef.get
+          let d ← cfReadDeliveries deliveriesM
+          IO.println
+            s!"cf|case=CF4|finalizerCount={c}|cellOutcome={cfKind cell}|cellError={cfErrorText cell}|cleanupOutcome={cfKind cleanup}|cleanupError={cfErrorText cleanup}|deliveries={d}"
+    | "CF6b" => do
+        let callerW ← cfOwnerIO pc (cfWorkerOf e)
+        let callerText := match callerW with
+          | some n => toString n
+          | none => "none"
+        let deliveriesM ← cfOwnerIO pc (Std.Mutex.new (0 : Nat))
+        let resumedM ← cfOwnerIO pc (Std.Mutex.new "-")
+        let childBody : Runtime.Pinned Unit := do
+          cfSignalStart pc startedRef startResumeRef
+          Runtime.Pinned.sleep cfFakeClock 1000
+        let fin : Runtime.Pinned Unit := do
+          let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume =>
+            cfGateEnter gateM gateCv gateEntered gateResume resume)
+          cfOwnerIO pc (finalsRef.modify (· + 1))
+          throw (.userError "cf: CF6b finalizer failed")
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally childBody fin)
+        cfAwaitStart pc startedRef startResumeRef
+        Runtime.Pinned.cancel child (IO.userError "cf: CF6b child cancelled")
+        cfGateHandlerWait gateM gateCv gateHandlerResume pc
+        let cleanup ← cfAwaitCleanup child (show IO Unit from do
+          let w? ← cfWorkerOf e
+          resumedM.atomically do set (match w? with
+            | some n => toString n
+            | none => "none")
+          cfBumpDeliveries deliveriesM)
+        cfOwnerIO pc do
+          let entered ← gateEntered.get
+          let d ← cfReadDeliveries deliveriesM
+          let resumed ← resumedM.atomically do pure (← get)
+          let finText := if entered then "yes" else "no"
+          IO.println
+            s!"cf|case=CF6b|finEntered={finText}|cleanupOutcome={cfKind cleanup}|cleanupError={cfErrorText cleanup}|deliveries={d}|callerWorker={callerText}|resumedWorker={resumed}"
+    | "CF6c" => do
+        let deliveriesM ← cfOwnerIO pc (Std.Mutex.new (0 : Nat))
+        let fin : Runtime.Pinned Unit := do
+          let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume =>
+            cfGateEnter gateM gateCv gateEntered gateResume resume)
+          cfOwnerIO pc (finalsRef.modify (· + 1))
+        let child ← Runtime.Pinned.spawn
+          (Runtime.Pinned.finally (Runtime.Pinned.ret ()) fin)
+        cfGateHandlerWait gateM gateCv gateHandlerResume pc
+        let cleanup ← cfAwaitCleanup child (cfBumpDeliveries deliveriesM)
+        let task ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.await child
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        cfOwnerIO pc do
+          let c ← finalsRef.get
+          let d ← cfReadDeliveries deliveriesM
+          IO.println
+            s!"cf|case=CF6c|liveCleanup={cfKind cleanup}|finalizerCount={c}|taskOutcome={cfKind task}|deliveries={d}"
+    | "CF9b" => do
+        let childBody : Runtime.Pinned Unit := do
+          cfSignalStart pc startedRef startResumeRef
+          Runtime.Pinned.sleep cfFakeClock 1000
+        let fin : Runtime.Pinned Unit := do
+          let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume =>
+            cfGateEnter gateM gateCv gateEntered gateResume resume)
+          cfOwnerIO pc (finalsRef.modify (· + 1))
+          throw (.userError "cf: CF9b finalizer failed")
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally childBody fin)
+        cfAwaitStart pc startedRef startResumeRef
+        Runtime.Pinned.cancel child (IO.userError "cf: CF9b child cancelled")
+        cfGateHandlerWait gateM gateCv gateHandlerResume pc
+        let cleanup ← cfAwaitCleanup child (pure () : IO Unit)
+        let cell ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.await child
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        cfOwnerIO pc do
+          let c ← finalsRef.get
+          IO.println
+            s!"cf|case=CF9b|finalizerCount={c}|cellOutcome={cfKind cell}|cellError={cfErrorText cell}|cleanupOutcome={cfKind cleanup}|cleanupError={cfErrorText cleanup}"
+    | "CF9c" => do
+        let childBody : Runtime.Pinned Unit := do
+          cfSignalStart pc startedRef startResumeRef
+          Runtime.Pinned.sleep cfFakeClock 1000
+        let fin : Runtime.Pinned Unit := do
+          let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume =>
+            cfGateEnter gateM gateCv gateEntered gateResume resume)
+          cfOwnerIO pc (finalsRef.modify (· + 1))
+        let child ← Runtime.Pinned.spawn (Runtime.Pinned.finally childBody fin)
+        cfAwaitStart pc startedRef startResumeRef
+        Runtime.Pinned.cancel child (IO.userError "cf: CF9c child cancelled")
+        cfGateHandlerWait gateM gateCv gateHandlerResume pc
+        let cleanup ← cfAwaitCleanup child (pure () : IO Unit)
+        let cell ← Runtime.Pinned.handle
+          (show Runtime.Pinned (Except IO.Error Unit) from do
+            let _ ← Runtime.Pinned.await child
+            pure (Except.ok ()))
+          (fun e => pure (Except.error e))
+        cfOwnerIO pc do
+          let c ← finalsRef.get
+          IO.println
+            s!"cf|case=CF9c|finalizerCount={c}|cellOutcome={cfKind cell}|cellError={cfErrorText cell}|cleanupOutcome={cfKind cleanup}|cleanupError={cfErrorText cleanup}"
     | _ =>
         cfOwnerIO pc (IO.println s!"cf|case={scenario}|unknown=1")
-  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
   let hooks ← Runtime.Hooks.new
   let server ← IO.asTask (do
     let (_, outcome) ← Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0) (some 1) true

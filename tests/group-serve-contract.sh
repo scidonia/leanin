@@ -387,9 +387,17 @@ expect_exact_handler_error() {
 # --- the caller and the peer, under the fixture's temporary directory ——————————————————————————————————————
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent in $repo_root"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent in $repo_root"
-[[ -d .lake/packages ]] ||
-  setup_error ".lake/packages is absent; resolved local dependencies are required and this fixture does not fetch" \
-    "run from a tree whose dependencies are already resolved"
+# A manifest that declares no packages needs no resolved package set: Lake creates `.lake/packages` only
+# when it resolves dependencies, so such a checkout needs only a built `.lake`.
+if grep -Eq '"packages"[[:space:]]*:[[:space:]]*\[\]' lake-manifest.json; then
+  [[ -d .lake ]] ||
+    setup_error ".lake is absent; build this checkout first" \
+      "a built checkout is required and this fixture does not fetch"
+else
+  [[ -d .lake/packages ]] ||
+    setup_error ".lake/packages is absent; resolved local dependencies are required and this fixture does not fetch" \
+      "run from a tree whose dependencies are already resolved"
+fi
 command -v python3 >/dev/null 2>&1 ||
   setup_error "python3 is absent; the local loopback peer needs it"
 
@@ -497,7 +505,22 @@ bounded_build lake build tcpClient >"$tmp/build.log" 2>&1 ||
 grep -v 'LeanIn/Exe/TcpClient\.c\.o\.export' "$RSP" >"$tmp/link.rsp" ||
   setup_error "could not read the link response file: $RSP"
 
-bounded_build lake env lean --stdin -c "$tmp/GS.c" <"tests/group-serve-contract.lean" \
+# Test-only import support: the interpreter runs imported module initializers while it elaborates the caller,
+# and `Task.Basic` creates its atomic cell through a native extern. Load the built interpreter implementation
+# of `AtomicUInt64` (plus the shim providing its C symbol) for the compile step; the linked caller uses the
+# ordinary target response below.
+atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+[ -f "$atomic_obj" ] ||
+  setup_error "missing interpreter object: $atomic_obj" "run: lake build tcpClient"
+[ -f "$netuv_lib" ] ||
+  setup_error "missing socket shim archive: $netuv_lib" "run: lake build tcpClient"
+bounded_build "${CC:-cc}" -shared -fPIC -o "$tmp/lp-atomic.so" "$atomic_obj" "$netuv_lib" -luv \
+  >"$tmp/dynlib.log" 2>&1 ||
+  setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/dynlib.log")"
+
+bounded_build lake env lean --load-dynlib="$tmp/lp-atomic.so" --stdin -c "$tmp/GS.c" \
+  <"tests/group-serve-contract.lean" \
   >"$tmp/lean.log" 2>&1 ||
   setup_error "the scenario caller did not compile" "$(tail -n 30 "$tmp/lean.log")"
 [ -s "$tmp/GS.c" ] ||

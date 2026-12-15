@@ -2926,13 +2926,23 @@ def close (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit :=
 
 /-- **The `Transport` dictionary for a pinned client.** The selectable read is the slot-backed `recv?`: a stop
 returns outer `none`, an expired deadline `.error .deadline`, and neither consumes the read's outcome. A carrier
-failure whose owning loop is gone reads as `.closed`. No sized selectable read is advertised, because the native
-read size belongs to the receive that requested it. -/
+failure whose owning loop is gone reads as `.closed`. The size-aware selectable read `recvSized?` is advertised:
+it bounds the returned chunk by the requested size, normalizing zero and values above 65,536 to the 65,536-byte
+cap, retains any unreturned suffix for the next read, and inherits `recv?`'s stop, deadline and result shapes. -/
 def transport : Transport PinnedClient where
   recv := fun pc size => recv pc size
   sendAll := fun pc chunks => sendAll pc chunks
   recv? := fun hooks clock pc stop deadline => recv? pc hooks clock stop deadline
   close := fun pc => close pc
+  recvSized? := some (fun hooks clock pc size stop deadline => do
+    let size := normalizeReadSize size
+    let r ← select pc size size hooks clock stop deadline
+    match r with
+    | some (some bytes) =>
+        let count := splitAt size bytes.size
+        if count < bytes.size then liftIO (storeReadSuffix pc (bytes.extract count bytes.size))
+        return some (some (bytes.extract 0 count))
+    | other => return other)
 
 /-- **The `ConnectedStream` dictionary for a pinned client.** The handle stays owner-only and keeps its
 `LeanIn.Net.Error` channel: `read` and `write` run through the owner-checked receive and send, `write` reports

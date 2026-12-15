@@ -145,6 +145,10 @@ refusing paths carry obligations a Lean consumer cannot see:
 - **Refused push.** The admission check refuses under that same mutex and performs exactly one decrement as its
   only action: nothing is marked, nothing is appended, nothing is retained, and the payload is otherwise
   untouched, so a refused payload is never the object another thread later releases.
+- **Refused-by-drop on a tombstone.** After `destroy` leaves its tombstone, a late push — the group-teardown
+  route cleanup resuming a parked accept, for instance — is consumed exactly once at the C boundary and
+  appended nowhere: no marking, no queue, no counter or readiness mutation. The late push is the race the
+  destroy contract defines, not a swallowed error.
 - **Release.** Every stored reference is decremented exactly once — by the owner's take, by the cell's destroy
   on owner exit, or by the external finalizer for a carrier that never reached owner teardown. Those paths are
   exclusive, which is what makes the shell finalizer of a destroyed cell a no-op.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Unix-domain listener and client contract: see tests/uds-listener-contract.md.
 #
-#   nix develop -c bash tests/uds-listener-contract.sh UDS1   # ... UDS8
+#   nix develop -c bash tests/uds-listener-contract.sh UDS1   # ... UDS8, UA1, UA2, UA2b, UA3
 #
 # The fixture builds the link objects it consumes — the `:o` facet of the Unix-domain module and of the pipe
 # module, which building the modules themselves does not produce — together with the tcpClient target, compiles a
@@ -90,7 +90,7 @@ driver_status() {
 }
 
 [ "$#" -eq 1 ] ||
-  setup_error "expected one scenario id" "usage: nix develop -c bash tests/uds-listener-contract.sh <UDS1..UDS8>"
+  setup_error "expected one scenario id" "usage: nix develop -c bash tests/uds-listener-contract.sh <UDS1..UDS8|UA1|UA2|UA2b|UA3>"
 scenario="$1"
 
 tmp="$(mktemp -d)"
@@ -770,6 +770,127 @@ private def uds8 (path : ByteArray) : IO UInt32 := do
   LeanIn.Runtime.withCarrierLoop fun lp => runProgram lp e fields (uds8Program path fields)
   finish "UDS8" fields
 
+/-! ## UA1 — a bind whose path's directory is absent reports a typed error -/
+
+private def ua1 (missingDir : ByteArray) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let fields ← IO.mkRef ([] : List String)
+  -- The affirmative control: a sibling marker the same detector must find present in this run, so the absent
+  -- directory reading below comes from a detector observed to fire rather than from one that never reports a
+  -- present path. The marker is local fixture state in the existing parent directory, not part of the bind path.
+  let dirText := String.fromUTF8! missingDir
+  let marker := dirText ++ ".control"
+  IO.FS.writeFile marker "ua1-control\n"
+  addField fields s!"pathControlPresent={boolText (← fileExists marker.toUTF8)}"
+  addField fields s!"dirAbsent={boolText (!(← fileExists missingDir))}"
+  let bindPath := (dirText ++ "/listener.sock").toUTF8
+  LeanIn.Runtime.withCarrierLoop fun lp => do
+    match ← runAttempt lp e fields "result" (LeanIn.Net.Unix.listener.bind bindPath) with
+    | some l =>
+      let _ ← runAttempt lp e fields "resultClose" (LeanIn.Net.Unix.listener.close l)
+      pure ()
+    | none => pure ()
+  finish "UA1" fields
+
+/-! ## UA3 — a bind of an over-long path reports the typed cap refusal -/
+
+private def ua3Program (longPath : ByteArray) (fields : IO.Ref (List String)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  try
+    let l ← LeanIn.Net.Unix.listener.bind longPath
+    liftIO (addField fields "result=ok")
+    let _ ← LeanIn.Net.Unix.listener.close l
+    pure ()
+  catch err => do
+    liftIO (addField fields "result=error")
+    liftIO (addField fields s!"resultKind={errorKind err}")
+    liftIO (addField fields s!"resultText={errorText err}")
+
+private def ua3 (dir : ByteArray) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let fields ← IO.mkRef ([] : List String)
+  -- `sun_path` is 108 bytes including its terminating NUL, so 108 is the first invalid path payload. Derive that
+  -- length from the directory's own byte length so the fixture cannot disagree with the bound it exercises.
+  let dirText := String.fromUTF8! dir
+  let longPad := 108 - dir.size - 1
+  let longPath := (dirText ++ "/" ++ String.ofList (List.replicate longPad 'x')).toUTF8
+  addField fields s!"longPathLen={longPath.size}"
+  LeanIn.Runtime.withCarrierLoop fun lp => runProgram lp e fields (ua3Program longPath fields)
+  finish "UA3" fields
+
+/-! ## UA2 — an accept after the listener's close reports a typed error -/
+
+private def ua2 (path : ByteArray) (marker : String) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let fields ← IO.mkRef ([] : List String)
+  LeanIn.Runtime.withCarrierLoop fun lp => do
+    match ← runAttempt lp e fields "bind" (LeanIn.Net.Unix.listener.bind path) with
+    | none => pure ()
+    | some l =>
+      match ← runAttempt lp e fields "close" (LeanIn.Net.Unix.listener.close l) with
+      | none => pure ()
+      | some () =>
+        IO.FS.writeFile marker "closed"
+        match ← runAttempt lp e fields "accept" (LeanIn.Net.Unix.listener.accept l) with
+        | some c =>
+          let _ ← runAttempt lp e fields "acceptedClose" (LeanIn.Runtime.Io.closeWait c)
+          pure ()
+        | none => pure ()
+  finish "UA2" fields
+
+/-! ## UA2b — close resolves an accept already parked on the listener -/
+
+private def ua2bAcceptor (path : ByteArray) (bound : Latch)
+    (holder : IO.Ref (Option LeanIn.Net.Unix.Listener)) (fields : IO.Ref (List String)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  match ← attempt fields "bind" (LeanIn.Net.Unix.listener.bind path) with
+  | none => liftIO bound.signal
+  | some l =>
+    liftIO (do
+      holder.set (some l)
+      bound.signal)
+    let _ ←
+      (try
+        let c ← LeanIn.Net.Unix.listener.accept l
+        liftIO (addField fields "accept=ok")
+        let _ ← attempt fields "acceptedClose" (LeanIn.Runtime.Io.closeWait c)
+        pure ()
+      catch err => do
+        liftIO (addField fields "accept=error")
+        liftIO (addField fields s!"acceptKind={errorKind err}")
+        liftIO (addField fields s!"acceptText={errorText err}"))
+    pure ()
+
+private def ua2bCloser (bound : Latch) (marker : String)
+    (holder : IO.Ref (Option LeanIn.Net.Unix.Listener)) (fields : IO.Ref (List String)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  liftIO bound.wait
+  let held ← liftIO holder.get
+  match held with
+  | none => liftIO (addField fields "failure=closer: no listener was bound")
+  | some l =>
+    let _ ← attempt fields "close" (LeanIn.Net.Unix.listener.close l)
+    liftIO (IO.FS.writeFile marker "closed")
+    pure ()
+
+private def ua2b (path : ByteArray) (marker : String) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let c ← LeanIn.Runtime.startCarriers e 1
+  let fields ← IO.mkRef ([] : List String)
+  let bound ← Latch.new
+  let acceptorDone ← Latch.new
+  let closerDone ← Latch.new
+  let holder ← IO.mkRef (none : Option LeanIn.Net.Unix.Listener)
+  let _ ← LeanIn.Runtime.spawnCallerLane e
+    (guarded fields acceptorDone (ua2bAcceptor path bound holder fields))
+  bound.wait
+  let _ ← LeanIn.Runtime.spawnCallerLane e
+    (guarded fields closerDone (ua2bCloser bound marker holder fields))
+  closerDone.wait
+  acceptorDone.wait
+  stopJoin fields c
+  finish "UA2b" fields
+
 end UdsContract
 
 public def main (args : List String) : IO UInt32 :=
@@ -783,8 +904,12 @@ public def main (args : List String) : IO UInt32 :=
   | ["UDS6", path] => UdsContract.uds6 (bytes path)
   | ["UDS7", path] => UdsContract.uds7 (bytes path)
   | ["UDS8", path] => UdsContract.uds8 (bytes path)
+  | ["UA1", path] => UdsContract.ua1 (bytes path)
+  | ["UA2", path, marker] => UdsContract.ua2 (bytes path) marker
+  | ["UA2b", path, marker] => UdsContract.ua2b (bytes path) marker
+  | ["UA3", path] => UdsContract.ua3 (bytes path)
   | _ => do
-      IO.eprintln "usage: udsContract <UDS1..UDS8> <argument>"
+      IO.eprintln "usage: udsContract <UDS1..UDS8|UA1|UA2|UA2b|UA3> <argument>"
       return 2
 LEAN
 }
@@ -1212,9 +1337,126 @@ print("udsPeer|UDS8|receivedHex=%s|receivedLen=%d|sentHex=%s|sentLen=%d"
   note "UDS8|ok|$rec|$peer_out"
 }
 
+ua1() {
+  local dir="$tmp/ua1-missing" out rc rec control absent result kind
+  [ -e "$dir" ] && setup_error "the UA1 fixture directory $dir already exists"
+  out="$(bounded "$driver" UA1 "$dir" 2>"$tmp/ua1.err")"
+  rc=$?
+  driver_status "the UA1 driver" "$rc" "$out" "$tmp/ua1.err"
+  rec="$(only_record "$out" "uds|UA1|" "the UA1 driver")"
+  parse_record "$rec" "uds|UA1|" "the UA1 driver record"
+  require_no_failure "the UA1 driver record"
+  # The affirmative control is read first: the same detector must have found the sibling marker present before
+  # the missing directory's absence is read. A control that did not fire is a premise of the scenario, so it is
+  # setup rather than the scenario's own Then; only a control shown to fire makes the negative reading evidence.
+  [ -n "${FIELDS[pathControlPresent]+present}" ] ||
+    setup_error "the UA1 driver record has no pathControlPresent field" "record: $rec"
+  control="${FIELDS[pathControlPresent]}"
+  [ "$control" = 1 ] ||
+    setup_error "the UA1 affirmative control did not find the sibling marker path present" \
+      "pathControlPresent=[$control] record: $rec"
+  bound_field absent dirAbsent "the UA1 driver record"
+  [ "$absent" = 1 ] ||
+    setup_error "the UA1 bind path's directory was not absent at the call" "dirAbsent=$absent"
+  bound_field result result "the UA1 driver record"
+  [ "$result" = error ] ||
+    then_failed "UA1: binding in an absent directory reported [$result], not an error (record: $rec)"
+  bound_field kind resultKind "the UA1 driver record"
+  [ "$kind" = userError ] ||
+    then_failed "UA1: binding in an absent directory reported error kind [$kind], not userError (record: $rec)"
+  note "UA1|ok|$rec"
+}
+
+ua3() {
+  local dir="$tmp/ua3" out rc rec long_len result kind text expected_text
+  mkdir -p "$dir"
+  [ -z "$(ls -A "$dir")" ] || setup_error "the UA3 fixture directory $dir is not empty"
+  out="$(bounded "$driver" UA3 "$dir" 2>"$tmp/ua3.err")"
+  rc=$?
+  driver_status "the UA3 driver" "$rc" "$out" "$tmp/ua3.err"
+  rec="$(only_record "$out" "uds|UA3|" "the UA3 driver")"
+  parse_record "$rec" "uds|UA3|" "the UA3 driver record"
+  require_no_failure "the UA3 driver record"
+  bound_field long_len longPathLen "the UA3 driver record"
+  [ "$long_len" = 108 ] ||
+    setup_error "the UA3 fixture did not supply the first invalid path length" "longPathLen=$long_len"
+  bound_field result result "the UA3 driver record"
+  [ "$result" = error ] ||
+    then_failed "UA3: the over-long path bind reported [$result], not an error (record: $rec)"
+  bound_field kind resultKind "the UA3 driver record"
+  [ "$kind" = userError ] ||
+    then_failed "UA3: the over-long path bind reported error kind [$kind], not userError (record: $rec)"
+  bound_field text resultText "the UA3 driver record"
+  # The cap sentence is the documented refusal voice for the bound; the `Io.startPipeListener:` prefix is an
+  # internal layer label the scenario does not pin. The sentence is bound to the derived length.
+  expected_text="a Unix-domain path is limited to 107 bytes and this one is $long_len bytes"
+  case "$text" in
+  *"$expected_text") ;;
+  *) then_failed "UA3: the over-long path bind reported [$text], not the documented cap refusal [$expected_text] (record: $rec)" ;;
+  esac
+  note "UA3|ok|$rec"
+}
+
+ua2() {
+  local sock="$tmp/ua2.sock" out rc rec bind close accept kind
+  local marker="$sock.closed"
+  [ -e "$sock" ] && setup_error "the UA2 fixture path $sock already exists"
+  [ -e "$marker" ] && setup_error "the UA2 close marker $marker already exists"
+  out="$(bounded "$driver" UA2 "$sock" "$marker" 2>"$tmp/ua2.err")"
+  rc=$?
+  if [ "$rc" -eq 124 ] && [ -e "$marker" ]; then
+    then_failed "UA2: the listener close returned but the accept issued after it never resolved within the watchdog"
+  fi
+  driver_status "the UA2 driver" "$rc" "$out" "$tmp/ua2.err"
+  rec="$(only_record "$out" "uds|UA2|" "the UA2 driver")"
+  parse_record "$rec" "uds|UA2|" "the UA2 driver record"
+  require_no_failure "the UA2 driver record"
+  bound_field bind bind "the UA2 driver record"
+  bound_field close close "the UA2 driver record"
+  [ "$bind" = ok ] || then_failed "UA2: the listener bind reported [$bind], not ok (record: $rec)"
+  [ "$close" = ok ] || then_failed "UA2: the listener close reported [$close], not ok (record: $rec)"
+  bound_field accept accept "the UA2 driver record"
+  [ "$accept" = error ] ||
+    then_failed "UA2: accept after the listener's close reported [$accept], not an error (record: $rec)"
+  bound_field kind acceptKind "the UA2 driver record"
+  [ "$kind" = userError ] ||
+    then_failed "UA2: accept after the listener's close reported error kind [$kind], not userError (record: $rec)"
+  note "UA2|ok|$rec"
+}
+
+ua2b() {
+  local sock="$tmp/ua2b.sock" out rc rec bind close accept kind accept_text
+  local marker="$sock.closed"
+  [ -e "$sock" ] && setup_error "the UA2b fixture path $sock already exists"
+  [ -e "$marker" ] && setup_error "the UA2b close marker $marker already exists"
+  out="$(bounded "$driver" UA2b "$sock" "$marker" 2>"$tmp/ua2b.err")"
+  rc=$?
+  if [ "$rc" -eq 124 ] && [ -e "$marker" ]; then
+    then_failed "UA2b: the listener close returned (its marker exists) but the accept parked on the listener never resolved within the watchdog"
+  fi
+  driver_status "the UA2b driver" "$rc" "$out" "$tmp/ua2b.err"
+  rec="$(only_record "$out" "uds|UA2b|" "the UA2b driver")"
+  parse_record "$rec" "uds|UA2b|" "the UA2b driver record"
+  require_no_failure "the UA2b driver record"
+  bound_field bind bind "the UA2b driver record"
+  bound_field close close "the UA2b driver record"
+  bound_field accept accept "the UA2b driver record"
+  bound_field kind acceptKind "the UA2b driver record"
+  bound_field accept_text acceptText "the UA2b driver record"
+  [ "$bind" = ok ] || then_failed "UA2b: the listener bind reported [$bind], not ok (record: $rec)"
+  [ "$close" = ok ] || then_failed "UA2b: the listener close reported [$close], not ok (record: $rec)"
+  [ "$accept" = error ] ||
+    then_failed "UA2b: the accept parked on the listener reported [$accept], not an error (record: $rec)"
+  [ "$kind" = userError ] ||
+    then_failed "UA2b: the accept parked on the listener reported error kind [$kind], not userError (record: $rec)"
+  [ "$accept_text" = "Io: the listener's accept loop was stopped" ] ||
+    then_failed "UA2b: the accept parked on the listener reported text [$accept_text], not the abort path's refusal (record: $rec)"
+  note "UA2b|ok|$rec"
+}
+
 case "$scenario" in
-UDS1 | UDS2 | UDS3 | UDS4 | UDS5 | UDS6 | UDS7 | UDS8) : ;;
-*) setup_error "unknown scenario '$scenario'" "known: UDS1..UDS8" ;;
+UDS1 | UDS2 | UDS3 | UDS4 | UDS5 | UDS6 | UDS7 | UDS8 | UA1 | UA2 | UA2b | UA3) : ;;
+*) setup_error "unknown scenario '$scenario'" "known: UDS1..UDS8, UA1, UA2, UA2b, UA3" ;;
 esac
 
 build_and_link
@@ -1227,4 +1469,8 @@ UDS5) uds5 ;;
 UDS6) uds6 ;;
 UDS7) uds7 ;;
 UDS8) uds8 ;;
+UA1) ua1 ;;
+UA2) ua2 ;;
+UA2b) ua2b ;;
+UA3) ua3 ;;
 esac

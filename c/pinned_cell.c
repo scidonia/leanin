@@ -244,8 +244,15 @@ LEAN_EXPORT lean_object *NP_CELL(new)(void) {
    it is queued. Published as `BaseIO`, so the caller receives the raw `Unit` object. */
 LEAN_EXPORT lean_object *NP_CELL(push_owner)(b_lean_obj_arg cell_arg, lean_object *item) {
   pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
-  if (atomic_load_explicit(&cell->destroyed, memory_order_acquire))
-    lean_internal_panic("PinnedCell: an owner push reached a destroyed cell");
+  /* Refused by drop on a tombstone, matching `try_push_foreign`'s refusal: `destroy` ends the cell's
+     serving lifetime and leaves a tombstone that makes every later take return none, and it releases every
+     queued reference once, so an item appended now could never be served. Consume the item's owned
+     reference exactly once and append nothing: no marking, no bench sample, no queue, counter or readiness
+     mutation. A late push onto a tombstone is the race the destroy contract defines, not a swallowed error. */
+  if (atomic_load_explicit(&cell->destroyed, memory_order_acquire)) {
+    lean_dec(item);
+    return lean_box(0);
+  }
   lean_mark_mt(item);
   NP_CELL_SAMPLE_PUSH(item);
   pinned_node_push(&cell->owner_head, &cell->owner_tail, item);
@@ -278,9 +285,15 @@ LEAN_EXPORT uint64_t NP_CELL(try_push_foreign)(b_lean_obj_arg cell_arg, lean_obj
 LEAN_EXPORT lean_object *NP_CELL(push_after_close)(b_lean_obj_arg cell_arg, lean_object *item) {
   pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
   pinned_cell_lock(cell);
+  /* Refused by drop on a tombstone, in `try_push_foreign`'s refusal order: unlock first, then consume the
+     item's owned reference exactly once, appending and mutating nothing. The arbitration's acceptance
+     presumes a live cell whose owner's drain will serve the settlement; `destroy` ends that drain and
+     leaves a tombstone the lane can never serve from again, so the premise is void and the drop is the
+     disposition the destroy contract defines. */
   if (atomic_load_explicit(&cell->destroyed, memory_order_acquire)) {
     uv_mutex_unlock(&cell->lock);
-    lean_internal_panic("PinnedCell: a close-path push reached a destroyed cell");
+    lean_dec(item);
+    return lean_box(0);
   }
   lean_mark_mt(item);
   pinned_node_push(&cell->foreign_head, &cell->foreign_tail, item);

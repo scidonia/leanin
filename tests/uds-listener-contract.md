@@ -31,7 +31,7 @@ route's absence (status `3`) rather than a missing object; these object-facet bu
 setup, not a product behaviour. Nothing tracked is added and no Lake target or executable changes.
 
 Run one scenario with `nix develop -c bash tests/uds-listener-contract.sh UDS1`, from the repository root
-(`UDS1` … `UDS8`). The script's exit status classifies a run exactly:
+(`UDS1` … `UDS8`, `UA1`, `UA2`, `UA2b`, `UA3`). The script's exit status classifies a run exactly:
 
 | status | classification |
 | --- | --- |
@@ -313,3 +313,126 @@ unable to send or receive through the route it was given.
 
 **Limits:** one connection and one echo over the fixture's temporary path; the scenario establishes the bytes,
 not buffering, partial-write behaviour or any property of the peer beyond what it recorded.
+
+## UA1 — a bind whose directory is absent reports a typed error
+
+**Actor:** a public Unix-domain listener consumer.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-listener-contract.sh UA1`; the driver creates a
+sibling marker file beside the directory that will hold the bind path, applies the same `fileExists` detector to
+the marker and to that directory, and calls `Unix.listener.bind` with a path inside the absent directory.
+
+**Given:** the bind path's directory does not exist and its sibling marker does; the driver writes the marker, the
+same `fileExists` detector finds that marker present, and only after that reading does the driver check the
+directory with that detector, immediately before the bind path is constructed and passed.
+
+**When:** the caller invokes the scenario once.
+
+**Then:** `pathControlPresent` is `1` — the same detector found the sibling marker present in this run — and
+`dirAbsent`, read after it, is `1` — the driver checked that the bind path's directory was absent at the call —
+`result` reports `error`, and `resultKind` reports `userError`: the bind refusal on an absent directory delivers
+`Except.error IO.Error` through the public `EAsync IO.Error` channel, not an uncaught driver failure, a success or
+a parked operation. A control that does not find the marker is a setup failure, because the detector was not
+shown to report a present path and its negative reading would prove nothing; a directory the detector finds
+present is likewise a setup failure, since an absent directory is the premise of the call whose refusal this
+outcome pins. The scenario does not assert the error message. A success, a missing `result` or `resultKind` field,
+or a different kind fails; a run that does not finish is the watchdog's `124`, reported apart from both.
+
+**Why:** binding beneath a directory that does not exist is an ordinary listener-side failure, and a bind that
+parks or reports success would leave the caller with no error for a path that cannot be created.
+
+**Limits:** one verified-absent directory and one present sibling marker are the premises. The marker is a local
+fixture whose only role is that same-run positive reading; the scenario asserts the detector reported this marker
+present and this directory absent, not a general filesystem promise. It asserts the public error channel and the
+`userError` kind for this input state, not a deadline, an error message or a validation order. It does not
+duplicate UDS4's connector-side missing path, UDS5's malformed endpoint input or UDS6's existing-file bind.
+
+## UA3 — a bind of an over-long path reports the typed cap refusal
+
+**Actor:** a public Unix-domain listener consumer.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-listener-contract.sh UA3`; the driver builds a
+path of exactly 108 bytes beneath a fresh temporary directory and calls `Unix.listener.bind` on it, recording the
+call's typed outcome.
+
+**Given:** a fresh empty directory inside the fixture's temporary directory; a path of exactly 108 bytes beneath
+it, built from the directory's own byte length so the fixture derives the length rather than retyping it.
+
+**When:** the caller invokes the scenario once.
+
+**Then:** `longPathLen` is `108`, `result` reports `error`, `resultKind` reports `userError`, and `resultText`
+ends with `a Unix-domain path is limited to 107 bytes and this one is 108 bytes` — the documented cap refusal
+naming the Linux target's 107-byte bound and this path's own length. The internal `Io.startPipeListener:` layer
+prefix is not pinned. A successful bind, a missing or different kind, or a message without that sentence fails; a
+run that does not finish is the watchdog's `124`, reported apart from both.
+
+**Why:** 108 bytes is the first filesystem-path payload that cannot fit `sockaddr_un.sun_path`, so refusing it
+before the native call is what prevents libuv from truncating the name and binding a path the caller did not ask
+for.
+
+**Limits:** the bound is a property of the current Linux target's `sun_path` (108 bytes including the terminating
+NUL), not a portable maximum. The scenario exercises the listener-side bind only; UDS5's connector-side over-long
+connect stays unchanged and its `long` field still pins no kind, and UA3 is additive rather than a change to that
+outcome. It asserts the public error channel, the `userError` kind and the documented cap sentence, not the internal
+`what` prefix of the message and not the exact point of validation relative to the native call when a native
+refusal could also fail.
+
+## UA2 — accept after the listener's close reports a typed error
+
+**Actor:** a public Unix-domain listener consumer.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-listener-contract.sh UA2`; the driver takes the
+socket path and a close-marker path (`"$sock.closed"`), binds the fresh path, calls `Unix.listener.close` on that
+listener, writes `closed` to the marker once close has returned, and then calls `Unix.listener.accept` on the same
+listener, recording each operation's outcome separately.
+
+**Given:** a fresh path in the fixture's temporary directory that no entry occupies.
+
+**When:** the caller invokes the scenario once.
+
+**Then:** the record's `bind` and `close` fields report `ok` — the bind and the close both succeeded — `accept`
+reports `error`, and `acceptKind` reports `userError`: the accept-stopped refusal reaches the caller as the
+accept call's own typed outcome through the public `EAsync IO.Error` channel, not as a driver-level `failure`, a
+success or a parked operation. A success, a missing `accept` or `acceptKind` field, or a different kind fails;
+if the close has returned (its marker exists) and the accept issued after it never resolves within the watchdog
+bound, the scenario's own `Then` fails; a run that does not finish without the marker is the watchdog's `124`,
+reported apart from both.
+
+**Why:** an accept issued against a closed listener has no live accept loop to park on and must refuse loudly
+with a typed error rather than hang the caller's step or return a handle.
+
+**Limits:** one bind-close-accept sequence on one carrier loop; the scenario asserts the error channel and the
+`userError` kind, not the message, timing or cleanup promises already carried by UDS7.
+
+## UA2b — close resolves an accept already parked on the listener
+
+**Actor:** two programs on one carrier: an acceptor that binds the path and parks in `Unix.listener.accept`, and a
+closer that takes that listener from a holder and calls `Unix.listener.close` while the accept is parked.
+
+**Boundary:** the public invocation `nix develop -c bash tests/uds-listener-contract.sh UA2b`; the driver compiles
+through the fixture's existing driver route and takes the socket path and a close-marker path (`"$sock.closed"`).
+The acceptor walks the carrier lane first, sets the shared holder and signals its bound latch in one synchronous
+stretch, then calls `accept`; the closer is spawned only after that latch is signalled, waits for it, takes the
+listener from the holder, calls `close` and writes `closed` to the marker path to prove the close returned.
+
+**Given:** a fresh socket path and a fresh sibling marker path in the fixture's temporary directory, one started
+carrier, and two `spawnCallerLane` programs ordered so the acceptor's `accept` is parked on the listener's table
+before the closer's `close` is dequeued.
+
+**When:** the caller invokes the scenario once.
+
+**Then:** the record's `bind` and `close` fields report `ok`, `accept` reports `error`, `acceptKind` reports
+`userError`, and `acceptText` is exactly `Io: the listener's accept loop was stopped` — the abort path's
+existing message delivered through the route the parked accept registered, not a driver-level `failure`, a
+success or a different refusal. If the close has returned (its marker exists) and the parked accept never
+resolves within the watchdog bound, the scenario's own `Then` fails; a run that does not finish without the
+marker is the watchdog's `124`, reported apart from both.
+
+**Why:** an accept already parked on the listener when close runs must be resolved with the terminal refusal
+instead of waiting forever for a native event that a closed listener can no longer produce, and the refusal must
+carry the abort path's exact voice so callers see one stop message for this listener.
+
+**Limits:** one parked accept and one close on one carrier, synchronized only by the fixture's latches and the
+executor's pinned lane — no clock, no peer connection and no timing promise. The marker is driver-side staging in
+the scenario's temporary directory whose only role is to show that close returned; the scenario asserts the
+accept's typed refusal and exact message, not what happens to a second parked accept or to later operations.

@@ -12,7 +12,7 @@ The LIFO slot is served while its allowance lasts. When the allowance is spent w
 
 The ordinary take runs that pool decision. If it finds no item, it tries one steal from the next worker's ring only when another worker exists, then pops the shared inject ([Executor:711–743](../../LeanIn/Sched/Executor.lean#L711-L743)). The steal takes one item from the victim's ring and never the LIFO slot ([Executor:695–709](../../LeanIn/Sched/Executor.lean#L695-L709), [Pool:90–93](../../LeanIn/Sched/Pool.lean#L90-L93)).
 
-When nothing is found, the worker parks only after re-checking its own queue, pinned lane, shared list and stopping flag ([Executor:771–811](../../LeanIn/Sched/Executor.lean#L771-L811)). The operational contracts for queue order, the allowance and the scheduling obligations are in [`docs/interface.md:25–69`](../interface.md#L25-L69), [`docs/interface.md:111–126`](../interface.md#L111-L126), and [`docs/interface.md:160–168`](../interface.md#L160-L168).
+When nothing is found, the worker parks only after re-checking its own queue, pinned lane, shared list, local-ready word (set by a foreign maker's push into its own queue) and stopping flag ([Executor:1310–1337](../../LeanIn/Sched/Executor.lean#L1310-L1337)). The operational contracts for queue order, the allowance and the scheduling obligations are in [`docs/interface.md:25–69`](../interface.md#L25-L69), [`docs/interface.md:111–126`](../interface.md#L111-L126), and [`docs/interface.md:160–168`](../interface.md#L160-L168).
 
 ## The shared inject
 
