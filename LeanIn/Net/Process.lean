@@ -49,8 +49,11 @@ claim returns true leaves any live child cleanup-owned and the caller sees cance
 operations on an already-returned `Process` does not signal its child.
 
 A loop that still owns a live child refuses `CarrierLoop.shutdownAndFree` and `Runtime.Io.stop` with a retryable
-error naming the child's pid, before it stops or clears anything: a caller-owned child is killed and awaited,
-while a cleanup-only child refuses with retry-after-reap; the runtime never blocks waiting for a child, and
+error naming the child's pid, before that loop's table stops or clears anything; `Runtime.Io.stop` guards and
+aborts the default context before it aborts each registered carrier loop, and each table's guard refuses on its
+own table alone, so a refusing loop's table is left unstopped while the default context's completed stage and
+earlier carrier loops' aborts remain in effect. A caller-owned child is killed and awaited before retry, while a
+cleanup-only child refuses with retry-after-reap; the runtime never blocks waiting for a child, and
 cancellation of operations on an already-returned `Process` does not signal that child; a native-success spawn
 cancelled before the delivery claim stays cleanup-only, `SIGKILL`-attempted and tracked until reap; from the
 instant the delivery claim returns true with the completed-settlement reservation held, a later cancellation

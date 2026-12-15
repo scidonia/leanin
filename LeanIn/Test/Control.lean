@@ -8552,10 +8552,10 @@ private def cancelFinalizerPinned (scenario : String) : IO UInt32 := do
     match scenario with
     | "CF1" => do
         let childBody : Runtime.Pinned Unit := do
-          cfSignalStart pc startedRef startResumeRef
           cfOwnerIO pc do
             stepsRef.modify (· + 1)
             bodyTidRef.set (← IO.getTID).toNat
+          cfSignalStart pc startedRef startResumeRef
           Runtime.Pinned.sleep cfFakeClock 1000
           cfOwnerIO pc (stepsRef.modify (· + 1))
         let fin : Runtime.Pinned Unit := cfOwnerIO pc do
