@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 #
-# Awaitable channel receives and sends in compiled machines. See tests/awaitable-contract.md.
+# Awaitable channel receives, sends and spawn-and-join in compiled machines. See tests/awaitable-contract.md.
 #
-# Two scenarios. The compiled `async def` probe machines are run by the public `awaitcontrols` executable as
-# the root computation of `Runtime.runVirtual` against a fresh single-carrier executor and a fresh in-memory
-# harness clock, and the shell binds each compared value to the record's named field. Nothing here reads a
-# channel representation or a machine's internal state: every observation is a delivered result outcome.
+# Three scenarios. The compiled `async def` probe machines are run by the public `awaitcontrols` executable
+# as the root computation of `Runtime.runVirtual` against a fresh single-carrier executor and a fresh
+# in-memory harness clock, and the shell binds each compared value to the record's named field. Nothing here
+# reads a channel representation or a machine's internal state: every observation is a delivered result
+# outcome.
 #
 #   AC1  an un-ascribed qualified receive binds RecvResult Nat from the threaded channel parameter and
 #        delivers the sent payload after a second suspension; the ascribed receive and the namespace-open
 #        un-ascribed send run in the same invocation as controls
 #   AC2  an un-ascribed qualified send binds SendResult after a second suspension and reports the commit; the
 #        ascribed send and the namespace-open un-ascribed receive run in the same invocation as controls
+#   AJ1  an un-ascribed spawn-and-join carries the spawned machine's result type through the join and
+#        delivers the callee's success and error payloads after a second suspension; the ascribed join runs
+#        in the same invocation as control
 #
 # Usage, from the repository root:
 #   nix develop -c bash tests/awaitable-contract.sh AC1
@@ -37,9 +41,9 @@ readonly watchdog="${LEANIN_AWAITABLE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_AWAITABLE_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  AC1 | AC2) ;;
+  AC1 | AC2 | AJ1) ;;
   *)
-    printf 'usage: %s AC1|AC2\n' "$0" >&2
+    printf 'usage: %s AC1|AC2|AJ1\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -210,6 +214,31 @@ check_ac1_rows() {
     record_failure "AC1: the un-ascribed typed send reported '$send', expected 'sent'"
 }
 
+# check_aj1_rows <file> — the AJ1 Then against the record in <file>.
+check_aj1_rows() {
+  local file="$1" row payload unasc error ascribed
+  row="$(single_tag_row "$file" awaitable)"
+  record_shape_is "$row" awaitable scenario payload unascJoin errorJoin ascribedJoin ||
+    setup_error "AJ1: the record is not the fixture's shape" \
+      "expected awaitable|scenario|payload|unascJoin|errorJoin|ascribedJoin with nonempty fields: [$row]"
+  payload="$(field "$row" payload)" || setup_error "AJ1: the record has no single nonempty payload field" "record: [$row]"
+  unasc="$(field "$row" unascJoin)" || setup_error "AJ1: the record has no single nonempty unascJoin field" "record: [$row]"
+  error="$(field "$row" errorJoin)" || setup_error "AJ1: the record has no single nonempty errorJoin field" "record: [$row]"
+  ascribed="$(field "$row" ascribedJoin)" || setup_error "AJ1: the record has no single nonempty ascribedJoin field" "record: [$row]"
+  [ "$(field "$row" scenario)" = "AJ1" ] ||
+    setup_error "AJ1: the record names scenario '$(field "$row" scenario)'" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "AJ1: payload is not a decimal observation" "record: [$row]"
+  [ "$payload" = "41" ] ||
+    record_failure "AJ1: the record's payload was '$payload', expected '41'"
+  [ "$unasc" = "ok:$payload" ] ||
+    record_failure "AJ1: the un-ascribed join delivered '$unasc', expected 'ok:$payload' (the record's own payload)"
+  [ "$error" = "error:aj1-callee-failed-$payload" ] ||
+    record_failure "AJ1: the failing-callee join delivered '$error', expected 'error:aj1-callee-failed-$payload' (the record's own payload)"
+  [ "$ascribed" = "ok:$payload" ] ||
+    record_failure "AJ1: the ascribed join control delivered '$ascribed', expected 'ok:$payload' (the record's own payload)"
+}
+
 # check_ac2_rows <file> — the AC2 Then against the record in <file>.
 check_ac2_rows() {
   local file="$1" row payload send unasc ascribed recv
@@ -236,11 +265,11 @@ check_ac2_rows() {
 }
 
 # write_control <mode> <result-field> <dest> — a permuted or mutated copy of the scenario's record.
-# The mutation keeps `value:` and the payload token present elsewhere in the record and changes only the
-# named result field to a value other than the payload.
+# The mutation keeps the result's prefix and the payload token present elsewhere in the record and changes
+# only the named result field's trailing payload to a value other than the payload.
 write_control() {
   local mode="$1" result_field="$2" dest="$3"
-  local row payload replacement mutated
+  local row payload current prefix replacement mutated
   row="$(single_tag_row "$out" awaitable)"
   payload="$(field "$row" payload)" ||
     setup_error "$scenario control: the record has no single nonempty payload field" "record: [$row]"
@@ -251,8 +280,16 @@ write_control() {
     mutate)
       is_nat "$payload" ||
         setup_error "$scenario control: payload is not a decimal observation" "record: [$row]"
-      replacement="value:$((payload + 1))"
-      mutated="${row/$result_field=value:$payload/$result_field=$replacement}"
+      current="$(field "$row" "$result_field")" ||
+        setup_error "$scenario control: the record has no single nonempty $result_field field" "record: [$row]"
+      case "$current" in
+        *"$payload") prefix="${current%$payload}" ;;
+        *)
+          setup_error "$scenario control: $result_field does not carry the record's own payload" "record: [$row]"
+          ;;
+      esac
+      replacement="${prefix}$((payload + 1))"
+      mutated="${row/"$result_field=$current"/"$result_field=$replacement"}"
       [ "$mutated" != "$row" ] ||
         setup_error "$scenario control: the result-field mutation changed nothing" "record: [$row]"
       printf '%s\n' "$mutated" >"$dest"
@@ -292,9 +329,31 @@ run_ac2() {
   fi
 }
 
+run_aj1() {
+  build_and_run --spawn-join-typed
+  check_aj1_rows "$out"
+  [ "${#failures[@]}" -eq 0 ] || return 0
+  write_control permute unascJoin "$tmp/aj1-permute.txt"
+  if ! capture_check check_aj1_rows "$tmp/aj1-permute.txt"; then
+    setup_error "AJ1: the checker rejected a field-order permutation of a well-formed record set" \
+      "the parser must address records by field, not by position"
+  fi
+  write_control mutate unascJoin "$tmp/aj1-mutate.txt"
+  if capture_check check_aj1_rows "$tmp/aj1-mutate.txt"; then
+    setup_error "AJ1: the checker accepted a record whose unascJoin no longer names the payload" \
+      "the join assertion must bind the delivered value to the record's own payload field"
+  fi
+  write_control mutate errorJoin "$tmp/aj1-mutate-error.txt"
+  if capture_check check_aj1_rows "$tmp/aj1-mutate-error.txt"; then
+    setup_error "AJ1: the checker accepted a record whose errorJoin no longer names the payload" \
+      "the failing-callee assertion must bind the delivered error to the record's own payload field"
+  fi
+}
+
 case "$scenario" in
   AC1) run_ac1 ;;
   AC2) run_ac2 ;;
+  AJ1) run_aj1 ;;
 esac
 
 report_failures

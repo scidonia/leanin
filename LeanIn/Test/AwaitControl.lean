@@ -80,6 +80,40 @@ async def ac2RecvTyped (u : Unit) (ch : LeanIn.Task.Sync.Channel Nat)
   let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 1)
   return r
 
+/-- A result-bearing callee for the spawn-and-join probes: deliver its threaded payload. -/
+async def ajChild (c : Unit) (payload : Nat) : Nat := do
+  return payload
+
+/-- A result-bearing callee that fails: its completion cell resolves with the `.error` payload. -/
+async def ajChildFail (c : Unit) (payload : Nat) : Nat := do
+  throw (IO.userError s!"aj1-callee-failed-{payload}")
+
+/-- The un-ascribed spawn-and-join: the spawned cell and the joined result are both typed by the compiler,
+and the joined `Except IO.Error Nat` is live across the second suspension. -/
+async def ajJoinUnasc (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock) : Except IO.Error Nat := do
+  let cell := await (ajChild.spawn push () probePayload)
+  let r := await (LeanIn.Runtime.RawCell.await cell)
+  let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 1)
+  return r
+
+/-- The failing-callee path: the joiner receives the callee's `.error` typed without an ascription. -/
+async def ajJoinError (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock) : Except IO.Error Nat := do
+  let cell := await (ajChildFail.spawn push () probePayload)
+  let r := await (LeanIn.Runtime.RawCell.await cell)
+  let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 1)
+  return r
+
+/-- The ascribed control: the pre-existing explicit cell-and-result annotations still compile and deliver. -/
+async def ajJoinAscribed (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock) : Except IO.Error Nat := do
+  let cell : LeanIn.Runtime.RawCell (Except IO.Error Nat) :=
+    await (ajChild.spawn push () probePayload)
+  let r : Except IO.Error Nat := await (LeanIn.Runtime.RawCell.await cell)
+  let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 1)
+  return r
+
 /-- Render a receive result as the probe record's outcome text. -/
 private def recvResultText : RecvResult Nat → String
   | .value v => s!"value:{v}"
@@ -140,6 +174,39 @@ private def runAc1 : IO UInt32 := do
     typedSend={outcomeText sendResultText sent}"
   return 0
 
+/-- Render a joined machine result as the probe record's outcome text. -/
+private def joinResultText : Except IO.Error Nat → String
+  | .ok v => s!"ok:{v}"
+  | .error err => s!"error:{err}"
+
+/-- Drive a spawn-and-join machine against a fresh single-carrier executor and harness clock. -/
+private def runJoinProbe
+    (machine : Unit → (LeanIn.Task.Item → BaseIO Unit) → LeanIn.Runtime.Clock →
+      LeanIn.Task.EAsync IO.Error (Except IO.Error Nat)) :
+    IO (Except IO.Error (Except IO.Error Nat)) := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let push := Runtime.sharedPush e
+  Runtime.runVirtual hc e (machine () push clock)
+
+/-- **AJ1** — the typed spawn-and-join probe: the un-ascribed ok join, the failing-callee join, and the
+ascribed join control, all driven through the public executor entry point. -/
+private def runAj1 : IO UInt32 := do
+  let unasc ← runJoinProbe ajJoinUnasc
+  let failed ← runJoinProbe ajJoinError
+  let ascribed ← runJoinProbe ajJoinAscribed
+  match unasc, failed, ascribed with
+  | .error err, _, _ => IO.eprintln s!"awaitcontrols: AJ1 un-ascribed join failed: {err}"
+  | _, .error err, _ => IO.eprintln s!"awaitcontrols: AJ1 error-path join failed: {err}"
+  | _, _, .error err => IO.eprintln s!"awaitcontrols: AJ1 ascribed join failed: {err}"
+  | _, _, _ => pure ()
+  IO.println s!"awaitable|scenario=AJ1|payload={probePayload}|\
+    unascJoin={outcomeText joinResultText unasc}|\
+    errorJoin={outcomeText joinResultText failed}|\
+    ascribedJoin={outcomeText joinResultText ascribed}"
+  return 0
+
 /-- **AC2** — the typed channel send probe: the un-ascribed send, the ascribed control, and the typed
 receive side, all driven through the public executor entry point. -/
 private def runAc2 : IO UInt32 := do
@@ -162,8 +229,9 @@ public def runAwaitControls (args : List String) : IO UInt32 := do
   match args with
   | "--chan-recv-typed" :: _ => runAc1
   | "--chan-send-typed" :: _ => runAc2
+  | "--spawn-join-typed" :: _ => runAj1
   | _ =>
-    IO.eprintln "awaitcontrols: expected --chan-recv-typed or --chan-send-typed"
+    IO.eprintln "awaitcontrols: expected --chan-recv-typed, --chan-send-typed, or --spawn-join-typed"
     return 2
 
 end LeanIn.Test

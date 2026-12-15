@@ -50,7 +50,13 @@ as any hand-written completion slot works. An awaited `LeanIn.Task.Sync.Channel.
 operand of either `awaitOp` form — qualified or with `Channel` from an open namespace — has its result type
 recognized: a send binds `SendResult`, and a receive binds `RecvResult α` when its channel operand is a
 threaded parameter whose declared type is `LeanIn.Task.Sync.Channel α` (the type head resolved against the
-environment); otherwise the result type stays unknown and only an ascription pins it. Field types are inferred
+environment); otherwise the result type stays unknown and only an ascription pins it. A spawned machine
+`Foo.spawn push c args` — recognized by the spawn provenance tag — binds its completion cell at the machine's
+result type `LeanIn.Runtime.RawCell (Except IO.Error R)`, where `R` is read from the spawn declaration's own
+`IO (LeanIn.Runtime.RawCell (Except IO.Error R))` type, so the cell crosses suspensions as a typed field
+without an ascription. An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
+cell binds `Except IO.Error R` from that spawn; any other join keeps the ascribe-or-fail path, and awaiting the
+public machine name `Foo c args` remains unclassified. Field types are inferred
 without a general elaboration pass: a threaded parameter keeps its signature
 type, an `Io.recvRaw`-bound variable is `ByteArray`, a `recvTimeoutRaw`-bound one is
 `Option (Except IO.Error (Option ByteArray))`, a `sendRaw`/`sendAllRaw`-bound one is `Except IO.Error Unit`,
@@ -124,6 +130,48 @@ instance {α : Type} :
   await := fun push op resume _ => LeanIn.Async.awaitOp push op resume
 
 open Lean Lean.Macro Lean.Parser.Term
+
+/-- Drop leading `forall` binders from a declaration type, leaving its result type. -/
+private meta partial def dropForalls : Expr → Expr
+  | .forallE _ _ b _ => dropForalls b
+  | e => e
+
+/-- The result type `R` of a generated `spawn` declaration, read from its own type
+`… → IO (LeanIn.Runtime.RawCell (Except IO.Error R))`. -/
+private meta def spawnResultTypeOf? (env : Environment) (decl : Name) : Option Expr := do
+  let some info := env.find? decl | none
+  let isConst (e : Expr) (n : Name) : Bool :=
+    match e.getAppFn with
+    | .const m _ => m == n
+    | _ => false
+  let ret := dropForalls info.type
+  let retArgs := ret.getAppArgs
+  if !(isConst ret ``IO) || retArgs.size != 1 then none else
+  let cellTy := retArgs[0]!
+  let cellArgs := cellTy.getAppArgs
+  if !(isConst cellTy ``LeanIn.Runtime.RawCell) || cellArgs.size != 1 then none else
+  let exTy := cellArgs[0]!
+  let exArgs := exTy.getAppArgs
+  if !(isConst exTy ``Except) || exArgs.size != 2 then none else
+  if !(isConst exArgs[0]! ``IO.Error) then none else
+  some exArgs[1]!
+
+/-- Internal term syntax the machine compiler emits for a spawn's result type: the elaborator reads `R` from
+the spawn declaration's own `IO (RawCell (Except IO.Error R))` type in the environment, so the generated state
+field carries the exact result type without an annotation at the surface. -/
+syntax (name := spawnResultType) "%spawnResultType" ident : term
+
+@[term_elab spawnResultType]
+meta def elabSpawnResultType : Lean.Elab.Term.TermElab := fun stx _ => do
+  let name := stx[1].getId.eraseMacroScopes
+  let env ← getEnv
+  let decl := if env.contains name then name else mkPrivateName env name
+  unless LeanIn.Async.spawnAttr.hasTag env decl do
+    throwError s!"internal: `{decl}` is not the spawn of a compiled machine"
+  let some res := spawnResultTypeOf? env decl
+    | throwError s!"internal: the spawn `{decl}` does not return \
+        `IO (LeanIn.Runtime.RawCell (Except IO.Error R))`"
+  pure res
 
 /-- A parsed do-item: a node in the body's tree. `contStmt` is internal — a hoisted continuation marker. -/
 private inductive Item where
@@ -274,6 +322,8 @@ private inductive Bind where
   | sendRes                       -- `sendRaw`/`sendAllRaw` result ⇒ `Except IO.Error Unit`
   | chanSendRes                   -- awaited `Channel.send` through `awaitOp` ⇒ `SendResult`
   | chanRecvRes (elem : Term)     -- awaited `Channel.recv` through `awaitOp` ⇒ `RecvResult elem`
+  | spawnCell (res : Term)        -- awaited `Foo.spawn` ⇒ `RawCell (Except IO.Error R)`
+  | spawnJoin (res : Term)        -- awaited `RawCell.await` on a spawn cell ⇒ `Except IO.Error R`
   | typed (ty : Term)             -- a pure binding with an ascription ⇒ its type
   | pureB                         -- pure-bound ⇒ inferred from use
 
@@ -331,7 +381,7 @@ private inductive Eff where
   | chanSendOp (push : Term) (op : Term)  -- awaited `Channel.send ch v` → `SendResult`
   | runMachine (fn : Term) (args : List Term)  -- `Foo.run a b …` → the callee's callback payload
   | runMachineResult (fn : Term) (args : List Term)  -- a result machine's `run` → its `Completion` payload
-  | spawn (push : Term) (fn : Term) (args : List Term)  -- `Foo.spawn push a …` → the machine's completion cell
+  | spawn (push : Term) (fn : Term) (args : List Term) (res : Term)  -- `Foo.spawn push a …` → the machine's completion cell
   | join (h : Term)             -- `RawCell.await h` → the cell's value
   | newCell                     -- `RawCell.new` → a fresh completion cell
   | resolve (cell : Term) (v : Term)  -- `RawCell.resolve cell v` → first-wins resolution
@@ -488,7 +538,11 @@ private meta def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
         let (pis, _) := piShape info.type
         unless args.size == pis do
           Macro.throwError s!"async: the spawn `{resolved}` takes {pis} arguments (the push, the connection, then the machine's own), but {args.size} were supplied"
-        pure (.spawn ⟨args[0]!⟩ ⟨fn⟩ (List.drop 1 args.toList))
+        let some _ := spawnResultTypeOf? ctx.env resolved
+          | Macro.throwError s!"async: the spawn `{resolved}` does not return \
+              `IO (LeanIn.Runtime.RawCell (Except IO.Error R))`"
+        let res ← `(%spawnResultType $(mkIdent resolved))
+        pure (.spawn ⟨args[0]!⟩ ⟨fn⟩ (List.drop 1 args.toList) res)
     else pure .unknown
   | _ => pure .unknown
 
@@ -621,6 +675,8 @@ private meta def fieldTypeFor (ctx : Ctx) (f : Name) (b : Bind) (rest : List Ite
   | .sendRes => `(Except IO.Error Unit)
   | .chanSendRes => `(LeanIn.Task.Sync.SendResult)
   | .chanRecvRes elem => `(LeanIn.Task.Sync.RecvResult $elem)
+  | .spawnCell res => `(LeanIn.Runtime.RawCell (Except IO.Error $res))
+  | .spawnJoin res => `(Except IO.Error $res)
   | .typed ty => pure ty
   | .conn => Macro.throwError s!"async: the connection `{f}` cannot be a state field"
   | .pureB =>
@@ -646,8 +702,18 @@ private meta def jumpTerm (ctx : Ctx) (idx : Nat) (args : List Name) : MacroM Te
 private meta def recurseTerm (ctx : Ctx) : MacroM Term :=
   jumpTerm ctx 0 ctx.threaded
 
+/-- The binding a join's result variable gets: a `RawCell.await h` whose operand is the in-scope cell of a
+typed spawn inherits `Except IO.Error R` from that spawn; any other join keeps use-inference. -/
+private meta def joinResultBind (scope : List (Name × Bind)) (h : Term) : Bind :=
+  match unparen h.raw with
+  | .ident _ _ n _ =>
+    match scope.reverse.find? (fun (v, _) => v.eraseMacroScopes == n.eraseMacroScopes) with
+    | some (_, .spawnCell res) => .spawnJoin res
+    | _ => .pureB
+  | _ => .pureB
+
 /-- The binding an effect's result variable gets. -/
-private meta def resultBind (eff : Eff) : Bind :=
+private meta def resultBind (scope : List (Name × Bind)) (eff : Eff) : Bind :=
   match eff with
   | .recv .. => .recvRes
   | .recvTimeout .. => .recvTimeoutRes
@@ -657,6 +723,8 @@ private meta def resultBind (eff : Eff) : Bind :=
   | .chanSendOp .. => .chanSendRes
   | .chanRecvOp _ _ (some elem) => .chanRecvRes elem
   | .chanRecvOp _ _ none => .pureB
+  | .spawn _ _ _ res => .spawnCell res
+  | .join h => joinResultBind scope h
   | .runMachine .. | .runMachineResult .. | .awaitOp .. => .pureB
   | _ => .pureB
 
@@ -737,7 +805,7 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
       | some c => `(fun e => ($(mkIdent c)).fail e)
       | none => `(fun e => throw e)
     `($fn $argTs* ({ done := $k, fail := $fail } : LeanIn.Async.Completion _))
-  | .spawn push fn args =>
+  | .spawn push fn args _ =>
     -- A spawned machine: the spawner allocates the completion cell, pushes the machine's first step onto
     -- the executor through the app's own inject, and hands the cell back as the handle. Nothing suspends
     -- here — the handle is a value, and the join is the suspension.
@@ -933,7 +1001,7 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
     | .unknown => Macro.throwError "async: unsupported effect in await"
     | eff => do
       let scope' := scope ++ bnd.toList.map (fun n =>
-        (n, match ty? with | some t => .typed t | none => resultBind eff))
+        (n, match ty? with | some t => .typed t | none => resultBind scope eff))
       let cont ← genCont ctx rest scope'
       suspendTerm ctx eff bnd ty? cont
   | .if_ c t e :: rest => do
