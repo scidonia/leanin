@@ -4,7 +4,7 @@
 #
 # The benchmark is the `controls` executable's `--pinned-lane-bench` mode. This runner builds nothing and
 # changes no binary: it runs the artifacts it is given and records the digest, commit and host load around
-# every invocation. Two modes exist, and nothing else:
+# every invocation. The modes are:
 #
 #   --component-entry  the single-thread p=1 component cost. One binary, one carrier: `owner-take` is
 #                      `pushPinnedOwnerRaw` followed by the owner's `takePinned`; `foreign-take` is the
@@ -17,6 +17,19 @@
 #                      positive in at least 8 of 9 pairs and median(delta) > IQR(delta). The overall entry
 #                      decision also requires the separate Callgrind instruction floor and is computed
 #                      outside this runner, never emitted here.
+#
+#   --pool-step        the pool-step attribution mode: one invocation of `--pinned-lane-bench --pool-step
+#                      --iterations N` (default N = 10,000) that times one N-step spawn+await workload
+#                      in-process and attributes its instructions from callgrind over the production
+#                      path, printing one record with the wall figure and the M1 buckets plus total and
+#                      steps. Optional `--warmup-items`, `--warmup-seconds` and `--sample-seconds` follow
+#                      the driver's cap convention.
+#
+#   --pool-pair        the pool-pair ceiling mode: one invocation of `--pinned-lane-bench --pool-pair`
+#                      that interleaves the production owner cell pair, a bare `Std.BaseMutex` lock/unlock
+#                      calibration and a private `IO.Ref` calibration in alternating order, printing
+#                      per-arm minima and medians and same-run ratios. `--iterations` (default 20,000),
+#                      `--pairs` (default 9) and the warm-up/cap flags are passed through.
 #
 #   --owner-work 4096  the retention comparison. The same binary layout as above, but each invocation runs
 #                      the synthetic W=4096 owner-work cycle: one off-owner producer with one delivery in
@@ -101,6 +114,12 @@ usage:
     [--baseline-run ABS] \
     --pairs 9 --warmup-items 500 --items 3000 --warmup-seconds 1 --sample-seconds 3
 
+  tests/pinned-lane-bench.sh --pool-step --bin ABS --commit SHA \
+    [--iterations N] [--warmup-items N] [--warmup-seconds N] [--sample-seconds N]
+
+  tests/pinned-lane-bench.sh --pool-pair --bin ABS --commit SHA \
+    [--iterations N] [--pairs P] [--warmup-items N] [--warmup-seconds N] [--sample-seconds N]
+
 --component-entry pairs the owner-take and foreign-take routes of one binary and reports
 entryWallSubgate=pass|fail: delta=foreign-owner positive in at least 8 of 9 pairs and median(delta)>IQR(delta).
 This is the wall subgate only; the overall entry gate also requires the separate Callgrind instruction floor
@@ -114,6 +133,11 @@ status=baseline-only with the nine rows, both calibrations and the self-pair del
 verdict. A distinct candidate binary requires --baseline-run naming a captured baseline-only log, and
 reports retention=keep|revert from its own paired deltas: delta=base-candidate positive in at least 8 of 9
 pairs and median(delta)>IQR(delta). The calibrations and the delivery share are context, not a gate.
+
+--pool-step runs one attribution invocation and validates its one `pinnedbench|load=pool-step` record:
+the wall figure over the fixed steps, the callgrind slope's total and every M1 bucket present and numeric.
+--pool-pair runs one interleaved invocation and validates its one `pinnedbench|load=pool-pair` record:
+three arms, per-arm minima and medians, and the same-run ratio fields.
 
 Exit 0 is a completed comparison (read the summary verdict); exit 1 is a failed measurement; exit 2 is a
 setup error (including a driver staging defect such as producerNotReady or stagedProducerDrop), never a
@@ -877,6 +901,8 @@ if [ -n "${PINNED_LANE_BENCH_STAGE_TEST:-}" ]; then
 fi
 
 component_mode=false
+pool_step_mode=false
+pool_pair_mode=false
 owner_work=""
 component_bin=""
 component_commit=""
@@ -896,6 +922,8 @@ watchdog=300
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --component-entry) component_mode=true; shift ;;
+    --pool-step) pool_step_mode=true; shift ;;
+    --pool-pair) pool_pair_mode=true; shift ;;
     --owner-work) expect_value "$@"; owner_work=$2; shift 2 ;;
     --bin) expect_value "$@"; component_bin=$2; shift 2 ;;
     --commit) expect_value "$@"; component_commit=$2; shift 2 ;;
@@ -915,7 +943,52 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if [ "$component_mode" = true ]; then
+if [ "$pool_step_mode" = true ] || [ "$pool_pair_mode" = true ]; then
+  [ "$pool_step_mode" = true ] && [ "$pool_pair_mode" = true ] &&
+    setup_error "--pool-step and --pool-pair are separate modes; give one"
+  [ "$component_mode" = true ] &&
+    setup_error "--component-entry and --pool-step/--pool-pair are separate modes; give one"
+  [ -z "$owner_work" ] ||
+    setup_error "--owner-work and --pool-step/--pool-pair are separate modes; give one"
+  [ -z "$baseline_run" ] ||
+    setup_error "--baseline-run belongs to --owner-work, not --pool-step/--pool-pair"
+  [ -z "$base_bin" ] && [ -z "$base_commit" ] && [ -z "$candidate_bin" ] && [ -z "$candidate_commit" ] ||
+    setup_error "--pool-step and --pool-pair measure one binary; give --bin/--commit, not --base-*/--candidate-*"
+  [ -n "$component_bin" ] || setup_error "--bin is required"
+  [ -n "$component_commit" ] || setup_error "--commit is required"
+  is_absolute "$component_bin" || setup_error "--bin must be absolute, got '$component_bin'"
+  [ -x "$component_bin" ] || setup_error "binary is not executable: $component_bin"
+  is_commit "$component_commit" ||
+    setup_error "--commit must be a full 40- or 64-character hex id, got '$component_commit'"
+  if [ "$pool_step_mode" = true ]; then
+    [ -z "$pairs" ] || setup_error "--pool-step takes no --pairs; --pairs belongs to --pool-pair"
+    if [ -z "$iterations" ]; then iterations=10000; fi
+    is_uint "$iterations" && [ "$iterations" -gt 0 ] ||
+      setup_error "--pool-step needs a positive --iterations, got '$iterations'"
+  else
+    if [ -z "$iterations" ]; then iterations=20000; fi
+    if [ -z "$pairs" ]; then pairs=9; fi
+    is_uint "$iterations" && [ "$iterations" -gt 0 ] ||
+      setup_error "--pool-pair needs a positive --iterations, got '$iterations'"
+    is_uint "$pairs" && [ "$pairs" -gt 0 ] ||
+      setup_error "--pool-pair needs a positive --pairs, got '$pairs'"
+  fi
+  if [ -n "$warmup_items" ]; then
+    is_uint "$warmup_items" || setup_error "--warmup-items must be a whole number, got '$warmup_items'"
+  else
+    warmup_items=0
+  fi
+  if [ -n "$warmup_seconds" ]; then
+    is_uint "$warmup_seconds" && [ "$warmup_seconds" -gt 0 ] ||
+      setup_error "--warmup-seconds must be positive, got '$warmup_seconds'"
+    [ "$warmup_items" -gt 0 ] ||
+      setup_error "--warmup-seconds caps a warm-up, but --warmup-items is 0; give a warm-up count or drop the cap"
+  fi
+  if [ -n "$sample_seconds" ]; then
+    is_uint "$sample_seconds" && [ "$sample_seconds" -gt 0 ] ||
+      setup_error "--sample-seconds must be positive, got '$sample_seconds'"
+  fi
+elif [ "$component_mode" = true ]; then
   [ -z "$owner_work" ] || setup_error "--component-entry and --owner-work are separate modes; give one"
   [ -z "$baseline_run" ] ||
     setup_error "--baseline-run belongs to --owner-work, not --component-entry"
@@ -941,7 +1014,7 @@ if [ "$component_mode" = true ]; then
     setup_error "the frozen protocol caps the measured batch at three seconds, got --sample-seconds '${sample_seconds}'"
 else
   [ -n "$owner_work" ] ||
-    setup_error "expected --component-entry or --owner-work 4096; neither mode was selected"
+    setup_error "expected --component-entry, --owner-work 4096, --pool-step or --pool-pair; no mode was selected"
   [ -z "$component_bin" ] && [ -z "$component_commit" ] ||
     setup_error "--owner-work pairs two binaries; give --base-*/--candidate-*, not --bin/--commit"
   [ -z "$iterations" ] ||
@@ -1124,6 +1197,153 @@ run_component_entry() {
   printf 'pinnedbenchsummary|mode=component-entry|role=foreign-take|rounds=%s|medianNsPerDelivery=%s\n' \
     "$pairs" "$median_value"
   gate_summary component-entry foreignMinusOwner deltas entryWallSubgate pass fail
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# Pool step and pool pair
+# ---------------------------------------------------------------------------------------------------------
+
+# Validate the one pool-step record a driver invocation prints and leave its figures in the `pool_step_*`
+# globals. The fixed count, the wall figure over it, the callgrind slope's total over steps, and every M1
+# bucket must be present and numeric; a missing or inconsistent field is a setup failure (exit 2).
+validate_pool_step() {
+  local label=$1 captured=$2 expected_items=$3 count line key
+  count=$(printf '%s\n' "$captured" | grep -c '^pinnedbench|load=pool-step|' || true)
+  [ "$count" -eq 1 ] || setup_error "$label printed $count pool-step measured records, expected exactly 1"
+  line=$(printf '%s\n' "$captured" | grep -m1 '^pinnedbench|load=pool-step|' || true)
+  require_field 1 "$label" "$line" load pool-step
+  for key in steps items attempted matched; do
+    require_uint_field 1 "$label" "$line" "$key"
+    [ "$field_value" -eq "$expected_items" ] ||
+      setup_error "$label recorded $key=$field_value, expected the fixed count $expected_items"
+  done
+  require_field 1 "$label" "$line" unmatched 0
+  require_uint_field 1 "$label" "$line" elapsedNs
+  pool_step_elapsed=$field_value
+  require_uint_field 1 "$label" "$line" nsPerStep
+  pool_step_ns=$field_value
+  [ "$pool_step_ns" -eq $(( pool_step_elapsed / expected_items )) ] ||
+    setup_error "$label reports nsPerStep=$pool_step_ns, not elapsedNs=$pool_step_elapsed over steps=$expected_items"
+  require_field 1 "$label" "$line" instructionSource callgrindSlope
+  require_field 1 "$label" "$line" bucketBasis callgrindSelfCostSymbolBuckets
+  require_uint_field 1 "$label" "$line" totalInstructions
+  pool_step_total=$field_value
+  require_uint_field 1 "$label" "$line" totalPerStep
+  pool_step_total_per=$field_value
+  [ "$pool_step_total_per" -eq $(( pool_step_total / expected_items )) ] ||
+    setup_error "$label reports totalPerStep=$pool_step_total_per, not totalInstructions=$pool_step_total over steps=$expected_items"
+  for key in poolOwnerVerbsPerStep tickPerStep stealFlushPerStep injectPerStep \
+      joinCancelSpawnPerStep itemAllocApplyPerStep mutexPrimitivesPerStep otherPerStep; do
+    require_uint_field 1 "$label" "$line" "$key"
+  done
+}
+
+# Validate the one pool-pair record and leave the per-arm minima and medians in the `pool_pair_*` globals.
+# Three arms, alternating order, the requested iterations and pair count, per-arm elapsed and ns-per-pair
+# figures consistent with the count, and the same-run ratio fields numeric.
+validate_pool_pair() {
+  local label=$1 captured=$2 expected_iterations=$3 expected_pairs=$4 count line key arm suffix
+  local min_el min_pair med_el med_pair
+  count=$(printf '%s\n' "$captured" | grep -c '^pinnedbench|load=pool-pair|' || true)
+  [ "$count" -eq 1 ] || setup_error "$label printed $count pool-pair measured records, expected exactly 1"
+  line=$(printf '%s\n' "$captured" | grep -m1 '^pinnedbench|load=pool-pair|' || true)
+  require_field 1 "$label" "$line" load pool-pair
+  require_field 1 "$label" "$line" arms 3
+  require_field 1 "$label" "$line" order alternatingForwardReverse
+  require_field 1 "$label" "$line" warmupItems "$warmup_items"
+  require_uint_field 1 "$label" "$line" iterations
+  [ "$field_value" -eq "$expected_iterations" ] ||
+    setup_error "$label recorded iterations=$field_value, expected $expected_iterations"
+  require_uint_field 1 "$label" "$line" pairs
+  [ "$field_value" -eq "$expected_pairs" ] ||
+    setup_error "$label recorded pairs=$field_value, expected $expected_pairs"
+  for arm in production baseMutex privateRef; do
+    for suffix in MinElapsedNs MedianElapsedNs MinNsPerPair MedianNsPerPair; do
+      require_uint_field 1 "$label" "$line" "${arm}${suffix}"
+    done
+    field "$line" "${arm}MinElapsedNs" "$label"
+    min_el=$field_value
+    field "$line" "${arm}MinNsPerPair" "$label"
+    min_pair=$field_value
+    [ "$min_pair" -eq $(( min_el / expected_iterations )) ] ||
+      setup_error "$label reports ${arm}MinNsPerPair=$min_pair, not ${arm}MinElapsedNs=$min_el over iterations=$expected_iterations"
+    field "$line" "${arm}MedianElapsedNs" "$label"
+    med_el=$field_value
+    field "$line" "${arm}MedianNsPerPair" "$label"
+    med_pair=$field_value
+    [ "$med_pair" -eq $(( med_el / expected_iterations )) ] ||
+      setup_error "$label reports ${arm}MedianNsPerPair=$med_pair, not ${arm}MedianElapsedNs=$med_el over iterations=$expected_iterations"
+  done
+  for key in minRatioProductionOverBaseMutex medianRatioProductionOverBaseMutex \
+      minRatioProductionOverPrivateRef medianRatioProductionOverPrivateRef \
+      minRatioBaseMutexOverPrivateRef medianRatioBaseMutexOverPrivateRef; do
+    field "$line" "$key" "$label"
+    printf '%s' "$field_value" | grep -Eq '^-?[0-9]+([.][0-9]+)?$' ||
+      setup_error "$label ratio $key is missing or not numeric: '${field_value}'"
+  done
+  field "$line" productionMinNsPerPair "$label"; pool_pair_prod_min=$field_value
+  field "$line" productionMedianNsPerPair "$label"; pool_pair_prod_med=$field_value
+  field "$line" baseMutexMinNsPerPair "$label"; pool_pair_base_min=$field_value
+  field "$line" baseMutexMedianNsPerPair "$label"; pool_pair_base_med=$field_value
+  field "$line" privateRefMinNsPerPair "$label"; pool_pair_ref_min=$field_value
+  field "$line" privateRefMedianNsPerPair "$label"; pool_pair_ref_med=$field_value
+}
+
+run_pool_step() {
+  local -a args=(--pinned-lane-bench --pool-step --iterations "$iterations")
+  local before after out status host_load
+  if [ "$warmup_items" -gt 0 ]; then args+=(--warmup-items "$warmup_items"); fi
+  if [ -n "$warmup_seconds" ]; then args+=(--warmup-seconds "$warmup_seconds"); fi
+  if [ -n "$sample_seconds" ]; then args+=(--sample-seconds "$sample_seconds"); fi
+  component_sha=$(sha256_file "$component_bin") || exit 2
+  loadavg "pool-step hostLoadAverage"
+  host_load=$loadavg_value
+  printf 'pinnedbenchprovenance|mode=pool-step|gitHead=%s|commit=%s|harnessSha256=%s|binarySha256=%s|hostLoadAverage=%s\n' \
+    "$git_head_sha" "$component_commit" "$harness_sha" "$component_sha" "$host_load"
+  loadavg "pool-step loadavgBefore"
+  before=$loadavg_value
+  out=$(timeout "$watchdog" "$component_bin" "${args[@]}")
+  status=$?
+  loadavg "pool-step loadavgAfter"
+  after=$loadavg_value
+  report_driver_status 1 "pool-step" "$component_bin" "$status" "$out" "${args[*]}" pool-step
+  printf 'pinnedbenchrun|pair=1|mode=pool-step|arm=pool-step|commit=%s|binarySha256=%s|bin=%s|args=%s|loadavgBefore=%s|loadavgAfter=%s\n' \
+    "$component_commit" "$component_sha" "$component_bin" "${args[*]}" "$before" "$after"
+  printf '%s\n' "$out"
+  validate_pool_step "pool-step" "$out" "$iterations"
+  printf 'pinnedbenchcoverage|pair=1|mode=pool-step|load=pool-step|steps=%s|elapsedNs=%s|nsPerStep=%s|totalInstructions=%s|totalPerStep=%s|bucketBasis=callgrindSelfCostSymbolBuckets\n' \
+    "$iterations" "$pool_step_elapsed" "$pool_step_ns" "$pool_step_total" "$pool_step_total_per"
+  printf 'pinnedbenchsummary|mode=pool-step|status=attribution|steps=%s|nsPerStep=%s|totalInstructions=%s|totalPerStep=%s\n' \
+    "$iterations" "$pool_step_ns" "$pool_step_total" "$pool_step_total_per"
+}
+
+run_pool_pair() {
+  local -a args=(--pinned-lane-bench --pool-pair --iterations "$iterations" --pairs "$pairs")
+  local before after out status host_load
+  if [ "$warmup_items" -gt 0 ]; then args+=(--warmup-items "$warmup_items"); fi
+  if [ -n "$warmup_seconds" ]; then args+=(--warmup-seconds "$warmup_seconds"); fi
+  if [ -n "$sample_seconds" ]; then args+=(--sample-seconds "$sample_seconds"); fi
+  component_sha=$(sha256_file "$component_bin") || exit 2
+  loadavg "pool-pair hostLoadAverage"
+  host_load=$loadavg_value
+  printf 'pinnedbenchprovenance|mode=pool-pair|gitHead=%s|commit=%s|harnessSha256=%s|binarySha256=%s|hostLoadAverage=%s\n' \
+    "$git_head_sha" "$component_commit" "$harness_sha" "$component_sha" "$host_load"
+  loadavg "pool-pair loadavgBefore"
+  before=$loadavg_value
+  out=$(timeout "$watchdog" "$component_bin" "${args[@]}")
+  status=$?
+  loadavg "pool-pair loadavgAfter"
+  after=$loadavg_value
+  report_driver_status 1 "pool-pair" "$component_bin" "$status" "$out" "${args[*]}" pool-pair
+  printf 'pinnedbenchrun|pair=1|mode=pool-pair|arm=pool-pair|commit=%s|binarySha256=%s|bin=%s|args=%s|loadavgBefore=%s|loadavgAfter=%s\n' \
+    "$component_commit" "$component_sha" "$component_bin" "${args[*]}" "$before" "$after"
+  printf '%s\n' "$out"
+  validate_pool_pair "pool-pair" "$out" "$iterations" "$pairs"
+  printf 'pinnedbenchcoverage|pair=1|mode=pool-pair|load=pool-pair|iterations=%s|pairs=%s|productionMinNsPerPair=%s|productionMedianNsPerPair=%s|baseMutexMinNsPerPair=%s|baseMutexMedianNsPerPair=%s|privateRefMinNsPerPair=%s|privateRefMedianNsPerPair=%s\n' \
+    "$iterations" "$pairs" "$pool_pair_prod_min" "$pool_pair_prod_med" "$pool_pair_base_min" \
+    "$pool_pair_base_med" "$pool_pair_ref_min" "$pool_pair_ref_med"
+  printf 'pinnedbenchsummary|mode=pool-pair|status=ceiling|iterations=%s|pairs=%s|productionMinNsPerPair=%s|productionMedianNsPerPair=%s\n' \
+    "$iterations" "$pairs" "$pool_pair_prod_min" "$pool_pair_prod_med"
 }
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1359,7 +1579,11 @@ run_owner_work() {
   fi
 }
 
-if [ "$component_mode" = true ]; then
+if [ "$pool_step_mode" = true ]; then
+  run_pool_step
+elif [ "$pool_pair_mode" = true ]; then
+  run_pool_pair
+elif [ "$component_mode" = true ]; then
   run_component_entry
 else
   run_owner_work
