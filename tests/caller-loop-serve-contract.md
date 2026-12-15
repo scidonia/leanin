@@ -100,6 +100,36 @@ nix develop -c bash tests/caller-loop-serve-contract.sh CL2
 nix develop -c bash tests/caller-loop-serve-contract.sh CL3
 ```
 
+## CL4 — an accepted foreign pinned push runs the installed carrier wake
+
+**Actor.** A standalone compiled LeanIn application caller that reaches the public pinned-lane push verbs on bare one-worker executors — `Sched.Executor.tryPushPinnedRaw` from its unbound main thread for arms A and C, `Sched.Executor.pushPinnedOwnerRaw` from a thread bound with `LaneProvenance.withLane e.ownerInstanceId 0` for arm B — and installs a counting wake through the public `Sched.Executor.setCarrierWake` seam. No loopback peer, external service, model or clock reading is reached.
+
+**Boundary.** The public executor verb route (`Sched.Executor.tryPushPinnedRaw`, `Sched.Executor.pushPinnedOwnerRaw`, `Sched.Executor.stop`, `Sched.Executor.takePinned`) and the public wake installation (`Sched.Executor.setCarrierWake`). Each arm is a separate invocation of the compiled caller on a fresh bare one-worker executor; the observation is the caller's printed record, where the installed wake is a counting callback and the take detector reads the lane.
+
+**Given.** Three fresh bare one-worker executors, one per arm, each carrying a counting wake installed through `Executor.setCarrierWake`. Arm A: a live, non-stopping executor pushed from the unbound main thread. Arm B: a fresh executor whose pushing thread is bound to worker 0's lane with `LaneProvenance.withLane e.ownerInstanceId 0`. Arm C: an executor stopped through the public `Sched.Executor.stop` before the counting wake is installed, so the counter reads the refused push alone — `stop` itself runs an installed wake.
+
+**When.** Arm A: the caller pushes item `101` through `e.tryPushPinnedRaw 0 101`, reads the installed wake's count, and takes from lane `0`. Arm B: inside `LaneProvenance.withLane e.ownerInstanceId 0` the caller pushes item `102` through `e.pushPinnedOwnerRaw 0 102`, then reads the count and takes from lane `0`. Arm C: after `e.stop` and wake installation, the caller pushes item `103` through `e.tryPushPinnedRaw 0 103`, records its admission, and reads the count.
+
+**Then.** Each arm prints one `|`-separated record that the fixture parses and binds field by field; a missing, repeated, empty, extra or reordered field is a setup error, never a result. The record and boundary must satisfy:
+
+- Arm A (`cl4|arm=A|accepted=true|wakeCount=1|taken=101`): the foreign push on a live, non-stopping executor is accepted, the take detector returns the pushed item, and the installed carrier wake ran exactly once. This is the scenario's own outcome and the affirmative control for the zero counts in arms B and C; a push that is refused fails at `accepted=true`, one that is not delivered fails at `taken=101`, and an accepted push that runs no wake fails at `wakeCount=1`.
+- Arm B (`cl4|arm=B|wakeCount=0|taken=102`): the owner-route push from the lane-bound thread is delivered to the take detector and the installed wake ran zero times — the P8 maker-keyed rule on the pinned lane.
+- Arm C (`cl4|arm=C|accepted=false|wakeCount=0`): the foreign push after `Executor.stop` reports the refusal and the installed wake ran zero times — the refused branch issues no wake.
+
+**Base observation (`red`).** At base `854e362edb1e89d7e9318335ea93c66afa296386`, in an isolated copy (`git archive 854e362… | tar -x -C <tmp>` outside the repository) with the fixture copied in and `nix develop -c lake build controls tcpClient` green, the same `nix develop -c bash tests/caller-loop-serve-contract.sh CL4` run exits `1` at the arm A Then: the verb, the wake installation seam and the counting callback all exist and the caller compiles; the accepted foreign push delivers the item but runs no wake, so the caller prints `cl4|arm=A|accepted=true|wakeCount=0|taken=101` and the fixture fails on `wakeCount`:
+
+```
+CL4 Then failed: arm A's accepted foreign pinned push ran the installed carrier wake 0 time(s), not 1
+  the accepted foreign path must invoke the installed wake after its inject section
+  record: [cl4|arm=A|accepted=true|wakeCount=0|taken=101]
+```
+
+**Why.** A carrier parked in the loop's native poll is not counted in `parked` and is not reached by the shared cell's condition variable, so an accepted foreign pinned push owes the installed carrier wake after its inject section while the refused branch and the owner-origin push owe none. Binding all three arms to one counting detector and the same take record makes an accepted push that runs no wake fail arm A, a refused push or owner push that does wake fail its own control, and an admitted push that does not deliver fail its take binding.
+
+```sh
+nix develop -c bash tests/caller-loop-serve-contract.sh CL4
+```
+
 ## Scope
 
 The scenario says nothing about how the route admits connections beyond the one it serves, about a handler body's cancellation, about the order of completions between the handler's client and the fixture client, or about elapsed time. It says nothing about how the cleanup reaches the listener — only that the announced address is free again once the loop's owner has been driven — and nothing about a second close after the program's own close attempt, which it cannot observe. It reads no loop registry, listener field or accept loop; the loop owner's thread comes from the public carrier-loop surface and the handler and client threads from the public runtime operations.

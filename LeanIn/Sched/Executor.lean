@@ -925,7 +925,16 @@ so one of them runs first:
   so the notification is not missed.
 
 Either order ends with the target runnable, and the drained lane needs no wake at all: the owner whose take
-makes it empty is about to take ordinary work or park, and a park re-reads the word it just cleared. -/
+makes it empty is about to take ordinary work or park, and a park re-reads the word it just cleared.
+
+**A third leg: a carrier parked in its native loop poll.** A carrier parked in `driveOnce`'s wired bound wait
+is not counted in `parked` and is not reached by the shared cell's condition variable, so a push that finds
+`parked = 0` still owes it a wake. The accepted foreign path therefore runs the installed carrier wake
+(`setCarrierWake`, the loop layer's process-wide wake) once, outside the shared cell and after the readiness
+store and the broadcast inside it, so a woken carrier re-reads the lane. That is the same wake the accepted
+foreign owner-stop commit and a live owner-poll offer run, and it is unconditional on the accepted path: no
+gate reaches a native-poll-parked carrier. The refused path wakes nobody, and an owner-origin push
+(`pushPinnedOwnerRaw`) issues no wake. -/
 def Executor.tryPushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) :
     BaseIO Executor.PinnedAdmission := do
   -- The cell's submission mutex covers admission, the marking, the append and the readiness publication; a
@@ -937,6 +946,12 @@ def Executor.tryPushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) :
       if 0 < st.parked then
         set { st with pinnedBroadcasts := st.pinnedBroadcasts + 1 }
         e.cv.notifyAll
+    -- A carrier parked in its native loop poll is not counted in `parked` and the shared cell's condition
+    -- variable does not reach it; run the installed wake after the readiness store and broadcast so a woken
+    -- carrier re-reads the lane.
+    match ← e.carrierWake.get with
+    | some wake => wake
+    | none      => pure ()
     return .accepted
   else
     return .refused

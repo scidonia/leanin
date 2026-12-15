@@ -5,6 +5,15 @@
 #   nix develop -c bash tests/caller-loop-serve-contract.sh CL1
 #   nix develop -c bash tests/caller-loop-serve-contract.sh CL2
 #   nix develop -c bash tests/caller-loop-serve-contract.sh CL3
+#   nix develop -c bash tests/caller-loop-serve-contract.sh CL4
+#
+# CL4 pins the accepted foreign pinned push's carrier wake from outside in three arms in one invocation, each arm
+# its own invocation of the compiled caller on a bare one-worker executor with a counting wake installed through
+# `Executor.setCarrierWake`: arm A pushes one item through `Executor.tryPushPinnedRaw` from an unbound thread on
+# a live executor, binds the accepted admission, the installed wake's count and the taken item; arm B pushes
+# through `Executor.pushPinnedOwnerRaw` from a thread bound to worker 0's lane and binds a zero wake count and
+# the taken item; arm C closes admission with `Executor.stop`, pushes through `Executor.tryPushPinnedRaw` from an
+# unbound thread and binds the refusal with a zero wake count. No loopback peer and no clock reading.
 #
 # CL3 pins the owner-route maker gate from outside in four arms in one invocation: arm A pushes through the owner
 # route from a thread bound to worker 0's lane and takes the item; arm B drives a raw-exit group teardown whose
@@ -54,9 +63,9 @@ cd "$repo_root" || {
 
 readonly scenario="${1:-}"
 case "$scenario" in
-CL1 | CL2 | CL3) ;;
+CL1 | CL2 | CL3 | CL4) ;;
 *)
-  printf 'setup error: usage: %s CL1|CL2|CL3\n' "$0" >&2
+  printf 'setup error: usage: %s CL1|CL2|CL3|CL4\n' "$0" >&2
   exit 2
   ;;
 esac
@@ -80,6 +89,7 @@ cl2_marker_bound="${LEANIN_CL2_MARKER_BOUND:-10}"
 cl2_reply_window="${LEANIN_CL2_REPLY_WINDOW:-5}"
 cl3_arm_bound="${LEANIN_CL3_ARM_BOUND:-60}"
 cl3_client_bound="${LEANIN_CL3_CLIENT_BOUND:-30}"
+cl4_arm_bound="${LEANIN_CL4_ARM_BOUND:-60}"
 
 tmp="$(mktemp -d)" || {
   printf 'setup error: cannot create a temporary directory\n' >&2
@@ -1147,7 +1157,7 @@ timeout)
   ;;
 esac
 
-else
+elif [ "$scenario" = CL3 ]; then
 
 # --- CL3: the owner-route maker gate, both sides ————————————————————————————————————————————————————————————
 marker_dir="$tmp/cl3-markers"
@@ -1540,5 +1550,118 @@ printf '%s arm C: the foreign push ended the process with exit %s and the declar
 
 printf '%s|ok|armA=%s|armB=%s|armC=refused|armD=%s\n' \
   "$scenario" "$armA_taken" "$armB_taken" "$armD_taken"
+
+elif [ "$scenario" = CL4 ]; then
+
+# --- CL4: the accepted foreign pinned push runs the installed carrier wake ——————————————————————————————————
+# The three arms share one detector: a counting callback installed through the public `Executor.setCarrierWake`
+# seam on a bare one-worker executor. The compiled caller reads the counter after the arm's action and prints
+# it in the arm's record; the fixture parses that record field by field. Each arm is its own invocation of the
+# compiled caller, and arm A's `wakeCount=1` is the scenario's own Then.
+
+# run_cl4_arm <arm-letter> <subcommand> <field>... — run one arm and require the process to exit 0 with empty
+# stderr and one `cl4|arm=<letter>|` record carrying the declared field list, leaving the line in wake_line and
+# the payload in wake_payload. A timeout bounds an invocation and is a setup error, never an outcome.
+run_cl4_arm() {
+  local arm="$1" subcommand="$2"
+  shift 2
+  local out="$tmp/cl4-arm$arm.out" err="$tmp/cl4-arm$arm.err" status=0 line count
+  timeout -k 5 "$cl4_arm_bound" "$caller_exe" "$subcommand" >"$out" 2>"$err" || status=$?
+  [ "$status" -eq 124 ] &&
+    setup_error "arm $arm did not finish within ${cl4_arm_bound}s" \
+      "caller output: $(tr '\n' ' ' <"$out" | cut -c1-400)" \
+      "caller stderr: $(tr '\n' ' ' <"$err" | cut -c1-400)"
+  if [ "$status" -ne 0 ]; then
+    then_failed "arm $arm did not return: the caller exited $status" \
+      "caller stderr: $(tail -n 5 "$err" | tr '\n' ' ')" \
+      "caller output: $(tr '\n' ' ' <"$out" | cut -c1-400)"
+  fi
+  [ -s "$err" ] &&
+    then_failed "arm $arm wrote to stderr: $(tail -n 5 "$err" | tr '\n' ' ')" \
+      "caller output: $(tr '\n' ' ' <"$out" | cut -c1-400)"
+  while IFS= read -r line; do
+    case "$line" in
+    '' | "cl4|arm=$arm|"*) : ;;
+    *) setup_error "arm $arm wrote an unrecognized record" "line: [$line]" ;;
+    esac
+  done <"$out"
+  count="$(grep -c "^cl4|arm=$arm|" "$out" 2>/dev/null || true)"
+  [ "$count" -eq 1 ] ||
+    setup_error "arm $arm wrote $count result records, expected 1" \
+      "caller output: $(tr '\n' ' ' <"$out" | cut -c1-400)"
+  wake_line="$(grep "^cl4|arm=$arm|" "$out" | head -n 1)"
+  wake_payload="${wake_line#cl4|arm=$arm|}"
+  record_is "$wake_payload" "$@" ||
+    setup_error "arm $arm's result record is not the declared field list" "record: [$wake_line]"
+}
+
+# --- arm A: the accepted foreign pinned push ——————————————————————————————————————————————————————————————————
+run_cl4_arm A wakeA accepted wakeCount taken
+armA_accepted="$(field accepted "$wake_payload")" ||
+  setup_error "arm A's result record has no single accepted field" "record: [$wake_line]"
+armA_wake="$(field wakeCount "$wake_payload")" ||
+  setup_error "arm A's result record has no single wakeCount field" "record: [$wake_line]"
+armA_taken="$(field taken "$wake_payload")" ||
+  setup_error "arm A's result record has no single taken field" "record: [$wake_line]"
+case "$armA_wake" in
+'' | *[!0-9]*) setup_error "arm A's wakeCount [$armA_wake] is not numeric" "record: [$wake_line]" ;;
+esac
+[ "$armA_accepted" = true ] ||
+  then_failed "arm A's foreign pinned push was not accepted: accepted=$armA_accepted" \
+    "the foreign push on a live, non-stopping executor must be accepted" \
+    "record: [$wake_line]"
+[ "$armA_taken" = 101 ] ||
+  then_failed "arm A's take returned [$armA_taken], not the pushed item [101]" \
+    "the accepted foreign push must deliver the pushed item to the same take detector" \
+    "record: [$wake_line]"
+[ "$armA_wake" -eq 1 ] ||
+  then_failed "arm A's accepted foreign pinned push ran the installed carrier wake $armA_wake time(s), not 1" \
+    "the accepted foreign path must invoke the installed wake after its inject section" \
+    "record: [$wake_line]"
+printf '%s arm A: the accepted foreign push of %s ran the installed wake %s time(s) and the item was taken\n' \
+  "$scenario" "$armA_taken" "$armA_wake"
+
+# --- arm B: the owner-route no-wake control ————————————————————————————————————————————————————————————————————
+run_cl4_arm B wakeB wakeCount taken
+armB_wake="$(field wakeCount "$wake_payload")" ||
+  setup_error "arm B's result record has no single wakeCount field" "record: [$wake_line]"
+armB_taken="$(field taken "$wake_payload")" ||
+  setup_error "arm B's result record has no single taken field" "record: [$wake_line]"
+case "$armB_wake" in
+'' | *[!0-9]*) setup_error "arm B's wakeCount [$armB_wake] is not numeric" "record: [$wake_line]" ;;
+esac
+[ "$armB_wake" -eq 0 ] ||
+  then_failed "arm B's owner-route push ran the installed carrier wake $armB_wake time(s), not 0" \
+    "an owner-origin push is exempt from the wake rule and must issue no wake" \
+    "record: [$wake_line]"
+[ "$armB_taken" = 102 ] ||
+  then_failed "arm B's take returned [$armB_taken], not the pushed item [102]" \
+    "the owner-route push on the worker's own lane binding must deliver the pushed item" \
+    "record: [$wake_line]"
+printf '%s control B: the owner-route push of %s ran the installed wake %s time(s) and the item was taken\n' \
+  "$scenario" "$armB_taken" "$armB_wake"
+
+# --- arm C: the refused-branch no-wake control —————————————————————————————————————————————————————————————————
+run_cl4_arm C wakeC accepted wakeCount
+armC_accepted="$(field accepted "$wake_payload")" ||
+  setup_error "arm C's result record has no single accepted field" "record: [$wake_line]"
+armC_wake="$(field wakeCount "$wake_payload")" ||
+  setup_error "arm C's result record has no single wakeCount field" "record: [$wake_line]"
+case "$armC_wake" in
+'' | *[!0-9]*) setup_error "arm C's wakeCount [$armC_wake] is not numeric" "record: [$wake_line]" ;;
+esac
+[ "$armC_accepted" = false ] ||
+  then_failed "arm C's foreign pinned push on the stopped executor was accepted: accepted=$armC_accepted" \
+    "stop closes admission, so the foreign push must report the refusal" \
+    "record: [$wake_line]"
+[ "$armC_wake" -eq 0 ] ||
+  then_failed "arm C's refused foreign pinned push ran the installed carrier wake $armC_wake time(s), not 0" \
+    "the refused branch must issue no wake" \
+    "record: [$wake_line]"
+printf '%s control C: the refused foreign push ran the installed wake %s time(s)\n' \
+  "$scenario" "$armC_wake"
+
+printf '%s|ok|armA=taken=%s,wakeCount=%s|armB=taken=%s,wakeCount=%s|armC=refused,wakeCount=%s\n' \
+  "$scenario" "$armA_taken" "$armA_wake" "$armB_taken" "$armB_wake" "$armC_wake"
 
 fi

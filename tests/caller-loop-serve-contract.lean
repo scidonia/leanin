@@ -597,6 +597,67 @@ private def runArmD : IO UInt32 := do
     ++ s!"|pushed={item}|taken={takenText}")
   return 0
 
+/-- Install a counting wake on `e` through the public `Executor.setCarrierWake` seam: every invocation of the
+installed wake increments the returned counter. The same detector reads every CL4 arm. -/
+private def installCountingWake (e : LeanIn.Sched.Executor Nat 256) : IO (IO.Ref Nat) := do
+  let counter ← IO.mkRef (0 : Nat)
+  e.setCarrierWake (counter.modify (· + 1))
+  pure counter
+
+/-- CL4 arm A: the foreign pinned push on a bare one-worker executor. The calling thread carries no lane
+binding. The counting wake is installed through the public `setCarrierWake` seam, the foreign push reports its
+admission, the installed wake's count is read, and the take detector reads the lane. On the fixed tree the
+accepted foreign push runs the installed wake and delivers the item, so the record binds `accepted=true`,
+`wakeCount=1` and the taken item; at base the same push is accepted and delivered with `wakeCount=0`. -/
+private def runWakeArmA : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new Nat 256 1
+  let wakes ← installCountingWake e
+  let item : Nat := 101
+  let admitted ← e.tryPushPinnedRaw 0 item
+  let accepted : String := match admitted with
+    | .accepted => "true"
+    | .refused => "false"
+  let wakeCount ← wakes.get
+  let taken ← e.takePinned 0
+  let takenText : String := match taken with
+    | some x => toString x
+    | none   => "none"
+  say s!"cl4|arm=A|accepted={accepted}|wakeCount={wakeCount}|taken={takenText}"
+  return 0
+
+/-- CL4 arm B: the owner-route push on a bare one-worker executor with the same counting wake installed. The
+push comes from the thread bound to worker 0's lane through `LaneProvenance.withLane e.ownerInstanceId 0`, so it
+is the owner-origin route the P8 maker-keyed rule exempts: the item lands and the installed wake is not run. -/
+private def runWakeArmB : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new Nat 256 1
+  let wakes ← installCountingWake e
+  let item : Nat := 102
+  LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
+    e.pushPinnedOwnerRaw 0 item
+  let wakeCount ← wakes.get
+  let taken ← e.takePinned 0
+  let takenText : String := match taken with
+    | some x => toString x
+    | none   => "none"
+  say s!"cl4|arm=B|wakeCount={wakeCount}|taken={takenText}"
+  return 0
+
+/-- CL4 arm C: the refused-branch control. `Executor.stop` closes admission on a bare one-worker executor; the
+counting wake is installed after the close because `stop` itself runs an installed wake, so the counter reads
+the refused push alone. The foreign pinned push on the stopped executor reports the refusal and runs no wake. -/
+private def runWakeArmC : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new Nat 256 1
+  e.stop
+  let wakes ← installCountingWake e
+  let item : Nat := 103
+  let admitted ← e.tryPushPinnedRaw 0 item
+  let accepted : String := match admitted with
+    | .accepted => "true"
+    | .refused => "false"
+  let wakeCount ← wakes.get
+  say s!"cl4|arm=C|accepted={accepted}|wakeCount={wakeCount}"
+  return 0
+
 end CallerLoopServeContract
 
 /-- `caller-loop-serve-contract <peer-port> <announce-file>`, or
@@ -609,6 +670,9 @@ public def main (args : List String) : IO UInt32 :=
   | "armB" :: announcePath :: _ => CallerLoopServeContract.runArmB announcePath
   | "armC" :: markerDir :: _ => CallerLoopServeContract.runArmC markerDir
   | "armD" :: _ => CallerLoopServeContract.runArmD
+  | "wakeA" :: _ => CallerLoopServeContract.runWakeArmA
+  | "wakeB" :: _ => CallerLoopServeContract.runWakeArmB
+  | "wakeC" :: _ => CallerLoopServeContract.runWakeArmC
   | peer :: announcePath :: _ =>
       match peer.toNat? with
       | some port => CallerLoopServeContract.runCase port.toUInt16 announcePath
@@ -616,5 +680,5 @@ public def main (args : List String) : IO UInt32 :=
           IO.eprintln "caller-loop-serve-contract: the peer port is not a number"
           return 2
   | _ => do
-      IO.eprintln "usage: caller-loop-serve-contract <peer-port> <announce-file> | caller-loop-serve-contract poolblock <announce-file> <marker-dir> | caller-loop-serve-contract armA|armB <announce-file>|armC <marker-dir>|armD"
+      IO.eprintln "usage: caller-loop-serve-contract <peer-port> <announce-file> | caller-loop-serve-contract poolblock <announce-file> <marker-dir> | caller-loop-serve-contract armA|armB <announce-file>|armC <marker-dir>|armD|wakeA|wakeB|wakeC"
       return 2
