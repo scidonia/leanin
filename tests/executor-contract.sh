@@ -5227,7 +5227,7 @@ LEAN
     fail "SC31 Then (O3): the children did not each complete exactly once" \
       "childDone markers: $markers, expected 2 (one child per clause)" \
       "a doubled marker is a second settle of a raced child; a missing one is a loser that never settled via its own path"
-  mapfile -t recs < <(grep '^sc31|' <<<"$out")
+  mapfile -t recs < <(grep '^sc31|clause=' <<<"$out")
   [ "${#recs[@]}" -eq 2 ] ||
     setup_error "SC31: the clause records are not exactly two sc31| records" \
       "saw ${#recs[@]}" "a defect of the invocation, not the SC31 Then"
