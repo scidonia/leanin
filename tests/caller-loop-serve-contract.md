@@ -41,6 +41,40 @@ A missing, repeated, empty, extra or reordered field is a setup error, never a r
 
 **Why.** The handler's `IO` work is the route's advertised use of the caller's loop, and a handler whose client is driven by some other loop would still answer the request in many shapes while breaking the composition the route promises. Binding the handler's thread and its client operation's thread to the loop owner, and then issuing one more operation on the same loop after the route returns, separates a route that leaves the loop alone from one that takes it over or passes the handler to a loop of its own. The second call's address is the same promise seen from its failure side: a call that binds and then fails before serving must not leave the listener it bound holding an address on the caller's loop, and it must report the failure that stopped it rather than whatever cleaning up afterwards produced.
 
+## CL2 — a handler's same-loop pool job pushes a child onto the parked serving driver
+
+**Actor.** A standalone compiled LeanIn application caller that serves one listener through `Runtime.serveShared` from inside `Runtime.withCarrierLoop` (single-worker executor, worker 0 = the caller driver inside the route, as in CL1), together with the fixture's deterministic loopback client on `127.0.0.1`. The caller creates `Runtime.BlockingPool.new 1` and `Runtime.Hooks.new` before serving. No external service, model, live clock or non-local network is reached.
+
+**Boundary.** The public boundary: the bytes the fixture client receives on the served connection, the public off-carrier metrics the pool job reads (`Runtime.Handle.metrics`), and the record and stage markers the caller writes through public API and marker files. The scenario never reads a registry, listener field, accept loop or queue internals.
+
+**Given.** One caller-owned carrier loop and one single-worker executor. One `Runtime.BlockingPool` of width 1, one `Runtime.Hooks`, one public `IO.Promise` one-shot cell for the pushed child's result, and one caller-owned observation cell. One listener bound on that loop at `127.0.0.1` port `0`, with `count? = some 1` and `announce` writing the bound address to a file. One fixture client that opens one connection and sends the line `cl2-downstream-request`.
+
+**When.** Inside the `withCarrierLoop` continuation the caller calls `Runtime.serveShared lp e hooks (loopback 0) (some 1) announce body`. The handler reads the request line, writes the `poolSubmitted` stage marker, submits the blocking job to the pool through `Runtime.spawnBlockingE`, and awaits it. The pool job, running on a `BlockingPool` thread that owns no lane of the executor, waits for the `poolSubmitted` marker, then polls `Runtime.Handle.metrics` until the serving driver is recorded as parked (`parked ≥ 1`, bounded). It then calls the public `Runtime.spawn e .normal childStep` from the pool thread — an owner-route push into worker 0's own queue from a foreign thread — writes the `pushed` marker, and awaits the child through the public one-shot cell. If the push is delivered, `childStep` writes the `childDone` marker and resolves the job's cell; the job returns the child's value, the `Runtime.spawnBlocking` completion travels the handler step's waking `ctx.resumeShared` route, and the handler sends a reply of the form `cl2-marker:` + the job's result + the request text, followed by a newline. After the route returns the caller shuts the pool down and prints one record.
+
+**Then.** The fixture waits a bounded time for the connection's reply after observing the `poolSubmitted` and `pushed` markers. A bound expiring before either preceding stage marker exists is a setup error, never this scenario's `Then`. When the preceding stages are present, the connection must receive exactly the derived reply, and the caller prints one `cl2|result|` record whose fields the fixture parses and binds one by one, in this order:
+
+`loopOwnerTid`, `serveOutcome`, `serveKind`, `serveText`, `handlerRan`, `handlerTid`, `poolSubmitted`, `parkedSeen`, `pushed`, `childDone`, `childResult`, `jobResult`, `request`, `reply`.
+
+A missing, repeated, empty, extra or reordered field is a setup error, never a result. The record and boundary must satisfy:
+
+- `serveOutcome=ok`: the entry returned its clean result.
+- `handlerRan=1`, `handlerTid=loopOwnerTid`: the handler observed its request on the caller's loop.
+- `poolSubmitted=1`: the handler recorded its submission stage.
+- `parkedSeen >= 1`: the pool job observed the serving driver recorded parked through the public metrics before pushing.
+- `pushed=1` and `childDone=1`: the pool job recorded its owner-route push, and the child computed the result after that push was delivered.
+- `request=cl2-downstream-request`: the request the handler recorded is the line the fixture sent.
+- `childResult` is the child's result, and `jobResult = childResult`: the job's result is computable only after the child the job pushed onto the serving executor ran.
+- `reply=cl2-marker:` + `jobResult` + the fixture request text, and the connection received exactly that reply and a newline. The expected reply is derived from the record's own `jobResult` field and the fixture's request, never from a retyped constant; the bytes the client received are compared with the receipt of that derived value.
+- The fixture's stage markers `poolSubmitted`, `pushed` and `childDone` are present and complete in the marker directory.
+
+When `poolSubmitted` and `pushed` exist and the connection receives no bytes within the bound, a missing `childDone` fails this scenario's `Then` with the latch-shaped outcome: the pool job pushed the child's root into the serving worker's own queue while the serving driver was recorded parked, but `childDone` never appeared and the reply never arrived within the bound. A connection that ends with no response or only a partial response fails the `Then` as well.
+
+**Why.** A serving handler that submits to the loop's blocking pool and awaits the result is the composition issue #162 section 2 reports hanging; the delivery that decides it is a push whose route says worker 0 owns the queue while its resolver is a foreign pool thread. Ordering that push after the public parked latch and deriving the job result from the pushed child's one-shot cell separates a missed wake on an owner-route push from a slow or wrong reply without a watchdog standing in for the assertion.
+
+```sh
+nix develop -c bash tests/caller-loop-serve-contract.sh CL2
+```
+
 ## Scope
 
 The scenario says nothing about how the route admits connections beyond the one it serves, about a handler body's cancellation, about the order of completions between the handler's client and the fixture client, or about elapsed time. It says nothing about how the cleanup reaches the listener — only that the announced address is free again once the loop's owner has been driven — and nothing about a second close after the program's own close attempt, which it cannot observe. It reads no loop registry, listener field or accept loop; the loop owner's thread comes from the public carrier-loop surface and the handler and client threads from the public runtime operations.
