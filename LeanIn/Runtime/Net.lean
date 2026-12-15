@@ -903,6 +903,20 @@ def recv (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) 
     PinnedConn.requireOwner pc "PinnedConn.recv"
     Io.recv (PinnedConn.raw pc) size
 
+/-- **Receive raw, pinned.** End of stream is `none`, which is not a failure. The completion follows the
+connection's recorded delivery route (`Conn.deliver`): the accepting worker's pinned lane for a
+`Runtime.serveGroupCarriers` connection, and inline on the delivering loop thread when no route is recorded (the
+legacy client shape). This does not use the awaited `Join`-cell path. Nothing wider is promised: no owner
+placement independent of the recorded serving route, no claim about reuseport route selection or distribution,
+and no owner check beyond `requireOwner`'s existing step-identity discipline. A raw failure is delivered as an
+error through the pinned error channel (catchable with `Pinned.handle`), not as a success-type value. This
+operation is additive; `Io.recvRaw` and every existing `PinnedConn` operation keep their signatures and
+behavior. -/
+def recvRaw (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) :=
+  Pinned.ofRun fun _ => do
+    PinnedConn.requireOwner pc "PinnedConn.recvRaw"
+    ⟨fun k ctx => Io.recvRaw (PinnedConn.raw pc) size fun r => k r ctx⟩
+
 /-- **Receive with a deadline, pinned.** `none` when the deadline elapses first; `some result` for the read's
 own outcome. The timer belongs to the caller's clock, as `Io.recvTimeoutRaw` specifies, and the read's
 completion and the expiry race under that operation's first-wins guard. -/
@@ -915,6 +929,46 @@ def recvTimeout (pc : PinnedConn) (clock : Clock) (d : Std.Time.Millisecond.Offs
         | none => .ok none
         | some (.ok data) => .ok (some data)
         | some (.error e) => .error e) ctx)⟩
+
+/-- **Receive with a deadline armed after the read is submitted, pinned.** `none` when the deadline elapses
+first; `some result` for the read's own outcome (end of stream is `some none`, not a failure). The deadline is
+armed only after the read submission is admitted, and a refused or unavailable submission is delivered as an
+error through the pinned error channel (catchable with `Pinned.handle`) with no timer armed. Both the read
+completion and the expiry follow the connection's recorded delivery route (`Conn.deliver` for the loop-made
+completion, `Conn.deliverForeign` with typed foreign admission for the off-loop timer fire): the accepting
+worker's pinned lane for a `Runtime.serveGroupCarriers` connection, and inline on the delivering thread when no
+route is recorded (the legacy client shape). No owner placement independent of the recorded serving route, no
+reuseport route-selection or distribution claim, and no owner check beyond `requireOwner`'s existing
+step-identity discipline is promised. This operation and its `Io` seam are additive; `Io.recvTimeoutRaw`,
+`PinnedConn.recvTimeout` and every other existing operation keep their signatures and behavior. -/
+def recvTimeoutRawAfterSubmit (pc : PinnedConn)
+    (schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit → IO Unit)
+    (d : Std.Time.Millisecond.Offset) (size : UInt64 := 65536) :
+    Pinned (Option (Option ByteArray)) :=
+  Pinned.ofRun fun _ => do
+    PinnedConn.requireOwner pc "PinnedConn.recvTimeoutRawAfterSubmit"
+    ⟨fun k ctx => Io.recvTimeoutRawAfterSubmit (PinnedConn.raw pc) schedule d size
+      (fun r => k (match r with
+        | none => .ok none
+        | some (.ok data) => .ok (some data)
+        | some (.error e) => .error e) ctx)⟩
+
+/-- **Receive with a registration acknowledgement, pinned.** `onRegistered` runs after the read's partition
+entry exists and its native submission was accepted, and before the read parks (the `recvCore` ordering); the
+callback receives only that acknowledgement — no task, cell, token, context or route is exposed. End of stream
+is `none`, which is not a failure. The completion takes the awaited `Join`-cell delivery path, as `recv` does:
+the connection's recorded delivery route (the accepting worker's pinned lane for a
+`Runtime.serveGroupCarriers` connection, inline on the delivering loop thread when no route is recorded — the
+legacy client shape). Nothing wider is promised: no owner placement independent of the recorded serving route,
+no reuseport route-selection or distribution claim, and no owner check beyond `requireOwner`'s existing
+step-identity discipline. A raw failure is delivered as an error through the pinned error channel (catchable
+with `Pinned.handle`), not as a success-type value. This operation is additive; `Io.recvOnRegistered` and every
+existing `PinnedConn` operation keep their signatures and behavior. -/
+def recvOnRegistered (pc : PinnedConn) (size : UInt64 := 65536) (onRegistered : IO Unit) :
+    Pinned (Option ByteArray) :=
+  Pinned.ofRun fun _ => do
+    PinnedConn.requireOwner pc "PinnedConn.recvOnRegistered"
+    Io.recvOnRegistered (PinnedConn.raw pc) size onRegistered
 
 /-- The peer's address, read-only and pinned, when the shim can report it. -/
 def peerAddr (pc : PinnedConn) : Pinned (Option Std.Net.SocketAddress) :=
