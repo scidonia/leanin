@@ -5043,11 +5043,17 @@ async def amSelectTimer (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
     match childOutcome with
     | .ok _ => "ok:unit"
     | .error e => s!"error:{e}"
+  -- the winner is printed as its decoded text form, so the record's winner field reads the arm payload
+  -- the Then binds (TIMER/MACHINE), not the ByteArray's bracketed numeric rendering
+  let winnerText :=
+    if winner == "TIMER".toUTF8 then "TIMER"
+    else if winner == "MACHINE".toUTF8 then "MACHINE"
+    else "other"
   (do
     let _retired ← retire
     let pending ← Runtime.HarnessClock.pending hc
     let now ← Runtime.HarnessClock.now hc
-    IO.println s!"sc30|winner={winner}|childOutcome={outcomeText}|pendingAfter={pending}|now={now}|timerMs={timerMs}"
+    IO.println s!"sc30|winner={winnerText}|childOutcome={outcomeText}|pendingAfter={pending}|now={now}|timerMs={timerMs}"
     (← IO.getStdout).flush)
   return winner
 
