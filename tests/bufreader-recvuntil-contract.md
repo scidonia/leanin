@@ -263,7 +263,8 @@ finding the wired field in the same invocation.
 **Limit:** the wired fake is driver-authored scan code over the library's public `findDelimiter`: it pins
 the field's type shape, outcome passthrough, and none-honesty — it does not exercise the
 `Tcp.Client`/`Tcp.PinnedClient` wirings against a socket, which would need the socket echo fixture
-territory outside this contract pair; those wirings are verified by compilation and reviewer inspection.
+territory outside this contract pair; those wirings are verified by compilation and by reading the wired
+implementations.
 The field route's resolved-stop leg is not staged here: the fake implements it (outer `none`), the
 reader-level stop race for the delimiter path is pinned by RU5, and the four legs all run with an
 unresolved stop. The empty-delimiter and other degenerate rules stated in the field docstring are not
