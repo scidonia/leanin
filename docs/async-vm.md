@@ -36,11 +36,11 @@ Three pieces, in increasing order of polish:
 
 ### 2. The `VM` monad (client-side) — done, validated
 
-`LeanIn/Runtime/VM.lean`: a free machine over the socket effects with a `Monad` instance, so a client writes **ordinary `do`** and it elaborates into machine data; the incremental interpreter (`VM.runK`) resumes each effect by raw delivery. This is the general mechanism — no hand-defunctionalizing each loop.
+`LeanIn/Runtime/VM.lean`: a free machine `VMOf ε α` over the socket effects with a `Monad` instance (`VM α` is the compatibility abbrev `VMOf IO.Error α`; its raise channel is `ε` and its abort channel stays `IO.Error`), so a client writes **ordinary `do`** and it elaborates into machine data; the incremental interpreter (`VMOf.runK`) resumes each effect by raw delivery. `IntoRaise` maps a raw `IO.Error` failure into the raise channel once at its production site and `OutOfRaise` maps an uncaught raise back out at the top-level runners, both identity at `IO.Error`. This is the general mechanism — no hand-defunctionalizing each loop.
 
 *Measurement* (echo written as `do` in `VM`, `callgrind`): **30.9k instructions/request (−54% vs CPS)**, within ~6% of the hand-written raw echo. C=32 throughput +22% over CPS.
 
-Lean obstacles hit and cleared: free-monad `bind` won't compile as `partial` (Lean can't prove `VM β` nonempty for the fallback), and a `bind`-constructor GADT hits a universe error on the indexed type. Working form: parameterized `VM` + `partial` bind + a default `.empty` constructor for the `Inhabited` the fallback needs.
+Lean obstacles hit and cleared: free-monad `bind` won't compile as `partial` (Lean can't prove `VM β` nonempty for the fallback), and a `bind`-constructor GADT hits a universe error on the indexed type. Working form: parameterized machine (`VMOf ε α`, with `VM α := VMOf IO.Error α`) + `partial` bind + a default `.empty` constructor for the `Inhabited` the fallback needs.
 
 ### 3. The `async!` elaborator (`async`) — done, with control flow, on the real drive
 
