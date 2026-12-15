@@ -57,6 +57,7 @@ nix develop -c bash tests/signal-contract.sh SG3
 nix develop -c bash tests/signal-contract.sh SG4
 nix develop -c bash tests/signal-contract.sh SG5
 nix develop -c bash tests/signal-contract.sh SG6
+nix develop -c bash tests/signal-contract.sh SG7
 ```
 
 The selector names the scenario; no argument selects `SG1`. The driver runs the public `controls`
@@ -102,7 +103,7 @@ The control writes three kinds of line, and only the first is a record:
   `start`, `overflowStart`, `overflowOpened`, `overflowArmed`, `overflowFilled`, `overflowDrained`,
   `gap1Armed`, `gap1GapRaised`, `gap1WindowChecked`, `gap1Delivered`, `gap4Armed`, `gap4GapRaised`,
   `gap4WindowChecked`, `gap4Delivered` and `done`; SG6 flushes `start`, `armed`, `advanced`, `raised`,
-  `stopped` and `settled`.
+  `stopped` and `settled`; SG7 flushes `start` and `done`.
 - **Failure marker.** Exactly `signal|case=<scenario>|failed=<text>` when the control could not complete
   the scenario. It is not a record — no `Then` was observed — so the driver reports setup (`2`) and prints
   the marker, never a red or a pass.
@@ -427,3 +428,55 @@ pending before the windowed poll and resolves ahead of retirement. The losing ca
 between the windowed dispatch pass and the take is the documented residual cancel race. Acceptance rests
 on the pinned green on the final bytes plus this construction argument; the plan reviewer judges it from
 the decision record.
+
+## SG7 — default-context delivery witness
+
+**Actor.** The controls process as a public runtime client.
+
+**Boundary.** `nix develop -c bash tests/signal-contract.sh SG7`, invoking
+`lake exe controls --signal SG7`; the public `armSignalWatcher` / `SignalWatcher.await` armed by a step
+on a thread with no carrier loop (the documented default-context fallback), the public single-carrier
+driver (`Runtime.Io.takeover` + `Runtime.blockOnWith` with an idle hook applying `Io.driveOnce true`),
+and `npUvRaise`.
+
+**Given.** One fresh one-carrier executor and one bound loopback listener so the default context exists
+and is the arm target; the watcher task runs on the calling thread of the default driver with no carrier
+loop and arms on the default context. A dedicated in-process raiser thread waits for the watcher's armed
+event and for the driver's go-raise event, then calls `npUvRaise` for SIGWINCH (28). The driver's idle
+hook applies and polls the default context (`Runtime.Io.driveOnce true`), signals the go-raise event on
+the first drove poll, counts cycles, and on reaching the bound of 64 cycles ensures go-raise; it also
+spawns a no-op item to keep the executor cycling so the bounded finished predicate is re-checked; the
+finished predicate returns true once the watcher's result cell is populated or 64 cycles have completed.
+No external system is reached.
+
+**When.** The mode stages `start`, takes over the default driver with `Runtime.Io.takeover`, runs
+`Runtime.blockOnWith e IO.monoNanosNow idle finished`, releases the driver in a `finally`, waits for the
+raiser task, checks the raise return code is 0, and reads the watcher's settled value and resolution
+count. The raiser fires only after the driver has begun applying work (the go-raise event is set on the
+first drove poll).
+
+**Then.** Exactly one record with
+`record:signal|case=SG7|defaultResolve=ok:28|defaultResolutions=1|driveReturned=yes`.
+`defaultResolve=ok:28` binds the default-context watcher's own settled value to the delivered SIGWINCH
+signum, `defaultResolutions=1` binds its own count to exactly one settlement, and `driveReturned=yes`
+shows the bounded 64-cycle drive returned instead of hanging.
+
+**Why.** The documented default-context fallback must deliver a signal to a watcher armed on the default
+context; an armed default watcher as the sole outstanding work must keep the default driver working
+until its delivery is dispatched.
+
+**Base observation (Reachability: `red`, deterministic — no race clause).** SG7 rides C1's new-surface
+watcher family as the fallback witness; the per-delivery watcher and `npUvRaise` already exist at the
+nominated pre-fix revision `946754f` (the D11 fix reverted). Pre-fix, `driveOnceDefaultOutcome`'s
+nothing-work checks and `defaultPendingWork` omitted the per-delivery armed check, so the default driver
+idled past an armed default watcher without dispatching its delivery and the bounded drive returned
+with the watcher pending. Observation at the isolated pre-fix snapshot (git archive of `946754f` plus
+the current `LeanIn/Test/Control.lean` SG7 mode block, with `LeanIn/Runtime/Io.lean`'s two default-site
+edits absent/reverted): `controls --signal SG7` ran 10 times — all 10 exited 0 with no timeout and the
+same record `record:signal|case=SG7|defaultResolve=pending|defaultResolutions=0|driveReturned=yes`
+(10/10 `defaultResolve=pending`, 10/10 `defaultResolutions=0`, 10/10 `driveReturned=yes`; stage `done`
+each run). This is the scenario's own `Then` failing deterministically at its named fields
+`defaultResolve` and `defaultResolutions`, never a watchdog 124 or hang. Equivalent exposure: the legacy
+default-context route is masked in every pinned legacy scenario by a bound listener keeping the pump
+driving, and the legacy armed-waiter idle check is absent on the default flavor, so no base scenario
+exercises a default-context watcher as the sole outstanding work.

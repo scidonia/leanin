@@ -11060,7 +11060,7 @@ private def deadlineCancelDc6 : IO UInt32 := do
   return 0
 
 
-/-! ## Signals as executor events (`--signal SG1`…`SG6`)
+/-! ## Signals as executor events (`--signal SG1`…`SG7`)
 
 The controls client for the per-delivery signal watcher family: one record line
 `record:signal|case=<SG-id>|<key>=<value>|...` printed last, progress markers
@@ -11552,6 +11552,75 @@ private def signalSG6 : IO UInt32 :=
     let retireResolutions ← w2.resolutionCount
     return .ok s!"record:signal|case=SG6|deliverResolve={deliverResolve}|deliverResolutions={deliverResolutions}|deliverBeforeStop={if deliverBeforeStop then "yes" else "no"}|retireResolve={retireResolve}|retireResolutions={retireResolutions}|stopReturned={if stopReturned then "yes" else "no"}"
 
+/-- **SG7 — default-context delivery witness.** A per-delivery watcher armed by a step on a thread with no
+carrier loop — the calling thread of `Runtime.blockOnWith`'s driver, with a listener bound so the default
+context exists and is the arm target — is delivered by a self-raised SIGWINCH after the armed event. The
+driver's idle hook applies and polls the default context, keeps the executor cycling with a no-op item, and
+bounds the drive with a spin-counted finished predicate, so a driver that does not treat the armed watcher
+as work returns with `defaultResolve=pending` instead of parking; with the driver fix the delivery resolves
+`ok:28` exactly once. -/
+private def signalSG7 : IO UInt32 := do
+  signalStage "SG7" "start"
+  let outcome : Except String String ← try
+      let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+      let _listener ← Runtime.Listener.bind (Runtime.loopback 0)
+      let state ← SignalWatchState.new
+      let cyclesRef ← IO.mkRef (0 : Nat)
+      let appliedEvent ← SignalEvent.new
+      let goRaise ← SignalEvent.new
+      let raiseRcRef ← Std.Mutex.new (none : Option UInt32)
+      let maxCycles : Nat := 64
+      let _watcher ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch state)
+      let raiserTask ← IO.asTask (do
+          SignalEvent.wait state.armed
+          SignalEvent.wait goRaise
+          let rc ← Runtime.Io.npUvRaise signalWinch.toUInt32
+          raiseRcRef.atomically do set (some rc)) _root_.Task.Priority.dedicated
+      let idle : IO Bool := do
+          let drove ← Runtime.Io.driveOnce true
+          if drove && !(← SignalEvent.isSet appliedEvent) then
+            SignalEvent.signal appliedEvent
+            unless ← SignalEvent.isSet goRaise do SignalEvent.signal goRaise
+          let n ← cyclesRef.modifyGet fun n => (n + 1, n + 1)
+          if n >= maxCycles then
+            unless ← SignalEvent.isSet goRaise do SignalEvent.signal goRaise
+          -- Keep the executor cycling when the native driver had nothing to do, so the bounded finished
+          -- predicate is re-checked instead of the driver parking on the executor's condition variable.
+          let _ ← Runtime.spawn e Runtime.Priority.normal (pure ())
+          pure true
+      let finished : IO Bool := do
+          if (← state.resultNow).isSome then return true
+          return (← cyclesRef.get) >= maxCycles
+      Runtime.Io.takeover
+      try
+        Runtime.blockOnWith e IO.monoNanosNow idle finished
+      finally
+        Runtime.Io.releaseDriver
+      match ← IO.wait raiserTask with
+      | .error err => pure (.error s!"SG7: raiser failed: {err}")
+      | .ok _ =>
+          match ← raiseRcRef.atomically do pure (← get) with
+          | none => pure (.error "SG7: the raiser never ran")
+          | some rc =>
+              if rc != 0 then
+                pure (.error s!"npUvRaise({signalWinch}) returned {rc}")
+              else
+                let defaultResolve ← match ← state.resultNow with
+                  | some value => pure (signalOutcomeText value)
+                  | none => pure "pending"
+                let defaultResolutions ← state.resolutionCount
+                pure (.ok s!"record:signal|case=SG7|defaultResolve={defaultResolve}|defaultResolutions={defaultResolutions}|driveReturned=yes")
+    catch err =>
+      pure (.error s!"{err}")
+  match outcome with
+  | .error msg =>
+      IO.println s!"signal|case=SG7|failed={msg}"
+      return 1
+  | .ok record =>
+      signalStage "SG7" "done"
+      IO.println record
+      return 0
+
 /-- **SG3 — N watchers, one signal.** Two separate arms for SIGWINCH on the same carrier both resolve exactly
 once from a single delivery. -/
 private def signalSG3 : IO UInt32 :=
@@ -11966,8 +12035,9 @@ def runMode (args : List String) : IO UInt32 := do
     | "SG4" :: _ => return ← signalSG4
     | "SG5" :: _ => return ← signalSG5
     | "SG6" :: _ => return ← signalSG6
+    | "SG7" :: _ => return ← signalSG7
     | _ =>
-      IO.eprintln "controls --signal takes SG1, SG2, SG3, SG4, SG5 or SG6"
+      IO.eprintln "controls --signal takes SG1, SG2, SG3, SG4, SG5, SG6 or SG7"
       return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=

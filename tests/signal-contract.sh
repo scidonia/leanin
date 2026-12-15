@@ -6,9 +6,9 @@
 # one carrier loop all observe the same delivery, the stop path retires a still-armed per-delivery
 # watcher under drain-settlement ordering after a delivery resolves its own watcher and triggers the
 # stop, the bounded-channel wrapper drops overflow with an observable counter while losing re-arm-gap
-# raises uncounted, and a foreign stopper processes a delivery raised before it begins before retiring
-# the remaining armed watchers while retiring a never-raised watcher exactly once. See
-# tests/signal-contract.md.
+# raises uncounted, a foreign stopper processes a delivery raised before it begins before retiring the
+# remaining armed watchers while retiring a never-raised watcher exactly once, and a watcher armed on
+# the default-context fallback is delivered by the bounded default driver. See tests/signal-contract.md.
 #
 # Select one scenario, from the repository root:
 #   nix develop -c bash tests/signal-contract.sh SG1
@@ -17,6 +17,7 @@
 #   nix develop -c bash tests/signal-contract.sh SG4
 #   nix develop -c bash tests/signal-contract.sh SG5
 #   nix develop -c bash tests/signal-contract.sh SG6
+#   nix develop -c bash tests/signal-contract.sh SG7
 #
 # No argument selects SG1. The shell drives `lake exe controls --signal <scenario>`, which arms and
 # awaits the public per-delivery watcher on a carrier loop and has a dedicated in-process raiser thread
@@ -371,6 +372,23 @@ check_sg6() {
     "$retireResolve" "$retireResolutions" "$stopReturned"
 }
 
+check_sg7() {
+  local rec defaultResolve defaultResolutions driveReturned
+  rec="$(record_of SG7)"
+  for key in defaultResolve defaultResolutions driveReturned; do
+    require_field SG7 "$rec" "$key"
+  done
+  defaultResolve="$(field "$rec" defaultResolve)"
+  defaultResolutions="$(field "$rec" defaultResolutions)"
+  driveReturned="$(field "$rec" driveReturned)"
+  require_count SG7 "$rec" defaultResolutions
+  expect_field SG7 "$rec" defaultResolve ok:28
+  expect_field SG7 "$rec" defaultResolutions 1
+  expect_field SG7 "$rec" driveReturned yes
+  printf 'SG7 Then holds — defaultResolve=%s defaultResolutions=%s driveReturned=%s\n' \
+    "$defaultResolve" "$defaultResolutions" "$driveReturned"
+}
+
 scenario="${1:-SG1}"
 
 case "$scenario" in
@@ -398,8 +416,12 @@ case "$scenario" in
     run_case SG6
     check_sg6
     ;;
+  SG7)
+    run_case SG7
+    check_sg7
+    ;;
   *)
-    setup_error "unknown scenario '${scenario}'; select SG1, SG2, SG3, SG4, SG5 or SG6"
+    setup_error "unknown scenario '${scenario}'; select SG1, SG2, SG3, SG4, SG5, SG6 or SG7"
     ;;
 esac
 

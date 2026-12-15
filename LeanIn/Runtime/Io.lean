@@ -4408,15 +4408,17 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutc
   -- reader of the parked count spins on it.
   -- A child the loop owns is work for it even when no operation is parked: the exit is delivered by a loop
   -- iteration, and a `wait` is awaiting the child's termination cell rather than a parked entry.
+  let watchersArmed ← signalWatcherArmed 0
   let nothingOne ← if ownedWorkOnly then
       match ← loopRef.get with
-      | none => pure true
-      | some table => table.atomically do pure ((← get).parked.isEmpty && !(← get).processLive)
+      | none => pure (!watchersArmed)
+      | some table => table.atomically do
+          pure ((← get).parked.isEmpty && !(← get).processLive && !watchersArmed)
     else do
       let processLive ← match ← loopRef.get with
         | some table => table.atomically do pure (← get).processLive
         | none => pure false
-      pure (!(← hasListener) && !processLive)
+      pure (!(← hasListener) && !processLive && !watchersArmed)
   -- A raw operation is loop work even though it is not in the Join-based parked table. So is a native
   -- resolution libuv still holds: its callback is delivered only by a loop iteration, and a driver that
   -- claimed there was nothing to drive would strand it until the executor happened to wake again.
@@ -4806,6 +4808,7 @@ private def defaultPendingWork : IO Bool := do
   if stalled then return true
   if ← rawLive then return true
   if (← npUvResolveLive) != 0 then return true
+  if ← signalWatcherArmed 0 then return true
   let processLive ← match ← loopRef.get with
     | some table => table.atomically do pure (← get).processLive
     | none => pure false
