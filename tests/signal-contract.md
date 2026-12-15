@@ -35,6 +35,7 @@ nix develop -c bash tests/signal-contract.sh SG1
 nix develop -c bash tests/signal-contract.sh SG2
 nix develop -c bash tests/signal-contract.sh SG3
 nix develop -c bash tests/signal-contract.sh SG4
+nix develop -c bash tests/signal-contract.sh SG6
 ```
 
 The selector names the scenario; no argument selects `SG1`. The driver runs the public `controls`
@@ -76,7 +77,8 @@ The control writes three kinds of line, and only the first is a record:
   assertion, and it is never selected as a record. SG1 flushes `start`, `armed`, `advanced`, `raised` and
   `resolved`; SG2 flushes `start`, `armed`, `advanced`, `raised`, `controlResolved`, `gapRaised`,
   `rearmed`, `gapChecked`, `finalRaised` and `finalResolved`; SG3 flushes `start`, `armed`, `advanced`,
-  `raised` and `resolved`; SG4 flushes `start`, `armed`, `advanced`, `raised` and `settled`.
+  `raised` and `resolved`; SG4 flushes `start`, `armed`, `advanced`, `raised` and `settled`; SG6 flushes
+  `start`, `armed`, `advanced`, `raised`, `stopped` and `settled`.
 - **Failure marker.** Exactly `signal|case=<scenario>|failed=<text>` when the control could not complete
   the scenario. It is not a record — no `Then` was observed — so the driver reports setup (`2`) and prints
   the marker, never a red or a pass.
@@ -277,3 +279,70 @@ refusal (`abortAllAfterGuard` settling `SignalWaiter` with `.refused` and `.ok 0
 by `nix develop -c bash tests/per-carrier-loop-contract.sh SC35` (exit `0`; `sc35Row` worker-0
 `signalWaiter` refused with `signum := 15`, `resolutionCount := 1`; `sc35Result|signal=ok:0`). See the
 shared base observation.
+
+## SG6 — foreign-stop drain settlement
+
+**Actor.** The controls process as a public runtime client.
+
+**Boundary.** `nix develop -c bash tests/signal-contract.sh SG6`, invoking
+`lake exe controls --signal SG6`; the public `Runtime.Io.armSignalWatcher` / `SignalWatcher.await` and
+`Runtime.Io.stop` called from the main thread, a non-owner of the carrier loop.
+
+**Given.** One fresh one-carrier executor; two spawned carrier tasks each arm their own per-delivery
+watcher and await it. W1 arms a watcher for SIGWINCH (28) and waits for a delivery; W2 arms a watcher for
+SIGURG (23, whose default disposition is ignore and which this scenario never raises) and waits for its
+settlement. The scenario's dedicated in-process raiser thread is ready to raise SIGWINCH; both watchers
+are armed before the carrier's poll count is advanced by two bounded polls, after which the mode releases
+the raiser. `Runtime.Io.stop` is called from the main thread — a non-owner of the carrier loop — strictly
+after the raiser's raise has returned.
+
+**When.** The mode releases the raiser thread once to raise SIGWINCH from inside that thread, records the
+`raised` stage once the raise call has returned, and then calls `Runtime.Io.stop` from the main thread.
+The stop wakes the loop and, under the fixed dispatch-gated window, waits for one completed
+poll-and-dispatch pass before retiring the remaining armed watchers; W1's queued delivery is dispatched
+by that pass and resolves its awaitable with the delivered signum, while W2 is retired by the same
+stopper with the teardown sentinel. The mode waits boundedly until both result cells are populated, reads
+the monotone `SignalOrder` log snapshot, derives `deliverBeforeStop` from it (`deliveryResolved` before
+`retirementResolved`, never a constant), and reads each watcher's own settled value and resolution count
+and the stop-returned flag.
+
+**Then.** Exactly one record with
+`record:signal|case=SG6|deliverResolve=ok:28|deliverResolutions=1|deliverBeforeStop=yes|retireResolve=ok:0|retireResolutions=1|stopReturned=yes`.
+`deliverResolve=ok:28` binds W1's own settled value to the delivered SIGWINCH signum and
+`deliverResolutions=1` binds W1's own count to exactly one settlement; `retireResolve=ok:0` binds W2's
+own settled value to the teardown sentinel and `retireResolutions=1` binds W2's own count to exactly one
+settlement through the same stopper (the affirmative control that the stopper does retire an armed
+watcher, and that no signal was ever raised for W2); `deliverBeforeStop=yes` is the derived ordering
+relation from the recorded monotone settlement log; and `stopReturned=yes` shows the foreign stop
+returned. A run in which retirement wins the race records `deliverBeforeStop=no` (and, when the
+retirement take resolves W1 before dispatch, `deliverResolve=ok:0`), failing this `Then`.
+
+**Why.** A foreign stopper (a non-owner of the carrier loop) must let a delivery already fired before the
+stop resolve its watcher before retirement cancels it, while retiring the remaining never-delivered
+armed watcher exactly once with the teardown sentinel.
+
+**Base observation (Reachability: `red`, with the race clause stated).** The nominated pre-fix revision
+is `6de781a3e6bd15e3f4acda22fe76af5666844d34` (I3 before amendment #2). The boundary existed there under
+the window's name — per-delivery watchers and stop-path retirement were already present — but the
+foreign-stopper window gated on the pre-dispatch poll-count increment (`notePoll` ran before the dispatch
+pass in `driveOnce`), so this scenario's `Then` (`deliverResolve=ok:28`, `deliverBeforeStop=yes`) fails
+exactly when the retirement take precedes the wake's dispatch. That failure depends on which thread wins,
+so by the race clause the pre-fix red is supporting observation only; no deterministic cut was
+constructed and none is needed. Observation: at bare `6de781a` the SG6 controls mode does not yet exist
+(its mode block landed with the fix commit `7f98e73`; `controls --signal SG6` there exits `2` with the
+usage listing SG1–SG4). On a labelled reconstructed source snapshot — the isolated `6de781a` archive with
+only `7f98e73`'s SG6 mode block in `LeanIn/Test/Control.lean`, leaving the pre-fix `LeanIn/Runtime/Io.lean`
+byte-unchanged — 150 runs of `controls --signal SG6` produced 141 passes and 9 failures: all 9 failed with
+`deliverBeforeStop=no`, and 2 of those also with `deliverResolve=ok:0` instead of `ok:28`; across the
+150 runs `deliverResolve` was `ok:28` 148 times and `ok:0` 2 times, `deliverBeforeStop` was `yes` 141
+times and `no` 9 times, `deliverResolutions=1`, `retireResolve=ok:0`, `retireResolutions=1` and
+`stopReturned=yes` held in all 150 runs, and no run timed out. Deterministic construction argument on the
+fixed bytes: amendment #2 moves `notePoll` after the dispatch pass in both `driveOnce` branches (and
+`bootstrap`), so a poll-count advance names a completed poll-and-dispatch pass; libuv's signal callbacks
+run inside the poll iteration before it returns, so a raise pending at the windowed poll is queued and
+dispatched by that pass before the take retires the remaining entries, and W1's raise fires strictly
+before `Runtime.Io.stop` begins (the raiser returns before the mode calls stop), so W1's delivery is
+pending before the windowed poll and resolves ahead of retirement. The losing case of a callback firing
+between the windowed dispatch pass and the take is the documented residual cancel race. Acceptance rests
+on the pinned green on the final bytes plus this construction argument; the plan reviewer judges it from
+the decision record.

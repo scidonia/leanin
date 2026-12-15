@@ -3,15 +3,17 @@
 # Per-delivery signal watcher contract: the public `Runtime.Io.armSignalWatcher` / `SignalWatcher.await`
 # pair resolves a parked watcher exactly once with the delivered signum, a signal delivered while no
 # watcher is armed is not retroactively delivered to a later arm, N watchers armed for one signal on
-# one carrier loop all observe the same delivery, and the stop path retires a still-armed per-delivery
-# watcher under drain-settlement ordering after a delivery resolves its own watcher and triggers the stop.
-# See tests/signal-contract.md.
+# one carrier loop all observe the same delivery, the stop path retires a still-armed per-delivery
+# watcher under drain-settlement ordering after a delivery resolves its own watcher and triggers the
+# stop, and a foreign stopper processes a delivery raised before it begins before retiring the remaining
+# armed watchers while retiring a never-raised watcher exactly once. See tests/signal-contract.md.
 #
 # Select one scenario, from the repository root:
 #   nix develop -c bash tests/signal-contract.sh SG1
 #   nix develop -c bash tests/signal-contract.sh SG2
 #   nix develop -c bash tests/signal-contract.sh SG3
 #   nix develop -c bash tests/signal-contract.sh SG4
+#   nix develop -c bash tests/signal-contract.sh SG6
 #
 # No argument selects SG1. The shell drives `lake exe controls --signal <scenario>`, which arms and
 # awaits the public per-delivery watcher on a carrier loop and has a dedicated in-process raiser thread
@@ -274,6 +276,31 @@ check_sg4() {
     "$scopeAfterResolve" "$retireArmed" "$retireResolve" "$retireResolutions" "$stopReturned"
 }
 
+check_sg6() {
+  local rec deliverResolve deliverResolutions deliverBeforeStop retireResolve retireResolutions stopReturned
+  rec="$(record_of SG6)"
+  for key in deliverResolve deliverResolutions deliverBeforeStop retireResolve retireResolutions stopReturned; do
+    require_field SG6 "$rec" "$key"
+  done
+  deliverResolve="$(field "$rec" deliverResolve)"
+  deliverResolutions="$(field "$rec" deliverResolutions)"
+  deliverBeforeStop="$(field "$rec" deliverBeforeStop)"
+  retireResolve="$(field "$rec" retireResolve)"
+  retireResolutions="$(field "$rec" retireResolutions)"
+  stopReturned="$(field "$rec" stopReturned)"
+  require_count SG6 "$rec" deliverResolutions
+  require_count SG6 "$rec" retireResolutions
+  expect_field SG6 "$rec" deliverResolve ok:28
+  expect_field SG6 "$rec" deliverResolutions 1
+  expect_field SG6 "$rec" deliverBeforeStop yes
+  expect_field SG6 "$rec" retireResolve ok:0
+  expect_field SG6 "$rec" retireResolutions 1
+  expect_field SG6 "$rec" stopReturned yes
+  printf 'SG6 Then holds — deliverResolve=%s deliverResolutions=%s deliverBeforeStop=%s retireResolve=%s retireResolutions=%s stopReturned=%s\n' \
+    "$deliverResolve" "$deliverResolutions" "$deliverBeforeStop" \
+    "$retireResolve" "$retireResolutions" "$stopReturned"
+}
+
 scenario="${1:-SG1}"
 
 case "$scenario" in
@@ -293,8 +320,12 @@ case "$scenario" in
     run_case SG4
     check_sg4
     ;;
+  SG6)
+    run_case SG6
+    check_sg6
+    ;;
   *)
-    setup_error "unknown scenario '${scenario}'; select SG1, SG2, SG3 or SG4"
+    setup_error "unknown scenario '${scenario}'; select SG1, SG2, SG3, SG4 or SG6"
     ;;
 esac
 
