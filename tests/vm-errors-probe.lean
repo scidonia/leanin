@@ -305,6 +305,203 @@ def caseVE4 : IO UInt32 := do
   (← IO.getStdout).flush
   return 0
 
+/-- VE5 caught path: a typed throw inside the try extent is caught with its constructor observed
+and the post-try continuation runs. -/
+async def ve5Caught (u : Unit) (seen : IO.Ref String) : String raises SessionError := do
+  try
+    throw SessionError.settlementRefused
+  catch e =>
+    match e with
+    | SessionError.settlementRefused =>
+      (seen.set "SessionError")
+    | SessionError.opFailureMapped =>
+      (seen.set "opFailureMapped")
+  let after : String := "continued"
+  return after
+
+/-- VE5 success path: the try body completes without throwing and the post-try continuation runs. -/
+async def ve5SuccessContinue (u : Unit) (catchFired : IO.Ref Bool) : String raises SessionError := do
+  try
+    let bodyDone : String := "body"
+  catch _ =>
+    (catchFired.set true)
+  let after : String := "continued"
+  return after
+
+/-- VE5 wildcard catch: the `catch _ =>` spelling catches a typed throw and continues after the try. -/
+async def ve5Wildcard (u : Unit) : String raises SessionError := do
+  try
+    throw SessionError.settlementRefused
+  catch _ =>
+    let handled : String := "wildcard-handled"
+  let after : String := "continued"
+  return after
+
+/-- VE5 re-raise: a throw in the catch handler leaves through the machine's failure terminal. -/
+async def ve5Reraise (u : Unit) : String raises SessionError := do
+  try
+    throw SessionError.settlementRefused
+  catch e =>
+    match e with
+    | SessionError.settlementRefused => throw SessionError.opFailureMapped
+    | SessionError.opFailureMapped => throw SessionError.settlementRefused
+
+/-- VE5 nested trys: a match arm gives the syntactic boundary between the inner catch and the
+outer catch, so the inner catch shadows the outer and the outer catches the inner handler's
+re-raise. -/
+async def ve5Nested (u : Unit) : String raises SessionError := do
+  let flag : Bool := true
+  try
+    match flag with
+    | true =>
+      try
+        throw SessionError.settlementRefused
+      catch e =>
+        match e with
+        | SessionError.settlementRefused => throw SessionError.opFailureMapped
+        | SessionError.opFailureMapped => throw SessionError.settlementRefused
+    | false =>
+      throw SessionError.opFailureMapped
+  catch e =>
+    match e with
+    | SessionError.opFailureMapped => return "outer-caught-opFailureMapped"
+    | SessionError.settlementRefused => return "outer-caught-settlementRefused"
+
+/-- VE5 shadow: an outer variable shares the caught binder's name and survives the try. -/
+async def ve5Shadow (u : Unit) (caught : IO.Ref String) : String raises SessionError := do
+  let e : String := "outer-shadow"
+  try
+    throw SessionError.settlementRefused
+  catch e =>
+    match e with
+    | SessionError.settlementRefused => (caught.set "SessionError")
+    | SessionError.opFailureMapped => (caught.set "opFailureMapped")
+  return e
+
+/-- VE5: `async def` try/catch compiles and catches. -/
+def caseVE5 : IO UInt32 := do
+  let seen ← IO.mkRef ""
+  let caughtResult ← runCompletion (ve5Caught.run () seen)
+  let caughtField :=
+    match ← seen.get with
+    | "SessionError" => "SessionError"
+    | _ => "other"
+  let caughtContinued :=
+    match caughtResult with
+    | .ok "continued" => true
+    | _ => false
+
+  let catchFired ← IO.mkRef false
+  let successResult ← runCompletion (ve5SuccessContinue.run () catchFired)
+  let successContinued :=
+    match successResult with
+    | .ok "continued" => true
+    | _ => false
+  let successNoCatch := !(← catchFired.get)
+
+  let wildcardResult ← runCompletion (ve5Wildcard.run ())
+  let wildcardContinued :=
+    match wildcardResult with
+    | .ok "continued" => true
+    | _ => false
+
+  let reraiseResult ← runCompletion (ve5Reraise.run ())
+  let reraiseTerminal :=
+    match reraiseResult with
+    | .error SessionError.opFailureMapped => true
+    | _ => false
+
+  let nestedResult ← runCompletion (ve5Nested.run ())
+  let nestedOuter :=
+    match nestedResult with
+    | .ok "outer-caught-opFailureMapped" => true
+    | _ => false
+
+  let shadowCaught ← IO.mkRef ""
+  let shadowResult ← runCompletion (ve5Shadow.run () shadowCaught)
+  let shadowOuter :=
+    match shadowResult with
+    | .ok "outer-shadow" => true
+    | _ => false
+  let shadowCaughtSeen :=
+    match ← shadowCaught.get with
+    | "SessionError" => true
+    | _ => false
+
+  let handlerContinues :=
+    caughtContinued && successContinued && successNoCatch && wildcardContinued
+  let reraiseToOuter := reraiseTerminal && nestedOuter
+  let nestedShadow := nestedOuter && shadowOuter && shadowCaughtSeen
+  let ok := caughtField == "SessionError" && handlerContinues && reraiseToOuter &&
+    nestedShadow
+  let handlerField := yesNo handlerContinues
+  let reraiseField := yesNo reraiseToOuter
+  let nestedShadowField := yesNo nestedShadow
+  IO.println s!"vmerrors|case=VE5|caught={caughtField}|handler-continues={handlerField}|reraise-to-outer={reraiseField}|nested-shadow={nestedShadowField}|ok={yesNo ok}"
+  (← IO.getStdout).flush
+  return 0
+
+/-- VE6 close-tail machine: the try extent contains a `closeRaw` await followed by a close-tail
+throw; the enclosed catch would return if it fired. -/
+async def ve6CloseTail (c : LeanIn.Runtime.Conn) : String raises SessionError := do
+  try
+    let accepted : Bool := await (LeanIn.Runtime.Io.closeRaw c)
+    if accepted then
+      throw SessionError.settlementRefused
+    else
+      throw SessionError.opFailureMapped
+  catch e =>
+    match e with
+    | SessionError.settlementRefused => return "catch-fired:settlementRefused"
+    | SessionError.opFailureMapped => return "catch-fired:opFailureMapped"
+
+/-- VE6 affirmative control: a try around an ordinary typed throw fires its catch. -/
+async def ve6OrdinaryControl (u : Unit) : String raises SessionError := do
+  try
+    throw SessionError.settlementRefused
+  catch _ =>
+    return "control-catch-fired"
+
+/-- VE6 execution half: one real `closeRaw` on a Pipe.pair-adopted Conn under a loop started by
+`Runtime.withCarrierLoop`, observing the close-tail throw at the machine's fail slot while the
+enclosing catch does not fire; the ordinary control runs through the same completion observer. -/
+def caseVE6 : IO UInt32 := do
+  let controlResult ← runCompletion (ve6OrdinaryControl.run ())
+  let controlCatchFired :=
+    match controlResult with
+    | .ok "control-catch-fired" => true
+    | _ => false
+
+  let outcome ← LeanIn.Runtime.withCarrierLoop fun lp => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let (left, right) ← LeanIn.Net.Pipe.pair
+    let adopted ← LeanIn.Runtime.runOn lp e (LeanIn.Net.Pipe.End.adopt left lp)
+    match adopted with
+    | .error err =>
+      LeanIn.Net.Pipe.End.dispose right
+      throw err
+    | .ok conn =>
+      let result ← runCompletion (ve6CloseTail.run conn)
+      LeanIn.Net.Pipe.End.dispose right
+      pure result
+
+  let closeTailTerminal :=
+    match outcome with
+    | .error SessionError.settlementRefused => true
+    | .error SessionError.opFailureMapped => true
+    | _ => false
+  let catchDidNotFire :=
+    match outcome with
+    | .error _ => true
+    | _ => false
+  let closeTailField := if closeTailTerminal then "terminal" else "not-terminal"
+  let catchNotFiredField := yesNo catchDidNotFire
+  let controlField := yesNo controlCatchFired
+  let ok := closeTailTerminal && catchDidNotFire && controlCatchFired
+  IO.println s!"vmerrors|case=VE6|close-tail-throw={closeTailField}|catch-did-not-fire={catchNotFiredField}|control-catch-fired={controlField}|ok={yesNo ok}"
+  (← IO.getStdout).flush
+  return 0
+
 end VmErrorsProbe
 
 public def main (args : List String) : IO UInt32 := do
@@ -314,9 +511,11 @@ public def main (args : List String) : IO UInt32 := do
     | "VE1" => VmErrorsProbe.caseVE1
     | "VE3" => VmErrorsProbe.caseVE3
     | "VE4" => VmErrorsProbe.caseVE4
+    | "VE5" => VmErrorsProbe.caseVE5
+    | "VE6" => VmErrorsProbe.caseVE6
     | other =>
       IO.eprintln s!"vmerrors: unknown case {other}"
       return 2
   | _ =>
-    IO.eprintln "usage: lake env lean --run tests/vm-errors-probe.lean VE1|VE3|VE4"
+    IO.eprintln "usage: lake env lean --run tests/vm-errors-probe.lean VE1|VE3|VE4|VE5|VE6"
     return 2

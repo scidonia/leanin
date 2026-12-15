@@ -190,6 +190,7 @@ private inductive Item where
   | halt                                         -- `halt` (the machine returns, must end a path)
   | return_ (value : Syntax)                     -- `return e` in a result-bearing declaration
   | throw_ (error : Syntax)                      -- `throw e`, delivered as `.error` in a result-bearing declaration
+  | doTry (body : List Item) (errPat : Syntax) (handler : List Item)  -- `try body catch pat => handler`
   | goto (idx : Nat) (args : List Name)          -- internal: jump to a specific state
   | contStmt (term : Term)                       -- internal: a hoisted continuation
   deriving Inhabited
@@ -248,6 +249,10 @@ private meta partial def parseItem (d : Syntax) : MacroM Item := do
   | `(doElem| halt) => return .halt
   | `(doElem| return $e:term) => return .return_ e
   | `(doElem| throw $e:term) => return .throw_ e
+  | `(doElem| try $b:doSeq catch _ => $h:doSeq) =>
+    return .doTry (← parseItems b) (mkIdent `_) (← parseItems h)
+  | `(doElem| try $b:doSeq catch $x:ident => $h:doSeq) =>
+    return .doTry (← parseItems b) x (← parseItems h)
   | `(doElem| $e:term) => return .pureStmt e
   | _ => Macro.throwError s!"async: unsupported do-item: {d}"
 end
@@ -283,6 +288,50 @@ private meta partial def patBoundNames (stx : Syntax) (acc : List Name := []) : 
   | .node _ _ args => args.foldl (fun a s => patBoundNames s a) acc
   | _ => acc
 
+/-- The caught-error binder's name when the `catch` pattern is an identifier (`_` has none). -/
+private meta def errPatName? (s : Syntax) : Option Name :=
+  match s with
+  | .ident _ _ n _ => if n.isAnonymous || n == `_ then none else some n.eraseMacroScopes
+  | _ => none
+
+/-- Alpha-rename every local identifier rooted at `src` to `dst` inside a syntax tree. -/
+private meta partial def renameSyntax (src dst : Name) (s : Syntax) : Syntax :=
+  match s with
+  | .ident info raw n pre =>
+    if n.eraseMacroScopes.getRoot == src then
+      .ident info raw (n.eraseMacroScopes.replacePrefix src dst) pre
+    else .ident info raw n pre
+  | .node info k args => .node info k (args.map (renameSyntax src dst))
+  | _ => s
+
+/-- Rename a term's identifiers. -/
+private meta def renameTerm (src dst : Name) (t : Term) : Term := ⟨renameSyntax src dst t.raw⟩
+
+/-- Alpha-rename the caught binder through an item tree, including its own nested binders and
+`try`/`catch` forms, so the handler's internal field name never collides with an outer variable. -/
+private meta partial def renameItem (src dst : Name) (it : Item) : Item :=
+  match it with
+  | .pureBind pat ty? e =>
+    .pureBind (renameSyntax src dst pat) (ty?.map (renameTerm src dst)) (renameSyntax src dst e)
+  | .pureStmt e => .pureStmt (renameSyntax src dst e)
+  | .await b ty? e =>
+    .await (b.map (fun n => if n.eraseMacroScopes == src then dst else n))
+      (ty?.map (renameTerm src dst)) (renameSyntax src dst e)
+  | .if_ c t e => .if_ (renameSyntax src dst c) (t.map (renameItem src dst)) (e.map (renameItem src dst))
+  | .match_ s arms =>
+    .match_ (renameSyntax src dst s)
+      (arms.map (fun (nd, b) => (renameSyntax src dst nd, b.map (renameItem src dst))))
+  | .while_ c b => .while_ (renameSyntax src dst c) (b.map (renameItem src dst))
+  | .for_ x xs b =>
+    .for_ (if x.getId.eraseMacroScopes == src then mkIdent dst else x)
+      (renameSyntax src dst xs) (b.map (renameItem src dst))
+  | .return_ e => .return_ (renameSyntax src dst e)
+  | .throw_ e => .throw_ (renameSyntax src dst e)
+  | .contStmt t => .contStmt (renameTerm src dst t)
+  | .doTry b p h =>
+    .doTry (b.map (renameItem src dst)) (renameSyntax src dst p) (h.map (renameItem src dst))
+  | it => it
+
 /-- All names used in a list of items (for liveness). -/
 private meta partial def usedInItems (items : List Item) : List Name :=
   items.flatMap go
@@ -295,6 +344,11 @@ where
   | .match_ s arms => usedNames s ++ arms.flatMap (fun (_, b) => usedInItems b)
   | .while_ c b => usedNames c ++ usedInItems b
   | .for_ _ xs b => usedNames xs ++ usedInItems b
+  | .doTry b pat h =>
+    let err? := errPatName? pat
+    usedInItems b ++ (usedInItems h).filter (fun n => match err? with
+      | some e => n.eraseMacroScopes != e
+      | none => true)
   | .break_ => []
   | .continue_ => []
   | .recurse => []
@@ -313,6 +367,7 @@ private meta partial def hasAwait (items : List Item) : Bool :=
     | .match_ _ arms => arms.any (fun (_, b) => hasAwait b)
     | .while_ _ b => hasAwait b
     | .for_ _ _ b => hasAwait b
+    | .doTry b _ h => hasAwait b || hasAwait h
     | _ => false
 
 /-- A variable's binding, for field-type inference. -/
@@ -343,6 +398,15 @@ private structure LoopCtx where
   exit : Nat
   exitFields : List Name
 
+/-- The active `try` extent's fail-channel routing: every terminal that would route to the machine's fail
+channel jumps to the handler entry state `idx`, passing the caught error and the handler's live fields. The
+`types` list carries those fields' types so states inside the extent can carry a variable the handler needs
+even when the rest of the body never mentions it. -/
+private structure CatchRoute where
+  idx : Nat
+  fields : List Name
+  types : List (Name × Term)
+
 private structure Ctx where
   name : Name
   conn : Name
@@ -353,6 +417,7 @@ private structure Ctx where
   ns : Name                     -- the current namespace (relative machine names resolve against it)
   raiseTy : Term                -- the machine family's raise type `ε` (`IO.Error` when omitted)
   loops : List LoopCtx := []    -- the enclosing `while` loops, innermost first
+  failTo : Option CatchRoute := none  -- the enclosing `try` extent's handler, when inside one
 /-- The explicit parameter types of a function type, in order: implicit and instance-implicit binders are
 synthesized at the call site and are not written there, so they are not counted as arguments. -/
 private meta partial def explicitParamTypes (e : Lean.Expr) : List Lean.Expr :=
@@ -613,6 +678,7 @@ private meta partial def machineCallCheckItem (ctx : Ctx) (it : Item) :
     pure lists.flatten
   | .while_ _ b => machineCallChecks ctx b
   | .for_ _ _ b => machineCallChecks ctx b
+  | .doTry b _ h => do pure ((← machineCallChecks ctx b) ++ (← machineCallChecks ctx h))
   | _ => pure []
 end
 
@@ -660,6 +726,8 @@ where
   | .match_ _ arms => arms.anyM (fun (_, b) => usesSendArg ctx f b)
   | .while_ _ b => usesSendArg ctx f b
   | .for_ _ _ b => usesSendArg ctx f b
+  | .doTry b _ h => do
+    if (← usesSendArg ctx f b) then pure true else usesSendArg ctx f h
   | _ => pure false
 
 /-- Whether a pure-bound variable is used as an `if`-condition in the items. -/
@@ -671,6 +739,7 @@ where
   | .match_ _ arms => arms.any (fun (_, b) => usedAsCond f b)
   | .while_ _ b => usedAsCond f b
   | .for_ _ _ b => usedAsCond f b
+  | .doTry b _ h => usedAsCond f b || usedAsCond f h
   | _ => false
 
 /-- Whether a syntax subtree contains a reference to `f`. Application arguments are nested syntax nodes in
@@ -700,6 +769,8 @@ where
   | .match_ _ arms => arms.anyM (fun (_, b) => usesSendElem ctx f b)
   | .while_ _ b => usesSendElem ctx f b
   | .for_ _ _ b => usesSendElem ctx f b
+  | .doTry b _ h => do
+    if (← usesSendElem ctx f b) then pure true else usesSendElem ctx f h
   | _ => pure false
 
 /-- A field's type when it is used as the argument of a parameter function: the function's domain. For
@@ -718,6 +789,7 @@ where
     (goTerm s).orElse (fun _ => arms.foldl (fun a (_, b) => a.orElse (fun _ => findFnArg ctx f b)) none)
   | .while_ c b => (goTerm c).orElse (fun _ => findFnArg ctx f b)
   | .for_ _ xs b => (goTerm xs).orElse (fun _ => findFnArg ctx f b)
+  | .doTry b _ h => (findFnArg ctx f b).orElse (fun _ => findFnArg ctx f h)
   | _ => none
   goTerm (s : Syntax) : Option Term :=
     match s with
@@ -750,15 +822,18 @@ private meta def fieldTypeFor (ctx : Ctx) (f : Name) (b : Bind) (rest : List Ite
   | .typed ty => pure ty
   | .conn => Macro.throwError s!"async: the connection `{f}` cannot be a state field"
   | .pureB =>
-    if (← usesSendArg ctx f rest) then `(Array ByteArray)
-    else if (← usesSendElem ctx f rest) then `($(mkIdent `ByteArray))
-    else if usedAsCond f rest then `($(mkIdent `Bool))
-    else match findFnArg ctx f rest with
-      | some ty => pure ty
-      | none => Macro.throwError s!"async: cannot determine the type of state field `{f}` — bound \
-        without an ascription and live across a suspension, and not used in a shape the compiler infers \
-        (a `sendAllRaw`/`sendRaw` argument, an `if`-condition, or the argument of a parameter's arrow). \
-        Ascribe it: `let {f} : T := …`"
+    match ctx.failTo.bind (fun r => r.types.find? (fun (n, _) => n.eraseMacroScopes == f.eraseMacroScopes)) with
+    | some (_, ty) => pure ty
+    | none =>
+      if (← usesSendArg ctx f rest) then `(Array ByteArray)
+      else if (← usesSendElem ctx f rest) then `($(mkIdent `ByteArray))
+      else if usedAsCond f rest then `($(mkIdent `Bool))
+      else match findFnArg ctx f rest with
+        | some ty => pure ty
+        | none => Macro.throwError s!"async: cannot determine the type of state field `{f}` — bound \
+          without an ascription and live across a suspension, and not used in a shape the compiler infers \
+          (a `sendAllRaw`/`sendRaw` argument, an `if`-condition, or the argument of a parameter's arrow). \
+          Ascribe it: `let {f} : T := …`"
 
 /-- A jump `name.step c (name.St.s{idx} args…)`, passing the state's live fields `args`. -/
 private meta def jumpTerm (ctx : Ctx) (idx : Nat) (args : List Name) : MacroM Term := do
@@ -771,6 +846,22 @@ private meta def jumpTerm (ctx : Ctx) (idx : Nat) (args : List Name) : MacroM Te
 /-- The `recurse` jump: back to state 0 with the threaded parameters' current values. -/
 private meta def recurseTerm (ctx : Ctx) : MacroM Term :=
   jumpTerm ctx 0 ctx.threaded
+
+/-- A fresh name for a fail slot's error parameter, so it never captures a field the handler jump passes. -/
+private meta def freshFailArg (route : CatchRoute) : Name :=
+  let base := s!"__asyncFail{route.idx}"
+  if route.fields.any (fun n => n.eraseMacroScopes == Name.mkSimple base) then
+    Name.mkSimple (base ++ "_")
+  else Name.mkSimple base
+
+/-- Jump to the active catch handler, passing the caught error expression and the handler's live fields. -/
+private meta def jumpToCatch (ctx : Ctx) (route : CatchRoute) (err : Term) : MacroM Term := do
+  let step := mkIdent (ctx.name ++ `step)
+  let cn := stIdent ctx.name route.idx
+  let c := mkIdent ctx.conn
+  let args : List Term := err :: route.fields.map (fun n => (mkIdent n : Term))
+  let argTs := args.toArray
+  `($step $c ($cn $argTs*))
 
 /-- The binding a join's result variable gets: a `RawCell.await h` whose operand is the in-scope cell of a
 typed spawn inherits `Except ε R` from that spawn; any other join keeps use-inference. -/
@@ -858,9 +949,16 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     -- failure channel for a step that throws.
     let bv := bnd.getD `v
     let k ← annot bv
-    let fail ← match ctx.done with
-      | some c => `(fun e => ($(mkIdent c)).fail (LeanIn.Runtime.IntoRaise.ofIOError e))
-      | none => `(fun e => throw e)
+    let fail ← match ctx.failTo with
+      | some route => do
+        let eId := mkIdent (freshFailArg route)
+        let eTerm : Term := ⟨eId.raw⟩
+        let mapped ← `(LeanIn.Runtime.IntoRaise.ofIOError $eTerm)
+        let jump ← jumpToCatch ctx route mapped
+        `(fun $eId => $jump)
+      | none => match ctx.done with
+        | some c => `(fun e => ($(mkIdent c)).fail (LeanIn.Runtime.IntoRaise.ofIOError e))
+        | none => `(fun e => throw e)
     `(LeanIn.Async.Machine.awaitOp $push $op $k $fail)
   | .runMachine fn args =>
     let bv := bnd.getD `v
@@ -871,9 +969,15 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     let bv := bnd.getD `v
     let argTs := args.toArray
     let k ← annot bv
-    let fail ← match ctx.done with
-      | some c => `(fun e => ($(mkIdent c)).fail e)
-      | none => `(fun e => throw e)
+    let fail ← match ctx.failTo with
+      | some route => do
+        let eId := mkIdent (freshFailArg route)
+        let eTerm : Term := ⟨eId.raw⟩
+        let jump ← jumpToCatch ctx route eTerm
+        `(fun $eId => $jump)
+      | none => match ctx.done with
+        | some c => `(fun e => ($(mkIdent c)).fail e)
+        | none => `(fun e => throw e)
     `($fn $argTs*
       ({ done := $k, fail := $fail } : LeanIn.Async.CompletionOf $(ctx.raiseTy) _))
   | .spawn push fn args _ =>
@@ -976,6 +1080,7 @@ private meta partial def incContinues (i : Ident) (inc : Term) : List Item → L
   | .continue_ :: rest => .pureBind i none inc :: .continue_ :: incContinues i inc rest
   | .if_ c t e :: rest => .if_ c (incContinues i inc t) (incContinues i inc e) :: incContinues i inc rest
   | .match_ s arms :: rest => .match_ s (arms.map (fun (nd, b) => (nd, incContinues i inc b))) :: incContinues i inc rest
+  | .doTry b p h :: rest => .doTry (incContinues i inc b) p (incContinues i inc h) :: incContinues i inc rest
   | item :: rest => item :: incContinues i inc rest
 
 /-- The tail a close may be followed by: every statement runs after the socket goes, so nothing that
@@ -1022,9 +1127,44 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
     `(($(mkIdent done)).done $(⟨e⟩) >>= fun _ => pure ())
   | .throw_ e :: rest => do
     unless rest.isEmpty do Macro.throwError "async: `throw` must end a path"
-    match ctx.done with
-    | some done => `(($(mkIdent done)).fail $(⟨e⟩) >>= fun _ => pure ())
-    | none => `(throw $(⟨e⟩))
+    match ctx.failTo with
+    | some route => jumpToCatch ctx route ⟨e⟩
+    | none => match ctx.done with
+      | some done => `(($(mkIdent done)).fail $(⟨e⟩) >>= fun _ => pure ())
+      | none => `(throw $(⟨e⟩))
+  | .doTry body errPat handler :: rest => do
+    -- The post-try continuation: hoisted into its own state whenever `rest` is present, so
+    -- variables bound inside the body or handler cannot capture a name the continuation means.
+    let suffix ← match rest with
+      | [] => pure []
+      | [.contStmt _] => pure rest
+      | _ => do
+        let idx ← genState ctx rest scope
+        pure [.contStmt (← jumpTerm ctx idx (liveNames ctx rest scope))]
+    let hIdx ← freshIdx
+    let errField := Name.mkSimple s!"__asyncErr{hIdx}"
+    -- Replace the caught binder's name in the handler with the handler state's internal field name,
+    -- so it never collides with an outer variable of the same name used by the continuation.
+    let handler' := match errPatName? errPat with
+      | some n => handler.map (renameItem n errField)
+      | none => handler
+    let hItems ← if (← endsTerminal ctx handler') then pure handler' else pure (handler' ++ suffix)
+    let scopeH :=
+      (scope.filter (fun (x, _) => x.eraseMacroScopes != errField.eraseMacroScopes)) ++
+        [(errField, .typed ctx.raiseTy)]
+    let errN := errField.eraseMacroScopes
+    let hLive := liveNames ctx hItems scopeH
+    let hOther := hLive.filter (fun n => n.eraseMacroScopes != errN)
+    let hOtherTys ← hOther.mapM (fun f => do
+      let b := (scopeH.lookup f).getD .pureB
+      pure (f, ← fieldTypeFor ctx f b hItems))
+    let hFieldTys := (errField, ctx.raiseTy) :: hOtherTys
+    let hBody ← compileBody ctx hItems scopeH
+    addState { idx := hIdx, fields := hFieldTys, body := hBody }
+    let route : CatchRoute := { idx := hIdx, fields := hOther, types := hOtherTys }
+    let bodyItems ← if (← endsTerminal ctx body) then pure body else pure (body ++ suffix)
+    let ctxBody := { ctx with failTo := some route }
+    compileBody ctxBody bodyItems scope
   | .contStmt t :: rest => do
     unless rest.isEmpty do Macro.throwError "async: internal continuation marker must end a path"
     pure t
@@ -1193,9 +1333,16 @@ declared in the signature and the same name used in the body can carry different
 otherwise drop a genuinely live variable from a state's fields. -/
 private meta partial def liveNames (ctx : Ctx) (rest : List Item) (scope : List (Name × Bind)) : List Name :=
   let used := (usedInItems rest).map (·.eraseMacroScopes)
+  -- A catch handler's live fields are needed by any state inside the try extent: a throw or an await's
+  -- fail slot there jumps to the handler entry carrying them.
+  let routed := match ctx.failTo with
+    | some route => route.fields.map (fun (n : Name) => n.eraseMacroScopes)
+    | none => []
   -- Threaded parameters are always live: a `recurse` from any state must be able to pass them all back to
   -- state 0, so every state carries them whether or not its own body uses them.
-  scope.filter (fun (n, _) => ctx.threaded.contains n || used.contains n.eraseMacroScopes) |>.map (·.1)
+  scope.filter (fun (n, _) =>
+      ctx.threaded.contains n || used.contains n.eraseMacroScopes ||
+      routed.contains n.eraseMacroScopes) |>.map (·.1)
 
 /-- The scope restricted to the variables live into `rest`. -/
 private meta partial def liveScope (ctx : Ctx) (rest : List Item) (scope : List (Name × Bind)) : List (Name × Bind) :=
@@ -1210,7 +1357,11 @@ delivers `.ok e`. Every generated declaration carries `[IntoRaise ε] [OutOfRais
 `IntoRaise` maps raw `IO.Error` failures (raw effects and awaited operations) into the machine's raise
 channel once, and `OutOfRaise` covers a `VM.runAsync` await whose typed raise leaves as an `IO.Error` at
 the await site. A machine-call await shares the caller's raise type (one raise type per machine family); a
-callee declaring a different raise type is refused at the await. -/
+callee declaring a different raise type is refused at the await. A `try body catch e => handler` do-item
+catches a `throw`, or the failure delivered to an await's fail slot, raised inside its body extent: the
+handler runs with the caught error (of the machine's raise type `ε`) and the machine then continues after
+the `try`; a throw in the handler re-raises to the enclosing fail channel, and nested `try`s shadow the
+outer extent within their body. A `throw` in a `close` tail stays terminal and is not caught. -/
 syntax (docComment)? "async " "def " ident " (" ident " : " term ")" bracketedBinder* " : " term
   (" raises " term)? " := " doSeq : command
 

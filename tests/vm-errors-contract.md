@@ -8,6 +8,8 @@ Run one scenario, from the repository root:
 nix develop -c bash tests/vm-errors-contract.sh VE1
 nix develop -c bash tests/vm-errors-contract.sh VE2
 nix develop -c bash tests/vm-errors-contract.sh VE3
+nix develop -c bash tests/vm-errors-contract.sh VE5
+nix develop -c bash tests/vm-errors-contract.sh VE6
 ```
 
 Exit status: `0` the selected scenario's Then holds; `1` the selected scenario's own Then does not hold; `2` a setup error before the assertion (the library or the interpreter loader did not build, the scratch directory could not be created, the bounded invocation did not finish, or the detector's own controls do not hold).
@@ -79,6 +81,38 @@ and the fixture reads each field from its own named field: an abort passes `tryE
 and the fixture reads each value from its own named field: the caller's `CompletionOf SessionError Unit` fail slot receives the callee's `SessionError.settlementRefused` constructor unchanged, matched by constructor rather than by string (`callee-raise-crosses=yes`); the awaited operation's leaf `IO.Error` reaches the fail slot mapped once through `IntoRaise.ofIOError` to `SessionError.opFailureMapped` (`op-fail-mapped=yes`); the no-`raises` machine's public entry is `LeanIn.Task.EAsync IO.Error Unit` (`legacy-machine=IO.Error`) and still runs; the caller's public entry is `Task.EAsync SessionError Unit` (`raises=SessionError`, `entry=EAsync`); and `ok=yes`. The cross-raise probe fails to elaborate with a refusal naming both raise types and the one-raise-type-per-family boundary; a passing elaboration fails the Then.
 
 **Why.** The raise type must flow through the completion record unchanged: a typed raise crosses a machine-call await without re-encoding, an `IO.Error` operation failure maps into ε once at the generated fail slot, a legacy machine keeps `IO.Error`, and a cross-family machine-call await is refused loudly rather than silently re-encoded.
+
+### VE5 — `async def` try/catch compiles and catches
+
+**Actor.** The probe program, `tests/vm-errors-probe.lean`, fourth case: `async def ... raises SessionError` machines whose bodies contain `try ... catch e => ...`.
+
+**Boundary.** One invocation of `nix develop -c bash tests/vm-errors-contract.sh VE5`, which elaborates the probe through `nix develop -c lake env lean tests/vm-errors-probe.lean` (no loader), runs the VE5 case through the interpreter loader idiom, and asserts on the single record line it printed. The boundary is elaboration and execution of the compiled machine form: the handler entry state, the fail-slot/`throw_` re-routing within the try extent, and the post-try continuation.
+
+**Given.** The client `SessionError` type with `settlementRefused` and `opFailureMapped` constructors and its `IntoRaise`/`OutOfRaise` instances, plus pure `async def ... raises SessionError` machines over `IO` refs and pure values.
+
+**When.** The probe runs six `SessionError` machines whose bodies use `try`/`catch`: one throws `SessionError.settlementRefused` inside the try extent and matches the caught constructor in a `catch e =>` handler before continuing; one completes its try body normally and continues after the try; one throws inside the try extent and catches with the `catch _ =>` spelling before continuing; one throws from a `catch e =>` handler; one nests a `try` inside a `try` with the inner `try` in a match arm as the syntactic boundary, so the inner catch shadows the outer while the outer catches the inner handler's re-raise; and one has an outer variable named `e` that shares the caught binder's name and is returned after the try.
+
+**Then.** The probe prints
+`vmerrors|case=VE5|caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes`
+and the fixture reads each value from its own named field: a typed throw inside the try extent is caught with its constructor observed (`caught=SessionError`); the post-try continuation runs on both the caught and the success path, and `catch _ =>` catches before continuing (`handler-continues=yes`); a throw in the handler re-raises to the outer fail channel, observed at both the machine's failure terminal and the outer catch of the nested trys (`reraise-to-outer=yes`); the nested inner catch shadows the outer while the outer still catches the inner handler's re-raise, and an outer variable sharing the caught binder's name survives the try with the caught constructor still observed in the handler (`nested-shadow=yes`); and `ok=yes`.
+
+**Why.** `try`/`catch` must lower to the existing three-continuation machine form rather than interpret-time `tryE` alone: the handler must see the typed error, re-routing must stay within the extent so handler throws escalate, nested trys must shadow, and the caught binder must be alpha-renamed so an outer same-named variable is not clobbered.
+
+### VE6 — a `throw` in a `close` tail is terminal under a try scope
+
+**Actor.** The probe program, fifth case in `tests/vm-errors-probe.lean`, together with the generated-declaration dump probe `tests/vm-errors-probe-closeTail.lean`.
+
+**Boundary.** One invocation of `nix develop -c bash tests/vm-errors-contract.sh VE6`, which first elaborates `tests/vm-errors-probe-closeTail.lean` through `nix develop -c lake env lean tests/vm-errors-probe-closeTail.lean` (no loader) and asserts from the generated `step` bodies, then compiles and links `tests/vm-errors-probe.lean` as a native caller (the same probe file; `withCarrierLoop` needs a real carrier loop, and the interpreter loader does not run the compiled `private initialize` globals behind `CarrierLoop`) and runs its VE6 case over two generated machines. The boundary is elaboration and execution of the close-tail interaction: `closeTail`'s inline terminal emission versus the enclosing try's fail re-routing.
+
+**Given.** The dump probe defines `ve6DumpCloseTail` (try extent whose body awaits `LeanIn.Runtime.Io.closeRaw` and then throws in either close-tail branch, with a catch handler) and `ve6DumpOrdinary` (try around an ordinary typed throw), both raising `SessionError`; it also guards elaboration of a machine whose close tail contains a `try` with the unchanged refusal. The execution probe defines `ve6CloseTail` (same close-tail shape) and `ve6OrdinaryControl` (ordinary typed throw under try).
+
+**When.** The dump probe prints both generated `step` bodies, and the fixture asserts the relations: the close-tail branch delivers `__asyncDone.fail` with the typed constructor directly on both tail branches while the catch entry state is present in the `step` match but unreached from that branch; the ordinary-throw control's branch jumps to the catch entry state carrying the typed error rather than failing directly; and a `try` inside a close tail is refused with `async: only pure statements or a completion may follow 'closeRaw'`. The VE6 case then runs `ve6CloseTail` on a `LeanIn.Net.Pipe.pair` end adopted with `Pipe.End.adopt` on a `Runtime.withCarrierLoop`-started carrier loop and observes its completion fail slot while the enclosing catch does not fire; the same completion observer runs the ordinary control in the same invocation.
+
+**Then.** The generated-declaration dump carries the close-tail direct-fail/ordinary-jump relation, and the probe prints
+`vmerrors|case=VE6|close-tail-throw=terminal|catch-did-not-fire=yes|control-catch-fired=yes|ok=yes`
+and the fixture reads each value from its own named field: the close-tail throw reaches the machine's failure terminal (`close-tail-throw=terminal`), the enclosing catch does not fire (`catch-did-not-fire=yes`), and the affirmative control's try around an ordinary typed throw does fire its catch (`control-catch-fired=yes`), so the detector distinguishes the two in the same run; and `ok=yes`.
+
+**Why.** A `throw` in a `close` tail was terminal before this item and must stay terminal under a new enclosing `try`: catching it would be a semantics change and would break the no-suspension invariant after `closeRaw`, while a `try` placed inside the tail remains refused.
 
 ## Base observations at 2383ea7
 
@@ -194,3 +228,115 @@ in the application
 ```
 
 The typed throw reaches the generated completion's `__asyncDone.fail` slot, which accepts only `IO.Error` at base; neither `tests/vm-errors-probe.lean`'s `raises` clause nor `tests/vm-errors-probe-crossE.lean` can elaborate at that revision, so VE4's record line does not exist and its Then fails at the record-line assertion on unfixed production.
+
+### VE5 — pre-fix refusal of an `async def` try/catch
+
+At `2383ea7`, `parseItem` has no `doTry` alternative (`LeanIn/Async.lean:223-250`), so an `async def` body containing `try ... catch` is refused at its do-item fallback. The probe `probe-old-c.lean` carries the module and `public section` header (plan D4) and the same machine body:
+
+```lean
+module
+
+public import LeanIn
+public import LeanIn.Async
+
+open LeanIn
+
+public section
+
+inductive ConverseError where
+  | teardownWithOpenStretch
+
+async def probeOldC (u : Unit) : Unit := do
+  let unused := u
+  try
+    throw ConverseError.teardownWithOpenStretch
+  catch e =>
+    let other := e
+    return ()
+
+end
+```
+
+Command, from the fresh throwaway extraction of `2383ea7`:
+
+`nix develop -c lake env lean probe-old-c.lean`
+
+Exit status: `1`. Lean's diagnostic (on stdout; stderr carried only nix eval-cache link warnings) is:
+
+```
+probe-old-c.lean:13:0: error: async: unsupported do-item: (Term.doTry
+ "try"
+ (Term.doSeqIndent [(Term.doSeqItem (Term.doExpr (Term.app `throw [`ConverseError.teardownWithOpenStretch])) [])])
+ [(Term.doCatch
+   "catch"
+   `e
+   []
+   "=>"
+   (Term.doSeqIndent
+    [(Term.doSeqItem
+      (Term.doLet "let" [] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `other) [] [] ":=" `e)))
+      [])
+     (Term.doSeqItem
+      (Term.doReturn "return" [(Term.tuple (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) [] ")")])
+      [])]))]
+ [])
+```
+
+The refusal matches `async: unsupported do-item: (Term.doTry ...)`; no `vmerrors|case=VE5|` record line exists, so VE5's Then fails at the record-line assertion on unfixed production.
+
+### VE6 — the try-scoped close-tail boundary is absent
+
+At `2383ea7` the try-scoped close-tail boundary does not exist under any name. Census in the fresh throwaway extraction:
+
+```sh
+status=0; grep -rnE 'doTry|CatchRoute|failTo' LeanIn/Async.lean || status=$?
+# no output; status=1 (absent)
+grep -c 'closeTail' LeanIn/Async.lean
+# 8 (affirmative control: the same detector finds the existing close-tail generator)
+```
+
+Two base facts establish the absence. First, `try` does not parse in an `async def` at base — the VE5 refusal above is the base observation. Second, `closeTail` at base already compiles a tail `throw` directly to the completion's fail channel with no catch structure (`LeanIn/Async.lean:912-921`, the `[.throw_ e]` branch at `918-921` emits `($(mkIdent done)).fail $(⟨e⟩)`), so there is no enclosing catch to route around. The close-tail machine written without `try` against that surface is `probe-old-closeTail.lean`:
+
+```lean
+module
+
+public import LeanIn
+public import LeanIn.Async
+
+open LeanIn
+
+public section
+
+async def probeBaseCloseTail (c : LeanIn.Runtime.Conn) : Unit := do
+  let accepted : Bool := await (LeanIn.Runtime.Io.closeRaw c)
+  if accepted then
+    throw (IO.userError "close-tail terminal")
+  else
+    throw (IO.userError "close-tail refused")
+
+end
+
+#print probeBaseCloseTail.step
+```
+
+Command, from the fresh throwaway extraction of `2383ea7`:
+
+`nix develop -c lake env lean probe-old-closeTail.lean`
+
+Exit status: `0`. The generated `step` body printed on stdout (stderr carried only nix eval-cache link warnings) is:
+
+```
+def probeBaseCloseTail.step : Runtime.Conn → probeBaseCloseTail.St → IO Unit :=
+fun c st =>
+  match st with
+  | probeBaseCloseTail.St.s0 __asyncDone => do
+    let accepted ← Runtime.Io.closeRaw c
+    if accepted = true then do
+        __asyncDone.fail (IO.userError "close-tail terminal")
+        pure ()
+      else do
+        __asyncDone.fail (IO.userError "close-tail refused")
+        pure ()
+```
+
+The base dump shows the close-tail branch delivering `__asyncDone.fail` directly with only the entry state `s0` and no catch state anywhere in the generated step. No cut is constructed; VE6 records the try-scoped close-tail boundary as a new surface, and its contract is pinned green on the final bytes.

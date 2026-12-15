@@ -23,6 +23,8 @@
 #   nix develop -c bash tests/vm-errors-contract.sh VE2
 #   nix develop -c bash tests/vm-errors-contract.sh VE3
 #   nix develop -c bash tests/vm-errors-contract.sh VE4
+#   nix develop -c bash tests/vm-errors-contract.sh VE5
+#   nix develop -c bash tests/vm-errors-contract.sh VE6
 
 set -euo pipefail
 
@@ -34,9 +36,9 @@ cd "$repo_root" || {
 
 scenario="${1:-}"
 case "$scenario" in
-  VE1 | VE2 | VE3 | VE4) ;;
+  VE1 | VE2 | VE3 | VE4 | VE5 | VE6) ;;
   *)
-    printf 'usage: %s VE1|VE2|VE3|VE4\n' "$0" >&2
+    printf 'usage: %s VE1|VE2|VE3|VE4|VE5|VE6\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -293,6 +295,225 @@ ve4_cross_detector_controls() {
   printf 'VE4 cross control: the cross-refusal detector accepted a well-formed diagnostic and rejected swapped raise types, a missing raise type, a missing boundary statement and tokens without the relation\n'
 }
 
+# ve5_ok <record> — the VE5 observations as a detector: the record is exactly the five fields, the
+# typed throw was caught with its constructor observed, the post-try continuation ran on both the
+# caught and the success path (and the wildcard spelling), a handler throw reached the outer fail
+# channel, and the nested inner catch shadowed the outer while the outer caught its re-raise and an
+# outer variable sharing the caught binder's name survived. Every value is taken from its own named
+# field.
+ve5_ok() {
+  local rec="$1" caught cont reraise nested ok
+  record_is "$rec" caught handler-continues reraise-to-outer nested-shadow ok || return 1
+  caught="$(field caught "$rec")" || return 1
+  cont="$(field handler-continues "$rec")" || return 1
+  reraise="$(field reraise-to-outer "$rec")" || return 1
+  nested="$(field nested-shadow "$rec")" || return 1
+  ok="$(field ok "$rec")" || return 1
+  [ "$caught" = "SessionError" ] || return 1
+  [ "$cont" = "yes" ] || return 1
+  [ "$reraise" = "yes" ] || return 1
+  [ "$nested" = "yes" ] || return 1
+  [ "$ok" = "yes" ]
+}
+
+ve5_detector_controls() {
+  local near
+  ve5_ok "caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes" ||
+    setup_error "VE5: the detector rejected a well-formed record" \
+      "the detector's own control, not the VE5 Then"
+  for near in \
+    'caught=ConverseError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes' \
+    'caught=other|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes' \
+    'caught=SessionError|handler-continues=no|reraise-to-outer=yes|nested-shadow=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=no|nested-shadow=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=no|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=clobbered|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=no' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes|extra=x' \
+    'handler-continues=yes|caught=SessionError|reraise-to-outer=yes|nested-shadow=yes|ok=yes' \
+    'caught=SessionError|caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes' \
+    'caught=|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok='; do
+    if ve5_ok "$near"; then
+      setup_error "VE5: the detector accepted a near miss" \
+        "record: [$near]" \
+        "the detector's own control, not the VE5 Then"
+    fi
+  done
+  printf 'VE5 control: the detector accepted a well-formed record and rejected a wrong caught constructor, a skipped continuation, a swallowed re-raise, flattened nesting, a clobbered shadow, ok=no, a missing or extra field, a reordered field, a duplicated field and an empty value\n'
+}
+
+# ve6_ok <record> — the VE6 execution-half observations as a detector: the record is exactly the
+# four fields, the close-tail throw reached the machine's failure terminal, the enclosing catch did
+# not fire, the affirmative control's ordinary try around a typed throw did fire its catch, and ok
+# is yes. Every value is taken from its own named field.
+ve6_ok() {
+  local rec="$1" close catch_not control ok
+  record_is "$rec" close-tail-throw catch-did-not-fire control-catch-fired ok || return 1
+  close="$(field close-tail-throw "$rec")" || return 1
+  catch_not="$(field catch-did-not-fire "$rec")" || return 1
+  control="$(field control-catch-fired "$rec")" || return 1
+  ok="$(field ok "$rec")" || return 1
+  [ "$close" = "terminal" ] || return 1
+  [ "$catch_not" = "yes" ] || return 1
+  [ "$control" = "yes" ] || return 1
+  [ "$ok" = "yes" ]
+}
+
+ve6_detector_controls() {
+  local near
+  ve6_ok "close-tail-throw=terminal|catch-did-not-fire=yes|control-catch-fired=yes|ok=yes" ||
+    setup_error "VE6: the detector rejected a well-formed record" \
+      "the detector's own control, not the VE6 Then"
+  for near in \
+    'close-tail-throw=caught|catch-did-not-fire=yes|control-catch-fired=yes|ok=yes' \
+    'close-tail-throw=not-terminal|catch-did-not-fire=yes|control-catch-fired=yes|ok=yes' \
+    'close-tail-throw=terminal|catch-did-not-fire=no|control-catch-fired=yes|ok=yes' \
+    'close-tail-throw=terminal|catch-did-not-fire=yes|control-catch-fired=no|ok=yes' \
+    'close-tail-throw=terminal|catch-did-not-fire=yes|control-catch-fired=yes|ok=no' \
+    'close-tail-throw=terminal|catch-did-not-fire=yes|control-catch-fired=yes' \
+    'close-tail-throw=terminal|catch-did-not-fire=yes|control-catch-fired=yes|ok=yes|extra=x' \
+    'catch-did-not-fire=yes|close-tail-throw=terminal|control-catch-fired=yes|ok=yes' \
+    'close-tail-throw=terminal|close-tail-throw=terminal|catch-did-not-fire=yes|control-catch-fired=yes|ok=yes' \
+    'close-tail-throw=|catch-did-not-fire=yes|control-catch-fired=yes|ok=yes'; do
+    if ve6_ok "$near"; then
+      setup_error "VE6: the detector accepted a near miss" \
+        "record: [$near]" \
+        "the detector's own control, not the VE6 Then"
+    fi
+  done
+  printf 'VE6 control: the detector accepted a well-formed record and rejected a non-terminal close-tail value, a fired catch, a silent control, ok=no, a missing or extra field, a reordered field, a duplicated field and an empty value\n'
+}
+
+# ve6_dump_block <machine> <dump> — print one generated `step` body block from the dump probe's
+# elaboration output, from its header line to the next top-level declaration.
+ve6_dump_block() {
+  local machine="$1" dump="$2"
+  printf '%s\n' "$dump" | awk -v machine="$machine" '
+    function is_header(l) {
+      return l ~ /^(partial )?def |^opaque |^inductive |^structure |^theorem /
+    }
+    {
+      if (is_header($0)) {
+        if ($0 ~ ("^(partial )?def VmErrorsProbeCloseTail\\." machine "\\.step")) { on = 1; print; next }
+        if (on) exit
+      }
+      if (on) print
+    }
+  '
+}
+
+# ve6_state_arm <state> <block> — print one match arm of a generated `step` body, from the line
+# carrying `.state` to the next arm or the end of the block.
+ve6_state_arm() {
+  local state="$1" block="$2"
+  printf '%s\n' "$block" | awk -v state="$state" '
+    /^  \| / {
+      if ($0 ~ ("\\| .*\\." state "([ ]|$)")) { on = 1; print; next }
+      on = 0
+    }
+    on { print }
+  '
+}
+
+# ve6_dump_ok <dump> — the generated-declaration dump detector: from the two machines' generated
+# `step` bodies, the close-tail branch delivers `__asyncDone.fail <typed error>` directly on both
+# tail branches while the catch entry state is present in the match but unreached from that branch,
+# and the ordinary-throw control's branch jumps to the catch entry state carrying the typed error
+# rather than failing directly. Token presence without the relation is rejected.
+ve6_dump_ok() {
+  local dump="$1" close_block ord_block close_s0 ord_s0 close_flat ord_flat
+  close_block="$(ve6_dump_block ve6DumpCloseTail "$dump")" || return 1
+  ord_block="$(ve6_dump_block ve6DumpOrdinary "$dump")" || return 1
+  [ -n "$close_block" ] || return 1
+  [ -n "$ord_block" ] || return 1
+
+  if ! printf '%s\n' "$close_block" | grep -q 'VmErrorsProbeCloseTail\.ve6DumpCloseTail\.St\.s1 '; then
+    return 1
+  fi
+  if ! printf '%s\n' "$ord_block" | grep -q 'VmErrorsProbeCloseTail\.ve6DumpOrdinary\.St\.s1 '; then
+    return 1
+  fi
+
+  close_s0="$(ve6_state_arm s0 "$close_block" || true)"
+  [ -n "$close_s0" ] || return 1
+  close_flat="$(printf '%s' "$close_s0" | tr '\n' ' ' | tr -s ' ')"
+  if ! printf '%s\n' "$close_flat" | grep -q '__asyncDone\.fail VmErrorsProbeCloseTail\.SessionError\.settlementRefused'; then
+    return 1
+  fi
+  if ! printf '%s\n' "$close_flat" | grep -q '__asyncDone\.fail VmErrorsProbeCloseTail\.SessionError\.opFailureMapped'; then
+    return 1
+  fi
+  if printf '%s\n' "$close_flat" | grep -Eq 've6DumpCloseTail\.St\.s1|ve6DumpCloseTail\.step(\._unsafe_rec)? '; then
+    return 1
+  fi
+
+  ord_s0="$(ve6_state_arm s0 "$ord_block" || true)"
+  [ -n "$ord_s0" ] || return 1
+  ord_flat="$(printf '%s' "$ord_s0" | tr '\n' ' ' | tr -s ' ')"
+  if ! printf '%s\n' "$ord_flat" | grep -Eq 've6DumpOrdinary\.step(\._unsafe_rec)? .*\.St\.s1 VmErrorsProbeCloseTail\.SessionError\.settlementRefused'; then
+    return 1
+  fi
+  if printf '%s\n' "$ord_flat" | grep -q '__asyncDone\.fail'; then
+    return 1
+  fi
+}
+
+ve6_dump_detector_controls() {
+  local good near
+  good='def VmErrorsProbeCloseTail.ve6DumpCloseTail.step : T :=
+  match st with
+  | VmErrorsProbeCloseTail.ve6DumpCloseTail.St.s1 __asyncErr1 __asyncDone =>
+    __asyncDone.done ()
+  | VmErrorsProbeCloseTail.ve6DumpCloseTail.St.s0 __asyncDone => do
+    let accepted ← Runtime.Io.closeRaw c
+    if accepted = true then do
+      __asyncDone.fail VmErrorsProbeCloseTail.SessionError.settlementRefused
+      pure ()
+    else do
+      __asyncDone.fail VmErrorsProbeCloseTail.SessionError.opFailureMapped
+      pure ()
+partial def VmErrorsProbeCloseTail.ve6DumpOrdinary.step._unsafe_rec : T :=
+  match st with
+  | VmErrorsProbeCloseTail.ve6DumpOrdinary.St.s1 __asyncErr1 __asyncDone =>
+    __asyncDone.done ()
+  | VmErrorsProbeCloseTail.ve6DumpOrdinary.St.s0 __asyncDone =>
+    VmErrorsProbeCloseTail.ve6DumpOrdinary.step._unsafe_rec u
+      (VmErrorsProbeCloseTail.ve6DumpOrdinary.St.s1 VmErrorsProbeCloseTail.SessionError.settlementRefused __asyncDone)'
+  ve6_dump_ok "$good" ||
+    setup_error "VE6: the dump detector rejected a well-formed generated dump" \
+      "the detector's own control, not the VE6 Then"
+
+  near="${good/      __asyncDone.fail VmErrorsProbeCloseTail.SessionError.opFailureMapped/      VmErrorsProbeCloseTail.ve6DumpCloseTail.step c (VmErrorsProbeCloseTail.ve6DumpCloseTail.St.s1 VmErrorsProbeCloseTail.SessionError.opFailureMapped __asyncDone)}"
+  if ve6_dump_ok "$near"; then
+    setup_error "VE6: the dump detector accepted a close-tail branch that also jumps to the catch state" \
+      "the detector's own control, not the VE6 Then"
+  fi
+  near="${good/  | VmErrorsProbeCloseTail.ve6DumpCloseTail.St.s1 __asyncErr1 __asyncDone =>/  | VmErrorsProbeCloseTail.ve6DumpCloseTail.St.s9 __asyncErr1 __asyncDone =>}"
+  if ve6_dump_ok "$near"; then
+    setup_error "VE6: the dump detector accepted a close-tail step with no catch entry state present" \
+      "the detector's own control, not the VE6 Then"
+  fi
+  near="${good/      __asyncDone.fail VmErrorsProbeCloseTail.SessionError.settlementRefused/      VmErrorsProbeCloseTail.ve6DumpCloseTail.step c (VmErrorsProbeCloseTail.ve6DumpCloseTail.St.s1 VmErrorsProbeCloseTail.SessionError.settlementRefused __asyncDone)}"
+  if ve6_dump_ok "$near"; then
+    setup_error "VE6: the dump detector accepted a close-tail branch that jumps instead of failing directly" \
+      "the detector's own control, not the VE6 Then"
+  fi
+  near="${good/VmErrorsProbeCloseTail.ve6DumpOrdinary.step._unsafe_rec u
+      (VmErrorsProbeCloseTail.ve6DumpOrdinary.St.s1 VmErrorsProbeCloseTail.SessionError.settlementRefused __asyncDone)/__asyncDone.fail VmErrorsProbeCloseTail.SessionError.settlementRefused}"
+  if ve6_dump_ok "$near"; then
+    setup_error "VE6: the dump detector accepted an ordinary-throw control that fails directly instead of jumping" \
+      "the detector's own control, not the VE6 Then"
+  fi
+  near="${good/(VmErrorsProbeCloseTail.ve6DumpOrdinary.St.s1 VmErrorsProbeCloseTail.SessionError.settlementRefused __asyncDone)/(VmErrorsProbeCloseTail.ve6DumpOrdinary.St.s1 __asyncDone)}"
+  if ve6_dump_ok "$near"; then
+    setup_error "VE6: the dump detector accepted an ordinary-throw jump that does not carry the typed error" \
+      "the detector's own control, not the VE6 Then"
+  fi
+  printf 'VE6 dump control: the dump detector accepted a well-formed generated dump and rejected a close-tail branch that also jumps to the catch state, a close-tail step with no catch entry state, a close-tail branch that jumps instead of failing directly, an ordinary-throw control that fails directly instead of jumping, and a jump that does not carry the typed error\n'
+}
+
 # vm_ctor_pattern — every fully-qualified VM constructor name the compat sweep removes outside
 # LeanIn/Runtime/VM.lean (plan Part 3).
 vm_ctor_pattern='Runtime\.VM\.(pure|recvE|recvTimeoutE|sendE|sendAllE|closeE|sleepE|ioLeaf|throwE|tryE|abortE|tryAbortE|scopeE|empty)\b'
@@ -500,6 +721,99 @@ check_ve4() {
   printf 'VE4 ok: vmerrors|case=VE4|%s — the typed raise crosses a same-ε machine-call await unchanged, the awaited leaf IO.Error maps once through IntoRaise at the fail slot, the legacy machine keeps Task.EAsync IO.Error, and a cross-ε machine-call await is refused naming both raise types and the boundary\n' "$record_line"
 }
 
+check_ve5() {
+  build_library VE5
+  elaborate_probe VE5
+  build_loader VE5
+  run_probe_case VE5 VE5
+  extract_record VE5 VE5
+  ve5_detector_controls
+  if ! ve5_ok "$record_line"; then
+    then_failed "VE5 Then: the doTry catch/continuation/re-raise/nesting/shadow record does not hold" \
+      "record: vmerrors|case=VE5|$record_line" \
+      "expected caught=SessionError, handler-continues=yes, reraise-to-outer=yes, nested-shadow=yes and ok=yes, each in its own named field"
+  fi
+  printf 'VE5 ok: vmerrors|case=VE5|%s — a typed throw is caught with its constructor observed, the post-try continuation runs on both paths, a handler throw reaches the outer fail channel, nested trys shadow with the outer catching the inner handler re-raise, and an outer same-named variable survives the caught binder\n' "$record_line"
+}
+
+check_ve6() {
+  local status=0 dump_out="" dump_status=0
+  build_library VE6
+
+  dump_status=0
+  dump_out="$(timeout "$build_watchdog_seconds" lake env lean tests/vm-errors-probe-closeTail.lean 2>&1)" || dump_status=$?
+  if [ "$dump_status" -eq 124 ]; then
+    setup_error "VE6: the generated-declaration dump probe elaboration did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$dump_status" -ne 0 ]; then
+    then_failed "VE6 Then: the generated-declaration dump probe did not elaborate (the close-tail dump or the unchanged try-inside-close-tail refusal assertion failed)" \
+      "$(tail -n 40 <<<"$dump_out")"
+  fi
+  ve6_dump_detector_controls
+  if ! ve6_dump_ok "$dump_out"; then
+    then_failed "VE6 Then: the generated step bodies do not show the close-tail throw failing directly with the catch state unreached while the ordinary-throw control jumps to the catch state" \
+      "dump output (tail): $(tail -n 60 <<<"$dump_out")"
+  fi
+  printf 'VE6 dump ok: close-tail branch delivers __asyncDone.fail directly with the catch entry state present but unreached; ordinary-throw control jumps to the catch state; try inside a close tail is refused\n'
+
+  # The execution half needs a real carrier loop: `lake env lean --run` does not run the
+  # compiled `private initialize` globals behind `CarrierLoop` (`carrierLoops` is null and
+  # `withCarrierLoop` faults before starting the loop), so the same probe file is compiled and
+  # linked as a native caller, the repository's established route for `withCarrierLoop`
+  # (`tests/clock-live-cancel-contract.sh`).
+  local probe_c="$tmp/vm-errors-probe.c" probe_exe="$tmp/vm-errors-probe"
+  local probe_status=0
+  timeout "$build_watchdog_seconds" lake build LeanIn:static netuv pinned_cell \
+    >"$tmp/ve6-static.log" 2>&1 || probe_status=$?
+  if [ "$probe_status" -eq 124 ]; then
+    setup_error "VE6: the native probe's link inputs did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$probe_status" -ne 0 ]; then
+    setup_error "VE6: the native probe's link inputs did not build" \
+      "$(tail -n 20 "$tmp/ve6-static.log")"
+  fi
+  probe_status=0
+  timeout "$build_watchdog_seconds" lake env lean -c "$probe_c" tests/vm-errors-probe.lean \
+    >"$tmp/ve6-probe-compile.log" 2>&1 || probe_status=$?
+  if [ "$probe_status" -eq 124 ]; then
+    setup_error "VE6: the native probe compile did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$probe_status" -ne 0 ]; then
+    then_failed "VE6 Then: the probe did not elaborate against the public surfaces" \
+      "$(tail -n 40 "$tmp/ve6-probe-compile.log")"
+  fi
+  [ -s "$probe_c" ] || setup_error "VE6: the compiled probe produced no C output"
+  probe_status=0
+  timeout 300 lake env leanc -o "$probe_exe" "$probe_c" \
+    -L .lake/build/lib -lleanin_LeanIn -lnetuv -lpinned_cell -luv \
+    >"$tmp/ve6-probe-link.log" 2>&1 || probe_status=$?
+  if [ "$probe_status" -eq 124 ]; then
+    setup_error "VE6: the native probe link did not finish within 300s"
+  fi
+  if [ "$probe_status" -ne 0 ]; then
+    setup_error "VE6: the native probe did not link" \
+      "$(tail -n 20 "$tmp/ve6-probe-link.log")"
+  fi
+  [ -x "$probe_exe" ] || setup_error "VE6: the native probe executable was not produced"
+  probe_status=0
+  probe_out="$(timeout "$watchdog_seconds" "$probe_exe" VE6 2>&1)" || probe_status=$?
+  if [ "$probe_status" -eq 124 ]; then
+    setup_error "VE6: the native probe did not finish within ${watchdog_seconds}s" \
+      "the bounded invocation produced no record, so nothing is asserted"
+  fi
+  if [ "$probe_status" -ne 0 ]; then
+    setup_error "VE6: the native probe did not complete after it compiled and linked" "$probe_out"
+  fi
+  extract_record VE6 VE6
+  ve6_detector_controls
+  if ! ve6_ok "$record_line"; then
+    then_failed "VE6 Then: the close-tail terminality record does not hold" \
+      "record: vmerrors|case=VE6|$record_line" \
+      "expected close-tail-throw=terminal, catch-did-not-fire=yes, control-catch-fired=yes and ok=yes, each in its own named field"
+  fi
+  printf 'VE6 ok: vmerrors|case=VE6|%s — a close-tail throw reaches the machine fail slot while the enclosing catch does not fire, and the ordinary-throw control catches\n' "$record_line"
+}
+
 check_ve2() {
   local status=0 census_raw hit_text dual_raw old_raw old_count line vmof_line="" vmb_line=""
   local -a hit_lines=() dual_lines=()
@@ -592,4 +906,6 @@ case "$scenario" in
   VE2) check_ve2 ;;
   VE3) check_ve3 ;;
   VE4) check_ve4 ;;
+  VE5) check_ve5 ;;
+  VE6) check_ve6 ;;
 esac
