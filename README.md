@@ -100,7 +100,21 @@ Scenarios name an actor, an external boundary and an observable outcome, and liv
 
 ## Benchmark
 
-There is no request benchmark in this tree. The request benchmarks measured LeanIn's HTTP server against Node and the shipped `Std.Http.Server`, and the server, the arms it drove (`server`, `hello keep`, `stdServer`) and the `bench/` harness were removed in 0.11.0, so those rows cannot be re-run from this repository. They are kept in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) as the run records they are, each with the commit it was measured on; that page's §1 states which of its sections are such a record.
+The standing external benchmark is recreated under [`bench/`](bench/): one invocation pairs LeanIn's `defuncEcho` against Node 24 on the same loopback echo shape, strictly A/B interleaved:
+
+```sh
+nix develop -c bash bench/run.sh
+```
+
+Headline row, measured on commit `6b7e53a` (`nix develop -c bash bench/run.sh`, C=8 connections, echo depth 1, 10 000 ping-pong rounds per connection of a 1024-byte payload, ratio from that invocation's pair line):
+
+| shape                                 | leanin rps | Node 24 rps | ratio (node/leanin) | measured on |
+| ------------------------------------- | ---------- | ----------- | ------------------- | ----------- |
+| `defuncEcho async` vs Node stdlib net | 130 455    | 138 505     | 1.062               | `6b7e53a`   |
+
+A second invocation at `6b7e53a` read 129 508 / 138 734 (ratio 1.071), so the compiled echo is parity-to-slightly-behind on this shape; the CPS and VM forms and the method's limits are in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §10. Re-measure at each release commit by re-running `bench/run.sh`.
+
+There is no HTTP request benchmark in this tree. The request benchmarks measured LeanIn's HTTP server against Node and the shipped `Std.Http.Server`, and the server, the arms it drove (`server`, `hello keep`, `stdServer`) and the `bench/` harness were removed in 0.11.0, so those rows cannot be re-run from this repository. They are kept in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) as the run records they are, each with the commit it was measured on; that page's §1 states which of its sections are such a record.
 
 What this tree does measure is the runtime itself, through the printed diagnostics in `LeanIn/Test/Control.lean`:
 
