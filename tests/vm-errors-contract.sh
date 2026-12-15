@@ -25,6 +25,7 @@
 #   nix develop -c bash tests/vm-errors-contract.sh VE4
 #   nix develop -c bash tests/vm-errors-contract.sh VE5
 #   nix develop -c bash tests/vm-errors-contract.sh VE6
+#   nix develop -c bash tests/vm-errors-contract.sh VE7
 
 set -euo pipefail
 
@@ -36,9 +37,9 @@ cd "$repo_root" || {
 
 scenario="${1:-}"
 case "$scenario" in
-  VE1 | VE2 | VE3 | VE4 | VE5 | VE6) ;;
+  VE1 | VE2 | VE3 | VE4 | VE5 | VE6 | VE7) ;;
   *)
-    printf 'usage: %s VE1|VE2|VE3|VE4|VE5|VE6\n' "$0" >&2
+    printf 'usage: %s VE1|VE2|VE3|VE4|VE5|VE6|VE7\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -514,6 +515,74 @@ partial def VmErrorsProbeCloseTail.ve6DumpOrdinary.step._unsafe_rec : T :=
   printf 'VE6 dump control: the dump detector accepted a well-formed generated dump and rejected a close-tail branch that also jumps to the catch state, a close-tail step with no catch entry state, a close-tail branch that jumps instead of failing directly, an ordinary-throw control that fails directly instead of jumping, and a jump that does not carry the typed error\n'
 }
 
+# ve7_ok <record> — the VE7 observations as a detector: the record is exactly the seven fields, the
+# probe's own executed `.ok`/`.error` match-arm counts are positive and the raise form's count is
+# strictly below the value-Except form's, both forms' semantic traces are equal, both typed
+# refusals were caught with their constructors, one recovery was handled, the transport abort is
+# tagged aborted with its IO.Error reason, and ok is yes. Every value is taken from its own named
+# field.
+ve7_ok() {
+  local rec="$1" value raise traces refusals recovery abort ok
+  record_is "$rec" value raise traces-equal refusals-caught recovery abort ok || return 1
+  value="$(field value "$rec")" || return 1
+  raise="$(field raise "$rec")" || return 1
+  traces="$(field traces-equal "$rec")" || return 1
+  refusals="$(field refusals-caught "$rec")" || return 1
+  recovery="$(field recovery "$rec")" || return 1
+  abort="$(field abort "$rec")" || return 1
+  ok="$(field ok "$rec")" || return 1
+  [[ "$value" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ "$raise" =~ ^[1-9][0-9]*$ ]] || return 1
+  [ "$raise" -lt "$value" ] || return 1
+  [ "$traces" = "yes" ] || return 1
+  [ "$refusals" = "2" ] || return 1
+  [ "$recovery" = "1" ] || return 1
+  [ "$abort" = "aborted:IO.Error" ] || return 1
+  [ "$ok" = "yes" ]
+}
+
+ve7_detector_controls() {
+  local near
+  ve7_ok "value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes" ||
+    setup_error "VE7: the detector rejected a well-formed record" \
+      "the detector's own control, not the VE7 Then"
+  for near in \
+    'value=5|raise=5|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=3|raise=11|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=3|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=0|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=11|raise=0|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=eleven|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=11|raise=three|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=11|raise=3|traces-equal=no|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=11|raise=3|traces-equal=maybe|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=1|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=3|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=0|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=0|abort=aborted:IO.Error|ok=yes' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=2|abort=aborted:IO.Error|ok=yes' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:SessionError|ok=yes' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error:extra|ok=yes' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:|ok=yes' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=IO.Error|ok=yes' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=error:SessionError|ok=yes' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=ok|ok=yes' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=no' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error' \
+    'value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes|extra=x' \
+    'raise=3|value=11|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=11|value=11|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=|raise=3|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes' \
+    'value=11|raise=|traces-equal=yes|refusals-caught=2|recovery=1|abort=aborted:IO.Error|ok=yes'; do
+    if ve7_ok "$near"; then
+      setup_error "VE7: the detector accepted a near miss" \
+        "record: [$near]" \
+        "the detector's own control, not the VE7 Then"
+    fi
+  done
+  printf 'VE7 control: the detector accepted a well-formed record and rejected equal counts, reversed counts, zero or non-numeric counts, unequal traces, a refusal count other than 2, a recovery count other than 1, an abort tagged with the raise type or wrong channel or missing reason, ok=no, a missing or extra field, a reordered field, a duplicated field and an empty count\n'
+}
+
 # vm_ctor_pattern — every fully-qualified VM constructor name the compat sweep removes outside
 # LeanIn/Runtime/VM.lean (plan Part 3).
 vm_ctor_pattern='Runtime\.VM\.(pure|recvE|recvTimeoutE|sendE|sendAllE|closeE|sleepE|ioLeaf|throwE|tryE|abortE|tryAbortE|scopeE|empty)\b'
@@ -814,6 +883,65 @@ check_ve6() {
   printf 'VE6 ok: vmerrors|case=VE6|%s — a close-tail throw reaches the machine fail slot while the enclosing catch does not fire, and the ordinary-throw control catches\n' "$record_line"
 }
 
+check_ve7() {
+  local value_n raise_n value_count raise_count value_boundaries raise_boundaries value_trace raise_trace b
+  build_library VE7
+  elaborate_probe VE7
+  build_loader VE7
+  run_probe_case VE7 VE7
+  extract_record VE7 VE7
+  ve7_detector_controls
+  if ! ve7_ok "$record_line"; then
+    then_failed "VE7 Then: the match-count collapse record does not hold" \
+      "record: vmerrors|case=VE7|$record_line" \
+      "expected positive value/raise counts with raise < value, traces-equal=yes, refusals-caught=2, recovery=1, abort=aborted:IO.Error and ok=yes, each in its own named field"
+  fi
+  value_n="$(field value "$record_line")" ||
+    then_failed "VE7 Then: the record has no value count" "record: $record_line"
+  raise_n="$(field raise "$record_line")" ||
+    then_failed "VE7 Then: the record has no raise count" "record: $record_line"
+  value_count="$(grep -c '^vmerrors-detail|case=VE7|form=value|boundary=' <<<"$probe_out" || true)"
+  raise_count="$(grep -c '^vmerrors-detail|case=VE7|form=raise|boundary=' <<<"$probe_out" || true)"
+  if [ "$value_count" -ne "$value_n" ] || [ "$raise_count" -ne "$raise_n" ]; then
+    then_failed "VE7 Then: the probe's executed boundary list does not match its own counted match arms" \
+      "record counts: value=$value_n raise=$raise_n" \
+      "detail boundary lines: value=$value_count raise=$raise_count"
+  fi
+  value_boundaries="$(grep '^vmerrors-detail|case=VE7|form=value|boundary=' <<<"$probe_out" |
+    sed 's/^.*boundary=//' | paste -sd, -)"
+  raise_boundaries="$(grep '^vmerrors-detail|case=VE7|form=raise|boundary=' <<<"$probe_out" |
+    sed 's/^.*boundary=//' | paste -sd, -)"
+  for b in submit-effect-decode submit-step-dispatch settle-effect-decode settle-step-dispatch \
+    parse-effect-decode parse-step-dispatch drain-effect-decode drain-step-dispatch \
+    teardown-effect-decode teardown-step-dispatch top-cell-decode; do
+    case ",$value_boundaries," in
+      *",$b,"*) ;;
+      *) then_failed "VE7 Then: the value-form boundary list omits $b" "value boundaries: $value_boundaries" ;;
+    esac
+  done
+  for b in drain-attempt-outcome-decode teardown-attempt-outcome-decode session-spawn-cell-decode; do
+    case ",$raise_boundaries," in
+      *",$b,"*) ;;
+      *) then_failed "VE7 Then: the raise-form boundary list omits $b" "raise boundaries: $raise_boundaries" ;;
+    esac
+  done
+  value_trace="$(grep '^VE7 value-trace=' <<<"$probe_out" | sed 's/^VE7 value-trace=//')"
+  raise_trace="$(grep '^VE7 raise-trace=' <<<"$probe_out" | sed 's/^VE7 raise-trace=//')"
+  expected_trace='submit:submitted|settle:refused:SessionError.settlementRefused:recovered|parse:parsed|drain:aborted:IO.Error|teardown:refused:ConverseError.teardownWithOpenStretch'
+  if [ -z "$value_trace" ] || [ "$value_trace" != "$raise_trace" ]; then
+    then_failed "VE7 Then: the probe's printed semantic traces differ or are absent" \
+      "value trace: [$value_trace]" \
+      "raise trace: [$raise_trace]"
+  fi
+  if [ "$value_trace" != "$expected_trace" ]; then
+    then_failed "VE7 Then: the probe's semantic trace is not the scripted session's trace" \
+      "expected trace: [$expected_trace]" \
+      "observed trace: [$value_trace]"
+  fi
+  printf 'VE7 ok: vmerrors|case=VE7|%s — value-form executed %s boundaries [%s]; raise-form executed %s boundaries [%s]; identical trace [%s]\n' \
+    "$record_line" "$value_n" "$value_boundaries" "$raise_n" "$raise_boundaries" "$value_trace"
+}
+
 check_ve2() {
   local status=0 census_raw hit_text dual_raw old_raw old_count line vmof_line="" vmb_line=""
   local -a hit_lines=() dual_lines=()
@@ -908,4 +1036,5 @@ case "$scenario" in
   VE4) check_ve4 ;;
   VE5) check_ve5 ;;
   VE6) check_ve6 ;;
+  VE7) check_ve7 ;;
 esac

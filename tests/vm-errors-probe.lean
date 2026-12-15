@@ -20,6 +20,13 @@ A client driver program for `tests/vm-errors-contract.sh`. It declares its own t
   delivers the callee's typed `SessionError` constructor into the caller's `CompletionOf` fail
   slot, an operation await maps a leaf `IO.Error` once through `IntoRaise.ofIOError`, and a legacy
   no-`raises` machine keeps the `Task.EAsync IO.Error` entry.
+* `VE7` — the consumer fixture: the same scripted session (submit, settle, parse, drain,
+  teardown) replayed in the value-Except form (errors threaded as `Except` values and decoded at
+  every boundary) and in the raise form (typed raises caught at the two policy handlers, outcome
+  decodes via `attempt`, and the spawn-cell decode), with the probe's own counter recording the
+  explicit `.ok`/`.error` match arms each form executes, identical semantic traces, both typed
+  refusals caught with their constructors, one recovery, and the transport abort tagged
+  `OutcomeOf.aborted` with its `IO.Error` reason.
 
 The machines have no transport or timer leaves; nothing here reaches a socket, a clock or another
 external system. Each record line's fields are the probe's own observations, printed as
@@ -502,6 +509,436 @@ def caseVE6 : IO UInt32 := do
   (← IO.getStdout).flush
   return 0
 
+/-- The VE7 scripted session's outcome for one step, carrying the typed vocabulary constructor
+the step yields when it refuses. -/
+inductive Ve7ScriptedOutcome where
+  | ok (value : String)
+  | sessionRefusal (err : SessionError)
+  | transportAbort
+  | teardownRefusal (err : ConverseError)
+
+/-- One scripted step: its name and scripted outcome. -/
+structure Ve7ScriptedStep where
+  name : String
+  outcome : Ve7ScriptedOutcome
+
+/-- The one scripted session: submit, settle, parse, drain, teardown. Both forms replay this
+same script; the settlement refusal is `SessionError.settlementRefused` and the teardown refusal
+is `ConverseError.teardownWithOpenStretch`. -/
+def ve7SessionScript : List Ve7ScriptedStep :=
+  [ { name := "submit", outcome := .ok "submitted" }
+  , { name := "settle", outcome := .sessionRefusal SessionError.settlementRefused }
+  , { name := "parse", outcome := .ok "parsed" }
+  , { name := "drain", outcome := .transportAbort }
+  , { name := "teardown", outcome := .teardownRefusal ConverseError.teardownWithOpenStretch } ]
+
+/-- VE7 runtime counters: the explicit `.ok`/`.error` match arms executed, their boundary names
+in execution order, the typed refusals caught with their constructors, the recoveries handled,
+and the transport abort tag observed. -/
+structure Ve7Counters where
+  arms : IO.Ref Nat
+  boundaries : IO.Ref (List String)
+  refusals : IO.Ref Nat
+  recoveries : IO.Ref Nat
+  abortTag : IO.Ref String
+
+def Ve7Counters.new : IO Ve7Counters := do
+  pure {
+    arms := ← IO.mkRef 0
+    boundaries := ← IO.mkRef []
+    refusals := ← IO.mkRef 0
+    recoveries := ← IO.mkRef 0
+    abortTag := ← IO.mkRef "" }
+
+/-- Count one explicit `.ok`/`.error` match arm executed inside a machine, logging its boundary
+name in execution order. -/
+def Ve7Counters.armVM {ε : Type} [LeanIn.Runtime.IntoRaise ε] (c : Ve7Counters)
+    (name : String) : LeanIn.Runtime.VMOf ε Unit :=
+  LeanIn.Runtime.VM.ioE fun (kok : Unit → IO Unit) (_ : IO.Error → IO Unit) => do
+    c.arms.modify (· + 1)
+    c.boundaries.modify (fun l => l ++ [name])
+    kok ()
+
+/-- Count one explicit `.ok`/`.error` match arm executed at the driver boundary. -/
+def Ve7Counters.armIO (c : Ve7Counters) (name : String) : IO Unit := do
+  c.arms.modify (· + 1)
+  c.boundaries.modify (fun l => l ++ [name])
+
+/-- Count a typed refusal caught with its constructor. -/
+def Ve7Counters.refusalCaughtVM {ε : Type} [LeanIn.Runtime.IntoRaise ε] (c : Ve7Counters) :
+    LeanIn.Runtime.VMOf ε Unit :=
+  LeanIn.Runtime.VM.ioE fun (kok : Unit → IO Unit) (_ : IO.Error → IO Unit) => do
+    c.refusals.modify (· + 1)
+    kok ()
+
+/-- Count a recovery handled. -/
+def Ve7Counters.recoveryHandledVM {ε : Type} [LeanIn.Runtime.IntoRaise ε] (c : Ve7Counters) :
+    LeanIn.Runtime.VMOf ε Unit :=
+  LeanIn.Runtime.VM.ioE fun (kok : Unit → IO Unit) (_ : IO.Error → IO Unit) => do
+    c.recoveries.modify (· + 1)
+    kok ()
+
+/-- Record the transport abort tag observed at the drain boundary. -/
+def Ve7Counters.setAbortTagVM {ε : Type} [LeanIn.Runtime.IntoRaise ε] (c : Ve7Counters)
+    (tag : String) : LeanIn.Runtime.VMOf ε Unit :=
+  LeanIn.Runtime.VM.ioE fun (kok : Unit → IO Unit) (_ : IO.Error → IO Unit) => do
+    c.abortTag.set tag
+    kok ()
+
+/-- A pure leaf delivering a value, used by the value-Except form's effects. -/
+def ve7Deliver {ε α : Type} [LeanIn.Runtime.IntoRaise ε] (v : α) :
+    LeanIn.Runtime.VMOf ε α :=
+  LeanIn.Runtime.VM.ioE fun (kok : α → IO Unit) (_ : IO.Error → IO Unit) => kok v
+
+/-- The drain step: a request-scoped transport wrapper whose wrapped leaf's own failure goes to the
+abort channel (`abortOnFailure`, exactly as VE3), with no socket or clock. -/
+def ve7DrainMachine {ε : Type} [LeanIn.Runtime.IntoRaise ε] (sentinel : IO.Error) :
+    LeanIn.Runtime.VMOf ε (LeanIn.Runtime.OutcomeOf ε Unit) :=
+  LeanIn.Runtime.VM.requestScope
+    (LeanIn.Runtime.VM.abortOnFailure
+      (fun (_ : Unit → IO Unit) (fail : IO.Error → IO Unit) => fail sentinel)
+      : LeanIn.Runtime.VMOf ε Unit)
+
+/-- Render a drain outcome: the abort arm binds the reason through the `IO.Error` channel, not as a
+typed raise arm. -/
+def ve7DrainOutcomeTag (sentinel : IO.Error) {ε : Type}
+    (outcome : LeanIn.Runtime.OutcomeOf ε Unit) : String :=
+  match outcome with
+  | .ok _ => "ok"
+  | .error _ => "error"
+  | .aborted reason =>
+      if toString reason == toString sentinel then "aborted:IO.Error" else "aborted:other"
+
+/-- Value-Except form: decode one `Except SessionError` effect result with an explicit `.ok`/
+`.error` match (effect decode), dispatch on the decoded result with another explicit
+`.ok`/`.error` match (per-step dispatch), and handle a caught constructor. -/
+def ve7ValueDecodeStep (counts : Ve7Counters) (stepName : String)
+    (effect : LeanIn.Runtime.VMOf SessionError (Except SessionError String)) :
+    LeanIn.Runtime.VMOf SessionError (Except SessionError (List String)) := do
+  let raw ← effect
+  let decoded ←
+    match raw with
+    | .ok value =>
+        do
+          counts.armVM (s!"{stepName}-effect-decode")
+          LeanIn.Runtime.VMOf.pure (Except.ok value : Except SessionError String)
+    | .error err =>
+        do
+          counts.armVM (s!"{stepName}-effect-decode")
+          LeanIn.Runtime.VMOf.pure (Except.error err)
+  match decoded with
+  | .ok value =>
+      do
+        counts.armVM (s!"{stepName}-step-dispatch")
+        LeanIn.Runtime.VMOf.pure (Except.ok [s!"{stepName}:{value}"])
+  | .error err =>
+      do
+        counts.armVM (s!"{stepName}-step-dispatch")
+        match err with
+        | SessionError.settlementRefused =>
+            do
+              counts.refusalCaughtVM
+              counts.recoveryHandledVM
+              LeanIn.Runtime.VMOf.pure
+                (Except.ok [s!"{stepName}:refused:SessionError.settlementRefused:recovered"])
+        | SessionError.opFailureMapped =>
+            LeanIn.Runtime.VMOf.pure (Except.error SessionError.opFailureMapped)
+
+/-- Value-Except form: one scripted step. Errors thread as `Except SessionError` machine values
+for the session steps and as an `Except ConverseError` machine value for the teardown step; every
+boundary that can fail contributes explicit `.ok`/`.error` match arms. -/
+def ve7ValueStep (counts : Ve7Counters) (sentinel : IO.Error) (step : Ve7ScriptedStep) :
+    LeanIn.Runtime.VMOf SessionError (Except SessionError (List String)) :=
+  match step.outcome with
+  | .ok value =>
+      ve7ValueDecodeStep counts step.name
+        (ve7Deliver (Except.ok value : Except SessionError String))
+  | .sessionRefusal err =>
+      ve7ValueDecodeStep counts step.name
+        (ve7Deliver (Except.error err : Except SessionError String))
+  | .transportAbort =>
+      do
+        let attempted ← LeanIn.Runtime.VM.attempt
+          (ve7DrainMachine (ε := SessionError) sentinel)
+        let decoded ←
+          match attempted with
+          | .ok outcome =>
+              do
+                counts.armVM (s!"{step.name}-effect-decode")
+                LeanIn.Runtime.VMOf.pure (Except.ok outcome)
+          | .error err =>
+              do
+                counts.armVM (s!"{step.name}-effect-decode")
+                LeanIn.Runtime.VMOf.pure (Except.error err)
+        match decoded with
+        | .ok outcome =>
+            do
+              counts.armVM (s!"{step.name}-step-dispatch")
+              let tag := ve7DrainOutcomeTag sentinel outcome
+              counts.setAbortTagVM tag
+              LeanIn.Runtime.VMOf.pure (Except.ok [s!"{step.name}:{tag}"])
+        | .error err =>
+            LeanIn.Runtime.VMOf.pure (Except.error err)
+  | .teardownRefusal err =>
+      let effect : LeanIn.Runtime.VMOf SessionError (Except ConverseError String) :=
+        ve7Deliver (Except.error err : Except ConverseError String)
+      do
+        let raw ← effect
+        let decoded ←
+          match raw with
+          | .ok value =>
+              do
+                counts.armVM (s!"{step.name}-effect-decode")
+                LeanIn.Runtime.VMOf.pure (Except.ok value : Except ConverseError String)
+          | .error e =>
+              do
+                counts.armVM (s!"{step.name}-effect-decode")
+                LeanIn.Runtime.VMOf.pure (Except.error e)
+        match decoded with
+        | .ok value =>
+            do
+              counts.armVM (s!"{step.name}-step-dispatch")
+              LeanIn.Runtime.VMOf.pure (Except.ok [s!"{step.name}:{value}"])
+        | .error e =>
+            do
+              counts.armVM (s!"{step.name}-step-dispatch")
+              match e with
+              | ConverseError.teardownWithOpenStretch =>
+                  do
+                    counts.refusalCaughtVM
+                    LeanIn.Runtime.VMOf.pure
+                      (Except.ok [s!"{step.name}:refused:ConverseError.teardownWithOpenStretch"])
+
+/-- Value-Except form: replay the whole scripted session, threading the `Except` results. -/
+partial def ve7ValueReplay (counts : Ve7Counters) (sentinel : IO.Error)
+    (script : List Ve7ScriptedStep) :
+    LeanIn.Runtime.VMOf SessionError (Except SessionError (List String)) :=
+  match script with
+  | [] => LeanIn.Runtime.VMOf.pure (Except.ok [])
+  | step :: rest => do
+      let tokens ← ve7ValueStep counts sentinel step
+      let restResult ← ve7ValueReplay counts sentinel rest
+      match tokens, restResult with
+      | .ok first, .ok more => LeanIn.Runtime.VMOf.pure (Except.ok (first ++ more))
+      | .ok _, .error err => LeanIn.Runtime.VMOf.pure (Except.error err)
+      | .error err, _ => LeanIn.Runtime.VMOf.pure (Except.error err)
+
+/-- Raise form: replay the session steps except teardown, raising `SessionError` natively and
+catching the settlement refusal at the `tryE` handler with a constructor match; the drain step's
+abort is observed through `requestScope`'s `OutcomeOf.aborted` (with an `attempt` decode at the
+outcome boundary), never as a typed-error match arm. -/
+partial def ve7RaiseSessionReplay (counts : Ve7Counters) (sentinel : IO.Error)
+    (script : List Ve7ScriptedStep) :
+    LeanIn.Runtime.VMOf SessionError (List String) :=
+  match script with
+  | [] => LeanIn.Runtime.VMOf.pure []
+  | step :: rest => do
+      let tokens ←
+        match step.outcome with
+        | .ok value => LeanIn.Runtime.VMOf.pure [s!"{step.name}:{value}"]
+        | .sessionRefusal err =>
+            LeanIn.Runtime.VMOf.tryE
+              (LeanIn.Runtime.VMOf.throwE err
+                : LeanIn.Runtime.VMOf SessionError (List String))
+              (fun caught => do
+                let token ←
+                  match caught with
+                  | SessionError.settlementRefused =>
+                      do
+                        counts.refusalCaughtVM
+                        counts.recoveryHandledVM
+                        LeanIn.Runtime.VMOf.pure
+                          [s!"{step.name}:refused:SessionError.settlementRefused:recovered"]
+                  | SessionError.opFailureMapped =>
+                      LeanIn.Runtime.VMOf.pure
+                        [s!"{step.name}:refused:SessionError.opFailureMapped"]
+                LeanIn.Runtime.VMOf.pure token)
+        | .transportAbort =>
+            let drain : LeanIn.Runtime.VMOf SessionError
+                (LeanIn.Runtime.OutcomeOf SessionError Unit) :=
+              ve7DrainMachine (ε := SessionError) sentinel
+            let attempted ← LeanIn.Runtime.VM.attempt drain
+            let outcome ←
+              match attempted with
+              | .ok o =>
+                  do
+                    counts.armVM (s!"{step.name}-attempt-outcome-decode")
+                    LeanIn.Runtime.VMOf.pure o
+              | .error err =>
+                  do
+                    counts.armVM (s!"{step.name}-attempt-outcome-decode")
+                    LeanIn.Runtime.VMOf.throwE err
+            let tag := ve7DrainOutcomeTag sentinel outcome
+            counts.setAbortTagVM tag
+            LeanIn.Runtime.VMOf.pure [s!"{step.name}:{tag}"]
+        | .teardownRefusal _ => LeanIn.Runtime.VMOf.pure []
+      let restTokens ← ve7RaiseSessionReplay counts sentinel rest
+      LeanIn.Runtime.VMOf.pure (tokens ++ restTokens)
+
+/-- Raise form: the teardown family's machine raises its `ConverseError` refusal and catches it at
+a `tryE` handler matching the constructor. -/
+def ve7RaiseTeardownMachine (counts : Ve7Counters) (err : ConverseError) :
+    LeanIn.Runtime.VMOf ConverseError String :=
+  LeanIn.Runtime.VMOf.tryE
+    (LeanIn.Runtime.VMOf.throwE err : LeanIn.Runtime.VMOf ConverseError String)
+    (fun caught => do
+      let token ←
+        match caught with
+        | ConverseError.teardownWithOpenStretch =>
+            do
+              counts.refusalCaughtVM
+              LeanIn.Runtime.VMOf.pure
+                "teardown:refused:ConverseError.teardownWithOpenStretch"
+      LeanIn.Runtime.VMOf.pure token)
+
+/-- The script's session steps (everything but teardown). -/
+def ve7SessionSteps (script : List Ve7ScriptedStep) : List Ve7ScriptedStep :=
+  script.filter fun step =>
+    match step.outcome with
+    | .teardownRefusal _ => false
+    | _ => true
+
+/-- The script's teardown refusal constructor. -/
+def ve7TeardownError (script : List Ve7ScriptedStep) : ConverseError :=
+  match script.find? (fun step =>
+      match step.outcome with
+      | .teardownRefusal _ => true
+      | _ => false) with
+  | some step =>
+      match step.outcome with
+      | .teardownRefusal err => err
+      | _ => ConverseError.teardownWithOpenStretch
+  | none => ConverseError.teardownWithOpenStretch
+
+/-- One form's observation of the scripted session. -/
+structure Ve7FormResult where
+  trace : List String
+  arms : Nat
+  boundaries : List String
+  refusals : Nat
+  recoveries : Nat
+  abortTag : String
+
+def ve7JoinTrace (tokens : List String) : String :=
+  match tokens with
+  | [] => ""
+  | first :: rest => rest.foldl (fun acc s => acc ++ "|" ++ s) first
+
+/-- Run the value-Except form over the scripted session; the top-level result cell's `Except` is
+decoded with an explicit `.ok`/`.error` match. -/
+def ve7RunValueForm (script : List Ve7ScriptedStep) (sentinel : IO.Error) :
+    IO Ve7FormResult := do
+  let counts ← Ve7Counters.new
+  let cell ← LeanIn.Runtime.RawCell.new
+  LeanIn.Runtime.VM.runToCell (ve7ValueReplay counts sentinel script) cell
+  let cellValue ← IO.mkRef (none : Option (Except SessionError (List String)))
+  LeanIn.Runtime.RawCell.await cell (fun v => cellValue.set (some v))
+  let trace ←
+    match ← cellValue.get with
+    | some (.ok tokens) =>
+        do
+          counts.armIO "top-cell-decode"
+          pure tokens
+    | some (.error _) =>
+        do
+          counts.armIO "top-cell-decode"
+          throw (IO.userError "vmerrors: VE7 value session returned an unhandled Except")
+    | none =>
+        throw (IO.userError "vmerrors: VE7 value session cell resolved no value")
+  pure {
+    trace := trace
+    arms := ← counts.arms.get
+    boundaries := ← counts.boundaries.get
+    refusals := ← counts.refusals.get
+    recoveries := ← counts.recoveries.get
+    abortTag := ← counts.abortTag.get }
+
+/-- Run the raise form over the scripted session: the teardown outcome is decoded from `attempt`
+at its outcome boundary, the session outcome is decoded from the spawn cell (`runToCell` resolving
+a `RawCell (Except SessionError ...)`), and the drain outcome boundary decode runs inside the
+session machine. No `.ok`/`.error` match arm exists anywhere else. -/
+def ve7RunRaiseForm (script : List Ve7ScriptedStep) (sentinel : IO.Error) :
+    IO Ve7FormResult := do
+  let counts ← Ve7Counters.new
+  let teardownAttempt ← runObserved
+    (LeanIn.Runtime.VM.attempt (ve7RaiseTeardownMachine counts (ve7TeardownError script)))
+  let teardownToken ←
+    match teardownAttempt with
+    | .ok token =>
+        do
+          counts.armIO "teardown-attempt-outcome-decode"
+          pure token
+    | .error _ =>
+        do
+          counts.armIO "teardown-attempt-outcome-decode"
+          pure "teardown:unhandled"
+  let cell ← LeanIn.Runtime.RawCell.new
+  LeanIn.Runtime.VM.runToCell
+    (LeanIn.Runtime.VM.attempt
+      (ve7RaiseSessionReplay counts sentinel (ve7SessionSteps script))) cell
+  let cellValue ← IO.mkRef (none : Option (Except SessionError (List String)))
+  LeanIn.Runtime.RawCell.await cell (fun v => cellValue.set (some v))
+  let sessionTokens ←
+    match ← cellValue.get with
+    | some (.ok tokens) =>
+        do
+          counts.armIO "session-spawn-cell-decode"
+          pure tokens
+    | some (.error _) =>
+        do
+          counts.armIO "session-spawn-cell-decode"
+          throw (IO.userError "vmerrors: VE7 raise session escaped its catches")
+    | none =>
+        throw (IO.userError "vmerrors: VE7 raise session cell resolved no value")
+  pure {
+    trace := sessionTokens ++ [teardownToken]
+    arms := ← counts.arms.get
+    boundaries := ← counts.boundaries.get
+    refusals := ← counts.refusals.get
+    recoveries := ← counts.recoveries.get
+    abortTag := ← counts.abortTag.get }
+
+/-- VE7: the consumer fixture showing the match-count collapse: the same scripted session in the
+value-Except form and the raise form produces identical semantic traces, both typed refusals
+caught with their constructors, one recovery handled, one transport abort tagged `aborted` with an
+`IO.Error` reason, and strictly fewer explicit `.ok`/`.error` match arms executed by the raise
+form. -/
+def caseVE7 : IO UInt32 := do
+  let sentinel := IO.Error.userError "vmerrors: VE7 transport abort sentinel"
+  let script := ve7SessionScript
+  let valueResult ← ve7RunValueForm script sentinel
+  let raiseResult ← ve7RunRaiseForm script sentinel
+  let tracesEqual := valueResult.trace == raiseResult.trace
+  let refusalsField :=
+    if valueResult.refusals == raiseResult.refusals then
+      toString raiseResult.refusals
+    else
+      s!"{valueResult.refusals}/{raiseResult.refusals}"
+  let recoveryField :=
+    if valueResult.recoveries == raiseResult.recoveries then
+      toString raiseResult.recoveries
+    else
+      s!"{valueResult.recoveries}/{raiseResult.recoveries}"
+  let abortField :=
+    if valueResult.abortTag == raiseResult.abortTag then
+      valueResult.abortTag
+    else
+      s!"{valueResult.abortTag}/{raiseResult.abortTag}"
+  let ok := raiseResult.arms < valueResult.arms && tracesEqual &&
+    valueResult.refusals == 2 && raiseResult.refusals == 2 &&
+    valueResult.recoveries == 1 && raiseResult.recoveries == 1 &&
+    valueResult.abortTag == "aborted:IO.Error" &&
+    raiseResult.abortTag == "aborted:IO.Error"
+  for name in valueResult.boundaries do
+    IO.println s!"vmerrors-detail|case=VE7|form=value|boundary={name}"
+  for name in raiseResult.boundaries do
+    IO.println s!"vmerrors-detail|case=VE7|form=raise|boundary={name}"
+  IO.println s!"VE7 value-trace={ve7JoinTrace valueResult.trace}"
+  IO.println s!"VE7 raise-trace={ve7JoinTrace raiseResult.trace}"
+  IO.println s!"vmerrors|case=VE7|value={valueResult.arms}|raise={raiseResult.arms}|traces-equal={yesNo tracesEqual}|refusals-caught={refusalsField}|recovery={recoveryField}|abort={abortField}|ok={yesNo ok}"
+  (← IO.getStdout).flush
+  return 0
+
 end VmErrorsProbe
 
 public def main (args : List String) : IO UInt32 := do
@@ -513,9 +950,10 @@ public def main (args : List String) : IO UInt32 := do
     | "VE4" => VmErrorsProbe.caseVE4
     | "VE5" => VmErrorsProbe.caseVE5
     | "VE6" => VmErrorsProbe.caseVE6
+    | "VE7" => VmErrorsProbe.caseVE7
     | other =>
       IO.eprintln s!"vmerrors: unknown case {other}"
       return 2
   | _ =>
-    IO.eprintln "usage: lake env lean --run tests/vm-errors-probe.lean VE1|VE3|VE4|VE5|VE6"
+    IO.eprintln "usage: lake env lean --run tests/vm-errors-probe.lean VE1|VE3|VE4|VE5|VE6|VE7"
     return 2
