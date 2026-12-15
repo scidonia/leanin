@@ -543,6 +543,14 @@ inductive Op where
   | process
   /-- A kill submission is being acknowledged; `Parked.conn` carries the process identity. -/
   | kill
+  /-- A datagram bind submission is being completed; `Parked.conn` carries the bind token. -/
+  | udpBind
+  /-- A datagram send submission is being completed; `Parked.conn` carries the datagram handle id. -/
+  | udpSend
+  /-- A datagram receive submission is being completed; `Parked.conn` carries the datagram handle id. -/
+  | udpRecv
+  /-- A datagram close submission is being acknowledged; `Parked.conn` carries the datagram handle id. -/
+  | udpClose
   deriving DecidableEq, BEq, Hashable
 
 /-- **How a child process ended.** A normal exit and a signal termination are distinct variants so a caller
@@ -591,6 +599,13 @@ inductive Result where
   supplied by the submission, because it is the caller's input rather than a native result. A spawn failure is
   never a termination result: no child exists to have exited or been signalled. -/
   | spawnFailed (status : Int)
+  /-- A datagram arrived: the payload bytes bounded by the requested `maxSize`, the sender's source address,
+  the sender's actual datagram size, and whether bytes were dropped. -/
+  | datagram (payload : ByteArray) (source : Std.Net.SocketAddress) (datagramSize : Nat) (truncated : Bool)
+  /-- The open socket's armed receive was settled as `none` by a close. -/
+  | recvClosed
+  /-- A datagram operation failed at the libuv or shim layer; the status is the native negated error code. -/
+  | udpFailure (status : Int)
 
 /-- Take every ticketed raw registration a context still holds, so teardown can settle the operations behind
 them; the legacy key-only registry is separate. -/
@@ -2717,6 +2732,10 @@ private def opIdx : Op → UInt32
   | .spawn        => 0xFF
   | .process      => 0xFF
   | .kill         => 0xFF
+  | .udpBind      => 0xFF
+  | .udpSend      => 0xFF
+  | .udpRecv      => 0xFF
+  | .udpClose     => 0xFF
 
 /-- **Park a raw completion** for the loop to run on completion (the original key-only registry). -/
 @[extern "np_raw_register"] opaque npRawRegister (conn : UInt32) (op : UInt32)
@@ -3798,6 +3817,170 @@ def signalWatch (signum : Nat) (repeating : Bool) (cell : Task.Join (Except IO.E
   | some l => l.signalWatch ctx signum repeating cell push
   | none   => signalWatchDefault ctx signum repeating cell push
 
+/-! ## UDP datagram bindings
+
+The native `np_uv_udp_*` family carries datagram handles: bind, send, recv with an allocation sized to the
+caller's `maxSize`, recv-stop, close, and the two result readers (the bound address and a completed receive's
+payload, source address, sender's actual datagram size and truncation flag). The receive path arms exactly one
+datagram per submitted receive and the kernel reports truncation honestly; the bindings route a new handle's
+submission to the calling thread's own carrier loop where it has one and to the default context otherwise,
+mirroring `npUvConnect`/`npUvRunNowait`. An established handle's operations name the context that owns it, as
+`ConnImpl.ctx` does. -/
+
+@[extern "np_uv_udp_bind"] private opaque npUvUdpBindPlain (ctx : UInt64) (family : UInt32)
+  (addr : @& ByteArray) (port token : UInt32) : IO UInt32
+
+@[extern "np_uv_udp_bind_t"] private opaque npUvUdpBindT (ctx : UInt64) (family : UInt32)
+  (addr : @& ByteArray) (port token : UInt32) (ticket : UInt64) : IO UInt32
+
+@[extern "np_uv_udp_send"] private opaque npUvUdpSendPlain (ctx : UInt64) (id : UInt32)
+  (bytes : @& ByteArray) (family : UInt32) (addr : @& ByteArray) (port : UInt32) : IO UInt32
+
+@[extern "np_uv_udp_send_t"] private opaque npUvUdpSendT (ctx : UInt64) (id : UInt32)
+  (bytes : @& ByteArray) (family : UInt32) (addr : @& ByteArray) (port : UInt32) (ticket : UInt64) :
+  IO UInt32
+
+@[extern "np_uv_udp_recv"] private opaque npUvUdpRecvPlain (ctx : UInt64) (id : UInt32)
+  (maxSize : UInt64) : IO UInt32
+
+@[extern "np_uv_udp_recv_t"] private opaque npUvUdpRecvT (ctx : UInt64) (id : UInt32)
+  (maxSize : UInt64) (ticket : UInt64) : IO UInt32
+
+@[extern "np_uv_udp_recv_stop"] private opaque npUvUdpRecvStopT (ctx : UInt64) (id : UInt32) : IO UInt32
+
+@[extern "np_uv_udp_close"] private opaque npUvUdpClosePlain (ctx : UInt64) (id : UInt32) : IO UInt32
+
+@[extern "np_uv_udp_close_t"] private opaque npUvUdpCloseT (ctx : UInt64) (id : UInt32)
+  (ticket : UInt64) : IO UInt32
+
+/-- The bound address the shim recorded for datagram handle `id`, packed as the listener bind result is
+(`[family][address bytes][port big endian]`), or the empty array when the handle is gone. -/
+@[extern "np_uv_udp_bound"] private opaque npUvUdpBound (ctx : UInt64) (id : UInt32) : IO ByteArray
+
+/-- Take the completed receive for `(id, ticket)` as packed bytes: an 8-byte little-endian sender datagram
+size, one truncation byte, one source-address-length byte, the packed source address, then the copied payload.
+An absent result is the empty array. -/
+@[extern "np_uv_udp_recv_result"] private opaque npUvUdpRecvResult (ctx : UInt64) (id : UInt32)
+  (ticket : UInt64) : IO ByteArray
+
+/-- The loop context a new datagram handle's submission belongs on: the calling carrier's own context when it
+has one, and the default context otherwise. -/
+private def udpRouteCtx : IO UInt64 := do
+  match ← currentCarrierLoop? with
+  | some l => pure l.nativeHandle
+  | none => pure 0
+
+/-- **Submit a datagram bind** on the calling thread's own loop when it has one and on the default context
+otherwise. `ticket` is the private registration that awaits it (0 for no waiter). -/
+def npUvUdpBind (family : UInt32) (addr : ByteArray) (port token : UInt32) (ticket : UInt64) : IO UInt32 := do
+  let ctx ← udpRouteCtx
+  if ticket == 0 then npUvUdpBindPlain ctx family addr port token
+  else npUvUdpBindT ctx family addr port token ticket
+
+/-- **Submit a datagram send** on the calling thread's own loop when it has one and on the default context
+otherwise. -/
+def npUvUdpSend (id : UInt32) (payload : ByteArray) (family : UInt32) (addr : ByteArray) (port : UInt32)
+    (ticket : UInt64) : IO UInt32 := do
+  let ctx ← udpRouteCtx
+  if ticket == 0 then npUvUdpSendPlain ctx id payload family addr port
+  else npUvUdpSendT ctx id payload family addr port ticket
+
+/-- **Submit a datagram receive** on the calling thread's own loop when it has one and on the default context
+otherwise. -/
+def npUvUdpRecv (id : UInt32) (maxSize : UInt64) (ticket : UInt64) : IO UInt32 := do
+  let ctx ← udpRouteCtx
+  if ticket == 0 then npUvUdpRecvPlain ctx id maxSize
+  else npUvUdpRecvT ctx id maxSize ticket
+
+/-- **Stop an armed datagram receive** on the calling thread's own loop when it has one and on the default
+context otherwise. -/
+def npUvUdpRecvStop (id : UInt32) : IO UInt32 := do
+  let ctx ← udpRouteCtx
+  npUvUdpRecvStopT ctx id
+
+/-- **Submit a datagram close** on the calling thread's own loop when it has one and on the default context
+otherwise. -/
+def npUvUdpClose (id : UInt32) (ticket : UInt64) : IO UInt32 := do
+  let ctx ← udpRouteCtx
+  if ticket == 0 then npUvUdpClosePlain ctx id
+  else npUvUdpCloseT ctx id ticket
+
+/-- Take the parked datagram operation matching `(op, conn, ticket)` out of its loop's table. -/
+private def udpTakeParked (loop : Std.Mutex Table) (op : Op) (conn : UInt32) (ticket : UInt64) :
+    IO (Option Parked) :=
+  loop.atomically do
+    let (found, t') := (← get).takeWhere
+      (fun p => p.op == op && p.conn == conn && p.ticket == ticket)
+    set t'
+    return found
+
+/-- Decode a packed completed receive: sender datagram size, truncation flag, packed source address and the
+copied payload bytes. -/
+private def decodeUdpRecv (raw : ByteArray) :
+    Except String (ByteArray × Std.Net.SocketAddress × Nat × Bool) :=
+  if raw.size < 10 then
+    .error "the receive completion carried no result"
+  else
+    let byte (i : Nat) : UInt64 := raw[i]!.toUInt64
+    let size : UInt64 := byte 0 ||| (byte 1 <<< 8) ||| (byte 2 <<< 16) ||| (byte 3 <<< 24) |||
+      (byte 4 <<< 32) ||| (byte 5 <<< 40) ||| (byte 6 <<< 48) ||| (byte 7 <<< 56)
+    let truncated := raw[8]! != 0
+    let srcLen := raw[9]!.toNat
+    if raw.size < 10 + srcLen then
+      .error "the receive completion's source address is truncated"
+    else
+      match unpackSockAddr (raw.extract 10 (10 + srcLen)) with
+      | none => .error "the receive completion carried an unreadable source address"
+      | some source =>
+          .ok (raw.extract (10 + srcLen) raw.size, source, size.toNat, truncated)
+
+private def udpBindDone (loop : Std.Mutex Table) (id token : UInt32) (ticket : UInt64) : IO Unit := do
+  match ← udpTakeParked loop .udpBind token ticket with
+  | some p => p.settle (.ok (.accepted id))
+  | none => pure ()
+
+private def udpBindFailed (loop : Std.Mutex Table) (token : UInt32) (status : Int)
+    (ticket : UInt64) : IO Unit := do
+  match ← udpTakeParked loop .udpBind token ticket with
+  | some p => p.settle (.ok (.udpFailure status))
+  | none => pure ()
+
+private def udpSendDone (loop : Std.Mutex Table) (id : UInt32) (status : Int)
+    (ticket : UInt64) : IO Unit := do
+  match ← udpTakeParked loop .udpSend id ticket with
+  | some p =>
+      if status == 0 then p.settle (.ok .done)
+      else p.settle (.error (← libuvError "Io.udpSend: a datagram send failed" status))
+  | none => pure ()
+
+private def udpRecvDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (status : Int)
+    (ticket : UInt64) : IO Unit := do
+  let taken? ← udpTakeParked loop .udpRecv id ticket
+  if status < 0 then
+    let e ← libuvError "Io.udpRecv: a datagram receive failed" status
+    match taken? with
+    | some p => p.settle (.error e)
+    | none => pure ()
+  else
+    let raw ← npUvUdpRecvResult ctx id ticket
+    match taken? with
+    | some p =>
+        match decodeUdpRecv raw with
+        | .ok (payload, source, datagramSize, truncated) =>
+            p.settle (.ok (.datagram payload source datagramSize truncated))
+        | .error msg => p.settle (.error (.userError s!"Io.udpRecv: {msg}"))
+    | none => pure ()
+
+private def udpRecvClosed (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64) : IO Unit := do
+  match ← udpTakeParked loop .udpRecv id ticket with
+  | some p => p.settle (.ok .recvClosed)
+  | none => pure ()
+
+private def udpCloseDone (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64) : IO Unit := do
+  match ← udpTakeParked loop .udpClose id ticket with
+  | some p => p.settle (.ok .done)
+  | none => pure ()
+
 /-- **Deliver one batch of shim events**, in the order the shim recorded them. Each record is the established
 `(kind, conn, arg)` prefix followed by a fifth 64-bit word, low then high: the private registration ticket, or
 the child's exit status on a process-exit record. An unrecognised kind, or an overflowed queue, is a defect in
@@ -3836,6 +4019,12 @@ private def dispatch (ctx : UInt64) (loop : Std.Mutex Table)
     | 19 => spawnDone ctx loop conn ticket                              -- a spawn submission's result (token in conn)
     | 20 => processExit loop conn arg ticket                            -- a child exited (signal in arg, status in ticket)
     | 21 => killDone ctx loop conn ticket (signed arg)                  -- a kill submission completed (ticket 0 cleanup)
+    | 22 => udpBindDone loop conn arg ticket                            -- a datagram bind completed (id in conn, token in arg)
+    | 23 => udpBindFailed loop conn (signed arg) ticket                 -- a datagram bind failed (token in conn)
+    | 24 => udpSendDone loop conn (signed arg) ticket                   -- a datagram send completed (id in conn)
+    | 25 => udpRecvDone ctx loop conn (signed arg) ticket               -- a datagram receive completed (id in conn)
+    | 26 => udpRecvClosed loop conn ticket                              -- an armed receive settled as none by close
+    | 27 => udpCloseDone loop conn ticket                               -- a datagram close was acknowledged
     | k => throw (IO.userError s!"Io: unknown libuv event kind {k}")
 
 /-- Pop every wheel entry whose deadline has passed, earliest first, leaving only future timers. The map is
@@ -7808,6 +7997,217 @@ def processKill (h : ProcessHandle) (signal : UInt32) : Task.EAsync IO.Error Uni
               | .ok _ =>
                   k (.error (.userError
                     "Io.Process.kill: the loop delivered a mismatched completion")) ctx'
+              | .error e => k (.error e) ctx') ctx⟩
+
+/-! ## UDP datagram client endpoints
+
+An opaque datagram endpoint names its shim handle, the loop context that owns it and that loop's table. `udpBind`
+opens one on the calling thread's loop (or the default context), and the endpoint's operations submit to the
+context that owns it so an operation issued from another carrier still reaches that loop. Each operation parks
+in the owning loop's table and is settled by the ticketed UDP completion events dispatched above. -/
+
+/-- One received datagram as the runtime reports it: the caller-bounded payload, the sender's source address,
+the sender's actual datagram size and whether bytes were dropped. -/
+structure UdpDatagram where
+  payload : ByteArray
+  source : Std.Net.SocketAddress
+  datagramSize : Nat
+  truncated : Bool
+
+private structure UdpSocketImpl where
+  /-- The shim's generation-bearing datagram handle id. -/
+  id : UInt32
+  /-- The native shim context that owns the datagram handle. -/
+  ctx : UInt64
+  /-- The loop table the handle's operations park in. -/
+  table : Std.Mutex Table
+  /-- The endpoint the handle is bound to, recorded when the bind completed. -/
+  localAddr : Std.Net.SocketAddress
+
+namespace UdpSocket
+
+/-- The private spec pattern: the public type has no eliminator, so a caller cannot forge or read a handle. -/
+private structure Spec where
+  ty : Type
+  ofImpl : UdpSocketImpl → ty
+  toImpl : ty → UdpSocketImpl
+
+private def specImpl : Spec where
+  ty := UdpSocketImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end UdpSocket
+
+/-- **A bound UDP datagram endpoint** owned by a runtime loop. Its representation is private; the operations
+below are the only way to use it. -/
+def UdpSocket : Type := (UdpSocket.spec).ty
+
+private def UdpSocket.ofImpl (s : UdpSocketImpl) : UdpSocket := (UdpSocket.spec).ofImpl s
+private def UdpSocket.toImpl (s : UdpSocket) : UdpSocketImpl := (UdpSocket.spec).toImpl s
+
+/-- The endpoint this socket is bound to. -/
+def UdpSocket.localAddr (s : UdpSocket) : Std.Net.SocketAddress := (UdpSocket.toImpl s).localAddr
+
+/-- Encode a socket address for the datagram bindings: family 4 with four address bytes or family 6 with
+sixteen, and the port. -/
+private def udpAddrWire (a : Std.Net.SocketAddress) : UInt32 × ByteArray × UInt32 :=
+  match a with
+  | .v4 x => (4, ByteArray.mk x.addr.octets.toArray, x.port.toUInt32)
+  | .v6 x => (6, ipv6Wire x.addr, x.port.toUInt32)
+
+/-- Park a datagram operation in the table of the loop that owns it, refusing with the loop-gone error when a
+carrier loop that owns the handle has been released. -/
+private def udpRegister (table : Std.Mutex Table) (ctx : UInt64) (conn : UInt32) (op : Op)
+    (ticket : UInt64) (cell : Task.Join (Except IO.Error Result))
+    (push : Task.Item → BaseIO Unit) : IO (Except IO.Error Unit) := do
+  if ctx == 0 then
+    register table conn op ticket cell push
+  else
+    match ← carrierLoopForCtx? ctx with
+    | none => pure (.error loopGoneError)
+    | some _ => parkUnlessStopped loopGoneError table conn op ticket cell push
+
+/-- **Bind a UDP datagram socket** to `addr` on the calling thread's loop (or the default context) and return
+the endpoint with the exact address the kernel bound. A failed bind is an `IO.Error` naming the native cause. -/
+def udpBind (addr : Std.Net.SocketAddress) : Task.EAsync IO.Error UdpSocket :=
+  ⟨fun k ctx => do
+    let (table, loopCtx) ← clientLoopForCaller
+    let token ← connectNext.modifyGet fun n => (n, n + 1)
+    if token == 0 then
+      k (.error (.userError "Io.udpBind: the bind-token space is exhausted")) ctx
+      return
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "Io.udpBind: the registration-ticket space is exhausted")) ctx
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← udpRegister table loopCtx token .udpBind ticket cell ctx.resumeShared with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+        let (family, bytes, port) := udpAddrWire addr
+        let submitted ← npUvUdpBind family bytes port token ticket
+        if submitted == 0 then
+          withdraw table token .udpBind ticket
+          k (.error (.userError "Io.udpBind: the loop refused a datagram bind submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => do
+              let out ← match r with
+                | .ok (.accepted id) =>
+                    let packed ← npUvUdpBound loopCtx id
+                    match unpackSockAddr packed with
+                    | some localAddr =>
+                        pure (.ok (UdpSocket.ofImpl
+                          { id := id, ctx := loopCtx, table := table, localAddr := localAddr }))
+                    | none =>
+                        pure (.error (.userError
+                          "Io.udpBind: the shim returned an unreadable bound address"))
+                | .ok (.udpFailure status) =>
+                    let e ← libuvError "Io.udpBind: a datagram bind failed" status
+                    pure (.error e)
+                | .ok _ =>
+                    pure (.error (.userError "Io.udpBind: the loop delivered a mismatched completion"))
+                | .error e => pure (.error e)
+              k out ctx') ctx⟩
+
+/-- **Send one datagram** to `target`, completing when the native submission reports its status. A failed send
+is an `IO.Error` naming the native cause. -/
+def UdpSocket.sendTo (s : UdpSocket) (payload : ByteArray) (target : Std.Net.SocketAddress) :
+    Task.EAsync IO.Error Unit :=
+  let impl := UdpSocket.toImpl s
+  ⟨fun k ctx => do
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "Io.UdpSocket.sendTo: the registration-ticket space is exhausted")) ctx
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← udpRegister impl.table impl.ctx impl.id .udpSend ticket cell ctx.resumeShared with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+        let (family, bytes, port) := udpAddrWire target
+        let submitted ← npUvUdpSendT impl.ctx impl.id payload family bytes port ticket
+        if submitted == 0 then
+          withdraw impl.table impl.id .udpSend ticket
+          k (.error (.userError "Io.UdpSocket.sendTo: the loop refused a datagram send submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => match r with
+              | .ok .done => k (.ok ()) ctx'
+              | .ok _ =>
+                  k (.error (.userError
+                    "Io.UdpSocket.sendTo: the loop delivered a mismatched completion")) ctx'
+              | .error e => k (.error e) ctx') ctx⟩
+
+/-- **Receive one datagram**, bounded by `maxSize`, or `none` when the armed receive is settled by a close.
+A failed receive is an `IO.Error` naming the native cause. -/
+def UdpSocket.recvFrom (s : UdpSocket) (maxSize : Nat) :
+    Task.EAsync IO.Error (Option UdpDatagram) :=
+  let impl := UdpSocket.toImpl s
+  ⟨fun k ctx => do
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "Io.UdpSocket.recvFrom: the registration-ticket space is exhausted")) ctx
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← udpRegister impl.table impl.ctx impl.id .udpRecv ticket cell ctx.resumeShared with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+        let submitted ← npUvUdpRecvT impl.ctx impl.id maxSize.toUInt64 ticket
+        if submitted == 0 then
+          withdraw impl.table impl.id .udpRecv ticket
+          k (.error (.userError "Io.UdpSocket.recvFrom: the loop refused a datagram receive submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => do
+              let out ← match r with
+                | .ok (.datagram payload source datagramSize truncated) =>
+                    pure (.ok (some { payload := payload, source := source,
+                                      datagramSize := datagramSize, truncated := truncated }))
+                | .ok .recvClosed => pure (.ok (none : Option UdpDatagram))
+                | .ok _ =>
+                    pure (.error (.userError
+                      "Io.UdpSocket.recvFrom: the loop delivered a mismatched completion"))
+                | .error e => pure (.error e)
+              k out ctx') ctx⟩
+
+/-- **Stop an armed datagram receive** without completing it. Used when a caller abandons a receive it no
+longer waits on; the owning loop disarms the watcher and releases its buffer. -/
+def UdpSocket.recvStop (s : UdpSocket) : IO Unit := do
+  let impl := UdpSocket.toImpl s
+  unless (← npUvUdpRecvStopT impl.ctx impl.id) != 0 do
+    throw (IO.userError "Io.UdpSocket.recvStop: the loop refused a datagram receive-stop submission")
+
+/-- **Close a UDP datagram socket**, awaiting the native close acknowledgement. An armed receive is settled as
+`none` before the close completes. -/
+def UdpSocket.close (s : UdpSocket) : Task.EAsync IO.Error Unit :=
+  let impl := UdpSocket.toImpl s
+  ⟨fun k ctx => do
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "Io.UdpSocket.close: the registration-ticket space is exhausted")) ctx
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← udpRegister impl.table impl.ctx impl.id .udpClose ticket cell ctx.resumeShared with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+        let submitted ← npUvUdpCloseT impl.ctx impl.id ticket
+        if submitted == 0 then
+          withdraw impl.table impl.id .udpClose ticket
+          k (.error (.userError "Io.UdpSocket.close: the loop refused a datagram close submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => match r with
+              | .ok .done => k (.ok ()) ctx'
+              | .ok _ =>
+                  k (.error (.userError
+                    "Io.UdpSocket.close: the loop delivered a mismatched completion")) ctx'
               | .error e => k (.error e) ctx') ctx⟩
 
 end Io

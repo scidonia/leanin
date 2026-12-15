@@ -17,6 +17,7 @@ public import LeanIn.Task.Sync
 public import LeanIn.Task.Registry
 public import LeanIn.Net.Transport
 public import LeanIn.Net.Tcp
+public import LeanIn.Net.Udp
 public import LeanIn.Async.Service
 
 public section
@@ -11060,6 +11061,168 @@ private def deadlineCancelDc6 : IO UInt32 := do
   return 0
 
 
+/-! ## UDP datagram contract (`--udp-contract`) — UD1…UD3 -/
+
+/-- Lower-case hexadecimal of a payload's bytes, in order. -/
+private def udpHex (bytes : ByteArray) : String := Id.run do
+  let digits := "0123456789abcdef".toList.toArray
+  let mut out := ""
+  for b in bytes.toList do
+    let hi := digits[(b.toNat / 16)]!
+    let lo := digits[(b.toNat % 16)]!
+    out := (out.push hi).push lo
+  return out
+
+/-- The host rendering of a socket address for the datagram record. -/
+private def udpAddrHost (a : Std.Net.SocketAddress) : String :=
+  match a with
+  | .v4 x =>
+      let o := x.addr.octets
+      s!"{o[0]!}.{o[1]!}.{o[2]!}.{o[3]!}"
+  | .v6 x =>
+      let segs := x.addr.segments.toArray
+      String.intercalate ":" (segs.toList.map toString)
+
+/-- The port rendering of a socket address for the datagram record. -/
+private def udpAddrPort (a : Std.Net.SocketAddress) : Nat :=
+  match a with
+  | .v4 x => x.port.toNat
+  | .v6 x => x.port.toNat
+
+/-- Keep a record field value free of the record's delimiter and a newline. -/
+private def udpField (s : String) : String :=
+  (s.replace "|" "/").replace "\n" " "
+
+/-- Run one IO action as an error value so a closed handle's IO refusal is observable in the record. -/
+private def udpTryIO {α : Type} (act : IO α) : IO (Except IO.Error α) := do
+  try pure (.ok (← act)) catch e => pure (.error e)
+
+/-- **UD1** — a datagram submitted by a bound client arrives at its loopback peer intact, with the sender's
+endpoint. The receive is armed before the send is submitted; both handles are closed before the run returns. -/
+private def udpContractUD1 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let line ← IO.mkRef ""
+  let started ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let payload : ByteArray := "leanin-udp-round-trip".toUTF8
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let receiver ← LeanIn.Net.Udp.«open» (Runtime.loopback 0)
+    let sender ← LeanIn.Net.Udp.«open» (Runtime.loopback 0)
+    let rAddr ← monadLift (receiver.localAddr : IO Std.Net.SocketAddress)
+    let sAddr ← monadLift (sender.localAddr : IO Std.Net.SocketAddress)
+    let recvTask ← LeanIn.Task.MonadAsync.spawn (do
+      monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) started : BaseIO Unit)
+      receiver.recvFrom 64)
+    let _ ← Runtime.awaitPromiseE hooks started
+    sender.sendTo payload rAddr
+    let res ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await recvTask)
+    match res with
+    | .error err =>
+        line.set s!"record:udp|case=UD1|failureVoice={udpField (toString err)}"
+    | .ok none =>
+        line.set "record:udp|case=UD1|recv=none|failureVoice=none"
+    | .ok (some d) =>
+        line.set s!"record:udp|case=UD1|recv=some|sentPayloadHex={udpHex payload}|sentPayloadLen={payload.size}|payloadHex={udpHex d.payload}|payloadLen={d.payload.size}|srcHost={udpAddrHost d.source}|srcPort={udpAddrPort d.source}|senderHost={udpAddrHost sAddr}|senderPort={udpAddrPort sAddr}|truncated={d.truncated}|datagramSize={d.datagramSize}|failureVoice=none"
+    receiver.close
+    sender.close
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"record:udp|case=UD1|failureVoice={udpField (toString err)}"
+  | .ok () =>
+      let rec ← line.get
+      if rec.isEmpty then IO.println "record:udp|case=UD1|failureVoice=missing record"
+      else IO.println rec
+  return 0
+
+/-- **UD2** — a datagram larger than the receiver's `maxSize` reports truncation honestly: the payload is the
+first `maxSize` bytes, `truncated` is true, and `datagramSize` is the sender's actual size. -/
+private def udpContractUD2 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let line ← IO.mkRef ""
+  let started ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let payload : ByteArray := "0123456789abcdef0123456789abcdef01234567".toUTF8
+  let maxSize := 8
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let receiver ← LeanIn.Net.Udp.«open» (Runtime.loopback 0)
+    let sender ← LeanIn.Net.Udp.«open» (Runtime.loopback 0)
+    let rAddr ← monadLift (receiver.localAddr : IO Std.Net.SocketAddress)
+    let sAddr ← monadLift (sender.localAddr : IO Std.Net.SocketAddress)
+    let recvTask ← LeanIn.Task.MonadAsync.spawn (do
+      monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) started : BaseIO Unit)
+      receiver.recvFrom maxSize)
+    let _ ← Runtime.awaitPromiseE hooks started
+    sender.sendTo payload rAddr
+    let res ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await recvTask)
+    match res with
+    | .error err =>
+        line.set s!"record:udp|case=UD2|failureVoice={udpField (toString err)}"
+    | .ok none =>
+        line.set "record:udp|case=UD2|recv=none|failureVoice=none"
+    | .ok (some d) =>
+        line.set s!"record:udp|case=UD2|recv=some|sentPayloadHex={udpHex payload}|sentPayloadLen={payload.size}|maxSize={maxSize}|payloadHex={udpHex d.payload}|payloadLen={d.payload.size}|srcHost={udpAddrHost d.source}|srcPort={udpAddrPort d.source}|senderHost={udpAddrHost sAddr}|senderPort={udpAddrPort sAddr}|truncated={d.truncated}|datagramSize={d.datagramSize}|failureVoice=none"
+    receiver.close
+    sender.close
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"record:udp|case=UD2|failureVoice={udpField (toString err)}"
+  | .ok () =>
+      let rec ← line.get
+      if rec.isEmpty then IO.println "record:udp|case=UD2|failureVoice=missing record"
+      else IO.println rec
+  return 0
+
+/-- **UD3** — a closed socket fails loudly. A live send and live `localAddr` on the same handle are the
+affirmative control; after `close` settles, `sendTo`, `recvFrom` and `localAddr` each report a typed error whose
+voice names the operation and the closed state, and `recvFrom` reports the failure rather than `none`. -/
+private def udpContractUD3 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let line ← IO.mkRef ""
+  let payload : ByteArray := "live-send".toUTF8
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let sender ← LeanIn.Net.Udp.«open» (Runtime.loopback 0)
+    let liveLocal ← monadLift (udpTryIO (sender.localAddr : IO Std.Net.SocketAddress))
+    let (liveLocalResult, liveLocalVoice, liveHost, livePort) :=
+      match liveLocal with
+      | .ok a => ("ok", "none", udpAddrHost a, toString (udpAddrPort a))
+      | .error err => ("error", udpField (toString err), "", "0")
+    let target ← match liveLocal with
+      | .ok a => pure a
+      | .error _ => pure (Runtime.loopback 0)
+    let liveSend ← try
+        let _ ← sender.sendTo payload target
+        pure (none : Option IO.Error)
+      catch err => pure (some err)
+    let (liveSendResult, liveSendVoice) :=
+      match liveSend with
+      | none => ("ok", "none")
+      | some err => ("error", udpField (toString err))
+    sender.close
+    let closedSend ← try
+        let _ ← sender.sendTo payload target
+        pure ("ok", (none : Option IO.Error))
+      catch err => pure ("error", some err)
+    let closedRecv ← try
+        match ← sender.recvFrom 64 with
+        | some _ => pure ("ok", (none : Option IO.Error))
+        | none => pure ("none", (none : Option IO.Error))
+      catch err => pure ("error", some err)
+    let closedLocal ← monadLift (udpTryIO (sender.localAddr : IO Std.Net.SocketAddress))
+    let (localResult, localVoice) :=
+      match closedLocal with
+      | .ok _ => ("ok", "none")
+      | .error err => ("error", udpField (toString err))
+    let (sendResult, sendErr) := closedSend
+    let (recvResult, recvErr) := closedRecv
+    let sendVoice := match sendErr with | some err => udpField (toString err) | none => "none"
+    let recvVoice := match recvErr with | some err => udpField (toString err) | none => "none"
+    line.set s!"record:udp|case=UD3|liveSendResult={liveSendResult}|liveSendVoice={liveSendVoice}|liveLocalResult={liveLocalResult}|liveLocalVoice={liveLocalVoice}|liveLocalHost={liveHost}|liveLocalPort={livePort}|sendResult={sendResult}|sendVoice={sendVoice}|recvResult={recvResult}|recvVoice={recvVoice}|localResult={localResult}|localVoice={localVoice}|failureVoice=none"
+  match ← Runtime.run e program with
+  | .error err => IO.println s!"record:udp|case=UD3|failureVoice={udpField (toString err)}"
+  | .ok () =>
+      let rec ← line.get
+      if rec.isEmpty then IO.println "record:udp|case=UD3|failureVoice=missing record"
+      else IO.println rec
+  return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -11154,6 +11317,14 @@ def runMode (args : List String) : IO UInt32 := do
     | "RC6" :: _ => return ← registryCancelRC6
     | _ =>
       IO.eprintln "controls --registry-cancel takes RC1, RC2, RC3, RC4, RC5 or RC6"
+      return 2
+  | "--udp-contract" :: rest =>
+    match rest with
+    | [] | "UD1" :: _ => return ← udpContractUD1
+    | "UD2" :: _ => return ← udpContractUD2
+    | "UD3" :: _ => return ← udpContractUD3
+    | _ =>
+      IO.eprintln "controls --udp-contract takes UD1, UD2 or UD3"
       return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=
