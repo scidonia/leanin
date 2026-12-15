@@ -541,6 +541,322 @@ private def runAffinityProbe (scenario : String) (closeWake : Bool) : IO UInt32 
   | _, _, _, _, _ => affinityErrorLine scenario
   return 0
 
+/-- Which `select!` branch won, tagged with that branch's own value type. -/
+inductive SelectWinner where
+  | timed
+  | recv (r : LeanIn.Task.Sync.RecvResult Nat)
+  | machine (r : Except IO.Error Nat)
+
+private def selectWinnerText : SelectWinner → String
+  | .timed => "timed"
+  | .recv r => recvResultText r
+  | .machine r => joinResultText r
+
+private def recvOptionText : Option (LeanIn.Task.Sync.RecvResult Nat) → String
+  | some r => recvResultText r
+  | none => "error"
+
+private def machineOptionText : Option (Except IO.Error Nat) → String
+  | some r => joinResultText r
+  | none => "error"
+
+private def timerLoserText (done : Bool) : String :=
+  if done then "done" else "pending"
+
+/-- Await a bare join cell as a computation. -/
+private def awaitJoin {α : Type} (j : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => LeanIn.Task.Join.onReady j ctx k⟩
+
+/-- The recording receive wrapper: awaits `Channel.recv ch`, records the delivered result in the IO ref
+after it returns, then runs the supplied completion action. -/
+private def recordingRecv (ch : LeanIn.Task.Sync.Channel Nat)
+    (cell : IO.Ref (Option (LeanIn.Task.Sync.RecvResult Nat)))
+    (afterRecord : IO Unit) : LeanIn.Task.Async (LeanIn.Task.Sync.RecvResult Nat) := do
+  let r ← LeanIn.Task.Sync.Channel.recv ch
+  let _ ← LeanIn.Task.Async.ofIO (cell.set (some r) : IO Unit)
+  let _ ← LeanIn.Task.Async.ofIO afterRecord
+  return r
+
+/-- The recording timer wrapper: awaits `clock.sleep ticks`, records completion in the IO ref after it
+returns, then runs the supplied completion action. -/
+private def recordingTimer (clock : LeanIn.Runtime.Clock) (ticks : Std.Time.Millisecond.Offset)
+    (cell : IO.Ref Bool) (afterRecord : IO Unit) : LeanIn.Task.Async Unit := do
+  let _ ← clock.sleep ticks
+  let _ ← LeanIn.Task.Async.ofIO (cell.set true : IO Unit)
+  let _ ← LeanIn.Task.Async.ofIO afterRecord
+  return ()
+
+/-- The outcome of the SE1 two-branch select! body. -/
+private structure Se1Report where
+  winner : SelectWinner
+  send : LeanIn.Task.Sync.SendResult
+  loserRecv : Option (LeanIn.Task.Sync.RecvResult Nat)
+
+/-- SE1's plain compiler-free root body: the two-branch select! over the recording channel receive and a
+one-tick timer, then a post-winner send whose message the still-parked channel loser consumes. -/
+private def se1Body (_u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock) (ch : LeanIn.Task.Sync.Channel Nat)
+    (loserRef : IO.Ref (Option (LeanIn.Task.Sync.RecvResult Nat)))
+    (loserDone : LeanIn.Task.Join Unit) :
+    LeanIn.Task.EAsync IO.Error Se1Report := do
+  let winner ← select!
+    | r ← recordingRecv ch loserRef (LeanIn.Task.Join.resolve loserDone push ()) =>
+        pure (SelectWinner.recv r)
+    | _ ← clock.sleep 1 => pure SelectWinner.timed
+  let sendRes ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.send ch probePayload)
+  let _ ← LeanIn.Task.EAsync.ofAsync (awaitJoin loserDone)
+  let loser? ← monadLift (loserRef.get : IO (Option (LeanIn.Task.Sync.RecvResult Nat)))
+  return { winner := winner, send := sendRes, loserRecv := loser? }
+
+/-- **SE1** — the timer-win two-branch select! probe. -/
+private def runSe1 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+  let loserRef ← IO.mkRef (none : Option (LeanIn.Task.Sync.RecvResult Nat))
+  let loserDone ← LeanIn.Task.Join.new
+  let push := Runtime.sharedPush e
+  match ← Runtime.runVirtual hc e (se1Body () push clock ch loserRef loserDone) with
+  | .ok r =>
+    IO.println s!"awaitable|scenario=SE1|payload={probePayload}|\
+      winner={selectWinnerText r.winner}|\
+      send={sendResultText r.send}|\
+      loserRecv={recvOptionText r.loserRecv}"
+  | .error err =>
+    IO.eprintln s!"awaitcontrols: SE1 probe failed: {err}"
+    IO.println s!"awaitable|scenario=SE1|payload={probePayload}|winner=error|\
+      send=error|loserRecv=error"
+  return 0
+
+/-- The outcome of the SE2 two-branch select! body. -/
+private structure Se2Report where
+  winner : SelectWinner
+  timerLoser : Bool
+
+/-- SE2's plain compiler-free root body: the two-branch select! over the preloaded channel receive and the
+recording timer, then an explicit harness-clock advance and a wait for the losing timer's completion. -/
+private def se2Body (_u : Unit) (hc : LeanIn.Runtime.HarnessClock)
+    (clock : LeanIn.Runtime.Clock) (ch : LeanIn.Task.Sync.Channel Nat)
+    (timerDoneRef : IO.Ref Bool) (timerDone : LeanIn.Task.Join Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.EAsync IO.Error Se2Report := do
+  let winner ← select!
+    | r ← LeanIn.Task.Sync.Channel.recv ch => pure (SelectWinner.recv r)
+    | _ ← recordingTimer clock 1 timerDoneRef
+        (LeanIn.Task.Join.resolve timerDone push ()) => pure SelectWinner.timed
+  let advanced ← monadLift (LeanIn.Runtime.HarnessClock.advance hc : IO Bool)
+  if advanced then
+    let _ ← LeanIn.Task.EAsync.ofAsync (awaitJoin timerDone)
+    pure ()
+  else
+    pure ()
+  let done ← monadLift (timerDoneRef.get : IO Bool)
+  return { winner := winner, timerLoser := done }
+
+/-- **SE2** — the channel-win two-branch select! probe. -/
+private def runSe2 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+  let timerDoneRef ← IO.mkRef false
+  let timerDone ← LeanIn.Task.Join.new
+  let push := Runtime.sharedPush e
+  let _ ← LeanIn.Task.Sync.Channel.trySend ch probePayload push
+  match ← Runtime.runVirtual hc e
+      (se2Body () hc clock ch timerDoneRef timerDone push) with
+  | .ok r =>
+    IO.println s!"awaitable|scenario=SE2|payload={probePayload}|\
+      winner={selectWinnerText r.winner}|\
+      timerLoser={timerLoserText r.timerLoser}"
+  | .error err =>
+    IO.eprintln s!"awaitcontrols: SE2 probe failed: {err}"
+    IO.println s!"awaitable|scenario=SE2|payload={probePayload}|winner=error|\
+      timerLoser=error"
+  return 0
+
+/-- Record a nested machine application's result and resolve its completion join. -/
+private def recordMachineResult
+    (cell : IO.Ref (Option (Except IO.Error Nat)))
+    (done : LeanIn.Task.Join Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (value : Except IO.Error Nat) : IO Unit := do
+  cell.set (some value)
+  LeanIn.Task.Join.resolve done push ()
+
+/-- The nested `async def` machine branch: sleeps two ticks on the harness clock, records its completion
+after the sleep returns, and delivers the payload. -/
+async def se3MachineBranch (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock)
+    (machineRef : IO.Ref (Option (Except IO.Error Nat)))
+    (machineDone : LeanIn.Task.Join Unit) : Nat := do
+  let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 2)
+  recordMachineResult machineRef machineDone push (.ok probePayload)
+  return probePayload
+
+/-- The outcome of the SE3 three-branch select! helper. -/
+structure Sel3Report where
+  winner : SelectWinner
+  send : LeanIn.Task.Sync.SendResult
+  channelLoser : Option (LeanIn.Task.Sync.RecvResult Nat)
+  machineLoser : Option (Except IO.Error Nat)
+
+/-- The three-branch helper: a plain compiler-free `def` containing the `select!` over a recording channel
+receive, a one-tick timer and a nested machine application, then a post-winner send and clock advance. -/
+private def sel3Helper (push : LeanIn.Task.Item → BaseIO Unit)
+    (hc : LeanIn.Runtime.HarnessClock) (clock : LeanIn.Runtime.Clock)
+    (ch : LeanIn.Task.Sync.Channel Nat)
+    (channelLoserRef : IO.Ref (Option (LeanIn.Task.Sync.RecvResult Nat)))
+    (channelLoserDone : LeanIn.Task.Join Unit)
+    (machineRef : IO.Ref (Option (Except IO.Error Nat)))
+    (machineDone : LeanIn.Task.Join Unit) : LeanIn.Task.Async Sel3Report := do
+  let winner ← select!
+    | r ← recordingRecv ch channelLoserRef
+        (LeanIn.Task.Join.resolve channelLoserDone push ()) =>
+        pure (SelectWinner.recv r)
+    | _ ← clock.sleep 1 => pure SelectWinner.timed
+    | r ← se3MachineBranch () push clock machineRef machineDone =>
+        pure (SelectWinner.machine r)
+  let sendRes ← LeanIn.Task.Sync.Channel.send ch probePayload
+  let _ ← awaitJoin channelLoserDone
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.HarnessClock.advance hc)
+  let _ ← awaitJoin machineDone
+  let channelLoser? ←
+    LeanIn.Task.Async.ofIO (channelLoserRef.get : IO (Option (LeanIn.Task.Sync.RecvResult Nat)))
+  let machineLoser? ←
+    LeanIn.Task.Async.ofIO (machineRef.get : IO (Option (Except IO.Error Nat)))
+  return { winner := winner, send := sendRes, channelLoser := channelLoser?
+           machineLoser := machineLoser? }
+
+/-- The compiled machine consuming the select!-using helper through the ascribed `awaitOp` route and
+keeping the binding live across a second `sleepRaw` suspension. -/
+async def se3Machine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (hc : LeanIn.Runtime.HarnessClock) (clock : LeanIn.Runtime.Clock)
+    (ch : LeanIn.Task.Sync.Channel Nat)
+    (channelLoserRef : IO.Ref (Option (LeanIn.Task.Sync.RecvResult Nat)))
+    (channelLoserDone : LeanIn.Task.Join Unit)
+    (machineRef : IO.Ref (Option (Except IO.Error Nat)))
+    (machineDone : LeanIn.Task.Join Unit) : Sel3Report := do
+  let out : Sel3Report := await (LeanIn.Async.awaitOp push
+    (sel3Helper push hc clock ch channelLoserRef channelLoserDone machineRef machineDone))
+  let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 1)
+  return out
+
+/-- **SE3** — the three-branch select! probe through the compiled machine-body route. -/
+private def runSe3 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+  let channelLoserRef ← IO.mkRef (none : Option (LeanIn.Task.Sync.RecvResult Nat))
+  let channelLoserDone ← LeanIn.Task.Join.new
+  let machineRef ← IO.mkRef (none : Option (Except IO.Error Nat))
+  let machineDone ← LeanIn.Task.Join.new
+  let push := Runtime.sharedPush e
+  match ← Runtime.runVirtual hc e
+      (se3Machine () push hc clock ch channelLoserRef channelLoserDone machineRef machineDone) with
+  | .ok r =>
+    IO.println s!"awaitable|scenario=SE3|payload={probePayload}|\
+      winner={selectWinnerText r.winner}|\
+      send={sendResultText r.send}|\
+      channelLoser={recvOptionText r.channelLoser}|\
+      machineLoser={machineOptionText r.machineLoser}"
+  | .error err =>
+    IO.eprintln s!"awaitcontrols: SE3 probe failed: {err}"
+    IO.println s!"awaitable|scenario=SE3|payload={probePayload}|winner=error|\
+      send=error|channelLoser=error|machineLoser=error"
+  return 0
+
+/-- The selecting task body for SE4: a plain `EAsync` body spawned via `Runtime.Handle.spawn`, opening the
+start gate and parking inside the two-branch `select!` over the recording channel receive and timer. -/
+private def se4SelectBody (_u : Unit) (clock : LeanIn.Runtime.Clock)
+    (ch : LeanIn.Task.Sync.Channel Nat)
+    (startGate : Gate)
+    (loserRef : IO.Ref (Option (LeanIn.Task.Sync.RecvResult Nat)))
+    (servedGate : Gate)
+    (timerDoneRef : IO.Ref Bool)
+    (timerGate : Gate) : LeanIn.Task.EAsync IO.Error Unit := do
+  monadLift (startGate.open : IO Unit)
+  let _winner ← select!
+    | r ← recordingRecv ch loserRef servedGate.open => pure (SelectWinner.recv r)
+    | _ ← recordingTimer clock 1 timerDoneRef timerGate.open => pure SelectWinner.timed
+  return ()
+
+/-- **SE4** — the cancelled-selecting-task probe: spawns the selecting body as the root of one
+`Handle.spawn` computation with a FIFO sentinel after it, cancels the handle after `parkedGate`, then
+releases a foreign stock-task thread to `trySend` the payload and advances the harness clock for the timer
+loser. Observes the handle cell (the cancellation value, first-wins over the select), the channel loser's
+recorded receive after the cancel, and the timer loser's completion after the advance. -/
+private def runSe4 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 1
+  let h := Runtime.handle e
+  let carriers ← Runtime.startCarriers e 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+  let startGate ← Gate.new
+  let parkedGate ← Gate.new
+  let sendGate ← Gate.new
+  let servedGate ← Gate.new
+  let timerGate ← Gate.new
+  let loserRecvRef ← IO.mkRef (none : Option (LeanIn.Task.Sync.RecvResult Nat))
+  let timerDoneRef ← IO.mkRef false
+  let push := Runtime.sharedPush e
+  let (handleCell?, loserRecv?, timerLoser?, foreignOk) ←
+    try
+      try
+        let handle ← Runtime.Handle.spawn h Runtime.Priority.normal
+          (se4SelectBody () clock ch startGate loserRecvRef servedGate timerDoneRef timerGate)
+        let sentinel : LeanIn.Task.EAsync IO.Error Unit := do
+          monadLift (parkedGate.open : IO Unit)
+        let _ ← Runtime.Handle.spawn h Runtime.Priority.normal sentinel
+        startGate.wait
+        parkedGate.wait
+        LeanIn.Task.Task.cancel handle push (.error (IO.userError "se4-cancelled"))
+        let foreignTask ← IO.asTask (do
+          sendGate.wait
+          let _ ← LeanIn.Task.Sync.Channel.trySend ch probePayload push
+          pure ()) _root_.Task.Priority.dedicated
+        sendGate.open
+        servedGate.wait
+        let advanced ← Runtime.HarnessClock.advance hc
+        if advanced then
+          timerGate.wait
+        let foreignOutcome ← IO.wait foreignTask
+        let foreignOk := match foreignOutcome with
+          | .error _ => false
+          | .ok () => true
+        let handleCell ← LeanIn.Task.Join.value? handle.cell
+        let loserRecv ← loserRecvRef.get
+        let timerLoser ← timerDoneRef.get
+        pure (handleCell, loserRecv, some timerLoser, foreignOk)
+      finally
+        try
+          carriers.stop
+        finally
+          carriers.join
+    catch err =>
+      IO.eprintln s!"awaitcontrols: SE4 probe failed: {err}"
+      pure (none, none, none, false)
+  let handleCellText : String :=
+    match handleCell? with
+    | none => "error"
+    | some (.ok ()) => "ok:unit"
+    | some (.error err) => s!"error:{err}"
+  let loserRecvText := recvOptionText loserRecv?
+  let timerLoserText : String :=
+    match timerLoser? with
+    | some true => "done"
+    | some false => "pending"
+    | none => "error"
+  let handleCellText := if foreignOk then handleCellText else "error"
+  let loserRecvText := if foreignOk then loserRecvText else "error"
+  let timerLoserText := if foreignOk then timerLoserText else "error"
+  IO.println s!"awaitable|scenario=SE4|payload={probePayload}|\
+    handleCell={handleCellText}|loserRecv={loserRecvText}|timerLoser={timerLoserText}"
+  return 0
+
 /-- **AC2** — the typed channel send probe: the un-ascribed send, the ascribed control, and the typed
 receive side, all driven through the public executor entry point. -/
 private def runAc2 : IO UInt32 := do
@@ -569,10 +885,15 @@ public def runAwaitControls (args : List String) : IO UInt32 := do
   | "--affinity-serve" :: _ => runAffinityProbe "AA1" false
   | "--affinity-close" :: _ => runAffinityProbe "AA2" true
   | "--cancel-not-withdrawn" :: _ => runAa3
+  | "--select-timer-first" :: _ => runSe1
+  | "--select-channel-first" :: _ => runSe2
+  | "--select-three-branch" :: _ => runSe3
+  | "--select-cancel-losers" :: _ => runSe4
   | _ =>
     IO.eprintln "awaitcontrols: expected --chan-recv-typed, --chan-send-typed, --spawn-join-typed, \
-      --race-timer-first, --race-loser-consumes, --affinity-serve, --affinity-close, or \
-      --cancel-not-withdrawn"
+      --race-timer-first, --race-loser-consumes, --affinity-serve, --affinity-close, \
+      --cancel-not-withdrawn, --select-timer-first, --select-channel-first, --select-three-branch, \
+      or --select-cancel-losers"
     return 2
 
 end LeanIn.Test

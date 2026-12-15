@@ -3,7 +3,7 @@
 # Awaitable channel receives, sends, spawn-and-join and mixed racing in compiled machines. See
 # tests/awaitable-contract.md.
 #
-# Eight scenarios. The compiled `async def` probe machines are run by the public `awaitcontrols` executable
+# Twelve scenarios. The compiled `async def` probe machines are run by the public `awaitcontrols` executable
 # as the root computation of `Runtime.runVirtual` against a fresh single-carrier executor and a fresh
 # in-memory harness clock, and the shell binds each compared value to the record's named field. Nothing here
 # reads a channel representation or a machine's internal state: every observation is a delivered result
@@ -28,6 +28,16 @@
 #   AA3  cancelling a parked awaited receive's handle does not withdraw the wait: the body is still served
 #        the message and completes, the handle cell keeps the cancellation value first-wins, and tryRecv
 #        after the serve finds the channel empty
+#   SE1  a two-branch select! over an empty channel receive and a one-tick timer selects the timer, sends the
+#        payload after the winner, and the still-parked losing receive consumes it
+#   SE2  a two-branch select! over a preloaded channel receive and a timer selects the channel with the
+#        received payload, and the losing timer stays live and completes when the harness clock advances
+#   SE3  a three-branch select! over channel receive, timer and a nested async def machine application,
+#        consumed from a compiled machine body through the ascribed awaitOp route, selects the timer and
+#        leaves the channel and machine losers live with each branch's own value type rendered
+#   SE4  cancelling a task parked inside a select! settles its handle cell with the cancellation value
+#        first-wins while both losers stay live: the channel loser consumes a later message and the timer
+#        loser fires on the harness clock advance
 #
 # Usage, from the repository root:
 #   nix develop -c bash tests/awaitable-contract.sh AC1
@@ -53,9 +63,9 @@ readonly watchdog="${LEANIN_AWAITABLE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_AWAITABLE_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  AC1 | AC2 | AJ1 | AR1 | AR2 | AA1 | AA2 | AA3) ;;
+  AC1 | AC2 | AJ1 | AR1 | AR2 | AA1 | AA2 | AA3 | SE1 | SE2 | SE3 | SE4) ;;
   *)
-    printf 'usage: %s AC1|AC2|AJ1|AR1|AR2|AA1|AA2|AA3\n' "$0" >&2
+    printf 'usage: %s AC1|AC2|AJ1|AR1|AR2|AA1|AA2|AA3|SE1|SE2|SE3|SE4\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -506,6 +516,185 @@ write_aa3_channel_control() {
   printf '%s\n' "$mutated" >"$dest"
 }
 
+# check_se1_rows <file> — the SE1 Then against the record in <file>.
+check_se1_rows() {
+  local file="$1" row payload winner send loser
+  row="$(single_tag_row "$file" awaitable)"
+  record_shape_is "$row" awaitable scenario payload winner send loserRecv ||
+    setup_error "SE1: the record is not the fixture's shape" \
+      "expected awaitable|scenario|payload|winner|send|loserRecv with nonempty fields: [$row]"
+  payload="$(field "$row" payload)" || setup_error "SE1: the record has no single nonempty payload field" "record: [$row]"
+  winner="$(field "$row" winner)" || setup_error "SE1: the record has no single nonempty winner field" "record: [$row]"
+  send="$(field "$row" send)" || setup_error "SE1: the record has no single nonempty send field" "record: [$row]"
+  loser="$(field "$row" loserRecv)" || setup_error "SE1: the record has no single nonempty loserRecv field" "record: [$row]"
+  [ "$(field "$row" scenario)" = "SE1" ] ||
+    setup_error "SE1: the record names scenario '$(field "$row" scenario)'" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "SE1: payload is not a decimal observation" "record: [$row]"
+  [ "$payload" = "41" ] ||
+    record_failure "SE1: the record's payload was '$payload', expected '41'"
+  [ "$winner" = "timed" ] ||
+    record_failure "SE1: the select winner was '$winner', expected 'timed'"
+  [ "$send" = "sent" ] ||
+    record_failure "SE1: the post-winner send reported '$send', expected 'sent'"
+  [ "$loser" = "value:$payload" ] ||
+    record_failure "SE1: the losing receive delivered '$loser', expected 'value:$payload' (the record's own payload)"
+}
+
+# check_se2_rows <file> — the SE2 Then against the record in <file>.
+check_se2_rows() {
+  local file="$1" row payload winner timer
+  row="$(single_tag_row "$file" awaitable)"
+  record_shape_is "$row" awaitable scenario payload winner timerLoser ||
+    setup_error "SE2: the record is not the fixture's shape" \
+      "expected awaitable|scenario|payload|winner|timerLoser with nonempty fields: [$row]"
+  payload="$(field "$row" payload)" || setup_error "SE2: the record has no single nonempty payload field" "record: [$row]"
+  winner="$(field "$row" winner)" || setup_error "SE2: the record has no single nonempty winner field" "record: [$row]"
+  timer="$(field "$row" timerLoser)" || setup_error "SE2: the record has no single nonempty timerLoser field" "record: [$row]"
+  [ "$(field "$row" scenario)" = "SE2" ] ||
+    setup_error "SE2: the record names scenario '$(field "$row" scenario)'" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "SE2: payload is not a decimal observation" "record: [$row]"
+  [ "$payload" = "41" ] ||
+    record_failure "SE2: the record's payload was '$payload', expected '41'"
+  [ "$winner" = "value:$payload" ] ||
+    record_failure "SE2: the select winner delivered '$winner', expected 'value:$payload' (the record's own payload)"
+  [ "$timer" = "done" ] ||
+    record_failure "SE2: the losing timer reported '$timer', expected 'done'"
+}
+
+# check_se3_rows <file> — the SE3 Then against the record in <file>.
+check_se3_rows() {
+  local file="$1" row payload winner send channel machine
+  row="$(single_tag_row "$file" awaitable)"
+  record_shape_is "$row" awaitable scenario payload winner send channelLoser machineLoser ||
+    setup_error "SE3: the record is not the fixture's shape" \
+      "expected awaitable|scenario|payload|winner|send|channelLoser|machineLoser with nonempty fields: [$row]"
+  payload="$(field "$row" payload)" || setup_error "SE3: the record has no single nonempty payload field" "record: [$row]"
+  winner="$(field "$row" winner)" || setup_error "SE3: the record has no single nonempty winner field" "record: [$row]"
+  send="$(field "$row" send)" || setup_error "SE3: the record has no single nonempty send field" "record: [$row]"
+  channel="$(field "$row" channelLoser)" || setup_error "SE3: the record has no single nonempty channelLoser field" "record: [$row]"
+  machine="$(field "$row" machineLoser)" || setup_error "SE3: the record has no single nonempty machineLoser field" "record: [$row]"
+  [ "$(field "$row" scenario)" = "SE3" ] ||
+    setup_error "SE3: the record names scenario '$(field "$row" scenario)'" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "SE3: payload is not a decimal observation" "record: [$row]"
+  [ "$payload" = "41" ] ||
+    record_failure "SE3: the record's payload was '$payload', expected '41'"
+  [ "$winner" = "timed" ] ||
+    record_failure "SE3: the select winner was '$winner', expected 'timed'"
+  [ "$send" = "sent" ] ||
+    record_failure "SE3: the post-winner send reported '$send', expected 'sent'"
+  [ "$channel" = "value:$payload" ] ||
+    record_failure "SE3: the losing channel receive delivered '$channel', expected 'value:$payload' (the record's own payload)"
+  [ "$machine" = "ok:$payload" ] ||
+    record_failure "SE3: the losing machine branch delivered '$machine', expected 'ok:$payload' (the record's own payload)"
+}
+
+# check_se4_rows <file> — the SE4 Then against the record in <file>.
+check_se4_rows() {
+  local file="$1" row payload handle loser timer
+  row="$(single_tag_row "$file" awaitable)"
+  record_shape_is "$row" awaitable scenario payload handleCell loserRecv timerLoser ||
+    setup_error "SE4: the record is not the fixture's shape" \
+      "expected awaitable|scenario|payload|handleCell|loserRecv|timerLoser with nonempty fields: [$row]"
+  payload="$(field "$row" payload)" || setup_error "SE4: the record has no single nonempty payload field" "record: [$row]"
+  handle="$(field "$row" handleCell)" || setup_error "SE4: the record has no single nonempty handleCell field" "record: [$row]"
+  loser="$(field "$row" loserRecv)" || setup_error "SE4: the record has no single nonempty loserRecv field" "record: [$row]"
+  timer="$(field "$row" timerLoser)" || setup_error "SE4: the record has no single nonempty timerLoser field" "record: [$row]"
+  [ "$(field "$row" scenario)" = "SE4" ] ||
+    setup_error "SE4: the record names scenario '$(field "$row" scenario)'" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "SE4: payload is not a decimal observation" "record: [$row]"
+  [ "$payload" = "41" ] ||
+    record_failure "SE4: the record's payload was '$payload', expected '41'"
+  [ "$handle" = "error:se4-cancelled" ] ||
+    record_failure "SE4: the handle cell settled to '$handle', expected 'error:se4-cancelled'"
+  [ "$loser" = "value:$payload" ] ||
+    record_failure "SE4: the losing channel receive delivered '$loser', expected 'value:$payload' (the record's own payload)"
+  [ "$timer" = "done" ] ||
+    record_failure "SE4: the losing timer reported '$timer', expected 'done'"
+}
+
+# write_se2_loser_control <dest> — a copy of the SE2 record whose winner field is replaced with the losing
+# timer's `timed` rendering while the payload token remains present elsewhere in the record.
+write_se2_loser_control() {
+  local dest="$1" row payload winner mutated
+  row="$(single_tag_row "$out" awaitable)"
+  payload="$(field "$row" payload)" ||
+    setup_error "$scenario control: the record has no single nonempty payload field" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "$scenario control: payload is not a decimal observation" "record: [$row]"
+  winner="$(field "$row" winner)" ||
+    setup_error "$scenario control: the record has no single nonempty winner field" "record: [$row]"
+  [ "$winner" = "value:$payload" ] ||
+    setup_error "$scenario control: the record's winner is not value:<payload>" "record: [$row]"
+  mutated="${row/winner=$winner/winner=timed}"
+  [ "$mutated" != "$row" ] ||
+    setup_error "$scenario control: the winner-field mutation changed nothing" "record: [$row]"
+  printf '%s\n' "$mutated" >"$dest"
+}
+
+# write_se3_machine_control <dest> — a copy of the SE3 record whose machineLoser field is replaced with the
+# channel branch's `value:<payload>` rendering, a shape an Except IO.Error Nat branch cannot produce, while
+# the payload token remains present elsewhere in the record.
+write_se3_machine_control() {
+  local dest="$1" row payload machine mutated
+  row="$(single_tag_row "$out" awaitable)"
+  payload="$(field "$row" payload)" ||
+    setup_error "$scenario control: the record has no single nonempty payload field" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "$scenario control: payload is not a decimal observation" "record: [$row]"
+  machine="$(field "$row" machineLoser)" ||
+    setup_error "$scenario control: the record has no single nonempty machineLoser field" "record: [$row]"
+  [ "$machine" = "ok:$payload" ] ||
+    setup_error "$scenario control: the record's machineLoser is not ok:<payload>" "record: [$row]"
+  mutated="${row/machineLoser=$machine/machineLoser=value:$payload}"
+  [ "$mutated" != "$row" ] ||
+    setup_error "$scenario control: the machineLoser-field mutation changed nothing" "record: [$row]"
+  printf '%s\n' "$mutated" >"$dest"
+}
+
+# write_se4_handle_control <dest> — a copy of the SE4 record whose handleCell field is the body's completion
+# shape `ok:value:<payload>` instead of the cancellation value, with the payload and value tokens still
+# present elsewhere in the record.
+write_se4_handle_control() {
+  local dest="$1" row payload handle mutated
+  row="$(single_tag_row "$out" awaitable)"
+  payload="$(field "$row" payload)" ||
+    setup_error "$scenario control: the record has no single nonempty payload field" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "$scenario control: payload is not a decimal observation" "record: [$row]"
+  handle="$(field "$row" handleCell)" ||
+    setup_error "$scenario control: the record has no single nonempty handleCell field" "record: [$row]"
+  [ "$handle" = "error:se4-cancelled" ] ||
+    setup_error "$scenario control: the record's handleCell is not 'error:se4-cancelled'" "record: [$row]"
+  mutated="${row/handleCell=$handle/handleCell=ok:value:$payload}"
+  [ "$mutated" != "$row" ] ||
+    setup_error "$scenario control: the handleCell-field mutation changed nothing" "record: [$row]"
+  printf '%s\n' "$mutated" >"$dest"
+}
+
+# write_se4_channel_control <dest> — a copy of the SE4 record whose loserRecv field is the waiter-skipped
+# reading `error` (no delivered receive result recorded) instead of `value:<payload>`, with the payload
+# token still present elsewhere in the record.
+write_se4_channel_control() {
+  local dest="$1" row payload loser mutated
+  row="$(single_tag_row "$out" awaitable)"
+  payload="$(field "$row" payload)" ||
+    setup_error "$scenario control: the record has no single nonempty payload field" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "$scenario control: payload is not a decimal observation" "record: [$row]"
+  loser="$(field "$row" loserRecv)" ||
+    setup_error "$scenario control: the record has no single nonempty loserRecv field" "record: [$row]"
+  [ "$loser" = "value:$payload" ] ||
+    setup_error "$scenario control: the record's loserRecv is not value:<payload>" "record: [$row]"
+  mutated="${row/loserRecv=$loser/loserRecv=error}"
+  [ "$mutated" != "$row" ] ||
+    setup_error "$scenario control: the loserRecv-field mutation changed nothing" "record: [$row]"
+  printf '%s\n' "$mutated" >"$dest"
+}
+
 # write_ar1_loser_control <dest> — a copy of the AR1 record whose winner field is the loser's
 # `msg:value:<payload>` shape while the payload token remains present elsewhere in the record.
 write_ar1_loser_control() {
@@ -621,6 +810,75 @@ run_aa3() {
   fi
 }
 
+run_se1() {
+  build_and_run --select-timer-first
+  check_se1_rows "$out"
+  [ "${#failures[@]}" -eq 0 ] || return 0
+  write_control permute winner "$tmp/se1-permute.txt"
+  if ! capture_check check_se1_rows "$tmp/se1-permute.txt"; then
+    setup_error "SE1: the checker rejected a field-order permutation of a well-formed record set" \
+      "the parser must address records by field, not by position"
+  fi
+  write_control mutate loserRecv "$tmp/se1-mutate.txt"
+  if capture_check check_se1_rows "$tmp/se1-mutate.txt"; then
+    setup_error "SE1: the checker accepted a record whose loserRecv no longer names the payload" \
+      "the losing-receive assertion must bind the consumed value to the record's own payload field"
+  fi
+}
+
+run_se2() {
+  build_and_run --select-channel-first
+  check_se2_rows "$out"
+  [ "${#failures[@]}" -eq 0 ] || return 0
+  write_control permute winner "$tmp/se2-permute.txt"
+  if ! capture_check check_se2_rows "$tmp/se2-permute.txt"; then
+    setup_error "SE2: the checker rejected a field-order permutation of a well-formed record set" \
+      "the parser must address records by field, not by position"
+  fi
+  write_se2_loser_control "$tmp/se2-loser-mutate.txt"
+  if capture_check check_se2_rows "$tmp/se2-loser-mutate.txt"; then
+    setup_error "SE2: the checker accepted a record whose winner is the losing timer's rendering" \
+      "the winner assertion must bind the winner to the channel branch's value:<payload> rendering"
+  fi
+}
+
+run_se3() {
+  build_and_run --select-three-branch
+  check_se3_rows "$out"
+  [ "${#failures[@]}" -eq 0 ] || return 0
+  write_control permute machineLoser "$tmp/se3-permute.txt"
+  if ! capture_check check_se3_rows "$tmp/se3-permute.txt"; then
+    setup_error "SE3: the checker rejected a field-order permutation of a well-formed record set" \
+      "the parser must address records by field, not by position"
+  fi
+  write_se3_machine_control "$tmp/se3-machine-mutate.txt"
+  if capture_check check_se3_rows "$tmp/se3-machine-mutate.txt"; then
+    setup_error "SE3: the checker accepted a record whose machineLoser has a shape its branch type cannot produce" \
+      "the machine-branch assertion must require ok:<payload> and must not be satisfied by the channel branch's value:<payload> shape"
+  fi
+}
+
+run_se4() {
+  build_and_run --select-cancel-losers
+  check_se4_rows "$out"
+  [ "${#failures[@]}" -eq 0 ] || return 0
+  write_control permute handleCell "$tmp/se4-permute.txt"
+  if ! capture_check check_se4_rows "$tmp/se4-permute.txt"; then
+    setup_error "SE4: the checker rejected a field-order permutation of a well-formed record set" \
+      "the parser must address records by field, not by position"
+  fi
+  write_se4_handle_control "$tmp/se4-handle-mutate.txt"
+  if capture_check check_se4_rows "$tmp/se4-handle-mutate.txt"; then
+    setup_error "SE4: the checker accepted a record whose handleCell names the body's completion shape" \
+      "the handle assertion must require error:se4-cancelled and must not be satisfied by ok:value:<payload> tokens present elsewhere"
+  fi
+  write_se4_channel_control "$tmp/se4-channel-mutate.txt"
+  if capture_check check_se4_rows "$tmp/se4-channel-mutate.txt"; then
+    setup_error "SE4: the checker accepted a record whose loserRecv is the waiter-skipped reading 'error'" \
+      "the channel-loser assertion must bind the delivered receive result to value:<payload>"
+  fi
+}
+
 run_ac1() {
   build_and_run --chan-recv-typed
   check_ac1_rows "$out"
@@ -715,6 +973,10 @@ case "$scenario" in
   AA1) run_aa1 ;;
   AA2) run_aa2 ;;
   AA3) run_aa3 ;;
+  SE1) run_se1 ;;
+  SE2) run_se2 ;;
+  SE3) run_se3 ;;
+  SE4) run_se4 ;;
 esac
 
 report_failures
