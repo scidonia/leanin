@@ -191,7 +191,7 @@ A few smaller ones belong here because they cross workstreams:
 
 - The generated CA and TLS fixture live in one place (`tests/tls-fixture*`), owned by N4.
 - `lakefile.lean` and `LeanIn/Net.lean` are append points for N2, N4 and N7; merge order N2 → N3 → N4 → N7 keeps even those rebases trivial. They are not gates.
-- `LeanIn/Exe/TcpClient.lean` belongs to N2; the claim's contract (C1) gets its own executable rather than a second mode there. `LeanIn/Test/Control.lean` belongs to N3 for this wave; no other workstream adds a mode there. This plan file is the conductor's: a workstream reports gate evidence rather than editing it.
+- `LeanIn/Exe/TcpClient.lean` belongs to N2; the claim's contract (C1) gets its own executable rather than a second mode there. `LeanIn/Test/Control.lean` belongs to N3 for this wave; no other workstream adds a mode there. This plan file belongs to the coordinating session: a workstream reports gate evidence rather than editing it.
 
 ## 7. Out of scope
 

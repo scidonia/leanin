@@ -346,7 +346,7 @@ ______________________________________________________________________
 | Even verified kernels assume scheduler fairness          | a fairness claim would be novel, not routine             | state fairness as a hypothesis; P9 off the critical path                                        |
 | Single carrier does not fix blocking, and makes it worse | M4 is forced, not optional                               | M4 is small and scheduled immediately after M3                                                  |
 | Scope creep into "reimplementing Tokio"                  | unbounded                                                | §1's four items; everything else named out of scope                                             |
-| `iris-lean` does not build on 4.35.0-rc3                 | Rocq fallback needed for v2 proofs                       | verify in M1; `~/.opam/rocq-9` has `coq-iris 4.4.0` and `rocq-iris dev 2026-06-04`              |
+| `iris-lean` does not build on 4.35.0-rc3                 | Rocq fallback needed for v2 proofs                       | verify in M1; the local Rocq 9 switch has `coq-iris 4.4.0` and `rocq-iris dev 2026-06-04`              |
 
 ______________________________________________________________________
 
