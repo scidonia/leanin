@@ -13,9 +13,11 @@ committed step yields until the loop reports the result.
 
 A successful launch is a `Process`, an opaque handle. `pid` reports the child's decimal pid, `wait` awaits one
 `Termination` (`exited` with the child's own status, or `signalled` with the signal number), and `kill` delivers
-a signal to a live child. `stdin`, `stdout` and `stderr` are pure accessors to the child's three adopted
-connections; pair them with `LeanIn.Net.Pipe.connectedStream` to read and write bytes through the existing pipe
-path, exactly as for any other adopted end.
+a signal to a live child. `stdin`, `stdout` and `stderr` are pure accessors returning `some` for a managed pipe
+end and `none` for a caller-owned inherited descriptor; pair a `some` with `LeanIn.Net.Pipe.connectedStream` to
+read and write bytes through the existing pipe path, exactly as any other adopted end. `spawn`'s stdio ends each
+optionally carry a caller-owned fd (`stdinFd`/`stdoutFd`/`stderrFd`, `none` = the managed pipe); the runtime
+never closes a caller-owned fd.
 
 The environment is explicit:
 
@@ -79,7 +81,8 @@ number. The two are distinct values. -/
 abbrev Termination := LeanIn.Runtime.ProcessTermination
 
 /-- A launched child process. The representation is private to the runtime: this module exposes the pid, the
-three stdio connections, `wait` and `kill`, and nothing that could construct or corrupt a handle. -/
+stdio ends (a managed pipe connection, or `none` for a caller-owned inherited descriptor), `wait` and `kill`,
+and nothing that could construct or corrupt a handle. -/
 abbrev Process := LeanIn.Runtime.ProcessHandle
 
 /-- Capture a typed runtime failure as a value on the launch's own channel. A local loop or registration

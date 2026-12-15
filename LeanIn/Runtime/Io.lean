@@ -1172,7 +1172,8 @@ private opaque spec : Spec := specImpl
 end ProcessHandle
 
 /-- **A child process the shim launched.** Like `Conn`, its representation is private; `LeanIn.Net.Process`
-exposes the pid, the three stdio connections, the termination wait, and the kill operation. -/
+exposes the pid, the stdio ends (`some` managed pipe connection or `none` for a caller-owned inherited
+descriptor), the termination wait, and the kill operation. -/
 def ProcessHandle : Type := (ProcessHandle.spec).ty
 
 private def ProcessHandle.ofImpl (h : ProcessHandleImpl) : ProcessHandle := (ProcessHandle.spec).ofImpl h
