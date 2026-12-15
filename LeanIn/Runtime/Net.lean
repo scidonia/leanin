@@ -204,6 +204,61 @@ the close-specific `IO.Error` and the descriptor is never duplicated or adopted.
 def Conn.rehome (c : Conn) (target : Io.CarrierLoop) : Task.EAsync IO.Error Conn :=
   Io.rehome c target
 
+/-- **The process's own standard output as an async connection.** The first awaiting call adopts descriptor `1`
+on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
+the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
+again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
+`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
+whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
+performs no adoption at all.
+
+`selfStdout` is the same full stream record as every other carrier: pair the returned connection with
+`LeanIn.Net.Pipe.connectedStream`, whose `recv?` field is present, but reading your own output channel has no
+sensible consumer, so that cancelable-read field is available and not expected to be driven on this end. The
+record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
+queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
+sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. -/
+def selfStdout : Task.EAsync IO.Error Conn :=
+  Io.selfStdoutEntry
+
+/-- **The process's own standard input as an async connection.** The first awaiting call adopts descriptor `0`
+on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
+the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
+again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
+`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
+whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
+performs no adoption at all.
+
+`selfStdin` is the full stream record: pair the returned connection with `LeanIn.Net.Pipe.connectedStream`,
+whose `recv?` field is present, so cancelable reads are available on the input channel. A send on the returned
+connection, when used, follows the same whole-send rule as the output channels: one send is one `uv_write`, libuv
+queues concurrent writes in FIFO whole-request order, and grouping across separate sends is caller discipline
+rather than a runtime guarantee. -/
+def selfStdin : Task.EAsync IO.Error Conn :=
+  Io.selfStdinEntry
+
+/-- **The process's own standard error as an async connection.** The first awaiting call adopts descriptor `2`
+on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
+the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
+again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
+`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
+whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
+performs no adoption at all.
+
+`selfStderr` is the same full stream record as every other carrier: pair the returned connection with
+`LeanIn.Net.Pipe.connectedStream`, whose `recv?` field is present, but reading your own error channel has no
+sensible consumer, so that cancelable-read field is available and not expected to be driven on this end. The
+record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
+queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
+sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. -/
+def selfStderr : Task.EAsync IO.Error Conn :=
+  Io.selfStderrEntry
+
 /-! ## The pinned boundary
 
 A pinned computation belongs to the carrier that owns its connection. Its representation is one runtime step
@@ -211,6 +266,14 @@ plus the connection's environment, and it is file-private: a consumer holds a `P
 `Monad`/`MonadExcept`, and hands it back to a route in this file. The only way across to the shared side is the
 typed crossing below, and the only way to run arbitrary IO on the owner is `PinnedConn.awaitLeaf`, which
 settles the completion through the connection owner's close registration so it resumes on that owner's carrier.
+
+The outbound counterpart of the serving routes is `Runtime.connectPinned`: one call dials a TCP connection
+born pinned on the verified owner lane, runs the caller's `PinnedConn → Pinned (Except IO.Error α)` body there
+for the whole connection episode, and closes the connection when the body exits — on its return and on its
+failure. Dial failures travel on `Io.ConnectFailure`; the body's outcome is the two-arm `PinnedBodyExit`, whose
+`done` arm carries the body's value with the connection finished and whose `lost` arm carries the typed cause to
+redial. The route adds no select set, timer arm or wake primitive: the body parks on this module's existing
+`PinnedConn` operations.
 -/
 
 /-- The error an owner-side waiter reports when the connection owner's executor closed before the awaited work
@@ -970,6 +1033,90 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
                   let _ ← ctx.resumeShared bodyItem
                   pure ()⟩
 
+/-- Put a spawned arm's computation on the connection owner's pinned lane. The spawn's own first step uses the
+owner's local route, whose ring a sibling carrier can steal; this placement enqueues the arm body on the
+owner's pinned lane, which only the owner takes, and returns its outcome on that lane. -/
+private def onOwnerLane {α : Type} (env : PinnedEnv) (a : Pinned α) : Pinned α := do
+  match ← Pinned.placeOn env.owner .strict (Pinned.run a env) with
+  | .ok v => pure v
+  | .error e => throw e
+
+/-- **Race two pinned computations; return the arm that settled first.** A generic two-arm composition —
+`inl` carries arm `a`'s value and `inr` carries arm `b`'s — with no N-arm widening and no new settlement
+machinery. The race's own step must be on the connection owner's lane, which both `Pinned.spawn` guards check:
+an absent or foreign firing identity is refused through the pinned error channel exactly as `Pinned.spawn`
+refuses. Both arms are spawned through `Pinned.spawn` before the race registers and parks, and each spawned
+arm's computation is routed onto the owner's pinned lane with `Pinned.placeOn` before the arm body runs, so a
+sibling carrier's steal cannot move an arm off the owner lane. Both arms' completions land on the owner's pinned
+lane: a connection read through the connection's recorded delivery route, a channel await that crosses the
+shared side through `Pinned.awaitShared`'s `cleanupPush` inside the spawned arm.
+
+The race withdraws no arm and cancels no loser — this is select's first-wins discipline rather than racing
+cancellation. **Loser classes.** A *mid-completion loser* is an arm whose completion lands after the other arm
+already won: the arm has finished its leaf and its result is discarded by the first-wins claim; when the read
+arm loses, the abandoned-read caveat applies (its bytes were consumed and are dropped). A *parked loser* is an
+arm still parked when the race settles: it stays parked and settles later through its own operation's path — a
+channel receiver through its own retry/close hook, a parked read through its recorded delivery route — with no
+registration withdrawn by the race. Detached loser children keep running on the owner lane until their own
+operations settle, and their late outcome is discarded by the same claim.
+
+**One native read slot on the connection.** The rule below is about the connection's single native read slot, not
+about the pinned lane: a raw read admitted on one connection is single-slot at the native layer, while raw read
+registrations themselves never replace one another — they stay ticketed in the registry, with an overflow pool of
+4096 entries alongside it. Because the race withdraws no arm and offers no withdrawal verb, a losing read's
+registration stays live until it is withdrawn or the connection closes. A fresh read admitted while a loser is
+still parked — a re-issued race with a fresh connection read arm, or a plain re-read — is allowed and retickets
+the connection's read slot to itself: bytes, end of stream and socket errors arriving from then on are delivered
+to the newest read, and the earlier parked read never completes. Without a newer read the loser remains the
+current ticket, so the next bytes, end of stream or error complete it and its outcome is discarded as above. A
+queued socket-error event still closes the connection even when its ticket was already superseded. Repeated
+un-withdrawn losers accumulate in the context's overflow pool until the connection closes and its entries go
+with it.
+
+**Race-window invariants.** Both arms are spawned (their first steps enqueued) and their arm bodies are placed
+on the owner's pinned lane before the race registers and parks; both arm cells are stateful and observed with
+`Task.Join.onReady`, so a completion that lands in the arm-to-park window is either seen immediately or
+registered on the cell rather than lost. The race registers its own closed settlement item through
+`env.onStopItem` before it parks, and both join handlers commit their winner item through `env.commitStop`
+against that one shared first-wins registration (the `Pinned.await` settlement shape), with the result item
+carried by `ctx` onto the owner's pinned lane: every completion item and the close's closed item compete in one
+transition, only one item reaches the owner's carrier, and exactly one continuation fires on any interleaving.
+A refused registration means the close already took the registrations, so the race settles with the closed
+error inline and exactly once. -/
+def race2 {α β : Type} (a : Pinned α) (b : Pinned β) : Pinned (α ⊕ β) :=
+  Pinned.ofRun fun env => do
+    let ta ← Pinned.run (Pinned.spawn (onOwnerLane env a)) env
+    let tb ← Pinned.run (Pinned.spawn (onOwnerLane env b)) env
+    let implA := PinnedTask.toImpl ta
+    let implB := PinnedTask.toImpl tb
+    ⟨fun k ctx => do
+      -- The race's own closed item is armed before the step can park: the stop section places it on the
+      -- owner's lane, where it fires the continuation once with the closed error. A refused registration means
+      -- the close already took its registrations, so the race settles closed on this carrier instead.
+      let closedItem : Task.Item :=
+        Task.Item.ofDeferred ctx fun ctx'' => k (.error closedError) ctx''
+      -- Both arm cells and the close share this one registration: the first accepted commit retires it and
+      -- queues the sole result item on the owner's pinned lane, while a refused commit means the settlement
+      -- was already claimed and queues nothing. The result item fires the continuation on the owner's lane
+      -- exactly once (the `Pinned.await` settlement shape).
+      match ← env.onStopItem closedItem with
+      | none => k (.error closedError) ctx
+      | some stopId =>
+          let resultA (r : Except IO.Error α) : Task.Item :=
+            Task.Item.ofDeferred ctx fun ctx'' => k (match r with
+              | .ok v => .ok (.inl v)
+              | .error e => .error e) ctx''
+          let resultB (r : Except IO.Error β) : Task.Item :=
+            Task.Item.ofDeferred ctx fun ctx'' => k (match r with
+              | .ok v => .ok (.inr v)
+              | .error e => .error e) ctx''
+          Task.Join.onReady implA.handle.cell ctx fun r _ => do
+            let _ ← env.commitStop stopId (resultA r)
+            pure ()
+          Task.Join.onReady implB.handle.cell ctx fun r _ => do
+            let _ ← env.commitStop stopId (resultB r)
+            pure ()⟩
+
 end Pinned
 
 /-- **The `ConnectedStream` shape for a pinned connection.** Same field names and outcome shapes as
@@ -977,12 +1124,13 @@ end Pinned
 channel, `IO.Error`, because `Pinned`'s representation fixes it (`Pinned.run : PinnedEnv →
 Task.EAsync IO.Error α`), so a second type parameter could never vary.
 
-`recv?` is deliberately omitted: the landed field's outcome contract (outer `none` is the caller's stop;
-expiry reports a typed `.deadline` on `ε`) calls for a stop-raced read, and the pinned route has none —
-`PinnedConn.recvTimeout` races deadline against read only, and `Io.recvTimeoutRaw` takes no stop handle.
-Offering `recv?` here would either give the same shape a different outer-`none` meaning under the same shape or
-fabricate a stop; `recvTimeout` remains a direct `PinnedConn` operation, and the twin reader deliberately offers
-no cancelable read either.
+`recv?`, when present, is the stop-raced receive of the route: its field shape carries no stop handle, clock or
+deadline because the pinned route's stop is the owner executor's close arbitration, not a caller-supplied stop
+handle; its outcome contract matches `Conn.recv?`'s — outer `none` is the stop winner (the owner executor's
+close), `some none` is end of stream, `some (some bytes)` is data, and a read failure travels on the pinned
+`IO.Error` channel. `none` means the carrier offers no stop-raced read, so there is no field to call and nothing
+is refused here; `PinnedConn.stream` wires `PinnedConn.recv?` into the field. `PinnedConn.recvTimeout` remains a
+direct `PinnedConn` operation, and the twin reader deliberately offers no cancelable read.
 
 Every field is a connection-bound pinned operation, so it keeps that operation's owner-lane boundary: a step
 that is not the connection's owner is refused through the landed `laneRefusal` two-case guard before the socket
@@ -990,6 +1138,12 @@ is touched, and no field adds a refusal rule or a crossing to the shared side. -
 structure PinnedStream (α : Type) where
   /-- Receive up to a requested number of bytes; `none` is end of stream, which is not a failure. -/
   read : α → UInt64 → Pinned (Option ByteArray)
+  /-- **Stop-raced receive**, when the carrier offers one: the caller supplies only the request size, because
+  the pinned route's stop is the owner executor's close arbitration rather than a stop handle. The outcome is
+  `PinnedConn.recv?`'s: outer `none` is the stop winner, `some none` is end of stream, `some (some bytes)` is
+  data, and a read failure travels on the pinned `IO.Error` channel. `none` means the carrier offers no
+  stop-raced read. -/
+  recv? : Option (α → UInt64 → Pinned (Option (Option ByteArray))) := none
   /-- Send one buffer and report the whole buffer's size (`bytes.size`): `write` reports the whole buffer
   because native TCP writes are unbuffered. -/
   write : α → ByteArray → Pinned Nat
@@ -1023,6 +1177,68 @@ def recv (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) 
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.recv"
     Io.recv (PinnedConn.raw pc) size
+
+/-- **The stop-raced receive, pinned.** One read submitted through `Io.recvRaw`, raced against the owner
+executor's close on the standing `PinnedEnv.onStopItem`/`commitStop` arbitration that `Pinned.sleep`,
+`Pinned.await` and `PinnedConn.awaitLeaf` use. The outcome contract matches unpinned `Conn.recv?`: outer `none`
+is the stop winner (here the owner executor's close), `some none` is end of stream, `some (some bytes)` is data,
+and the read's `IO.Error` travels the pinned error channel, catchable with `Pinned.handle`.
+
+The closed settlement item is registered before the read is submitted and before the step can park, so there is
+no window in which a close can fire without taking the registration; a refused registration means the close
+already took its registrations, so the stop outcome is returned inline without submitting a read. The read's
+completion commits its result item through the same registration, first-wins against the close in one
+transition; a refused commit means the close already owns the settlement, and the read's result is dropped. The
+parked cell is stateful, so a completion landing between the arm and the park is read rather than lost — there
+is no lost-wake window in either order.
+
+**The abandoned-read caveat.** In `Conn.recv?`'s class: a stop winner leaves the underlying read in flight,
+because the raw read registration has no stop-to-cancellation observer and the close does not withdraw it; when
+that read later completes, its bytes are consumed from the socket into an outcome nobody observes — dropped.
+The read registration's own outcome is refused by the one-shot commit because the close already placed the
+closed settlement.
+
+The connection's native read layer holds a single read slot, and registrations on it are ticketed: registering
+another raw read never replaces this read's registration, but admitting a fresh read — another `recv?` or
+`recv` call, or a new race with a fresh connection read arm — retickets the read slot to the newer read. Bytes,
+end of stream and socket errors arriving after that admission are delivered to the newest read, and the older
+parked read never completes; its raw registration stays live in the ticketed registry until the connection
+closes, since no withdrawal verb exists, and repeated un-withdrawn reads accumulate in the context's overflow
+pool (4096 entries) with the connection's entries. Without a newer read the parked read stays the current ticket
+and the next bytes, end of stream or error complete it, with its outcome dropped when the stop already won. A
+queued socket-error event closes the connection even when its ticket was already superseded. -/
+def recv? (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option (Option ByteArray)) :=
+  Pinned.ofRun fun env => do
+    PinnedConn.requireOwner pc "PinnedConn.recv?"
+    ⟨fun k ctx => do
+      let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error (Option (Option ByteArray)))))
+      -- The closed settlement is registered before the read is submitted and before this step can park: the
+      -- stop section places the closed item on the owner's lane, which publishes the stop outcome and enqueues
+      -- any parked awaiter on that owner's own queue. A refused registration means the close already took its
+      -- registrations, so this call settles stop inline instead of submitting a read nothing could settle.
+      let closedItem : Task.Item :=
+        Task.Item.ofIndexed none (fun i => do
+          let _ ← Task.Join.resolveFirst? cell (ctx.routeAt i) (.ok none)
+          pure ())
+      let some stopId ← env.onStopItem closedItem | k (.ok none) ctx
+      -- The read completion may arrive on whichever thread the connection's delivery route runs it on. A
+      -- settlement commits its result item through the close registration: the commit retires the registration
+      -- and queues the item on the owner's lane, while a refusal means the stop section already placed the
+      -- closed item. Nothing is published here, so the cell is written only by the item that won the
+      -- arbitration.
+      let settle (outcome : Except IO.Error (Option (Option ByteArray))) : IO Unit := do
+        let item : Task.Item :=
+          Task.Item.ofIndexed none (fun i => do
+            let _ ← Task.Join.resolveFirst? cell (ctx.routeAt i) outcome
+            pure ())
+        let _ ← env.commitStop stopId item
+        pure ()
+      let _ ← Io.recvRaw (PinnedConn.raw pc) size (fun r => settle (match r with
+        | .ok data => .ok (some data)
+        | .error e => .error e))
+      (Task.Async.await (show Task.Task (Except IO.Error (Option (Option ByteArray))) from
+        ⟨cell, ctx.cancel⟩)).step
+        (fun r ctx' => k r ctx') ctx⟩
 
 /-- **Receive raw, pinned.** End of stream is `none`, which is not a failure. The completion follows the
 connection's recorded delivery route (`Conn.deliver`): the accepting worker's pinned lane for a
@@ -1123,12 +1339,14 @@ def close (pc : PinnedConn) : Pinned Unit :=
     monadLift (Io.close (PinnedConn.raw pc))
 
 /-- **The pinned stream dictionary over a `PinnedConn`.** Each field is the landed owner-gated operation
-verbatim: `read` is `PinnedConn.recv`, `write` is `PinnedConn.send` reporting the whole buffer because native
-TCP writes are unbuffered, `flush` completes without a socket operation, and `close` is `PinnedConn.close`. The
+verbatim: `read` is `PinnedConn.recv`, `recv?` is `some (PinnedConn.recv?)` — the stop-raced receive settled
+against the owner executor's close — `write` is `PinnedConn.send` reporting the whole buffer because native TCP
+writes are unbuffered, `flush` completes without a socket operation, and `close` is `PinnedConn.close`. The
 dictionary adds no guard, no completion route and no monad crossing; each field refuses and resumes exactly as
 its direct operation does. -/
 def stream : PinnedStream PinnedConn where
   read  := fun pc size => recv pc size
+  recv? := some (fun pc size => PinnedConn.recv? pc size)
   write := fun pc bytes => do send pc bytes; pure bytes.size
   flush := fun _ => Pinned.ret ()
   close := fun pc => close pc
@@ -1276,8 +1494,9 @@ decreasing_by
 
 /-- **The pinned twin of the buffered reader.** Same shape and retention contract as the landed `BufReader`: it
 reads the requested bytes across however many short `PinnedStream.read` calls the stream produces, and keeps
-bytes delivered past the request in `unread` for the next read. It deliberately offers no cancelable read: the
-pinned record omits `recv?` (see `PinnedStream`), so there is no stop-raced read to twin. -/
+bytes delivered past the request in `unread` for the next read. It deliberately offers no cancelable read: no
+current caller needs a cancelable buffered read, and a twin over the stream's `recv?` field is a trivial
+follow-on composition, not part of this reader's contract. -/
 structure PinnedBufReader (α : Type) where
   /-- The stream this reader draws bytes from. -/
   stream : PinnedStream α
@@ -2384,6 +2603,143 @@ def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
     (fun id => Sched.Executor.OwnerStop.cancel cap id))
+
+/-- **The outcome of one outbound pinned connection episode.** Two arms, not a boolean: a consumer's retry
+loop distinguishes a body that ended with the connection finished from a connection that was lost and must be
+dialled again. The distinction is a stated consumer requirement, so narrowing it to one arm or a boolean
+changes the contract.
+
+`done value` means the body returned its own result and the connection is finished; `lost cause` carries the
+typed `IO.Error` cause of an episode that did not end normally, including a body that returned or threw an
+error on the pinned channel, and is the arm that tells the retry loop to redial. -/
+inductive PinnedBodyExit (α : Type) where
+  /-- The body ended normally on its own, and the connection is done. -/
+  | done (value : α)
+  /-- The episode was lost with a typed cause, and the caller redials. -/
+  | lost (cause : IO.Error)
+
+/-- The refusal a pinned TCP connect-and-run producer's owner checks report. A local failure of the producer
+rather than a libuv cause: the calling step or the connection's returned identity could not be verified against
+the supplied executor and worker. -/
+private def connectPinnedRefusal (detail : String) : Io.ConnectFailure :=
+  .local s!"Runtime.connectPinned: {detail}"
+
+/-- Run one `BaseIO` action inside the connect-and-run producer's `ConnectFailure` channel, reporting a raised
+error as the local cause it is. -/
+private def liftConnectPinnedBaseIO {α : Type} (act : BaseIO α) :
+    Task.EAsync Io.ConnectFailure α :=
+  ⟨fun k ctx => do
+    let r ← try pure (.ok (← (liftM act : IO α)))
+      catch err => pure (.error (connectPinnedRefusal (toString err)))
+    k r ctx⟩
+
+/-- Run a pinned body step without letting its `IO.Error` channel escape the producer: both the returned
+`.error` value and a thrown computation failure arrive as an `Except` value so the connection is still closed
+before the episode outcome is reported. -/
+private def capturePinnedBody {α : Type} (a : Task.EAsync IO.Error α) :
+    Task.EAsync Io.ConnectFailure (Except IO.Error α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v => .ok (.ok v)
+    | .error e => .ok (.error e)) ctx') ctx⟩
+
+/-- Run one `IO` action, reporting a raised exception as an `Except` value rather than on the producer's
+`ConnectFailure` channel; used for the episode's unconditional close. -/
+private def captureConnectIO {α : Type} (act : IO α) :
+    Task.EAsync Io.ConnectFailure (Except IO.Error α) :=
+  ⟨fun k ctx => do
+    let r ← try pure (.ok (← act))
+      catch err => pure (.error err)
+    k (.ok r) ctx⟩
+
+/-- **Dial a TCP connection born pinned on the verified owner lane, run a pinned body for its whole episode,
+and close the connection when the body exits.** One call is one connection episode: dial, body and close
+happen together, the body closure is the caller's reusable value, and this route retains or serializes no
+episode state, so an outer unpinned retry loop calls it again per episode with the same body closure.
+
+Ownership is verified exactly as `connectPipePinned` verifies it: the calling step's opaque identity must name
+`e`'s executor, the runtime's registration for the calling thread must agree that it runs that executor's lane,
+and the `(token, owner)` `Io.connectPinnedChecked` returns must equal `(ownerToken e, worker)`. An absent
+identity, another executor's lane at the same worker index, a thread not registered as the executor's lane, and
+a mismatched returned identity are each refused as a local `ConnectFailure` before a `PinnedConn` is
+constructed. The dial goes through `Io.connectPinnedChecked`, so the connection is born pinned and its delivery
+route is published before the dial returns and before the body's first step; dial failures — validation, loop,
+deadline and libuv causes — travel on `Io.ConnectFailure` unchanged.
+
+The body runs on the owner lane through the same `PinnedEnv` the serving routes build, and the `PinnedConn`
+handle stays live across as many dispatches as the episode has: the body may `placeOn` handler work to other
+lanes and resume on the owner repeatedly, and nothing in this route serializes or retains that state.
+
+The result is the two-arm `PinnedBodyExit`: a body that returns `.ok v` reports `.done v`; a body that returns
+`.error e` on the pinned `MonadExcept IO.Error` channel, or whose computation fails or throws an `IO.Error`
+(for example the owner's executor closing under it), reports `.lost e` — everything that is not a normal body
+return is the redial arm, and a body-internal failure the caller does not want treated as redial is the body's
+to catch and encode in its return value. Body exit closes the connection on both arms, mirroring
+`PinnedConn.serve`'s close-on-return-and-failure rule; a close failure on the `.done` arm reports `.lost` with
+the close error, and on an already-`.lost` arm is appended to the body's cause. -/
+def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000)
+    (body : PinnedConn → Pinned (Except IO.Error α)) :
+    Task.EAsync Io.ConnectFailure (PinnedBodyExit α) := do
+  -- The caller's lane must name the supplied executor; an equal worker index of another executor is not
+  -- ownership.
+  let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+  let token := Sched.Executor.ownerToken e
+  let worker ←
+    match lane? with
+    | none =>
+        throw (connectPinnedRefusal
+          "the calling step carries no current firing identity, so the connect's owner cannot be checked")
+    | some (laneToken, laneWorker) =>
+        if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
+        else throw (connectPinnedRefusal
+          "the calling step fires on a different executor than the one given; an equal worker index is not \
+           ownership")
+  let cap := e.ownerStop (e.workerId worker)
+  -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
+  -- context that claims this executor's lane but is not running on it is refused.
+  match ← liftConnectPinnedBaseIO (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
+  | some true => pure ()
+  | _ =>
+      throw (connectPinnedRefusal
+        "the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be \
+         verified")
+  let (c, ownerToken, owner) ← Io.connectPinnedChecked addr timeoutMs
+  unless Sched.Executor.OwnerToken.same ownerToken token && owner == worker do
+    throw (connectPinnedRefusal
+      "the returned connection identity does not name the calling step's executor and worker; an equal worker \
+       index is not ownership")
+  let routeLive : IO Bool := do return !(← e.isStopping)
+  let pc := PinnedConn.ofConn c worker token
+    (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
+    (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
+    (Sched.Executor.OwnerStop.register cap)
+    (Sched.Executor.OwnerStop.commit cap)
+    (Sched.Executor.OwnerStop.commitOwner cap)
+    (fun id => Sched.Executor.OwnerStop.cancel cap id)
+  let env : PinnedEnv :=
+    { owner := worker
+      executorToken := token
+      cleanupPush := pinnedForeignPush e worker
+      ownerPush := pinnedOwnerPush e worker
+      admissionPush := pinnedForeignAdmissionPush e worker
+      pinnedPush := pinnedForeignAdmissionPush e
+      routeLive := routeLive
+      onStopItem := Sched.Executor.OwnerStop.register cap
+      commitStop := Sched.Executor.OwnerStop.commit cap
+      commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
+      cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id }
+  -- The verified calling step is the owner lane, and the dial's continuation resumes there, so the body runs
+  -- inline on that lane and its continuations stay on the owner.
+  let bodyOutcome ← capturePinnedBody (Pinned.run (body pc) env)
+  let closeOutcome ← captureConnectIO (Io.close c)
+  match bodyOutcome, closeOutcome with
+  | .ok (.ok v), .ok () => pure (.done v)
+  | .ok (.ok _), .error closeError => pure (.lost closeError)
+  | .ok (.error bodyError), .ok () => pure (.lost bodyError)
+  | .ok (.error bodyError), .error closeError =>
+      pure (.lost (.userError s!"{bodyError}; closing the connection also failed: {closeError}"))
+  | .error bodyError, .ok () => pure (.lost bodyError)
+  | .error bodyError, .error closeError =>
+      pure (.lost (.userError s!"{bodyError}; closing the connection also failed: {closeError}"))
 
 /-- **Run a shared handler on its connection**, keeping the close-on-exit lifetime rule. The launch supplies the
 route: `Conn.serveBody` publishes the first step's shared-route verb on an exclusive connection, so the

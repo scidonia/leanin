@@ -631,6 +631,78 @@ bytes before any later socket read. -/
 private def storeSuffix (c : Client) (bytes : ByteArray) : IO Unit :=
   c.suffix.atomically do set bytes
 
+/-- Put bytes back ahead of whatever the suffix cell already retains, preserving their original stream
+order: restored scanned bytes and over-delivered bytes both precede the bytes a later read has not seen. -/
+private def prependSuffix (c : Client) (bytes : ByteArray) : IO Unit := do
+  if !bytes.isEmpty then
+    c.suffix.atomically do
+      let current ← get
+      set (bytes ++ current)
+
+/-- The delimiter scan over one admitted TCP reader, with the same suffix-cell discipline as `recvSized?`:
+the suffix cell is drained first in bounded windows, an empty suffix refills through the slot's cancelable
+read, over-delivered bytes after a hit go back ahead of the retained suffix, and a cap, a stop or a failure
+restores every scanned byte ahead of it. `acc` holds the scanned bytes not yet returned or restored; the scan
+recompares a bounded tail across refills so a delimiter straddling deliveries is found. -/
+private partial def scanUntilClient (c : Client) (delim : ByteArray) (maxLen : Nat)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stop : Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) (acc : ByteArray) :
+    Task.EAsync LeanIn.Net.Error (Option (Option RecvUntilResult)) := do
+  let room := maxLen - acc.size
+  if room == 0 then
+    liftIO (prependSuffix c acc)
+    return some (some .capped)
+  else
+    match ← liftIO (takeSuffix c room.toUInt64) with
+    | some chunk =>
+        let combined := acc ++ chunk
+        let start := acc.size - (delim.size - 1)
+        match findDelimiter delim combined start with
+        | some e =>
+            liftIO (prependSuffix c (combined.extract e combined.size))
+            return some (some (.found (combined.extract 0 e)))
+        | none =>
+            if combined.size >= maxLen then
+              liftIO (prependSuffix c combined)
+              return some (some .capped)
+            else
+              scanUntilClient c delim maxLen hooks clock stop deadline combined
+    | none =>
+        liftIO (startRead c 65536)
+        let r ← captureError (consume c hooks clock stop deadline)
+        match r with
+        | .error e =>
+            liftIO (prependSuffix c acc)
+            throw e
+        | .ok none =>
+            liftIO (prependSuffix c acc)
+            return none
+        | .ok (some none) =>
+            if acc.isEmpty then return some none
+            else return some (some (.eof acc))
+        | .ok (some (some chunk)) =>
+            if chunk.isEmpty then
+              if acc.isEmpty then return some none
+              else return some (some (.eof acc))
+            else
+              let n := min room chunk.size
+              let consumed := chunk.extract 0 n
+              let leftover := chunk.extract n chunk.size
+              let combined := acc ++ consumed
+              let start := acc.size - (delim.size - 1)
+              match findDelimiter delim combined start with
+              | some e =>
+                  let after := combined.extract e combined.size
+                  liftIO (prependSuffix c (after ++ leftover))
+                  return some (some (.found (combined.extract 0 e)))
+              | none =>
+                  if combined.size >= maxLen then
+                    liftIO (prependSuffix c (combined ++ leftover))
+                    return some (some .capped)
+                  else
+                    liftIO (prependSuffix c leftover)
+                    scanUntilClient c delim maxLen hooks clock stop deadline combined
+
 private def beginShutdown (c : Client) : IO (Except IO.Error Bool) :=
   c.state.atomically do
     let s : State ← get
@@ -814,6 +886,33 @@ def recvSized? (c : Client) (maxBytes : UInt64) (hooks : Runtime.Hooks) (clock :
       | .error e =>
           liftIO (release c true)
           throw e
+
+/-- **The delimiter-delimited cancelable read.** It holds the one read admission for the whole scan and
+uses the slot-backed read path with the suffix-cell discipline `recvSized?` establishes: the suffix cell is
+drained first, empty-suffix refills go through the slot's cancelable read, over-delivered bytes after a hit
+are retained ahead of the suffix, and a cap, a stop or a failure restores every scanned byte. The outcome
+shapes are `recv?`'s: outer `none` is the caller's stop, `some none` is end of stream with nothing
+collected, and `some (some r)` carries `RecvUntilResult`. An empty delimiter returns `found` with no bytes
+before any read, and `maxLen = 0` with a nonempty delimiter returns `capped` immediately; `maxLen` is never
+normalized, because it bounds the returned slice rather than the carrier's read size. -/
+def recvUntil? (c : Client) (delim : ByteArray) (maxLen : UInt64)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option RecvUntilResult)) := do
+  unless (← liftIO (acquire c true)) do
+    let s ← liftIO (readState c)
+    if s.closed then throw .closed else throw .busy
+  let r ← captureError do
+    if delim.size == 0 then
+      return some (some (.found ByteArray.empty))
+    else if maxLen == 0 then
+      return some (some .capped)
+    else
+      scanUntilClient c delim maxLen.toNat hooks clock stop deadline ByteArray.empty
+  liftIO (release c true)
+  match r with
+  | .ok v    => return v
+  | .error e => throw e
 
 /-- Send one buffer, completing when the native write completed. -/
 def send (c : Client) (bytes : ByteArray) : Task.EAsync IO.Error Unit := do
@@ -2293,6 +2392,8 @@ def connectedStream : ConnectedStream LeanIn.Net.Error Client where
   flush := fun _ => pure ()
   close := fun c => mapCarrierIO (closeWith c Runtime.Io.loopGoneError)
   recv? := some (fun hooks clock c stop deadline => LeanIn.Net.Tcp.recv? c hooks clock stop deadline)
+  recvUntil? := some (fun hooks clock c delim maxLen stop deadline =>
+    LeanIn.Net.Tcp.recvUntil? c delim maxLen hooks clock stop deadline)
 
 /-- **Whether the last close's recovery aborted a still-parked native read.** Diagnostic for the
 close-recovery scenario, like `ReadSlot.readyCount`; it is not carrier surface and no carrier branches on it. -/
@@ -2624,6 +2725,14 @@ private def takeReadSuffix (pc : PinnedClient) (limit : UInt64) : IO (Option Byt
 private def storeReadSuffix (pc : PinnedClient) (bytes : ByteArray) : IO Unit :=
   (toImpl pc).suffix.atomically do set bytes
 
+/-- Put bytes back ahead of whatever the pinned client's suffix cell already retains, preserving stream
+order. -/
+private def prependReadSuffix (pc : PinnedClient) (bytes : ByteArray) : IO Unit := do
+  if !bytes.isEmpty then
+    (toImpl pc).suffix.atomically do
+      let current ← get
+      set (bytes ++ current)
+
 /-- **One native read, whose outcome is published into the slot.** It runs as its own computation so a caller
 that stops waiting for it cannot cancel it: a stop or deadline settles only the caller's readiness wait, and the
 bytes this read produces are stored in the slot for the next receive. `inflight` is cleared once the publication
@@ -2698,6 +2807,69 @@ private def select (pc : PinnedClient) (readSize suffixLimit : UInt64)
       | .ok v    => return v
       | .error e => throw e
 
+/-- The delimiter scan over one admitted pinned reader, with the same suffix-cell discipline as the client's
+sized read: the suffix cell is drained first in bounded windows, an empty suffix refills through the slot's
+cancelable read, over-delivered bytes after a hit are retained ahead of the suffix, and a cap, a stop or a
+failure restores every scanned byte ahead of it. -/
+private partial def scanUntilPinned (pc : PinnedClient) (delim : ByteArray) (maxLen : Nat)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stop : Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) (acc : ByteArray) :
+    Task.EAsync LeanIn.Net.Error (Option (Option RecvUntilResult)) := do
+  let room := maxLen - acc.size
+  if room == 0 then
+    liftIO (prependReadSuffix pc acc)
+    return some (some .capped)
+  else
+    match ← liftIO (takeReadSuffix pc room.toUInt64) with
+    | some chunk =>
+        let combined := acc ++ chunk
+        let start := acc.size - (delim.size - 1)
+        match findDelimiter delim combined start with
+        | some e =>
+            liftIO (prependReadSuffix pc (combined.extract e combined.size))
+            return some (some (.found (combined.extract 0 e)))
+        | none =>
+            if combined.size >= maxLen then
+              liftIO (prependReadSuffix pc combined)
+              return some (some .capped)
+            else
+              scanUntilPinned pc delim maxLen hooks clock stop deadline combined
+    | none =>
+        startRead pc 65536
+        let r ← captureError (consume pc hooks clock stop deadline)
+        match r with
+        | .error e =>
+            liftIO (prependReadSuffix pc acc)
+            throw e
+        | .ok none =>
+            liftIO (prependReadSuffix pc acc)
+            return none
+        | .ok (some none) =>
+            if acc.isEmpty then return some none
+            else return some (some (.eof acc))
+        | .ok (some (some chunk)) =>
+            if chunk.isEmpty then
+              if acc.isEmpty then return some none
+              else return some (some (.eof acc))
+            else
+              let n := min room chunk.size
+              let consumed := chunk.extract 0 n
+              let leftover := chunk.extract n chunk.size
+              let combined := acc ++ consumed
+              let start := acc.size - (delim.size - 1)
+              match findDelimiter delim combined start with
+              | some e =>
+                  let after := combined.extract e combined.size
+                  liftIO (prependReadSuffix pc (after ++ leftover))
+                  return some (some (.found (combined.extract 0 e)))
+              | none =>
+                  if combined.size >= maxLen then
+                    liftIO (prependReadSuffix pc (combined ++ leftover))
+                    return some (some .capped)
+                  else
+                    liftIO (prependReadSuffix pc leftover)
+                    scanUntilPinned pc delim maxLen hooks clock stop deadline combined
+
 /-- **Receive up to `size` bytes**, `none` at end of stream. Owner-only; one read at a time. Bytes a stopped or
 expired selectable read left in the slot are reported first, and a chunk larger than `size` keeps its tail for the
 next receive. -/
@@ -2722,6 +2894,34 @@ def recv? (pc : PinnedClient) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
     Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) :=
   select pc 65536 0 hooks clock stop deadline
+
+/-- **The delimiter-delimited cancelable read.** Owner-only and one read at a time over the slot-backed
+pinned path, with the suffix-cell discipline the pinned sized read already uses: the suffix cell is drained
+first, empty-suffix refills go through the slot's cancelable read, over-delivered bytes after a hit are
+retained ahead of the suffix, and a cap, a stop or a failure restores every scanned byte. The outcome shapes
+are `recv?`'s: outer `none` is the caller's stop, `some none` is end of stream with nothing collected, and
+`some (some r)` carries `RecvUntilResult`. An empty delimiter returns `found` with no bytes before any read,
+and `maxLen = 0` with a nonempty delimiter returns `capped` immediately; `maxLen` is never normalized. -/
+def recvUntil? (pc : PinnedClient) (delim : ByteArray) (maxLen : UInt64)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option RecvUntilResult)) := do
+  requireOwner pc
+  match ← liftIO (admit pc true) with
+  | .closed => throw .closed
+  | .busy   => throw .busy
+  | .admitted =>
+      let r ← captureError do
+        if delim.size == 0 then
+          return some (some (.found ByteArray.empty))
+        else if maxLen == 0 then
+          return some (some .capped)
+        else
+          scanUntilPinned pc delim maxLen.toNat hooks clock stop deadline ByteArray.empty
+      liftIO (releaseDirection pc true)
+      match r with
+      | .ok v    => return v
+      | .error e => throw e
 
 /-- **Send one buffer.** Owner-only; shares the write direction with `sendAll`. -/
 def send (pc : PinnedClient) (data : ByteArray) : Task.EAsync LeanIn.Net.Error Unit := do
@@ -2957,6 +3157,8 @@ def connectedStream : ConnectedStream LeanIn.Net.Error PinnedClient where
   flush := fun _ => pure ()
   close := fun pc => close pc
   recv? := some (fun hooks clock pc stop deadline => LeanIn.Net.Tcp.PinnedClient.recv? pc hooks clock stop deadline)
+  recvUntil? := some (fun hooks clock pc delim maxLen stop deadline =>
+    LeanIn.Net.Tcp.PinnedClient.recvUntil? pc delim maxLen hooks clock stop deadline)
 
 end PinnedClient
 

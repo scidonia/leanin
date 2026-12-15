@@ -2,7 +2,7 @@
 
 The public executable is `tcpClient`. These checks use local Python fixtures; no external network is involved. The executable is built separately with `nix develop -c lake build tcpClient`.
 
-Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8` for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. `PH1`–`PH4` are the pinned-host scenarios, driven like `TC1`–`TC8` and numbered outside the `T` series. `PS1` is the pinned transport's `recvSized?` scenario; `PS2` and `PS3` drive the `recv?` field of `PinnedClient.connectedStream`. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that completed.
+Scenario IDs follow the transport plan's `T` numbers: `TC1` is T1, and the new scenarios are `TC4`–`TC8` for T2–T6. `TC9` covers a pooled client's need for a loop that outlives one operation. `PH1`–`PH4` are the pinned-host scenarios, driven like `TC1`–`TC8` and numbered outside the `T` series. `PS1` is the pinned transport's `recvSized?` scenario; `PS2` and `PS3` drive the `recv?` field of `PinnedClient.connectedStream`. `PB1` and `PB2` are the born-pinned outbound body route's done and lost arms; `PB3` is the producer's foreign-identity refusal with its owner-lane control; `PB4` is one reusable body closure across two episodes. `PRS1` is the raw pinned route's stop-raced receive: its data, end-of-stream, stop and error outcomes through one record. `PRS2` is the pinned route's two-arm race: the channel wake wins while the parked read completes late as a mid-completion loser, the read completion wins while the channel stays parked, and a cross-carrier channel wake settles the race exactly once through one record. The fixture never reads a live clock for an assertion; a watchdog bounds a hang, and the typed connect result names the path that completed.
 
 ## TC1 — T1: a client exchange crosses the native connect path
 
@@ -275,6 +275,218 @@ and exits 0. `stop=none` binds the parked read's outer-`none` stop outcome, and 
 
 **Carrier guarantee.** A stop or deadline winner of the `recv?` field consumes nothing only where the carrier's read path is slot-backed: the TCP client and pinned-client carriers hold that guarantee (TC7, PS3), while the pipe carrier holds it for a deadline winner only — a stop winner there drops the abandoned read's in-flight bytes, as `Runtime.Conn.recv?`'s docstring records.
 
+## PB1 — a done episode: born-pinned dial, many-dispatch body, close on exit
+
+**Actor:** the `tcpClient` executable in its `pinnedbody` mode, on its own scheduler with one carrier (`Runtime.startCarriers e 1`), its main step on worker 0's pinned lane, exchanging with one local Python loopback echo peer (the `TC1` fixture idiom).
+
+**When:** the caller invokes the mode once against the peer's ephemeral port; the driver dials `Runtime.connectPinned e addr 5000 body` from worker 0's lane, the body performs three sequential echo rounds through `PinnedConn.send`/`PinnedConn.recv` on the one `PinnedConn` handle the route hands it — each round places a handler dispatch on worker 0's pinned lane, parks on the read and resumes, so three dispatches occur on one handle — and then returns `.ok`.
+
+**Then:** it prints exactly one client record line
+
+```
+tcpClient|pinnedbody|outcome=done|ownerWorker=0|rounds=3|received1Hex=<hex of round 1 echo>|received2Hex=<hex of round 2 echo>|received3Hex=<hex of round 3 echo>
+```
+
+and exits 0, while the peer prints its own record line
+
+```
+peer|pinnedbody|rounds=3|round1Hex=<hex of round 1>|round2Hex=<hex of round 2>|round3Hex=<hex of round 3>|peerClosed=yes
+```
+
+The shell parses both records' `key=value` fields separated by `|`, rejecting a field without that form, an empty or malformed key, and a repeated key; field order is not significant, and the detector binds each named field. It binds the parsed fields: `outcome=done` is the done arm of the two-arm outcome, parsed as a field value; `ownerWorker=0` is the lane the dial verified and the body ran on; `rounds=3` is the client's many-dispatch handle count; each round's `receivedNHex` equals the peer's `roundNHex` and the fixed round payload's hex (`pb1-round1`, `pb1-round2`, `pb1-round3`) byte-for-byte; the peer's `rounds=3` shows the same three payloads received and echoed; and `peerClosed=yes` is the peer's observation that the client disconnected after the body's exit — body exit means connection close on the done arm. A record carrying a `failure` field, `outcome` parsing as anything but `done`, `ownerWorker` other than `0`, a byte mismatch in any round, `rounds` other than 3, or a peer record that does not show the close after three rounds fails.
+
+**Base observation and affirmative control:** at `6903deb`, the intended external boundary — dial born-pinned, run a body on the owner carrier, two-arm outcome — is genuinely absent under any name: a probe naming only `LeanIn.Runtime.connectPinned`, `LeanIn.Runtime.PinnedBodyExit`, and its `done`/`lost` constructors fails with unknown-identifier diagnostics for exactly those names, while `PinnedConn.serve` is private, `Conn.servePinned` deliberately refuses a connection constructed on a pinned owner route, and `PinnedClient.connect*` yields owner-gated handles with no body route. In the same run the unpinned `TC1` and pinned-handle `PH1` routes pass with the same fixture machinery, the affirmative controls that the record parsing and echo exchange work at that base.
+
+**Why:** the done arm is only useful if the dial is born pinned on the verified owner lane, the handle survives many dispatches for the whole episode, and the route closes the connection when the body ends on its own — the consumer's "body ended, connection done" arm, distinguishable from a redial.
+
+**Limits:** one episode, three rounds, one carrier; no off-owner attempt and no deadline dial; the peer is loopback only and no assertion reads a live clock; a watchdog bounds a hang and establishes neither timing nor causality.
+
+## PB2 — a lost episode: the staged connection loss is the redial arm with its typed cause
+
+**Actor:** the `tcpClient` executable in its `pinnedbodylost` mode, on the same scheduler and carrier shape as `PB1`, exchanging with one local Python loopback peer that completes exactly one echo round and then closes the socket (the staged loss is the peer's own scripted action, deterministic, not a race).
+
+**When:** the caller invokes the mode once against the peer's ephemeral port; the driver dials `Runtime.connectPinned e addr 5000 body` from worker 0's lane, the body performs round 1 through `PinnedConn.send`/`PinnedConn.recv`, then its round-2 `PinnedConn.recv` observes the staged end of stream and the body returns its failure on the pinned `MonadExcept IO.Error` channel with a cause naming the read that observed the close.
+
+**Then:** it prints exactly one client record line
+
+```
+tcpClient|pinnedbodylost|outcome=lost|ownerWorker=0|rounds=1|received1Hex=<hex of round 1 echo>|cause=pinnedbodylost: the round-2 read observed the peer's staged close after round 1
+```
+
+and exits 0, while the peer prints its own record line
+
+```
+peer|pinnedbodylost|rounds=1|round1Hex=<hex of round 1>|closedAfter=1
+```
+
+The shell parses both records' `key=value` fields separated by `|`, rejecting a field without that form, an empty or malformed key, and a repeated key; field order is not significant, and the detector binds each named field. It binds: `outcome=lost` is the lost arm, parsed as a field value; `cause` equals the driver's exact typed cause literal and names the round-2 read that observed the staged close; `rounds=1` on the client line is bound to the peer's `closedAfter=1`; `rounds=1` is the client's completed-round count; `ownerWorker=0` is the lane the dial verified; and `received1Hex` equals the peer's `round1Hex` and the fixed round-1 payload `pb2-round1`'s hex byte-for-byte. A record whose `outcome` parses as `done`, whose `cause` field is absent or does not name the staged read, whose `rounds` is not 1, or that carries a `failure` field fails.
+
+**Base observation and affirmative control:** at `6903deb`, the intended external boundary is genuinely absent under any name for the same reason as `PB1` — the probe naming `LeanIn.Runtime.connectPinned` and `LeanIn.Runtime.PinnedBodyExit` fails with unknown-identifier diagnostics for exactly those names, `PinnedConn.serve` is private, `Conn.servePinned` refuses a born-pinned connection, and `PinnedClient.connect*` exposes no body route. The unpinned `TC1` and pinned-handle `PH1` routes pass in the same base run as the affirmative controls for the fixture and record parsing.
+
+**Why:** the two-outcome distinction is the consumer's redial decision: the same route that reports `done` for a body that ended on its own must report `lost` with the typed cause when the connection dies under the body — never a boolean, never a swallowed failure.
+
+**Limits:** the staged loss is a peer-side close, so the route's close-on-exit on the lost arm is client-side and this staging cannot observe it from the peer; the done arm's close is peer-observed in `PB1`, and the route closes unconditionally on both arms, so the lost arm's close is covered by that rule plus `PB1`'s symmetric observation rather than asserted here. No deadline dial, no timeout arm, no live-clock assertion.
+
+## PB3 — a foreign firing identity is refused before any socket work or body run, with a same-run owner-lane control
+
+**Actor:** the `tcpClient` executable in its `pinnedbodyrefuse` mode, on its own scheduler: executor `e` with one carrier, a distinct executor `foreignE` with one carrier; one local Python loopback peer fixture.
+
+**When:** the caller invokes the mode once against the peer's ephemeral port; the driver first fires `Runtime.connectPinned e addr body` from `foreignE`'s worker-0 lane — the calling step's firing identity names a different executor than `e`, so the route refuses with the typed local `ConnectFailure` before any dial submission — then the same run's control fires `Runtime.connectPinned e addr controlBody` from `e`'s own worker-0 lane and completes one real echo episode (payload `pb-refuse-control`, 17 bytes). The refused call's body closure carries a counter it would leave at 1 if it ever ran (`bodyRuns`), placed through `Runtime.Pinned.placeOn 0 .strict`.
+
+**Then:** it prints exactly one client record line
+
+```
+tcpClient|pinnedbodyrefuse|outcome=refused|refusalType=local|refusalDetail=Runtime.connectPinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership|bodyRuns=0|control=done|controlEcho=pb-refuse-control|controlEchoHex=<hex of "pb-refuse-control">
+```
+
+and exits 0, while the peer prints its own record line
+
+```
+peer|pinnedbodyrefuse|accepted=1|round1Hex=<hex of "pb-refuse-control">|peerClosed=yes
+```
+
+The shell parses both records' `key=value` fields separated by `|`, rejecting a field without that form, an empty or malformed key, and a repeated key; field order is not significant, and the detector binds each named field. It binds: `outcome=refused`; `refusalType=local` is the `ConnectFailure.local` arm, parsed as a field value; `refusalDetail` equals the route's exact cross-executor refusal literal above; `bodyRuns=0` shows the refused call's body never ran; `control=done` and `controlEcho=pb-refuse-control` bind the owner-lane control's completed episode; `controlEchoHex` equals the expected `pb-refuse-control` hex and the bytes of `controlEcho`. The peer's record is the same-run observation that the refused call added zero accepted connections while the control added the only one: `accepted=1`, `round1Hex` equal to the control payload hex and to the client's `controlEchoHex`, and `peerClosed=yes`. A record carrying a `failure` field, a `refusalDetail` that differs from the exact literal, `bodyRuns` other than 0, `outcome` other than `refused`, a peer `accepted` other than 1, or any hex mismatch fails. The in-mode control episode is the affirmative control for the refusal detector in the same run: the same mode, peer and record machinery complete a real episode, so the refusal finding is not a broken fixture.
+
+**Base observation and affirmative control:** at `6903deb`, the intended external boundary — a public connect-and-run producer that verifies the calling step's firing identity and refuses a foreign executor before dial or body — is genuinely absent under any name: a probe naming only `LeanIn.Runtime.connectPinned` and `LeanIn.Runtime.PinnedBodyExit` with its `done`/`lost` constructors fails with unknown-identifier diagnostics for exactly those names; no public TCP entry verifies and refuses a foreign firing identity, `PinnedClient.connect*` yields owner-gated handles whose refusal is a handle-operation refusal (`PH1`'s `foreignError=io`), not a producer refusal, `Conn.servePinned` refuses born-pinned connections, `PinnedConn.serve` and `Pinned.run` are private, and a two-step composition cannot be assembled from public entries. No committed revision carries the route without its owner verification, so no assertion-level red is reconstructible; the base observation is the route's absence at `6903deb`, with no cut constructed. In the same run the unpinned `TC1` and pinned-handle `PH1` routes pass with the same fixture machinery, the affirmative controls that the record parsing and echo exchange work at that base.
+
+**Why:** the producer's owner verification is the boundary that keeps a born-pinned dial off a foreign lane — including the same worker index of a different executor — and it must refuse typed, before any socket work or body run, exactly as `connectPipePinned` does.
+
+**Limits:** one refusal shape (cross-executor, equal worker index); the absent-identity and unregistered-thread refusal arms are the same verification's other messages and are not separately staged; the control is one episode; no live-clock assertion; a watchdog bounds a hang only.
+
+## PB4 — one reusable body closure across two episodes: staged lost, then done, state surviving
+
+**Actor:** the `tcpClient` executable in its `pinnedbodyretry` mode, on its own scheduler (executor `e`, one carrier); one local Python loopback peer fixture serving both episodes in order.
+
+**When:** the caller invokes the mode once against the peer's ephemeral port; the driver runs two episodes over one body closure closed over an `IO.Ref Nat` session counter, passed to every `Runtime.connectPinned` call, while an outer unpinned loop calls the producer once per episode. Episode 1 dials, the body reads its counter (`prev=0`, becomes 1), sends the state-derived payload `pb4-episode1`, receives its echo, then its second read observes the staged end of stream and returns the typed cause on the pinned channel — the loop records `lost` and calls the producer again with the same closure. Episode 2 dials, the body reads the surviving counter (`prev=1`, becomes 2), sends `pb4-episode2` — derived from the carried state — receives its echo, and returns `.ok`, ending the loop as `done`. The peer echoes one round on connection 1 and then closes it (the staged loss), and echoes one round on connection 2 and stays open until the client's episode-2 exit closes it.
+
+**Then:** it prints exactly one client record line
+
+```
+tcpClient|pinnedbodyretry|episode1=lost|episode1Cause=pinnedbodyretry: the episode 1 second read observed the peer's staged close|episode1EchoHex=<hex of "pb4-episode1">|episode2=done|episode2ValueHex=<hex of "pb4-episode2">|episode2EchoHex=<hex of "pb4-episode2">|sessionState=2|episodes=2
+```
+
+and exits 0, while the peer prints its own record line
+
+```
+peer|pinnedbodyretry|conn1Rounds=1|conn1Round1Hex=<hex of "pb4-episode1">|conn1ClosedAfter=1|conn2Rounds=1|conn2Round1Hex=<hex of "pb4-episode2">|conn2PeerClosed=yes
+```
+
+The shell parses both records' `key=value` fields separated by `|`, rejecting a field without that form, an empty or malformed key, and a repeated key; field order is not significant, and the detector binds each named field. It binds: `episode1=lost` with `episode1Cause` equal to the exact literal above; `episode1EchoHex` equal to the expected `pb4-episode1` hex; `episode2=done` with `episode2ValueHex` and `episode2EchoHex` both equal to the expected `pb4-episode2` hex; `sessionState=2`; `episodes=2`. State survival is asserted through the payload, not through a count of words: `pb4-episode2` is derived from the counter the closure carried into episode 2 (a fresh closure would produce `pb4-episode1`), so the byte equality against the expected hex establishes that the same closure's session state survived across episodes and drove behavior on the wire. The peer's record binds the staged shape: connection 1 `conn1Rounds=1`, `conn1Round1Hex` equal to the `pb4-episode1` hex and the client's `episode1EchoHex`, and `conn1ClosedAfter=1`; connection 2 `conn2Rounds=1`, `conn2Round1Hex` equal to the `pb4-episode2` hex and the client's `episode2ValueHex`/`episode2EchoHex`, and `conn2PeerClosed=yes` (the route closed the connection when the body exited). A record carrying a `failure` field, any literal or hex mismatch, `sessionState` other than 2, or `episodes` other than 2 fails.
+
+**Base observation and affirmative control:** at `6903deb`, the intended external boundary — a caller composing connect-and-run episodes over a reusable body closure through public `LeanIn.Runtime.connectPinned` — is genuinely absent under any name: the probe naming only `LeanIn.Runtime.connectPinned` and `LeanIn.Runtime.PinnedBodyExit` with its `done`/`lost` constructors fails with unknown-identifier diagnostics for exactly those names, no public entry composes a connect-and-run body episode, `PinnedClient.connect*` yields owner-gated handles with no body route, `Conn.servePinned` refuses a born-pinned connection, `PinnedConn.serve` and `Pinned.run` are private, and a two-step composition cannot be assembled from public entries. The composition boundary is consumer-side over the producer, so its base is `6903deb`, where the producer's absence is genuine and the assurance is the pinned green run on the final bytes. In the same run the unpinned `TC1` and pinned-handle `PH1` routes pass with the same fixture machinery, the affirmative controls that the record parsing and echo exchange work at that base.
+
+**Why:** the consumer's reconnect composition is the binding requirement: outer unpinned retry loop, one producer call per episode, one reusable body closure whose closed-over session state survives across episodes and is observable in the second episode's traffic — `lost` then `done` through the same route and the same closure.
+
+**Limits:** two episodes, one staged loss shape (peer-side close after one round, as `PB2`); the mode's own shape pre-check makes a non-staged outcome emit `failure=` rather than a misleading record; no backoff/timing assertion; no live-clock assertion.
+
+## PRS1 — the raw pinned route's stop-raced receive settles data, end of stream, stop and error through the executable
+
+**Actor:** the `tcpClient` executable in its `pinnedrecvstop` mode, on its own scheduler with one carrier per episode, exchanging with one local Python loopback peer over four sequential connections.
+
+**When:** the caller invokes `tcpClient pinnedrecvstop <port>`. Before the episodes, the mode inspects `(PinnedConn.stream pc).recv?` at its declared type and records whether the field is `some` as `streamRecvSome`. It then runs four `Runtime.connectPinned` episodes, each body sending its trigger line first:
+
+1. `pinnedrecv-data\n`: the peer replies with the fixed payload `prs1-data` as one write; the body parks in `PinnedConn.recv?` and the read completes with `some (some bytes)`.
+2. `pinnedrecv-stop\n`: the body spawns a child whose first step can run only after the `recv?` step has registered its close settlement, submitted the read and parked; the driver stops the owner executor only after the child's arming signal, and the parked receive reports the outer-`none` stop outcome. The peer sends nothing and waits for the connection's end.
+3. `pinnedrecv-eos\n`: the peer closes gracefully (`SHUT_WR` then close) with no payload, and the read completes with `some none`.
+4. `pinnedrecv-err\n`: the peer sets `SO_LINGER` to `{1, 0}` and closes abortively with no data in flight; the read's `IO.Error` travels the pinned error channel, the body catches it with `Pinned.handle`, and returns its non-empty detail.
+
+The mode prints one record line and exits 0; any non-conforming episode outcome prints a `failure=` record and exits 1.
+
+**Then:** it prints exactly one record line
+
+```
+tcpClient|pinnedrecvstop|streamRecvSome=yes|dataOutcome=done|dataRecv=data|dataHex=<hex of "prs1-data">|stopOutcome=done|stopRecv=stop|stopArmed=yes|eosOutcome=done|eosRecv=eof|errOutcome=done|errCaught=yes|errDetail=<non-empty>|ownerWorker=0
+```
+
+and exits 0. The shell parses the record into named fields with the same `key=value` split the PB records use, rejecting a field without that form, an empty or malformed key, and a repeated key; field order is not significant, and the detector binds each named field: `streamRecvSome=yes` is the declared-type inspection of the `PinnedStream.recv?` field and its `PinnedConn.stream` wiring; `dataOutcome=done` and `dataRecv=data` bind episode 1's completed body and its `some (some bytes)` classification; `dataHex` is lowercase hex equal byte-for-byte to the fixed payload `prs1-data` that the peer sends only after `pinnedrecv-data\n`; `stopOutcome=done` and `stopRecv=stop` bind episode 2's body completing after the parked read's outer-`none` stop outcome, distinguished from `some none` and data; `stopArmed=yes` is the driver's observation of the body's arming signal before the executor stop; `eosOutcome=done` and `eosRecv=eof` bind episode 3's `some none` end of stream after the peer's graceful close; `errOutcome=done`, `errCaught=yes` and a non-empty `errDetail` bind episode 4's caught pinned-channel error and prove the catch completed the body rather than losing it; and `ownerWorker=0` is the dial's verified owner lane. The absence of a `failure=` field is asserted, so a record produced by any non-conforming episode shape fails the check.
+
+**Base observation and affirmative control:** at `2383ea7`, the intended external boundary — a stop-raced receive on the raw `PinnedConn` route — is genuinely absent under any name: the archive's `TcpClient.lean` has no `pinnedrecvstop` mode, no declaration of `LeanIn.Runtime.PinnedConn.recv?` exists in `Net.lean`, and `Net.lean`'s `PinnedStream` omission docstring states that the pinned route offers no stop-raced read and that `PinnedConn.recvTimeout` races deadline against read only taking no stop handle. In the same base session, `PB1` runs green on the same binary as the affirmative control for the fixture, record parsing and exchange machinery, and `TC7` and `PS3` are the equivalent-boundary controls under other names: the unpinned `Tcp.Client.recv?` stop path and the pinned-client stream dictionary's `recv?` field exist at that revision. At `2383ea7`, invoking `pinnedrecvstop <port>` falls through to the default exchange mode, which takes the mode word as its port and the refusal is immediate; the check fails at its own exit/record assertion and no `tcpClient|pinnedrecvstop|` record is produced.
+
+**Why:** a caller running a body on the raw pinned route needs a receive that races the read against the owner executor's close with the same outcome shapes as the unpinned stop-raced read — data and end of stream as read completions, outer `none` for the stop winner, and the read's failure on the pinned error channel — and the stream dictionary must carry the field.
+
+**Loser classes:**
+
+| Winner | Loser | Loser class |
+| --- | --- | --- |
+| Read completion (data or EOS) | the stop registration | retired by the completion's first-wins `commitStop`; a later close no longer settles this call |
+| Stop (owner executor close) | the in-flight read | **abandoned-read caveat** (`Conn.recv?`'s class, `Net.lean:103-110`): the read stays in flight, later completes, and its bytes are consumed from the socket and dropped; the one-shot commit refuses the read's outcome |
+| Close wins, read completes anyway | the read's result | read finishes its leaf, bytes consumed and discarded; the first-wins claim discards the result |
+
+**Race-window invariant:** the stop arm drives park-then-close: the body spawns a child whose first step can run only after the `recv?` step has registered its close settlement, submitted the read and parked, and the driver stops the executor only after that arming signal. A lost-wake window — a close firing without taking the registration while the step is parked — would leave the body parked forever; the observable failure is the watchdog bounding the invocation, so the stop arm's watchdog-bounded completion is the liveness observation and `stopRecv=stop` is the settlement-correctness observation. The reverse interleaving, a stop already taken before `recv?` registers, is covered by the refused-registration-inline path and yields the same outer-`none` outcome; this fixture does not stage that path.
+
+**Limits:** the stop arm's stop is the owner executor's close — the only stop the pinned route offers; the field shape carries no caller-supplied stop handle by construction (`Net.lean` `PinnedStream` docstring), so no caller-stop-handle arm exists to drive. The abandoned-read side is not peer-observable in this fixture: a stop winner's later-completing read consumes bytes nobody observes, and the peer cannot see the drop; the caveat's recording is verified by inspection of the `recv?` docstring and `Conn.recv?`'s (`Net.lean:~1028-1093`, `:103-110`), not by the executable. The stop arm's abandoned read is moot at the contract level because the episode's connection closes on the stop arm — the route closes the connection on body exit — while the read-layer re-issue rule is stated on PRS2, where a re-issued race lives. No live clock is read for any assertion; a watchdog bounds a hang and establishes neither timing nor causality, and the stop arm's completion within the watchdog is the lost-wake liveness observation, not a timing value. The error arm asserts the caught channel (`errCaught=yes`, non-empty `errDetail`, `done` not `lost`), not exact errno prose; the EOS arm's FIN and the error arm's `SO_LINGER`-0 RST are deterministic Linux-loopback peer actions with no data in flight. The near-miss self-test is synthetic, built from record syntax; loopback only; no real-network partition or OS-level timeout claim. The doc-echo surfaces (`Net.lean` `PinnedStream`/`PinnedBufReader` docstrings, `docs/interface.md:239` region, `docs/design/04-pinning.md:34`) are inspection anchors of the landed bytes, not executable assertions.
+
+## PRS2 — the pinned route's two-arm race settles on the channel wake, the read completion, and across carriers through the executable
+
+**Actor:** the `tcpClient` executable in its `pinnedrace2` mode, invoked as `tcpClient pinnedrace2 <port>` by the shell, against one local Python loopback peer fixture (the PB1/PRS1 idiom, ephemeral port).
+
+**When:** the caller invokes `tcpClient pinnedrace2 <port>`. The mode runs three `Runtime.connectPinned` episodes, each body calling `Runtime.Pinned.race2` between the connection's raw read arm (`PinnedConn.recv`) and a channel-await arm, and each body sending its trigger line first:
+
+1. `pinnedrace2-chan\n`: the peer sends nothing until it receives `pinnedrace2-chan-late\n`. The mode's producer actor, parked on the gate channel, is woken only after the channel arm has parked on its receive, and hands the fixed value `race2-chan` to the channel arm; the race settles on the channel arm (`.inr`). The body then sends `pinnedrace2-chan-late\n`; the peer answers with the fixed payload `race2-late` as one write, and the body awaits the read arm's own completion observer, whose bytes were consumed strictly after the race settled and discarded. The body's continuation counter stays at one.
+2. `pinnedrace2-read\n`: the peer answers with the fixed payload `race2-read` as one write; the race settles on the read arm (`.inl`). No producer runs in this episode, and the body's pre-check asserts the channel arm's completion marker stayed false (parked).
+3. `pinnedrace2-cross\n`: a two-carrier executor whose owner is worker 0, with the channel producer pushed to worker 1 through the gate and value channels. The peer sends nothing until it receives `pinnedrace2-cross-late\n`; the wake crosses carriers, the race settles on the channel arm (`.inr`), the body sends the late trigger, the peer answers with `race2-cross-late` as one write, and the loser read completes on those bytes and is discarded; the continuation counter remains one.
+
+The mode prints one record line and exits 0; any non-conforming episode outcome prints a per-arm `failure=` record and exits 1.
+
+**Then:** it prints exactly one record line
+
+```
+tcpClient|pinnedrace2|ownerWorker=0|chanOutcome=done|chanWinner=inr|chanValue=race2-chan|chanLoser=completed|chanLateHex=<hex of "race2-late">|chanSettlements=1|readOutcome=done|readWinner=inl|readHex=<hex of "race2-read">|readLoser=parked|readSettlements=1|crossOutcome=done|crossWinner=inr|crossValue=race2-cross|crossLateHex=<hex of "race2-cross-late">|crossOwnerWorker=0|crossProducerWorker=1|crossed=yes|crossSettlements=1
+```
+
+and exits 0. The shell parses the record with the same `key=value` split as the PB records, rejecting a field without that form, an empty or malformed key, and a repeated key; field order is not significant, and each named field is bound:
+
+| Field | Binding |
+| --- | --- |
+| `ownerWorker=0` | the dial's verified owner lane for episodes 1 and 2; the race's own step runs on the owner lane and `Pinned.spawn`'s guard refuses otherwise |
+| `chanOutcome=done` | episode 1's body completed after the race settled and the loser observation finished |
+| `chanWinner=inr` | episode 1's race result names the channel arm — the sum discriminator itself, not a prose label |
+| `chanValue=race2-chan` | byte-for-byte the fixed value `race2ChanValue` the producer sends only after the gate fires, which fires only from the signaller child whose first step can run only after the channel arm parked on its receive — so the bytes can only be the channel arm's wake |
+| `chanLoser=completed` | episode 1's read arm is a **mid-completion loser**: the read completed after the race had already settled on the channel, observed through the arm's own completion observer resolving the loser cell |
+| `chanLateHex=<hex>` | lowercase hex equal to the fixture payload `race2-late`'s hex; the peer sends those bytes only after receiving `pinnedrace2-chan-late\n`, which the body sends only after the race settled `.inr` — the loser read consumed peer bytes strictly after the settlement and bound them to its own observation, the abandoned-read caveat's executable teeth |
+| `chanSettlements=1` | the body's continuation counter (re-read after the loser completed): the race settled the body exactly once although the loser read completed afterwards; the first-wins claim refused the loser's result |
+| `readOutcome=done` / `readWinner=inl` / `readHex=<hex of "race2-read">` | episode 2: the read arm wins with byte-for-byte the payload the peer sends only after `pinnedrace2-read\n` |
+| `readLoser=parked` | episode 2's channel arm is a **parked loser**: no producer runs, and the body's pre-check asserts the channel arm's completion marker stayed false; a completion emits a `failure=` record and exits 1 |
+| `readSettlements=1` | exactly-once in the single-carrier read-win interleaving |
+| `crossOutcome=done` / `crossWinner=inr` / `crossValue=race2-cross` / `crossLateHex=<hex of "race2-cross-late">` | episode 3's two-carrier outcome, winner and late loser bytes, all bound to episode 3's own fixtures |
+| `crossOwnerWorker=0` | episode 3's owner lane on its two-carrier executor: the race's own step stayed on the owner lane across carriers |
+| `crossProducerWorker=1` | the producer actor's measured carrier (`IO.getTID` matched against the carriers' loop observations): the wake genuinely crossed carriers, the producer parked and sent from worker 1 while the race settled on worker 0 |
+| `crossed=yes` | the cross-carrier relation derived from the measured producer lane, bound jointly with `crossProducerWorker=1` so a mode computing it inconsistently fails the record |
+| `crossSettlements=1` | exactly-once when the race window is driven across two carriers |
+| absence: no `failure=` field | the per-arm pre-checks convert any non-conforming episode outcome into `failure=` + exit 1, which this assertion rejects |
+
+**Exactly once across carriers:** episode 3's race registers one closed item on the owner executor and both arm handlers commit through the same first-wins registration, so exactly one continuation fires even though the wake is produced from another carrier and the loser read completes afterwards on the owner lane. `crossSettlements=1`, `crossProducerWorker=1` and `crossed=yes` are asserted jointly: a race that woke twice, settled on the wrong carrier, or reported the crossing inconsistently fails the record, and any refusal from the arm placement surfaces as a `failure=` record.
+
+**Loser classes:**
+
+| Race settles on | Read arm (`PinnedConn.recv`) | Channel arm (channel await) |
+| --- | --- | --- |
+| Channel wake wins (`inr`; episodes 1 and 3) | **mid-completion loser**: the parked read completes after the race settled; its bytes (`race2-late` / `race2-cross-late`) are consumed and delivered to the loser's own cell, never through the race result — the **abandoned-read caveat** applies; the first-wins claim discards the result and `chanSettlements`/`crossSettlements` stays 1 | **winner**: the wake delivers `race2-chan` / `race2-cross` through `.inr` |
+| Read completion wins (`inl`; episode 2) | **winner**: the read bytes travel through `.inl` | **parked loser**: stays parked on its channel receive with no producer running; the race withdraws no registration, so it settles later only via its own operation's path — a channel value through the wake's own retry, or a close through the owner-keyed close hook (`Task/Sync.lean:693-724` settlement shape); the body discards the arm |
+
+What the executable observes for the parked loser is that the arm stayed parked through the body's completion (`readLoser=parked` plus the mode's completion-marker pre-check), not the later settlement itself (see Limits).
+
+**Abandoned-read re-issue on one connection.** A raw read on one connection occupies a single native read slot, while raw registrations themselves stay ticketed in the context's registry and never replace one another. Because the race withdraws no arm, the loser's registration remains live:
+
+- **What a late frame completes.** Without a newer read admitted on the connection, the losing read stays the current ticket: when bytes, end of stream or a socket error next arrive, they complete that read and its outcome is discarded — the consumed-and-dropped caveat. A queued socket-error event closes the connection even when its ticket was already superseded.
+- **Re-issuing the race.** Re-issuing the race with a fresh connection read arm while a loser is still parked is allowed, but the fresh read admitted on the connection retickets its single read slot to itself: bytes, end of stream and socket errors arriving from then on are delivered to the newest read, and the earlier parked read never completes. A fresh plain read on the same connection has the same effect.
+- **No withdrawal, accumulated registrations.** This route has no withdrawal verb: a loser whose registration is never withdrawn stays in the registry until the connection closes, and repeated un-withdrawn losers accumulate in the context's overflow pool (4096 entries), whose entries are released only when the connection closes.
+
+**Base observation and affirmative control:** at `2383ea7`, the intended external boundary — a first-wins two-arm race on the pinned owner-lane route — is genuinely absent under any name: the archive's `TcpClient.lean` has no `pinnedrace2` mode and no dispatch entry for it, and a source probe naming `LeanIn.Runtime.Pinned.race2` fails with unknown-identifier diagnostics. The equivalent exposure under other names exists only on the unpinned/shared side (`LeanIn/Task/Basic.lean:1858` `Task.select` with the `LeanIn/Task/Select.lean` macro, and `LeanIn/Runtime/VM.lean:122-127` `selectRaw`); base `Net.lean`'s `Pinned` namespace offers `spawn`/`await`/`awaitShared`/`cancel`/`placeOn`/`sleep`, each of which awaits exactly one computation, and `LeanIn/Net/Tcp.lean`'s private `select` is the pinned-client's slot-read helper racing one read's readiness against stop and deadline, not a two-arm race over two arms. In that base session `PB1` runs green on the same binary as the affirmative control for the fixture, record parsing and echo exchange machinery, and `PB3` is the owner-lane-refusal equivalent-boundary control under another name; on the worktree green run `PRS1` runs in the same invocation beside `PRS2`. At base, `pinnedrace2 <port>` falls through to the default exchange mode, so the invocation fails fast with a client error rather than a `tcpClient|pinnedrace2|` record, and `PRS2` fails at its own exit-and-record assertion (never a watchdog setup error or a scaffolding failure).
+
+**Race-window invariant:** both arms are spawned (their first steps enqueued) and their arm bodies are placed on the owner's pinned lane before the race registers and parks; both arm cells are stateful and observed with `Task.Join.onReady`, so a completion landing in the arm-to-park window is either seen immediately or registered on the cell rather than lost. The race's own closed item is armed through `env.onStopItem` before the step can park, and both join handlers commit through `env.commitStop` against that one shared first-wins registration, so exactly one continuation fires on any interleaving. At the fixture, the gate ordering pins arm-before-settle deterministically: the signaller child's first step can run only after the channel arm parked, and the peer's late bytes are sent only after the race settled. A lost-wake window or a double settlement surfaces as a `failure=` record or a settlements field other than 1; a hang surfaces as the watchdog, so the watchdog-bounded completion is the liveness observation and the winners/settlements fields are the settlement-correctness observations. The invariants themselves are inspection anchors of `Net.lean:1018-1052` plus the landed docstring; the executable pins their observable consequences.
+
+**Why:** a caller racing a pinned read against a channel wake needs exactly one settlement on the owner lane, with the losing arm left uncancelled and its late bytes discarded rather than delivered through the race result — and the same guarantee must hold when the wake arrives from another carrier.
+
+**Limits:**
+
+- The parked channel loser's later settlement (a value arriving after the race settled, or the owner-keyed close hook settling `.closed` at episode teardown) is exercised but not observed as an assertion: episode 2 runs no producer, and the arm's teardown settlement is not staged with its own record field. The class is pinned by `readLoser=parked`, the mode's completion-marker pre-check, and the unwithdrawn-registration design at `Net.lean:1018-1052`, not by a second observable.
+- The abandoned-read drop is not peer-observable as dropped: the peer sees its late bytes consumed, and "discarded by the claim" is observed through the settlements counters and the loser hex binding (the bytes reached the loser's cell, not the race result), not through a peer-side absence.
+- No live clock for any assertion; a watchdog bounds a hang and establishes neither timing nor causality.
+- The arm-first-step steal that the arms' `placeOn` owner-lane placement guards against is a scheduler property the fixture cannot force deterministically; the record pins the observed lanes (`ownerWorker`, `crossOwnerWorker`, `crossProducerWorker`, `crossed`), not the steal itself.
+- The gate ordering and the loser-after-settlement ordering are the mode's and the fixture's own choreography; they pin the ordering the episode drives, and do not establish that every interleaving is covered — the interleaving coverage claim rests on the stateful-cell/first-wins design, inspected, not executed.
+- Loopback only; no real-network partition or OS-level timeout claim. The near-miss self-test is synthetic, built from record syntax.
+
 ## Running
 
 ```
@@ -287,6 +499,12 @@ nix develop -c bash tests/tcp-client-contract.sh PH4
 nix develop -c bash tests/tcp-client-contract.sh PS1
 nix develop -c bash tests/tcp-client-contract.sh PS2
 nix develop -c bash tests/tcp-client-contract.sh PS3
+nix develop -c bash tests/tcp-client-contract.sh PB1
+nix develop -c bash tests/tcp-client-contract.sh PB2
+nix develop -c bash tests/tcp-client-contract.sh PB3
+nix develop -c bash tests/tcp-client-contract.sh PB4
+nix develop -c bash tests/tcp-client-contract.sh PRS1
+nix develop -c bash tests/tcp-client-contract.sh PRS2
 ```
 
 The checks run on Linux loopback. They observe the public executable's stdout and exit status; they do not observe libuv internals, and they do not establish behavior under a real network partition or an OS-level connect timeout.

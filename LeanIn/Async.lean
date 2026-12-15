@@ -15,8 +15,8 @@ public section
 /-!
 # `async` — split-at-`await`, liveness-driven state machines, with control flow
 
-`async name (c : Conn) (x : T) … := do …` compiles a connection-loop body into a per-function state
-machine. The body is lowered **recursively**: pure code is inlined into the current state's step, each `await`
+`async def name (c : Conn) (x : T) … : R := do …` (with an optional `raises E` clause after the result type)
+compiles a connection-loop body into a per-function state machine. The body is lowered **recursively**: pure code is inlined into the current state's step, each `await`
 suspends the current state, and `if`/`match`/`while`/`recurse` become transitions between states. A **liveness
 analysis** decides which variables each state carries as fields (those bound before and used after a
 suspension). The first parameter `(c : Conn)` is the connection — a constant step parameter; **every further
@@ -34,28 +34,36 @@ Grammar:
   body. A control-flow item in the middle of a sequence hoists the rest into a *shared* continuation state, so
   converging paths are compiled once.
 - `while c do B` (desugared through the same transitions), `for x in xs do B`, `break`, `continue`.
+- `try B catch e => H` / `try B catch _ => H` — the body compiles with its fail routing redirected to the
+  handler's entry state; `e` has the machine family's raise type `ε` (`IO.Error` when the declaration omits
+  `raises`), a `throw` in the handler re-raises to the enclosing fail channel, nested `try`s shadow within
+  their body, and a `throw` in a `close` tail remains terminal — an enclosing `try` never sees it; a `try` inside
+  a close tail is refused.
 - `recurse` — jump back to state 0 (must end a path). A close ends a path too; only pure statements may
   follow it, and they run after the socket goes (a completion signal is the use). `halt` ends a path as a
-  return — the machine stops; a result-bearing machine delivers its `Completion.done` (or `fail` for a
-  `throw`) and then halts.
+  return — the machine stops; a result-bearing machine delivers its `CompletionOf.done` (or `fail` for a
+  `throw`, in the machine family's raise type) and then halts.
 
 Effects this cut resumes: `Io.recvRaw` (the byte payload continues on `.ok (some …)`; an end of stream or a
 failure closes), `Io.recvTimeoutRaw` (the full race outcome is delivered: `none` stalled, `some (.ok …)` read,
 `some (.error …)` failed), `Io.sendAllRaw`/`Io.sendRaw` (the `Except` is delivered to a bound result; an
 unbound result discards it and the continuation still runs), `Io.closeRaw`, `VM.runAsync` (a sub-computation's result is delivered to the
 bind), and **machine calls**: any `*.run` application suspends on the callee, whose `run` must declare its
-completion last — a `Completion` the callee invokes with its result or failure; the generator fills that
+ completion last — a `CompletionOf ε` the callee invokes with its result or failure; the generator fills that
 slot with the caller's continuation, so a machine awaiting a machine is a raw resume and **no cell**, exactly
-as any hand-written completion slot works. An awaited `LeanIn.Task.Sync.Channel.recv`/`send` spelled as the op
+as any hand-written completion slot works. A machine-call await shares the caller's raise type `ε` (one raise
+type per machine family), so the callee's fail slot flows into the caller's completion without re-encoding;
+a callee whose family declares a different raise type is refused at the await. A machine declaring
+`raises E` sets its family's `ε` to `E` and its public entry to `Task.EAsync E R`; omitting the clause keeps
+`ε = IO.Error`. An awaited `LeanIn.Task.Sync.Channel.recv`/`send` spelled as the op
 operand of either `awaitOp` form — qualified or with `Channel` from an open namespace — has its result type
 recognized: a send binds `SendResult`, and a receive binds `RecvResult α` when its channel operand is a
 threaded parameter whose declared type is `LeanIn.Task.Sync.Channel α` (the type head resolved against the
-environment); otherwise the result type stays unknown and only an ascription pins it. A spawned machine
-`Foo.spawn push c args` — recognized by the spawn provenance tag — binds its completion cell at the machine's
-result type `LeanIn.Runtime.RawCell (Except IO.Error R)`, where `R` is read from the spawn declaration's own
-`IO (LeanIn.Runtime.RawCell (Except IO.Error R))` type, so the cell crosses suspensions as a typed field
+environment); otherwise the result type stays unknown and only an ascription pins it. A spawned machine `Foo.spawn push c args` — recognized by the spawn provenance tag — binds its completion cell at the machine's
+result type `LeanIn.Runtime.RawCell (Except ε R)`, where `Except ε R` is read from the spawn declaration's own
+`IO (LeanIn.Runtime.RawCell (Except ε R))` type, so the cell crosses suspensions as a typed field
 without an ascription. An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
-cell binds `Except IO.Error R` from that spawn; any other join keeps the ascribe-or-fail path, and awaiting the
+cell binds `Except ε R` from that spawn; any other join keeps the ascribe-or-fail path, and awaiting the
 public machine name `Foo c args` remains unclassified. Field types are inferred
 without a general elaboration pass: a threaded parameter keeps its signature
 type, an `Io.recvRaw`-bound variable is `ByteArray`, a `recvTimeoutRaw`-bound one is
@@ -136,8 +144,8 @@ private meta partial def dropForalls : Expr → Expr
   | .forallE _ _ b _ => dropForalls b
   | e => e
 
-/-- The result type `R` of a generated `spawn` declaration, read from its own type
-`… → IO (LeanIn.Runtime.RawCell (Except IO.Error R))`. -/
+/-- The cell element type `Except ε R` of a generated `spawn` declaration, read from its own type
+`… → IO (LeanIn.Runtime.RawCell (Except ε R))`. -/
 private meta def spawnResultTypeOf? (env : Environment) (decl : Name) : Option Expr := do
   let some info := env.find? decl | none
   let isConst (e : Expr) (n : Name) : Bool :=
@@ -153,12 +161,11 @@ private meta def spawnResultTypeOf? (env : Environment) (decl : Name) : Option E
   let exTy := cellArgs[0]!
   let exArgs := exTy.getAppArgs
   if !(isConst exTy ``Except) || exArgs.size != 2 then none else
-  if !(isConst exArgs[0]! ``IO.Error) then none else
-  some exArgs[1]!
+  some exTy
 
-/-- Internal term syntax the machine compiler emits for a spawn's result type: the elaborator reads `R` from
-the spawn declaration's own `IO (RawCell (Except IO.Error R))` type in the environment, so the generated state
-field carries the exact result type without an annotation at the surface. -/
+/-- Internal term syntax the machine compiler emits for a spawn's cell element type: the elaborator reads
+`Except ε R` from the spawn declaration's own `IO (RawCell (Except ε R))` type in the environment, so the
+generated state field carries the exact result type without an annotation at the surface. -/
 syntax (name := spawnResultType) "%spawnResultType" ident : term
 
 @[term_elab spawnResultType]
@@ -168,10 +175,10 @@ meta def elabSpawnResultType : Lean.Elab.Term.TermElab := fun stx _ => do
   let decl := if env.contains name then name else mkPrivateName env name
   unless LeanIn.Async.spawnAttr.hasTag env decl do
     throwError s!"internal: `{decl}` is not the spawn of a compiled machine"
-  let some res := spawnResultTypeOf? env decl
+  let some cellElem := spawnResultTypeOf? env decl
     | throwError s!"internal: the spawn `{decl}` does not return \
-        `IO (LeanIn.Runtime.RawCell (Except IO.Error R))`"
-  pure res
+        `IO (LeanIn.Runtime.RawCell (Except ε R))`"
+  pure cellElem
 
 /-- A parsed do-item: a node in the body's tree. `contStmt` is internal — a hoisted continuation marker. -/
 private inductive Item where
@@ -188,6 +195,7 @@ private inductive Item where
   | halt                                         -- `halt` (the machine returns, must end a path)
   | return_ (value : Syntax)                     -- `return e` in a result-bearing declaration
   | throw_ (error : Syntax)                      -- `throw e`, delivered as `.error` in a result-bearing declaration
+  | doTry (body : List Item) (errPat : Syntax) (handler : List Item)  -- `try body catch pat => handler`
   | goto (idx : Nat) (args : List Name)          -- internal: jump to a specific state
   | contStmt (term : Term)                       -- internal: a hoisted continuation
   deriving Inhabited
@@ -246,6 +254,10 @@ private meta partial def parseItem (d : Syntax) : MacroM Item := do
   | `(doElem| halt) => return .halt
   | `(doElem| return $e:term) => return .return_ e
   | `(doElem| throw $e:term) => return .throw_ e
+  | `(doElem| try $b:doSeq catch _ => $h:doSeq) =>
+    return .doTry (← parseItems b) (mkIdent `_) (← parseItems h)
+  | `(doElem| try $b:doSeq catch $x:ident => $h:doSeq) =>
+    return .doTry (← parseItems b) x (← parseItems h)
   | `(doElem| $e:term) => return .pureStmt e
   | _ => Macro.throwError s!"async: unsupported do-item: {d}"
 end
@@ -281,6 +293,50 @@ private meta partial def patBoundNames (stx : Syntax) (acc : List Name := []) : 
   | .node _ _ args => args.foldl (fun a s => patBoundNames s a) acc
   | _ => acc
 
+/-- The caught-error binder's name when the `catch` pattern is an identifier (`_` has none). -/
+private meta def errPatName? (s : Syntax) : Option Name :=
+  match s with
+  | .ident _ _ n _ => if n.isAnonymous || n == `_ then none else some n.eraseMacroScopes
+  | _ => none
+
+/-- Alpha-rename every local identifier rooted at `src` to `dst` inside a syntax tree. -/
+private meta partial def renameSyntax (src dst : Name) (s : Syntax) : Syntax :=
+  match s with
+  | .ident info raw n pre =>
+    if n.eraseMacroScopes.getRoot == src then
+      .ident info raw (n.eraseMacroScopes.replacePrefix src dst) pre
+    else .ident info raw n pre
+  | .node info k args => .node info k (args.map (renameSyntax src dst))
+  | _ => s
+
+/-- Rename a term's identifiers. -/
+private meta def renameTerm (src dst : Name) (t : Term) : Term := ⟨renameSyntax src dst t.raw⟩
+
+/-- Alpha-rename the caught binder through an item tree, including its own nested binders and
+`try`/`catch` forms, so the handler's internal field name never collides with an outer variable. -/
+private meta partial def renameItem (src dst : Name) (it : Item) : Item :=
+  match it with
+  | .pureBind pat ty? e =>
+    .pureBind (renameSyntax src dst pat) (ty?.map (renameTerm src dst)) (renameSyntax src dst e)
+  | .pureStmt e => .pureStmt (renameSyntax src dst e)
+  | .await b ty? e =>
+    .await (b.map (fun n => if n.eraseMacroScopes == src then dst else n))
+      (ty?.map (renameTerm src dst)) (renameSyntax src dst e)
+  | .if_ c t e => .if_ (renameSyntax src dst c) (t.map (renameItem src dst)) (e.map (renameItem src dst))
+  | .match_ s arms =>
+    .match_ (renameSyntax src dst s)
+      (arms.map (fun (nd, b) => (renameSyntax src dst nd, b.map (renameItem src dst))))
+  | .while_ c b => .while_ (renameSyntax src dst c) (b.map (renameItem src dst))
+  | .for_ x xs b =>
+    .for_ (if x.getId.eraseMacroScopes == src then mkIdent dst else x)
+      (renameSyntax src dst xs) (b.map (renameItem src dst))
+  | .return_ e => .return_ (renameSyntax src dst e)
+  | .throw_ e => .throw_ (renameSyntax src dst e)
+  | .contStmt t => .contStmt (renameTerm src dst t)
+  | .doTry b p h =>
+    .doTry (b.map (renameItem src dst)) (renameSyntax src dst p) (h.map (renameItem src dst))
+  | it => it
+
 /-- All names used in a list of items (for liveness). -/
 private meta partial def usedInItems (items : List Item) : List Name :=
   items.flatMap go
@@ -293,6 +349,11 @@ where
   | .match_ s arms => usedNames s ++ arms.flatMap (fun (_, b) => usedInItems b)
   | .while_ c b => usedNames c ++ usedInItems b
   | .for_ _ xs b => usedNames xs ++ usedInItems b
+  | .doTry b pat h =>
+    let err? := errPatName? pat
+    usedInItems b ++ (usedInItems h).filter (fun n => match err? with
+      | some e => n.eraseMacroScopes != e
+      | none => true)
   | .break_ => []
   | .continue_ => []
   | .recurse => []
@@ -311,6 +372,7 @@ private meta partial def hasAwait (items : List Item) : Bool :=
     | .match_ _ arms => arms.any (fun (_, b) => hasAwait b)
     | .while_ _ b => hasAwait b
     | .for_ _ _ b => hasAwait b
+    | .doTry b _ h => hasAwait b || hasAwait h
     | _ => false
 
 /-- A variable's binding, for field-type inference. -/
@@ -322,8 +384,8 @@ private inductive Bind where
   | sendRes                       -- `sendRaw`/`sendAllRaw` result ⇒ `Except IO.Error Unit`
   | chanSendRes                   -- awaited `Channel.send` through `awaitOp` ⇒ `SendResult`
   | chanRecvRes (elem : Term)     -- awaited `Channel.recv` through `awaitOp` ⇒ `RecvResult elem`
-  | spawnCell (res : Term)        -- awaited `Foo.spawn` ⇒ `RawCell (Except IO.Error R)`
-  | spawnJoin (res : Term)        -- awaited `RawCell.await` on a spawn cell ⇒ `Except IO.Error R`
+  | spawnCell (elem : Term)       -- awaited `Foo.spawn` ⇒ `RawCell (Except ε R)`
+  | spawnJoin (elem : Term)       -- awaited `RawCell.await` on a spawn cell ⇒ `Except ε R`
   | typed (ty : Term)             -- a pure binding with an ascription ⇒ its type
   | pureB                         -- pure-bound ⇒ inferred from use
 
@@ -341,6 +403,15 @@ private structure LoopCtx where
   exit : Nat
   exitFields : List Name
 
+/-- The active `try` extent's fail-channel routing: every terminal that would route to the machine's fail
+channel jumps to the handler entry state `idx`, passing the caught error and the handler's live fields. The
+`types` list carries those fields' types so states inside the extent can carry a variable the handler needs
+even when the rest of the body never mentions it. -/
+private structure CatchRoute where
+  idx : Nat
+  fields : List Name
+  types : List (Name × Term)
+
 private structure Ctx where
   name : Name
   conn : Name
@@ -349,25 +420,48 @@ private structure Ctx where
   paramTys : List (Name × Term) -- every parameter with its signature type (for use-inference)
   env : Lean.Environment        -- the environment at elaboration (machine-runner checks: `.St` lookup)
   ns : Name                     -- the current namespace (relative machine names resolve against it)
+  raiseTy : Term                -- the machine family's raise type `ε` (`IO.Error` when omitted)
   loops : List LoopCtx := []    -- the enclosing `while` loops, innermost first
-/-- The leading parameter count of a `run`'s type, and whether its last parameter is a function. -/
-private meta partial def piShape (e : Lean.Expr) : Nat × Bool :=
-  go e 0 where
-  go : Lean.Expr → Nat → Nat × Bool
-    | .forallE _ t b _, n =>
-      if b.isForall then go b (n + 1) else (n + 1, t.isArrow || t.isForall)
-    | _, n => (n, false)
+  failTo : Option CatchRoute := none  -- the enclosing `try` extent's handler, when inside one
+/-- The explicit parameter types of a function type, in order: implicit and instance-implicit binders are
+synthesized at the call site and are not written there, so they are not counted as arguments. -/
+private meta partial def explicitParamTypes (e : Lean.Expr) : List Lean.Expr :=
+  match e with
+  | .forallE _ t b bi =>
+    let rest := explicitParamTypes b
+    if bi == .default then t :: rest else rest
+  | _ => []
 
-/-- The type of the last parameter of a function type, if there is one. -/
-private meta partial def lastParamType : Lean.Expr → Option Lean.Expr
-  | .forallE _ t b _ => if b.isForall then lastParamType b else some t
-  | _ => none
+/-- The leading explicit parameter count of a `run`'s type, and whether its last explicit parameter is a
+function. -/
+private meta def piShape (e : Lean.Expr) : Nat × Bool :=
+  let ts := explicitParamTypes e
+  (ts.length, match ts.getLast? with
+    | some t => t.isArrow || t.isForall
+    | none => false)
 
-/-- Whether a type is `LeanIn.Async.Completion _`. -/
+/-- The type of the last explicit parameter of a function type, if there is one. -/
+private meta def lastParamType (e : Lean.Expr) : Option Lean.Expr :=
+  (explicitParamTypes e).getLast?
+
+/-- Whether a type is `LeanIn.Async.CompletionOf ε α` or its `Completion α` abbrev. -/
 private meta def isCompletionType (t : Lean.Expr) : Bool :=
   match t.getAppFn.constName? with
-  | some n => n == ``LeanIn.Async.Completion
+  | some n => n == ``LeanIn.Async.CompletionOf || n == ``LeanIn.Async.Completion
   | none => false
+
+/-- The raise type `ε` of a completion parameter type `CompletionOf ε α`, or `IO.Error` for the
+`Completion α` abbrev, when the head is recognized. -/
+private meta def completionRaiseType? (t : Lean.Expr) : Option Lean.Expr :=
+  match t.getAppFn.constName? with
+  | some n =>
+    if n == ``LeanIn.Async.CompletionOf then
+      let args := t.getAppArgs
+      if args.size == 2 then some args[0]! else none
+    else if n == ``LeanIn.Async.Completion then
+      some (mkConst ``IO.Error)
+    else none
+  | none => none
 
 /-- The effect an `await` runs, classified so the generator knows its resume shape and result type. -/
 private inductive Eff where
@@ -540,11 +634,58 @@ private meta def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
           Macro.throwError s!"async: the spawn `{resolved}` takes {pis} arguments (the push, the connection, then the machine's own), but {args.size} were supplied"
         let some _ := spawnResultTypeOf? ctx.env resolved
           | Macro.throwError s!"async: the spawn `{resolved}` does not return \
-              `IO (LeanIn.Runtime.RawCell (Except IO.Error R))`"
+              `IO (LeanIn.Runtime.RawCell (Except ε R))`"
         let res ← `(%spawnResultType $(mkIdent resolved))
         pure (.spawn ⟨args[0]!⟩ ⟨fn⟩ (List.drop 1 args.toList) res)
     else pure .unknown
   | _ => pure .unknown
+
+/-- The `(callee, callee raise type)` pairs of the machine-call awaits in a body term that end in a
+completion, for the one-raise-type-per-family boundary check. -/
+private meta def machineCallCheckTerm (ctx : Ctx) (e : Syntax) :
+    MacroM (List (Name × Expr)) := do
+  match unparen e with
+  | `($fn:ident $args*) =>
+    let _ := args
+    if fn.getId.getString! == "run" then
+      let candidates := [ctx.ns ++ fn.getId, fn.getId]
+      match (candidates.map (declaredName ctx.env)).find? ctx.env.contains with
+      | some resolved =>
+        if LeanIn.Async.machineAttr.hasTag ctx.env resolved then
+          match ctx.env.find? resolved with
+          | some info =>
+            match lastParamType info.type with
+            | some t =>
+              match completionRaiseType? t with
+              | some calleeRaise => pure [(resolved, calleeRaise)]
+              | none => pure []
+            | none => pure []
+          | none => pure []
+        else pure []
+      | none => pure []
+    else pure []
+  | _ => pure []
+
+mutual
+/-- The machine-call checks carried by a list of items (control flow recurses). -/
+private meta partial def machineCallChecks (ctx : Ctx) (items : List Item) :
+    MacroM (List (Name × Expr)) := do
+  let lists ← items.mapM (machineCallCheckItem ctx)
+  pure lists.flatten
+
+private meta partial def machineCallCheckItem (ctx : Ctx) (it : Item) :
+    MacroM (List (Name × Expr)) := do
+  match it with
+  | .await _ _ e => machineCallCheckTerm ctx e
+  | .if_ _ t e => do pure ((← machineCallChecks ctx t) ++ (← machineCallChecks ctx e))
+  | .match_ _ arms => do
+    let lists ← arms.mapM (fun (_, b) => machineCallChecks ctx b)
+    pure lists.flatten
+  | .while_ _ b => machineCallChecks ctx b
+  | .for_ _ _ b => machineCallChecks ctx b
+  | .doTry b _ h => do pure ((← machineCallChecks ctx b) ++ (← machineCallChecks ctx h))
+  | _ => pure []
+end
 
 
 private abbrev CompileM := StateT (Nat × List GenState) MacroM
@@ -590,6 +731,8 @@ where
   | .match_ _ arms => arms.anyM (fun (_, b) => usesSendArg ctx f b)
   | .while_ _ b => usesSendArg ctx f b
   | .for_ _ _ b => usesSendArg ctx f b
+  | .doTry b _ h => do
+    if (← usesSendArg ctx f b) then pure true else usesSendArg ctx f h
   | _ => pure false
 
 /-- Whether a pure-bound variable is used as an `if`-condition in the items. -/
@@ -601,6 +744,7 @@ where
   | .match_ _ arms => arms.any (fun (_, b) => usedAsCond f b)
   | .while_ _ b => usedAsCond f b
   | .for_ _ _ b => usedAsCond f b
+  | .doTry b _ h => usedAsCond f b || usedAsCond f h
   | _ => false
 
 /-- Whether a syntax subtree contains a reference to `f`. Application arguments are nested syntax nodes in
@@ -630,6 +774,8 @@ where
   | .match_ _ arms => arms.anyM (fun (_, b) => usesSendElem ctx f b)
   | .while_ _ b => usesSendElem ctx f b
   | .for_ _ _ b => usesSendElem ctx f b
+  | .doTry b _ h => do
+    if (← usesSendElem ctx f b) then pure true else usesSendElem ctx f h
   | _ => pure false
 
 /-- A field's type when it is used as the argument of a parameter function: the function's domain. For
@@ -648,6 +794,7 @@ where
     (goTerm s).orElse (fun _ => arms.foldl (fun a (_, b) => a.orElse (fun _ => findFnArg ctx f b)) none)
   | .while_ c b => (goTerm c).orElse (fun _ => findFnArg ctx f b)
   | .for_ _ xs b => (goTerm xs).orElse (fun _ => findFnArg ctx f b)
+  | .doTry b _ h => (findFnArg ctx f b).orElse (fun _ => findFnArg ctx f h)
   | _ => none
   goTerm (s : Syntax) : Option Term :=
     match s with
@@ -675,20 +822,23 @@ private meta def fieldTypeFor (ctx : Ctx) (f : Name) (b : Bind) (rest : List Ite
   | .sendRes => `(Except IO.Error Unit)
   | .chanSendRes => `(LeanIn.Task.Sync.SendResult)
   | .chanRecvRes elem => `(LeanIn.Task.Sync.RecvResult $elem)
-  | .spawnCell res => `(LeanIn.Runtime.RawCell (Except IO.Error $res))
-  | .spawnJoin res => `(Except IO.Error $res)
+  | .spawnCell elem => `(LeanIn.Runtime.RawCell $elem)
+  | .spawnJoin elem => pure elem
   | .typed ty => pure ty
   | .conn => Macro.throwError s!"async: the connection `{f}` cannot be a state field"
   | .pureB =>
-    if (← usesSendArg ctx f rest) then `(Array ByteArray)
-    else if (← usesSendElem ctx f rest) then `($(mkIdent `ByteArray))
-    else if usedAsCond f rest then `($(mkIdent `Bool))
-    else match findFnArg ctx f rest with
-      | some ty => pure ty
-      | none => Macro.throwError s!"async: cannot determine the type of state field `{f}` — bound \
-        without an ascription and live across a suspension, and not used in a shape the compiler infers \
-        (a `sendAllRaw`/`sendRaw` argument, an `if`-condition, or the argument of a parameter's arrow). \
-        Ascribe it: `let {f} : T := …`"
+    match ctx.failTo.bind (fun r => r.types.find? (fun (n, _) => n.eraseMacroScopes == f.eraseMacroScopes)) with
+    | some (_, ty) => pure ty
+    | none =>
+      if (← usesSendArg ctx f rest) then `(Array ByteArray)
+      else if (← usesSendElem ctx f rest) then `($(mkIdent `ByteArray))
+      else if usedAsCond f rest then `($(mkIdent `Bool))
+      else match findFnArg ctx f rest with
+        | some ty => pure ty
+        | none => Macro.throwError s!"async: cannot determine the type of state field `{f}` — bound \
+          without an ascription and live across a suspension, and not used in a shape the compiler infers \
+          (a `sendAllRaw`/`sendRaw` argument, an `if`-condition, or the argument of a parameter's arrow). \
+          Ascribe it: `let {f} : T := …`"
 
 /-- A jump `name.step c (name.St.s{idx} args…)`, passing the state's live fields `args`. -/
 private meta def jumpTerm (ctx : Ctx) (idx : Nat) (args : List Name) : MacroM Term := do
@@ -702,8 +852,24 @@ private meta def jumpTerm (ctx : Ctx) (idx : Nat) (args : List Name) : MacroM Te
 private meta def recurseTerm (ctx : Ctx) : MacroM Term :=
   jumpTerm ctx 0 ctx.threaded
 
+/-- A fresh name for a fail slot's error parameter, so it never captures a field the handler jump passes. -/
+private meta def freshFailArg (route : CatchRoute) : Name :=
+  let base := s!"__asyncFail{route.idx}"
+  if route.fields.any (fun n => n.eraseMacroScopes == Name.mkSimple base) then
+    Name.mkSimple (base ++ "_")
+  else Name.mkSimple base
+
+/-- Jump to the active catch handler, passing the caught error expression and the handler's live fields. -/
+private meta def jumpToCatch (ctx : Ctx) (route : CatchRoute) (err : Term) : MacroM Term := do
+  let step := mkIdent (ctx.name ++ `step)
+  let cn := stIdent ctx.name route.idx
+  let c := mkIdent ctx.conn
+  let args : List Term := err :: route.fields.map (fun n => (mkIdent n : Term))
+  let argTs := args.toArray
+  `($step $c ($cn $argTs*))
+
 /-- The binding a join's result variable gets: a `RawCell.await h` whose operand is the in-scope cell of a
-typed spawn inherits `Except IO.Error R` from that spawn; any other join keeps use-inference. -/
+typed spawn inherits `Except ε R` from that spawn; any other join keeps use-inference. -/
 private meta def joinResultBind (scope : List (Name × Bind)) (h : Term) : Bind :=
   match unparen h.raw with
   | .ident _ _ n _ =>
@@ -788,9 +954,16 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     -- failure channel for a step that throws.
     let bv := bnd.getD `v
     let k ← annot bv
-    let fail ← match ctx.done with
-      | some c => `(fun e => ($(mkIdent c)).fail e)
-      | none => `(fun e => throw e)
+    let fail ← match ctx.failTo with
+      | some route => do
+        let eId := mkIdent (freshFailArg route)
+        let eTerm : Term := ⟨eId.raw⟩
+        let mapped ← `(LeanIn.Runtime.IntoRaise.ofIOError $eTerm)
+        let jump ← jumpToCatch ctx route mapped
+        `(fun $eId => $jump)
+      | none => match ctx.done with
+        | some c => `(fun e => ($(mkIdent c)).fail (LeanIn.Runtime.IntoRaise.ofIOError e))
+        | none => `(fun e => throw e)
     `(LeanIn.Async.Machine.awaitOp $push $op $k $fail)
   | .runMachine fn args =>
     let bv := bnd.getD `v
@@ -801,10 +974,17 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     let bv := bnd.getD `v
     let argTs := args.toArray
     let k ← annot bv
-    let fail ← match ctx.done with
-      | some c => `(fun e => ($(mkIdent c)).fail e)
-      | none => `(fun e => throw e)
-    `($fn $argTs* ({ done := $k, fail := $fail } : LeanIn.Async.Completion _))
+    let fail ← match ctx.failTo with
+      | some route => do
+        let eId := mkIdent (freshFailArg route)
+        let eTerm : Term := ⟨eId.raw⟩
+        let jump ← jumpToCatch ctx route eTerm
+        `(fun $eId => $jump)
+      | none => match ctx.done with
+        | some c => `(fun e => ($(mkIdent c)).fail e)
+        | none => `(fun e => throw e)
+    `($fn $argTs*
+      ({ done := $k, fail := $fail } : LeanIn.Async.CompletionOf $(ctx.raiseTy) _))
   | .spawn push fn args _ =>
     -- A spawned machine: the spawner allocates the completion cell, pushes the machine's first step onto
     -- the executor through the app's own inject, and hands the cell back as the handle. Nothing suspends
@@ -905,6 +1085,7 @@ private meta partial def incContinues (i : Ident) (inc : Term) : List Item → L
   | .continue_ :: rest => .pureBind i none inc :: .continue_ :: incContinues i inc rest
   | .if_ c t e :: rest => .if_ c (incContinues i inc t) (incContinues i inc e) :: incContinues i inc rest
   | .match_ s arms :: rest => .match_ s (arms.map (fun (nd, b) => (nd, incContinues i inc b))) :: incContinues i inc rest
+  | .doTry b p h :: rest => .doTry (incContinues i inc b) p (incContinues i inc h) :: incContinues i inc rest
   | item :: rest => item :: incContinues i inc rest
 
 /-- The tail a close may be followed by: every statement runs after the socket goes, so nothing that
@@ -951,9 +1132,44 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
     `(($(mkIdent done)).done $(⟨e⟩) >>= fun _ => pure ())
   | .throw_ e :: rest => do
     unless rest.isEmpty do Macro.throwError "async: `throw` must end a path"
-    match ctx.done with
-    | some done => `(($(mkIdent done)).fail $(⟨e⟩) >>= fun _ => pure ())
-    | none => `(throw $(⟨e⟩))
+    match ctx.failTo with
+    | some route => jumpToCatch ctx route ⟨e⟩
+    | none => match ctx.done with
+      | some done => `(($(mkIdent done)).fail $(⟨e⟩) >>= fun _ => pure ())
+      | none => `(throw $(⟨e⟩))
+  | .doTry body errPat handler :: rest => do
+    -- The post-try continuation: hoisted into its own state whenever `rest` is present, so
+    -- variables bound inside the body or handler cannot capture a name the continuation means.
+    let suffix ← match rest with
+      | [] => pure []
+      | [.contStmt _] => pure rest
+      | _ => do
+        let idx ← genState ctx rest scope
+        pure [.contStmt (← jumpTerm ctx idx (liveNames ctx rest scope))]
+    let hIdx ← freshIdx
+    let errField := Name.mkSimple s!"__asyncErr{hIdx}"
+    -- Replace the caught binder's name in the handler with the handler state's internal field name,
+    -- so it never collides with an outer variable of the same name used by the continuation.
+    let handler' := match errPatName? errPat with
+      | some n => handler.map (renameItem n errField)
+      | none => handler
+    let hItems ← if (← endsTerminal ctx handler') then pure handler' else pure (handler' ++ suffix)
+    let scopeH :=
+      (scope.filter (fun (x, _) => x.eraseMacroScopes != errField.eraseMacroScopes)) ++
+        [(errField, .typed ctx.raiseTy)]
+    let errN := errField.eraseMacroScopes
+    let hLive := liveNames ctx hItems scopeH
+    let hOther := hLive.filter (fun n => n.eraseMacroScopes != errN)
+    let hOtherTys ← hOther.mapM (fun f => do
+      let b := (scopeH.lookup f).getD .pureB
+      pure (f, ← fieldTypeFor ctx f b hItems))
+    let hFieldTys := (errField, ctx.raiseTy) :: hOtherTys
+    let hBody ← compileBody ctx hItems scopeH
+    addState { idx := hIdx, fields := hFieldTys, body := hBody }
+    let route : CatchRoute := { idx := hIdx, fields := hOther, types := hOtherTys }
+    let bodyItems ← if (← endsTerminal ctx body) then pure body else pure (body ++ suffix)
+    let ctxBody := { ctx with failTo := some route }
+    compileBody ctxBody bodyItems scope
   | .contStmt t :: rest => do
     unless rest.isEmpty do Macro.throwError "async: internal continuation marker must end a path"
     pure t
@@ -1033,12 +1249,10 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
     let lIdx ← freshIdx
     let rIdx ← freshIdx
     let all : List Item := .while_ c body :: rest
-    let used := (usedInItems all).map (·.eraseMacroScopes)
-    let loopScope := scope.filter (fun (n, _) => ctx.threaded.contains n || used.contains n.eraseMacroScopes)
+    let loopScope := liveScope ctx all scope
     let loopNames := loopScope.map (·.1)
     let loopFields ← loopScope.mapM (fun (n, b) => do pure (n, ← fieldTypeFor ctx n b all))
-    let restUsed := (usedInItems rest).map (·.eraseMacroScopes)
-    let restScope := scope.filter (fun (n, _) => ctx.threaded.contains n || restUsed.contains n.eraseMacroScopes)
+    let restScope := liveScope ctx rest scope
     let restNames := restScope.map (·.1)
     let restFields ← restScope.mapM (fun (n, b) => do pure (n, ← fieldTypeFor ctx n b rest))
     let restBody ← compileBody ctx rest restScope
@@ -1122,9 +1336,16 @@ declared in the signature and the same name used in the body can carry different
 otherwise drop a genuinely live variable from a state's fields. -/
 private meta partial def liveNames (ctx : Ctx) (rest : List Item) (scope : List (Name × Bind)) : List Name :=
   let used := (usedInItems rest).map (·.eraseMacroScopes)
+  -- A catch handler's live fields are needed by any state inside the try extent: a throw or an await's
+  -- fail slot there jumps to the handler entry carrying them.
+  let routed := match ctx.failTo with
+    | some route => route.fields.map (fun (n : Name) => n.eraseMacroScopes)
+    | none => []
   -- Threaded parameters are always live: a `recurse` from any state must be able to pass them all back to
   -- state 0, so every state carries them whether or not its own body uses them.
-  scope.filter (fun (n, _) => ctx.threaded.contains n || used.contains n.eraseMacroScopes) |>.map (·.1)
+  scope.filter (fun (n, _) =>
+      ctx.threaded.contains n || used.contains n.eraseMacroScopes ||
+      routed.contains n.eraseMacroScopes) |>.map (·.1)
 
 /-- The scope restricted to the variables live into `rest`. -/
 private meta partial def liveScope (ctx : Ctx) (rest : List Item) (scope : List (Name × Bind)) : List (Name × Bind) :=
@@ -1132,25 +1353,54 @@ private meta partial def liveScope (ctx : Ctx) (rest : List Item) (scope : List 
   scope.filter (fun (n, _) => live.contains n)
 end
 
-/-- `async def name (c : C) (x : T) … : R := do …` — a result-bearing machine. The generated public
-`name` returns `Task.EAsync IO.Error R`; its internal runner keeps the explicit completion parameter, and
-`return e` delivers `.ok e`. -/
-syntax (docComment)? "async " "def " ident " (" ident " : " term ")" bracketedBinder* " : " term " := " doSeq : command
+/-- `async def name (c : C) (x : T) … : R := do …` — a result-bearing machine. Its raise type `ε` is
+`IO.Error` by default, or the type of the optional `raises E` clause; the generated public `name` returns
+`Task.EAsync ε R`, its internal runner keeps the explicit `CompletionOf ε R` parameter, and `return e`
+delivers `.ok e`. Every generated declaration carries `[IntoRaise ε] [OutOfRaise ε]` uniformly:
+`IntoRaise` maps raw `IO.Error` failures (raw effects and awaited operations) into the machine's raise
+channel once, and `OutOfRaise` covers a `VM.runAsync` await whose typed raise leaves as an `IO.Error` at
+the await site. A machine-call await shares the caller's raise type (one raise type per machine family); a
+callee declaring a different raise type is refused at the await. A `try body catch e => handler` do-item
+catches a `throw`, or the failure delivered to an await's fail slot, raised inside its body extent: the
+handler runs with the caught error (of the machine's raise type `ε`) and the machine then continues after
+the `try`; a throw in the handler re-raises to the enclosing fail channel, and nested `try`s shadow the
+outer extent within their body. A `throw` in a `close` tail stays terminal and is not caught. -/
+syntax (docComment)? "async " "def " ident " (" ident " : " term ")" bracketedBinder* " : " term
+  (" raises " term)? " := " doSeq : command
 
 elab_rules : command
-  | `($[$doc?:docComment]? async def $n:ident ( $c:ident : $cty:term ) $params:bracketedBinder* : $res:term := $body:doSeq) => do
+  | `($[$doc?:docComment]? async def $n:ident ( $c:ident : $cty:term ) $params:bracketedBinder* : $res:term
+        $[raises $raiseArg:term]? := $body:doSeq) => do
   let threadedInfo ← params.toList.mapM fun p =>
     match p.raw with
     | `(bracketedBinder| ( $x:ident : $ty:term )) => pure (x.getId.eraseMacroScopes, (ty : Term))
     | _ => throwError "async: parameters must be `(x : T)`"
   let authored := threadedInfo.map (·.1)
   let doneName := `__asyncDone
-  let doneTy ← `(LeanIn.Async.Completion $res)
+  let raiseTy : Term ← match raiseArg with
+    | some t => pure t
+    | none => `(IO.Error)
+  let doneTy ← `(LeanIn.Async.CompletionOf $raiseTy $res)
   let threadedInfo := threadedInfo ++ [(doneName, doneTy)]
   let threaded := threadedInfo.map (·.1)
   let items ← Lean.Elab.liftMacroM (parseItems body)
   let ctx : Ctx := { name := n.getId, conn := c.getId, done := some doneName, threaded := threaded,
-                     paramTys := threadedInfo, env := ← Lean.getEnv, ns := ← Lean.getCurrNamespace }
+                     paramTys := threadedInfo, env := ← Lean.getEnv, ns := ← Lean.getCurrNamespace,
+                     raiseTy := raiseTy }
+  let callChecks ← Lean.Elab.liftMacroM (machineCallChecks ctx items)
+  if !callChecks.isEmpty then
+    Lean.Elab.Command.liftTermElabM do
+      let callerE ← match raiseArg with
+        | some t => Lean.Elab.Term.elabType t
+        | none => pure (mkConst ``IO.Error)
+      for (callee, calleeE) in callChecks do
+        unless ← Lean.Meta.isDefEq callerE calleeE do
+          let callerS ← Lean.Meta.ppExpr callerE
+          let calleeS ← Lean.Meta.ppExpr calleeE
+          throwError s!"async: machine-call await `{callee}` crosses raise types: `{n.getId}` raises \
+            `{callerS}` while the callee raises `{calleeS}` — a machine-call await shares the caller's \
+            completion and so requires one raise type per machine family; cross families through the \
+            value channel (`Task.EAsync` / `attempt`) instead"
   let initScope : List (Name × Bind) := threadedInfo.map (fun (x, ty) => (x, .threaded ty))
   let s0fields := threadedInfo.map (fun (x, ty) => (x, ty))
   let compileAct : CompileM Unit := do
@@ -1172,21 +1422,25 @@ elab_rules : command
     let cn := stLocalName st.idx
     let patTerm ← if pats.isEmpty then `(.$cn) else `(.$cn $pats*)
     `(matchAltExpr| | $patTerm => $(st.body)))
-  let stepCmd ← `(partial def $stepn:ident ($(mkIdent c.getId) : $cty) : $sn → IO Unit :=
+  let stepCmd ← `(partial def $stepn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+      ($(mkIdent c.getId) : $cty) : $sn → IO Unit :=
     fun st => match st with
       $matchAlts:matchAlt*)
   Lean.Elab.Command.elabCommand stepCmd
   let tfArgs := threaded.toArray.map (fun x => (mkIdent x : Term))
   let s0app ← if tfArgs.isEmpty then `($(stIdent n.getId 0)) else `($(stIdent n.getId 0) $tfArgs*)
   let doneId := mkIdent doneName
-  let runCmd ← `(def $runn:ident ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) : IO Unit :=
+  let runCmd ← `(def $runn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+      ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) : IO Unit :=
     $stepn $(mkIdent c.getId) $s0app)
   Lean.Elab.Command.elabCommand runCmd
   -- The public entry: ordinary parameters, a result, and compiler-owned completion.
   let authoredArgs := authored.toArray.map (fun x => (mkIdent x : Term))
-  let publicCmd ← `(def $n:ident ($(mkIdent c.getId) : $cty) $params* : LeanIn.Task.EAsync IO.Error $res :=
+  let publicCmd ← `(def $n:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+      ($(mkIdent c.getId) : $cty) $params* : LeanIn.Task.EAsync $raiseTy $res :=
     ⟨fun k ctx => $runn $(mkIdent c.getId) $authoredArgs*
-      ({ done := fun v => k (.ok v) ctx, fail := fun e => k (.error e) ctx } : LeanIn.Async.Completion $res)⟩)
+      ({ done := fun v => k (.ok v) ctx, fail := fun e => k (.error e) ctx } :
+        LeanIn.Async.CompletionOf $raiseTy $res)⟩)
   Lean.Elab.Command.elabCommand publicCmd
   if let some d := doc? then
     let declared := declaredName (← Lean.getEnv) (ctx.ns ++ n.getId)
@@ -1204,12 +1458,12 @@ elab_rules : command
       ($runn $(mkIdent c.getId) $ids*
         ({ done := fun v => LeanIn.Runtime.RawCell.resolve $cellName (.ok v),
            fail := fun e => LeanIn.Runtime.RawCell.resolve $cellName (.error e) } :
-          LeanIn.Async.Completion $res))))
+          LeanIn.Async.CompletionOf $raiseTy $res))))
     pure $cellName)
-  let spawnCmd ← `(def $spawnn:ident
+  let spawnCmd ← `(def $spawnn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
     ($pushId : LeanIn.Task.Item → BaseIO Unit)
     ($(mkIdent c.getId) : $cty) $binders* :
-      IO (LeanIn.Runtime.RawCell (Except IO.Error $res)) := $body)
+      IO (LeanIn.Runtime.RawCell (Except $raiseTy $res)) := $body)
   Lean.Elab.Command.elabCommand spawnCmd
   modifyEnv fun env =>
     LeanIn.Async.spawnAttr.ext.addEntry env (declaredName env (ctx.ns ++ (n.getId ++ `spawn)))
