@@ -641,8 +641,8 @@ private def prependSuffix (c : Client) (bytes : ByteArray) : IO Unit := do
 
 /-- The delimiter scan over one admitted TCP reader, with the same suffix-cell discipline as `recvSized?`:
 the suffix cell is drained first in bounded windows, an empty suffix refills through the slot's cancelable
-read, over-delivered bytes after a hit go back ahead of the retained suffix, and a cap or a stop restores
-every scanned byte ahead of it. `acc` holds the scanned bytes not yet returned or restored; the scan
+read, over-delivered bytes after a hit go back ahead of the retained suffix, and a cap, a stop or a failure
+restores every scanned byte ahead of it. `acc` holds the scanned bytes not yet returned or restored; the scan
 recompares a bounded tail across refills so a delimiter straddling deliveries is found. -/
 private partial def scanUntilClient (c : Client) (delim : ByteArray) (maxLen : Nat)
     (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stop : Task.Task Unit)
@@ -2809,8 +2809,8 @@ private def select (pc : PinnedClient) (readSize suffixLimit : UInt64)
 
 /-- The delimiter scan over one admitted pinned reader, with the same suffix-cell discipline as the client's
 sized read: the suffix cell is drained first in bounded windows, an empty suffix refills through the slot's
-cancelable read, over-delivered bytes after a hit are retained ahead of the suffix, and a cap or a stop
-restores every scanned byte ahead of it. -/
+cancelable read, over-delivered bytes after a hit are retained ahead of the suffix, and a cap, a stop or a
+failure restores every scanned byte ahead of it. -/
 private partial def scanUntilPinned (pc : PinnedClient) (delim : ByteArray) (maxLen : Nat)
     (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stop : Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) (acc : ByteArray) :

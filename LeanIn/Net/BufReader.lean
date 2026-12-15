@@ -280,12 +280,12 @@ larger `maxLen` continues from the original position and returns the complete sp
 with the collected bytes, which are not restored.
 
 The scan consumes the retained suffix first in bounded windows and refills through the stream's plain `read`
-with the reader's read-ahead (`max remaining 4096`), so `maxLen` bounds the returned slice rather than the
-underlying read size. A delimiter whose bytes straddle fill boundaries is found by rescanning the bounded tail
-after each fill. An empty delimiter returns `found` with no bytes before any read; `maxLen = 0` with a nonempty
-delimiter returns `capped` immediately without moving bytes; a delimiter longer than `maxLen` can never fit, so
-every call with it caps at `maxLen` rather than reporting an error. The scan compares bytes directly, with no
-string or UTF-8 coercion. -/
+with the reader's read-ahead (a floor of 4096, `max room 4096`), so `maxLen` bounds the returned slice rather
+than the underlying read size. A delimiter whose bytes straddle fill boundaries is found by rescanning the
+bounded tail after each fill. An empty delimiter returns `found` with no bytes before any read; `maxLen = 0` with
+a nonempty delimiter returns `capped` immediately without moving bytes; a delimiter longer than `maxLen` can
+never fit, so a call with it never reports an error: it caps at `maxLen`, or reports `eof` if the stream ends
+first. The scan compares bytes directly, with no string or UTF-8 coercion. -/
 def recvUntil (r : BufReader ε α) (delim : ByteArray) (maxLen : Nat) :
     Task.EAsync ε RecvUntilResult := do
   if delim.size == 0 then

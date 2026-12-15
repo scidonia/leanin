@@ -7,11 +7,11 @@ import LeanIn.Net.Pipe
 # The test-only consumer for the buffered reader
 
 `lake exe bufReaderTest <mode>` drives `LeanIn.Net.BufReader` over a deterministic in-process fake that serves
-scripted byte chunks through `ConnectedStream`, except that `field-until` and `field-none` drive the
-connected-stream record's optional `recvUntil?` field directly, and `pipe-assemble` and `pipe-stop` drive real
-adopted `Pipe` socketpair ends through `Runtime.Conn` on a harness-clock virtual wheel. No mode reaches an
-external network or reads a live clock: the pipe ends are local, and the harness clock supplies virtual
-instants rather than a live clock read for assertions.
+scripted byte chunks through `ConnectedStream`, except that `field-until` drives the connected-stream record's
+optional `recvUntil?` field directly, `field-none` observes that field's absence, and `pipe-assemble` and
+`pipe-stop` drive real adopted `Pipe` socketpair ends through `Runtime.Conn` on a harness-clock virtual wheel.
+No mode reaches an external network or reads a live clock: the pipe ends are local, and the harness clock
+supplies virtual instants rather than a live clock read for assertions.
 
 * `short-read` — one ten-byte request over a fake capped at three bytes per underlying read, so the reader must
   collect the scripted source across four short reads.
@@ -67,7 +67,8 @@ instants rather than a live clock read for assertions.
 
 Each mode prints one structured `bufReaderTest|...|field=value` record naming the scripted source, every
 request, every returned value (`eof` for end of stream), and the underlying read count. A consumer passes the
-bytes it was given; the fake holds only the scripted input and never retains bytes past a request itself.
+bytes it was given; the buffered-reader fake holds only the scripted input and never retains bytes past a
+request itself, while the `recvUntil?` field fake keeps its own carrier-side suffix cell.
 -/
 
 open LeanIn
