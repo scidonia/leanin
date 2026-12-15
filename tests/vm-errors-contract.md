@@ -1,0 +1,114 @@
+# VM raise and abort channels — behaviour check
+
+The VM machine's raise channel is parameterized by the machine's error type `ε`, while its abort channel stays `IO.Error` at every `ε`. A client driver program declares its own `ConverseError` raise type and exercises the public `LeanIn.Runtime.VMOf`/`VM` surface: a typed raise is caught by `tryE`, wrapped by `attempt`, and left uncaught under `VM.run`; an abort bypasses `tryE` and `attempt`, is handled by `tryAbort`/`requestScope`, is tagged `OutcomeOf.aborted` with an `IO.Error` reason, and fails loudly unscoped.
+
+Run one scenario, from the repository root:
+
+```sh
+nix develop -c bash tests/vm-errors-contract.sh VE1
+nix develop -c bash tests/vm-errors-contract.sh VE3
+```
+
+Exit status: `0` the selected scenario's Then holds; `1` the selected scenario's own Then does not hold; `2` a setup error before the assertion (the library or the interpreter loader did not build, the scratch directory could not be created, the bounded invocation did not finish, or the detector's own controls do not hold).
+
+The probe is `tests/vm-errors-probe.lean`. Its elaboration half is `lake env lean tests/vm-errors-probe.lean` without any loader; the compile refusal is part of the scenario's own boundary. Its behaviour half uses the repository's existing static-archive interpreter loader idiom (`tests/pinned-api-contract.sh`): the fixture builds `LeanIn:static`, `netuv` and `pinned_cell`, links a scratch `lp-loader.so` into a temporary directory outside the tracked tree, and runs `lake env lean --load-dynlib=<tmp>/lp-loader.so --run tests/vm-errors-probe.lean VE<n>`. The scratch library is removed on exit and never committed. The machines use pure `IO` leaves: no socket, no clock, no external system.
+
+Each scenario reads the single `vmerrors|case=VE<n>|...` record line its probe run printed, binds each value to its own named field, and rejects a near miss through a detector exercised inside the same invocation: a well-formed record must be accepted, and records with a wrong field value, a missing, repeated, reordered or extra field, an empty value, or a wrong channel tag must be rejected. A detector that does not hold is a fixture defect (exit 2), never the scenario's Then.
+
+## Scenarios
+
+### VE1 — a typed raise is caught, wrapped by `attempt`, and exits an uncaught `VM.run`
+
+**Actor.** A client driver program, `tests/vm-errors-probe.lean`, written against the public LeanIn surface and declaring its own `ConverseError` raise type.
+
+**Boundary.** One invocation of `nix develop -c bash tests/vm-errors-contract.sh VE1`, which elaborates the probe through `nix develop -c lake env lean tests/vm-errors-probe.lean` (no loader) and then runs the probe through the interpreter loader idiom and asserts on the single record line it printed.
+
+**Given.** A client `ConverseError` type with a `teardownWithOpenStretch` constructor, a client-side `OutOfRaise ConverseError` instance rendering that constructor into an `IO.Error`, and machines whose leaves are pure `IO` refs.
+
+**When.** The probe raises `ConverseError.teardownWithOpenStretch` through `throwE` against a `VMOf ConverseError` machine and catches it with `tryE`, whose handler matches the typed constructor; it wraps an uncaught typed raise in `attempt` and matches the `Except` returned; and it runs a second machine with the same typed raise uncaught under `VM.run`, catching the thrown `IO.Error` at the resume site.
+
+**Then.** The probe prints
+`vmerrors|case=VE1|raised=typed|caught=typed|attempt=typed|uncaught=IO.Error:<payload>|ok=yes`
+and the fixture reads each field from its own named field: the raised value delivered to the `tryE` handler and the handler's own match both carry the typed constructor (`raised=typed`, `caught=typed`); `attempt` returns `.error` carrying the typed constructor (`attempt=typed`); the uncaught `VM.run` exit throws through `IO.Error` with the typed constructor's name as the payload (`uncaught=IO.Error:ConverseError.teardownWithOpenStretch`); and `ok=yes`.
+
+**Why.** Before this boundary exists, the raise channel is fixed at `IO.Error`, so a client's typed error can neither be raised through `throwE` nor matched by a typed handler; the record line binds the typed raise, the typed catch, the `Except` result and the `OutOfRaise` exit of the same channel.
+
+### VE3 — the abort channel stays `IO.Error` at every raise type
+
+**Actor.** The same client driver program, second case, declaring `ConverseError` as its raise type.
+
+**Boundary.** One invocation of `nix develop -c bash tests/vm-errors-contract.sh VE3`, which elaborates and runs the probe as in VE1 and reads the single `vmerrors|case=VE3|...` record its run printed.
+
+**Given.** A `ConverseError` raise type and its client-side instances, a transport-abort sentinel `IO.Error`, and machines whose leaves are pure `IO` refs.
+
+**When.** The probe runs, under `requestScope`, an abort behind `tryE`, an abort behind `attempt`, a wrapped leaf whose own failure aborts under `abortOnFailure`, a successful wrapped leaf followed by a typed `throwE`, and a direct `tryAbort` over an abort; it also runs an unscoped abort under `VM.run`. It renders the `OutcomeOf ConverseError Unit` tag through a function whose `.aborted` branch feeds the reason through an `IO.Error` parameter and whose `.error` branch matches the client constructor.
+
+**Then.** The probe prints
+`vmerrors|case=VE3|abort-bypasses-tryE=yes|abort-bypasses-attempt=yes|transport-aborts=yes|scoped-outcome=aborted:IO.Error|unscoped-loud=yes`
+and the fixture reads each field from its own named field: an abort passes `tryE` and `attempt` and is handled by `tryAbort` (`abort-bypasses-tryE=yes`, `abort-bypasses-attempt=yes`); `abortOnFailure` classifies the failure of the operation it wraps while a later typed `throwE` stays in the raise channel as `OutcomeOf.error` carrying the typed constructor (`transport-aborts=yes`); the request-scoped abort is tagged `aborted` with an `IO.Error` reason (`scoped-outcome=aborted:IO.Error`); and the unscoped abort throws its `IO.Error` reason at the resume site (`unscoped-loud=yes`).
+
+**Why.** Parameterizing the raise channel must not collapse it with the abort channel: a transport abort stays an `IO.Error` at every `ε`, never caught by `tryE` or `attempt`, only handled by `tryAbort`/`requestScope`, and still fails loudly unscoped.
+
+## Base observations at 2383ea7
+
+The pre-boundary revision for this slice is `2383ea7`. The observations below were made in a throwaway extraction of that revision (`git archive 2383ea7 | tar -x`), leaving the item worktree untouched.
+
+### VE1 — pre-fix refusal of the typed raise
+
+The equivalent machine written against the old `VM α` surface is `probe-old-a.lean`:
+
+```lean
+module
+public import LeanIn
+
+open LeanIn
+
+public section
+
+inductive ConverseError where
+  | teardownWithOpenStretch
+
+def probeOldA : LeanIn.Runtime.VM Unit :=
+  LeanIn.Runtime.VM.tryE
+    (LeanIn.Runtime.VM.throwE ConverseError.teardownWithOpenStretch : LeanIn.Runtime.VM Unit)
+    (fun _ => LeanIn.Runtime.VM.pure ())
+
+end
+```
+
+Command: `nix develop -c lake env lean probe-old-a.lean`
+
+Exit status: `1`. The diagnostic (printed by `lean` on stdout; stderr carried only nix eval-cache link warnings) is:
+
+```
+probe-old-a.lean:13:30: error: Application type mismatch: The argument
+  ConverseError.teardownWithOpenStretch
+has type
+  ConverseError
+but is expected to have type
+  IO.Error
+in the application
+  Runtime.VM.throwE ConverseError.teardownWithOpenStretch
+```
+
+The old `VM` surface's `throwE` accepts only `IO.Error`, so the typed-raise probe does not elaborate and prints no `vmerrors|case=VE1|` record line; VE1's Then therefore fails at the record-line assertion on unfixed production.
+
+### VE3 — the `VMOf`-typed abort boundary is absent
+
+At `2383ea7` the `VMOf` type does not exist under any name. Census in the throwaway extraction:
+
+```sh
+grep -c "inductive VMOf" LeanIn/Runtime/VM.lean    # 0 (exit status 1)
+grep -rn "VMOf" LeanIn --include='*.lean' | wc -l   # 0
+```
+
+Affirmative control for the same search: `grep -c "^inductive VM " LeanIn/Runtime/VM.lean` returns `1`, showing that the detector finds the existence of the old inductive under its old name.
+
+The equivalent abort behaviour exists under the old name and holds at `2383ea7`: `nix develop -c bash tests/vm-scope.sh` exits `0` with
+
+```
+vmScope|scope=true|pure=1|throw=1|abort=1|finalizerFailure=1|ok=true
+vm-scope: ok
+```
+
+and `Control.lean`'s VM abort controls hold at the same revision. VE3 therefore records the `VMOf`-typed abort boundary as a new surface rather than a failure of existing behaviour: no cut is staged, and the contract is pinned green on the final bytes.
