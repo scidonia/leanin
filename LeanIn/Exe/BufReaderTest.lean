@@ -46,6 +46,10 @@ than a live clock read for assertions.
 * `until-stop` — a resolved stop turns a mid-scan refill into the outer `none` outcome with the scanned bytes
   restored; the next plain `recvUntil` returns the full span, recording both legs and the field-call
   observations.
+* `readline-strip` — line reads over a source with a `\r\n` line, a bare `\r` mid-line, and a trailing line
+  ending the source without `\n`; each leg records its outcome, returned bytes (control bytes escaped) and
+  size, plus a plain next read after a found hit served from the retained suffix with no further underlying
+  read.
 * `pipe-assemble` — one reader over a real adopted pipe end assembles a six-byte request across two underlying
   field reads (the peer writes `abc`, then writes `def` when the harness clock reaches the scheduled virtual
   instant).
@@ -228,6 +232,26 @@ private def untilOutcomeSize : RecvUntilResult → Nat
   | .found bytes => bytes.size
   | .eof bytes => bytes.size
   | .capped => 0
+
+/-- Render one byte with control bytes escaped, so a record carrying a line's bytes stays on one line. -/
+private def escapeByte (b : UInt8) : String :=
+  if b == 0x0A then "\\n"
+  else if b == 0x0D then "\\r"
+  else if b == 0x5C then "\\\\"
+  else if b >= 0x20 && b < 0x7F then s!"{Char.ofNat b.toNat}"
+  else s!"\\x{b.toNat}"
+
+private def escapeBytes (bytes : ByteArray) : String :=
+  bytes.data.foldl (fun acc b => acc ++ escapeByte b) ""
+
+private def untilOutcomeEscaped : RecvUntilResult → String
+  | .found bytes => escapeBytes bytes
+  | .eof bytes => escapeBytes bytes
+  | .capped => "capped"
+
+private def renderEscaped : Option ByteArray → String
+  | none => "eof"
+  | some bytes => escapeBytes bytes
 
 private def untilResultName : Option (Option RecvUntilResult) → String
   | none => "stop"
@@ -451,6 +475,18 @@ private def runUntilStop : IO UInt32 :=
       let s2 ← ioAct state.get
       ioAct (IO.println s!"bufReaderTest|until-stop|source=abcdef|delimiter=de|maxLen=10|stopId={stopId}|hooksMarker=4242|clockNow=4241|deadline=1000|firstOutcome={untilResultName first}|firstFieldCalls={s1.recvCalls}|firstPlainReads={s1.reads}|secondOutcome={untilOutcomeName second}|secondRead={untilOutcomeText second}|secondReadSize={untilOutcomeSize second}|secondFieldCalls={s2.recvCalls}|secondPlainReads={s2.reads}|underlyingReads={s2.reads}{obsFields s2.recvLog}")
 
+private def runReadlineStrip : IO UInt32 :=
+  runWithFake ["alpha\r\nXYZbe\rta\nlast\r".toUTF8] 4096 fun state reader => do
+    let line1 ← reader.readLine 32
+    let s1 ← ioAct state.get
+    let nextRead ← reader.read 3
+    let s2 ← ioAct state.get
+    let line2 ← reader.readLine 32
+    let s3 ← ioAct state.get
+    let line3 ← reader.readLine 32
+    let s4 ← ioAct state.get
+    ioAct (IO.println s!"bufReaderTest|readline-strip|source={escapeBytes "alpha\r\nXYZbe\rta\nlast\r".toUTF8}|maxLen=32|line1Outcome={untilOutcomeName line1}|line1Read={untilOutcomeEscaped line1}|line1ReadSize={untilOutcomeSize line1}|line1Underlying={s1.reads}|nextRequest=3|nextRead={renderEscaped nextRead}|nextReadSize={readSize nextRead}|nextEof={eofFlag nextRead}|nextUnderlying={s2.reads - s1.reads}|line2Outcome={untilOutcomeName line2}|line2Read={untilOutcomeEscaped line2}|line2ReadSize={untilOutcomeSize line2}|line2Underlying={s3.reads - s2.reads}|line3Outcome={untilOutcomeName line3}|line3Read={untilOutcomeEscaped line3}|line3ReadSize={untilOutcomeSize line3}|line3Underlying={s4.reads - s3.reads}|underlyingReads={s4.reads}")
+
 private def runFallback : IO UInt32 :=
   runWithFake ["abcdefgh".toUTF8] 3 fun state reader => do
     let hooks ← markHooks 4242
@@ -624,8 +660,9 @@ public def main (args : List String) : IO UInt32 := do
   | ["until-cap"] => runUntilCap
   | ["until-suffix"] => runUntilSuffix
   | ["until-stop"] => runUntilStop
+  | ["readline-strip"] => runReadlineStrip
   | ["pipe-assemble"] => runPipeMode pipeAssembleProgram
   | ["pipe-stop"] => runPipeMode pipeStopProgram
   | _ =>
-      IO.eprintln "usage: bufReaderTest (short-read | retain | eof | field-read | field-eof | field-zero | field-stop | field-deadline | fallback | until-straddle | until-cap | until-suffix | until-stop | pipe-assemble | pipe-stop)"
+      IO.eprintln "usage: bufReaderTest (short-read | retain | eof | field-read | field-eof | field-zero | field-stop | field-deadline | fallback | until-straddle | until-cap | until-suffix | until-stop | readline-strip | pipe-assemble | pipe-stop)"
       return 2

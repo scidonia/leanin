@@ -341,6 +341,54 @@ def recvUntil? (r : BufReader ε α) (hooks : Runtime.Hooks) (clock : Runtime.Cl
         | .error () => return none
         | .ok res => return recvUntilOption res
 
+/-- Strip the line break from a `recvUntil` hit on the `\n` delimiter: drop the single trailing `\n`, then
+drop at most one `\r` immediately preceding it (`\r\r\n` leaves one `\r`). A bare `\r` — one not followed by
+`\n`, mid-line or at end of stream — is never stripped. -/
+private def stripLineBreak (bytes : ByteArray) : ByteArray :=
+  if bytes.size == 0 then
+    bytes
+  else if bytes.get! (bytes.size - 1) == 0x0A then
+    let body := bytes.size - 1
+    if body > 0 && bytes.get! (body - 1) == 0x0D then
+      bytes.extract 0 (body - 1)
+    else
+      bytes.extract 0 body
+  else
+    bytes
+
+/-- The line payload reading of `RecvUntilResult`: `found` carries the stripped line, `eof` carries the bytes
+as-is (no `\n` to strip, so no `\r` stripped), and `capped` stays `capped`. -/
+private def stripLineResult (res : RecvUntilResult) : RecvUntilResult :=
+  match res with
+  | .found bytes => .found (stripLineBreak bytes)
+  | .eof bytes => .eof bytes
+  | .capped => .capped
+
+/-- **A line read**: `recvUntil` with the single-byte `\n` (`0x0A`) delimiter and the caller's `maxLen`. The
+result reuses `RecvUntilResult`, with the payload reading for a line: `found` carries the line with the single
+trailing `\n` dropped and at most one `\r` immediately preceding it dropped (`\r\r\n` leaves one `\r`); a bare
+`\r` — mid-line or at end of stream — is never stripped; `eof` carries the bytes collected before end of stream
+as-is; and `capped` is visible, with every scanned byte restored, so a partial line never masquerades as a
+line. `maxLen` still bounds the underlying scan including the `\n`. -/
+def readLine (r : BufReader ε α) (maxLen : Nat) :
+    Task.EAsync ε RecvUntilResult := do
+  let res ← r.recvUntil (ByteArray.mk #[0x0A]) maxLen
+  return stripLineResult res
+
+/-- **A cancelable line read**: `readLine` over `recvUntil?`, passing the caller's `hooks`, `clock`, `stop`
+and `deadline` through unchanged. The outer shape is `recvUntil?`'s: outer `none` is the caller's stop (all
+scanned bytes restored), `some none` is end of stream with nothing collected, and `some (some r)` is the
+result with the line payload reading — `found` carries the stripped line, `eof` carries the bytes as-is, and
+`capped` stays `capped` (visible and restored). When the carrier has no `recv?`, the fallback rule is
+`recvUntil?`'s. -/
+def readLine? (r : BufReader ε α) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) (maxLen : Nat) :
+    Task.EAsync ε (Option (Option RecvUntilResult)) := do
+  match ← r.recvUntil? hooks clock stop deadline (ByteArray.mk #[0x0A]) maxLen with
+  | none => return none
+  | some none => return some none
+  | some (some res) => return some (some (stripLineResult res))
+
 end BufReader
 
 end LeanIn.Net

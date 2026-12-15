@@ -5,6 +5,7 @@
 #   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU1
 #   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU2
 #   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU3
+#   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU4
 #   nix develop -c bash tests/bufreader-recvuntil-contract.sh RU5
 #
 # Each scenario invokes one mode of the public test-only bufReaderTest executable over a deterministic
@@ -54,7 +55,7 @@ cd "$repo_root" || setup_error "cannot enter the repository root: $repo_root"
 
 [ "$#" -ge 1 ] ||
   setup_error "expected at least one scenario id" \
-    "usage: nix develop -c bash tests/bufreader-recvuntil-contract.sh <RU1|RU2|RU3|RU5> [<id>...]"
+    "usage: nix develop -c bash tests/bufreader-recvuntil-contract.sh <RU1|RU2|RU3|RU4|RU5> [<id>...]"
 
 [ -x "$EXE" ] || setup_error "missing executable: $EXE" "run: nix develop -c lake build bufReaderTest"
 
@@ -107,6 +108,34 @@ require_nat() {
   '' | *[!0-9]*) setup_error "$2 is not a decimal count: [$1]" ;;
   *) : ;;
   esac
+}
+
+# escaped_byte_len <escaped> — the byte length represented by a field rendered with \n, \r, \\ and \xNN
+# escapes. A malformed escape rendering fails so a size is never compared against a misread field.
+escaped_byte_len() {
+  local s="$1" n=0 i=0 len c next two
+  len="${#s}"
+  while [ "$i" -lt "$len" ]; do
+    c="${s:i:1}"
+    if [ "$c" = "\\" ]; then
+      next="${s:i+1:1}"
+      case "$next" in
+      n | r | "\\") i=$((i + 2)) ;;
+      x)
+        two="${s:i+2:2}"
+        case "$two" in
+        [0-9A-Fa-f][0-9A-Fa-f]) i=$((i + 4)) ;;
+        *) return 1 ;;
+        esac
+        ;;
+      *) return 1 ;;
+      esac
+    else
+      i=$((i + 1))
+    fi
+    n=$((n + 1))
+  done
+  printf '%s' "$n"
 }
 
 # subject_status <scenario> <rc> <stdout> <stderr file> — a zero subject exit proceeds to the scenario's own
@@ -313,6 +342,104 @@ ru3() {
   note "RU3|ok|$rec"
 }
 
+ru4() {
+  local out rc rec source max_len
+  local line1_outcome line1_read line1_read_size line1_under
+  local next_request next_read next_eof next_under
+  local line2_outcome line2_read line2_read_size line2_under
+  local line3_outcome line3_read line3_read_size line3_under
+  local crlf lf expected1 rest expected_next after_next expected2 tail bytes
+  out="$(bounded "$EXE" readline-strip 2>"$tmp/ru4.err")"
+  rc=$?
+  subject_status RU4 "$rc" "$out" "$tmp/ru4.err"
+  rec="$(record_of "$out" 'bufReaderTest|readline-strip|')" ||
+    setup_error "RU4: stdout did not carry exactly one bufReaderTest|readline-strip| record" "stdout: [$out]"
+  assign_field source source "$rec" "RU4 record"
+  assign_field max_len maxLen "$rec" "RU4 record"
+  assign_field line1_outcome line1Outcome "$rec" "RU4 record"
+  assign_field line1_read line1Read "$rec" "RU4 record"
+  assign_field line1_read_size line1ReadSize "$rec" "RU4 record"
+  assign_field line1_under line1Underlying "$rec" "RU4 record"
+  assign_field next_request nextRequest "$rec" "RU4 record"
+  assign_field next_read nextRead "$rec" "RU4 record"
+  assign_field next_eof nextEof "$rec" "RU4 record"
+  assign_field next_under nextUnderlying "$rec" "RU4 record"
+  assign_field line2_outcome line2Outcome "$rec" "RU4 record"
+  assign_field line2_read line2Read "$rec" "RU4 record"
+  assign_field line2_read_size line2ReadSize "$rec" "RU4 record"
+  assign_field line2_under line2Underlying "$rec" "RU4 record"
+  assign_field line3_outcome line3Outcome "$rec" "RU4 record"
+  assign_field line3_read line3Read "$rec" "RU4 record"
+  assign_field line3_read_size line3ReadSize "$rec" "RU4 record"
+  assign_field line3_under line3Underlying "$rec" "RU4 record"
+  [ "$source" = 'alpha\r\nXYZbe\rta\nlast\r' ] ||
+    then_failed "RU4: source=[$source] is not the scripted escaped source alpha\\r\\nXYZbe\\rta\\nlast\\r (record: $rec)"
+  require_nat "$max_len" "RU4 maxLen"
+  [ "$max_len" = "32" ] ||
+    then_failed "RU4: maxLen=[$max_len] is not the caller's 32-byte line cap (record: $rec)"
+  crlf='\r\n'
+  lf='\n'
+  expected1="${source%%"$crlf"*}"
+  rest="${source#*"$crlf"}"
+  [ "$line1_outcome" = "found" ] ||
+    then_failed "RU4: line1Outcome=[$line1_outcome] is not found (record: $rec)"
+  [ "$line1_read" = "$expected1" ] ||
+    then_failed "RU4: line1Read=[$line1_read] is not the source prefix before the first \\r\\n [$expected1] (record: $rec)"
+  require_nat "$line1_read_size" "RU4 line1ReadSize"
+  bytes="$(escaped_byte_len "$line1_read")" ||
+    setup_error "RU4: line1Read is not a valid escaped rendering: [$line1_read]"
+  [ "$line1_read_size" = "$bytes" ] ||
+    then_failed "RU4: line1ReadSize=[$line1_read_size] disagrees with the returned bytes [$line1_read] (record: $rec)"
+  [ "$line1_read_size" = "5" ] ||
+    then_failed "RU4: line1ReadSize=[$line1_read_size] is not 5 (record: $rec)"
+  require_nat "$line1_under" "RU4 line1Underlying"
+  [ "$line1_under" -ge 1 ] ||
+    then_failed "RU4: line1Underlying=[$line1_under] so the first line read never reached the carrier (record: $rec)"
+  require_nat "$next_request" "RU4 nextRequest"
+  [ "$next_request" = "3" ] ||
+    then_failed "RU4: nextRequest=[$next_request] is not the caller's three-byte follow-up request (record: $rec)"
+  expected_next="${rest:0:$next_request}"
+  [ "$next_read" = "$expected_next" ] ||
+    then_failed "RU4: nextRead=[$next_read] is not the source bytes [$expected_next] following the first \\r\\n (record: $rec)"
+  [ "$next_eof" = "no" ] ||
+    then_failed "RU4: nextEof=[$next_eof] while retained suffix bytes were returned (record: $rec)"
+  require_nat "$next_under" "RU4 nextUnderlying"
+  [ "$next_under" = "0" ] ||
+    then_failed "RU4: nextUnderlying=[$next_under] so the follow-up read reached the carrier instead of the retained suffix (record: $rec)"
+  after_next="${rest:$next_request}"
+  expected2="${after_next%%"$lf"*}"
+  tail="${after_next#*"$lf"}"
+  [ "$line2_outcome" = "found" ] ||
+    then_failed "RU4: line2Outcome=[$line2_outcome] is not found (record: $rec)"
+  [ "$line2_read" = "$expected2" ] ||
+    then_failed "RU4: line2Read=[$line2_read] is not the source span before the next \\n with the line break stripped [$expected2] (record: $rec)"
+  require_nat "$line2_read_size" "RU4 line2ReadSize"
+  bytes="$(escaped_byte_len "$line2_read")" ||
+    setup_error "RU4: line2Read is not a valid escaped rendering: [$line2_read]"
+  [ "$line2_read_size" = "$bytes" ] ||
+    then_failed "RU4: line2ReadSize=[$line2_read_size] disagrees with the returned bytes [$line2_read] (record: $rec)"
+  [ "$line2_read_size" = "5" ] ||
+    then_failed "RU4: line2ReadSize=[$line2_read_size] is not 5 (record: $rec)"
+  require_nat "$line2_under" "RU4 line2Underlying"
+  [ "$line2_under" = "0" ] ||
+    then_failed "RU4: line2Underlying=[$line2_under] so the second line read reached the carrier instead of the retained suffix (record: $rec)"
+  [ "$line3_outcome" = "eof" ] ||
+    then_failed "RU4: line3Outcome=[$line3_outcome] is not eof (record: $rec)"
+  [ "$line3_read" = "$tail" ] ||
+    then_failed "RU4: line3Read=[$line3_read] is not the source tail [$tail] as-is (record: $rec)"
+  require_nat "$line3_read_size" "RU4 line3ReadSize"
+  bytes="$(escaped_byte_len "$line3_read")" ||
+    setup_error "RU4: line3Read is not a valid escaped rendering: [$line3_read]"
+  [ "$line3_read_size" = "$bytes" ] ||
+    then_failed "RU4: line3ReadSize=[$line3_read_size] disagrees with the returned bytes [$line3_read] (record: $rec)"
+  [ "$line3_read_size" = "5" ] ||
+    then_failed "RU4: line3ReadSize=[$line3_read_size] is not 5 (record: $rec)"
+  require_nat "$line3_under" "RU4 line3Underlying"
+  [ "$line3_under" -ge 1 ] ||
+    then_failed "RU4: line3Underlying=[$line3_under] so the end-of-stream refill was not observed (record: $rec)"
+  note "RU4|ok|$rec"
+}
+
 ru5() {
   local out rc rec source delimiter stop_id hooks_marker clock_now
   local first_outcome first_field_calls first_plain_reads
@@ -400,8 +527,9 @@ for scenario in "$@"; do
   RU1) ru1 ;;
   RU2) ru2 ;;
   RU3) ru3 ;;
+  RU4) ru4 ;;
   RU5) ru5 ;;
-  *) setup_error "unknown scenario '$scenario'" "known: RU1 RU2 RU3 RU5" ;;
+  *) setup_error "unknown scenario '$scenario'" "known: RU1 RU2 RU3 RU4 RU5" ;;
   esac
   note "recv-until-contract: $scenario passed"
 done

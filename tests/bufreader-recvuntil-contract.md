@@ -11,14 +11,17 @@ restored), and `eof` (end of stream before the delimiter; collected bytes return
 stream with nothing collected, and `some (some r)` carries the result.
 
 The test-only `bufReaderTest` executable is the downstream consumer these scenarios drive. Its
-`until-straddle`, `until-cap`, `until-suffix` and `until-stop` modes each print one structured stdout
-`bufReaderTest|<mode>|field=value` record. `until-straddle` names the scripted source, delimiter, `found`
-outcome, returned bytes and size, the underlying read count and short-read flag, and every underlying
-delivery. `until-cap` binds both legs — the capped first call and the bigger-cap retry — with their
-outcomes, returned bytes and sizes, and underlying read counts. `until-suffix` binds the delimiter hit and
-the follow-up plain read with its size, EOF flag, and underlying read counts. `until-stop` binds the stop
-leg's outcome, field-call and plain-read counts and per-call hook/clock/stop/stop-resolved observations,
-then the plain continuation leg's outcome, bytes, size, field-call and plain-read counts.
+`until-straddle`, `until-cap`, `until-suffix`, `until-stop` and `readline-strip` modes each print one
+structured stdout `bufReaderTest|<mode>|field=value` record. `until-straddle` names the scripted source,
+delimiter, `found` outcome, returned bytes and size, the underlying read count and short-read flag, and
+every underlying delivery. `until-cap` binds both legs — the capped first call and the bigger-cap retry —
+with their outcomes, returned bytes and sizes, and underlying read counts. `until-suffix` binds the
+delimiter hit and the follow-up plain read with its size, EOF flag, and underlying read counts.
+`until-stop` binds the stop leg's outcome, field-call and plain-read counts and per-call
+hook/clock/stop/stop-resolved observations, then the plain continuation leg's outcome, bytes, size,
+field-call and plain-read counts. `readline-strip` binds three line legs and a plain suffix read, with
+each line's bytes rendered escaped (`\n`, `\r`, backslash doubled, other non-printables as `\xNN`) so the
+record stays on one line; the fixture compares that escaped literal form.
 `tests/bufreader-recvuntil-contract.sh` parses the named fields and owns the assertions.
 
 On a fresh checkout, build the test executable before running any scenario:
@@ -28,8 +31,8 @@ nix develop -c lake build bufReaderTest
 ```
 
 Run one scenario from the repository root with `nix develop -c bash tests/bufreader-recvuntil-contract.sh RU1`
-(likewise `RU2`, `RU3`, `RU5`; several scenario ids may be passed in one invocation). The script's exit status
-classifies the run:
+(likewise `RU2`, `RU3`, `RU4`, `RU5`; several scenario ids may be passed in one invocation). The script's exit
+status classifies the run:
 
 | status | classification |
 | --- | --- |
@@ -46,7 +49,7 @@ GNU `timeout`'s own statuses `125`-`127` are setup failures.
 
 ## The fixture
 
-RU1–RU3 run against the same deterministic, in-process fake `ConnectedStream IO.Error Fake` that the existing
+RU1–RU4 run against the same deterministic, in-process fake `ConnectedStream IO.Error Fake` that the existing
 buffered-reader contract uses. The fake holds only ordered scripted source chunks and a per-read cap; it
 returns at most the cap from the next chunk, returns `none` when its chunks are depleted, and records how many
 reads it answered, whether any returned fewer bytes than were asked for, and the bytes each read delivered.
@@ -129,6 +132,49 @@ of order fail.
 
 **Why:** a hit must retain the over-delivered bytes exactly as `read` does — the suffix-retention outcome the
 delimiter path requires.
+
+## RU4 — `\r\n` is stripped, every bare `\r` survives
+
+**Actor:** a downstream application caller reading lines from a stream whose line endings mix `\r\n`,
+bare mid-line `\r`, and a final line terminated by end of stream.
+
+**Boundary:** `nix develop -c bash tests/bufreader-recvuntil-contract.sh RU4`, which runs
+`bufReaderTest readline-strip`; the scenario does not call reader internals.
+
+**Given:** a fresh fake with scripted source `alpha\r\nXYZbe\rta\nlast\r` and a 4096-byte per-read cap,
+so one underlying read delivers the whole source; four plain legs in one mode — `readLine 32`, a plain
+`read 3`, then two more `readLine 32` calls. The record renders byte values with control bytes escaped
+(`\n`, `\r`, backslash doubled, other non-printables as `\xNN`), so a line's bytes stay on the record's
+one line; the escaped sequences are literal text in the record and the fixture compares that literal
+form.
+
+**When:** the caller runs the shell contract command.
+
+**Then:** the single `bufReaderTest|readline-strip|...` record has `source=alpha\r\nXYZbe\rta\nlast\r`
+(escaped form) and `maxLen=32`. Leg 1 — `line1Outcome=found`; `line1Read` equals the source prefix before
+the first escaped `\r\n` (`alpha`): the `\r\n` pair is stripped, binding the delimiter-inclusive hit and
+the stripping rule in one relation; `line1ReadSize` equals the length of `line1Read` (`5`);
+`line1Underlying` at least one. Suffix leg — `nextRequest=3`; `nextRead` equals the three source bytes
+following that first `\r\n` (`XYZ`); `nextEof=no`; `nextUnderlying=0`, the follow-up read served from the
+retained suffix. Leg 2 — `line2Outcome=found`; `line2Read` equals the source span between that suffix and
+the next `\n` with the line break stripped (`be\rta`): the bare mid-line `\r` is **preserved** — a
+stripped value (`beta`) fails; `line2ReadSize` equals the length of `line2Read` (`5`);
+`line2Underlying=0`, this line too served from the suffix with no carrier read. Leg 3 — `line3Outcome=eof`;
+`line3Read` equals the source tail (`last\r`) **as-is**: the trailing bare `\r` is not stripped at end of
+stream — the same equality that pins the mid-line case pins this one; `line3ReadSize` equals the length of
+`line3Read` (`5`); `line3Underlying` at least one (the end-of-stream refill). A `\r` stripped anywhere the
+rule forbids, a `\n` left in a `found` payload, a line leg that masquerades a cap as a line, or a suffix
+re-fetch fails the comparison.
+
+**Limit:** the `\r\r\n`-leaves-one-`\r` refinement of the stripping rule is stated by the design but is not
+scenario-pinned here — the staged source exercises the required cases (`\r\n` stripped, bare `\r` preserved
+mid-line and at end of stream). `readLine?`'s cancelable mechanics are not separately staged: it shares
+`recvUntil?`'s stop/race machinery (pinned by RU5) and the same strip helper; its outer-shape passthrough
+is inspected. The mode exercises the plain `readLine` legs.
+
+**Why:** the stripping rule is pinned with the bare-`\r`-not-stripped case; the mode stages all three
+shapes — `\r\n` stripped, bare mid-line `\r` preserved, trailing bare `\r` preserved at end of stream —
+against one deterministic source, with the suffix-served relations carried through the line path.
 
 ## RU5 — a resolved stop mid-scan yields outer none with the scanned bytes restored for continuation
 
