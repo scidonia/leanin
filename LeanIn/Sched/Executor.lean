@@ -479,11 +479,13 @@ structure Executor (α : Type) (cap : Nat) where
   carrier, mutates nothing and notifies nobody; holding the counters lock can nevertheless contend with
   and delay a carrier's accrual. -/
   private counters          : Std.Mutex (List CarrierCounters)
-  /-- **The wake this executor runs after a close or a foreign owner-stop commit**, installed by the runtime
-  before carriers start and by the caller-driven loop entries before they drive. An owner may be parked in a
-  native loop poll, which the shared cell's notification does not reach, so both events end that park through
-  the installed wake: `stop` runs it after the flag and the registered settlements are published, and an
-  accepted foreign commit runs it after the lane publication. The installed callback is the runtime's complete
+  /-- **The wake this executor runs after a close, an accepted foreign owner-stop commit, a live owner-poll offer,
+  or an accepted foreign pinned push**, installed by the runtime before carriers start and by the caller-driven
+  loop entries before they drive. An owner may be parked in a native loop poll, which the shared cell's
+  notification does not reach, so every such event ends that park through the installed wake: `stop` runs it
+  after the flag and the registered settlements are published, an accepted foreign commit runs it after the lane
+  publication, `offerOwnerItem` runs it when its offer finds a live session, and `tryPushPinnedRaw` runs it on
+  its accepted path after the readiness store and broadcast. The installed callback is the runtime's complete
   owner wake — every registered carrier loop and the default context a `blockOnIo` driver owns, neither of which
   this struct holds a handle to — so it is installed on any carrier start, including a zero-carrier one, where it
   is simply never needed, and by the loop-driving entries, the default-context driver included, before they
@@ -1166,11 +1168,11 @@ private def Executor.commitStopItem (e : Executor α cap) (who : Executor.Worker
     BaseIO Executor.PinnedAdmission :=
   e.commitStopItemCore who id x false
 
-/-- **Install the wake this executor runs after a close and after a foreign owner-stop commit.** An owner parked
-in a native loop poll is not reached by the shared cell's condition variable, so both events also end that park
-through this callback. The runtime installs its complete owner wake — every registered carrier loop and the
-default context — before it starts any carrier thread and from the loop-driving entries before they drive; the
-executor itself does not know the loop layer. -/
+/-- **Install the wake this executor runs after a close, an accepted foreign owner-stop commit, a live owner-poll
+offer, or an accepted foreign pinned push.** An owner parked in a native loop poll is not reached by the shared
+cell's condition variable, so every such event also ends that park through this callback. The runtime installs
+its complete owner wake — every registered carrier loop and the default context — before it starts any carrier
+thread and from the loop-driving entries before they drive; the executor itself does not know the loop layer. -/
 def Executor.setCarrierWake (e : Executor α cap) (wake : BaseIO Unit) : IO Unit :=
   e.carrierWake.set (some wake)
 
