@@ -211,6 +211,14 @@ plus the connection's environment, and it is file-private: a consumer holds a `P
 `Monad`/`MonadExcept`, and hands it back to a route in this file. The only way across to the shared side is the
 typed crossing below, and the only way to run arbitrary IO on the owner is `PinnedConn.awaitLeaf`, which
 settles the completion through the connection owner's close registration so it resumes on that owner's carrier.
+
+The outbound counterpart of the serving routes is `Runtime.connectPinned`: one call dials a TCP connection
+born pinned on the verified owner lane, runs the caller's `PinnedConn → Pinned (Except IO.Error α)` body there
+for the whole connection episode, and closes the connection when the body exits — on its return and on its
+failure. Dial failures travel on `Io.ConnectFailure`; the body's outcome is the two-arm `PinnedBodyExit`, whose
+`done` arm carries the body's value with the connection finished and whose `lost` arm carries the typed cause to
+redial. The route adds no select set, timer arm or wake primitive: the body parks on this module's existing
+`PinnedConn` operations.
 -/
 
 /-- The error an owner-side waiter reports when the connection owner's executor closed before the awaited work
@@ -2384,6 +2392,143 @@ def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
     (fun id => Sched.Executor.OwnerStop.cancel cap id))
+
+/-- **The outcome of one outbound pinned connection episode.** Two arms, not a boolean: a consumer's retry
+loop distinguishes a body that ended with the connection finished from a connection that was lost and must be
+dialled again. The distinction is a stated consumer requirement, so narrowing it to one arm or a boolean
+changes the contract.
+
+`done value` means the body returned its own result and the connection is finished; `lost cause` carries the
+typed `IO.Error` cause of an episode that did not end normally, including a body that returned or threw an
+error on the pinned channel, and is the arm that tells the retry loop to redial. -/
+inductive PinnedBodyExit (α : Type) where
+  /-- The body ended normally on its own, and the connection is done. -/
+  | done (value : α)
+  /-- The episode was lost with a typed cause, and the caller redials. -/
+  | lost (cause : IO.Error)
+
+/-- The refusal a pinned TCP connect-and-run producer's owner checks report. A local failure of the producer
+rather than a libuv cause: the calling step or the connection's returned identity could not be verified against
+the supplied executor and worker. -/
+private def connectPinnedRefusal (detail : String) : Io.ConnectFailure :=
+  .local s!"Runtime.connectPinned: {detail}"
+
+/-- Run one `BaseIO` action inside the connect-and-run producer's `ConnectFailure` channel, reporting a raised
+error as the local cause it is. -/
+private def liftConnectPinnedBaseIO {α : Type} (act : BaseIO α) :
+    Task.EAsync Io.ConnectFailure α :=
+  ⟨fun k ctx => do
+    let r ← try pure (.ok (← (liftM act : IO α)))
+      catch err => pure (.error (connectPinnedRefusal (toString err)))
+    k r ctx⟩
+
+/-- Run a pinned body step without letting its `IO.Error` channel escape the producer: both the returned
+`.error` value and a thrown computation failure arrive as an `Except` value so the connection is still closed
+before the episode outcome is reported. -/
+private def capturePinnedBody {α : Type} (a : Task.EAsync IO.Error α) :
+    Task.EAsync Io.ConnectFailure (Except IO.Error α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v => .ok (.ok v)
+    | .error e => .ok (.error e)) ctx') ctx⟩
+
+/-- Run one `IO` action, reporting a raised exception as an `Except` value rather than on the producer's
+`ConnectFailure` channel; used for the episode's unconditional close. -/
+private def captureConnectIO {α : Type} (act : IO α) :
+    Task.EAsync Io.ConnectFailure (Except IO.Error α) :=
+  ⟨fun k ctx => do
+    let r ← try pure (.ok (← act))
+      catch err => pure (.error err)
+    k (.ok r) ctx⟩
+
+/-- **Dial a TCP connection born pinned on the verified owner lane, run a pinned body for its whole episode,
+and close the connection when the body exits.** One call is one connection episode: dial, body and close
+happen together, the body closure is the caller's reusable value, and this route retains or serializes no
+episode state, so an outer unpinned retry loop calls it again per episode with the same body closure.
+
+Ownership is verified exactly as `connectPipePinned` verifies it: the calling step's opaque identity must name
+`e`'s executor, the runtime's registration for the calling thread must agree that it runs that executor's lane,
+and the `(token, owner)` `Io.connectPinnedChecked` returns must equal `(ownerToken e, worker)`. An absent
+identity, another executor's lane at the same worker index, a thread not registered as the executor's lane, and
+a mismatched returned identity are each refused as a local `ConnectFailure` before a `PinnedConn` is
+constructed. The dial goes through `Io.connectPinnedChecked`, so the connection is born pinned and its delivery
+route is published before the dial returns and before the body's first step; dial failures — validation, loop,
+deadline and libuv causes — travel on `Io.ConnectFailure` unchanged.
+
+The body runs on the owner lane through the same `PinnedEnv` the serving routes build, and the `PinnedConn`
+handle stays live across as many dispatches as the episode has: the body may `placeOn` handler work to other
+lanes and resume on the owner repeatedly, and nothing in this route serializes or retains that state.
+
+The result is the two-arm `PinnedBodyExit`: a body that returns `.ok v` reports `.done v`; a body that returns
+`.error e` on the pinned `MonadExcept IO.Error` channel, or whose computation fails or throws an `IO.Error`
+(for example the owner's executor closing under it), reports `.lost e` — everything that is not a normal body
+return is the redial arm, and a body-internal failure the caller does not want treated as redial is the body's
+to catch and encode in its return value. Body exit closes the connection on both arms, mirroring
+`PinnedConn.serve`'s close-on-return-and-failure rule; a close failure on the `.done` arm reports `.lost` with
+the close error, and on an already-`.lost` arm is appended to the body's cause. -/
+def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000)
+    (body : PinnedConn → Pinned (Except IO.Error α)) :
+    Task.EAsync Io.ConnectFailure (PinnedBodyExit α) := do
+  -- The caller's lane must name the supplied executor; an equal worker index of another executor is not
+  -- ownership.
+  let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+  let token := Sched.Executor.ownerToken e
+  let worker ←
+    match lane? with
+    | none =>
+        throw (connectPinnedRefusal
+          "the calling step carries no current firing identity, so the connect's owner cannot be checked")
+    | some (laneToken, laneWorker) =>
+        if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
+        else throw (connectPinnedRefusal
+          "the calling step fires on a different executor than the one given; an equal worker index is not \
+           ownership")
+  let cap := e.ownerStop (e.workerId worker)
+  -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
+  -- context that claims this executor's lane but is not running on it is refused.
+  match ← liftConnectPinnedBaseIO (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
+  | some true => pure ()
+  | _ =>
+      throw (connectPinnedRefusal
+        "the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be \
+         verified")
+  let (c, ownerToken, owner) ← Io.connectPinnedChecked addr timeoutMs
+  unless Sched.Executor.OwnerToken.same ownerToken token && owner == worker do
+    throw (connectPinnedRefusal
+      "the returned connection identity does not name the calling step's executor and worker; an equal worker \
+       index is not ownership")
+  let routeLive : IO Bool := do return !(← e.isStopping)
+  let pc := PinnedConn.ofConn c worker token
+    (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
+    (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
+    (Sched.Executor.OwnerStop.register cap)
+    (Sched.Executor.OwnerStop.commit cap)
+    (Sched.Executor.OwnerStop.commitOwner cap)
+    (fun id => Sched.Executor.OwnerStop.cancel cap id)
+  let env : PinnedEnv :=
+    { owner := worker
+      executorToken := token
+      cleanupPush := pinnedForeignPush e worker
+      ownerPush := pinnedOwnerPush e worker
+      admissionPush := pinnedForeignAdmissionPush e worker
+      pinnedPush := pinnedForeignAdmissionPush e
+      routeLive := routeLive
+      onStopItem := Sched.Executor.OwnerStop.register cap
+      commitStop := Sched.Executor.OwnerStop.commit cap
+      commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
+      cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id }
+  -- The verified calling step is the owner lane, and the dial's continuation resumes there, so the body runs
+  -- inline on that lane and its continuations stay on the owner.
+  let bodyOutcome ← capturePinnedBody (Pinned.run (body pc) env)
+  let closeOutcome ← captureConnectIO (Io.close c)
+  match bodyOutcome, closeOutcome with
+  | .ok (.ok v), .ok () => pure (.done v)
+  | .ok (.ok _), .error closeError => pure (.lost closeError)
+  | .ok (.error bodyError), .ok () => pure (.lost bodyError)
+  | .ok (.error bodyError), .error closeError =>
+      pure (.lost (.userError s!"{bodyError}; closing the connection also failed: {closeError}"))
+  | .error bodyError, .ok () => pure (.lost bodyError)
+  | .error bodyError, .error closeError =>
+      pure (.lost (.userError s!"{bodyError}; closing the connection also failed: {closeError}"))
 
 /-- **Run a shared handler on its connection**, keeping the close-on-exit lifetime rule. The launch supplies the
 route: `Conn.serveBody` publishes the first step's shared-route verb on an exclusive connection, so the

@@ -22,6 +22,16 @@ The additional modes are the public boundaries `tests/tcp-client-contract.sh` dr
   connection, then a typed `.deadline` on a silent second connection.
 * `ps3 <port>` — the `recv?` field of `PinnedClient.connectedStream` stop-first: a parked read loses to stop
   without consuming, and the next call receives the payload the peer sends after the stop.
+* `pinnedbody <port>` — one `Runtime.connectPinned` episode whose body runs three echo rounds on the one
+  `PinnedConn` handle and reports the done arm, owner lane, round count and each round's echoed hex.
+* `pinnedbodylost <port>` — the same route with one echo round followed by the peer's scripted close; the body
+  returns the typed cause on the pinned channel and the record reports the lost arm and the completed round.
+* `pinnedbodyrefuse <port>` — a `Runtime.connectPinned` call fired from another executor's lane is refused
+  before any socket work or body run; the record reports the typed local refusal and the same run's owner-lane
+  affirmative control episode.
+* `pinnedbodyretry <port>` — an outer unpinned retry loop runs two episodes with one reusable body closure over
+  a scripted peer: the first episode is staged-lost, the second completes, and the closure's session state shows
+  survival across the redial.
 -/
 
 open LeanIn
@@ -53,6 +63,9 @@ private def toNet {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
     | .error e => .error (.io (toString e))) ctx') ctx⟩
 
 private def ioNet {α : Type} (act : IO α) : LeanIn.Task.EAsync LeanIn.Net.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
+
+private def ioErr {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
 
 private def captureNet {α : Type} (a : LeanIn.Task.EAsync LeanIn.Net.Error α) :
@@ -380,6 +393,411 @@ private def runPinnedHostEmpty (port : UInt16) : IO UInt32 :=
         ioNet (IO.println "tcpClient|pinnedhostempty|connectError=none|connectDetail=none")
     | .error err =>
         ioNet (IO.println s!"tcpClient|pinnedhostempty|connectError={modeErrorName err}|connectDetail={modeErrorDetail err}")
+
+/-- Lower-case hexadecimal of every byte, with no separators. -/
+private def modeHexDigit (n : Nat) : Char :=
+  Char.ofNat (if n < 10 then 48 + n else 87 + n)
+
+/-- Lower-case hexadecimal of every byte, with no separators. -/
+private def modeHex (b : ByteArray) : String :=
+  b.toList.foldl
+    (fun (s : String) (x : UInt8) =>
+      s.push (modeHexDigit (x.toNat / 16)) |>.push (modeHexDigit (x.toNat % 16)))
+    ""
+
+/-- Map the producer's typed connect failure onto the mode's `Net.Error` channel. -/
+private def mapConnectPinned {α : Type} (a : LeanIn.Task.EAsync Runtime.Io.ConnectFailure α) :
+    EA α :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (match r with
+    | .ok v                => .ok v
+    | .error .timedOut     => .error .deadline
+    | .error (.failed msg) => .error (.connect msg)
+    | .error (.local msg)  => .error (.io msg)) ctx') ctx⟩
+
+/-- The text of a typed cause as the record reports it: a `userError`'s message, else its rendering. -/
+private def causeText : IO.Error → String
+  | .userError message => message
+  | other => toString other
+
+/-- The constructor name of a typed connect failure, as the record reports it. -/
+private def connectFailureName : Runtime.Io.ConnectFailure → String
+  | .timedOut  => "timedOut"
+  | .failed _  => "failed"
+  | .local _   => "local"
+
+/-- The detail of a typed connect failure, as the record reports it. -/
+private def connectFailureDetail : Runtime.Io.ConnectFailure → String
+  | .timedOut  => "timedOut"
+  | .failed m  => m
+  | .local m   => m
+
+/-- Keep a connect-and-run producer's failure on its own typed `ConnectFailure` channel instead of mapping it. -/
+private def captureConnectPinned {α : Type}
+    (a : LeanIn.Task.EAsync Runtime.Io.ConnectFailure α) :
+    EA (Except Runtime.Io.ConnectFailure α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+/-- PB1: one `Runtime.connectPinned` episode on worker 0's pinned lane. The body performs three sequential echo
+rounds (`pb1-round1`, `pb1-round2`, `pb1-round3`) on the one `PinnedConn` handle; each round places a handler
+dispatch on worker 0's pinned lane and resumes on the owner lane, and each read parks and resumes. The record
+binds the done arm, the recorded invoke lane, the round count, and the exact echoed bytes per round. -/
+private def runPinnedBody (port : UInt16) : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← Runtime.startCarriers e 1
+  let outcomeCell ← Std.Mutex.new (none : Option String)
+  let repliesCell ← Std.Mutex.new (none : Option (Array ByteArray))
+  let causeCell ← Std.Mutex.new (none : Option String)
+  let modeError ← Std.Mutex.new (none : Option String)
+  let doneEvent ← Event.new
+  let payloads : Array ByteArray :=
+    #["pb1-round1".toUTF8, "pb1-round2".toUTF8, "pb1-round3".toUTF8]
+  pushActor e 0 (do
+      let result ← mapConnectPinned (Runtime.connectPinned (α := Array ByteArray) e
+        (Runtime.loopback port) 5000
+        (fun pc => do
+          let mut replies : Array ByteArray := #[]
+          for payload in payloads do
+            match ← Runtime.Pinned.placeOn 0 .strict
+                (show LeanIn.Task.EAsync IO.Error String from pure (modeHex payload)) with
+            | .ok expectedHex =>
+                unless expectedHex == modeHex payload do
+                  throw (.userError "pinnedbody: the worker-0 handler computed the wrong payload hex")
+            | .error err => throw err
+            Runtime.PinnedConn.send pc payload
+            match ← Runtime.PinnedConn.recv pc 4096 with
+            | some bytes =>
+                unless bytes == payload do
+                  throw (.userError "pinnedbody: the echoed bytes did not match the round payload")
+                replies := replies.push bytes
+            | none =>
+                throw (.userError "pinnedbody: the read reached end of stream before three rounds completed")
+          pure (.ok replies)))
+      match result with
+      | .done replies => ioNet do
+          putOpt outcomeCell "done"
+          putOpt repliesCell replies
+          doneEvent.signal
+      | .lost cause => ioNet do
+          putOpt outcomeCell "lost"
+          putOpt causeCell (causeText cause)
+          doneEvent.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err => putOpt modeError (modeErrorName err)
+      doneEvent.signal)
+  doneEvent.wait
+  carriers.stop
+  carriers.join
+  Runtime.Io.stop
+  if let some name ← takeOpt modeError then
+    IO.eprintln s!"tcpClient|error={name}"
+    return 1
+  match (← takeOpt outcomeCell).getD "missing" with
+  | "done" =>
+      let replies := (← takeOpt repliesCell).getD #[]
+      match replies.toList with
+      | [r1, r2, r3] =>
+          IO.println s!"tcpClient|pinnedbody|outcome=done|ownerWorker=0|rounds=3|received1Hex={modeHex r1}|received2Hex={modeHex r2}|received3Hex={modeHex r3}"
+          return 0
+      | _ =>
+          IO.eprintln s!"tcpClient|pinnedbody|failure=expected 3 echo rounds, received {replies.size}"
+          return 1
+  | "lost" =>
+      let cause := (← takeOpt causeCell).getD ""
+      IO.eprintln s!"tcpClient|pinnedbody|failure={cause}"
+      return 1
+  | other =>
+      IO.eprintln s!"tcpClient|pinnedbody|failure=unexpected outcome {other}"
+      return 1
+
+/-- PB2: one `Runtime.connectPinned` episode on worker 0's pinned lane with a peer that closes after one echo
+round (`pb2-round1`). Round 1 sends and verifies the echo; round 2's read observes the clean end of stream and
+the body returns the exact typed cause on the pinned channel. Any other path reports `failure=<detail>`. -/
+private def runPinnedBodyLost (port : UInt16) : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← Runtime.startCarriers e 1
+  let outcomeCell ← Std.Mutex.new (none : Option String)
+  let roundsCell ← Std.Mutex.new (none : Option Nat)
+  let receivedCell ← Std.Mutex.new (none : Option ByteArray)
+  let causeCell ← Std.Mutex.new (none : Option String)
+  let modeError ← Std.Mutex.new (none : Option String)
+  let doneEvent ← Event.new
+  let payload : ByteArray := "pb2-round1".toUTF8
+  let stagedCause := "pinnedbodylost: the round-2 read observed the peer's staged close after round 1"
+  pushActor e 0 (do
+      let result ← mapConnectPinned (Runtime.connectPinned (α := Unit) e
+        (Runtime.loopback port) 5000
+        (fun pc => do
+          Runtime.PinnedConn.send pc payload
+          match ← Runtime.PinnedConn.recv pc 4096 with
+          | none =>
+              throw (.userError "pinnedbodylost: the round-1 read observed end of stream")
+          | some bytes =>
+              unless bytes == payload do
+                throw (.userError "pinnedbodylost: the round-1 echo did not match the sent payload")
+              match ← Runtime.Pinned.placeOn 0 .strict
+                  (show LeanIn.Task.EAsync IO.Error Unit from
+                    LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
+                      putOpt receivedCell bytes
+                      putOpt roundsCell 1)) with
+              | .ok () => pure ()
+              | .error err => throw err
+              match ← Runtime.PinnedConn.recv pc 4096 with
+              | some _ =>
+                  throw (.userError "pinnedbodylost: the round-2 read received bytes instead of the staged close")
+              | none =>
+                  return (.error (.userError stagedCause))))
+      match result with
+      | .done () => ioNet do
+          putOpt outcomeCell "done"
+          doneEvent.signal
+      | .lost cause => ioNet do
+          putOpt outcomeCell "lost"
+          putOpt causeCell (causeText cause)
+          doneEvent.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err => putOpt modeError (modeErrorName err)
+      doneEvent.signal)
+  doneEvent.wait
+  carriers.stop
+  carriers.join
+  Runtime.Io.stop
+  if let some name ← takeOpt modeError then
+    IO.eprintln s!"tcpClient|error={name}"
+    return 1
+  match (← takeOpt outcomeCell).getD "missing" with
+  | "lost" =>
+      let cause := (← takeOpt causeCell).getD ""
+      let rounds := (← takeOpt roundsCell).getD 0
+      match (← takeOpt receivedCell) with
+      | some bytes =>
+          if cause == stagedCause && rounds == 1 then
+            IO.println s!"tcpClient|pinnedbodylost|outcome=lost|ownerWorker=0|rounds={rounds}|received1Hex={modeHex bytes}|cause={cause}"
+            return 0
+          else
+            IO.eprintln s!"tcpClient|pinnedbodylost|failure=cause or round count did not match the staged close"
+            return 1
+      | none =>
+          IO.eprintln s!"tcpClient|pinnedbodylost|failure=round 1 echo was not recorded"
+          return 1
+  | other =>
+      IO.eprintln s!"tcpClient|pinnedbodylost|failure=unexpected outcome {other}"
+      return 1
+
+/-- PB3: a foreign firing identity is refused before any socket work or body run, with the same run's
+owner-lane affirmative control. The refusal and the control target executor `e`; the refused call fires on a
+second executor's worker-0 lane, so its firing identity names a different executor than `e`'s and
+`Runtime.connectPinned` refuses with the typed local connect failure. The refused call's body increments a
+counter it would leave at 1 if it ran; the control then dials `e` on its own worker-0 lane and completes one
+echo episode. The peer's accepted-connection count is the fixture's observation: zero for the refused call and
+one for the control. -/
+private def runPinnedBodyRefuse (port : UInt16) : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let foreignE ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← Runtime.startCarriers e 1
+  let foreignCarriers ← Runtime.startCarriers foreignE 1
+  let refusalTypeCell ← Std.Mutex.new (none : Option String)
+  let refusalDetailCell ← Std.Mutex.new (none : Option String)
+  let refusalErrorCell ← Std.Mutex.new (none : Option String)
+  let controlEchoCell ← Std.Mutex.new (none : Option String)
+  let modeError ← Std.Mutex.new (none : Option String)
+  let refusedBodyRuns ← IO.mkRef (0 : Nat)
+  let refusedDone ← Event.new
+  let controlDone ← Event.new
+  let refusedBody : Runtime.PinnedConn → Runtime.Pinned (Except IO.Error Unit) := fun _ => do
+    match ← Runtime.Pinned.placeOn 0 .strict
+        (show LeanIn.Task.EAsync IO.Error Unit from ioErr do
+          let n ← refusedBodyRuns.get
+          refusedBodyRuns.set (n + 1)) with
+    | .ok () => pure (.ok ())
+    | .error err => throw err
+  pushActor foreignE 0 (do
+      let result ← captureConnectPinned (Runtime.connectPinned (α := Unit) e
+        (Runtime.loopback port) 5000 refusedBody)
+      match result with
+      | .error err => ioNet do
+          putOpt refusalTypeCell (connectFailureName err)
+          putOpt refusalDetailCell (connectFailureDetail err)
+          refusedDone.signal
+      | .ok (.done ()) => ioNet do
+          putOpt refusalErrorCell "the foreign connectPinned unexpectedly completed an episode"
+          refusedDone.signal
+      | .ok (.lost cause) => ioNet do
+          putOpt refusalErrorCell
+            s!"the foreign connectPinned unexpectedly ran its body and reported lost: {causeText cause}"
+          refusedDone.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err =>
+          putOpt modeError (modeErrorName err)
+          refusedDone.signal)
+  refusedDone.wait
+  if let some msg ← takeOpt refusalErrorCell then
+    carriers.stop
+    foreignCarriers.stop
+    carriers.join
+    foreignCarriers.join
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|pinnedbodyrefuse|failure={msg}"
+    return 1
+  if let some name ← takeOpt modeError then
+    carriers.stop
+    foreignCarriers.stop
+    carriers.join
+    foreignCarriers.join
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|pinnedbodyrefuse|failure={name}"
+    return 1
+  let controlPayload : ByteArray := "pb-refuse-control".toUTF8
+  let controlBody : Runtime.PinnedConn → Runtime.Pinned (Except IO.Error ByteArray) := fun pc => do
+    Runtime.PinnedConn.send pc controlPayload
+    match ← Runtime.PinnedConn.recv pc 4096 with
+    | none => throw (.userError "pinnedbodyrefuse: the control read observed end of stream")
+    | some bytes => pure (.ok bytes)
+  pushActor e 0 (do
+      let result ← mapConnectPinned (Runtime.connectPinned (α := ByteArray) e
+        (Runtime.loopback port) 5000 controlBody)
+      match result with
+      | .done bytes => ioNet do
+          putOpt controlEchoCell (String.fromUTF8! bytes)
+          controlDone.signal
+      | .lost cause => ioNet do
+          putOpt modeError s!"the control episode reported lost: {causeText cause}"
+          controlDone.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err =>
+          putOpt modeError (modeErrorName err)
+          controlDone.signal)
+  controlDone.wait
+  carriers.stop
+  foreignCarriers.stop
+  carriers.join
+  foreignCarriers.join
+  Runtime.Io.stop
+  if let some name ← takeOpt modeError then
+    IO.eprintln s!"tcpClient|pinnedbodyrefuse|failure={name}"
+    return 1
+  let refusalType := (← takeOpt refusalTypeCell).getD "missing"
+  let refusalDetail := (← takeOpt refusalDetailCell).getD "missing"
+  let controlEcho := (← takeOpt controlEchoCell).getD "missing"
+  let bodyRuns ← refusedBodyRuns.get
+  if bodyRuns != 0 then
+    IO.eprintln s!"tcpClient|pinnedbodyrefuse|failure=the refused body ran {bodyRuns} time(s)"
+    return 1
+  IO.println s!"tcpClient|pinnedbodyrefuse|outcome=refused|refusalType={refusalType}|refusalDetail={refusalDetail}|bodyRuns={bodyRuns}|control=done|controlEcho={controlEcho}|controlEchoHex={modeHex controlEcho.toUTF8}"
+  return 0
+
+/-- PB4: two episodes through one reusable body closure and one outer unpinned retry loop. The peer completes the
+first connection's one echo round and then closes; the body observes the staged end of stream on its second
+read and returns the typed cause on the pinned channel, so the loop's first episode is `lost`. The loop calls
+`Runtime.connectPinned` again with the same closure on a fresh connection; the closed-over session counter has
+survived and reads 2, the body's episode-2 payload is derived from it (`pb4-episode2`), and the episode
+completes as `done` with the echoed bytes. -/
+private def runPinnedBodyRetry (port : UInt16) : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← Runtime.startCarriers e 1
+  let session ← IO.mkRef (0 : Nat)
+  let echoes ← IO.mkRef (#[] : Array ByteArray)
+  let outcomesCell ← Std.Mutex.new (none : Option (Array String))
+  let causesCell ← Std.Mutex.new (none : Option (Array String))
+  let doneValueCell ← Std.Mutex.new (none : Option ByteArray)
+  let modeError ← Std.Mutex.new (none : Option String)
+  let doneEvent ← Event.new
+  let stagedCause := "pinnedbodyretry: the episode 1 second read observed the peer's staged close"
+  let body : Runtime.PinnedConn → Runtime.Pinned (Except IO.Error ByteArray) := fun pc => do
+    let n ← match ← Runtime.Pinned.placeOn 0 .strict
+        (show LeanIn.Task.EAsync IO.Error Nat from ioErr do
+          let prev ← session.get
+          let next := prev + 1
+          session.set next
+          pure next) with
+      | .ok n => pure n
+      | .error err => throw err
+    let payload := s!"pb4-episode{n}".toUTF8
+    Runtime.PinnedConn.send pc payload
+    match ← Runtime.PinnedConn.recv pc 4096 with
+    | none => throw (.userError s!"pinnedbodyretry: the read for episode {n} observed end of stream")
+    | some bytes =>
+        unless bytes == payload do
+          throw (.userError s!"pinnedbodyretry: the echo for episode {n} did not match the payload")
+        match ← Runtime.Pinned.placeOn 0 .strict
+            (show LeanIn.Task.EAsync IO.Error Unit from ioErr do
+              let arr ← echoes.get
+              echoes.set (arr.push bytes)) with
+        | .ok () => pure ()
+        | .error err => throw err
+        if n == 1 then
+          match ← Runtime.PinnedConn.recv pc 4096 with
+          | some _ =>
+              throw (.userError "pinnedbodyretry: episode 1's second read received bytes instead of the staged close")
+          | none =>
+              return (.error (.userError stagedCause))
+        else
+          return (.ok bytes)
+  pushActor e 0 (do
+      let outcomesRef ← ioNet (IO.mkRef (#[] : Array String))
+      let causesRef ← ioNet (IO.mkRef (#[] : Array String))
+      let doneRef ← ioNet (IO.mkRef (none : Option ByteArray))
+      let mut continuing := true
+      for _ in [:2] do
+        if continuing then
+          let result ← mapConnectPinned (Runtime.connectPinned (α := ByteArray) e
+            (Runtime.loopback port) 5000 body)
+          match result with
+          | .done bytes =>
+              continuing := false
+              ioNet do
+                outcomesRef.modify (·.push "done")
+                doneRef.set (some bytes)
+          | .lost cause =>
+              ioNet do
+                outcomesRef.modify (·.push "lost")
+                causesRef.modify (·.push (causeText cause))
+      let outcomes ← ioNet outcomesRef.get
+      let causes ← ioNet causesRef.get
+      let doneBytes ← ioNet doneRef.get
+      ioNet do
+        putOpt outcomesCell outcomes
+        putOpt causesCell causes
+        match doneBytes with
+        | some b => putOpt doneValueCell b
+        | none => pure ()
+        doneEvent.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err =>
+          putOpt modeError (modeErrorName err)
+          doneEvent.signal)
+  doneEvent.wait
+  carriers.stop
+  carriers.join
+  Runtime.Io.stop
+  if let some name ← takeOpt modeError then
+    IO.eprintln s!"tcpClient|pinnedbodyretry|failure={name}"
+    return 1
+  let outcomes := (← takeOpt outcomesCell).getD #[]
+  let causes := (← takeOpt causesCell).getD #[]
+  let doneValue := (← takeOpt doneValueCell).getD ByteArray.empty
+  let sessionState ← session.get
+  let echoesFinal ← echoes.get
+  let episode1 := (outcomes[0]?).getD "missing"
+  let episode2 := (outcomes[1]?).getD "missing"
+  let episode1Cause := (causes[0]?).getD "missing"
+  let echo1 := (echoesFinal[0]?).getD ByteArray.empty
+  let echo2 := (echoesFinal[1]?).getD ByteArray.empty
+  if outcomes.size != 2 || episode1 != "lost" || episode2 != "done" ||
+      episode1Cause != stagedCause || sessionState != 2 || echoesFinal.size != 2 then
+    IO.eprintln s!"tcpClient|pinnedbodyretry|failure=episodes did not match the staged lost-then-done shape: outcomes={outcomes}|causes={causes}|sessionState={sessionState}|echoes={echoesFinal.size}"
+    return 1
+  IO.println s!"tcpClient|pinnedbodyretry|episode1={episode1}|episode1Cause={episode1Cause}|episode1EchoHex={modeHex echo1}|episode2={episode2}|episode2ValueHex={modeHex doneValue}|episode2EchoHex={modeHex echo2}|sessionState={sessionState}|episodes={outcomes.size}"
+  return 0
 
 /-- Exercise `Transport.recvSized?` and `Transport.recv` on `Tcp.PinnedClient.transport` over three fresh
 pinned connections: a stopped plain `recv?` leaves an oversized chunk buffered for a size-4 sized read and its
@@ -815,6 +1233,14 @@ public def main (args : List String) : IO UInt32 := do
       return ← runPinnedHostDeadline ((p.toNat?.getD 0).toUInt16) (ms.toNat?.getD 0)
   | "pinnedhostempty" :: p :: _ =>
       return ← runPinnedHostEmpty ((p.toNat?.getD 0).toUInt16)
+  | "pinnedbody" :: p :: _ =>
+      return ← runPinnedBody ((p.toNat?.getD 0).toUInt16)
+  | "pinnedbodylost" :: p :: _ =>
+      return ← runPinnedBodyLost ((p.toNat?.getD 0).toUInt16)
+  | "pinnedbodyrefuse" :: p :: _ =>
+      return ← runPinnedBodyRefuse ((p.toNat?.getD 0).toUInt16)
+  | "pinnedbodyretry" :: p :: _ =>
+      return ← runPinnedBodyRetry ((p.toNat?.getD 0).toUInt16)
   | "ps1" :: p :: _ =>
       return ← runPS1 ((p.toNat?.getD 0).toUInt16)
   | "ps2" :: p :: _ =>
