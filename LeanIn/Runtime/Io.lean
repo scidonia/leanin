@@ -3798,6 +3798,200 @@ def signalWatch (signum : Nat) (repeating : Bool) (cell : Task.Join (Except IO.E
   | some l => l.signalWatch ctx signum repeating cell push
   | none   => signalWatchDefault ctx signum repeating cell push
 
+/-! ### Per-delivery signal watchers
+
+The parallel per-delivery watcher family sits beside the legacy single-waiter path and shares none of its
+state. Each arm allocates a fresh shim slot for exactly one delivery; the loop's dispatch settles the
+slot's one-shot cell and releases the slot. Watchers are placed on the calling thread's carrier loop, or
+on the default context for a thread with no loop, and the registry is keyed by the native context handle
+so each loop's events serve only the watchers armed on that loop (N watchers on one signal all observe
+the same delivery). A re-arm is simply a new arm. -/
+
+/-- Create one per-delivery signal watcher slot on `ctx` (`0` is the default context) for `signum` and
+return its nonzero token, or `0` when the context cannot accept it or its slot table is full. The slot
+holds no native handle until `npUvCtxSignalWatcherStart`. -/
+@[extern "np_uv_ctx_signal_watcher_new"] private opaque npUvCtxSignalWatcherNew (ctx : UInt64)
+  (signum : UInt32) : IO UInt64
+
+/-- Queue the start of the per-delivery watcher `token` on `ctx`; `1` queued, `0` refused (an unknown token
+on this context, or the loop refused the submission). The native outcome arrives as event kind 22 under
+`token`: `arg = 0` delivered with the signum in `conn`, `arg = 1` failed `uv_signal_init`, `arg = 2` failed
+`uv_signal_start`; a failure carries its signed negative status in `conn`. -/
+@[extern "np_uv_ctx_signal_watcher_start"] private opaque npUvCtxSignalWatcherStart (ctx : UInt64)
+  (token : UInt64) : IO UInt32
+
+/-- Queue the retirement of `token`'s native watcher before a delivery; `1` queued, `0` refused. -/
+@[extern "np_uv_ctx_signal_watcher_stop"] private opaque npUvCtxSignalWatcherStop (ctx : UInt64)
+  (token : UInt64) : IO UInt32
+
+/-- Queue the release of `token`'s shim slot and the close of its stopped handle; `1` queued, `0` refused. -/
+@[extern "np_uv_ctx_signal_watcher_free"] private opaque npUvCtxSignalWatcherFree (ctx : UInt64)
+  (token : UInt64) : IO UInt32
+
+/-- **Raise `signum` on the calling thread** through C `raise()`. The return follows `raise()`'s own
+convention: **`0` means success** and a nonzero value means the raise failed — the OPPOSITE of the watcher
+family's `1` = queued/ok, so a caller must test `== 0` for success and never `== 1`. -/
+@[extern "np_uv_raise"] opaque npUvRaise (signum : UInt32) : IO UInt32
+
+/-- One armed per-delivery watcher's registry entry: its signal, the one-shot cell its delivery or typed
+setup failure settles, and the shared route that resolves a parked awaiter onto its carrier. -/
+private structure SignalWatcherEntry where
+  signum : Nat
+  cell : Task.Join (Except IO.Error Int)
+  route : Task.Item → BaseIO Unit
+
+/-- The per-context watcher registries: each native context handle — a carrier loop's handle, or `0` for
+the default context — names one token-keyed table. Guarded by one mutex; arming inserts an entry before
+the start submission is queued, the loop thread's dispatch takes the matching token out, and no
+settlement runs while the lock is held. -/
+private structure SignalWatcherRegistryState where
+  registries : List (UInt64 × List (UInt64 × SignalWatcherEntry)) := []
+  deriving Inhabited, Nonempty
+
+private initialize signalWatcherRegistry : Std.Mutex SignalWatcherRegistryState ←
+  Std.Mutex.new {}
+
+/-- Insert one armed watcher entry under `(ctx, token)`. -/
+private def signalWatcherInsert (ctx token : UInt64) (entry : SignalWatcherEntry) : IO Unit :=
+  signalWatcherRegistry.atomically do
+    let st ← get
+    let rec go (rs : List (UInt64 × List (UInt64 × SignalWatcherEntry))) :
+        List (UInt64 × List (UInt64 × SignalWatcherEntry)) :=
+      match rs with
+      | [] => [(ctx, [(token, entry)])]
+      | (c, es) :: rest =>
+          if c == ctx then (c, (token, entry) :: es) :: rest
+          else (c, es) :: go rest
+    set { st with registries := go st.registries }
+
+/-- Take the entry registered under `(ctx, token)`, removing it and its empty table. -/
+private def signalWatcherTake (ctx token : UInt64) : IO (Option SignalWatcherEntry) :=
+  signalWatcherRegistry.atomically do
+    let st ← get
+    let rec takeEntry (xs : List (UInt64 × SignalWatcherEntry)) :
+        List (UInt64 × SignalWatcherEntry) × Option SignalWatcherEntry :=
+      match xs with
+      | [] => ([], none)
+      | (t, e) :: more =>
+          if t == token then (more, some e)
+          else
+            let (more', hit) := takeEntry more
+            ((t, e) :: more', hit)
+    let rec go (rs : List (UInt64 × List (UInt64 × SignalWatcherEntry))) :
+        List (UInt64 × List (UInt64 × SignalWatcherEntry)) × Option SignalWatcherEntry :=
+      match rs with
+      | [] => ([], none)
+      | (c, es) :: rest =>
+          if c != ctx then
+            let (rest', hit) := go rest
+            ((c, es) :: rest', hit)
+          else
+            let (es', hit) := takeEntry es
+            (if es'.isEmpty then rest else (c, es') :: rest, hit)
+    let (rs', hit) := go st.registries
+    set { st with registries := rs' }
+    pure hit
+
+/-- Decode one kind-22 watcher record into the awaited typed outcome: `arg = 0` delivered with the
+signum in `conn`, `arg = 1` a failed `uv_signal_init`, `arg = 2` a failed `uv_signal_start`, each failure
+carrying its signed negative status in `conn`. A malformed record is a shim/Lean contract violation and
+throws rather than inventing a result. -/
+private def decodeSignalWatcherEvent (conn arg : UInt32) : IO (Except IO.Error Int) := do
+  match arg.toNat with
+  | 0 =>
+      let signum := signed conn
+      if signum ≤ 0 then
+        throw (IO.userError s!"Io: a signal watcher delivery reported the non-positive signum {signum}")
+      return .ok signum
+  | 1 =>
+      let status := signed conn
+      if status ≥ 0 then
+        throw (IO.userError s!"Io: a signal watcher init failure carried the non-negative status {status}")
+      return .error (← libuvError "uv_signal_init" status)
+  | 2 =>
+      let status := signed conn
+      if status ≥ 0 then
+        throw (IO.userError s!"Io: a signal watcher start failure carried the non-negative status {status}")
+      return .error (← libuvError "uv_signal_start" status)
+  | op =>
+      throw (IO.userError s!"Io: unknown signal watcher event operation {op}")
+
+/-- **Settle one per-delivery signal watcher event** on `ctx`. The ticket names the registry entry: an
+unknown token is dropped benignly, because a stopped, retired or already-settled watcher's late event
+must never fail the loop's dispatch. A known token is taken out, its shim slot is released, and its cell
+resolves first-wins on the stored route so a delivery racing a retirement settles exactly once. -/
+private def signalWatcherEvent (ctx : UInt64) (conn arg : UInt32) (ticket : UInt64) : IO Unit := do
+  match ← signalWatcherTake ctx ticket with
+  | none => pure ()
+  | some entry =>
+      let _ ← npUvCtxSignalWatcherFree ctx ticket
+      let value ← decodeSignalWatcherEvent conn arg
+      let _ ← Task.Join.resolveFirst? entry.cell entry.route value
+      pure ()
+
+/-- **One armed per-delivery signal watcher.** A handle names the loop context it armed on, the shim
+slot token this arm allocated, its signal and the one-shot task cell its delivery or typed setup failure
+settles. The handle is one-shot: a re-arm is a new arm with its own handle and slot. -/
+structure SignalWatcher where
+  private mk ::
+  /-- The native context handle the watcher was armed on (`0` is the default context). -/
+  private ctxHandle : UInt64
+  /-- The shim watcher slot token this arm allocated. -/
+  private token : UInt64
+  /-- The signal number this watcher is armed for. -/
+  private signum : Nat
+  /-- The one-shot cell the delivery or typed setup failure resolves. -/
+  private task : Task.Task (Except IO.Error Int)
+
+/-- **Await the watcher's one delivery.** Resolves exactly once with `.ok signum` when the signal is
+delivered, or with `.error` naming the failing operation (`uv_signal_init` or `uv_signal_start`) and
+carrying its signed status when the native setup failed. A refusal at creation or submission time
+resolves the arm entry itself with `.error` and yields no watcher handle. -/
+def SignalWatcher.await (w : SignalWatcher) : Task.Async (Except IO.Error Int) :=
+  Task.Async.await w.task
+
+/-- **Arm one delivery of `signum`** on the calling thread's carrier loop, or on the default context when
+the thread owns no loop — the carrier-local placement of `currentCarrierLoop?`, like the legacy signal
+watch. Each arm allocates a fresh one-shot shim slot and starts it, so N watchers of one signal on one
+loop each observe the same delivery and re-arming is a new arm. The start is a submission the loop
+applies on its own thread, like the legacy watch: a delivery arriving before that application is a
+kernel-semantics miss in the unarmed window.
+
+A shim refusal at creation or submission resolves this step with `.error` instead of yielding a handle;
+init/start failures reported by the loop resolve the handled watcher's `await` with the established
+`.error` shape. -/
+def armSignalWatcher (signum : Nat) : Task.Async (Except IO.Error SignalWatcher) :=
+  ⟨fun k ctx => do
+    let ctxHandle : UInt64 :=
+      match ← currentCarrierLoop? with
+      | some l => l.nativeHandle
+      | none => 0
+    let token ← npUvCtxSignalWatcherNew ctxHandle signum.toUInt32
+    if token == 0 then
+      k (.error (.userError "Io.armSignalWatcher: the shim refused to create the signal watcher")) ctx
+      return
+    let cell ← Task.Join.new
+    let cancel ← Task.Cancel.new
+    let entry : SignalWatcherEntry :=
+      { signum := signum, cell := cell, route := ctx.resumeShared }
+    signalWatcherInsert ctxHandle token entry
+    let queued ← npUvCtxSignalWatcherStart ctxHandle token
+    if queued != 1 then
+      let _ ← signalWatcherTake ctxHandle token
+      let _ ← npUvCtxSignalWatcherFree ctxHandle token
+      k (.error (.userError "Io.armSignalWatcher: the shim refused to start the signal watcher")) ctx
+      return
+    let task : Task.Task (Except IO.Error Int) := ⟨cell, cancel⟩
+    k (.ok (⟨ctxHandle, token, signum, task⟩ : SignalWatcher)) ctx⟩
+
+/-- **Await one delivery of `signum`**: arm a fresh one-shot watcher on the calling step's carrier loop
+(or the default context) and await its result. Re-arming is another call, and a signal delivered while
+no call is armed is not retroactively delivered. -/
+def awaitSignalOnce (signum : Nat) : Task.Async (Except IO.Error Int) := do
+  match ← armSignalWatcher signum with
+  | .ok w => SignalWatcher.await w
+  | .error e => pure (.error e)
+
 /-- **Deliver one batch of shim events**, in the order the shim recorded them. Each record is the established
 `(kind, conn, arg)` prefix followed by a fifth 64-bit word, low then high: the private registration ticket, or
 the child's exit status on a process-exit record. An unrecognised kind, or an overflowed queue, is a defect in
@@ -3836,6 +4030,7 @@ private def dispatch (ctx : UInt64) (loop : Std.Mutex Table)
     | 19 => spawnDone ctx loop conn ticket                              -- a spawn submission's result (token in conn)
     | 20 => processExit loop conn arg ticket                            -- a child exited (signal in arg, status in ticket)
     | 21 => killDone ctx loop conn ticket (signed arg)                  -- a kill submission completed (ticket 0 cleanup)
+    | 22 => signalWatcherEvent ctx conn arg ticket                      -- a per-delivery signal watcher's result (token in ticket)
     | k => throw (IO.userError s!"Io: unknown libuv event kind {k}")
 
 /-- Pop every wheel entry whose deadline has passed, earliest first, leaving only future timers. The map is

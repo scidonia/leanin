@@ -57,7 +57,11 @@
  * three connection identities and the direct post-fork cleanup kill status), 20 = a child exited (conn = the
  * process id, arg = the terminating signal or 0, ticket = the exit status; libuv's child reaper has already run,
  * so the child is reaped), 21 = a kill submission completed (conn = the process id, arg = the negated libuv
- * status, ticket = the kill registration). Read
+ * status, ticket = the kill registration), 22 = a per-delivery signal watcher's result (arg = 0 when the
+ * watcher delivered, with the signum in conn; 1 when `uv_signal_init` failed; 2 when `uv_signal_start` failed;
+ * a failure carries its negative status in conn; ticket = the watcher token, whose slot is released once the
+ * result arrives). Per-delivery watcher operations are submissions of kind 18 (`SUB_SIGNAL_WATCHER`), kept
+ * separate from the legacy signal submission and kind-7 event paths. Read
  * end-of-stream arrives from libuv as `UV_EOF` (-4095) rather than as a zero length, and the shim normalizes it
  * to 0 so that a closed peer is not reported as a failure. A failed accept on the standard listener path is
  * deliberately *not* an event: it is the client's own departure, and there is no connection to report. The
