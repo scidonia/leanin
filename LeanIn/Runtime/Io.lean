@@ -404,15 +404,19 @@ handoff; a teardown query passes `0`, so a committed move's record survives for 
 /-- Queue a child spawn on `ctx`'s loop. `file` is the executable, `args` the arguments after the program name,
 `cwd` the working directory, or the empty string to inherit, and `env` the `KEY=VALUE` entries of a
 replacement environment when `hasEnv` is 1 (an empty array is the empty environment) or the inherited one when it
-is 0. The loop's own thread performs `uv_spawn`; the outcome is carried by `token` in the shim's result slot and
+is 0. `stdinFd`/`stdoutFd`/`stderrFd` carry the caller-owned descriptor for that standard channel, or the none
+sentinel `0xFFFFFFFF` for the shim pipe; an inherited slot creates no shim connection and its result identity is
+0. The loop's own thread performs `uv_spawn`; the outcome is carried by `token` in the shim's result slot and
 announced as a spawn event. 1 queued, 0 refused. Private: `LeanIn.Net.Process.spawn` is its only caller. -/
 @[extern "np_uv_ctx_process_spawn_t"] private opaque npUvCtxProcessSpawnT (ctx : UInt64) (file : @& String)
-  (args : @& Array String) (cwd : @& String) (env : @& Array String) (hasEnv : UInt32) (token : UInt32)
+  (args : @& Array String) (cwd : @& String) (env : @& Array String)
+  (stdinFd stdoutFd stderrFd : UInt32) (hasEnv : UInt32) (token : UInt32)
   (ticket : UInt64) : IO UInt32
 
 /-- One spawn submission's result by token as the private seven-word ABI: the spawn status, process identity,
 pid, stdin, stdout and stderr connection identities, and the direct post-fork cleanup kill status; or the empty
-array when no result is reserved for that token. The take clears the slot. -/
+array when no result is reserved for that token. An inherited standard channel reports connection identity 0.
+The take clears the slot. -/
 @[extern "np_uv_ctx_process_result"] private opaque npUvCtxProcessResult (ctx : UInt64) (token : UInt32) :
   IO (Array UInt32)
 
@@ -585,7 +589,7 @@ inductive Result where
   stall slot need not publish the read's continuation into a global table. -/
   | timedOut
   /-- A child was started: its process identity, its pid, and the connection identities of its stdin, stdout
-  and stderr parent ends. -/
+  and stderr parent ends; `0` for a caller-owned inherited channel with no shim connection. -/
   | spawned (id pid stdinId stdoutId stderrId : UInt32)
   /-- The shim refused to start the child. The status is libuv's (negative); the requested executable's name is
   supplied by the submission, because it is the caller's input rather than a native result. A spawn failure is
@@ -1138,12 +1142,12 @@ private structure ProcessHandleImpl where
   /-- The termination state the loop's exit event settles; a wait registers its own route and a later wait
   sees the retained terminal result. -/
   waits : ProcessWaits
-  /-- The child's stdin (the parent's write end). -/
-  stdinC : Conn
-  /-- The child's stdout (the parent's read end). -/
-  stdoutC : Conn
-  /-- The child's stderr (the parent's read end). -/
-  stderrC : Conn
+  /-- The child's stdin (the parent's write end), or `none` for a caller-owned inherited descriptor. -/
+  stdinC : Option Conn
+  /-- The child's stdout (the parent's read end), or `none` for a caller-owned inherited descriptor. -/
+  stdoutC : Option Conn
+  /-- The child's stderr (the parent's read end), or `none` for a caller-owned inherited descriptor. -/
+  stderrC : Option Conn
   /-- The owner lane of a born-pinned process: its stdio ends carry the same owner record and its termination
   wake lands on that lane. `none` for an unpinned launch. -/
   owner : Option (Sched.Executor.OwnerToken × Nat) := none
@@ -1176,14 +1180,14 @@ private def ProcessHandle.toImpl (h : ProcessHandle) : ProcessHandleImpl := (Pro
 /-- The child's pid. -/
 def processPid (h : ProcessHandle) : UInt32 := (ProcessHandle.toImpl h).pid
 
-/-- The child's stdin connection (the parent's write end). -/
-def processStdin (h : ProcessHandle) : Conn := (ProcessHandle.toImpl h).stdinC
+/-- The child's stdin connection (the parent's write end), or `none` for a caller-owned inherited descriptor. -/
+def processStdin (h : ProcessHandle) : Option Conn := (ProcessHandle.toImpl h).stdinC
 
-/-- The child's stdout connection (the parent's read end). -/
-def processStdout (h : ProcessHandle) : Conn := (ProcessHandle.toImpl h).stdoutC
+/-- The child's stdout connection (the parent's read end), or `none` for a caller-owned inherited descriptor. -/
+def processStdout (h : ProcessHandle) : Option Conn := (ProcessHandle.toImpl h).stdoutC
 
-/-- The child's stderr connection (the parent's read end). -/
-def processStderr (h : ProcessHandle) : Conn := (ProcessHandle.toImpl h).stderrC
+/-- The child's stderr connection (the parent's read end), or `none` for a caller-owned inherited descriptor. -/
+def processStderr (h : ProcessHandle) : Option Conn := (ProcessHandle.toImpl h).stderrC
 
 /-- Build a connection from a public id. The low 12 bits are the shallow slot index; the rest is the generation.
 `ctx` is the native shim context that owns the slot (`0` for the default context), `acceptedLoop` the loop that
@@ -1194,6 +1198,12 @@ private def connOf (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0)
     (owner : Option (Sched.Executor.OwnerToken × Nat) := none) : IO Conn := do
   let route ← routeCellNew
   return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, route, acceptedLoop, pinned, owner⟩
+
+/-- Build a stdio slot's connection from its spawn result word. `0` is the shim's no-connection sentinel for a
+caller-owned inherited descriptor, so no `Conn` is built for that slot. -/
+private def connOfSlot (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0)
+    (acceptedLoop : Option Nat := none) : IO (Option Conn) := do
+  if id == 0 then pure none else pure (some (← connOf id loop ctx acceptedLoop))
 
 /-- Build the connection a completed move hands back: it keeps the source connection's published delivery
 route and pinned marker (the original acceptor's owner route), while its slot, loop and accepted-loop owner id
@@ -7497,6 +7507,14 @@ def npUvConnect (addr port token timeout : UInt32) : IO UInt32 := do
   | some l => npUvCtxConnect l.nativeHandle addr port token timeout
   | none   => npUvConnectDefault addr port token timeout
 
+/-- The spawn ABI's none sentinel: the shim creates its pipe for that standard channel. -/
+private def noStdioFd : UInt32 := 0xFFFFFFFF
+
+/-- Encode an optional caller-owned stdio descriptor for the spawn ABI. -/
+private def stdioFdWord : Option Nat → UInt32
+  | none => noStdioFd
+  | some fd => fd.toUInt32
+
 /-- How a spawn's atomic registration and native submission finished. -/
 private inductive ProcessSpawnSubmit where
   | submitted
@@ -7513,7 +7531,8 @@ termination state created here travels in the pending-spawn record, so an exit t
 own result still finds it; a successful child stays awaiting delivery until its continuation claims caller
 ownership under the table lock just before handing out the `Process` handle. -/
 def processSpawn (file : String) (args : Array String) (cwd : String)
-    (env : Option (Array String)) :
+    (env : Option (Array String))
+    (stdinFd stdoutFd stderrFd : Option Nat) :
     Task.EAsync IO.Error (Except (Int × String) ProcessHandle) :=
   ⟨fun k ctx => do
     let (table, loopCtx) ← clientLoopForCaller
@@ -7555,7 +7574,8 @@ def processSpawn (file : String) (args : Array String) (cwd : String)
       set { t with
         parked := t.parked ++ [entry],
         pendingSpawns := { token := token, waits := waits } :: t.pendingSpawns }
-      let queued ← npUvCtxProcessSpawnT loopCtx file args cwd (env.getD #[]) hasEnv token ticket
+      let queued ← npUvCtxProcessSpawnT loopCtx file args cwd (env.getD #[])
+        (stdioFdWord stdinFd) (stdioFdWord stdoutFd) (stdioFdWord stderrFd) hasEnv token ticket
       if queued == 0 then
         let t' ← get
         let (_, t'') := t'.takeWhere
@@ -7581,9 +7601,9 @@ def processSpawn (file : String) (args : Array String) (cwd : String)
                 else
                   let built : Except IO.Error ProcessHandle ←
                     try
-                      let stdinC ← connOf stdinId table loopCtx acceptedLoop
-                      let stdoutC ← connOf stdoutId table loopCtx acceptedLoop
-                      let stderrC ← connOf stderrId table loopCtx acceptedLoop
+                      let stdinC ← connOfSlot stdinId table loopCtx acceptedLoop
+                      let stdoutC ← connOfSlot stdoutId table loopCtx acceptedLoop
+                      let stderrC ← connOfSlot stderrId table loopCtx acceptedLoop
                       let handle := ProcessHandle.ofImpl
                         { id := id, pid := pid, ctx := loopCtx, table := table, waits := waits,
                           stdinC := stdinC, stdoutC := stdoutC, stderrC := stderrC }
@@ -7697,7 +7717,8 @@ def processSpawnPinned (file : String) (args : Array String) (cwd : String)
         pendingSpawns := { token := token, waits := waits,
                            retire := some (Sched.Executor.OwnerStop.cancel stopCap stopId) }
           :: t.pendingSpawns }
-      let queued ← npUvCtxProcessSpawnT loopCtx file args cwd (env.getD #[]) hasEnv token ticket
+      let queued ← npUvCtxProcessSpawnT loopCtx file args cwd (env.getD #[])
+        noStdioFd noStdioFd noStdioFd hasEnv token ticket
       if queued == 0 then
         let t' ← get
         let (_, t'') := t'.takeWhere
@@ -7743,7 +7764,7 @@ def processSpawnPinned (file : String) (args : Array String) (cwd : String)
                       Conn.setDelivery stderrC route route (some wake) (some stopPush) (some stopCap)
                       let handle := ProcessHandle.ofImpl
                         { id := id, pid := pid, ctx := loopCtx, table := table, waits := waits,
-                          stdinC := stdinC, stdoutC := stdoutC, stderrC := stderrC,
+                          stdinC := some stdinC, stdoutC := some stdoutC, stderrC := some stderrC,
                           owner := some (execToken, ownerIdx) }
                       pure (.ok handle)
                     catch e =>

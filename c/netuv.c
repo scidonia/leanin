@@ -337,6 +337,7 @@ typedef struct {
   char **env;
   int envc;
   char *cwd;         /* NULL inherits the calling process's working directory */
+  int stdio_fd[3];   /* SUB_PROCESS_SPAWN: caller-owned descriptor wired to the child's stdio slot, -1 for a pipe */
 } submit_t;
 
 typedef struct { uv_write_t req; conn_t *c; char *p; uint64_t ticket; uint32_t id; } write_req_t;
@@ -2031,6 +2032,16 @@ static int spawn_stdio_pipe(loop_ctx *ctx, uv_stdio_container_t *stdio, int chil
   return 0;
 }
 
+/* **Wire one child standard channel to a caller-owned descriptor.** `uv_spawn` dups `fd` into the child's slot;
+   the shim allocates no connection slot and no pipe, so the descriptor is never the shim's to close and the
+   reported connection identity is 0 (the no-connection sentinel). */
+static void spawn_stdio_inherit(uv_stdio_container_t *stdio, int fd, uint32_t *id_out) {
+  memset(stdio, 0, sizeof(*stdio));
+  stdio->flags = UV_INHERIT_FD;
+  stdio->data.fd = fd;
+  *id_out = 0;
+}
+
 static void on_server_close(uv_handle_t *h) {
   loop_ctx *ctx = (loop_ctx *)h->data;
   /* Clear the flag before dropping the reference: the free path may be waiting on it and release the storage
@@ -3551,8 +3562,12 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     uint32_t conn_ids[3] = {0, 0, 0};
     int sp = 0;
     for (int i = 0; i < 3 && sp == 0; i++) {
-      sp = spawn_stdio_pipe(ctx, &stdio[i], i == 0, &conn_ids[i]);
-      if (sp == 0) pipes[i] = (uv_pipe_t *)stdio[i].data.stream;
+      if (s->stdio_fd[i] >= 0) {
+        spawn_stdio_inherit(&stdio[i], s->stdio_fd[i], &conn_ids[i]);
+      } else {
+        sp = spawn_stdio_pipe(ctx, &stdio[i], i == 0, &conn_ids[i]);
+        if (sp == 0) pipes[i] = (uv_pipe_t *)stdio[i].data.stream;
+      }
     }
     if (sp != 0) {
       /* No child exists yet: close whatever parent ends were initialized and release their slots. */
@@ -5132,13 +5147,16 @@ static char *dup_lean_string(lean_object *s) {
 /* **Start a child process on `handle`'s loop.** `file` is the executable, `args` the arguments after the
    program name (the shim builds `argv[0]` from `file`), `cwd` the working directory or the empty string
    to inherit, and `env` either a NUL-terminated vector of `KEY=VALUE` strings (`hasEnv` 1, replacing the inherited
-   environment entirely) or inherited (`hasEnv` 0). The call only queues a spawn record under the loop's
+   environment entirely) or inherited (`hasEnv` 0). `stdioIn`/`stdioOut`/`stdioErr` name a caller-owned descriptor
+   for the child's standard channel, or `0xFFFFFFFF` for the shim pipe; the caller owns such a descriptor forever
+   and the shim creates no connection slot for it. The call only queues a spawn record under the loop's
    submission lock: the calling step only queues the spawn; the loop-driving thread, which may be a carrier
    thread, invokes `uv_spawn` and owns/retires the process handle. A spawn whose result slot cannot be reserved is
    refused before any child exists. Returns 1 when queued and 0 when refused; refusal starts and owns no child. */
 LEAN_EXPORT lean_object *np_uv_ctx_process_spawn_t(uint64_t handle, lean_object *file, lean_object *args,
-                                                   lean_object *cwd, lean_object *env, uint32_t hasEnv,
-                                                   uint32_t token, uint64_t ticket) {
+                                                   lean_object *cwd, lean_object *env,
+                                                   uint32_t stdinFd, uint32_t stdoutFd, uint32_t stderrFd,
+                                                   uint32_t hasEnv, uint32_t token, uint64_t ticket) {
   CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   size_t nargs = lean_array_size(args);
   size_t nenv = lean_array_size(env);
@@ -5147,6 +5165,12 @@ LEAN_EXPORT lean_object *np_uv_ctx_process_spawn_t(uint64_t handle, lean_object 
   if (nargs > 0x7FFFFFFE || nenv > 0x7FFFFFFE) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   submit_t payload;
   memset(&payload, 0, sizeof payload);
+  uint32_t stdio_words[3] = { stdinFd, stdoutFd, stderrFd };
+  for (int i = 0; i < 3; i++) {
+    /* `0xFFFFFFFF` is the none sentinel: that slot keeps the shim's pipe. Anything else is the caller's
+       descriptor, wired by `uv_spawn`'s inherit path with no shim connection slot. */
+    payload.stdio_fd[i] = stdio_words[i] == 0xFFFFFFFFu ? -1 : (int)(int32_t)stdio_words[i];
+  }
   payload.argc = (int)nargs + 1;
   payload.file = dup_lean_string(file);
   payload.argv = calloc((size_t)payload.argc + 1, sizeof(char *));
@@ -5222,6 +5246,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_process_spawn_t(uint64_t handle, lean_object 
   s->env = payload.env;
   s->envc = payload.envc;
   s->cwd = payload.cwd;
+  for (int i = 0; i < 3; i++) s->stdio_fd[i] = payload.stdio_fd[i];
   s->fd = -1;
   if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
   uv_mutex_unlock(&ctx->sub_lock);
