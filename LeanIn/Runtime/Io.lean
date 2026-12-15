@@ -3,6 +3,7 @@ module
 public import Std
 public import LeanIn.Task.Basic
 public import LeanIn.Task.Error
+public import LeanIn.Task.Sync
 public import LeanIn.Runtime.AtomicUInt64
 
 
@@ -2834,6 +2835,123 @@ def awaitSignalOnce (signum : Nat) : Task.Async (Except IO.Error Int) := do
   match ← armSignalWatcher signum with
   | .ok w => SignalWatcher.await w
   | .error e => pure (.error e)
+
+/-- **A bounded-channel signal stream** fed by an armed loop over the per-delivery watcher: an armed
+loop re-arms after each delivery and offers the delivery to a bounded `Task.Sync.Channel`, and
+subscribers await deliveries through the channel with `SignalChannel.recv`.
+
+**The two documented lies** — this is not a lossless stream of every signal:
+
+1. **The re-arm gap is lossy regardless of capacity.** A signal delivered between one delivery's
+   settlement and the next arm is lost by the kernel and is never queued, even when the channel is
+   empty and has room to spare.
+2. **Overflow policy is drop-with-counter.** A delivery arriving while the bounded channel is full is
+   dropped and the drop counter increments (`SignalChannel.dropCount`); the counter is observable and
+   nothing errors. The drop counter counts wrapper-overflow drops only: a raise landing in the re-arm
+   gap never reached the wrapper and is **not** counted in it. The honest accounting is therefore
+   `delivered + wrapperDrops` over raises that landed while armed, never over all raises. -/
+structure SignalChannel where
+  private mk ::
+  /-- The bounded delivery channel subscribers receive through. -/
+  private channel : Task.Sync.Channel Nat
+  /-- The signal the armed loop watches. -/
+  private signum : Nat
+  /-- The channel capacity the stream was created with. -/
+  private capacity : Nat
+  /-- Deliveries the armed loop observed (accepted into the channel or dropped because it was full). -/
+  private received : Std.Mutex Nat
+  /-- Deliveries dropped because the bounded channel was full (wrapper-overflow drops only). -/
+  private dropped : Std.Mutex Nat
+
+/-- Increment one stream counter. -/
+private def signalChannelBump (cell : Std.Mutex Nat) : IO Unit :=
+  cell.atomically do modify (· + 1)
+
+/-- **The armed re-arm loop**: await one delivery of the stream's signum, offer it to the bounded
+channel (a full channel drops it and increments only the drop counter, raising no error), and re-arm
+a fresh per-delivery watcher for the next delivery. A teardown sentinel (`.ok 0`, the watcher
+retirement result) or a watcher setup error ends the stream by closing the channel, so a parked or
+later `SignalChannel.recv` observes `.closed`. -/
+private partial def signalChannelLoop (signum : Nat) (s : SignalChannel)
+    (w : SignalWatcher) : Task.Async Unit := do
+  match ← SignalWatcher.await w with
+  | .ok n =>
+      if n == 0 then
+        Task.Async.ofIO (Task.Sync.Channel.close s.channel)
+      else
+        let push ← Task.Async.push
+        let offered : Nat := n.toNat
+        let res ← Task.Async.ofIO (Task.Sync.Channel.trySend s.channel offered push)
+        match res with
+        | .closed =>
+            Task.Async.ofIO (Task.Sync.Channel.close s.channel)
+        | .sent | .full =>
+            let _ ← if res == .full then
+                Task.Async.ofIO (signalChannelBump s.dropped)
+              else pure ()
+            match ← armSignalWatcher signum with
+            | .ok w' =>
+                let _ ← Task.Async.ofIO (signalChannelBump s.received)
+                signalChannelLoop signum s w'
+            | .error _ =>
+                Task.Async.ofIO (Task.Sync.Channel.close s.channel)
+  | .error _ =>
+      Task.Async.ofIO (Task.Sync.Channel.close s.channel)
+
+/-- **Start a bounded-channel signal stream for `signum`.** Creates a bounded channel of capacity
+`capacity` (zero is refused by the bounded channel and resolves this step with `.error`), arms one
+per-delivery watcher on the calling thread's carrier loop (or the default context when the thread
+owns no loop), and spawns the armed re-arm loop as a task on that same carrier. The loop re-arms a
+fresh per-delivery watcher after every delivery and offers each delivery to the bounded channel;
+subscribers await deliveries through `SignalChannel.recv`. A refusal at creation or submission
+resolves this step with `.error` and starts no loop.
+
+**The two documented lies**, written on `SignalChannel` and binding here:
+
+1. **The re-arm gap is lossy regardless of capacity.** A signal delivered between one delivery's
+   settlement and the next arm is lost by the kernel and is never queued, even when the channel is
+   empty and has room to spare. It never reached the wrapper and is not counted in the drop counter.
+2. **Overflow policy is drop-with-counter.** A delivery arriving while the bounded channel is full is
+   dropped and the drop counter increments (`SignalChannel.dropCount`); the counter is observable and
+   nothing errors. The drop counter counts wrapper-overflow drops only; the honest accounting is
+   `delivered + wrapperDrops` over raises that landed while armed, never over all raises. -/
+def signalChannel (signum capacity : Nat) : Task.Async (Except IO.Error SignalChannel) := do
+  let channelResult : Except IO.Error (Task.Sync.Channel Nat) ←
+    Task.Async.ofIO (try
+        pure (.ok (← Task.Sync.Channel.new Nat capacity))
+      catch e => pure (.error e))
+  match channelResult with
+  | .error e => pure (.error e)
+  | .ok channel =>
+      match ← armSignalWatcher signum with
+      | .error e => pure (.error e)
+      | .ok w =>
+          let received ← Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+          let dropped ← Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+          let stream : SignalChannel :=
+            { channel := channel, signum := signum, capacity := capacity,
+              received := received, dropped := dropped }
+          let _ ← Task.Async.spawn (signalChannelLoop signum stream w)
+          pure (.ok stream)
+
+/-- **Await the next delivery from a bounded-channel signal stream.** Queued deliveries are taken
+first; once the stream ends (its watcher retired on loop stop or a watcher setup error closed the
+channel) the result is `.closed`. A blocking receive parks the subscriber computation while the
+channel is empty and open. -/
+def SignalChannel.recv (s : SignalChannel) : Task.Async (Task.Sync.RecvResult Nat) :=
+  Task.Sync.Channel.recv s.channel
+
+/-- **The stream's drop counter**: how many deliveries arrived while the bounded channel was full and
+were dropped by the drop-with-counter overflow policy. It is readable from any thread at any time
+and increments once per wrapper-overflow drop; a raise lost in the re-arm gap is not counted because
+it never reached the wrapper. -/
+def SignalChannel.dropCount (s : SignalChannel) : IO Nat :=
+  s.dropped.atomically do pure (← get)
+
+/-- **How many deliveries the armed loop observed** (accepted into the channel or dropped because
+the channel was full). A raise lost in the re-arm gap is never observed and does not count here. -/
+def SignalChannel.receivedCount (s : SignalChannel) : IO Nat :=
+  s.received.atomically do pure (← get)
 
 /-- **Refuse every queued foreign accept and close the queue.** Called before the loop's table is cleared, so
 no registration posted to a stopping loop can leave its public accept waiter parked: the queue is atomically

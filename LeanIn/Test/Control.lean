@@ -11060,7 +11060,7 @@ private def deadlineCancelDc6 : IO UInt32 := do
   return 0
 
 
-/-! ## Signals as executor events (`--signal SG1`…`SG4`, `SG6`)
+/-! ## Signals as executor events (`--signal SG1`…`SG6`)
 
 The controls client for the per-delivery signal watcher family: one record line
 `record:signal|case=<SG-id>|<key>=<value>|...` printed last, progress markers
@@ -11587,6 +11587,282 @@ private def signalSG3 : IO UInt32 :=
     let cb ← wb.resolutionCount
     return .ok s!"record:signal|case=SG3|watcherA={va}|watcherB={vb}|count={ca + cb}"
 
+/-! ### SG5 — bounded-channel signal stream (overflow drop-with-counter and re-arm-gap loss)
+
+The stream wrapper's two documented lies observed at the public boundary. Each phase runs on a fresh
+one-carrier executor (so no other watcher of the signum can keep libuv's signal handler registered),
+synchronises arming with the carrier's completed-poll count, and synchronises each raise with the
+wrapper's public `receivedCount`: the raise is made from the dedicated in-process raiser thread and
+the mode waits until the armed loop has observed the delivery and queued its fresh re-arm, then
+advances the carrier's poll count so the re-arm submission is applied before the next raise.
+
+Overflow phase (capacity 1): capacity + N raises land while armed with no subscriber draining; the
+first is admitted and the N later ones are dropped by the wrapper's drop-with-counter policy, so the
+published drop counter reads exactly N and `delivered + drops` equals the raises that landed while
+armed. A subscriber then receives the one queued delivery through `SignalChannel.recv`.
+
+Gap phase (capacities 1 and 4): a subscriber parked on `SignalChannel.recv` receives the first
+delivery and raises SIGWINCH synchronously from its own carrier step, after the loop has queued its
+fresh re-arm submission but before the carrier's next loop poll applies it; the raise lands in the
+re-arm gap and the kernel drops it. The bounded poll window shows the wrapper observed no second
+delivery and its drop counter is still 0 (the gap loss is not a wrapper drop); a post-gap raise then
+delivers the affirmative-control delivery. -/
+
+/-- Run one SG5 phase on its own fresh one-carrier executor, always tearing the carriers down. -/
+private def signalWithCarrier {α : Type}
+    (body : Runtime.Executor 256 → Runtime.Carriers 256 → IO (Except String α)) :
+    IO (Except String α) := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let carriers ← Runtime.startCarriers e 1
+  let outcome ← try
+      body e carriers
+    catch err =>
+      pure (.error s!"{err}")
+  let mut joinFailure : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err =>
+    joinFailure := some s!"{err}"
+  match outcome, joinFailure with
+  | .error msg, _ => pure (.error msg)
+  | .ok _, some msg => pure (.error s!"carrier join: {msg}")
+  | .ok v, none => pure (.ok v)
+
+/-- Open a `SignalChannel` on the carrier of `e` by running its public `Runtime.Io.signalChannel`
+constructor as a task, waiting boundedly for the constructor to yield its handle. -/
+private def signalChannelOpen (e : Runtime.Executor 256) (signum capacity : Nat) :
+    IO (Except String Runtime.Io.SignalChannel) := do
+  let slot ← Std.Mutex.new (none : Option (Except IO.Error Runtime.Io.SignalChannel))
+  let doneEv ← SignalEvent.new
+  let body : LeanIn.Task.Async Unit := do
+    let r ← Runtime.Io.signalChannel signum capacity
+    let _ ← LeanIn.Task.Async.ofIO do
+      slot.atomically do set (some r)
+      SignalEvent.signal doneEv
+    pure ()
+  let _ ← Runtime.spawn e Runtime.Priority.normal body
+  let ok ← signalWaitFlag 50000000 (do return (← SignalEvent.isSet doneEv))
+  if !ok then
+    return .error "controls --signal SG5: the stream constructor did not return"
+  match ← slot.atomically do pure (← get) with
+  | some (.ok s) => return .ok s
+  | some (.error err) => return .error s!"signalChannel({signum}, {capacity}) failed: {err}"
+  | none => return .error "controls --signal SG5: the stream constructor produced no result"
+
+/-- Draining subscriber body: await `count` deliveries through the public `SignalChannel.recv`. -/
+private partial def signalChannelDrainLoop (s : Runtime.Io.SignalChannel) (remaining : Nat)
+    (acc : List Nat) : LeanIn.Task.Async (Except String (List Nat)) := do
+  match remaining with
+  | 0 => pure (.ok acc.reverse)
+  | n + 1 =>
+      match ← Runtime.Io.SignalChannel.recv s with
+      | .value v => signalChannelDrainLoop s n (v :: acc)
+      | .empty => pure (.error "SignalChannel.recv reported empty")
+      | .closed => pure (.error "SignalChannel.recv reported closed while draining")
+
+/-- Spawn a subscriber that drains `count` deliveries through `SignalChannel.recv` and return them. -/
+private def signalChannelDrain (e : Runtime.Executor 256) (s : Runtime.Io.SignalChannel)
+    (count : Nat) : IO (List Nat) := do
+  let slot ← Std.Mutex.new (none : Option (Except String (List Nat)))
+  let doneEv ← SignalEvent.new
+  let body : LeanIn.Task.Async Unit := do
+    let r ← signalChannelDrainLoop s count []
+    let _ ← LeanIn.Task.Async.ofIO do
+      slot.atomically do set (some r)
+      SignalEvent.signal doneEv
+    pure ()
+  let _ ← Runtime.spawn e Runtime.Priority.normal body
+  let ok ← signalWaitFlag 50000000 (do return (← SignalEvent.isSet doneEv))
+  if !ok then
+    throw (IO.userError "SG5: the channel drain did not complete")
+  match ← slot.atomically do pure (← get) with
+  | some (.ok vals) => return vals
+  | some (.error msg) => throw (IO.userError msg)
+  | none => throw (IO.userError "SG5: the channel drain produced no result")
+
+/-- **SG5 overflow phase**: one bounded stream of capacity 1 receives 1 admitted and 3 overflow
+raises while no subscriber drains; the drop counter must read 3 and the subscriber then drains the
+one queued SIGWINCH delivery. -/
+private def signalSG5OverflowPhase : IO (Except String (List (String × String))) :=
+  signalWithCarrier fun e carriers => do
+    signalStage "SG5" "overflowStart"
+    let cap := 1
+    let extras := 3
+    let total := cap + extras
+    let s ← match ← signalChannelOpen e signalWinch cap with
+      | .ok s => pure s
+      | .error msg => throw (IO.userError msg)
+    signalStage "SG5" "overflowOpened"
+    let before0 ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before0 2
+    signalStage "SG5" "overflowArmed"
+    for i in List.range total do
+      let raiser ← SignalRaiser.start signalWinch
+      let rc ← raiser.fire
+      if rc != 0 then
+        throw (IO.userError s!"npUvRaise({signalWinch}) overflow raise {i} returned {rc}")
+      let want := i + 1
+      let seen ← signalAwaitReady carriers 0 100 (do return (← s.receivedCount) >= want)
+      if !seen then
+        throw (IO.userError
+          s!"SG5: overflow delivery {want} was not observed by the stream (received {← s.receivedCount})")
+      let before ← signalPollCount carriers 0
+      signalAwaitPollAdvances carriers 0 before 2
+    signalStage "SG5" "overflowFilled"
+    let received ← s.receivedCount
+    let drops ← s.dropCount
+    let values ← signalChannelDrain e s cap
+    signalStage "SG5" "overflowDrained"
+    let valuesText := String.intercalate "," (values.map toString)
+    return .ok [ ("overflowCap", toString cap),
+                 ("overflowRaises", toString total),
+                 ("overflowReceived", toString received),
+                 ("overflowDrops", toString drops),
+                 ("overflowDelivered", toString values.length),
+                 ("overflowValues", valuesText) ]
+
+/-- The gap-phase subscriber: receive the first delivery through `SignalChannel.recv`, raise
+SIGWINCH synchronously from this carrier step (after the loop queued its re-arm submission, before
+the carrier's next loop poll applies it), then park on a second receive for the post-gap delivery. -/
+private def signalGapConsumerBody (s : Runtime.Io.SignalChannel)
+    (firstVal secondVal : Std.Mutex (Option Nat))
+    (consumed : Std.Mutex Nat)
+    (raiseRc : Std.Mutex (Option UInt32))
+    (gapRaised : SignalEvent) : LeanIn.Task.Async Unit := do
+  match ← Runtime.Io.SignalChannel.recv s with
+  | .value v =>
+      let _ ← LeanIn.Task.Async.ofIO do
+        firstVal.atomically do set (some v)
+        consumed.atomically do modify (· + 1)
+      let rc ← LeanIn.Task.Async.ofIO (Runtime.Io.npUvRaise signalWinch.toUInt32)
+      let _ ← LeanIn.Task.Async.ofIO do
+        raiseRc.atomically do set (some rc)
+        SignalEvent.signal gapRaised
+      match ← Runtime.Io.SignalChannel.recv s with
+      | .value v2 =>
+          let _ ← LeanIn.Task.Async.ofIO do
+            secondVal.atomically do set (some v2)
+            consumed.atomically do modify (· + 1)
+          pure ()
+      | _ => pure ()
+  | _ => pure ()
+
+/-- One gap trial's observations: first and post-gap deliveries, the gap raise's return code, and
+the bounded-window readings that make the gap loss distinct from a wrapper drop. -/
+private structure SignalGapTrial where
+  cap : Nat
+  first : Nat
+  gapRaiseRc : UInt32
+  windowReceived : Nat
+  windowDrops : Nat
+  windowConsumed : Nat
+  second : Nat
+  finalReceived : Nat
+  finalDrops : Nat
+
+/-- **SG5 gap phase at `cap`**: a raise in the re-arm gap is kernel-lost and not counted in the drop
+counter, observed at the public boundary with an attended window and a post-gap affirmative control. -/
+private def signalSG5GapPhase (cap : Nat) : IO (Except String SignalGapTrial) :=
+  signalWithCarrier fun e carriers => do
+    let s ← match ← signalChannelOpen e signalWinch cap with
+      | .ok s => pure s
+      | .error msg => throw (IO.userError msg)
+    let before0 ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 before0 2
+    signalStage "SG5" s!"gap{cap}Armed"
+    let firstVal ← Std.Mutex.new (none : Option Nat)
+    let secondVal ← Std.Mutex.new (none : Option Nat)
+    let consumed ← Std.Mutex.new (0 : Nat)
+    let raiseRc ← Std.Mutex.new (none : Option UInt32)
+    let gapRaised ← SignalEvent.new
+    let _ ← Runtime.spawn e Runtime.Priority.normal
+      (signalGapConsumerBody s firstVal secondVal consumed raiseRc gapRaised)
+    let raiser1 ← SignalRaiser.start signalWinch
+    let rc1 ← raiser1.fire
+    if rc1 != 0 then
+      throw (IO.userError s!"npUvRaise({signalWinch}) gap-trial first returned {rc1}")
+    let firstSeen ← signalWaitFlag 50000000
+      (do return (← firstVal.atomically do pure (← get)).isSome)
+    let gapSeen ← signalWaitFlag 50000000 (do return (← SignalEvent.isSet gapRaised))
+    if !firstSeen || !gapSeen then
+      throw (IO.userError s!"SG5 gap{cap}: the first delivery and gap raise did not complete")
+    let first ← match ← firstVal.atomically do pure (← get) with
+      | some v => pure v
+      | none => throw (IO.userError s!"SG5 gap{cap}: no first delivery value")
+    let gapRc ← match ← raiseRc.atomically do pure (← get) with
+      | some rc => pure rc
+      | none => throw (IO.userError s!"SG5 gap{cap}: no gap raise return code")
+    signalStage "SG5" s!"gap{cap}GapRaised"
+    let beforeW ← signalPollCount carriers 0
+    signalAwaitPollAdvances carriers 0 beforeW 2
+    let windowReceived ← s.receivedCount
+    let windowDrops ← s.dropCount
+    let windowConsumed ← consumed.atomically do pure (← get)
+    signalStage "SG5" s!"gap{cap}WindowChecked"
+    let raiser2 ← SignalRaiser.start signalWinch
+    let rc2 ← raiser2.fire
+    if rc2 != 0 then
+      throw (IO.userError s!"npUvRaise({signalWinch}) gap-trial final returned {rc2}")
+    let gotSecond ← signalAwaitReady carriers 0 100
+      (do return (← secondVal.atomically do pure (← get)).isSome)
+    if !gotSecond then
+      throw (IO.userError s!"SG5 gap{cap}: the post-gap delivery was not received")
+    let second ← match ← secondVal.atomically do pure (← get) with
+      | some v => pure v
+      | none => throw (IO.userError s!"SG5 gap{cap}: no post-gap delivery value")
+    let finalReceived ← s.receivedCount
+    let finalDrops ← s.dropCount
+    signalStage "SG5" s!"gap{cap}Delivered"
+    return .ok { cap := cap, first := first, gapRaiseRc := gapRc,
+                 windowReceived := windowReceived, windowDrops := windowDrops,
+                 windowConsumed := windowConsumed, second := second,
+                 finalReceived := finalReceived, finalDrops := finalDrops }
+
+/-- The gap trial's record fields, prefixed `gap<cap>`, with the gap-loss reading (`windowReceived`,
+`windowDrops`, `windowConsumed`) kept distinct from the delivered counts. -/
+private def signalGapFields (cap : Nat) (t : SignalGapTrial) : List (String × String) :=
+  let p := s!"gap{cap}"
+  [ (p ++ "Cap", toString t.cap),
+    (p ++ "First", toString t.first),
+    (p ++ "GapRaiseRc", toString t.gapRaiseRc),
+    (p ++ "WindowReceived", toString t.windowReceived),
+    (p ++ "WindowDrops", toString t.windowDrops),
+    (p ++ "WindowConsumed", toString t.windowConsumed),
+    (p ++ "Second", toString t.second),
+    (p ++ "FinalReceived", toString t.finalReceived),
+    (p ++ "FinalDrops", toString t.finalDrops) ]
+
+/-- **SG5 — bounded-channel wrapper's two documented lies.** The drop-with-counter overflow policy
+(capacity 1, 4 raises landing while armed: 1 admitted + 3 wrapped drops, counter reads 3) and the
+re-arm-gap loss at capacities 1 and 4 (a raise in the gap is kernel-lost, wrapper received and drop
+counters unchanged, and a post-gap raise still delivers). -/
+private def signalSG5 : IO UInt32 := do
+  signalStage "SG5" "start"
+  let overflow ← signalSG5OverflowPhase
+  match overflow with
+  | .error msg =>
+      IO.println s!"signal|case=SG5|failed={msg}"
+      return 1
+  | .ok overflowFields =>
+      let gap1 ← signalSG5GapPhase 1
+      match gap1 with
+      | .error msg =>
+          IO.println s!"signal|case=SG5|failed={msg}"
+          return 1
+      | .ok trial1 =>
+          let gap4 ← signalSG5GapPhase 4
+          match gap4 with
+          | .error msg =>
+              IO.println s!"signal|case=SG5|failed={msg}"
+              return 1
+          | .ok trial4 =>
+              signalStage "SG5" "done"
+              let fields := overflowFields ++ signalGapFields 1 trial1 ++ signalGapFields 4 trial4
+              IO.println ("record:signal|case=SG5|" ++
+                String.intercalate "|" (fields.map fun kv => s!"{kv.1}={kv.2}"))
+              return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -11688,9 +11964,10 @@ def runMode (args : List String) : IO UInt32 := do
     | "SG2" :: _ => return ← signalSG2
     | "SG3" :: _ => return ← signalSG3
     | "SG4" :: _ => return ← signalSG4
+    | "SG5" :: _ => return ← signalSG5
     | "SG6" :: _ => return ← signalSG6
     | _ =>
-      IO.eprintln "controls --signal takes SG1, SG2, SG3, SG4 or SG6"
+      IO.eprintln "controls --signal takes SG1, SG2, SG3, SG4, SG5 or SG6"
       return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=
