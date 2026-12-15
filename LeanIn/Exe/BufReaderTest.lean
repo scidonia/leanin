@@ -7,7 +7,10 @@ import LeanIn.Net.Pipe
 # The test-only consumer for the buffered reader
 
 `lake exe bufReaderTest <mode>` drives `LeanIn.Net.BufReader` over a deterministic in-process fake that serves
-scripted byte chunks through `ConnectedStream`. No mode reaches the network or a live clock.
+scripted byte chunks through `ConnectedStream`, except that `pipe-assemble` and `pipe-stop` drive real adopted
+`Pipe` socketpair ends through `Runtime.Conn` on a harness-clock virtual wheel. No mode reaches an external
+network or reads a live clock: the pipe ends are local, and the harness clock supplies virtual instants rather
+than a live clock read for assertions.
 
 * `short-read` — one ten-byte request over a fake capped at three bytes per underlying read, so the reader must
   collect the scripted source across four short reads.

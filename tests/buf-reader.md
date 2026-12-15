@@ -6,6 +6,12 @@ delivered past the caller's request are retained for the next read. `none` means
 left to return, including no retained suffix; a read that reaches end of stream after collecting bytes returns
 those bytes rather than reporting `none`.
 
+The cancelable read is `read?`: when the carrier offers `ConnectedStream.recv?`, the retained suffix serves the
+request first and each refill is one bounded wait through the field carrying the caller's hooks, clock, stop and
+deadline, with bytes collected for an interrupted or failed request restored to the suffix; when the field is
+`none`, the request is served through plain `read` regardless of any supplied stop or deadline, which are
+observed only when that plain read completes.
+
 The test-only `bufReaderTest` executable is the downstream consumer these scenarios drive. Its `short-read`,
 `retain` and `eof` modes each print one structured stdout `bufReaderTest|<mode>|field=value` record naming the
 scripted source, every request, every returned value (with `eof` for end of stream), the returned sizes and EOF

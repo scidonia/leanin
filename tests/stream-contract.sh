@@ -15,7 +15,8 @@
 #
 # The fixture is local only: a deterministic in-process fake for CS1-CS3 and CS10, temporary Python loopback peers
 # for CS4, CS5, CS6 and CS11, and real adopted socketpair ends with the harness clock for CS7-CS9. It reaches no
-# external network and reads no live clock. Its exit statuses classify a run exactly:
+# external network; the CS11 subject reads the live clock only to arm its deadline, whose assertion binds the
+# typed error name, never elapsed time. Its exit statuses classify a run exactly:
 #   0   the scenario passed
 #   1   the scenario's own Then failed (the subject's missing, repeated, malformed or empty record or field)
 #   2   setup only (a missing executable, an unavailable peer, port or peer output file, a structurally

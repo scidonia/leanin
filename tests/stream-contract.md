@@ -2,9 +2,9 @@
 
 The subject is `LeanIn.Net.ConnectedStream ε α`, the error-parameterized connected-stream record over a carrier
 `α`. Its operations are a bounded `read` returning `Option ByteArray`, a `write` returning the count it accepted,
-`flush`, and `close`; the carrier's own error type `ε` is preserved rather than collapsed to one fixed channel.
-`LeanIn.Net.Tcp.connectedStream` and `LeanIn.Net.Tcp.PinnedClient.connectedStream` adapt the two native TCP
-handles, and the test-only `streamContract` executable is the downstream consumer these scenarios drive. The
+`flush`, `close`, and the optional cancelable `recv?` field (default `none`); the carrier's own error type `ε` is preserved rather than collapsed to one fixed channel.
+`LeanIn.Net.Tcp.connectedStream` and `LeanIn.Net.Tcp.PinnedClient.connectedStream` adapt the two native TCP handles on the typed `LeanIn.Net.Error` channel, and the
+test-only `streamContract` executable is the downstream consumer these scenarios drive. The
 `fake`, `tcp`, `pinned`, and `stub` modes each print one structured stdout `streamContract|...|field=value`
 record; `fake-close-refused` prints a close record on stdout and a separate refusal error record on stderr.
 `pipe` and `tcp-recv` print one record per case; `tests/stream-contract.sh` parses the named fields and owns
@@ -40,8 +40,8 @@ trap-cleaned temporary directory. A peer field that records bytes received from 
 `request`) may be present but empty when the client sent nothing; that empty capture reaches the scenario's
 comparison and fails there rather than being read as a fixture failure. CS7-CS9 drive the `pipe` mode over real
 adopted socketpair ends with the harness clock as the only timing source; CS10 drives the `stub` projection
-over the fixture's fake dictionary whose fields are at their defaults. No scenario reaches an external network
-or a live clock.
+over the fixture's fake dictionary whose fields are at their defaults. No scenario reaches an external network.
+CS11's deadline leg arms a 100 ms deadline on the live clock (`Runtime.Clock.live`) and asserts the typed error name, never elapsed time.
 
 Native TCP writes are all-or-error and report the whole submitted length. The three short writes in CS4 are
 forced only by the test-only consumer-side wrapper that caps each write call at four bytes, not by the native

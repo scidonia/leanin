@@ -37,7 +37,9 @@ structured `streamContract|...|field=value` record, and `tests/stream-contract.s
 * `stub` — projects the `recv?` field of the fixture's stub dictionary (the scripted fake at its default) and
   records whether it is `none` or `some`.
 
-No mode reaches an external network or a live clock beyond the repository's local loopback fixture.
+No mode reaches an external network beyond the repository's local loopback fixture. The `tcp-recv` mode arms
+its 100 ms deadline on `Runtime.Clock.live` for the silent-connection leg; the clock reads only arm deadlines,
+and the assertions bind the typed error name, never elapsed time.
 -/
 
 open LeanIn
