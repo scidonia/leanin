@@ -1244,12 +1244,10 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
     let lIdx ← freshIdx
     let rIdx ← freshIdx
     let all : List Item := .while_ c body :: rest
-    let used := (usedInItems all).map (·.eraseMacroScopes)
-    let loopScope := scope.filter (fun (n, _) => ctx.threaded.contains n || used.contains n.eraseMacroScopes)
+    let loopScope := liveScope ctx all scope
     let loopNames := loopScope.map (·.1)
     let loopFields ← loopScope.mapM (fun (n, b) => do pure (n, ← fieldTypeFor ctx n b all))
-    let restUsed := (usedInItems rest).map (·.eraseMacroScopes)
-    let restScope := scope.filter (fun (n, _) => ctx.threaded.contains n || restUsed.contains n.eraseMacroScopes)
+    let restScope := liveScope ctx rest scope
     let restNames := restScope.map (·.1)
     let restFields ← restScope.mapM (fun (n, b) => do pure (n, ← fieldTypeFor ctx n b rest))
     let restBody ← compileBody ctx rest restScope

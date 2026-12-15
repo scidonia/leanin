@@ -87,17 +87,17 @@ and the fixture reads each value from its own named field: the caller's `Complet
 
 **Actor.** The probe program, `tests/vm-errors-probe.lean`, fourth case: `async def ... raises SessionError` machines whose bodies contain `try ... catch e => ...`.
 
-**Boundary.** One invocation of `nix develop -c bash tests/vm-errors-contract.sh VE5`, which elaborates the probe through `nix develop -c lake env lean tests/vm-errors-probe.lean` (no loader), runs the VE5 case through the interpreter loader idiom, and asserts on the single record line it printed. The boundary is elaboration and execution of the compiled machine form: the handler entry state, the fail-slot/`throw_` re-routing within the try extent, and the post-try continuation.
+**Boundary.** One invocation of `nix develop -c bash tests/vm-errors-contract.sh VE5`, which elaborates the probe through `nix develop -c lake env lean tests/vm-errors-probe.lean` (no loader), runs the VE5 case through the interpreter loader idiom, and asserts on the single record line it printed. The boundary is elaboration and execution of the compiled machine form: the handler entry state, the fail-slot/`throw_` re-routing within the try extent, the loop-head and post-loop-rest states inside the extent, and the post-try continuation.
 
 **Given.** The client `SessionError` type with `settlementRefused` and `opFailureMapped` constructors and its `IntoRaise`/`OutOfRaise` instances, plus pure `async def ... raises SessionError` machines over `IO` refs and pure values.
 
-**When.** The probe runs six `SessionError` machines whose bodies use `try`/`catch`: one throws `SessionError.settlementRefused` inside the try extent and matches the caught constructor in a `catch e =>` handler before continuing; one completes its try body normally and continues after the try; one throws inside the try extent and catches with the `catch _ =>` spelling before continuing; one throws from a `catch e =>` handler; one nests a `try` inside a `try` with the inner `try` in a match arm as the syntactic boundary, so the inner catch shadows the outer while the outer catches the inner handler's re-raise; and one has an outer variable named `e` that shares the caught binder's name and is returned after the try.
+**When.** The probe runs six base `SessionError` machines whose bodies use `try`/`catch`: one throws `SessionError.settlementRefused` inside the try extent and matches the caught constructor in a `catch e =>` handler before continuing; one completes its try body normally and continues after the try; one throws inside the try extent and catches with the `catch _ =>` spelling before continuing; one throws from a `catch e =>` handler; one nests a `try` inside a `try` with the inner `try` in a match arm as the syntactic boundary, so the inner catch shadows the outer while the outer catches the inner handler's re-raise; and one has an outer variable named `e` that shares the caught binder's name and is returned after the try. It also runs seven while-in-try machines: a throwing loop, an awaiting loop whose body awaits a same-family callee raising `SessionError.settlementRefused`, and a post-loop-rest throw, each with a variable used **only** in its catch handler; plus the four contrast shapes whose handler variable is also live post-try (a throwing loop, a throw in the loop body under an `if`, a bare throw at the loop-body terminal, and a failing machine-call await in the loop).
 
 **Then.** The probe prints
-`vmerrors|case=VE5|caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes`
-and the fixture reads each value from its own named field: a typed throw inside the try extent is caught with its constructor observed (`caught=SessionError`); the post-try continuation runs on both the caught and the success path, and `catch _ =>` catches before continuing (`handler-continues=yes`); a throw in the handler re-raises to the outer fail channel, observed at both the machine's failure terminal and the outer catch of the nested trys (`reraise-to-outer=yes`); the nested inner catch shadows the outer while the outer still catches the inner handler's re-raise, and an outer variable sharing the caught binder's name survives the try with the caught constructor still observed in the handler (`nested-shadow=yes`); and `ok=yes`.
+`vmerrors|case=VE5|caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes`
+and the fixture reads each value from its own named field: a typed throw inside the try extent is caught with its constructor observed (`caught=SessionError`); the post-try continuation runs on both the caught and the success path, and `catch _ =>` catches before continuing (`handler-continues=yes`); a throw in the handler re-raises to the outer fail channel, observed at both the machine's failure terminal and the outer catch of the nested trys (`reraise-to-outer=yes`); the nested inner catch shadows the outer while the outer still catches the inner handler's re-raise, and an outer variable sharing the caught binder's name survives the try with the caught constructor still observed in the handler (`nested-shadow=yes`); a handler-only-live variable under a try with a throwing and an awaiting loop compiles, the handler receives the right payload constructor-observed with the handler's variable carried on the loop-head state (`while-payload=SessionError`), the post-try continuation runs after those loop-body failures and after the post-loop-rest throw (`while-post-try=yes`), a handler-only-live variable survives the post-loop rest under the same route with the right payload observed (`while-post-loop=SessionError`), the four contrast shapes all observe their expected handler payload and post-try continuation (`while-controls=yes`); and `ok=yes`.
 
-**Why.** `try`/`catch` must lower to the existing three-continuation machine form rather than interpret-time `tryE` alone: the handler must see the typed error, re-routing must stay within the extent so handler throws escalate, nested trys must shadow, and the caught binder must be alpha-renamed so an outer same-named variable is not clobbered.
+**Why.** `try`/`catch` must lower to the existing three-continuation machine form rather than interpret-time `tryE` alone: the handler must see the typed error, re-routing must stay within the extent so handler throws escalate, nested trys must shadow, and the caught binder must be alpha-renamed so an outer same-named variable is not clobbered. The while-in-try shapes pin the same extent-routing promise for loop bodies and post-loop rests inside the extent, with contrast shapes as affirmative controls.
 
 ### VE6 — a `throw` in a `close` tail is terminal under a try scope
 
@@ -300,6 +300,28 @@ probe-old-c.lean:13:0: error: async: unsupported do-item: (Term.doTry
 ```
 
 The refusal matches `async: unsupported do-item: (Term.doTry ...)`; no `vmerrors|case=VE5|` record line exists, so VE5's Then fails at the record-line assertion on unfixed production.
+
+#### VE5 while-in-try pin — red at 00d19d2
+
+The while-in-try pin was added after the S4 slice (`00d19d2`). At `00d19d2` the `doTry` compiler exists, but the `.while_` compile case filters its loop-head scope by `threaded || used` only, without `liveNames`' `routed` check, and the post-loop-rest scope has the same filter shape; a variable used **only** in the catch handler is therefore missing from the loop-head or rest state when the handler's fail route jumps there. In a fresh throwaway extraction of `00d19d2` (`git archive 00d19d2 | tar -x -C <tmp>`) with the updated probe copied in, the handler-only-live while-in-try machines fail elaboration at the generator's `Unknown identifier` refusal, while the four contrast shapes (whose variable is also live post-try) and the other VE5 machines still elaborate. Command, from the throwaway extraction:
+
+`nix develop -c bash tests/vm-errors-contract.sh VE5`
+
+Exit status: `1`. The updated probe does not elaborate, so no `vmerrors|case=VE5|` record line exists and VE5's Then fails at the elaboration/record assertion; the diagnostic is recorded below from `nix develop -c lake env lean tests/vm-errors-probe.lean` in the same extraction.
+
+Command, from the same throwaway extraction of `00d19d2`:
+
+`nix develop -c lake env lean tests/vm-errors-probe.lean`
+
+Exit status: `1`. The error diagnostics (on stdout; stderr carried only a nix eval-cache link warning) are:
+
+```
+tests/vm-errors-probe.lean:394:0: error(lean.unknownIdentifier): Unknown identifier `pre`
+tests/vm-errors-probe.lean:408:0: error(lean.unknownIdentifier): Unknown identifier `pre`
+tests/vm-errors-probe.lean:422:0: error(lean.unknownIdentifier): Unknown identifier `pre`
+```
+
+The three errors are the generator's `Unknown identifier` refusal at the declaration lines of the handler-only-live throwing-loop, awaiting-loop and post-loop-rest machines (`ve5WhileThrow`, `ve5WhileAwait`, `ve5WhileRest`); the four contrast shapes (whose handler variable is also live post-try) and the other VE5 machines elaborate with only unused-variable warnings. The contract fixture's `elaborate_probe` therefore exits `1` with `VE5 Then: the probe did not elaborate against the public VMOf surface`, and no `vmerrors|case=VE5|` record line is printed.
 
 ### VE6 — the try-scoped close-tail boundary is absent
 

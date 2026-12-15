@@ -385,6 +385,113 @@ async def ve5Shadow (u : Unit) (caught : IO.Ref String) : String raises SessionE
     | SessionError.opFailureMapped => (caught.set "opFailureMapped")
   return e
 
+/-- VE5 while-in-try helper: a same-ε callee that raises `settlementRefused`, so a machine-call
+await inside a loop fails through that loop's fail slot. -/
+async def ve5WhileCallee (u : Unit) : Unit raises SessionError := do
+  let unused := u
+  throw SessionError.settlementRefused
+
+/-- VE5 while-in-try (throwing loop): the handler-only-live variable `pre` is used only in the
+catch handler; the `while` inside the try throws at its body terminal. -/
+async def ve5WhileThrow (u : Unit) (seen : IO.Ref String) : String raises SessionError := do
+  let pre : String := "pre-throw"
+  try
+    let go : Bool := true
+    while go do
+      throw SessionError.opFailureMapped
+  catch e =>
+    match e with
+    | SessionError.settlementRefused => (seen.set s!"settled:{pre}")
+    | SessionError.opFailureMapped => (seen.set s!"mapped:{pre}")
+  return "continued"
+
+/-- VE5 while-in-try (awaiting loop): `pre` is handler-only; the `while` body awaits a failing
+machine call, whose fail slot is routed to the handler. -/
+async def ve5WhileAwait (u : Unit) (seen : IO.Ref String) : String raises SessionError := do
+  let pre : String := "pre-await"
+  try
+    let go : Bool := true
+    while go do
+      await (ve5WhileCallee.run ())
+  catch e =>
+    match e with
+    | SessionError.settlementRefused => (seen.set s!"settled:{pre}")
+    | SessionError.opFailureMapped => (seen.set s!"mapped:{pre}")
+  return "continued"
+
+/-- VE5 while-in-try (post-loop rest): `pre` is handler-only; the loop completes and the post-loop
+rest inside the try throws under the same failTo route. -/
+async def ve5WhileRest (u : Unit) (seen : IO.Ref String) : String raises SessionError := do
+  let pre : String := "pre-rest"
+  try
+    let go : Bool := false
+    while go do
+      pure ()
+    throw SessionError.settlementRefused
+  catch e =>
+    match e with
+    | SessionError.settlementRefused => (seen.set s!"settled:{pre}")
+    | SessionError.opFailureMapped => (seen.set s!"mapped:{pre}")
+  return "continued"
+
+/-- VE5 contrast 1: the handler variable is also live post-try. -/
+async def ve5WhileContrastPostTry (u : Unit) (seen : IO.Ref String) : String raises SessionError := do
+  let pre : String := "pre-post-try"
+  try
+    let go : Bool := true
+    while go do
+      throw SessionError.settlementRefused
+  catch e =>
+    match e with
+    | SessionError.settlementRefused => (seen.set s!"settled:{pre}")
+    | SessionError.opFailureMapped => (seen.set s!"mapped:{pre}")
+  return s!"continued:{pre}"
+
+/-- VE5 contrast 2: throw in the loop body under an `if`; the handler variable is also live
+post-try. -/
+async def ve5WhileContrastIf (u : Unit) (seen : IO.Ref String) : String raises SessionError := do
+  let pre : String := "pre-if"
+  try
+    let go : Bool := true
+    while go do
+      if go then
+        throw SessionError.settlementRefused
+      else
+        (seen.set "else-branch")
+  catch e =>
+    match e with
+    | SessionError.settlementRefused => (seen.set s!"settled:{pre}")
+    | SessionError.opFailureMapped => (seen.set s!"mapped:{pre}")
+  return s!"continued:{pre}"
+
+/-- VE5 contrast 3: bare throw at the loop-body terminal; the handler variable is also live
+post-try. -/
+async def ve5WhileContrastBareThrow (u : Unit) (seen : IO.Ref String) : String raises SessionError := do
+  let pre : String := "pre-bare"
+  try
+    let go : Bool := true
+    while go do
+      throw SessionError.opFailureMapped
+  catch e =>
+    match e with
+    | SessionError.settlementRefused => (seen.set s!"settled:{pre}")
+    | SessionError.opFailureMapped => (seen.set s!"mapped:{pre}")
+  return s!"continued:{pre}"
+
+/-- VE5 contrast 4: failing machine-call await in the loop; the handler variable is also live
+post-try. -/
+async def ve5WhileContrastAwait (u : Unit) (seen : IO.Ref String) : String raises SessionError := do
+  let pre : String := "pre-contrast-await"
+  try
+    let go : Bool := true
+    while go do
+      await (ve5WhileCallee.run ())
+  catch e =>
+    match e with
+    | SessionError.settlementRefused => (seen.set s!"settled:{pre}")
+    | SessionError.opFailureMapped => (seen.set s!"mapped:{pre}")
+  return s!"continued:{pre}"
+
 /-- VE5: `async def` try/catch compiles and catches. -/
 def caseVE5 : IO UInt32 := do
   let seen ← IO.mkRef ""
@@ -439,12 +546,76 @@ def caseVE5 : IO UInt32 := do
     caughtContinued && successContinued && successNoCatch && wildcardContinued
   let reraiseToOuter := reraiseTerminal && nestedOuter
   let nestedShadow := nestedOuter && shadowOuter && shadowCaughtSeen
+
+  let whileThrowSeen ← IO.mkRef ""
+  let whileThrowResult ← runCompletion (ve5WhileThrow.run () whileThrowSeen)
+  let whileThrowPayload := (← whileThrowSeen.get) == "mapped:pre-throw"
+  let whileThrowContinued :=
+    match whileThrowResult with
+    | .ok "continued" => true
+    | _ => false
+
+  let whileAwaitSeen ← IO.mkRef ""
+  let whileAwaitResult ← runCompletion (ve5WhileAwait.run () whileAwaitSeen)
+  let whileAwaitPayload := (← whileAwaitSeen.get) == "settled:pre-await"
+  let whileAwaitContinued :=
+    match whileAwaitResult with
+    | .ok "continued" => true
+    | _ => false
+
+  let whileRestSeen ← IO.mkRef ""
+  let whileRestResult ← runCompletion (ve5WhileRest.run () whileRestSeen)
+  let whileRestPayload := (← whileRestSeen.get) == "settled:pre-rest"
+  let whileRestContinued :=
+    match whileRestResult with
+    | .ok "continued" => true
+    | _ => false
+
+  let postTrySeen ← IO.mkRef ""
+  let postTryResult ← runCompletion (ve5WhileContrastPostTry.run () postTrySeen)
+  let postTryOk := (← postTrySeen.get) == "settled:pre-post-try" &&
+    (match postTryResult with
+      | .ok "continued:pre-post-try" => true
+      | _ => false)
+
+  let ifSeen ← IO.mkRef ""
+  let ifResult ← runCompletion (ve5WhileContrastIf.run () ifSeen)
+  let ifOk := (← ifSeen.get) == "settled:pre-if" &&
+    (match ifResult with
+      | .ok "continued:pre-if" => true
+      | _ => false)
+
+  let bareSeen ← IO.mkRef ""
+  let bareResult ← runCompletion (ve5WhileContrastBareThrow.run () bareSeen)
+  let bareOk := (← bareSeen.get) == "mapped:pre-bare" &&
+    (match bareResult with
+      | .ok "continued:pre-bare" => true
+      | _ => false)
+
+  let contrastAwaitSeen ← IO.mkRef ""
+  let contrastAwaitResult ← runCompletion (ve5WhileContrastAwait.run () contrastAwaitSeen)
+  let contrastAwaitOk := (← contrastAwaitSeen.get) == "settled:pre-contrast-await" &&
+    (match contrastAwaitResult with
+      | .ok "continued:pre-contrast-await" => true
+      | _ => false)
+
+  let whilePayload :=
+    if whileThrowPayload && whileAwaitPayload then "SessionError" else "other"
+  let whilePostTry := whileThrowContinued && whileAwaitContinued && whileRestContinued
+  let whilePostLoop :=
+    if whileRestPayload && whileRestContinued then "SessionError" else "other"
+  let whileControls := postTryOk && ifOk && bareOk && contrastAwaitOk
+  let whileFieldsOk := whilePayload == "SessionError" && whilePostTry &&
+    whilePostLoop == "SessionError" && whileControls
+
   let ok := caughtField == "SessionError" && handlerContinues && reraiseToOuter &&
-    nestedShadow
+    nestedShadow && whileFieldsOk
   let handlerField := yesNo handlerContinues
   let reraiseField := yesNo reraiseToOuter
   let nestedShadowField := yesNo nestedShadow
-  IO.println s!"vmerrors|case=VE5|caught={caughtField}|handler-continues={handlerField}|reraise-to-outer={reraiseField}|nested-shadow={nestedShadowField}|ok={yesNo ok}"
+  let whilePostTryField := yesNo whilePostTry
+  let whileControlsField := yesNo whileControls
+  IO.println s!"vmerrors|case=VE5|caught={caughtField}|handler-continues={handlerField}|reraise-to-outer={reraiseField}|nested-shadow={nestedShadowField}|while-payload={whilePayload}|while-post-try={whilePostTryField}|while-post-loop={whilePostLoop}|while-controls={whileControlsField}|ok={yesNo ok}"
   (← IO.getStdout).flush
   return 0
 

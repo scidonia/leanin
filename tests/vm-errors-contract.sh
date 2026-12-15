@@ -296,53 +296,73 @@ ve4_cross_detector_controls() {
   printf 'VE4 cross control: the cross-refusal detector accepted a well-formed diagnostic and rejected swapped raise types, a missing raise type, a missing boundary statement and tokens without the relation\n'
 }
 
-# ve5_ok <record> — the VE5 observations as a detector: the record is exactly the five fields, the
+# ve5_ok <record> — the VE5 observations as a detector: the record is exactly the nine fields, the
 # typed throw was caught with its constructor observed, the post-try continuation ran on both the
 # caught and the success path (and the wildcard spelling), a handler throw reached the outer fail
-# channel, and the nested inner catch shadowed the outer while the outer caught its re-raise and an
-# outer variable sharing the caught binder's name survived. Every value is taken from its own named
-# field.
+# channel, the nested inner catch shadowed the outer while the outer caught its re-raise and an
+# outer variable sharing the caught binder's name survived, a handler-only-live variable under a
+# try with a throwing and an awaiting loop compiled with the handler receiving the right payload
+# and the post-try continuation running, the post-loop rest under the same route carried the
+# handler-only-live variable, and the four contrast shapes held. Every value is taken from its own
+# named field.
 ve5_ok() {
-  local rec="$1" caught cont reraise nested ok
-  record_is "$rec" caught handler-continues reraise-to-outer nested-shadow ok || return 1
+  local rec="$1" caught cont reraise nested wp wt wl wc ok
+  record_is "$rec" caught handler-continues reraise-to-outer nested-shadow \
+    while-payload while-post-try while-post-loop while-controls ok || return 1
   caught="$(field caught "$rec")" || return 1
   cont="$(field handler-continues "$rec")" || return 1
   reraise="$(field reraise-to-outer "$rec")" || return 1
   nested="$(field nested-shadow "$rec")" || return 1
+  wp="$(field while-payload "$rec")" || return 1
+  wt="$(field while-post-try "$rec")" || return 1
+  wl="$(field while-post-loop "$rec")" || return 1
+  wc="$(field while-controls "$rec")" || return 1
   ok="$(field ok "$rec")" || return 1
   [ "$caught" = "SessionError" ] || return 1
   [ "$cont" = "yes" ] || return 1
   [ "$reraise" = "yes" ] || return 1
   [ "$nested" = "yes" ] || return 1
+  [ "$wp" = "SessionError" ] || return 1
+  [ "$wt" = "yes" ] || return 1
+  [ "$wl" = "SessionError" ] || return 1
+  [ "$wc" = "yes" ] || return 1
   [ "$ok" = "yes" ]
 }
 
 ve5_detector_controls() {
   local near
-  ve5_ok "caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes" ||
+  ve5_ok 'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes' ||
     setup_error "VE5: the detector rejected a well-formed record" \
       "the detector's own control, not the VE5 Then"
   for near in \
-    'caught=ConverseError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes' \
-    'caught=other|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes' \
-    'caught=SessionError|handler-continues=no|reraise-to-outer=yes|nested-shadow=yes|ok=yes' \
-    'caught=SessionError|handler-continues=yes|reraise-to-outer=no|nested-shadow=yes|ok=yes' \
-    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=no|ok=yes' \
-    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=clobbered|ok=yes' \
-    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=no' \
-    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes' \
-    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes|extra=x' \
-    'handler-continues=yes|caught=SessionError|reraise-to-outer=yes|nested-shadow=yes|ok=yes' \
-    'caught=SessionError|caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes' \
-    'caught=|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok=yes' \
-    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|ok='; do
+    'caught=ConverseError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes' \
+    'caught=other|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes' \
+    'caught=SessionError|handler-continues=no|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=no|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=no|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=clobbered|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=no' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes|extra=x' \
+    'handler-continues=yes|caught=SessionError|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes' \
+    'caught=SessionError|caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes' \
+    'caught=|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=ConverseError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=other|while-post-try=yes|while-post-loop=SessionError|while-controls=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=no|while-post-loop=SessionError|while-controls=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=no|while-controls=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=ConverseError|while-controls=yes|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=no|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|ok=yes' \
+    'caught=SessionError|handler-continues=yes|reraise-to-outer=yes|nested-shadow=yes|while-payload=SessionError|while-post-try=yes|while-post-loop=SessionError|while-controls=yes'; do
     if ve5_ok "$near"; then
       setup_error "VE5: the detector accepted a near miss" \
         "record: [$near]" \
         "the detector's own control, not the VE5 Then"
     fi
   done
-  printf 'VE5 control: the detector accepted a well-formed record and rejected a wrong caught constructor, a skipped continuation, a swallowed re-raise, flattened nesting, a clobbered shadow, ok=no, a missing or extra field, a reordered field, a duplicated field and an empty value\n'
+  printf 'VE5 control: the detector accepted a well-formed record and rejected a wrong caught constructor, a skipped continuation, a swallowed re-raise, flattened nesting, a clobbered shadow, ok=no, a missing or extra field, a reordered field, a duplicated field, an empty value, a wrong while payload, a skipped or failed while post-try continuation, a wrong or missing while post-loop payload and a failed while control\n'
 }
 
 # ve6_ok <record> — the VE6 execution-half observations as a detector: the record is exactly the
@@ -798,11 +818,11 @@ check_ve5() {
   extract_record VE5 VE5
   ve5_detector_controls
   if ! ve5_ok "$record_line"; then
-    then_failed "VE5 Then: the doTry catch/continuation/re-raise/nesting/shadow record does not hold" \
+    then_failed "VE5 Then: the doTry catch/continuation/re-raise/nesting/shadow/while record does not hold" \
       "record: vmerrors|case=VE5|$record_line" \
-      "expected caught=SessionError, handler-continues=yes, reraise-to-outer=yes, nested-shadow=yes and ok=yes, each in its own named field"
+      "expected caught=SessionError, handler-continues=yes, reraise-to-outer=yes, nested-shadow=yes, while-payload=SessionError, while-post-try=yes, while-post-loop=SessionError, while-controls=yes and ok=yes, each in its own named field"
   fi
-  printf 'VE5 ok: vmerrors|case=VE5|%s — a typed throw is caught with its constructor observed, the post-try continuation runs on both paths, a handler throw reaches the outer fail channel, nested trys shadow with the outer catching the inner handler re-raise, and an outer same-named variable survives the caught binder\n' "$record_line"
+  printf 'VE5 ok: vmerrors|case=VE5|%s — a typed throw is caught with its constructor observed, the post-try continuation runs on both paths, a handler throw reaches the outer fail channel, nested trys shadow with the outer catching the inner handler re-raise, an outer same-named variable survives the caught binder, a handler-only-live variable under a throwing and an awaiting loop compiles and routes to the handler with the post-try continuation running, the post-loop rest carries it under the same route, and the four contrast shapes are affirmative controls\n' "$record_line"
 }
 
 check_ve6() {
