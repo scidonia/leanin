@@ -4906,9 +4906,13 @@ def abortAll : IO Unit := do
 
 /-- **Stop the running loop**: guard the default loop's table against pending spawns or live children under
 the same lock a spawn submission checks before insertion, publish it stopped, abort parked work and timers
-(`abortAll`), ask the shim to stop, and drain the loop. On refusal the loop is left untouched so the caller can
-kill or await the child and retry. The abort is separate so a deadline can settle waiters while the loop is
-still usable by the cleanup that follows: a connection body's close is an ordinary submission. -/
+(`abortAll`), abort what is waiting on every registered carrier loop (`CarrierLoop.abortAll`), ask the shim to
+stop, and drain the loop. Each table's guard refuses on its own table alone: a refused table is left unstopped
+so the caller can kill or await the child and retry, while a stage that already ran — the default context's
+guard and abort before a carrier loop's guard refuses — has already taken effect. The abort is separate so a
+deadline can settle waiters while the loop is still usable by the cleanup
+that follows: a connection body's close is an ordinary submission. Each carrier loop is aborted, not stopped:
+its timers live on its own wheel, and the loop stays registered and usable for cleanup after the abort. -/
 def stop : IO Unit := do
   -- The default context keeps the same live-child rule as a carrier loop: refuse before `abortAll` or the
   -- native stop, with the child's pid visible in the error, and leave kill and wait usable for the retry; a
@@ -4916,6 +4920,13 @@ def stop : IO Unit := do
   let table? ← loopRef.get
   if let some table := table? then guardAndStopTable table
   abortAllAfterGuard table?
+  -- A carrier loop's timers live on its own wheel, not the default context, so a stop that retired only the
+  -- default context would leave a scoped sleep parked on a carrier. Take the registry snapshot under its lock,
+  -- as `parkedResolves` does, and abort each loop outside it.
+  let loops ← carrierLoops.atomically do
+    return (← get).byHandle.map (fun p => p.2)
+  for l in loops do
+    l.abortAll
   -- Publish the stop before the drain: a ticketed registration racing this stop is then refused, while every
   -- registration admitted earlier is in the registry this drain takes.
   npUvStop
