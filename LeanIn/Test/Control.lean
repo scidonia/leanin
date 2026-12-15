@@ -5514,7 +5514,7 @@ def controlVMAbort : IO Unit := do
   expect "an abort behind VM.attempt" abortedWant
     (LeanIn.Runtime.VM.attempt (LeanIn.Runtime.VM.abort sentinel : LeanIn.Runtime.VM Unit))
   expect "an abort behind tryE" abortedWant
-    (LeanIn.Runtime.VM.tryE (LeanIn.Runtime.VM.abort sentinel : LeanIn.Runtime.VM Unit) fun _ => return ())
+    (.tryE (LeanIn.Runtime.VM.abort sentinel : LeanIn.Runtime.VM Unit) fun _ => return ())
   -- The transport wrapper: its own failure aborts, and the classification stops at the operation.
   expect "a transport failure under the request scope" abortedWant
     (LeanIn.Runtime.VM.abortOnFailure (fun (_ : Unit → IO Unit) (fail : IO.Error → IO Unit) => fail sentinel))

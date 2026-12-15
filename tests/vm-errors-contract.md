@@ -6,6 +6,7 @@ Run one scenario, from the repository root:
 
 ```sh
 nix develop -c bash tests/vm-errors-contract.sh VE1
+nix develop -c bash tests/vm-errors-contract.sh VE2
 nix develop -c bash tests/vm-errors-contract.sh VE3
 ```
 
@@ -48,6 +49,20 @@ and the fixture reads each field from its own named field: the raised value deli
 and the fixture reads each field from its own named field: an abort passes `tryE` and `attempt` and is handled by `tryAbort` (`abort-bypasses-tryE=yes`, `abort-bypasses-attempt=yes`); `abortOnFailure` classifies the failure of the operation it wraps while a later typed `throwE` stays in the raise channel as `OutcomeOf.error` carrying the typed constructor (`transport-aborts=yes`); the request-scoped abort is tagged `aborted` with an `IO.Error` reason (`scoped-outcome=aborted:IO.Error`); and the unscoped abort throws its `IO.Error` reason at the resume site (`unscoped-loud=yes`).
 
 **Why.** Parameterizing the raise channel must not collapse it with the abort channel: a transport abort stays an `IO.Error` at every `ε`, never caught by `tryE` or `attempt`, only handled by `tryAbort`/`requestScope`, and still fails loudly unscoped.
+
+### VE2 — the named-constructor census is empty outside `Runtime/VM.lean`
+
+**Actor.** The shell fixture `tests/vm-errors-contract.sh`, acting on the repository tree itself.
+
+**Boundary.** The public source tree: every fully-qualified VM constructor name outside `LeanIn/Runtime/VM.lean`, and the inductive/abbrev duality inside it, backed by a build of the sweep-touched exes (`vmScope`, `controls`, `defuncEcho`, `drainDeadline`, `scopeCancel`, `stopDeadline`). VE2 is the shell-only exception to the probe-record pattern: it runs no probe. The behavioral half is delegated: VE1 green plus `nix develop -c lake build vmScope controls` green plus `tests/vm-scope.sh` green prove the surviving sites resolve and behave.
+
+**Given.** A tree whose `LeanIn/Runtime/VM.lean` carries `inductive VMOf` and `abbrev VM`, with the sweep's sites either repaired (the authorized dot form at `LeanIn/Test/Control.lean:5517`) or dot-constructing through the abbrev (`LeanIn/Exe/VMScope.lean:37-38`, expected zero-edit). At `2383ea7` the tree still has `LeanIn.Runtime.VM.tryE` at `LeanIn/Test/Control.lean:5517`.
+
+**When.** One invocation of `nix develop -c bash tests/vm-errors-contract.sh VE2` runs, in order, the constructor-name census over `LeanIn/**/*.lean` outside `Runtime/VM.lean`, the dual-path census `grep -rn "inductive VMOf\|abbrev VM\b" LeanIn/Runtime/VM.lean`, the `^inductive VM ` count over `Runtime/VM.lean`, and then builds the sweep-touched exes with `lake build vmScope controls defuncEcho drainDeadline scopeCancel stopDeadline`.
+
+**Then.** The constructor-name census returns zero hits outside `LeanIn/Runtime/VM.lean`, printing every hit's `path:line` on failure; the dual-path census returns exactly two hits — the `VMOf` inductive line and the `VM` abbrev line — and `^inductive VM ` is counted at `0`; the build-evidence half exits `0`. In the same invocation the fixture's own controls accept the known `LeanIn/Test/Control.lean:5517` hit and reject near misses (the repaired dot form, `VMOf.tryE`, a longer constructor prefix, a non-constructor combinator, an empty-prefixed name, and a match inside `Runtime/VM.lean`). A detector control or the build-evidence half failing is a setup error (exit `2`), never the census Then (exit `1`).
+
+**Why.** The parameterization keeps the combinators in `namespace VM` but moves the constructors to `VMOf`; the `VM` abbrev resolves dot-forms under expected type, so a surviving fully-qualified constructor name outside `VM.lean` is a site that cannot elaborate, and a second old-named inductive would be a forbidden dual path. The census is the pinned evidence that the sweep is complete and the single inductive/abbrev pair is the compat surface.
 
 ## Base observations at 2383ea7
 
@@ -112,3 +127,11 @@ vm-scope: ok
 ```
 
 and `Control.lean`'s VM abort controls hold at the same revision. VE3 therefore records the `VMOf`-typed abort boundary as a new surface rather than a failure of existing behaviour: no cut is staged, and the contract is pinned green on the final bytes.
+
+### VE2 — the census finds `LeanIn/Test/Control.lean:5517` at base
+
+At `2383ea7`, the constructor census over `LeanIn/**/*.lean` outside `LeanIn/Runtime/VM.lean` returns exactly one hit:
+
+`LeanIn/Test/Control.lean:5517:    (LeanIn.Runtime.VM.tryE (LeanIn.Runtime.VM.abort sentinel : LeanIn.Runtime.VM Unit) fun _ => return ())`
+
+The corrected dual-path pattern matches no line at base (`Runtime/VM.lean` has `inductive VM`, not `inductive VMOf` or `abbrev VM`), and the old-name count `^inductive VM ` over `LeanIn/Runtime/VM.lean` is `1`. In the throwaway extraction of `2383ea7`, `nix develop -c bash tests/vm-errors-contract.sh VE2` therefore exits `1` with the constructor census assertion naming exactly that hit — the Then fires before the build-evidence half.

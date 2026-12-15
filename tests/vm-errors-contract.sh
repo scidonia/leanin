@@ -20,6 +20,7 @@
 #
 # Usage, from the repository root:
 #   nix develop -c bash tests/vm-errors-contract.sh VE1
+#   nix develop -c bash tests/vm-errors-contract.sh VE2
 #   nix develop -c bash tests/vm-errors-contract.sh VE3
 
 set -euo pipefail
@@ -32,9 +33,9 @@ cd "$repo_root" || {
 
 scenario="${1:-}"
 case "$scenario" in
-  VE1 | VE3) ;;
+  VE1 | VE2 | VE3) ;;
   *)
-    printf 'usage: %s VE1|VE3\n' "$0" >&2
+    printf 'usage: %s VE1|VE2|VE3\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -205,6 +206,61 @@ ve3_detector_controls() {
   printf 'VE3 control: the detector accepted a well-formed record and rejected each no/absent field, an aborted reason tagged with the raise type, an error tag instead of aborted, an empty outcome tag, a missing field, an extra field, a reordered field, a duplicated field and an empty value\n'
 }
 
+# vm_ctor_pattern — every fully-qualified VM constructor name the compat sweep removes outside
+# LeanIn/Runtime/VM.lean (plan Part 3).
+vm_ctor_pattern='Runtime\.VM\.(pure|recvE|recvTimeoutE|sendE|sendAllE|closeE|sleepE|ioLeaf|throwE|tryE|abortE|tryAbortE|scopeE|empty)\b'
+
+# vm_ctor_census_lines — the constructor-census detector over "<path>:<line>:<content>" records on
+# stdin: print each record naming a fully-qualified VM constructor outside
+# LeanIn/Runtime/VM.lean, one hit per line. No matches is the empty output with status 0; callers
+# count the result rather than leaving grep's no-match status to `set -euo pipefail`.
+vm_ctor_census_lines() {
+  local rec
+  while IFS= read -r rec; do
+    [ -n "$rec" ] || continue
+    case "$rec" in
+      LeanIn/Runtime/VM.lean:*) continue ;;
+    esac
+    if printf '%s\n' "$rec" | grep -Eq "$vm_ctor_pattern"; then
+      printf '%s\n' "$rec"
+    fi
+  done
+}
+
+# ve2_detector_controls — the VE2 constructor-census detector's own controls: the known
+# Control.lean:5517 hit is accepted and printed, and near misses — the repaired dot form, VMOf
+# instead of VM, a longer name sharing a constructor prefix, a non-constructor combinator, an
+# empty-prefixed name, and a match inside Runtime/VM.lean — are rejected. A control that does not
+# hold is a fixture defect, never the VE2 Then.
+ve2_detector_controls() {
+  local hit got near
+  hit='LeanIn/Test/Control.lean:5517:    (LeanIn.Runtime.VM.tryE (LeanIn.Runtime.VM.abort sentinel : LeanIn.Runtime.VM Unit) fun _ => return ())'
+  got="$(printf '%s\n' "$hit" | vm_ctor_census_lines)"
+  if [ "$got" != "$hit" ]; then
+    setup_error "VE2: the constructor census detector missed the known Control.lean:5517 hit" \
+      "expected: $hit" \
+      "observed: ${got:-<none>}" \
+      "the detector's own control, not the VE2 Then"
+  fi
+  for near in \
+    'LeanIn/Test/Control.lean:5517:    (.tryE (LeanIn.Runtime.VM.abort sentinel : LeanIn.Runtime.VM Unit) fun _ => return ())' \
+    'LeanIn/Test/Control.lean:100:    LeanIn.Runtime.VMOf.tryE x' \
+    'LeanIn/Test/Control.lean:100:    LeanIn.Runtime.VM.tryExt x' \
+    'LeanIn/Test/Control.lean:100:    LeanIn.Runtime.VM.tryAbort x' \
+    'LeanIn/Test/Control.lean:100:    LeanIn.Runtime.VM.run x' \
+    'LeanIn/Test/Control.lean:100:    LeanIn.Runtime.VM.emptyValue x' \
+    'LeanIn/Runtime/VM.lean:50:    LeanIn.Runtime.VM.throwE x'; do
+    got="$(printf '%s\n' "$near" | vm_ctor_census_lines)"
+    if [ -n "$got" ]; then
+      setup_error "VE2: the constructor census detector accepted a near miss" \
+        "record: [$near]" \
+        "reported: [$got]" \
+        "the detector's own control, not the VE2 Then"
+    fi
+  done
+  printf 'VE2 control: the constructor census detector accepted the known Control.lean:5517 hit and rejected the repaired dot form, VMOf, a longer constructor prefix, a non-constructor combinator, an empty-prefixed name and a match inside Runtime/VM.lean\n'
+}
+
 probe_out=""
 record_line=""
 loader_so=""
@@ -323,7 +379,95 @@ check_ve3() {
   printf 'VE3 ok: vmerrors|case=VE3|%s — aborts bypass tryE/attempt, are handled by tryAbort/requestScope, are tagged aborted with an IO.Error reason, and fail loudly unscoped\n' "$record_line"
 }
 
+check_ve2() {
+  local status=0 census_raw hit_text dual_raw old_raw old_count line vmof_line="" vmb_line=""
+  local -a hit_lines=() dual_lines=()
+
+  ve2_detector_controls
+
+  # Constructor-name census: grep exits 1 on zero raw matches, so the status is counted
+  # explicitly rather than left to `set -euo pipefail`.
+  status=0
+  census_raw="$(grep -rnE "$vm_ctor_pattern" LeanIn --include='*.lean' || status=$?)"
+  case "$status" in
+    0 | 1) ;;
+    *) setup_error "VE2: the constructor census could not run" "grep exit status $status" ;;
+  esac
+  hit_text=""
+  if [ -n "$census_raw" ]; then
+    hit_text="$(printf '%s\n' "$census_raw" | vm_ctor_census_lines)"
+  fi
+  if [ -n "$hit_text" ]; then
+    mapfile -t hit_lines <<<"$hit_text"
+  fi
+  if [ "${#hit_lines[@]}" -ne 0 ]; then
+    then_failed "VE2 Then: fully-qualified VM constructor names remain outside LeanIn/Runtime/VM.lean" \
+      "hits: ${#hit_lines[@]} (expected 0)" \
+      "${hit_lines[@]}"
+  fi
+
+  # Dual-path census: the VMOf inductive and the VM abbrev, exactly two lines.
+  status=0
+  dual_raw="$(grep -rn "inductive VMOf\|abbrev VM\b" LeanIn/Runtime/VM.lean || status=$?)"
+  case "$status" in
+    0 | 1) ;;
+    *) setup_error "VE2: the dual-path census could not run" "grep exit status $status" ;;
+  esac
+  if [ -n "$dual_raw" ]; then
+    mapfile -t dual_lines <<<"$dual_raw"
+  fi
+  if [ "${#dual_lines[@]}" -ne 2 ]; then
+    then_failed "VE2 Then: the dual-path census does not show exactly two lines (the VMOf inductive and the VM abbrev)" \
+      "hits: ${#dual_lines[@]} (expected 2)" \
+      "${dual_lines[@]}"
+  fi
+  for line in "${dual_lines[@]}"; do
+    case "$line" in
+      *":inductive VMOf "*) vmof_line="$line" ;;
+      *":abbrev VM "*) vmb_line="$line" ;;
+    esac
+  done
+  if [ -z "$vmof_line" ] || [ -z "$vmb_line" ]; then
+    then_failed "VE2 Then: the dual-path census does not pin both the VMOf inductive and the VM abbrev" \
+      "expected: one 'inductive VMOf' line and one 'abbrev VM' line" \
+      "${dual_lines[@]}"
+  fi
+
+  # Old inductive count: grep -c exits 1 when the count is zero; the count is read explicitly.
+  status=0
+  old_raw="$(grep -rc "^inductive VM " LeanIn/Runtime/VM.lean || status=$?)"
+  case "$status" in
+    0 | 1) ;;
+    *) setup_error "VE2: the old-inductive census could not run" "grep exit status $status" ;;
+  esac
+  old_count="${old_raw##*:}"
+  if ! [[ "$old_count" =~ ^[0-9]+$ ]]; then
+    setup_error "VE2: the old-inductive census did not return a count" "observed: [$old_raw]"
+  fi
+  if [ "$old_count" -ne 0 ]; then
+    then_failed "VE2 Then: an old-named inductive 'VM' survives in LeanIn/Runtime/VM.lean" \
+      "count: $old_count (expected 0)" \
+      "$old_raw"
+  fi
+
+  # Build-evidence half: the sweep-touched exes elaborate and link.
+  status=0
+  timeout "$build_watchdog_seconds" lake build vmScope controls defuncEcho drainDeadline scopeCancel stopDeadline \
+    >"$tmp/ve2-build.log" 2>&1 || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "VE2: the sweep-touched exe build did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$status" -ne 0 ]; then
+    setup_error "VE2: the sweep-touched exes did not build" \
+      "$(tail -n 20 "$tmp/ve2-build.log")"
+  fi
+
+  printf 'VE2 ok: constructor census 0 hits outside LeanIn/Runtime/VM.lean; dual-path hits: %s | %s; ^inductive VM  count 0; built vmScope controls defuncEcho drainDeadline scopeCancel stopDeadline\n' \
+    "$vmof_line" "$vmb_line"
+}
+
 case "$scenario" in
   VE1) check_ve1 ;;
+  VE2) check_ve2 ;;
   VE3) check_ve3 ;;
 esac
