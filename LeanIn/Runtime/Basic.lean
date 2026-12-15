@@ -4,6 +4,7 @@ public import Std
 public import LeanIn.Task.Send
 public import LeanIn.Runtime.Io
 import LeanIn.Runtime.Driver
+import LeanIn.Sched.LaneProvenance
 
 
 public section
@@ -494,7 +495,8 @@ private def launchCarrier (e : Executor cap) (worker : Nat) (onStart onExit : Na
         finally
           onExit worker
       finally
-        lp.shutdownAndFree) _root_.Task.Priority.dedicated
+        LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId ((e.workerId worker).index)
+          lp.shutdownAndFree) _root_.Task.Priority.dedicated
 
 /-- Install `lp`'s owner wake for `worker` of `e`: one no-op item pushed through the executor's foreign pinned
 lane. The push marks that lane ready and broadcasts to a carrier parked on the executor's condition variable,

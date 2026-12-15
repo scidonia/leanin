@@ -479,11 +479,13 @@ structure Executor (α : Type) (cap : Nat) where
   carrier, mutates nothing and notifies nobody; holding the counters lock can nevertheless contend with
   and delay a carrier's accrual. -/
   private counters          : Std.Mutex (List CarrierCounters)
-  /-- **The wake this executor runs after a close or a foreign owner-stop commit**, installed by the runtime
-  before carriers start and by the caller-driven loop entries before they drive. An owner may be parked in a
-  native loop poll, which the shared cell's notification does not reach, so both events end that park through
-  the installed wake: `stop` runs it after the flag and the registered settlements are published, and an
-  accepted foreign commit runs it after the lane publication. The installed callback is the runtime's complete
+  /-- **The wake this executor runs after a close, an accepted foreign owner-stop commit, a live owner-poll offer,
+  or an accepted foreign pinned push**, installed by the runtime before carriers start and by the caller-driven
+  loop entries before they drive. An owner may be parked in a native loop poll, which the shared cell's
+  notification does not reach, so every such event ends that park through the installed wake: `stop` runs it
+  after the flag and the registered settlements are published, an accepted foreign commit runs it after the lane
+  publication, `offerOwnerItem` runs it when its offer finds a live session, and `tryPushPinnedRaw` runs it on
+  its accepted path after the readiness store and broadcast. The installed callback is the runtime's complete
   owner wake — every registered carrier loop and the default context a `blockOnIo` driver owns, neither of which
   this struct holds a handle to — so it is installed on any carrier start, including a zero-carrier one, where it
   is simply never needed, and by the loop-driving entries, the default-context driver included, before they
@@ -834,20 +836,53 @@ take takes only its own lane and stores the readiness word inside that section; 
 only the parker's own word, under the shared cell's lock.
 -/
 
-/-- **Enqueue on worker `i`'s pinned lane from its owner**: the private append, and nothing else.
+/-- The message `Executor.pushPinnedOwnerRaw` writes to stderr when it refuses a foreign maker on a live
+executor; one constant so the verb, the contract detector and the docs name the same text. -/
+def Executor.foreignMakerRefusalMessage : String :=
+  "Executor.pushPinnedOwnerRaw: owner-made push owes no wake; a foreign maker is not this worker's registered driver"
 
-The owner is the carrier running the step that makes this push, so it will take the lane itself: no readiness
-word is set and no waiter is notified. That is the whole point of the verb — a pinned step's own re-enqueue
-marks the payload multi-threaded and appends it to the cell's owner-only FIFO, acquiring no mutex and entering
-neither the readiness nor the broadcast path.
+/-- The process exit status `Executor.pushPinnedOwnerRaw` terminates with when it refuses a foreign maker on a
+live executor, beside the message that identifies the refusal. -/
+def Executor.foreignMakerRefusalExitCode : UInt8 := 1
 
-Safe for a caller that is worker `i`'s carrier, and for the group-teardown route cleanup, which resumes a
-parked accept from the leaving carrier's own thread and may push onto a cell whose owner has already
-destroyed it — that late push is refused by drop at the C tombstone boundary. A delivery that may arrive
-from another thread and must be admitted or refused as a value takes `tryPushPinnedRaw` instead, which
-reports whether the executor admitted it. -/
-def Executor.pushPinnedOwnerRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit :=
-  LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell i) x
+/-- Refuse a foreign maker's push on a live executor: append nothing, report the fixed message on stderr and
+terminate the process with the fixed status. `BaseIO` has no exception channel, so the refusal is the loud
+process-level failure the runtime can perform at the point of cause. -/
+private def Executor.refuseForeignMaker : BaseIO Unit := do
+  let _ : Except IO.Error Unit ← EIO.toBaseIO (show IO Unit from do
+    IO.eprintln Executor.foreignMakerRefusalMessage
+    (← IO.getStderr).flush
+    IO.Process.exit Executor.foreignMakerRefusalExitCode)
+  pure ()
+
+/-- **Enqueue on worker `i`'s pinned lane from its registered driver**: the private append, and nothing else.
+
+The maker invariant: only the calling thread registered as worker `i`'s driver for this executor instance —
+`Executor.isOwnerMaker`, the lane registration naming both this executor's instance id and `i`'s normalized
+index (the D19/D22 maker-keyed rule) — may use this verb. The owner-made push owes no wake: the owner is the
+carrier running the step that makes this push, and it will take the lane itself, so no readiness word is set
+and no waiter is notified. That is the whole point of the verb — a pinned step's own re-enqueue marks the
+payload multi-threaded and appends it to the cell's owner-only FIFO, acquiring no mutex and entering neither
+the readiness nor the broadcast path.
+
+**The refusal guards the live executor.** A call from a foreign maker while the executor is not stopping is
+refused at the point of cause: it appends nothing and terminates the process after writing
+`Executor.foreignMakerRefusalMessage` to stderr and flushing it, with exit status
+`Executor.foreignMakerRefusalExitCode`. While the executor is stopping, an unbound caller keeps the base
+behavior and appends — the stop-path teardown reaches (`Io.stop` → `CarrierLoop.abortAll` settling the route's
+captured push, and the leaving carrier's exit cleanup) are admitted unchanged. A delivery that may arrive from
+another thread while the executor is live takes `tryPushPinnedRaw`, which reports whether the executor admitted
+it. A push onto a cell whose owner has already destroyed it is refused by drop at the C tombstone boundary. -/
+def Executor.pushPinnedOwnerRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
+  if ← e.isOwnerMaker i then
+    LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell i) x
+  else
+    -- The same flag read as `Executor.isStopping`, kept in `BaseIO` so the gate needs no error channel.
+    let stopping ← e.inject.atomically do return (← get).stopping
+    if stopping then
+      LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell i) x
+    else
+      Executor.refuseForeignMaker
 
 /-- **Enqueue on worker `i`'s pinned lane from any thread**, and make the target live: the cell's submission
 section first, then the shared cell for the notification alone.
@@ -892,7 +927,16 @@ so one of them runs first:
   so the notification is not missed.
 
 Either order ends with the target runnable, and the drained lane needs no wake at all: the owner whose take
-makes it empty is about to take ordinary work or park, and a park re-reads the word it just cleared. -/
+makes it empty is about to take ordinary work or park, and a park re-reads the word it just cleared.
+
+**A third leg: a carrier parked in its native loop poll.** A carrier parked in `driveOnce`'s wired bound wait
+is not counted in `parked` and is not reached by the shared cell's condition variable, so a push that finds
+`parked = 0` still owes it a wake. The accepted foreign path therefore runs the installed carrier wake
+(`setCarrierWake`, the loop layer's process-wide wake) once, outside the shared cell and after the readiness
+store and the broadcast inside it, so a woken carrier re-reads the lane. That is the same wake the accepted
+foreign owner-stop commit and a live owner-poll offer run, and it is unconditional on the accepted path: no
+gate reaches a native-poll-parked carrier. The refused path wakes nobody, and an owner-origin push
+(`pushPinnedOwnerRaw`) issues no wake. -/
 def Executor.tryPushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) :
     BaseIO Executor.PinnedAdmission := do
   -- The cell's submission mutex covers admission, the marking, the append and the readiness publication; a
@@ -904,6 +948,12 @@ def Executor.tryPushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) :
       if 0 < st.parked then
         set { st with pinnedBroadcasts := st.pinnedBroadcasts + 1 }
         e.cv.notifyAll
+    -- A carrier parked in its native loop poll is not counted in `parked` and the shared cell's condition
+    -- variable does not reach it; run the installed wake after the readiness store and broadcast so a woken
+    -- carrier re-reads the lane.
+    match ← e.carrierWake.get with
+    | some wake => wake
+    | none      => pure ()
     return .accepted
   else
     return .refused
@@ -1118,11 +1168,11 @@ private def Executor.commitStopItem (e : Executor α cap) (who : Executor.Worker
     BaseIO Executor.PinnedAdmission :=
   e.commitStopItemCore who id x false
 
-/-- **Install the wake this executor runs after a close and after a foreign owner-stop commit.** An owner parked
-in a native loop poll is not reached by the shared cell's condition variable, so both events also end that park
-through this callback. The runtime installs its complete owner wake — every registered carrier loop and the
-default context — before it starts any carrier thread and from the loop-driving entries before they drive; the
-executor itself does not know the loop layer. -/
+/-- **Install the wake this executor runs after a close, an accepted foreign owner-stop commit, a live owner-poll
+offer, or an accepted foreign pinned push.** An owner parked in a native loop poll is not reached by the shared
+cell's condition variable, so every such event also ends that park through this callback. The runtime installs
+its complete owner wake — every registered carrier loop and the default context — before it starts any carrier
+thread and from the loop-driving entries before they drive; the executor itself does not know the loop layer. -/
 def Executor.setCarrierWake (e : Executor α cap) (wake : BaseIO Unit) : IO Unit :=
   e.carrierWake.set (some wake)
 

@@ -3,6 +3,7 @@ module
 public import Std
 public import LeanIn.Sched.Executor
 import LeanIn
+import LeanIn.Sched.LaneProvenance
 
 public section
 
@@ -184,7 +185,7 @@ private def announceArm (load : String) : IO Unit := do
 monotonic reading before the first push and one after the last take. Every returned ID is checked against the
 pushed ID. The lane is taken with `takePinned`, the owner's own take, in both routes; only the push verb
 differs. Returns the batch's elapsed nanoseconds. -/
-private def componentBatch (e : Sched.Executor UInt64 256) (mode phase : String)
+private def componentBatchTimed (e : Sched.Executor UInt64 256) (mode phase : String)
     (deliveries : Nat) (capNs : Option Nat) : IO Nat := do
   let start ← IO.monoNanosNow
   let mut k : Nat := 0
@@ -205,6 +206,16 @@ private def componentBatch (e : Sched.Executor UInt64 256) (mode phase : String)
   let elapsed := stop - start
   checkCap mode phase deliveries capNs elapsed
   return elapsed
+
+/-- The owner-take route runs on the worker's registered driver lane, as it does in the runtime; the
+foreign-take route runs off-lane. The lane binding lies outside the timed span in both arms. -/
+private def componentBatch (e : Sched.Executor UInt64 256) (mode phase : String)
+    (deliveries : Nat) (capNs : Option Nat) : IO Nat :=
+  if mode == "owner-take" then
+    Sched.LaneProvenance.withLane e.ownerInstanceId 0
+      (componentBatchTimed e mode phase deliveries capNs)
+  else
+    componentBatchTimed e mode phase deliveries capNs
 
 /-- **The component point.** Warm up the route if a warm-up count was given, then time one fixed batch and
 print its record. Both routes are the same executable and the same carrier; the runner pairs them. -/
