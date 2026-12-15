@@ -64,7 +64,7 @@ ordinary computation and unnecessary for this private race, where the deadline's
 own completion both resolve the same cell. This is the same spawn shape with
 `Join.resolveFirst` at the completion, so whichever arrives first is the handle's value and the other is ignored.
 
-**Exempt from direct-root settlement.** This is a private nested child of `withTimeout`, not a
+**Exempt from direct-root settlement.** This is a private nested child of `withTimeout` and `withDeadline`, not a
 `Task.Async.spawnRoot`: its token is not a root token, it registers no outer-cell observer, and a `Client` it
 returns still belongs to the enclosing computation after handoff. Root cleanup and terminal callbacks therefore
 never run after the value was delivered. Its existing first-wins cell semantics are unchanged; re-open this
@@ -90,7 +90,11 @@ computation that won is cancelled too, harmlessly, if the token was not yet set 
 value is already in the cell and the cancellation's own resolution belongs to a handle nothing awaits. The
 computation arm resolves on its own route (`Task.Async.push`), so a waiter the resolution delivers is an item
 on the queue the resolving arm is running on, while the timer's fire resolves on the shared route because it
-runs on the loop thread, which owns no worker queue. -/
+runs on the loop thread, which owns no worker queue.
+
+**Limitation.** It takes no `Hooks`: its loser's leaf-seam registrations are retired only by `Hooks.compact`,
+and `pending` does not count them because their token is set; its winner's cancelled wheel entry is reaped at
+the deadline. -/
 def withTimeout (c : Clock) (d : Std.Time.Millisecond.Offset) (a : Task.Async α) :
     Task.Async (Option α) := do
   let cell ← Task.Join.new
@@ -111,6 +115,81 @@ def withTimeout (c : Clock) (d : Std.Time.Millisecond.Offset) (a : Task.Async α
   c.schedule d timerCancel (do
     computation.cancel shared ()
     Task.Join.resolveFirst cell shared none)
+  let token ← (Task.Cancel.new : IO Task.Cancel)
+  Task.Async.await (show Task.Task (Option α) from ⟨cell, token⟩)
+
+/-- One deadline race's timer retirement slot: the retirement action the clock returned and whether the
+computation already won before that action was known. Whichever route arrives second invokes the retirement,
+so the timer is retired at most once and both arrival orders converge on the same single fire-or-retire
+outcome the timer's own token decides. -/
+private structure DeadlineRetirement where
+  /-- The retirement action from `Clock.scheduleCancel`, once the arm has returned. -/
+  retire : Option (IO Unit) := none
+  /-- Whether the computation has already won and is owed the eager retirement. -/
+  won : Bool := false
+
+/-- **`a`, or `none` if `d` elapses first, with the loser cancelled and the timer retired.**
+
+The first writer wins — the computation's value `some v`, or the deadline's `none` — through one shared
+`Join.resolveFirst` cell. The computation arm is the `spawnFirstWins` shape, so a cancellation never fights
+the computation's own completion, and it resolves on its own route (`Task.Async.push`). The deadline is armed
+through `Clock.scheduleCancel` and its fire runs on the loop thread, which owns no worker queue, so it cancels
+the spawned computation and resolves `none` on the shared route. A winning computation sets the deadline's
+token and invokes the retirement action `Clock.scheduleCancel` returned, dropping the wheel entry eagerly
+rather than leaving it for the deadline's sweep.
+
+**The loser is cancelled by the full `Runtime.cancel` protocol.** When the deadline wins, the computation's
+token is set, the pre-settlement withdrawal phase runs, its counted cleanup (`Async.finally` finalizers) runs
+exactly once, and `hooks.retire` removes its leaf-seam registrations. A caller therefore observes W5's laws:
+the loser's cell settles with its cancellation value exactly once after its counted cleanup completes, no step
+of its body runs afterwards, and its registrations are retired. The race itself returns the winner without
+waiting for the loser's cleanup (CF5).
+
+Two loser classes follow from that protocol. A mid-leaf loser — one whose step is awaiting a leaf already
+submitted through `bindTask` — cannot be interrupted: the leaf finishes its own work and its result is
+discarded, because the resumed step is token-gated. A parked loser settles through its own operation's path,
+with no registration withdrawn: its token is set and its step is skipped, while the operation it waits on is
+not cancelled and its own completion path still settles it. -/
+def withDeadline (hooks : Hooks) (c : Clock) (d : Std.Time.Millisecond.Offset) (a : Task.Async α) :
+    Task.Async (Option α) := do
+  let cell ← Task.Join.new
+  let shared ← Task.Async.resumeShared
+  let deadlineCancel ← (Task.Cancel.new : IO Task.Cancel)
+  let retirement ← Std.Mutex.new ({} : DeadlineRetirement)
+  -- The computation arm resolves on its own route; on a win it sets the deadline's token and retires the
+  -- timer eagerly, taking the retirement action if the arm has already returned or leaving the arming route
+  -- to retire it when the win arrived first.
+  let computation ← spawnFirstWins (do
+    let v ← a
+    let push ← Task.Async.push
+    let winRetire ← (retirement.atomically do
+      let s ← get
+      set { s with won := true, retire := none }
+      return s.retire : IO (Option (IO Unit)))
+    Task.Cancel.set deadlineCancel
+    match winRetire with
+    | some retire => Task.Async.ofIO retire
+    | none => pure ()
+    Task.Join.resolveFirst cell push (some v))
+  -- The fire cancels the loser through the full protocol before announcing the deadline's win; the
+  -- retirement continuation runs when the timer is retired without firing. On a computation win it has
+  -- nothing left to settle, whether the win preceded this arm's return or followed it.
+  let retire ← c.scheduleCancel d deadlineCancel
+    (do
+      cancel hooks computation shared ()
+      Task.Join.resolveFirst cell shared none)
+    (pure ())
+  let retireNow ← (retirement.atomically do
+    let s ← get
+    if s.won then
+      set { s with retire := none }
+      return true
+    else
+      set { s with retire := some retire }
+      return false : IO Bool)
+  if retireNow then
+    Task.Cancel.set deadlineCancel
+    Task.Async.ofIO retire
   let token ← (Task.Cancel.new : IO Task.Cancel)
   Task.Async.await (show Task.Task (Option α) from ⟨cell, token⟩)
 
