@@ -2021,7 +2021,7 @@ def runTarget : IO Unit := do
       | .ok _ => pure ()
       | .error e => throw e
       joinWorker gate)
-    (VM.pure ()))
+    (LeanIn.Runtime.VMOf.pure ()))
 
 /-- The exact-reason detector's affirmative control: `Scope.cancelNow` runs while the timer is still
 queued, so the fake's retirement removes it and its token selection runs `onCancel` before the worker
@@ -2042,7 +2042,7 @@ def runControlCancel : IO Unit := do
       let o ← awaitOutcome resultCell resultReady
       emit "control-cancel" o (← gate.branch.get)
       joinWorker gate)
-    (VM.pure ()))
+    (LeanIn.Runtime.VMOf.pure ()))
 
 /-- The no-cancel control: nothing cancels the timer, so the worker's selection runs `fire` and the
 sleep returns normally. -/
@@ -2061,7 +2061,7 @@ def runControlNoCancel : IO Unit := do
       let o ← awaitOutcome resultCell resultReady
       emit "control-nocancel" o (← gate.branch.get)
       joinWorker gate)
-    (VM.pure ()))
+    (LeanIn.Runtime.VMOf.pure ()))
 
 end PinnedApiSCR1
 
