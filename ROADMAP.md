@@ -334,7 +334,9 @@ The release is cut after the slate lands and the full gate is green; the final p
 - **A3/A4 placement.** Both are per-task locks and were queued behind A2; they do not depend on S1/L1/L2. The c/netuv.c and Task/Basic.lean overlap is serialized, and L2 uses a new C file to stay out of that chain.
 - **Full gate.** The wave gates run the item's evidence; the release gate runs the full suite: `nix develop -c lake build`, `nix develop -c lake build controls`, and the contract shells (carrier-start-hook, pinned readiness/lane/API/cross-executor, join-set JS1-JS6 and PARSER, stop-drain, pool-owner-cell, join-fast-path, spawn-id, pinned-private-lane, queue-scaling, ring-capacity) on the collector tip.
 
-## Next release (0.15.1 shipped; 0.16.0 in progress)
+## Next release (0.16.0 shipped)
+
+The 0.16.0 line shipped scoped spawn (`Process.withSpawn`/`withSpawnPinned`, #171), the `select!` sugar (#167), the deadline race with full-protocol loser cancellation (#168), and the registry cancellation arm (#169); its record is [`docs/releases/0.16.0.md`](docs/releases/0.16.0.md). Follow-ups on file: #175 (foreign pinned push wake latency; the `pushPinnedOwnerRaw` maker invariant), the held native heterogeneous select (#170), the `interface.md` `Ctx.at` docstring repair. UDP (#128) stays unscheduled; QUIC belongs downstream.
 
 The 0.15.1 patch line shipped the stop-deadline abort across registered carrier loops with its fixture in CI for the first time (#163), the CF1 disposition (#164), and the CI flake recipe (#166); its record is [`docs/releases/0.15.1.md`](docs/releases/0.15.1.md). The 0.16.0 line — cancellation and lifecycle: scoped spawn (#171), the `select!` macro (#167), the deadline race with loser cancellation (#168), and the registry membership cancellation arm (#169) — is in progress under draft PR `#173`. UDP (#128) stays unscheduled; QUIC belongs downstream.
 
