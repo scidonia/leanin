@@ -978,6 +978,77 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
                   let _ ← ctx.resumeShared bodyItem
                   pure ()⟩
 
+/-- Put a spawned arm's computation on the connection owner's pinned lane. The spawn's own first step uses the
+owner's local route, whose ring a sibling carrier can steal; this placement enqueues the arm body on the
+owner's pinned lane, which only the owner takes, and returns its outcome on that lane. -/
+private def onOwnerLane {α : Type} (env : PinnedEnv) (a : Pinned α) : Pinned α := do
+  match ← Pinned.placeOn env.owner .strict (Pinned.run a env) with
+  | .ok v => pure v
+  | .error e => throw e
+
+/-- **Race two pinned computations; return the arm that settled first.** A generic two-arm composition —
+`inl` carries arm `a`'s value and `inr` carries arm `b`'s — with no N-arm widening and no new settlement
+machinery. The race's own step must be on the connection owner's lane, which both `Pinned.spawn` guards check:
+an absent or foreign firing identity is refused through the pinned error channel exactly as `Pinned.spawn`
+refuses. Both arms are spawned through `Pinned.spawn` before the race registers and parks, and each spawned
+arm's computation is routed onto the owner's pinned lane with `Pinned.placeOn` before the arm body runs, so a
+sibling carrier's steal cannot move an arm off the owner lane. Both arms' completions land on the owner's pinned
+lane: a connection read through the connection's recorded delivery route, a channel await that crosses the
+shared side through `Pinned.awaitShared`'s `cleanupPush` inside the spawned arm.
+
+The race withdraws no arm and cancels no loser — this is select's first-wins discipline rather than racing
+cancellation. **Loser classes.** A *mid-completion loser* is an arm whose completion lands after the other arm
+already won: the arm has finished its leaf and its result is discarded by the first-wins claim; when the read
+arm loses, the abandoned-read caveat applies (its bytes were consumed and are dropped). A *parked loser* is an
+arm still parked when the race settles: it stays parked and settles later through its own operation's path — a
+channel receiver through its own retry/close hook, a parked read through its recorded delivery route — with no
+registration withdrawn by the race. Detached loser children keep running on the owner lane until their own
+operations settle, and their late outcome is discarded by the same claim.
+
+**Race-window invariants.** Both arms are spawned (their first steps enqueued) and their arm bodies are placed
+on the owner's pinned lane before the race registers and parks; both arm cells are stateful and observed with
+`Task.Join.onReady`, so a completion that lands in the arm-to-park window is either seen immediately or
+registered on the cell rather than lost. The race registers its own closed settlement item through
+`env.onStopItem` before it parks, and both join handlers commit their winner item through `env.commitStop`
+against that one shared first-wins registration (the `Pinned.await` settlement shape), with the result item
+carried by `ctx` onto the owner's pinned lane: every completion item and the close's closed item compete in one
+transition, only one item reaches the owner's carrier, and exactly one continuation fires on any interleaving.
+A refused registration means the close already took the registrations, so the race settles with the closed
+error inline and exactly once. -/
+def race2 {α β : Type} (a : Pinned α) (b : Pinned β) : Pinned (α ⊕ β) :=
+  Pinned.ofRun fun env => do
+    let ta ← Pinned.run (Pinned.spawn (onOwnerLane env a)) env
+    let tb ← Pinned.run (Pinned.spawn (onOwnerLane env b)) env
+    let implA := PinnedTask.toImpl ta
+    let implB := PinnedTask.toImpl tb
+    ⟨fun k ctx => do
+      -- The race's own closed item is armed before the step can park: the stop section places it on the
+      -- owner's lane, where it fires the continuation once with the closed error. A refused registration means
+      -- the close already took its registrations, so the race settles closed on this carrier instead.
+      let closedItem : Task.Item :=
+        Task.Item.ofDeferred ctx fun ctx'' => k (.error closedError) ctx''
+      -- Both arm cells and the close share this one registration: the first accepted commit retires it and
+      -- queues the sole result item on the owner's pinned lane, while a refused commit means the settlement
+      -- was already claimed and queues nothing. The result item fires the continuation on the owner's lane
+      -- exactly once (the `Pinned.await` settlement shape).
+      match ← env.onStopItem closedItem with
+      | none => k (.error closedError) ctx
+      | some stopId =>
+          let resultA (r : Except IO.Error α) : Task.Item :=
+            Task.Item.ofDeferred ctx fun ctx'' => k (match r with
+              | .ok v => .ok (.inl v)
+              | .error e => .error e) ctx''
+          let resultB (r : Except IO.Error β) : Task.Item :=
+            Task.Item.ofDeferred ctx fun ctx'' => k (match r with
+              | .ok v => .ok (.inr v)
+              | .error e => .error e) ctx''
+          Task.Join.onReady implA.handle.cell ctx fun r _ => do
+            let _ ← env.commitStop stopId (resultA r)
+            pure ()
+          Task.Join.onReady implB.handle.cell ctx fun r _ => do
+            let _ ← env.commitStop stopId (resultB r)
+            pure ()⟩
+
 end Pinned
 
 /-- **The `ConnectedStream` shape for a pinned connection.** Same field names and outcome shapes as

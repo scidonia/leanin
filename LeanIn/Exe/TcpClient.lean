@@ -39,6 +39,10 @@ The additional modes are the public boundaries `tests/tcp-client-contract.sh` dr
   with outer `none`; the third observes a graceful peer close as `some none`; the fourth observes an abortive
   peer close as a read `IO.Error` caught on the pinned error channel with `Pinned.handle`. Each arm runs on its
   own fresh executor and carrier.
+* `pinnedrace2 <port>` — three `Runtime.connectPinned` episodes racing the raw pinned read
+  (`PinnedConn.recv`) against a channel await with `Pinned.race2`: channel-wins with the parked loser read later
+  completing and discarded, read-wins with the channel arm left parked, and a two-carrier episode whose
+  channel producer runs on another carrier and settles the race exactly once.
 -/
 
 open LeanIn
@@ -443,6 +447,123 @@ private def pinnedRecvKind : Option (Option ByteArray) → String
   | none          => "stop"
   | some none     => "eof"
   | some (some _) => "data"
+
+/-- Run one pinned computation on owner worker 0's pinned lane and return its outcome, throwing a refused
+placement on the pinned error channel. -/
+private def pinnedOwnerAsync {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
+    Runtime.Pinned α := do
+  match ← Runtime.Pinned.placeOn 0 .strict a with
+  | .ok v => pure v
+  | .error e => throw e
+
+/-- Run one `IO` action on owner worker 0's pinned lane. -/
+private def pinnedOwnerIO {α : Type} (act : IO α) : Runtime.Pinned α :=
+  pinnedOwnerAsync (ioErr act)
+
+/-- Resolve a join cell with the current pinned step's own route. -/
+private def resolveCellE {α : Type} (cell : LeanIn.Task.Join α) (v : α) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+  monadLift (LeanIn.Task.Join.resolveFirst cell push v)
+
+/-- Await a task handle from inside a pinned computation through the shared crossing. -/
+private def awaitPinnedTask {α : Type} (h : LeanIn.Task.Task α) : Runtime.Pinned α := do
+  let result ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync
+    (show LeanIn.Task.EAsync IO.Error α from
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h)))
+  pure result
+
+/-- Increment a pinned owner-lane continuation counter and report the new value. -/
+private def bumpPinnedCount (ref : IO.Ref Nat) : Runtime.Pinned Nat :=
+  pinnedOwnerIO do
+    let n ← ref.get
+    let next := n + 1
+    ref.set next
+    pure next
+
+/-- Send a value on a channel from inside a pinned computation, parking on the channel's own wait if needed. -/
+private def pinnedChannelSend {α : Type} (c : LeanIn.Task.Sync.Channel α) (v : α) :
+    Runtime.Pinned LeanIn.Task.Sync.SendResult := do
+  let result ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync
+    (show LeanIn.Task.EAsync IO.Error LeanIn.Task.Sync.SendResult from
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.send c v)))
+  pure result
+
+/-- Receive a value from a channel from inside a pinned computation, parking on the channel's own wait. -/
+private def pinnedChannelRecv {α : Type} (c : LeanIn.Task.Sync.Channel α) :
+    Runtime.Pinned (LeanIn.Task.Sync.RecvResult α) := do
+  let result ← Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync
+    (show LeanIn.Task.EAsync IO.Error (LeanIn.Task.Sync.RecvResult α) from
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv c)))
+  pure result
+
+/-- The read arm's completion observer for a race episode: the arm itself is the raw `PinnedConn.recv`; after it
+settles (whether with data, end of stream or an error), the loser cell records its outcome and the arm returns
+the original outcome or rethrows the original error. -/
+private def race2ReadArm (pc : Runtime.PinnedConn)
+    (loserCell : LeanIn.Task.Join (Except IO.Error (Option ByteArray))) :
+    Runtime.Pinned (Option ByteArray) := do
+  let outcome ← Runtime.Pinned.handle
+      (show Runtime.Pinned (Option ByteArray) from Runtime.PinnedConn.recv pc 4096)
+      (fun e => do
+        let _ ← pinnedOwnerAsync (resolveCellE loserCell (.error e))
+        throw e)
+  let _ ← pinnedOwnerAsync (resolveCellE loserCell (.ok outcome))
+  pure outcome
+
+/-- Send one unit on the gate channel from a pinned child. -/
+private def race2GateSignaller (gate : LeanIn.Task.Sync.Channel Unit) : Runtime.Pinned Unit := do
+  match ← pinnedChannelSend gate () with
+  | .sent => pure ()
+  | .full => throw (.userError "pinnedrace2: the gate channel was full before the signal")
+  | .closed => throw (.userError "pinnedrace2: the gate channel was closed before the signal")
+
+/-- Channel arm: spawn a signaller child before parking on the value channel. The child's first step can run
+only after the arm's own step has parked on `values`, so the signaller's gate send is ordered after the arm is
+parked on the channel's receive. -/
+private def race2GatedChannelArm (gate : LeanIn.Task.Sync.Channel Unit)
+    (values : LeanIn.Task.Sync.Channel String) : Runtime.Pinned String := do
+  let _ ← Runtime.Pinned.spawn (race2GateSignaller gate)
+  match ← pinnedChannelRecv values with
+  | .value v => pure v
+  | .empty => throw (.userError "pinnedrace2: the channel receive returned empty")
+  | .closed => throw (.userError "pinnedrace2: the channel closed before delivering a value")
+
+/-- A channel producer actor: record its carrier thread id, wait on the gate channel (parking on its recv), and
+send the fixed value on the value channel. -/
+private def race2Producer (gate : LeanIn.Task.Sync.Channel Unit)
+    (values : LeanIn.Task.Sync.Channel String) (value : String)
+    (tidCell : Std.Mutex (Option Nat)) : EA Unit := do
+  let tid ← ioNet IO.getTID
+  ioNet (putOpt tidCell tid.toNat)
+  match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv gate) with
+  | .value () => pure ()
+  | .empty => throw (.io "pinnedrace2: the producer's gate receive returned empty")
+  | .closed => throw (.io "pinnedrace2: the producer's gate channel closed before the signal")
+  match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.send values value) with
+  | .sent => pure ()
+  | .full => throw (.io "pinnedrace2: the producer's channel send reported full")
+  | .closed => throw (.io "pinnedrace2: the producer's channel send reported closed")
+
+/-- The carrier worker index that owns `tid`, when a started carrier recorded it. -/
+private def race2WorkerOf (carriers : LeanIn.Runtime.Carriers 256) (tid : Nat) :
+    IO (Option Nat) := do
+  let observations ← carriers.loopObservations
+  pure ((observations.find? (fun o => o.ownerTid == some tid)).map (fun o => o.workerIndex))
+
+/-- The fixed payloads the `pinnedrace2` mode pairs with its fixture. -/
+private def race2ChanValue : String := "race2-chan"
+private def race2ChanLate : String := "race2-late"
+private def race2ReadValue : String := "race2-read"
+private def race2CrossValue : String := "race2-cross"
+private def race2CrossLate : String := "race2-cross-late"
+
+/-- What one `pinnedrace2` episode's body verified before returning. -/
+private structure Race2BodyResult where
+  winner : String
+  value : String
+  loser : String
+  continuations : Nat
 
 /-- Keep a connect-and-run producer's failure on its own typed `ConnectFailure` channel instead of mapping it. -/
 private def captureConnectPinned {α : Type}
@@ -920,6 +1041,306 @@ private def runPinnedRecvStop (port : UInt16) : IO UInt32 := do
     IO.eprintln s!"tcpClient|pinnedrecvstop|failure=error episode outcome={errOutcome}|caught={errCaught}|detail={errDetail}"
     return 1
   IO.println s!"tcpClient|pinnedrecvstop|streamRecvSome={streamRecvSome}|dataOutcome=done|dataRecv=data|dataHex={dataHex}|stopOutcome=done|stopRecv=stop|stopArmed=yes|eosOutcome=done|eosRecv=eof|errOutcome=done|errCaught=yes|errDetail={errDetail}|ownerWorker=0"
+  return 0
+
+/-- `pinnedrace2`: three `Runtime.connectPinned` episodes exercising `Pinned.race2` between the connection's
+next read (`PinnedConn.recv`) and a channel await over three fixed fixtures:
+1. `pinnedrace2-chan\n` — the peer is silent while a channel value arrives from a producer parked on the gate
+   channel; the signaller child runs only after the channel arm has parked on its receive, so the race settles
+   `.inr` while the read arm stays parked. The body then sends `pinnedrace2-chan-late\n`, the peer sends
+   `race2-late`, and the body awaits the read arm's own completion observer: its bytes are consumed by the
+   already-settled race's losing arm and discarded, and the continuation counter stays at one.
+2. `pinnedrace2-read\n` — the peer sends `race2-read`; the race settles `.inl` with the read's bytes and the
+   empty channel arm stays parked (its completion marker stays false). No channel producer runs.
+3. `pinnedrace2-cross\n` — a two-carrier executor whose owner is worker 0, with the channel producer pushed to
+   worker 1 through the gate channel and value channel; the wake crosses carriers, the race settles `.inr`, the
+   loser read completes on the late `pinnedrace2-cross-late\n` and is discarded, and the continuation counter
+   remains one (exactly-once across carriers).
+The record binds ownerWorker, each episode's done arm, winner and value, the loser observations and the
+continuation counts, plus the producer's measured worker and the `crossed` relation for episode 3. -/
+private def runPinnedRace2 (port : UInt16) : IO UInt32 := do
+  -- Episode 1: channel wins, then the parked loser read completes and is discarded.
+  let eChan ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let cChan ← Runtime.startCarriers eChan 1
+  let gate1 ← LeanIn.Task.Sync.Channel.new Unit 1
+  let values1 ← LeanIn.Task.Sync.Channel.new String 1
+  let producerTid1 ← Std.Mutex.new (none : Option Nat)
+  let producerOutcome1 ← Std.Mutex.new (none : Option String)
+  let producerDone1 ← Event.new
+  pushActor eChan 0 (race2Producer gate1 values1 race2ChanValue producerTid1)
+    (fun result => do
+      match result with
+      | .ok () => putOpt producerOutcome1 "ok"
+      | .error err => putOpt producerOutcome1 s!"error:{modeErrorName err}"
+      producerDone1.signal)
+  let loserCell1 ← (LeanIn.Task.Join.new :
+    IO (LeanIn.Task.Join (Except IO.Error (Option ByteArray))))
+  let loserToken1 ← LeanIn.Task.Cancel.new
+  let loserHandle1 : LeanIn.Task.Task (Except IO.Error (Option ByteArray)) :=
+    ⟨loserCell1, loserToken1⟩
+  let continuations1 ← IO.mkRef (0 : Nat)
+  let chanOutcomeCell ← Std.Mutex.new (none : Option String)
+  let chanCauseCell ← Std.Mutex.new (none : Option String)
+  let chanModeError ← Std.Mutex.new (none : Option String)
+  let chanReportCell ← Std.Mutex.new (none : Option Race2BodyResult)
+  let chanDone ← Event.new
+  let chanBody : Runtime.PinnedConn → Runtime.Pinned (Except IO.Error Race2BodyResult) :=
+    fun pc => do
+      Runtime.PinnedConn.send pc "pinnedrace2-chan\n".toUTF8
+      let readArm : Runtime.Pinned (Option ByteArray) := race2ReadArm pc loserCell1
+      let channelArm : Runtime.Pinned String := race2GatedChannelArm gate1 values1
+      let raceResult ← Runtime.Pinned.race2 readArm channelArm
+      let conts ← bumpPinnedCount continuations1
+      match raceResult with
+      | .inl _ =>
+          throw (.userError "pinnedrace2: the channel-win episode settled on the read arm")
+      | .inr value =>
+          unless value == race2ChanValue do
+            throw (.userError
+              s!"pinnedrace2: the channel-win episode received unexpected value {value}")
+          Runtime.PinnedConn.send pc "pinnedrace2-chan-late\n".toUTF8
+          let lateHex ← match ← awaitPinnedTask loserHandle1 with
+            | .ok (some bytes) => pure (modeHex bytes)
+            | .ok none =>
+                throw (.userError "pinnedrace2: the loser read observed end of stream after the late send")
+            | .error e =>
+                throw (.userError s!"pinnedrace2: the loser read failed after the late send: {causeText e}")
+          unless lateHex == modeHex race2ChanLate.toUTF8 do
+            throw (.userError s!"pinnedrace2: the loser read observed unexpected bytes {lateHex}")
+          let finalCount ← pinnedOwnerIO continuations1.get
+          unless conts == 1 && finalCount == 1 do
+            throw (.userError s!"pinnedrace2: the channel-win race settled {finalCount} time(s)")
+          pure (.ok { winner := "inr", value := value, loser := lateHex, continuations := finalCount })
+  pushActor eChan 0 (do
+      let result ← mapConnectPinned (Runtime.connectPinned (α := Race2BodyResult) eChan
+        (Runtime.loopback port) 5000 chanBody)
+      match result with
+      | .done report => ioNet do
+          putOpt chanReportCell report
+          putOpt chanOutcomeCell "done"
+          chanDone.signal
+      | .lost cause => ioNet do
+          putOpt chanOutcomeCell "lost"
+          putOpt chanCauseCell (causeText cause)
+          chanDone.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err => putOpt chanModeError (modeErrorName err)
+      chanDone.signal)
+  chanDone.wait
+  if let some name ← takeOpt chanModeError then
+    cChan.stop
+    cChan.join
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|pinnedrace2|failure=channel-wins episode transport error {name}"
+    return 1
+  let chanOutcome := (← takeOpt chanOutcomeCell).getD "missing"
+  if chanOutcome != "done" then
+    let cause := (← takeOpt chanCauseCell).getD ""
+    cChan.stop
+    cChan.join
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|pinnedrace2|failure=channel-wins episode outcome={chanOutcome}|cause={cause}"
+    return 1
+  producerDone1.wait
+  cChan.stop
+  cChan.join
+  let chanReport := (← takeOpt chanReportCell).getD
+    { winner := "missing", value := "", loser := "", continuations := 0 }
+  let chanProducer := (← takeOpt producerOutcome1).getD "missing"
+  if chanProducer != "ok" then
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|pinnedrace2|failure=channel-wins producer {chanProducer}"
+    return 1
+  -- Episode 2: read wins while the channel arm stays parked.
+  let eRead ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let cRead ← Runtime.startCarriers eRead 1
+  let values2 ← LeanIn.Task.Sync.Channel.new String 1
+  let readChannelCompleted ← IO.mkRef false
+  let continuations2 ← IO.mkRef (0 : Nat)
+  let readOutcomeCell ← Std.Mutex.new (none : Option String)
+  let readCauseCell ← Std.Mutex.new (none : Option String)
+  let readModeError ← Std.Mutex.new (none : Option String)
+  let readReportCell ← Std.Mutex.new (none : Option Race2BodyResult)
+  let readDone ← Event.new
+  let readBody : Runtime.PinnedConn → Runtime.Pinned (Except IO.Error Race2BodyResult) :=
+    fun pc => do
+      Runtime.PinnedConn.send pc "pinnedrace2-read\n".toUTF8
+      let readArm : Runtime.Pinned (Option ByteArray) := Runtime.PinnedConn.recv pc 4096
+      let channelArm : Runtime.Pinned String := do
+        let v ← match ← pinnedChannelRecv values2 with
+          | .value v => pure v
+          | .empty => throw (.userError "pinnedrace2: the read-win channel arm returned empty")
+          | .closed => throw (.userError "pinnedrace2: the read-win channel arm observed a close")
+        let _ ← pinnedOwnerIO (readChannelCompleted.set true)
+        pure v
+      let raceResult ← Runtime.Pinned.race2 readArm channelArm
+      let conts ← bumpPinnedCount continuations2
+      match raceResult with
+      | .inr v =>
+          throw (.userError
+            s!"pinnedrace2: the read-win episode settled on the channel arm with value {v}")
+      | .inl none =>
+          throw (.userError "pinnedrace2: the read-win episode's read observed end of stream")
+      | .inl (some bytes) =>
+          let readHex := modeHex bytes
+          unless readHex == modeHex race2ReadValue.toUTF8 do
+            throw (.userError s!"pinnedrace2: the read-win episode received unexpected bytes {readHex}")
+          let channelCompleted ← pinnedOwnerIO readChannelCompleted.get
+          if channelCompleted then
+            throw (.userError "pinnedrace2: the read-win episode's channel arm completed instead of parking")
+          unless conts == 1 do
+            throw (.userError s!"pinnedrace2: the read-win race settled {conts} time(s)")
+          pure (.ok { winner := "inl", value := readHex, loser := "parked", continuations := conts })
+  pushActor eRead 0 (do
+      let result ← mapConnectPinned (Runtime.connectPinned (α := Race2BodyResult) eRead
+        (Runtime.loopback port) 5000 readBody)
+      match result with
+      | .done report => ioNet do
+          putOpt readReportCell report
+          putOpt readOutcomeCell "done"
+          readDone.signal
+      | .lost cause => ioNet do
+          putOpt readOutcomeCell "lost"
+          putOpt readCauseCell (causeText cause)
+          readDone.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err => putOpt readModeError (modeErrorName err)
+      readDone.signal)
+  readDone.wait
+  cRead.stop
+  cRead.join
+  if let some name ← takeOpt readModeError then
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|pinnedrace2|failure=read-wins episode transport error {name}"
+    return 1
+  let readOutcome := (← takeOpt readOutcomeCell).getD "missing"
+  if readOutcome != "done" then
+    let cause := (← takeOpt readCauseCell).getD ""
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|pinnedrace2|failure=read-wins episode outcome={readOutcome}|cause={cause}"
+    return 1
+  let readReport := (← takeOpt readReportCell).getD
+    { winner := "missing", value := "", loser := "", continuations := 0 }
+  let readLoserStillParked ← readChannelCompleted.get
+  if readLoserStillParked then
+    Runtime.Io.stop
+    IO.eprintln "tcpClient|pinnedrace2|failure=read-wins episode's channel arm completed"
+    return 1
+  -- Episode 3: channel wins across two carriers, exactly once.
+  let eCross ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let cCross ← Runtime.startCarriers eCross 2
+  let gate3 ← LeanIn.Task.Sync.Channel.new Unit 1
+  let values3 ← LeanIn.Task.Sync.Channel.new String 1
+  let producerTid3 ← Std.Mutex.new (none : Option Nat)
+  let producerOutcome3 ← Std.Mutex.new (none : Option String)
+  let producerDone3 ← Event.new
+  pushActor eCross 1 (race2Producer gate3 values3 race2CrossValue producerTid3)
+    (fun result => do
+      match result with
+      | .ok () => putOpt producerOutcome3 "ok"
+      | .error err => putOpt producerOutcome3 s!"error:{modeErrorName err}"
+      producerDone3.signal)
+  let loserCell3 ← (LeanIn.Task.Join.new :
+    IO (LeanIn.Task.Join (Except IO.Error (Option ByteArray))))
+  let loserToken3 ← LeanIn.Task.Cancel.new
+  let loserHandle3 : LeanIn.Task.Task (Except IO.Error (Option ByteArray)) :=
+    ⟨loserCell3, loserToken3⟩
+  let continuations3 ← IO.mkRef (0 : Nat)
+  let crossOutcomeCell ← Std.Mutex.new (none : Option String)
+  let crossCauseCell ← Std.Mutex.new (none : Option String)
+  let crossModeError ← Std.Mutex.new (none : Option String)
+  let crossReportCell ← Std.Mutex.new (none : Option Race2BodyResult)
+  let crossDone ← Event.new
+  let crossBody : Runtime.PinnedConn → Runtime.Pinned (Except IO.Error Race2BodyResult) :=
+    fun pc => do
+      Runtime.PinnedConn.send pc "pinnedrace2-cross\n".toUTF8
+      let readArm : Runtime.Pinned (Option ByteArray) := race2ReadArm pc loserCell3
+      let channelArm : Runtime.Pinned String := race2GatedChannelArm gate3 values3
+      let raceResult ← Runtime.Pinned.race2 readArm channelArm
+      let conts ← bumpPinnedCount continuations3
+      match raceResult with
+      | .inl _ =>
+          throw (.userError "pinnedrace2: the cross-carrier episode settled on the read arm")
+      | .inr value =>
+          unless value == race2CrossValue do
+            throw (.userError
+              s!"pinnedrace2: the cross-carrier episode received unexpected value {value}")
+          Runtime.PinnedConn.send pc "pinnedrace2-cross-late\n".toUTF8
+          let lateHex ← match ← awaitPinnedTask loserHandle3 with
+            | .ok (some bytes) => pure (modeHex bytes)
+            | .ok none =>
+                throw (.userError "pinnedrace2: the cross-carrier loser read observed end of stream")
+            | .error e =>
+                throw (.userError
+                  s!"pinnedrace2: the cross-carrier loser read failed after the late send: {causeText e}")
+          unless lateHex == modeHex race2CrossLate.toUTF8 do
+            throw (.userError
+              s!"pinnedrace2: the cross-carrier loser read observed unexpected bytes {lateHex}")
+          let finalCount ← pinnedOwnerIO continuations3.get
+          unless conts == 1 && finalCount == 1 do
+            throw (.userError
+              s!"pinnedrace2: the cross-carrier race settled {finalCount} time(s)")
+          pure (.ok { winner := "inr", value := value, loser := lateHex, continuations := finalCount })
+  pushActor eCross 0 (do
+      let result ← mapConnectPinned (Runtime.connectPinned (α := Race2BodyResult) eCross
+        (Runtime.loopback port) 5000 crossBody)
+      match result with
+      | .done report => ioNet do
+          putOpt crossReportCell report
+          putOpt crossOutcomeCell "done"
+          crossDone.signal
+      | .lost cause => ioNet do
+          putOpt crossOutcomeCell "lost"
+          putOpt crossCauseCell (causeText cause)
+          crossDone.signal)
+    (fun result => do
+      match result with
+      | .ok () => pure ()
+      | .error err => putOpt crossModeError (modeErrorName err)
+      crossDone.signal)
+  crossDone.wait
+  if let some name ← takeOpt crossModeError then
+    cCross.stop
+    cCross.join
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|pinnedrace2|failure=cross-carrier episode transport error {name}"
+    return 1
+  let crossOutcome := (← takeOpt crossOutcomeCell).getD "missing"
+  if crossOutcome != "done" then
+    let cause := (← takeOpt crossCauseCell).getD ""
+    cCross.stop
+    cCross.join
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|pinnedrace2|failure=cross-carrier episode outcome={crossOutcome}|cause={cause}"
+    return 1
+  producerDone3.wait
+  let producerTid ← takeOpt producerTid3
+  let producerWorker ← match producerTid with
+    | some tid => race2WorkerOf cCross tid
+    | none => pure none
+  cCross.stop
+  cCross.join
+  let crossReport := (← takeOpt crossReportCell).getD
+    { winner := "missing", value := "", loser := "", continuations := 0 }
+  let crossProducer := (← takeOpt producerOutcome3).getD "missing"
+  if crossProducer != "ok" then
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|pinnedrace2|failure=cross-carrier producer {crossProducer}"
+    return 1
+  let producerWorkerText := match producerWorker with
+    | some w => toString w
+    | none => "missing"
+  if producerWorker != some 1 then
+    Runtime.Io.stop
+    IO.eprintln s!"tcpClient|pinnedrace2|failure=cross-carrier producer worker={producerWorkerText}|expected=1"
+    return 1
+  Runtime.Io.stop
+  let crossed := if producerWorker != some 0 then "yes" else "no"
+  IO.println s!"tcpClient|pinnedrace2|ownerWorker=0|chanOutcome=done|chanWinner={chanReport.winner}|chanValue={chanReport.value}|chanLoser=completed|chanLateHex={chanReport.loser}|chanSettlements={chanReport.continuations}|readOutcome=done|readWinner={readReport.winner}|readHex={readReport.value}|readLoser={readReport.loser}|readSettlements={readReport.continuations}|crossOutcome=done|crossWinner={crossReport.winner}|crossValue={crossReport.value}|crossLateHex={crossReport.loser}|crossOwnerWorker=0|crossProducerWorker={producerWorkerText}|crossed={crossed}|crossSettlements={crossReport.continuations}"
   return 0
 
 /-- PB4: two episodes through one reusable body closure and one outer unpinned retry loop. The peer completes the
@@ -1472,6 +1893,8 @@ public def main (args : List String) : IO UInt32 := do
       return ← runPinnedBodyRetry ((p.toNat?.getD 0).toUInt16)
   | "pinnedrecvstop" :: p :: _ =>
       return ← runPinnedRecvStop ((p.toNat?.getD 0).toUInt16)
+  | "pinnedrace2" :: p :: _ =>
+      return ← runPinnedRace2 ((p.toNat?.getD 0).toUInt16)
   | "ps1" :: p :: _ =>
       return ← runPS1 ((p.toNat?.getD 0).toUInt16)
   | "ps2" :: p :: _ =>
