@@ -15,7 +15,7 @@ public section
 /-!
 # `async` — split-at-`await`, liveness-driven state machines, with control flow
 
-`async name (c : Conn) (x : T) … := do …` compiles a connection-loop body into a per-function state
+`async def name (c : Conn) (x : T) … : R (raises E)? := do …` compiles a connection-loop body into a per-function state
 machine. The body is lowered **recursively**: pure code is inlined into the current state's step, each `await`
 suspends the current state, and `if`/`match`/`while`/`recurse` become transitions between states. A **liveness
 analysis** decides which variables each state carries as fields (those bound before and used after a
@@ -34,6 +34,10 @@ Grammar:
   body. A control-flow item in the middle of a sequence hoists the rest into a *shared* continuation state, so
   converging paths are compiled once.
 - `while c do B` (desugared through the same transitions), `for x in xs do B`, `break`, `continue`.
+- `try B catch e => H` / `try B catch _ => H` — the body compiles with its fail routing redirected to the
+  handler's entry state; `e` has the machine family's raise type `ε` (`IO.Error` when the declaration omits
+  `raises`), a `throw` in the handler re-raises to the enclosing fail channel, nested `try`s shadow within
+  their body, and a `throw` in a `close` tail remains terminal — an enclosing `try` never sees it.
 - `recurse` — jump back to state 0 (must end a path). A close ends a path too; only pure statements may
   follow it, and they run after the socket goes (a completion signal is the use). `halt` ends a path as a
   return — the machine stops; a result-bearing machine delivers its `CompletionOf.done` (or `fail` for a
