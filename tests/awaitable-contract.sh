@@ -21,6 +21,10 @@
 #        channel settles the still-parked losing receive wrapper's outcome .closed
 #   AR2  after the timer wins the same race, a message sent to the channel is consumed by the still-parked
 #        losing receive wrapper and appears in its own joined outcome while the winner stays timed
+#   AA1  a foreign thread's trySend completes a machine parked on an awaited typed receive and the
+#        continuation runs on the serving carrier thread, never on the completing thread
+#   AA2  a foreign thread's close settles the parked awaited receive .closed and the continuation still
+#        runs on the serving carrier thread, never on the completing thread
 #
 # Usage, from the repository root:
 #   nix develop -c bash tests/awaitable-contract.sh AC1
@@ -46,9 +50,9 @@ readonly watchdog="${LEANIN_AWAITABLE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_AWAITABLE_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  AC1 | AC2 | AJ1 | AR1 | AR2) ;;
+  AC1 | AC2 | AJ1 | AR1 | AR2 | AA1 | AA2) ;;
   *)
-    printf 'usage: %s AC1|AC2|AJ1|AR1|AR2\n' "$0" >&2
+    printf 'usage: %s AC1|AC2|AJ1|AR1|AR2|AA1|AA2\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -322,6 +326,116 @@ check_ar2_rows() {
     record_failure "AR2: the channel wrapper delivered '$channel', expected 'ok:value:$payload' (the record's own payload)"
 }
 
+# check_aa1_rows <file> — the AA1 Then against the record in <file>.
+check_aa1_rows() {
+  local file="$1" row payload ct st rt recv
+  row="$(single_tag_row "$file" awaitable)"
+  record_shape_is "$row" awaitable scenario payload carrierTid senderTid continuationTid recv ||
+    setup_error "AA1: the record is not the fixture's shape" \
+      "expected awaitable|scenario|payload|carrierTid|senderTid|continuationTid|recv with nonempty fields: [$row]"
+  payload="$(field "$row" payload)" || setup_error "AA1: the record has no single nonempty payload field" "record: [$row]"
+  ct="$(field "$row" carrierTid)" || setup_error "AA1: the record has no single nonempty carrierTid field" "record: [$row]"
+  st="$(field "$row" senderTid)" || setup_error "AA1: the record has no single nonempty senderTid field" "record: [$row]"
+  rt="$(field "$row" continuationTid)" || setup_error "AA1: the record has no single nonempty continuationTid field" "record: [$row]"
+  recv="$(field "$row" recv)" || setup_error "AA1: the record has no single nonempty recv field" "record: [$row]"
+  [ "$(field "$row" scenario)" = "AA1" ] ||
+    setup_error "AA1: the record names scenario '$(field "$row" scenario)'" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "AA1: payload is not a decimal observation" "record: [$row]"
+  [ "$payload" = "41" ] ||
+    record_failure "AA1: the record's payload was '$payload', expected '41'"
+  if ! is_nat "$ct" || [ "$ct" = "0" ]; then
+    record_failure "AA1: carrierTid '$ct' is not a nonzero decimal thread id"
+  fi
+  if ! is_nat "$st" || [ "$st" = "0" ]; then
+    record_failure "AA1: senderTid '$st' is not a nonzero decimal thread id"
+  fi
+  if ! is_nat "$rt" || [ "$rt" = "0" ]; then
+    record_failure "AA1: continuationTid '$rt' is not a nonzero decimal thread id"
+  fi
+  [ "$rt" = "$ct" ] ||
+    record_failure "AA1: the continuation ran on thread '$rt', expected the carrier thread '$ct' (continuationTid = carrierTid)"
+  [ "$st" != "$ct" ] ||
+    record_failure "AA1: the sender thread '$st' equals the carrier thread '$ct' (carrierTid != senderTid)"
+  [ "$recv" = "value:$payload" ] ||
+    record_failure "AA1: the awaited receive delivered '$recv', expected 'value:$payload' (the record's own payload)"
+}
+
+# check_aa2_rows <file> — the AA2 Then against the record in <file>.
+check_aa2_rows() {
+  local file="$1" row payload ct st rt recv
+  row="$(single_tag_row "$file" awaitable)"
+  record_shape_is "$row" awaitable scenario payload carrierTid senderTid continuationTid recv ||
+    setup_error "AA2: the record is not the fixture's shape" \
+      "expected awaitable|scenario|payload|carrierTid|senderTid|continuationTid|recv with nonempty fields: [$row]"
+  payload="$(field "$row" payload)" || setup_error "AA2: the record has no single nonempty payload field" "record: [$row]"
+  ct="$(field "$row" carrierTid)" || setup_error "AA2: the record has no single nonempty carrierTid field" "record: [$row]"
+  st="$(field "$row" senderTid)" || setup_error "AA2: the record has no single nonempty senderTid field" "record: [$row]"
+  rt="$(field "$row" continuationTid)" || setup_error "AA2: the record has no single nonempty continuationTid field" "record: [$row]"
+  recv="$(field "$row" recv)" || setup_error "AA2: the record has no single nonempty recv field" "record: [$row]"
+  [ "$(field "$row" scenario)" = "AA2" ] ||
+    setup_error "AA2: the record names scenario '$(field "$row" scenario)'" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "AA2: payload is not a decimal observation" "record: [$row]"
+  [ "$payload" = "41" ] ||
+    record_failure "AA2: the record's payload was '$payload', expected '41'"
+  if ! is_nat "$ct" || [ "$ct" = "0" ]; then
+    record_failure "AA2: carrierTid '$ct' is not a nonzero decimal thread id"
+  fi
+  if ! is_nat "$st" || [ "$st" = "0" ]; then
+    record_failure "AA2: senderTid '$st' is not a nonzero decimal thread id"
+  fi
+  if ! is_nat "$rt" || [ "$rt" = "0" ]; then
+    record_failure "AA2: continuationTid '$rt' is not a nonzero decimal thread id"
+  fi
+  [ "$rt" = "$ct" ] ||
+    record_failure "AA2: the continuation ran on thread '$rt', expected the carrier thread '$ct' (continuationTid = carrierTid)"
+  [ "$st" != "$ct" ] ||
+    record_failure "AA2: the sender thread '$st' equals the carrier thread '$ct' (carrierTid != senderTid)"
+  [ "$recv" = "closed" ] ||
+    record_failure "AA2: the awaited receive delivered '$recv', expected 'closed'"
+}
+
+# write_tid_swap_control <dest> — a copy of the affinity record whose continuationTid and senderTid values
+# are swapped: both values stay nonzero plausible thread ids and both tokens stay present, while the
+# continuationTid = carrierTid relation is broken.
+write_tid_swap_control() {
+  local dest="$1" row ct st rt mutated
+  row="$(single_tag_row "$out" awaitable)"
+  ct="$(field "$row" carrierTid)" ||
+    setup_error "$scenario control: the record has no single nonempty carrierTid field" "record: [$row]"
+  st="$(field "$row" senderTid)" ||
+    setup_error "$scenario control: the record has no single nonempty senderTid field" "record: [$row]"
+  rt="$(field "$row" continuationTid)" ||
+    setup_error "$scenario control: the record has no single nonempty continuationTid field" "record: [$row]"
+  [ "$rt" = "$ct" ] && [ "$st" != "$ct" ] ||
+    setup_error "$scenario control: the record's thread ids are not carrier=continuation != sender" "record: [$row]"
+  mutated="${row/continuationTid=$rt/continuationTid=$st}"
+  mutated="${mutated/senderTid=$st/senderTid=$rt}"
+  [ "$mutated" != "$row" ] ||
+    setup_error "$scenario control: the thread-id swap changed nothing" "record: [$row]"
+  printf '%s\n' "$mutated" >"$dest"
+}
+
+# write_aa2_shape_control <dest> — a copy of the AA2 record whose recv field is the wrong outcome shape
+# `value:<payload>` instead of `closed`, with the payload token still present elsewhere in the record.
+write_aa2_shape_control() {
+  local dest="$1" row payload recv mutated
+  row="$(single_tag_row "$out" awaitable)"
+  payload="$(field "$row" payload)" ||
+    setup_error "$scenario control: the record has no single nonempty payload field" "record: [$row]"
+  is_nat "$payload" ||
+    setup_error "$scenario control: payload is not a decimal observation" "record: [$row]"
+  recv="$(field "$row" recv)" ||
+    setup_error "$scenario control: the record has no single nonempty recv field" "record: [$row]"
+  [ "$recv" = "closed" ] ||
+    setup_error "$scenario control: the record's recv is not 'closed'" "record: [$row]"
+  mutated="${row/recv=closed/recv=value:$payload}"
+  [ "$mutated" != "$row" ] ||
+    setup_error "$scenario control: the recv-field mutation changed nothing" "record: [$row]"
+  printf '%s\n' "$mutated" >"$dest"
+}
+
 # write_ar1_loser_control <dest> — a copy of the AR1 record whose winner field is the loser's
 # `msg:value:<payload>` shape while the payload token remains present elsewhere in the record.
 write_ar1_loser_control() {
@@ -372,6 +486,48 @@ write_control() {
       printf '%s\n' "$mutated" >"$dest"
       ;;
   esac
+}
+
+run_aa1() {
+  build_and_run --affinity-serve
+  check_aa1_rows "$out"
+  [ "${#failures[@]}" -eq 0 ] || return 0
+  write_control permute recv "$tmp/aa1-permute.txt"
+  if ! capture_check check_aa1_rows "$tmp/aa1-permute.txt"; then
+    setup_error "AA1: the checker rejected a field-order permutation of a well-formed record set" \
+      "the parser must address records by field, not by position"
+  fi
+  write_tid_swap_control "$tmp/aa1-tid-swap.txt"
+  if capture_check check_aa1_rows "$tmp/aa1-tid-swap.txt"; then
+    setup_error "AA1: the checker accepted a record whose continuationTid and senderTid are swapped" \
+      "the affinity assertion must enforce continuationTid = carrierTid, not token presence"
+  fi
+  write_control mutate recv "$tmp/aa1-mutate.txt"
+  if capture_check check_aa1_rows "$tmp/aa1-mutate.txt"; then
+    setup_error "AA1: the checker accepted a record whose recv no longer names the payload" \
+      "the receive assertion must bind the delivered value to the record's own payload field"
+  fi
+}
+
+run_aa2() {
+  build_and_run --affinity-close
+  check_aa2_rows "$out"
+  [ "${#failures[@]}" -eq 0 ] || return 0
+  write_control permute recv "$tmp/aa2-permute.txt"
+  if ! capture_check check_aa2_rows "$tmp/aa2-permute.txt"; then
+    setup_error "AA2: the checker rejected a field-order permutation of a well-formed record set" \
+      "the parser must address records by field, not by position"
+  fi
+  write_tid_swap_control "$tmp/aa2-tid-swap.txt"
+  if capture_check check_aa2_rows "$tmp/aa2-tid-swap.txt"; then
+    setup_error "AA2: the checker accepted a record whose continuationTid and senderTid are swapped" \
+      "the affinity assertion must enforce continuationTid = carrierTid, not token presence"
+  fi
+  write_aa2_shape_control "$tmp/aa2-shape.txt"
+  if capture_check check_aa2_rows "$tmp/aa2-shape.txt"; then
+    setup_error "AA2: the checker accepted a record whose recv names value:<payload> instead of closed" \
+      "the close assertion must require recv=closed, not merely the presence of value: and the payload token"
+  fi
 }
 
 run_ac1() {
@@ -465,6 +621,8 @@ case "$scenario" in
   AJ1) run_aj1 ;;
   AR1) run_ar1 ;;
   AR2) run_ar2 ;;
+  AA1) run_aa1 ;;
+  AA2) run_aa2 ;;
 esac
 
 report_failures

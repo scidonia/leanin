@@ -13,14 +13,15 @@ the public `awaitcontrols` executable, whose probe modes run the machines as the
 `Runtime.runVirtual` against a fresh single-carrier executor and a fresh `HarnessClock`, and read the
 `awaitable|scenario=...` record the executable prints.
 
-Command: `nix develop -c bash tests/awaitable-contract.sh AC1` (likewise `AC2`, `AJ1`, `AR1`, `AR2`), from the
-repository root.
+Command: `nix develop -c bash tests/awaitable-contract.sh AC1` (likewise `AC2`, `AJ1`, `AR1`, `AR2`, `AA1`,
+`AA2`), from the repository root.
 
 ## The fixture
 
 The script builds `awaitcontrols` and runs one mode of `lake exe awaitcontrols`: `--chan-recv-typed` for AC1,
-`--chan-send-typed` for AC2, `--spawn-join-typed` for AJ1, `--race-timer-first` for AR1, and
-`--race-loser-consumes` for AR2. For AC1, AC2 and AJ1 each mode runs three machines in the same
+`--chan-send-typed` for AC2, `--spawn-join-typed` for AJ1, `--race-timer-first` for AR1,
+`--race-loser-consumes` for AR2, `--affinity-serve` for AA1, and `--affinity-close` for AA2. For AC1, AC2
+and AJ1 each mode runs three machines in the same
 invocation: the un-ascribed machine under test, the ascribed control with the result type written outside
 the awaited operation or join, and a third machine on the same spelling — for AC1 and AC2 the other channel
 direction through the namespace-open spelling, for AJ1 the failing callee through the same un-ascribed
@@ -29,15 +30,21 @@ more on `sleepRaw` against the fresh harness clock, so the bound result is live 
 is returned to the driver, which renders the delivered outcome into the record. The race modes run one racing
 body that spawns both wrapper machines against one fresh capacity-one empty channel and one fresh harness
 clock, awaits the shared first-wins cell, and then closes the channel (AR1) or sends one message (AR2)
-before joining both wrappers' completion cells.
+before joining both wrappers' completion cells. The affinity modes run one machine parked on an awaited typed
+receive against a metered single-carrier executor: its first step parks the receive, a FIFO sentinel spawned
+after it opens the parked gate, and a foreign stock-task thread then wakes it — `trySend` for AA1, `close` for
+AA2 — while the probe records the carrier's, the sender's and the continuation's thread ids.
 
 The script addresses record fields by name, never by position, and derives the received or consumed value
 from the record's own `payload` field rather than retyping it. Each scenario also runs a same-run checker
 control: the record's field order is reversed and must still be accepted, and a near-miss record is then
-rejected — for AC1, AC2, AJ1 and AR2 a result field's trailing payload is changed to a value other than the
-payload while every expected prefix and the payload token remain present elsewhere in the record; for AR1
+rejected — for AC1, AC2, AJ1, AR2 and AA1 a result field's trailing payload is changed to a value other than
+the payload while every expected prefix and the payload token remain present elsewhere in the record; for AR1
 the `winner` field is replaced with the loser's `msg:value:<payload>` shape while the payload token remains
-present elsewhere. Those controls validate the checker, not the library.
+present elsewhere; for AA1 and AA2 the record's `continuationTid` and `senderTid` values are swapped so both
+values stay plausible thread ids while the continuation-on-carrier relation breaks; for AA2 `recv=closed` is
+replaced with `recv=value:<payload>`, the wrong outcome shape with every token still present. Those controls
+validate the checker, not the library.
 
 No scenario reaches a network service, a model, or a live clock: the channel and machines are in-process,
 the harness clock is in-memory and stepped by the probe, and the record is the probe's own annotation of the
@@ -256,12 +263,98 @@ race is consumed by the still-parked loser and appears in its own joined outcome
 consumption, or bound the loser's value to something other than the message actually sent, would misstate
 the consequence.
 
+## AA1 — a foreign thread's serve completes a parked awaited receive on the carrier thread
+
+**Actor.** The compiled machine `aaParkedRecv` parked on an awaited typed receive, woken by a foreign stock
+task's `trySend`, driven by `awaitcontrols --affinity-serve`.
+
+**Boundary.** One invocation of `nix develop -c bash tests/awaitable-contract.sh AA1`, which builds and runs
+`lake exe awaitcontrols --affinity-serve` and reads the single record
+`awaitable|scenario=AA1|payload=...|carrierTid=...|senderTid=...|continuationTid=...|recv=...`.
+
+**Given.** One fresh metered single-carrier executor and one capacity-one open empty `Channel Nat`.
+`aaParkedRecv` opens the start gate, binds
+`let r := await (awaitOp push (Channel.recv ch))` un-ascribed with `(ch : Channel Nat)` a threaded parameter,
+records the calling thread's id after the receive returns, and returns `r`. The machine is spawned on the
+carrier and a FIFO sentinel is spawned after it on the same single carrier, so the sentinel runs only after
+the machine's first step has parked the receive and opens the parked gate. The carrier's thread id is read
+from the runtime's own carrier metrics, guarded against a zero id. The foreign thread is a stock `IO.asTask`
+dedicated worker, never a LeanIn carrier: it waits on the send gate, records its own `IO.getTID`, and
+performs `Channel.trySend ch 41`, waking the parked receive. Every ordering is gate-controlled; no sleep or
+live clock decides it.
+
+**When.** The executable runs the machine as a root computation of `Handle.spawn`, releases the foreign
+thread after the receive parks, and prints the scenario's single record.
+
+**Then.** Exactly one `awaitable|scenario=AA1|` record exists with the fields `scenario`, `payload`,
+`carrierTid`, `senderTid`, `continuationTid` and `recv`:
+
+| field | requirement |
+| --- | --- |
+| `payload` | `41` |
+| `carrierTid` | a nonzero decimal thread id, distinct from `senderTid` |
+| `senderTid` | a nonzero decimal thread id |
+| `continuationTid` | nonzero decimal, equal to the record's own `carrierTid` |
+| `recv` | `value:` followed by the record's own `payload` field |
+
+`continuationTid = carrierTid` is the affinity relation: the awaited receive's continuation ran on the
+serving carrier thread, never inline on the completing foreign thread, and `carrierTid != senderTid` binds
+the completing thread's identity apart from the carrier's. Thread ids vary per run, so every assertion is a
+relation between the record's own fields and never a literal. An `error` in any field fails the assertion —
+the error path emits the full record shape with `error` values and exits 0, so the shell Then detects it. A
+field-order permutation must be accepted; swapping the record's `continuationTid` and `senderTid` values (both
+plausible, both present) must be rejected because the continuation-on-carrier relation breaks; and a record
+whose `recv` names a value other than its own `payload` must be rejected.
+
+**Why.** An awaited channel operation's continuation must run on the runtime's carrier thread rather than
+inline on whichever foreign thread completed it; a completion that ran the continuation on the sender's
+thread, or reported a receive result that is not the sent payload, breaks that affinity promise.
+
+## AA2 — a foreign thread's close settles a parked awaited receive on the carrier thread
+
+**Actor.** `aaParkedRecv` parked as in AA1, woken by the foreign thread's `Channel.close`, driven by
+`awaitcontrols --affinity-close`.
+
+**Boundary.** One invocation of `nix develop -c bash tests/awaitable-contract.sh AA2`, which builds and runs
+`lake exe awaitcontrols --affinity-close` and reads the single record
+`awaitable|scenario=AA2|payload=...|carrierTid=...|senderTid=...|continuationTid=...|recv=...`.
+
+**Given.** As AA1, with one fresh metered single-carrier executor and one capacity-one open empty
+`Channel Nat`; the foreign stock-task thread waits on the send gate, records its own `IO.getTID`, and calls
+`Channel.close ch` instead of `trySend`. Every ordering is gate-controlled; no sleep or live clock decides
+it.
+
+**When.** The executable runs `aaParkedRecv` as a root computation of `Handle.spawn`, releases the foreign
+thread after the receive parks, and prints the scenario's single record.
+
+**Then.** Exactly one `awaitable|scenario=AA2|` record exists with the same fields and the same thread-id
+relations as AA1, and:
+
+| field | requirement |
+| --- | --- |
+| `payload` | `41` |
+| `carrierTid` | a nonzero decimal thread id, distinct from `senderTid` |
+| `senderTid` | a nonzero decimal thread id |
+| `continuationTid` | nonzero decimal, equal to the record's own `carrierTid` |
+| `recv` | `closed` |
+
+`recv=closed` is the plain-`IO` close settling the parked awaited receive `.closed` through the waiter's
+captured shared route — the inject — and `continuationTid = carrierTid` shows the continuation still ran on
+the carrier thread, never on the closing foreign thread. An `error` in any field fails the assertion through
+the same full-shape error path. A field-order permutation must be accepted; the same `continuationTid`/
+`senderTid` swap must be rejected; and replacing `recv=closed` with `recv=value:` followed by the record's
+own `payload` — the wrong outcome shape with every token present — must be rejected.
+
+**Why.** Closing a channel from outside the runtime must settle a parked awaited receive with `.closed` on
+the receiving carrier rather than leaving it hanging or closing it inline on the closing thread; a record
+that reported a value or a completion on the closer's thread breaks that promise.
+
 ## Exit codes
 
 | status | meaning |
 | --- | --- |
 | 0 | every assertion of the selected scenario holds |
-| 1 | the selected scenario's own Then failed: `payload` is not `41`, a delivered receive result is not `value:` followed by the record's own `payload`, a send result is not `sent`, a joined result is not `ok:` or `error:aj1-callee-failed-` followed by the record's own `payload`, a race winner is not `timed`, a race timer wrapper is not `ok:unit`, a race channel wrapper is not `ok:closed` (AR1) or `ok:value:` followed by the record's own `payload` (AR2), or a race record carries an `error` outcome field |
+| 1 | the selected scenario's own Then failed: `payload` is not `41`, a delivered receive result is not `value:` followed by the record's own `payload`, a send result is not `sent`, a joined result is not `ok:` or `error:aj1-callee-failed-` followed by the record's own `payload`, a race winner is not `timed`, a race timer wrapper is not `ok:unit`, a race channel wrapper is not `ok:closed` (AR1) or `ok:value:` followed by the record's own `payload` (AR2), a race record carries an `error` outcome field, an affinity thread id is not a nonzero decimal or `continuationTid` does not equal `carrierTid` or `senderTid` equals `carrierTid`, an affinity receive result is not `value:` followed by the record's own `payload` (AA1) or `closed` (AA2), or an affinity record carries an `error` outcome field |
 | 2 | setup failure: the target did not build, the executable did not run or exited nonzero, the record is absent, repeated or malformed, a field order permutation was rejected, a mutated result was accepted, or the watchdog expired |
 
 ## Limits
@@ -279,6 +372,13 @@ the consequence.
   sent, the same-run ascribed controls, and, in AJ1, the joined success value and thrown callee error across a
   second suspension. They do not assert capacity-full refusal, close semantics, cancellation, continuation
   affinity, or raced channel-or-timer waiting outside AR1/AR2.
+- AA1 and AA2 assert continuation affinity only for one awaited typed receive against one single-carrier
+  metered executor, woken from one foreign stock-task thread by `trySend` (AA1) or `close` (AA2), with the
+  ordering fixed by gates rather than timing. They assert the record's own `continuationTid = carrierTid`
+  and `carrierTid != senderTid` relations and the receive outcome; they do not assert a literal thread id, a
+  multi-carrier executor, a carrier stop or shutdown while a receive is parked, a second simultaneous
+  waiter, whether a message is consumed after the await, or the cancellation statement's no-withdrawal
+  clause beyond what the close-settled arm pins.
 - AR1 and AR2 assert the mixed channel-or-timer race only with the channel empty and no message sent before
   the shared first-wins cell resolves, so the timer wins deterministically and no delivery-order or
   thread-scheduling race is observed; they cover the timer-wins arm, one close settling the losing wrapper

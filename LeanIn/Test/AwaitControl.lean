@@ -28,6 +28,29 @@ namespace LeanIn.Test
 /-- The payload the probes send and receive. -/
 private def probePayload : Nat := 41
 
+/-- A one-shot gate: a mutex-guarded flag a waiter parks on until an opener sets it and notifies all waiters.
+The flag is never cleared, so a later wait returns immediately once the gate has opened. -/
+private structure Gate where
+  flag : Std.Mutex Bool
+  cv : Std.Condvar
+
+private def Gate.new : IO Gate := do
+  return ⟨← Std.Mutex.new false, ← Std.Condvar.new⟩
+
+private def Gate.open (g : Gate) : IO Unit :=
+  g.flag.atomically do
+    set true
+    g.cv.notifyAll
+
+private def Gate.wait (g : Gate) : IO Unit :=
+  g.flag.atomicallyOnce g.cv
+    (pred := do return (← get))
+    (k := do return ())
+
+/-- Record the calling thread's id into a probe cell. -/
+private def recordTid (cell : IO.Ref (Option Nat)) : IO Unit := do
+  cell.set (some (← IO.getTID).toNat)
+
 /-- The un-ascribed receive: fully qualified `Channel.recv`, with `r` live across the second suspension. -/
 async def ac1RecvUnasc (u : Unit) (ch : LeanIn.Task.Sync.Channel Nat)
     (push : LeanIn.Task.Item → BaseIO Unit) (clock : LeanIn.Runtime.Clock) :
@@ -78,6 +101,17 @@ async def ac2RecvTyped (u : Unit) (ch : LeanIn.Task.Sync.Channel Nat)
     LeanIn.Task.Sync.RecvResult Nat := do
   let r := await (LeanIn.Async.awaitOp push (Channel.recv ch))
   let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 1)
+  return r
+
+/-- The parked awaited receive: opens the start gate before its receive, binds the typed result, and records
+the continuation thread's id after the receive returns. -/
+async def aaParkedRecv (u : Unit) (ch : LeanIn.Task.Sync.Channel Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (openStart : IO Unit) (continuationTid : IO.Ref (Option Nat)) :
+    LeanIn.Task.Sync.RecvResult Nat := do
+  openStart
+  let r := await (LeanIn.Async.awaitOp push (Channel.recv ch))
+  recordTid continuationTid
   return r
 
 /-- A result-bearing callee for the spawn-and-join probes: deliver its threaded payload. -/
@@ -334,6 +368,88 @@ private def runAr2 : IO UInt32 := do
       send=error|timerWrapper=error|channelWrapper=error"
   return 0
 
+/-- Keep a failing computation's `Except` as a value on the wrapper's success channel. -/
+private def captureE {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
+    LeanIn.Task.EAsync IO.Error (Except IO.Error α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+/-- The error record both affinity probes print when the machine or a probe step failed: the full field
+shape with error values, exit 0 so the contract's Then detects the failure. -/
+private def affinityErrorLine (scenario : String) : IO Unit :=
+  IO.println s!"awaitable|scenario={scenario}|payload={probePayload}|\
+    carrierTid=error|senderTid=error|continuationTid=error|recv=error"
+
+/-- Drive one affinity probe: a machine parked on an awaited typed receive on a dedicated runtime carrier, a
+foreign stock-task thread that wakes it (AA1 `trySend`, AA2 `close`) after the machine's step has parked, and
+the continuation's recorded thread id.
+
+The carrier is worker 0 of a metered single-carrier executor started with `Runtime.startCarriers`; its thread id
+is read from the carrier counters the runtime records at carrier start. The machine is the root of one
+`Handle.spawn` computation and a sentinel `Handle.spawn` follows it in the shared inject: a single carrier
+takes the inject FIFO, so the sentinel runs only after the machine's first step has completed (and therefore
+after the receive has parked); the sentinel opens `parkedGate`, and the main thread then releases the foreign
+thread through `sendGate`. The foreign thread is a stock `IO.asTask` worker, never a LeanIn carrier, and records
+its own `IO.getTID` before the channel operation. No timing or sleep decides any ordering. -/
+private def runAffinityProbe (scenario : String) (closeWake : Bool) : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 1
+  let h := Runtime.handle e
+  let carriers ← Runtime.startCarriers e 1
+  let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+  let startGate ← Gate.new
+  let parkedGate ← Gate.new
+  let sendGate ← Gate.new
+  let doneGate ← Gate.new
+  let continuationTidRef ← IO.mkRef (none : Option Nat)
+  let senderTidRef ← IO.mkRef (none : Option Nat)
+  let outcomeRef ← IO.mkRef (none : Option (Except IO.Error (LeanIn.Task.Sync.RecvResult Nat)))
+  let push := Runtime.sharedPush e
+  let (carrierTid?, foreignOk) ←
+    try
+      let program : LeanIn.Task.EAsync IO.Error Unit := do
+        let outcome ← captureE (aaParkedRecv () ch push startGate.open continuationTidRef)
+        monadLift (outcomeRef.set (some outcome) : IO Unit)
+        monadLift (doneGate.open : IO Unit)
+      let _ ← Runtime.Handle.spawn h Runtime.Priority.normal program
+      let sentinel : LeanIn.Task.EAsync IO.Error Unit := do
+        monadLift (parkedGate.open : IO Unit)
+      let _ ← Runtime.Handle.spawn h Runtime.Priority.normal sentinel
+      startGate.wait
+      parkedGate.wait
+      let metrics ← Runtime.Handle.metrics h
+      let carrierTid? : Option Nat :=
+        match metrics.carriers with
+        | some (c :: _) => if c.tid == 0 then none else some c.tid.toNat
+        | _ => none
+      let foreignTask ← IO.asTask (do
+        sendGate.wait
+        senderTidRef.set (some (← IO.getTID).toNat)
+        if closeWake then
+          LeanIn.Task.Sync.Channel.close ch
+        else
+          let _ ← LeanIn.Task.Sync.Channel.trySend ch probePayload push
+          pure ()) _root_.Task.Priority.dedicated
+      sendGate.open
+      doneGate.wait
+      let foreignOutcome ← IO.wait foreignTask
+      let foreignOk := match foreignOutcome with
+        | .error _ => false
+        | .ok () => true
+      pure (carrierTid?, foreignOk)
+    finally
+      try
+        carriers.stop
+      finally
+        carriers.join
+  let senderTid? ← senderTidRef.get
+  let continuationTid? ← continuationTidRef.get
+  let outcome? ← outcomeRef.get
+  match carrierTid?, senderTid?, continuationTid?, outcome?, foreignOk with
+  | some ct, some st, some rt, some (.ok r), true =>
+    IO.println s!"awaitable|scenario={scenario}|payload={probePayload}|\
+      carrierTid={ct}|senderTid={st}|continuationTid={rt}|recv={recvResultText r}"
+  | _, _, _, _, _ => affinityErrorLine scenario
+  return 0
+
 /-- **AC2** — the typed channel send probe: the un-ascribed send, the ascribed control, and the typed
 receive side, all driven through the public executor entry point. -/
 private def runAc2 : IO UInt32 := do
@@ -359,9 +475,11 @@ public def runAwaitControls (args : List String) : IO UInt32 := do
   | "--spawn-join-typed" :: _ => runAj1
   | "--race-timer-first" :: _ => runAr1
   | "--race-loser-consumes" :: _ => runAr2
+  | "--affinity-serve" :: _ => runAffinityProbe "AA1" false
+  | "--affinity-close" :: _ => runAffinityProbe "AA2" true
   | _ =>
     IO.eprintln "awaitcontrols: expected --chan-recv-typed, --chan-send-typed, --spawn-join-typed, \
-      --race-timer-first, or --race-loser-consumes"
+      --race-timer-first, --race-loser-consumes, --affinity-serve, or --affinity-close"
     return 2
 
 end LeanIn.Test
