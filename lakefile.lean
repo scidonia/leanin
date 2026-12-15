@@ -117,6 +117,10 @@ lean_exe asyncResult where
   root := `LeanIn.Exe.AsyncResult
   moreLinkArgs := netuvLinkArgs
 
+lean_exe awaitcontrols where
+  root := `LeanIn.Exe.AwaitControls
+  moreLinkArgs := netuvLinkArgs
+
 lean_exe handlerService where
   root := `LeanIn.Exe.HandlerService
   moreLinkArgs := netuvLinkArgs
