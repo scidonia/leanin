@@ -22,16 +22,25 @@ async def relay (src : Runtime.Conn) (dst : Runtime.Conn) : Unit := do
   let closed := await (LeanIn.Runtime.Io.closeRaw dst)
   if closed then return () else throw (IO.userError "relay: the loop refused the close")
 
+/-- Accept `src` and then `dst` in order from `l`. -/
+async def acceptPair (l : Runtime.Listener) (push : LeanIn.Task.Item → BaseIO Unit) :
+    Runtime.Conn × Runtime.Conn := do
+  let a : Except IO.Error Runtime.Conn := await (LeanIn.Runtime.Io.acceptRaw l push)
+  match a with
+  | .error e => throw e
+  | .ok src =>
+    let b := await (LeanIn.Runtime.Io.acceptRaw l push)
+    match b with
+    | .error e => throw e
+    | .ok dst => return (src, dst)
+
 public def main (args : List String) : IO UInt32 := do
   let port : UInt16 := ((args.headD "8795").toNat?.getD 8795).toUInt16
   let hooks ← Runtime.Hooks.new
   let l ← Runtime.Listener.bind (Runtime.loopback port)
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
-  let prog : LeanIn.Task.EAsync IO.Error (Runtime.Conn × Runtime.Conn) := do
-    let src ← Runtime.Listener.accept l hooks
-    let dst ← Runtime.Listener.accept l hooks
-    pure (src, dst)
-  let (src, dst) ← match ← Runtime.run e prog with
+  let push := Runtime.sharedPush e
+  let (src, dst) ← match ← Runtime.run e (acceptPair l push) with
     | .ok pair => pure pair
     | .error e => IO.eprintln s!"relay: accept failed: {e}"; return 1
   let outcome ← Runtime.run e (relay src dst)
