@@ -11,10 +11,11 @@ returns `.offered ticket` or `.closed`; `Home.close` stops acceptance and drains
 as a typed `userError` carrying the supplied reason, and exits `.cancelled reason`. Every accepted item has one
 first-wins completion path whose settled value is stable across repeated awaits.
 
-This page pins three public-boundary scenarios over the `controls --parked-lane <scenario>` record mode: PK1 —
+This page pins four public-boundary scenarios over the `controls --parked-lane <scenario>` record mode: PK1 —
 repeated park, execute, return, re-arm and typed exit on one lane; PK2 — one-read-at-a-time and captured-route
-owner checks through the attach loop, with a `Pinned`-body `Pinned.attachLane` owner attach; and PK3 — close
-drain, cancellation typed exit, and exactly-once ticket settlement.
+owner checks through the attach loop, with a `Pinned`-body `Pinned.attachLane` owner attach; PK3 — close drain,
+cancellation typed exit, and exactly-once ticket settlement; and PK4 — an uncaught step `IO.Error` settling its
+ticket with that cause, exiting `.failed cause`, and settling queued accepted tickets once.
 
 ## Interface boundary
 
@@ -22,7 +23,8 @@ Every scenario drives the public `LeanIn.Runtime.ParkedLane` surface through the
 `--parked-lane <scenario>` mode: `Home.new`, `Home.offer`, `Home.tryOffer`, `Home.close`, `Home.cancel`,
 `Ticket.await`, `attach`, `Lane.awaitExit`, the stop handle (`Task.Task Unit`) passed to the attached step, and
 the public `Exit`/`Step`/`OfferResult` constructors. PK2 additionally drives public `LeanIn.Runtime.Pinned.attachLane`,
-public `LeanIn.Net.Tcp.PinnedClient` (`connect`, `recv?`, `close`) and public `Runtime.connectPinned`. No
+public `LeanIn.Net.Tcp.PinnedClient` (`connect`, `recv?`, `close`) and public `Runtime.connectPinned`. PK4 uses
+the same `ParkedLane` boundary with an uncaught step failure and observes `Exit.failed`. No
 scenario reads queue state, route internals, a waiter list, the stop registration table, or any private field;
 the control adds no test-only seam. The step and the off-lane offerer/canceller actors record their own thread
 ids and per-item inputs and outputs, and the shell asserts those raw operands against the owner thread id and
@@ -37,6 +39,7 @@ nix develop -c lake build controls
 nix develop -c bash tests/parked-lane-contract.sh PK1
 nix develop -c bash tests/parked-lane-contract.sh PK2
 nix develop -c bash tests/parked-lane-contract.sh PK3
+nix develop -c bash tests/parked-lane-contract.sh PK4
 ```
 
 The selector names the scenario; no argument or an unknown selector is a setup error. The driver runs
@@ -63,6 +66,7 @@ The control writes three kinds of line, and only the first is a record:
   `unbound-attach-refused`, `foreign-attach-refused`, `double-home-new`, `double-attach-first`,
   `double-attach-refused`, `double-attach-exit`, `release-first`, `pinned-attach` and `record`. PK3 flushes
   `phase1-start`, `phase1-offer`, `phase1-close`, `phase2-start`, `phase2-offer`, `phase2-cancel` and `record`.
+  PK4 flushes `start`, `attach`, `offer`, `step-entered`, `release`, `await` and `record`.
 - **Setup failure marker.** Exactly `parkedlane|case=<scenario>|setupError=<text>` when the control could not
   complete the scenario. It is not a record — no `Then` was observed — so the driver reports setup (`2`) and
   prints the marker, never a red or a pass.
@@ -81,7 +85,7 @@ rejected: the marker fields are filtered from the selected lines as defence in d
 
 Exit `2` is never a check result: the run did not reach the assertion.
 
-## Shared base observation (Reachability: new surface, PK1 and PK3)
+## Shared base observation (Reachability: new surface, PK1, PK3 and PK4)
 
 The base revision is `335275db0d2047f8f732cf7fc52d538a5bfe8083`. The intended external boundary —
 `LeanIn.Runtime.ParkedLane` (`Home`, `Ticket`, `Lane`, `Home.new`, `Home.offer`, `Home.tryOffer`,
@@ -182,7 +186,7 @@ separately named roles on the same detector:
 ## Shared mock shape
 
 No external system is reached: no network service, socket, language model, live clock or filesystem outside the
-control's own in-process state. PK1 and PK3 each run on one fresh two-worker metered executor
+control's own in-process state. PK1, PK3 and PK4 each run on one fresh two-worker metered executor
 (`Runtime.Executor.newMetered 256 2`) with a worker-1 carrier started by `Runtime.startCarriersFrom e 1 1`, and
 the owner program runs through `Runtime.runFresh` on worker 0's lane. The off-lane offer and canceller actors
 are placed on worker 1's pinned lane by the public `Sched.Executor.tryPushPinnedRaw` root-item helper used by
@@ -190,7 +194,7 @@ the control. Synchronization is one-shot `IO.Promise` gates awaited through `Run
 mutex-protected cells; no assertion depends on elapsed time. PK3's stop handle observation is a real flag set by
 a spawned waiter when `Task.Async.await stop` completes and read at a deterministic owner-lane ordering point;
 an unresolved stop records `no` and fails the scenario's `Then` as exit `1` rather than causing a hang or
-watchdog. PK2's executors, loopback peer and gates are stated with PK2 below.
+watchdog. PK2's executors, loopback peer and gates and PK4's gates are stated with those scenarios below.
 
 ## PK1 — repeated park, execute, return, re-arm and typed exit on one lane
 
@@ -420,6 +424,51 @@ test hook.
 
 **Base observation.** `new surface` for `LeanIn.Runtime.Pinned.attachLane` at base `bfde279`; see the PK2 base
 observation.
+
+## PK4 — an uncaught step `IO.Error` settles its ticket with that cause, exits `.failed cause`, and settles queued accepted tickets once
+
+**Actor.** The owner of a capacity-2 per-lane mailbox home running on worker 0's lane through `Runtime.runFresh`
+on a fresh two-worker metered executor with a worker-1 carrier (same executor shape as PK1/PK3), and the test
+controller driving one-shot gates. No off-lane actor is required for this scenario.
+
+**Boundary.** Public `LeanIn.Runtime.ParkedLane`: `Home.new`, `Home.offer`, `Home.tryOffer`, `Ticket.await`,
+`attach`, `Lane.awaitExit`, `Exit`, `Step`, and `OfferResult`, observed through `controls --parked-lane PK4`.
+No queue, control-state, route, or waiter internals or private fields are read.
+
+**Mock shape.** Fresh metered two-worker executor (`Runtime.Executor.newMetered 256 2`) with a worker-1 carrier
+started by `Runtime.startCarriersFrom e 1 1`; owner program through `Runtime.runFresh e` on worker 0; one-shot
+`IO.Promise` gates `stepEntered` and `stepRelease` awaited through `Runtime.Leaf.awaitPromiseE`;
+mutex-protected step log; no live clock, socket, network, or language model.
+
+**Given.** A fresh capacity-2 home `h` attached on owner worker 0 with a step that records `(input, tid)` for
+each invocation, returns `Step.continue` for inputs other than 1, and for input 1 signals `stepEntered`, awaits
+`stepRelease`, then raises `IO.Error.userError "pk4-step-failure"`. Offer 1 is in flight and parked at
+`stepRelease`; `tryOffer 2` and `tryOffer 3` both succeed into the capacity-2 queue (accepted while item 1 is
+in flight).
+
+**When.** The owner attaches `h`, offers item 1, waits for `stepEntered`, accepts items 2 and 3 with
+`tryOffer`, releases `stepRelease`, awaits ticket 1 twice, awaits tickets 2 and 3 twice, awaits `Lane.awaitExit`
+twice, and attempts `Home.tryOffer h 4` after the failure.
+
+**Then.** Exactly one `record:parkedlane|case=PK4|...` record exists, and its named fields and raw operands hold:
+
+- Only the failing item ran: `stepCount=1`; parsed `stepInputs` is exactly `1` (length 1); parsed `stepTids`
+  has length 1 and its tid equals `ownerTid`; queued items 2 and 3 never executed.
+- Failing item's ticket returns the step's own error: `ticket1` starts `error:` and carries `pk4-step-failure`
+  (exact value `error:pk4-step-failure`); `ticket1Kind=userError`; `ticket1Again` equals `ticket1`;
+  `ticket1Same=yes` (stable repeat settlement once).
+- Queued accepted tickets settle once with a typed failed-before-item error: `ticket2` and `ticket3` each start
+  `error:`, carry `pk4-step-failure`, and have `ticket2Kind=userError` / `ticket3Kind=userError`;
+  `ticket2Again` equals `ticket2` and `ticket3Again` equals `ticket3`; `ticket2Same=yes` and `ticket3Same=yes`.
+- Admission is closed after the failure: `postFailureOffer=closed` (new offer refused).
+- Typed lane exit: `exit=failed:pk4-step-failure` (the `Exit.failed` variant carrying the step's supplied
+  cause); `exitAgain` equals `exit`; `exitSame=yes` (two observers see the same failed exit).
+
+**Why.** Step failure is a typed event, not a lost item or silent strand: the failing item's ticket carries the
+exact error, every queued accepted item still settles once, and the loop exits `.failed cause` observably.
+
+**Base observation.** New surface at base `335275d`; see the shared base observation (the absent
+`LeanIn.Runtime.ParkedLane` boundary includes `Exit.failed`; no new cut).
 
 ## Limits
 

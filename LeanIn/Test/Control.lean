@@ -12217,7 +12217,7 @@ private def udpContractUD3 : IO UInt32 := do
       else IO.println rec
   return 0
 
-/-! ## Parked-lane attach (`--parked-lane PK1|PK3`) -/
+/-! ## Parked-lane attach (`--parked-lane PK1|PK2|PK3|PK4`) -/
 
 private def parkedLaneStage (caseId name : String) : IO Unit := do
   IO.println s!"parkedlane|case={caseId}|stage={name}"
@@ -12301,6 +12301,10 @@ private def parkedLaneResolve (p : IO.Promise (Except IO.Error Unit)) : IO Unit 
   IO.Promise.resolve (.ok () : Except IO.Error Unit) p
 
 private def parkedLaneAppendLog (log : Std.Mutex (List (Nat × Nat × Nat))) (entry : Nat × Nat × Nat) :
+    IO Unit :=
+  log.atomically do set ((← get) ++ [entry])
+
+private def parkedLaneAppendPair (log : Std.Mutex (List (Nat × Nat))) (entry : Nat × Nat) :
     IO Unit :=
   log.atomically do set ((← get) ++ [entry])
 
@@ -12778,6 +12782,17 @@ private def parkedLaneNeverStop : IO (Task.Task Unit) := do
   let token ← Task.Cancel.new
   return ⟨cell, token⟩
 
+/-- Wait for a unit gate, delivering the continuation on the waiter's own local route so a resolver actor
+started on worker 1 resumes there rather than competing for the shared inject. -/
+private def parkedLaneAwaitGateLocal (p : IO.Promise (Except IO.Error Unit)) : Task.Async Unit :=
+  ⟨fun k ctx => do
+    let _ ← BaseIO.bindTask (Std.Async.AsyncTask.ofPromise p) (fun r => do
+      match r with
+      | .ok () => ctx.resume (Task.Item.ofDeferred ctx (k ()))
+      | .error e => panic! s!"parkedLaneAwaitGateLocal: {e}"
+      return _root_.Task.pure ())
+    pure ()⟩
+
 private structure ParkedLanePk2Step where
   cmd : Nat
   value : Nat
@@ -12965,8 +12980,15 @@ private def parkedLanePK2 : IO UInt32 := do
     monadLift (parkedLaneStage "PK2" "pinned-attach")
     let hP ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
     let offCell ← monadLift (Task.Join.new : IO (Task.Join Unit))
-    let offToken ← monadLift Task.Cancel.new
-    let offHandle : Task.Task Unit := ⟨offCell, offToken⟩
+    let awaitOff : Task.Async Unit := ⟨fun k ctx => do
+      match ← Task.Join.value? offCell with
+      | some () => do
+          let _ ← IO.Promise.resolve (.ok () : Except IO.Error Unit) pinnedAtAwait
+          k () ctx
+      | none =>
+          Task.Join.onReady offCell ctx (fun () ctx' => k () ctx')
+          let _ ← IO.Promise.resolve (.ok () : Except IO.Error Unit) pinnedAtAwait
+          pure ()⟩
     let stepP : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
       fun _ a => do
         let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
@@ -12974,8 +12996,7 @@ private def parkedLanePK2 : IO UInt32 := do
         monadLift (show IO Unit from pinnedStepLog.atomically do
           set ((← get) ++ [(a, out, tid)]))
         if a == 1 then
-          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) pinnedAtAwait : BaseIO Unit)
-          let _ ← Task.EAsync.ofAsync (Task.Async.await offHandle)
+          let _ ← Task.EAsync.ofAsync awaitOff
           let resumeTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
           monadLift (parkedLaneSet pinnedResumeRef (some resumeTid))
           return Runtime.ParkedLane.Step.continue out
@@ -12996,7 +13017,7 @@ private def parkedLanePK2 : IO UInt32 := do
     monadLift (parkedLaneResolve peer2Gate)
     let _ ← Runtime.Leaf.awaitPromiseE ownerHooks peer2Done
     let resolver : Task.EAsync IO.Error Unit := do
-      let _ ← Runtime.Leaf.awaitPromiseE ownerHooks pinnedResolveGo
+      let _ ← Task.EAsync.ofAsync (parkedLaneAwaitGateLocal pinnedResolveGo)
       let push ← Task.EAsync.ofAsync Task.Async.push
       monadLift (Task.Join.resolveFirst offCell push ())
     let (pinnedTicket1, pinnedTicket2, pinnedExit) ← match pinnedLane? with
@@ -13135,6 +13156,98 @@ private def parkedLanePK2 : IO UInt32 := do
       IO.println s!"parkedlane|case=PK2|setupError={parkedLaneField err}"
       return 2
 
+private def parkedLanePK4 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let hooks ← Runtime.Hooks.new
+  let line ← IO.mkRef ""
+  let stepLog ← Std.Mutex.new ([] : List (Nat × Nat))
+  let stepEntered ← parkedLaneNewGate
+  let stepRelease ← parkedLaneNewGate
+  let program : Task.EAsync IO.Error Unit := do
+    monadLift (parkedLaneStage "PK4" "start")
+    let ownerTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let step : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => do
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        monadLift (parkedLaneAppendPair stepLog (a, tid))
+        if a == 1 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) stepEntered : BaseIO Unit)
+          let _ ← Runtime.Leaf.awaitPromiseE hooks stepRelease
+          throw (IO.Error.userError "pk4-step-failure")
+        else
+          return Runtime.ParkedLane.Step.continue a
+    monadLift (parkedLaneStage "PK4" "attach")
+    let lane ← Runtime.ParkedLane.attach h step
+    monadLift (parkedLaneStage "PK4" "offer")
+    let offer1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 1)
+    let t1 ← parkedLaneRequireOffered offer1 "PK4 setup: offer 1"
+    let _ ← Runtime.Leaf.awaitPromiseE hooks stepEntered
+    monadLift (parkedLaneStage "PK4" "step-entered")
+    let r2 ← monadLift (Runtime.ParkedLane.Home.tryOffer h 2)
+    let t2 ← parkedLaneRequireOffered r2 "PK4 setup: offer 2"
+    let r3 ← monadLift (Runtime.ParkedLane.Home.tryOffer h 3)
+    let t3 ← parkedLaneRequireOffered r3 "PK4 setup: offer 3"
+    monadLift (parkedLaneStage "PK4" "release")
+    monadLift (parkedLaneResolve stepRelease)
+    monadLift (parkedLaneStage "PK4" "await")
+    let t1a ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t1)
+    let t1b ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t1)
+    let t2a ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t2)
+    let t2b ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t2)
+    let t3a ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t3)
+    let t3b ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t3)
+    let ex1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let ex2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let postOffer ← monadLift (Runtime.ParkedLane.Home.tryOffer h 4)
+    let logs : List (Nat × Nat) ← monadLift (parkedLaneGet stepLog)
+    let stepInputs := logs.map (fun r => r.1)
+    let stepTids := logs.map (fun r => r.2)
+    let t1aText := parkedLaneTicketText t1a
+    let t1bText := parkedLaneTicketText t1b
+    let t2aText := parkedLaneTicketText t2a
+    let t2bText := parkedLaneTicketText t2b
+    let t3aText := parkedLaneTicketText t3a
+    let t3bText := parkedLaneTicketText t3b
+    let ex1Text := parkedLaneExitText ex1
+    let ex2Text := parkedLaneExitText ex2
+    let lineText :=
+      s!"record:parkedlane|case=PK4|capacity=2|ownerTid={ownerTid}" ++
+      s!"|stepCount={logs.length}|stepInputs={parkedLaneNatList stepInputs}" ++
+      s!"|stepTids={parkedLaneNatList stepTids}" ++
+      s!"|ticket1={t1aText}|ticket1Kind={parkedLaneTicketKind t1a}" ++
+      s!"|ticket1Again={t1bText}|ticket1Same={parkedLaneBoolText (t1aText == t1bText)}" ++
+      s!"|ticket2={t2aText}|ticket2Kind={parkedLaneTicketKind t2a}" ++
+      s!"|ticket2Again={t2bText}|ticket2Same={parkedLaneBoolText (t2aText == t2bText)}" ++
+      s!"|ticket3={t3aText}|ticket3Kind={parkedLaneTicketKind t3a}" ++
+      s!"|ticket3Again={t3bText}|ticket3Same={parkedLaneBoolText (t3aText == t3bText)}" ++
+      s!"|postFailureOffer={parkedLaneOfferKind postOffer}" ++
+      s!"|exit={ex1Text}|exitAgain={ex2Text}" ++
+      s!"|exitSame={parkedLaneBoolText (ex1Text == ex2Text)}"
+    monadLift (show IO Unit from line.set lineText)
+    monadLift (parkedLaneStage "PK4" "record")
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"parkedlane|case=PK4|setupError=carrier join: {parkedLaneField je}"
+      return 2
+  | none, .ok () =>
+      IO.println (← line.get)
+      return 0
+  | none, .error err =>
+      IO.println s!"parkedlane|case=PK4|setupError={parkedLaneField err}"
+      return 2
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -13256,9 +13369,10 @@ def runMode (args : List String) : IO UInt32 := do
     | [] | "PK1" :: _ => return ← parkedLanePK1
     | "PK2" :: _ => return ← parkedLanePK2
     | "PK3" :: _ => return ← parkedLanePK3
+    | "PK4" :: _ => return ← parkedLanePK4
     | _ =>
-      IO.eprintln "controls --parked-lane takes PK1, PK2 or PK3"
-      return 2
+        IO.eprintln "controls --parked-lane takes PK1, PK2, PK3 or PK4"
+        return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=
       match argValue rest "--ready-file" with

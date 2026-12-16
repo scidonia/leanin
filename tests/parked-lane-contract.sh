@@ -2,8 +2,9 @@
 #
 # The public parked-lane attach contract: repeated park, execute, return, re-arm and typed exit on one lane
 # (PK1), one-read-at-a-time and captured-route owner checks through the attach loop with a Pinned-body
-# `Pinned.attachLane` owner attach (PK2), and close drain, cancellation typed exit and exactly-once ticket
-# settlement (PK3). See tests/parked-lane-contract.md.
+# `Pinned.attachLane` owner attach (PK2), close drain, cancellation typed exit and exactly-once ticket
+# settlement (PK3), and uncaught step failure typed exit and queued-ticket settlement (PK4). See
+# tests/parked-lane-contract.md.
 #
 # Select one scenario, from the repository root, after building the controls executable once:
 #
@@ -11,6 +12,7 @@
 #   nix develop -c bash tests/parked-lane-contract.sh PK1
 #   nix develop -c bash tests/parked-lane-contract.sh PK2
 #   nix develop -c bash tests/parked-lane-contract.sh PK3
+#   nix develop -c bash tests/parked-lane-contract.sh PK4
 #
 # The fixture drives the public `controls --parked-lane <scenario>` record mode. The control prints stage
 # markers while it runs and one `record:parkedlane|case=<scenario>|...` line last; the shell owns every
@@ -837,8 +839,116 @@ check_pk2() {
     "$(field "$rec" pinnedAttachExit)" "$(field "$rec" exit)"
 }
 
+check_pk4() {
+  local rec
+  rec="$(record_of PK4)"
+  local key
+  for key in capacity ownerTid stepCount stepInputs stepTids \
+    ticket1 ticket1Kind ticket1Again ticket1Same \
+    ticket2 ticket2Kind ticket2Again ticket2Same \
+    ticket3 ticket3Kind ticket3Again ticket3Same \
+    postFailureOffer exit exitAgain exitSame; do
+    require_field PK4 "$rec" "$key"
+  done
+
+  require_count PK4 "$rec" capacity
+  require_count PK4 "$rec" stepCount
+  require_nat_field PK4 "$rec" ownerTid
+  require_nat_list PK4 "$rec" stepInputs
+  require_nat_list PK4 "$rec" stepTids
+
+  expect_field PK4 "$rec" capacity 2
+  expect_field PK4 "$rec" stepCount 1
+  expect_field PK4 "$rec" postFailureOffer closed
+  expect_field PK4 "$rec" exitSame yes
+
+  local ownerTid
+  ownerTid="$(field "$rec" ownerTid)"
+  local -a inputs=() tids=()
+  load_list inputs "$(field "$rec" stepInputs)"
+  load_list tids "$(field "$rec" stepTids)"
+  if [ "${#inputs[@]}" -ne 1 ]; then
+    fail "PK4 Then: stepInputs has length ${#inputs[@]}, expected exactly 1" \
+      "stepInputs=$(field "$rec" stepInputs)" "record=[$rec]"
+  fi
+  if [ "$((10#${inputs[0]}))" -ne 1 ]; then
+    fail "PK4 Then: stepInputs=[$(field "$rec" stepInputs)], expected exactly input 1" "record=[$rec]"
+  fi
+  if [ "${#tids[@]}" -ne 1 ]; then
+    fail "PK4 Then: stepTids has length ${#tids[@]}, expected exactly 1" \
+      "stepTids=$(field "$rec" stepTids)" "record=[$rec]"
+  fi
+  if [ "${tids[0]}" != "$ownerTid" ]; then
+    fail "PK4 Then: stepTids[0]=${tids[0]} is not ownerTid=${ownerTid}; only the failing item ran, on the owner lane" \
+      "stepTids=$(field "$rec" stepTids)" "record=[$rec]"
+  fi
+
+  local reason='pk4-step-failure'
+  local t1 t1a t2 t2a t3 t3a
+  t1="$(field "$rec" ticket1)"
+  t1a="$(field "$rec" ticket1Again)"
+  t2="$(field "$rec" ticket2)"
+  t2a="$(field "$rec" ticket2Again)"
+  t3="$(field "$rec" ticket3)"
+  t3a="$(field "$rec" ticket3Again)"
+
+  # Failing item's ticket returns the step's own error, once.
+  expect_field PK4 "$rec" ticket1 "error:${reason}"
+  expect_field PK4 "$rec" ticket1Kind userError
+  if [ "$t1a" != "$t1" ]; then
+    fail "PK4 Then: ticket1Again=${t1a}, expected ${t1} (repeat await of the failing ticket)" "record=[$rec]"
+  fi
+  expect_field PK4 "$rec" ticket1Same yes
+
+  # Queued accepted tickets settle once with a typed failed-before-item error.
+  local label value again kind_key same_key
+  for label in ticket2 ticket3; do
+    if [ "$label" = ticket2 ]; then
+      value="$t2"
+      again="$t2a"
+    else
+      value="$t3"
+      again="$t3a"
+    fi
+    case "$value" in
+      error:*) ;;
+      *)
+        fail "PK4 Then: ${label}=${value}, expected an error:<text> settlement" "record=[$rec]"
+        ;;
+    esac
+    case "$value" in
+      *"${reason}"*) ;;
+      *)
+        fail "PK4 Then: ${label}=${value} does not carry the step failure cause '${reason}'" "record=[$rec]"
+        ;;
+    esac
+    kind_key="${label}Kind"
+    same_key="${label}Same"
+    expect_field PK4 "$rec" "$kind_key" userError
+    if [ "$again" != "$value" ]; then
+      fail "PK4 Then: ${label}Again=${again}, expected ${value} (repeat await of the queued ticket)" \
+        "record=[$rec]"
+    fi
+    expect_field PK4 "$rec" "$same_key" yes
+  done
+
+  # Typed lane exit.
+  local exitText exitAgain
+  exitText="$(field "$rec" exit)"
+  exitAgain="$(field "$rec" exitAgain)"
+  expect_field PK4 "$rec" exit "failed:${reason}"
+  if [ "$exitAgain" != "$exitText" ]; then
+    fail "PK4 Then: exitAgain=${exitAgain}, expected ${exitText} (same failed exit observed twice)" \
+      "record=[$rec]"
+  fi
+
+  printf 'PK4 Then holds — ownerTid=%s stepCount=%s stepInputs=%s stepTids=%s ticket1=%s ticket1Kind=%s ticket2=%s ticket3=%s postFailureOffer=%s exit=%s\n' \
+    "$ownerTid" "$(field "$rec" stepCount)" "$(field "$rec" stepInputs)" "$(field "$rec" stepTids)" \
+    "$t1" "$(field "$rec" ticket1Kind)" "$t2" "$t3" "$(field "$rec" postFailureOffer)" "$exitText"
+}
+
 if [ "$#" -ne 1 ]; then
-  setup_error "usage: bash tests/parked-lane-contract.sh PK1|PK2|PK3 (exactly one scenario selector)"
+  setup_error "usage: bash tests/parked-lane-contract.sh PK1|PK2|PK3|PK4 (exactly one scenario selector)"
 fi
 
 scenario="$1"
@@ -855,8 +965,12 @@ case "$scenario" in
     run_case PK3
     check_pk3
     ;;
+  PK4)
+    run_case PK4
+    check_pk4
+    ;;
   *)
-    setup_error "unknown scenario '${scenario}'; select PK1, PK2 or PK3"
+    setup_error "unknown scenario '${scenario}'; select PK1, PK2, PK3 or PK4"
     ;;
 esac
 
