@@ -6,7 +6,7 @@
 # Each scenario drives one external action at the shim's exported C ABI (or, for the owner-safety
 # selectors, at the public Lean `CarrierLoop`/`npUvRunNowait` boundary; NR29 acts at the public
 # `Runtime.Io.recvStallRaw` API on a carrier loop plus the public `Runtime.HarnessClock`; NR30 and
-# NR31 act at the public `Runtime.awaitSignal` task), then
+# NR31 act at the public `Runtime.Leaf.awaitSignal` task), then
 # parses the record stream the client printed. A failure before the scenario's own Then — the
 # build, the temporary client's compile or link, a missing or malformed record, a failed same-slot
 # predicate — is a setup error with exit 2. A scenario's Then that does not hold exits 1. The
@@ -1002,7 +1002,7 @@ private structure SigPhase where
   cleanup : String
 
 /-- One phase's program: connect on the phase's registered loop, spawn one public
-`Runtime.awaitSignal` through `Task.Async.spawn`, register the read through
+`Runtime.Leaf.awaitSignal` through `Task.Async.spawn`, register the read through
 `Runtime.Io.recvOnRegistered`, and send the fixture's one dispatch byte from that registration
 callback. The write is synchronous on this thread, so the peer byte is queued before the signal
 task is taken and without reading any clock. The program captures the task cell through
@@ -1012,7 +1012,7 @@ private def sigProbe (hooks : Runtime.Hooks) (port : UInt16) (pair : UInt32) (ta
   liftIO (nrSigDiag target "sigProbe-enter")
   let c ← Runtime.Io.connect (Runtime.loopback port) 5000
   let t ← LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Task.Async.spawn (Runtime.awaitSignal hooks .sigterm false))
+    (LeanIn.Task.Async.spawn (Runtime.Leaf.awaitSignal hooks .sigterm false))
   let onRegistered : IO Unit := do
     nrSigDiag target "read-registered"
     let sent ← nrSigPeerWrite pair "X"
@@ -1155,17 +1155,17 @@ private def nrSigPhaseCase (selName : String) (phase : String) : IO UInt32 := do
     IO.println s!"NR|{selName}|setup|phase={phase}"
     return 2
 
-/-- The NR30 target: spawn one public `Runtime.awaitSignal` waiter, take two ordered zero-offset
-`Runtime.sleep` continuations on the harness clock as cooperative barriers, and snapshot the outer
+/-- The NR30 target: spawn one public `Runtime.Leaf.awaitSignal` waiter, take two ordered zero-offset
+`Runtime.Time.sleep` continuations on the harness clock as cooperative barriers, and snapshot the outer
 `Task.Join` exactly once. It connects to no peer and reads no barrier byte. -/
 private def nr30SignalProbe (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
     LeanIn.Task.EAsync IO.Error SigCapture := do
   let t ← LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Task.Async.spawn (Runtime.awaitSignal hooks .sigterm false))
+    (LeanIn.Task.Async.spawn (Runtime.Leaf.awaitSignal hooks .sigterm false))
   let _ ← LeanIn.Task.EAsync.ofAsync
-    (Runtime.sleep clock (0 : Std.Time.Millisecond.Offset))
+    (Runtime.Time.sleep clock (0 : Std.Time.Millisecond.Offset))
   let _ ← LeanIn.Task.EAsync.ofAsync
-    (Runtime.sleep clock (0 : Std.Time.Millisecond.Offset))
+    (Runtime.Time.sleep clock (0 : Std.Time.Millisecond.Offset))
   let v ← liftIO (LeanIn.Task.Join.value? t.cell)
   -- The snapshot above is the authoritative result. nrSigCleanup closes the fixture-owned handle
   -- here, after the one snapshot and before the owner thread's shutdownAndFree, or delegates that

@@ -112,7 +112,8 @@ structure Cache where
   private clock : Runtime.Clock
   private state : Std.Mutex State
 
-/-- Create a `Cache` over `inner` with `config`. -/
+/-- Create a `Cache` over `inner` with `config`.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def new (inner : Resolver) (config : Config) : IO Cache := do
   let clock ← match config.clock with
     | some clock => pure clock
@@ -388,7 +389,8 @@ def resolver (cache : Cache) : Resolver where
         return rewritePort port records
 
 /-- Drop all cached answers. A new generation invalidates publication by fills already running; their in-flight
-entries stay registered so later lookups coalesce onto them, and they still settle the callers already waiting. -/
+entries stay registered so later lookups coalesce onto them, and they still settle the callers already waiting.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def purge (cache : Cache) : IO Unit :=
   cache.state.atomically do
     let s ← get

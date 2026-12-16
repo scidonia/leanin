@@ -3,7 +3,7 @@
 # Per-carrier loop contract. See tests/per-carrier-loop-contract.md.
 #
 # SC28 drives the public carrier capability — `Runtime.startCarriers`, `Executor.spawnInto`,
-# `Runtime.awaitSignal` and `Carriers.loopObservations` — from a temporary native caller compiled
+# `Runtime.Leaf.awaitSignal` and `Carriers.loopObservations` — from a temporary native caller compiled
 # against the library. The caller binds one unused loopback listener (no traffic), queues one
 # one-shot `.sigterm` waiter in each worker's LIFO slot before the carriers exist, and holds a
 # `Std.BaseMutex` gate that worker 1's waiter takes and releases before registering. Worker 0's
@@ -117,7 +117,7 @@
 # SC34's own Then and exits 1.
 #
 # SC35 runs `Runtime.startCarriers e 1` and queues one task in worker 0's LIFO slot before the carrier exists. The
-# task queues a readiness successor, arms a public `Runtime.awaitSignal hooks .sigterm false`, and suspends; the
+# task queues a readiness successor, arms a public `Runtime.Leaf.awaitSignal hooks .sigterm false`, and suspends; the
 # successor signals the caller, which writes a marker pipe the fixture answers with exactly one SIGTERM. The same
 # task's normal continuation records one completion, queues a second readiness successor, and arms a second
 # `.sigterm` wait. The caller waits for that second event, which proves the second watch was submitted and its
@@ -1090,7 +1090,7 @@ public def main (args : List String) : IO UInt32 := do
       e.spawnInto worker
         (LeanIn.Task.Item.ofIndexed (some readinessCancel)
           (Runtime.fired readinessCancel e readiness (fun _ _ => pure ())))
-    let value ← Runtime.awaitSignal hooks .sigterm false
+    let value ← Runtime.Leaf.awaitSignal hooks .sigterm false
     let _ ← LeanIn.Task.Async.ofIO
       (result.atomically do set (some (SignalResultText.signalText value)) : IO Unit)
     let _ ← LeanIn.Task.Async.ofIO (Event.signal resolved)
@@ -1912,10 +1912,10 @@ public def main (args : List String) : IO UInt32 := do
   -- second SIGTERM wait that receives no signal and stays parked until the caller tears the carrier down.
   let body : LeanIn.Task.Async Unit := do
     let _ ← queueSuccessor reg1 regEv1
-    let _ ← Runtime.awaitSignal hooks .sigterm false
+    let _ ← Runtime.Leaf.awaitSignal hooks .sigterm false
     let _ ← LeanIn.Task.Async.ofIO (bump completions)
     let _ ← queueSuccessor reg2 regEv2
-    let value2 ← Runtime.awaitSignal hooks .sigterm false
+    let value2 ← Runtime.Leaf.awaitSignal hooks .sigterm false
     let _ ← LeanIn.Task.Async.ofIO
       (result2.atomically do set (some (SignalResultText.signalText value2)) : IO Unit)
     pure ()
@@ -2919,7 +2919,7 @@ is_nat "$completed" && [ "$completed" -eq 1 ] ||
     "record: [$control_line]" \
     "the positive control did not hold, so the parked-waiter record was not evaluated"
 
-# The public teardown waiter result is the same caller's second `Runtime.awaitSignal` task. The
+# The public teardown waiter result is the same caller's second `Runtime.Leaf.awaitSignal` task. The
 # untyped source normalizes the bare zero as `legacy:0`, which is the expected own-Then red.
 result_total="$(printf '%s\n' "$out" | grep -c '^sc35Result|' || true)"
 [ "$result_total" -eq 1 ] ||

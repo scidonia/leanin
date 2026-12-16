@@ -46,14 +46,16 @@ root goes on the shared inject and any free carrier takes it.
 namespace LeanIn.Runtime
 
 /-- The accept loop with shared dispatch: an accepted connection is served through `Conn.serveBody` and
-spawned on the shared inject. The loop itself stays on the carrier that ran its first step. -/
+spawned on the shared inject. The loop itself stays on the carrier that ran its first step.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 partial def serveForeverShared (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener)
     (body : Conn → Task.EAsync IO.Error Unit) : Task.EAsync IO.Error Unit := do
   let c ← Listener.accept l hooks
   let _ ← monadLift (spawnShared e (Conn.serveBody body c))
   serveForeverShared hooks e l body
 
-/-- Serve exactly `n` connections with shared dispatch, then await all of them. -/
+/-- Serve exactly `n` connections with shared dispatch, then await all of them.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def serveNJoinShared (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener) (n : Nat)
     (body : Conn → Task.EAsync IO.Error Unit) : Task.EAsync IO.Error Unit := do
   let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))

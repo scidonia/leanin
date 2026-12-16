@@ -2,7 +2,7 @@
 
 An ordinary/exclusive listener's accepted connection can be pinned to the carrier that accepted it before its
 body starts. A downstream Lean consumer opts in by calling the public `Listener.accept` from a caller-owned
-`Runtime.spawnCallerLane`; that route's `callerRootPush` preserves the accepting executor and worker. The
+`Runtime.Spawn.spawnCallerLane`; that route's `callerRootPush` preserves the accepting executor and worker. The
 consumer then calls the public `Conn.servePinned` on the accepted connection, which runs the body and its
 receive and send completions on that carrier. `Conn.servePinned` refuses a step that is not authenticated as the
 accepting carrier — a foreign worker, an accept continuation that resumed off the owner lane, a caller from a
@@ -54,7 +54,7 @@ cleanup `Io.close` failure rather than discarding it.
 **Actor.** A downstream Lean consumer using public `Listener.accept` and `Conn.servePinned`, with one loopback
 peer.
 
-**Boundary.** One `Listener.accept` called from a caller-owned `Runtime.spawnCallerLane`, followed by
+**Boundary.** One `Listener.accept` called from a caller-owned `Runtime.Spawn.spawnCallerLane`, followed by
 `Conn.servePinned` on the accepted ordinary/exclusive connection.
 
 **Given.** The peer connects and sends a fixed request, then reads to the end of stream.
@@ -152,7 +152,7 @@ the refusal must leave the first serve's body count untouched.
 and invokes `Conn.servePinned` on it.
 
 **Boundary.** One ordinary connection is accepted by public `Listener.accept` inside a caller-owned
-`Runtime.spawnCallerLane` and served as the positive control. A second connection is accepted directly from the
+`Runtime.Spawn.spawnCallerLane` and served as the positive control. A second connection is accepted directly from the
 public group listener and offered to `Conn.servePinned`.
 
 **Given.** The group listener is started on its own ephemeral loopback port; both peers are connected before the

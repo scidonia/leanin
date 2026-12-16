@@ -98,21 +98,24 @@ private def guardOpen {α : Type} (impl : ClientImpl) (op : String) (run : Unit 
     else (run ()).step k ctx⟩
 
 /-- **Open a UDP datagram client** bound to `addr`. The runtime allocates the handle; a failed bind is an
-`IO.Error` naming the native cause. -/
+`IO.Error` naming the native cause.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def «open» (addr : Std.Net.SocketAddress) : Async Client := do
   let sock ← Runtime.Io.udpBind addr
   let state ← monadLift (Std.Mutex.new ({} : ClientState) : IO (Std.Mutex ClientState))
   return Client.ofImpl { sock := sock, state := state }
 
 /-- **Send one datagram** to `target`. Datagram delivery is the kernel's: this completes when the native send
-reports its status and promises no reliability or ordering. -/
+reports its status and promises no reliability or ordering.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Client.sendTo (s : Client) (payload : ByteArray) (target : Std.Net.SocketAddress) : Async Unit :=
   let impl := Client.toImpl s
   guardOpen impl "sendTo" fun _ => Runtime.Io.UdpSocket.sendTo impl.sock payload target
 
 /-- **Receive one datagram**, bounded by `maxSize`. `none` is reserved for the open socket's terminal state:
 an in-flight receive settled by `close`, or the owning loop gone. A second concurrent receive is refused with a
-busy error; a closed handle is refused loudly. -/
+busy error; a closed handle is refused loudly.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Client.recvFrom (s : Client) (maxSize : Nat) : Async (Option RecvFrom) :=
   let impl := Client.toImpl s
   ⟨fun k ctx => do
@@ -141,7 +144,8 @@ def Client.recvFrom (s : Client) (maxSize : Nat) : Async (Option RecvFrom) :=
             k out ctx') ctx⟩
 
 /-- **Close the client**, awaiting the native close acknowledgement. An outstanding receive is settled as
-`none`; a client that is already closed returns without a second close. -/
+`none`; a client that is already closed returns without a second close.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Client.close (s : Client) : Async Unit :=
   let impl := Client.toImpl s
   ⟨fun k ctx => do
@@ -158,7 +162,8 @@ def Client.close (s : Client) : Async Unit :=
           | .error e => if udpTerminal e then .ok () else .error e) ctx') ctx⟩
 
 /-- Read the endpoint this client is bound to. A closed handle fails loudly with the operation's closed voice;
-the observation changes no socket state. -/
+the observation changes no socket state.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Client.localAddr (s : Client) : IO Std.Net.SocketAddress := do
   let impl := Client.toImpl s
   let closed ← impl.state.atomically do pure (← get).closed
@@ -289,7 +294,8 @@ private def ownerRefusal (impl : Impl) (ctx : Task.Ctx) (op : String) :
 
 /-- **Open a pinned datagram client** bound to `addr`. The step must carry an owner-stop capability and fire
 on that capability's registered lane; the capability and normalized worker index are captured here, and the
-bind's completion is delivered on the owner lane. -/
+bind's completion is delivered on the owner lane.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def «open» (addr : Std.Net.SocketAddress) : Task.EAsync LeanIn.Net.Error PinnedClient :=
   ⟨fun k ctx => do
     match ctx.ownerStop with
@@ -313,7 +319,8 @@ def «open» (addr : Std.Net.SocketAddress) : Task.EAsync LeanIn.Net.Error Pinne
             k (.error (.io "Udp.PinnedClient.open: the step carries no current firing identity")) ctx⟩
 
 /-- **Send one datagram** to `target` on the owner lane. A foreign firing lane is refused with the exact
-`Udp.PinnedClient.sendTo` owner-refusal sentence before any lifecycle check or native submission. -/
+`Udp.PinnedClient.sendTo` owner-refusal sentence before any lifecycle check or native submission.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def sendTo (pc : PinnedClient) (payload : ByteArray) (target : Std.Net.SocketAddress) :
     Task.EAsync LeanIn.Net.Error Unit :=
   ⟨fun k ctx => do
@@ -332,7 +339,8 @@ def sendTo (pc : PinnedClient) (payload : ByteArray) (target : Std.Net.SocketAdd
 
 /-- **Receive one datagram**, bounded by `maxSize`, on the owner lane. One receive is admitted at a time; a
 foreign firing lane is refused with the exact `Udp.PinnedClient.recvFrom` owner-refusal sentence before any
-lifecycle or native work. `none` is the terminal answer of an armed receive settled by close or a gone loop. -/
+lifecycle or native work. `none` is the terminal answer of an armed receive settled by close or a gone loop.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recvFrom (pc : PinnedClient) (maxSize : Nat) :
     Task.EAsync LeanIn.Net.Error (Option RecvFrom) :=
   ⟨fun k ctx => do
@@ -386,7 +394,8 @@ private def unroutableCloseError : LeanIn.Net.Error :=
 flight join its result through the owner-stop registration or typed shared-admission route they carry, and a
 call on a released handle is a no-op. A failed attempt leaves the handle unreleased so a later call leads a fresh
 attempt rather than reporting success for a socket that is still open. An armed receive is settled as `none` by
-the native close. -/
+the native close.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def close (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit :=
   ⟨fun k ctx => do
     let impl := toImpl pc
@@ -467,7 +476,8 @@ def close (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit :=
                 k result ctx2) ctx⟩
 
 /-- Read the endpoint this client is bound to. A closed handle fails loudly with the operation's closed voice;
-the observation changes no socket state. -/
+the observation changes no socket state.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def localAddr (pc : PinnedClient) : IO Std.Net.SocketAddress := do
   let impl := toImpl pc
   let closed ← impl.state.atomically do pure (← get).closed

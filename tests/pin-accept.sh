@@ -11,7 +11,7 @@
 #   nix develop -c bash tests/pin-accept.sh PA1
 #
 # PA1: an ordinary connection accepted by public `Listener.accept` inside a caller-owned
-# `Runtime.spawnCallerLane` is served with `Conn.servePinned`; the body entry and the receive and send
+# `Runtime.Spawn.spawnCallerLane` is served with `Conn.servePinned`; the body entry and the receive and send
 # completions are the accepting loop's thread, and the peer's bytes and the handler's bytes cross unchanged.
 #
 # PA2: a control connection is served on its caller-owned route; a second accepted connection is handed

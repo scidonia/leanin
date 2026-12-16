@@ -7,6 +7,7 @@ public import LeanIn.Test.Send
 public import LeanIn.Test.ExecutorNarrowing
 public import LeanIn.Exe.PinnedLaneBench
 public import LeanIn.Exe.SelfStdioDriver
+public import LeanIn.Exe.LoopBoundaryDriver
 
 public section
 
@@ -17,6 +18,7 @@ def main (args : List String) : IO UInt32 :=
   match args with
   | "--pinned-lane-bench" :: rest => LeanIn.Exe.PinnedLaneBench.run rest
   | "--self-stdio" :: rest => LeanIn.Exe.SelfStdioDriver.run rest
+  | "--loop-boundary" :: rest => LeanIn.Exe.LoopBoundaryDriver.run rest
   | _ => LeanIn.Test.main args
 
 end

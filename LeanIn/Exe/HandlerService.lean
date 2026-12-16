@@ -115,6 +115,19 @@ async def hs5Handler (u : Unit) (payload : ByteArray) : ByteArray := do
 
 -- ===================== HS1 =====================
 
+/-- The HS1 driver program: accept the request, drain the service, and report the outstanding count. -/
+async def hs1Prog (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (svc : Service.Service ByteArray ByteArray IO.Error) : Nat := do
+  let acc : Service.AcceptResult := await (LeanIn.Async.awaitOp push (Service.accept svc "req".toUTF8))
+  match acc with
+  | .accepted _ => pure ()
+  | .full => throw (IO.userError "HS1: the accept was refused; the dispatch queue is full")
+  | .closed => throw (IO.userError "HS1: the accept was refused")
+  await (LeanIn.Async.awaitOp push (Service.drain svc))
+  let outstanding : Nat :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (Service.outstanding svc)))
+  return outstanding
+
 /-- A handler awaits a timer and returns its answer; the service publishes it. -/
 private def runHs1 : IO Bool := do
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
@@ -127,15 +140,7 @@ private def runHs1 : IO Bool := do
   let publish : ByteArray → LeanIn.Task.EAsync IO.Error Unit := fun res =>
     LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (published.modify (· ++ [res])))
   let svc ← Service.new handler publish (fun f => faults.modify (· ++ [faultName f])) (Runtime.sharedPush e) 4
-  let prog : LeanIn.Task.EAsync IO.Error Nat := do
-    let acc ← liftA (Service.accept svc "req".toUTF8)
-    let _entry ← match acc with
-      | .accepted entry => pure entry
-      | .full => throw (IO.userError "HS1: the accept was refused; the dispatch queue is full")
-      | .closed => throw (IO.userError "HS1: the accept was refused")
-    liftA (Service.drain svc)
-    liftIO (Service.outstanding svc)
-  match ← Runtime.runVirtual hc e prog with
+  match ← Runtime.runVirtual hc e (hs1Prog () (Runtime.sharedPush e) svc) with
   | .error err =>
       IO.eprintln s!"HS1 driver failed: {err}"
       return false
@@ -279,6 +284,28 @@ structure RrReq where
   payload : ByteArray
   reply : LeanIn.Task.Task ByteArray
 
+/-- The HS4 driver program: accept, yield one harness-clock turn, resolve the reply, drain, and report the
+publication log and outstanding count. -/
+async def hs4Prog (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (svc : Service.Service RrReq ByteArray IO.Error) (clock : Runtime.Clock)
+    (reply : LeanIn.Task.Task ByteArray) (published : IO.Ref (List ByteArray)) :
+    List ByteArray × Nat := do
+  let req : RrReq := { payload := "req-".toUTF8, reply := reply }
+  let acc : Service.AcceptResult := await (LeanIn.Async.awaitOp push (Service.accept svc req))
+  match acc with
+  | .accepted _ => pure ()
+  | .full => throw (IO.userError "HS4: the accept was refused; the dispatch queue is full")
+  | .closed => throw (IO.userError "HS4: the accept was refused")
+  let _turn : Unit :=
+    await (LeanIn.Runtime.Io.sleepRaw clock.schedule (0 : Std.Time.Millisecond.Offset))
+  LeanIn.Task.Join.resolve reply.cell push "pong".toUTF8
+  await (LeanIn.Async.awaitOp push (Service.drain svc))
+  let log : List ByteArray :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO published.get))
+  let pending : Nat :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (Service.outstanding svc)))
+  return (log, pending)
+
 /-- A handler awaits a request/reply-shaped operation and uses the response. -/
 private def runHs4 : IO Bool := do
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
@@ -294,20 +321,8 @@ private def runHs4 : IO Bool := do
     (fun res => LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (published.modify (· ++ [res]))))
     (fun f => faults.modify (· ++ [faultName f])) (Runtime.sharedPush e) 4 :
       IO (Service.Service RrReq ByteArray IO.Error))
-  let prog : LeanIn.Task.EAsync IO.Error (List ByteArray × Nat) := do
-    let req : RrReq := { payload := "req-".toUTF8, reply := reply }
-    let acc ← liftA (Service.accept svc req)
-    let _entry ← match acc with
-      | .accepted entry => pure entry
-      | .full => throw (IO.userError "HS4: the accept was refused; the dispatch queue is full")
-      | .closed => throw (IO.userError "HS4: the accept was refused")
-    let _ : Unit ← yield0 clock
-    liftIO (resolveTask e reply "pong".toUTF8)
-    liftA (Service.drain svc)
-    let log ← liftIO published.get
-    let pending ← liftIO (Service.outstanding svc)
-    return (log, pending)
-  match ← Runtime.runVirtual hc e prog with
+  match ← Runtime.runVirtual hc e
+      (hs4Prog () (Runtime.sharedPush e) svc clock reply published) with
   | .error err =>
       IO.eprintln s!"HS4 driver failed: {err}"
       return false
@@ -318,6 +333,31 @@ private def runHs4 : IO Bool := do
       return ok
 
 -- ===================== HS5 =====================
+
+/-- The HS5 driver program: accept the failing and succeeding requests, drain, and report the publication
+log, fault log, and outstanding count. -/
+async def hs5Prog (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (svc : Service.Service ByteArray ByteArray IO.Error)
+    (published : IO.Ref (List ByteArray)) (faults : IO.Ref (List String)) :
+    List ByteArray × List String × Nat := do
+  let accF : Service.AcceptResult := await (LeanIn.Async.awaitOp push (Service.accept svc "fail".toUTF8))
+  match accF with
+  | .accepted _ => pure ()
+  | .full => throw (IO.userError "HS5: the failing accept was refused; the dispatch queue is full")
+  | .closed => throw (IO.userError "HS5: the failing accept was refused")
+  let accO : Service.AcceptResult := await (LeanIn.Async.awaitOp push (Service.accept svc "ok".toUTF8))
+  match accO with
+  | .accepted _ => pure ()
+  | .full => throw (IO.userError "HS5: the succeeding accept was refused; the dispatch queue is full")
+  | .closed => throw (IO.userError "HS5: the succeeding accept was refused")
+  await (LeanIn.Async.awaitOp push (Service.drain svc))
+  let log : List ByteArray :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO published.get))
+  let faultLog : List String :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO faults.get))
+  let pending : Nat :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (Service.outstanding svc)))
+  return (log, faultLog, pending)
 
 /-- A failing handler reports on the fault channel and publishes nothing; a succeeding handler on the same
 service publishes through the same detector. -/
@@ -332,23 +372,8 @@ private def runHs5 : IO Bool := do
     (fun res => LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (published.modify (· ++ [res]))))
     (fun f => faults.modify (· ++ [faultName f])) (Runtime.sharedPush e) 4 :
       IO (Service.Service ByteArray ByteArray IO.Error))
-  let prog : LeanIn.Task.EAsync IO.Error (List ByteArray × List String × Nat) := do
-    let accF ← liftA (Service.accept svc "fail".toUTF8)
-    let _entryF ← match accF with
-      | .accepted entry => pure entry
-      | .full => throw (IO.userError "HS5: the failing accept was refused; the dispatch queue is full")
-      | .closed => throw (IO.userError "HS5: the failing accept was refused")
-    let accO ← liftA (Service.accept svc "ok".toUTF8)
-    let _entryO ← match accO with
-      | .accepted entry => pure entry
-      | .full => throw (IO.userError "HS5: the succeeding accept was refused; the dispatch queue is full")
-      | .closed => throw (IO.userError "HS5: the succeeding accept was refused")
-    liftA (Service.drain svc)
-    let log ← liftIO published.get
-    let faultLog ← liftIO faults.get
-    let pending ← liftIO (Service.outstanding svc)
-    return (log, faultLog, pending)
-  match ← Runtime.runVirtual hc e prog with
+  match ← Runtime.runVirtual hc e
+      (hs5Prog () (Runtime.sharedPush e) svc published faults) with
   | .error err =>
       IO.eprintln s!"HS5 driver failed: {err}"
       return false

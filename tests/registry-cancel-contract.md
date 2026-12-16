@@ -94,7 +94,7 @@ whole registry membership through the registry in one operation — is genuinely
 name. Base observation: the complete public surface of `LeanIn/Task/Registry.lean` at base is `new`, `add`,
 `spawn`, `size`, `joinAll`, `joinAllFirstError` and `drain`; none cancels. `drain` takes and awaits its
 membership and does not cancel; the module docstring states that cancelling what the registry holds is the
-caller's per-item `Task.cancel`/`Runtime.cancel`; and `docs/interface.md:242` records the absence as deliberate
+caller's per-item `Task.cancel`/`Runtime.Leaf.cancel`; and `docs/interface.md:242` records the absence as deliberate
 ("No `shutdown` and no abort-all on the registry … this is D18's open item"). The equivalent-exposure check
 carries an affirmative control with the same instrument: the `controls` executable driven through a
 record-reading shell fixture detects membership cancellation where it exists — `JoinSet.abortAll`

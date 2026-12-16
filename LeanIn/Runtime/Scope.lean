@@ -74,12 +74,14 @@ private def Scope.toImpl (s : Scope) : ScopeImpl := scopeSpec.toImpl s
 
 namespace Scope
 
+/-- **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def new : IO Scope := do
   let cancel ← Task.Cancel.new
   let state ← Std.Mutex.new ({} : ScopeState)
   return Scope.ofImpl { id := 0, cancel := cancel, parent := none, state := state }
 
-/-- Register a timer retirement; the returned action removes it (a normal fire or abort). -/
+/-- Register a timer retirement; the returned action removes it (a normal fire or abort).
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def addWait (s : Scope) (retire : IO Unit) : IO (IO Unit) := do
   let si := Scope.toImpl s
   let id ← si.state.atomically do
@@ -89,12 +91,14 @@ def addWait (s : Scope) (retire : IO Unit) : IO (IO Unit) := do
     return id
   return (si.state.atomically (modify (fun st => { st with waits := st.waits.filter (·.1 != id) })) : IO Unit)
 
-/-- Register cleanup to run on the scope's single exit. -/
+/-- Register cleanup to run on the scope's single exit.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def onExit (s : Scope) (act : IO Unit) : IO Unit :=
   (Scope.toImpl s).state.atomically (modify (fun st => { st with exits := act :: st.exits }))
 
 /-- Cancel: set the token, take the live timers and children, then retire the timers and cancel the children.
-Their abort continuations (or the interpreter's next step) deliver the abort; `exit` then runs cleanup once. -/
+Their abort continuations (or the interpreter's next step) deliver the abort; `exit` then runs cleanup once.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def cancelNow (s : Scope) : IO Unit := do
   let si := Scope.toImpl s
   Task.Cancel.set si.cancel
@@ -106,7 +110,8 @@ def cancelNow (s : Scope) : IO Unit := do
   for cancelChild in children do cancelChild
 
 /-- Whether the scope's cancellation has been published. The token itself stays private: this is the one bit
-an interpreter's per-step check needs. -/
+an interpreter's per-step check needs.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def cancelled? (s : Scope) : IO Bool :=
   Task.Cancel.isSet (Scope.toImpl s).cancel
 
@@ -115,7 +120,8 @@ publishes, so a cancellation that lands before the timer is dequeued selects `on
 computation to abort at a later interpreter step. The timer's retirement is registered with the scope, so a
 later `cancelNow` retires it; that registration is dropped before either continuation runs. A cancellation that
 outpaced the registration retired nothing, so it is applied here — on this thread — which runs `onCancel` with
-this timer's own reason. -/
+this timer's own reason.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def scheduleCancel (s : Scope) (clock : Clock) (d : Std.Time.Millisecond.Offset)
     (fire onCancel : IO Unit) : IO Unit := do
   let cancel := (Scope.toImpl s).cancel
@@ -132,7 +138,8 @@ def scheduleCancel (s : Scope) (clock : Clock) (d : Std.Time.Millisecond.Offset)
   -- A cancel that took the wait list before this registration still owns the token.
   if ← Task.Cancel.isSet cancel then retire
 
-/-- A child scope: it is cancelled with its parent and unregisters itself when it exits. -/
+/-- A child scope: it is cancelled with its parent and unregisters itself when it exits.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def child (p : Scope) : IO Scope := do
   let pi := Scope.toImpl p
   let c ← Scope.new
@@ -145,7 +152,8 @@ def child (p : Scope) : IO Scope := do
   return Scope.ofImpl { ci with id := id, parent := some pi.state }
 
 /-- First request for the cancellation abort. False once one was delivered, so a step and a timer cannot both
-run the abort continuation. -/
+run the abort continuation.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def claimCancel (s : Scope) : IO Bool := do
   (Scope.toImpl s).state.atomically do
     let st ← get
@@ -154,7 +162,8 @@ def claimCancel (s : Scope) : IO Bool := do
     return true
 
 /-- Run the cleanup list once. A second call, whether from another terminal path or an explicit call, does
-nothing. -/
+nothing.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def exit (s : Scope) : IO Unit := do
   let si := Scope.toImpl s
   let exits? ← si.state.atomically do

@@ -130,7 +130,7 @@ async def amDelayed (c : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
 
 ## What you can await
 
-The classifier accepts a closed set of syntax forms. It knows the built-in socket, timer, cell, machine and interface cases; `awaitOp` takes its result type from the selected `Awaitable`, so a bound value live across a suspension needs an ascription ([Async:552–640](../../LeanIn/Async.lean#L552-L640), [Async:467–530](../../LeanIn/Async.lean#L467-L530), [Async:817–841](../../LeanIn/Async.lean#L817-L841), [Async:897–920](../../LeanIn/Async.lean#L897-L920)). The everyday forms are the socket and timer operations:
+The classifier accepts a closed set of syntax forms. The naming convention for these forms and the per-verb awaitability table for the whole effect surface are stated once in [the interface page](../interface.md#naming-and-awaitability). It knows the built-in socket, timer, cell, machine and interface cases; `awaitOp` takes its result type from the selected `Awaitable`, so a bound value live across a suspension needs an ascription ([Async:552–640](../../LeanIn/Async.lean#L552-L640), [Async:467–530](../../LeanIn/Async.lean#L467-L530), [Async:817–841](../../LeanIn/Async.lean#L817-L841), [Async:897–920](../../LeanIn/Async.lean#L897-L920)). The everyday forms are the socket and timer operations:
 
 | form                                                           | resumes with                                     |
 | -------------------------------------------------------------- | ------------------------------------------------ |
@@ -194,6 +194,8 @@ async def amBoth (c : LeanIn.Runtime.Conn) (push : LeanIn.Task.Item → BaseIO U
 Both children are submitted through `push` before the parent waits on either; their timer waits can overlap if the supplied `push` runs both first steps while those timers are pending. A child's failure arrives as `.error` in its cell, and this parent rethrows it instead of discarding it.
 
 `selectRaw` races two cells of one type: the first to resolve resumes the waiter with its index and value, and the other's resolution is ignored — the selector does not cancel the other producer ([VM:118–149](../../LeanIn/Runtime/VM.lean#L118-L149)). The guide's timer example is a case where the loser's timer still fires ([async-guide:197](../async-guide.md#L197-L197)); the code does not promise more than that for an arbitrary producer, and a producer that must stop needs its own cancellation, which [05 — Cancellation](05-cancellation.md) covers.
+
+**Consumer contracts when an arm has effects.** The first-wins claim discards a mid-completion loser's result, and a losing read's bytes were consumed and are dropped ([Net:1054–1057](../../LeanIn/Runtime/Net.lean#L1054-L1057)), so a raced arm with side effects must stash its outcome in a `Task.Join` cell before the arm returns and the consumer awaits that retained cell instead. A parked losing read is never reticketed: a fresh read admitted while a loser is parked retickets the connection's read slot to itself, and the earlier parked read never completes ([Net:1067–1071](../../LeanIn/Runtime/Net.lean#L1067-L1071), [Net:1203–1207](../../LeanIn/Runtime/Net.lean#L1203-L1207)). The consumer case that engineered and verified both contracts is `packages/transport-leanin/TransportLeanin/H2/Outbound.lean` in `scidonia/sc-http-lean` at revision `200560a` (`race2ReadArm` `:1017-1028`, `laneLoop` outstanding-read threading `:1312-1365`; cited by path and revision because its line numbers belong to that revision).
 
 ## Results, failure, and running it
 

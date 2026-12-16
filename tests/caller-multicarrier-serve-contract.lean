@@ -5,7 +5,7 @@ import LeanIn
 
 A standalone LeanIn application caller, run from `tests/caller-multicarrier-serve-contract.sh`. It creates one
 carrier loop with `Runtime.withCarrierLoop`, keeps worker `0`'s LIFO slot occupied with a caller-thread pump that
-drives that loop (`lp.driveOnce true; e.tickFor 0; Runtime.spawn e .high next`), starts exactly one carrier at
+drives that loop (`lp.driveOnce true; e.tickFor 0; Runtime.Spawn.spawn e .high next`), starts exactly one carrier at
 index `1`, and serves one listener through `Runtime.serveShared` on the same loop. The handler sends a fixed
 readiness chunk, waits for the fixture client's request through the public `Conn.recv`, sends a fixed
 response, and records the thread each observation ran on. After the route returns the caller issues one more
@@ -64,7 +64,7 @@ private partial def pumpStep {cap : Nat} (e : LeanIn.Runtime.Executor cap)
       let _ ← lp.driveOnce true
       e.tickFor 0
       if ← readFlag enabled then do
-        let _ ← LeanIn.Runtime.spawn e .high (pumpStep e lp enabled stopped)
+        let _ ← LeanIn.Runtime.Spawn.spawn e .high (pumpStep e lp enabled stopped)
         k () ctx
       else do
         LeanIn.Task.Join.resolve stopped ctx.resume ()
@@ -183,7 +183,7 @@ private def runCase (announcePath : String) : IO UInt32 := do
           return .error s!"the loop owner control failed: loop owner {loopOwner}, calling thread {callerTid}"
         -- The pump's first step is a worker-0 `.high` task; the carrier starts after it, so the base route's
         -- shared body cannot displace the pump from worker 0's LIFO slot.
-        let _ ← LeanIn.Runtime.spawn e .high (pumpStep e lp enabled stopped)
+        let _ ← LeanIn.Runtime.Spawn.spawn e .high (pumpStep e lp enabled stopped)
         let carsRef ← IO.mkRef (none : Option (LeanIn.Runtime.Carriers 256))
         let outcome : Except String ServeReport ←
           try

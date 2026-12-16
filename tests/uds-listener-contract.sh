@@ -529,10 +529,10 @@ private def uds2 (path : ByteArray) : IO UInt32 := do
   let bound ← Latch.new
   let serverDone ← Latch.new
   let clientDone ← Latch.new
-  let _ ← LeanIn.Runtime.spawnCallerLane eS
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane eS
     (guarded serverFields serverDone (uds2Server path bound serverFields))
   bound.wait
-  let _ ← LeanIn.Runtime.spawnCallerLane eC
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane eC
     (guarded clientFields clientDone (uds2Client path bound clientFields))
   clientDone.wait
   serverDone.wait
@@ -630,10 +630,10 @@ private def uds3 (path : ByteArray) : IO UInt32 := do
   let bound ← Latch.new
   let serverDone ← Latch.new
   let clientDone ← Latch.new
-  let _ ← LeanIn.Runtime.spawnCallerLane eS
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane eS
     (guarded serverFields serverDone (uds3Server eS path bound serverFields))
   bound.wait
-  let _ ← LeanIn.Runtime.spawnCallerLane eC
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane eC
     (guarded clientFields clientDone (uds3Client path bound clientFields))
   clientDone.wait
   serverDone.wait
@@ -881,10 +881,10 @@ private def ua2b (path : ByteArray) (marker : String) : IO UInt32 := do
   let acceptorDone ← Latch.new
   let closerDone ← Latch.new
   let holder ← IO.mkRef (none : Option LeanIn.Net.Unix.Listener)
-  let _ ← LeanIn.Runtime.spawnCallerLane e
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane e
     (guarded fields acceptorDone (ua2bAcceptor path bound holder fields))
   bound.wait
-  let _ ← LeanIn.Runtime.spawnCallerLane e
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane e
     (guarded fields closerDone (ua2bCloser bound marker holder fields))
   closerDone.wait
   acceptorDone.wait

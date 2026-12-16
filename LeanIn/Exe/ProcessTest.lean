@@ -592,7 +592,7 @@ private def runCarrierProgram {cap : Nat} (e : LeanIn.Runtime.Executor cap)
       ioE (failure.set (some (toString err)))
     ioE done.signal
   try
-    let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+    let _ ← LeanIn.Runtime.Spawn.spawnCallerLane e guarded
     done.wait
     match ← failure.get with
     | some msg => pure (.error (.scenario msg))

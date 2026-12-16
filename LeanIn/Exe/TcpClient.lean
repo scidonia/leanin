@@ -43,6 +43,11 @@ The additional modes are the public boundaries `tests/tcp-client-contract.sh` dr
   (`PinnedConn.recv`) against a channel await with `Pinned.race2`: channel-wins with the parked loser read later
   completing and discarded, read-wins with the channel arm left parked, and a two-carrier episode whose
   channel producer runs on another carrier and settles the race exactly once.
+* `phc1 <refusePort> <servePort> <a|b>` — connect through a scripted two-address resolver whose order starts with
+  the refusing port (`a`) or the tagging echo port (`b`), exchange `hello`, and report which tagged address served
+  it and whether it is the second scripted entry.
+* `phc2 <targetPort> <budgetMs> <dnsMs>` — connect through a scripted resolver that sleeps `dnsMs` on the live
+  clock before answering, and report the typed failure with the monotonic elapsed milliseconds around the connect.
 -/
 
 open LeanIn
@@ -143,6 +148,19 @@ private def failureResolver (message : String) : LeanIn.Net.Resolver :=
 
 private def emptyResolver : LeanIn.Net.Resolver :=
   { resolve := fun _ _ => pure (#[] : Array LeanIn.Net.Resolved) }
+
+private def phcFailoverResolver (refusePort servePort : UInt16) (first : String) :
+    LeanIn.Net.Resolver :=
+  let a := LeanIn.Net.Resolved.ofAddress (Runtime.loopback refusePort)
+  let b := LeanIn.Net.Resolved.ofAddress (Runtime.loopback servePort)
+  let order := if first == "a" then #[a, b] else #[b, a]
+  { resolve := fun _ _ => pure order }
+
+private def phcDnsDelayResolver (clock : Runtime.Clock) (port : UInt16) (dnsMs : Nat) :
+    LeanIn.Net.Resolver :=
+  { resolve := fun _ _ => do
+      let _ ← LeanIn.Task.EAsync.ofAsync (clock.sleep (Std.Time.Millisecond.Offset.ofNat dnsMs))
+      pure #[LeanIn.Net.Resolved.ofAddress (Runtime.loopback port)] }
 
 private def parkedResolver : IO LeanIn.Net.Resolver := do
   let cell ← LeanIn.Task.Join.new
@@ -1863,6 +1881,54 @@ private def runClose (port : UInt16) : IO UInt32 :=
     let b4 := if writeAfter then "yes" else "no"
     ioNet (IO.println s!"tcpClient|close|readBefore={b1}|writeBefore={b2}|readAfter={b3}|writeAfter={b4}")
 
+/-- `phc1 <refusePort> <servePort> <first>`: connect through the scripted two-address resolver, exchange one
+`hello`, and report which scripted address's tag served the exchange and whether it is the second entry. -/
+private def runPhc1 (refusePort servePort : UInt16) (first : String) : IO UInt32 := do
+  if first != "a" && first != "b" then
+    IO.eprintln "usage: tcpClient phc1 <refusePort> <servePort> <a|b>"
+    return 2
+  runCarrierTyped do
+    let resolver := phcFailoverResolver refusePort servePort first
+    let expect := if first == "a" then "b" else "a"
+    let result ← captureNet (LeanIn.Net.Tcp.PinnedClient.connectHost "pinned.test" servePort 10000 resolver)
+    match result with
+    | .ok pc =>
+        let _ ← LeanIn.Net.Tcp.PinnedClient.send pc "hello".toUTF8
+        match ← LeanIn.Net.Tcp.PinnedClient.recv pc 4096 with
+        | some bytes =>
+            let received := String.fromUTF8! bytes
+            let _ ← LeanIn.Net.Tcp.PinnedClient.close pc
+            let servedBy :=
+              if received.startsWith "A:" then "a"
+              else if received.startsWith "B:" then "b"
+              else "none"
+            let matched := if servedBy == expect then "yes" else "no"
+            ioNet (IO.println s!"tcpClient|phc1|order={first}|connectError=none|received={received}|servedBy={servedBy}|expect={expect}|match={matched}")
+        | none =>
+            let _ ← LeanIn.Net.Tcp.PinnedClient.close pc
+            throw (.io "tcpClient: EOF instead of the phc1 echo")
+    | .error err =>
+        ioNet (IO.println s!"tcpClient|phc1|order={first}|connectError={modeErrorName err}|received=none|servedBy=none|expect={expect}|match=no")
+
+/-- `phc2 <targetPort> <budgetMs> <dnsMs>`: connect through the scripted resolver that sleeps `dnsMs` on the live
+clock before answering, and report the typed failure and the monotonic elapsed milliseconds around the connect. -/
+private def runPhc2 (targetPort : UInt16) (budgetMs : Nat) (dnsMs : Nat) : IO UInt32 :=
+  runCarrierTyped do
+    let hooks ← ioNet Runtime.Hooks.new
+    let clock := Runtime.Clock.live hooks
+    let resolver := phcDnsDelayResolver clock targetPort dnsMs
+    let start ← ioNet IO.monoNanosNow
+    let result ← captureNet (LeanIn.Net.Tcp.PinnedClient.connectHostWithClock
+      "pinned.test" targetPort clock (Std.Time.Millisecond.Offset.ofNat budgetMs) resolver)
+    let stop ← ioNet IO.monoNanosNow
+    let elapsedMs := (stop - start) / 1000000
+    match result with
+    | .ok pc =>
+        let _ ← captureNet (LeanIn.Net.Tcp.PinnedClient.close pc)
+        ioNet (IO.println s!"tcpClient|phc2|connectError=none|elapsedMs={elapsedMs}|budgetMs={budgetMs}|dnsMs={dnsMs}")
+    | .error err =>
+        ioNet (IO.println s!"tcpClient|phc2|connectError={modeErrorName err}|elapsedMs={elapsedMs}|budgetMs={budgetMs}|dnsMs={dnsMs}")
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | "v6" :: p :: m :: _ =>
@@ -1883,6 +1949,10 @@ public def main (args : List String) : IO UInt32 := do
       return ← runPinnedHostDeadline ((p.toNat?.getD 0).toUInt16) (ms.toNat?.getD 0)
   | "pinnedhostempty" :: p :: _ =>
       return ← runPinnedHostEmpty ((p.toNat?.getD 0).toUInt16)
+  | "phc1" :: refusePort :: servePort :: first :: _ =>
+      return ← runPhc1 ((refusePort.toNat?.getD 0).toUInt16) ((servePort.toNat?.getD 0).toUInt16) first
+  | "phc2" :: targetPort :: budgetMs :: dnsMs :: _ =>
+      return ← runPhc2 ((targetPort.toNat?.getD 0).toUInt16) (budgetMs.toNat?.getD 0) (dnsMs.toNat?.getD 0)
   | "pinnedbody" :: p :: _ =>
       return ← runPinnedBody ((p.toNat?.getD 0).toUInt16)
   | "pinnedbodylost" :: p :: _ =>

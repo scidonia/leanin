@@ -44,16 +44,20 @@ computation runs in the meantime, and the arm that is still executing is unaffec
 
 namespace LeanIn.Runtime
 
+namespace Time
+
 /-- **Sleep, awaited as one of ours.** The wait costs no carrier: the timer belongs to the installed clock and
 its completion enqueues our resume, so a carrier that is sleeping is a carrier that is parked. Under `Clock.live`
 that timer is libuv's; under a harness clock the wait is a list insertion and the fire is a virtual instant
-rather than a libuv timeout. -/
+rather than a libuv timeout.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def sleep (c : Clock) (d : Std.Time.Millisecond.Offset) : Task.Async Unit :=
   c.sleep d
 
 /-- **A computation that never finishes.** A step that registers no continuation and calls none is exactly
 that: nothing will ever schedule it again. It is what a timeout needs in order to actually time out, and it
-needs no clock to say so. -/
+needs no clock to say so.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def never {α : Type} : Task.Async α :=
   ⟨fun _ _ => pure ()⟩
 
@@ -94,7 +98,8 @@ runs on the loop thread, which owns no worker queue.
 
 **Limitation.** It takes no `Hooks`: its loser's leaf-seam registrations are retired only by `Hooks.compact`,
 and `pending` does not count them because their token is set; its winner's cancelled wheel entry is reaped at
-the deadline. -/
+the deadline.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def withTimeout (c : Clock) (d : Std.Time.Millisecond.Offset) (a : Task.Async α) :
     Task.Async (Option α) := do
   let cell ← Task.Join.new
@@ -138,7 +143,7 @@ the spawned computation and resolves `none` on the shared route. A winning compu
 token and invokes the retirement action `Clock.scheduleCancel` returned, dropping the wheel entry eagerly
 rather than leaving it for the deadline's sweep.
 
-**The loser is cancelled by the full `Runtime.cancel` protocol.** When the deadline wins, the computation's
+**The loser is cancelled by the full `Runtime.Leaf.cancel` protocol.** When the deadline wins, the computation's
 token is set, the pre-settlement withdrawal phase runs, its counted cleanup (`Async.finally` finalizers) runs
 exactly once, and `hooks.retire` removes its leaf-seam registrations. A caller therefore observes W5's laws:
 the loser's cell settles with its cancellation value exactly once after its counted cleanup completes, no step
@@ -149,7 +154,8 @@ Two loser classes follow from that protocol. A mid-leaf loser — one whose step
 submitted through `bindTask` — cannot be interrupted: the leaf finishes its own work and its result is
 discarded, because the resumed step is token-gated. A parked loser settles through its own operation's path,
 with no registration withdrawn: its token is set and its step is skipped, while the operation it waits on is
-not cancelled and its own completion path still settles it. -/
+not cancelled and its own completion path still settles it.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def withDeadline (hooks : Hooks) (c : Clock) (d : Std.Time.Millisecond.Offset) (a : Task.Async α) :
     Task.Async (Option α) := do
   let cell ← Task.Join.new
@@ -176,7 +182,7 @@ def withDeadline (hooks : Hooks) (c : Clock) (d : Std.Time.Millisecond.Offset) (
   -- nothing left to settle, whether the win preceded this arm's return or followed it.
   let retire ← c.scheduleCancel d deadlineCancel
     (do
-      cancel hooks computation shared ()
+      Leaf.cancel hooks computation shared ()
       Task.Join.resolveFirst cell shared none)
     (pure ())
   let retireNow ← (retirement.atomically do
@@ -192,6 +198,8 @@ def withDeadline (hooks : Hooks) (c : Clock) (d : Std.Time.Millisecond.Offset) (
     Task.Async.ofIO retire
   let token ← (Task.Cancel.new : IO Task.Cancel)
   Task.Async.await (show Task.Task (Option α) from ⟨cell, token⟩)
+
+end Time
 
 end LeanIn.Runtime
 
