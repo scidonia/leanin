@@ -127,7 +127,8 @@ error. The connection's delivery route is published before the connect returns, 
 refuses `Conn.servePinned` with the already-pinned refusal. The supplied executor names the owner lane the
 connect is verified against and supplies the connection's liveness check. Failures are the runtime's typed
 `ConnectFailure`: a deadline is `.timedOut`, a local validation, ownership or submission refusal is `.local`, and
-a libuv cause is `.failed`. -/
+a libuv cause is `.failed`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectPinned (e : Runtime.Executor cap) (path : ByteArray) (timeoutMs : UInt32 := 10000) :
     Task.EAsync Runtime.Io.ConnectFailure Runtime.PinnedConn :=
   Runtime.connectPipePinned e path timeoutMs
@@ -139,7 +140,8 @@ the accepting carrier's pinned delivery route before each body's first step, and
 `Runtime.PinnedConn → Runtime.Pinned Unit` on that carrier. Every body is awaited before the call returns, and a
 body's connection is closed when the body finishes or fails. The listener must be bound on the calling driver's
 own carrier loop; a connection constructed on a pinned owner route is refused by the same guards, and this route
-does not close the listener. -/
+does not close the listener.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def servePinned (e : Runtime.Executor cap) (hooks : Runtime.Hooks) (l : Listener) (n : Nat)
     (body : Runtime.PinnedConn → Runtime.Pinned Unit) : Task.EAsync IO.Error Unit :=
   Runtime.servePinnedJoin e hooks (Listener.toImpl l).inner n body

@@ -642,7 +642,7 @@ private structure Parked where
   ticket : UInt64
   cell : Task.Join (Except IO.Error Result)
   push : Task.Item → BaseIO Unit
-  /-- The computation that parked this operation, when it is attributable. `Runtime.cancel` withdraws the
+  /-- The computation that parked this operation, when it is attributable. `Runtime.Leaf.cancel` withdraws the
   registrations of the computation it cancels, so a resolution it abandoned cannot leave a cell for a later
   completion to resolve. Operations whose owner is not recorded carry `none`. -/
   owner : Option Task.Cancel := none
@@ -1302,7 +1302,8 @@ from the caller context.
 
 A connection installs its route exactly once: a second call is an invariant failure reported as an I/O error
 rather than a replacement, because a route that changed under a parked delivery would deliver it to the wrong
-carrier. -/
+carrier.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Conn.setDelivery (c : Conn)
     (ownerPush foreignPush : Task.Item → BaseIO Unit)
     (admissionPush : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none)
@@ -1808,7 +1809,8 @@ private def unpackSockAddr (raw : ByteArray) : Option Std.Net.SocketAddress :=
 
 /-- The peer's socket address, when the shim can read it. An IPv4 client accepted on a dual-stack socket is
 reported as its v4-mapped IPv6 address, because the kernel's peer address is `AF_INET6` there and is not
-normalized back to IPv4. -/
+normalized back to IPv4.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def peerAddr (c : Conn) : IO (Option Std.Net.SocketAddress) := do
   let ci := c.toImpl
   let raw ← npUvCtxPeerSnapshot ci.ctx ci.id
@@ -1949,7 +1951,8 @@ def WheelClockId : Type := (WheelClockId.spec).ty
 
 /-- A fresh harness-clock identity, distinct from every token handed out before it. The token is opaque: its
 representation stays in this module, so a caller cannot pair an identity already in use with a state of its
-own. -/
+own.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def WheelClockId.fresh : IO WheelClockId := (WheelClockId.spec).fresh
 
 /-- Whether two tokens name the same harness clock. Private: this is how a loop recognises the clock already
@@ -2194,7 +2197,8 @@ private def CarrierLoop.create (handle : UInt64) (owner : Option Nat) : IO Carri
 
 /-- **A loop with no owner yet**, for the carrier startup path: startup creates one per carrier before the
 carrier thread runs; that thread runs its start hook, records its own id, and only then records itself with
-`bindOwner`. Nothing drives the loop before that call. -/
+`bindOwner`. Nothing drives the loop before that call.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def CarrierLoop.newUnbound : IO CarrierLoop := do
   let handle ← npUvCtxNew
   if handle == 0 then
@@ -2204,7 +2208,8 @@ def CarrierLoop.newUnbound : IO CarrierLoop := do
 /-- Record the calling carrier as `l`'s owner. A loop has one owner; a second carrier claiming it is an error
 rather than a quiet takeover. The native owner record is published by the bind, and the Lean owner only after
 that succeeds; a failed bind (a freed or sealed context, one already bound to another thread, or a record that
-could not be allocated) leaves both unpublished. -/
+could not be allocated) leaves both unpublished.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def CarrierLoop.bindOwner (l : CarrierLoop) : IO Unit := do
   let tid := (← IO.getTID).toNat
   l.owner.atomically do
@@ -2221,7 +2226,8 @@ def CarrierLoop.bindOwner (l : CarrierLoop) : IO Unit := do
             s!"Io.CarrierLoop.bindOwner: the shim refused to bind the loop to carrier thread {tid}")
         set (some tid)
 
-/-- **A loop of the calling thread's own**: a fresh shim context, owned by this carrier, with empty Lean state. -/
+/-- **A loop of the calling thread's own**: a fresh shim context, owned by this carrier, with empty Lean state.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def CarrierLoop.new : IO CarrierLoop := do
   let l ← CarrierLoop.newUnbound
   l.bindOwner
@@ -2230,7 +2236,8 @@ def CarrierLoop.new : IO CarrierLoop := do
 /-- The native context handle this loop drives, for a caller that must name it. -/
 def CarrierLoop.nativeHandle (l : CarrierLoop) : UInt64 := l.handle
 
-/-- The carrier thread that owns this loop, when it has one. -/
+/-- The carrier thread that owns this loop, when it has one.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def CarrierLoop.ownerTid? (l : CarrierLoop) : IO (Option Nat) := l.owner.atomically do pure (← get)
 
 /-- The reading this loop's wheel compares deadlines against: the harness clock's virtual instant when one
@@ -2244,12 +2251,14 @@ private def CarrierLoop.wheelNow (l : CarrierLoop) : IO Nat := do
 /-- How many completed bounded poll-and-dispatch passes this loop's owner has run on its context
 (`np_uv_ctx_run_nowait` or `np_uv_ctx_run_once_timeout`, each counted after its dispatch pass). The
 foreign-stopper retirement window reads this completed count, so one advance means the wake's dispatch
-pass has finished; it is also reported by the per-loop observation. -/
+pass has finished; it is also reported by the per-loop observation.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def CarrierLoop.pollCount (l : CarrierLoop) : IO Nat :=
   l.polls.atomically do pure (← get)
 
 /-- The last terminal signal-waiter resolution or refusal this loop recorded, for the read-only per-loop
-observation. Read-only: it changes no loop state and no decision reads it. -/
+observation. Read-only: it changes no loop state and no decision reads it.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def CarrierLoop.signalWaiterObservation (l : CarrierLoop) : IO (Option SignalWaiterObservation) :=
   l.signalWaiterOutcome.atomically do pure (← get)
 
@@ -2281,7 +2290,8 @@ of its own native poll, but an owner parked in the executor's condition variable
 callback.
 
 This is an internal runtime implementation helper — the owner-wake bridge `Runtime.Basic` installs into — not
-supported consumer-facing API; its shape carries no downstream stability guarantee. -/
+supported consumer-facing API; its shape carries no downstream stability guarantee.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def CarrierLoop.installOwnerWake (l : CarrierLoop) (wake : BaseIO Unit) : IO Unit :=
   l.ownerWake.atomically do set (some wake)
 
@@ -2291,7 +2301,8 @@ runtime installed it, the executor park that the native wake does not reach. Thi
 push from there would recurse through the same hook.
 
 This is an internal helper local to `Runtime.Io` — this module's targeted owner wake — not supported
-consumer-facing API; its shape carries no downstream stability guarantee. -/
+consumer-facing API; its shape carries no downstream stability guarantee.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def wakeCarrierLoop (l : CarrierLoop) : BaseIO Unit := do
   npUvCtxWheelWake l.handle
   let wake ← l.ownerWake.atomically do pure (← get)
@@ -2350,7 +2361,8 @@ private initialize retiredResolve : Std.Mutex (Nat × Nat) ← Std.Mutex.new (0,
 
 /-- Record `l` as the calling carrier's loop and as a live loop keyed by its native handle. A thread has at
 most one current loop; registering a second replaces the first in the thread view, while the first stays live in
-the handle view until its own release succeeds. -/
+the handle view until its own release succeeds.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def registerCarrierLoop (l : CarrierLoop) : IO Unit := do
   let tid := (← IO.getTID).toNat
   carrierLoops.atomically do
@@ -2456,7 +2468,8 @@ carrier may be the one that will run the pushed item one loop-iteration earlier.
 loop — a displaced one included, so it cannot be stranded — and the registry's lock is held across the wakes.
 A successful release removes its loop in that same critical section, so no wake can name a context that has
 already gone. The default context is not in this registry: a caller that must reach it too composes this with
-`npUvWheelWake` (`Runtime.wakeOwnerLoops`). -/
+`npUvWheelWake` (`Runtime.wakeOwnerLoops`).
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def wakeCarrierLoops : BaseIO Unit :=
   carrierLoops.atomically do
     for p in (← get).byHandle do
@@ -2474,7 +2487,8 @@ private def CarrierLoop.requireOwner (l : CarrierLoop) : IO Unit := do
         throw (.userError s!"Io.CarrierLoop: a loop is driven only by its owning carrier thread ({tid}), not {here}")
 
 /-- Allocate the next connect token on this loop. A token names the waiter of one connect submitted on the
-loop, so two loops cannot consume each other's token space. -/
+loop, so two loops cannot consume each other's token space.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def CarrierLoop.nextToken (l : CarrierLoop) : IO UInt32 := do
   l.connectNext.modifyGet fun n => (n, n + 1)
 
@@ -2531,7 +2545,8 @@ The timer moves from `timerPending` into the wheel under the driver's hand-off, 
 `timerPending` lock across both halves, so it cannot miss a timer the driver is moving. A timer still queued or
 wheeled is removed here before its `onCancel` runs — a throwing continuation therefore cannot leave the timer
 behind for a later sweep — and a timer the driver has already taken as due is the driver's to fire or cancel by
-its token. -/
+its token.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def CarrierLoop.liveCancelTimer (l : CarrierLoop) (id : Nat) : IO Unit := do
   let (takenPending, takenWheel) ← l.timerPending.atomically do
     let ts ← get
@@ -2555,7 +2570,8 @@ def CarrierLoop.liveCancelTimer (l : CarrierLoop) (id : Nat) : IO Unit := do
 and this timer's identity, so retirement reaches the same pending/wheel pair and never reselects a loop by the
 calling thread. A loop a harness clock drives orders every deadline in its wheel against that clock's virtual
 reading, so a live deadline here would be compared against a number it was never measured on. The arm is
-refused loudly, before anything is queued; a loop with no harness clock keeps its ordinary live path. -/
+refused loudly, before anything is queued; a loop with no harness clock keeps its ordinary live path.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def CarrierLoop.liveScheduleCancel (l : CarrierLoop) (deadline : Nat) (cancel : Task.Cancel)
     (fire onCancel : IO Unit) : IO (IO Unit) := do
   let id ← l.timerNextId.modifyGet fun n => (n, n + 1)
@@ -2826,7 +2842,8 @@ delivered, or with `.error` naming the failing operation (`uv_signal_init` or `u
 carrying its signed status when the native setup failed. A refusal at creation or submission time
 resolves the arm entry itself with `.error` and yields no watcher handle. If the watcher is still armed
 when its loop stops, retirement resolves it with the typed teardown result `.ok 0`; delivery and
-retirement settle the cell first-wins, so it resolves exactly once. -/
+retirement settle the cell first-wins, so it resolves exactly once.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def SignalWatcher.await (w : SignalWatcher) : Task.Async (Except IO.Error Int) :=
   Task.Async.await w.task
 
@@ -2839,7 +2856,8 @@ kernel-semantics miss in the unarmed window.
 
 A shim refusal at creation or submission resolves this step with `.error` instead of yielding a handle;
 init/start failures reported by the loop resolve the handled watcher's `await` with the established
-`.error` shape. -/
+`.error` shape. **Entry-form classification:** plain-run-safe — the hypothesis that native-handle adoption requires a carrier loop fails here: arming falls back to the default context (context handle `0`) when the calling thread owns no loop; see `docs/interface.md` §7.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def armSignalWatcher (signum : Nat) : Task.Async (Except IO.Error SignalWatcher) :=
   ⟨fun k ctx => do
     let ctxHandle : UInt64 :=
@@ -2866,7 +2884,8 @@ def armSignalWatcher (signum : Nat) : Task.Async (Except IO.Error SignalWatcher)
 
 /-- **Await one delivery of `signum`**: arm a fresh one-shot watcher on the calling step's carrier loop
 (or the default context) and await its result. Re-arming is another call, and a signal delivered while
-no call is armed is not retroactively delivered. -/
+no call is armed is not retroactively delivered.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def awaitSignalOnce (signum : Nat) : Task.Async (Except IO.Error Int) := do
   match ← armSignalWatcher signum with
   | .ok w => SignalWatcher.await w
@@ -2964,7 +2983,8 @@ loop does with it: accepted into the channel, dropped because the channel was fu
 `dropCount`), or refused because the stream was closing. The accounting is therefore accepted +
 dropped-because-full + refused-because-closing = raises that landed while armed; on an open stream
 this reduces to delivered + wrapperDrops = armed raises, and a raise lost in the re-arm gap never
-reached the wrapper and is counted in neither. -/
+reached the wrapper and is counted in neither.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def signalChannel (signum capacity : Nat) : Task.Async (Except IO.Error SignalChannel) := do
   let channelResult : Except IO.Error (Task.Sync.Channel Nat) ←
     Task.Async.ofIO (try
@@ -2986,14 +3006,16 @@ def signalChannel (signum capacity : Nat) : Task.Async (Except IO.Error SignalCh
 /-- **Await the next delivery from a bounded-channel signal stream.** Queued deliveries are taken
 first; once the stream ends (its watcher retired on loop stop or a watcher setup error closed the
 channel) the result is `.closed`. A blocking receive parks the subscriber computation while the
-channel is empty and open. -/
+channel is empty and open.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def SignalChannel.recv (s : SignalChannel) : Task.Async (Task.Sync.RecvResult Nat) :=
   Task.Sync.Channel.recv s.channel
 
 /-- **The stream's drop counter**: how many deliveries arrived while the bounded channel was full and
 were dropped by the drop-with-counter overflow policy. It is readable from any thread at any time
 and increments once per wrapper-overflow drop; a raise lost in the re-arm gap is not counted because
-it never reached the wrapper. -/
+it never reached the wrapper.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def SignalChannel.dropCount (s : SignalChannel) : IO Nat :=
   s.dropped.atomically do pure (← get)
 
@@ -3002,7 +3024,8 @@ armed is counted once in `receivedCount`, whatever the loop does with it: accept
 dropped because the channel was full (also counted in `dropCount`), or refused because the stream was
 closing. The accounting is therefore accepted + dropped-because-full + refused-because-closing = raises
 that landed while armed; on an open stream this reduces to delivered + wrapperDrops = armed raises,
-and a raise lost in the re-arm gap never reached the wrapper and is counted in neither. -/
+and a raise lost in the re-arm gap never reached the wrapper and is counted in neither.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def SignalChannel.receivedCount (s : SignalChannel) : IO Nat :=
   s.received.atomically do pure (← get)
 
@@ -3091,7 +3114,8 @@ refusal to the target's adoption acknowledgement), and refuse a still-armed sign
 live child refuses before any timer, parked-operation or native mutation, so the caller can kill or await it and
 retry. Every continuation and resolution is attempted even when an earlier one throws, and the first such
 failure is raised once the cleanup is done. The loop stays usable for cleanup, which is what a teardown needs
-before its final drain. -/
+before its final drain.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def CarrierLoop.abortAll (l : CarrierLoop) : IO Unit := do
   let table? ← l.tableRef.get
   if let some table := table? then guardAndStopTable table
@@ -3273,15 +3297,16 @@ private def requireTicket (what : String) : IO UInt64 := do
   | some t => pure t
   | none   => throw (.userError s!"{what}: the registration-ticket space is exhausted")
 
-/-- **Park a raw completion** for the loop to run on completion (experiment path). -/
-def registerRaw (conn : UInt32) (op : Op) (resume : Except IO.Error Result → IO Unit) : IO Unit := do
+/-- **Park a raw completion** for the loop to run on completion (experiment path).
+**Awaitability:** cps-only — completion-callback form; not classifier-recognized — bridge it yourself. -/
+def registerWithCompletion (conn : UInt32) (op : Op) (resume : Except IO.Error Result → IO Unit) : IO Unit := do
   unless (← npRawRegister conn (opIdx op) resume) != 0 do
     throw (IO.userError s!"Io: raw registration refused for connection {conn} (registry uninitialised or index out of range)")
 
 /-- Park a raw completion and return the ticket that owns it. -/
 private def registerRawTicket (conn : UInt32) (op : Op)
     (resume : Except IO.Error Result → IO Unit) : IO UInt64 := do
-  let ticket ← requireTicket "Io.registerRaw"
+  let ticket ← requireTicket "Io.registerWithCompletion"
   unless (← npRawRegisterT conn (opIdx op) ticket resume) != 0 do
     throw (IO.userError s!"Io: raw registration refused for connection {conn} (registry uninitialised or index out of range)")
   return ticket
@@ -3318,8 +3343,9 @@ private def rawResume (ctx : UInt64) (conn : UInt32) (op : Op) (ticket : UInt64)
     | some resume => resume res
     | none        => pure ()
 
-/-- **Drop a legacy key-only raw registration** without completing it. -/
-def withdrawRaw (conn : UInt32) (op : Op) : IO Unit := do
+/-- **Drop a legacy key-only raw registration** without completing it.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def withdrawTicket (conn : UInt32) (op : Op) : IO Unit := do
   match ← npRawTake conn (opIdx op) with
   | some _ => pure ()
   | none   => pure ()
@@ -3339,7 +3365,8 @@ private def withdrawRawCtx (ctx : UInt64) (conn : UInt32) (op : Op) (ticket : UI
   | none   => pure ()
 
 /-- Executable checks of the raw registry's ownership protocol: take-once, no take-twice, coexisting same-key
-registrations, withdraw leaves none, and the live count returns to zero. Fails loudly on the first violation. -/
+registrations, withdraw leaves none, and the live count returns to zero. Fails loudly on the first violation.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def rawRegistrySelfTest : IO Unit := do
   let _ ← withDefaultLease (npUvRunOnceTimeout 0)   -- create the loop, which initialises the registry's lock
   let k : Except IO.Error Result → IO Unit := fun _ => pure ()
@@ -4244,7 +4271,7 @@ private def signalWatchDefault (ctx : Task.Ctx) (signum : Nat) (repeating : Bool
     throw (IO.userError "Io.signalWatch: the shim refused the signal watch")
 
 /-- **Watch a signal with the awaiting step's context**: submit a one-shot or repeating watch to the loop and
-register the cell the shim's `EV_SIGNAL` resolves with the typed result. This is the entry `Runtime.awaitSignal`
+register the cell the shim's `EV_SIGNAL` resolves with the typed result. This is the entry `Runtime.Leaf.awaitSignal`
 uses; the released `signalWatch` name below keeps the 0.12 signature. The watch is a submission the loop applies
 on its own thread, like every other operation on it; the signal itself ends the loop's park, so no separate wake
 is needed. The watch goes to the loop of the carrier the step runs on, so its completion is delivered by that
@@ -4259,7 +4286,8 @@ signed status: a failed `uv_signal_init` publishes no initialized watcher and cl
 `uv_signal_start` closes the initialized handle once and balances its reference. A submission the shim refuses
 at the queue is thrown here instead, because no watcher was queued. After a start failure the same context must
 not be asked to watch again; it is torn down and a fresh loop used instead, because the failed handle is
-closing rather than reusable. -/
+closing rather than reusable.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def signalWatchWith (ctx : Task.Ctx) (signum : Nat) (repeating : Bool)
     (cell : Task.Join (Except IO.Error Int)) : IO Unit := do
   match ← currentCarrierLoop? with
@@ -4270,8 +4298,9 @@ def signalWatchWith (ctx : Task.Ctx) (signum : Nat) (repeating : Bool)
 `push` is installed as the shared route of an unbound context — one carrying no owner-stop capability — and the
 ownered form registers the waiter through it. The settlement is therefore exactly the released no-capability
 publish; no stop registration is made, because the released caller had no step context to settle on. The
-reported type and the route behaviour are the released ones; `Runtime.awaitSignal` uses `signalWatchWith`
-directly. -/
+reported type and the route behaviour are the released ones; `Runtime.Leaf.awaitSignal` uses `signalWatchWith`
+directly.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def signalWatch (signum : Nat) (repeating : Bool) (cell : Task.Join (Except IO.Error Int))
     (push : Task.Item → BaseIO Unit) : IO Unit := do
   let ctx := Task.Ctx.unbound (← Task.Cancel.new) push
@@ -4331,14 +4360,16 @@ private def udpRouteCtx : IO UInt64 := do
   | none => pure 0
 
 /-- **Submit a datagram bind** on the calling thread's own loop when it has one and on the default context
-otherwise. `ticket` is the private registration that awaits it (0 for no waiter). -/
+otherwise. `ticket` is the private registration that awaits it (0 for no waiter).
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def npUvUdpBind (family : UInt32) (addr : ByteArray) (port token : UInt32) (ticket : UInt64) : IO UInt32 := do
   let ctx ← udpRouteCtx
   if ticket == 0 then npUvUdpBindPlain ctx family addr port token
   else npUvUdpBindT ctx family addr port token ticket
 
 /-- **Submit a datagram send** on the calling thread's own loop when it has one and on the default context
-otherwise. -/
+otherwise.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def npUvUdpSend (id : UInt32) (payload : ByteArray) (family : UInt32) (addr : ByteArray) (port : UInt32)
     (ticket : UInt64) : IO UInt32 := do
   let ctx ← udpRouteCtx
@@ -4346,14 +4377,16 @@ def npUvUdpSend (id : UInt32) (payload : ByteArray) (family : UInt32) (addr : By
   else npUvUdpSendT ctx id payload family addr port ticket
 
 /-- **Submit a datagram receive** on the calling thread's own loop when it has one and on the default context
-otherwise. -/
+otherwise.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def npUvUdpRecv (id : UInt32) (maxSize : UInt64) (ticket : UInt64) : IO UInt32 := do
   let ctx ← udpRouteCtx
   if ticket == 0 then npUvUdpRecvPlain ctx id maxSize
   else npUvUdpRecvT ctx id maxSize ticket
 
 /-- **Submit a datagram close** on the calling thread's own loop when it has one and on the default context
-otherwise. -/
+otherwise.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def npUvUdpClose (id : UInt32) (ticket : UInt64) : IO UInt32 := do
   let ctx ← udpRouteCtx
   if ticket == 0 then npUvUdpClosePlain ctx id
@@ -4494,7 +4527,8 @@ private partial def popDue (wheel : Std.TreeMap Nat (Array WheelTimer)) (now : N
   | none => (wheel, acc)
 
 /-- **Is a listener bound?** Whether the loop has accepted connections whose final bytes it owes — the exit
-flush's condition. -/
+flush's condition.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def hasListener : IO Bool := return (← loopRef.get).isSome
 
 private initialize stallRef : Std.Mutex StallRegistry ← Std.Mutex.new Std.TreeMap.empty
@@ -4670,7 +4704,8 @@ that a context is driven on one thread (`c/netuv.c:26-34`).
 `ownedWorkOnly` is the carrier's shape: with no parked operation the loop has nothing to serve, so the call
 returns instead of parking. `false` is the pump shape, which keeps serving while a listener is bound. Returns
 `true` when it drove the loop and `false` when there is nothing to drive, so the carrier can fall back to its
-executor's own park. -/
+executor's own park.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := do
   l.requireOwner
   -- Foreign accept registrations are claimed here, on the owner, before every drive path (including the
@@ -4803,7 +4838,8 @@ private def CarrierLoop.stopAfterGuard (l : CarrierLoop) (nativeStopFirst : Bool
 /-- **Ask this loop to stop**: guard its table against pending spawns or live children under the spawn
 admission lock, publish it stopped, retire timers, parked operations and a still-armed signal waiter, then
 raise the native stop and wake. On refusal the loop is left untouched so the caller can kill or await the child
-and retry. -/
+and retry.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def CarrierLoop.stop (l : CarrierLoop) : IO Unit := do
   l.requireOwner
   let table? ← l.tableRef.get
@@ -4815,7 +4851,8 @@ single-carrier `Runtime.run` — drives that loop, so an explicit driver inside 
 uses share one context. A thread with no loop drives the default context, the pump thread's and the legacy
 shape; that path takes the default context's driver lease for the call, re-entering when the calling thread
 already holds it (a `blockOnIo` driver does, from `takeover` to `releaseDriver`). The signature and the default
-fallback are unchanged. -/
+fallback are unchanged.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def driveOnce (ownedWorkOnly : Bool) : IO Bool := do
   match ← currentCarrierLoop? with
   | some l => l.driveOnce ownedWorkOnly
@@ -4824,7 +4861,8 @@ def driveOnce (ownedWorkOnly : Bool) : IO Bool := do
 /-- **Bring the loop's native context up before any work can use it.** A fresh shim context has no uv loop until
 something drives it, and a signal watch submitted before then is refused. The owner runs one non-blocking
 iteration here — before the carrier takes any queued task — counts it as a completed poll, and dispatches
-whatever it recorded into the loop's own table. -/
+whatever it recorded into the loop's own table.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def CarrierLoop.bootstrap (l : CarrierLoop) : IO Unit := do
   l.requireOwner
   let _ ← npUvCtxRunNowait l.handle
@@ -4849,7 +4887,8 @@ the failure itself, so a step waiting for the closure sees an unproven close ins
 teardown error is still raised here. A target-side rehome registration is taken out of the table before the stop
 and settled from that recorded outcome after the free: the parked entry carries no adopted id, and only the
 free's `close_all` closes any adopted handle. The owned stop path takes the native stop before the abort, so a
-move cannot be admitted between the abort's durable-record lookup and the loop's admission gate closing. -/
+move cannot be admitted between the abort's durable-record lookup and the loop's admission gate closing.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def CarrierLoop.shutdownAndFree (l : CarrierLoop) : IO Unit := do
   l.requireOwner
   -- A live child is refused and a childless table is published stopped before any of the release's mutations,
@@ -5091,7 +5130,8 @@ private def pumpLoop : IO Unit := do
     throw e
 
 /-- **Release the loop** when a single-carrier driver finishes: the session ends, so a later listener or timer
-can start a pump again, and a session waiting for the lease is woken. A nested session only drops one level. -/
+can start a pump again, and a session waiting for the lease is woken. A nested session only drops one level.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def releaseDriver : IO Unit := do
   let rawTid ← IO.getTID
   let tid := rawTid.toNat
@@ -5109,7 +5149,8 @@ that reaches this path waits — its work is still on the shared executor, and t
 than driving the same context. A pump thread started before the driver began — by the listener bind or a
 scheduled timer — is asked to yield and is reaped. The request is made under the lease's own lock, so a pump
 either observes it before waiting or is already waiting there, and the wheel wake ends a pump iteration parked
-in a poll. -/
+in a poll.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def takeover : IO Unit := do
   let rawTid ← IO.getTID
   let tid := rawTid.toNat
@@ -5151,7 +5192,8 @@ private def pumpTidSet (v : Option Nat) : IO Unit := pumpTidRef.atomically do se
 handler reads it to report the thread on the socket loop beside the carrier running the handler. When the
 listener was bound inside a carrier program, its loop is a carrier's own context and this reports that carrier;
 otherwise the default context's driver is the pump task, which records its id *inside* its own body (`IO.asTask`
-returns before that body runs) and clears it on exit, so a value here names a live thread. -/
+returns before that body runs) and clears it on exit, so a value here names a live thread.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def pumpTid? : IO (Option Nat) := do
   let listener : Option (UInt64 × Nat) ← listenerLoopRef.atomically do pure (← get)
   match listener with
@@ -5177,7 +5219,8 @@ recorded finished task is a pump that ended on a failure in the pre-drop window 
 that failure is raised as a backstop rather than replaced by a fresh pump while it still owns the entry. A
 settled failure has already dropped its entry and settled its waiters with their typed errors, so the next
 call starts a fresh pump. The check, the outcome, and the start are serialized so two carriers cannot start two
-pumps. -/
+pumps.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def ensurePump : IO Unit := do
   if ← driverActive? then pure ()
   else
@@ -5197,27 +5240,31 @@ def ensurePump : IO Unit := do
 /-- **Test-support seam: stage a failure for the default pump's next iteration.** Stores `e` in the
 single-slot fault state (replacing any prior staged value); the default pump takes it once at the top of its
 next iteration, before the native run, and throws it as its own failure. This is a test-support surface for
-deterministic coverage of the default pump's failure settlement, not a consumer contract. -/
+deterministic coverage of the default pump's failure settlement, not a consumer contract.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def stageDefaultPumpFault (e : IO.Error) : IO Unit :=
   defaultPumpFault.atomically do set (some e)
 
 /-- **Test-support seam: clear a staged default-pump failure.** Empties the single-slot fault state so a fault
 staged for a run that did not take it is not thrown by a later pump. This is a test-support surface for
-deterministic coverage of the default pump's failure settlement, not a consumer contract. -/
+deterministic coverage of the default pump's failure settlement, not a consumer contract.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def clearDefaultPumpFault : IO Unit :=
   defaultPumpFault.atomically do set (none : Option IO.Error)
 
 /-- **Test-support seam: arm the spawn-delivery gate.** Resets the reached and open state and arms the gate so
 the next unpinned `Process.spawn` continuation that reaches the delivery hook parks after the delivery claim
 and before the handle is delivered. Single-shot: the hook consumes the armed state when it fires. This is a
-test-support surface for deterministic coverage of the post-claim delivery window, not a consumer contract. -/
+test-support surface for deterministic coverage of the post-claim delivery window, not a consumer contract.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def stageSpawnDeliveryGate : IO Unit :=
   spawnDeliveryGateState.atomically do
     set ({ armed := true, reached := false, «open» := false } : SpawnDeliveryGate)
 
 /-- **Test-support seam: release a parked spawn-delivery hook.** Sets the gate open and wakes any parked
 continuation so it delivers its already-claimed handle. This is a test-support surface for deterministic
-coverage of the post-claim delivery window, not a consumer contract. -/
+coverage of the post-claim delivery window, not a consumer contract.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def releaseSpawnDeliveryGate : IO Unit :=
   spawnDeliveryGateState.atomically do
     let s ← get
@@ -5226,13 +5273,15 @@ def releaseSpawnDeliveryGate : IO Unit :=
 
 /-- **Test-support seam: read whether the spawn-delivery hook has fired.** Reports whether the current staged
 gate was consumed by a parked continuation. This is a test-support surface for deterministic coverage of the
-post-claim delivery window, not a consumer contract. -/
+post-claim delivery window, not a consumer contract.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def spawnDeliveryGateReached : IO Bool :=
   spawnDeliveryGateState.atomically do pure (← get).reached
 
 /-- **Test-support seam: disarm and reset the spawn-delivery gate.** Clears armed, reached and open so a stage
 left by a failed run cannot park a later run. This is a test-support surface for deterministic coverage of the
-post-claim delivery window, not a consumer contract. -/
+post-claim delivery window, not a consumer contract.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def clearSpawnDeliveryGate : IO Unit :=
   spawnDeliveryGateState.atomically do
     set ({} : SpawnDeliveryGate)
@@ -5287,24 +5336,28 @@ private def liveScheduleCancelDefault (deadline : Nat) (cancel : Task.Cancel) (f
   return (liveCancelTimerDefault id : IO Unit)
 
 /-- **Retire one timer by identity** on the calling carrier's loop, or on the default context's wheel from a
-thread that owns no loop. -/
+thread that owns no loop.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def liveCancelTimer (id : Nat) : IO Unit := do
   match ← currentCarrierLoop? with
   | some l => l.liveCancelTimer id
   | none   => liveCancelTimerDefault id
 
-/-- Arm a timer on the calling carrier's loop, returning its retirement call. -/
+/-- Arm a timer on the calling carrier's loop, returning its retirement call.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def liveScheduleCancel (deadline : Nat) (cancel : Task.Cancel) (fire onCancel : IO Unit) : IO (IO Unit) := do
   match ← currentCarrierLoop? with
   | some l => l.liveScheduleCancel deadline cancel fire onCancel
   | none   => liveScheduleCancelDefault deadline cancel fire onCancel
 
 /-- Arm a timer on the calling carrier's loop, or on the default context's wheel from a thread that owns no
-loop. The owning carrier's idle step drains and fires it. -/
+loop. The owning carrier's idle step drains and fires it.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def liveSchedule (deadline : Nat) (cancel : Task.Cancel) (fire : IO Unit) : IO Unit := do
   let _ ← liveScheduleCancel deadline cancel fire (pure ())
 
-/-- Whether the calling thread owns a carrier loop, so a caller can choose its route before it arms. -/
+/-- Whether the calling thread owns a carrier loop, so a caller can choose its route before it arms.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def ownsCarrierLoop : IO Bool := return (← currentCarrierLoop?).isSome
 
 /-- Split wheel entries into the ones whose cancellation is already set — they can only fire inert or run
@@ -5506,7 +5559,8 @@ timer stay in step. `none` when the calling thread owns no loop, which is the de
 
 This is the seam a harness clock arms through: the owner fires an expiry inside `CarrierLoop.driveOnce`. If a
 timer is retired before expiry, `onCancel` runs on the thread invoking retirement, not necessarily the owner.
-An advance of the clock only has to move the instant and end the owner's native park. -/
+An advance of the clock only has to move the instant and end the owner's native park.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def armOnOwnCarrierLoop? (clockId : WheelClockId) (now : IO Nat) (instant : Nat) (cancel : Task.Cancel)
     (fire onCancel : IO Unit) (recordMarker : IO Nat) : IO (Option (Nat × IO Unit)) := do
   match ← currentCarrierLoop? with
@@ -5552,7 +5606,8 @@ spawns or live children under the same lock a spawn submission checks before ins
 fail parked operations, and retire queued and wheeled timers (running each cancellation continuation). A
 pending spawn or live child refuses before any timer, parked-operation, table or native mutation, leaving the
 caller able to kill or await it and retry. The loop stays usable for the cleanup that follows, which is what a
-deadline needs: a body's close is an ordinary submission and must not be refused. -/
+deadline needs: a body's close is an ordinary submission and must not be refused.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def abortAll : IO Unit := do
   let table? ← loopRef.get
   if let some table := table? then guardAndStopTable table
@@ -5566,7 +5621,8 @@ so the caller can kill or await the child and retry, while a stage that already 
 guard and abort before a carrier loop's guard refuses — has already taken effect. The abort is separate so a
 deadline can settle waiters while the loop is still usable by the cleanup
 that follows: a connection body's close is an ordinary submission. Each carrier loop is aborted, not stopped:
-its timers live on its own wheel, and the loop stays registered and usable for cleanup after the abort. -/
+its timers live on its own wheel, and the loop stays registered and usable for cleanup after the abort.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def stop : IO Unit := do
   -- The default context keeps the same live-child rule as a carrier loop: refuse before `abortAll` or the
   -- native stop, with the child's pid visible in the error, and leave kill and wait usable for the retry; a
@@ -5650,7 +5706,8 @@ When the calling thread owns a carrier loop — the server's bind runs inside th
 `Runtime.runCarriersWait` — the listener is bound on that carrier's own shim context, its connection table is the
 loop's table, and that carrier drives the accept and socket completions. No pump thread is started: the carrier
 is the driver. On a thread with no loop the default context is used as before, a running loop is stopped first
-(`stop`), and a pump thread is started unless a single-carrier driver is active. -/
+(`stop`), and a pump thread is started unless a single-carrier driver is active.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def startListener (addr : Std.Net.SocketAddress) (_backlog : UInt32) (dualStack : Bool := false) :
     IO Listener := do
   let (family, wire, port, clearIpv6Only) ← match addr with
@@ -5739,7 +5796,8 @@ The path is validated, then bound on the calling thread's carrier loop when it o
 accepts and connections stay on that loop exactly as an IP bind's do; on a thread with no loop the default
 context is used, a running loop is stopped first, and a pump thread is started unless a single-carrier driver is
 active. The returned listener is the existing runtime listener, so `accept` and `close` are the established
-operations; `LeanIn.Net.Unix` pairs it with the path it reports as its endpoint. -/
+operations; `LeanIn.Net.Unix` pairs it with the path it reports as its endpoint.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def startPipeListener (path : ByteArray) : IO Listener := do
   validatePipePath "Io.startPipeListener" path
   match ← currentCarrierLoop? with
@@ -5844,7 +5902,8 @@ private def connectAttempt (addr : Std.Net.SocketAddress) (timeoutMs : UInt32) :
             k out ctx') ctx⟩
 
 /-- **Connect to a peer**, IPv4 or IPv6, awaited as one of ours. A refused or otherwise failed connect is an
-`IO.Error`; the message is libuv's name and status. -/
+`IO.Error`; the message is libuv's name and status.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connect (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) : Task.EAsync IO.Error Conn := do
   match ← connectAttempt addr timeoutMs with
   | .ok c => return c
@@ -5897,7 +5956,8 @@ private def pipeConnectAttempt (path : ByteArray) (timeoutMs : UInt32) :
 stability promise. `LeanIn.Net.Unix.connector` is the only supported public filesystem-path client surface.
 The path is validated before submission; a refused or otherwise failed connect is an `IO.Error` naming libuv's
 status, so a caller can report the cause rather than parse a message. The returned connection is the existing
-`Runtime.Conn`, usable through `LeanIn.Net.Pipe.connectedStream`. -/
+`Runtime.Conn`, usable through `LeanIn.Net.Pipe.connectedStream`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectPipe (path : ByteArray) (timeoutMs : UInt32 := 10000) : Task.EAsync IO.Error Conn := do
   let _ ← ofIOError (validatePipePath "Io.connectPipe" path)
   match ← pipeConnectAttempt path timeoutMs with
@@ -6289,7 +6349,8 @@ private def classifyPinnedConnect {α : Type} (a : Task.EAsync IO.Error (Except 
 
 /-- **Connect with a typed failure.** A connect deadline is `.timedOut`; every other failure is `.failed` with
 libuv's name and status. The deadline is the shim's connect timer, so a stalled peer is the case this reports
-without waiting for the OS's own timeout. -/
+without waiting for the OS's own timeout.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectChecked (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) :
     Task.EAsync ConnectFailure Conn := do
   match ← captureConnect (connectAttempt addr timeoutMs) with
@@ -6302,7 +6363,8 @@ def connectChecked (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) 
 
 /-- **Connect with a typed failure, pinned to the registering step's owner.** The failure classification is
 `connectChecked`'s. The connection is the one a pinned registration produced, and the executor token and owner
-index beside it are the identity its handle's operations compare against. -/
+index beside it are the identity its handle's operations compare against. **Entry-form classification:** loop-required — the registering step must carry its owner-lane identity and the calling thread must own a registered carrier loop; see `docs/interface.md` §7. The executor token and owner index beside it are the identity its handle's operations compare against.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectPinnedChecked (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) :
     Task.EAsync ConnectFailure (Conn × Sched.Executor.OwnerToken × Nat) :=
   classifyPinnedConnect (connectPinnedAttempt addr timeoutMs)
@@ -6313,7 +6375,8 @@ path is validated before submission, with the same empty-path, NUL-byte and 107-
 local validation, registration or submission failure is `.local`, and every libuv cause is `.failed` with its
 name and status. The connection is the one a pinned registration produced, born pinned on the registering step's
 owner route, and the executor token and owner index beside it are the identity its handle's operations compare
-against. Internal runtime plumbing: `LeanIn.Net.Unix` is the supported path-endpoint client surface. -/
+against. Internal runtime plumbing: `LeanIn.Net.Unix` is the supported path-endpoint client surface.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectPipePinnedChecked (path : ByteArray) (timeoutMs : UInt32 := 10000) :
     Task.EAsync ConnectFailure (Conn × Sched.Executor.OwnerToken × Nat) :=
   classifyPinnedConnect (do
@@ -6338,7 +6401,7 @@ private def captureResolve {α : Type} (a : Task.EAsync IO.Error α) :
     | .error e => .ok (.error e)) ctx') ctx⟩
 
 /-- The ambient computation's token, read at the step that is running. A resolution parks under it, which is
-what lets `Runtime.cancel` attribute and withdraw the registration (and the native submission) of the
+what lets `Runtime.Leaf.cancel` attribute and withdraw the registration (and the native submission) of the
 computation it cancels. -/
 private def currentCancel : Task.Async Task.Cancel := ⟨fun k ctx => k ctx.cancel ctx⟩
 
@@ -6416,7 +6479,8 @@ private def resolveCore (host : String) (port : UInt16) (onRegistered : IO Unit)
 
 /-- **Resolve `host` to its A and AAAA addresses** (`AF_UNSPEC`, stream sockets), in the resolver's order. The
 resolution runs on the loop, through libuv's threadpool, so no carrier blocks on `getaddrinfo`; the returned
-addresses carry `port`. A resolver refusal is `.failed`; a loop or submission refusal is `.local`. -/
+addresses carry `port`. A resolver refusal is `.failed`; a loop or submission refusal is `.local`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def resolveChecked (host : String) (port : UInt16) :
     Task.EAsync ResolveFailure (Array Std.Net.SocketAddress) :=
   resolveCore host port (pure ())
@@ -6424,7 +6488,8 @@ def resolveChecked (host : String) (port : UInt16) :
 /-- **Resolve with a registration acknowledgement.** `onRegistered` runs on the submitting carrier after
 `uv_getaddrinfo`'s submission is queued and before the operation parks, so a caller that must synchronise on the
 registration — a cancellation that has to arrive before the loop applies it, or a control that reads the parked
-state — waits on this rather than on a delay. -/
+state — waits on this rather than on a delay.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def resolveCheckedOnRegistered (host : String) (port : UInt16) (onRegistered : IO Unit) :
     Task.EAsync ResolveFailure (Array Std.Net.SocketAddress) :=
   resolveCore host port onRegistered
@@ -6437,7 +6502,8 @@ private def parkedResolvesIn (table : Std.Mutex Table) : IO Nat :=
 
 /-- **How many resolutions are parked right now.** A reading of every live loop's Lean-side table — the default
 context's and each registered carrier loop's, a displaced one included — separate from the native requests libuv
-holds; `resolveStats` reports both. -/
+holds; `resolveStats` reports both.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def parkedResolves : IO Nat := do
   -- The registry snapshot is taken under the lock, then each loop's table is read in IO. The reading is a
   -- diagnostic, not a transaction: a loop that retires between the snapshot and its read contributes its
@@ -6453,8 +6519,9 @@ def parkedResolves : IO Nat := do
   return total
 
 /-- **Record the parked-resolution count at the cancelling computation's outer-handle resolution point.**
-`Runtime.cancel` calls this immediately before `Join.resolveFirst`, after the loop withdrawal, so a reading of
-`0` states that the cancelled resolution's registration was already gone at the moment its handle was settled. -/
+`Runtime.Leaf.cancel` calls this immediately before `Join.resolveFirst`, after the loop withdrawal, so a reading of
+`0` states that the cancelled resolution's registration was already gone at the moment its handle was settled.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def observeOuterResolve : IO Unit := do
   let n ← parkedResolves
   resolveTelemetryModify fun s => { s with outerResolveParked := n }
@@ -6465,7 +6532,7 @@ private def cancelStatusQueued   : UInt32 := 1
 private def cancelStatusAccepted : UInt32 := 2
 private def cancelStatusNothing  : UInt32 := 3
 
-/-- **Withdraw every parked operation owned by `c` and begin cleanup for its undelivered spawns.** `Runtime.cancel`
+/-- **Withdraw every parked operation owned by `c` and begin cleanup for its undelivered spawns.** `Runtime.Leaf.cancel`
 calls this after it sets the token, so a cancelled computation's registrations leave the tables at the
 cancellation rather than at whatever completion arrives later. The scan covers the default context's table and
 a snapshot of every carrier loop in `carrierLoops.byHandle`; the registry lock is released before any table
@@ -6486,7 +6553,7 @@ running, and its handle is resolved by the caller's cancellation; settling the i
 a second completion to a step whose outer handle is already resolved.
 
 A "nothing outstanding" answer is not a failure: the native request may have completed or may never have been
-applied. A genuine refusal is returned, not swallowed, so `Runtime.cancel` can finish the outer handle and the
+applied. A genuine refusal is returned, not swallowed, so `Runtime.Leaf.cancel` can finish the outer handle and the
 registry cleanup before surfacing it.
 
 A lookup that has already been applied to libuv cannot be guaranteed never to have started. That case is
@@ -6543,6 +6610,7 @@ private def withdrawCancelledOn (loopCtx : UInt64) (table : Std.Mutex Table) (c 
     | none => pure ()
   return refusal
 
+/-- **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def cancelResolves (c : Task.Cancel) : IO (Option IO.Error) := do
   let mut routes : List (UInt64 × Std.Mutex Table) := []
   if let some table ← loopRef.get then routes := (0, table) :: routes
@@ -6585,7 +6653,8 @@ counters from the native release itself — read after the teardown's close call
 context's storage is released — then folds them under that same lock in the critical section that performs the
 native release and removes the loop, so a loop is counted either as active or as retired and `started`/`late`
 cannot step back across a release. The lock order is registry before retired totals. Diagnostics only: the
-readings are taken under their own locks, not as one transaction with each other. -/
+readings are taken under their own locks, not as one transaction with each other.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def resolveStats : IO ResolveStats := do
   let parked ← parkedResolves
   let (activeStarted, activeNative, activeLate, retiredStarted, retiredLate) ←
@@ -6613,7 +6682,8 @@ private def captureResolveResult {α : Type} (a : Task.EAsync ResolveFailure α)
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
 /-- **Resolve with the established `IO.Error` surface.** The resolver's refusal and the local failure both become
-a descriptive error; a caller that needs the distinction uses `resolveChecked`. -/
+a descriptive error; a caller that needs the distinction uses `resolveChecked`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def resolveHost (host : String) (port : UInt16) :
     Task.EAsync IO.Error (Array Std.Net.SocketAddress) := do
   match ← captureResolveResult (resolveChecked host port) with
@@ -6625,7 +6695,8 @@ def resolveHost (host : String) (port : UInt16) :
 close callback is what would otherwise wake the read, and a refused close leaves it parked. The read is taken
 from the parked table and resolved with a loud closed error; the reader that owned it then retires. Returns
 `true` when a registration was taken, so a teardown can distinguish a rescued read from one that had already
-ended. -/
+ended.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def abortRead (c : Conn) : IO Bool := do
   let ci := c.toImpl
   let taken? ← ci.loop.atomically do
@@ -6640,22 +6711,26 @@ def abortRead (c : Conn) : IO Bool := do
   | none => return false
 
 /-- The address this listener is bound to — the one libuv reported at bind time, so an ephemeral port is the one
-the OS chose rather than the zero that asked for it. -/
+the OS chose rather than the zero that asked for it.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def sockName (l : Listener) : IO Std.Net.SocketAddress := return (l.toImpl).addr
 
-/-- How this listener obtained its port. Ordinary `Listener.bind` reports `.exclusive`. -/
+/-- How this listener obtained its port. Ordinary `Listener.bind` reports `.exclusive`.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Listener.routeOf (l : Listener) : IO ListenerRoute := return (l.toImpl).route
 
 /-- **The carrier thread of the loop that currently owns this connection.** It names the accepting listener's
 thread before a move (when that listener has one) and the target loop's carrier thread after `Io.rehome`; a
 connection produced by `connect` has none until it is moved. The value is the connection's own loop id, not a
-process-global driver reading. -/
+process-global driver reading.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := return (c.toImpl).acceptedLoop
 
 /-- **The shim context this connection's slot actually lives in.** The connection contributes only its public
 identity; the shim answers by locating that identity's live slot and naming the context that owns the slot. The
 value therefore reflects where the connection was opened, not a context a caller stored beside it. `none` means
-no live slot carries the identity, or that it lives in the unregistered default context. -/
+no live slot carries the identity, or that it lives in the unregistered default context.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Conn.nativeContext? (c : Conn) : IO (Option UInt64) := do
   let handle ← npUvConnContextOwner (c.toImpl).id
   return if handle == 0 then none else some handle
@@ -6664,7 +6739,8 @@ def Conn.nativeContext? (c : Conn) : IO (Option UInt64) := do
 `true` for a connection a group listener accepted, for a pinned outbound connect and for the three stdio ends
 of a pinned spawn, `false` for an ordinary/exclusive accepted connection and a plain `connect`. It does not
 report whether a delivery route has been published; a caller that needs that observes `Conn.setDelivery`'s
-one-shot refusal. -/
+one-shot refusal.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Conn.pinsOwner? (c : Conn) : IO Bool := return (c.toImpl).pinned
 
 /-- **Deliver a continuation on the connection's owner.** The value is handed to `k` by the connection's
@@ -6675,7 +6751,8 @@ queue or route is exposed.
 
 The route is required. A connection with none is a caller's error, reported rather than served inline: running
 the continuation where it arrived would put an owner-pinned step on a carrier that does not own it, which is
-exactly the placement this wrapper exists to keep. -/
+exactly the placement this wrapper exists to keep.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Conn.deliverOnOwner {α : Type} (c : Conn) (k : α → IO Unit) (v : α) : IO Unit := do
   let ci := c.toImpl
   match ← routeCellAcquire ci.route with
@@ -6687,7 +6764,8 @@ def Conn.deliverOnOwner {α : Type} (c : Conn) (k : α → IO Unit) (v : α) : I
 
 /-- **The loop this listener's accepts belong to.** A group listener is bound on a carrier's own loop, so this
 is the owner every connection it accepts records; a caller that assigns work by carrier can compare it with
-`Conn.acceptedLoopId?` instead of trusting the assignment implicitly. -/
+`Conn.acceptedLoopId?` instead of trusting the assignment implicitly.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Listener.acceptedLoopId? (l : Listener) : IO (Option Nat) := return (l.toImpl).loopId
 
 private def routeOfMode (mode : UInt32) : ListenerRoute :=
@@ -6714,7 +6792,8 @@ takes this path.
 
 The scoped consequence of the reuseport route: on platforms that support TCP reuseport, a socket or process
 of the same user may join this port while the group is listening. Only this explicit route opts into that;
-an ordinary `Listener.bind` remains exclusive. -/
+an ordinary `Listener.bind` remains exclusive.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def startGroupListener (addr : Std.Net.SocketAddress) (forceHandoff : Bool := false)
     (worker : Nat := 0) : IO Listener := do
   let port ← carrierLoopbackPort addr
@@ -6744,7 +6823,8 @@ def startGroupListener (addr : Std.Net.SocketAddress) (forceHandoff : Bool := fa
 itself with SO_REUSEPORT. On the fallback route it registers its context as a target of the acceptor and
 returns a listener with no native handle, so its accepts park on its own table and resolve when the acceptor
 dispatches a socket to it. Either way the returned listener belongs to the calling carrier's own loop, so its
-connections and their submissions stay on that loop. Must run on the target carrier's owner thread. -/
+connections and their submissions stay on that loop. Must run on the target carrier's owner thread.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Listener.joinGroup (source : Listener) (worker : Nat := 0) : IO Listener := do
   let src := source.toImpl
   let port ← match src.addr with
@@ -6784,7 +6864,8 @@ def Listener.joinGroup (source : Listener) (worker : Nat := 0) : IO Listener := 
 
 /-- **Arm the fallback acceptor.** Called on the acceptor's owner after every target registered; the
 listening callback is installed only then, so no accepted client can arrive before the dispatch set is
-complete. The reuseport route installs its own callback during the bind and never calls this. -/
+complete. The reuseport route installs its own callback during the bind and never calls this.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Listener.armAccept (l : Listener) : IO Unit := do
   let li := l.toImpl
   unless (← npUvCtxArmAccept li.ctx) == 1 do
@@ -6792,7 +6873,8 @@ def Listener.armAccept (l : Listener) : IO Unit := do
 
 /-- **Queue this loop's listener close.** The loop's owner applies it, so a caller on another carrier does not
 touch a native handle it does not own. A fallback target holds no listening handle and a reuseport sibling owns
-its own socket, so this retires only the caller's accept side. -/
+its own socket, so this retires only the caller's accept side.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Listener.close (l : Listener) : IO Unit := do
   let li := l.toImpl
   -- Stop the accept side first so a descriptor already queued for a fallback target is rejected rather than
@@ -6869,18 +6951,21 @@ private def Listener.abortAcceptUsing (l : Listener)
 /-- **Stop accepting from this listener without retiring its loop**, for a caller that *is* the owning
 carrier. It marks the table's accept side stopped and fails the accept parked there through the route that
 accept registered, which is the owner's pinned verb. Connections already accepted keep using the same table,
-and reads, writes and closes on them are unaffected. -/
+and reads, writes and closes on them are unaffected.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Listener.abortAccept (l : Listener) : IO Unit := Listener.abortAcceptUsing l none
 
 /-- **Stop accepting from this listener on behalf of another carrier.** The parked accept is resolved through
 `foreignPush` — the accepting worker's lane, readiness bit and broadcast — because the registered route is the
 owner's lane-only verb and this delivery comes from somewhere else; the delivery also wakes the listener's own
-loop so the owner cannot be left parked in its native poll. -/
+loop so the owner cannot be left parked in its native poll.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Listener.abortAcceptForeign (l : Listener) (foreignPush : Task.Item → BaseIO Unit) : IO Unit :=
   Listener.abortAcceptUsing l (some foreignPush)
 
 /-- **Whether this listener's accept side was deliberately stopped.** A failed accept is a normal end of the
-group only when this is `true`; otherwise it is an operational failure that the group must report. -/
+group only when this is `true`; otherwise it is an operational failure that the group must report.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Listener.acceptWasStopped (l : Listener) : IO Bool :=
   (l.toImpl).loop.atomically do return (← get).acceptStopped
 
@@ -6896,7 +6981,8 @@ A direct call on a group listener does not install the connection's delivery rou
 or `tryAccept` does. Owner placement for the accepted body is supported only through the group wrapper
 `Runtime.serveGroupCarriers`, which installs the accepting worker and both pinned verbs with `Conn.setDelivery`
 before the body's first step. Serving a group listener directly through these APIs is unsupported when the body's
-continuations must stay on that loop's owner; an ordinary `.exclusive` listener keeps the shared route. -/
+continuations must stay on that loop's owner; an ordinary `.exclusive` listener keeps the shared route.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def accept (l : Listener) : Task.EAsync IO.Error Conn :=
   ⟨fun k ctx => do
     let li := l.toImpl
@@ -6960,7 +7046,8 @@ Passing the owner's pinned verb here routes this accept's own continuation only;
 accepted connection's delivery route. Owner placement for the connection and its body is supported only through
 `Runtime.serveGroupCarriers`, whose wrapper installs that route with `Conn.setDelivery` before the body's first
 step, so a direct call on a group listener is unsupported when the body's continuations must stay on the
-accepting loop's owner. An ordinary `.exclusive` listener keeps the shared route. -/
+accepting loop's owner. An ordinary `.exclusive` listener keeps the shared route.
+**Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def acceptRaw (l : Listener) (push : Task.Item → BaseIO Unit)
     (resume : Except IO.Error Conn → IO Unit) : IO Unit := do
   let li := l.toImpl
@@ -7021,7 +7108,8 @@ The connection this returns carries whatever delivery route its accept left on i
 Owner placement for the body is supported only through `Runtime.serveGroupCarriers`, whose wrapper installs that
 route with `Conn.setDelivery` before the body's first step, so polling a group listener with `tryAccept`
 directly is unsupported when the body's continuations must stay on the accepting loop's owner. An ordinary
-`.exclusive` listener keeps the shared route. -/
+`.exclusive` listener keeps the shared route.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def tryAccept (l : Listener) : IO (Option Conn) :=
   let li := l.toImpl
   li.loop.atomically do
@@ -7160,7 +7248,8 @@ source behind the move); the moved connection is unaffected, and the original ha
 
 The moved connection keeps the source connection's delivery route and pinned-owner marker, while its loop and
 accepted-loop owner id name the target, so a pinned completion still resumes on the owner that registered the
-route. The route is empty only when the source connection's route was empty. -/
+route. The route is empty only when the source connection's route was empty.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def rehome (c : Conn) (target : CarrierLoop) : Task.EAsync IO.Error Conn :=
   ⟨fun k ctx => do
     let ci := c.toImpl
@@ -7636,12 +7725,14 @@ private def recvCore (c : ConnImpl) (size : UInt64) (onRegistered : IO Unit) :
             | .ok _         => .error (.userError "Io.Conn.recv: the loop delivered a mismatched completion")
             | .error e      => .error e) ctx') ctx⟩
 
+/-- **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recv (c : Conn) (size : UInt64) : Task.EAsync IO.Error (Option ByteArray) :=
   recvCore c.toImpl size (pure ())
 
 /-- **Receive, with a registration acknowledgement.** `onRegistered` runs after the read's partition entry exists
 and its native submission was accepted, and before the read parks. A reader that must know its native read is in
-place — a teardown that may have to abort it — waits on this instead of on a delay. -/
+place — a teardown that may have to abort it — waits on this instead of on a delay.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recvOnRegistered (c : Conn) (size : UInt64) (onRegistered : IO Unit) :
     Task.EAsync IO.Error (Option ByteArray) :=
   recvCore c.toImpl size onRegistered
@@ -7682,6 +7773,7 @@ private def recvRawTicket (c : Conn) (size : UInt64) (ticket : UInt64)
         | .error e => c.deliverForeign (resume (.error e))
         | .ok () => pure ()
 
+/-- **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def recvRaw (c : Conn) (size : UInt64) (resume : Except IO.Error (Option ByteArray) → IO Unit) : IO Unit := do
   match ← freshTicket with
   | some ticket => recvRawTicket c size ticket resume
@@ -7698,7 +7790,8 @@ A connection accepted on a carrier's own context keeps its slot in that loop's `
 driver sweeps it against the loop's own reading. That registration is guarded by the loop's `wheelDomain` under
 the same lock order the harness install uses, and the deadline is measured on whichever clock the loop's wheel
 reads: the installed harness clock's virtual instant when one drives the loop, `IO.monoNanosNow` otherwise.
-The default context keeps the file's singleton slot, measured on the live clock as before. -/
+The default context keeps the file's singleton slot, measured on the live clock as before.
+**Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def recvStallRaw (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
     (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO Unit := do
   let ci := c.toImpl
@@ -7761,7 +7854,8 @@ def recvStallRaw (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
         c.deliverForeign (resume (some (Except.error loopGoneError)))
 
 /-- **Receive with a stall deadline**, awaited as one of ours. `none` means the deadline expired; `some none`
-is end of stream. The deadline uses the driver's own stall sweep, so no live clock is read in the client. -/
+is end of stream. The deadline uses the driver's own stall sweep, so no live clock is read in the client.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recvStall (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64) :
     Task.EAsync IO.Error (Option (Option ByteArray)) :=
   ⟨fun k ctx => do
@@ -7792,7 +7886,8 @@ def recvStall (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64) :
 /-- **Send, raw**: like `send`, without the `Join` cell. The completion follows the connection's recorded shared
 route when it has one, so it runs on a carrier; otherwise it runs inline on the loop thread. A refused
 submission resumes an error rather than dropping the continuation: a write that never happened is not a
-completion. -/
+completion.
+**Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def sendRaw (c : Conn) (data : ByteArray) (resume : Except IO.Error Unit → IO Unit) : IO Unit := do
   let ci := c.toImpl
   let ticket ← match ← freshTicket with
@@ -7811,7 +7906,8 @@ def sendRaw (c : Conn) (data : ByteArray) (resume : Except IO.Error Unit → IO 
 /-- **Sleep, raw**: resume after `d` on the clock's `schedule` (passed in so this file does not import the
 clock seam — the same seam `recvTimeoutRaw` arms through). One timer, one resume, on the thread the clock's
 timer fires on; the `Cancel` is made here so the deadline can be cancelled by the clock's own machinery, but
-nothing here cancels it. -/
+nothing here cancels it.
+**Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def sleepRaw (schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit → IO Unit)
     (d : Std.Time.Millisecond.Offset) (resume : IO Unit) : IO Unit := do
   let cancel ← Task.Cancel.new
@@ -7819,7 +7915,8 @@ def sleepRaw (schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit
 
 /-- **Close, raw** (experiment): close the connection's handle on the loop thread. The result is `true` when
 the shim accepted the submission, `false` when it refused -- a caller that reports a clean close must read it,
-because a refused close left the handle's end unreported. -/
+because a refused close left the handle's end unreported.
+**Awaitability:** machine-direct — recognized in-step by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def closeRaw (c : Conn) : IO Bool :=
   let ci := c.toImpl
   return (← npUvCtxCloseT ci.ctx ci.id 0) == 1
@@ -7829,7 +7926,8 @@ def closeRaw (c : Conn) : IO Bool :=
 is full, `MAX_SUBMIT`), and that refusal leaves the connection open while the step that owned it has ended —
 a state no reader of the connection can be told about. So the refusal is raised rather than discarded, naming
 the connection; a caller that genuinely has nothing to do with a refusal is the loop's own teardown, which has
-already ended. -/
+already ended.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def closeAfterFailure (c : Conn) : IO Unit := do
   unless ← closeRaw c do
     throw (IO.userError
@@ -7840,7 +7938,8 @@ passed in so this file does not import the clock seam). The first to fire wins: 
 timer and resumes `some` of its outcome -- `.ok` with the read, `.error` with its failure, so a reset is not
 mistaken for an orderly end of stream; the deadline withdraws the parked read and resumes `none` (stalled). The
 `won` cell is the first-wins guard — the timer's fire and the read's completion can race on different threads
-(a live loop thread against a harness driver's advance). -/
+(a live loop thread against a harness driver's advance).
+**Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def recvTimeoutRaw (c : Conn)
     (schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit → IO Unit)
     (d : Std.Time.Millisecond.Offset) (size : UInt64)
@@ -7883,7 +7982,7 @@ private def submitRawReadAfter (c : Conn) (size : UInt64) (ticket : UInt64)
     else
       withdrawRawTicket ci.id .read ticket
       closeOnRefusal ci "a refused read submission"
-      pure (.error (.userError "Io.recvTimeoutRawAfterSubmit: the loop refused a read submission"))
+      pure (.error (.userError "Io.recvTimeoutAfterSubmitWithCompletion: the loop refused a read submission"))
   else
     match ← carrierLoopForCtx? ci.ctx with
     | none => pure (.error loopGoneError)
@@ -7918,8 +8017,9 @@ discipline (`PinnedConn`'s `requireOwner`). Raw failures are delivered as errors
 (catchable with `Pinned.handle`), not as success-type values. Existing behavior is unchanged: `recvRawTicket`,
 `recvRaw` and `recvTimeoutRaw` keep their bytes and behavior, and this operation does not call `recvRawTicket`;
 its private submission helper mirrors those register/withdraw/refusal shapes, so the raw completion registry sees
-only shapes it already has. -/
-def recvTimeoutRawAfterSubmit (c : Conn)
+only shapes it already has.
+**Awaitability:** cps-only — completion-callback form; not classifier-recognized — bridge it yourself. -/
+def recvTimeoutAfterSubmitWithCompletion (c : Conn)
     (schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit → IO Unit)
     (d : Std.Time.Millisecond.Offset) (size : UInt64)
     (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO Unit := do
@@ -7928,7 +8028,7 @@ def recvTimeoutRawAfterSubmit (c : Conn)
     | some t => pure t
     | none =>
         c.deliverForeign (resume (some (.error
-          (.userError "Io.recvTimeoutRawAfterSubmit: the registration-ticket space is exhausted"))))
+          (.userError "Io.recvTimeoutAfterSubmitWithCompletion: the registration-ticket space is exhausted"))))
         return
   let won ← Std.Mutex.new false
   let timerCancel ← Task.Cancel.new
@@ -7939,7 +8039,7 @@ def recvTimeoutRawAfterSubmit (c : Conn)
     if first then
       resume (some (match r with
         | .ok (.read data) => .ok data
-        | .ok _            => .error (.userError "Io.recvTimeoutRawAfterSubmit: the loop delivered a mismatched completion")
+        | .ok _            => .error (.userError "Io.recvTimeoutAfterSubmitWithCompletion: the loop delivered a mismatched completion")
         | .error e         => .error e))
   match ← submitRawReadAfter c size ticket complete with
   | .error e => c.deliverForeign (resume (some (.error e)))
@@ -7953,7 +8053,8 @@ def recvTimeoutRawAfterSubmit (c : Conn)
 
 /-- **Send all chunks, raw**: a vectored write without the `Join` cell. The completion follows the connection's
 recorded shared route when it has one; otherwise it runs inline on the loop thread. A refused submission resumes
-an error rather than dropping the continuation, exactly as `sendRaw`. -/
+an error rather than dropping the continuation, exactly as `sendRaw`.
+**Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def sendAllRaw (c : Conn) (chunks : Array ByteArray) (resume : Except IO.Error Unit → IO Unit) : IO Unit := do
   let ci := c.toImpl
   let ticket ← match ← freshTicket with
@@ -7970,7 +8071,8 @@ def sendAllRaw (c : Conn) (chunks : Array ByteArray) (resume : Except IO.Error U
     c.deliverForeign (resume (.error (.userError "Io.sendAllRaw: the loop refused a write submission")))
 
 /-- **Send one buffer**, awaiting its completion. The bytes are copied into memory the write request owns at the
-submission, so the caller's buffer can go away before the write finishes. -/
+submission, so the caller's buffer can go away before the write finishes.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def send (c : Conn) (data : ByteArray) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
@@ -8010,7 +8112,8 @@ what keeps Nagle out of it — two separate writes on a connection with unacknow
 the second waits on the peer's delayed ACK.
 
 `refusal` is the failure reported when this connection's owning loop has been released — the transport's typed
-write route uses it to report its own closed identity. -/
+write route uses it to report its own closed identity.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def sendAllWithRefusal (c : Conn) (chunks : Array ByteArray) (refusal : IO.Error) :
     Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
@@ -8049,12 +8152,14 @@ def sendAllWithRefusal (c : Conn) (chunks : Array ByteArray) (refusal : IO.Error
 segment: the buffers are written back to back inside one `uv_write`, which is both what the operation means and
 what keeps Nagle out of it — two separate writes on a connection with unacknowledged data are two segments, and
 the second waits on the peer's delayed ACK. A released loop keeps this operation's legacy stopped-loop refusal;
-a caller that reports its own closed identity uses `sendAllWithRefusal`. -/
+a caller that reports its own closed identity uses `sendAllWithRefusal`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def sendAll (c : Conn) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit :=
   sendAllWithRefusal c chunks stoppedLoopError
 
 /-- **Shut the write side down.** The shim reports the shutdown's completion; the handle stays open until a
-separate close, so the peer can still send and this end can still receive until that close. -/
+separate close, so the peer can still send and this end can still receive until that close.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
@@ -8092,7 +8197,8 @@ def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
 slot is released, so this distinction matters for a caller that reuses a slot or reports a clean close.
 
 `refusal` is the failure reported when this connection's owning loop has been released — the transport's close
-attempt uses it to record the runtime's canonical loop-gone outcome. -/
+attempt uses it to record the runtime's canonical loop-gone outcome.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def closeWaitWithRefusal (c : Conn) (refusal : IO.Error) :
     Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
@@ -8130,7 +8236,8 @@ def closeWaitWithRefusal (c : Conn) (refusal : IO.Error) :
 /-- **Close and await the native close acknowledgement.** The shim's close callback is the point at which the
 slot is released, so this distinction matters for a caller that reuses a slot or reports a clean close. A
 released loop keeps this operation's legacy stopped-loop refusal; a caller that needs its own closed identity
-uses `closeWaitWithRefusal`. -/
+uses `closeWaitWithRefusal`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def closeWait (c : Conn) : Task.EAsync IO.Error Unit :=
   closeWaitWithRefusal c stoppedLoopError
 
@@ -8145,7 +8252,8 @@ A refusal occurs before this check and is not covered by the no-op. This does no
 the slot is released and reused.
 
 The call raises when the shim refuses the submission; a nonzero context can refuse because it is stopping, and
-any context may refuse for a full queue or gone loop. -/
+any context may refuse for a full queue or gone loop.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def close (c : Conn) : IO Unit := do
   let ci := c.toImpl
   if (← npUvCtxCloseT ci.ctx ci.id 0) == 0 then
@@ -8155,7 +8263,8 @@ def close (c : Conn) : IO Unit := do
 `Runtime.run` makes the caller the owner of a carrier loop, so an explicit driver inside its program must reach
 the same context that program's sockets do. A thread with no loop keeps the default context, which is the pump
 thread's shape and the unchanged legacy path; that path takes the default context's driver lease, re-entering
-when the calling thread already holds it (a `blockOnIo` driver does). -/
+when the calling thread already holds it (a `blockOnIo` driver does).
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def npUvRunNowait : IO UInt32 := do
   match ← currentCarrierLoop? with
   | some l => npUvCtxRunNowait l.nativeHandle
@@ -8165,7 +8274,8 @@ def npUvRunNowait : IO UInt32 := do
 context otherwise. A carrier's connections live in its own shim context, so a submission made from the carrier
 thread joins that context's queue: a raw connect from the same step and the connection's close then contend for
 one submission queue. A thread with no carrier loop keeps the default context, which is the unchanged legacy
-path. -/
+path.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def npUvConnect (addr port token timeout : UInt32) : IO UInt32 := do
   match ← currentCarrierLoop? with
   | some l => npUvCtxConnect l.nativeHandle addr port token timeout
@@ -8193,7 +8303,8 @@ before the submission or sees it and later cleans up the child. The submission i
 libuv status and the requested executable); a registration or submission refusal stays on `IO.Error`. The
 termination state created here travels in the pending-spawn record, so an exit that arrives before the launch's
 own result still finds it; a successful child stays awaiting delivery until its continuation claims caller
-ownership under the table lock just before handing out the `Process` handle. -/
+ownership under the table lock just before handing out the `Process` handle.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def processSpawn (file : String) (args : Array String) (cwd : String)
     (env : Option (Array String))
     (stdinFd stdoutFd stderrFd : Option Nat) :
@@ -8314,7 +8425,8 @@ a later cancellation loses and the caller receives the handle, and a cancellatio
 claim returns true leaves any live child cleanup-owned and the caller sees cancellation. On a successful
 launch the three stdio ends are built `pinned` with the owner identity record and their pinned delivery routes
 are published through `Conn.setDelivery` before the handle is returned; the handle carries the same owner
-identity for its termination wake. -/
+identity for its termination wake. **Entry-form classification:** loop-required — the step's owner-route capability and the calling thread's registered carrier loop are preconditions, refused locally when absent; see `docs/interface.md` §7. The handle carries the same owner identity for its termination wake.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def processSpawnPinned (file : String) (args : Array String) (cwd : String)
     (env : Option (Array String)) :
     Task.EAsync IO.Error (Except (Int × String) ProcessHandle) :=
@@ -8564,17 +8676,20 @@ private def adoptSelfStdio (fd : UInt32) (cell : Std.Mutex (Option Conn)) :
 
 /-- Internal runtime plumbing used by the public self-stdio surface in `LeanIn.Runtime`
 (`LeanIn/Runtime/Net.lean`); not a supported consumer entry and has no stability promise. Adopts the process's
-own stdout (`fd 1`) lazily through its singleton cell. -/
+own stdout (`fd 1`) lazily through its singleton cell.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStdoutEntry : Task.EAsync IO.Error Conn := adoptSelfStdio 1 selfStdoutCell
 
 /-- Internal runtime plumbing used by the public self-stdio surface in `LeanIn.Runtime`
 (`LeanIn/Runtime/Net.lean`); not a supported consumer entry and has no stability promise. Adopts the process's
-own stdin (`fd 0`) lazily through its singleton cell. -/
+own stdin (`fd 0`) lazily through its singleton cell.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStdinEntry : Task.EAsync IO.Error Conn := adoptSelfStdio 0 selfStdinCell
 
 /-- Internal runtime plumbing used by the public self-stdio surface in `LeanIn.Runtime`
 (`LeanIn/Runtime/Net.lean`); not a supported consumer entry and has no stability promise. Adopts the process's
-own stderr (`fd 2`) lazily through its singleton cell. -/
+own stderr (`fd 2`) lazily through its singleton cell.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStderrEntry : Task.EAsync IO.Error Conn := adoptSelfStdio 2 selfStderrCell
 
 /-- **Await a child's termination.** The wait registers its own context and route with the process identity,
@@ -8583,7 +8698,8 @@ executor than the launch's. The termination state was created with the launch an
 so a waiter that arrives after the child has already exited still sees the typed result instead of missing the
 event. For a born-pinned process the waiter's delivery takes the owner lane's pinned route recorded at launch
 (wheel-waking the child's native context after an accepted enqueue), rather than the registering step's shared
-route; an unpinned process keeps the shared route. -/
+route; an unpinned process keeps the shared route.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def processWait (h : ProcessHandle) : Task.EAsync IO.Error ProcessTermination :=
   let impl := ProcessHandle.toImpl h
   ⟨fun k ctx => impl.waits.register impl.ctx impl.owner ctx k⟩
@@ -8591,7 +8707,8 @@ def processWait (h : ProcessHandle) : Task.EAsync IO.Error ProcessTermination :=
 /-- **Signal a child process.** The submission names the process by its generation-bearing identity, so the
 loop's own thread touches the handle; a child that has already exited or whose handle is closing is refused with
 `ESRCH` rather than signalled by a possibly reused pid. The completion is awaited so a caller that records a
-successful kill has one. -/
+successful kill has one.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def processKill (h : ProcessHandle) (signal : UInt32) : Task.EAsync IO.Error Unit :=
   let impl := ProcessHandle.toImpl h
   ⟨fun k ctx => do
@@ -8690,7 +8807,8 @@ private def udpRegister (table : Std.Mutex Table) (ctx : UInt64) (conn : UInt32)
     | some _ => parkUnlessStopped loopGoneError table conn op ticket cell push
 
 /-- **Bind a UDP datagram socket** to `addr` on the calling thread's loop (or the default context) and return
-the endpoint with the exact address the kernel bound. A failed bind is an `IO.Error` naming the native cause. -/
+the endpoint with the exact address the kernel bound. A failed bind is an `IO.Error` naming the native cause.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def udpBind (addr : Std.Net.SocketAddress) : Task.EAsync IO.Error UdpSocket :=
   ⟨fun k ctx => do
     let (table, loopCtx) ← clientLoopForCaller
@@ -8734,7 +8852,8 @@ def udpBind (addr : Std.Net.SocketAddress) : Task.EAsync IO.Error UdpSocket :=
               k out ctx') ctx⟩
 
 /-- **Send one datagram** to `target`, completing when the native submission reports its status. A failed send
-is an `IO.Error` naming the native cause. -/
+is an `IO.Error` naming the native cause.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def UdpSocket.sendTo (s : UdpSocket) (payload : ByteArray) (target : Std.Net.SocketAddress) :
     Task.EAsync IO.Error Unit :=
   let impl := UdpSocket.toImpl s
@@ -8763,7 +8882,8 @@ def UdpSocket.sendTo (s : UdpSocket) (payload : ByteArray) (target : Std.Net.Soc
               | .error e => k (.error e) ctx') ctx⟩
 
 /-- **Receive one datagram**, bounded by `maxSize`, or `none` when the armed receive is settled by a close.
-A failed receive is an `IO.Error` naming the native cause. -/
+A failed receive is an `IO.Error` naming the native cause.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def UdpSocket.recvFrom (s : UdpSocket) (maxSize : Nat) :
     Task.EAsync IO.Error (Option UdpDatagram) :=
   let impl := UdpSocket.toImpl s
@@ -8796,7 +8916,8 @@ def UdpSocket.recvFrom (s : UdpSocket) (maxSize : Nat) :
               k out ctx') ctx⟩
 
 /-- **Close a UDP datagram socket**, awaiting the native close acknowledgement. An armed receive is settled as
-`none` before the close completes. -/
+`none` before the close completes.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def UdpSocket.close (s : UdpSocket) : Task.EAsync IO.Error Unit :=
   let impl := UdpSocket.toImpl s
   ⟨fun k ctx => do
@@ -8825,49 +8946,60 @@ def UdpSocket.close (s : UdpSocket) : Task.EAsync IO.Error Unit :=
 end Io
 
 /-- The explicit group-compatible bind (see `Io.startGroupListener`). Called only by the multi-carrier
-server route; ordinary `Listener.bind` stays exclusive. `worker` is the accepting carrier's executor index. -/
+server route; ordinary `Listener.bind` stays exclusive. `worker` is the accepting carrier's executor index.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def startGroupListener (addr : Std.Net.SocketAddress) (forceHandoff : Bool := false)
     (worker : Nat := 0) : IO Listener :=
   Io.startGroupListener addr forceHandoff worker
 
-/-- How a listener obtained its port. -/
+/-- How a listener obtained its port.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Listener.routeOf (l : Listener) : IO ListenerRoute := Io.Listener.routeOf l
 
 /-- Join this carrier's loop to this group listener (see `Io.Listener.joinGroup`). `worker` is this carrier's
-executor index. -/
+executor index.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Listener.joinGroup (source : Listener) (worker : Nat := 0) : IO Listener :=
   Io.Listener.joinGroup source worker
 
-/-- Queue this loop's listener close (see `Io.Listener.close`). -/
+/-- Queue this loop's listener close (see `Io.Listener.close`).
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Listener.close (l : Listener) : IO Unit := Io.Listener.close l
 
 /-- Stop accepting from this listener without retiring its loop, on behalf of its own owner (see
-`Io.Listener.abortAccept`). -/
+`Io.Listener.abortAccept`).
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Listener.abortAccept (l : Listener) : IO Unit := Io.Listener.abortAccept l
 
 /-- Stop accepting from this listener on behalf of another carrier, delivering through `foreignPush` (see
-`Io.Listener.abortAcceptForeign`). -/
+`Io.Listener.abortAcceptForeign`).
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Listener.abortAcceptForeign (l : Listener) (foreignPush : Task.Item → BaseIO Unit) : IO Unit :=
   Io.Listener.abortAcceptForeign l foreignPush
 
 /-- The executor worker this group listener's accepts belong to. -/
 def Listener.ownerWorker (l : Listener) : Nat := Io.Listener.ownerWorker l
 
-/-- The carrier thread of the loop that currently owns this connection (see `Io.Conn.acceptedLoopId?`). -/
+/-- The carrier thread of the loop that currently owns this connection (see `Io.Conn.acceptedLoopId?`).
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Conn.acceptedLoopId? (c : Conn) : IO (Option Nat) := Io.Conn.acceptedLoopId? c
 
-/-- The shim context this connection's slot actually lives in (see `Io.Conn.nativeContext?`). -/
+/-- The shim context this connection's slot actually lives in (see `Io.Conn.nativeContext?`).
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Conn.nativeContext? (c : Conn) : IO (Option UInt64) := Io.Conn.nativeContext? c
 
-/-- Whether this connection was constructed on a pinned owner route (see `Io.Conn.pinsOwner?`). -/
+/-- Whether this connection was constructed on a pinned owner route (see `Io.Conn.pinsOwner?`).
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Conn.pinsOwner? (c : Conn) : IO Bool := Io.Conn.pinsOwner? c
 
 /-- Deliver a continuation on the connection's owner through its installed route (see
-`Io.Conn.deliverOnOwner`). -/
+`Io.Conn.deliverOnOwner`).
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Conn.deliverOnOwner {α : Type} (c : Conn) (k : α → IO Unit) (v : α) : IO Unit :=
   Io.Conn.deliverOnOwner c k v
 
-/-- The loop a group listener's accepted connections belong to. -/
+/-- The loop a group listener's accepted connections belong to.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Listener.acceptedLoopId? (l : Listener) : IO (Option Nat) := Io.Listener.acceptedLoopId? l
 
 /-- **Run a connection's body and then close its connection.**
@@ -8911,7 +9043,8 @@ between those two by the step's recorded worker.
 A handler reports failure through its `Task.EAsync IO.Error Unit` error rather than by throwing from that
 body. The group-serving routes resolve a carrier's raw-exit failure as the existing inner `.error` after
 aborting and closing the group's listeners before carrier-loop shutdown; other raw `IO` exceptions remain
-unsupported. -/
+unsupported.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Conn.serveBody (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
@@ -8922,11 +9055,13 @@ def Conn.serveBody (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : Task
 
 /-- The non-blocking loop pass, routed to the calling thread's own carrier loop when it has one and to the
 default context otherwise. This is the binding explicit drivers inside a `Runtime.run` program use; the
-signature and the default fallback are unchanged. See `Io.npUvRunNowait`. -/
+signature and the default fallback are unchanged. See `Io.npUvRunNowait`.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def npUvRunNowait : IO UInt32 := Io.npUvRunNowait
 
 /-- The IPv4 connect submission, routed to the calling thread's own carrier loop when it has one and to the
-default context otherwise. The signature and the default fallback are unchanged. See `Io.npUvConnect`. -/
+default context otherwise. The signature and the default fallback are unchanged. See `Io.npUvConnect`.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def npUvConnect (addr port token timeout : UInt32) : IO UInt32 :=
   Io.npUvConnect addr port token timeout
 
@@ -8954,7 +9089,8 @@ so the context stays reachable for a retry. The registry entry is removed only w
 then it is removed from the handle view (and from the thread view only where that entry still names this loop);
 a release that returns 0 keeps the entry so the context remains findable and retryable. A native context
 identity is never reissued, so after a successful release a later lookup finds no entry and the raw release of
-that handle refuses. -/
+that handle refuses.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def npUvCtxFree (ctx : UInt64) : IO UInt32 := Io.freeContextSettled ctx
 
 end LeanIn.Runtime
@@ -9026,7 +9162,8 @@ private def End.take (e : End) : IO (Option UInt32) :=
     | none => return none
 
 /-- **Create one local pipe pair.** Both ends are returned unadopted, in no particular order: choosing which end
-belongs on which loop is the caller's. A failed `socketpair` is an error rather than a pair of absent ends. -/
+belongs on which loop is the caller's. A failed `socketpair` is an error rather than a pair of absent ends.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def pair : IO (End × End) := do
   let fds ← Runtime.npUvPipePair
   if fds.size != 2 then
@@ -9038,7 +9175,8 @@ def pair : IO (End × End) := do
 /-- **Adopt one end on the loop selected for it.** The selected loop's own thread opens the descriptor, so the
 returned connection's native context is that loop and its operations are submitted there, whichever thread made
 the call; `Io.Conn.nativeContext?` reads that context back from the live native slot. The end is consumed:
-adopting it a second time is refused. -/
+adopting it a second time is refused.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def End.adopt (e : End) (loop : Runtime.Io.CarrierLoop) : Task.EAsync IO.Error Runtime.Conn :=
   ⟨fun k ctx => do
     match ← e.take with
@@ -9049,7 +9187,8 @@ def End.adopt (e : End) (loop : Runtime.Io.CarrierLoop) : Task.EAsync IO.Error R
 
 /-- **Close an end that will not be adopted.** Idempotent: a spent end is left as it is. A failed close is raised
 rather than reported as success, and the end stays spent because the descriptor's state after that failure is
-not something a second close may assume. This reuses the module's private `npUvPipeCloseFd`; no second production binding to the native symbol exists. -/
+not something a second close may assume. This reuses the module's private `npUvPipeCloseFd`; no second production binding to the native symbol exists.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def End.dispose (e : End) : IO Unit := do
   match ← e.take with
   | none    => pure ()
@@ -9108,7 +9247,8 @@ private def affinityCpuIndices (cpus : List Nat) : IO (Array UInt32) := do
 no carrier loop — a start hook runs before its carrier loop registers and therefore cannot call this verb; it
 uses `pinnedStartHook` instead. Refuses `affinityUnavailableError` when the platform has no affinity syscall;
 any other nonzero shim status raises a `userError` naming it. An empty `cpus` list reaches the syscall and fails
-with `EINVAL` through that same decode. -/
+with `EINVAL` through that same decode.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def setCarrierAffinity (cpus : List Nat) : IO Unit := do
   match ← currentCarrierLoop? with
   | none => throw affinityNoCarrierError
@@ -9119,7 +9259,8 @@ def setCarrierAffinity (cpus : List Nat) : IO Unit := do
 /-- **Read the calling thread's applied CPU set.** Calling-thread-scoped, so no carrier ownership is required.
 Reports exactly the set the kernel holds for this thread, as ascending CPU indices. Refuses
 `affinityUnavailableError` when the platform cannot report it — the shim's empty array, which a live mask never
-is. -/
+is.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def getCarrierAffinity : IO (List Nat) := do
   let cpus ← npUvAffinityGet
   if cpus.isEmpty then
@@ -9130,7 +9271,8 @@ def getCarrierAffinity : IO (List Nat) := do
 `Runtime.startCarriersWith`: `pinnedStartHook cpus onStart` pins the calling thread to `cpus` through the raw
 shim — a start hook runs before `bindOwner`/`registerCarrierLoop`, so `setCarrierAffinity` would refuse there by
 design — and then runs `onStart worker`. A pin failure throws and fails that carrier alone, surfacing through
-`Carriers.join`. -/
+`Carriers.join`.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def pinnedStartHook (cpus : List Nat) (onStart : Nat → IO Unit) : Nat → IO Unit :=
   fun worker => do
     let status ← npUvAffinitySet (← affinityCpuIndices cpus)

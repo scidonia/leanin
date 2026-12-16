@@ -122,7 +122,7 @@ def CL1 : IO UInt32 := do
 /-!
 ## CL2 — a value-winning `withTimeout` retires its cancelled deadline
 
-The primary case enters one fresh carrier loop, runs a 60 s `Runtime.withTimeout` whose computation returns an
+The primary case enters one fresh carrier loop, runs a 60 s `Runtime.Time.withTimeout` whose computation returns an
 immediate value, and only after the public result is `some` — the computation won, so the timeout set its
 timer's token — makes the first public `Runtime.HarnessClock.clock hc` arm on that same loop with a 10 ms
 offset, retiring it on success. The arm's outcome is the observation: a cancelled deadline still queued or
@@ -158,7 +158,7 @@ first public harness arm on this same loop. `none` when the public timeout resul
 value — a fixture precondition the caller reports rather than an arm observation. -/
 def primaryArm (clock : Runtime.Clock) (hc : Runtime.HarnessClock) :
     LeanIn.Task.Async (Option ArmOutcome) := do
-  let won ← Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 60000)
+  let won ← Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 60000)
     (pure () : LeanIn.Task.Async Unit)
   match won with
   | none => return none
@@ -192,7 +192,7 @@ def CL2 : IO UInt32 := do
     Runtime.runOn lp e (primaryArm clock hc)
   let some primaryOutcome := primary
     | do
-        IO.eprintln "CL2 setup: Runtime.withTimeout did not return the computation's value, so no timeout-cancelled deadline was left for the harness arm"
+        IO.eprintln "CL2 setup: Runtime.Time.withTimeout did not return the computation's value, so no timeout-cancelled deadline was left for the harness arm"
         return 1
   let controlHooks ← Runtime.Hooks.new
   let controlClock := Runtime.Clock.live controlHooks

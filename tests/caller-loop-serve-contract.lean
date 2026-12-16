@@ -381,7 +381,7 @@ private def boolText (b : Bool) : String :=
 
 /-- The blocking job, entered on the pool thread: wait for the handler's `poolSubmitted` marker, poll the public
 off-carrier metrics until the serving driver is recorded parked, then push the child's root onto worker 0
-through the public `Runtime.spawn e .normal`, write `pushed`, and await the child through a public one-shot
+through the public `Runtime.Spawn.spawn e .normal`, write `pushed`, and await the child through a public one-shot
 cell. The job's result is the child's value itself. -/
 private def poolJob (e : LeanIn.Runtime.Executor 256) (request : String)
     (markerDir : String) (observed : Std.Mutex PoolObservation) : IO String := do
@@ -399,7 +399,7 @@ private def poolJob (e : LeanIn.Runtime.Executor 256) (request : String)
       let o ← get
       set { o with childDone := true, childResult? := some value }
     cell.resolve value)
-  let _ ← LeanIn.Runtime.spawn e .normal childStep
+  let _ ← LeanIn.Runtime.Spawn.spawn e .normal childStep
   writeMarker markerDir "pushed"
   observed.atomically do
     let o ← get

@@ -316,7 +316,7 @@ accumulated until the line delimiter `\n` arrives. The public raw receive promis
 bytes, so one chunk is not a complete request. -/
 private partial def rawRecvLine (pc : Runtime.PinnedConn) (acc : ByteArray) :
     Runtime.Pinned RawRecvLine := do
-  match ← Runtime.PinnedConn.recvRaw pc 256 with
+  match ← Runtime.PinnedConn.recvOnDeliverRoute pc 256 with
   | none => pure (RawRecvLine.eof acc)
   | some chunk =>
       let acc := acc ++ chunk
@@ -424,7 +424,7 @@ private def pinnedTimeoutBody
       fun _ _ fire => do
         fireCell.atomically do set (some fire)
         Event.signal armed
-    let timeoutResult ← Runtime.PinnedConn.recvTimeoutRawAfterSubmit pc fakeSchedule
+    let timeoutResult ← Runtime.PinnedConn.recvTimeoutAfterSubmit pc fakeSchedule
       (Std.Time.Millisecond.Offset.ofNat 1) 256
     let timeoutTid ← ownerIO pc IO.getTID
     let outcome := match timeoutResult with

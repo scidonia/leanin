@@ -30,7 +30,7 @@ Three pieces, in increasing order of polish:
 
 ### 1. Raw delivery (engine-side) — done, validated
 
-`Io.recvRaw` / `Io.sendRaw` / `Io.registerRaw`: a completion resumes its continuation *on the loop thread*, with **no** `Join` cell, `Item`, inject, or carrier fire. This is the resume mechanism everything else uses.
+`Io.recvRaw` / `Io.sendRaw` / `Io.registerWithCompletion`: a completion resumes its continuation *on the loop thread*, with **no** `Join` cell, `Item`, inject, or carrier fire. This is the resume mechanism everything else uses.
 
 *Measurement* (plain TCP echo, CPS echo vs raw echo, `callgrind`): **67.4k → 29.7k instructions/request (−56%)**; C=32 throughput +27%.
 

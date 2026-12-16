@@ -26,7 +26,7 @@
 #
 # CL2 serves one connection through `Runtime.serveShared`: the handler writes `poolSubmitted`, submits a pool job
 # and awaits it; the job waits for `poolSubmitted`, polls the public off-carrier metrics until the serving driver
-# is recorded parked, pushes the child's root into worker 0's own queue through `Runtime.spawn e .normal`, writes
+# is recorded parked, pushes the child's root into worker 0's own queue through `Runtime.Spawn.spawn e .normal`, writes
 # `pushed`, and awaits the child via a one-shot cell. The child writes `childDone`, and the handler replies with
 # the derived reply. The fixture waits for `poolSubmitted` and `pushed`, then a bounded time for the reply. A bound
 # expiring before a preceding marker exists is a setup error; a bound expiring after `poolSubmitted` and `pushed`

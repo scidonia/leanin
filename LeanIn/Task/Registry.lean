@@ -30,7 +30,7 @@ this step still holds the lock.
 **The registry holds handles, not ownership.** Dropping it aborts nothing — Lean has no drop hook that could
 (W5: drop-driven cancellation is a stated non-goal), and a `Task` is a value whose cell is the value's home, so a
 handle the registry took is still awaitable by anyone else holding it. `drain` does not cancel; cancelling what it
-holds is also `Registry.cancelAll` (or, item by item, `Task.cancel`/`Runtime.cancel`), issued by whoever holds the
+holds is also `Registry.cancelAll` (or, item by item, `Task.cancel`/`Runtime.Leaf.cancel`), issued by whoever holds the
 clock, which is why the arm still takes the caller's route and settlement value explicitly.
 
 **Two propositions, argued rather than proved.** `Registry.Sound`: what the registry still holds plus what it has
@@ -60,32 +60,37 @@ structure Registry (α : Type) where
   /-- The handles currently registered, newest first (the registry promises no order). -/
   state : Std.Mutex (List (Task α))
 
-/-- An empty registry. -/
+/-- An empty registry.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Registry.new : IO (Registry α) :=
   return ⟨← Std.Mutex.new ([] : List (Task α))⟩
 
 /-- **Register a handle.** One critical section, a cons under the lock; there is nothing to release and so nothing
 to await. A cons, not an append, because the registry has no specified order — a `JoinSet` promises none, and no
 clause of SC15 reads it — so the newest handle at the head is the whole of the shape, and O(1) rather than the
-O(queue length) an append costs in a serving path. -/
+O(queue length) an append costs in a serving path.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Registry.add (r : Registry α) (h : Task α) : IO Unit :=
   r.state.atomically do set (h :: (← get))
 
 /-- **Spawn and register in one step.** The handle is added as soon as the spawn's step runs, so a caller that
-holds the registry has it without a second bookkeeping step of its own. -/
+holds the registry has it without a second bookkeeping step of its own.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Registry.spawn (r : Registry α) (a : Async α) : Async (Task α) := do
   let h ← Async.spawn a
   monadLift (r.add h)
   return h
 
-/-- **How many handles are registered.** The list's length, read under the lock. -/
+/-- **How many handles are registered.** The list's length, read under the lock.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Registry.size (r : Registry α) : IO Nat :=
   r.state.atomically do return (← get).length
 
 /-- **Await every registered handle, keeping them registered.** The membership is snapshotted under the lock and
 released, then each handle is awaited in turn *outside* it. A handle that was already resolved costs no scheduling
 round (`Async.await`'s "already there" path), and the registry keeps its list so a later `size` or `joinAll`
-still sees it. -/
+still sees it.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Registry.joinAll (r : Registry α) : Async Unit := do
   let hs ← monadLift (r.state.atomically (do return (← get)) : IO (List (Task α)))
   for h in hs do
@@ -98,7 +103,8 @@ failure the values carry. The wait is `joinAll`'s — snapshot under the lock, r
 it — but a handle's value is kept instead of dropped: for a registry of failing computations the `Except` is the
 only place the failure exists, so a caller that awaits such a registry has to read it or the failure is gone.
 Awaiting continues past a failure, because this return must still mean every handle it awaited finished; the error
-reported is the first one found while awaiting the membership, whose order the registry does not specify. -/
+reported is the first one found while awaiting the membership, whose order the registry does not specify.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Registry.joinAllFirstError (r : Registry (Except ε α)) : Async (Option ε) := do
   let hs ← monadLift (r.state.atomically (do return (← get)) : IO (List (Task (Except ε α))))
   let found : Option ε ← hs.foldlM (fun first h => do
@@ -118,7 +124,8 @@ but a cancelled handle is resolved by `Task.cancel` through `Join.resolveFirst` 
 registered cleanup reaches terminal, so awaiting it may cooperatively park until that completes rather than take
 the already-there path; registered cleanup can therefore prolong the drain. A handler that neither finishes nor
 is cancelled, or whose cancellation's registered cleanup never finishes, makes the drain unbounded; that liveness
-gap is stated in `docs/decisions.md` D16, as `shutdownAndWait`'s unbounded wait is stated in `Blocking.lean`. -/
+gap is stated in `docs/decisions.md` D16, as `shutdownAndWait`'s unbounded wait is stated in `Blocking.lean`.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Registry.drain (r : Registry α) : Async Unit := do
   let hs ← monadLift (r.state.atomically (do
     let hs ← get
@@ -193,7 +200,8 @@ that a member registered into this registry before the linearization point is a 
 other; a child spawned after the snapshot, or into another registry, keeps its fresh token and is not cancelled by
 this arm. That is forced by the fresh-token spawn rule (`Async.spawn`): cancelling a parent does not stop a child,
 and this arm composes per-member cancels without adding a parent-child edge. A caller that wants children stopped
-cancels the registry or member that holds them. -/
+cancels the registry or member that holds them.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Registry.cancelAll (r : Registry α) (push : Item → BaseIO Unit) (v : α) :
     IO Registry.CancelReport := do
   let hs ← r.state.atomically (do return (← get))

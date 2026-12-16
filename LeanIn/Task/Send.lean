@@ -20,7 +20,7 @@ of every crossing: the spawn API mints the marker, the carrier's queue requires 
 carries it, so a call site that tries to enqueue an unmarked value does not elaborate. What it **cannot**
 reach is a closure's captured environment: an `IO.Ref`, an unlocked handle, a cell shared by a caller. Lean
 exposes no projection of a closure environment, so no constructor privacy reaches that, and the obligation is
-a documented convention (`Runtime.spawn`'s docstring says it) rather than a theorem. That boundary is stated
+a documented convention (`Runtime.Spawn.spawn`'s docstring says it) rather than a theorem. That boundary is stated
 rather than implied.
 
 **Where the marker sits in this tree.** The marker is declared here, at the top of the task layer, and so are

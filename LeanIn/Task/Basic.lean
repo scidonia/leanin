@@ -61,7 +61,7 @@ shared-by-design set is the two seam completions (`Runtime/Leaf.lean`'s leaf con
 `Runtime/Blocking.lean`'s blocking completion), the harness clock's fire (`Runtime/Clock.lean`),
 `Runtime.Handle.spawn`, the root pushes of `Runtime.run`/`runWith`/`runCarriers`, and the start of a finalizer
 registered through `Async.«finally»`, which a cancellation dispatches from whichever thread runs the cancel.
-`Runtime.spawn` and the child a step starts (`Async.spawn`) push on the *spawning* worker's own route; the
+`Runtime.Spawn.spawn` and the child a step starts (`Async.spawn`) push on the *spawning* worker's own route; the
 push owes no wake only when the calling thread is that worker's registered driver (`LaneProvenance`'s lane
 registration), and a foreign maker's push publishes that worker's local-ready word and broadcasts
 (`Executor.signalLocalReady`), so a parked owner is woken.
@@ -318,17 +318,20 @@ private def mint (root : Bool) (stepFailure : Option (IO.Error → IO Unit)) : I
     stepFailure⟩
 
 /-- A token for an ordinary computation or a nested spawn: its cell is settled by whoever wins, but it is not a
-direct root, registers no outer-cell observer, and carries no step-failure handler. -/
+direct root, registers no outer-cell observer, and carries no step-failure handler.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def new : IO Cancel := mint false none
 
-/-- A token for a direct root: its settlement observers are the root's cleanup and terminal callbacks. -/
+/-- A token for a direct root: its settlement observers are the root's cleanup and terminal callbacks.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def newRoot : IO Cancel := mint true none
 
 /-- **The step-failure-aware mint the finally combinators use for a finalizer's own token.** It carries the
 handler that reports a failing finalizer step to the counted slot it was started for. `Async.«finally»` and the
 runtime's `Pinned.«finally»` mint one before scheduling the finalizer's first item: the handler is fixed at that
 point, so a token that carries none allocates no handler state and its steps rethrow to their carrier as
-before. -/
+before.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def freshCleanup (handler : IO.Error → IO Unit) : IO Cancel := mint false (some handler)
 
 /-- Whether this token is a direct root's. -/
@@ -344,15 +347,17 @@ registry and no I/O loop, so the phase is installed by the runtime that does; wi
 layer's cancellation keeps its own steps and no runtime work runs. -/
 private initialize preSettlementHook : IO.Ref (Option (Cancel → IO (Option IO.Error))) ← IO.mkRef none
 
-/-- **Install the runtime's pre-settlement cancellation phase.** `Runtime.cancel` runs the same phase directly;
+/-- **Install the runtime's pre-settlement cancellation phase.** `Runtime.Leaf.cancel` runs the same phase directly;
 this is what makes a task owner's `Task.cancel` reach the same observer drain, loop withdrawal and reading. Only
 the cancellation that reserved the token's settlement runs it, and the phase reports the first IO failure it
 observed. The cancellation reports that failure after starting counted cleanup; a parked finalizer can leave the
-handle unsettled when the failure returns. -/
+handle unsettled when the failure returns.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def installPreSettlement (phase : Cancel → IO (Option IO.Error)) : IO Unit :=
   preSettlementHook.set (some phase)
 
-/-- **Run the installed pre-settlement phase**, if the runtime has installed one. -/
+/-- **Run the installed pre-settlement phase**, if the runtime has installed one.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def preSettlement (c : Cancel) : IO (Option IO.Error) := do
   match ← preSettlementHook.get with
   | some phase => phase c
@@ -361,7 +366,8 @@ def preSettlement (c : Cancel) : IO (Option IO.Error) := do
 /-- **Register a direct root's settlement observer.** Returns `some id` for a root token and `none` for an
 ordinary or nested one, whose settlement has no outer-cell observer; a caller that needs to keep its existing
 behavior checks the result. A registration made after the settlement runs the callback immediately with the
-recorded outcome, so a callback cannot be left waiting on a cell that was already decided. -/
+recorded outcome, so a callback cannot be left waiting on a cell that was already decided.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def onSettled (c : Cancel) (act : Settlement → IO Unit) : IO (Option Nat) := do
   let ci := Cancel.toImpl c
   if !ci.root then return none
@@ -776,7 +782,8 @@ neither replaces a failure the other records. The caller reports them without re
 error.
 
 This is an internal cross-module implementation helper — the settlement bridge `Io.rehome` calls at its native
-commit point — not supported consumer-facing API; its shape carries no downstream stability guarantee. -/
+commit point — not supported consumer-facing API; its shape carries no downstream stability guarantee.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def reserveCompleted (c : Cancel) (slot : Option Nat) : IO (Bool × Option IO.Error × Option IO.Error) := do
   let (won, after?, deferred?) ← (Cancel.toImpl c).settlement.atomically do
     let s ← get
@@ -834,7 +841,8 @@ together with the first observer failure — a failing observer neither undoes t
 remaining observers, so the caller can rethrow it once the settlement it observed is complete.
 
 The cancellation outcome is finalized by the cleanup publication (`publishIfTerminal`), not here: it is
-withheld until the pre-settlement phase is done and every counted slot is accounted. -/
+withheld until the pre-settlement phase is done and every counted slot is accounted.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
   let observers? ← (Cancel.toImpl c).settlement.atomically do
     let s ← get
@@ -870,8 +878,10 @@ def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
   | none => return (false, none)
   | some observers => return (true, ← runSettlementObservers observers o)
 
+/-- **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def set (c : Cancel) : BaseIO Unit := (Cancel.toImpl c).flag.atomically do modify (fun _ => true)
 
+/-- **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def isSet (c : Cancel) : BaseIO Bool := (Cancel.toImpl c).flag.atomically do get
 
 /-- **The step-failure handler this token carries**, or `none` for every ordinary token. Fixed at minting, so
@@ -882,7 +892,8 @@ private def stepFailure? (c : Cancel) : Option (IO.Error → IO Unit) := (Cancel
 outcome; it owns the fresh cleanup token and the captured owner routes, so no route type crosses into this
 layer. Returns the entry's identity, or `none` when the task already settled and the registration is refused. A
 registration that arrives after the cancellation batch closed but before settlement becomes cancellation-owned
-and is counted and dispatched immediately, so it cannot fall into a gap between the close and its own dispatch. -/
+and is counted and dispatched immediately, so it cannot fall into a gap between the close and its own dispatch.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def registerCleanup (c : Cancel) (start : (Except IO.Error Unit → IO Unit) → IO Unit) :
     IO (Option Nat) := do
   let decision ← (Cancel.toImpl c).settlement.atomically do
@@ -978,7 +989,8 @@ def Item.ofAction (act : IO Unit) : Item := ⟨none, fun _ => act⟩
 it starts reads the firing worker's route and its children follow the worker that ran the parent. -/
 def Item.ofIndexed (cancel : Option Cancel) (f : Nat → IO Unit) : Item := ⟨cancel, f⟩
 
-/-- **Whether this step is cancelled.** -/
+/-- **Whether this step is cancelled.**
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Item.cancelled (it : Item) : IO Bool :=
   match it.cancel with
   | some c => c.isSet
@@ -1002,7 +1014,8 @@ The one exception is a step of a token whose admitted completion still owns the 
 reserved `.completed`, so cancellation can no longer decide what the cell says, and the item may be the only
 path that reaches `Task.settleCompleted` and its `Join.resolveFirst?`. Such a step runs despite the flag,
 while a token with no such reservation keeps the ordinary skip. The index is the firing worker's, and it is
-what an `ofIndexed` root reads its route from. -/
+what an `ofIndexed` root reads its route from.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Item.fireWith (it : Item) (i : Nat) : IO Unit := do
   if ← it.cancelled then
     unless ← it.completionCommitted do
@@ -1021,7 +1034,8 @@ def Item.fireWith (it : Item) (i : Nat) : IO Unit := do
         | none          => throw e
         | some handler  => Cancel.set c; handler e
 
-/-- **Run a step on the driver's worker.** The index is worker `0`'s, the calling thread the driver runs on. -/
+/-- **Run a step on the driver's worker.** The index is worker `0`'s, the calling thread the driver runs on.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Item.fire (it : Item) : IO Unit := it.fireWith 0
 
 /-- **What a computation carries ambiently, and its children inherit.** A request id, a deadline and a tracing
@@ -1275,7 +1289,8 @@ origin: it cannot name the thread, and an unregistered thread answers `some fals
 capability agree. This is the only identity comparison the task boundary exposes: the identity carries no
 register/commit, and the settlement route stays `ctx.ownerStop`. A caller may read the optional settlement
 `ownerStop` only on `none`, so a known foreign current identity is never overridden by a stale settlement
-capability. -/
+capability.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Ctx.matchesCurrentOwnerStop (c : Ctx) (routeCap : Sched.Executor.OwnerStop Item) :
     BaseIO (Option Bool) := do
   match c.ownerState with
@@ -1350,7 +1365,7 @@ release compare-exchange, and `joinValueAcquire` reads it with an acquire load.
 The cell keeps its own reference to the published value, dropped once by the finalizer when the last Lean value
 naming the cell is gone, and a traversal reports the value so marking the cell's graph multi-threaded reaches
 it too. It is marked multi-threaded at creation because a handle is handed to other carriers. The waiter list
-stays in Lean, behind the mutex beside it: only the already-published value lives in this cell. -/
+stays in Lean, behind the mutex beside it: only the already-published value lives in this cell. **Permanence.** A published slot is never replaced: `joinValuePublish` is a release compare-exchange against an empty slot (`c/netuv.c:683-691`), so a losing writer drops its reference and reports `false`; `Join.resolveFirst?`'s rule that a loser never replaces the value rests on that exchange. The model layer proves the analogous permanence for the one-shot descriptor slot of the delivery/route cell (`Model.Cell.publication_permanent`, `LeanIn/Model/Cell.lean:309-311`), not for `Task.Join`. -/
 private opaque JoinValueCell (α : Type) : Type
 
 /-- **An empty value cell**, marked multi-threaded at creation. -/
@@ -1420,7 +1435,8 @@ private def Join.waiters {α : Type} (j : Join α) : Std.Mutex (List (Join.Waite
 /-- The one-shot value cell, for this file's own operations only. -/
 private def Join.valueCell {α : Type} (j : Join α) : JoinValueCell α := (Join.toImpl j).value
 
-/-- **An empty cell**: a mutex with no waiters, and a value cell with nothing published. -/
+/-- **An empty cell**: a mutex with no waiters, and a value cell with nothing published.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Join.new : IO (Join α) := do
   let waiters ← Std.Mutex.new ([] : List (Join.Waiter α))
   let value : JoinValueCell α ← joinValueCellNew
@@ -1428,7 +1444,8 @@ def Join.new : IO (Join α) := do
 
 /-- **A cell that already holds its value.** Nothing can have registered on it — a waiter exists only after the
 cell is handed out — so there is no delivery and no route to state: the value is put in at the construction
-rather than by a resolution. -/
+rather than by a resolution.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Join.resolved (v : α) : IO (Join α) := do
   let value : JoinValueCell α ← joinValueCellNew
   unless ← joinValuePublish value v do
@@ -1462,7 +1479,8 @@ a worker's own queue — while holding this one, and two locks in one path is ho
 nobody chose.
 
 Resolving twice is a defect rather than a race to be tolerated, so it is loud: a handle is resolved by the one
-computation that owns it, exactly once, and a second resolution means two writers. -/
+computation that owns it, exactly once, and a second resolution means two writers.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Join.resolve (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
   let cell := j.valueCell
   unless ← joinValuePublish cell v do
@@ -1481,7 +1499,8 @@ value.
 
 The winner is the one whose release compare-exchange finds the cell empty. It publishes the value and then takes
 the registered waiters and delivers them; a loser's reference is dropped by the publication rather than leaked,
-and it touches neither the cell nor the waiter list. -/
+and it touches neither the cell nor the waiter list. **Permanence.** A published value is never replaced: the release compare-exchange publishes only into an empty slot (`c/netuv.c:683-691`), so a loser never replaces the value, and the losing reference is dropped without touching the cell or its waiters. `Model.Cell.publication_permanent` (`LeanIn/Model/Cell.lean:309-311`) proves the analogous permanence for the one-shot descriptor slot of the delivery/route cell, not for `Task.Join`.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Join.resolveFirst? (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO Bool := do
   let cell := j.valueCell
   if ← joinValuePublish cell v then
@@ -1492,7 +1511,8 @@ def Join.resolveFirst? (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO
     return false
 
 /-- The former `IO Unit` shape of `resolveFirst?`, kept for the many callers that only need the cell settled and
-do not ask who won. -/
+do not ask who won.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Join.resolveFirst (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
   let _ ← Join.resolveFirst? j push v
   pure ()
@@ -1506,7 +1526,8 @@ finds the value itself.
 **Registration prepends, and that is deliberate.** Every waiter of a cell is delivered the same value, and the
 order their continuations are pushed in is read by no clause — a `JoinSet` promises no order, which is the same
 property that lets `Registry.add` cons. Prepending allocates one cons and copies no spine, where appending
-allocated that cons *and* a fresh one-element list and walked the list already there. -/
+allocated that cons *and* a fresh one-element list and walked the list already there.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Join.onReady (j : Join α) (ctx : Ctx) (k : α → Ctx → IO Unit) : IO Unit := do
   let cell := j.valueCell
   let now? ← j.waiters.atomically do
@@ -1548,30 +1569,35 @@ instance : Monad Async where
 
 /-- Run an `IO` action as a step of a computation. This is the inside of `interface.md` §4's one bridge: a leaf
 operation — a timer, a socket, a stock `Task` — arrives as an action, and what keeps it non-blocking is that
-whoever completes it schedules the continuation instead of running it here. -/
+whoever completes it schedules the continuation instead of running it here.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Async.ofIO (act : IO α) : Async α := ⟨fun k ctx => do k (← act) ctx⟩
 
 instance : MonadLift IO Async where monadLift act := Async.ofIO act
 
 /-- **Read the ambient context.** A field read of the immutable `Ctx` the step was already given — no lock, no
-lookup, and no signature between the reader and its caller gains a parameter. -/
+lookup, and no signature between the reader and its caller gains a parameter.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Async.«local» : Async Local := ⟨fun k ctx => k ctx.«local» ctx⟩
 
 /-- **The local route of the step being run**, for a step that has to deliver: a resolution (`Join.resolve`,
 `Task.cancel`) and a sync release or probe that hands a wake to a parked waiter all take the *delivering* step's
 own route, and this is where a step running inside a computation gets it. The route is read here, at the step
-that is running, never captured earlier. -/
+that is running, never captured earlier.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 @[expose] def Async.push : Async (Item → BaseIO Unit) := ⟨fun k ctx => k ctx.resume ctx⟩
 
 /-- **The shared route**, for a resolution made by a thread that owns no queue — the loop thread firing a timer
 being the standing case. `Async.push` is the firing worker's *local* route, which only a step re-enqueuing
-itself may take; an event's delivery takes the inject, whose push unparks a parked waiter. -/
+itself may take; an event's delivery takes the inject, whose push unparks a parked waiter.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Async.resumeShared : Async (Item → BaseIO Unit) := ⟨fun k ctx => k ctx.resumeShared ctx⟩
 
 /-- **Run a computation under a local context.** The value is installed on the `Ctx` this computation's steps run
 with, and restored for the continuation: a `spawn` inside it therefore builds the child's `Ctx` from a parent
 that already carries it, which is how the child inherits the innermost enclosing value at its spawn site, while
-the enclosing value is what the rest of this computation reads again. -/
+the enclosing value is what the rest of this computation reads again.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Async.withLocal (l : Local) (a : Async α) : Async α :=
   ⟨fun k ctx => a.step (fun v ctx' => k v { ctx' with «local» := ctx.«local» }) { ctx with «local» := l }⟩
 
@@ -1582,13 +1608,14 @@ structure Task (α : Type) where
   computation leaves behind is attributed to it. -/
   token : Cancel
 
-/-- internal: **The one cancellation path both `Task.cancel` and `Runtime.cancel` run.** The token is set, the settlement
+/-- internal: **The one cancellation path both `Task.cancel` and `Runtime.Leaf.cancel` run.** The token is set, the settlement
 is claimed and unowned receipts are adopted; the winning claim runs the pre-settlement phase, marks it done, takes
 the counted cleanup batch and starts it. The cell settles with `v` only when the protocol reaches terminal, so a
 parked finalizer delays it; when this call's claim wins, `after` runs exactly once, once the cell is settled. A
 losing claim runs no phase and does not wait for the winner's publication: it can lose while another
 cancellation holds the claim with its cleanup still pending, or while a completion has yet to write the cell, so
-`after` runs immediately there and the cell is not necessarily settled yet. -/
+`after` runs immediately there and the cell is not necessarily settled yet.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Task.cancelCore (t : Task α) (push : Item → BaseIO Unit) (v : α) (after : IO Unit) : IO Unit := do
   t.token.set
   let settle : IO Unit := do
@@ -1607,6 +1634,7 @@ def Task.cancelCore (t : Task α) (push : Item → BaseIO Unit) (v : α) (after 
   else
     after
 
+/-- **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Task.cancel (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit :=
   Task.cancelCore t push v (pure ())
 
@@ -1618,7 +1646,8 @@ writer, so with other counted cleanup slots still outstanding this completion do
 publisher and returns, and the last slot's accounting publishes it. An existing settlement, or a queued or
 running deferred delivery, makes a later completion lose; it neither replaces the winner's value nor delays it.
 The error of a failing observer is rethrown after the cell is settled, because the settlement it observed is
-complete either way. The commit reservation is cleared only after `Join.resolveFirst?` finishes, exactly once. -/
+complete either way. The commit reservation is cleared only after `Join.resolveFirst?` finishes, exactly once.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def settleCompleted (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Unit := do
   let publishCell : IO Unit := do
     let _ ← Join.resolveFirst? t.cell push v
@@ -1641,8 +1670,9 @@ parent's, the innermost enclosing value at this spawn site. Cancelling the paren
 child, whether it has started or not: every spawned computation is cancellable on its own, which is `abort`
 rather than structured cancellation. A computation that wants its children to stop with it has to cancel them.
 
-The completion is `settleCompleted`: the child's own finish and a `Runtime.cancel` are the two writers a
-handle may have, and the token's settlement decides the one that writes. -/
+The completion is `settleCompleted`: the child's own finish and a `Runtime.Leaf.cancel` are the two writers a
+handle may have, and the token's settlement decides the one that writes.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Async.spawn (a : Async α) : Async (Task α) := ⟨fun k ctx => do
   let cell ← Join.new
   let cancel ← Cancel.new
@@ -1663,7 +1693,8 @@ before the cancellation value is visible, and the completion's later `settleComp
 A completion that settles `.completed` before that reservation wins instead: it runs the registered success
 callback before the value is delivered — handing the staged client over, and for a traced connect reporting
 `.connectWon` — and then writes the cell, while a later cancellation's reservation fails and runs no phase.
-Ordinary and nested spawns mint a non-root token, so their cells and ownership are unchanged. -/
+Ordinary and nested spawns mint a non-root token, so their cells and ownership are unchanged.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Async.spawnRoot (a : Async α) (resultReady : α → Async Unit) : Async (Task α) :=
   ⟨fun k ctx => do
     let cell ← Join.new
@@ -1678,7 +1709,8 @@ def Async.spawnRoot (a : Async α) (resultReady : α → Async Unit) : Async (Ta
 /-- **The value, if it is already there.** A resolved handle's value is read with an acquire load of the
 published cell — no lock, no scheduling round — and a pending handle reports `none`. The value is safe to use
 on the reading thread: the cell hands over a reference of its own, and the value was marked shared before it
-was published. -/
+was published.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Join.value? (j : Join α) : IO (Option α) := do
   let cell := j.valueCell
   joinValueAcquire cell
@@ -1695,7 +1727,8 @@ That is the site the per-worker wake flag used to stand in for: the continuation
 parked. Delivering an item on the resolver's own queue makes the push owner-made and the wake unnecessary.
 
 Reading then registering is not a race: if the value arrives between the two, `onReady` runs the continuation
-immediately, which is the case it exists for. -/
+immediately, which is the case it exists for.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Async.await (t : Task α) : Async α := ⟨fun k ctx => do
   match ← t.cell.value? with
   | some v => k v ctx
@@ -1706,7 +1739,8 @@ namespace Cancel
 /-- internal: **Claim the ordinary path for one registered finalizer.** Returns the handle whose cell the finalizer's
 completion resolves, so the ordinary path awaits it cooperatively; `none` means this call did not acquire the slot
 and the finalizer must not be run here. The entry may be absent, already owned or accounted, or the task may already
-be claimed or settled. -/
+be claimed or settled.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def beginOrdinaryCleanup (c : Cancel) (id : Nat) (push : Item → BaseIO Unit) :
     IO (Option (Task (Except IO.Error Unit))) := do
   let cell ← (Join.new : IO (Join (Except IO.Error Unit)))
@@ -1757,6 +1791,7 @@ private def pollCleanup (c : Cancel) (ctx : Ctx) (k : Except IO.Error Unit → C
 
 end Cancel
 
+/-- **Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Task.awaitCleanup (t : Task α) : Async (Except IO.Error Unit) :=
   ⟨fun k ctx => do
     match ← Cancel.pollCleanup t.token ctx k with
@@ -1774,7 +1809,7 @@ Both routes go through that protocol, so neither can skip the finalizer or settl
 
 * **Cancellation** takes the registration into its counted batch and starts `fin` under a fresh cleanup token,
   and the handle's cell settles with the typed cancellation only after the slot is accounted. A losing
-  participant of `Runtime.race` still returns the winner while its own cleanup runs on.
+  participant of `Runtime.Leaf.race` still returns the winner while its own cleanup runs on.
 * **Ordinary completion** claims the slot with `Cancel.beginOrdinaryCleanup` and awaits the finalizer's cell
   cooperatively, so the wrapper's continuation — and with it a spawned task's settlement — runs only after the
   slot is accounted. A finalizer that failed is rethrown from that continuation, after the await, rather than
@@ -1795,7 +1830,8 @@ so a throw after the handoff is the terminal publication's and rethrows rather t
 pinned lane instead.
 
 A registration refused because the token already settled starts the finalizer with no settlement to report to,
-and then runs the body — the `none` case of `Pinned.finally` as well. -/
+and then runs the body — the `none` case of `Pinned.finally` as well.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Async.«finally» {α : Type} (body : Async α) (fin : Async Unit) : Async α :=
   ⟨fun k ctx => do
     -- Captured while the registering step runs: the finalizer may be started by a cancellation from a thread
@@ -1854,7 +1890,8 @@ while `select` waits, the first resolution wins.
 
 Each per-handle registration resolves this `select`'s own cell with the *resolver's* route (`ctx'.resume`), so a
 winner's continuation is delivered on the worker that resolved it, and this step's own parking follows
-`Async.await`'s rule. -/
+`Async.await`'s rule.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def select (h : Task α) (hs : List (Task α)) : Async (Nat × α) := ⟨fun k ctx => do
   let j ← (Join.new : IO (Join (Nat × α)))
   -- One registration per handle, each carrying its index. `Join.onReady` runs a continuation immediately when
@@ -1872,7 +1909,8 @@ def select (h : Task α) (hs : List (Task α)) : Async (Nat × α) := ⟨fun k c
   | some w => k w ctx
   | none   => Join.onReady j ctx k⟩
 
-/-- **Wait for every handle, in list order.** `join [] = pure []`, and the pair case stays `concurrently`. -/
+/-- **Wait for every handle, in list order.** `join [] = pure []`, and the pair case stays `concurrently`.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def join (hs : List (Task α)) : Async (List α) := hs.mapM Async.await
 
 /-- **What generic code is written against**: joining and starting, with the handle type alongside. -/

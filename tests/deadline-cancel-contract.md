@@ -1,7 +1,7 @@
 # Deadline cancellation — behaviour checks
 
-`Runtime.withDeadline` races a computation against a clock's deadline, and the first writer wins. A deadline
-that wins cancels the computation through the full `Runtime.cancel` protocol: the loser's token is set, its
+`Runtime.Time.withDeadline` races a computation against a clock's deadline, and the first writer wins. A deadline
+that wins cancels the computation through the full `Runtime.Leaf.cancel` protocol: the loser's token is set, its
 counted cleanup runs exactly once, and its leaf-seam registrations are retired rather than merely skipped. A
 computation that wins retires the deadline's wheel entry eagerly, through the clock's retirement route, so no
 cancelled wheel entry is left for the deadline to reap. The operation has two loser classes, stated here and
@@ -52,13 +52,13 @@ deadlineCancel|scenario=DC1|outcome=...|start=...|after=...|afterDetectedWhenPre
 affirmative control runs on a separate clean harness clock: a virtual sleep runs the same `recordAfter`, and
 the same `List.contains` reads the marker while it is present, reporting `afterDetectedWhenPresent=true`; the
 list is then cleared for the losing run. In that run one fresh `Hooks` instance is made. The loser body records
-`start`, parks on `Runtime.awaitPromiseE hooks p` with `p` an unresolved `IO.Promise (Except IO.Error Unit)`,
+`start`, parks on `Runtime.Leaf.awaitPromiseE hooks p` with `p` an unresolved `IO.Promise (Except IO.Error Unit)`,
 and would record `after` when that park completes. The deadline is at virtual instant 10. A child spawned after
 the race starts sleeps to virtual instant 2 and records `sizeWhenLive = Runtime.Hooks.size hooks` while the
 loser is parked. The root resolves `p` after the race returns, records `sizeAfterWin = Runtime.Hooks.size
 hooks`, then sleeps to instant 50 and records `done`.
 
-**When.** The client invokes `Runtime.withDeadline hooks clock 10 loser` at virtual instant 0, waits for the
+**When.** The client invokes `Runtime.Time.withDeadline hooks clock 10 loser` at virtual instant 0, waits for the
 `Option Unit` result, records the live and post-win registry sizes, resolves `p`, and advances past instant 50.
 
 **Then.** Exactly one record exists with the fields above, bound to this race's result, this loser's recorder,
@@ -103,7 +103,7 @@ awaiting the race: both the winner's sleep marker and the deadline marker are ar
 `2`. After the race returns, the root records the result, reads `pendingAfterWin = HarnessClock.pending` before
 any further advance, then sleeps past instant 10 and records `done`.
 
-**When.** The client invokes `Runtime.withDeadline hooks clock 10 winner` at virtual instant 0, waits for the
+**When.** The client invokes `Runtime.Time.withDeadline hooks clock 10 winner` at virtual instant 0, waits for the
 `Option Nat` result, and reads `HarnessClock.pending` while armed and immediately after the win.
 
 **Then.** Exactly one record exists with the fields above:
@@ -138,14 +138,14 @@ deadlineCancel|scenario=DC3|outcome=...|finCount=...|sizeBeforeFin=...|sizeAfter
 ```
 
 **Given.** A loser body wrapped in `Task.Async.«finally»`: the body records nothing before parking on
-`Runtime.awaitPromiseE hooks p` with `p` unresolved, and its finalizer parks on a second promise `q`, records
+`Runtime.Leaf.awaitPromiseE hooks p` with `p` unresolved, and its finalizer parks on a second promise `q`, records
 `fin` when it runs, and resolves `p` to signal that the finalizer body has recorded its count. The deadline is
 at virtual instant 10. After the race returns `none`, the root records `sizeBeforeFin = Runtime.Hooks.size
 hooks` while the finalizer is still parked, resolves `q`, awaits the finalizer's own completion signal through
 `p` (so the count is read only after the finalizer ran and the handle settled), then advances past instant 30
 and records `finCount` and `sizeAfterFin = Runtime.Hooks.size hooks`.
 
-**When.** The client invokes `Runtime.withDeadline hooks clock 10 loser` at virtual instant 0, waits for the
+**When.** The client invokes `Runtime.Time.withDeadline hooks clock 10 loser` at virtual instant 0, waits for the
 `Option Unit` result, releases the finalizer's gate, waits for its completion signal, advances past instant
 30, and reads the cleanup count and registry sizes before and after the finalizer completes.
 
@@ -187,7 +187,7 @@ race returns `none`, the root calls `trySend ch 41`, yields on the harness clock
 retry can run, then calls `tryRecv ch` and records `channelAfter`; it records `postRecv = true` only if the
 loser recorded its post-receive marker.
 
-**When.** The client invokes `Runtime.withDeadline hooks clock 10 loser` at virtual instant 0, waits for the
+**When.** The client invokes `Runtime.Time.withDeadline hooks clock 10 loser` at virtual instant 0, waits for the
 `Option Unit` result, sends `41` to the channel, yields, and reads the channel and the loser's recorder.
 
 **Then.** Exactly one record exists with the fields above:
@@ -223,13 +223,13 @@ one fresh `Hooks` instance.
 deadlineCancel|scenario=DC5|outcome=...|start=...|leafRan=...|postLeaf=...|done=...
 ```
 
-**Given.** The loser body records `start`, parks on `Runtime.awaitTaskE hooks t`, and would record a post-leaf
+**Given.** The loser body records `start`, parks on `Runtime.Leaf.awaitTaskE hooks t`, and would record a post-leaf
 marker only if that park delivered. `t` is a stock `IO.asTask` leaf gated on a promise `g`; after `g`
 resolves the leaf records `leafRan` in its own body and completes. The deadline is at virtual instant 10. After
 the race returns `none`, the root resolves `g`, waits for the leaf to finish, sleeps past the leaf's wake,
 records the loser's events and `done`.
 
-**When.** The client invokes `Runtime.withDeadline hooks clock 10 loser` at virtual instant 0, waits for the
+**When.** The client invokes `Runtime.Time.withDeadline hooks clock 10 loser` at virtual instant 0, waits for the
 `Option Unit` result, resolves the leaf's gate, joins the leaf, advances past its wake, and reads the
 recorder.
 
@@ -264,7 +264,7 @@ deadlineCancel|scenario=DC6|childOutcome=...|childStart=...|rootBefore=...|rootA
 ```
 
 **Given.** The root records `rootBefore`, spawns a child through `Task.Async.spawn`, and joins it. The child
-records `childStart`, runs `Runtime.withDeadline hooks clock 10 loser` where the loser sleeps to virtual
+records `childStart`, runs `Runtime.Time.withDeadline hooks clock 10 loser` where the loser sleeps to virtual
 instant 30, then suspends once more on a short sleep after the race returns (so the race outcome is live
 across a second suspension) and returns that race outcome. The root records `rootAfter` after the join.
 

@@ -508,7 +508,8 @@ private def awaitReadSetup (c : Client) : Task.EAsync LeanIn.Net.Error Unit := d
 
 /-- **Wait until the reader has registered a native read.** Diagnostic in the same sense as
 `ReadSlot.readyCount`: a teardown scenario uses it to know the read is in place before it makes a native close
-fail. Not carrier surface. -/
+fail. Not carrier surface.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def waitReaderStart (c : Client) : Task.EAsync LeanIn.Net.Error Unit := do
   let cell ← liftIO (Task.Join.new : IO (Task.Join Unit))
   let token ← liftIO Task.Cancel.new
@@ -735,7 +736,8 @@ private def makeClient (hooks : Runtime.Hooks) (clock : Runtime.Clock) (conn : R
   return c
 
 /-- **Connect** to a caller-resolved address. A refused connect is an `IO.Error`; no `Client` is returned for a
-socket that never connected. The reader is started before the client is returned. -/
+socket that never connected. The reader is started before the client is returned.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connect (addr : Std.Net.SocketAddress)
     (timeout : Std.Time.Millisecond.Offset := 10000) : Task.EAsync IO.Error Client := do
   let conn ← Runtime.Io.connect addr (timeoutMs timeout)
@@ -744,7 +746,8 @@ def connect (addr : Std.Net.SocketAddress)
 
 /-- **Connect** to a caller-resolved address on the caller's clock. The native attempt and the reader are
 `connect`'s; the supplied clock is what the returned client's `recv` measures its idle deadline on, and nothing
-here selects a live clock. The per-attempt connect timer is still the native one behind `Runtime.Io.connect`. -/
+here selects a live clock. The per-attempt connect timer is still the native one behind `Runtime.Io.connect`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectWithClock (addr : Std.Net.SocketAddress) (clock : Runtime.Clock)
     (timeout : Std.Time.Millisecond.Offset := 10000) : Task.EAsync IO.Error Client := do
   let conn ← Runtime.Io.connect addr (timeoutMs timeout)
@@ -776,7 +779,8 @@ private def connectOne (hooks : Runtime.Hooks) (clock : Runtime.Clock)
   mapIO (makeClient hooks clock conn)
 
 /-- **Connect to a caller-resolved address** on the transport channel: a refused connect is `.connect`, an
-expired connect deadline `.deadline`, and a local loop/socket failure `.io`. -/
+expired connect deadline `.deadline`, and a local loop/socket failure `.io`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectAddr (addr : Std.Net.SocketAddress)
     (timeout : Std.Time.Millisecond.Offset := 10000) :
     Task.EAsync LeanIn.Net.Error Client := do
@@ -785,7 +789,8 @@ def connectAddr (addr : Std.Net.SocketAddress)
 
 /-- **Connect to a caller-resolved address on the caller's clock.** The result channels and the native attempt
 timer are `connectAddr`'s; the supplied clock is the returned client's stored clock, and nothing here selects a
-live clock. -/
+live clock.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectAddrWithClock (addr : Std.Net.SocketAddress) (clock : Runtime.Clock)
     (timeout : Std.Time.Millisecond.Offset := 10000) :
     Task.EAsync LeanIn.Net.Error Client := do
@@ -826,7 +831,8 @@ private def recvChecked (c : Client) (maxBytes : UInt64)
 
 /-- **Receive up to `maxBytes`**, or `none` at end of stream. The ordinary read has no caller stop; its idle
 deadline is the slot's deadline watcher, so an expiry consumes nothing and a later read still receives the bytes.
-A second concurrent receive is an error rather than a second reader racing the first. -/
+A second concurrent receive is an error rather than a second reader racing the first.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recv (c : Client) (maxBytes : UInt64 := 65536)
     (idleTimeout : Option Std.Time.Millisecond.Offset := none) : Task.EAsync IO.Error (Option ByteArray) :=
   mapErrorToIO (recvChecked c maxBytes idleTimeout)
@@ -834,7 +840,8 @@ def recv (c : Client) (maxBytes : UInt64 := 65536)
 /-- **The cancelable read.** It admits one reader, asks the reader task for one read if none is buffered or in
 flight, and delegates the wait to `ReadSlot.recv?`. A stop winner reports `.ok none`; a deadline winner
 `.error .deadline`; neither has taken anything from the slot, so the next call receives the bytes. A closed
-client, or a closed slot, reports `.error .closed`; a second concurrent caller reports `.error .busy`. -/
+client, or a closed slot, reports `.error .closed`; a second concurrent caller reports `.error .busy`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recv? (c : Client) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
     Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
@@ -856,7 +863,8 @@ def recv? (c : Client) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
 /-- **The size-aware cancelable read.** Delegates to the same slot readiness wait as `recv?`, but the returned
 chunk is bounded by `maxBytes` after normalization: zero and values above 65,536 become 65,536. Plaintext a
 previous sized read took from the slot but did not return is reported first, so the bytes cross exactly once and
-in order. A stop winner reports `.ok none`; a deadline `.error .deadline`. -/
+in order. A stop winner reports `.ok none`; a deadline `.error .deadline`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recvSized? (c : Client) (maxBytes : UInt64) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
     Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
@@ -894,7 +902,8 @@ are retained ahead of the suffix, and a cap, a stop or a failure restores every 
 shapes are `recv?`'s: outer `none` is the caller's stop, `some none` is end of stream with nothing
 collected, and `some (some r)` carries `RecvUntilResult`. An empty delimiter returns `found` with no bytes
 before any read, and `maxLen = 0` with a nonempty delimiter returns `capped` immediately; `maxLen` is never
-normalized, because it bounds the returned slice rather than the carrier's read size. -/
+normalized, because it bounds the returned slice rather than the carrier's read size.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recvUntil? (c : Client) (delim : ByteArray) (maxLen : UInt64)
     (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
@@ -914,7 +923,8 @@ def recvUntil? (c : Client) (delim : ByteArray) (maxLen : UInt64)
   | .ok v    => return v
   | .error e => throw e
 
-/-- Send one buffer, completing when the native write completed. -/
+/-- Send one buffer, completing when the native write completed.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def send (c : Client) (bytes : ByteArray) : Task.EAsync IO.Error Unit := do
   unless (← monadLift (acquire c false)) do
     let s ← monadLift (readState c)
@@ -943,7 +953,8 @@ private def sendAllChecked (c : Client) (chunks : Array ByteArray) :
       liftIO (release c false)
       throw (ofCarrierIO e)
 
-/-- Send several buffers as one write. -/
+/-- Send several buffers as one write.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def sendAll (c : Client) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit := do
   unless (← monadLift (acquire c false)) do
     let s ← monadLift (readState c)
@@ -958,7 +969,8 @@ def sendAll (c : Client) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit 
 
 /-- Shut down the write side. Repeated shutdown joins the same operation rather than becoming a second one, and a
 closed client is left as it was because its write side is already down. A **claimed** client refuses with an
-error naming the state, rather than reporting a shutdown another owner did not ask for. -/
+error naming the state, rather than reporting a shutdown another owner did not ask for.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def shutdown (c : Client) : Task.EAsync IO.Error Unit := do
   match ← monadLift (beginShutdown c) with
   | .error e => throw e
@@ -1192,15 +1204,18 @@ is acknowledged later calls are no-ops, and after a failed attempt a later call 
 rather than returning success for a socket still open. A direct root's cancellation cleanup may take the native
 submission over while an attempt is still waiting for the reader's setup; that attempt then reports the
 cleanup's submission outcome instead of submitting a second close, and later calls are no-ops because the
-submission is recorded even though its acknowledgement is not awaited on the cleanup path. This takeover occurs only while the client is staged by a direct-root `connectHostRoot` before handoff; a client already delivered to an ordinary or nested caller remains that caller's close responsibility. -/
+submission is recorded even though its acknowledgement is not awaited on the cleanup path. This takeover occurs only while the client is staged by a direct-root `connectHostRoot` before handoff; a client already delivered to an ordinary or nested caller remains that caller's close responsibility.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def close (c : Client) : Task.EAsync IO.Error Unit := closeWith c Runtime.Io.stoppedLoopError
 
 /-- **How many close calls joined another attempt.** Diagnostic for the concurrent-close scenario, not carrier
-surface. -/
+surface.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def closeJoins (c : Client) : IO Nat :=
   c.state.atomically do return (← get).closeJoins
 
-/-- **How many close attempts began.** Diagnostic for the retry scenario, not carrier surface. -/
+/-- **How many close attempts began.** Diagnostic for the retry scenario, not carrier surface.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def closeAttemptCount (c : Client) : IO Nat :=
   c.state.atomically do return (← get).closeAttempts
 
@@ -1806,7 +1821,7 @@ private def spawnChild {α : Type} (step : Task.Async (Task.Task α)) (ctx : Tas
   | none   => throw (IO.userError "Tcp.connectHost: a spawned child produced no handle")
 
 /-- **A child whose handle is settled first-wins.** The traced resolution and budget children are cancelled with
-`Runtime.cancel`, which settles their cells with `Join.resolveFirst`, while the child's own callback settles its
+`Runtime.Leaf.cancel`, which settles their cells with `Join.resolveFirst`, while the child's own callback settles its
 cell as it completes. `Async.spawn` completes through `Join.resolve`, which is loud on a second write; it is right
 for an ordinary computation whose one writer owns the handle, and wrong here: `Item.fireWith` checks the token
 only before it runs a step, so a callback already executing can outlive its token being set and then find a cell
@@ -1855,7 +1870,7 @@ private def traceCancelled (resolver : Resolver) (run : Std.Mutex TraceRun) (gau
         match child? with
         | some child =>
             try
-              Runtime.cancel hooks child push cancelValue
+              Runtime.Leaf.cancel hooks child push cancelValue
             catch e => do
               if (← failures.get).isNone then failures.set (some e) else pure ()
         | none => pure ()
@@ -1875,7 +1890,7 @@ private def traceCancelled (resolver : Resolver) (run : Std.Mutex TraceRun) (gau
       emitTrace resolver (.connectCancelled host port endNanos source)
       -- The task layer cannot reach this computation's registry, so an observer that captures the `Hooks` its
       -- own runtime paths registered under retires them here, during the cancellation's finalization. A
-      -- `Task.cancel` that drains this observer therefore retires the same registrations `Runtime.cancel` would.
+      -- `Task.cancel` that drains this observer therefore retires the same registrations `Runtime.Leaf.cancel` would.
       hooks.retire
       match ← failures.get with
       | some e => throw e
@@ -1932,7 +1947,7 @@ private def traceWithdrawRoot (run : Std.Mutex TraceRun) (gauge : TraceGauge)
     match child? with
     | some child =>
         try
-          Runtime.cancel hooks child push cancelValue
+          Runtime.Leaf.cancel hooks child push cancelValue
         catch e => do
           if (← failures.get).isNone then failures.set (some e) else pure ()
     | none => pure ()
@@ -2022,7 +2037,7 @@ private def connectHostBody (host : String) (port : UInt16)
     Task.EAsync LeanIn.Net.Error (Client × Std.Net.SocketAddress) := do
   let requested := timeoutMs timeout
   let total := requested.toNat * 1000000
-  let (winner, value) ← Task.EAsync.ofAsync (Runtime.race hooks timeoutValue resolution [limit])
+  let (winner, value) ← Task.EAsync.ofAsync (Runtime.Leaf.race hooks timeoutValue resolution [limit])
   let endNanos ← liftIO IO.monoNanosNow
   let claim ← liftIO (traceResolveEnded run?)
   -- A resolution that recorded its own outcome reports that instant. Only a resolution the budget or the
@@ -2253,7 +2268,7 @@ private def connectHostCore (host : String) (port : UInt16)
           | some _ => traceWithdrawRoot run gauge hooks ctx.resumeShared cancelValue
           | none   =>
               traceCancelled resolver run gauge host port.toNat hooks ctx.resumeShared cancelValue
-        match ← Runtime.watchCancel ctx.cancel observer with
+        match ← Runtime.Leaf.watchCancel ctx.cancel observer with
         | none =>
             -- The observer already ran: no child was published, and its events are complete.
             pure ()
@@ -2263,7 +2278,7 @@ private def connectHostCore (host : String) (port : UInt16)
             | some resolution, some limit =>
                 let body := connectHostBody host port timeout resolver happyEyeballsDelay start hooks
                   (some gauge) (some run) timeoutValue clock resolution limit rootStage?
-                (traceFinally body (Runtime.unwatchCancel ctx.cancel registration)).step k ctx
+                (traceFinally body (Runtime.Leaf.unwatchCancel ctx.cancel registration)).step k ctx
             | _, _ =>
                 -- A cancellation claimed the publication; the observer owns the children and the events.
                 pure ()⟩
@@ -2291,7 +2306,8 @@ direct root, and `withClient` transfer the client's ownership at the connect han
 task later is the caller's exposure: no root cleanup and no `.connectWon`/`.connectCancelled` guarantee is made
 for those routes. Native connect attempts are never cancelled; a `connectHostRoot` attempt that claims the
 election after the root was cancelled closes its own client before returning, while the same case on an ordinary
-or nested route has no coordinator left to receive or close its `Client`. -/
+or nested route has no coordinator left to receive or close its `Client`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectHost (host : String) (port : UInt16)
     (timeout : Std.Time.Millisecond.Offset := 10000)
     (resolver : Resolver := Resolver.default)
@@ -2305,7 +2321,8 @@ def connectHost (host : String) (port : UInt16)
 /-- **`connectHost` on the caller's clock.** Resolution, attempts, typed errors, trace events and the ownership
 handoff are `connectHost`'s; the supplied clock drives the total connect budget, every stagger timer and the
 returned client's stored clock, and nothing here selects a live clock. The native per-attempt connect timer is
-unchanged, so a deterministic caller decides the host budget rather than the C shim's timeout. -/
+unchanged, so a deterministic caller decides the host budget rather than the C shim's timeout.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectHostWithClock (host : String) (port : UInt16) (clock : Runtime.Clock)
     (timeout : Std.Time.Millisecond.Offset := 10000)
     (resolver : Resolver := Resolver.default)
@@ -2320,7 +2337,8 @@ def connectHostWithClock (host : String) (port : UInt16) (clock : Runtime.Clock)
 the root token's settlement delivers it on completion or disposes of it on cancellation. The option is explicit,
 so a plain `connectHost` — even one called inside a composition that runs as a direct root — never stages and
 keeps the ordinary handoff. Otherwise resolution, attempts, trace events and error mapping are the same as
-`connectHost`. -/
+`connectHost`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectHostRoot (host : String) (port : UInt16)
     (timeout : Std.Time.Millisecond.Offset := 10000)
     (resolver : Resolver := Resolver.default)
@@ -2334,7 +2352,8 @@ def connectHostRoot (host : String) (port : UInt16)
 /-- **`connectHostRoot` on the caller's clock.** The direct root's staging, settlement callbacks, typed errors and
 trace events are `connectHostRoot`'s; the supplied clock drives the total connect budget, every stagger timer and
 the returned client's stored clock, and nothing here selects a live clock. The native per-attempt connect timer is
-unchanged. -/
+unchanged.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectHostRootWithClock (host : String) (port : UInt16) (clock : Runtime.Clock)
     (timeout : Std.Time.Millisecond.Offset := 10000)
     (resolver : Resolver := Resolver.default)
@@ -2350,7 +2369,8 @@ outstanding or buffered reader outcome — or one already claimed — refuses wi
 the claim bit is set, the reader is stopped under the same lock, and the underlying `Runtime.Conn` is returned.
 
 After a claim, `recv`, `send`, `sendAll` and `shutdown` refuse further socket work, while `close` remains
-available and idempotent for teardown. An unclaimed client behaves exactly as before. -/
+available and idempotent for teardown. An unclaimed client behaves exactly as before.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def claim (c : Client) : Task.EAsync LeanIn.Net.Error LeanIn.Runtime.Conn := do
   let pair : Except Error LeanIn.Runtime.Conn ×
       Option (Task.Join Unit × (Task.Item → BaseIO Unit)) ←
@@ -2396,13 +2416,15 @@ def connectedStream : ConnectedStream LeanIn.Net.Error Client where
     LeanIn.Net.Tcp.recvUntil? c delim maxLen hooks clock stop deadline)
 
 /-- **Whether the last close's recovery aborted a still-parked native read.** Diagnostic for the
-close-recovery scenario, like `ReadSlot.readyCount`; it is not carrier surface and no carrier branches on it. -/
+close-recovery scenario, like `ReadSlot.readyCount`; it is not carrier surface and no carrier branches on it.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def abortedRead (c : Client) : IO Bool :=
   c.state.atomically do return (← get).abortedRead
 
 /-- **Acquire, run, and close on every path.** If cleanup fails, the cleanup failure is reported; the body's
 failure is retained only as a local diagnostic path and is not allowed to replace a failed close, matching the
-runtime's finalizer precedence. -/
+runtime's finalizer precedence.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def withClient (addr : Std.Net.SocketAddress)
     (body : Client → Task.EAsync IO.Error α)
     (timeout : Std.Time.Millisecond.Offset := 10000) : Task.EAsync IO.Error α := do
@@ -2607,7 +2629,8 @@ private def withDirection {α : Type} (pc : PinnedClient) (reading : Bool)
 waiter is submitted on that native context, its completion is enqueued on the owner lane and woken there, and the
 connection's delivery route is published before this returns. The handle's owner is the route capability of the
 lane that ran the connect, captured here and compared by every later operation's firing identity; the runtime
-refuses a step without that capability before native submission rather than falling back to shared delivery. -/
+refuses a step without that capability before native submission rather than falling back to shared delivery.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connect (addr : Std.Net.SocketAddress)
     (timeout : Std.Time.Millisecond.Offset := 10000) :
     Task.EAsync LeanIn.Net.Error PinnedClient := do
@@ -2644,7 +2667,7 @@ private def connectHostPinnedCore (host : String) (port : UInt16)
   let limitStep : Task.Async ResolutionTask := Task.Async.spawn timeoutTask
   let resolution ← Task.EAsync.ofAsync resolutionStep
   let limit ← Task.EAsync.ofAsync limitStep
-  let (winner, value) ← Task.EAsync.ofAsync (Runtime.race hooks timeoutValue resolution [limit])
+  let (winner, value) ← Task.EAsync.ofAsync (Runtime.Leaf.race hooks timeoutValue resolution [limit])
   if winner != 0 then
     -- The budget won the race, so it cancelled the outstanding lookup: this is a deadline, not a caller
     -- cancellation.
@@ -2685,7 +2708,8 @@ the last failed attempt is reported if none succeeds. A caller's own cancellatio
 value it supplies. The attempt phase measures its remaining budget against the total captured before the lookup
 on the monotonic clock and arms each attempt's own native timer, as the unpinned sequential path does.
 `happyEyeballsDelay` is accepted for shape parity with `connectHost`; a configured delay still follows the
-sequential path. The pinned path emits no resolver trace events, even when the resolver carries a trace sink. -/
+sequential path. The pinned path emits no resolver trace events, even when the resolver carries a trace sink.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectHost (host : String) (port : UInt16)
     (timeout : Std.Time.Millisecond.Offset := 10000)
     (resolver : Resolver := Resolver.default)
@@ -2701,7 +2725,8 @@ sleep in the race, and nothing here selects a live clock. The attempt phase meas
 monotonic clock and arms each attempt's own native timer, as in `connectHost`, so the caller's clock governs the
 lookup's deadline rather than the attempt timers. A started native attempt is not cancelled.
 The pinned path emits no resolver trace events, even when the resolver carries a trace sink, and a configured
-`happyEyeballsDelay` still follows the sequential path. -/
+`happyEyeballsDelay` still follows the sequential path.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectHostWithClock (host : String) (port : UInt16) (clock : Runtime.Clock)
     (timeout : Std.Time.Millisecond.Offset := 10000)
     (resolver : Resolver := Resolver.default)
@@ -2872,7 +2897,8 @@ private partial def scanUntilPinned (pc : PinnedClient) (delim : ByteArray) (max
 
 /-- **Receive up to `size` bytes**, `none` at end of stream. Owner-only; one read at a time. Bytes a stopped or
 expired selectable read left in the slot are reported first, and a chunk larger than `size` keeps its tail for the
-next receive. -/
+next receive.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recv (pc : PinnedClient) (size : UInt64 := 65536) :
     Task.EAsync LeanIn.Net.Error (Option ByteArray) := do
   let stop ← liftIO neverStop
@@ -2889,7 +2915,8 @@ def recv (pc : PinnedClient) (size : UInt64 := 65536) :
 
 /-- **The selectable read.** The slot's readiness wait is raced against the caller's `stop` and optional deadline:
 a stop reports outer `none`, an expired deadline `.error .deadline`, and neither takes anything from the slot, so
-the next receive reports the bytes the read produced. Owner-only; a second concurrent read is `.busy`. -/
+the next receive reports the bytes the read produced. Owner-only; a second concurrent read is `.busy`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recv? (pc : PinnedClient) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
     Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) :=
@@ -2901,7 +2928,8 @@ first, empty-suffix refills go through the slot's cancelable read, over-delivere
 retained ahead of the suffix, and a cap, a stop or a failure restores every scanned byte. The outcome shapes
 are `recv?`'s: outer `none` is the caller's stop, `some none` is end of stream with nothing collected, and
 `some (some r)` carries `RecvUntilResult`. An empty delimiter returns `found` with no bytes before any read,
-and `maxLen = 0` with a nonempty delimiter returns `capped` immediately; `maxLen` is never normalized. -/
+and `maxLen = 0` with a nonempty delimiter returns `capped` immediately; `maxLen` is never normalized.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recvUntil? (pc : PinnedClient) (delim : ByteArray) (maxLen : UInt64)
     (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
@@ -2923,12 +2951,14 @@ def recvUntil? (pc : PinnedClient) (delim : ByteArray) (maxLen : UInt64)
       | .ok v    => return v
       | .error e => throw e
 
-/-- **Send one buffer.** Owner-only; shares the write direction with `sendAll`. -/
+/-- **Send one buffer.** Owner-only; shares the write direction with `sendAll`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def send (pc : PinnedClient) (data : ByteArray) : Task.EAsync LeanIn.Net.Error Unit := do
   requireOwner pc
   withDirection pc false (fun conn => Runtime.Io.send conn data)
 
-/-- **Send several buffers as one write.** Owner-only; shares the write direction with `send`. -/
+/-- **Send several buffers as one write.** Owner-only; shares the write direction with `send`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def sendAll (pc : PinnedClient) (data : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit := do
   requireOwner pc
   withDirection pc false (fun conn => Runtime.Io.sendAll conn data)
@@ -2983,7 +3013,8 @@ reporting it closed would fabricate the executor's admission. The refusal is a l
 capability whose `register` already answers `none` means the close took its registrations, so that call settles
 closed at once instead of parking on nothing. A parked follower's registered item and closed fallback are built
 from the context that step parked with, so cancelling the leader's token after the commit retires the
-registration does not skip the follower. -/
+registration does not skip the follower.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def close (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit :=
   ⟨fun k ctx =>
     (requireOwner pc).step (fun r ctx1 =>

@@ -100,7 +100,21 @@ Scenarios name an actor, an external boundary and an observable outcome, and liv
 
 ## Benchmark
 
-There is no request benchmark in this tree. The request benchmarks measured LeanIn's HTTP server against Node and the shipped `Std.Http.Server`, and the server, the arms it drove (`server`, `hello keep`, `stdServer`) and the `bench/` harness were removed in 0.11.0, so those rows cannot be re-run from this repository. They are kept in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) as the run records they are, each with the commit it was measured on; that page's §1 states which of its sections are such a record.
+The standing external benchmark is recreated under [`bench/`](bench/): one invocation pairs LeanIn's `defuncEcho` against Node 24 on the same loopback echo shape, strictly A/B interleaved:
+
+```sh
+nix develop -c bash bench/run.sh
+```
+
+Headline row, measured on commit `6b7e53a` (`nix develop -c bash bench/run.sh`, C=8 connections, echo depth 1, 10 000 ping-pong rounds per connection of a 1024-byte payload, ratio from that invocation's pair line):
+
+| shape                                 | leanin rps | Node 24 rps | ratio (node/leanin) | measured on |
+| ------------------------------------- | ---------- | ----------- | ------------------- | ----------- |
+| `defuncEcho async` vs Node stdlib net | 130 455    | 138 505     | 1.062               | `6b7e53a`   |
+
+A second invocation at `6b7e53a` read 129 508 / 138 734 (ratio 1.071), so the compiled echo is parity-to-slightly-behind on this shape; the CPS and VM forms and the method's limits are in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §10. Re-measure at each release commit by re-running `bench/run.sh`.
+
+There is no HTTP request benchmark in this tree. The request benchmarks measured LeanIn's HTTP server against Node and the shipped `Std.Http.Server`, and the server, the arms it drove (`server`, `hello keep`, `stdServer`) and the `bench/` harness were removed in 0.11.0, so those rows cannot be re-run from this repository. They are kept in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) as the run records they are, each with the commit it was measured on; that page's §1 states which of its sections are such a record.
 
 What this tree does measure is the runtime itself, through the printed diagnostics in `LeanIn/Test/Control.lean`:
 
@@ -124,6 +138,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/releases/0.16.0.md`](docs/releases/0.16.0.md)               | The 0.16.0 release record: scoped spawn brackets, the select! sugar, the deadline race, and the registry cancellation arm        |
 | [`docs/releases/0.17.0.md`](docs/releases/0.17.0.md)               | The 0.17.0 release record: CPU affinity, wake hardening, inherited-fd stdio, signals as executor events, shared + pinned UDP          |
 | [`docs/releases/0.18.0.md`](docs/releases/0.18.0.md)               | The 0.18.0 release record: typed error channel for `async def`, async self-stdio, `recvUntil` framing, the outbound pinned story |
+| [`docs/releases/0.19.0.md`](docs/releases/0.19.0.md)               | The 0.19.0 release record: machine effects, the naming convention, the standing benchmark, the entry-form table |
 | [`ROADMAP-0.14.md`](ROADMAP-0.14.md)                               | The 0.14.0 plan: the stream abstraction, pipes and subprocess stdio, and the accept-time pinning work                               |
 | [`docs/decisions.md`](docs/decisions.md)                           | D0–D30, all closed, each with its evidence — and the limits each entry leaves open                                                   |
 | [`docs/interface.md`](docs/interface.md)                           | The fixed interface: one spec, two implementations                                                                                   |
@@ -167,4 +182,5 @@ Copyright 2026 Scidonia Limited.
 - **0.15.1** - patch fixes over 0.15.0: the stop-deadline abort now covers every registered carrier loop, with the fixture in CI for the first time (#163); the CF1 base contradiction dispositioned as a fixture sequencing artifact (#164); and the CI flake recipe — a red names every compared field, one bounded rerun that never masks a genuine red (#166). The sc-http-lean c5 report (#162) was investigated and closed without change after the reporter retracted the attribution. Released as `v0.15.1` ([`docs/releases/0.15.1.md`](docs/releases/0.15.1.md)).
 - **0.17.0** - general utility release: per-carrier CPU affinity (#122); executor wake hardening — the foreign pinned push wakes its carrier and an unregistered maker is refused loudly (#175); inherited-fd stdio so first-class PTY dissolves downstream (#145); signals as executor events — re-armable awaitable + documented-lossy channel wrapper, graceful-shutdown settlement on the stop path (#177); shared + pinned UDP datagram clients (#128). Released as `v0.17.0` ([`docs/releases/0.17.0.md`](docs/releases/0.17.0.md)).
 - **0.18.0** - the typed error channel for `async def` (`VMOf ε α`, `raises E`, compiled `try`/`catch`; #183) with the match-count collapse pinned by contract; async self-stdio — fd 0/1/2 adopted as ordered async `ConnectedStream`s (#182); `BufReader.recvUntil` — delimiter-delimited reads with a mandatory cap (#184); the outbound pinned story per the consumer's binding requirements (#179). Released as `v0.18.0` ([`docs/releases/0.18.0.md`](docs/releases/0.18.0.md)).
+- **0.19.0** - machine effects and the naming convention: machines gain `spawnAwait`, executor-delivered timers, and channel wakes as machine effects (#185), closing the cps 2.08× gap against Node on the echo benchmark (#187); the effect surface named by awaitability with the EN1/EN2 guardrail contracts (#194); the dogfood pass porting internal programs onto machine form with byte-identical trace pairing (#186); the self-stdio line protocol (#192); the carrier-loop boundary docs (#193) with the Join one-shot paragraph (#200); and the PHC contract family pinning the pinned host-connect resolver order and DNS-inclusive budget (#202). Released as `v0.19.0` ([`docs/releases/0.19.0.md`](docs/releases/0.19.0.md)).
 - **0.16.0** - scoped spawn: `Process.withSpawn`/`withSpawnPinned` brackets guarantee kill-then-await on every exit path, making the live-child release refusal structurally impossible for scoped spawns (#171); the `select!` sugar desugars heterogeneous branches onto the homogeneous select (#167); `Runtime.withDeadline` races a deadline with full-protocol loser cancellation (#168); and `Registry.cancelAll` cancels all members with exactly-once cleanup held under a two-carrier race (#169). Released as `v0.16.0` ([`docs/releases/0.16.0.md`](docs/releases/0.16.0.md)).

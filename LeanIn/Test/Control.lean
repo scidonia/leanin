@@ -1329,7 +1329,7 @@ def runtimeSleep : IO UInt32 := do
   let t0 ← IO.monoNanosNow
   let _ ← Runtime.run e (do
     let hs ← (List.range 4).mapM (fun _ =>
-      LeanIn.Task.Async.spawn (Runtime.awaitAsync hooks (Std.Async.sleep 50)))
+      LeanIn.Task.Async.spawn (Runtime.Leaf.awaitAsync hooks (Std.Async.sleep 50)))
     for h in hs do let _ ← LeanIn.Task.Async.await h
     pure ())
   let t1 ← IO.monoNanosNow
@@ -1363,7 +1363,7 @@ def runtimeThreads : IO UInt32 := do
   let prog : LeanIn.Task.Async Nat := do
     let h ← LeanIn.Task.Async.spawn child
     let a ← LeanIn.Task.Async.await h
-    let b ← Runtime.awaitTask hooks ext
+    let b ← Runtime.Leaf.awaitTask hooks ext
     let _ ← step
     return (a + b)
   let v ← Runtime.run e prog
@@ -1882,7 +1882,7 @@ def timeoutLoserObservation : IO Unit := do
   let cControl := Runtime.HarnessClock.clock hcControl
   let eControl ← Sched.Executor.new LeanIn.Task.Item 256 1
   let _ ← Runtime.runVirtual hcControl eControl (do
-    Runtime.sleep cControl 5
+    Runtime.Time.sleep cControl 5
     recordAfter)
   let afterDetectedWhenPresent := (← events.get).contains "after"
   events.set []
@@ -1893,11 +1893,11 @@ def timeoutLoserObservation : IO Unit := do
   let eLoser ← Sched.Executor.new LeanIn.Task.Item 256 1
   let loser : LeanIn.Task.Async Unit := do
     events.modify (· ++ ["start"])
-    Runtime.sleep cLoser 30
+    Runtime.Time.sleep cLoser 30
     recordAfter
   let outcome ← Runtime.runVirtual hcLoser eLoser (do
-    let outcome ← Runtime.withTimeout cLoser 10 loser
-    Runtime.sleep cLoser 40
+    let outcome ← Runtime.Time.withTimeout cLoser 10 loser
+    Runtime.Time.sleep cLoser 40
     pure outcome)
   let advanced ← Runtime.HarnessClock.now hcLoser
   let recorded ← events.get
@@ -1939,7 +1939,7 @@ def runtimeTime : IO UInt32 := do
     (xs.filter (fun s => s.startsWith "wake:")).length
   let sleeper : Nat → LeanIn.Task.Async Unit := fun i => do
     ev.modify (· ++ [s!"start:{i}"])
-    Runtime.sleep clock d
+    Runtime.Time.sleep clock d
     ev.modify (· ++ [s!"wake:{i}"])
   let t0 ← IO.monoNanosNow
   let _ ← Runtime.run e (do
@@ -1958,8 +1958,8 @@ def runtimeTime : IO UInt32 := do
   let blockingOrderOverlaps := overlaps blockingOrder
   let missingWakeWakes := wakeCount (events.filter (fun s => s != "wake:0"))
   let (hit, miss) ← Runtime.run e (do
-    let hit ← Runtime.withTimeout clock 50 (Runtime.never : LeanIn.Task.Async Unit)
-    let miss ← Runtime.withTimeout clock 200 (pure 7)
+    let hit ← Runtime.Time.withTimeout clock 50 (Runtime.Time.never : LeanIn.Task.Async Unit)
+    let miss ← Runtime.Time.withTimeout clock 200 (pure 7)
     return (hit, miss))
   -- The task layer's first-writer-wins law, and the timeout's own loser actually happening. The two writes are
   -- issued in order rather than raced, because which of two racing writers wins is a scheduling fact and this
@@ -1975,8 +1975,8 @@ def runtimeTime : IO UInt32 := do
     LeanIn.Task.Join.resolveFirst cell push (some 2)
     let token ← (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
     let first ← LeanIn.Task.Async.await (show LeanIn.Task.Task (Option Nat) from ⟨cell, token⟩)
-    let late ← Runtime.withTimeout clock 5 (pure 7)
-    Runtime.sleep clock 40
+    let late ← Runtime.Time.withTimeout clock 5 (pure 7)
+    Runtime.Time.sleep clock 40
     return (first, late))
   -- Two baselines, and they are not the same kind of thing. The first is like-for-like: the same sixteen sleeps,
   -- *concurrently*, on the stock pool, one `IO.asTask` each — the shipped way to run something off the calling
@@ -2162,7 +2162,7 @@ def controlTimeoutOverlap : IO Unit := do
     let advanced ← Runtime.HarnessClock.advance hc
     timerAdvancedFromChild.set advanced
     childReturned.set true
-  let observed ← observeFailure (Runtime.runVirtual hc e (Runtime.withTimeout clock 10 child))
+  let observed ← observeFailure (Runtime.runVirtual hc e (Runtime.Time.withTimeout clock 10 child))
   let started ← childStarted.get
   let advancedFromChild ← timerAdvancedFromChild.get
   let returned ← childReturned.get
@@ -2438,16 +2438,16 @@ def runtimeCancel : IO UInt32 := do
     -- which `Join.resolve` is loud about. Awaiting the handle here would be worse still: it would make the whole
     -- mode depend on the gate being present, which is what a red must not do.
     for _ in List.range benchN do
-      let h ← LeanIn.Task.MonadAsync.spawn (LeanIn.Task.EAsync.ofAsync (Runtime.never : LeanIn.Task.Async Unit))
-      monadLift (Runtime.cancel benchHooks h push (.error (.userError "bench")) : IO Unit)
+      let h ← LeanIn.Task.MonadAsync.spawn (LeanIn.Task.EAsync.ofAsync (Runtime.Time.never : LeanIn.Task.Async Unit))
+      monadLift (Runtime.Leaf.cancel benchHooks h push (.error (.userError "bench")) : IO Unit)
       pure ()
     let t2 ← monadLift clock
     let ran ← monadLift (IO.mkRef (0 : Nat) : BaseIO (IO.Ref Nat))
     let parkers ← (List.range benchN).mapM (fun _ =>
       LeanIn.Task.MonadAsync.spawn (do
         monadLift (ran.modify (· + 1) : BaseIO Unit)
-        Runtime.awaitPromiseE benchHooks never))
-    let _ ← LeanIn.Task.EAsync.ofAsync (Runtime.sleep (Runtime.Clock.live benchHooks) 20)
+        Runtime.Leaf.awaitPromiseE benchHooks never))
+    let _ ← LeanIn.Task.EAsync.ofAsync (Runtime.Time.sleep (Runtime.Clock.live benchHooks) 20)
     let awaits ← monadLift (Runtime.pending benchHooks : IO Nat)
     let size ← monadLift (Runtime.Hooks.size benchHooks : IO Nat)
     let ranN ← monadLift (ran.get : IO Nat)
@@ -2466,7 +2466,7 @@ def runtimeCancel : IO UInt32 := do
     let t6 ← monadLift clock
     for h in parkers do
       let push2 ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
-      monadLift (Runtime.cancel benchHooks h push2 (.error (.userError "bench")) : IO Unit)
+      monadLift (Runtime.Leaf.cancel benchHooks h push2 (.error (.userError "bench")) : IO Unit)
     let cancelled ← monadLift (Runtime.pending benchHooks : IO Nat)
     return s!"hooksAwaits={awaits}|hooksCancelled={cancelled}|registrySize={size}|nsAwait={(t1 - t0) / benchN}|nsCancel={(t2 - t1) / benchN}|nsCancelFlag={(t4 - t3) / benchN}|nsCancelResolve={(t5 - t4) / benchN}|nsCancelRetire={(t6 - t5) / benchN}|parkersRan={ranN}"
   let benchOut ← Runtime.run benchE benchProg
@@ -2484,9 +2484,9 @@ def runtimeCancel : IO UInt32 := do
     addrRef.set (some a)
     let work : LeanIn.Task.EAsync IO.Error Unit := do
       counter.modify (· + 1)
-      let _ ← Runtime.awaitPromiseE hooks gate
+      let _ ← Runtime.Leaf.awaitPromiseE hooks gate
       counter.modify (· + 1)
-      let _ ← Runtime.awaitPromiseE hooks dead
+      let _ ← Runtime.Leaf.awaitPromiseE hooks dead
       pure ()
     let handle ← LeanIn.Task.MonadAsync.spawn work
     workTok.set (some handle.token)
@@ -2507,7 +2507,7 @@ def runtimeCancel : IO UInt32 := do
     -- The cancellation's route is read here, in the step that makes the call: a route fetched earlier would
     -- be the route of a worker this step may not be running on.
     let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
-    monadLift (Runtime.cancel hooks handle push (.error (.userError "canceled")) : IO Unit)
+    monadLift (Runtime.Leaf.cancel hooks handle push (.error (.userError "canceled")) : IO Unit)
     let afterCancel ← match tok with
       | some tk => ofWork tk
       | none    => pure 0
@@ -2516,7 +2516,7 @@ def runtimeCancel : IO UInt32 := do
     monadLift (IO.Promise.resolve ok gate : BaseIO Unit)
     let secondTry ← try
         let push2 ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
-        monadLift (Runtime.cancel hooks handle push2 (.error (.userError "canceled")) : IO Unit)
+        monadLift (Runtime.Leaf.cancel hooks handle push2 (.error (.userError "canceled")) : IO Unit)
         pure "ok"
       catch _ => pure "raised"
     doubleRef.set secondTry
@@ -2579,7 +2579,7 @@ the operation parks.
   submission is still queued. It then runs an explicit loop pass, and only after that reads the counts: the
   started delta must stay 0, the parked registration must be gone, the native count must be 0, the shim's one
   late counter must not move, and the withdrawal's own counts must show the submission removed from the queue.
-  `parkedAtOuterResolve` is sampled in `Runtime.cancel`'s pre-settlement phase, after the loop withdrawal;
+  `parkedAtOuterResolve` is sampled in `Runtime.Leaf.cancel`'s pre-settlement phase, after the loop withdrawal;
   finalizer cleanup and terminal publication may still delay cell resolution. This mode registers no finalizers,
   so that sample must be 0, while `parkedAtRegister=1` in the same record affirms the detector.
 
@@ -2637,7 +2637,7 @@ def runtimeResolveCancel : IO UInt32 := do
     let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await gateTask)
     let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
     let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
-      (Runtime.cancel hooks h push
+      (Runtime.Leaf.cancel hooks h push
         (.error (.local "the resolve-cancel control cancelled this resolution"))))
     -- The explicit post-cancel loop pass. If the queued submission had survived the withdrawal, this is where
     -- the loop would apply it and call `uv_getaddrinfo`; the readings are taken after it, not before.
@@ -3097,7 +3097,7 @@ def parkTimed (hooks : Runtime.Hooks) (n : Nat) (park : LeanIn.Task.Async Unit) 
     counter.set (c + 1)
     if c + 1 == n then p.resolve (Except.ok ())
     park)
-  let _ ← Runtime.awaitPromiseE hooks p
+  let _ ← Runtime.Leaf.awaitPromiseE hooks p
   let t1 ← IO.monoNanosNow
   return (t1 - t0, hs)
 
@@ -3109,7 +3109,7 @@ def parkRun (n : Nat) (park : LeanIn.Task.Async Unit) : IO Nat := do
   Runtime.run e (do
     let (ns, hs) ← parkTimed hooks n park
     let push ← LeanIn.Task.Async.push
-    for h in hs do Runtime.cancel hooks h push ()
+    for h in hs do Runtime.Leaf.cancel hooks h push ()
     for h in hs do let _ ← LeanIn.Task.Async.await h; pure ()
     pure ns)
 
@@ -3349,7 +3349,7 @@ def runtimeSync : IO UInt32 := do
   let bReady ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
 
   let unrelatedFirst : LeanIn.Task.Async Unit := do
-    let _ ← Runtime.awaitPromiseE hooks bReady
+    let _ ← Runtime.Leaf.awaitPromiseE hooks bReady
     record "u"
     gateResolve aGate
   let unrelatedSecond : LeanIn.Task.Async Unit := do
@@ -3360,7 +3360,7 @@ def runtimeSync : IO UInt32 := do
     LeanIn.Task.Sync.Mutex.lock m
     record "b-enter"
     let _ ← LeanIn.Task.Async.spawn unrelatedSecond
-    let _ ← Runtime.awaitPromiseE hooks bGate
+    let _ ← Runtime.Leaf.awaitPromiseE hooks bGate
     record "b-exit"
     let push ← LeanIn.Task.Async.push
     LeanIn.Task.Sync.Mutex.unlock m push
@@ -3370,7 +3370,7 @@ def runtimeSync : IO UInt32 := do
     record "a-enter"
     let hb ← LeanIn.Task.Async.spawn holderB
     let _ ← LeanIn.Task.Async.spawn unrelatedFirst
-    let _ ← Runtime.awaitPromiseE hooks aGate
+    let _ ← Runtime.Leaf.awaitPromiseE hooks aGate
     record "a-exit"
     let push ← LeanIn.Task.Async.push
     LeanIn.Task.Sync.Mutex.unlock m push
@@ -3427,9 +3427,9 @@ def runtimeSync : IO UInt32 := do
     let w ← LeanIn.Task.Async.spawn (do
       gateResolve wReady
       LeanIn.Task.Sync.Mutex.lock m2)
-    let _ ← Runtime.awaitPromiseE hooks wReady
+    let _ ← Runtime.Leaf.awaitPromiseE hooks wReady
     let wPush ← LeanIn.Task.Async.push
-    Runtime.cancel hooks w wPush ()
+    Runtime.Leaf.cancel hooks w wPush ()
     LeanIn.Task.Sync.Mutex.unlock m2 wPush
     let got ← LeanIn.Task.Sync.Mutex.tryLock m2
     setStr lockRef (if got then "yes" else "no")
@@ -3442,16 +3442,16 @@ def runtimeSync : IO UInt32 := do
       gateResolve rReady
       let _ ← LeanIn.Task.Sync.Channel.recv rc
       pure ())
-    let _ ← Runtime.awaitPromiseE hooks rReady
+    let _ ← Runtime.Leaf.awaitPromiseE hooks rReady
     let rPush ← LeanIn.Task.Async.push
-    Runtime.cancel hooks r rPush ()
+    Runtime.Leaf.cancel hooks r rPush ()
     let _ ← LeanIn.Task.Sync.Channel.send rc 42
     pure ()
     -- The receiver's value is taken by its own stock task once the send resolves its queue entry; that
     -- task runs on the pool, so the probe waits for a stock completion scheduled after the send before
     -- reading the channel. The wait is a completion, not a clock.
     let settle ← IO.asTask (pure (Except.ok () : Except IO.Error Unit)) _root_.Task.Priority.default
-    let _ ← Runtime.awaitTask hooks settle
+    let _ ← Runtime.Leaf.awaitTask hooks settle
     let gotRPush ← LeanIn.Task.Async.push
     let gotR ← LeanIn.Task.Sync.Channel.tryRecv rc gotRPush
     setStr recvRef (match gotR with | .value _ => "present" | _ => "lost")
@@ -3467,9 +3467,9 @@ def runtimeSync : IO UInt32 := do
       gateResolve sReady
       let _ ← LeanIn.Task.Sync.Channel.send sc 999
       pure ())
-    let _ ← Runtime.awaitPromiseE hooks sReady
+    let _ ← Runtime.Leaf.awaitPromiseE hooks sReady
     let sPush ← LeanIn.Task.Async.push
-    Runtime.cancel hooks s sPush ()
+    Runtime.Leaf.cancel hooks s sPush ()
     let _ ← LeanIn.Task.Sync.Channel.tryRecv sc sPush
     let sentOk ← LeanIn.Task.Sync.Channel.trySend sc 555 sPush
     let held ← LeanIn.Task.Sync.Channel.tryRecv sc sPush
@@ -3624,7 +3624,7 @@ def serviceCtlLine : String :=
 
 An accept loop of ours serves `n` connections on one carrier, and `Std.Async`'s client is the peer.
 Each connection's body `recv`s the id the client staged, appends `begin id` to a `Std.Mutex`-guarded
-log as its first action, then produces its staged response: id `1`'s response is `Runtime.never`, so
+log as its first action, then produces its staged response: id `1`'s response is `Runtime.Time.never`, so
 its deadline fires; id `3`'s response fails with a staged error; ids `0`, `2`, `4` echo and stay live
 until the client closes them. The client connects every socket and sends the staged ids last, waits
 until the log holds the bound's worth of begins, and then reads each admitted socket in the server's
@@ -3671,8 +3671,8 @@ def runtimeService (bound : Nat) : IO UInt32 := do
             { s with events := s.events ++ [(false, id)], live := s.live - 1, parked := s.parked - 1 })
           if ok then pure () else throw (.userError "connection did not complete")
         if id == 1 then
-          let fired ← LeanIn.Task.EAsync.ofAsync (Runtime.withTimeout clock timeout
-            (Runtime.never : LeanIn.Task.Async Unit))
+          let fired ← LeanIn.Task.EAsync.ofAsync (Runtime.Time.withTimeout clock timeout
+            (Runtime.Time.never : LeanIn.Task.Async Unit))
           monadLift (svcWrite fun s =>
             { s with errored := s.errored ++ [id], closed := s.closed ++ [id],
                      deadlineFired := fired.isNone })
@@ -3958,7 +3958,7 @@ def runtimeRegistry : IO UInt32 := do
     -- is resumed, so the value is read by a task scheduled on the carrier on its own token.
     let a1Body : LeanIn.Task.EAsync IO.Error (Nat × UInt64) := do
       monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) signal : BaseIO Unit)
-      let _ ← Runtime.awaitPromiseE hooks gate
+      let _ ← Runtime.Leaf.awaitPromiseE hooks gate
       childStepRef.set 2
       let l ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.local
       let tid ← monadLift (IO.getTID : IO UInt64)
@@ -3966,7 +3966,7 @@ def runtimeRegistry : IO UInt32 := do
     let aBody : LeanIn.Task.EAsync IO.Error (Nat × String × Nat × UInt64) := do
       let l ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.local
       let h ← LeanIn.Task.MonadAsync.spawn a1Body
-      let _ ← Runtime.awaitPromiseE hooks signal
+      let _ ← Runtime.Leaf.awaitPromiseE hooks signal
       monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) gate : BaseIO Unit)
       let (child, tid) ← LeanIn.Task.MonadAwait.await h
       return (l.requestId, l.trace, child, tid)
@@ -3986,7 +3986,7 @@ def runtimeRegistry : IO UInt32 := do
                  liveHigh := max s.liveHigh (s.live + 1) })
       let begun ← monadLift logRead
       if begun.begins.length == k then monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) allParked : BaseIO Unit)
-      let _ ← Runtime.awaitPromiseE hooks release
+      let _ ← Runtime.Leaf.awaitPromiseE hooks release
       monadLift (logMod fun s =>
         { s with ends := s.ends ++ [id], live := s.live - 1, handled := s.handled + 1 })
       let doneN ← monadLift logRead
@@ -3994,7 +3994,7 @@ def runtimeRegistry : IO UInt32 := do
     let reg ← monadLift (LeanIn.Task.Registry.new (α := Except IO.Error Unit))
     let hs ← (List.range k).mapM (fun id =>
       LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Registry.spawn reg (handler id)))
-    let _ ← Runtime.awaitPromiseE hooks allParked
+    let _ ← Runtime.Leaf.awaitPromiseE hooks allParked
     let heldBefore ← monadLift (LeanIn.Task.Registry.size reg)
     heldBeforeRef.set heldBefore
     match hs[k - 1]? with
@@ -4003,7 +4003,7 @@ def runtimeRegistry : IO UInt32 := do
       -- The connection's lifetime ends where the cancellation is issued (SC14's `endConn` shape), so
       -- the cancelling step appends the id to `ends`; the cancelled handler's own append is absent.
       let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
-      monadLift (Runtime.cancel hooks h3 push (.error (.userError "sc15")) : IO Unit)
+      monadLift (Runtime.Leaf.cancel hooks h3 push (.error (.userError "sc15")) : IO Unit)
       monadLift (logMod fun s => { s with ends := s.ends ++ [k - 1], live := s.live - 1 })
       let d : LeanIn.Task.EAsync IO.Error Unit := do
         monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) drainStarted : BaseIO Unit)
@@ -4014,11 +4014,11 @@ def runtimeRegistry : IO UInt32 := do
         let s ← monadLift logRead
         snapshotRef.set (some s)
       let dh ← LeanIn.Task.MonadAsync.spawn d
-      let _ ← Runtime.awaitPromiseE hooks drainStarted
+      let _ ← Runtime.Leaf.awaitPromiseE hooks drainStarted
       monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) release : BaseIO Unit)
       let _ ← LeanIn.Task.MonadAwait.await dh
       drainReturnedRef.set "yes"
-      let _ ← Runtime.awaitPromiseE hooks allEnded
+      let _ ← Runtime.Leaf.awaitPromiseE hooks allEnded
       let co ← (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h3) :
         LeanIn.Task.EAsync IO.Error (Except IO.Error Unit))
       cancelOutcomeRef.set (match co with | .error _ => "error" | .ok _ => "ok")
@@ -4069,7 +4069,7 @@ One invocation of `--runtime-select` reads three clause records. The **selection
 gated computations and a releaser on one carrier, calls `Task.select` in the spawn step before any of
 them has run, and records which handle `select` returned, the order the handles became ready, both
 values `join` collected, and the loser's own value. The **race** clause spawns a parked loser and a
-completing winner and calls `Runtime.race`, reading the loser's outcome and final cell value, the log
+completing winner and calls `Runtime.Leaf.race`, reading the loser's outcome and final cell value, the log
 of steps that ran, and the registry's outstanding-registration count read immediately after `race`
 returned and before the loser's gate is released. The **priority** clause preloads the ring and issues
 a `.normal` and a `.high` spawn in both orders, reading the label order the carrier served.
@@ -4194,21 +4194,21 @@ def priorityRun (k : Nat) (issueHighFirst : Bool) : IO (List String) := do
     if n + 1 == k + 2 then IO.Promise.resolve (.ok ()) allServed
   let parked (label : String) : LeanIn.Task.Async Unit := do
     monadLift (record label)
-    let _ ← Runtime.awaitPromiseE hooks release
+    let _ ← Runtime.Leaf.awaitPromiseE hooks release
     pure ()
   let program : LeanIn.Task.EAsync IO.Error Unit := do
     for i in List.range k do
-      let _ ← monadLift (Runtime.spawn e Runtime.Priority.normal (parked s!"n{i}"))
+      let _ ← monadLift (Runtime.Spawn.spawn e Runtime.Priority.normal (parked s!"n{i}"))
       pure ()
     if issueHighFirst then
-      let _ ← monadLift (Runtime.spawn e Runtime.Priority.high (parked "high"))
-      let _ ← monadLift (Runtime.spawn e Runtime.Priority.normal (parked "normal"))
+      let _ ← monadLift (Runtime.Spawn.spawn e Runtime.Priority.high (parked "high"))
+      let _ ← monadLift (Runtime.Spawn.spawn e Runtime.Priority.normal (parked "normal"))
       pure ()
     else
-      let _ ← monadLift (Runtime.spawn e Runtime.Priority.normal (parked "normal"))
-      let _ ← monadLift (Runtime.spawn e Runtime.Priority.high (parked "high"))
+      let _ ← monadLift (Runtime.Spawn.spawn e Runtime.Priority.normal (parked "normal"))
+      let _ ← monadLift (Runtime.Spawn.spawn e Runtime.Priority.high (parked "high"))
       pure ()
-    let _ ← Runtime.awaitPromiseE hooks allServed
+    let _ ← Runtime.Leaf.awaitPromiseE hooks allServed
     pure ()
   let _ ← Runtime.run e program
   served.atomically get
@@ -4237,14 +4237,14 @@ def priorityOne (k : Nat) (high : Bool) : IO Nat := do
     if n + 1 == k + 1 then IO.Promise.resolve (.ok ()) allServed
   let body : LeanIn.Task.Async Unit := do
     monadLift record
-    let _ ← Runtime.awaitPromiseE hooks release
+    let _ ← Runtime.Leaf.awaitPromiseE hooks release
     pure ()
   let program : LeanIn.Task.EAsync IO.Error Unit := do
     for _ in List.range k do
-      let _ ← monadLift (Runtime.spawn e Runtime.Priority.normal body)
+      let _ ← monadLift (Runtime.Spawn.spawn e Runtime.Priority.normal body)
       pure ()
-    let _ ← monadLift (Runtime.spawn e (if high then Runtime.Priority.high else Runtime.Priority.normal) body)
-    let _ ← Runtime.awaitPromiseE hooks allServed
+    let _ ← monadLift (Runtime.Spawn.spawn e (if high then Runtime.Priority.high else Runtime.Priority.normal) body)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks allServed
     pure ()
   let t0 ← IO.monoNanosNow
   let _ ← Runtime.run e program
@@ -4290,11 +4290,11 @@ def runtimeSelect : IO UInt32 := do
   let selJoinedRef ← IO.mkRef ([] : List Nat)
   let selProg : LeanIn.Task.EAsync IO.Error Unit := do
     let h0Body : LeanIn.Task.Async Nat := do
-      let _ ← Runtime.awaitPromiseE selHooks g0
+      let _ ← Runtime.Leaf.awaitPromiseE selHooks g0
       monadLift (readyMod (fun s => s ++ ["h0"]))
       return 10
     let h1Body : LeanIn.Task.Async Nat := do
-      let _ ← Runtime.awaitPromiseE selHooks g1
+      let _ ← Runtime.Leaf.awaitPromiseE selHooks g1
       monadLift (readyMod (fun s => s ++ ["h1"]))
       monadLift (IO.Promise.resolve (.ok ()) g0 : BaseIO Unit)
       return 20
@@ -4339,7 +4339,7 @@ def runtimeSelect : IO UInt32 := do
     let lBody : LeanIn.Task.Async (Except IO.Error Unit) := do
       monadLift (IO.Promise.resolve (.ok ()) lParked : BaseIO Unit)
       monadLift (raceMod (fun s => s ++ ["l-started"]))
-      let _ ← Runtime.awaitPromiseE raceHooks gRel
+      let _ ← Runtime.Leaf.awaitPromiseE raceHooks gRel
       monadLift (raceMod (fun s => s ++ ["l-ran"]))
       return .ok ()
     let wBody : LeanIn.Task.Async (Except IO.Error Unit) := do
@@ -4347,10 +4347,10 @@ def runtimeSelect : IO UInt32 := do
       return .ok ()
     let hl ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn lBody)
     let hw ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn wBody)
-    let _ ← Runtime.awaitPromiseE raceHooks lParked
+    let _ ← Runtime.Leaf.awaitPromiseE raceHooks lParked
     let pendingBefore ← monadLift (Runtime.pending raceHooks)
     let raceV : Except IO.Error Unit := .error (.userError "sc16")
-    let (rwinner, _rv) ← LeanIn.Task.EAsync.ofAsync (Runtime.race raceHooks raceV hw [hl])
+    let (rwinner, _rv) ← LeanIn.Task.EAsync.ofAsync (Runtime.Leaf.race raceHooks raceV hw [hl])
     let pendingAfter ← monadLift (Runtime.pending raceHooks)
     rWinnerRef.set rwinner
     rPendingBeforeRef.set pendingBefore
@@ -4417,12 +4417,12 @@ def runtimeSelect : IO UInt32 := do
       let gate ← monadLift (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
       let lBody : LeanIn.Task.Async (Except IO.Error Unit) := do
         monadLift (IO.Promise.resolve (.ok ()) started : BaseIO Unit)
-        let _ ← Runtime.awaitPromiseE benchHooks gate
+        let _ ← Runtime.Leaf.awaitPromiseE benchHooks gate
         return .ok ()
       let hl ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn lBody)
-      let _ ← Runtime.awaitPromiseE benchHooks started
+      let _ ← Runtime.Leaf.awaitPromiseE benchHooks started
       let _ ← LeanIn.Task.EAsync.ofAsync
-        (Runtime.race benchHooks (.error (.userError "sc16")) rw [hl])
+        (Runtime.Leaf.race benchHooks (.error (.userError "sc16")) rw [hl])
       pure ()
     let t5 ← monadLift (IO.monoNanosNow : IO Nat)
     raceBenchUs.set (t5 - t4)
@@ -4498,7 +4498,7 @@ def handleOk (rec : String) : Bool :=
 
 /-- How an awaited signal result prints. The untyped source resolves `Int` as `legacy:<signum>`;
 the typed source resolves `Except IO.Error Int` as `ok:<signum>` or `error:<message>`. The same
-viewer serves every public `Runtime.awaitSignal` consumer, so a legacy integer is never spelled as
+viewer serves every public `Runtime.Leaf.awaitSignal` consumer, so a legacy integer is never spelled as
 a typed success. -/
 private class SignalResultText (α : Type) where
   signalText : α → String
@@ -4664,14 +4664,14 @@ def runtimeHandle (readyFile : String) : IO UInt32 := do
   let cA := Runtime.HarnessClock.clock hcA
   let beforeA ← Runtime.HarnessClock.now hcA
   let longOutcome ← Runtime.runVirtual hcA e3
-    (Runtime.withTimeout cA longDeadlineMs (do Runtime.sleep cA completesAtMs; pure (7 : Nat)))
+    (Runtime.Time.withTimeout cA longDeadlineMs (do Runtime.Time.sleep cA completesAtMs; pure (7 : Nat)))
   let afterA ← Runtime.HarnessClock.now hcA
   let longElapsed := afterA - beforeA
   let hcB ← Runtime.HarnessClock.new
   let cB := Runtime.HarnessClock.clock hcB
   let beforeB ← Runtime.HarnessClock.now hcB
   let shortOutcome ← Runtime.runVirtual hcB e3
-    (Runtime.withTimeout cB shortDeadlineMs (do Runtime.sleep cB completesAtMs; pure (7 : Nat)))
+    (Runtime.Time.withTimeout cB shortDeadlineMs (do Runtime.Time.sleep cB completesAtMs; pure (7 : Nat)))
   let afterB ← Runtime.HarnessClock.now hcB
   let shortElapsed := afterB - beforeB
   let pendingAfter ← Runtime.HarnessClock.pending hcB
@@ -4682,11 +4682,11 @@ def runtimeHandle (readyFile : String) : IO UInt32 := do
   let deadlineAtRef ← IO.mkRef (0 : Nat)
   let deadlineWinnerRef ← IO.mkRef "timer"
   let arm3 : LeanIn.Task.EAsync IO.Error Unit := do
-    let timerH ← monadLift (Runtime.spawn e3 Runtime.Priority.normal (Runtime.sleep cC completesAtMs))
+    let timerH ← monadLift (Runtime.Spawn.spawn e3 Runtime.Priority.normal (Runtime.Time.sleep cC completesAtMs))
     let reqBody : LeanIn.Task.Async Unit := do
-      let _ ← Runtime.awaitPromiseE hooks3 gate3
+      let _ ← Runtime.Leaf.awaitPromiseE hooks3 gate3
       pure ()
-    let reqH ← monadLift (Runtime.spawn e3 Runtime.Priority.normal reqBody)
+    let reqH ← monadLift (Runtime.Spawn.spawn e3 Runtime.Priority.normal reqBody)
     let (i, _v) ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.select timerH [reqH])
     let dt ← monadLift (Runtime.HarnessClock.now hcC)
     monadLift (deadlineAtRef.set dt : IO Unit)
@@ -4725,7 +4725,7 @@ def runtimeHandle (readyFile : String) : IO UInt32 := do
   let body (c : Runtime.Conn) : LeanIn.Task.EAsync IO.Error Unit := do
     monadLift (bump : IO Unit)
     monadLift (logMod (fun s => s ++ ["accept:1"]) : IO Unit)
-    let _ ← Runtime.awaitPromiseE hooks2 gate
+    let _ ← Runtime.Leaf.awaitPromiseE hooks2 gate
     let _ ← Runtime.Conn.send c hooks2 payload
     let _ ← Runtime.Conn.shutdown c hooks2
     monadLift (logMod (fun s => s ++ ["body-echoed"]) : IO Unit)
@@ -4737,7 +4737,7 @@ def runtimeHandle (readyFile : String) : IO UInt32 := do
     monadLift (addrRef.set (some sa) : IO Unit)
     let loopH ← LeanIn.Task.EAsync.ofAsync
       (LeanIn.Task.Async.spawn (Runtime.serveUntilStopped hooks2 e2 l 1 body []))
-    let sig ← LeanIn.Task.EAsync.ofAsync (Runtime.awaitSignal hooks2 .sigterm false)
+    let sig ← LeanIn.Task.EAsync.ofAsync (Runtime.Leaf.awaitSignal hooks2 .sigterm false)
     let hTid ← monadLift currentTid
     monadLift (handlerTidRef.set hTid : IO Unit)
     monadLift (signalValRef.set (SignalResultText.signalText sig) : IO Unit)
@@ -4875,7 +4875,7 @@ def runtimeHandle (readyFile : String) : IO UInt32 := do
   let hbProg2 : LeanIn.Task.Async Nat := do
     let t0 ← monadLift (IO.monoNanosNow : IO Nat)
     for _ in List.range benchN do
-      let _ ← monadLift (Runtime.spawn hbE2 Runtime.Priority.normal (pure () : LeanIn.Task.Async Unit))
+      let _ ← monadLift (Runtime.Spawn.spawn hbE2 Runtime.Priority.normal (pure () : LeanIn.Task.Async Unit))
       pure ()
     let t1 ← monadLift (IO.monoNanosNow : IO Nat)
     return t1 - t0
@@ -4899,9 +4899,9 @@ def runtimeHandle (readyFile : String) : IO UInt32 := do
       pure ()
     let prog : LeanIn.Task.EAsync IO.Error Unit := do
       for _ in List.range n do
-        let _ ← monadLift (Runtime.spawn e Runtime.Priority.normal body)
+        let _ ← monadLift (Runtime.Spawn.spawn e Runtime.Priority.normal body)
         pure ()
-      let _ ← Runtime.awaitPromiseE hooks done
+      let _ ← Runtime.Leaf.awaitPromiseE hooks done
       pure ()
     let t0 ← IO.monoNanosNow
     let _ ← Runtime.run e prog
@@ -5592,7 +5592,7 @@ def transportSlotContract : IO UInt32 := do
     let stop ← monadLift neverStop
     let h ← LeanIn.Task.Async.spawn
       ((LeanIn.Net.ReadSlot.recv? slot hooks clock stop none))
-    Runtime.sleep clock 1
+    Runtime.Time.sleep clock 1
     let _ ← (LeanIn.Net.ReadSlot.publish slot (.ok (some "abc".toUTF8)))
     let r ← LeanIn.Task.Async.await h
     return match r with
@@ -5605,7 +5605,7 @@ def transportSlotContract : IO UInt32 := do
     let stop : LeanIn.Task.Task Unit := ⟨cell, token⟩
     let h ← LeanIn.Task.Async.spawn
       ((LeanIn.Net.ReadSlot.recv? slot hooks clock stop none))
-    Runtime.sleep clock 1
+    Runtime.Time.sleep clock 1
     let push ← LeanIn.Task.Async.push
     monadLift (LeanIn.Task.Join.resolveFirst cell push ())
     let r1 ← LeanIn.Task.Async.await h
@@ -5694,7 +5694,7 @@ private def tcpSizedRound (size : UInt64) (payload : ByteArray) :
     let server ← LeanIn.Task.EAsync.ofAsync
       (LeanIn.Task.Async.spawn
         (Runtime.serveNJoin hooks l 1 (fun c => do
-          let _ ← Runtime.awaitPromiseE hooks release
+          let _ ← Runtime.Leaf.awaitPromiseE hooks release
           let _ ← LeanIn.Runtime.Io.sendAll c #[payload]
           pure ())))
     let hooks2 ← LeanIn.Task.EAsync.ofAsync
@@ -5809,7 +5809,7 @@ def serviceChannelContract : IO UInt32 := do
       let text := match r with | .sent => "sent" | .full => "full" | .closed => "closed"
       LeanIn.Task.Async.ofIO (resultsRef.modify (fun xs => (i, text) :: xs)))
     for p in started do
-      let _ ← Runtime.awaitPromiseE hooks p
+      let _ ← Runtime.Leaf.awaitPromiseE hooks p
     let mut parkedBefore : Nat := 0
     for h in senders do
       if (← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.value? h.cell)).isNone then parkedBefore := parkedBefore + 1
@@ -5828,7 +5828,7 @@ def serviceChannelContract : IO UInt32 := do
     let ctlSendAfter := ctl4 == .closed
     -- close, let the woken senders run, then inspect whether any is still parked
     LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close c)
-    Runtime.sleep clock 1
+    Runtime.Time.sleep clock 1
     let mut senderParked : Bool := false
     for h in senders do
       if (← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.value? h.cell)).isNone then senderParked := true
@@ -5854,7 +5854,7 @@ def serviceChannelContract : IO UInt32 := do
       let _ ← LeanIn.Task.Sync.Channel.send fc 2
       let _ ← LeanIn.Task.Sync.Channel.send fc 3
       pure ())
-    let _ ← Runtime.awaitPromiseE hooks fStarted
+    let _ ← Runtime.Leaf.awaitPromiseE hooks fStarted
     let f1 ← LeanIn.Task.Sync.Channel.recv fc
     let f2 ← LeanIn.Task.Sync.Channel.recv fc
     let f3 ← LeanIn.Task.Sync.Channel.recv fc
@@ -5896,29 +5896,29 @@ def serviceReaderContract : IO UInt32 := do
     -- publication and the reader retires. Nothing here cancels the read.
     let reader : LeanIn.Task.Async Unit := do
       LeanIn.Task.Async.ofIO (readerReady.resolve (Except.ok ()))
-      let _ ← Runtime.awaitPromiseE hooks gate1
+      let _ ← Runtime.Leaf.awaitPromiseE hooks gate1
       let r1 ← LeanIn.Net.ReadSlot.publish slot (.ok (some "first".toUTF8))
       match r1 with
       | .error .closed => LeanIn.Task.Async.ofIO (retiredRef.set true); return ()
       | _ =>
-        let _ ← Runtime.awaitPromiseE hooks gate2
+        let _ ← Runtime.Leaf.awaitPromiseE hooks gate2
         let r2 ← LeanIn.Net.ReadSlot.publish slot (.ok (some "second".toUTF8))
         match r2 with
         | .error .closed => LeanIn.Task.Async.ofIO (retiredRef.set true); return ()
         | _ =>
-          let _ ← Runtime.awaitPromiseE hooks gate3
+          let _ ← Runtime.Leaf.awaitPromiseE hooks gate3
           let r3 ← LeanIn.Net.ReadSlot.publish slot (.ok (some "third".toUTF8))
           match r3 with
           | .error .closed => LeanIn.Task.Async.ofIO (retiredRef.set true)
           | _ => pure ()
     let readerH ← LeanIn.Task.Async.spawn reader
-    let _ ← Runtime.awaitPromiseE hooks readerReady
+    let _ ← Runtime.Leaf.awaitPromiseE hooks readerReady
     -- the stopped consumer: it parks on the slot, the stop wins, and the reader must still be parked
     let stopCell ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
     let stopToken ← LeanIn.Task.Async.ofIO (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
     let stop : LeanIn.Task.Task Unit := ⟨stopCell, stopToken⟩
     let consumer ← LeanIn.Task.Async.spawn (LeanIn.Net.ReadSlot.recv? slot hooks clock stop none)
-    Runtime.sleep clock 1
+    Runtime.Time.sleep clock 1
     let before ← LeanIn.Task.Async.ofIO clock.now
     let push ← LeanIn.Task.Async.push
     LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst stopCell push ())
@@ -5995,7 +5995,7 @@ def serviceWaitContract : IO UInt32 := do
     let handlers ← (List.range n).mapM fun i => LeanIn.Task.Async.spawn (do
       let c ← LeanIn.Task.Async.ofIO (enteredRef.modifyGet fun c => (c + 1, c + 1))
       if c == n then LeanIn.Task.Async.ofIO (allEntered.resolve (Except.ok ()))
-      let _ ← Runtime.awaitPromiseE hooks gate
+      let _ ← Runtime.Leaf.awaitPromiseE hooks gate
       -- the handler is a failing computation; its failure is caught at its own boundary, which still does
       let body : LeanIn.Task.EAsync IO.Error Unit := do
         if i == n - 1 then
@@ -6008,7 +6008,7 @@ def serviceWaitContract : IO UInt32 := do
       | .ok _ => pure ()
       | .error _ => LeanIn.Task.Async.ofIO (failedRef.modify (· + 1))
       LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.WaitGroup.done wg))
-    let _ ← Runtime.awaitPromiseE hooks allEntered
+    let _ ← Runtime.Leaf.awaitPromiseE hooks allEntered
     let blocked ← LeanIn.Task.Async.ofIO waitReturnedRef.get
     LeanIn.Task.Async.ofIO (gate.resolve (Except.ok ()))
     let _ ← LeanIn.Task.Async.await watcher
@@ -8260,7 +8260,7 @@ private def cfRunTaskScript (prog : LeanIn.Task.Async Unit) : IO UInt32 := do
   let _ ← Runtime.run e prog
   return 0
 
-/-- **CF5's record.** `Runtime.race` returns the ready `Nat` task while the losing wrapped task's gated
+/-- **CF5's record.** `Runtime.Leaf.race` returns the ready `Nat` task while the losing wrapped task's gated
 finalizer has only entered. The loser is probed with the public `Task.select` against the finalizer's own
 entry observer, so a handle that settled before its cleanup completed would win that select instead of the
 entry; the loser's own result is read only after the gate is released. The race contributes the
@@ -8280,7 +8280,7 @@ private def cfRaceRecord : LeanIn.Task.Async Unit := do
   let loser ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
     (do
       cfTaskSignal startC
-      let _ ← (Runtime.never : LeanIn.Task.Async Unit)
+      let _ ← (Runtime.Time.never : LeanIn.Task.Async Unit)
       pure (0 : Nat))
     (do
       monadLift (entered.set true : IO Unit)
@@ -8292,7 +8292,7 @@ private def cfRaceRecord : LeanIn.Task.Async Unit := do
     pure (9 : Nat))
   cfTaskWait startC
   let v : Nat := 29
-  let (winnerIndex, winnerValue) ← Runtime.race hooks v winner [loser]
+  let (winnerIndex, winnerValue) ← Runtime.Leaf.race hooks v winner [loser]
   let (sel, _) ← LeanIn.Task.select loser [enteredH]
   let entry ← monadLift (entered.get : IO Bool)
   let entryText := if entry then "yes" else "no"
@@ -8330,7 +8330,7 @@ private def cfDrainRecord : LeanIn.Task.Async Unit := do
   let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
     (do
       cfTaskSignal startC
-      let _ ← (Runtime.never : LeanIn.Task.Async Unit)
+      let _ ← (Runtime.Time.never : LeanIn.Task.Async Unit)
       pure (Except.ok () : Except IO.Error Unit))
     (do
       monadLift (entered.set true : IO Unit)
@@ -8472,7 +8472,7 @@ private def cfCleanupDeliveryRecord : LeanIn.Task.Async Unit := do
   let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
     (do
       cfTaskSignal startC
-      let _ ← (Runtime.never : LeanIn.Task.Async Unit)
+      let _ ← (Runtime.Time.never : LeanIn.Task.Async Unit)
       pure (Except.ok () : Except IO.Error Unit))
     (do
       cfTaskSignal enteredC
@@ -9647,7 +9647,7 @@ private def cm4Body (pc : Runtime.PinnedConn) (e : Runtime.Executor 256) (b : CM
       let gateWaiter ← cfOwnerIO pc (IO.asTask
         (cfGateRelease b.gateM b.gateCv b.cleanupEntered b.cleanupSettled b.cleanupResume)
         _root_.Task.Priority.dedicated)
-      let _ ← cfOwnerIO pc (Runtime.watchCancel tok observer)
+      let _ ← cfOwnerIO pc (Runtime.Leaf.watchCancel tok observer)
       Runtime.Pinned.cancel child (IO.userError "cm: CM4 child cancelled")
       let _ ← Runtime.Pinned.handle (show Runtime.Pinned Unit from Runtime.Pinned.await child)
         (fun _ => pure ())
@@ -9980,7 +9980,7 @@ private def joinSetJ1 : IO UInt32 := do
   let program : LeanIn.Task.EAsync IO.Error Unit := do
     let member (gate : IO.Promise (Except IO.Error Unit)) (r : Except IO.Error Nat) :
         LeanIn.Task.EAsync IO.Error Nat := do
-      let _ ← Runtime.awaitPromiseE hooks gate
+      let _ ← Runtime.Leaf.awaitPromiseE hooks gate
       match r with
       | .ok v => return v
       | .error e => throw e
@@ -10013,10 +10013,10 @@ private def joinSetJ1 : IO UInt32 := do
     let settledSet ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
     let settledMember : LeanIn.Task.EAsync IO.Error Nat := do
       monadLift (IO.Promise.resolve (.ok ()) settledStarted : BaseIO Unit)
-      let _ ← Runtime.awaitPromiseE hooks settledGate
+      let _ ← Runtime.Leaf.awaitPromiseE hooks settledGate
       return 40
     let settledHandle ← LeanIn.Task.JoinSet.spawn settledSet settledMember
-    let _ ← Runtime.awaitPromiseE hooks settledStarted
+    let _ ← Runtime.Leaf.awaitPromiseE hooks settledStarted
     monadLift (IO.Promise.resolve (.ok ()) settledGate : BaseIO Unit)
     let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await settledHandle)
     let trySettled ← monadLift (LeanIn.Task.JoinSet.tryJoinNext settledSet)
@@ -10027,10 +10027,10 @@ private def joinSetJ1 : IO UInt32 := do
     let nonEmptySet ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
     let nonEmptyMember : LeanIn.Task.EAsync IO.Error Nat := do
       monadLift (IO.Promise.resolve (.ok ()) nonEmptyStarted : BaseIO Unit)
-      let _ ← Runtime.awaitPromiseE hooks nonEmptyGate
+      let _ ← Runtime.Leaf.awaitPromiseE hooks nonEmptyGate
       return 41
     let nonEmptyHandle ← LeanIn.Task.JoinSet.spawn nonEmptySet nonEmptyMember
-    let _ ← Runtime.awaitPromiseE hooks nonEmptyStarted
+    let _ ← Runtime.Leaf.awaitPromiseE hooks nonEmptyStarted
     monadLift (IO.Promise.resolve (.ok ()) nonEmptyGate : BaseIO Unit)
     let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await nonEmptyHandle)
     let nonEmptyAll ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinAll nonEmptySet)
@@ -10078,14 +10078,14 @@ private def joinSetJ2 : IO UInt32 := do
       LeanIn.Task.Async.«finally»
         ((do
           monadLift (IO.Promise.resolve (.ok ()) started : BaseIO Unit)
-          let _ ← Runtime.awaitPromiseE hooks gate
+          let _ ← Runtime.Leaf.awaitPromiseE hooks gate
           return id) : LeanIn.Task.EAsync IO.Error Nat)
         (LeanIn.Task.Async.ofIO (cleanups.modify (· + 1)))
     let hA ← LeanIn.Task.JoinSet.spawn set (member 1 gA sA cleanupA)
     let hB ← LeanIn.Task.JoinSet.spawn set (member 2 gB sB cleanupB)
     handles.set [hA, hB]
-    let _ ← Runtime.awaitPromiseE hooks sA
-    let _ ← Runtime.awaitPromiseE hooks sB
+    let _ ← Runtime.Leaf.awaitPromiseE hooks sA
+    let _ ← Runtime.Leaf.awaitPromiseE hooks sB
     monadLift (joinSetStage "JS2" "gated")
     monadLift (Runtime.Scope.exit scope)
     monadLift (joinSetStage "JS2" "scopeExited")
@@ -10145,14 +10145,14 @@ private def joinSetJ3 : IO UInt32 := do
       LeanIn.Task.Async.«finally»
         ((do
           monadLift (IO.Promise.resolve (.ok ()) started : BaseIO Unit)
-          let _ ← Runtime.awaitPromiseE hooks gate
+          let _ ← Runtime.Leaf.awaitPromiseE hooks gate
           return id) : LeanIn.Task.EAsync IO.Error Nat)
         (LeanIn.Task.Async.ofIO (cleanups.modify (· + 1)))
     let hA ← LeanIn.Task.JoinSet.spawn set (member 1 gA sA cleanupA)
     let hB ← LeanIn.Task.JoinSet.spawn set (member 2 gB sB cleanupB)
     handles.set [hA, hB]
-    let _ ← Runtime.awaitPromiseE hooks sA
-    let _ ← Runtime.awaitPromiseE hooks sB
+    let _ ← Runtime.Leaf.awaitPromiseE hooks sA
+    let _ ← Runtime.Leaf.awaitPromiseE hooks sB
     let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown set)
     let cleanedA ← cleanupA.get
     let cleanedB ← cleanupB.get
@@ -10180,7 +10180,7 @@ private def joinSetJ4 : IO UInt32 := do
   let program : LeanIn.Task.EAsync IO.Error Unit := do
     let member (gate : IO.Promise (Except IO.Error Unit)) (r : Except IO.Error Nat) :
         LeanIn.Task.EAsync IO.Error Nat := do
-      let _ ← Runtime.awaitPromiseE hooks gate
+      let _ ← Runtime.Leaf.awaitPromiseE hooks gate
       match r with
       | .ok v => return v
       | .error e => throw e
@@ -10192,10 +10192,10 @@ private def joinSetJ4 : IO UInt32 := do
     let controlSet ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
     let controlMember : LeanIn.Task.EAsync IO.Error Nat := do
       monadLift (IO.Promise.resolve (.ok ()) controlStarted : BaseIO Unit)
-      let _ ← Runtime.awaitPromiseE hooks controlGate
+      let _ ← Runtime.Leaf.awaitPromiseE hooks controlGate
       return 41
     let controlHandle ← LeanIn.Task.JoinSet.spawn controlSet controlMember
-    let _ ← Runtime.awaitPromiseE hooks controlStarted
+    let _ ← Runtime.Leaf.awaitPromiseE hooks controlStarted
     monadLift (IO.Promise.resolve (.ok ()) controlGate : BaseIO Unit)
     let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await controlHandle)
     let tryControl ← monadLift (LeanIn.Task.JoinSet.tryJoinNext controlSet)
@@ -10274,7 +10274,7 @@ private def joinSetJ5 : IO UInt32 := do
       LeanIn.Task.Async.«finally»
         ((do
           monadLift (IO.Promise.resolve (.ok ()) started : BaseIO Unit)
-          let _ ← Runtime.awaitPromiseE hooks gate
+          let _ ← Runtime.Leaf.awaitPromiseE hooks gate
           match r with
           | .ok v => return v
           | .error e => throw e) : LeanIn.Task.EAsync IO.Error Nat)
@@ -10287,9 +10287,9 @@ private def joinSetJ5 : IO UInt32 := do
     let h2 ← LeanIn.Task.JoinSet.spawn recipeSet
       (member gr2 rs2 recipeCleanup2 (.ok 2))
     recipeHandles.set [h0, h1, h2]
-    let _ ← Runtime.awaitPromiseE hooks rs0
-    let _ ← Runtime.awaitPromiseE hooks rs1
-    let _ ← Runtime.awaitPromiseE hooks rs2
+    let _ ← Runtime.Leaf.awaitPromiseE hooks rs0
+    let _ ← Runtime.Leaf.awaitPromiseE hooks rs1
+    let _ ← Runtime.Leaf.awaitPromiseE hooks rs2
     monadLift (joinSetStage "JS5" "recipeGated")
     monadLift (IO.Promise.resolve (.ok ()) gr0 : BaseIO Unit)
     monadLift (joinSetStage "JS5" "recipeReleased")
@@ -10314,8 +10314,8 @@ private def joinSetJ5 : IO UInt32 := do
       let f1 ← LeanIn.Task.JoinSet.spawn finalSet
         (member gf1 fs1 finalCleanupB (.ok 6))
       finalHandles.set [f0, f1]
-      let _ ← Runtime.awaitPromiseE hooks fs0
-      let _ ← Runtime.awaitPromiseE hooks fs1
+      let _ ← Runtime.Leaf.awaitPromiseE hooks fs0
+      let _ ← Runtime.Leaf.awaitPromiseE hooks fs1
       monadLift (joinSetStage "JS5" "finalGated")
       -- A public reading of "both still pending": a member's cell settles only after its counted finalizer, and
       -- the gates are unresolved, so both counts untouched means neither member has settled yet.
@@ -10380,10 +10380,10 @@ private def joinSetJ6 : IO UInt32 := do
     let trySet ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
     let tryMember : LeanIn.Task.EAsync IO.Error Nat := do
       monadLift (IO.Promise.resolve (.ok ()) tryStarted : BaseIO Unit)
-      let _ ← Runtime.awaitPromiseE hooks tryControlGate
+      let _ ← Runtime.Leaf.awaitPromiseE hooks tryControlGate
       return 41
     let tryHandle ← LeanIn.Task.JoinSet.spawn trySet tryMember
-    let _ ← Runtime.awaitPromiseE hooks tryStarted
+    let _ ← Runtime.Leaf.awaitPromiseE hooks tryStarted
     monadLift (IO.Promise.resolve (.ok ()) tryControlGate : BaseIO Unit)
     let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await tryHandle)
     let tryControl ← monadLift (LeanIn.Task.JoinSet.tryJoinNext trySet)
@@ -10391,10 +10391,10 @@ private def joinSetJ6 : IO UInt32 := do
     let joinSetC ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
     let joinMember : LeanIn.Task.EAsync IO.Error Nat := do
       monadLift (IO.Promise.resolve (.ok ()) joinStarted : BaseIO Unit)
-      let _ ← Runtime.awaitPromiseE hooks joinControlGate
+      let _ ← Runtime.Leaf.awaitPromiseE hooks joinControlGate
       return 42
     let joinHandle ← LeanIn.Task.JoinSet.spawn joinSetC joinMember
-    let _ ← Runtime.awaitPromiseE hooks joinStarted
+    let _ ← Runtime.Leaf.awaitPromiseE hooks joinStarted
     monadLift (IO.Promise.resolve (.ok ()) joinControlGate : BaseIO Unit)
     let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await joinHandle)
     let joinControl ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinNext joinSetC)
@@ -10402,10 +10402,10 @@ private def joinSetJ6 : IO UInt32 := do
     let allSetC ← monadLift (LeanIn.Task.JoinSet.new (α := Nat))
     let allMember : LeanIn.Task.EAsync IO.Error Nat := do
       monadLift (IO.Promise.resolve (.ok ()) allStarted : BaseIO Unit)
-      let _ ← Runtime.awaitPromiseE hooks allControlGate
+      let _ ← Runtime.Leaf.awaitPromiseE hooks allControlGate
       return 43
     let allHandle ← LeanIn.Task.JoinSet.spawn allSetC allMember
-    let _ ← Runtime.awaitPromiseE hooks allStarted
+    let _ ← Runtime.Leaf.awaitPromiseE hooks allStarted
     monadLift (IO.Promise.resolve (.ok ()) allControlGate : BaseIO Unit)
     let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await allHandle)
     let allControl ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.joinAll allSetC)
@@ -10426,11 +10426,11 @@ private def joinSetJ6 : IO UInt32 := do
       LeanIn.Task.Async.«finally»
         ((do
           monadLift (IO.Promise.resolve (.ok ()) started : BaseIO Unit)
-          let _ ← Runtime.awaitPromiseE hooks gate
+          let _ ← Runtime.Leaf.awaitPromiseE hooks gate
           return 1) : LeanIn.Task.EAsync IO.Error Nat)
         (LeanIn.Task.Async.ofIO (cleanups.modify (· + 1)))
     let h ← LeanIn.Task.JoinSet.spawn set member
-    let _ ← Runtime.awaitPromiseE hooks started
+    let _ ← Runtime.Leaf.awaitPromiseE hooks started
     let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.JoinSet.shutdown set)
     let cleanedAtShutdown ← cleanups.get
     -- The saved handle, awaited publicly only after the first shutdown returned: its cancellation is the value.
@@ -10500,7 +10500,7 @@ private def registryCancelMember (hooks : Runtime.Hooks)
   LeanIn.Task.Async.«finally»
     ((do
       monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) started : BaseIO Unit)
-      let _ ← Runtime.awaitPromise hooks gate
+      let _ ← Runtime.Leaf.awaitPromise hooks gate
       return own) : LeanIn.Task.Async Nat)
     (LeanIn.Task.Async.ofIO (cleanups.modify (· + 1)))
 
@@ -10509,7 +10509,7 @@ private def registryCancelPlainMember (hooks : Runtime.Hooks)
     (gate started : IO.Promise (Except IO.Error Unit)) (own : Nat) :
     LeanIn.Task.Async Nat := do
   monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) started : BaseIO Unit)
-  let _ ← Runtime.awaitPromise hooks gate
+  let _ ← Runtime.Leaf.awaitPromise hooks gate
   return own
 
 /-- One of RC3's twenty race-window members. -/
@@ -10543,9 +10543,9 @@ private def registryCancelRC1 : IO UInt32 := do
       (LeanIn.Task.Registry.spawn r (registryCancelMember hooks g1 s1 c1 20))
     let h2 ← LeanIn.Task.EAsync.ofAsync
       (LeanIn.Task.Registry.spawn r (registryCancelMember hooks g2 s2 c2 30))
-    let _ ← Runtime.awaitPromiseE hooks s0
-    let _ ← Runtime.awaitPromiseE hooks s1
-    let _ ← Runtime.awaitPromiseE hooks s2
+    let _ ← Runtime.Leaf.awaitPromiseE hooks s0
+    let _ ← Runtime.Leaf.awaitPromiseE hooks s1
+    let _ ← Runtime.Leaf.awaitPromiseE hooks s2
     monadLift (registryCancelStage "RC1" "gated")
     let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
     let report ← monadLift
@@ -10593,9 +10593,9 @@ private def registryCancelRC2 : IO UInt32 := do
       (LeanIn.Task.Registry.spawn r (registryCancelMember hooks g1 s1 c1 20))
     let h2 ← LeanIn.Task.EAsync.ofAsync
       (LeanIn.Task.Registry.spawn r (registryCancelMember hooks g2 s2 c2 30))
-    let _ ← Runtime.awaitPromiseE hooks s0
-    let _ ← Runtime.awaitPromiseE hooks s1
-    let _ ← Runtime.awaitPromiseE hooks s2
+    let _ ← Runtime.Leaf.awaitPromiseE hooks s0
+    let _ ← Runtime.Leaf.awaitPromiseE hooks s1
+    let _ ← Runtime.Leaf.awaitPromiseE hooks s2
     monadLift (registryCancelStage "RC2" "gated")
     -- The completed member: release its gate and publicly await its saved handle, so it is fully settled
     -- with its own value 30 before the arm's probe.
@@ -10642,7 +10642,7 @@ private def registryCancelRC3 : IO UInt32 := do
       LeanIn.Task.Registry.spawn r
         (registryCancelMember hooks spec.gate spec.started spec.cleanups spec.own)
     for spec in specs do
-      let _ ← Runtime.awaitPromise hooks spec.started
+      let _ ← Runtime.Leaf.awaitPromise hooks spec.started
     monadLift (registryCancelStage "RC3" "gated")
     -- One window: all twenty completions are enqueued on the shared route, then the arm runs without
     -- awaiting in between; on two carriers a completion step can interleave with the arm's probe-to-request
@@ -10711,8 +10711,8 @@ private def registryCancelRC4 : IO UInt32 := do
       let hB ← LeanIn.Task.EAsync.ofAsync
         (LeanIn.Task.Registry.spawn reg
           (registryCancelPlainMember hooks gateB startedB 20))
-      let _ ← Runtime.awaitPromiseE hooks startedA
-      let _ ← Runtime.awaitPromiseE hooks startedB
+      let _ ← Runtime.Leaf.awaitPromiseE hooks startedA
+      let _ ← Runtime.Leaf.awaitPromiseE hooks startedB
       monadLift (registryCancelStage "RC4" "gated")
       let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
       let report ← monadLift
@@ -10774,7 +10774,7 @@ private def registryCancelRC5 : IO UInt32 := do
     let hC ← LeanIn.Task.EAsync.ofAsync
       (LeanIn.Task.Registry.spawn controlReg
         (registryCancelPlainMember hooks gC sC 10))
-    let _ ← Runtime.awaitPromiseE hooks sC
+    let _ ← Runtime.Leaf.awaitPromiseE hooks sC
     monadLift (registryCancelStage "RC5" "gated")
     let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
     let report ← monadLift
@@ -10823,11 +10823,11 @@ private def registryCancelRC6 : IO UInt32 := do
   let program : LeanIn.Task.EAsync IO.Error Unit := do
     let c1Body : LeanIn.Task.Async Nat := do
       monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) sC1 : BaseIO Unit)
-      let _ ← Runtime.awaitPromise hooks gC1
+      let _ ← Runtime.Leaf.awaitPromise hooks gC1
       return 100
     let c2Body : LeanIn.Task.Async Nat := do
       monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) sC2 : BaseIO Unit)
-      let _ ← Runtime.awaitPromise hooks gC2
+      let _ ← Runtime.Leaf.awaitPromise hooks gC2
       return 200
     let c3Body : LeanIn.Task.Async Nat := do
       return 300
@@ -10835,17 +10835,17 @@ private def registryCancelRC6 : IO UInt32 := do
       let c1 ← LeanIn.Task.Registry.spawn r1 c1Body
       monadLift (hC1Ref.set (some c1) : IO Unit)
       monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) sM1 : BaseIO Unit)
-      let _ ← Runtime.awaitPromise hooks gM1
+      let _ ← Runtime.Leaf.awaitPromise hooks gM1
       return 10
     let m2Body : LeanIn.Task.Async Nat := do
       let c2 ← LeanIn.Task.Registry.spawn r2 c2Body
       monadLift (hC2Ref.set (some c2) : IO Unit)
       monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) sM2 : BaseIO Unit)
-      let _ ← Runtime.awaitPromise hooks gM2
+      let _ ← Runtime.Leaf.awaitPromise hooks gM2
       return 20
     let m3Body : LeanIn.Task.Async Nat := do
       monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) sM3 : BaseIO Unit)
-      let _ ← Runtime.awaitPromise hooks gM3
+      let _ ← Runtime.Leaf.awaitPromise hooks gM3
       return 30
     let m3Final : LeanIn.Task.Async Unit := do
       monadLift (cleanupM3.modify (· + 1) : IO Unit)
@@ -10855,11 +10855,11 @@ private def registryCancelRC6 : IO UInt32 := do
     let hM3 ← LeanIn.Task.EAsync.ofAsync
       (LeanIn.Task.Registry.spawn r1 (LeanIn.Task.Async.«finally» m3Body m3Final))
     let hM2 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Registry.spawn r2 m2Body)
-    let _ ← Runtime.awaitPromiseE hooks sM1
-    let _ ← Runtime.awaitPromiseE hooks sC1
-    let _ ← Runtime.awaitPromiseE hooks sM2
-    let _ ← Runtime.awaitPromiseE hooks sC2
-    let _ ← Runtime.awaitPromiseE hooks sM3
+    let _ ← Runtime.Leaf.awaitPromiseE hooks sM1
+    let _ ← Runtime.Leaf.awaitPromiseE hooks sC1
+    let _ ← Runtime.Leaf.awaitPromiseE hooks sM2
+    let _ ← Runtime.Leaf.awaitPromiseE hooks sC2
+    let _ ← Runtime.Leaf.awaitPromiseE hooks sM3
     monadLift (registryCancelStage "RC6" "gated")
     let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
     let report ← monadLift
@@ -10915,7 +10915,7 @@ private def renderOption {α : Type} (render : α → String) : Option α → St
 
 /-- **DC1 — the deadline wins and the loser's registrations are retired.**
 
-A loser body records `start`, parks on `Runtime.awaitPromiseE hooks p`, and would record `after` when that
+A loser body records `start`, parks on `Runtime.Leaf.awaitPromiseE hooks p`, and would record `after` when that
 park completes. The deadline is at virtual instant 10; a sentinel spawned after the race starts sleeps to
 instant 2 and reads `Runtime.Hooks.size hooks` while the loser is parked. The root records the registry size
 after the win, resolves `p`, then sleeps past instant 50 and records `done`. The affirmative control runs
@@ -10931,7 +10931,7 @@ private def deadlineCancelDc1 : IO UInt32 := do
   let cControl := Runtime.HarnessClock.clock hcControl
   let eControl ← Sched.Executor.new LeanIn.Task.Item 256 1
   let _ ← Runtime.runVirtual hcControl eControl (do
-    Runtime.sleep cControl 5
+    Runtime.Time.sleep cControl 5
     recordAfter)
   let afterDetectedWhenPresent := (← events.get).contains "after"
   events.set []
@@ -10946,12 +10946,12 @@ private def deadlineCancelDc1 : IO UInt32 := do
   let outcomeRef ← IO.mkRef "error"
   let loser : LeanIn.Task.Async Unit := do
     events.modify (· ++ ["start"])
-    let _ ← Runtime.awaitPromiseE hooks p
+    let _ ← Runtime.Leaf.awaitPromiseE hooks p
     recordAfter
   let program : LeanIn.Task.Async Unit := do
-    let raceHandle ← LeanIn.Task.Async.spawn (Runtime.withDeadline hooks clock 10 loser)
+    let raceHandle ← LeanIn.Task.Async.spawn (Runtime.Time.withDeadline hooks clock 10 loser)
     let _ ← LeanIn.Task.Async.spawn (do
-      Runtime.sleep clock 2
+      Runtime.Time.sleep clock 2
       let sz ← LeanIn.Task.Async.ofIO (Runtime.Hooks.size hooks)
       sizeWhenLiveRef.set sz)
     let outcome ← LeanIn.Task.Async.await raceHandle
@@ -10959,7 +10959,7 @@ private def deadlineCancelDc1 : IO UInt32 := do
     sizeAfterWinRef.set sizeAfterWin
     outcomeRef.set (renderOption (fun (_ : Unit) => "unit") outcome)
     let _ ← LeanIn.Task.Async.ofIO ((IO.Promise.resolve (.ok ()) p) : IO Unit)
-    Runtime.sleep clock 40
+    Runtime.Time.sleep clock 40
     doneRef.set true
   let _ ← Runtime.runVirtual hc e program
   let recorded ← events.get
@@ -10992,19 +10992,19 @@ private def deadlineCancelDc2 : IO UInt32 := do
   let winner : LeanIn.Task.Async Nat := do
     let v := 41
     winnerRecorded.set v
-    Runtime.sleep clock 2
+    Runtime.Time.sleep clock 2
     pure v
   let hooks ← Runtime.Hooks.new
   let program : LeanIn.Task.Async Unit := do
-    let raceHandle ← LeanIn.Task.Async.spawn (Runtime.withDeadline hooks clock 10 winner)
-    Runtime.sleep clock 0
+    let raceHandle ← LeanIn.Task.Async.spawn (Runtime.Time.withDeadline hooks clock 10 winner)
+    Runtime.Time.sleep clock 0
     let armed ← LeanIn.Task.Async.ofIO (Runtime.HarnessClock.pending hc)
     pendingArmedRef.set armed
     let outcome ← LeanIn.Task.Async.await raceHandle
     let afterWin ← LeanIn.Task.Async.ofIO (Runtime.HarnessClock.pending hc)
     pendingAfterRef.set afterWin
     outcomeRef.set (renderOption (fun v => toString v) outcome)
-    Runtime.sleep clock 20
+    Runtime.Time.sleep clock 20
     doneRef.set true
   let _ ← Runtime.runVirtual hc e program
   let outcome ← outcomeRef.get
@@ -11017,7 +11017,7 @@ private def deadlineCancelDc2 : IO UInt32 := do
 
 /-- **DC3 — loser cancellation runs the body's cleanup path exactly once.**
 
-The loser body parks on `Runtime.awaitPromiseE hooks p` inside `Task.Async.«finally»`; its finalizer parks on
+The loser body parks on `Runtime.Leaf.awaitPromiseE hooks p` inside `Task.Async.«finally»`; its finalizer parks on
 `q`, records `fin` into the count and resolves `p`. After the race returns `none`, the root records
 `sizeBeforeFin`, releases `q`, awaits `p` through a separate root `Hooks` instance, advances, and records
 `finCount` and `sizeAfterFin`.
@@ -11037,24 +11037,24 @@ private def deadlineCancelDc3 : IO UInt32 := do
   let outcomeRef ← IO.mkRef "error"
   let rootHooks ← Runtime.Hooks.new
   let finRun : LeanIn.Task.Async Unit := do
-    let _ ← Runtime.awaitPromiseE finHooks q
+    let _ ← Runtime.Leaf.awaitPromiseE finHooks q
     finCountRef.modify (· + 1)
     let _ ← LeanIn.Task.Async.ofIO ((IO.Promise.resolve (.ok ()) p) : IO Unit)
   let loser : LeanIn.Task.Async Unit :=
     LeanIn.Task.Async.«finally» (do
-      let _ ← Runtime.awaitPromiseE hooks p
+      let _ ← Runtime.Leaf.awaitPromiseE hooks p
       pure ()) finRun
   let program : LeanIn.Task.Async Unit := do
-    let outcome ← Runtime.withDeadline hooks clock 10 loser
+    let outcome ← Runtime.Time.withDeadline hooks clock 10 loser
     outcomeRef.set (renderOption (fun (_ : Unit) => "unit") outcome)
     let before ← LeanIn.Task.Async.ofIO (Runtime.Hooks.size hooks)
     beforeRef.set before
     let _ ← LeanIn.Task.Async.ofIO ((IO.Promise.resolve (.ok ()) q) : IO Unit)
-    let _ ← Runtime.awaitPromiseE rootHooks p
-    Runtime.sleep clock 5
+    let _ ← Runtime.Leaf.awaitPromiseE rootHooks p
+    Runtime.Time.sleep clock 5
     let after ← LeanIn.Task.Async.ofIO (Runtime.Hooks.size hooks)
     afterRef.set after
-    Runtime.sleep clock 25
+    Runtime.Time.sleep clock 25
   let _ ← Runtime.runVirtual hc e program
   let outcome ← outcomeRef.get
   let finCount ← finCountRef.get
@@ -11086,10 +11086,10 @@ private def deadlineCancelDc4 : IO UInt32 := do
     let _ ← LeanIn.Task.Async.await recvTask
     events.modify (· ++ ["postRecv"])
   let program : LeanIn.Task.Async Unit := do
-    let outcome ← Runtime.withDeadline hooks clock 10 loser
+    let outcome ← Runtime.Time.withDeadline hooks clock 10 loser
     outcomeRef.set (renderOption (fun (_ : Unit) => "unit") outcome)
     let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.trySend ch 41 push)
-    Runtime.sleep clock 5
+    Runtime.Time.sleep clock 5
     let after ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.tryRecv ch push)
     channelAfterRef.set (renderRecvResult after)
   let _ ← Runtime.runVirtual hc e program
@@ -11103,7 +11103,7 @@ private def deadlineCancelDc4 : IO UInt32 := do
 
 /-- **DC5 — a mid-leaf loser finishes and its result is discarded.**
 
-The loser parks on `Runtime.awaitTaskE hooks leafTask`; the leaf is a stock `IO.asTask` gated on a promise and
+The loser parks on `Runtime.Leaf.awaitTaskE hooks leafTask`; the leaf is a stock `IO.asTask` gated on a promise and
 records `leafRan` in its own body after the gate resolves. After the race returns `none` the root resolves the
 gate, joins the leaf through a separate root `Hooks` instance, advances past its wake, and records the loser's
 events and `done`.
@@ -11126,14 +11126,14 @@ private def deadlineCancelDc5 : IO UInt32 := do
       pure (.ok (42 : Nat) : Except IO.Error Nat)) _root_.Task.Priority.dedicated
   let loser : LeanIn.Task.Async Unit := do
     events.modify (· ++ ["start"])
-    let _ ← Runtime.awaitTaskE hooks leafTask
+    let _ ← Runtime.Leaf.awaitTaskE hooks leafTask
     events.modify (· ++ ["postLeaf"])
   let program : LeanIn.Task.Async Unit := do
-    let outcome ← Runtime.withDeadline hooks clock 10 loser
+    let outcome ← Runtime.Time.withDeadline hooks clock 10 loser
     outcomeRef.set (renderOption (fun (_ : Unit) => "unit") outcome)
     let _ ← LeanIn.Task.Async.ofIO ((IO.Promise.resolve () g) : IO Unit)
-    let _ ← Runtime.awaitTaskE rootHooks leafTask
-    Runtime.sleep clock 5
+    let _ ← Runtime.Leaf.awaitTaskE rootHooks leafTask
+    Runtime.Time.sleep clock 5
     doneRef.set true
   let _ ← Runtime.runVirtual hc e program
   let outcome ← outcomeRef.get
@@ -11162,12 +11162,12 @@ private def deadlineCancelDc6 : IO UInt32 := do
   let rootAfterRef ← IO.mkRef false
   let outcomeRef ← IO.mkRef "error"
   let loser : LeanIn.Task.Async Nat := do
-    Runtime.sleep clock 30
+    Runtime.Time.sleep clock 30
     pure 42
   let child : LeanIn.Task.Async (Option Nat) := do
     childStartRef.set true
-    let outcome ← Runtime.withDeadline hooks clock 10 loser
-    Runtime.sleep clock 5
+    let outcome ← Runtime.Time.withDeadline hooks clock 10 loser
+    Runtime.Time.sleep clock 5
     return outcome
   let program : LeanIn.Task.Async Unit := do
     rootBeforeRef.set true
@@ -11419,7 +11419,7 @@ private def signalSG1 : IO UInt32 :=
   runSignalScenario "SG1" fun e carriers => do
     signalStage "SG1" "start"
     let state ← SignalWatchState.new
-    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch state)
+    let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch state)
     SignalEvent.wait state.armed
     signalStage "SG1" "armed"
     let before ← signalPollCount carriers 0
@@ -11450,7 +11450,7 @@ private def signalSG2 : IO UInt32 :=
     signalStage "SG2" "start"
     -- (1) affirmative control first: arm W1, poll-advance, raise -> controlResolve.
     let w1 ← SignalWatchState.new
-    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch w1)
+    let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch w1)
     SignalEvent.wait w1.armed
     signalStage "SG2" "armed"
     let before1 ← signalPollCount carriers 0
@@ -11474,7 +11474,7 @@ private def signalSG2 : IO UInt32 :=
     signalStage "SG2" "gapRaised"
     -- (3) arm W2, poll-advance, then a bounded settle window with no raise.
     let w2 ← SignalWatchState.new
-    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch w2)
+    let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch w2)
     SignalEvent.wait w2.armed
     signalStage "SG2" "rearmed"
     let before2 ← signalPollCount carriers 0
@@ -11595,10 +11595,10 @@ private def signalSG4 : IO UInt32 :=
     let order ← SignalOrder.new
     let done ← SignalEvent.new
     let rootScope ← Runtime.Scope.new
-    let _ ← Runtime.spawn e Runtime.Priority.normal
+    let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal
       (signalStopTriggerBody signalTerm trigger rootScope order done)
     SignalEvent.wait trigger.armed
-    let _ ← Runtime.spawn e Runtime.Priority.normal
+    let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal
       (signalStopVictimBody signalWinch victim order)
     SignalEvent.wait victim.armed
     signalStage "SG4" "armed"
@@ -11645,9 +11645,9 @@ private def signalSG6 : IO UInt32 :=
     let w1 ← SignalWatchState.new
     let w2 ← SignalWatchState.new
     let order ← SignalOrder.new
-    let _ ← Runtime.spawn e Runtime.Priority.normal (signalDeliveryBody signalWinch w1 order)
+    let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal (signalDeliveryBody signalWinch w1 order)
     SignalEvent.wait w1.armed
-    let _ ← Runtime.spawn e Runtime.Priority.normal (signalStopVictimBody signalUrg w2 order)
+    let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal (signalStopVictimBody signalUrg w2 order)
     SignalEvent.wait w2.armed
     signalStage "SG6" "armed"
     let before ← signalPollCount carriers 0
@@ -11694,7 +11694,7 @@ private def signalSG7 : IO UInt32 := do
       let goRaise ← SignalEvent.new
       let raiseRcRef ← Std.Mutex.new (none : Option UInt32)
       let maxCycles : Nat := 64
-      let _watcher ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch state)
+      let _watcher ← Runtime.Spawn.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch state)
       let raiserTask ← IO.asTask (do
           SignalEvent.wait state.armed
           SignalEvent.wait goRaise
@@ -11710,7 +11710,7 @@ private def signalSG7 : IO UInt32 := do
             unless ← SignalEvent.isSet goRaise do SignalEvent.signal goRaise
           -- Keep the executor cycling when the native driver had nothing to do, so the bounded finished
           -- predicate is re-checked instead of the driver parking on the executor's condition variable.
-          let _ ← Runtime.spawn e Runtime.Priority.normal (pure ())
+          let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal (pure ())
           pure true
       let finished : IO Bool := do
           if (← state.resultNow).isSome then return true
@@ -11752,8 +11752,8 @@ private def signalSG3 : IO UInt32 :=
     signalStage "SG3" "start"
     let wa ← SignalWatchState.new
     let wb ← SignalWatchState.new
-    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch wa)
-    let _ ← Runtime.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch wb)
+    let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch wa)
+    let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal (signalWatcherBody signalWinch wb)
     SignalEvent.wait wa.armed
     SignalEvent.wait wb.armed
     signalStage "SG3" "armed"
@@ -11834,7 +11834,7 @@ private def signalChannelOpen (e : Runtime.Executor 256) (signum capacity : Nat)
       slot.atomically do set (some r)
       SignalEvent.signal doneEv
     pure ()
-  let _ ← Runtime.spawn e Runtime.Priority.normal body
+  let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal body
   let ok ← signalWaitFlag 50000000 (do return (← SignalEvent.isSet doneEv))
   if !ok then
     return .error "controls --signal SG5: the stream constructor did not return"
@@ -11865,7 +11865,7 @@ private def signalChannelDrain (e : Runtime.Executor 256) (s : Runtime.Io.Signal
       slot.atomically do set (some r)
       SignalEvent.signal doneEv
     pure ()
-  let _ ← Runtime.spawn e Runtime.Priority.normal body
+  let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal body
   let ok ← signalWaitFlag 50000000 (do return (← SignalEvent.isSet doneEv))
   if !ok then
     throw (IO.userError "SG5: the channel drain did not complete")
@@ -11969,7 +11969,7 @@ private def signalSG5GapPhase (cap : Nat) : IO (Except String SignalGapTrial) :=
     let consumed ← Std.Mutex.new (0 : Nat)
     let raiseRc ← Std.Mutex.new (none : Option UInt32)
     let gapRaised ← SignalEvent.new
-    let _ ← Runtime.spawn e Runtime.Priority.normal
+    let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal
       (signalGapConsumerBody s firstVal secondVal consumed raiseRc gapRaised)
     let raiser1 ← SignalRaiser.start signalWinch
     let rc1 ← raiser1.fire
@@ -12107,7 +12107,7 @@ private def udpContractUD1 : IO UInt32 := do
     let recvTask ← LeanIn.Task.MonadAsync.spawn (do
       monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) started : BaseIO Unit)
       receiver.recvFrom 64)
-    let _ ← Runtime.awaitPromiseE hooks started
+    let _ ← Runtime.Leaf.awaitPromiseE hooks started
     sender.sendTo payload rAddr
     let res ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await recvTask)
     match res with
@@ -12144,7 +12144,7 @@ private def udpContractUD2 : IO UInt32 := do
     let recvTask ← LeanIn.Task.MonadAsync.spawn (do
       monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) started : BaseIO Unit)
       receiver.recvFrom maxSize)
-    let _ ← Runtime.awaitPromiseE hooks started
+    let _ ← Runtime.Leaf.awaitPromiseE hooks started
     sender.sendTo payload rAddr
     let res ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await recvTask)
     match res with

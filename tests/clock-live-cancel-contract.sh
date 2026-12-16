@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Behaviour check for live-clock cancellation: a cancelled `Clock.live.sleep` retires its timer, so the first
-# public `HarnessClock` arm on the same `withCarrierLoop` loop succeeds; a value-winning `Runtime.withTimeout`
+# public `HarnessClock` arm on the same `withCarrierLoop` loop succeeds; a value-winning `Runtime.Time.withTimeout`
 # leaves its cancelled deadline inert rather than blocking the first public arm on the loop, while a genuinely
 # live deadline on a fresh loop still refuses one.
 #
@@ -295,7 +295,7 @@ check_cl2() {
   # The detector is the Then: the arm after the computation-winning `withTimeout` returned on that loop, and the
   # arm while the fresh live deadline stayed active was refused.
   cl2_ok "$line" ||
-    fail "CL2 Then: the first public HarnessClock arm after a value-winning Runtime.withTimeout did not succeed, or the live-deadline control did not refuse" \
+    fail "CL2 Then: the first public HarnessClock arm after a value-winning Runtime.Time.withTimeout did not succeed, or the live-deadline control did not refuse" \
       "cancelledWinnerArm=$winner (expected ok: a cancelled deadline left by a computation-winning timeout must not keep the loop's time base occupied)" \
       "liveTimerControl=$control (expected refused: a deadline whose fresh token is still unset is live, so installing a harness clock over it must be refused)"
 
