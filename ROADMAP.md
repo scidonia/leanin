@@ -6,11 +6,46 @@ The machine-target chain is serial on the shared compiler surface. M1 closes the
 
 The runtime line is independent of the compiler chain except where files are shared: #195 defines the parked-lane attach shape; #189 composes cancellation with its typed exit; the drain combinator and #197 compose the teardown family; #170 adds native select and the persistent-read probe over the loop shape; #198 audits the final refusal surface; the documentation item records the resulting contracts. Items that share `LeanIn/Test/Control.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, or `LeanIn/Async.lean` serialise in the listed order; an item that needs a path outside its owned paths asks for an ownership amendment before editing.
 
+M1 shares `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh` with M5 to re-pin the M3a/M3b reference-form totals with measured provenance; M5 re-pins the migrated-surface census at cutover.
+
 Evidence that observes behavior states the revision it observed. Native abort (#204) is a test plan until M3 runs it; the channel matrix, the pinned entry-point boundary table and the persistent-read probe are labelled planned until their owning contract is green. The release closes when the full gate is green on the collector and PR #196 is ready.
 
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "M1 reference CPS forms enter the DC1 census marker; M1 must re-pin the M3a/M3b totals with measured provenance while M5 retains the migrated-surface cutover re-pin",
+      "changes": [
+        {
+          "item": "M1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Test/TracePairing.lean",
+            "LeanIn/Exe/TracePairing.lean",
+            "tests/trace-harness-contract.md",
+            "tests/trace-harness-contract.sh",
+            "tests/trace-harness/records",
+            "lakefile.lean"
+          ],
+          "to": [
+            "LeanIn/Test/TracePairing.lean",
+            "LeanIn/Exe/TracePairing.lean",
+            "tests/trace-harness-contract.md",
+            "tests/trace-harness-contract.sh",
+            "tests/trace-harness/records",
+            "lakefile.lean",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    }
+  ],
   "collector": "dag/0.20.0",
   "base": "bcaa4dd3095252827f105729a0173989d70dfbae",
   "merge": "merge",
@@ -105,8 +140,10 @@ Evidence that observes behavior states the revision it observed. Native abort (#
         "LeanIn/Exe/TracePairing.lean",
         "tests/trace-harness-contract.md",
         "tests/trace-harness-contract.sh",
-        "tests/trace-harness/records/",
-        "lakefile.lean"
+        "tests/trace-harness/records",
+        "lakefile.lean",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh"
       ],
       "overlap": "advisory",
       "overlapNote": "TracePairing.lean and lakefile.lean are shared with the compiler chain; the oracle lands first.",
