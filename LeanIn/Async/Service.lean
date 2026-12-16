@@ -2,6 +2,7 @@ module
 
 public import LeanIn.Async
 public import LeanIn.Task.Sync
+public import LeanIn.Runtime.Scope
 
 
 public section
@@ -124,6 +125,14 @@ structure EntryState where
   phase : EntryPhase := .running
   settled : Bool := false
 
+/-- Per-entry admission link, guarded so a claimed settlement cannot run its wait-group `done`/ticket
+settlement before the matching `add` and ticket installation. `ready` marks that both are installed;
+`pendingDone` records a settlement claimed before then, which arming performs once. -/
+private structure EntryLink where
+  ticket : Option LeanIn.Runtime.Drain.Ticket := none
+  ready : Bool := false
+  pendingDone : Bool := false
+
 /-- What one `Local.onOwner` invocation has claimed, decided by that invocation's one-shot registration and
 recorded so a throw can be reported once without duplicating the queued terminal. The claim belongs to the
 invocation, so concurrent awaits on the same entry settle independently. -/
@@ -162,6 +171,8 @@ structure Entry where
   stop : LeanIn.Task.Task Unit
   /-- The shell's own bookkeeping. -/
   private state : IO.Ref EntryState
+  /-- The shell's admission link to this entry's drain ticket and counted settlement. -/
+  private link : Std.Mutex EntryLink
 
 /-- The dispatch channel's element: the accepted request travels with the entry whose completion and
 cancellation the shell tracks. The handler never sees this pairing. -/
@@ -655,14 +666,54 @@ structure Service (Req Res ε : Type) where
   ids : IO.Ref Nat
   /-- Whether the dispatcher was started, so `accept` and `start` together start exactly one. -/
   started : IO.Ref Bool
+  /-- The service's drain gate: admission and counted settlement for every accepted entry. -/
+  gate : LeanIn.Runtime.Drain
+
+/-- Complete one claimed settlement's physical work: done-count the wait-group unit and settle the entry's
+drain ticket once. The caller has already established that the matching `add` and ticket installation ran. -/
+private def completeEntrySettle {Req Res ε : Type} (s : Service Req Res ε)
+    (ticket? : Option LeanIn.Runtime.Drain.Ticket) : IO Unit := do
+  LeanIn.Task.Sync.WaitGroup.done s.pending
+  match ticket? with
+  | some ticket =>
+      let _ ← LeanIn.Runtime.Drain.Ticket.settle ticket
+      pure ()
+  | none => pure ()
+
+/-- Install an admitted entry's drain ticket after its wait-group unit was added, and perform a settlement
+that was claimed before this arming step exactly once. -/
+private def armEntry {Req Res ε : Type} (s : Service Req Res ε) (e : Entry)
+    (ticket : LeanIn.Runtime.Drain.Ticket) : IO Unit := do
+  let pending ← e.link.atomically do
+    let link ← get
+    if link.pendingDone then
+      set { link with ready := true, pendingDone := false, ticket := none }
+      return true
+    else
+      set { link with ready := true, ticket := some ticket }
+      return false
+  if pending then
+    completeEntrySettle s (some ticket)
 
 /-- **Settle one entry exactly once.** The first of handler completion, publication completion, failure, or
-cancellation settles; every later attempt is ignored. The wait-group unit added by `accept` is done here. -/
+cancellation settles; every later attempt is ignored. The wait-group unit added by `accept` is done here together
+with the entry's drain-ticket settlement. A settlement claimed before `accept` armed the entry stays pending
+until arming performs both once. -/
 private def settle {Req Res ε : Type} (s : Service Req Res ε) (e : Entry) : IO Bool := do
   let claim ← e.state.modifyGet fun st =>
     if st.settled then (false, st) else (true, { st with settled := true })
   if !claim then return false
-  LeanIn.Task.Sync.WaitGroup.done s.pending
+  let todo? ← e.link.atomically do
+    let link ← get
+    if link.ready then
+      set { link with ticket := none }
+      return some link.ticket
+    else
+      set { link with pendingDone := true }
+      return none
+  match todo? with
+  | some ticket? => completeEntrySettle s ticket?
+  | none => pure ()
   return true
 
 /-- **Cancel an accepted entry.** Succeeds only while the handler is running: the unit is settled immediately
@@ -953,25 +1004,36 @@ private def acceptWith {Req Res ε : Type} (s : Service Req Res ε)
     let token ← LeanIn.Task.Cancel.new
     let stop : LeanIn.Task.Task Unit := ⟨cell, token⟩
     let state ← IO.mkRef ({} : EntryState)
-    let entry : Entry := ⟨id, stop, state⟩
+    let link ← Std.Mutex.new ({} : EntryLink)
+    let entry : Entry := ⟨id, stop, state, link⟩
     let accepted : Accepted (Request Req) := ⟨{ payload := req, stop := stop }⟩
     return (entry, Handoff.mk entry accepted)
   let entry := built.1
-  LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.WaitGroup.add s.pending)
-  match ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.trySend s.accepted built.2 s.push) with
-  | .sent =>
-      let _ ← startWith s launch
-      return .accepted entry
-  | .closed =>
-      LeanIn.Task.Async.ofIO do
-        entry.state.set { phase := .cancelled }
-        let _ ← settle s entry
+  match ← LeanIn.Task.Async.ofIO
+      (LeanIn.Runtime.Drain.admit s.gate (do
+        let _ ← Entry.cancel s entry
+        pure ())) with
+  | .refused =>
       return .closed
-  | .full =>
-      LeanIn.Task.Async.ofIO do
-        entry.state.set { phase := .cancelled }
-        let _ ← settle s entry
-      return .full
+  | .accepted ticket =>
+      let sendResult ← LeanIn.Task.Async.ofIO do
+        LeanIn.Task.Sync.WaitGroup.add s.pending
+        armEntry s entry ticket
+        LeanIn.Task.Sync.Channel.trySend s.accepted built.2 s.push
+      match sendResult with
+      | .sent =>
+          let _ ← startWith s launch
+          return .accepted entry
+      | .closed =>
+          LeanIn.Task.Async.ofIO do
+            entry.state.set { phase := .cancelled }
+            let _ ← settle s entry
+          return .closed
+      | .full =>
+          LeanIn.Task.Async.ofIO do
+            entry.state.set { phase := .cancelled }
+            let _ ← settle s entry
+          return .full
 
 /-- **Start the dispatcher**, exactly once. Returns the dispatcher's handle the first time and `none` after;
 `accept` starts it too, so a caller never has to. The handle resolves after `drain` closes the channel and the
@@ -1007,14 +1069,28 @@ def new {Req Res ε : Type} (handler : Handler Req Res)
     accepted := ← LeanIn.Task.Sync.Channel.new (Handoff Req) cap
     pending := ← LeanIn.Task.Sync.WaitGroup.new
     ids := ← IO.mkRef 0
-    started := ← IO.mkRef false }
+    started := ← IO.mkRef false
+    gate := ← LeanIn.Runtime.Drain.new }
 
 /-- **Drain.** Stop accepting, let the dispatcher process what was already queued, and wait until every
 accepted handler and every response publication has finished. An entry cancelled before its answer was
 published is already settled, so drain does not wait for it. -/
 def drain {Req Res ε : Type} (s : Service Req Res ε) : LeanIn.Task.Async Unit := do
+  LeanIn.Task.Async.ofIO (LeanIn.Runtime.Drain.stopAccepting s.gate)
   LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close s.accepted)
   LeanIn.Task.Sync.WaitGroup.wait s.pending
+
+/-- **Drain under an explicit policy.** Stop admission, close the accepted dispatch channel so the dispatcher
+drains already-queued handoffs, and close the service's drain gate with `policy`. The first call claims the
+policy and every later call awaits the same report. A `.cancelAfter` or `.abort` deadline requests cancellation
+of each still-running entry through `Entry.cancel`, which resolves its stop handle and settles it
+immediately; an entry whose answer is already being published is not withdrawn and keeps the close waiting
+until its publication completes. -/
+def drainWith {Req Res ε : Type} (s : Service Req Res ε)
+    (policy : LeanIn.Runtime.Drain.Policy) : LeanIn.Task.Async LeanIn.Runtime.Drain.Report := do
+  LeanIn.Task.Async.ofIO (LeanIn.Runtime.Drain.stopAccepting s.gate)
+  LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close s.accepted)
+  LeanIn.Runtime.Drain.close s.gate policy
 
 /-- The outstanding accepted units, for a diagnostic or a drain decision. Never parks. -/
 def outstanding {Req Res ε : Type} (s : Service Req Res ε) : IO Nat :=
@@ -1086,6 +1162,11 @@ def start {Req Res ε : Type} (s : LocalService Req Res ε) :
 /-- **Drain** the affine service: the shared `Service.drain` on the lifecycle it was built on. -/
 def drain {Req Res ε : Type} (s : LocalService Req Res ε) : LeanIn.Task.Async Unit :=
   Service.drain (toImpl s).core
+
+/-- **Drain under an explicit policy**: `Service.drainWith` on the lifecycle the affine service was built on. -/
+def drainWith {Req Res ε : Type} (s : LocalService Req Res ε)
+    (policy : LeanIn.Runtime.Drain.Policy) : LeanIn.Task.Async LeanIn.Runtime.Drain.Report :=
+  Service.drainWith (toImpl s).core policy
 
 /-- The outstanding accepted units, for a diagnostic or a drain decision. Never parks. -/
 def outstanding {Req Res ε : Type} (s : LocalService Req Res ε) : IO Nat :=
