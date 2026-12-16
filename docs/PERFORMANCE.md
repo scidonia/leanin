@@ -776,3 +776,28 @@ Cross-worker paths keep their locks per the design intent stated in scidonia/lea
 **Decision: keep.** The comparison itself is kept as the standing anchor: the first readings, measured on `6b7e53a`, support a standing benchmark at parity-to-slightly-behind on the compiled and VM forms and a reproducible ~2.08× CPS gap; they do not support a universal ranking, a claim about the removed HTTP shapes, or an attribution of the async/vm deltas inside the band. Re-run `bench/run.sh` at each release commit; the README carries the short table and this section holds the method, ranges and rejected attempts.
 
 **The M4 anchor.** This row measures the surface before #185 (M4) changes it; M4's effect on the echo loop will be measured against this anchor by re-running this instrument interleaved with this commit's tree.
+
+**Dogfood re-run, measured on `d776e9b` (2026-12-16).** Two invocations on 2026-12-16, command `nix develop -c bash bench/run.sh` (defaults ROUNDS=3, CONNS=8, REQS=10000, PAYLOAD=1024; one pair per mode per invocation), host `guanyin` (32 cores, kernel 6.18.67), Node v24.22.3, host load 1-minute 2.09→2.24 on invocation 1 and 1.90→2.15 on invocation 2 (5-minute 3.13–3.24, 15-minute 3.34–3.37). The Lean binary was built at `d776e9b`, and the tree at this row's citation equals the measured tree: the commit that records these rows changes only `docs/`. `ratio` is `node / leanin` from that pair's own line, as above.
+
+| invocation | measured on | mode    | leanin rps | node rps | ratio (node/leanin) |
+| ---------- | ----------- | ------- | ---------- | -------- | ------------------- |
+| 1          | `d776e9b`   | `async` | 136649.0   | 127929.1 | 0.936               |
+| 1          | `d776e9b`   | `cps`   | 70694.1    | 124515.4 | 1.761               |
+| 1          | `d776e9b`   | `vm`    | 128517.5   | 130774.8 | 1.018               |
+| 2          | `d776e9b`   | `async` | 129177.6   | 142168.3 | 1.101               |
+| 2          | `d776e9b`   | `cps`   | 72149.2    | 145379.1 | 2.015               |
+| 2          | `d776e9b`   | `vm`    | 132571.8   | 135816.7 | 1.024               |
+
+**Per-mode minima, measured on `d776e9b`.** Each mode has two readings — one pair per invocation, two invocations — so each minimum is a two-reading minimum:
+
+| mode    | leanin min rps | node min rps |
+| ------- | -------------- | ------------ |
+| `async` | 129177.6       | 127929.1     |
+| `cps`   | 70694.1        | 124515.4     |
+| `vm`    | 128517.5       | 130774.8     |
+
+**What the rows support, and their limits, measured on `d776e9b`.** The dogfood item's claim is that the internal ports did not regress the standing echo shapes: the compiled arm stays at or above its standing-benchmark band and the CPS arm shows no worse separation than recorded (1.761, 2.015 against 2.089/2.079). The standing benchmark's own readings at `6b7e53a` are history for that comparison, not constants — async parity-to-slightly-behind (1.062, 1.071), cps ~2.08× (2.089, 2.079), vm parity (1.104, 0.990). Each mode's pair count here is 2 and its min is a two-reading minimum. The instrument falsifies "leanin is slower than Node" on this shape; it cannot establish a universal ranking. The cps-vs-async delta inside one invocation (invocation 1: 70694.1 vs 136649.0; invocation 2: 72149.2 vs 129177.6) is a same-invocation observation — modes interleave by construction — not an attributed regression claim.
+
+**No matching shape for the ported fixture drivers, measured on `d776e9b`.** The ported programs (`asyncFailure`, `asyncRelay`, `handlerService`) are one-shot fixture drivers with no serving mode and no standing throughput shape, so no standing instrument matches them. The SC23 paired-session instrument is the named alternative for these ports, and no per-request rows are warranted for this item's ports.
+
+**Decision: keep.** The dogfood re-run supports "no measurable echo-loop regression from the internal ports" and nothing stronger.
