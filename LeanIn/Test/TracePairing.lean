@@ -643,6 +643,404 @@ def captureProcess (file : String) (args : Array String) (stdinBytes : Option By
 /-- Render an IO error's message for a setup diagnostic. -/
 def describeError (e : IO.Error) : String := ioErrorMessage e
 
+/-! ## Shape pairing oracle -/
+
+/-! The seven machine emission shapes the migration exercises are paired between a compiled-side body and a
+hand-written reference CPS body over one shared scripted in-process effect. Each side prints identical
+`shape-step|name=<shape>|step=<label>|value=<v>` lines and ends with an identical
+`shape-summary|name=<shape>|arms=<n>` line; nothing reads a live clock, spawns a process, or reaches the
+network. The finalizer compiled side is a hand-written machine-shaped stand-in for the M3 target because the
+compiler has no finalizer/finally source syntax at this base. -/
+namespace Shapes
+
+/-- Which side of one shape pair to run. -/
+inductive ShapeSide where
+  | compiled
+  | cps
+  deriving BEq, Repr, Inhabited
+
+/-- Parse a `--side` value. -/
+def ShapeSide.parse? (s : String) : Option ShapeSide :=
+  match s with
+  | "compiled" => some .compiled
+  | "cps" => some .cps
+  | _ => none
+
+/-- The shape names accepted by `tracePair shape --shape`. -/
+def shapeNames : List String :=
+  ["linear", "result", "trycatch", "machinecall", "spawnawait", "finalizer", "timer"]
+
+/-- Whether `name` is one of the seven paired shapes. -/
+def isKnownShape (name : String) : Bool := shapeNames.contains name
+
+/-- The trace recorder shared by both sides: it prints every recorded line and counts the scripted effect arms
+that actually ran. The side is never printed, so a matching pair is byte-identical. -/
+structure Recorder where
+  shape : String
+  arms : IO.Ref Nat
+
+/-- Create a recorder for one shape with its arm counter at zero. -/
+def Recorder.new (shape : String) : IO Recorder := do
+  pure { shape := shape, arms := ← IO.mkRef 0 }
+
+/-- Print one trace line without counting an arm (used for the finalizer outcome lines that report the
+completion result rather than an executed scripted effect). -/
+def Recorder.line (rec : Recorder) (label value : String) : IO Unit := do
+  IO.println s!"shape-step|name={rec.shape}|step={label}|value={value}"
+  (← IO.getStdout).flush
+
+/-- Print one scripted-effect arm line and increment the arm count. -/
+def Recorder.arm (rec : Recorder) (label value : String) : IO Unit := do
+  rec.line label value
+  rec.arms.modify (· + 1)
+
+/-- Print the identical summary line both sides end with. -/
+def Recorder.finish (rec : Recorder) : IO Unit := do
+  let n ← rec.arms.get
+  IO.println s!"shape-summary|name={rec.shape}|arms={n}"
+  (← IO.getStdout).flush
+
+/-- One scripted in-process effect arm as an `IO` action: records the step, counts the arm, and returns the
+fixed value. No network, process, or live clock is reached. -/
+def scriptedIO (rec : Recorder) (label value : String) : IO String := do
+  rec.arm label value
+  pure value
+
+/-- One scripted in-process effect arm as a pending computation; both sides await the same helper. -/
+def scripted (rec : Recorder) (label value : String) : LeanIn.Task.Async String :=
+  LeanIn.Task.Async.ofIO (scriptedIO rec label value)
+
+/-! ### Compiled-side bodies -/
+
+/-- Linear shape: three sequential scripted awaits. -/
+async def shapeLinear (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : Recorder) : Unit := do
+  let _step1 : String := await (LeanIn.Async.awaitOp push (scripted rec "step1" "1"))
+  let _step2 : String := await (LeanIn.Async.awaitOp push (scripted rec "step2" "2"))
+  let _step3 : String := await (LeanIn.Async.awaitOp push (scripted rec "step3" "3"))
+  return ()
+
+/-- Result-bearing shape: a scripted seed, a computed result, and a scripted result line. -/
+async def shapeResult (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : Recorder) : Nat := do
+  let seed : String := await (LeanIn.Async.awaitOp push (scripted rec "seed" "20"))
+  let result : Nat := (seed.toNat?).getD 0 + 22
+  let _shown : String := await (LeanIn.Async.awaitOp push (scripted rec "result" s!"{result}"))
+  return result
+
+/-- Try/catch shape: a scripted body arm, a typed `IO.Error` throw, and a scripted catch arm. -/
+async def shapeTryCatch (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : Recorder) : Unit := do
+  try
+    let _body : String := await (LeanIn.Async.awaitOp push (scripted rec "body" "attempt"))
+    throw (IO.userError "trycatch-boom")
+  catch e =>
+    let _caught : String := await (LeanIn.Async.awaitOp push (scripted rec "catch" (ioErrorMessage e)))
+    return ()
+
+/-- Machine-call callee for the machine-call shape. -/
+async def shapeCallee (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : Recorder) : Nat := do
+  let s : String := await (LeanIn.Async.awaitOp push (scripted rec "child-step" "5"))
+  return (s.toNat?).getD 0
+
+/-- Machine-call shape: a parent-before arm, a machine-call await on the callee (no cell), and a
+parent-after arm carrying the returned value. -/
+async def shapeMachineCall (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : Recorder) : Nat := do
+  let _pre : String := await (LeanIn.Async.awaitOp push (scripted rec "parent-before" "1"))
+  let v : Nat := await (shapeCallee.run u push rec)
+  let _post : String := await (LeanIn.Async.awaitOp push (scripted rec "parent-after" s!"{v}"))
+  return v
+
+/-- Spawn-await child: one scripted child step, returning the parsed value. -/
+async def shapeSpawnChild (u : Unit) (rec : Recorder)
+    (route : LeanIn.Task.Item → BaseIO Unit) : Nat := do
+  let s : String := await (LeanIn.Async.awaitOp route (scripted rec "child-step" "5"))
+  return (s.toNat?).getD 0
+
+/-- Spawn-await shape: the parent records a pre arm, spawn-awaits the child through the generated spawn-awaiter
+with the caller continuation (no cell), and records a post arm. -/
+async def shapeSpawnAwait (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : Recorder) : Nat := do
+  let _pre : String := await (LeanIn.Async.awaitOp push (scripted rec "parent-pre" "1"))
+  let v : Nat := await (shapeSpawnChild.spawnAwait push () rec push)
+  let _post : String := await (LeanIn.Async.awaitOp push (scripted rec "parent-post" s!"{v}"))
+  return v
+
+/-- Timer shape: a pre arm, a machine-direct `sleepRaw` on the supplied clock, and a post arm. -/
+async def shapeTimer (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : Recorder) (clock : LeanIn.Runtime.Clock) : Unit := do
+  let _pre : String := await (LeanIn.Async.awaitOp push (scripted rec "pre" "start"))
+  let _tick : Unit :=
+    await (LeanIn.Runtime.Io.sleepRaw clock.schedule (5 : Std.Time.Millisecond.Offset))
+  let _post : String := await (LeanIn.Async.awaitOp push (scripted rec "post" "done"))
+  return ()
+
+/-! ### Reference CPS bodies -/
+
+/-- Linear shape reference CPS: three sequential scripted awaits. -/
+def shapeLinearRef (rec : Recorder) : LeanIn.Task.EAsync IO.Error Unit := do
+  let _step1 : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "step1" "1")
+  let _step2 : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "step2" "2")
+  let _step3 : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "step3" "3")
+  return ()
+
+/-- Result-bearing shape reference CPS: the same seed and computed result as the compiled body. -/
+def shapeResultRef (rec : Recorder) : LeanIn.Task.EAsync IO.Error Nat := do
+  let seed : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "seed" "20")
+  let result : Nat := (seed.toNat?).getD 0 + 22
+  let _shown : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "result" s!"{result}")
+  return result
+
+/-- Try/catch shape reference CPS: the same body arm, typed `IO.Error` throw, and catch arm. -/
+def shapeTryCatchRef (rec : Recorder) : LeanIn.Task.EAsync IO.Error Unit := do
+  try
+    let _body : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "body" "attempt")
+    throw (IO.userError "trycatch-boom")
+  catch e =>
+    let _caught : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "catch" (ioErrorMessage e))
+    return ()
+
+/-- Machine-call reference callee CPS. -/
+def shapeCalleeRef (rec : Recorder) : LeanIn.Task.EAsync IO.Error Nat := do
+  let s : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "child-step" "5")
+  return (s.toNat?).getD 0
+
+/-- Machine-call shape reference CPS: the parent-before arm, then the CPS callee spawned and awaited through
+`Task.Async.await`, and the parent-after arm carrying the returned value. -/
+def shapeMachineCallRef (rec : Recorder) : LeanIn.Task.EAsync IO.Error Nat := do
+  let _pre : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "parent-before" "1")
+  let h ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (shapeCalleeRef rec))
+  let childOutcome ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await h)
+  let v : Nat ←
+    match childOutcome with
+    | .ok v => pure v
+    | .error err => throw err
+  let _post : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "parent-after" s!"{v}")
+  return v
+
+/-- Spawn-await reference child CPS: one scripted child step returning the parsed value. -/
+def shapeSpawnChildRef (rec : Recorder) : LeanIn.Task.EAsync IO.Error Nat := do
+  let s : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "child-step" "5")
+  return (s.toNat?).getD 0
+
+/-- Spawn-await reference parent CPS: a genuine continuation lambda pushes the CPS child's first step through
+the same `push` with the caller continuation, no completion cell; the child's terminal step invokes that
+continuation inline, exactly as the generated spawn-awaiter does. -/
+def shapeSpawnAwaitRef (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : Recorder) : LeanIn.Task.EAsync IO.Error Nat :=
+  ⟨fun k ctx => do
+    (scripted rec "parent-pre" "1").step (fun _ ctx' => do
+      push (LeanIn.Task.Item.ofAction do
+        (shapeSpawnChildRef rec).step
+          (fun childOutcome ctx'' => do
+            match childOutcome with
+            | .ok v =>
+                (scripted rec "parent-post" s!"{v}").step
+                  (fun _ ctx''' => k (.ok v) ctx''') ctx''
+            | .error err => k (.error err) ctx'')
+          ctx')
+      pure ())
+      ctx⟩
+
+/-- Finalizer reference success body CPS. -/
+def shapeFinalizerBodyRef (rec : Recorder) : LeanIn.Task.EAsync IO.Error Unit := do
+  let _ ← LeanIn.Task.EAsync.ofAsync (scripted rec "body-ok" "ok")
+  return ()
+
+/-- Finalizer reference typed-raise body CPS. -/
+def shapeFinalizerBodyRaiseRef (rec : Recorder) : LeanIn.Task.EAsync IO.Error Unit := do
+  let _ ← LeanIn.Task.EAsync.ofAsync (scripted rec "body-raise" "raise")
+  throw (IO.userError "finalizer-raise-boom")
+
+/-- Finalizer reference finalizer CPS, carrying its traced label. -/
+def shapeFinalizerFinRef (rec : Recorder) (label : String) : LeanIn.Task.Async Unit := do
+  let _ ← scripted rec label "ok"
+  return ()
+
+/-- Finalizer reference CPS: drives the success path and the typed-raise path through
+`Task.Async.«finally»`, printing the result line and the preserved error line with the same step protocol as
+the machine stand-in. -/
+def shapeFinalizerRef (rec : Recorder) : LeanIn.Task.EAsync IO.Error Unit := do
+  let okOutcome ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.«finally» (shapeFinalizerBodyRef rec) (shapeFinalizerFinRef rec "fin-ok"))
+  match okOutcome with
+  | .ok () => monadLift (rec.line "result" "ok" : IO Unit)
+  | .error err => monadLift (rec.line "error" (ioErrorMessage err) : IO Unit)
+  let raiseOutcome ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.«finally» (shapeFinalizerBodyRaiseRef rec)
+      (shapeFinalizerFinRef rec "fin-raise"))
+  match raiseOutcome with
+  | .ok () => monadLift (rec.line "result" "ok" : IO Unit)
+  | .error err => monadLift (rec.line "error" (ioErrorMessage err) : IO Unit)
+  return ()
+
+/-- Timer shape reference CPS: the same pre/post scripted arms with `Runtime.Time.sleep` on the supplied
+clock. -/
+def shapeTimerRef (rec : Recorder) (clock : LeanIn.Runtime.Clock) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let _pre : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "pre" "start")
+  let _tick : Unit ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Runtime.Time.sleep clock (5 : Std.Time.Millisecond.Offset))
+  let _post : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "post" "done")
+  return ()
+
+/-! ### Finalizer machine-shaped stand-in (M3 target) -/
+
+/-! Hand-written machine-shaped stand-in for the finalizer shape's compiled side. The compiler has no
+finalizer/finally source syntax at this base, so this is explicitly not compiler output: it mirrors the
+state/step/run and `CompletionOf` shape a generated machine uses, running the body arm then the finalizer arm
+in the same order as `Task.Async.«finally»`. M3 replaces it with generated completion-callback code. -/
+namespace ShapeFinalizerMachine
+
+/-- The stand-in's two machine states: body, then finalizer. -/
+inductive State where
+  | body (rec : Recorder) (raise : Bool)
+  | finalize (rec : Recorder) (raise : Bool)
+
+/-- Run one state: the scripted body arm then the scripted finalizer arm, ending through the completion. -/
+partial def step (c : Unit) (st : State)
+    (done : LeanIn.Async.CompletionOf IO.Error Unit) : IO Unit := do
+  match st with
+  | .body rec raise =>
+      if raise then
+        let _ ← scriptedIO rec "body-raise" "raise"
+        step c (.finalize rec raise) done
+      else
+        let _ ← scriptedIO rec "body-ok" "ok"
+        step c (.finalize rec raise) done
+  | .finalize rec raise =>
+      if raise then
+        let _ ← scriptedIO rec "fin-raise" "ok"
+        done.fail (IO.userError "finalizer-raise-boom")
+      else
+        let _ ← scriptedIO rec "fin-ok" "ok"
+        done.done ()
+
+/-- Run the stand-in from its body state with the caller's completion. -/
+def run (rec : Recorder) (raise : Bool)
+    (done : LeanIn.Async.CompletionOf IO.Error Unit) : IO Unit :=
+  step () (.body rec raise) done
+
+end ShapeFinalizerMachine
+
+/-! ### Drivers -/
+
+/-- Run one `EAsync` program on a fresh single-worker executor with the executor's shared push. -/
+private def runCompiled {α : Type}
+    (build : (LeanIn.Task.Item → BaseIO Unit) → LeanIn.Task.EAsync IO.Error α) : IO α := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  match ← LeanIn.Runtime.run e (build push) with
+  | .ok v => pure v
+  | .error err => throw (IO.userError s!"tracePair shape: {ioErrorMessage err}")
+
+/-- Run one timer program under `Runtime.runVirtual` on a fresh single-worker executor and fresh
+`HarnessClock`; the deadline fires only through the virtual idle step. -/
+private def runTimer {α : Type}
+    (build : (LeanIn.Task.Item → BaseIO Unit) → LeanIn.Runtime.Clock →
+      LeanIn.Task.EAsync IO.Error α) : IO α := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← LeanIn.Runtime.HarnessClock.new
+  let clock := LeanIn.Runtime.HarnessClock.clock hc
+  let push := LeanIn.Runtime.sharedPush e
+  match ← LeanIn.Runtime.runVirtual hc e (build push clock) with
+  | .ok v => pure v
+  | .error err => throw (IO.userError s!"tracePair shape: {ioErrorMessage err}")
+
+/-- Drive the finalizer stand-in's both paths on one executor: success then typed raise, printing the result
+and preserved-error lines through the shared recorder. -/
+private def runFinalizerCompiled (rec : Recorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let runPath (raise : Bool) : IO (Except IO.Error Unit) := do
+    let prog : LeanIn.Task.EAsync IO.Error Unit :=
+      ⟨fun k ctx =>
+        ShapeFinalizerMachine.run rec raise
+          { done := fun () => k (.ok ()) ctx
+            fail := fun err => k (.error err) ctx }⟩
+    LeanIn.Runtime.run e prog
+  match ← runPath false with
+  | .ok () => rec.line "result" "ok"
+  | .error err => rec.line "error" (ioErrorMessage err)
+  match ← runPath true with
+  | .ok () => rec.line "result" "ok"
+  | .error err => rec.line "error" (ioErrorMessage err)
+
+/-- Drive the finalizer reference CPS through both paths on one executor. -/
+private def runFinalizerRef (rec : Recorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  match ← LeanIn.Runtime.run e (shapeFinalizerRef rec) with
+  | .ok () => pure ()
+  | .error err => throw (IO.userError s!"tracePair shape: {ioErrorMessage err}")
+
+/-- Run one paired shape on the requested side, printing its trace and summary. Returns 0 for a known shape
+and 2 with a stderr diagnostic for an unknown one. -/
+def runShape (shape : String) (side : ShapeSide) : IO UInt32 := do
+  if !isKnownShape shape then
+    IO.eprintln s!"tracePair: unknown shape [{shape}]"
+    (← IO.getStderr).flush
+    return 2
+  let rec ← Recorder.new shape
+  match shape with
+  | "linear" =>
+      match side with
+      | .compiled =>
+          let _ ← runCompiled (fun push => shapeLinear () push rec)
+          pure ()
+      | .cps =>
+          let _ ← runCompiled (fun _ => shapeLinearRef rec)
+          pure ()
+  | "result" =>
+      match side with
+      | .compiled =>
+          let _ ← runCompiled (fun push => shapeResult () push rec)
+          pure ()
+      | .cps =>
+          let _ ← runCompiled (fun _ => shapeResultRef rec)
+          pure ()
+  | "trycatch" =>
+      match side with
+      | .compiled =>
+          let _ ← runCompiled (fun push => shapeTryCatch () push rec)
+          pure ()
+      | .cps =>
+          let _ ← runCompiled (fun _ => shapeTryCatchRef rec)
+          pure ()
+  | "machinecall" =>
+      match side with
+      | .compiled =>
+          let _ ← runCompiled (fun push => shapeMachineCall () push rec)
+          pure ()
+      | .cps =>
+          let _ ← runCompiled (fun _ => shapeMachineCallRef rec)
+          pure ()
+  | "spawnawait" =>
+      match side with
+      | .compiled =>
+          let _ ← runCompiled (fun push => shapeSpawnAwait () push rec)
+          pure ()
+      | .cps =>
+          let _ ← runCompiled (fun push => shapeSpawnAwaitRef push rec)
+          pure ()
+  | "finalizer" =>
+      match side with
+      | .compiled => runFinalizerCompiled rec
+      | .cps => runFinalizerRef rec
+  | "timer" =>
+      match side with
+      | .compiled =>
+          let _ ← runTimer (fun push clock => shapeTimer () push rec clock)
+          pure ()
+      | .cps =>
+          let _ ← runTimer (fun _ clock => shapeTimerRef rec clock)
+          pure ()
+  | _ => pure ()
+  rec.finish
+  pure 0
+
+end Shapes
+
 end LeanIn.Test.TracePairing
 
 end

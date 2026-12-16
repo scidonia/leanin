@@ -11,12 +11,16 @@ import LeanIn.Test.TracePairing
 
 `tracePair pair --record <path> [--scenario <id>] [--stdin-file <path>] -- <cmd> [args...]`
 
+`tracePair shape --shape <linear|result|trycatch|machinecall|spawnawait|finalizer|timer>
+  --side <compiled|cps>`
+
 `record` runs the child once, captures stdout, stderr and exit status byte-exactly, extracts each declared
 column from the captured stdout, and writes a self-describing artifact without overwriting an existing path.
 `pair` replays the child against a parsed artifact, prints exactly one `trace-pair|verdict=...` summary line
 before any `trace-diverge|...` lines, and exits 0 on a match or 1 on divergence. Setup failures (usage,
 unparseable record, refused overwrite, spawn/IO failure, missing stdin file, scenario mismatch or
-record-integrity failure) exit 2 with their diagnostic on stderr.
+record-integrity failure) exit 2 with their diagnostic on stderr. `shape` runs one paired emission shape on the
+selected side and prints its trace and arm summary.
 -/
 
 open LeanIn.Test.TracePairing
@@ -250,11 +254,51 @@ private def runPairCli (rest : List String) : IO UInt32 := do
                 }
             | none => setupError "pair: --record is required"
 
+private structure ShapeState where
+  shape : Option String
+  side : Option String
+
+private def emptyShapeState : ShapeState :=
+  { shape := none, side := none }
+
+private partial def parseShapeFlags (flags : List String) (st : ShapeState) :
+    Except String ShapeState :=
+  match flags with
+  | [] => .ok st
+  | "--shape" :: v :: rest =>
+      if st.shape.isSome then .error "duplicate --shape"
+      else parseShapeFlags rest { st with shape := some v }
+  | "--side" :: v :: rest =>
+      if st.side.isSome then .error "duplicate --side"
+      else parseShapeFlags rest { st with side := some v }
+  | "--shape" :: [] => .error "missing value for --shape"
+  | "--side" :: [] => .error "missing value for --side"
+  | flag :: _ => .error s!"unknown or unexpected argument [{flag}]"
+
+private def runShapeCli (rest : List String) : IO UInt32 := do
+  match parseShapeFlags rest emptyShapeState with
+  | .error m => setupError s!"shape: {m}"
+  | .ok st =>
+      match st.shape, st.side with
+      | some shape, some sideText =>
+          if !Shapes.isKnownShape shape then
+            setupError s!"shape: unknown shape [{shape}] (expected one of {Shapes.shapeNames})"
+          else
+            match Shapes.ShapeSide.parse? sideText with
+            | none =>
+                setupError s!"shape: unknown side [{sideText}] (expected compiled or cps)"
+            | some side => Shapes.runShape shape side
+      | none, _ => setupError "shape: --shape is required"
+      | _, none => setupError "shape: --side is required"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | "record" :: rest => runRecordCli rest
   | "pair" :: rest => runPairCli rest
+  | "shape" :: rest => runShapeCli rest
   | _ =>
       setupError ("usage: tracePair record --scenario <id> --base <rev> --out <path> " ++
         "[--column <label>=<prefix>:<field>]... [--stdin-file <path>] -- <cmd> [args...]; " ++
-        "tracePair pair --record <path> [--scenario <id>] [--stdin-file <path>] -- <cmd> [args...]")
+        "tracePair pair --record <path> [--scenario <id>] [--stdin-file <path>] -- <cmd> [args...]; " ++
+        "tracePair shape --shape <linear|result|trycatch|machinecall|spawnawait|finalizer|timer> " ++
+        "--side <compiled|cps>")
