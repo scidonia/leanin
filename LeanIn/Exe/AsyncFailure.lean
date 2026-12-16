@@ -27,14 +27,20 @@ async def boundWrite (c : Runtime.Conn) (clock : Runtime.Clock) : Unit := do
   | .ok () => return ()
   | .error e => throw e
 
+async def acceptConn (l : Runtime.Listener) (push : LeanIn.Task.Item → BaseIO Unit) : Runtime.Conn := do
+  let r := await (LeanIn.Runtime.Io.acceptRaw l push)
+  match r with
+  | .ok c => return c
+  | .error e => throw e
+
 public def main (args : List String) : IO UInt32 := do
   let port : UInt16 := ((args.headD "8799").toNat?.getD 8799).toUInt16
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let l ← Runtime.Listener.bind (Runtime.loopback port)
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
-  let accepted : LeanIn.Task.EAsync IO.Error Runtime.Conn := Runtime.Listener.accept l hooks
-  let c ← match ← Runtime.run e accepted with
+  let push := Runtime.sharedPush e
+  let c ← match ← Runtime.run e (acceptConn l push) with
     | .ok c => pure c
     | .error e => IO.eprintln s!"asyncFailure: accept: {e}"; return 1
   let ru ← Runtime.run e (unboundWrite c clock)

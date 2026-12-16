@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+#
+# DC1 — the internal CPS census count matches the pinned values. See tests/dogfood-census-contract.md.
+#
+# A pure text scan over LeanIn/Exe/*.lean, LeanIn/Test/*.lean, tests/*.lean and tests/*.sh under LC_ALL=C.
+# Four per-marker line counts (grep -c, summed):
+#   M1  continuation lambdas
+#   M2  direct continuation invocations
+#   M3a typed Task.EAsync program declarations
+#   M3b typed Task.Async program declarations
+#
+# Usage, from the repository root:
+#   nix develop -c bash tests/dogfood-census-contract.sh DC1
+#
+# Exit 0 when every total, ported-file arm and affirmative needle matches its pinned value; exit 1 when
+# DC1's own Then fails (a divergence is reported with the marker class or needle, found vs expected); exit 2
+# on a setup failure (usage other than DC1, a missing or empty scope glob family, or a detector read error).
+
+set -uo pipefail
+export LC_ALL=C
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || {
+  printf 'dogfood-census-contract: SETUP ERROR: cannot resolve the repository root\n' >&2
+  exit 2
+}
+cd "$repo_root" || {
+  printf 'dogfood-census-contract: SETUP ERROR: cannot enter %s\n' "$repo_root" >&2
+  exit 2
+}
+
+setup_error() {
+  printf 'dogfood-census-contract: SETUP ERROR: %s\n' "$1" >&2
+  shift
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 2
+}
+
+assertion_failed() {
+  printf 'dogfood-census-contract: DC1 assertion failed:\n' >&2
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 1
+}
+
+scenario="${1:-}"
+case "$scenario" in
+  DC1) ;;
+  *)
+    setup_error "usage: $0 DC1"
+    ;;
+esac
+
+# Constructed so this fixture's own bytes under tests/*.sh carry none of the four marker patterns.
+m1_pat="$(printf '\342\237\250')fun"
+m2_pat="$(printf '\\.')step "
+m3a_pat=': (LeanIn\.)?Task\.EAsync'
+m3b_pat=': (LeanIn\.)?Task\.Async'
+
+count_marker() { # <extended:0|1> <pattern> <file>
+  local ext="$1" pat="$2" file="$3" out st
+  if [ "$ext" = 1 ]; then
+    out="$(grep -cE -e "$pat" -- "$file")"
+  else
+    out="$(grep -c -e "$pat" -- "$file")"
+  fi
+  st=$?
+  if [ "$st" -gt 1 ]; then
+    setup_error "detector failed to read $file (grep status $st)"
+  fi
+  case "$out" in
+    '' | *[!0-9]*)
+      setup_error "detector returned a non-numeric count for $file: '$out'"
+      ;;
+  esac
+  printf '%s' "$out"
+}
+
+lines_matching() { # <extended:0|1> <pattern> <file>
+  local ext="$1" pat="$2" file="$3" out
+  if [ ! -r "$file" ]; then
+    printf ''
+    return 0
+  fi
+  if [ "$ext" = 1 ]; then
+    out="$(grep -nE -e "$pat" -- "$file" | cut -d: -f1 | paste -sd' ' -)"
+  else
+    out="$(grep -n -e "$pat" -- "$file" | cut -d: -f1 | paste -sd' ' -)"
+  fi
+  printf '%s' "$out"
+}
+
+line_matches() { # <extended:0|1> <pattern> <file> <line-number>
+  local ext="$1" pat="$2" file="$3" lineno="$4" line
+  [ -r "$file" ] || return 1
+  line="$(sed -n "${lineno}p" "$file")"
+  if [ "$ext" = 1 ]; then
+    printf '%s\n' "$line" | grep -qE -e "$pat"
+  else
+    printf '%s\n' "$line" | grep -q -e "$pat"
+  fi
+}
+
+shopt -s nullglob
+exe_lean=(LeanIn/Exe/*.lean)
+test_lean=(LeanIn/Test/*.lean)
+tests_lean=(tests/*.lean)
+tests_sh=(tests/*.sh)
+if [ "${#exe_lean[@]}" -eq 0 ] || [ "${#test_lean[@]}" -eq 0 ] ||
+   [ "${#tests_lean[@]}" -eq 0 ] || [ "${#tests_sh[@]}" -eq 0 ]; then
+  setup_error "detector scope is missing or empty" \
+    "scope: LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh"
+fi
+scope=("${exe_lean[@]}" "${test_lean[@]}" "${tests_lean[@]}" "${tests_sh[@]}")
+
+declare -A m1_count=() m2_count=() m3a_count=() m3b_count=()
+total_m1=0
+total_m2=0
+total_m3a=0
+total_m3b=0
+
+for file in "${scope[@]}"; do
+  m1_count["$file"]="$(count_marker 0 "$m1_pat" "$file")"
+  m2_count["$file"]="$(count_marker 1 "$m2_pat" "$file")"
+  m3a_count["$file"]="$(count_marker 1 "$m3a_pat" "$file")"
+  m3b_count["$file"]="$(count_marker 1 "$m3b_pat" "$file")"
+  total_m1=$((total_m1 + ${m1_count["$file"]}))
+  total_m2=$((total_m2 + ${m2_count["$file"]}))
+  total_m3a=$((total_m3a + ${m3a_count["$file"]}))
+  total_m3b=$((total_m3b + ${m3b_count["$file"]}))
+done
+
+failures=()
+check_equal() { # <label> <found> <expected>
+  if [ "$2" != "$3" ]; then
+    failures+=("$1: found=$2, expected=$3")
+  fi
+}
+
+# --- Affirmative needles: read before the absence arms so a detector matching nothing cannot pass ---------
+needle_failures=()
+check_needle() { # <label> <found> <expected>
+  if [ "$2" != "$3" ]; then
+    needle_failures+=("$1: found=$2, expected=$3")
+  fi
+}
+
+if line_matches 1 "$m3a_pat" LeanIn/Exe/DefuncEcho.lean 113; then
+  cps_hit=1
+else
+  cps_hit=0
+fi
+check_needle "needle (a) cpsEcho M3a declaration at LeanIn/Exe/DefuncEcho.lean:113" "$cps_hit" 1
+if [ -r LeanIn/Exe/DefuncEcho.lean ] && sed -n '113p' LeanIn/Exe/DefuncEcho.lean | grep -qF 'cpsEcho'; then
+  cps_name=1
+else
+  cps_name=0
+fi
+check_needle "needle (a) LeanIn/Exe/DefuncEcho.lean:113 names cpsEcho" "$cps_name" 1
+
+check_needle "needle (b) LeanIn/Test/Control.lean M1" \
+  "${m1_count["LeanIn/Test/Control.lean"]:-missing}" 36
+
+typed_lines_expected="411 463 499 504 567 574 583 713 779 811"
+typed_lines_found="$(lines_matching 1 "$m3a_pat|$m3b_pat" LeanIn/Test/AwaitControl.lean)"
+check_needle "needle (c) LeanIn/Test/AwaitControl.lean typed-declaration lines" \
+  "${typed_lines_found:-missing}" "$typed_lines_expected"
+
+mc_file="tests/multi-chunk-read-contract.sh"
+check_needle "needle (d) tests/multi-chunk-read-contract.sh M1" "${m1_count["$mc_file"]:-missing}" 1
+check_needle "needle (d) tests/multi-chunk-read-contract.sh M1 line" \
+  "$(lines_matching 0 "$m1_pat" "$mc_file")" "162"
+check_needle "needle (d) tests/multi-chunk-read-contract.sh M2" "${m2_count["$mc_file"]:-missing}" 1
+check_needle "needle (d) tests/multi-chunk-read-contract.sh M2 line" \
+  "$(lines_matching 1 "$m2_pat" "$mc_file")" "162"
+check_needle "needle (d) tests/multi-chunk-read-contract.sh M3a" "${m3a_count["$mc_file"]:-missing}" 5
+check_needle "needle (d) tests/multi-chunk-read-contract.sh M3a lines" \
+  "$(lines_matching 1 "$m3a_pat" "$mc_file")" "151 154 157 160 199"
+
+if [ "${#needle_failures[@]}" -ne 0 ]; then
+  assertion_failed "${needle_failures[@]}"
+fi
+
+# --- Pinned totals -----------------------------------------------------------------------------------------
+check_equal "total M1" "$total_m1" 117
+check_equal "total M2" "$total_m2" 102
+check_equal "total M3a" "$total_m3a" 440
+check_equal "total M3b" "$total_m3b" 221
+
+# --- Ported-file arms --------------------------------------------------------------------------------------
+arm() { # <file> <marker-class> <expected>
+  local file="$1" marker="$2" expected="$3" found
+  case "$marker" in
+    M1) found="${m1_count["$file"]:-missing}" ;;
+    M2) found="${m2_count["$file"]:-missing}" ;;
+    M3a) found="${m3a_count["$file"]:-missing}" ;;
+    M3b) found="${m3b_count["$file"]:-missing}" ;;
+    *) setup_error "unknown marker class: $marker" ;;
+  esac
+  check_equal "$file $marker (ported-file arm)" "$found" "$expected"
+}
+
+for file in LeanIn/Exe/AsyncFailure.lean LeanIn/Exe/AsyncRelay.lean; do
+  arm "$file" M1 0
+  arm "$file" M2 0
+  arm "$file" M3a 0
+  arm "$file" M3b 0
+done
+arm LeanIn/Exe/HandlerService.lean M1 0
+arm LeanIn/Exe/HandlerService.lean M2 0
+arm LeanIn/Exe/HandlerService.lean M3a 7
+arm LeanIn/Exe/HandlerService.lean M3b 1
+
+if [ "${#failures[@]}" -ne 0 ]; then
+  assertion_failed "${failures[@]}"
+fi
+
+printf 'dc1 ok: M1=%s M2=%s M3a=%s M3b=%s; ported-file arms and affirmative needles hold\n' \
+  "$total_m1" "$total_m2" "$total_m3a" "$total_m3b"
+exit 0
