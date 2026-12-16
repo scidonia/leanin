@@ -5334,9 +5334,10 @@ def recvOutcomeText (r : Option (LeanIn.Task.Sync.RecvResult Nat)) : String :=
   | some v => s!"some:{recvText v}"
 
 -- Clause seven's body: a channel receive suspension with no sender at arm time. After the deadline
--- wins, the still-parked loser waiter consumes a later send (the AR2 idiom), witnessed by a follow-up
--- receive that is answered by the second send — had the loser's registration been withdrawn, the first
--- send would have queued and the follow-up receive would have read value:41.
+-- wins, the still-registered loser waiter consumes a later send (the AR2 idiom): the send enqueues the
+-- value and wakes the loser waiter through its recorded no-owner route, and this body's settle sleep
+-- lets the driver serve that wake so the loser's retry dequeues inside its own step — the queue probe
+-- then reads empty; a value still queued at the probe is the withdrawn-registration red.
 async def amTimeoutChannelBody (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
     (hc : LeanIn.Runtime.HarnessClock) (clock : LeanIn.Runtime.Clock)
     (ch : LeanIn.Task.Sync.Channel Nat)
@@ -5525,7 +5526,7 @@ LEAN
     fail "SC31 Then (O6): the body did not continue through the stated grace past the child's own-path settle" \
       "record: [$jw] — the grace ends at 35 ms, the harness clock's nanoseconds"
   # O7: the channel body — the deadline wins at its instant; the parked receiver stays live and consumes
-  # the later send (the AR2 idiom), witnessed by the follow-up receive reading the second message.
+  # the later send (the AR2 idiom), witnessed by the queue probe reading empty after the settle sleep.
   [ "$(field outcome "$chw")" = "none" ] ||
     fail "SC31 Then (O7): the channel deadline-wins clause did not read none" "record: [$chw]"
   [ "$(field wonAt "$chw")" = "5000000" ] ||
@@ -5533,7 +5534,7 @@ LEAN
       "record: [$chw] — the harness clock's nanoseconds for the 5 ms offset"
   [ "$(field pendingAfter "$chw")" = "0" ] ||
     fail "SC31 Then (O7): the channel clause left a timer pending at the record" \
-      "record: [$chw] — the parked receiver is a channel registration, not a clock entry; its liveness is witnessed by the follow-up receive, not the pending count"
+      "record: [$chw] — the parked receiver is a channel registration, not a clock entry; its liveness is witnessed by the queue probe, not the pending count"
   local -a witness
   mapfile -t witness < <(grep '^sc31witness|clause=channelDeadlineWins' <<<"$out")
   [ "${#witness[@]}" -eq 1 ] ||
