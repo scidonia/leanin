@@ -13242,6 +13242,294 @@ def machineComposition (args : List String) : IO UInt32 := do
       rec.finish
       return 0
 
+/-! ## Machine-inlining contracts (`--machine-inlining <case> --side <compiled|reference>`) -/
+
+/-- The in-process trace recorder for the machine-inlining controls: one `mcinlining-step` line per
+recorded label/value and one arm per line, then one `mcinlining-summary` line carrying the count. -/
+private structure MiRecorder where
+  caseName : String
+  arms : IO.Ref Nat
+
+private def miRecorderNew (caseName : String) : IO MiRecorder := do
+  pure { caseName := caseName, arms := ← IO.mkRef 0 }
+
+private def miRecord (rec : MiRecorder) (label value : String) : IO Unit := do
+  IO.println s!"mcinlining-step|case={rec.caseName}|step={label}|value={value}"
+  (← IO.getStdout).flush
+  rec.arms.modify (· + 1)
+
+private def miFinish (rec : MiRecorder) : IO Unit := do
+  let arms ← rec.arms.get
+  IO.println s!"mcinlining-summary|case={rec.caseName}|arms={arms}"
+  (← IO.getStdout).flush
+
+/-- One scripted in-process effect arm for the machine-inlining controls. -/
+private def miArm (rec : MiRecorder) (label value : String) : IO String := do
+  miRecord rec label value
+  pure value
+
+/-- Private Process.reap-shaped two-wrapper host: exactly two independently declared callbacks `reapA`
+and `reapB`, each invoked once by its own call site in the host body. -/
+private async def miTwoWrapperHost (c : Unit)
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : MiRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback reapA : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (mcJoinAwait pubCell))
+    match published with
+    | some publishedTask =>
+        let activeTask : LeanIn.Task.Task Unit := publishedTask
+        let _join : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "join-wait" "published-task")))
+        let _cancel : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            LeanIn.Task.Task.cancel activeTask push ()
+            miArm rec "task-cancel" "requested"))
+        let _settledValue : Unit := await
+          (LeanIn.Async.awaitOp push (mcJoinAwait activeTask.cell))
+        let _settled : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "task-settled" "settled")))
+        let handle? : Option McHandle := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            let held ← slot.get
+            match held with
+            | none =>
+                miRecord rec "slot-read" "none"
+                pure none
+            | some _ =>
+                miRecord rec "slot-read" "handle"
+                pure held))
+        match handle? with
+        | none =>
+            let _returned : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "reap-return" "clean")))
+            return ()
+        | some _ =>
+            let _teardown : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "teardown" "refused")))
+            throw McSessionError.teardownRefused
+    | none =>
+        throw McSessionError.sessionRefused
+  callback reapB : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (mcJoinAwait pubCell))
+    match published with
+    | some publishedTask =>
+        let activeTask : LeanIn.Task.Task Unit := publishedTask
+        let _join : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "join-wait" "published-task")))
+        let _cancel : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            LeanIn.Task.Task.cancel activeTask push ()
+            miArm rec "task-cancel" "requested"))
+        let _settledValue : Unit := await
+          (LeanIn.Async.awaitOp push (mcJoinAwait activeTask.cell))
+        let _settled : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "task-settled" "settled")))
+        let handle? : Option McHandle := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            let held ← slot.get
+            match held with
+            | none =>
+                miRecord rec "slot-read" "none"
+                pure none
+            | some _ =>
+                miRecord rec "slot-read" "handle"
+                pure held))
+        match handle? with
+        | none =>
+            let _returned : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "reap-return" "clean")))
+            return ()
+        | some _ =>
+            let _teardown : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "teardown" "refused")))
+            throw McSessionError.teardownRefused
+    | none =>
+        throw McSessionError.sessionRefused
+  await (callback reapA)
+  let _afterA : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (miArm rec "wrapper-a-done" "returned")))
+  await (callback reapB)
+  let _hostDone : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (miArm rec "host-done" "completed")))
+  return ()
+
+/-- Reference CPS body for one Process.reap-shaped sequence over the same scripted effects. -/
+private def miReapRefBody (u : Unit)
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : MiRecorder) : LeanIn.Task.EAsync McSessionError Unit := do
+  let _unit := u
+  let published : Option (LeanIn.Task.Task Unit) ←
+    LeanIn.Task.EAsync.ofAsync (mcJoinAwait pubCell)
+  match published with
+  | some activeTask =>
+      let _join : String ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO (miArm rec "join-wait" "published-task"))
+      let _cancel : String ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO do
+          LeanIn.Task.Task.cancel activeTask push ()
+          miArm rec "task-cancel" "requested")
+      let _settledValue : Unit ← LeanIn.Task.EAsync.ofAsync (mcJoinAwait activeTask.cell)
+      let _settled : String ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO (miArm rec "task-settled" "settled"))
+      let handle? : Option McHandle ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO do
+          let held ← slot.get
+          match held with
+          | none =>
+              miRecord rec "slot-read" "none"
+              pure none
+          | some _ =>
+              miRecord rec "slot-read" "handle"
+              pure held)
+      match handle? with
+      | none =>
+          let _returned : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (miArm rec "reap-return" "clean"))
+          pure ()
+      | some _ =>
+          let _teardown : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (miArm rec "teardown" "refused"))
+          throw McSessionError.teardownRefused
+  | none =>
+      throw McSessionError.sessionRefused
+
+/-- Hand-written reference CPS body for the two-wrapper trace: two reap sequences with a
+wrapper-continuation arm between them, then the host completion arm. -/
+private def miTwoWrapperRef (u : Unit)
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : MiRecorder) : LeanIn.Task.EAsync McSessionError Unit := do
+  let _unit := u
+  let _first ← miReapRefBody () pubCell slot push rec
+  let _afterA : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (miArm rec "wrapper-a-done" "returned"))
+  let _second ← miReapRefBody () pubCell slot push rec
+  let _hostDone : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (miArm rec "host-done" "completed"))
+  return ()
+
+/-- Private shared-helper control: one Process.reap-shaped callback declaration invoked at two call sites. -/
+private async def miSharedHelperHost (c : Unit)
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : MiRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback reap : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (mcJoinAwait pubCell))
+    match published with
+    | some publishedTask =>
+        let activeTask : LeanIn.Task.Task Unit := publishedTask
+        let _join : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "join-wait" "published-task")))
+        let _cancel : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            LeanIn.Task.Task.cancel activeTask push ()
+            miArm rec "task-cancel" "requested"))
+        let _settledValue : Unit := await
+          (LeanIn.Async.awaitOp push (mcJoinAwait activeTask.cell))
+        let _settled : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "task-settled" "settled")))
+        let handle? : Option McHandle := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            let held ← slot.get
+            match held with
+            | none =>
+                miRecord rec "slot-read" "none"
+                pure none
+            | some _ =>
+                miRecord rec "slot-read" "handle"
+                pure held))
+        match handle? with
+        | none =>
+            let _returned : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "reap-return" "clean")))
+            return ()
+        | some _ =>
+            let _teardown : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "teardown" "refused")))
+            throw McSessionError.teardownRefused
+    | none =>
+        throw McSessionError.sessionRefused
+  await (callback reap)
+  let _between : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (miArm rec "shared-between" "returned")))
+  await (callback reap)
+  let _hostDone : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (miArm rec "host-done" "completed")))
+  return ()
+
+/-- Run one two-wrapper compiled or reference case on a fresh single-carrier executor. -/
+private def runMiTwoWrapper (teardown : Bool) (side : McPairSide) (rec : MiRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let (pubCell, slot) ← mcReapSetup (if teardown then "reap-teardown" else "reap-clean")
+  let outcome ← match side with
+    | .compiled => LeanIn.Runtime.run e (miTwoWrapperHost () pubCell slot push rec)
+    | .reference => LeanIn.Runtime.run e (miTwoWrapperRef () pubCell slot push rec)
+  match teardown, outcome with
+  | false, .ok () => pure ()
+  | false, .error err =>
+      throw (IO.userError s!"machine-inlining: two-wrapper-clean: failed with {mcErrorName err}")
+  | true, .ok () =>
+      throw (IO.userError "machine-inlining: two-wrapper-teardown: completed instead of failing")
+  | true, .error err =>
+      match err with
+      | McSessionError.teardownRefused => miRecord rec "host-failed" "teardownRefused"
+      | _ => throw (IO.userError
+          s!"machine-inlining: two-wrapper-teardown: unexpected failure {mcErrorName err}")
+
+/-- Run the compiled shared-helper control on a fresh single-carrier executor with clean slots. -/
+private def runMiSharedHelper (side : McPairSide) (rec : MiRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let (pubCell, slot) ← mcReapSetup "reap-clean"
+  let outcome ← match side with
+    | .compiled => LeanIn.Runtime.run e (miSharedHelperHost () pubCell slot push rec)
+    | .reference =>
+        throw (IO.userError "machine-inlining: shared-helper has no reference side")
+  match outcome with
+  | .ok () => pure ()
+  | .error err =>
+      throw (IO.userError s!"machine-inlining: shared-helper: failed with {mcErrorName err}")
+
+/-- Controls mode `--machine-inlining <two-wrapper-clean|two-wrapper-teardown|shared-helper> --side
+<compiled|reference>`: run one compiled or reference machine-inlining control, printing its
+deterministic trace and arm summary. Unknown, missing or unsupported arguments exit 2 with a stderr
+diagnostic and no trace stdout. -/
+def machineInlining (args : List String) : IO UInt32 := do
+  let parsed : Option (String × McPairSide) :=
+    match args with
+    | [caseName, "--side", side] =>
+        let caseAllowed :=
+          match caseName with
+          | "two-wrapper-clean" | "two-wrapper-teardown" => true
+          | "shared-helper" => side == "compiled"
+          | _ => false
+        if caseAllowed then
+          (McPairSide.parse? side).map (fun pairSide => (caseName, pairSide))
+        else none
+    | _ => none
+  match parsed with
+  | none =>
+      IO.eprintln "controls --machine-inlining <two-wrapper-clean|two-wrapper-teardown|shared-helper> --side <compiled|reference>"
+      (← IO.getStderr).flush
+      return 2
+  | some (caseName, side) =>
+      let rec ← miRecorderNew caseName
+      match caseName with
+      | "two-wrapper-clean" => runMiTwoWrapper false side rec
+      | "two-wrapper-teardown" => runMiTwoWrapper true side rec
+      | "shared-helper" => runMiSharedHelper side rec
+      | _ => throw (IO.userError s!"machine-inlining: unknown case {caseName}")
+      miFinish rec
+      return 0
+
 /-! ## Parked-lane attach (`--parked-lane PK1|PK2|PK3|PK4`) -/
 
 private def parkedLaneStage (caseId name : String) : IO Unit := do

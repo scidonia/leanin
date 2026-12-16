@@ -31,10 +31,10 @@ The four totals over the scope are:
 | --- | --- |
 | M1 | 130 |
 | M2 | 134 |
-| M3a | 501 |
+| M3a | 503 |
 | M3b | 245 |
 
-Sum of the four marker-line counts: 1010.
+Sum of the four marker-line counts: 1012.
 
 ### Re-pin (2026-12-16)
 
@@ -175,6 +175,28 @@ are shell text in that fixture, not CPS source programs:
 
 Measured on 2026-12-16.
 
+### Re-pin (2026-12-16) — M3I machine-inlining control additions
+
+The M3I machine-inlining control additions re-pinned the M3a total on 2026-12-16, measured on base
+`facf304dd455f583f7281aa921250d06cad8df0d` plus the M3I computed-inlining additions dated 2026-12-16. Old → new
+values: M3a 501 → 503, sum 1010 → 1012; the old M3a and sum values remain recorded here as withdrawn
+rather than erased. M1 (130), M2 (134) and M3b (245) were re-measured unchanged, and the ported-file
+arms, affirmative needles and detector are unchanged and all still hold.
+
+Only `LeanIn/Test/Control.lean` adds marker lines; `LeanIn/Exe/Controls.lean` adds the
+`--machine-inlining` dispatch only and `LeanIn/Async.lean` lies outside the measured scope. The two
+added M3a lines are the typed reference CPS declarations:
+
+- M3a +1: `LeanIn/Test/Control.lean:13364` — the signature line
+  `(rec : MiRecorder) : LeanIn.Task.EAsync McSessionError Unit := do` of `miReapRefBody`, the reference
+  Process.reap-shaped sequence helper.
+- M3a +1: `LeanIn/Test/Control.lean:13406` — the signature line
+  `(rec : MiRecorder) : LeanIn.Task.EAsync McSessionError Unit := do` of `miTwoWrapperRef`, the
+  hand-written two-wrapper reference CPS body.
+
+The added reference CPS forms are genuine typed declarations, not aliases or spellings distorted to
+avoid the census. Measured on 2026-12-16.
+
 ### Ported-file arms
 
 The ported programs are fully machine-form, so their files carry no CPS markers; `HandlerService.lean` keeps its residue programs (`HS2`/`HS3`/`HS6`/`HS7` and the helpers they consume), so its arm is a pinned nonzero.
@@ -233,7 +255,7 @@ The count above pins the end state; this section records the reason each named p
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 130`, `M2 = 134`, `M3a = 501`, `M3b = 245`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 130`, `M2 = 134`, `M3a = 503`, `M3b = 245`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
