@@ -1011,7 +1011,7 @@ worker.
 - Scheduling order, wall time, multiple carriers, preemption or live-clock behavior.
 - Network, process, socket or external I/O behavior: all effects are scripted in-process and the shapes spawn no
   child.
-- Native abort / transport-abort channels: only typed `try/catch` through the machine raise channel is driven.
+- Native abort / transport-abort source and observer: not covered by this harness. The seven shape runs drive one simple `trycatch` shape through the machine raise channel; the VE8–VE10 raise-pairing runs (`tracePair record`/`pair` on `controls --vm-errors-raise-pair` for handler selection, rethrow and close-tail terminality) are an observational comparison over driven traces and arm counts, not a proof, and VE11's emitted-lowering structure check of the internal abort destination is a separate check. The first native abort source, observer and acceptance case are owned by M3A, tracked in #204.
 - Pinned owner-lane delivery (M4) and multi-carrier wake routing.
 - Compiler-emitted finalizer code: the finalizer compiled side is a hand-written machine-shaped stand-in using
   `CompletionOf`, not compiler output, because no finalizer/finally source syntax exists at this base; M3 replaces

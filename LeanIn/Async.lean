@@ -15,7 +15,7 @@ public section
 /-!
 # `async` — split-at-`await`, liveness-driven state machines, with control flow
 
-`async def name (c : Conn) (x : T) … : R := do …` (with an optional `raises E` clause after the result type) compiles a connection-loop body into a per-function state machine. An optional doc comment followed by an optional `private` or `public` visibility modifier may precede `async def`, applying to the authored declaration and every generated declaration (`name.St`, `name.step`, `name.run`, the entry `name`, `name.spawn`, `name.spawnAwait`), while an unmodified declaration keeps the ambient module/`public section` visibility.
+`async def name (c : Conn) (x : T) … : R := do …` (with an optional `raises E` clause after the result type) compiles a connection-loop body into a per-function state machine. An optional doc comment followed by an optional `private` or `public` visibility modifier may precede `async def`, applying to the authored declaration and every generated declaration (`name.St`, `name.step`, `name.run`, the internal `name.runWithAbort`, the entry `name`, `name.spawn`, `name.spawnAwait`), while an unmodified declaration keeps the ambient module/`public section` visibility.
 The body is lowered **recursively**: pure code is inlined into the current state's step, each `await`
 suspends the current state, and `if`/`match`/`while`/`recurse` become transitions between states. A **liveness
 analysis** decides which variables each state carries as fields (those bound before and used after a
@@ -43,6 +43,13 @@ Grammar:
   follow it, and they run after the socket goes (a completion signal is the use). `halt` ends a path as a
   return — the machine stops; a result-bearing machine delivers its `CompletionOf.done` (or `fail` for a
   `throw`, in the machine family's raise type) and then halts.
+
+Every generated state threads the internal completion field `__asyncDone : CompletionOf ε R` and the
+internal abort destination `__asyncAbort : LeanIn.Async.AbortDestination` beside the authored parameters.
+The abort destination is distinct from the typed `fail` channel and is never mapped into `ε`; the public
+`run` seeds it with `AbortDestination.unscoped`, while a direct machine-call await invokes the callee's
+generated internal `runWithAbort` with the caller's `__asyncAbort`. A callback-style `.runMachine` call
+keeps its plain continuation argument because a tagged generated `run` ends in `CompletionOf`.
 
 Effects this cut resumes: `Io.recvRaw` (the byte payload continues on `.ok (some …)`; an end of stream or a
 failure closes), `Io.recvTimeoutRaw` (the full race outcome is delivered: `none` stalled, `some (.ok …)` read,
@@ -188,6 +195,9 @@ spells beside. -/
 private meta def dropLastComponent? : Name → Option Name
   | .str p _ => some p
   | _ => none
+
+/-- The internal state field carrying a machine's abort destination. -/
+private meta def asyncAbortField : Name := `__asyncAbort
 
 /-- The machine's result type `R` of a generated `spawnAwait` declaration, read from the sibling spawn's
 own type `IO (LeanIn.Runtime.RawCell (Except ε R))` — the `Except`'s second argument. -/
@@ -564,8 +574,8 @@ private inductive Eff where
   | awaitOp (push : Term) (op : Term)  -- `Async.awaitOp push op` / `Async.Machine.awaitOp push op` → the pending computation's result
   | chanRecvOp (push : Term) (op : Term) (elem? : Option Term)  -- awaited `Channel.recv ch`, with α when ch's parameter type names it
   | chanSendOp (push : Term) (op : Term)  -- awaited `Channel.send ch v` → `SendResult`
-  | runMachine (fn : Term) (args : List Term)  -- `Foo.run a b …` → the callee's callback payload
-  | runMachineResult (fn : Term) (args : List Term)  -- a result machine's `run` → its `Completion` payload
+  | runMachine (fn : Term) (args : List Term)  -- a callback-style `Foo.run a b …` → the callee's callback payload
+  | runMachineResult (callee : Name) (withAbort : Name) (args : List Term)  -- a result machine's resolved `run` and generated `runWithAbort`
   | spawn (push : Term) (fn : Term) (args : List Term) (res : Term)  -- `Foo.spawn push a …` → the machine's completion cell
   | spawnAwait (push : Term) (fn : Term) (args : List Term) (res : Term)  -- `Foo.spawnAwait push a …` → the machine's result `R`
   | timerRaw (push : Term) (clock : Term) (d : Term) (cancel : Term) (cell : Term) (v : Term)  -- `LeanIn.Runtime.timerRaw push clock d cancel cell v` → the retirement action (`IO Unit`; in-step)
@@ -692,11 +702,8 @@ continuation-form machine call's payload type and a plain `awaitOp`'s result typ
 `RawCell.await` body's element is read off an in-scope typed spawn cell at bind time. -/
 private meta def timeoutBodyElemType? (ctx : Ctx) (body : Eff) : MacroM (Option Term) := do
   match body with
-  | .runMachineResult fn _ =>
-    let candidates := [ctx.ns ++ fn.raw.getId, fn.raw.getId]
-    match (candidates.map (declaredName ctx.env)).find? ctx.env.contains with
-    | some resolved => some <$> `(Except $(ctx.raiseTy) (%machineRunResult $(mkIdent resolved)))
-    | none => pure none
+  | .runMachineResult callee _ _ =>
+    some <$> `(Except $(ctx.raiseTy) (%machineRunResult $(mkIdent callee)))
   | .spawnAwait _ _ _ res => some <$> `(Except $(ctx.raiseTy) $res)
   | .sleep .. => some <$> `(Unit)
   | .chanRecvOp _ _ (some elem) => some <$> `(LeanIn.Task.Sync.RecvResult $elem)
@@ -776,6 +783,8 @@ private meta partial def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
         if lastIsFn then
           unless args.size + 1 == pis do
             Macro.throwError s!"async: the machine call `{resolved}` takes {pis - 1} ordinary arguments before its continuation, but {args.size} were supplied"
+          -- Callback-style machine call: a tagged generated `run` ends in `CompletionOf` (classified as
+          -- `runMachineResult`), so a callback-shaped call keeps its plain continuation argument.
           pure (.runMachine fn args.toList)
         else
           match lastParamType info.type with
@@ -783,7 +792,12 @@ private meta partial def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
             if isCompletionType t then
               unless args.size + 1 == pis do
                 Macro.throwError s!"async: the machine call `{resolved}` takes {pis - 1} ordinary arguments before its completion, but {args.size} were supplied"
-              pure (.runMachineResult fn args.toList)
+              let some machine := dropLastComponent? resolved
+                | Macro.throwError s!"async: internal: `{resolved}` has no machine name to derive `runWithAbort` from"
+              let withAbort := declaredName ctx.env (machine ++ `runWithAbort)
+              unless ctx.env.contains withAbort do
+                Macro.throwError s!"async: internal: the compiled machine `{resolved}` has no generated `runWithAbort`"
+              pure (.runMachineResult resolved withAbort args.toList)
             else
               Macro.throwError s!"async: the machine call `{resolved}` does not end in a continuation or completion parameter — a callable machine declares one last"
           | none => Macro.throwError s!"async: the machine call `{resolved}` has no parameters"
@@ -1154,20 +1168,15 @@ private meta def timeoutStartTerm (ctx : Ctx) (body : Eff) : MacroM Term := do
   | .runMachine fn args =>
     let argTs := args.toArray
     `(fun k => $fn $argTs* k)
-  | .runMachineResult fn args =>
+  | .runMachineResult callee withAbort args =>
     let argTs := args.toArray
-    let candidates := [ctx.ns ++ fn.raw.getId, fn.raw.getId]
-    match (candidates.map (declaredName ctx.env)).find? ctx.env.contains with
-    | some resolved => do
-      let r ← `(%machineRunResult $(mkIdent resolved))
-      let elem ← `(Except $(ctx.raiseTy) $r)
-      `(fun (k : $elem → IO Unit) => $fn $argTs*
-        ({ done := fun v => k (.ok v), fail := fun e => k (.error e) } :
-          LeanIn.Async.CompletionOf $(ctx.raiseTy) $r))
-    | none =>
-      `(fun k => $fn $argTs*
-        ({ done := fun v => k (.ok v), fail := fun e => k (.error e) } :
-          LeanIn.Async.CompletionOf $(ctx.raiseTy) _))
+    let r ← `(%machineRunResult $(mkIdent callee))
+    let elem ← `(Except $(ctx.raiseTy) $r)
+    let abortId := mkIdent asyncAbortField
+    `(fun (k : $elem → IO Unit) => $(mkIdent withAbort) $argTs*
+      ({ done := fun v => k (.ok v), fail := fun e => k (.error e) } :
+        LeanIn.Async.CompletionOf $(ctx.raiseTy) $r)
+      $abortId)
   | .spawnAwait push fn args res => do
     let argTs := args.toArray
     let elem ← `(Except $(ctx.raiseTy) $res)
@@ -1255,11 +1264,13 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
         | none => `(fun e => throw e)
     `(LeanIn.Async.Machine.awaitOp $push $op $k $fail)
   | .runMachine fn args =>
+    -- Callback-style path left unchanged: a tagged generated `run` ends in `CompletionOf` (classified
+    -- as `runMachineResult`), so a callback-shaped `run` keeps its plain continuation argument.
     let bv := bnd.getD `v
     let argTs := args.toArray
     let k ← annot bv
     `($fn $argTs* $k)
-  | .runMachineResult fn args =>
+  | .runMachineResult _ withAbort args =>
     let bv := bnd.getD `v
     let argTs := args.toArray
     let k ← annot bv
@@ -1272,8 +1283,10 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
       | none => match ctx.done with
         | some c => `(fun e => ($(mkIdent c)).fail e)
         | none => `(fun e => throw e)
-    `($fn $argTs*
-      ({ done := $k, fail := $fail } : LeanIn.Async.CompletionOf $(ctx.raiseTy) _))
+    let abortId := mkIdent asyncAbortField
+    `($(mkIdent withAbort) $argTs*
+      ({ done := $k, fail := $fail } : LeanIn.Async.CompletionOf $(ctx.raiseTy) _)
+      $abortId)
   | .spawnAwait push fn args _ =>
     -- A spawn-awaited machine: the caller's own continuation is the completion the generator fills, so
     -- the child's terminal step calls it inline on its completing thread — the parent suspends here and
@@ -1681,14 +1694,17 @@ end
 
 /-- `async def name (c : C) (x : T) … : R := do …` — a result-bearing machine. An optional doc comment
 and `private` or `public` visibility modifier may precede it; the modifier applies to this declaration and
-every generated declaration (`name.St`, `name.step`, `name.run`, the entry `name`, `name.spawn`, `name.spawnAwait`),
+every generated declaration (`name.St`, `name.step`, `name.run`, the internal `name.runWithAbort`, the entry `name`, `name.spawn`, `name.spawnAwait`),
 while an unmodified declaration keeps its ambient module/`public section` visibility. Its raise type `ε` is
 `IO.Error` by default, or the type of the optional `raises E` clause; the generated entry `name` returns
 `Task.EAsync ε R`, its internal runner keeps the explicit `CompletionOf ε R` parameter, and `return e`
 delivers `.ok e`. Every generated declaration carries `[IntoRaise ε] [OutOfRaise ε]` uniformly:
 `IntoRaise` maps raw `IO.Error` failures (raw effects and awaited operations) into the machine's raise
 channel once, and `OutOfRaise` covers a `VM.runAsync` await whose typed raise leaves as an `IO.Error` at
-the await site. A machine-call await shares the caller's raise type (one raise type per machine family); a
+the await site. Every generated state carries the internal completion `__asyncDone : CompletionOf ε R` and
+abort destination `__asyncAbort : LeanIn.Async.AbortDestination` beside the authored parameters; the public
+`run` seeds `AbortDestination.unscoped`, the internal `runWithAbort` takes the caller's destination, and a
+direct machine-call await inherits it. A machine-call await shares the caller's raise type (one raise type per machine family); a
 callee declaring a different raise type is refused at the await. A `try body catch e => handler` do-item catches a `throw`, or the failure delivered to an await's fail slot, raised inside its body extent: the handler runs with the caught error (of the machine's raise type `ε`) and the machine then continues after the `try`;
 a throw in the handler re-raises to the enclosing fail channel, and nested `try`s shadow the outer extent within their body. A `throw` in a `close` tail stays terminal and is not caught. -/
 syntax (docComment)? (visibility)? "async " "def " ident " (" ident " : " term ")" bracketedBinder* " : " term
@@ -1701,13 +1717,16 @@ elab_rules : command
     match p.raw with
     | `(bracketedBinder| ( $x:ident : $ty:term )) => pure (x.getId.eraseMacroScopes, (ty : Term))
     | _ => throwError "async: parameters must be `(x : T)`"
-  let authored := threadedInfo.map (·.1)
+  let authoredInfo := threadedInfo
+  let authored := authoredInfo.map (·.1)
   let doneName := `__asyncDone
+  let abortName := asyncAbortField
   let raiseTy : Term ← match raiseArg with
     | some t => pure t
     | none => `(IO.Error)
   let doneTy ← `(LeanIn.Async.CompletionOf $raiseTy $res)
-  let threadedInfo := threadedInfo ++ [(doneName, doneTy)]
+  let abortTy ← `(LeanIn.Async.AbortDestination)
+  let threadedInfo := authoredInfo ++ [(doneName, doneTy), (abortName, abortTy)]
   let threaded := threadedInfo.map (·.1)
   let items ← Lean.Elab.liftMacroM (parseItems body)
   let ctx : Ctx := { name := n.getId, conn := c.getId, done := some doneName, threaded := threaded,
@@ -1753,13 +1772,25 @@ elab_rules : command
     fun st => match st with
       $matchAlts:matchAlt*)
   Lean.Elab.Command.elabCommand stepCmd
-  let tfArgs := threaded.toArray.map (fun x => (mkIdent x : Term))
-  let s0app ← if tfArgs.isEmpty then `($(stIdent n.getId 0)) else `($(stIdent n.getId 0) $tfArgs*)
   let doneId := mkIdent doneName
+  let abortId := mkIdent abortName
+  let s0BaseArgs : List Term := authored.map (fun x => (mkIdent x : Term)) ++ [(doneId : Term)]
+  let unscoped : Term ← `(LeanIn.Async.AbortDestination.unscoped)
+  let publicS0Args : Array Term := (s0BaseArgs ++ [unscoped]).toArray
+  let publicS0 ← `($(stIdent n.getId 0) $publicS0Args*)
   let runCmd ← `($[$vis?:visibility]? def $runn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
       ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) : IO Unit :=
-    $stepn $(mkIdent c.getId) $s0app)
+    $stepn $(mkIdent c.getId) $publicS0)
   Lean.Elab.Command.elabCommand runCmd
+  -- The generated internal runner carrying the caller's abort destination; the public `run` above seeds
+  -- the default unscoped destination.
+  let runWithAbortn := mkIdent ((n.getId ++ `runWithAbort).eraseMacroScopes)
+  let withAbortS0Args : Array Term := (s0BaseArgs ++ [(abortId : Term)]).toArray
+  let withAbortS0 ← `($(stIdent n.getId 0) $withAbortS0Args*)
+  let runWithAbortCmd ← `($[$vis?:visibility]? def $runWithAbortn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+      ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) ($abortId : $abortTy) : IO Unit :=
+    $stepn $(mkIdent c.getId) $withAbortS0)
+  Lean.Elab.Command.elabCommand runWithAbortCmd
   -- The authored entry declaration: ordinary parameters, a result, and compiler-owned completion.
   let authoredArgs := authored.toArray.map (fun x => (mkIdent x : Term))
   let publicCmd ← `($[$vis?:visibility]? def $n:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
@@ -1771,9 +1802,10 @@ elab_rules : command
   if let some d := doc? then
     let declared := declaredName (← Lean.getEnv) (ctx.ns ++ n.getId)
     Lean.Elab.Command.liftTermElabM <| Lean.addDocString declared Syntax.missing d
-  -- The spawner: the completion cell holds the machine's `Except`, and both channels resolve it.
+  -- The spawner: the completion cell holds the machine's `Except`, and both channels resolve it. The child
+  -- starts through the public `run`, seeding its state 0 with `AbortDestination.unscoped`.
   let spawnn := mkIdent ((n.getId ++ `spawn).eraseMacroScopes)
-  let others := threadedInfo.dropLast
+  let others := authoredInfo
   let binders ← others.toArray.mapM (fun (x, t) => `(bracketedBinder| ($(mkIdent x) : $t)))
   let ids := others.toArray.map (fun (x, _) => (mkIdent x : Term))
   let pushId := mkIdent `push
@@ -1792,7 +1824,8 @@ elab_rules : command
       IO (LeanIn.Runtime.RawCell (Except $raiseTy $res)) := $body)
   Lean.Elab.Command.elabCommand spawnCmd
   -- The spawn-awaiter: the child starts through the executor's inject and its terminal step calls the
-  -- caller's own completion inline on its completing thread — no cell in the resume path.
+  -- caller's own completion inline on its completing thread — no cell in the resume path. It starts through
+  -- the public `run`, so the child's state 0 carries the default `AbortDestination.unscoped`.
   let spawnAwaitn := mkIdent ((n.getId ++ `spawnAwait).eraseMacroScopes)
   let spawnAwaitBody ← `(do
     ($pushId (LeanIn.Task.Item.ofAction

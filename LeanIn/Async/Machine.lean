@@ -15,7 +15,10 @@ naming the LeanIn runtime, so a second backend — `LeanIn.Async.StdAsync` — d
 
 The completion's failure channel is parameterized by the machine family's raise type `ε`: a machine
 declaring `raises E` ends through `CompletionOf E α`, while the `Completion α` abbrev keeps the
-`IO.Error`-raised shape every existing caller uses.
+`IO.Error`-raised shape every existing caller uses. A machine also carries an internal abort destination
+beside its completion: a transport abort's reason is always an `IO.Error` at every raise type `ε`, and it
+is delivered to an `AbortDestination` distinct from `CompletionOf.fail`, so it never maps into `ε` or
+enters the typed fail channel.
 
 A compiled body can also await a pending computation. `Machine.awaitOp` is that awaiting form stated
 neutrally: the route and the pending computation are the backend's, selected by an `Awaitable` instance, so
@@ -30,7 +33,8 @@ namespace LeanIn.Async
 
 /-- The two terminal channels of a compiled machine: a successful result and a raise of the machine's
 raise type `ε`. The callback syntax exposes this continuation directly; a result-bearing `async def`
-hides it behind the entry its backend generates. -/
+hides it behind the entry its backend generates. An abort is not one of these channels: it travels
+through the internal `AbortDestination` below. -/
 structure CompletionOf (ε : Type) (α : Type) where
   /-- Deliver the machine's result. -/
   done : α → IO Unit
@@ -39,6 +43,14 @@ structure CompletionOf (ε : Type) (α : Type) where
 
 /-- The `IO.Error`-raised completion, the compat surface for existing callers. -/
 abbrev Completion (α : Type) := CompletionOf IO.Error α
+
+/-- The internal destination of a transport abort's reason, distinct from `CompletionOf.fail`: always
+`IO.Error` at every machine raise type `ε`, never mapped into `ε` and never entering the typed fail
+channel. A compiled machine's state carries one so the destination survives suspension to cleanup. -/
+abbrev AbortDestination := IO.Error → IO Unit
+
+/-- The default abort destination: rethrow the abort reason at the resume site, unscoped. -/
+def AbortDestination.unscoped : AbortDestination := fun reason => throw reason
 
 /-- A compiled machine's neutral entry: the connection is the effect interface and the machine ends through
 `CompletionOf ε`. A generated `run` with its own parameters applied has this shape when the declaration's
