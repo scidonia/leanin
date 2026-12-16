@@ -13249,13 +13249,20 @@ recorded label/value and one arm per line, then one `mcinlining-summary` line ca
 private structure MiRecorder where
   caseName : String
   arms : IO.Ref Nat
+  quiet : Bool
 
 private def miRecorderNew (caseName : String) : IO MiRecorder := do
-  pure { caseName := caseName, arms := ← IO.mkRef 0 }
+  pure { caseName := caseName, arms := ← IO.mkRef 0, quiet := false }
+
+/-- A recorder whose arms are counted but not printed, used by the measurement arms so timing
+does not include trace output. -/
+private def miQuietRecorderNew (caseName : String) : IO MiRecorder := do
+  pure { caseName := caseName, arms := ← IO.mkRef 0, quiet := true }
 
 private def miRecord (rec : MiRecorder) (label value : String) : IO Unit := do
-  IO.println s!"mcinlining-step|case={rec.caseName}|step={label}|value={value}"
-  (← IO.getStdout).flush
+  unless rec.quiet do
+    IO.println s!"mcinlining-step|case={rec.caseName}|step={label}|value={value}"
+    (← IO.getStdout).flush
   rec.arms.modify (· + 1)
 
 private def miFinish (rec : MiRecorder) : IO Unit := do
@@ -13498,37 +13505,467 @@ private def runMiSharedHelper (side : McPairSide) (rec : MiRecorder) : IO Unit :
   | .error err =>
       throw (IO.userError s!"machine-inlining: shared-helper: failed with {mcErrorName err}")
 
+-- The same Process.reap-shaped two-wrapper host compiled with computed inlining disabled, the kept
+-- arm paired against `miTwoWrapperHost` in the measurement driver.
+set_option LeanIn.Async.computedInlining false in
+private async def miTwoWrapperKeptHost (c : Unit)
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : MiRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback reapA : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (mcJoinAwait pubCell))
+    match published with
+    | some publishedTask =>
+        let activeTask : LeanIn.Task.Task Unit := publishedTask
+        let _join : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "join-wait" "published-task")))
+        let _cancel : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            LeanIn.Task.Task.cancel activeTask push ()
+            miArm rec "task-cancel" "requested"))
+        let _settledValue : Unit := await
+          (LeanIn.Async.awaitOp push (mcJoinAwait activeTask.cell))
+        let _settled : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "task-settled" "settled")))
+        let handle? : Option McHandle := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            let held ← slot.get
+            match held with
+            | none =>
+                miRecord rec "slot-read" "none"
+                pure none
+            | some _ =>
+                miRecord rec "slot-read" "handle"
+                pure held))
+        match handle? with
+        | none =>
+            let _returned : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "reap-return" "clean")))
+            return ()
+        | some _ =>
+            let _teardown : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "teardown" "refused")))
+            throw McSessionError.teardownRefused
+    | none =>
+        throw McSessionError.sessionRefused
+  callback reapB : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (mcJoinAwait pubCell))
+    match published with
+    | some publishedTask =>
+        let activeTask : LeanIn.Task.Task Unit := publishedTask
+        let _join : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "join-wait" "published-task")))
+        let _cancel : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            LeanIn.Task.Task.cancel activeTask push ()
+            miArm rec "task-cancel" "requested"))
+        let _settledValue : Unit := await
+          (LeanIn.Async.awaitOp push (mcJoinAwait activeTask.cell))
+        let _settled : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "task-settled" "settled")))
+        let handle? : Option McHandle := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            let held ← slot.get
+            match held with
+            | none =>
+                miRecord rec "slot-read" "none"
+                pure none
+            | some _ =>
+                miRecord rec "slot-read" "handle"
+                pure held))
+        match handle? with
+        | none =>
+            let _returned : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "reap-return" "clean")))
+            return ()
+        | some _ =>
+            let _teardown : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "teardown" "refused")))
+            throw McSessionError.teardownRefused
+    | none =>
+        throw McSessionError.sessionRefused
+  await (callback reapA)
+  let _afterA : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (miArm rec "wrapper-a-done" "returned")))
+  await (callback reapB)
+  let _hostDone : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (miArm rec "host-done" "completed")))
+  return ()
+
+/-- Exported kept two-suspension callback capturing a large array used only before the first
+suspension; the retained capture-lifetime control. -/
+async def miCaptureHost (c : Unit) (big : Array Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) (steps : IO.Ref Nat) : Unit raises McSessionError := do
+  let _unit := c
+  callback work : Unit := do
+    let before : Nat := big.size
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + before))))
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + 1))))
+    return ()
+  await (callback work)
+  return ()
+
+/-- The small-capture arm of the capture-lifetime measurement: same body shape with a scalar capture. -/
+async def miCaptureSmallHost (c : Unit) (small : Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) (steps : IO.Ref Nat) : Unit raises McSessionError := do
+  let _unit := c
+  callback work : Unit := do
+    let before : Nat := small
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + before))))
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + 1))))
+    return ()
+  await (callback work)
+  return ()
+
+-- The same large-capture two-suspension host compiled with dead-capture pruning enabled.
+set_option LeanIn.Async.pruneDeadCaptures true in
+async def miCapturePrunedHost (c : Unit) (big : Array Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) (steps : IO.Ref Nat) : Unit raises McSessionError := do
+  let _unit := c
+  callback work : Unit := do
+    let before : Nat := big.size
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + before))))
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + 1))))
+    return ()
+  await (callback work)
+  return ()
+
+/-- Recursion control: the callback uses the capture before its first suspension and its `recurse`
+jumps back to state 0, which needs the capture, so later states must retain it under pruning too. -/
+async def miCaptureRecurseHost (c : Unit) (big : Array Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) (steps : IO.Ref Nat) : Unit raises McSessionError := do
+  let _unit := c
+  callback poll : Unit := do
+    let before : Nat := big.size
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + before))))
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + 1))))
+    if before == 0 then
+      recurse
+    else
+      return ()
+  await (callback poll)
+  return ()
+
+/-- Private small merge-sweep host: one callback with four sequential suspensions, inlined at the
+default bound 0. -/
+private async def miSweepSmallInlineHost (c : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises McSessionError := do
+  let _unit := c
+  callback step : Unit := do
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    return ()
+  await (callback step)
+  return ()
+
+-- Private small merge-sweep kept arm: positive merge bound 2 keeps the four-state callback.
+set_option LeanIn.Async.mergeBound 2 in
+private async def miSweepSmallBoundHost (c : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises McSessionError := do
+  let _unit := c
+  callback step : Unit := do
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    return ()
+  await (callback step)
+  return ()
+
+/-- Private medium merge-sweep host: one callback with eight sequential suspensions, inlined at the
+default bound 0. -/
+private async def miSweepMediumInlineHost (c : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises McSessionError := do
+  let _unit := c
+  callback step : Unit := do
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    return ()
+  await (callback step)
+  return ()
+
+-- Private medium merge-sweep kept arm: positive merge bound 2 keeps the eight-state callback.
+set_option LeanIn.Async.mergeBound 2 in
+private async def miSweepMediumBoundHost (c : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises McSessionError := do
+  let _unit := c
+  callback step : Unit := do
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    return ()
+  await (callback step)
+  return ()
+
+/-- Private large merge-sweep host: one callback with sixteen sequential suspensions, inlined at the
+default bound 0. -/
+private async def miSweepLargeInlineHost (c : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises McSessionError := do
+  let _unit := c
+  callback step : Unit := do
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    return ()
+  await (callback step)
+  return ()
+
+-- Private large merge-sweep kept arm: positive merge bound 2 keeps the sixteen-state callback.
+set_option LeanIn.Async.mergeBound 2 in
+private async def miSweepLargeBoundHost (c : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises McSessionError := do
+  let _unit := c
+  callback step : Unit := do
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    return ()
+  await (callback step)
+  return ()
+
+/-- Fail a measurement arm loudly when its host did not complete cleanly. -/
+private def miExpectOk (what : String) : Except McSessionError Unit → IO Unit
+  | .ok () => pure ()
+  | .error err => throw (IO.userError s!"machine-inlining: {what}: failed with {mcErrorName err}")
+
+/-- One fresh-executor run of the inlined or kept two-wrapper host, with trace output silenced. -/
+private def miTwoWrapperOnce (inlined : Bool) (rec : MiRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let (pubCell, slot) ← mcReapSetup "reap-clean"
+  let act :=
+    if inlined then miTwoWrapperHost () pubCell slot push rec
+    else miTwoWrapperKeptHost () pubCell slot push rec
+  let outcome ← LeanIn.Runtime.run e act
+  miExpectOk (if inlined then "bench two-wrapper inlined" else "bench two-wrapper kept") outcome
+
+/-- One fresh-executor run of one merge-sweep shape in its inlined or bound-kept arm. -/
+private def miSweepOnce (shape : String) (inlined : Bool) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let act ← match shape, inlined with
+    | "merge-small", true => pure (miSweepSmallInlineHost () push)
+    | "merge-small", false => pure (miSweepSmallBoundHost () push)
+    | "merge-medium", true => pure (miSweepMediumInlineHost () push)
+    | "merge-medium", false => pure (miSweepMediumBoundHost () push)
+    | "merge-large", true => pure (miSweepLargeInlineHost () push)
+    | "merge-large", false => pure (miSweepLargeBoundHost () push)
+    | _, _ => throw (IO.userError s!"machine-inlining: unknown sweep shape {shape}")
+  let outcome ← LeanIn.Runtime.run e act
+  miExpectOk s!"bench {shape} {if inlined then "inlined" else "bound-kept"}" outcome
+
+/-- One fresh-executor run of a capture-lifetime host arm. -/
+private def miCaptureArm (which : String) (big : Array Nat) (small : Nat)
+    (steps : IO.Ref Nat) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let act ← match which with
+    | "retained" => pure (miCaptureHost () big push steps)
+    | "pruned" => pure (miCapturePrunedHost () big push steps)
+    | "small" => pure (miCaptureSmallHost () small push steps)
+    | "recurse" => pure (miCaptureRecurseHost () big push steps)
+    | _ => throw (IO.userError s!"machine-inlining: unknown capture arm {which}")
+  let outcome ← LeanIn.Runtime.run e act
+  miExpectOk s!"capture {which}" outcome
+
+/-- Paired interleaved batches: warm both arms, then alternate arm A and arm B per pair
+(`A/B/A/B…`), returning each arm's minimum batch elapsed nanoseconds. -/
+private def miPairedMin (iterations pairs : Nat) (armA armB : IO Unit) : IO (Nat × Nat) := do
+  for _ in List.range 2 do armA
+  for _ in List.range 2 do armB
+  let mut minA : Nat := 0
+  let mut minB : Nat := 0
+  for _ in List.range pairs do
+    let t0 ← IO.monoNanosNow
+    for _ in List.range iterations do armA
+    let t1 ← IO.monoNanosNow
+    let a := t1 - t0
+    let t2 ← IO.monoNanosNow
+    for _ in List.range iterations do armB
+    let t3 ← IO.monoNanosNow
+    let b := t3 - t2
+    if minA == 0 || a < minA then minA := a
+    if minB == 0 || b < minB then minB := b
+  pure (minA, minB)
+
+/-- Print the paired-arm measurement record for one shape: per-arm minima over the stated iteration
+count, the paired ratio from those minima, and the host load average before and after the run. -/
+private def miBenchShape (shape armAName armBName : String) (iterations pairs : Nat)
+    (armA armB : IO Unit) : IO Unit := do
+  let loadBefore ← loadAvg
+  let (minA, minB) ← miPairedMin iterations pairs armA armB
+  let loadAfter ← loadAvg
+  let perA := minA / iterations
+  let perB := minB / iterations
+  let ratio := (perB * 1000) / (max 1 perA)
+  IO.println s!"mcinlining-bench|shape={shape}|arm={armAName}|pairs={pairs}|iterations={iterations}|warmupIterations=2|minElapsedNs={minA}|minNsPerOp={perA}|load={loadBefore}"
+  IO.println s!"mcinlining-bench|shape={shape}|arm={armBName}|pairs={pairs}|iterations={iterations}|warmupIterations=2|minElapsedNs={minB}|minNsPerOp={perB}|load={loadBefore}"
+  IO.println s!"mcinlining-bench-pair|shape={shape}|armA={armAName}|armB={armBName}|armAMinNsPerOp={perA}|armBMinNsPerOp={perB}|ratioBOverApermille={ratio}|pairs={pairs}|iterations={iterations}|loadBefore={loadBefore}|loadAfter={loadAfter}"
+  (← IO.getStdout).flush
+
+/-- Parse the bench flags: `--iterations N` and `--pairs P`, both positive, any order. -/
+private def miBenchArgsAux (args : List String) (iterations pairs : Nat) :
+    Option (Nat × Nat) :=
+  match args with
+  | [] => some (iterations, pairs)
+  | "--iterations" :: v :: rest =>
+      match v.toNat? with
+      | some n => if n == 0 then none else miBenchArgsAux rest n pairs
+      | none => none
+  | "--pairs" :: v :: rest =>
+      match v.toNat? with
+      | some p => if p == 0 then none else miBenchArgsAux rest iterations p
+      | none => none
+  | _ => none
+
+private def miBenchUsage : IO UInt32 := do
+  IO.eprintln "controls --machine-inlining bench [--iterations N] [--pairs P]"
+  (← IO.getStderr).flush
+  return 2
+
+/-- Measurement mode `--machine-inlining bench`: paired interleaved runtime-cost arms in one
+invocation for the two-wrapper inlined/kept hosts, the merge-bound sweep shapes, and the
+capture-lifetime retained/pruned arms. Prints deterministic records and exits 0; timing values are
+measurements, never assertions, and a host or setup failure exits 2 with a stderr diagnostic. -/
+private def miBench (args : List String) : IO UInt32 := do
+  match miBenchArgsAux args 10 5 with
+  | none => miBenchUsage
+  | some (iterations, pairs) =>
+      try
+        let recIn ← miQuietRecorderNew "bench-two-wrapper-inlined"
+        let recKept ← miQuietRecorderNew "bench-two-wrapper-kept"
+        miBenchShape "two-wrapper" "inlined" "kept" iterations pairs
+          (miTwoWrapperOnce true recIn) (miTwoWrapperOnce false recKept)
+        miBenchShape "merge-small" "inlined" "bound-kept" iterations pairs
+          (miSweepOnce "merge-small" true) (miSweepOnce "merge-small" false)
+        miBenchShape "merge-medium" "inlined" "bound-kept" iterations pairs
+          (miSweepOnce "merge-medium" true) (miSweepOnce "merge-medium" false)
+        miBenchShape "merge-large" "inlined" "bound-kept" iterations pairs
+          (miSweepOnce "merge-large" true) (miSweepOnce "merge-large" false)
+        let big : Array Nat := Array.replicate 1024 1
+        let small : Nat := 4
+        let stepsRetained ← IO.mkRef (0 : Nat)
+        let stepsPruned ← IO.mkRef (0 : Nat)
+        miBenchShape "capture-prune" "retained" "pruned" iterations pairs
+          (miCaptureArm "retained" big small stepsRetained)
+          (miCaptureArm "pruned" big small stepsPruned)
+        return 0
+      catch e =>
+        IO.eprintln s!"machine-inlining bench setup failure: {e}"
+        (← IO.getStderr).flush
+        return 2
+
+/-- Runtime control mode `--machine-inlining capture`: run the capture-lifetime hosts once each on
+a fresh single-carrier executor and print deterministic step-sum records. The state-type dumps are
+taken by `#print` on the same declarations. -/
+private def miCaptureMode : IO UInt32 := do
+  try
+    let big : Array Nat := Array.replicate 1024 1
+    let small : Nat := 4
+    let cases : List (String × String × Array Nat × Nat) := [
+      ("capture-retained", "retained", big, small),
+      ("capture-small", "small", big, small),
+      ("capture-pruned", "pruned", big, small),
+      ("capture-recurse", "recurse", big, small)]
+    for (caseName, arm, bigArg, smallArg) in cases do
+      let steps ← IO.mkRef (0 : Nat)
+      miCaptureArm arm bigArg smallArg steps
+      let total ← steps.get
+      IO.println s!"mcinlining-capture|case={caseName}|arm={arm}|steps={total}|outcome=ok"
+      (← IO.getStdout).flush
+    return 0
+  catch e =>
+    IO.eprintln s!"machine-inlining capture setup failure: {e}"
+    (← IO.getStderr).flush
+    return 2
+
+private def miRunUsage : IO UInt32 := do
+  IO.eprintln "controls --machine-inlining <two-wrapper-clean|two-wrapper-teardown|shared-helper> --side <compiled|reference> | run <case> --side <compiled|reference> | bench [--iterations N --pairs P] | capture"
+  (← IO.getStderr).flush
+  return 2
+
+private def miRunCase (caseName side : String) : IO UInt32 := do
+  let caseAllowed :=
+    match caseName with
+    | "two-wrapper-clean" | "two-wrapper-teardown" => true
+    | "shared-helper" => side == "compiled"
+    | _ => false
+  if caseAllowed then
+    match McPairSide.parse? side with
+    | some pairSide =>
+        let rec ← miRecorderNew caseName
+        match caseName with
+        | "two-wrapper-clean" => runMiTwoWrapper false pairSide rec
+        | "two-wrapper-teardown" => runMiTwoWrapper true pairSide rec
+        | "shared-helper" => runMiSharedHelper pairSide rec
+        | _ => throw (IO.userError s!"machine-inlining: unknown case {caseName}")
+        miFinish rec
+        return 0
+    | none => miRunUsage
+  else miRunUsage
+
 /-- Controls mode `--machine-inlining <two-wrapper-clean|two-wrapper-teardown|shared-helper> --side
-<compiled|reference>`: run one compiled or reference machine-inlining control, printing its
-deterministic trace and arm summary. Unknown, missing or unsupported arguments exit 2 with a stderr
+<compiled|reference> | run <case> --side <compiled|reference> | bench [--iterations N --pairs P] |
+capture`: run one compiled or reference machine-inlining control, the paired measurement driver, or
+the capture-lifetime controls. Unknown, missing or unsupported arguments exit 2 with a stderr
 diagnostic and no trace stdout. -/
 def machineInlining (args : List String) : IO UInt32 := do
-  let parsed : Option (String × McPairSide) :=
-    match args with
-    | [caseName, "--side", side] =>
-        let caseAllowed :=
-          match caseName with
-          | "two-wrapper-clean" | "two-wrapper-teardown" => true
-          | "shared-helper" => side == "compiled"
-          | _ => false
-        if caseAllowed then
-          (McPairSide.parse? side).map (fun pairSide => (caseName, pairSide))
-        else none
-    | _ => none
-  match parsed with
-  | none =>
-      IO.eprintln "controls --machine-inlining <two-wrapper-clean|two-wrapper-teardown|shared-helper> --side <compiled|reference>"
-      (← IO.getStderr).flush
-      return 2
-  | some (caseName, side) =>
-      let rec ← miRecorderNew caseName
-      match caseName with
-      | "two-wrapper-clean" => runMiTwoWrapper false side rec
-      | "two-wrapper-teardown" => runMiTwoWrapper true side rec
-      | "shared-helper" => runMiSharedHelper side rec
-      | _ => throw (IO.userError s!"machine-inlining: unknown case {caseName}")
-      miFinish rec
-      return 0
+  match args with
+  | "bench" :: rest => miBench rest
+  | ["capture"] => miCaptureMode
+  | "run" :: [caseName, "--side", side] => miRunCase caseName side
+  | [caseName, "--side", side] => miRunCase caseName side
+  | _ => miRunUsage
 
 /-! ## Parked-lane attach (`--parked-lane PK1|PK2|PK3|PK4`) -/
 

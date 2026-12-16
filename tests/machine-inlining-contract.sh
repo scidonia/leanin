@@ -29,9 +29,9 @@ cd "$repo_root" || {
 
 scenario="${1:-}"
 case "$scenario" in
-  MI1 | MI2 | MI5) ;;
+  MI1 | MI2 | MI3 | MI4 | MI5) ;;
   *)
-    printf 'usage: %s MI1|MI2|MI5\n' "$0" >&2
+    printf 'usage: %s MI1|MI2|MI3|MI4|MI5\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -1620,8 +1620,837 @@ EOF
   printf 'MI5 ok: both two-wrapper callbacks inlined with no separate families and paired byte-identically with the reference CPS traces on the clean (12 arms) and teardown (6 arms, no host-done) paths; the shared-helper callback kept its family and ran its 12-arm compiled transcript; unsupported invocations exit 2 with stderr and empty stdout\n'
 }
 
+# --- MI3/MI4 shared helpers ------------------------------------------------
+
+# mi_arrows <flattened-type> — split a flattened arrow type on top-level ` → ` only, one alternative per line.
+mi_arrows() {
+  printf '%s\n' "$1" | awk '{
+    s = $0
+    n = length(s)
+    depth = 0
+    start = 1
+    i = 1
+    while (i <= n) {
+      c = substr(s, i, 1)
+      if (c == "(") { depth = depth + 1; i = i + 1; continue }
+      if (c == ")") { depth = depth - 1; i = i + 1; continue }
+      if (depth == 0 && substr(s, i, 3) == " → ") {
+        print substr(s, start, i - start)
+        i = i + 3
+        start = i
+        continue
+      }
+      i = i + 1
+    }
+    print substr(s, start)
+  }'
+}
+
+# mi_fields_equal <actual-newlines> <expected>... — true when the field list has exactly the expected entries.
+mi_fields_equal() {
+  local actual="$1"
+  shift
+  local -a want=("$@") got=()
+  mapfile -t got <<<"$actual"
+  [ "${#got[@]}" -eq "${#want[@]}" ] || return 1
+  local i
+  for i in "${!want[@]}"; do
+    [ "${got[$i]}" = "${want[$i]}" ] || return 1
+  done
+  return 0
+}
+
+# mi_ctor_field_types <st-block> <constructor-name> — print the parsed field types of one constructor,
+# one per line, excluding the constructor's result type.
+mi_ctor_field_types() {
+  local st_block="$1" ctor="$2" raw flat
+  raw="$(printf '%s\n' "$st_block" | awk -v ctor="$ctor" '
+    index($0, ctor " : ") == 1 { on = 1; print; next }
+    on && $0 !~ /^ / { exit }
+    on { print }
+  ')"
+  [ -n "$raw" ] || return 1
+  flat="$(mi_flat "$raw")"
+  case "$flat" in
+    "$ctor : "*)
+      flat="${flat#"$ctor : "}"
+      ;;
+    *) return 1 ;;
+  esac
+  local -a parts=()
+  mapfile -t parts < <(mi_arrows "$flat")
+  [ "${#parts[@]}" -ge 1 ] || return 1
+  local i
+  for ((i = 0; i < ${#parts[@]} - 1; i++)); do
+    printf '%s\n' "${parts[$i]}"
+  done
+}
+
+# mi_write_size_probe <file> <spec-lines> — write a scratch module importing the actual Control module
+# whose meta env probe emits one deterministic `mi-size|...` record per (shape, arm, host) entry.
+mi_write_size_probe() {
+  local file="$1" specs="$2"
+  cat >"$file" <<EOF
+module
+public import LeanIn
+public import LeanIn.Test.Control
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  let specs : List (String × String × String) := [
+$specs
+  ]
+  for (shape, arm, host) in specs do
+    let mut decls : Nat := 0
+    let mut states : Nat := 0
+    let mut fields : Nat := 0
+    let mut typeBytes : Nat := 0
+    for (n, ci) in env.constants.toList do
+      if (n.toString.splitOn host).length > 1 then
+        decls := decls + 1
+        typeBytes := typeBytes + (toString ci.type).toUTF8.size
+        match ci with
+        | .ctorInfo _ =>
+            let rec countForalls (e : Expr) (acc : Nat) : Nat :=
+              match e with
+              | .forallE _ _ b _ => countForalls b (acc + 1)
+              | _ => acc
+            states := states + 1
+            fields := fields + countForalls ci.type 0
+        | _ => pure ()
+    logInfo m!"mi-size|shape={shape}|arm={arm}|decls={decls}|states={states}|fields={fields}|typeBytes={typeBytes}"
+EOF
+}
+
+# --- MI3 --------------------------------------------------------------------
+
+mi3_probe_ok() {
+  local file="$1"
+  local -a raw=() recs=()
+  local -A node_states=()
+  local line rest kind decl node states i
+  mapfile -t raw < <(grep -o 'async-inlining|.*' "$file" || true)
+  for line in "${raw[@]}"; do
+    case "$line" in
+      'async-inlining|'*) rest="${line#async-inlining|}" ;;
+      *) return 1 ;;
+    esac
+    decl="$(field decl "$rest" 2>/dev/null || true)"
+    [ -n "$decl" ] || return 1
+    case "$decl" in
+      MiBound.overBoundHost | MiBound.underBoundHost | MiBound.defaultHost) recs+=("$rest") ;;
+    esac
+  done
+  [ "${#recs[@]}" -eq 9 ] || return 1
+  local -a want_decl=(MiBound.overBoundHost MiBound.overBoundHost MiBound.overBoundHost MiBound.underBoundHost MiBound.underBoundHost MiBound.underBoundHost MiBound.defaultHost MiBound.defaultHost MiBound.defaultHost)
+  local -a want_kind=(graph node policy graph node policy graph node policy)
+  for i in "${!recs[@]}"; do
+    rest="${recs[$i]}"
+    kind="$(field kind "$rest" 2>/dev/null || true)"
+    decl="$(field decl "$rest" 2>/dev/null || true)"
+    [ "$kind" = "${want_kind[$i]}" ] || return 1
+    [ "$decl" = "${want_decl[$i]}" ] || return 1
+    node="${decl}.work"
+    case "$kind" in
+      graph)
+        record_is "$rest" kind decl unit roots nodes || return 1
+        [ "$(field unit "$rest")" = callback-declaration ] || return 1
+        [ "$(field roots "$rest")" = "-" ] || return 1
+        [ "$(field nodes "$rest")" = 1 ] || return 1
+        ;;
+      node)
+        record_is "$rest" kind decl node uses exported states captures || return 1
+        [ "$(field node "$rest")" = "$node" ] || return 1
+        [ "$(field uses "$rest")" = 1 ] || return 1
+        [ "$(field exported "$rest")" = false ] || return 1
+        states="$(field states "$rest" 2>/dev/null || true)"
+        [ -n "$states" ] || return 1
+        case "$states" in 0* | *[!0-9]*) return 1 ;; esac
+        [ "$(field captures "$rest")" = "rec,push" ] || return 1
+        node_states["$node"]="$states"
+        ;;
+      policy)
+        record_is "$rest" kind decl node decision reason bound merge || return 1
+        [ "$(field node "$rest")" = "$node" ] || return 1
+        [ "$(field merge "$rest")" = "${node_states[$node]:-}" ] || return 1
+        case "$i" in
+          2)
+            [ "$(field decision "$rest")" = keep ] || return 1
+            [ "$(field reason "$rest")" = merge-bound-exceeded ] || return 1
+            [ "$(field bound "$rest")" = 1 ] || return 1
+            [ "${node_states[$node]:-0}" -gt 1 ] || return 1
+            ;;
+          5)
+            [ "$(field decision "$rest")" = inline ] || return 1
+            [ "$(field reason "$rest")" = single-use-local ] || return 1
+            [ "$(field bound "$rest")" = 1 ] || return 1
+            [ "${node_states[$node]:-}" = 1 ] || return 1
+            ;;
+          8)
+            [ "$(field decision "$rest")" = inline ] || return 1
+            [ "$(field reason "$rest")" = single-use-local ] || return 1
+            [ "$(field bound "$rest")" = unbounded ] || return 1
+            [ "${node_states[$node]:-0}" -gt 1 ] || return 1
+            ;;
+        esac
+        ;;
+      *) return 1 ;;
+    esac
+  done
+  local dump
+  dump="$(cat "$file")"
+  mi_family_blocks_present "$dump" MiBound.overBoundHost work || return 1
+  mi_family_blocks_absent "$dump" MiBound.underBoundHost work || return 1
+  mi_family_blocks_absent "$dump" MiBound.defaultHost work || return 1
+  mi_host_blocks_present "$dump" MiBound.overBoundHost || return 1
+  mi_host_blocks_present "$dump" MiBound.underBoundHost || return 1
+  mi_host_blocks_present "$dump" MiBound.defaultHost || return 1
+  return 0
+}
+
+mi3_size_ok() {
+  local file="$1"
+  local -a lines=()
+  local -A d=() s=() f=()
+  local i rest shape arm k val
+  mapfile -t lines < <(grep -o 'mi-size|.*' "$file" || true)
+  [ "${#lines[@]}" -eq 8 ] || return 1
+  local -a want_shape=(two-wrapper two-wrapper merge-small merge-small merge-medium merge-medium merge-large merge-large)
+  local -a want_arm=(inline kept inline bound inline bound inline bound)
+  for i in "${!lines[@]}"; do
+    case "${lines[$i]}" in
+      'mi-size|'*) rest="${lines[$i]#mi-size|}" ;;
+      *) return 1 ;;
+    esac
+    record_is "$rest" shape arm decls states fields typeBytes || return 1
+    shape="$(field shape "$rest")"
+    arm="$(field arm "$rest")"
+    [ "$shape" = "${want_shape[$i]}" ] || return 1
+    [ "$arm" = "${want_arm[$i]}" ] || return 1
+    for k in decls states fields typeBytes; do
+      val="$(field "$k" "$rest")"
+      case "$val" in 0* | *[!0-9]*) return 1 ;; esac
+    done
+    d["$shape:$arm"]="$(field decls "$rest")"
+    s["$shape:$arm"]="$(field states "$rest")"
+    f["$shape:$arm"]="$(field fields "$rest")"
+  done
+  local shape a b
+  for shape in two-wrapper merge-small merge-medium merge-large; do
+    case "$shape" in
+      two-wrapper) a=inline; b=kept ;;
+      *) a=inline; b=bound ;;
+    esac
+    [ "${d[$shape:$a]}" -lt "${d[$shape:$b]}" ] || return 1
+    [ "${s[$shape:$a]}" -lt "${s[$shape:$b]}" ] || return 1
+    [ "${f[$shape:$a]}" -lt "${f[$shape:$b]}" ] || return 1
+  done
+  return 0
+}
+
+mi3_detector_controls() {
+  local template="$tmp/mi3.template" canonical="$tmp/mi3.dump" near="$tmp/mi3-near.dump"
+  local size_canonical="$tmp/mi3-size.dump" size_near="$tmp/mi3-size-near.dump"
+
+  cat >"$template" <<'EOF'
+async-inlining|kind=graph|decl=MiBound.overBoundHost|unit=callback-declaration|roots=-|nodes=1
+async-inlining|kind=node|decl=MiBound.overBoundHost|node=MiBound.overBoundHost.work|uses=1|exported=false|states=2|captures=rec,push
+async-inlining|kind=policy|decl=MiBound.overBoundHost|node=MiBound.overBoundHost.work|decision=keep|reason=merge-bound-exceeded|bound=1|merge=2
+async-inlining|kind=graph|decl=MiBound.underBoundHost|unit=callback-declaration|roots=-|nodes=1
+async-inlining|kind=node|decl=MiBound.underBoundHost|node=MiBound.underBoundHost.work|uses=1|exported=false|states=1|captures=rec,push
+async-inlining|kind=policy|decl=MiBound.underBoundHost|node=MiBound.underBoundHost.work|decision=inline|reason=single-use-local|bound=1|merge=1
+async-inlining|kind=graph|decl=MiBound.defaultHost|unit=callback-declaration|roots=-|nodes=1
+async-inlining|kind=node|decl=MiBound.defaultHost|node=MiBound.defaultHost.work|uses=1|exported=false|states=2|captures=rec,push
+async-inlining|kind=policy|decl=MiBound.defaultHost|node=MiBound.defaultHost.work|decision=inline|reason=single-use-local|bound=unbounded|merge=2
+mi-decl|name=MiBound.overBoundHost.work.St|status=present
+mi-decl|name=MiBound.overBoundHost.work.@STEP@|status=present
+mi-decl|name=MiBound.overBoundHost.work.run|status=present
+private inductive MiBound.overBoundHost.work.St : Type
+number of parameters: 0
+constructors:
+MiBound.overBoundHost.work.St.s0 : String → MiBound.overBoundHost.work.St
+private def MiBound.overBoundHost.work.@STEP@ : Unit → MiBound.overBoundHost.work.St → IO Unit :=
+fun c x => x
+private def MiBound.overBoundHost.work.run : Unit → IO Unit :=
+fun c => MiBound.overBoundHost.work.@STEP@ c (MiBound.overBoundHost.work.St.s0 "x")
+mi-decl|name=MiBound.underBoundHost.work.St|status=absent
+mi-decl|name=MiBound.underBoundHost.work.@STEP@|status=absent
+mi-decl|name=MiBound.underBoundHost.work.run|status=absent
+mi-decl|name=MiBound.defaultHost.work.St|status=absent
+mi-decl|name=MiBound.defaultHost.work.@STEP@|status=absent
+mi-decl|name=MiBound.defaultHost.work.run|status=absent
+private inductive MiBound.overBoundHost.St : Type
+number of parameters: 0
+constructors:
+MiBound.overBoundHost.St.s0 : String → MiBound.overBoundHost.St
+private def MiBound.overBoundHost.@STEP@ : Unit → MiBound.overBoundHost.St → IO Unit :=
+fun c x => x
+private def MiBound.overBoundHost.run : Unit → IO Unit :=
+fun c => MiBound.overBoundHost.@STEP@ c (MiBound.overBoundHost.St.s0 "x")
+private inductive MiBound.underBoundHost.St : Type
+number of parameters: 0
+constructors:
+MiBound.underBoundHost.St.s0 : String → MiBound.underBoundHost.St
+private def MiBound.underBoundHost.@STEP@ : Unit → MiBound.underBoundHost.St → IO Unit :=
+fun c x => x
+private def MiBound.underBoundHost.run : Unit → IO Unit :=
+fun c => MiBound.underBoundHost.@STEP@ c (MiBound.underBoundHost.St.s0 "x")
+private inductive MiBound.defaultHost.St : Type
+number of parameters: 0
+constructors:
+MiBound.defaultHost.St.s0 : String → MiBound.defaultHost.St
+private def MiBound.defaultHost.@STEP@ : Unit → MiBound.defaultHost.St → IO Unit :=
+fun c x => x
+private def MiBound.defaultHost.run : Unit → IO Unit :=
+fun c => MiBound.defaultHost.@STEP@ c (MiBound.defaultHost.St.s0 "x")
+EOF
+  sed 's/@STEP@/step/g' "$template" >"$canonical"
+  mi3_probe_ok "$canonical" ||
+    setup_error "MI3: the probe detector rejected a well-formed canonical dump" \
+      "the detector's own control, not the MI3 Then"
+
+  sed 's/MiBound.defaultHost.work|decision=inline|reason=single-use-local|bound=unbounded/MiBound.defaultHost.work|decision=inline|reason=single-use-local|bound=1/' \
+    "$canonical" >"$near"
+  if mi3_probe_ok "$near"; then
+    setup_error "MI3: the probe detector accepted a swapped default bound value" \
+      "the detector's own control, not the MI3 Then"
+  fi
+  sed 's/MiBound.underBoundHost.work|decision=inline/MiBound.underBoundHost.work|decision=keep/' "$canonical" >"$near"
+  if mi3_probe_ok "$near"; then
+    setup_error "MI3: the probe detector accepted a wrong decision on the under-bound host" \
+      "the detector's own control, not the MI3 Then"
+  fi
+  sed 's/MiBound.overBoundHost.work|decision=keep|reason=merge-bound-exceeded|bound=1|merge=2/MiBound.overBoundHost.work|decision=keep|reason=merge-bound-exceeded|bound=1|merge=3/' \
+    "$canonical" >"$near"
+  if mi3_probe_ok "$near"; then
+    setup_error "MI3: the probe detector accepted a policy merge differing from its node states" \
+      "the detector's own control, not the MI3 Then"
+  fi
+  sed 's/name=MiBound.underBoundHost.work.St|status=absent/name=MiBound.underBoundHost.work.St|status=present/' \
+    "$canonical" >"$near"
+  if mi3_probe_ok "$near"; then
+    setup_error "MI3: the probe detector accepted a callback family present for an inlined arm" \
+      "the detector's own control, not the MI3 Then"
+  fi
+  sed 's/name=MiBound.overBoundHost.work.St|status=present/name=MiBound.overBoundHost.work.St|status=absent/' \
+    "$canonical" >"$near"
+  if mi3_probe_ok "$near"; then
+    setup_error "MI3: the probe detector accepted a callback family absent for a kept arm" \
+      "the detector's own control, not the MI3 Then"
+  fi
+  sed 's/MiBound\./MiScratch./g' "$canonical" >"$near"
+  if mi3_probe_ok "$near"; then
+    setup_error "MI3: the probe detector accepted a substituted scratch report" \
+      "the detector's own control, not the MI3 Then"
+  fi
+
+  cat >"$size_canonical" <<'EOF'
+mi-size|shape=two-wrapper|arm=inline|decls=18|states=16|fields=116|typeBytes=19046
+mi-size|shape=two-wrapper|arm=kept|decls=24|states=18|fields=130|typeBytes=18878
+mi-size|shape=merge-small|arm=inline|decls=6|states=4|fields=15|typeBytes=2462
+mi-size|shape=merge-small|arm=bound|decls=9|states=5|fields=19|typeBytes=2917
+mi-size|shape=merge-medium|arm=inline|decls=10|states=8|fields=31|typeBytes=5096
+mi-size|shape=merge-medium|arm=bound|decls=13|states=9|fields=35|typeBytes=5383
+mi-size|shape=merge-large|arm=inline|decls=18|states=16|fields=63|typeBytes=11318
+mi-size|shape=merge-large|arm=bound|decls=21|states=17|fields=67|typeBytes=11097
+EOF
+  mi3_size_ok "$size_canonical" ||
+    setup_error "MI3: the size detector rejected well-formed canonical size records" \
+      "the detector's own control, not the MI3 Then"
+  sed 's/arm=inline|decls=18|states=16|fields=116|typeBytes=19046/arm=inline|decls=24|states=16|fields=116|typeBytes=19046/' \
+    "$size_canonical" >"$size_near"
+  if mi3_size_ok "$size_near"; then
+    setup_error "MI3: the size detector accepted a non-strict declaration count" \
+      "the detector's own control, not the MI3 Then"
+  fi
+  sed 's/shape=merge-small|arm=inline|decls=6|states=4|fields=15/shape=merge-small|arm=inline|decls=6|states=5|fields=15/' \
+    "$size_canonical" >"$size_near"
+  if mi3_size_ok "$size_near"; then
+    setup_error "MI3: the size detector accepted a non-strict state count" \
+      "the detector's own control, not the MI3 Then"
+  fi
+  sed 's/shape=merge-large|arm=inline|decls=18|states=16|fields=63/shape=merge-large|arm=inline|decls=18|states=16|fields=67/' \
+    "$size_canonical" >"$size_near"
+  if mi3_size_ok "$size_near"; then
+    setup_error "MI3: the size detector accepted a non-strict field count" \
+      "the detector's own control, not the MI3 Then"
+  fi
+  sed -e '1s/arm=inline/arm=TMP/' -e '2s/arm=kept/arm=inline/' -e '1s/arm=TMP/arm=kept/' \
+    "$size_canonical" >"$size_near"
+  if mi3_size_ok "$size_near"; then
+    setup_error "MI3: the size detector accepted swapped inline/kept arm names" \
+      "the detector's own control, not the MI3 Then"
+  fi
+  sed 's/typeBytes=19046/typeBytes=notanumber/' "$size_canonical" >"$size_near"
+  if mi3_size_ok "$size_near"; then
+    setup_error "MI3: the size detector accepted a nonnumeric typeBytes field" \
+      "the detector's own control, not the MI3 Then"
+  fi
+  sed '1d' "$size_canonical" >"$size_near"
+  if mi3_size_ok "$size_near"; then
+    setup_error "MI3: the size detector accepted a missing size record" \
+      "the detector's own control, not the MI3 Then"
+  fi
+  printf 'MI3 control: the probe detector accepted the canonical report/declaration dump and rejected swapped bound values, a wrong decision, a policy merge mismatch, a family present for an inlined arm, a family absent for a kept arm and a substituted report; the size detector accepted canonical records and rejected non-strict declaration/state/field counts, swapped arms, a nonnumeric typeBytes field and a missing record\n'
+}
+
+check_mi3() {
+  local probe="$tmp/mi3-probe.lean" out="$tmp/mi3.out"
+  local size_probe="$tmp/mi3-size.lean" size_out="$tmp/mi3-size.out" status=0
+  mi3_detector_controls
+  build_controls MI3
+
+  cat >"$probe" <<'EOF'
+module
+
+public import LeanIn
+public import LeanIn.Async
+
+open LeanIn
+
+namespace MiBound
+
+public section
+
+inductive MiErr where
+  | refused
+
+instance : LeanIn.Runtime.IntoRaise MiErr where
+  ofIOError _ := .refused
+
+instance : LeanIn.Runtime.OutOfRaise MiErr where
+  toIOError
+    | .refused => .userError "MiErr.refused"
+
+structure Recorder where
+  label : String
+
+def Recorder.note (_ : Recorder) (_ : String) : IO Unit := pure ()
+
+end
+
+set_option LeanIn.Async.mergeBound 1 in
+set_option LeanIn.Async.reportInlining true in
+private async def overBoundHost (c : Unit) (rec : Recorder)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises MiErr := do
+  let _u := c
+  callback work : Unit := do
+    let _a : Unit := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (rec.note "first")))
+    let _b : Unit := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (rec.note "second")))
+    return ()
+  await (callback work)
+  return ()
+
+set_option LeanIn.Async.mergeBound 1 in
+set_option LeanIn.Async.reportInlining true in
+private async def underBoundHost (c : Unit) (rec : Recorder)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises MiErr := do
+  let _u := c
+  callback work : Unit := do
+    let _a : Unit := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (rec.note "only")))
+    return ()
+  await (callback work)
+  return ()
+
+set_option LeanIn.Async.reportInlining true in
+private async def defaultHost (c : Unit) (rec : Recorder)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises MiErr := do
+  let _u := c
+  callback work : Unit := do
+    let _a : Unit := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (rec.note "one")))
+    let _b : Unit := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (rec.note "two")))
+    return ()
+  await (callback work)
+  return ()
+
+end MiBound
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  for wanted in [
+      `MiBound.overBoundHost.work.St,
+      `MiBound.overBoundHost.work.step,
+      `MiBound.overBoundHost.work.run,
+      `MiBound.overBoundHost.St,
+      `MiBound.overBoundHost.step,
+      `MiBound.overBoundHost.run,
+      `MiBound.underBoundHost.work.St,
+      `MiBound.underBoundHost.work.step,
+      `MiBound.underBoundHost.work.run,
+      `MiBound.underBoundHost.St,
+      `MiBound.underBoundHost.step,
+      `MiBound.underBoundHost.run,
+      `MiBound.defaultHost.work.St,
+      `MiBound.defaultHost.work.step,
+      `MiBound.defaultHost.work.run,
+      `MiBound.defaultHost.St,
+      `MiBound.defaultHost.step,
+      `MiBound.defaultHost.run] do
+    let s := wanted.toString
+    let id := mkIdent wanted
+    let resolved? ← try
+        let n ← Lean.resolveGlobalConstNoOverload id
+        pure (some n)
+      catch _ => pure none
+    match resolved? with
+    | some n =>
+        logInfo m!"mi-decl|name={s}|status=present"
+        let stx ← `(#print $(mkIdent n))
+        elabCommand stx
+    | none =>
+        logInfo m!"mi-decl|name={s}|status=absent"
+EOF
+
+  timeout "$build_watchdog_seconds" lake env lean "$probe" >"$out" 2>&1 || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "MI3: the merge-bound probe elaboration did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$status" -ne 0 ]; then
+    then_failed "MI3 Then: the LeanIn.Async.mergeBound option and async-inlining report lines are absent at this revision (probe elaboration exited $status)" \
+      "probe errors:" "$(grep -E 'error|Unknown option' "$out" | head -20 || true)" \
+      "$(tail -n 20 "$out")"
+  fi
+  if [ "$(grep -c '^.*async-inlining|' "$out" || true)" -eq 0 ]; then
+    then_failed "MI3 Then: the merge-bound probe elaborated but emitted zero async-inlining| report lines" \
+      "$(tail -n 60 "$out")"
+  fi
+  if ! mi3_probe_ok "$out"; then
+    then_failed "MI3 Then: the report and generated declarations do not bind default bound=unbounded inline, bound=1 over-bound keep merge-bound-exceeded and bound=1 under-bound inline single-use-local with matching merge states" \
+      "report lines:" "$(grep -o 'async-inlining|.*' "$out" || true)" \
+      "declaration status lines:" "$(grep '^mi-decl|' "$out" || true)"
+  fi
+
+  mi_write_size_probe "$size_probe" '    ("two-wrapper", "inline", "miTwoWrapperHost"),
+    ("two-wrapper", "kept", "miTwoWrapperKeptHost"),
+    ("merge-small", "inline", "miSweepSmallInlineHost"),
+    ("merge-small", "bound", "miSweepSmallBoundHost"),
+    ("merge-medium", "inline", "miSweepMediumInlineHost"),
+    ("merge-medium", "bound", "miSweepMediumBoundHost"),
+    ("merge-large", "inline", "miSweepLargeInlineHost"),
+    ("merge-large", "bound", "miSweepLargeBoundHost")'
+  status=0
+  timeout "$build_watchdog_seconds" lake env lean "$size_probe" >"$size_out" 2>&1 || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "MI3: the generated-size probe did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$status" -ne 0 ]; then
+    then_failed "MI3 Then: the generated-size probe did not elaborate (exit $status)" \
+      "$(tail -n 60 "$size_out")"
+  fi
+  if ! mi3_size_ok "$size_out"; then
+    then_failed "MI3 Then: the mi-size records do not pair every inline arm with strictly fewer declarations, states and fields than its kept/bound arm" \
+      "$(grep -o 'mi-size|.*' "$size_out" || true)"
+  fi
+  printf 'MI3 ok: default bound is unbounded and inlines; mergeBound 1 keeps the over-bound multi-suspension callback with merge-bound-exceeded and inlines the one-state callback; all four inline arms have strictly fewer declarations, states and fields than their kept/bound arms\n'
+  grep -o 'mi-size|.*' "$size_out" || true
+}
+
+# --- MI4 --------------------------------------------------------------------
+
+mi4_dump_ok() {
+  local file="$1" dump="" st_block s0 s1
+  dump="$(cat "$file")"
+  local -a base_fields=("Array Nat" "(LeanIn.Task.Item → BaseIO Unit)" "IO.Ref Nat" "(Unit → IO Unit)" "(LeanIn.Test.McSessionError → IO Unit)" "LeanIn.Async.AbortDestination")
+  local -a small_fields=("Nat" "(LeanIn.Task.Item → BaseIO Unit)" "IO.Ref Nat" "(Unit → IO Unit)" "(LeanIn.Test.McSessionError → IO Unit)" "LeanIn.Async.AbortDestination")
+  local -a pruned_s1_fields=("(LeanIn.Task.Item → BaseIO Unit)" "IO.Ref Nat" "(Unit → IO Unit)" "(LeanIn.Test.McSessionError → IO Unit)" "LeanIn.Async.AbortDestination")
+  local -a recurse_s1_fields=("Array Nat" "(LeanIn.Task.Item → BaseIO Unit)" "IO.Ref Nat" "(Unit → IO Unit)" "(LeanIn.Test.McSessionError → IO Unit)" "LeanIn.Async.AbortDestination" "Nat")
+
+  st_block="$(mi_cb_st_block "$dump" LeanIn.Test.miCaptureHost work)"
+  [ -n "$st_block" ] || return 1
+  s0="$(mi_ctor_field_types "$st_block" LeanIn.Test.miCaptureHost.work.St.s0 || true)"
+  s1="$(mi_ctor_field_types "$st_block" LeanIn.Test.miCaptureHost.work.St.s1 || true)"
+  mi_fields_equal "$s0" "${base_fields[@]}" || return 1
+  mi_fields_equal "$s1" "${base_fields[@]}" || return 1
+
+  st_block="$(mi_cb_st_block "$dump" LeanIn.Test.miCaptureSmallHost work)"
+  [ -n "$st_block" ] || return 1
+  s0="$(mi_ctor_field_types "$st_block" LeanIn.Test.miCaptureSmallHost.work.St.s0 || true)"
+  s1="$(mi_ctor_field_types "$st_block" LeanIn.Test.miCaptureSmallHost.work.St.s1 || true)"
+  mi_fields_equal "$s0" "${small_fields[@]}" || return 1
+  mi_fields_equal "$s1" "${small_fields[@]}" || return 1
+
+  st_block="$(mi_cb_st_block "$dump" LeanIn.Test.miCapturePrunedHost work)"
+  [ -n "$st_block" ] || return 1
+  s0="$(mi_ctor_field_types "$st_block" LeanIn.Test.miCapturePrunedHost.work.St.s0 || true)"
+  s1="$(mi_ctor_field_types "$st_block" LeanIn.Test.miCapturePrunedHost.work.St.s1 || true)"
+  mi_fields_equal "$s0" "${base_fields[@]}" || return 1
+  mi_fields_equal "$s1" "${pruned_s1_fields[@]}" || return 1
+
+  st_block="$(mi_cb_st_block "$dump" LeanIn.Test.miCaptureRecurseHost poll)"
+  [ -n "$st_block" ] || return 1
+  s0="$(mi_ctor_field_types "$st_block" LeanIn.Test.miCaptureRecurseHost.poll.St.s0 || true)"
+  s1="$(mi_ctor_field_types "$st_block" LeanIn.Test.miCaptureRecurseHost.poll.St.s1 || true)"
+  mi_fields_equal "$s0" "${base_fields[@]}" || return 1
+  mi_fields_equal "$s1" "${recurse_s1_fields[@]}" || return 1
+  return 0
+}
+
+mi4_size_ok() {
+  local file="$1"
+  local -a lines=()
+  local -A d=() s=() f=()
+  local i rest shape arm k val
+  mapfile -t lines < <(grep -o 'mi-size|.*' "$file" || true)
+  [ "${#lines[@]}" -eq 4 ] || return 1
+  local -a want_arm=(retained small pruned recurse)
+  for i in "${!lines[@]}"; do
+    case "${lines[$i]}" in
+      'mi-size|'*) rest="${lines[$i]#mi-size|}" ;;
+      *) return 1 ;;
+    esac
+    record_is "$rest" shape arm decls states fields typeBytes || return 1
+    [ "$(field shape "$rest")" = capture ] || return 1
+    arm="$(field arm "$rest")"
+    [ "$arm" = "${want_arm[$i]}" ] || return 1
+    for k in decls states fields typeBytes; do
+      val="$(field "$k" "$rest")"
+      case "$val" in 0* | *[!0-9]*) return 1 ;; esac
+    done
+    d["$arm"]="$(field decls "$rest")"
+    s["$arm"]="$(field states "$rest")"
+    f["$arm"]="$(field fields "$rest")"
+  done
+  [ "${d[retained]}" = "${d[small]}" ] && [ "${d[retained]}" = "${d[pruned]}" ] && [ "${d[retained]}" = "${d[recurse]}" ] || return 1
+  [ "${s[retained]}" = "${s[small]}" ] && [ "${s[retained]}" = "${s[pruned]}" ] && [ "${s[retained]}" = "${s[recurse]}" ] || return 1
+  [ "${f[small]}" = "${f[retained]}" ] || return 1
+  [ "${f[retained]}" = "$((${f[pruned]} + 1))" ] || return 1
+  [ "${f[recurse]}" = "$((${f[retained]} + 1))" ] || return 1
+  return 0
+}
+
+mi4_capture_ok() {
+  local file="$1"
+  local -a lines=()
+  local i rest
+  mapfile -t lines <"$file"
+  [ "${#lines[@]}" -eq 4 ] || return 1
+  local -a want_case=(capture-retained capture-small capture-pruned capture-recurse)
+  local -a want_arm=(retained small pruned recurse)
+  local -a want_steps=(1025 5 1025 1025)
+  for i in "${!lines[@]}"; do
+    case "${lines[$i]}" in
+      'mcinlining-capture|'*) rest="${lines[$i]#mcinlining-capture|}" ;;
+      *) return 1 ;;
+    esac
+    record_is "$rest" case arm steps outcome || return 1
+    [ "$(field case "$rest")" = "${want_case[$i]}" ] || return 1
+    [ "$(field arm "$rest")" = "${want_arm[$i]}" ] || return 1
+    [ "$(field steps "$rest")" = "${want_steps[$i]}" ] || return 1
+    [ "$(field outcome "$rest")" = ok ] || return 1
+  done
+  return 0
+}
+
+mi4_detector_controls() {
+  local canonical="$tmp/mi4-dump.dump" near="$tmp/mi4-dump-near.dump"
+  local size_canonical="$tmp/mi4-size.dump" size_near="$tmp/mi4-size-near.dump"
+  local cap_canonical="$tmp/mi4-capture.dump" cap_near="$tmp/mi4-capture-near.dump"
+  local cap_base="Array Nat → (LeanIn.Task.Item → BaseIO Unit) → IO.Ref Nat → (Unit → IO Unit) → (LeanIn.Test.McSessionError → IO Unit) → LeanIn.Async.AbortDestination → "
+  local small_base="Nat → (LeanIn.Task.Item → BaseIO Unit) → IO.Ref Nat → (Unit → IO Unit) → (LeanIn.Test.McSessionError → IO Unit) → LeanIn.Async.AbortDestination → "
+
+  cat >"$canonical" <<EOF
+inductive LeanIn.Test.miCaptureHost.work.St : Type
+number of parameters: 0
+constructors:
+LeanIn.Test.miCaptureHost.work.St.s1 : ${cap_base}LeanIn.Test.miCaptureHost.work.St
+LeanIn.Test.miCaptureHost.work.St.s0 : ${cap_base}LeanIn.Test.miCaptureHost.work.St
+inductive LeanIn.Test.miCaptureSmallHost.work.St : Type
+number of parameters: 0
+constructors:
+LeanIn.Test.miCaptureSmallHost.work.St.s1 : ${small_base}LeanIn.Test.miCaptureSmallHost.work.St
+LeanIn.Test.miCaptureSmallHost.work.St.s0 : ${small_base}LeanIn.Test.miCaptureSmallHost.work.St
+inductive LeanIn.Test.miCapturePrunedHost.work.St : Type
+number of parameters: 0
+constructors:
+LeanIn.Test.miCapturePrunedHost.work.St.s1 : (LeanIn.Task.Item → BaseIO Unit) → IO.Ref Nat → (Unit → IO Unit) → (LeanIn.Test.McSessionError → IO Unit) → LeanIn.Async.AbortDestination → LeanIn.Test.miCapturePrunedHost.work.St
+LeanIn.Test.miCapturePrunedHost.work.St.s0 : ${cap_base}LeanIn.Test.miCapturePrunedHost.work.St
+inductive LeanIn.Test.miCaptureRecurseHost.poll.St : Type
+number of parameters: 0
+constructors:
+LeanIn.Test.miCaptureRecurseHost.poll.St.s1 : ${cap_base}Nat → LeanIn.Test.miCaptureRecurseHost.poll.St
+LeanIn.Test.miCaptureRecurseHost.poll.St.s0 : ${cap_base}LeanIn.Test.miCaptureRecurseHost.poll.St
+EOF
+  mi4_dump_ok "$canonical" ||
+    setup_error "MI4: the state-dump detector rejected a well-formed canonical dump" \
+      "the detector's own control, not the MI4 Then"
+  sed 's/LeanIn.Test.miCaptureHost.work.St.s0 : Array Nat →/LeanIn.Test.miCaptureHost.work.St.s0 : Bool →/' \
+    "$canonical" >"$near"
+  if mi4_dump_ok "$near"; then
+    setup_error "MI4: the state-dump detector accepted a default host state 0 missing Array Nat" \
+      "the detector's own control, not the MI4 Then"
+  fi
+  sed 's/LeanIn.Test.miCaptureHost.work.St.s1 : Array Nat →/LeanIn.Test.miCaptureHost.work.St.s1 : Bool →/' \
+    "$canonical" >"$near"
+  if mi4_dump_ok "$near"; then
+    setup_error "MI4: the state-dump detector accepted a default host state 1 missing Array Nat" \
+      "the detector's own control, not the MI4 Then"
+  fi
+  sed 's/LeanIn.Test.miCapturePrunedHost.work.St.s1 : (LeanIn.Task.Item/LeanIn.Test.miCapturePrunedHost.work.St.s1 : Array Nat → (LeanIn.Task.Item/' \
+    "$canonical" >"$near"
+  if mi4_dump_ok "$near"; then
+    setup_error "MI4: the state-dump detector accepted a pruned host state 1 still carrying Array Nat" \
+      "the detector's own control, not the MI4 Then"
+  fi
+  sed 's/LeanIn.Test.miCaptureRecurseHost.poll.St.s1 : Array Nat →/LeanIn.Test.miCaptureRecurseHost.poll.St.s1 : Bool →/' \
+    "$canonical" >"$near"
+  if mi4_dump_ok "$near"; then
+    setup_error "MI4: the state-dump detector accepted a recursion control state 1 dropping Array Nat" \
+      "the detector's own control, not the MI4 Then"
+  fi
+
+  cat >"$size_canonical" <<'EOF'
+mi-size|shape=capture|arm=retained|decls=48|states=3|fields=17|typeBytes=19771
+mi-size|shape=capture|arm=small|decls=48|states=3|fields=17|typeBytes=19700
+mi-size|shape=capture|arm=pruned|decls=48|states=3|fields=16|typeBytes=19833
+mi-size|shape=capture|arm=recurse|decls=48|states=3|fields=18|typeBytes=20700
+EOF
+  mi4_size_ok "$size_canonical" ||
+    setup_error "MI4: the capture size detector rejected well-formed canonical size records" \
+      "the detector's own control, not the MI4 Then"
+  sed 's/arm=pruned|decls=48|states=3|fields=16/arm=pruned|decls=48|states=3|fields=17/' "$size_canonical" >"$size_near"
+  if mi4_size_ok "$size_near"; then
+    setup_error "MI4: the capture size detector accepted retained and pruned with equal field counts" \
+      "the detector's own control, not the MI4 Then"
+  fi
+  sed 's/arm=pruned|decls=48|states=3|fields=16/arm=pruned|decls=48|states=3|fields=18/' "$size_canonical" >"$size_near"
+  if mi4_size_ok "$size_near"; then
+    setup_error "MI4: the capture size detector accepted a pruned field count greater than retained" \
+      "the detector's own control, not the MI4 Then"
+  fi
+  sed -e '1s/arm=retained/arm=TMP/' -e '3s/arm=pruned/arm=retained/' -e '1s/arm=TMP/arm=pruned/' \
+    "$size_canonical" >"$size_near"
+  if mi4_size_ok "$size_near"; then
+    setup_error "MI4: the capture size detector accepted swapped retained/pruned arms" \
+      "the detector's own control, not the MI4 Then"
+  fi
+  sed '3d' "$size_canonical" >"$size_near"
+  if mi4_size_ok "$size_near"; then
+    setup_error "MI4: the capture size detector accepted a missing pruned record" \
+      "the detector's own control, not the MI4 Then"
+  fi
+
+  cat >"$cap_canonical" <<'EOF'
+mcinlining-capture|case=capture-retained|arm=retained|steps=1025|outcome=ok
+mcinlining-capture|case=capture-small|arm=small|steps=5|outcome=ok
+mcinlining-capture|case=capture-pruned|arm=pruned|steps=1025|outcome=ok
+mcinlining-capture|case=capture-recurse|arm=recurse|steps=1025|outcome=ok
+EOF
+  mi4_capture_ok "$cap_canonical" ||
+    setup_error "MI4: the capture-record detector rejected canonical capture records" \
+      "the detector's own control, not the MI4 Then"
+  sed 's/steps=5|/steps=6|/' "$cap_canonical" >"$cap_near"
+  if mi4_capture_ok "$cap_near"; then
+    setup_error "MI4: the capture-record detector accepted a wrong small step count" \
+      "the detector's own control, not the MI4 Then"
+  fi
+  sed 's/case=capture-pruned|arm=pruned/case=capture-pruned|arm=retained/' "$cap_canonical" >"$cap_near"
+  if mi4_capture_ok "$cap_near"; then
+    setup_error "MI4: the capture-record detector accepted a swapped capture arm" \
+      "the detector's own control, not the MI4 Then"
+  fi
+  sed 's/outcome=ok/outcome=failed/' "$cap_canonical" >"$cap_near"
+  if mi4_capture_ok "$cap_near"; then
+    setup_error "MI4: the capture-record detector accepted a non-ok outcome" \
+      "the detector's own control, not the MI4 Then"
+  fi
+  sed '1d' "$cap_canonical" >"$cap_near"
+  if mi4_capture_ok "$cap_near"; then
+    setup_error "MI4: the capture-record detector accepted a missing capture record" \
+      "the detector's own control, not the MI4 Then"
+  fi
+  sed '1p' "$cap_canonical" >"$cap_near"
+  if mi4_capture_ok "$cap_near"; then
+    setup_error "MI4: the capture-record detector accepted a duplicated capture record" \
+      "the detector's own control, not the MI4 Then"
+  fi
+  printf 'MI4 control: the state-dump detector accepted the canonical dump and rejected missing Array Nat in default state 0/1, Array Nat retained in pruned state 1 and a recursion state dropping Array Nat; the size detector accepted canonical records and rejected equal/greater pruned fields, swapped arms and a missing record; the capture-record detector accepted the canonical records and rejected wrong steps, swapped arms, a bad outcome, a missing record and a duplicated record\n'
+}
+
+check_mi4() {
+  local probe="$tmp/mi4-dump.lean" dump_out="$tmp/mi4-dump.out"
+  local size_probe="$tmp/mi4-size.lean" size_out="$tmp/mi4-size.out"
+  local cap_out="$tmp/mi4-capture.out" cap_err="$tmp/mi4-capture.err" status=0
+  mi4_detector_controls
+  build_controls MI4
+
+  cat >"$probe" <<'EOF'
+module
+
+public import LeanIn
+public import LeanIn.Test.Control
+
+set_option LeanIn.Async.pruneDeadCaptures true in
+private def miPruneOptionProbe : Nat := 1
+
+#print LeanIn.Test.miCaptureHost.work.St
+#print LeanIn.Test.miCaptureSmallHost.work.St
+#print LeanIn.Test.miCapturePrunedHost.work.St
+#print LeanIn.Test.miCaptureRecurseHost.poll.St
+EOF
+  timeout "$build_watchdog_seconds" lake env lean "$probe" >"$dump_out" 2>&1 || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "MI4: the capture state-dump elaboration did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$status" -ne 0 ]; then
+    then_failed "MI4 Then: the LeanIn.Async.pruneDeadCaptures option and capture-lifetime state dumps are absent at this revision (probe elaboration exited $status)" \
+      "probe errors:" "$(grep -E 'error|Unknown option' "$dump_out" | head -20 || true)" \
+      "$(tail -n 20 "$dump_out")"
+  fi
+  if ! mi4_dump_ok "$dump_out"; then
+    then_failed "MI4 Then: the capture state dumps do not bind retained s0/s1 Array Nat, scalar small shape, pruned s1 dropping Array Nat with s0 retaining it, and recursion s1 retaining Array Nat and Nat" \
+      "$(cat "$dump_out")"
+  fi
+
+  mi_write_size_probe "$size_probe" '    ("capture", "retained", "miCaptureHost"),
+    ("capture", "small", "miCaptureSmallHost"),
+    ("capture", "pruned", "miCapturePrunedHost"),
+    ("capture", "recurse", "miCaptureRecurseHost")'
+  status=0
+  timeout "$build_watchdog_seconds" lake env lean "$size_probe" >"$size_out" 2>&1 || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "MI4: the capture generated-size probe did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$status" -ne 0 ]; then
+    then_failed "MI4 Then: the capture generated-size probe did not elaborate (exit $status)" \
+      "$(tail -n 60 "$size_out")"
+  fi
+  if ! mi4_size_ok "$size_out"; then
+    then_failed "MI4 Then: the capture mi-size records do not bind retained and pruned differing by exactly one field with the recursion control retaining its extra state field" \
+      "$(grep -o 'mi-size|.*' "$size_out" || true)"
+  fi
+
+  status=0
+  timeout "$watchdog_seconds" .lake/build/bin/controls --machine-inlining capture \
+    >"$cap_out" 2>"$cap_err" || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "MI4: controls --machine-inlining capture did not finish within ${watchdog_seconds}s"
+  fi
+  if [ "$status" -ne 0 ]; then
+    then_failed "MI4 Then: controls --machine-inlining capture exited $status, expected 0" \
+      "stdout: [$(cat "$cap_out")]" "stderr: [$(cat "$cap_err")]"
+  fi
+  if [ -s "$cap_err" ]; then
+    then_failed "MI4 Then: controls --machine-inlining capture wrote to stderr" \
+      "stderr: [$(cat "$cap_err")]"
+  fi
+  if ! mi4_capture_ok "$cap_out"; then
+    then_failed "MI4 Then: controls --machine-inlining capture output does not bind retained/small/pruned/recurse steps 1025/5/1025/1025 with outcome=ok" \
+      "stdout: [$(cat "$cap_out")]"
+  fi
+  printf 'MI4 ok: default retains Array Nat in callback s1, small is scalar Nat, opt-in pruning drops Array Nat from s1 while s0 retains it, and the recursion control retains Array Nat plus Nat in s1; retained and pruned sizes differ by one field; capture steps are 1025/5/1025/1025 with outcome=ok\n'
+  grep -o 'mi-size|.*' "$size_out" || true
+  printf '%s\n' "$(cat "$cap_out")"
+}
+
 case "$scenario" in
   MI1) check_mi1 ;;
   MI2) check_mi2 ;;
+  MI3) check_mi3 ;;
+  MI4) check_mi4 ;;
   MI5) check_mi5 ;;
 esac

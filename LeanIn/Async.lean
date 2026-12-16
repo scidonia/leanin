@@ -151,6 +151,12 @@ public meta register_option LeanIn.Async.mergeBound : Nat := {
   defValue := 0
   descr := "maximum callback state count eligible for inlining (0 applies no bound)" }
 
+/-- Drop threaded captures that are dead in a state from that state's fields for a family whose body
+contains no `recurse`; a family with a `recurse` keeps every threaded field in every state. -/
+public meta register_option LeanIn.Async.pruneDeadCaptures : Bool := {
+  defValue := false
+  descr := "drop dead threaded captures from states of a family without recurse" }
+
 namespace LeanIn.Async
 
 /-- **Suspend a compiled machine on a pending computation.** `push` is the executor's inject (the shared
@@ -594,6 +600,9 @@ private structure Ctx where
   wrapParams : Bool := false     -- bind fresh aliases for authored parameters at each state entry
   paramFields : List (Name × Term) := []  -- authored params (or callback captures) with types
   paramAliases : List (Name × Name) := [] -- authored/capture param -> fresh alias identifier
+  pruneDead : Bool := false      -- drop dead threaded captures from states of a family without recurse
+  mayRecurse : Bool := true      -- the family contains `recurse`, so every state keeps all threaded fields
+  alwaysThreaded : List Name := [] -- internal continuations always carried as fields
   inlineLive : List Name := []   -- caller variables the inlined continuation reads
   inlineRet : Option InlineRet := none  -- call-site return context while compiling an inlined callback
   loops : List LoopCtx := []    -- the enclosing `while` loops, innermost first
@@ -1239,6 +1248,17 @@ where
   | .doTry b _ h => callbackUsesInItems b ++ callbackUsesInItems h
   | _ => []
 
+/-- Whether an item tree contains a `recurse` jump that can reach state 0. -/
+private meta partial def hasRecurse (items : List Item) : Bool :=
+  items.any fun
+    | .recurse => true
+    | .if_ _ t e => hasRecurse t || hasRecurse e
+    | .match_ _ arms => arms.any (fun (_, b) => hasRecurse b)
+    | .while_ _ b => hasRecurse b
+    | .for_ _ _ b => hasRecurse b
+    | .doTry b _ h => hasRecurse b || hasRecurse h
+    | _ => false
+
 /-- Whether an item tree contains `recurse` or `halt`, which keep a callback out of inlining. -/
 private meta partial def hasUnsafeTerminator (items : List Item) : Bool :=
   items.any fun
@@ -1391,19 +1411,22 @@ private meta partial def inlineReachable (inlineNames : List Name)
     | none => []
   addUniqueNames direct nested
 
-/-- Wrap a compiled state body with fresh aliases for the authored parameters, bound before any local
-shadowing in the body: `let __alias := p; body`. -/
-private meta def wrapStateBody (ctx : Ctx) (body : Term) : CompileM Term := do
+/-- Wrap a compiled state body with fresh aliases for the authored parameters carried by that state's
+fields, bound before any local shadowing in the body: `let __alias := p; body`. A parameter the state
+does not carry has no alias binding. -/
+private meta def wrapStateBody (ctx : Ctx) (fields : List (Name × Term)) (body : Term) : CompileM Term := do
   if !ctx.wrapParams then pure body
   else
     let mut t : Term := body
     for (p, _) in ctx.paramFields do
-      match paramAlias? ctx.paramAliases p with
-      | some a =>
-        let pId := mkIdent p.eraseMacroScopes
-        let aId := mkIdent a
-        t ← `(let $aId := $pId; $t)
-      | none => pure ()
+      if fields.any (fun (f, _) => f.eraseMacroScopes == p.eraseMacroScopes) then
+        match paramAlias? ctx.paramAliases p with
+        | some a =>
+          let pId := mkIdent p.eraseMacroScopes
+          let aId := mkIdent a
+          t ← `(let $aId := $pId; $t)
+        | none => pure ()
+      else pure ()
     pure t
 
 /-- Allocate fresh names for a list of binders, dropping duplicates/anonymous names. -/
@@ -2092,6 +2115,17 @@ private meta def closeTail (ctx : Ctx) : List Item → MacroM Term
     `(let $(⟨pat⟩) : $ty := $(⟨s⟩); $t)
   | _ => Macro.throwError "async: only pure statements or a completion may follow `closeRaw`"
 
+/-- The type term a binding exposes for dependency analysis, when it carries one. -/
+private meta def bindTypeTerm? : Bind → Option Term
+  | .threaded ty => some ty
+  | .typed ty => some ty
+  | .chanRecvRes elem => some elem
+  | .spawnCell elem => some elem
+  | .spawnJoin elem => some elem
+  | .spawnAwaitRes r => some r
+  | .timeoutRes elem => some elem
+  | _ => none
+
 mutual
 /-- Compile an inlined completion callback at its single invocation site into the caller's state list,
 mapping `return e` to the call-site awaited binder and continuation and `throw e` to the caller's fail
@@ -2207,7 +2241,7 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
       pure (f, ← fieldTypeFor ctx f b hItems))
     let hFieldTys := (errField, ctx.raiseTy) :: hOtherTys
     let hBody ← compileBody ctx hItems scopeH
-    let hBody' ← wrapStateBody ctx hBody
+    let hBody' ← wrapStateBody ctx hFieldTys hBody
     addState { idx := hIdx, fields := hFieldTys, body := hBody' }
     let route : CatchRoute := { idx := hIdx, fields := hOther, types := hOtherTys }
     let bodyItems ← if (← endsTerminal ctx body) then pure body else pure (body ++ suffix)
@@ -2304,14 +2338,14 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
     let restNames := restScope.map (·.1)
     let restFields ← restScope.mapM (fun (n, b) => do pure (n, ← fieldTypeFor ctx n b rest))
     let restBody ← compileBody ctx rest restScope
-    let restBody' ← wrapStateBody ctx restBody
+    let restBody' ← wrapStateBody ctx restFields restBody
     addState { idx := rIdx, fields := restFields, body := restBody' }
     let ctx' := { ctx with
       loops := { head := lIdx, headFields := loopNames, exit := rIdx, exitFields := restNames } :: ctx.loops }
     let thenT ← compileBody ctx' (if (← endsTerminal ctx body) then body else body ++ [.goto lIdx loopNames]) loopScope
     let elseT ← jumpTerm ctx rIdx restNames
     let loopBody ← `(if $(⟨c⟩) then $thenT else $elseT)
-    let loopBody' ← wrapStateBody ctx' loopBody
+    let loopBody' ← wrapStateBody ctx' loopFields loopBody
     addState { idx := lIdx, fields := loopFields, body := loopBody' }
     jumpTerm ctx lIdx loopNames
   | .for_ x xs body :: rest => do
@@ -2379,7 +2413,7 @@ private meta partial def genState (ctx : Ctx) (rest : List Item) (scope : List (
     let b := scope.lookup f |>.getD .pureB
     pure (f, ← fieldTypeFor ctx f b rest))
   let body ← compileBody ctx rest (liveScope ctx rest scope)
-  let body' ← wrapStateBody ctx body
+  let body' ← wrapStateBody ctx fieldTys body
   addState { idx := idx, fields := fieldTys, body := body' }
   pure idx
 
@@ -2387,7 +2421,11 @@ private meta partial def genState (ctx : Ctx) (rest : List Item) (scope : List (
 declared in the signature and the same name used in the body can carry different macro scopes, which would
 otherwise drop a genuinely live variable from a state's fields. -/
 private meta partial def liveNames (ctx : Ctx) (rest : List Item) (scope : List (Name × Bind)) : List Name :=
-  let used := (usedInItems ctx.callbacks rest).map (·.eraseMacroScopes) ++ ctx.inlineLive
+  let usedRaw := (usedInItems ctx.callbacks rest).map (·.eraseMacroScopes) ++
+    ctx.inlineLive.map (·.eraseMacroScopes)
+  -- A use of a renamed parameter alias is a use of the authored parameter it aliases.
+  let used := usedRaw ++ (ctx.paramAliases.filterMap fun (p, a) =>
+    if usedRaw.contains a.eraseMacroScopes then some p.eraseMacroScopes else none)
   -- The fresh parameter aliases are rebound at each state's entry and are not state fields.
   let aliases := ctx.paramAliases.map (fun (_, a) => a.eraseMacroScopes)
   -- A catch handler's live fields are needed by any state inside the try extent: a throw or an await's
@@ -2395,12 +2433,49 @@ private meta partial def liveNames (ctx : Ctx) (rest : List Item) (scope : List 
   let routed := match ctx.failTo with
     | some route => route.fields.map (fun (n : Name) => n.eraseMacroScopes)
     | none => []
-  -- Threaded parameters are always live: a `recurse` from any state must be able to pass them all back to
-  -- state 0, so every state carries them whether or not its own body uses them.
-  scope.filter (fun (n, _) =>
+  -- A name mentioned in a parameter or catch-route type stays live as a field so dependent field types
+  -- remain in scope even when the state body never uses the value.
+  let termRefs (t : Term) : List Name :=
+    (syntaxIdents t.raw).map (·.eraseMacroScopes)
+  let typeRefs : List Name :=
+    (ctx.paramTys.flatMap fun (_, t) => termRefs t) ++
+    ((ctx.failTo.map fun r => r.types.flatMap fun (_, t) => termRefs t).getD [])
+  -- A threaded field stays live when the family can `recurse` to state 0 (which receives every threaded
+  -- field), when it is an internal continuation, or when a type term needs it; with pruning enabled and
+  -- without `recurse`, an otherwise unused capture is dead in this state and dropped.
+  let keepAllThreaded := !ctx.pruneDead || ctx.mayRecurse
+  let threadedIs (n : Name) : Bool :=
+    ctx.threaded.any (fun t => t.eraseMacroScopes == n.eraseMacroScopes)
+  let threadedLive (n : Name) : Bool :=
+    let nm := n.eraseMacroScopes
+    threadedIs n &&
+      (keepAllThreaded || typeRefs.contains nm ||
+       ctx.alwaysThreaded.any (fun t => t.eraseMacroScopes == nm))
+  let baseLive := scope.filter (fun (n, _) =>
       !aliases.contains n.eraseMacroScopes &&
-      (ctx.threaded.contains n || used.contains n.eraseMacroScopes ||
+      (threadedLive n || used.contains n.eraseMacroScopes ||
        routed.contains n.eraseMacroScopes)) |>.map (·.1)
+  let scopeNames := scope.map (fun (n, _) => n.eraseMacroScopes)
+  -- Close the live set over names mentioned in the types of live fields (an ascription may mention a
+  -- threaded parameter or another local), so every carried field's type remains expressible.
+  let rec closeTypes (fuel : Nat) (ls : List Name) : List Name :=
+    match fuel with
+    | 0 => ls
+    | fuel' + 1 =>
+      let extra := ls.flatMap fun n =>
+        let nm := n.eraseMacroScopes
+        match scope.find? (fun (m, _) => m.eraseMacroScopes == nm) with
+        | none => []
+        | some (_, b) =>
+          match bindTypeTerm? b with
+          | none => []
+          | some ty =>
+            (termRefs ty).filter fun r =>
+              scopeNames.contains r && !aliases.contains r && !ls.contains r
+      let ls' := ls ++ extra
+      if extra.isEmpty then ls else closeTypes fuel' ls'
+  let live := if !ctx.pruneDead then baseLive else closeTypes 64 baseLive
+  scope.filter (fun (n, _) => live.contains n) |>.map (·.1)
 
 /-- The scope restricted to the variables live into `rest`. -/
 private meta partial def liveScope (ctx : Ctx) (rest : List Item) (scope : List (Name × Bind)) : List (Name × Bind) :=
@@ -2461,6 +2536,7 @@ elab_rules : command
   let reportInlining : Bool := Lean.Option.get options LeanIn.Async.reportInlining
   let computedInliningOn : Bool := Lean.Option.get options LeanIn.Async.computedInlining
   let mergeBound : Nat := Lean.Option.get options LeanIn.Async.mergeBound
+  let pruneDeadCaptures : Bool := Lean.Option.get options LeanIn.Async.pruneDeadCaptures
   let items ← Lean.Elab.liftMacroM (parseItems body)
   let (cbDecls, parentItems) := splitCallbacks items
   if let some nm := firstCallbackInItems parentItems then
@@ -2519,7 +2595,9 @@ elab_rules : command
   let ctx : Ctx := { name := n.getId, conn := c.getId, done := some doneName, threaded := threaded,
                      paramTys := threadedInfo, env := ← Lean.getEnv, ns := curNs,
                      raiseTy := raiseTy, parent := declId, callbacks := cbSigs,
-                     callbackBodies := cbBodies, paramAliases := paramAliases }
+                     callbackBodies := cbBodies, paramAliases := paramAliases,
+                     pruneDead := pruneDeadCaptures, mayRecurse := hasRecurse parentItems,
+                     alwaysThreaded := [doneName, abortName] }
   let callChecks ← Lean.Elab.liftMacroM (machineCallChecks ctx parentItems)
   if !callChecks.isEmpty then
     Lean.Elab.Command.liftTermElabM do
@@ -2585,12 +2663,14 @@ elab_rules : command
                          env := ctx.env, ns := curNs, raiseTy := raiseTy, parent := declId,
                          callbacks := cbSigs, callbackBodies := cbBodies,
                          inlineCallbacks := reach, wrapParams := !reach.isEmpty,
-                         paramFields := sig.captures, paramAliases := paramAliases }
+                         paramFields := sig.captures, paramAliases := paramAliases,
+                         pruneDead := pruneDeadCaptures, mayRecurse := hasRecurse cb.body,
+                         alwaysThreaded := [doneName, failName, abortName] }
     let cbInitScope := cbThreadedInfo.map (fun (x, ty) => (x, .threaded ty))
     let cbS0 := cbThreadedInfo.map (fun (x, ty) => (x, ty))
     let act : CompileM Unit := do
       let bodyT ← compileBody cbCtx cb.body cbInitScope
-      let bodyT' ← wrapStateBody cbCtx bodyT
+      let bodyT' ← wrapStateBody cbCtx cbS0 bodyT
       addState { idx := 0, fields := cbS0, body := bodyT' }
     let ((), (_cbN, cbStatesRev, _ik)) ← Lean.Elab.liftMacroM (act.run (1, [], 0))
     let cbStates := cbStatesRev.reverse
@@ -2638,7 +2718,7 @@ elab_rules : command
     paramFields := authoredInfo }
   let compileAct : CompileM Unit := do
     let bodyT ← compileBody parentCtx parentItems initScope
-    let bodyT' ← wrapStateBody parentCtx bodyT
+    let bodyT' ← wrapStateBody parentCtx s0fields bodyT
     addState { idx := 0, fields := s0fields, body := bodyT' }
   let ((), (_n, statesRev, _nk)) ← Lean.Elab.liftMacroM (compileAct.run (1, [], 0))
   let allStates := statesRev.reverse

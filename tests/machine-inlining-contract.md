@@ -16,6 +16,8 @@ Run one scenario, from the repository root:
 ```sh
 nix develop -c bash tests/machine-inlining-contract.sh MI1
 nix develop -c bash tests/machine-inlining-contract.sh MI2
+nix develop -c bash tests/machine-inlining-contract.sh MI3
+nix develop -c bash tests/machine-inlining-contract.sh MI4
 nix develop -c bash tests/machine-inlining-contract.sh MI5
 ```
 
@@ -46,6 +48,30 @@ publication cell, fresh `Task.Cancel`/`Task.Task`, `IO.Ref` slot, fresh single-c
 clock, process, socket, network, model or external filesystem is reached. The compiled and reference sides
 are paired through the public `tracePair` executable (`tracePair record`/`pair`). The reference side for
 `shared-helper` and unknown or missing arguments exit `2` with a stderr diagnostic and no stdout trace.
+
+The capture-lifetime and measurement modes of the same driver are:
+
+```sh
+controls --machine-inlining capture
+```
+
+Each capture case prints one deterministic
+`mcinlining-capture|case=<case>|arm=<arm>|steps=<n>|outcome=ok` line for the retained, small, pruned and
+recursion arms over scripted in-process effects (`Array.replicate 1024 1`, `small = 4`, `IO.Ref Nat` step
+counter, fresh single-carrier executor); no timing is asserted.
+
+The measurement scenarios emit deterministic generated-size records from a scratch Lean module that
+imports `LeanIn.Test.Control` and inspects the environment:
+
+```text
+mi-size|shape=<shape>|arm=<inline|kept|bound|retained|small|pruned|recurse>|decls=<n>|states=<n>|fields=<n>|typeBytes=<n>
+```
+
+`decls` is the number of environment constants whose name contains the host declaration name, `states` is
+the number of state-constructor constants among them, `fields` is the total number of constructor fields of
+those state constructors, and `typeBytes` is the UTF-8 byte length of their type strings (recorded, not
+asserted). No timing assertion is made in any scenario; runtime cost is the separate
+`controls --machine-inlining bench` measurement record.
 
 Every scenario runs its detectors' self-controls inside the same invocation: a canonical well-formed
 declaration dump, report and transcript is accepted and near misses are rejected. A detector-control failure
@@ -251,3 +277,131 @@ the host step calling `.run`. The scenario's own Then structural assertion fails
 naming the present Process.reap-shaped `reapA`/`reapB` callback families (or `.run` calls), before any
 controls invocation. The base `controls` executable also lacks `--machine-inlining`, but the red is the
 structural assertion, not the missing dispatch.
+
+### MI3 — Merge-bound policy, option behavior, and the generated-size sweep over the actual Control hosts
+
+**Actor.** The compiler's `LeanIn.Async.mergeBound` option and `LeanIn.Async.reportInlining` report observed
+by a scratch client Lean probe declaring private single-use local callbacks under no bound, under
+`mergeBound 1` for an over-bound multi-suspension callback, and under `mergeBound 1` for a one-state
+callback; plus the fixture's deterministic generated-size probe reading the actual
+`LeanIn.Test.miSweep{Small,Medium,Large}{Inline,Bound}Host`,
+`LeanIn.Test.miTwoWrapperHost`/`miTwoWrapperKeptHost` environment declarations.
+
+**Boundary.** One invocation of `nix develop -c bash tests/machine-inlining-contract.sh MI3`. Setup builds
+`LeanIn` and `controls` (including `LeanIn.Test.Control`); the fixture elaborates the bounded scratch probe
+with `lake env lean`, parses its report lines and declaration dump, then elaborates the generated-size meta
+probe importing `LeanIn.Test.Control` and parses its `mi-size|...` records.
+
+**Given.** The scratch namespace `MiBound` declares `overBoundHost` (callback `work` with two sequential
+suspensions, states=2, under `mergeBound 1` and `reportInlining true`), `underBoundHost` (callback `work`
+with one suspension, states=1, under `mergeBound 1` and `reportInlining true`), and `defaultHost` (callback
+`work` with two suspensions, no `mergeBound`, under `reportInlining true`). The size probe reads the actual
+Control hosts: `miTwoWrapperHost` vs `miTwoWrapperKeptHost`, and each
+`miSweep{Small,Medium,Large}InlineHost` vs its `miSweep{Small,Medium,Large}BoundHost`.
+
+**When.** The scratch probe elaborates and its generated declarations are checked; the generated-size meta
+probe emits `mi-size` records for the eight actual Control hosts.
+
+**Then.**
+1. Default bound: `MiBound.defaultHost` report policy binds its node to `bound=unbounded`,
+   `decision=inline`, `reason=single-use-local`, `merge` equal to the node's positive `states` (>1), and its
+   callback `St`/`.step`/`.run` family is absent from the generated declarations.
+2. Explicit `mergeBound 1`: `MiBound.overBoundHost` keeps its callback family (`St`/`.step`/`.run` present)
+   and its policy binds the node to `decision=keep`, `reason=merge-bound-exceeded`, `bound=1`, `merge`
+   equal to the node's `states` (>1); `MiBound.underBoundHost` inlines (family absent) with
+   `decision=inline`, `reason=single-use-local`, `bound=1`, `merge=1`.
+3. Generated-size sweep: the fixture emits deterministic records
+   `mi-size|shape=<shape>|arm=<arm>|decls=<n>|states=<n>|fields=<n>|typeBytes=<n>` for
+   `two-wrapper` (`inline`/`kept`), `merge-small`, `merge-medium` and `merge-large` (`inline`/`bound`),
+   and asserts strictly fewer declarations, strictly fewer state constructors and strictly fewer fields in
+   every inline arm than its paired kept/bound arm; `typeBytes` is recorded without being asserted equal.
+   Observed on S2: `two-wrapper` 18/16/116 vs 24/18/130; `merge-small` 6/4/15 vs 9/5/19; `merge-medium`
+   10/8/31 vs 13/9/35; `merge-large` 18/16/63 vs 21/17/67.
+
+Detector self-controls accept a canonical report/declaration dump and size set and reject swapped bound
+values, a wrong decision, a policy merge differing from node states, a family present for an inlined arm, a
+family absent for a kept arm, a substituted scratch report, non-strict declaration/state/field counts,
+swapped arms, a nonnumeric `typeBytes` field and a missing size record. No timing is asserted.
+
+**Why.** A positive merge bound is an explicit opt-in policy: it must keep an over-bound callback with the
+named reason while leaving the default unbounded, and the deterministic generated-size counts must show
+that inlining reduces declarations, states and fields across the sweep without asserting runtime cost here.
+
+**Reachability.** `new surface` at base `facf304dd455f583f7281aa921250d06cad8df0d`.
+
+**Base observation.** At base `facf304` in an isolated throwaway extract, elaborating the scratch probe
+fails at the unknown option `LeanIn.Async.mergeBound` with zero `async-inlining|` lines, and base
+`LeanIn/Test/Control.lean` has no `miSweep*`, `miTwoWrapperKeptHost` or `mi-size` surface (the report and
+bound options are S1/S2 additions). The fixture classifies that as the scenario's absence observation
+(exit `1`), not an assertion red and not a setup failure. Detector-validity control: the existing
+byte-pinned `tests/machine-composition/mc-dump.lean` elaborated at base through the same `lake env lean`
+detector exits `0` and prints generated declarations. Equivalent-exposure check: a search over base
+`LeanIn/`, `tests/` and `docs/` for `mergeBound`, `merge-bound-exceeded`, `miSweep`, `mi-size` and
+`pruneDeadCaptures` finds no surface, while an affirmative needle search for
+`machine-composition`/`machineComposition` finds existing hits. No cut is staged; the approved contract is
+pinned green on the final bytes.
+
+### MI4 — Capture-lifetime comparison: retained default, opt-in pruning, and the recursion control
+
+**Actor.** The compiled public capture controls in `LeanIn.Test.Control` (`miCaptureHost` large-capture
+default, `miCaptureSmallHost` scalar-capture arm, `miCapturePrunedHost` with `pruneDeadCaptures true`,
+`miCaptureRecurseHost` recursion control), their generated state types observed by a scratch elaboration
+probe importing `LeanIn.Test.Control`, the fixture's deterministic size probe for these hosts, and the
+public `controls --machine-inlining capture` mode.
+
+**Boundary.** One invocation of `nix develop -c bash tests/machine-inlining-contract.sh MI4`. Setup builds
+`LeanIn` and `controls`; the fixture elaborates the scratch dump module importing `LeanIn.Test.Control`,
+parses the generated `St` constructor field types, elaborates the capture size meta probe, and runs
+`.lake/build/bin/controls --machine-inlining capture`, parsing its four capture records.
+
+**Given.** The scratch dump module sets `LeanIn.Async.pruneDeadCaptures true` only around a dummy
+declaration (to observe the option surface without changing imported declarations) and `#print`s
+`LeanIn.Test.miCaptureHost.work.St`, `.miCaptureSmallHost.work.St`, `.miCapturePrunedHost.work.St` and
+`.miCaptureRecurseHost.poll.St`. The four capture hosts each run over scripted in-process effects
+(`Array.replicate 1024 1`, `small = 4`, a `steps : IO.Ref Nat` counter, fresh single-carrier executor).
+
+**When.** The dump probe elaborates and its constructor field types are parsed; the size probe emits
+`mi-size|shape=capture|arm=<retained|small|pruned|recurse>|...` records; `controls --machine-inlining
+capture` runs all four hosts once each.
+
+**Then.**
+1. Default retention: `miCaptureHost.work.St` state `s0` and post-first-suspension state `s1` each carry the
+   `Array Nat` field (field list `Array Nat`, push, `IO.Ref Nat`, done, fail, abort destination).
+   `miCaptureSmallHost.work.St` has the same state shape with scalar `Nat` as its first field instead of
+   `Array Nat`.
+2. Opt-in pruning: `miCapturePrunedHost.work.St` state `s0` carries `Array Nat`, while its post-first-
+   suspension state `s1` drops `Array Nat`, parsed as the five remaining fields (push, `IO.Ref Nat`, done,
+   fail, abort destination).
+3. Recursion control: `miCaptureRecurseHost.poll.St` state `s0` carries `Array Nat`, and its post-first-
+   suspension state `s1` retains `Array Nat` and the trailing `Nat` `before` field (seven fields).
+4. Capture records: `controls --machine-inlining capture` exits `0` with empty stderr and exactly the
+   records `capture-retained/retained steps=1025`, `capture-small/small steps=5`,
+   `capture-pruned/pruned steps=1025`, `capture-recurse/recurse steps=1025`, each `outcome=ok`. No timing
+   is asserted.
+5. Size records: the four `mi-size` records bind declaration/state/field counts; retained and pruned have
+   the same declaration and state counts with retained having exactly one more field than pruned, small has
+   the retained shape counts, and the recursion control has one more field than retained (the extra state
+   field needed by `recurse`). `typeBytes` is recorded without assertion.
+
+Detector self-controls accept a canonical state dump, size record set and capture record set and reject
+missing `Array Nat` in default state 0 or 1, `Array Nat` retained in pruned state 1, a recursion state
+dropping `Array Nat`, equal or greater pruned field counts, swapped arms, wrong step counts, a bad outcome,
+a missing or duplicated capture record and a missing size record. No timing is asserted.
+
+**Why.** The default must document threaded-parameter retention while opt-in pruning demonstrates the
+dead-capture state drop, and the recursion control must keep the capture that `recurse` genuinely needs;
+the observable step counts record the runtime completion of both arms without making timing a contract.
+
+**Reachability.** `new surface` at base `facf304dd455f583f7281aa921250d06cad8df0d`.
+
+**Base observation.** At base `facf304` in an isolated throwaway extract, elaborating the dump probe fails at
+the unknown option `LeanIn.Async.pruneDeadCaptures` before any state-dump records, and base
+`LeanIn/Test/Control.lean` has no `miCaptureHost`/`miCaptureSmallHost`/`miCapturePrunedHost`/
+`miCaptureRecurseHost` declarations; `controls --machine-inlining capture` is absent. The fixture classifies
+that as the scenario's absence observation (exit `1`), not an assertion red and not a setup failure.
+Detector-validity control: the byte-pinned existing elaboration probe `tests/machine-composition/mc-dump.lean`
+at base through `lake env lean` exits `0` and prints generated state declarations. Equivalent-exposure
+check: a search over base `LeanIn/`, `tests/` and `docs/` for `pruneDeadCaptures`, `miCaptureHost`,
+`miCapturePrunedHost`, `miCaptureRecurseHost` and `mcinlining-capture` finds no surface, while an affirmative
+needle search for `machine-composition`/`machineComposition` finds existing hits. No cut is staged; the
+approved contract is pinned green on the final bytes.
