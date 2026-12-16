@@ -1,0 +1,14 @@
+trace-record|scenario=shape-machinecall|base=335275db0d2047f8f732cf7fc52d538a5bfe8083|exit=0|bytes-out=199|bytes-err=0
+trace-arg|0|.lake/build/bin/tracePair
+trace-arg|1|shape
+trace-arg|2|--shape
+trace-arg|3|machinecall
+trace-arg|4|--side
+trace-arg|5|compiled
+trace-column|label=arms|where=shape-summary|name=machinecall|:arms|value=3
+trace-stdout
+shape-step|name=machinecall|step=parent-before|value=1
+shape-step|name=machinecall|step=child-step|value=5
+shape-step|name=machinecall|step=parent-after|value=5
+shape-summary|name=machinecall|arms=3
+trace-stderr
