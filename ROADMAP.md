@@ -6,7 +6,7 @@ The machine-target chain is serial on the shared compiler surface. M1 closes the
 
 The runtime line is independent of the compiler chain except where files are shared: #195 defines the parked-lane attach shape; #189 composes cancellation with its typed exit; the drain combinator and #197 compose the teardown family; #170 adds native select and the persistent-read probe over the loop shape; #198 audits the final refusal surface; the documentation item records the resulting contracts. Items that share `LeanIn/Test/Control.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, or `LeanIn/Async.lean` serialise in the listed order; an item that needs a path outside its owned paths asks for an ownership amendment before editing.
 
-M1 shares `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh` with M5 to re-pin the reference-form totals with measured provenance, including the M1 continuation-lambda and M2 direct-`step` counts the spawn-await reference form necessarily adds; M5 re-pins the migrated-surface census at cutover. M1 also updates the `AGENTS.md` trace-pairing paragraph and the `docs/design/12-machine-spec.md` M1 status, migration path and oracle-check limits that its oracle changes make stale; `docs/design/12-machine-spec.md` is shared with M5.
+M1 shares `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh` with M5 to re-pin the reference-form totals with measured provenance, including the M1 continuation-lambda and M2 direct-`step` counts the spawn-await reference form necessarily adds; M5 re-pins the migrated-surface census at cutover. M1 also updates the `AGENTS.md` trace-pairing paragraph and the `docs/design/12-machine-spec.md` M1 status, migration path and oracle-check limits that its oracle changes make stale; `docs/design/12-machine-spec.md` is shared with M5. M2–M5 carry the same two pages as shared doc paths for the status, migration and contract changes each stage makes, so their wiki stages do not leave the reader-facing pages asserting the previous stage.
 
 Evidence that observes behavior states the revision it observed. Native abort (#204) is a test plan until M3 runs it; the channel matrix, the pinned entry-point boundary table and the persistent-read probe are labelled planned until their owning contract is green. The release closes when the full gate is green on the collector and PR #196 is ready.
 
@@ -75,6 +75,206 @@ Evidence that observes behavior states the revision it observed. Native abort (#
             "tests/dogfood-census-contract.sh",
             "AGENTS.md",
             "docs/design/12-machine-spec.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "Every machine-target item lands reader-facing trace-pairing and machine-spec status updates; pre-assign AGENTS.md and docs/design/12-machine-spec.md to M2-M5 as shared surfaces",
+      "changes": [
+        {
+          "item": "M2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "M3C",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Async/StdAsync.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-composition-contract.md",
+            "tests/machine-composition-contract.sh",
+            "tests/machine-composition"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Async/StdAsync.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-composition-contract.md",
+            "tests/machine-composition-contract.sh",
+            "tests/machine-composition",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "M3A",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh",
+            "tests/native-abort-contract.md",
+            "tests/native-abort-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh",
+            "tests/native-abort-contract.md",
+            "tests/native-abort-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "M3I",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-inlining-contract.md",
+            "tests/machine-inlining-contract.sh",
+            "docs/PERFORMANCE.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-inlining-contract.md",
+            "tests/machine-inlining-contract.sh",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "M4",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-await-contract.md",
+            "tests/machine-await-contract.sh",
+            "tests/placement-verb-contract.md",
+            "tests/placement-verb-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-await-contract.md",
+            "tests/machine-await-contract.sh",
+            "tests/placement-verb-contract.md",
+            "tests/placement-verb-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "M5",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Exe/StreamContract.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/12-machine-spec.md",
+            "docs/releases/0.20.0.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Exe/StreamContract.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/12-machine-spec.md",
+            "docs/releases/0.20.0.md",
+            "AGENTS.md"
           ],
           "basis": "shared-surface"
         }
@@ -265,7 +465,9 @@ Evidence that observes behavior states the revision it observed. Native abort (#
         "LeanIn/Test/Control.lean",
         "LeanIn/Exe/Controls.lean",
         "tests/vm-errors-contract.md",
-        "tests/vm-errors-contract.sh"
+        "tests/vm-errors-contract.sh",
+        "AGENTS.md",
+        "docs/design/12-machine-spec.md"
       ],
       "overlap": "advisory",
       "overlapNote": "LeanIn/Async.lean and Control.lean are shared with the compiler chain and runtime controls; M2 follows M1.",
@@ -335,7 +537,9 @@ Evidence that observes behavior states the revision it observed. Native abort (#
         "LeanIn/Exe/Controls.lean",
         "tests/machine-composition-contract.md",
         "tests/machine-composition-contract.sh",
-        "tests/machine-composition/"
+        "tests/machine-composition",
+        "AGENTS.md",
+        "docs/design/12-machine-spec.md"
       ],
       "overlap": "advisory",
       "overlapNote": "LeanIn/Async.lean, Process.lean and Control.lean are shared with the compiler chain; composition follows M2.",
@@ -406,7 +610,9 @@ Evidence that observes behavior states the revision it observed. Native abort (#
         "tests/vm-errors-contract.md",
         "tests/vm-errors-contract.sh",
         "tests/native-abort-contract.md",
-        "tests/native-abort-contract.sh"
+        "tests/native-abort-contract.sh",
+        "AGENTS.md",
+        "docs/design/12-machine-spec.md"
       ],
       "overlap": "advisory",
       "overlapNote": "LeanIn/Async.lean and runtime delivery files are shared with the compiler and runtime chains; the native abort case follows composition.",
@@ -469,7 +675,9 @@ Evidence that observes behavior states the revision it observed. Native abort (#
         "LeanIn/Exe/Controls.lean",
         "tests/machine-inlining-contract.md",
         "tests/machine-inlining-contract.sh",
-        "docs/PERFORMANCE.md"
+        "docs/PERFORMANCE.md",
+        "AGENTS.md",
+        "docs/design/12-machine-spec.md"
       ],
       "overlap": "advisory",
       "overlapNote": "LeanIn/Async.lean and Control.lean are shared with the compiler chain; inlining follows the native abort case.",
@@ -543,7 +751,9 @@ Evidence that observes behavior states the revision it observed. Native abort (#
         "tests/machine-await-contract.md",
         "tests/machine-await-contract.sh",
         "tests/placement-verb-contract.md",
-        "tests/placement-verb-contract.sh"
+        "tests/placement-verb-contract.sh",
+        "AGENTS.md",
+        "docs/design/12-machine-spec.md"
       ],
       "overlap": "advisory",
       "overlapNote": "Compiler and runtime delivery files are shared with the machine and runtime chains; the pinned delivery change follows the compiler chain.",
@@ -586,7 +796,8 @@ Evidence that observes behavior states the revision it observed. Native abort (#
         "tests/dogfood-census-contract.md",
         "tests/dogfood-census-contract.sh",
         "docs/design/12-machine-spec.md",
-        "docs/releases/0.20.0.md"
+        "docs/releases/0.20.0.md",
+        "AGENTS.md"
       ],
       "overlap": "advisory",
       "overlapNote": "Runtime/Net.lean, Async.lean, Runtime/VM.lean and Control.lean are shared with the machine and runtime chains; the cutover lands after M4 and select.",
