@@ -3844,6 +3844,711 @@ def serveShared (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks)
 def loopback (port : UInt16 := 0) : Std.Net.SocketAddress :=
   .v4 ⟨⟨#v[127, 0, 0, 1]⟩, port⟩
 
+/-! ## Parked-lane attach
+
+A bounded per-lane mailbox home and the loop attached to one captured owner lane. The home is a bounded
+channel of offered pending items with an opaque per-item completion cell; an attached loop parks on the home
+across wake cycles, runs a supplied step on the captured lane, settles that item's ticket, and re-arms on the
+same lane. Close drains accepted items to `.closed`; first-wins cancellation closes admission, resolves the
+lane stop handle, and settles pending tickets once; step failure exits `.failed` and typed domain termination
+is `Step.exit`.
+-/
+namespace ParkedLane
+
+/-- Typed exit of an attached lane loop. -/
+inductive Exit (δ : Type) where
+  | done (value : δ)
+  | closed
+  | cancelled (reason : IO.Error)
+  | failed (cause : IO.Error)
+
+/-- What one handled item asks the loop to do after its ticket is settled. -/
+inductive Step (β δ : Type) where
+  | continue (value : β)
+  | exit (value : β) (result : δ)
+
+/-- The completion cell behind a ticket. Its waiters are stored with their own contexts, so a ticket resolved
+from a thread owning no queue delivers each waiter on that waiter's shared route. -/
+private structure TicketState (β : Type) where
+  value : Option (Except IO.Error β) := none
+  waiters : List (Task.Ctx × (Except IO.Error β → Task.Ctx → IO Unit)) := []
+
+private structure TicketImpl (β : Type) where
+  state : Std.Mutex (TicketState β)
+
+namespace Ticket
+private structure Spec (β : Type) where
+  ty : Type
+  ofImpl : TicketImpl β → ty
+  toImpl : ty → TicketImpl β
+
+private def specImpl (β : Type) : Spec β where
+  ty := TicketImpl β
+  ofImpl := id
+  toImpl := id
+
+private opaque spec (β : Type) : Spec β := specImpl β
+end Ticket
+
+/-- **An opaque per-offer completion path.** Produced only by an accepted offer and awaited through
+`Ticket.await`; no constructor, field or eliminator is public. -/
+def Ticket (β : Type) : Type := (Ticket.spec β).ty
+
+namespace Ticket
+private def ofImpl {β : Type} (i : TicketImpl β) : Ticket β := (Ticket.spec β).ofImpl i
+private def toImpl {β : Type} (t : Ticket β) : TicketImpl β := (Ticket.spec β).toImpl t
+
+/-- Settle a ticket cell first-wins and deliver its waiters on their own shared routes. -/
+private def settleImpl {β : Type} (t : TicketImpl β) (v : Except IO.Error β) : IO Unit := do
+  let (won, ws) ← t.state.atomically do
+    let s ← get
+    match s.value with
+    | some _ => return (false, ([] : List (Task.Ctx × (Except IO.Error β → Task.Ctx → IO Unit))))
+    | none =>
+        set { s with value := some v, waiters := [] }
+        return (true, s.waiters)
+  if won then
+    for entry in ws do
+      let wctx := entry.1
+      let k := entry.2
+      let item : Task.Item := Task.Item.ofDeferred wctx (fun c => k v c)
+      wctx.resumeShared item
+
+/-- **Await the completion path of one offered item.** The first settlement is returned to every observer;
+awaiting again after settlement returns the recorded value immediately and never cancels the item or the lane.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def await {β : Type} (t : Ticket β) : Task.EAsync IO.Error β :=
+  ⟨fun k ctx => do
+    let now? ← (Ticket.toImpl t).state.atomically do
+      let s ← get
+      match s.value with
+      | some v => return some v
+      | none =>
+          set { s with waiters := (ctx, k) :: s.waiters }
+          return none
+    match now? with
+    | some v => k v ctx
+    | none => pure ()⟩
+end Ticket
+
+/-- The result of offering one item to a home. -/
+inductive OfferResult (β : Type) where
+  | offered (ticket : Ticket β)
+  | full
+  | closed
+
+/-- One accepted mailbox item and its completion path. -/
+private structure Pending (α β : Type) where
+  a : α
+  ticket : TicketImpl β
+
+/-- The first-wins terminal claim of a home. The done value stays in the attached loop's typed environment; this
+tag is independent of `δ` so cancellation can claim the same terminal cell from `Home.cancel`. -/
+private inductive Terminal where
+  | done
+  | closed
+  | cancelled (reason : IO.Error)
+  | failed (cause : IO.Error)
+
+/-- The in-flight step's ticket and its cancellation action. -/
+private structure Active (β : Type) where
+  ticket : TicketImpl β
+  cancel : IO.Error → IO Unit
+
+/-- The control state shared by a home and its attached loop, including the single-attach slot and the
+first-wins terminal cell. -/
+private structure Control (β : Type) where
+  terminal : Option Terminal := none
+  attached : Bool := false
+  stopTask : Option (Task.Task Unit) := none
+  stopPush : Option (Task.Item → BaseIO Unit) := none
+  publishCancelled : Option (IO.Error → IO Unit) := none
+  active : Option (Active β) := none
+  retireWatch : Option (IO Unit) := none
+
+private structure HomeImpl (α β : Type) where
+  channel : Task.Sync.Channel (Pending α β)
+  control : Std.Mutex (Control β)
+
+namespace Home
+private structure Spec (α β : Type) where
+  ty : Type
+  ofImpl : HomeImpl α β → ty
+  toImpl : ty → HomeImpl α β
+
+private def specImpl (α β : Type) : Spec α β where
+  ty := HomeImpl α β
+  ofImpl := id
+  toImpl := id
+
+private opaque spec (α β : Type) : Spec α β := specImpl α β
+end Home
+
+/-- **An opaque owner-created bounded per-lane mailbox home.** Produced only by `Home.new`; no constructor,
+field or eliminator is public. -/
+def Home (α β : Type) : Type := (Home.spec α β).ty
+
+/-- The error an unrun accepted item's ticket settles with for a terminal exit. -/
+private def ticketErrorForTerminal : Terminal → IO.Error
+  | .done => .userError "ParkedLane: the lane exited before this item ran"
+  | .closed => .userError "ParkedLane: the lane closed before this item ran"
+  | .cancelled reason =>
+      .userError s!"ParkedLane: the lane was cancelled before this item ran: {reason}"
+  | .failed cause =>
+      .userError s!"ParkedLane: the lane failed before this item ran: {cause}"
+
+private def attachRefusal (detail : String) : IO.Error :=
+  .userError s!"ParkedLane.attach: {detail}"
+
+/-- Retire the executor-close watcher registration, if one is still live, and clear the stored action. -/
+private def retireWatchOf {α β : Type} (home : HomeImpl α β) : IO Unit := do
+  let act? ← home.control.atomically do
+    let c ← get
+    set { c with retireWatch := none }
+    return c.retireWatch
+  match act? with
+  | some act => act
+  | none => pure ()
+
+/-- Close admission and settle every queued accepted ticket with `err`, leaving no item in the mailbox. -/
+private def closeAndSettleQueued {α β : Type} (home : HomeImpl α β) (err : IO.Error) : IO Unit := do
+  Task.Sync.Channel.close home.channel
+  let mut go := true
+  while go do
+    match ← Task.Sync.Channel.tryRecv home.channel (fun _ => pure ()) with
+    | .value p => Ticket.settleImpl p.ticket (.error err)
+    | .empty => go := false
+    | .closed => go := false
+
+namespace Home
+private def ofImpl {α β : Type} (i : HomeImpl α β) : Home α β := (Home.spec α β).ofImpl i
+private def toImpl {α β : Type} (h : Home α β) : HomeImpl α β := (Home.spec α β).toImpl h
+
+/-- **Create an unattached bounded per-lane mailbox home.** Capacity zero is refused with a typed user error
+naming the capacity. The capacity is the backpressure knob for `offer`.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def new {α β : Type} (capacity : Nat) : IO (Home α β) := do
+  if capacity == 0 then
+    throw (IO.userError
+      s!"ParkedLane.Home.new: capacity {capacity} leaves no room for a value, so an offerer could never be \
+         served")
+  let channel ← Task.Sync.Channel.new (Pending α β) capacity
+  let control ← Std.Mutex.new ({} : Control β)
+  return Home.ofImpl { channel := channel, control := control }
+
+/-- **Offer one item, parking while the mailbox is full.** Returns `.offered ticket` once enqueued and `.closed`
+when the home is closed or cancelled; it never returns `.full`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def offer {α β : Type} (h : Home α β) (a : α) : Task.Async (OfferResult β) :=
+  ⟨fun k ctx => do
+    let state ← Std.Mutex.new ({} : TicketState β)
+    let ticket : TicketImpl β := ⟨state⟩
+    (Task.Sync.Channel.send (Home.toImpl h).channel { a := a, ticket := ticket }).step
+      (fun r ctx' =>
+        k (match r with
+          | .sent => .offered (Ticket.ofImpl ticket)
+          | .closed => .closed
+          | .full => .closed) ctx') ctx⟩
+
+/-- **Try to offer one item without parking.** Returns `.offered ticket` if room, `.full` if full and open, and
+`.closed` if closed or cancelled; a refusal enqueues nothing.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def tryOffer {α β : Type} (h : Home α β) (a : α) : IO (OfferResult β) := do
+  let state ← Std.Mutex.new ({} : TicketState β)
+  let ticket : TicketImpl β := ⟨state⟩
+  match ← Task.Sync.Channel.trySend (Home.toImpl h).channel { a := a, ticket := ticket }
+      (fun _ => pure ()) with
+  | .sent => pure (.offered (Ticket.ofImpl ticket))
+  | .full => pure .full
+  | .closed => pure .closed
+
+/-- **Close admission.** Idempotent and monotone; later offers are refused `.closed`. Accepted items stay
+queued and are executed by the loop; once drained the loop exits `.closed`.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def close {α β : Type} (h : Home α β) : IO Unit :=
+  Task.Sync.Channel.close (Home.toImpl h).channel
+
+/-- **Request first-wins cancellation.** Claims terminal `.cancelled reason`, closes admission, resolves the
+lane stop handle, settles every unprocessed ticket once, and cancels an in-flight step through the task
+cancellation protocol. The lane exits `.cancelled reason` after the in-flight step's settlement/cleanup reaches
+terminal. A no-op when the lane already terminated.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def cancel {α β : Type} (h : Home α β) (reason : IO.Error) : IO Unit := do
+  let impl := Home.toImpl h
+  let claimed ← impl.control.atomically do
+    let c ← get
+    match c.terminal with
+    | some _ => return none
+    | none =>
+        set { c with terminal := some (.cancelled reason) }
+        return some c
+  match claimed with
+  | none => pure ()
+  | some c =>
+      Task.Sync.Channel.close impl.channel
+      match c.stopTask, c.stopPush with
+      | some stop, some push => let _ ← Task.Task.cancel stop push ()
+      | _, _ => pure ()
+      let err := ticketErrorForTerminal (.cancelled reason)
+      let mut go := true
+      while go do
+        match ← Task.Sync.Channel.tryRecv impl.channel (fun _ => pure ()) with
+        | .value p => Ticket.settleImpl p.ticket (.error err)
+        | .empty => go := false
+        | .closed => go := false
+      match c.active with
+      | some active =>
+          Ticket.settleImpl active.ticket (.error err)
+          active.cancel err
+      | none =>
+          match c.publishCancelled with
+          | some publish => publish reason
+          | none => pure ()
+          retireWatchOf impl
+end Home
+
+private structure LaneImpl (δ : Type) where
+  exitCell : Task.Join (Exit δ)
+
+namespace Lane
+private structure Spec (δ : Type) where
+  ty : Type
+  ofImpl : LaneImpl δ → ty
+  toImpl : ty → LaneImpl δ
+
+private def specImpl (δ : Type) : Spec δ where
+  ty := LaneImpl δ
+  ofImpl := id
+  toImpl := id
+
+private opaque spec (δ : Type) : Spec δ := specImpl δ
+end Lane
+
+/-- **An opaque attached-lane handle.** Produced only by `attach`; observation is `Lane.awaitExit`. -/
+def Lane (δ : Type) : Type := (Lane.spec δ).ty
+
+namespace Lane
+private def ofImpl {δ : Type} (i : LaneImpl δ) : Lane δ := (Lane.spec δ).ofImpl i
+private def toImpl {δ : Type} (l : Lane δ) : LaneImpl δ := (Lane.spec δ).toImpl l
+
+/-- **Observe the attached loop's typed exit.** Resolves once with `.done`, `.closed`, `.cancelled` or
+`.failed`; returns immediately when already terminal and every observer sees the same value.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def awaitExit {δ : Type} (l : Lane δ) : Task.Async (Exit δ) :=
+  ⟨fun k ctx => do
+    let cell := (Lane.toImpl l).exitCell
+    match ← Task.Join.value? cell with
+    | some e => k e ctx
+    | none => Task.Join.onReady cell ctx (fun e ctx' => k e ctx')⟩
+end Lane
+
+/-- The captured owner-lane route: the foreign-safe pinned-lane dispatch, the fallback delivery route, and the
+owner-stop registration/commit/cancel arbitration the loop's root, park wake, completion and re-arm use. -/
+private structure LaneRoute where
+  dispatch : Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  fallback : Task.Item → BaseIO Unit
+  registerOp : Task.Item → BaseIO (Option Nat)
+  commitOp : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  commitOwnerOp : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  cancelOp : Nat → IO Unit
+  ownerOrigin : Option Task.Ctx → BaseIO Bool
+
+/-- The loop's captured route and typed environment. -/
+private structure LoopEnv (α β δ : Type) where
+  home : HomeImpl α β
+  route : LaneRoute
+  routePush : Task.Item → BaseIO Unit
+  laneCtx : Task.Ctx
+  exitCell : Task.Join (Exit δ)
+  stopTask : Task.Task Unit
+  step : Task.Task Unit → α → Task.EAsync IO.Error (Step β δ)
+
+private def publishExit {α β δ : Type} (env : LoopEnv α β δ) (e : Exit δ) : IO Unit := do
+  let _ ← Task.Join.resolveFirst? env.exitCell env.routePush e
+  pure ()
+
+private def publishTerminalExit {α β δ : Type} (env : LoopEnv α β δ) (t : Terminal) : IO Unit :=
+  match t with
+  | .done => pure ()
+  | .closed => publishExit env .closed
+  | .cancelled reason => publishExit env (.cancelled reason)
+  | .failed cause => publishExit env (.failed cause)
+
+/-- Commit one item onto the captured lane through the owner-stop registration arbitration: an accepted
+registration is retired and the item queued either lane-only (`commitOwner`, when the origin is that lane) or
+through the foreign commit with its wake. -/
+private def commitToLane {α β δ : Type} (env : LoopEnv α β δ) (origin : Option Task.Ctx)
+    (item : Task.Item) : IO Bool := do
+  match ← env.route.registerOp item with
+  | none => pure false
+  | some id =>
+      match ← env.route.ownerOrigin origin with
+      | true =>
+          let _ ← env.route.commitOwnerOp id item
+          pure true
+      | false =>
+          let _ ← env.route.commitOp id item
+          pure true
+
+/-- One loop event fired on the captured lane. -/
+private inductive LoopEvent (α β δ : Type) where
+  | pump
+  | recv (r : Task.Sync.RecvResult (Pending α β))
+  | childDone (p : Pending α β) (r : Except IO.Error (Step β δ))
+  | executorStop
+
+/-- The loop engine: pump the home, run one step per accepted item, settle its ticket, re-arm on the captured
+lane, and publish the typed exit when terminal. -/
+private partial def runLoop {α β δ : Type} (env : LoopEnv α β δ)
+    (ev : LoopEvent α β δ) (ctx : Task.Ctx) : IO Unit := do
+  match ev with
+  | .pump =>
+      let term? ← env.home.control.atomically do return (← get).terminal
+      match term? with
+      | some t =>
+          publishTerminalExit env t
+          retireWatchOf env.home
+      | none =>
+          (Task.Sync.Channel.recv env.home.channel).step
+            (fun r ctx' => runLoop env (.recv r) ctx') ctx
+  | .recv r =>
+      match r with
+      | .empty =>
+          let item : Task.Item := Task.Item.ofDeferred env.laneCtx (fun c => runLoop env .pump c)
+          let _ ← commitToLane env (some ctx) item
+          pure ()
+      | .closed =>
+          let term? ← env.home.control.atomically do return (← get).terminal
+          match term? with
+          | some t =>
+              publishTerminalExit env t
+              retireWatchOf env.home
+          | none =>
+              let claimed ← env.home.control.atomically do
+                let c ← get
+                match c.terminal with
+                | some _ => return false
+                | none => set { c with terminal := some .closed }; return true
+              if claimed then
+                closeAndSettleQueued env.home (ticketErrorForTerminal .closed)
+                publishExit env .closed
+                retireWatchOf env.home
+              else
+                let t2 ← env.home.control.atomically do
+                  let c ← get
+                  match c.terminal with
+                  | some t => return t
+                  | none => return Terminal.closed
+                publishTerminalExit env t2
+                retireWatchOf env.home
+      | .value p =>
+          let term? ← env.home.control.atomically do return (← get).terminal
+          match term? with
+          | some t =>
+              Ticket.settleImpl p.ticket (.error (ticketErrorForTerminal t))
+              publishTerminalExit env t
+              retireWatchOf env.home
+          | none =>
+              let childCell ← (Task.Join.new : IO (Task.Join (Except IO.Error (Step β δ))))
+              let childToken ← Task.Cancel.new
+              let childHandle : Task.Task (Except IO.Error (Step β δ)) := ⟨childCell, childToken⟩
+              let stepCancelled : IO.Error := .userError "ParkedLane: the in-flight step was cancelled"
+              let cancelChild : IO.Error → IO Unit := fun _ => do
+                let _ ← Task.Task.cancel childHandle env.routePush (.error stepCancelled)
+                pure ()
+              Task.Join.onReady childCell env.laneCtx (fun r cbCtx => do
+                let item : Task.Item :=
+                  Task.Item.ofDeferred env.laneCtx (fun c => runLoop env (.childDone p r) c)
+                let _ ← commitToLane env (some cbCtx) item
+                pure ())
+              let approved ← env.home.control.atomically do
+                let c ← get
+                match c.terminal with
+                | some _ => return false
+                | none =>
+                    set { c with active := some { ticket := p.ticket, cancel := cancelChild } }
+                    return true
+              if !approved then
+                let t? ← env.home.control.atomically do return (← get).terminal
+                match t? with
+                | some t =>
+                    Ticket.settleImpl p.ticket (.error (ticketErrorForTerminal t))
+                    publishTerminalExit env t
+                    retireWatchOf env.home
+                | none =>
+                    Ticket.settleImpl p.ticket (.error (ticketErrorForTerminal .closed))
+              else
+                let childItem : Task.Item :=
+                  Task.Item.ofIndexed (some childToken) (fun i => do
+                    let childCtx : Task.Ctx := { env.laneCtx.rebind i with cancel := childToken }
+                    (env.step env.stopTask p.a).step
+                      (fun r ctx' => do
+                        Task.settleCompleted childHandle ctx'.resume r)
+                      childCtx)
+                let ok ← commitToLane env (some ctx) childItem
+                unless ok do
+                    let active? ← env.home.control.atomically do
+                      let c ← get
+                      let c : Control β := c
+                      match c.terminal with
+                      | some _ => return none
+                      | none =>
+                          set { c with terminal := some .closed, active := (none : Option (Active β)) }
+                          return c.active
+                    match active? with
+                    | some a => Ticket.settleImpl a.ticket (.error (ticketErrorForTerminal .closed))
+                    | none => pure ()
+                    closeAndSettleQueued env.home (ticketErrorForTerminal .closed)
+                    publishExit env .closed
+                    retireWatchOf env.home
+  | .childDone p r =>
+      match r with
+      | .ok (.exit bval dval) =>
+          let prior ← env.home.control.atomically do
+            let c ← get
+            let c : Control β := c
+            match c.terminal with
+            | some t => set { c with active := (none : Option (Active β)) }; return some t
+            | none => set { c with terminal := some .done, active := (none : Option (Active β)) }; return none
+          match prior with
+          | some t =>
+              Ticket.settleImpl p.ticket (.error (ticketErrorForTerminal t))
+              publishTerminalExit env t
+              retireWatchOf env.home
+          | none =>
+              Ticket.settleImpl p.ticket (.ok bval)
+              closeAndSettleQueued env.home (ticketErrorForTerminal .done)
+              publishExit env (.done dval)
+              retireWatchOf env.home
+      | .ok (.continue bval) =>
+          let prior ← env.home.control.atomically do
+            let c ← get
+            let c : Control β := c
+            match c.terminal with
+            | some t => set { c with active := (none : Option (Active β)) }; return some t
+            | none => set { c with active := (none : Option (Active β)) }; return none
+          match prior with
+          | some t =>
+              Ticket.settleImpl p.ticket (.error (ticketErrorForTerminal t))
+              publishTerminalExit env t
+              retireWatchOf env.home
+          | none =>
+              Ticket.settleImpl p.ticket (.ok bval)
+              let item : Task.Item := Task.Item.ofDeferred env.laneCtx (fun c => runLoop env .pump c)
+              let _ ← commitToLane env (some ctx) item
+              pure ()
+      | .error cause =>
+          let prior ← env.home.control.atomically do
+            let c ← get
+            let c : Control β := c
+            match c.terminal with
+            | some t => set { c with active := (none : Option (Active β)) }; return some t
+            | none => set { c with terminal := some (.failed cause), active := (none : Option (Active β)) }; return none
+          match prior with
+          | some t =>
+              Ticket.settleImpl p.ticket (.error (ticketErrorForTerminal t))
+              publishTerminalExit env t
+              retireWatchOf env.home
+          | none =>
+              Ticket.settleImpl p.ticket (.error cause)
+              closeAndSettleQueued env.home (ticketErrorForTerminal (.failed cause))
+              publishExit env (.failed cause)
+              retireWatchOf env.home
+  | .executorStop =>
+      let (prior, active?) ← env.home.control.atomically do
+        let c ← get
+        let c : Control β := c
+        match c.terminal with
+        | some t =>
+            set { c with active := (none : Option (Active β)) }
+            return (some t, c.active)
+        | none =>
+            set { c with terminal := some .closed, active := (none : Option (Active β)) }
+            return (none, c.active)
+      match prior with
+      | some t =>
+          match active? with
+          | some a => Ticket.settleImpl a.ticket (.error (ticketErrorForTerminal t))
+          | none => pure ()
+          publishTerminalExit env t
+          retireWatchOf env.home
+      | none =>
+          match active? with
+          | some a => Ticket.settleImpl a.ticket (.error (ticketErrorForTerminal .closed))
+          | none => pure ()
+          closeAndSettleQueued env.home (ticketErrorForTerminal .closed)
+          publishExit env .closed
+          retireWatchOf env.home
+
+/-- The shared attach engine: claim the home's single attach slot, build the typed loop environment, register
+the executor-close watcher, enqueue the loop root through the captured route, and return the attached lane. -/
+private def attachWithRoute {α β δ : Type} (h : Home α β)
+    (step : Task.Task Unit → α → Task.EAsync IO.Error (Step β δ))
+    (route : LaneRoute) : Task.EAsync IO.Error (Lane δ) :=
+  ⟨fun k ctx => do
+    let impl := Home.toImpl h
+    let claimed ← impl.control.atomically do
+      let c ← get
+      if c.attached then return false
+      else
+        set { c with attached := true }
+        return true
+    if !claimed then
+      k (.error (attachRefusal "the home already has an attached lane; one loop may attach")) ctx
+    else
+      let exitCell ← (Task.Join.new : IO (Task.Join (Exit δ)))
+      let stopCell ← (Task.Join.new : IO (Task.Join Unit))
+      let stopToken ← Task.Cancel.new
+      let stopTask : Task.Task Unit := ⟨stopCell, stopToken⟩
+      let loopToken ← Task.Cancel.new
+      let laneCtx : Task.Ctx := { ctx with cancel := loopToken }
+      let routePush : Task.Item → BaseIO Unit := fun item => do
+        match ← route.dispatch item with
+        | .accepted => pure ()
+        | .refused => route.fallback item
+      let publishCancelled : IO.Error → IO Unit := fun reason => do
+        let _ ← Task.Join.resolveFirst? exitCell routePush (.cancelled reason)
+        pure ()
+      let env : LoopEnv α β δ := {
+        home := impl, route := route, routePush := routePush,
+        laneCtx := laneCtx, exitCell := exitCell, stopTask := stopTask, step := step }
+      impl.control.atomically do
+        let c ← get
+        set { c with stopTask := some stopTask, stopPush := some routePush,
+                     publishCancelled := some publishCancelled }
+      let termAfterSetup ← impl.control.atomically do return (← get).terminal
+      let lane : Lane δ := Lane.ofImpl ⟨exitCell⟩
+      match termAfterSetup with
+      | some t =>
+          let _ ← Task.Task.cancel stopTask routePush ()
+          match t with
+          | .cancelled reason => publishCancelled reason
+          | .closed => publishExit env .closed
+          | .failed cause => publishExit env (.failed cause)
+          | .done => pure ()
+          retireWatchOf impl
+          k (.ok lane) ctx
+      | none =>
+          let stopItem : Task.Item :=
+            Task.Item.ofDeferred laneCtx (fun c => runLoop env .executorStop c)
+          match ← route.registerOp stopItem with
+          | none =>
+              let prior ← impl.control.atomically do
+                let c ← get
+                match c.terminal with
+                | some t => return some t
+                | none => set { c with terminal := some .closed }; return none
+              match prior with
+              | some t =>
+                  match t with
+                  | .cancelled reason => publishCancelled reason
+                  | .closed => publishExit env .closed
+                  | .failed cause => publishExit env (.failed cause)
+                  | .done => pure ()
+              | none =>
+                  closeAndSettleQueued impl (ticketErrorForTerminal .closed)
+                  publishExit env .closed
+              retireWatchOf impl
+              k (.ok lane) ctx
+          | some watchId =>
+              let retire : IO Unit := route.cancelOp watchId
+              impl.control.atomically do
+                let c ← get
+                set { c with retireWatch := some retire }
+              let rootItem : Task.Item :=
+                Task.Item.ofDeferred laneCtx (fun c => runLoop env .pump c)
+              match ← route.dispatch rootItem with
+              | .accepted => k (.ok lane) ctx
+              | .refused =>
+                  let prior ← impl.control.atomically do
+                    let c ← get
+                    match c.terminal with
+                    | some t => return some t
+                    | none => set { c with terminal := some .closed }; return none
+                  match prior with
+                  | some t =>
+                      match t with
+                      | .cancelled reason => publishCancelled reason
+                      | .closed => publishExit env .closed
+                      | .failed cause => publishExit env (.failed cause)
+                      | .done => pure ()
+                  | none =>
+                      closeAndSettleQueued impl (ticketErrorForTerminal .closed)
+                      publishExit env .closed
+                  retireWatchOf impl
+                  k (.ok lane) ctx⟩
+
+/-- **Attach one loop to a home on the calling step's captured owner lane.** The calling step must carry the
+opaque current firing identity, an owner-stop capability matching it, the runtime's registered-lane check, and
+the recorded owner-wake route; otherwise the call is refused with a typed error naming `ParkedLane.attach` and
+nothing is started or consumed. The single attach slot is then claimed; a second attach is refused. The loop's
+root is enqueued on the captured lane through its owner route; if that admission is refused, queued tickets are
+settled closed, the home is marked closed, and the returned lane is already `.closed`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def attach {α β δ : Type} (h : Home α β)
+    (step : Task.Task Unit → α → Task.EAsync IO.Error (Step β δ)) :
+    Task.EAsync IO.Error (Lane δ) :=
+  ⟨fun k ctx => do
+    let fail (msg : String) : IO Unit := k (.error (attachRefusal msg)) ctx
+    match ctx.ownerStop with
+    | none => fail "the calling step carries no owner-stop capability, so its lane cannot be captured"
+    | some cap =>
+      match ← ctx.matchesCurrentOwnerStop cap with
+      | some true =>
+        match ctx.currentOwnerLane?, ctx.ownerWake with
+        | some (_, worker), some table =>
+            let route : LaneRoute :=
+              { dispatch := fun it => table worker it
+                fallback := ctx.resumeShared
+                registerOp := Sched.Executor.OwnerStop.register cap
+                commitOp := Sched.Executor.OwnerStop.commit cap
+                commitOwnerOp := Sched.Executor.OwnerStop.commitOwner cap
+                cancelOp := fun id => Sched.Executor.OwnerStop.cancel cap id
+                ownerOrigin := fun origin? => do
+                  match origin? with
+                  | some c =>
+                    match ← c.matchesCurrentOwnerStop cap with
+                    | some true => pure true
+                    | _ => pure false
+                  | none => pure false }
+            (attachWithRoute h step route).step k ctx
+        | _, _ => fail "the calling step carries no current firing identity or owner-wake route, so its lane cannot be captured"
+      | _ => fail "the calling step is not firing on its recorded owner lane"⟩
+
+end ParkedLane
+
+namespace Pinned
+
+/-- **Attach one parked-lane loop on the connection owner's carrier from a pinned body.** Captures the same
+immutable lane identity from `PinnedEnv` — owner worker, executor token, foreign-safe pinned-lane dispatch, and
+the captured owner-stop registration/commit/cancel verbs — and refuses a firing lane that is absent or not the
+`PinnedEnv` owner through the pinned error channel. The loop runs the same engine as `ParkedLane.attach`; no
+`Pinned` monad lift of `Task.EAsync` is added.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def attachLane {α β δ : Type} (h : ParkedLane.Home α β)
+    (step : Task.Task Unit → α → Task.EAsync IO.Error (ParkedLane.Step β δ)) :
+    Pinned (ParkedLane.Lane δ) :=
+  Pinned.ofRun fun env => do
+    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+    if laneOwns lane? env.executorToken env.owner then
+      let route : ParkedLane.LaneRoute :=
+        { dispatch := fun it => env.pinnedPush env.owner it
+          fallback := env.cleanupPush
+          registerOp := env.onStopItem
+          commitOp := env.commitStop
+          commitOwnerOp := env.commitStopOwner
+          cancelOp := env.cancelStop
+          -- PinnedEnv exposes no OwnerStop capability for an origin check, so every Pinned-route commit
+          -- uses the foreign-safe commit `env.commitStop` with readiness/wake; off-lane sub-completions
+          -- (a child completion callback fired on the resolver's lane) must wake the captured lane, and the
+          -- owner-only no-wake commit is only for proven owner origin.
+          ownerOrigin := fun _ => pure false }
+      ParkedLane.attachWithRoute h step route
+    else
+      throw (laneRefusal "Pinned.attachLane" lane? env.owner)
+
+end Pinned
+
 end LeanIn.Runtime
 
 end
