@@ -518,11 +518,14 @@ classifier and has no declaration.
 | `LeanIn.Task.Async.spawn` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Async.spawnRoot` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Async.withLocal` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Task.Cancel.cancel` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Cancel.freshCleanup` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Cancel.isSet` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Cancel.new` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Cancel.newRoot` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Cancel.set` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
+| `LeanIn.Task.Cancel.unwatch` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
+| `LeanIn.Task.Cancel.watch` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Ctx.matchesCurrentOwnerStop` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.EAsync.fail` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.EAsync.ofAsync` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
@@ -556,6 +559,7 @@ classifier and has no declaration.
 | `LeanIn.Task.Task.awaitCleanup` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Task.cancel` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Task.cancelCore` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
+| `LeanIn.Task.Task.onCancel` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.join` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.select` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 

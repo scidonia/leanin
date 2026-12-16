@@ -26,9 +26,9 @@
 #
 # The narrowed scenarios whose named observation needs a public suspension or registration seam the
 # supported surface does not provide report exit 2 with the missing operation. They are not assertion
-# reds. Fifteen selectors run a behavioral case at this base: CF1, CF2, CF3, CF4, CF5, CF6b, CF6c, CF7b,
-# CF9a, CF9b, CF9c, CF9f, CF-drain, CF11 and CF12. The remaining blocked selectors are the narrowed CF6a,
-# CF7a, CF9d, CF9e and CF9g, CF8 for its unsupported control mode and foreign-route witness (#89) despite
+# reds. Sixteen selectors run a behavioral case at this base: CF1, CF2, CF3, CF4, CF5, CF6b, CF6c, CF7a,
+# CF7b, CF9a, CF9b, CF9c, CF9f, CF-drain, CF11 and CF12. The remaining blocked selectors are the narrowed
+# CF6a, CF9d, CF9e and CF9g, CF8 for its unsupported control mode and foreign-route witness (#89) despite
 # same-executor cancelShared, and CF10 for the missing pre-enqueue refusal trigger; a blocked selector is
 # never behavioral evidence.
 # No scenario reaches a network service, a language model or a live clock.
@@ -367,6 +367,111 @@ check_cfdrain() {
   fi
   printf 'CF-drain Then holds — selectIndex=%s finEntry=%s finalizerCount=%s carrierBlocked=%s outcome=%s\n' \
     "$index" "$entry" "$count" "$blocked" "$outcome"
+}
+
+check_cf7a() {
+  local rec n actual f
+  n="$(grep -c '^cf|case=CF7a|' <<<"$out" || true)"
+  if [ "$n" -ne 1 ]; then
+    setup_error "CF7a: expected exactly one cf|case=CF7a| record, saw ${n}" \
+      "output=[$out]"
+  fi
+  rec="$(grep '^cf|case=CF7a|' <<<"$out" | head -n 1)"
+  if [ "$(field "$rec" unknown)" = "1" ]; then
+    setup_error "CF7a: the control has no CF7a record mode on this tree" "record=[$rec]"
+  fi
+  actual="$(record_fields "${rec#cf|}")"
+  if [ "$actual" != "case accepted finalizerCount ownerRoute freshTokenEffect cellBeforeRelease cleanupBeforeRelease cellSettled cleanupSettled cellOutcome cleanupOutcome postSettlementAccepted secondCleanupCount baseFinalizerCount" ]; then
+    setup_error "CF7a: the record's fields are [${actual}], not [case accepted finalizerCount ownerRoute freshTokenEffect cellBeforeRelease cleanupBeforeRelease cellSettled cleanupSettled cellOutcome cleanupOutcome postSettlementAccepted secondCleanupCount baseFinalizerCount]" \
+      "record=[$rec]"
+  fi
+  for f in case accepted finalizerCount ownerRoute freshTokenEffect cellBeforeRelease cleanupBeforeRelease cellSettled cleanupSettled cellOutcome cleanupOutcome postSettlementAccepted secondCleanupCount baseFinalizerCount; do
+    if [ -z "$(field "$rec" "$f")" ]; then
+      setup_error "CF7a: the record's field ${f} is empty" "record=[$rec]"
+    fi
+  done
+  local accepted count base_count route fresh before_cell before_cleanup cell_settled cleanup_settled cell_outcome cleanup_outcome post_accepted second_count
+  accepted="$(field "$rec" accepted)"
+  count="$(field "$rec" finalizerCount)"
+  base_count="$(field "$rec" baseFinalizerCount)"
+  route="$(field "$rec" ownerRoute)"
+  fresh="$(field "$rec" freshTokenEffect)"
+  before_cell="$(field "$rec" cellBeforeRelease)"
+  before_cleanup="$(field "$rec" cleanupBeforeRelease)"
+  cell_settled="$(field "$rec" cellSettled)"
+  cleanup_settled="$(field "$rec" cleanupSettled)"
+  cell_outcome="$(field "$rec" cellOutcome)"
+  cleanup_outcome="$(field "$rec" cleanupOutcome)"
+  post_accepted="$(field "$rec" postSettlementAccepted)"
+  second_count="$(field "$rec" secondCleanupCount)"
+  if [ "$accepted" != "yes" ]; then
+    fail "CF7a Then: accepted=${accepted}, expected yes for a registration after the cancellation batch take" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$count" != "1" ]; then
+    fail "CF7a Then: the Task.onCancel cleanup completed ${count} time(s), expected exactly one" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$base_count" != "1" ]; then
+    fail "CF7a Then: the pre-body Async.finally finalizer ran ${base_count} time(s), expected exactly one" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$route" != "yes" ]; then
+    fail "CF7a Then: ownerRoute=${route}, expected the cleanup on the registering step's recorded owner route and not the cancelling thread" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$fresh" != "yes" ]; then
+    fail "CF7a Then: freshTokenEffect=${fresh}, expected the cleanup to execute under a fresh token after the body token was set" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$before_cell" != "pending" ]; then
+    fail "CF7a Then: cellBeforeRelease=${before_cell}, expected pending while the cleanup continuation was parked" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$before_cleanup" != "pending" ]; then
+    fail "CF7a Then: cleanupBeforeRelease=${before_cleanup}, expected pending while the cleanup continuation was parked" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cell_settled" != "yes" ]; then
+    fail "CF7a Then: cellSettled=${cell_settled}, expected the cell settled after both gates were released" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cleanup_settled" != "yes" ]; then
+    fail "CF7a Then: cleanupSettled=${cleanup_settled}, expected the cleanup channel to publish after release" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cell_outcome" != "userError" ]; then
+    fail "CF7a Then: cellOutcome=${cell_outcome}, expected the caller's typed cancellation error" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$cleanup_outcome" != "ok" ]; then
+    fail "CF7a Then: cleanupOutcome=${cleanup_outcome}, expected the successful batch aggregate ok" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$post_accepted" != "no" ]; then
+    fail "CF7a Then: postSettlementAccepted=${post_accepted}, expected the post-settlement registration to be refused" \
+      "record=[$rec]"
+    return 1
+  fi
+  if [ "$second_count" != "0" ]; then
+    fail "CF7a Then: secondCleanupCount=${second_count}, expected the refused registration to run no cleanup" \
+      "record=[$rec]"
+    return 1
+  fi
+  printf 'CF7a Then holds — accepted=%s finalizerCount=%s baseFinalizerCount=%s ownerRoute=%s freshTokenEffect=%s cellBeforeRelease=%s cleanupBeforeRelease=%s cellSettled=%s cleanupSettled=%s cellOutcome=%s cleanupOutcome=%s postSettlementAccepted=%s secondCleanupCount=%s\n' \
+    "$accepted" "$count" "$base_count" "$route" "$fresh" "$before_cell" "$before_cleanup" \
+    "$cell_settled" "$cleanup_settled" "$cell_outcome" "$cleanup_outcome" "$post_accepted" "$second_count"
 }
 
 check_cf7b() {
@@ -709,7 +814,8 @@ case "$scenario" in
     check_cf6c || exit 1
     ;;
   CF7a)
-    blocked CF7a "narrowed: no public operation registers a cleanup on an already-running task at a caller-chosen moment; the finally wrappers register before the body and own the fresh-token and owner-route start closure (LeanIn/Task/Basic.lean:1779-1808, :884), so raw-token staging would bypass the owner-route/fresh-token protocol this scenario asserts"
+    run_case CF7a
+    check_cf7a || exit 1
     ;;
   CF7b)
     run_case CF7b

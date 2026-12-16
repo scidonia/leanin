@@ -8511,6 +8511,347 @@ private def cfCleanupDeliveryRecord : LeanIn.Task.Async Unit := do
       (s!"cf|case=CF12|drainSelectIndex={sel}" ++
        "|awaitOutcome=-|awaitError=-|cleanupOutcome=-|cleanupError=-"))
 
+/-- **CF7a's record.** A running handler has a gated counted finalizer, so the cancellation's batch take keeps
+the token claimed and the handle unsettled while its slot is parked. A dedicated non-carrier thread runs the
+cancellation, and a handler step then registers a second, gated cleanup through the public `Task.onCancel` seam;
+that registration loses the batch take yet stays counted, dispatches under a fresh cleanup token on the
+registering step's recorded owner route, and holds settlement until its continuation is released. -/
+private def cf7aRecord : LeanIn.Task.Async Unit := do
+  let bodyStarted ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let baseEntered ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let baseGate ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupEntered ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupGate ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupDone ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let probeStarted ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let baseFinals ← monadLift (IO.mkRef (0 : Nat))
+  let onCancelFinals ← monadLift (IO.mkRef (0 : Nat))
+  let cancellerTid ← monadLift (IO.mkRef (0 : UInt64))
+  let cleanupTid ← monadLift (IO.mkRef (0 : UInt64))
+  let cleanupBodySet ← monadLift (IO.mkRef false)
+  let cancelErr ← monadLift (IO.mkRef (none : Option String))
+  let probeOutcome ← monadLift (IO.mkRef (none : Option (Except IO.Error Unit)))
+  let cancelDoneCell ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let cancelDoneTok ← monadLift LeanIn.Task.Cancel.new
+  let sharedPush ← LeanIn.Task.Async.resumeShared
+  let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal bodyStarted
+      let _ ← (Runtime.Time.never : LeanIn.Task.Async Unit)
+      pure (Except.ok () : Except IO.Error Unit))
+    (do
+      cfTaskSignal baseEntered
+      cfTaskWait baseGate
+      monadLift (baseFinals.modify (· + 1) : IO Unit)))
+  cfTaskWait bodyStarted
+  let cancelThread ← monadLift (IO.asTask (do
+    let tid ← IO.getTID
+    cancellerTid.set tid
+    try
+      LeanIn.Task.Task.cancel h sharedPush
+        (Except.error (IO.userError "cf: CF7a child cancelled") : Except IO.Error Unit)
+    catch e =>
+      cancelErr.set (some (toString e))
+    let _ ← LeanIn.Task.Join.resolveFirst? cancelDoneCell sharedPush ()
+    pure ()) _root_.Task.Priority.dedicated)
+  let _ ← LeanIn.Task.Async.await (⟨cancelDoneCell, cancelDoneTok⟩ : LeanIn.Task.Task Unit)
+  let _ ← monadLift (IO.wait cancelThread : IO (Except IO.Error Unit))
+  match ← monadLift (cancelErr.get : IO (Option String)) with
+  | some e => monadLift (throw (IO.userError s!"cf: CF7a cancel thread failed: {e}") : IO Unit)
+  | none => pure ()
+  cfTaskWait baseEntered
+  let regTid ← monadLift (IO.getTID : IO UInt64)
+  let cleanup : LeanIn.Task.Async Unit := do
+    cfTaskSignal cleanupEntered
+    cfTaskWait cleanupGate
+    monadLift (cleanupTid.set (← IO.getTID) : IO Unit)
+    let bodySet ← monadLift ((do let b ← LeanIn.Task.Cancel.isSet h.token; pure b) : IO Bool)
+    monadLift (cleanupBodySet.set bodySet : IO Unit)
+    monadLift (onCancelFinals.modify (· + 1) : IO Unit)
+    cfTaskSignal cleanupDone
+  let accepted ← LeanIn.Task.Task.onCancel h cleanup
+  cfTaskWait cleanupEntered
+  let probe ← LeanIn.Task.Async.spawn (do
+    cfTaskSignal probeStarted
+    let r ← LeanIn.Task.Task.awaitCleanup h
+    monadLift (probeOutcome.set (some r) : IO Unit)
+    pure ())
+  cfTaskWait probeStarted
+  let cellBefore ← monadLift (LeanIn.Task.Join.value? h.cell : IO (Option (Except IO.Error Unit)))
+  let probeBefore ← monadLift (LeanIn.Task.Join.value? probe.cell : IO (Option Unit))
+  let cellBeforeText := if cellBefore.isNone then "pending" else "settled"
+  let cleanupBeforeText := if probeBefore.isNone then "pending" else "settled"
+  cfTaskSignal cleanupGate
+  cfTaskWait cleanupDone
+  cfTaskSignal baseGate
+  let _ ← LeanIn.Task.Async.await probe
+  let probeResult ← monadLift (probeOutcome.get : IO (Option (Except IO.Error Unit)))
+  let cellAfter ← monadLift (LeanIn.Task.Join.value? h.cell : IO (Option (Except IO.Error Unit)))
+  let beforeSecond ← monadLift (onCancelFinals.get : IO Nat)
+  let secondAccepted ← LeanIn.Task.Task.onCancel h (do
+    monadLift (onCancelFinals.modify (· + 1) : IO Unit))
+  let finalCount ← monadLift (onCancelFinals.get : IO Nat)
+  let baseCount ← monadLift (baseFinals.get : IO Nat)
+  let cleanupTidV ← monadLift (cleanupTid.get : IO UInt64)
+  let cancellerTidV ← monadLift (cancellerTid.get : IO UInt64)
+  let bodySet ← monadLift (cleanupBodySet.get : IO Bool)
+  let ownerRoute := cleanupTidV == regTid && regTid != cancellerTidV
+  let freshTokenEffect := bodySet && finalCount == 1
+  let cellSettled := cellAfter.isSome
+  let cleanupSettled := probeResult.isSome
+  let cellOutcome := match cellAfter with
+    | some r => cfKind r
+    | none   => "pending"
+  let cleanupOutcome := match probeResult with
+    | some r => cfKind r
+    | none   => "pending"
+  monadLift (IO.println
+    (s!"cf|case=CF7a|accepted={if accepted then "yes" else "no"}" ++
+     s!"|finalizerCount={finalCount}" ++
+     s!"|ownerRoute={if ownerRoute then "yes" else "no"}" ++
+     s!"|freshTokenEffect={if freshTokenEffect then "yes" else "no"}" ++
+     s!"|cellBeforeRelease={cellBeforeText}|cleanupBeforeRelease={cleanupBeforeText}" ++
+     s!"|cellSettled={if cellSettled then "yes" else "no"}" ++
+     s!"|cleanupSettled={if cleanupSettled then "yes" else "no"}" ++
+     s!"|cellOutcome={cellOutcome}|cleanupOutcome={cleanupOutcome}" ++
+     s!"|postSettlementAccepted={if secondAccepted then "yes" else "no"}" ++
+     s!"|secondCleanupCount={finalCount - beforeSecond}" ++
+     s!"|baseFinalizerCount={baseCount}") : IO Unit)
+
+/-- The caller-supplied route for a CH1 handler: every delivered item is queued for deterministic draining
+and counted, so a retry a retired registration must not receive is observable as zero deliveries. -/
+private structure ChRoute where
+  queue : Std.Mutex (List LeanIn.Task.Item)
+  count : Std.Mutex Nat
+
+private def ChRoute.new : IO ChRoute := do
+  return { queue := ← Std.Mutex.new ([] : List LeanIn.Task.Item), count := ← Std.Mutex.new (0 : Nat) }
+
+private def ChRoute.push (r : ChRoute) : LeanIn.Task.Item → BaseIO Unit := fun it => do
+  r.queue.atomically do set ((← get) ++ [it])
+  r.count.atomically do set ((← get) + 1)
+
+private def ChRoute.countOf (r : ChRoute) : IO Nat := r.count.atomically do get
+
+private def ChRoute.resetCount (r : ChRoute) : IO Unit := r.count.atomically do set 0
+
+private partial def ChRoute.drain (r : ChRoute) : IO Unit := do
+  let items ← r.queue.atomically do
+    let xs ← get
+    set ([] : List LeanIn.Task.Item)
+    pure xs
+  if items.isEmpty then pure ()
+  else
+    for it in items do it.fire
+    ChRoute.drain r
+
+/-- One CH1 suspension form: the operation that parks, the natural release, and a form-specific observation. -/
+private structure Ch1Suspended where
+  suspend : LeanIn.Task.Async Unit
+  release : ChRoute → IO Unit
+  observe : ChRoute → IO String
+
+private structure Ch1Phase where
+  stage : Bool
+  cellOutcome : String
+  cleanupCount : Nat
+  cleanupOutcome : String
+  postSteps : Nat
+  deliveries : Nat
+  cleanupBeforeSettlement : Bool
+  extra : String
+
+private structure Ch1Result where
+  form : String
+  cancelled : Ch1Phase
+  control : Ch1Phase
+
+private def ch1RunPhase (form : String) (route : ChRoute) (s : Ch1Suspended)
+    (cancel : Bool) : IO Ch1Phase := do
+  let stageC ← LeanIn.Task.Sync.Channel.new Unit 1
+  let postSteps ← IO.mkRef (0 : Nat)
+  let cleanupCount ← IO.mkRef (0 : Nat)
+  let cellPendingAtCleanup ← IO.mkRef false
+  let cell ← LeanIn.Task.Join.new (α := Except IO.Error Unit)
+  let tok ← LeanIn.Task.Cancel.new
+  let h : LeanIn.Task.Task (Except IO.Error Unit) := ⟨cell, tok⟩
+  let push := ChRoute.push route
+  let body : LeanIn.Task.Async (Except IO.Error Unit) := do
+    match ← LeanIn.Task.Sync.Channel.send stageC () with
+    | .sent => pure ()
+    | _ => monadLift (throw (IO.userError "ch: CH1 stage signal was refused") : IO Unit)
+    let _ ← s.suspend
+    monadLift (postSteps.modify (· + 1) : IO Unit)
+    pure (Except.ok ())
+  let prog : LeanIn.Task.Async (Except IO.Error Unit) :=
+    LeanIn.Task.Async.«finally» body (do
+      let pending? ← monadLift (LeanIn.Task.Join.value? h.cell : IO (Option (Except IO.Error Unit)))
+      monadLift (cellPendingAtCleanup.set pending?.isNone : IO Unit)
+      monadLift (cleanupCount.modify (· + 1) : IO Unit))
+  let ctx := LeanIn.Task.Ctx.unbound tok push
+  prog.step (fun v ctx' => LeanIn.Task.settleCompleted h ctx'.resume v) ctx
+  let stageRead ← LeanIn.Task.Sync.Channel.tryRecv stageC push
+  let stageOk := match stageRead with | .value () => true | _ => false
+  let extra : String := ""
+  if cancel then
+    LeanIn.Task.Task.cancel h push
+      (Except.error (IO.userError s!"ch: CH1 {form} cancelled") : Except IO.Error Unit)
+    ChRoute.drain route
+    let cleanupRef ← IO.mkRef (none : Option (Except IO.Error Unit))
+    (LeanIn.Task.Task.awaitCleanup h).step (fun r _ => cleanupRef.set (some r))
+      (LeanIn.Task.Ctx.unbound tok push)
+    let cleanupOutcome := match ← cleanupRef.get with
+      | some r => cfKind r
+      | none   => "pending"
+    ChRoute.resetCount route
+    s.release route
+    let deliveries ← ChRoute.countOf route
+    ChRoute.drain route
+    let post ← postSteps.get
+    let cellAfter ← LeanIn.Task.Join.value? h.cell
+    let cellOutcome := match cellAfter with | some r => cfKind r | none => "pending"
+    let cleanups ← cleanupCount.get
+    let pendingAtCleanup ← cellPendingAtCleanup.get
+    let obs ← s.observe route
+    return { stage := stageOk, cellOutcome, cleanupCount := cleanups, cleanupOutcome,
+             postSteps := post, deliveries, cleanupBeforeSettlement := pendingAtCleanup, extra := obs }
+  else
+    ChRoute.resetCount route
+    s.release route
+    let deliveries ← ChRoute.countOf route
+    ChRoute.drain route
+    let post ← postSteps.get
+    let cellAfter ← LeanIn.Task.Join.value? h.cell
+    let cellOutcome := match cellAfter with | some r => cfKind r | none => "pending"
+    let cleanups ← cleanupCount.get
+    let pendingAtCleanup ← cellPendingAtCleanup.get
+    let cleanupOutcome : String := "ok"
+    return { stage := stageOk, cellOutcome, cleanupCount := cleanups, cleanupOutcome,
+             postSteps := post, deliveries, cleanupBeforeSettlement := pendingAtCleanup, extra }
+
+private def ch1Form (form : String) (setup : IO Ch1Suspended) : IO Unit := do
+  let routeC ← ChRoute.new
+  let suspendC ← setup
+  let cancelled ← ch1RunPhase form routeC suspendC true
+  let routeT ← ChRoute.new
+  let suspendT ← setup
+  let control ← ch1RunPhase form routeT suspendT false
+  IO.println
+    (s!"record:cancelhandler|case=CH1|form={form}" ++
+     s!"|stage={if cancelled.stage then "yes" else "no"}" ++
+     s!"|cellOutcome={cancelled.cellOutcome}|cleanupCount={cancelled.cleanupCount}" ++
+     s!"|cleanupOutcome={cancelled.cleanupOutcome}|postSteps={cancelled.postSteps}" ++
+     s!"|deliveries={cancelled.deliveries}" ++
+     s!"|cleanupBeforeSettlement={if cancelled.cleanupBeforeSettlement then "yes" else "no"}" ++
+     s!"|controlDeliveries={control.deliveries}" ++
+     s!"|controlPostSteps={control.postSteps}|controlOutcome={control.cellOutcome}" ++
+     s!"|controlCleanupCount={control.cleanupCount}" ++
+     s!"|controlStage={if control.stage then "yes" else "no"}" ++
+     cancelled.extra)
+
+/-- The never-parked control handler: it completes inline on the same counted route, and its settlement
+delivers one continuation item, proving the route detector sees deliveries. -/
+private def ch1NeverParkedControl : IO Unit := do
+  let route ← ChRoute.new
+  let push := ChRoute.push route
+  let steps ← IO.mkRef (0 : Nat)
+  let observed ← IO.mkRef false
+  let cell ← LeanIn.Task.Join.new (α := Except IO.Error Unit)
+  let tok ← LeanIn.Task.Cancel.new
+  let h : LeanIn.Task.Task (Except IO.Error Unit) := ⟨cell, tok⟩
+  let watchCtx := LeanIn.Task.Ctx.unbound tok push
+  LeanIn.Task.Join.onReady h.cell watchCtx (fun _ _ => observed.set true)
+  let body : LeanIn.Task.Async (Except IO.Error Unit) := do
+    monadLift (steps.modify (· + 1) : IO Unit)
+    pure (Except.ok ())
+  body.step (fun v ctx' => LeanIn.Task.settleCompleted h ctx'.resume v) watchCtx
+  let deliveries ← ChRoute.countOf route
+  ChRoute.drain route
+  let obs ← observed.get
+  let stepCount ← steps.get
+  IO.println
+    (s!"record:cancelhandler|case=CH1|form=control" ++
+     s!"|delivered={if obs then "yes" else "no"}" ++
+     s!"|deliveries={deliveries}" ++
+     s!"|steps={stepCount}")
+
+/-- **CH1 observation mode.** Runs a fresh phase per Task-layer suspension form: a handler signals the stage
+channel in its step immediately before parking, is cancelled from outside its step through public `Task.cancel`,
+and then the suspension is released naturally. A same-form uncancelled control proves the route detector sees
+deliveries. Every observation is printed as a `record:cancelhandler|case=CH1|` line. -/
+private def cancelHandlerCH1 : IO UInt32 := do
+  ch1Form "await" (do
+    let targetCell ← LeanIn.Task.Join.new (α := Unit)
+    let targetTok ← LeanIn.Task.Cancel.new
+    let target : LeanIn.Task.Task Unit := ⟨targetCell, targetTok⟩
+    return {
+      suspend := (do let _ ← LeanIn.Task.Async.await target; pure ())
+      release := fun route => do let _ ← LeanIn.Task.Join.resolveFirst? targetCell route.push (); pure ()
+      observe := fun _ => pure "" })
+  ch1Form "select" (do
+    let c1 ← LeanIn.Task.Join.new (α := Unit)
+    let t1 ← LeanIn.Task.Cancel.new
+    let c2 ← LeanIn.Task.Join.new (α := Unit)
+    let t2 ← LeanIn.Task.Cancel.new
+    let h1 : LeanIn.Task.Task Unit := ⟨c1, t1⟩
+    let h2 : LeanIn.Task.Task Unit := ⟨c2, t2⟩
+    return {
+      suspend := (do let _ ← LeanIn.Task.select h1 [h2]; pure ())
+      release := fun route => do let _ ← LeanIn.Task.Join.resolveFirst? c1 route.push (); pure ()
+      observe := fun _ => pure "" })
+  ch1Form "channel-recv" (do
+    let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+    return {
+      suspend := (do let _ ← LeanIn.Task.Sync.Channel.recv ch; pure ())
+      release := fun route => do let _ ← LeanIn.Task.Sync.Channel.trySend ch 42 route.push; pure ()
+      observe := fun route => do
+        let r ← LeanIn.Task.Sync.Channel.tryRecv ch route.push
+        pure (match r with
+          | .value v => s!"|valueAfterCancel={v}"
+          | .empty   => "|valueAfterCancel=empty"
+          | .closed  => "|valueAfterCancel=closed") })
+  ch1Form "channel-send" (do
+    let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+    let _ ← LeanIn.Task.Sync.Channel.trySend ch 1 (fun _ => (pure () : BaseIO Unit))
+    return {
+      suspend := (do let _ ← LeanIn.Task.Sync.Channel.send ch 2; pure ())
+      release := fun route => do let _ ← LeanIn.Task.Sync.Channel.tryRecv ch route.push; pure ()
+      observe := fun route => do
+        let r ← LeanIn.Task.Sync.Channel.tryRecv ch route.push
+        pure (match r with
+          | .value v => s!"|queueAfterCancel=value:{v}"
+          | .empty   => "|queueAfterCancel=empty"
+          | .closed  => "|queueAfterCancel=closed") })
+  ch1Form "mutex" (do
+    let m ← LeanIn.Task.Sync.Mutex.new
+    let _ ← LeanIn.Task.Sync.Mutex.tryLock m
+    return {
+      suspend := (do let _ ← LeanIn.Task.Sync.Mutex.lock m; pure ())
+      release := fun route => LeanIn.Task.Sync.Mutex.unlock m route.push
+      observe := fun _ => do
+        let free ← LeanIn.Task.Sync.Mutex.tryLock m
+        pure s!"|permitAfterCancel={if free then "yes" else "no"}" })
+  ch1Form "semaphore" (do
+    let sem ← LeanIn.Task.Sync.Semaphore.new 1
+    let _ ← LeanIn.Task.Sync.Semaphore.tryAcquire sem
+    return {
+      suspend := (do let _ ← LeanIn.Task.Sync.Semaphore.acquire sem; pure ())
+      release := fun route => LeanIn.Task.Sync.Semaphore.release sem route.push
+      observe := fun _ => do
+        let free ← LeanIn.Task.Sync.Semaphore.tryAcquire sem
+        pure s!"|permitAfterCancel={if free then "yes" else "no"}" })
+  ch1Form "waitgroup" (do
+    let wg ← LeanIn.Task.Sync.WaitGroup.new
+    LeanIn.Task.Sync.WaitGroup.add wg 1
+    return {
+      suspend := LeanIn.Task.Sync.WaitGroup.wait wg
+      release := fun _ => LeanIn.Task.Sync.WaitGroup.done wg
+      observe := fun _ => do
+        let pending ← LeanIn.Task.Sync.WaitGroup.pending wg
+        pure s!"|pendingAfterCancel={pending}" })
+  ch1NeverParkedControl
+  return 0
+
 /-- The child's first step: announce that it has started, then park. The announcement resumes a parked
 parent through the connection's owner route; the parent therefore cancels a child whose body has run. -/
 private def cfSignalStart (pc : Runtime.PinnedConn) (started : IO.Ref Bool)
@@ -8948,6 +9289,7 @@ private def cancelFinalizer (args : List String) : IO UInt32 := do
   match scenario with
   | "CF5" => cfRunTaskScript cfRaceRecord
   | "CF-drain" => cfRunTaskScript cfDrainRecord
+  | "CF7a" => cfRunTaskScript cf7aRecord
   | "CF7b" => cfRunTaskScript cfCancelWhileGatedRecord
   | "CF11" => cfRunTaskScript cfEntryObserverRecord
   | "CF12" => cfRunTaskScript cfCleanupDeliveryRecord
@@ -13631,6 +13973,12 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-drain" :: _ => return ← runtimeDrain
   | "--runtime-cancel" :: _ => return ← runtimeCancel
   | "--cancel-finalizer" :: rest => return ← cancelFinalizer rest
+  | "--cancel-handler" :: rest =>
+    match rest with
+    | [] | "CH1" :: _ => return ← cancelHandlerCH1
+    | _ =>
+        IO.eprintln "controls --cancel-handler takes CH1"
+        return 2
   | "--cancel-shared" :: rest => return ← cancelSharedControl rest
   | "--cancel-model" :: rest => return ← cancelModel rest
   | "--runtime-resolve-cancel" :: _ => return ← runtimeResolveCancel

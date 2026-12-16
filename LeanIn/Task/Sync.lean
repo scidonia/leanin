@@ -143,6 +143,37 @@ structure Waiter where
   stop's closed item arbitrate over one settlement; it is also the key the closed item uses to remove this
   entry from the channel when the stop wins. -/
   stopId : Option Nat := none
+  /-- The `Cancel.watch` registration for this parked entry, when it was registered under a cancellable token.
+  The matching normal wake or removal unwatches it. -/
+  watchId : Option Nat := none
+
+/-- Whether `w` is the registration `id` on token `c`. Tokens' watch tables number independently, so both the
+token identity and the watch id are compared. -/
+private def matchesWatch (w : Waiter) (c : Cancel) (id : Nat) : Bool :=
+  w.watchId == some id && Cancel.id w.token == Cancel.id c
+
+/-- Remove the entry matching `(c, id)` from a waiter list, keeping the rest in order and returning the removed
+entry when one was present. -/
+private def removeWatchOne (ws : List Waiter) (c : Cancel) (id : Nat) :
+    List Waiter × Option Waiter :=
+  ws.foldr (fun w acc =>
+    if matchesWatch w c id then
+      match acc.2 with
+      | none => (acc.1, some w)
+      | some _ => acc
+    else (w :: acc.1, acc.2)) ([], none)
+
+/-- What a parking operation's final lock-time check decided. -/
+private inductive ParkOutcome where
+  | served
+  | cancelled
+  | parked
+
+/-- What a channel parking operation's lock-time check decided. -/
+private inductive ChanOutcome (r : Type) where
+  | parked
+  | cancelled
+  | resolved (result : r) (wakees : List Waiter)
 
 /-- **The route one wake takes, with the executor's refusal observed at the wake.** A refused owner wake means
 the recorded owner's executor has stopped accepting pinned work: the waiter's retry was not enqueued, and it has
@@ -209,7 +240,11 @@ decides whether the commit takes the waiter's lane alone or the foreign path, an
 identity takes the foreign path. An `IO` wake with no step context passes `none` (`wakeAllShared`). -/
 private def wakeAll (stepCtx : Option Ctx) (push : Item → BaseIO Unit)
     (ws : List Waiter) : IO Unit :=
-  for w in ws do Join.resolveFirst w.wake (settleRoute stepCtx push w) ()
+  for w in ws do
+    match w.watchId with
+    | some id => Cancel.unwatch w.token id
+    | none    => pure ()
+    Join.resolveFirst w.wake (settleRoute stepCtx push w) ()
 
 /-- **Wake every taken waiter on its own captured route.** For an operation with no step context —
 `Channel.close` and `WaitGroup.done` — a channel waiter commits its retry through the owner-keyed close hook it
@@ -218,7 +253,11 @@ with no such hook uses the route it captured: the recorded owner's foreign-safe 
 otherwise `resumeShared`, the route that may be pushed from a thread that owns no queue
 (`docs/interface.md` §3). -/
 private def wakeAllShared (ws : List Waiter) : IO Unit :=
-  for w in ws do Join.resolveFirst w.wake (settleRoute none w.resumeShared w) ()
+  for w in ws do
+    match w.watchId with
+    | some id => Cancel.unwatch w.token id
+    | none    => pure ()
+    Join.resolveFirst w.wake (settleRoute none w.resumeShared w) ()
 
 /-- **The semaphore's state**: the permits available, and the computations parked for one.
 
@@ -367,10 +406,24 @@ namespace Semaphore
 def new (permits : Nat) : IO Semaphore :=
   return ⟨← Std.Mutex.new { permits := permits, waiters := [], waitersLen := 0, waitersScanned := 0 }⟩
 
+/-- Remove the semaphore waiter carrying the cancellation registration `(c, id)`, idempotently. -/
+private def removeSemWaiter (s : Semaphore) (c : Cancel) (id : Nat) : IO Unit :=
+  s.state.atomically do
+    let st ← get
+    let (kept, removed) := removeWatchOne st.waiters c id
+    match removed with
+    | none => pure ()
+    | some _ =>
+        set { st with
+          waiters := kept,
+          waitersLen := kept.length,
+          waitersScanned := (if st.waitersScanned > kept.length then kept.length else st.waitersScanned) }
+
 /-- **The acquisition step**, and the retry a wake schedules. One critical section tries to take a permit; if
-none is available the second registers a fresh `Join` and the computation parks on it. A wake only re-enters
-this step, which re-reads the state: a wake is a hint, so nothing is transferred and a skipped wake costs
-nothing. -/
+none is available the parking branch registers a fresh `Join` and a cancellation wait, then parks on it. The
+cancellation wait removes exactly this waiter entry outside the state lock and grants nothing. A wake only
+re-enters this step, which re-reads the state: a wake is a hint, so nothing is transferred and a skipped wake
+costs nothing. -/
 private partial def acquireStep (s : Semaphore) (k : Unit → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
   let ready ← s.state.atomically do
     let st0 ← get
@@ -389,18 +442,35 @@ private partial def acquireStep (s : Semaphore) (k : Unit → Ctx → IO Unit) (
   else
     -- The `Join` is made before the lock, so no lock is taken while holding another.
     let j : Join Unit ← Join.new
-    let parked ← s.state.atomically do
-      let st ← get
-      if st.permits > 0 then
-        set { st with permits := st.permits - 1 }
-        return false
-      else
-        set { st with waiters := Waiter.mk j none ctx.resumeShared ctx.cancel none none :: st.waiters, waitersLen := st.waitersLen + 1 }
-        return true
-    if parked then
-      Join.onReady j ctx (fun () ctx' => acquireStep s k ctx')
-    else
-      k () ctx
+    let regRef ← IO.mkRef (none : Option Nat)
+    let remove : IO Unit := do
+      match ← regRef.get with
+      | some id => removeSemWaiter s ctx.cancel id
+      | none    => pure ()
+    match ← Cancel.watch ctx.cancel remove with
+    | none => pure ()
+    | some watchId =>
+        regRef.set (some watchId)
+        let outcome : ParkOutcome ← s.state.atomically do
+          let st ← get
+          if ← liftM (ctx.cancel.isSet : BaseIO Bool) then
+            return .cancelled
+          else if st.permits > 0 then
+            set { st with permits := st.permits - 1 }
+            return .served
+          else
+            set { st with waiters := Waiter.mk j none ctx.resumeShared ctx.cancel none none (some watchId) :: st.waiters,
+                           waitersLen := st.waitersLen + 1 }
+            return .parked
+        match outcome with
+        | .served =>
+            Cancel.unwatch ctx.cancel watchId
+            k () ctx
+        | .cancelled =>
+            Cancel.unwatch ctx.cancel watchId
+            pure ()
+        | .parked =>
+            Join.onReady j ctx (fun () ctx' => acquireStep s k ctx')
 
 /-- Request a permit, parking the computation while none is available.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
@@ -513,9 +583,35 @@ channel state section, because `OwnerStop.cancel` takes the executor's lock. A w
 one the stop section already took, makes `cancel` a no-op. -/
 private def retireDropped (ws : List Waiter) : IO Unit :=
   for w in ws do
+    match w.watchId with
+    | some id => Cancel.unwatch w.token id
+    | none    => pure ()
     match w.stopCap, w.stopId with
     | some cap, some id => Sched.Executor.OwnerStop.cancel cap id
     | _, _ => pure ()
+
+/-- Remove the channel waiter carrying the cancellation registration `(tok, watchId)` from whichever parked
+list holds it, outside the state lock, and retire its owner-keyed close registration when one was carried. The
+removal runs only when the entry was still parked: a wake or close that already took the entry wins and this is
+a no-op, so a delivered retry's registration is not retired from under it. -/
+private def removeChannelWaiter (c : Channel α) (tok : Cancel) (watchId : Nat) : IO Unit := do
+  let removed ← (Channel.toImpl c).state.atomically do
+    let st ← get
+    let (senders, rSender) := removeWatchOne st.senders tok watchId
+    let (receivers, rReceiver) := removeWatchOne st.receivers tok watchId
+    match rSender, rReceiver with
+    | none, none => pure ([] : List Waiter)
+    | _, _ =>
+        set { st with
+          senders := senders, sendersLen := senders.length,
+          receivers := receivers, receiversLen := receivers.length,
+          sendersScanned :=
+            (if st.sendersScanned > senders.length then senders.length else st.sendersScanned),
+          receiversScanned :=
+            (if st.receiversScanned > receivers.length then receivers.length else st.receiversScanned) }
+        return (match rSender with | some w => [w] | none => []) ++
+               (match rReceiver with | some w => [w] | none => [])
+  retireDropped removed
 
 /-- The channel state with a `sweep` over each waiter list, so a cancelled waiter is dropped only when its list
 has grown enough to earn the walk. Polymorphic in the monad so it can run inside a critical section without a
@@ -539,11 +635,12 @@ check found the operation serveable without installing one). Removing it keeps a
 live in an open channel and being woken again; the length bookkeeping is corrected only when an entry is
 actually removed. A waiter already taken by a normal channel operation is simply absent, so the call is
 idempotent. -/
-private def retireWaiter (c : Channel α) (stopId : Nat) : IO Unit :=
-  (Channel.toImpl c).state.atomically do
+private def retireWaiter (c : Channel α) (stopId : Nat) : IO Unit := do
+  let removed ← (Channel.toImpl c).state.atomically do
     let st ← get
     let isMine (w : Waiter) : Bool := w.stopId == some stopId
     if st.senders.any isMine || st.receivers.any isMine then
+      let dropped := (st.senders.filter isMine) ++ (st.receivers.filter isMine)
       let senders := st.senders.filter fun w => !isMine w
       let receivers := st.receivers.filter fun w => !isMine w
       -- The tracked lengths must equal the lists. A list that shrank below its last sweep base lowers the
@@ -554,8 +651,10 @@ private def retireWaiter (c : Channel α) (stopId : Nat) : IO Unit :=
                        if st.sendersScanned > senders.length then senders.length else st.sendersScanned,
                      receiversScanned :=
                        if st.receiversScanned > receivers.length then receivers.length else st.receiversScanned }
+      return dropped
     else
-      pure ()
+      return ([] : List Waiter)
+  retireDropped removed
 
 /-- **The state-lock barrier a stop settlement takes before it runs the public continuation.** A registered
 closed item is placed on the owner lane by the stop section, which may run on another thread; taking and
@@ -629,23 +728,38 @@ private partial def sendStep (c : Channel α) (v : α) (k : SendResult → Ctx �
         -- tells a stoppable step from a thread no executor owns. A stoppable step refuses before it parks and
         -- reports `.closed` with the queue untouched, because a stop could never settle a sender parked without
         -- a close hook. A token-less context has no executor to stop it, so the second check may serve directly
-        -- or park, as before.
-        let parked ← (Channel.toImpl c).state.atomically do
-          let st ← get
-          if st.closed then
-            set st
-            return some (.closed, ([] : List Waiter))
-          else if st.size < (Channel.toImpl c).cap then
-            set { (enqueue st v) with receivers := [], receiversLen := 0, receiversScanned := 0 }
-            return some (.sent, st.receivers)
-          else if ctx.executorToken.isSome then
-            return some (.closed, ([] : List Waiter))
-          else
-            set { st with senders := Waiter.mk j ownerWake ctx.resumeShared ctx.cancel none none :: st.senders, sendersLen := st.sendersLen + 1 }
-            return none
-        match parked with
-        | some (r, ws) => wakeAll (some ctx) ctx.resume ws; k r ctx
-        | none    => Join.onReady j ctx (fun () ctx' => sendStep c v k ctx')
+        -- or park, as before. A cancellation wait removes exactly this parked entry and grants/consumes nothing.
+        let regRef ← IO.mkRef (none : Option Nat)
+        let remove : IO Unit := do
+          match ← regRef.get with
+          | some id => removeChannelWaiter c ctx.cancel id
+          | none    => pure ()
+        match ← Cancel.watch ctx.cancel remove with
+        | none => pure ()
+        | some watchId =>
+            regRef.set (some watchId)
+            let decision : ChanOutcome SendResult ← (Channel.toImpl c).state.atomically do
+              let st ← get
+              if ← liftM (ctx.cancel.isSet : BaseIO Bool) then
+                return .cancelled
+              else if st.closed then
+                set st
+                return (.resolved .closed ([] : List Waiter))
+              else if st.size < (Channel.toImpl c).cap then
+                set { (enqueue st v) with receivers := [], receiversLen := 0, receiversScanned := 0 }
+                return (.resolved .sent st.receivers)
+              else if ctx.executorToken.isSome then
+                return (.resolved .closed ([] : List Waiter))
+              else
+                set { st with senders := Waiter.mk j ownerWake ctx.resumeShared ctx.cancel none none (some watchId) :: st.senders, sendersLen := st.sendersLen + 1 }
+                return .parked
+            match decision with
+            | .parked => Join.onReady j ctx (fun () ctx' => sendStep c v k ctx')
+            | .cancelled => Cancel.unwatch ctx.cancel watchId
+            | .resolved r ws =>
+                Cancel.unwatch ctx.cancel watchId
+                wakeAll (some ctx) ctx.resume ws
+                k r ctx
     | some cap =>
         -- The registration number is published before the second check can park or commit a retry, so the
         -- closed item can remove the entry it keys whenever it fires; before that number is readable it takes
@@ -667,23 +781,43 @@ private partial def sendStep (c : Channel α) (v : α) (k : SendResult → Ctx �
             -- find no waiter to deliver, leave the registration to the stop section while this step ran
             -- the retry inline, and so let the closed item settle beside that retry.
             Join.onReady j ctx (fun () ctx' => sendStep c v k ctx')
-            -- Read-only second check: no enqueue before the commit is arbitrated. If the channel is closed
-            -- or has room, commit the retry through the registration, so the retry's own first check is what
-            -- enqueues the value under the lock; a refused commit leaves the channel as found, so `.closed`
-            -- never follows a state mutation. A state change between this observation and the commit is
-            -- harmless because the retry re-reads it. If it is still full, park the sender with the
-            -- capability and id; the installed continuation is the retry the wake delivers.
-            let parked ← (Channel.toImpl c).state.atomically do
-              let st ← get
-              if st.closed then return false
-              else if st.size < (Channel.toImpl c).cap then return false
-              else
-                set { st with senders := Waiter.mk j ownerWake ctx.resumeShared ctx.cancel (some cap) (some stopId) :: st.senders, sendersLen := st.sendersLen + 1 }
-                return true
-            unless parked do
-              let retry : Item := Item.ofDeferred ctx fun ctx' => sendStep c v k ctx'
-              let _ ← commitSettlement (some ctx) cap stopId retry
-              pure ()
+            let regRef ← IO.mkRef (none : Option Nat)
+            let remove : IO Unit := do
+              match ← regRef.get with
+              | some id => removeChannelWaiter c ctx.cancel id
+              | none    => pure ()
+            match ← Cancel.watch ctx.cancel remove with
+            | none =>
+                Sched.Executor.OwnerStop.cancel cap stopId
+                pure ()
+            | some watchId =>
+                regRef.set (some watchId)
+                -- Read-only second check: no enqueue before the commit is arbitrated. If the channel is closed
+                -- or has room, commit the retry through the registration, so the retry's own first check is what
+                -- enqueues the value under the lock; a refused commit leaves the channel as found, so `.closed`
+                -- never follows a state mutation. A state change between this observation and the commit is
+                -- harmless because the retry re-reads it. If it is still full, park the sender with the
+                -- capability and id; the installed continuation is the retry the wake delivers.
+                let decision : ChanOutcome SendResult ← (Channel.toImpl c).state.atomically do
+                  let st ← get
+                  if ← liftM (ctx.cancel.isSet : BaseIO Bool) then
+                    return .cancelled
+                  else if st.closed then return (.resolved .closed ([] : List Waiter))
+                  else if st.size < (Channel.toImpl c).cap then return (.resolved .sent ([] : List Waiter))
+                  else
+                    set { st with senders := Waiter.mk j ownerWake ctx.resumeShared ctx.cancel (some cap) (some stopId) (some watchId) :: st.senders, sendersLen := st.sendersLen + 1 }
+                    return .parked
+                match decision with
+                | .parked => pure ()
+                | .cancelled =>
+                    Cancel.unwatch ctx.cancel watchId
+                    Sched.Executor.OwnerStop.cancel cap stopId
+                    pure ()
+                | .resolved _ _ =>
+                    Cancel.unwatch ctx.cancel watchId
+                    let retry : Item := Item.ofDeferred ctx fun ctx' => sendStep c v k ctx'
+                    let _ ← commitSettlement (some ctx) cap stopId retry
+                    pure ()
 
 /-- Send a value, parking the computation while the channel is full. The result is `.sent` when the value
 entered the queue and `.closed` when the value was refused — the channel was closed first, or this step is one a
@@ -773,25 +907,42 @@ private partial def recvStep (c : Channel α) (k : RecvResult α → Ctx → IO 
         -- tells a stoppable step from a thread no executor owns. A stoppable step refuses before it parks and
         -- reports `.closed` with the queue untouched, because a stop could never settle a receiver parked
         -- without a close hook. A token-less context has no executor to stop it, so the second check may serve
-        -- directly or park, as before.
-        let parked ← (Channel.toImpl c).state.atomically do
-          let st ← get
-          match dequeue st with
-          | some (v, st') =>
-            set { st' with senders := [], sendersLen := 0, sendersScanned := 0 }
-            return some (.value v, st.senders)
-          | none =>
-            if st.closed then
-              set st
-              return some (.closed, ([] : List Waiter))
-            else if ctx.executorToken.isSome then
-              return some (.closed, ([] : List Waiter))
-            else
-              set { st with receivers := Waiter.mk j ownerWake ctx.resumeShared ctx.cancel none none :: st.receivers, receiversLen := st.receiversLen + 1 }
-              return none
-        match parked with
-        | some (r, ws) => wakeAll (some ctx) ctx.resume ws; k r ctx
-        | none         => Join.onReady j ctx (fun () ctx' => recvStep c k ctx')
+        -- directly or park, as before. A cancellation wait removes exactly this parked entry and consumes
+        -- nothing.
+        let regRef ← IO.mkRef (none : Option Nat)
+        let remove : IO Unit := do
+          match ← regRef.get with
+          | some id => removeChannelWaiter c ctx.cancel id
+          | none    => pure ()
+        match ← Cancel.watch ctx.cancel remove with
+        | none => pure ()
+        | some watchId =>
+            regRef.set (some watchId)
+            let decision : ChanOutcome (RecvResult α) ← (Channel.toImpl c).state.atomically do
+              let st ← get
+              if ← liftM (ctx.cancel.isSet : BaseIO Bool) then
+                return .cancelled
+              else
+                match dequeue st with
+                | some (v, st') =>
+                  set { st' with senders := [], sendersLen := 0, sendersScanned := 0 }
+                  return (.resolved (.value v) st.senders)
+                | none =>
+                  if st.closed then
+                    set st
+                    return (.resolved .closed ([] : List Waiter))
+                  else if ctx.executorToken.isSome then
+                    return (.resolved .closed ([] : List Waiter))
+                  else
+                    set { st with receivers := Waiter.mk j ownerWake ctx.resumeShared ctx.cancel none none (some watchId) :: st.receivers, receiversLen := st.receiversLen + 1 }
+                    return .parked
+            match decision with
+            | .parked => Join.onReady j ctx (fun () ctx' => recvStep c k ctx')
+            | .cancelled => Cancel.unwatch ctx.cancel watchId
+            | .resolved r ws =>
+                Cancel.unwatch ctx.cancel watchId
+                wakeAll (some ctx) ctx.resume ws
+                k r ctx
     | some cap =>
         -- The registration number is published before the second check can park or commit a retry, so the
         -- closed item can remove the entry it keys whenever it fires; before that number is readable it takes
@@ -813,23 +964,43 @@ private partial def recvStep (c : Channel α) (k : RecvResult α → Ctx → IO 
             -- find no waiter to deliver, leave the registration to the stop section while this step ran
             -- the retry inline, and so let the closed item settle beside that retry.
             Join.onReady j ctx (fun () ctx' => recvStep c k ctx')
-            -- Read-only second check: no dequeue before the commit is arbitrated. If a value is queued or
-            -- the channel is closed, commit the retry through the registration, so the retry's own first
-            -- check is what dequeues or reports closed under the lock; a refused commit leaves the channel
-            -- as found, so `.closed` never follows a state mutation. A state change between this observation
-            -- and the commit is harmless because the retry re-reads it. If the queue is empty and open, park
-            -- the receiver; the installed continuation is the retry the wake delivers.
-            let parked ← (Channel.toImpl c).state.atomically do
-              let st ← get
-              if st.size > 0 then return false
-              else if st.closed then return false
-              else
-                set { st with receivers := Waiter.mk j ownerWake ctx.resumeShared ctx.cancel (some cap) (some stopId) :: st.receivers, receiversLen := st.receiversLen + 1 }
-                return true
-            unless parked do
-              let retry : Item := Item.ofDeferred ctx fun ctx' => recvStep c k ctx'
-              let _ ← commitSettlement (some ctx) cap stopId retry
-              pure ()
+            let regRef ← IO.mkRef (none : Option Nat)
+            let remove : IO Unit := do
+              match ← regRef.get with
+              | some id => removeChannelWaiter c ctx.cancel id
+              | none    => pure ()
+            match ← Cancel.watch ctx.cancel remove with
+            | none =>
+                Sched.Executor.OwnerStop.cancel cap stopId
+                pure ()
+            | some watchId =>
+                regRef.set (some watchId)
+                -- Read-only second check: no dequeue before the commit is arbitrated. If a value is queued or
+                -- the channel is closed, commit the retry through the registration, so the retry's own first
+                -- check is what dequeues or reports closed under the lock; a refused commit leaves the channel
+                -- as found, so `.closed` never follows a state mutation. A state change between this observation
+                -- and the commit is harmless because the retry re-reads it. If the queue is empty and open, park
+                -- the receiver; the installed continuation is the retry the wake delivers.
+                let decision : ChanOutcome (RecvResult α) ← (Channel.toImpl c).state.atomically do
+                  let st ← get
+                  if ← liftM (ctx.cancel.isSet : BaseIO Bool) then
+                    return .cancelled
+                  else if st.size > 0 then return (.resolved .empty ([] : List Waiter))
+                  else if st.closed then return (.resolved .closed ([] : List Waiter))
+                  else
+                    set { st with receivers := Waiter.mk j ownerWake ctx.resumeShared ctx.cancel (some cap) (some stopId) (some watchId) :: st.receivers, receiversLen := st.receiversLen + 1 }
+                    return .parked
+                match decision with
+                | .parked => pure ()
+                | .cancelled =>
+                    Cancel.unwatch ctx.cancel watchId
+                    Sched.Executor.OwnerStop.cancel cap stopId
+                    pure ()
+                | .resolved _ _ =>
+                    Cancel.unwatch ctx.cancel watchId
+                    let retry : Item := Item.ofDeferred ctx fun ctx' => recvStep c k ctx'
+                    let _ ← commitSettlement (some ctx) cap stopId retry
+                    pure ()
 
 /-- Receive a value, parking the computation while the channel is empty and open. Queued values are delivered
 first; once the queue is drained and the channel closed the result is `.closed`, distinct from any value. A
@@ -971,8 +1142,21 @@ def done (wg : WaitGroup) : IO Unit := do
   | none   => throw (IO.userError "Sync.WaitGroup.done: no unit of work is outstanding")
   | some ws => wakeAllShared ws
 
+/-- Remove the wait-group waiter carrying the cancellation registration `(c, id)`, idempotently. -/
+private def removeWgWaiter (wg : WaitGroup) (c : Cancel) (id : Nat) : IO Unit :=
+  wg.state.atomically do
+    let st ← get
+    let (kept, removed) := removeWatchOne st.waiters c id
+    match removed with
+    | none => pure ()
+    | some _ =>
+        set { st with
+          waiters := kept,
+          waitersLen := kept.length,
+          waitersScanned := (if st.waitersScanned > kept.length then kept.length else st.waitersScanned) }
+
 /-- **The wait step**, and the retry a wake schedules. A wake is a hint: the waiter re-reads the count, and
-finishes when it is zero or registers a fresh cell and parks again. -/
+finishes when it is zero or registers a fresh cell and a cancellation wait, then parks again. -/
 private partial def waitStep (wg : WaitGroup) (k : Unit → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
   let ready ← wg.state.atomically do
     let st0 ← get
@@ -986,17 +1170,34 @@ private partial def waitStep (wg : WaitGroup) (k : Unit → Ctx → IO Unit) (ct
     k () ctx
   else
     let j : Join Unit ← Join.new
-    let parked ← wg.state.atomically do
-      let st ← get
-      if st.pending == 0 then return false
-      else
-        set { st with waiters := Waiter.mk j none ctx.resumeShared ctx.cancel none none :: st.waiters,
-                       waitersLen := st.waitersLen + 1 }
-        return true
-    if parked then
-      Join.onReady j ctx (fun () ctx' => waitStep wg k ctx')
-    else
-      k () ctx
+    let regRef ← IO.mkRef (none : Option Nat)
+    let remove : IO Unit := do
+      match ← regRef.get with
+      | some id => removeWgWaiter wg ctx.cancel id
+      | none    => pure ()
+    match ← Cancel.watch ctx.cancel remove with
+    | none => pure ()
+    | some watchId =>
+        regRef.set (some watchId)
+        let outcome : ParkOutcome ← wg.state.atomically do
+          let st ← get
+          if ← liftM (ctx.cancel.isSet : BaseIO Bool) then
+            return .cancelled
+          else if st.pending == 0 then
+            return .served
+          else
+            set { st with waiters := Waiter.mk j none ctx.resumeShared ctx.cancel none none (some watchId) :: st.waiters,
+                           waitersLen := st.waitersLen + 1 }
+            return .parked
+        match outcome with
+        | .served =>
+            Cancel.unwatch ctx.cancel watchId
+            k () ctx
+        | .cancelled =>
+            Cancel.unwatch ctx.cancel watchId
+            pure ()
+        | .parked =>
+            Join.onReady j ctx (fun () ctx' => waitStep wg k ctx')
 
 /-- Wait until every added unit has been done. Returns at once when nothing is outstanding; otherwise parks
 the computation, not the carrier.

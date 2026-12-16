@@ -30,11 +30,11 @@ The four totals over the scope are:
 | marker | pinned total |
 | --- | --- |
 | M1 | 125 |
-| M2 | 106 |
+| M2 | 109 |
 | M3a | 483 |
-| M3b | 227 |
+| M3b | 234 |
 
-Sum of the four marker-line counts: 941.
+Sum of the four marker-line counts: 951.
 
 ### Re-pin (2026-12-16)
 
@@ -102,6 +102,31 @@ typed helper declarations and their direct step invocations, not aliases or spel
 the census. The detector, affirmative needles, ported-file arms and known non-source M2 rules are
 unchanged and all still hold. Measured on 2026-12-16.
 
+### Re-pin (2026-12-16) — A189 S1 cancellation observation additions
+
+The A189 S1 task-layer cancellation additions re-pinned the M2 and M3b totals on 2026-12-16, measured on
+base `93842f38edf1c2c6e8eb16341ee243bf9ac43600` plus the A189 S1 `LeanIn/Test/Control.lean` additions.
+Old → new values: M1 125 → 125, M2 106 → 109, M3a 483 → 483, M3b 227 → 234, sum 941 → 951. The old M2,
+M3b and sum values remain recorded here as withdrawn rather than erased. M1 and M3a were re-measured
+unchanged, and affirmative needle (b) (`LeanIn/Test/Control.lean` M1) remains 42.
+
+Only `LeanIn/Test/Control.lean` adds marker lines; the new shell contracts
+`tests/cancel-handler-contract.sh` and `tests/cancel-finalizer-contract.sh` add no marker lines in any
+class, and `tests/dogfood-census-contract.sh` itself adds none. The added marker lines in
+`LeanIn/Test/Control.lean` are:
+
+- M2 +3: direct `.step` invocations at `:8692` and `:8701` in the CF7a script and `:8767` in the CH1
+  never-parked control;
+- M3b +7: typed `Task.Async` declarations at `:8519`, `:8540`, `:8564` in the CF7a script, `:8650`,
+  `:8679`, `:8686` in the CH1 observation driver, and `:8764` in the CH1 never-parked control.
+
+The CF7a and CH1 observation drivers are the public-API task-layer cancellation scripts that the new
+task-layer cancellation contracts exercise; they are genuine typed `Task.Async` programs and direct
+step invocations, not aliases or spellings distorted to avoid the census. M1 +0: the new driver lines use
+no continuation lambdas, so the Control.lean M1 count and needle (b) stay at 42. The detector, affirmative
+needles, ported-file arms and known non-source M2 rules are unchanged and all still hold. Measured on
+2026-12-16.
+
 ### Ported-file arms
 
 The ported programs are fully machine-form, so their files carry no CPS markers; `HandlerService.lean` keeps its residue programs (`HS2`/`HS3`/`HS6`/`HS7` and the helpers they consume), so its arm is a pinned nonzero.
@@ -116,12 +141,12 @@ The ported programs are fully machine-form, so their files carry no CPS markers;
 
 ### Known non-source M2 lines
 
-Eight of the 106 M2 lines are not CPS source text and remain in the count under the as-is line rule:
+Eight of the 109 M2 lines are not CPS source text and remain in the count under the as-is line rule:
 
 - three comment lines: `LeanIn/Test/Control.lean:7555`, `tests/join-fast-path.sh:29`, `tests/stop-drain-contract.sh:3381`;
 - five shell string literals: `tests/stop-drain-contract.sh:3384`, `tests/stop-drain-contract.sh:3387`, `tests/vm-errors-contract.sh:486`, `tests/vm-errors-contract.sh:509`, `tests/vm-errors-contract.sh:519`.
 
-The source-only alternative (M2 = 103 excluding comments, or 98 excluding comments and string literals) was considered and rejected: comment- and string-aware exclusion is fragile in shell heredoc text, while the as-is rule is mechanical and byte-reproducible. Any edit touching those lines updates the expected count in the same commit as the edit.
+The source-only alternative (M2 = 106 excluding comments, or 101 excluding comments and string literals) was considered and rejected: comment- and string-aware exclusion is fragile in shell heredoc text, while the as-is rule is mechanical and byte-reproducible. Any edit touching those lines updates the expected count in the same commit as the edit.
 
 ### Affirmative needles
 
@@ -159,7 +184,7 @@ The count above pins the end state; this section records the reason each named p
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 125`, `M2 = 106`, `M3a = 483`, `M3b = 227`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 125`, `M2 = 109`, `M3a = 483`, `M3b = 234`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
