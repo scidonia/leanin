@@ -8,10 +8,12 @@ public section
 /-!
 # Cancellation scopes
 
-`Scope` is the shared request-scope foundation: one cancellation token, the timers currently waiting under it,
-the child scopes, and the cleanup actions a request registered. Cancellation sets the token and runs the
-registered timer retirements; the computation aborts at its next interpreter step or at the timer it was
-parked on. `exit` runs the cleanup list exactly once, whether the computation succeeded, raised, or aborted.
+`Scope` is the shared request-scope foundation: one cancellation token, the cancellation waits currently
+registered under it, the child scopes, and the cleanup actions a request registered. A cancellation wait is the
+single registration a parked suspension (a timer retirement or a VM effect's withdrawal) places with `addWait`;
+cancellation sets the token and runs every registered wait once. The computation aborts at its next interpreter
+step or through its suspension's cancellation path. `exit` runs the cleanup list exactly once, whether the
+computation succeeded, raised, or aborted.
 
 The representation is private. A caller can hold a `Scope` and hand it to the operations here, but cannot
 construct one, read its fields, or reach the cancellation token. `cancelled?` reports the one bit an
@@ -80,7 +82,12 @@ def new : IO Scope := do
   let state ← Std.Mutex.new ({} : ScopeState)
   return Scope.ofImpl { id := 0, cancel := cancel, parent := none, state := state }
 
-/-- Register a timer retirement; the returned action removes it (a normal fire or abort).
+/-- Register one cancellation wait for a parked suspension. The returned action removes that exact registration
+(normal completion, or a retired suspension); it is idempotent and touches no other wait. `cancelNow` takes the
+registered waits atomically, so a normal removal racing with the take either wins (the wait never runs) or
+loses (the wait was already taken and runs once). A registration that a cancellation outruns is reconciled by
+the registrant's post-registration `cancelled?` check (as `scheduleCancel` and the VM effects do), which runs
+the same idempotent withdrawal path.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def addWait (s : Scope) (retire : IO Unit) : IO (IO Unit) := do
   let si := Scope.toImpl s
@@ -96,8 +103,10 @@ def addWait (s : Scope) (retire : IO Unit) : IO (IO Unit) := do
 def onExit (s : Scope) (act : IO Unit) : IO Unit :=
   (Scope.toImpl s).state.atomically (modify (fun st => { st with exits := act :: st.exits }))
 
-/-- Cancel: set the token, take the live timers and children, then retire the timers and cancel the children.
-Their abort continuations (or the interpreter's next step) deliver the abort; `exit` then runs cleanup once.
+/-- Cancel: set the token, atomically take and clear the registered waits and children, run each wait once (its
+action is idempotent and first-wins with its suspension's completion), then cancel the children. Their abort
+continuations (or the interpreter's next step) deliver the abort; `exit` then runs cleanup once. A repeated call
+finds no waits or children and is a no-op; `exit` drops any waits left for an exiting scope.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def cancelNow (s : Scope) : IO Unit := do
   let si := Scope.toImpl s
@@ -161,8 +170,8 @@ def claimCancel (s : Scope) : IO Bool := do
     set { st with cancelDelivered := true }
     return true
 
-/-- Run the cleanup list once. A second call, whether from another terminal path or an explicit call, does
-nothing.
+/-- Run the cleanup list once and drop any waits still registered. A second call, whether from another
+terminal path or an explicit call, does nothing.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def exit (s : Scope) : IO Unit := do
   let si := Scope.toImpl s
