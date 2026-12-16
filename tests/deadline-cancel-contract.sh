@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Behaviour check for deadline cancellation: Runtime.withDeadline cancels the loser when the deadline wins
+# Behaviour check for deadline cancellation: Runtime.Time.withDeadline cancels the loser when the deadline wins
 # and retires the deadline's wheel entry when the computation wins. See tests/deadline-cancel-contract.md.
 #
 # The check drives the public boundary — the `controls` executable — and asserts on the single

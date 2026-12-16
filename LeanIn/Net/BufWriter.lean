@@ -311,7 +311,8 @@ private def drain (w : BufferedWriter ε α) : Task.EAsync (WriterError ε) Unit
 
 /-- **Open a buffered writer** over `stream`'s carrier handle, submitting the accumulated buffer once it holds
 `threshold` bytes; `0` submits every nonempty write. The writer owns `carrier` from here: no other writer should
-share it, because each writer tracks its own buffer and two would interleave their bytes. -/
+share it, because each writer tracks its own buffer and two would interleave their bytes.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def new (stream : ConnectedStream ε α) (carrier : α) (threshold : Nat) : IO (BufferedWriter ε α) := do
   let state ← Std.Mutex.new ({} : State ε)
   return BufferedWriter.ofImpl ⟨stream, carrier, threshold, state⟩
@@ -324,7 +325,8 @@ have accepted an unknown prefix, and the stored error is reported by this call a
 so a failed buffered write's bytes can be submitted with `flush` rather than writing the same buffer again. A
 closed writer is refused with `.closed` even when it also stores a stream failure, an operation already in
 flight with `.busy`, and an open writer terminal on an earlier stream failure with that stored `.stream`; none
-touches the buffer. -/
+touches the buffer.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def write (w : BufferedWriter ε α) (bytes : ByteArray) : Task.EAsync (WriterError ε) Nat := do
   match ← liftIO (w.admit) with
   | .closed => throw .closed
@@ -343,7 +345,8 @@ def write (w : BufferedWriter ε α) (bytes : ByteArray) : Task.EAsync (WriterEr
 the buffer and the carrier has pushed what it held. A carrier `.stream` failure is terminal and reported as
 `.stream`; a zero-byte acceptance is reported as `.noProgress` with the exact unsent suffix restored. A closed
 writer reports `.closed`; an open writer already terminal on an earlier stream failure reports that stored
-`.stream` without any carrier call. -/
+`.stream` without any carrier call.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def flush (w : BufferedWriter ε α) : Task.EAsync (WriterError ε) Unit := do
   match ← liftIO (w.admit) with
   | .closed => throw .closed
@@ -367,7 +370,8 @@ entirely and closes the carrier once. The reported failure is the carrier close'
 the first step's own failure — the buffer submission's, the carrier flush's, or the stored stream failure when
 those steps were skipped — so none is dropped by the cleanup; a submission's `.noProgress` is reported the same
 way. The writer is marked closed after that attempt: later `write` and `flush` are refused with `.closed`, and a
-close repeated after it finished succeeds without a second submission, carrier flush or carrier close. -/
+close repeated after it finished succeeds without a second submission, carrier flush or carrier close.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def close (w : BufferedWriter ε α) : Task.EAsync (WriterError ε) Unit := do
   match ← liftIO (w.admitClose) with
   | .done   => pure ()

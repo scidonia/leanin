@@ -64,7 +64,8 @@ class Awaitable (ρ : Type) (op : Type) (α : outParam Type) where
 `await (LeanIn.Async.Machine.awaitOp push op)`; the generator appends the machine's continuation and its
 failure channel, and the `Awaitable` instance for the route and computation starts it. The continuation
 receives the computation's own result type unchanged — an `EAsync`'s `Except` stays in the value, and
-`Std.Async.Async`'s failure, which is its value's `Except`, does too. -/
+`Std.Async.Async`'s failure, which is its value's `Except`, does too.
+**Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def awaitOp {ρ op α : Type} [Awaitable ρ op α] (push : ρ) (op : op) (resume : α → IO Unit)
     (fail : IO.Error → IO Unit) : IO Unit :=
   Awaitable.await push op resume fail

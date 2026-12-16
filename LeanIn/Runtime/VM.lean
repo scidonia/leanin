@@ -99,12 +99,14 @@ private def RawCell.toImpl (c : RawCell α) : RawCellImpl α := (rawCellSpec α)
 
 namespace RawCell
 
-/-- A fresh cell with no result and no waiter. -/
+/-- A fresh cell with no result and no waiter.
+**Awaitability:** machine-direct — recognized in-step by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def new : IO (RawCell α) := return RawCell.ofImpl ⟨← Std.Mutex.new {}⟩
 
 /-- Resolve, first-wins: a later resolve is ignored (a race's loser, or a redundant completion). The waiters
 are taken inside the lock and run after it is released, so a continuation that resolves or awaits another
-cell cannot deadlock against this one. -/
+cell cannot deadlock against this one.
+**Awaitability:** machine-direct — recognized in-step by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def resolve (cell : RawCell α) (v : α) : IO Unit := do
   let waiters ← (RawCell.toImpl cell).state.atomically do
     let st ← get
@@ -115,7 +117,8 @@ def resolve (cell : RawCell α) (v : α) : IO Unit := do
         return st.waiters
   for w in waiters do w v
 
-/-- Park a raw waiter, or run it now if the cell already holds a value. -/
+/-- Park a raw waiter, or run it now if the cell already holds a value.
+**Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def await (cell : RawCell α) (resume : α → IO Unit) : IO Unit := do
   let ready? ← (RawCell.toImpl cell).state.atomically do
     let st ← get
@@ -134,7 +137,8 @@ end RawCell
 waiter with its index and value; the other's resolution is ignored (its waiter stays registered and no-ops
 when it fires). Registration order is the tie rule — the first cell registers first, so an already-resolved
 first handle wins — as `Task.select` documents. The two cells may complete on different carriers, so the
-winner is claimed under a mutex and the chosen continuation runs after that lock is released. -/
+winner is claimed under a mutex and the chosen continuation runs after that lock is released.
+**Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def selectRaw (h0 : RawCell α) (h1 : RawCell α) (resume : Nat × α → IO Unit) : IO Unit := do
   let won ← Std.Mutex.new false
   let once (i : Nat) : α → IO Unit := fun v => do
@@ -162,7 +166,8 @@ other completion uses, not a new wake rule.
 it removes the wheel entry exactly once, whether it runs before the fire (the entry is dropped, nothing
 fires) or after it (the advance already took the entry, so it is a no-op). The token `cancel` is the
 caller's: setting it before the due makes an already-taken fire inert. A timer retired without firing leaves
-the cell unresolved — the caller owns the cell's fate. -/
+the cell unresolved — the caller owns the cell's fate.
+**Awaitability:** machine-direct — recognized in-step by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def timerRaw (push : LeanIn.Task.Item → BaseIO Unit) (c : Clock)
     (d : Std.Time.Millisecond.Offset) (cancel : Task.Cancel)
     (cell : RawCell α) (v : α) : IO (IO Unit) :=
@@ -194,8 +199,9 @@ effect is already submitted — finishes its own work and its result is discarde
 claim. A parked loser settles through its own operation's path with no registration withdrawn; its eventual
 completion is a no-op against the already-resolved race. The retirement is the only forceful cancellation,
 and it is the timer's: a running body is never interrupted (forceful cancellation of a running machine
-stays absent — a body that must stop takes its own stop handle). -/
-def deadlineRaw (push : LeanIn.Task.Item → BaseIO Unit) (c : Clock)
+stays absent — a body that must stop takes its own stop handle).
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def deadlineCell (push : LeanIn.Task.Item → BaseIO Unit) (c : Clock)
     (d : Std.Time.Millisecond.Offset)
     (start : (α → IO Unit) → IO Unit) : IO (RawCell (Option α)) := do
   let cell ← RawCell.new
@@ -291,7 +297,8 @@ namespace VM
 
 /-- The lifted action's outcome as a value: its own `IO` failure becomes `Except.error`, which the leaf then
 takes to the raise continuation. `EIO.catchExceptions` names the monad, so the catch is the `IO` one rather than
-whichever `MonadExcept` instance a `try` would search for. -/
+whichever `MonadExcept` instance a `try` would search for.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def liftStep (act : IO α) : IO (Except IO.Error α) :=
   EIO.catchExceptions (Except.ok <$> act)
     (fun (e : IO.Error) => (Pure.pure (Except.error e) : BaseIO (Except IO.Error α)))
@@ -308,7 +315,8 @@ continuation too — so a raise is caught *wherever* it happens: synchronously, 
 `tryAbort` replaces, so a cancellation passes every ordinary catch on its way to the request boundary. The
 top-level entries throw for both — an uncaught raise through `OutOfRaise.toIOError`, an uncaught abort as its
 `IO.Error` — so a machine nobody scopes fails loudly where it resumes. Raw effect failures are mapped into the
-raise channel here through `IntoRaise.ofIOError`. `partial` because a connection loop has no bound. -/
+raise channel here through `IntoRaise.ofIOError`. `partial` because a connection loop has no bound.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 partial def runK [IntoRaise ε] (scope : Option Scope) (m : VMOf ε α) (kok : α → IO Unit)
     (kerr : ε → IO Unit) (kab : IO.Error → IO Unit) : IO Unit := do
   match scope with
@@ -370,6 +378,7 @@ partial def runK [IntoRaise ε] (scope : Option Scope) (m : VMOf ε α) (kok : �
 instance : Inhabited (VMOf ε α) where
   default := .empty
 
+/-- **Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 protected partial def bind [IntoRaise ε] : VMOf ε α → (α → VMOf ε β) → VMOf ε β
   | .pure v, f => f v
   | .recvE c k, f => .recvE c (fun r => VMOf.bind (k r) f)
@@ -449,26 +458,30 @@ namespace VM
 /-- **Attempt**: run `m`, turning a raise into an `Except` value — *wherever* the raise happens, before or
 after a suspension: the interpreter carries the catch's stack in every effect's callback, so a handler that
 reads a backend and then fails is caught exactly as one that fails at once. An abort is not a raise and is not
-caught here. -/
+caught here.
+**Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def attempt [IntoRaise ε] (m : VMOf ε α) : VMOf ε (Except ε α) := do
   try
     return .ok (← m)
   catch e => return .error e
 
 /-- **Abort**: the transport's own cancellation, which no `throwE`, `tryE` or `attempt` catches. Only `tryAbort`
-handles it. The reason is always `IO.Error` at every raise type `ε`. -/
+handles it. The reason is always `IO.Error` at every raise type `ε`.
+**Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def abort {ε : Type} (reason : IO.Error) : VMOf ε α := .abortE reason
 
 /-- **The transport wrapper**: one raw completion whose *own* failure is delivered to the abort channel, so it
 is an abort rather than a raise the nearest `tryE` would catch. `act` receives the value continuation and that
 failure continuation; it is the only place the classification lives, so a `bind`'s later steps — including a
 client's `throwE` — run with the ordinary error channel and stay ordinary. The failure channel is always
-`IO.Error`, independent of the raise type `ε`. -/
+`IO.Error`, independent of the raise type `ε`.
+**Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def abortOnFailure (act : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) : VMOf ε α :=
   .ioLeaf (fun _ kok _kerr kab => act kok kab)
 
 /-- **A read with a deadline as the transport's**: a raw read failure aborts at the read. The caller still
-decides what a deadline or an end of stream means — the streaming body reader aborts both. -/
+decides what a deadline or an end of stream means — the streaming body reader aborts both.
+**Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def recvTimeoutTransport (c : Conn) (clock : Clock) (d : Std.Time.Millisecond.Offset) :
     VMOf ε (Option (Option ByteArray)) :=
   abortOnFailure fun kok fail => Io.recvTimeoutRaw c clock.schedule d 65536 (fun
@@ -476,30 +489,35 @@ def recvTimeoutTransport (c : Conn) (clock : Clock) (d : Std.Time.Millisecond.Of
     | some (.ok data) => kok (some data)
     | some (.error e) => fail e)
 
-/-- **A send as the transport's**: a failed raw send aborts. -/
+/-- **A send as the transport's**: a failed raw send aborts.
+**Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def sendTransport (c : Conn) (bs : ByteArray) : VMOf ε Unit :=
   abortOnFailure fun kok fail => Io.sendRaw c bs (fun
     | .ok _    => kok ()
     | .error e => fail e)
 
-/-- **A batched send as the transport's**: a failed raw send aborts. -/
+/-- **A batched send as the transport's**: a failed raw send aborts.
+**Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def sendAllTransport (c : Conn) (chunks : Array ByteArray) : VMOf ε Unit :=
   abortOnFailure fun kok fail => Io.sendAllRaw c chunks (fun
     | .ok _    => kok ()
     | .error e => fail e)
 
 /-- **An abort scope**: run `m`, handing an abort to `handler` instead of letting it reach the runner. Without
-it, an abort has no catch at all and the machine fails loudly where it resumes. -/
+it, an abort has no catch at all and the machine fails loudly where it resumes.
+**Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def tryAbort (m : VMOf ε α) (handler : IO.Error → VMOf ε α) : VMOf ε α := .tryAbortE m handler
 
 /-- **A cancellation scope around `m`.** The scope is created when the node runs, published through
 `onScope`, and exited exactly once whether `m` returns, raises or aborts. A scope inside another is created as
-its child, so the parent's cancellation reaches it. -/
+its child, so the parent's cancellation reaches it.
+**Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def withScope (onScope : Scope → IO Unit) (m : VMOf ε α) : VMOf ε α := .scopeE onScope m
 
 /-- **The request scope**: run `m` and tag how it ended, so a driver distinguishes an ordinary raise, which it
 may answer, from a transport abort, which it may only close. The raise carries `ε`; the abort reason stays
-`IO.Error`. -/
+`IO.Error`.
+**Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def requestScope [IntoRaise ε] (m : VMOf ε α) : VMOf ε (OutcomeOf ε α) :=
   VM.tryAbort (do
     match ← VM.attempt m with
@@ -507,33 +525,42 @@ def requestScope [IntoRaise ε] (m : VMOf ε α) : VMOf ε (OutcomeOf ε α) :=
     | .error e => return .error e)
     (fun reason => return .aborted reason)
 
-/-- The effects, as the operations a client writes with `←`. -/
+/-- The effects, as the operations a client writes with `←`.
+**Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def recv {ε : Type} (c : Conn) : VMOf ε (Option ByteArray) := .recvE c .pure
-/-- **Read with a deadline**: `none` if `d` elapses first (the peer stalled), `some result` for the read. -/
+/-- **Read with a deadline**: `none` if `d` elapses first (the peer stalled), `some result` for the read.
+**Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def recvTimeout {ε : Type} (c : Conn) (clock : Clock) (d : Std.Time.Millisecond.Offset) :
     VMOf ε (Option (Option ByteArray)) := .recvTimeoutE c clock d .pure
+/-- **Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def send {ε : Type} (c : Conn) (bs : ByteArray) : VMOf ε Unit := .sendE c bs (.pure ())
+/-- **Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def sendAll {ε : Type} (c : Conn) (chunks : Array ByteArray) : VMOf ε Unit := .sendAllE c chunks (.pure ())
+/-- **Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def sleep {ε : Type} (clock : Clock) (d : Std.Time.Millisecond.Offset) : VMOf ε Unit :=
   .sleepE clock d (.pure ())
+/-- **Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def close {ε : Type} (c : Conn) : VMOf ε Unit := .closeE c (.pure ())
 
 /-- An `IO` action as a leaf with a value continuation and an `IO.Error` continuation; the failure is mapped
 once through `IntoRaise.ofIOError` into the machine's raise continuation. The machine's abort channel passes
 through the leaf untouched, so a leaf's failure is an ordinary raise unless a `transport` scope is what
-encloses it. -/
+encloses it.
+**Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
 def ioE [IntoRaise ε] (act : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) : VMOf ε α :=
   .ioLeaf (fun _ kok kerr _ => act kok (fun e => kerr (IntoRaise.ofIOError e)))
 
 /-- **Run a connection loop** (fire-and-forget: the result is `Unit`; a raise nobody catches fails where the
 machine resumes through `OutOfRaise`, and so does an abort nobody scopes — both are `throw`s here rather than
-a silent close). -/
+a silent close).
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def run [IntoRaise ε] [OutOfRaise ε] (m : VMOf ε Unit) : IO Unit :=
   VMOf.runK none m (fun _ => (Pure.pure () : IO Unit))
     (fun e => throw (OutOfRaise.toIOError e)) (fun r => throw r)
 
 /-- **Run a machine to a raw cell** (drive it, resolve the cell on completion; a raise nobody catches fails
-where the machine resumes through `OutOfRaise`, and an abort nobody scopes fails there too). -/
+where the machine resumes through `OutOfRaise`, and an abort nobody scopes fails there too).
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def runToCell [IntoRaise ε] [OutOfRaise ε] (m : VMOf ε α) (cell : RawCell α) : IO Unit :=
   VMOf.runK none m (fun v => RawCell.resolve cell v)
     (fun e => throw (OutOfRaise.toIOError e)) (fun r => throw r)
@@ -543,7 +570,8 @@ an `async` uses to await a sub-computation — a handler that itself suspends: `
 machine (its effects resume on the loop thread) and `RawCell.await` parks the caller's continuation, which the
 machine's final `resolve` fires. A machine wrapped in `requestScope` resolves the cell on success, ordinary error and
 abort alike, because all three are values it produced; an unscoped abort has no value to resolve and fails
-loudly where the machine resumes. -/
+loudly where the machine resumes.
+**Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def runAsync [IntoRaise ε] [OutOfRaise ε] (m : VMOf ε α) (resume : α → IO Unit) : IO Unit :=
   match m with
   | .pure v => resume v      -- nothing to suspend on: no cell, no park
@@ -555,7 +583,8 @@ def runAsync [IntoRaise ε] [OutOfRaise ε] (m : VMOf ε α) (resume : α → IO
 /-- **Run a machine under a cancellation scope.** The scope's token is read at every interpreter step and its
 registered timer retirements are run by `cancelNow`; the terminal continuation — value, raise or abort — runs
 the scope's cleanup exactly once. Wrap the machine in `requestScope` when the caller wants cancellation and
-transport aborts as an `Outcome` rather than a throw. -/
+transport aborts as an `Outcome` rather than a throw.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def runAsyncScoped [IntoRaise ε] [OutOfRaise ε] (scope : Scope) (m : VMOf ε α) (resume : α → IO Unit) : IO Unit :=
   match m with
   | .pure v => do

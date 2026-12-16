@@ -11,7 +11,7 @@ one-shot shim slot, so a re-arm is simply a new arm, N watchers of one signal on
 same delivery, and a signal delivered while no watcher is armed is a kernel-semantics miss rather than a
 delivery queued for the next arm.
 
-The family is additive: the legacy single-waiter path (`Runtime.awaitSignal`, `Io.signalWatchWith`, the
+The family is additive: the legacy single-waiter path (`Runtime.Leaf.awaitSignal`, `Io.signalWatchWith`, the
 released `signalWatch`, and the teardown refusal) is untouched and remains the caller-serialized one-shot
 route it was.
 
@@ -132,7 +132,7 @@ tar -x -C <temp dir>` checkout:
 - **Equivalent-exposure affirmative control.** The same instrument (a symbol count on the same file and
   the same public controls executable) finds the legacy single-waiter route where it exists at base:
   `signalWatch|awaitSignal` matches 16 lines and `SignalWaiter` 34 lines in `LeanIn/Runtime/Io.lean`;
-  `Runtime.awaitSignal` is defined at `LeanIn/Runtime/Leaf.lean:252`; and base `Io.lean:1614-1616` states
+  `Runtime.Leaf.awaitSignal` is defined at `LeanIn/Runtime/Leaf.lean:252`; and base `Io.lean:1614-1616` states
   the legacy limit: "One watcher per loop, and the caller serializes it … Overlapping submissions are not
   supported". That legacy route is pinned green at the same base revision through the public executable:
   `nix develop -c bash tests/executor-contract.sh SC17` exits `0` (three invocations, each reporting

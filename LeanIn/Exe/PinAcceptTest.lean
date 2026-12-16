@@ -10,7 +10,7 @@ accepted connection's body and completions on the carrier that accepted it. Ever
 executor and listeners, uses same-host loopback peers only, and reaches no external service and no live clock. A
 peer is a second computation in the same process, so the bytes each side sees are observable together.
 
-The program is started on worker `0`'s pinned lane (`Runtime.spawnCallerLane`), so the listener it binds and the
+The program is started on worker `0`'s pinned lane (`Runtime.Spawn.spawnCallerLane`), so the listener it binds and the
 accepts it claims belong to worker `0`'s loop, and `IO.getTID` inside the accept continuation is the accepting
 loop's thread. That entry also makes worker `0`'s pinned lane the chain's shared route, so a parked
 `Listener.accept` resumes on the accepting carrier rather than wherever the shared inject lands.
@@ -595,7 +595,7 @@ private def runWorker0 {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     catch err =>
       liftIO (failure.set (some (errorKind err ++ ":" ++ errorText err)))
     liftIO done.signal
-  let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane e guarded
   done.wait
 
 private def runPa1 : IO UInt32 := do

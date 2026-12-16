@@ -192,7 +192,7 @@ private structure SlotWaiter where
   /-- The waiting computation's shared route, for a wake issued by `close` or by `takeReady`. -/
   resumeShared : Task.Item → BaseIO Unit
   /-- The waiting computation's cancellation token, read when the readiness list is swept. A readiness waiter's
-  token is the one its returned handle carries, so a wait cancelled by `Runtime.race` is visible here. -/
+  token is the one its returned handle carries, so a wait cancelled by `Runtime.Leaf.race` is visible here. -/
   token : Task.Cancel
 
 /-- **The slot's state**: at most one buffered outcome, the terminal bit, and the three waiter lists. -/
@@ -366,7 +366,7 @@ private partial def publishStep (slot : ReadSlot) (outcome : Except Error (Optio
 
 /-- **Register a readiness waiter and return its handle.** The returned `Task.Task Unit` is backed directly by its
 own `Join` cell, not by a spawned completion, so the writers of that cell — `publish`, `close` and
-`Runtime.race`'s cancellation — all resolve it through `Join.resolveFirst`: the first writer wins and no
+`Runtime.Leaf.race`'s cancellation — all resolve it through `Join.resolveFirst`: the first writer wins and no
 completion can second-resolve.
 
 The registration happens under the slot's lock, and a publisher clears this list while holding the same lock, so
@@ -427,12 +427,14 @@ private def withCtx {α : Type} (f : Task.Ctx → IO α) : Task.Async α :=
     let v ← f ctx
     k v ctx⟩
 
-/-- A slot with no outcome and nothing parked. -/
+/-- A slot with no outcome and nothing parked.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def ReadSlot.new : IO ReadSlot := return ⟨← Std.Mutex.new ({} : SlotState)⟩
 
 /-- **The number of readiness registrations currently retained.** Diagnostic for the slot's runtime contract:
 it lets a control assert that repeated cancelled waits do not grow the readiness list without bound. It is not
-part of the carrier interface. -/
+part of the carrier interface.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def ReadSlot.readyCount (slot : ReadSlot) : IO Nat :=
   slot.state.atomically do return (← get).readyLen
 
@@ -444,7 +446,8 @@ private def ReadSlot.take (slot : ReadSlot) : Task.EAsync Error (Option ByteArra
   ⟨fun k ctx => takeStep slot k ctx⟩
 
 /-- Publish a completed read's outcome into the slot, parking while it is occupied. A closed slot refuses the
-publication. -/
+publication.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def ReadSlot.publish (slot : ReadSlot) (outcome : Except Error (Option ByteArray)) :
     Task.EAsync Error Unit :=
   ⟨fun k ctx => publishStep slot outcome k ctx⟩
@@ -452,7 +455,8 @@ def ReadSlot.publish (slot : ReadSlot) (outcome : Except Error (Option ByteArray
 /-- **Close the slot.** Idempotent. Every parked publisher, readiness waiter and taker is woken, later
 publication is refused, and an already-buffered outcome stays in the slot so a take still reports it before the
 closed result. A wake uses each waiter's captured shared route, because this operation is plain `IO` and has no
-step context. -/
+step context.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def ReadSlot.close (slot : ReadSlot) : IO Unit := do
   let (space, data, ready) ← slot.state.atomically do
     let st ← get
@@ -468,7 +472,7 @@ def ReadSlot.close (slot : ReadSlot) : IO Unit := do
 
 It builds the caller's **readiness handle** with `waitReady` — a `Task.Task Unit` backed directly by its own
 `Join` cell and registered in the slot's readiness list under the slot's lock; if a value is already buffered or
-the slot is closed, the handle is resolved at construction — and races it against two watchers with `Runtime.race`
+the slot is closed, the handle is resolved at construction — and races it against two watchers with `Runtime.Leaf.race`
 (the `race` in `LeanIn/Runtime/Leaf.lean`): one that awaits the caller's `stop` handle, and — only when a
 deadline is given — one that sleeps on the injected clock. It never spawns or races a slot take, and the reader
 task is not in the race either.
@@ -485,7 +489,8 @@ atomic non-parking `takeReady`; the race's cancellation therefore cannot interle
 reports `.ok none`; end of stream `.ok (some none)`; data `.ok (some (some bytes))`; expiry
 `.error .deadline`; a closed slot `.error .closed`. The carrier's own `recv` owns the read size, so this helper
 takes no size bound. Each call allocates two watcher tasks and two Join cells; that cost is on the read path and
-is to be measured before it is optimized. -/
+is to be measured before it is optimized.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def ReadSlot.recv? (slot : ReadSlot) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) :
@@ -507,7 +512,7 @@ def ReadSlot.recv? (slot : ReadSlot) (hooks : Runtime.Hooks) (clock : Runtime.Cl
       pure [hStop, hExpiry]
   -- Index 0 is readiness, 1 the stop watcher, 2 the deadline watcher when there is one. The loser value is
   -- irrelevant: a losing watcher's own result is discarded, and its cell is resolved through `resolveFirst`.
-  let (winner, _) ← Task.EAsync.ofAsync (Runtime.race hooks () hReady others)
+  let (winner, _) ← Task.EAsync.ofAsync (Runtime.Leaf.race hooks () hReady others)
   if winner = 0 then
     -- Readiness won: dequeue in this same step, after the race returned, so no cancellation can reach it. A
     -- `.closed` or invariant `.io` failure from `takeReady` short-circuits the read here.

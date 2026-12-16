@@ -43,7 +43,7 @@ async def afterTimer (u : Unit) (clock : LeanIn.Runtime.Clock) : Nat := do
 
 ## The effect set
 
-These are the forms that compile. Anything else in `await` position is rejected with `async: unsupported effect`.
+These are the forms that compile. Anything else in `await` position is rejected with `async: unsupported effect`. The naming convention (plain verbs, the machine-direct `_Raw` leaves, and `WithCompletion` forms) and the full per-verb awaitability table are stated once in [the interface page](interface.md#naming-and-awaitability).
 
 | form                                                    | resumes with                                      |
 | ------------------------------------------------------- | ------------------------------------------------- |

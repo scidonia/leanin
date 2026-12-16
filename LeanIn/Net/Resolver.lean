@@ -94,17 +94,20 @@ structure TraceGauge where
 
 namespace TraceGauge
 
-/-- A gauge for one traced resolver. -/
+/-- A gauge for one traced resolver.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def new : IO TraceGauge := return ⟨← Std.Mutex.new 0⟩
 
-/-- Count one traced lookup and return the gauge's new reading. -/
+/-- Count one traced lookup and return the gauge's new reading.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def lookupStarted (g : TraceGauge) : IO Nat :=
   g.pending.atomically do
     let n ← get
     set (n + 1)
     return n + 1
 
-/-- Retire one traced lookup and return the gauge's new reading. -/
+/-- Retire one traced lookup and return the gauge's new reading.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def lookupFinished (g : TraceGauge) : IO Nat :=
   g.pending.atomically do
     let n ← get
@@ -112,7 +115,8 @@ def lookupFinished (g : TraceGauge) : IO Nat :=
     set n
     return n
 
-/-- The gauge's current reading. -/
+/-- The gauge's current reading.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def current (g : TraceGauge) : IO Nat :=
   g.pending.atomically do return (← get)
 
@@ -222,13 +226,15 @@ def Resolver.default : Resolver where
           | .error failure => .error (failure, .libuv)) ctx') ctx⟩
 
 /-- Attach `sink` to `resolver`, keeping everything else and installing this resolver's own in-flight gauge.
-The allocation is the only cost; a resolver without a sink carries neither the sink nor a gauge. -/
+The allocation is the only cost; a resolver without a sink carries neither the sink nor a gauge.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Resolver.withTrace (resolver : Resolver) (sink : TraceEvent → IO Unit) : IO Resolver := do
   let gauge ← TraceGauge.new
   return { resolver with trace? := some sink, traceGauge? := some gauge }
 
 /-- Run a resolver's ordinary lookup and pair each outcome with the source that path declares, for an outcome
-that carries no record. This is the no-trace path: it calls `resolve`, never an optional tracked implementation. -/
+that carries no record. This is the no-trace path: it calls `resolve`, never an optional tracked implementation.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Resolver.resolveUntracked (resolver : Resolver) (host : String) (port : Nat) :
     Task.EAsync (Runtime.Io.ResolveFailure × ResolvedSource) (Array Resolved × ResolvedSource) :=
   ⟨fun k ctx =>
@@ -239,7 +245,8 @@ def Resolver.resolveUntracked (resolver : Resolver) (host : String) (port : Nat)
 
 /-- Run a resolver's lookup with the actual source of this call when the resolver tracks it, and with its
 declared no-record source otherwise. The trace path uses this; a resolver with no tracked implementation behaves
-exactly as `resolveUntracked`. -/
+exactly as `resolveUntracked`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Resolver.resolveTraced (resolver : Resolver) (host : String) (port : Nat) :
     Task.EAsync (Runtime.Io.ResolveFailure × ResolvedSource) (Array Resolved × ResolvedSource) :=
   match resolver.resolveTracked? with

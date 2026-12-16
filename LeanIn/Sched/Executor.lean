@@ -122,7 +122,7 @@ a convention.
 
 **A foreign maker's local push wakes.** A thread that is not worker `i`'s registered driver — one on no lane, on
 another worker's lane, or on another executor's — can still call an entry that places on worker `i`'s own queue
-(`Runtime.spawn` on worker `0`, `Executor.spawnInto`/`submitInto`). The pool append is the same transaction, but
+(`Runtime.Spawn.spawn` on worker `0`, `Executor.spawnInto`/`submitInto`). The pool append is the same transaction, but
 the maker also publishes worker `i`'s per-carrier local-ready word with a release store, then enters the shared
 inject section and broadcasts on the condition variable when waiters are parked (`Executor.signalLocalReady`).
 Both park predicates — `Executor.park` for worker `i` and `Executor.waitForWork` for the driver standing in for

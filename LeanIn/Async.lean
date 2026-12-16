@@ -129,7 +129,8 @@ computation that ignores its stop handle.
 The computation runs with an **empty ambient `Local`**. A machine body has no firing context of its own, so a
 request id, deadline or trace a caller installed on the computation that started the machine is not visible
 inside the operation. An operation that needs one takes it as a parameter, which is also how the transport
-operations take their stop handle. -/
+operations take their stop handle.
+**Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def awaitOp {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
     (op : LeanIn.Task.Async α) (resume : α → IO Unit) : IO Unit := do
   let cancel ← LeanIn.Task.Cancel.new
@@ -675,7 +676,7 @@ private meta def effLabel : Eff → String
   | .unknown => "unknown"
 
 /-- Whether a classified effect is a Tier-1 `timeout` body: the shapes whose completion redirection is
-mechanical, so the plain completion form can be handed to `deadlineRaw`'s `start`. The value-shaping
+mechanical, so the plain completion form can be handed to `deadlineCell`'s `start`. The value-shaping
 suspend policies (`recvRaw`'s end-of-stream close, `sendRaw`/`sendAllRaw`'s failure policy, the `Op.*`
 interface forms) are not Tier-1 in this cut — the compositional route (a runner machine that performs the
 suspension under its full policy and resolves a staged cell, raced against a `timerRaw` arm) covers them. -/
@@ -742,7 +743,7 @@ private meta partial def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
   | `(LeanIn.Runtime.timerRaw $push $clock $d $cancel $cell $v) =>
     pure (.timerRaw ⟨push⟩ ⟨clock⟩ ⟨d⟩ ⟨cancel⟩ ⟨cell⟩ ⟨v⟩)
   -- The deadline race: bound a Tier-1 suspension against a deadline through one first-wins cell. The body
-  -- is classified by this classifier; a Tier-1 body lowers to its plain completion form (`deadlineRaw`
+  -- is classified by this classifier; a Tier-1 body lowers to its plain completion form (`deadlineCell`
   -- itself delivers both arms' resolutions executor-side), and anything else is refused with the effect
   -- named and the compositional route.
   | `(LeanIn.Runtime.timeoutRaw $push $clock $d $body) => do
@@ -1143,7 +1144,7 @@ private meta def timeoutFailTerm (ctx : Ctx) : MacroM Term := do
     | none => `(fun e => throw e)
 
 /-- The `start` form a Tier-1 `timeout` body lowers to: the body's plain completion form with the race's
-completion in the callee's done/continuation slot — `deadlineRaw` itself wraps both arms' resolutions as
+completion in the callee's done/continuation slot — `deadlineCell` itself wraps both arms' resolutions as
 executor steps, so the forms stay plain. The race's completion is ascribed to the body's element type `α`
 where the classifier knows it, so the completion record's `.ok`/`.error` resolve without relying on
 postponed elaboration. `sleepRaw`'s resume is a bare `IO Unit` action (`Runtime/Io.lean`), not a value
@@ -1374,13 +1375,13 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     | none =>
       `(LeanIn.Runtime.timerRaw $push $clock $d $cancel $cell $v >>= fun _ => $cont)
   | .timeout push clock d body _ =>
-    -- The deadline race: arm the deadline, start the body with the completion `deadlineRaw` hands it
-    -- (both arms' resolutions are delivered executor-side by `deadlineRaw` itself), then park on the
+    -- The deadline race: arm the deadline, start the body with the completion `deadlineCell` hands it
+    -- (both arms' resolutions are delivered executor-side by `deadlineCell` itself), then park on the
     -- race's first-wins cell. The bound value is the race result `Option α`.
     let bv := bnd.getD `v
     let k ← annot bv
     let start ← timeoutStartTerm ctx body
-    `(LeanIn.Runtime.deadlineRaw $push $clock $d $start >>= fun __asyncTimeoutCell =>
+    `(LeanIn.Runtime.deadlineCell $push $clock $d $start >>= fun __asyncTimeoutCell =>
       LeanIn.Runtime.RawCell.await __asyncTimeoutCell $k)
   | _ => Macro.throwError "async: unsupported effect"
 

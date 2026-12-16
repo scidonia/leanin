@@ -12,11 +12,11 @@ write and read on the same first client and the raw runtime write on the claimed
 record.
 
 C3 connects two typed clients on one owning loop, lets the loop exit, and races, on each client, one close
-enqueued with `Runtime.spawn` against a close of the other kind invoked directly in the same post-release
+enqueued with `Runtime.Spawn.spawn` against a close of the other kind invoked directly in the same post-release
 `Runtime.run` action, so the direct call leads and the queued follower joins.
 
 Everything the caller observes comes from the public carrier surface: `Runtime.withCarrierLoop`, `Runtime.runOn`,
-`Runtime.run`, `Runtime.spawn`, `Tcp.connectAddr`, `Tcp.claim`, `Tcp.close`, `Tcp.transport.sendAll`,
+`Runtime.run`, `Runtime.Spawn.spawn`, `Tcp.connectAddr`, `Tcp.claim`, `Tcp.close`, `Tcp.transport.sendAll`,
 `Tcp.transport.recv`, `Tcp.transport.close`, and `Runtime.Io.sendAll`. It reads no loop registry, no client field
 and no transport structure. Every result is captured as a value so one observation cannot stop the others, and
 each record field is bound to the operation it came from.
@@ -191,7 +191,7 @@ private def ordinaryFirstTrial {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (c : LeanIn.Net.Tcp.Client) : IO (Except LeanIn.Net.Error OrdinaryFirst) :=
   LeanIn.Runtime.run e ⟨fun k ctx =>
     (LeanIn.Task.Async.ofIO
-      (LeanIn.Runtime.spawn e LeanIn.Runtime.Priority.normal
+      (LeanIn.Runtime.Spawn.spawn e LeanIn.Runtime.Priority.normal
         ((LeanIn.Net.Tcp.transport).close c))).step (fun follower ctx0 =>
       (LeanIn.Net.Tcp.close c).step (fun leader ctx1 =>
         (LeanIn.Task.Async.await follower).step (fun followerResult ctx2 =>
@@ -203,7 +203,7 @@ private def typedFirstTrial {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (c : LeanIn.Net.Tcp.Client) : IO (Except LeanIn.Net.Error TypedFirst) :=
   LeanIn.Runtime.run e ⟨fun k ctx =>
     (LeanIn.Task.Async.ofIO
-      (LeanIn.Runtime.spawn e LeanIn.Runtime.Priority.normal
+      (LeanIn.Runtime.Spawn.spawn e LeanIn.Runtime.Priority.normal
         (LeanIn.Net.Tcp.close c))).step (fun follower ctx0 =>
       ((LeanIn.Net.Tcp.transport).close c).step (fun leader ctx1 =>
         (LeanIn.Task.Async.await follower).step (fun followerResult ctx2 =>

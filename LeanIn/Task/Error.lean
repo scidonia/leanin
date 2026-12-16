@@ -24,11 +24,13 @@ abbrev EAsync (ε : Type) (α : Type) := Async (Except ε α)
 
 namespace EAsync
 
-/-- A computation that cannot fail, lifted. -/
+/-- A computation that cannot fail, lifted.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def ofAsync (a : Async α) : EAsync ε α :=
   ⟨fun k ctx => a.step (fun v ctx' => k (.ok v) ctx') ctx⟩
 
-/-- Fail now. -/
+/-- Fail now.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def fail (e : ε) : EAsync ε α :=
   ⟨fun k ctx => k (.error e) ctx⟩
 

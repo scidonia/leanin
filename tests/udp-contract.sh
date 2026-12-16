@@ -903,7 +903,7 @@ private def ud4Program {cap : Nat} (e : LeanIn.Runtime.Executor cap)
   let recvTask ← LeanIn.Task.MonadAsync.spawn (do
     monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) started : BaseIO Unit)
     netIO (LeanIn.Net.Udp.PinnedClient.recvFrom receiver 64))
-  let _ ← LeanIn.Runtime.awaitPromiseE hooks started
+  let _ ← LeanIn.Runtime.Leaf.awaitPromiseE hooks started
   let sendRes ← captureNet (LeanIn.Net.Udp.PinnedClient.sendTo sender payload rAddr)
   match sendRes with
   | .error err =>
@@ -977,7 +977,7 @@ private def ud5Program {cap : Nat} (e : LeanIn.Runtime.Executor cap)
   let recvTask ← LeanIn.Task.MonadAsync.spawn (do
     monadLift (IO.Promise.resolve ((.ok () : Except IO.Error Unit)) started : BaseIO Unit)
     netIO (LeanIn.Net.Udp.PinnedClient.recvFrom receiver 64))
-  let _ ← LeanIn.Runtime.awaitPromiseE hooks started
+  let _ ← LeanIn.Runtime.Leaf.awaitPromiseE hooks started
   liftIO (addField fields s!"ownerWorker={ownerWorker}")
   liftIO (addField fields s!"attemptPayloadHex={hexBytes attemptPayload}")
   liftIO (addField fields s!"attemptPayloadLen={attemptPayload.size}")
@@ -1038,7 +1038,7 @@ public def main (args : List String) : IO UInt32 := do
             catch err =>
               UdpPinnedContract.liftIO (UdpPinnedContract.addFailure fields (UdpPinnedContract.errorText err))
             UdpPinnedContract.liftIO done.signal
-          let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+          let _ ← LeanIn.Runtime.Spawn.spawnCallerLane e guarded
           done.wait
           UdpPinnedContract.stopJoin fields carriers
           let fs ← fields.get

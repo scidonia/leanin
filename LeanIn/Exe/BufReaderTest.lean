@@ -389,7 +389,7 @@ private def readFields (log : List ByteArray) : String :=
     match xs with
     | [] => acc
     | b :: rest => go (i + 1) rest (acc ++ s!"|delivery{i}={String.fromUTF8! b}")
-  go 1 log ""
+  go 1 log "" 
 
 /-- A clock whose reading is a fixed marker, so a recorded reading binds the clock value that was handed to the
 field without consulting any live clock. -/
@@ -780,7 +780,7 @@ private def pipeAssembleProgram (lp : LeanIn.Runtime.Io.CarrierLoop)
   unless w1 == 3 do
     throw (.userError s!"bufReaderTest pipe-assemble: first peer write accepted {w1}")
   let writer : Task.EAsync IO.Error Unit := do
-    let _ ← Task.EAsync.ofAsync (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 500))
+    let _ ← Task.EAsync.ofAsync (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 500))
     let w2 ← stream.write peer "def".toUTF8
     unless w2 == 3 do
       throw (.userError s!"bufReaderTest pipe-assemble: second peer write accepted {w2}")

@@ -46,7 +46,8 @@ nothing is added to `ε`. -/
 private def liftBase {ε α : Type} (act : BaseIO α) : Task.EAsync ε α :=
   Task.EAsync.ofAsync (Task.Async.ofIO (liftM act))
 
-/-- Start a reader over `stream` at `carrier`, with no retained bytes. -/
+/-- Start a reader over `stream` at `carrier`, with no retained bytes.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def create (stream : ConnectedStream ε α) (carrier : α) : BaseIO (BufReader ε α) := do
   let unread ← IO.mkRef ByteArray.empty
   return { stream, carrier, unread }
@@ -72,7 +73,8 @@ private def fill {ε α : Type} (r : BufReader ε α) (request : Nat) (acc : Byt
     request acc
 
 /-- Read up to `size` bytes. Fewer bytes are returned only when the stream ends first, and `none` only when it
-ends with nothing left to return. Bytes the stream delivered past `size` remain available to the next read. -/
+ends with nothing left to return. Bytes the stream delivered past `size` remain available to the next read.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def read (r : BufReader ε α) (size : UInt64) : Task.EAsync ε (Option ByteArray) :=
   match size.toNat with
   | 0 => pure (some ByteArray.empty)
@@ -162,7 +164,8 @@ unconditionally: it serves the request regardless of whether a stop or deadline 
 refusal branch. On such a carrier the stop and deadline are not observed until the underlying plain read
 completes; outer `none` from a stop and a deadline failure are outcomes only a carrier offering the field
 reports. The fallback returns `some` of whatever `read` returns (`some none` at end of stream with nothing
-left, `some (some bytes)` for data, or the plain read's failure). -/
+left, `some (some bytes)` for data, or the plain read's failure).
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def read? (r : BufReader ε α) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) (size : UInt64) :
     Task.EAsync ε (Option (Option ByteArray)) :=
@@ -285,7 +288,8 @@ than the underlying read size. A delimiter whose bytes straddle fill boundaries 
 bounded tail after each fill. An empty delimiter returns `found` with no bytes before any read; `maxLen = 0` with
 a nonempty delimiter returns `capped` immediately without moving bytes; a delimiter longer than `maxLen` can
 never fit, so a call with it never reports an error: it caps at `maxLen`, or reports `eof` if the stream ends
-first. The scan compares bytes directly, with no string or UTF-8 coercion. -/
+first. The scan compares bytes directly, with no string or UTF-8 coercion.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recvUntil (r : BufReader ε α) (delim : ByteArray) (maxLen : Nat) :
     Task.EAsync ε RecvUntilResult := do
   if delim.size == 0 then
@@ -315,7 +319,8 @@ are returned without restoration. A failed field call restores the scanned bytes
 When the carrier does not offer `recv?` (`none`), the read falls back to the plain `recvUntil` path
 unconditionally, with no refusal branch: stop and deadline are not observed until the plain read completes. An
 empty delimiter returns `found` immediately before any read; `maxLen = 0` with a nonempty delimiter returns
-`capped` immediately. -/
+`capped` immediately.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recvUntil? (r : BufReader ε α) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset)
     (delim : ByteArray) (maxLen : Nat) :
@@ -369,7 +374,8 @@ result reuses `RecvUntilResult`, with the payload reading for a line: `found` ca
 trailing `\n` dropped and at most one `\r` immediately preceding it dropped (`\r\r\n` leaves one `\r`); a bare
 `\r` — mid-line or at end of stream — is never stripped; `eof` carries the bytes collected before end of stream
 as-is; and `capped` is visible, with every scanned byte restored, so a partial line never masquerades as a
-line. `maxLen` still bounds the underlying scan including the `\n`. -/
+line. `maxLen` still bounds the underlying scan including the `\n`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def readLine (r : BufReader ε α) (maxLen : Nat) :
     Task.EAsync ε RecvUntilResult := do
   let res ← r.recvUntil (ByteArray.mk #[0x0A]) maxLen
@@ -380,7 +386,8 @@ and `deadline` through unchanged. The outer shape is `recvUntil?`'s: outer `none
 scanned bytes restored), `some none` is end of stream with nothing collected, and `some (some r)` is the
 result with the line payload reading — `found` carries the stripped line, `eof` carries the bytes as-is, and
 `capped` stays `capped` (visible and restored). When the carrier has no `recv?`, the fallback rule is
-`recvUntil?`'s. -/
+`recvUntil?`'s.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def readLine? (r : BufReader ε α) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) (maxLen : Nat) :
     Task.EAsync ε (Option (Option RecvUntilResult)) := do

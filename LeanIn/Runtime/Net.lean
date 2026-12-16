@@ -32,7 +32,7 @@ ordinary route pinned opts in explicitly: `Conn.servePinned` verifies that the c
 current owner — the accepting carrier before a move, the target loop after `Conn.rehome` — installs that
 carrier's pinned delivery route before the body's first step, and runs the `PinnedConn` body there. The accept
 chain must therefore stay on the accepting carrier for a connection that has not been moved — a caller-lane
-entry such as `Runtime.spawnCallerLane` (which `Runtime.serveShared` uses for its accept loop) or an
+entry such as `Runtime.Spawn.spawnCallerLane` (which `Runtime.serveShared` uses for its accept loop) or an
 owner-pinned accept. A general shared-root accept resumes through the shared inject and may land on another
 carrier; a `Conn.servePinned` call from there is deliberately refused rather than moved to the loop that owns
 the connection. This file keeps the operations' names, types and meanings; what changed is what they run on.
@@ -76,31 +76,36 @@ what the caller asked for.
 `dualStack` is off by default, and enabling it is the only way to bind the IPv6 wildcard `::`: the socket is
 then bound dual-stack, so one handle accepts native IPv6 and IPv4 peers. Enabling it for an IPv4 address is
 refused rather than silently ignored, because the wildcard bind is the network-exposure boundary and must be
-requested explicitly. -/
+requested explicitly.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Listener.bind (addr : Std.Net.SocketAddress) (backlog : UInt32 := 1024)
     (dualStack : Bool := false) : IO Listener :=
   Io.startListener addr backlog dualStack
 
-/-- The address actually bound, which is what a client needs when the port was ephemeral. -/
+/-- The address actually bound, which is what a client needs when the port was ephemeral.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Listener.sockName (l : Listener) : IO Std.Net.SocketAddress :=
   Io.sockName l
 
 /-- **Accept, awaited as one of ours.** A failing accept is a value: a listener whose loop has been retired is
-not an abort. -/
+not an abort.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Listener.accept (l : Listener) (_hooks : Hooks) : Task.EAsync IO.Error Conn :=
   Io.accept l
 
 /-- **Accept without waiting**, for `serveUntilStopped`'s poll: a connection the loop has already accepted and
-no accept has claimed, or `none`. -/
+no accept has claimed, or `none`.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Listener.tryAccept (l : Listener) : IO (Option Conn) :=
   Io.tryAccept l
 
-/-- Receive up to `size` bytes. `none` is end of stream, which is not a failure. -/
+/-- Receive up to `size` bytes. `none` is end of stream, which is not a failure.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Conn.recv (c : Conn) (_hooks : Hooks) (size : UInt64 := 65536) : Task.EAsync IO.Error (Option ByteArray) :=
   Io.recv c size
 
 /-- **The cancelable receive.** One bounded socket read submitted through `Io.recvTimeoutRaw` and raced against
-the caller's `stop` with `Runtime.race` (the `ReadSlot.recv?` watcher idiom): a completion winner reports the
+the caller's `stop` with `Runtime.Leaf.race` (the `ReadSlot.recv?` watcher idiom): a completion winner reports the
 read's own outcome — `some none` at end of stream, `some (some bytes)` for data, or the read's `IO.Error` — and a
 stop winner reports outer `none`. The deadline is armed through `recvTimeoutRaw`'s own timer and, when it wins,
 reports `IO.userError "Runtime.Conn: the receive deadline expired"` on the `IO.Error` channel; a deadline winner
@@ -115,7 +120,8 @@ completes, its bytes are consumed from the socket into an outcome nobody observe
 caveat class the `Transport` module doc records for canceling a parked socket read. When a deadline was also
 supplied, the deadline later fires inside `recvTimeoutRaw` and withdraws the parked read, so the abandoned
 registration does not linger past the deadline; with no deadline the registration completes when data next
-arrives. -/
+arrives.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Conn.recv? (c : Conn) (hooks : Hooks) (clock : Clock) (stop : Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) :
     Task.EAsync IO.Error (Option (Option ByteArray)) := do
@@ -142,7 +148,7 @@ def Conn.recv? (c : Conn) (hooks : Hooks) (clock : Clock) (stop : Task.Task Unit
     let _ ← Task.Async.await stop
     pure ()
   let hStop ← Task.EAsync.ofAsync (Task.Async.spawn stopTask)
-  let (winner, _) ← Task.EAsync.ofAsync (Runtime.race hooks () hDone [hStop])
+  let (winner, _) ← Task.EAsync.ofAsync (Runtime.Leaf.race hooks () hDone [hStop])
   if winner = 0 then
     let outcomeToken ← monadLift Task.Cancel.new
     let outcome ← Task.EAsync.ofAsync
@@ -155,18 +161,21 @@ def Conn.recv? (c : Conn) (hooks : Hooks) (clock : Clock) (stop : Task.Task Unit
   else
     return none
 
-/-- Send one buffer. -/
+/-- Send one buffer.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Conn.send (c : Conn) (_hooks : Hooks) (data : ByteArray) : Task.EAsync IO.Error Unit :=
   Io.send c data
 
 /-- Send several buffers **as one write**. The buffers go out in order inside one submission, so the peer reads
 one segment; the shim copies them into the block the write request owns, which is what it already does for a
-single buffer. -/
+single buffer.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Conn.sendAll (c : Conn) (_hooks : Hooks) (data : Array ByteArray) : Task.EAsync IO.Error Unit :=
   Io.sendAll c data
 
 /-- Shut down the write side: how a server says it is done with a connection. The shim closes the connection's
-handle on that completion, so the peer reads the end of stream before the socket goes. -/
+handle on that completion, so the peer reads the end of stream before the socket goes.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Conn.shutdown (c : Conn) (_hooks : Hooks) : Task.EAsync IO.Error Unit :=
   Io.shutdown c
 
@@ -200,7 +209,8 @@ never happened; whether its owner is actually running is the caller's to supply.
 A close of the original connection and a move are serialised by the source loop's submission lock. If the move is
 admitted first, `Io.close` and `Io.closeWait` on the original handle finish with an ordinary `IO.Error` and the
 close is not queued; the moved connection is unaffected. If the close is admitted first, the move finishes with
-the close-specific `IO.Error` and the descriptor is never duplicated or adopted. -/
+the close-specific `IO.Error` and the descriptor is never duplicated or adopted.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Conn.rehome (c : Conn) (target : Io.CarrierLoop) : Task.EAsync IO.Error Conn :=
   Io.rehome c target
 
@@ -219,7 +229,8 @@ sensible consumer, so that cancelable-read field is available and not expected t
 record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
 queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
 sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
-record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. -/
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStdout : Task.EAsync IO.Error Conn :=
   Io.selfStdoutEntry
 
@@ -236,7 +247,8 @@ performs no adoption at all.
 whose `recv?` field is present, so cancelable reads are available on the input channel. A send on the returned
 connection, when used, follows the same whole-send rule as the output channels: one send is one `uv_write`, libuv
 queues concurrent writes in FIFO whole-request order, and grouping across separate sends is caller discipline
-rather than a runtime guarantee. -/
+rather than a runtime guarantee.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStdin : Task.EAsync IO.Error Conn :=
   Io.selfStdinEntry
 
@@ -255,7 +267,8 @@ sensible consumer, so that cancelable-read field is available and not expected t
 record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
 queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
 sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
-record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. -/
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStderr : Task.EAsync IO.Error Conn :=
   Io.selfStderrEntry
 
@@ -385,23 +398,27 @@ private def run {α : Type} (a : Pinned α) : PinnedEnv → Task.EAsync IO.Error
 
 /-- The `pure` of pinned computations. A named definition rather than only an instance field because Lean
 elaborates an instance body in the exported view, where this file's private helpers are not visible; the
-instances below forward to it. -/
+instances below forward to it.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def ret {α : Type} (v : α) : Pinned α :=
   Pinned.ofRun fun _ => pure v
 
 /-- The `bind` of pinned computations. The environment is threaded unchanged, so both halves run with the
-connection their runner was given. -/
+connection their runner was given.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def bind {α β : Type} (a : Pinned α) (f : α → Pinned β) : Pinned β :=
   Pinned.ofRun fun env => do
     let v ← Pinned.run a env
     Pinned.run (f v) env
 
-/-- The `throw` of pinned computations: a failure is the value the runtime effect carries, not a panic. -/
+/-- The `throw` of pinned computations: a failure is the value the runtime effect carries, not a panic.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def fail {α : Type} (e : IO.Error) : Pinned α :=
   Pinned.ofRun fun _ => Task.EAsync.fail e
 
 /-- The `tryCatch` of pinned computations: the handler runs in the same environment as the computation it
-recovers. -/
+recovers.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def handle {α : Type} (a : Pinned α) (h : IO.Error → Pinned α) : Pinned α :=
   Pinned.ofRun fun env =>
     try
@@ -479,11 +496,13 @@ private def toAsync {α : Type} (a : Shared α) : Task.Async α :=
 
 /-- The `pure` of shared computations. A named definition rather than only an instance field because Lean
 elaborates an instance body in the exported view, where this file's private helpers are not visible; the
-instance below forwards to it. -/
+instance below forwards to it.
+**Awaitability:** shared — Shared monad; not machine-awaitable (no Awaitable instance). -/
 def ret {α : Type} (v : α) : Shared α :=
   Shared.ofAsync (pure v)
 
-/-- The `bind` of shared computations. -/
+/-- The `bind` of shared computations.
+**Awaitability:** shared — Shared monad; not machine-awaitable (no Awaitable instance). -/
 def bind {α β : Type} (a : Shared α) (f : α → Shared β) : Shared β :=
   Shared.ofAsync do
     let v ← Shared.toAsync a
@@ -646,7 +665,8 @@ private def toImpl {α : Type} (t : PinnedTask α) : PinnedTaskImpl α :=
 
 /-- Await this pinned child's stable terminal cleanup result, separately from the child task's outcome. It returns
 `.ok ()` when no cancellation cleanup is claimed; after a cancellation claim it waits for terminal publication
-and returns the cleanup result. -/
+and returns the cleanup result.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def awaitCleanup {α : Type} (t : PinnedTask α) : Task.Async (Except IO.Error Unit) :=
   Task.Task.awaitCleanup (PinnedTask.toImpl t).handle
 
@@ -654,6 +674,7 @@ end PinnedTask
 
 namespace Pinned
 
+/-- **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :=
   Pinned.ofRun fun env =>
     ⟨fun k ctx => do
@@ -740,7 +761,8 @@ timer off the wheel instead of leaving it to hold its loop until the deadline. T
 when the timer fires and when the timer is retired without firing, and an observer that runs before the arm
 returns takes a no-op from the retirement slot, because the token check after the write retires the timer on the
 arming thread. The timer's cancellation token is the sleep's own, so a deadline the wheel's driver has already
-taken as due is decided by the same token the step observes: the cell takes one of fire and onCancel. -/
+taken as due is decided by the same token the step observes: the cell takes one of fire and onCancel.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
   Pinned.ofRun fun env => ⟨fun k ctx => do
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Unit)))
@@ -781,14 +803,14 @@ def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
         set ((Pure.pure () : IO Unit))
         return retire
       retire
-    match ← watchCancel ctx.cancel retireNow with
+    match ← Leaf.watchCancel ctx.cancel retireNow with
     | none =>
         -- The cancellation claimed the sleep before its timer existed, so nothing will arm or park. Retire the
         -- pre-registered close settlement as well: it must not outlive the sleep that can no longer use it.
         env.cancelStop stopId
         pure ()
     | some registration =>
-        let unwatch : IO Unit := unwatchCancel ctx.cancel registration
+        let unwatch : IO Unit := Leaf.unwatchCancel ctx.cancel registration
         let retire ←
           try
             -- Whichever continuation the wheel selects for this timer, the registration must not outlive it.
@@ -813,7 +835,8 @@ through the spawning step's own route, which is the owner's own queue, so the ch
 later steps follow the route table at the worker that fires them. The handle records the owner. The guard reads
 the step's opaque firing-lane identity (executor token plus normalized worker index) through
 `Ctx.currentOwnerLane?` and refuses unless it names this connection's owner lane; an absent identity refuses,
-and the writable `worker`/`workerKnown` pair is never consulted. -/
+and the writable `worker`/`workerKnown` pair is never consulted.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def spawn {α : Type} (a : Pinned α) : Pinned (PinnedTask α) :=
   Pinned.ofRun fun env => do
     let lane? ← Task.EAsync.ofAsync stepOwnerLane?
@@ -836,7 +859,8 @@ index, not the executor that fired it. A foreign requester's shared inject rebin
 same worker index, so the callback's context cannot establish an owner origin and the deferred delivery takes
 the foreign-safe commit — readiness, broadcast and the central wake. The lane-only spelling belongs to a
 continuation the owner's own carrier runs directly, never to a join callback. Both spellings retire the same
-registration and place the same item; the capability/id stays the settlement target. -/
+registration and place the same item; the capability/id stays the settlement target.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def await {α : Type} (t : PinnedTask α) : Pinned α :=
   Pinned.ofRun fun env => do
     let impl := PinnedTask.toImpl t
@@ -887,7 +911,8 @@ index; equal worker numbers from different executors are not ownership, and an a
 is enqueued on the owner's route rather than written to owner-local state from the cancelling step; the item's
 action runs on the child's carrier and begins cancellation. Enqueuing is not settlement: if this request wins,
 the handle's cell is resolved with `e` only after registered cleanup reaches terminal; a losing request does not
-replace the winner's result. The step that enqueues the item returns first. -/
+replace the winner's result. The step that enqueues the item returns first.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def cancel {α : Type} (t : PinnedTask α) (e : IO.Error) : Pinned Unit :=
   Pinned.ofRun fun env => do
     let impl := PinnedTask.toImpl t
@@ -909,7 +934,8 @@ returns `.error` even if the target is already terminal, and so does a route who
 because its close raced the `routeLive` read: `.ok ()` is only answered for a request whose item the lane took.
 The cross-executor public guarantee covers a detached requester and one target-owner `Pinned.await` waiter; it
 does not establish behavior for multiple or arbitrary concurrent owner-side waiters. The same-executor non-owner
-route remains available. -/
+route remains available.
+**Awaitability:** shared — Shared monad; not machine-awaitable (no Awaitable instance). -/
 def cancelShared {α : Type} (t : PinnedTask α) (e : IO.Error) : Shared (Except IO.Error Unit) :=
   Shared.ofAsync ⟨fun k ctx => do
     let impl := PinnedTask.toImpl t
@@ -931,7 +957,8 @@ def cancelShared {α : Type} (t : PinnedTask α) (e : IO.Error) : Shared (Except
       k (.error (.userError "Pinned.cancelShared: the target owner's route is no longer available")) ctx⟩
 
 /-- **Hand a child's completion to the shared side.** The returned computation may be run by any carrier; the
-child itself keeps running on its owner, and its `Except` outcome travels unchanged. -/
+child itself keeps running on its owner, and its `Except` outcome travels unchanged.
+**Awaitability:** shared — Shared monad; not machine-awaitable (no Awaitable instance). -/
 def detach {α : Type} (t : PinnedTask α) : Shared (Except IO.Error α) :=
   Shared.ofAsync (Task.Async.await (PinnedTask.toImpl t).handle)
 
@@ -940,7 +967,8 @@ pinned step's failure, and the shared computation itself still runs wherever it 
 here — this is a crossing — but the continuation is handed to the connection owner's pinned lane through the
 connection's foreign-safe enqueue, carrying this step's token and ambient context, so the rest of the pinned
 computation resumes on the connection's carrier and a cancelled waiter's continuation is skipped before it
-runs. -/
+runs.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def awaitShared {α : Type} (s : Shared (Except IO.Error α)) : Pinned α :=
   Pinned.ofRun fun env =>
     ⟨fun k ctx =>
@@ -972,7 +1000,8 @@ shared route (`ctx.resumeShared`) instead, so the placement is forfeited visibly
 delivery takes it.
 
 The verb takes no executor: it targets the executor the connection's route was constructed on, and it never
-consults the writable `worker`/`workerKnown` metadata pair. A mailbox-to-lane source variant is not offered. -/
+consults the writable `worker`/`workerKnown` metadata pair. A mailbox-to-lane source variant is not offered.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
     (body : Task.EAsync IO.Error α) : Pinned (Except IO.Error α) :=
   Pinned.ofRun fun env =>
@@ -1082,7 +1111,8 @@ against that one shared first-wins registration (the `Pinned.await` settlement s
 carried by `ctx` onto the owner's pinned lane: every completion item and the close's closed item compete in one
 transition, only one item reaches the owner's carrier, and exactly one continuation fires on any interleaving.
 A refused registration means the close already took the registrations, so the race settles with the closed
-error inline and exactly once. -/
+error inline and exactly once.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def race2 {α β : Type} (a : Pinned α) (b : Pinned β) : Pinned (α ⊕ β) :=
   Pinned.ofRun fun env => do
     let ta ← Pinned.run (Pinned.spawn (onOwnerLane env a)) env
@@ -1172,7 +1202,8 @@ private def requireOwner (pc : PinnedConn) (what : String) : Task.EAsync IO.Erro
   if laneOwns lane? env.executorToken env.owner then pure ()
   else throw (laneRefusal what lane? env.owner)
 
-/-- Receive up to `size` bytes on the connection, pinned. `none` is end of stream, which is not a failure. -/
+/-- Receive up to `size` bytes on the connection, pinned. `none` is end of stream, which is not a failure.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def recv (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.recv"
@@ -1206,7 +1237,8 @@ parked read never completes; its raw registration stays live in the ticketed reg
 closes, since no withdrawal verb exists, and repeated un-withdrawn reads accumulate in the context's overflow
 pool (4096 entries) with the connection's entries. Without a newer read the parked read stays the current ticket
 and the next bytes, end of stream or error complete it, with its outcome dropped when the stop already won. A
-queued socket-error event closes the connection even when its ticket was already superseded. -/
+queued socket-error event closes the connection even when its ticket was already superseded.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def recv? (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option (Option ByteArray)) :=
   Pinned.ofRun fun env => do
     PinnedConn.requireOwner pc "PinnedConn.recv?"
@@ -1240,7 +1272,7 @@ def recv? (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option (Option By
         ⟨cell, ctx.cancel⟩)).step
         (fun r ctx' => k r ctx') ctx⟩
 
-/-- **Receive raw, pinned.** End of stream is `none`, which is not a failure. The completion follows the
+/-- **Receive on the connection's delivery route, pinned.** End of stream is `none`, which is not a failure. The completion follows the
 connection's recorded delivery route (`Conn.deliver`): the accepting worker's pinned lane for a
 `Runtime.serveGroupCarriers` connection, and inline on the delivering loop thread when no route is recorded (the
 legacy client shape). This does not use the awaited `Join`-cell path. Nothing wider is promised: no owner
@@ -1248,15 +1280,17 @@ placement independent of the recorded serving route, no claim about reuseport ro
 and no owner check beyond `requireOwner`'s existing step-identity discipline. A raw failure is delivered as an
 error through the pinned error channel (catchable with `Pinned.handle`), not as a success-type value. This
 operation is additive; `Io.recvRaw` and every existing `PinnedConn` operation keep their signatures and
-behavior. -/
-def recvRaw (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) :=
+behavior.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def recvOnDeliverRoute (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) :=
   Pinned.ofRun fun _ => do
-    PinnedConn.requireOwner pc "PinnedConn.recvRaw"
+    PinnedConn.requireOwner pc "PinnedConn.recvOnDeliverRoute"
     ⟨fun k ctx => Io.recvRaw (PinnedConn.raw pc) size fun r => k r ctx⟩
 
 /-- **Receive with a deadline, pinned.** `none` when the deadline elapses first; `some result` for the read's
 own outcome. The timer belongs to the caller's clock, as `Io.recvTimeoutRaw` specifies, and the read's
-completion and the expiry race under that operation's first-wins guard. -/
+completion and the expiry race under that operation's first-wins guard.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def recvTimeout (pc : PinnedConn) (clock : Clock) (d : Std.Time.Millisecond.Offset)
     (size : UInt64 := 65536) : Pinned (Option (Option ByteArray)) :=
   Pinned.ofRun fun _ => do
@@ -1277,14 +1311,15 @@ worker's pinned lane for a `Runtime.serveGroupCarriers` connection, and inline o
 route is recorded (the legacy client shape). No owner placement independent of the recorded serving route, no
 reuseport route-selection or distribution claim, and no owner check beyond `requireOwner`'s existing
 step-identity discipline is promised. This operation and its `Io` seam are additive; `Io.recvTimeoutRaw`,
-`PinnedConn.recvTimeout` and every other existing operation keep their signatures and behavior. -/
-def recvTimeoutRawAfterSubmit (pc : PinnedConn)
+`PinnedConn.recvTimeout` and every other existing operation keep their signatures and behavior.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def recvTimeoutAfterSubmit (pc : PinnedConn)
     (schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit → IO Unit)
     (d : Std.Time.Millisecond.Offset) (size : UInt64 := 65536) :
     Pinned (Option (Option ByteArray)) :=
   Pinned.ofRun fun _ => do
-    PinnedConn.requireOwner pc "PinnedConn.recvTimeoutRawAfterSubmit"
-    ⟨fun k ctx => Io.recvTimeoutRawAfterSubmit (PinnedConn.raw pc) schedule d size
+    PinnedConn.requireOwner pc "PinnedConn.recvTimeoutAfterSubmit"
+    ⟨fun k ctx => Io.recvTimeoutAfterSubmitWithCompletion (PinnedConn.raw pc) schedule d size
       (fun r => k (match r with
         | none => .ok none
         | some (.ok data) => .ok (some data)
@@ -1300,39 +1335,45 @@ legacy client shape). Nothing wider is promised: no owner placement independent 
 no reuseport route-selection or distribution claim, and no owner check beyond `requireOwner`'s existing
 step-identity discipline. A raw failure is delivered as an error through the pinned error channel (catchable
 with `Pinned.handle`), not as a success-type value. This operation is additive; `Io.recvOnRegistered` and every
-existing `PinnedConn` operation keep their signatures and behavior. -/
+existing `PinnedConn` operation keep their signatures and behavior.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def recvOnRegistered (pc : PinnedConn) (size : UInt64 := 65536) (onRegistered : IO Unit) :
     Pinned (Option ByteArray) :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.recvOnRegistered"
     Io.recvOnRegistered (PinnedConn.raw pc) size onRegistered
 
-/-- The peer's address, read-only and pinned, when the shim can report it. -/
+/-- The peer's address, read-only and pinned, when the shim can report it.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def peerAddr (pc : PinnedConn) : Pinned (Option Std.Net.SocketAddress) :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.peerAddr"
     monadLift (LeanIn.Runtime.peerAddr (PinnedConn.raw pc))
 
-/-- Send one buffer on the connection, pinned. -/
+/-- Send one buffer on the connection, pinned.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def send (pc : PinnedConn) (data : ByteArray) : Pinned Unit :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.send"
     Io.send (PinnedConn.raw pc) data
 
-/-- Send several buffers **as one write** on the connection, pinned. -/
+/-- Send several buffers **as one write** on the connection, pinned.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def sendAll (pc : PinnedConn) (data : Array ByteArray) : Pinned Unit :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.sendAll"
     Io.sendAll (PinnedConn.raw pc) data
 
-/-- Shut down the write side of the connection, pinned. -/
+/-- Shut down the write side of the connection, pinned.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def shutdown (pc : PinnedConn) : Pinned Unit :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.shutdown"
     Io.shutdown (PinnedConn.raw pc)
 
 /-- Close the connection's socket, pinned. A handler usually leaves the close to the serving route, which
-closes the connection when the body is done; this is for a body that closes earlier. -/
+closes the connection when the body is done; this is for a body that closes earlier.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def close (pc : PinnedConn) : Pinned Unit :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.close"
@@ -1351,7 +1392,8 @@ def stream : PinnedStream PinnedConn where
   flush := fun _ => Pinned.ret ()
   close := fun pc => close pc
 
-/-- The loop that currently owns the connection, read-only, pinned: the accepting loop before a move and the target loop after one. It is a loop's identity, not a worker index. -/
+/-- The loop that currently owns the connection, read-only, pinned: the accepting loop before a move and the target loop after one. It is a loop's identity, not a worker index.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def acceptedLoopId? (pc : PinnedConn) : Pinned (Option Nat) :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.acceptedLoopId?"
@@ -1383,7 +1425,8 @@ the step. The first completion wins and later ones are dropped.
 Only a connection a pinned serving route admitted is accepted: the running step must be the connection's
 owner, and an unknown or different step worker is refused through the pinned error channel before `register`
 runs. The registration receives a callback and nothing else — no task, cell, token, context or route is
-exposed. -/
+exposed.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def awaitLeaf {α : Type} (pc : PinnedConn)
     (register : (LeafResult α → IO Unit) → IO Unit) : Pinned (LeafResult α) :=
   Pinned.ofRun fun env => do
@@ -1519,7 +1562,8 @@ private def pinnedTakeUnread {α : Type} (r : PinnedBufReader α) (count : Nat) 
 
 namespace PinnedBufReader
 
-/-- Start a reader over `stream` at `carrier`, with no retained bytes. -/
+/-- Start a reader over `stream` at `carrier`, with no retained bytes.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def create {α : Type} (stream : PinnedStream α) (carrier : α) :
     Pinned (PinnedBufReader α) :=
   Pinned.ofRun fun _ => do
@@ -1528,7 +1572,8 @@ def create {α : Type} (stream : PinnedStream α) (carrier : α) :
 
 /-- The byte-request read, mirroring `BufReader.read`: the request is served from `unread` first, refills loop
 over `PinnedStream.read` while it returns short reads, bytes past the request stay in `unread`, and `none` only
-when the stream ends with nothing left to return. -/
+when the stream ends with nothing left to return.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def read {α : Type} (r : PinnedBufReader α) (size : UInt64) : Pinned (Option ByteArray) :=
   match size.toNat with
   | 0 => pure (some ByteArray.empty)
@@ -1544,7 +1589,8 @@ end PinnedBufReader
 namespace Shared
 
 /-- Lift a runtime computation into a shared computation. A constructor, not an eliminator — no operation
-returns the computation behind a `Shared` token. -/
+returns the computation behind a `Shared` token.
+**Awaitability:** shared — Shared monad; not machine-awaitable (no Awaitable instance). -/
 def ofEAsync {α : Type} (a : Task.EAsync IO.Error α) : Shared (Except IO.Error α) :=
   Shared.ofAsync a
 
@@ -1564,7 +1610,8 @@ the loop the scenario uses. A fire-and-forget variant existed here and was delet
 called it, and an untested export is worse than a missing one, since the driver that will want it can add it
 back where it is used.
 
-Each body runs through `Conn.serveBody`, so the connection is closed when the body is done with it. -/
+Each body runs through `Conn.serveBody`, so the connection is closed when the body is done with it.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def serveNJoin (hooks : Hooks) (l : Listener) (n : Nat) (body : Conn → Task.EAsync IO.Error Unit) :
     Task.EAsync IO.Error Unit := do
   let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
@@ -1582,7 +1629,7 @@ private structure DrainWaiter where
   /-- The continuation, run by the delivery claim (the offered item, or the wait entry consuming an owed
   delivery) and never by the cancellation side. -/
   run   : Unit → Task.Ctx → IO Unit
-  /-- The `watchCancel` registration that must be removed on the normal release. -/
+  /-- The `Leaf.watchCancel` registration that must be removed on the normal release. -/
   watch : Nat
 
 /-- **The one-shot state of a drain's parked waiter**, shared by the queued release item and the cancellation
@@ -1710,7 +1757,7 @@ private def StopDrain.release (d : StopDrain) (e : Executor cap) : IO Unit := do
     let item : Task.Item := Task.Item.ofIndexed none (fun i => do
       -- Delivery was claimed before this item was offered, so the continuation runs exactly once. The observer
       -- may still be registered only until it runs and loses the claim; removing it here keeps that tidy.
-      unwatchCancel w.ctx.cancel w.watch
+      Leaf.unwatchCancel w.ctx.cancel w.watch
       w.run () (w.ctx.rebind i))
     let _ ← Sched.Executor.offerOwnerItem e d.session item
     pure ()
@@ -1747,7 +1794,7 @@ phase read under the promise lock is the only arbitration, and every phase has e
   claims `delivering`, while the cancellation observer claims `abandoned` from the same state, exactly one
   winning. A token already set while the observer runs is handled by that observer, not by a lock-holding token
   read;
-* `waiting` with no registration (`watchCancel` answered `none`, so cancellation was already observed) — this
+* `waiting` with no registration (`Leaf.watchCancel` answered `none`, so cancellation was already observed) — this
   entry itself claims `retired` in the same section and runs the committed cleanup; no continuation is
   registered;
 * `delivering` — a release claimed before this entry, with no waiter to hand an item to: this entry consumes the
@@ -1756,7 +1803,7 @@ phase read under the promise lock is the only arbitration, and every phase has e
 * `abandoned` / `retired` — the cancellation side won (or the session retired): the observer is removed and `k`
   is not run.
 
-This holds whether `watchCancel` returned a registration or `none` (the observer already ran): the phase read is
+This holds whether `Leaf.watchCancel` returned a registration or `none` (the observer already ran): the phase read is
 what decides, so a delivering phase is never dropped by an early retirement or an empty `none` branch. The
 observer transitions `waiting → abandoned`, clears the parked waiters, and offers one unstamped retire item under
 the drain's key; the owner's take retires `abandoned → retired`, disarms once and closes the session once. -/
@@ -1773,7 +1820,7 @@ private def StopDrain.wait (d : StopDrain) (e : Executor cap) : Task.Async Unit 
       if claimed then
         let _ ← Sched.Executor.offerOwnerItem e d.session (Task.Item.ofAction (d.retire e))
         pure ()
-    let registration? ← watchCancel ctx.cancel observer
+    let registration? ← Leaf.watchCancel ctx.cancel observer
     let outcome ← d.promise.atomically do
       let p ← (get : Std.AtomicT DrainPromise IO DrainPromise)
       match p.phase with
@@ -1795,16 +1842,16 @@ private def StopDrain.wait (d : StopDrain) (e : Executor cap) : Task.Async Unit 
     | .parked => pure ()
     | .closed =>
         match registration? with
-        | some registration => unwatchCancel ctx.cancel registration
+        | some registration => Leaf.unwatchCancel ctx.cancel registration
         | none => pure ()
     | .consume =>
         match registration? with
-        | some registration => unwatchCancel ctx.cancel registration
+        | some registration => Leaf.unwatchCancel ctx.cancel registration
         | none => pure ()
         k () ctx
     | .retireCommitted =>
         match registration? with
-        | some registration => unwatchCancel ctx.cancel registration
+        | some registration => Leaf.unwatchCancel ctx.cancel registration
         | none => pure ()
         d.retireCommitted e⟩
 
@@ -1885,7 +1932,7 @@ private partial def serveUntilStoppedLoop (hooks : Hooks) (e : Sched.Executor Ta
       let spawned : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
         monadLift (show IO (Except IO.Error (Task.Task (Except IO.Error Unit))) from
           try
-            pure (.ok (← spawnCallerLaneOn e (some drain.session) (Conn.serveBody body client)))
+            pure (.ok (← Spawn.spawnCallerLaneOn e (some drain.session) (Conn.serveBody body client)))
           catch spawnError => pure (.error spawnError))
       match spawned with
       | .ok h =>
@@ -1932,7 +1979,7 @@ private partial def serveUntilStoppedLoop (hooks : Hooks) (e : Sched.Executor Ta
           throw terminal
     | none =>
       Task.EAsync.ofAsync (do
-        sleep clock interval)
+        Time.sleep clock interval)
       serveUntilStoppedLoop hooks e l clock interval body beginStop drain
 
 /-- **`serveUntilStopped` on the caller's clock.** The same accept loop and drain, with the poll interval
@@ -1940,7 +1987,8 @@ awaited on `clock`; nothing on this path selects the live clock, so a driver hol
 instant the next attempt runs. The production entry `serveUntilStopped` passes `Clock.live hooks` instead. The
 body-await stop-safety limit stated at `serveUntilStopped` applies here unchanged: the session fallback and the
 admitted-lane settlement are the two post-close deliveries that survive, and any other completion is not
-stop-safe after admission closes. -/
+stop-safe after admission closes.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def serveUntilStoppedWithClock (hooks : Hooks) (clock : Clock) (e : Sched.Executor Task.Item cap)
     (l : Listener) (interval : Std.Time.Millisecond.Offset) (body : Conn → Task.EAsync IO.Error Unit)
     (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit := do
@@ -2005,7 +2053,8 @@ instead of parking on a selector. The accept-versus-shutdown choice is exactly a
 yet, and the price of not having it is a drain whose latency is one poll interval rather than immediate. That
 interval is awaited on this entry point's clock: `serveUntilStopped` builds `Clock.live hooks`, and
 `serveUntilStoppedWithClock` awaits the caller's clock instead, so a harness-driven driver can decide the instant
-the next attempt runs. -/
+the next attempt runs.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def serveUntilStopped (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener)
     (interval : Std.Time.Millisecond.Offset) (body : Conn → Task.EAsync IO.Error Unit)
     (hs : List (Task.Task (Except IO.Error Unit))) : Task.EAsync IO.Error Unit :=
@@ -2017,7 +2066,8 @@ the live clock, so a driver holding a harness clock decides when the next attemp
 deadline expires. The production entry passes `Clock.live hooks` instead. The body-await stop-safety limit
 stated at `serveUntilStopped` applies unchanged: the session fallback and the admitted-lane settlement are the
 two post-close deliveries that survive, any other completion is not stop-safe, and the grace deadline cancels and
-aborts — it does not turn such a refused delivery into a terminal. -/
+aborts — it does not turn such a refused delivery into a terminal.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def serveUntilStoppedWithDeadlineWithClock (hooks : Hooks) (clock : Clock)
     (e : Sched.Executor Task.Item cap) (l : Listener)
     (interval : Std.Time.Millisecond.Offset) (grace : Std.Time.Millisecond.Offset)
@@ -2067,7 +2117,8 @@ forever cannot hold shutdown. The timer is disarmed when the drain returns first
 is not followed by an unrelated loop stop.
 
 Both instants this entry manages are one clock: `serveUntilStoppedWithDeadline` uses `Clock.live hooks` for the
-poll interval and the grace timer, and `serveUntilStoppedWithDeadlineWithClock` uses the caller's clock for both. -/
+poll interval and the grace timer, and `serveUntilStoppedWithDeadlineWithClock` uses the caller's clock for both.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def serveUntilStoppedWithDeadline (hooks : Hooks) (e : Sched.Executor Task.Item cap) (l : Listener)
     (interval : Std.Time.Millisecond.Offset) (grace : Std.Time.Millisecond.Offset)
     (body : Conn → Task.EAsync IO.Error Unit)
@@ -2087,7 +2138,8 @@ whose stop is a drain over a registry; this loop is for a server that runs until
 
 Each accepted connection is spawned on the accepting worker's own route, and its handle is dropped: nothing
 awaits it, and the connection's own end is what retires it. The body runs through `Conn.serveBody`, so the
-connection is closed when the body is done with it. -/
+connection is closed when the body is done with it.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 partial def serveForever (hooks : Hooks) (l : Listener) (body : Conn → Task.EAsync IO.Error Unit) :
     Task.EAsync IO.Error Unit := do
   let c ← Listener.accept l hooks
@@ -2142,7 +2194,8 @@ and an admission ordinal can never be confused with a connection identity.
 
 The semaphore is the right primitive and not merely an available one: the bound is the service's own
 obligation, and `Task.Sync.Semaphore` is built for this shape — a wake is a hint and a permit is taken
-in the waiter's own step, so the loop can never be handed a permit it then skips. -/
+in the waiter's own step, so the loop can never be handed a permit it then skips.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def serveBounded (hooks : Hooks) (l : Listener) (bound : Nat) (n : Nat)
     (body : Conn → Task.EAsync IO.Error Unit) : Task.EAsync IO.Error Unit := do
   let sem ← monadLift (Task.Sync.Semaphore.new bound)
@@ -2173,7 +2226,8 @@ its bodies are spawned on the shared inject and install no delivery route.
 
 /-- Spawn a computation on the shared inject, so a carrier other than the spawning one may take it. The
 completion also takes the shared route: the awaiter may be on another carrier (or parked on a handle), and a
-local completion would strand it there. -/
+local completion would strand it there.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def spawnShared (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) := do
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new
@@ -2234,7 +2288,8 @@ caller. The poll also watches the carriers themselves (`Carriers.anyFinished`), 
 program completes — an exception escaping its shift — ends the wait instead of leaving the caller polling for a
 completion that cannot arrive. The carriers are stopped and joined on every exit after they start, and a worker's
 own failure is raised by the join rather than reported as a clean run; a carrier that left without a result
-surfaces as the existing no-result error. -/
+surfaces as the existing no-result error.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carriers cap × α) := do
   if p == 0 then throw (.userError "Runtime.runCarriersWait: at least one carrier is required")
   let c ← startCarriersFrom e 0 p
@@ -2436,7 +2491,7 @@ already has a delivery route installed — served before — are refused with a 
 socket work.
 
 For a connection that has not been moved, the accept chain must stay on the accepting carrier: a caller-lane
-entry such as `Runtime.spawnCallerLane` (the entry `Runtime.serveShared` uses for its accept loop) or an
+entry such as `Runtime.Spawn.spawnCallerLane` (the entry `Runtime.serveShared` uses for its accept loop) or an
 owner-pinned accept keeps a parked `Listener.accept` resume on that carrier, while a general shared-root accept
 resumes through the shared inject and may land on another carrier. A call from such a resumed step is
 deliberately refused, not moved: the body belongs to the carrier that currently owns the connection, and the
@@ -2445,7 +2500,8 @@ refusal is the same one a foreign step receives.
 `serveNJoin`, `serveForever`, `serveUntilStopped*`, `serveShared` and
 `serveBounded` keep their existing signatures and behavior, and `Conn.serveBody` still installs the shared route
 it always did; this wrapper is the explicit opt-in on the connection it is handed, not a change to those
-routes. -/
+routes.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Conn.servePinned (e : Executor cap) (c : Conn) (body : PinnedConn → Pinned Unit) :
     Task.EAsync IO.Error Unit := do
   let handle ← servePinnedAccepted e c body
@@ -2511,7 +2567,7 @@ private def servePinnedJoinProgram (e : Executor cap) (hooks : Hooks) (l : Liste
   | none, none => pure ()
 
 /-- **Serve `n` connections from one listener, each body pinned on the calling driver's carrier.** The accept
-chain runs on worker `0`'s pinned lane through `spawnCallerLaneOn`, whose `callerRootPush` keeps a parked
+chain runs on worker `0`'s pinned lane through `Spawn.spawnCallerLaneOn`, whose `callerRootPush` keeps a parked
 `Listener.accept` resume on that lane, so the thread that accepted a connection and the thread that installs its
 pinned delivery route are the same. Each accepted connection is handed to `servePinnedAccepted`, which verifies
 ownership, refuses a connection constructed on a pinned owner route or already served, installs worker `0`'s
@@ -2528,10 +2584,11 @@ misdelivered; the refusal closes that accepted connection and stops the serve af
 has been awaited.
 
 The listener is not closed by this route: like `serveNJoin`, it accepts `n` connections and returns, and the
-caller owns the listener's close. -/
+caller owns the listener's close.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def servePinnedJoin (e : Executor cap) (hooks : Hooks) (l : Listener) (n : Nat)
     (body : PinnedConn → Pinned Unit) : Task.EAsync IO.Error Unit := do
-  let handle ← monadLift (spawnCallerLaneOn e none (servePinnedJoinProgram e hooks l n body))
+  let handle ← monadLift (Spawn.spawnCallerLaneOn e none (servePinnedJoinProgram e hooks l n body))
   let _ ← Task.Async.await handle
   pure ()
 
@@ -2564,7 +2621,8 @@ it runs that executor's lane, and the `(token, owner)` the pinned connect return
 worker)`. An absent identity, another executor's lane at the same worker index, a thread not registered as the
 executor's lane, and a mismatched returned identity are each refused as a local `ConnectFailure` before a
 `PinnedConn` is constructed; the opaque token is never printed. The connect's own failures — validation, loop,
-deadline and libuv causes — pass through from `Io.connectPipePinnedChecked` unchanged. -/
+deadline and libuv causes — pass through from `Io.connectPipePinnedChecked` unchanged.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 := 10000) :
     Task.EAsync Io.ConnectFailure PinnedConn := do
   -- The caller's lane must name the supplied executor; an equal worker index of another executor is not
@@ -2675,7 +2733,8 @@ The result is the two-arm `PinnedBodyExit`: a body that returns `.ok v` reports 
 return is the redial arm, and a body-internal failure the caller does not want treated as redial is the body's
 to catch and encode in its return value. Body exit closes the connection on both arms, mirroring
 `PinnedConn.serve`'s close-on-return-and-failure rule; a close failure on the `.done` arm reports `.lost` with
-the close error, and on an already-`.lost` arm is appended to the body's cause. -/
+the close error, and on an already-`.lost` arm is appended to the body's cause.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000)
     (body : PinnedConn → Pinned (Except IO.Error α)) :
     Task.EAsync Io.ConnectFailure (PinnedBodyExit α) := do
@@ -2745,7 +2804,7 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
 route: `Conn.serveBody` publishes the first step's shared-route verb on an exclusive connection, so the
 group-shared route's launch on the shared inject enqueues a raw completion for a carrier rather than running it on
 the loop thread — the pinned group route installs its accepting worker's lane before the first step instead —
-while the caller-owned route's `spawnCallerLane` places this on worker `0`'s pinned lane with `callerRootPush`,
+while the caller-owned route's `Spawn.spawnCallerLane` places this on worker `0`'s pinned lane with `callerRootPush`,
 the lane the calling driver drains, so the body and the accepted connection's completion follow it. -/
 private def serveSharedBody (body : Conn → Shared (Except IO.Error Unit)) (c : Conn) :
     Task.EAsync IO.Error Unit :=
@@ -3296,7 +3355,8 @@ being thrown by this route; this includes raw carrier exit, `c.stop` failure, an
 result. The returned error may come from cleanup or teardown rather than the original failure. On raw carrier
 exit, the route aborts accepts and closes the group's listeners before that carrier's loop is released. Direct
 `runCarriersWait`, `Carriers.join`, and `c.stop` calls remain throwing; startup/preflight failures remain outer
-IO exceptions. Calling `serveGroupCarriers` on an executor with pre-existing carriers remains unsupported. -/
+IO exceptions. Calling `serveGroupCarriers` on an executor with pre-existing carriers remains unsupported.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def serveGroupCarriers (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
@@ -3310,7 +3370,8 @@ existing inner `.error` instead of being thrown; this includes raw carrier exit,
 that leaves without a result. The returned error may come from cleanup or teardown rather than the original
 failure. On raw carrier exit, the group aborts accepts and closes its listeners before that carrier's loop is
 released. Direct `runCarriersWait`, `Carriers.join`, and `c.stop` calls remain throwing; startup/preflight
-failures remain outer IO exceptions. Serving with pre-existing carriers remains unsupported. -/
+failures remain outer IO exceptions. Serving with pre-existing carriers remains unsupported.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def serveGroupCarriersShared (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
@@ -3321,7 +3382,7 @@ def serveGroupCarriersShared (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr
 
 `serveShared` is the same serving shape as `serveGroupCarriersShared`, on a loop the caller already owns instead
 of loops the route creates. It binds on that loop, accepts on it and launches each admitted handler body with
-`spawnCallerLane`, on worker `0`'s pinned lane with `callerRootPush` as its shared route, so the accepted
+`Spawn.spawnCallerLane`, on worker `0`'s pinned lane with `callerRootPush` as its shared route, so the accepted
 connection's completion follows that lane too; the group-shared route keeps its independent launch on the shared
 inject, while the pinned group route installs its accepting carrier's delivery before the body's first step.
 Each admitted body's own completion is settled to that lane through a private one-shot registration with the
@@ -3540,7 +3601,7 @@ group and stops accepting, so the caller learns it from the result instead of a 
 
 Each accepted connection gets a private body slot before its body can be visible: the close's settlement is
 registered with the serving owner's `OwnerStop` capability first, then the body is launched with
-`spawnCallerLane` on worker `0`'s pinned lane and wrapped so its own `Except` outcome commits through that
+`Spawn.spawnCallerLane` on worker `0`'s pinned lane and wrapped so its own `Except` outcome commits through that
 registration — never through the launch handle's generic delivery. The group's shared failure report still
 wraps the handler, so the first handler failure stops accepting before `Conn.serveBody` closes that connection.
 A registration the close has already taken, or a launch the lane refuses, leaves no body to settle the
@@ -3597,7 +3658,7 @@ private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l 
             let launched : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
               monadLift (show IO (Except IO.Error (Task.Task (Except IO.Error Unit))) from
                 try
-                  pure (.ok (← spawnCallerLaneOn e (some session)
+                  pure (.ok (← Spawn.spawnCallerLaneOn e (some session)
                     (serveSharedBodyLaunched e session cap id slot
                       (serveSharedBody (fun c' => groupReportShared e group (body c')) c))))
                 catch spawnError =>
@@ -3672,14 +3733,14 @@ private def serveSharedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
 and accepts on it while `Runtime.runOn` drives the calling thread. It creates, registers, stops and frees no loop
 and starts no carrier, so the loop outlives the call and a later operation on it stays the caller's to issue.
 
-Each admitted connection's body is the shared effect, launched with `spawnCallerLane`: its first step is placed on
+Each admitted connection's body is the shared effect, launched with `Spawn.spawnCallerLane`: its first step is placed on
 worker `0`'s pinned lane and `callerRootPush` is its shared-route verb, so the body's continuations and the
 accepted connection's published completion route stay on the lane `Runtime.runOn` drains on the calling thread.
 The group-shared route keeps its own launch on the shared inject and the pinned group route installs its
 accepting carrier's lane; this route's bodies and their `Conn` completion are on the caller's lane instead.
 The connection is closed when the body is done with it, by `Conn.serveBody`'s lifetime rule.
 
-Each admitted body is settled through its own private slot rather than through the `spawnCallerLane` handle. A
+Each admitted body is settled through its own private slot rather than through the `Spawn.spawnCallerLane` handle. A
 stop item is registered under worker `0`'s `OwnerStop` capability before the root is pushed, so a body that
 finishes first finds its registration live and a close that arrives first places that stop item; the item only
 marks the slot and never releases the drain. The body's `Except` outcome is then committed through the same
@@ -3720,7 +3781,7 @@ loop is refused rather than bound on the default context.
 An `sc-http-lean` handler can construct its `TransportLeanin.Pool` with this same `lp` and `e`; its client
 operations enter that loop through `Runtime.runOn lp e` and follow the nested placement above.
 
-A refused `spawnCallerLane` launch leaves no body to own the accepted connection: the loop retires that launch's
+A refused `Spawn.spawnCallerLane` launch leaves no body to own the accepted connection: the loop retires that launch's
 newly registered settlement, closes the connection and records the refusal, so the connection is retired rather
 than abandoned and no stop hook outlives the body that never started. A registration the close has already taken
 is the same case one step earlier: no body is launched, the connection is closed, and the refusal is recorded.
@@ -3740,7 +3801,8 @@ failure, the close failure is the error. Startup — the bind, the address and r
 exception, or an exception thrown by `runOn`'s driver — best-effort rolls the bound listener back: the call
 attempts the listener's close at most once, in the serving program or in this rollback, and pumps the caller's
 loop twice so the queued close work is applied. The call raises the original exception unchanged; when the
-rollback itself fails, the raised exception carries the original failure first and the cleanup failure after it. -/
+rollback itself fails, the raised exception carries the original failure first and the cleanup failure after it.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def serveShared (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks)
     (addr : Std.Net.SocketAddress) (count? : Option Nat)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
