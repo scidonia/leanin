@@ -31,10 +31,37 @@ The four totals over the scope are:
 | --- | --- |
 | M1 | 130 |
 | M2 | 125 |
-| M3a | 501 |
+| M3a | 512 |
 | M3b | 245 |
 
-Sum of the four marker-line counts: 1001.
+Sum of the four marker-line counts: 1012.
+
+### Re-pin (2026-12-16) — DRAIN combinator observation additions
+
+The DRAIN episode-drain combinator observation additions re-pinned the M3a total on 2026-12-16, measured
+on base `b5d23e7d5781085198bfaa452b1230e7310e7d54` plus S1 commit
+`31ad2b35d015efce1324ae0ff4563c716b381783` and S2 commit
+`fd9b75b817f1e43b07eba391b946a773f1d755ed`, with the S3 documentation and census edits on top (they add
+no marker lines in any scope file). Old → new values: M1 130 → 130, M2 125 → 125, M3a 501 → 512, M3b
+245 → 245, sum 1001 → 1012; the old M3a and sum values remain recorded above as withdrawn rather than
+erased. M1, M2 and M3b were re-measured unchanged, affirmative needle (b) (`LeanIn/Test/Control.lean`
+M1) remains 47, and the known non-source M2 lines remain sixteen of the 125 M2 lines.
+
+Only `LeanIn/Test/Control.lean` adds marker lines; `tests/drain-combinator-contract.sh` is new and carries
+0/0/0/0 in M1/M2/M3a/M3b, and `tests/dogfood-census-contract.sh` carries 0/0/0/0 before and after this
+edit. The added M3a lines in `LeanIn/Test/Control.lean` are:
+
+- M3a +8 from S1: the typed `Task.EAsync IO.Error Unit` helpers at `:15179` (`drainGateMarker`) and
+  `:15184` (`drainGateAwait`), and the typed `Task.EAsync IO.Error String` observation program
+  declarations at `:15209` (DR1), `:15269` (DR2), `:15321` (DR3), `:15384` (DR4), `:15454` (DR5) and
+  `:15554` (DR6);
+- M3a +3 from S2: the typed `LeanIn.Task.EAsync IO.Error String` observation program declaration at
+  `:15705` and its `acceptReq` helper at `:15706` in DR7, and the typed
+  `LeanIn.Task.EAsync IO.Error String` observation program declaration at `:15785` in DR8.
+
+The added lines are the public-API observation drivers and their typed helpers, not aliases or spellings
+distorted to avoid the census. The detector, affirmative needles, ported-file arms and known non-source M2
+rules are unchanged and all still hold. Measured on 2026-12-16.
 
 ### Re-pin (2026-12-16) — merged M3C and A189 additions
 
@@ -223,7 +250,7 @@ The count above pins the end state; this section records the reason each named p
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 130`, `M2 = 125`, `M3a = 501`, `M3b = 245`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 130`, `M2 = 125`, `M3a = 512`, `M3b = 245`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
