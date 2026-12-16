@@ -147,6 +147,73 @@ def selectRaw (h0 : RawCell α) (h1 : RawCell α) (resume : Nat × α → IO Uni
     if first then resume (i, v)
   RawCell.await h0 (once 0)
   RawCell.await h1 (once 1)
+/-- **Arm a one-shot timer as a cell completion**: `cell` is resolved with `v` at the deadline, first-wins,
+so the timer composes with `selectRaw` and the shared-cell race idiom as a direct arm — no wrapper machine
+is needed for a timer arm.
+
+**Fire delivery.** The fire is executor-delivered, never inline: it pushes the resolve as a
+`Task.Item.ofAction` step through `push`, so the resolution runs on a worker and the cell's waiters resume
+there. An inline fire — a bare `RawCell.resolve` on the thread that advances the clock — strands a virtual
+driver: a waiter it resumes inside `HarnessClock.advance` that parks on another pending harness timer is
+never re-entered, because the driver is inside its own advance. The push is the standing inject route every
+other completion uses, not a new wake rule.
+
+**Retirement protocol.** The returned action is the arm's retirement (`Clock.scheduleCancel`'s own): running
+it removes the wheel entry exactly once, whether it runs before the fire (the entry is dropped, nothing
+fires) or after it (the advance already took the entry, so it is a no-op). The token `cancel` is the
+caller's: setting it before the due makes an already-taken fire inert. A timer retired without firing leaves
+the cell unresolved — the caller owns the cell's fate. -/
+def timerRaw (push : LeanIn.Task.Item → BaseIO Unit) (c : Clock)
+    (d : Std.Time.Millisecond.Offset) (cancel : Task.Cancel)
+    (cell : RawCell α) (v : α) : IO (IO Unit) :=
+  c.scheduleCancel d cancel
+    (do push (LeanIn.Task.Item.ofAction (RawCell.resolve cell v)))
+    (pure ())
+
+/-- **Race a suspension against a deadline** through one first-wins `RawCell (Option α)`: `start` begins the
+body with the completion to invoke, and the first of {body completion, deadline fire} claims the cell — the
+body's value as `some v`, the deadline as `none`. The caller parks on the returned cell with `RawCell.await`.
+
+**Delivery.** Both arms' resolutions are executor-delivered through `push`: the deadline fire pushes the
+`none` resolve as a `Task.Item.ofAction` step, and the body completion handed to `start` is wrapped the same
+way. A body arm whose completion source is the harness clock — a `sleep`, or a machine call whose child
+sleeps — completes inline inside `HarnessClock.advance` under `runVirtual`; the wrapping keeps the awaiting
+parent's continuation off the advancing thread, where a bare inline resolve would strand it if it parks
+again (the push re-enters it as a worker step).
+
+**Retirement.** The deadline is armed through `Clock.scheduleCancel` with its own `Task.Cancel`. A body win
+sets the token and runs the retirement before it claims the cell, so the wheel entry is removed eagerly and
+exactly once; a deadline win let the fire run, and the body arm's later retirement is a no-op. Both arrival
+orders converge on the single fire-or-retire outcome the timer's token decides (the `DeadlineRetirement`
+shape of `Runtime/Time.lean`'s `withDeadline`, at cell grain, used not copied). Retiring before the claim is
+what makes the reading deterministic: the entry is off the wheel before the winner's continuation can
+observe the clock.
+
+**Loser protocol.** Losers settle via their own paths; nothing is withdrawn. A mid-leaf loser — one whose
+effect is already submitted — finishes its own work and its result is discarded by the race's first-wins
+claim. A parked loser settles through its own operation's path with no registration withdrawn; its eventual
+completion is a no-op against the already-resolved race. The retirement is the only forceful cancellation,
+and it is the timer's: a running body is never interrupted (forceful cancellation of a running machine
+stays absent — a body that must stop takes its own stop handle). -/
+def deadlineRaw (push : LeanIn.Task.Item → BaseIO Unit) (c : Clock)
+    (d : Std.Time.Millisecond.Offset)
+    (start : (α → IO Unit) → IO Unit) : IO (RawCell (Option α)) := do
+  let cell ← RawCell.new
+  let timerCancel ← Task.Cancel.new
+  -- The deadline is armed before `start` runs, so the retirement is known before a body completion can
+  -- be pushed.
+  let timerRetire ← c.scheduleCancel d timerCancel
+    (do push (LeanIn.Task.Item.ofAction (RawCell.resolve cell none)))
+    (pure ())
+  -- The body's completion: set the timer's token (an already-taken fire is inert), retire the wheel
+  -- entry eagerly, then claim the cell first-wins — a deadline-already-won resolve is a no-op, and so is
+  -- a retirement whose entry the advance already took.
+  start (fun v => do
+    push (LeanIn.Task.Item.ofAction (do
+      Task.Cancel.set timerCancel
+      timerRetire
+      RawCell.resolve cell (some v))))
+  return cell
 
 /-- **How a machine ended under its scope.** The request boundary gets an ordinary raise and a transport abort
 as *values*, so it can distinguish them: an ordinary raise is answered, an abort is only closed. The raise
