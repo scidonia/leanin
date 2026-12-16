@@ -124,7 +124,7 @@ private def liftBase {α : Type} (act : BaseIO α) : LeanIn.Task.EAsync IO.Error
 /-- A one-shot readiness signal and a root-held release for the spawn check. Each child records the carrier
 thread id it minted on; the arrival that first observes two distinct carrier thread ids resolves `ready`.
 The root awaits `ready` and then resolves `release`, which every child awaits. Both waits are cooperative
-`EAsync` awaits (`Runtime.awaitPromiseE`), so a waiting computation leaves its carrier free for the rest of
+`EAsync` awaits (`Runtime.Leaf.awaitPromiseE`), so a waiting computation leaves its carrier free for the rest of
 the cohort instead of blocking the carrier's OS thread. -/
 private structure Barrier where
   readyTids : Std.Mutex (List UInt64)
@@ -157,7 +157,7 @@ private def child (hooks : LeanIn.Runtime.Hooks) (barrier : Barrier) :
   let token ← liftIO (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
   let tid ← liftBase (IO.getTID : BaseIO UInt64)
   liftIO (barrier.arrive tid)
-  let _ ← LeanIn.Runtime.awaitPromiseE hooks barrier.release
+  let _ ← LeanIn.Runtime.Leaf.awaitPromiseE hooks barrier.release
   return (token, tid)
 
 def spawns (n : Nat) : IO UInt32 := do
@@ -170,7 +170,7 @@ def spawns (n : Nat) : IO UInt32 := do
       handles := (← monadLift (LeanIn.Runtime.spawnShared e (child hooks barrier))) :: handles
     -- At least two distinct carrier threads have minted and recorded before the cohort is released. The
     -- threshold is readiness, not completion: no child waits for all 64 arrivals.
-    let _ ← LeanIn.Runtime.awaitPromiseE hooks barrier.ready
+    let _ ← LeanIn.Runtime.Leaf.awaitPromiseE hooks barrier.ready
     liftBase (barrier.release.resolve (Except.ok ()))
     let mut out := []
     for h in handles do

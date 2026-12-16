@@ -794,7 +794,7 @@ private def up1Program {cap : Nat} (e e2 : LeanIn.Runtime.Executor cap)
   let pcRef ← liftIO (IO.mkRef (none : Option LeanIn.Runtime.PinnedConn))
   let readyCell ← liftIO (LeanIn.Task.Join.new (α := Except IO.Error Unit))
   let doneGate ← liftIO DoneGate.new
-  let body1Task ← liftIO (LeanIn.Runtime.spawnCallerLane e
+  let body1Task ← liftIO (LeanIn.Runtime.Spawn.spawnCallerLane e
     (up1Body1 e l0 c0Client echoPath pcRef fields readyCell doneGate))
   let readyCancel ← liftIO LeanIn.Task.Cancel.new
   let readyTask : LeanIn.Task.Task (Except IO.Error Unit) := ⟨readyCell, readyCancel⟩
@@ -827,7 +827,7 @@ private def runUp1 (echoPath path0 path1 path2 : ByteArray) : IO UInt32 := do
     catch err =>
       liftIO (addFailure fields (errorKind err ++ ":" ++ errorText err))
     liftIO done.signal
-  let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane e guarded
   done.wait
   stopJoin fields cE
   stopJoin fields cE2
@@ -892,7 +892,7 @@ private def runUp3 (pathPinned pathEcho pathAccept : ByteArray) : IO UInt32 := d
     catch err =>
       liftIO (addFailure fields (errorKind err ++ ":" ++ errorText err))
     liftIO done.signal
-  let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane e guarded
   done.wait
   stopJoin fields carriers
   say s!"uds|UP3|{String.intercalate "|" (← fields.get)}"
@@ -952,9 +952,9 @@ private def up2Program {cap : Nat} (e : LeanIn.Runtime.Executor cap)
   let readyCell ← liftIO (LeanIn.Task.Join.new (α := Except IO.Error Unit))
   let doneGate ← liftIO DoneGate.new
   let hooks ← liftIO LeanIn.Runtime.Hooks.new
-  let helperTask ← liftIO (LeanIn.Runtime.spawnCallerLane e
+  let helperTask ← liftIO (LeanIn.Runtime.Spawn.spawnCallerLane e
     (up2ForeignHelper e path1 pcRef fields readyCell doneGate))
-  let serveTask ← liftIO (LeanIn.Runtime.spawnCallerLane e
+  let serveTask ← liftIO (LeanIn.Runtime.Spawn.spawnCallerLane e
     (LeanIn.Net.Unix.servePinned e hooks l 1 (up2Body e pcRef fields readyCell doneGate)))
   try
     let _ ← LeanIn.Task.Async.await helperTask
@@ -987,7 +987,7 @@ private def runUp2 (path0 path1 : ByteArray) : IO UInt32 := do
     catch err =>
       liftIO (addFailure fields (errorKind err ++ ":" ++ errorText err))
     liftIO done.signal
-  let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane e guarded
   done.wait
   stopJoin fields carriers
   say s!"uds|UP2|{String.intercalate "|" (← fields.get)}"
@@ -1055,7 +1055,7 @@ private def up4Program {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     LeanIn.Task.EAsync IO.Error Unit := do
   let l ← LeanIn.Net.Unix.listener.bind path0
   let hooks ← liftIO LeanIn.Runtime.Hooks.new
-  let serveTask ← liftIO (LeanIn.Runtime.spawnCallerLane e
+  let serveTask ← liftIO (LeanIn.Runtime.Spawn.spawnCallerLane e
     (LeanIn.Net.Unix.servePinned e hooks l 1 (up4Body fields)))
   let serveResult ← awaitTaskResult serveTask
   match serveResult with
@@ -1075,7 +1075,7 @@ private def runUp4 (path0 : ByteArray) : IO UInt32 := do
     catch err =>
       liftIO (addFailure fields (errorKind err ++ ":" ++ errorText err))
     liftIO done.signal
-  let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane e guarded
   done.wait
   stopJoin fields carriers
   say s!"uds|UP4|{String.intercalate "|" (← fields.get)}"
@@ -1164,7 +1164,7 @@ private def up5Program {cap : Nat} (e e2 : LeanIn.Runtime.Executor cap)
   let doneGate ← liftIO DoneGate.new
   let offWorkerTextRef ← liftIO (IO.mkRef (none : Option String))
   let offExecTextRef ← liftIO (IO.mkRef (none : Option String))
-  let serveTask ← liftIO (LeanIn.Runtime.spawnCallerLane e
+  let serveTask ← liftIO (LeanIn.Runtime.Spawn.spawnCallerLane e
     (LeanIn.Net.Unix.servePinned e hooks l 1
       (up5OwnerBody e pcRef fields readyCell doneGate)))
   let readyCancel ← liftIO LeanIn.Task.Cancel.new
@@ -1198,7 +1198,7 @@ private def runUp5 (path0 path1 path2 : ByteArray) : IO UInt32 := do
     catch err =>
       liftIO (addFailure fields (errorKind err ++ ":" ++ errorText err))
     liftIO done.signal
-  let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane e guarded
   done.wait
   stopJoin fields carriers
   stopJoin fields carriers2
@@ -1248,7 +1248,7 @@ private def up6Program {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     LeanIn.Task.EAsync IO.Error Unit := do
   let l ← LeanIn.Net.Unix.listener.bind path0
   let hooks ← liftIO LeanIn.Runtime.Hooks.new
-  let serveTask ← liftIO (LeanIn.Runtime.spawnCallerLane e
+  let serveTask ← liftIO (LeanIn.Runtime.Spawn.spawnCallerLane e
     (LeanIn.Net.Unix.servePinned e hooks l 1 (up6Body fields)))
   let serveResult ← awaitTaskResult serveTask
   match serveResult with
@@ -1268,7 +1268,7 @@ private def runUp6 (path0 : ByteArray) : IO UInt32 := do
     catch err =>
       liftIO (addFailure fields (errorKind err ++ ":" ++ errorText err))
     liftIO done.signal
-  let _ ← LeanIn.Runtime.spawnCallerLane e guarded
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane e guarded
   done.wait
   stopJoin fields carriers
   say s!"uds|UP6|{String.intercalate "|" (← fields.get)}"

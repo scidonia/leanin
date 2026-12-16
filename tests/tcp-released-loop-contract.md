@@ -41,7 +41,7 @@ A failure before the scenario's own assertion — the library, caller or link di
 
 **Given.** One local loopback holding peer, started by the fixture: it accepts two unclaimed clients on the same owner loop and keeps both open and silent. Neither client is read from or written to, and no outside network, live clock, sleep or elapsed-time assertion is reached.
 
-**When.** The caller connects two typed clients to the holding peer inside one `Runtime.withCarrierLoop` loop, using `Runtime.runOn`. The loop is released when that continuation returns. The caller then reuses the same one-carrier executor `e` for one trial on each fresh client. In one post-release `Runtime.run e` action per trial, it enqueues only the intended follower with `Runtime.spawn e Runtime.Priority.normal`, then invokes the intended leader's close directly in that action without spawning it.
+**When.** The caller connects two typed clients to the holding peer inside one `Runtime.withCarrierLoop` loop, using `Runtime.runOn`. The loop is released when that continuation returns. The caller then reuses the same one-carrier executor `e` for one trial on each fresh client. In one post-release `Runtime.run e` action per trial, it enqueues only the intended follower with `Runtime.Spawn.spawn e Runtime.Priority.normal`, then invokes the intended leader's close directly in that action without spawning it.
 
 - Trial 1, on the first client: typed follower, ordinary `Tcp.close` direct leader.
 - Trial 2, on the second client: ordinary follower, typed `Tcp.transport.close` direct leader.

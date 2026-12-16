@@ -138,7 +138,8 @@ private def JoinSet.state {α : Type} (s : JoinSet α) :
     Std.Mutex (Bool × List (Task (Except IO.Error α) × (Item → BaseIO Unit))) :=
   (JoinSet.toImpl s).state
 
-/-- An empty, open set. -/
+/-- An empty, open set.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def JoinSet.new : IO (JoinSet α) :=
   return JoinSet.ofImpl
     ⟨← Std.Mutex.new ((false, []) :
@@ -196,7 +197,8 @@ the route this member's cancellation uses. On a closed set the result is a typed
 `Except` channel: no member is registered and no user code from the spawned computation runs. The registration
 decision — the decisive closed check together with the insert — takes the same lock as `shutdown`'s
 close-and-take, so a spawn is totally ordered against the close: a registration that wins is in the shutdown's
-snapshot and is drained by it, and one that loses is refused. The set cannot be reused after `shutdown`. -/
+snapshot and is drained by it, and one that loses is refused. The set cannot be reused after `shutdown`.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def JoinSet.spawn (s : JoinSet α) (a : EAsync IO.Error α) :
     EAsync IO.Error (Task (Except IO.Error α)) :=
   ⟨fun k ctx => do
@@ -258,7 +260,8 @@ cleanup work is likewise outside this contract.
 
 This is the action `Scope.onExit` can register: it runs on the scope's exiting thread and needs no carrier
 route, because each member's push was captured when the member was spawned. It does **not** guarantee that the
-members' cleanups have finished; `shutdown` is what waits for that. It never closes the set. -/
+members' cleanups have finished; `shutdown` is what waits for that. It never closes the set.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def JoinSet.abortAll (s : JoinSet α) : IO Unit := do
   let ms ← s.snapshot
   if let some e ← JoinSet.cancelAllCatching ms then throw e
@@ -281,7 +284,8 @@ that reaches the lock after it is refused with an `IO.Error`. A second `shutdown
 has nothing to take, so it returns without cancelling or awaiting anything.
 
 Use this as the finalizer that gives the completion guarantee: `Async.finally body (JoinSet.shutdown set)`.
-`abortAll` alone, as in `Scope.onExit scope (JoinSet.abortAll set)`, only requests cancellation. -/
+`abortAll` alone, as in `Scope.onExit scope (JoinSet.abortAll set)`, only requests cancellation.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def JoinSet.shutdown (s : JoinSet α) : Async Unit := ⟨fun k ctx => do
   let some ms ← s.closeAndTake | k () ctx
   let first ← JoinSet.cancelAllCatching ms
@@ -297,7 +301,8 @@ def JoinSet.shutdown (s : JoinSet α) : Async Unit := ⟨fun k ctx => do
 failure affects a sibling: each member's `Except` is returned as the member produced it. The membership is taken
 under the lock and awaited outside it; unlike `shutdown`, this take does not close the set, so it stays open for
 later spawns. A closed set has no remaining membership, so `joinAll` returns `[]`. The drain is unbounded for a
-member that never settles, as `shutdown`'s is. -/
+member that never settles, as `shutdown`'s is.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def JoinSet.joinAll (s : JoinSet α) : Async (List (Except IO.Error α)) := do
   let ms ← monadLift s.takeAll
   (ms.reverse.map (fun m => m.1)).mapM Async.await
@@ -327,7 +332,8 @@ private partial def JoinSet.tryJoinNextLoop (s : JoinSet α) : IO (Option (Excep
 /-- **Nonblocking poll for one settled member.** Scans a snapshot for a handle whose cell already holds its
 value, removes that member, and returns its result; none when the set is empty or nothing has settled. It never
 awaits, so nothing in it can park the calling step. As with `joinNext`, no relative order among several ready
-members is promised. -/
+members is promised.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def JoinSet.tryJoinNext (s : JoinSet α) : IO (Option (Except IO.Error α)) :=
   s.tryJoinNextLoop
 
@@ -372,7 +378,8 @@ The registration delivers on the resolving member's route and the resumed step r
 semantics), so the wait follows the worker that settled the member. When several members are ready at once, the
 one returned depends on scheduling and membership order; no relative order among them is promised. A failure
 stays a value: sibling members are not cancelled, and the recipe for fail-fast is the caller's loop over
-`joinNext` with `abortAll`/`shutdown` on the first `.error`. -/
+`joinNext` with `abortAll`/`shutdown` on the first `.error`.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def JoinSet.joinNext (s : JoinSet α) : Async (Option (Except IO.Error α)) :=
   ⟨fun k ctx => s.joinNextLoop k ctx⟩
 

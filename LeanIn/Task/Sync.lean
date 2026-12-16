@@ -362,7 +362,8 @@ private def sweep {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] (ws : List
 
 namespace Semaphore
 
-/-- A semaphore with `permits` available. -/
+/-- A semaphore with `permits` available.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def new (permits : Nat) : IO Semaphore :=
   return ⟨← Std.Mutex.new { permits := permits, waiters := [], waitersLen := 0, waitersScanned := 0 }⟩
 
@@ -401,11 +402,13 @@ private partial def acquireStep (s : Semaphore) (k : Unit → Ctx → IO Unit) (
     else
       k () ctx
 
-/-- Request a permit, parking the computation while none is available. -/
+/-- Request a permit, parking the computation while none is available.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def acquire (s : Semaphore) : Task.Async Unit :=
   ⟨fun k ctx => acquireStep s k ctx⟩
 
-/-- Take a permit if one is available, without parking. -/
+/-- Take a permit if one is available, without parking.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def tryAcquire (s : Semaphore) : IO Bool :=
   s.state.atomically do
     let st0 ← get
@@ -423,7 +426,8 @@ def tryAcquire (s : Semaphore) : IO Bool :=
 /-- **Return a permit, and wake the whole waiter list as a hint.** The list is taken and cleared inside the
 lock and delivered outside it; each woken waiter re-checks the count, and a woken waiter that was cancelled
 consumes nothing. `push` is the *releasing step's* own route — the caller's `Async.push` — so the retries this
-delivers land on the queue that step is running on, which is what makes the push owner-made. -/
+delivers land on the queue that step is running on, which is what makes the push owner-made.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def release (s : Semaphore) (push : Item → BaseIO Unit) : IO Unit := do
   let ws ← s.state.atomically do
     let st ← get
@@ -435,20 +439,24 @@ end Semaphore
 
 namespace Mutex
 
-/-- A mutex is a semaphore of one permit. -/
+/-- A mutex is a semaphore of one permit.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def new : IO Mutex :=
   return ⟨← Semaphore.new 1⟩
 
-/-- Acquire the mutex, parking the computation while it is held. -/
+/-- Acquire the mutex, parking the computation while it is held.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def lock (m : Mutex) : Task.Async Unit :=
   m.sem.acquire
 
 /-- Release the mutex, delivering its waiters on `push` — the releasing step's own route. Explicit, because
-there is no drop hook that could do it. -/
+there is no drop hook that could do it.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def unlock (m : Mutex) (push : Item → BaseIO Unit) : IO Unit :=
   m.sem.release push
 
-/-- Take the mutex if it is free, without parking. -/
+/-- Take the mutex if it is free, without parking.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def tryLock (m : Mutex) : IO Bool :=
   m.sem.tryAcquire
 
@@ -489,7 +497,8 @@ namespace Channel
 
 /-- Create a channel of capacity `cap`. Zero is refused: a channel with no room can serve no sender, and a
 rendezvous needs a different shape than a buffer. The refusal names the capacity, as the blocking pool's `new`
-names a zero width. -/
+names a zero width.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def new (α : Type) (cap : Nat) : IO (Channel α) := do
   if cap == 0 then
     throw (IO.userError s!"Sync.Channel.new: capacity {cap} leaves no room for a value, so a sender could \
@@ -688,7 +697,8 @@ waiter whose recorded-owner lane has closed admission has its notice refused on 
 that refusal never rewrites the sender's result and never rolls the committed value back. `.closed` stays
 reserved for an enqueue the channel itself refused, for the sender's own stop settlement, for a registration
 refused after the executor's stop took its registrations, and for a stoppable step that carries no close hook to
-settle a parked sender and so refuses before it parks. -/
+settle a parked sender and so refuses before it parks.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def send (c : Channel α) (v : α) : Task.Async SendResult :=
   ⟨fun k ctx => sendStep c v k ctx⟩
 
@@ -697,7 +707,8 @@ a hint; one that finds none returns `.full` and wakes no one; a closed channel r
 nothing. `push` is the sending step's own route — the caller's `Async.push` — the fallback for a receiver that
 recorded no owner; a receiver that registered an owner-keyed close hook commits its retry through that hook,
 and one that recorded only an owner uses that owner's foreign-safe lane. A refused commit means the stop
-section already owns that waiter's `.closed` settlement. -/
+section already owns that waiter's `.closed` settlement.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def trySend (c : Channel α) (v : α) (push : Item → BaseIO Unit) : IO SendResult := do
   let (r, dropped) ← (Channel.toImpl c).state.atomically do
     let (st, pruned) ← prune (← get)
@@ -825,7 +836,8 @@ first; once the queue is drained and the channel closed the result is `.closed`,
 receiver whose step is one a runtime executor fires but which carries no close hook refuses before it parks and
 reports `.closed` as well, since no settlement could reach a receiver parked there. A receiver whose owner
 stopped before it committed a dequeue is settled `.closed` on its owner lane by its pre-registered close item,
-which also removes its parked entry; a wake whose retry is refused by that registration enqueues nothing. -/
+which also removes its parked entry; a wake whose retry is refused by that registration enqueues nothing.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recv (c : Channel α) : Task.Async (RecvResult α) :=
   ⟨fun k ctx => recvStep c k ctx⟩
 
@@ -845,7 +857,8 @@ private partial def drainStep (c : Channel α) (acc : List α)
     | .empty   => k acc.reverse ctx') ctx
 
 /-- Drain a channel into the values this receiver obtains before observing close; their delivery order is
-unspecified by the public API. See `drainStep`: it returns when the channel is closed and empty. -/
+unspecified by the public API. See `drainStep`: it returns when the channel is closed and empty.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def drain (c : Channel α) : Task.Async (List α) :=
   ⟨fun k ctx => drainStep c [] k ctx⟩
 
@@ -853,7 +866,8 @@ def drain (c : Channel α) : Task.Async (List α) :=
 a sender that registered an owner-keyed close hook commits its retry through that hook, one that recorded only
 an owner is woken on that owner's foreign-safe lane, and one that recorded none on `push`, the receiving step's
 own route (the caller's `Async.push`). A closed channel still reports buffered values; once drained it reports
-`.closed`, and an open empty channel reports `.empty`. -/
+`.closed`, and an open empty channel reports `.empty`.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def tryRecv (c : Channel α) (push : Item → BaseIO Unit) : IO (RecvResult α) := do
   let (r, dropped) ← (Channel.toImpl c).state.atomically do
     let (st, pruned) ← prune (← get)
@@ -879,7 +893,8 @@ owner but no hook is delivered to that owner's foreign-safe pinned lane, and one
 captured **shared** route — the inject. A close may be issued from a handler step, a completion callback, or
 the thread that owns no queue. The closed bit is set and both waiter lists are cleared in one critical section,
 so a sender that registers after the bit is set cannot miss it — its own second critical section re-checks the
-bit, and a stop that has already taken the registrations settles the waiter `.closed` without a retry. -/
+bit, and a stop that has already taken the registrations settles the waiter `.closed` without a retry.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def close (c : Channel α) : IO Unit := do
   let (senders, receivers) ← (Channel.toImpl c).state.atomically do
     let st ← get
@@ -924,11 +939,13 @@ structure WaitGroup where
 
 namespace WaitGroup
 
-/-- A wait group with nothing outstanding. -/
+/-- A wait group with nothing outstanding.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def new : IO WaitGroup :=
   return ⟨← Std.Mutex.new { pending := 0, waiters := [], waitersLen := 0, waitersScanned := 0 }⟩
 
-/-- Add `n` units of outstanding work. A no-op for zero; never parks. -/
+/-- Add `n` units of outstanding work. A no-op for zero; never parks.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def add (wg : WaitGroup) (n : Nat := 1) : IO Unit :=
   wg.state.atomically do
     let st ← get
@@ -936,7 +953,8 @@ def add (wg : WaitGroup) (n : Nat := 1) : IO Unit :=
 
 /-- **Finish one unit.** When the count reaches zero every parked waiter is woken; when nothing was outstanding
 the call is refused loudly, because it means a `done` with no matching `add`. The wake uses each waiter's
-captured shared route, because this operation has no step context and a wait group's waiter records no owner. -/
+captured shared route, because this operation has no step context and a wait group's waiter records no owner.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def done (wg : WaitGroup) : IO Unit := do
   let ws? ← wg.state.atomically do
     let st ← get
@@ -981,11 +999,13 @@ private partial def waitStep (wg : WaitGroup) (k : Unit → Ctx → IO Unit) (ct
       k () ctx
 
 /-- Wait until every added unit has been done. Returns at once when nothing is outstanding; otherwise parks
-the computation, not the carrier. -/
+the computation, not the carrier.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def wait (wg : WaitGroup) : Task.Async Unit :=
   ⟨fun k ctx => waitStep wg k ctx⟩
 
-/-- The outstanding count, for a diagnostic or a drain decision. Never parks. -/
+/-- The outstanding count, for a diagnostic or a drain decision. Never parks.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def pending (wg : WaitGroup) : IO Nat :=
   wg.state.atomically do return (← get).pending
 

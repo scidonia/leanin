@@ -932,7 +932,7 @@ public def main (_args : List String) : IO UInt32 := do
         Sched.Executor.pushPinnedOwnerRaw e 0 (LeanIn.Task.Item.ofAction (mark observed id))
         counts.atomically do modify (fun c => { c with pushes := c.pushes + 1 })
     | _ => offLane.atomically do set true
-  let _ ← Runtime.spawn e Runtime.Priority.normal producer
+  let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal producer
   -- A constant clock: the driver reads it for metering only, and the scenario asserts nothing about time. On the
   -- owner branch it waits for the six item actions; on the non-owner branch it returns as soon as the step has
   -- completed, because no item will ever be pushed.

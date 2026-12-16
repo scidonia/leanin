@@ -416,7 +416,7 @@ private def awaitNet {α : Type} (h : LeanIn.Task.Task (Except LeanIn.Net.Error 
 private def cancelNet {α : Type} (hooks : LeanIn.Runtime.Hooks) (h : LeanIn.Task.Task α) (v : α) :
     LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
   let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (LeanIn.Runtime.cancel hooks h push v))
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (LeanIn.Runtime.Leaf.cancel hooks h push v))
 
 /-- Cancel a handle through the public task-level `Task.cancel` with the running step's own push route. -/
 private def taskCancelNet {α : Type} (h : LeanIn.Task.Task α) (v : α) :
@@ -1173,7 +1173,7 @@ private def runRT12 (e : Ex) (successPort racePort : UInt16) :
         (LeanIn.Task.Async.ofIO (do IO.Promise.resolve () markerDone; pure ()) :
           LeanIn.Task.Async Unit)
       pure ()))
-  let _ ← netIO (LeanIn.Runtime.watchCancel root.token (do
+  let _ ← netIO (LeanIn.Runtime.Leaf.watchCancel root.token (do
     IO.Promise.resolve () preEntered
     let _ ← IO.wait (IO.Promise.result? releaseObserver)
     throw (IO.Error.userError "RT12 pre-settlement sentinel")))

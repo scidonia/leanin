@@ -130,7 +130,7 @@ async def amDelayed (c : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
 
 ## What you can await
 
-The classifier accepts a closed set of syntax forms. It knows the built-in socket, timer, cell, machine and interface cases; `awaitOp` takes its result type from the selected `Awaitable`, so a bound value live across a suspension needs an ascription ([Async:552–640](../../LeanIn/Async.lean#L552-L640), [Async:467–530](../../LeanIn/Async.lean#L467-L530), [Async:817–841](../../LeanIn/Async.lean#L817-L841), [Async:897–920](../../LeanIn/Async.lean#L897-L920)). The everyday forms are the socket and timer operations:
+The classifier accepts a closed set of syntax forms. The naming convention for these forms and the per-verb awaitability table for the whole effect surface are stated once in [the interface page](../interface.md#naming-and-awaitability). It knows the built-in socket, timer, cell, machine and interface cases; `awaitOp` takes its result type from the selected `Awaitable`, so a bound value live across a suspension needs an ascription ([Async:552–640](../../LeanIn/Async.lean#L552-L640), [Async:467–530](../../LeanIn/Async.lean#L467-L530), [Async:817–841](../../LeanIn/Async.lean#L817-L841), [Async:897–920](../../LeanIn/Async.lean#L897-L920)). The everyday forms are the socket and timer operations:
 
 | form                                                           | resumes with                                     |
 | -------------------------------------------------------------- | ------------------------------------------------ |

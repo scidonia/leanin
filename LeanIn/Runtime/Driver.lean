@@ -26,7 +26,8 @@ parked owner sits in one of two places, and the executor holds no handle to eith
 registered, which `Io.wakeCarrierLoops` reaches, or the default context a `blockOnIo` driver owns, which that
 registry does not contain and whose park only the wheel wake ends. `Executor.setCarrierWake` installs this one
 callback, so the close and an accepted foreign commit release every owner park through the same bounded wake
-rather than through a second registry. -/
+rather than through a second registry.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def wakeOwnerLoops : BaseIO Unit := do
   npUvWheelWake
   Io.wakeCarrierLoops
@@ -42,7 +43,8 @@ private def fireAt (e : Sched.Executor Task.Item cap) (now : IO Nat) (it : Task.
   else it.fire
 
 /-- **Fire a root on the calling thread as worker `0`.** `runFresh` fires its root inline before it drives the
-loop, so the binding that makes the root's owner origin genuine has to cover that fire itself. -/
+loop, so the binding that makes the root's owner origin genuine has to cover that fire itself.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def fireRoot (e : Sched.Executor Task.Item cap) (it : Task.Item) : IO Unit :=
   LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
     e.fireMetered 0 (fun idx item => item.fireWith idx) it
@@ -56,7 +58,8 @@ gives the runtime carrier, and only then leaves. That pass is not a courtesy: th
 flag can precede a foreign push's append, and it is what serves an item that push was already accepted for.
 
 The loop's first act is to record this carrier's own TID in its metric, through the runtime binding that names
-the lane; there is no other way to write that metric. -/
+the lane; there is no other way to write that metric.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def carrierShift (e : Sched.Executor Task.Item cap) (fire : Nat → Task.Item → IO Unit) (i : Nat)
     (lp : Io.CarrierLoop) : IO Unit :=
   LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId (e.workerId i).index do
@@ -94,7 +97,8 @@ is parked wakes it rather than being lost.
 
 `idle` reaches `Executor.workWith`, which asks it only when the queue is empty while the executor still runs,
 so a driver with nothing to advance to behaves exactly as before. `now` is read around each item's run when
-the executor is metered, and never otherwise. -/
+the executor is metered, and never otherwise.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def blockOnWith (e : Sched.Executor Task.Item cap) (now : IO Nat) (idle : IO Bool)
     (finished : IO Bool) : IO Unit :=
   LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
@@ -131,7 +135,8 @@ When the queues are empty the driver does not park on the executor's condvar: it
 that runs the continuations it produces — the loop and the handler share one thread, with no handoff to a second
 worker. With nothing to drive — no listener, no timer — it falls back to the executor's own park, so a program
 that does no I/O behaves exactly as before. The flag is released on the way out so a later entry can start a
-pump again. -/
+pump again.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def blockOnIo (e : Sched.Executor Task.Item cap) (now : IO Nat) (finished : IO Bool) : IO Unit :=
   LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
     -- The default-context driver parks in a loop the CarrierLoop registry does not contain, so this entry
@@ -174,7 +179,8 @@ def blockOnIo (e : Sched.Executor Task.Item cap) (now : IO Nat) (finished : IO B
 shape of `blockOnIo` with the caller's own loop in place of the default context: while the executor has nothing
 to run, drive that loop once; when it has nothing to drive either, park on the executor's own condition
 variable. On finish, run the loop's context twice without parking so the last submissions a step queued — a
-final write or the close that ends a connection — are applied before the loop is released. -/
+final write or the close that ends a connection — are applied before the loop is released.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def blockOnCarrierLoop (e : Sched.Executor Task.Item cap) (lp : Io.CarrierLoop) (now : IO Nat)
     (finished : IO Bool) : IO Unit :=
   LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do

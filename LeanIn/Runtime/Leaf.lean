@@ -55,7 +55,7 @@ should retire it. Without it a registry can only grow, because nothing can tell 
 from one that is simply still waiting.
 
 **The write paths.** `Hooks.add` runs from the awaiting computation's carrier step. `Hooks.retire` is
-`Runtime.cancel`'s after action and may run on the cancellation caller's thread, which need not be a carrier; registry
+`Runtime.Leaf.cancel`'s after action and may run on the cancellation caller's thread, which need not be a carrier; registry
 writes are therefore not all carrier-only. A blocking-pool job resolves its own promise; its bind callback enqueues
 the awaiting computation's token-gated item for a carrier rather than touching the registry. -/
 structure Hooks where
@@ -65,6 +65,7 @@ structure Hooks where
   /-- Registrations since the last compaction. See `Hooks.add`. -/
   since   : IO.Ref Nat
 
+/-- **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Hooks.new : IO Hooks := do
   return { entries := ← IO.mkRef [], since := ← IO.mkRef 0 }
 
@@ -75,7 +76,8 @@ def Hooks.compactEvery : Nat := 256
 
 /-- **Drop the entries that can no longer run.** An entry is dropped when its stock `Task` has finished — it
 holds nothing that can still run — or when its token is set, which means the computation that left it was
-cancelled and its continuation will be skipped. -/
+cancelled and its continuation will be skipped.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Hooks.compact (hooks : Hooks) : IO Unit := do
   let ts ← hooks.entries.get
   let mut live := []
@@ -90,17 +92,19 @@ cancellation retiring its own work) rather than delivery, and a registration nee
 
 It used to sweep on every registration — walking the whole list, calling `IO.getTaskState` on each entry — which
 is linear in the registrations in flight and therefore in the timers a service leaves parked. `compactEvery`
-registrations later the sweep runs once and the walk is amortised to `1/compactEvery` of the list. -/
+registrations later the sweep runs once and the walk is amortised to `1/compactEvery` of the list.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Hooks.add (hooks : Hooks) (c : Task.Cancel) (t : _root_.Task Unit) : IO Unit := do
   hooks.entries.modify fun ts => (c, t) :: ts
   let n ← hooks.since.modifyGet fun n => (n + 1, n + 1)
   if n % Hooks.compactEvery == 0 then
     Hooks.compact hooks
 
-/-- **Retire registrations belonging to cancelled computations.** `Runtime.cancel` calls this as its `after`
+/-- **Retire registrations belonging to cancelled computations.** `Runtime.Leaf.cancel` calls this as its `after`
 action and on its error path. `pending` already stops counting an entry when its token is set; retirement removes
 retained entries from `pendingFor` and `size` as well. A parked finalizer can delay the winning cancellation's
-`after` action until the handle is settled. -/
+`after` action until the handle is settled.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Hooks.retire (hooks : Hooks) : IO Unit := do
   let ts ← hooks.entries.get
   let mut live := []
@@ -108,7 +112,8 @@ def Hooks.retire (hooks : Hooks) : IO Unit := do
     unless ← e.1.isSet do live := e :: live
   hooks.entries.set live
 
-/-- **How many registrations the registry holds**, in flight or not: the list's own size. -/
+/-- **How many registrations the registry holds**, in flight or not: the list's own size.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Hooks.size (hooks : Hooks) : IO Nat := do
   return (← hooks.entries.get).length
 
@@ -118,7 +123,8 @@ registrations, and a total that includes the cancelling computation's own last o
 a step resumed from a leaf has itself just left a registration whose finished-marking is another thread's business.
 
 Unlike `pending` it does not skip a set token. An entry whose computation has been cancelled and not yet retired is
-exactly the thing this exists to see, so skipping it would make the reading unable to show the difference. -/
+exactly the thing this exists to see, so skipping it would make the reading unable to show the difference.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def pendingFor (hooks : Hooks) (c : Task.Cancel) : IO Nat := do
   let ts ← hooks.entries.get
   let mut n := 0
@@ -131,7 +137,8 @@ def pendingFor (hooks : Hooks) (c : Task.Cancel) : IO Nat := do
 /-- **How many registrations are still outstanding.** A hook stops being pending when its leaf completes — that
 is when the continuation it holds runs — so this is the part of "in flight" that a model of pool items cannot
 see: a task parked on a leaf holds no pool item at all, and a driver that stopped there would abandon it. Reading
-it after a run returns is the conformance check that the model's invariants cannot state. -/
+it after a run returns is the conformance check that the model's invariants cannot state.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def pending (hooks : Hooks) : IO Nat := do
   let ts ← hooks.entries.get
   let mut n := 0
@@ -141,6 +148,8 @@ def pending (hooks : Hooks) : IO Nat := do
         n := n + 1
   return n
 
+namespace Leaf
+
 /-- **The step that does the work**, factored out so `awaitTask` and `awaitAsync` share one path: register a
 continuation that enqueues, and return.
 
@@ -148,7 +157,8 @@ continuation that enqueues, and return.
 the shared list rather than run on whatever thread completed the leaf: the completing thread is not the owning
 carrier in general, so a local push there would land in a parked owner's queue with nothing to wake it. The item
 is `Item.ofDeferred`: it carries the awaiting computation's token and ambient context, and the worker that takes
-it from the shared list supplies the route its continuation re-enqueues on. -/
+it from the shared list supplies the route its continuation re-enqueues on.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def awaitTaskStep {α : Type} (hooks : Hooks) (t : _root_.Task (Except IO.Error α))
     (k : α → Task.Ctx → IO Unit) (ctx : Task.Ctx) : IO Unit := do
   let hooked ← BaseIO.bindTask t (fun r => do
@@ -158,17 +168,20 @@ def awaitTaskStep {α : Type} (hooks : Hooks) (t : _root_.Task (Except IO.Error 
     return _root_.Task.pure ())
   hooks.add ctx.cancel hooked
 
-/-- **Wait for a stock `Task`** without blocking. -/
+/-- **Wait for a stock `Task`** without blocking.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def awaitTask {α : Type} (hooks : Hooks) (t : _root_.Task (Except IO.Error α)) : LeanIn.Task.Async α :=
   ⟨fun k ctx => awaitTaskStep hooks t k ctx⟩
 
 /-- **Wait for a promise's result** — the shape `Std.Async`'s leaves resolve, since `Async.sleep` and its
-relatives are `ofPurePromise` over the reactor. -/
+relatives are `ofPurePromise` over the reactor.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def awaitPromise {α : Type} (hooks : Hooks) (p : IO.Promise (Except IO.Error α)) : LeanIn.Task.Async α :=
   awaitTask hooks (Std.Async.AsyncTask.ofPromise p)
 
 /-- **Any `Std.Async` computation as one of ours.** `Async α` is `BaseIO (MaybeTask (Except IO.Error α))`: run
-it, and if it hands back a `Task`, register our resume on it. -/
+it, and if it hands back a `Task`, register our resume on it.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def awaitAsync {α : Type} (hooks : Hooks) (a : Std.Async.Async α) : LeanIn.Task.Async α :=
   ⟨fun k ctx => do
     let mt ← Std.Async.BaseAsync.toRawBaseIO a
@@ -182,18 +195,21 @@ point of `EAsync`: where that one says a failure has nowhere to go and panics, t
 socket needs, because a client that goes away mid-request is an ordinary event rather than a defect.
 
 The registry and the one-continuation shape are the same; only the reading of the result differs. The delivery is
-the shared route's, as `awaitTaskStep`'s is. -/
+the shared route's, as `awaitTaskStep`'s is.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def awaitTaskE {α : Type} (hooks : Hooks) (t : _root_.Task (Except IO.Error α)) : Task.EAsync IO.Error α :=
   ⟨fun k ctx => do
     let hooked ← BaseIO.bindTask t (fun r => do
       ctx.resumeShared (Task.Item.ofDeferred ctx (k r)); return _root_.Task.pure ())
     hooks.add ctx.cancel hooked⟩
 
-/-- **Wait for a promise's result, carrying its failure.** -/
+/-- **Wait for a promise's result, carrying its failure.**
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def awaitPromiseE {α : Type} (hooks : Hooks) (p : IO.Promise (Except IO.Error α)) : Task.EAsync IO.Error α :=
   awaitTaskE hooks (Std.Async.AsyncTask.ofPromise p)
 
-/-- **Any `Std.Async` computation, carrying its failure.** -/
+/-- **Any `Std.Async` computation, carrying its failure.**
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def awaitAsyncE {α : Type} (hooks : Hooks) (a : Std.Async.Async α) : Task.EAsync IO.Error α :=
   ⟨fun k ctx => do
     let mt ← Std.Async.BaseAsync.toRawBaseIO a
@@ -248,7 +264,8 @@ loop instead, because the failed handle is closing rather than reusable.
 A waiter still armed when the executor closes is settled with `.ok 0` through the settlement route this step's
 context carries: when it has an owner-keyed close capability the registration is made before the watch can park,
 so the stop section places the closed item on that owner's lane and the parked continuation resumes there. Only
-a route with no such capability falls back to the step's shared push. -/
+a route with no such capability falls back to the step's shared push.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def awaitSignal (_hooks : Hooks) (signum : Std.Async.Signal) (repeating : Bool) :
     Task.Async (Except IO.Error Int) :=
   ⟨fun k ctx => do
@@ -300,7 +317,8 @@ not invoke the registered `act`; the operation's completion cleanup removes that
 exactly once, either in the drain or on the registering thread, and may run before or after the handle is resolved.
 Returns the registration's identity, or `none` when cancellation was observed during registration, in which case
 the caller must stop and not continue its own computation. `unwatchCancel` removes only that one registration for a
-computation that finished without being cancelled. -/
+computation that finished without being cancelled.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def watchCancel (c : Task.Cancel) (act : IO Unit) : IO (Option Nat) := do
   let registered ← cancelObservers.atomically do
     -- Publish the gate before the token read: a drain that reads it false does so before this critical section
@@ -338,7 +356,8 @@ def watchCancel (c : Task.Cancel) (act : IO Unit) : IO (Option Nat) := do
         return none
 
 /-- **Remove one cancellation observer** that has not run, because its computation finished without being
-cancelled. Only the registration `id` for this token is removed, so another observer sharing the token survives. -/
+cancelled. Only the registration `id` for this token is removed, so another observer sharing the token survives.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def unwatchCancel (c : Task.Cancel) (id : Nat) : IO Unit :=
   cancelObservers.atomically do
     let s ← get
@@ -376,7 +395,7 @@ The first failure is returned with refusal taking precedence over observer failu
 the phase done and dispatches counted cleanup before surfacing the failure; a parked finalizer can leave the handle
 unsettled when the failure reaches the caller.
 
-`Runtime.cancel` runs this phase directly, and the runtime installs it as `Task.Cancel.preSettlement` so a task
+`Runtime.Leaf.cancel` runs this phase directly, and the runtime installs it as `Task.Cancel.preSettlement` so a task
 owner's `Task.cancel` performs the same work. An observer that captures a `Hooks` the task layer never sees — a
 traced `connectHost`'s withdrawal and terminal reporting — retires it during its own finalization. -/
 private def cancelPreSettlement (c : Task.Cancel) : IO (Option IO.Error) := do
@@ -392,6 +411,7 @@ private def cancelPreSettlement (c : Task.Cancel) : IO (Option IO.Error) := do
 
 initialize Task.Cancel.installPreSettlement cancelPreSettlement
 
+/-- **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def cancel {α : Type} (hooks : Hooks) (t : Task.Task α) (push : Task.Item → BaseIO Unit) (v : α) : IO Unit := do
   try
     Task.Task.cancelCore t push v hooks.retire
@@ -399,6 +419,7 @@ def cancel {α : Type} (hooks : Hooks) (t : Task.Task α) (push : Task.Item → 
     hooks.retire
     throw e
 
+/-- **Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def race {α : Type} (hooks : Hooks) (v : α) (h : Task.Task α) (hs : List (Task.Task α)) :
     Task.Async (Nat × α) := do
   let r ← Task.select h hs
@@ -410,6 +431,8 @@ def race {α : Type} (hooks : Hooks) (v : α) (h : Task.Task α) (hs : List (Tas
         go ts (i + 1)
   go (h :: hs) 0
   return r
+
+end Leaf
 
 end LeanIn.Runtime
 

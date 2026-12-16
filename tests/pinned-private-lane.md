@@ -257,7 +257,7 @@ the `control-bad` probe's own expected rejection and the two positive probes kee
 
 **Actor.** A LeanIn application client that submits work through worker 0's public runtime driver.
 
-**Boundary.** Public `Runtime.spawn` and `Runtime.blockOnIo` for the driver, `Sched.Executor.pushPinnedOwnerRaw`
+**Boundary.** Public `Runtime.Spawn.spawn` and `Runtime.blockOnIo` for the driver, `Sched.Executor.pushPinnedOwnerRaw`
 for the owner push, `Sched.Executor.ownerStop` with `Sched.Executor.OwnerStop.firesOnRegisteredLane?` for the
 producer's own registered lane, and `Task.Item.ofAction` for each pushed step. The record binds the list the
 producer iterated to what the pushed items' own actions observed; the scenario names no cell, no private queue,
@@ -267,7 +267,7 @@ no socket and no thread id.
 and mutex-held records of the producer's own lane answer, whether its step completed without pushing, the list it
 submitted and the pushes it issued.
 
-**When.** `Runtime.spawn e .normal` schedules one task and `Runtime.blockOnIo e (pure 0) finished` drives worker
+**When.** `Runtime.Spawn.spawn e .normal` schedules one task and `Runtime.blockOnIo e (pure 0) finished` drives worker
 `0` with a constant clock. In that task's one `Task.Async.ofIO` step the producer creates
 `e.ownerStop (e.workerId 0)` and reads `OwnerStop.firesOnRegisteredLane?`. When the answer is `some true` it calls
 `Sched.Executor.pushPinnedOwnerRaw e 0 item` once per ID: first for `[11,12,13]`, then in the same run for

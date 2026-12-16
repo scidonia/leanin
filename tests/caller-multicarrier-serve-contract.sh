@@ -9,7 +9,7 @@
 # standalone caller in `tests/caller-multicarrier-serve-contract.lean`, starts the caller, reads the address its
 # `announce` callback wrote, and runs the fixture's deterministic loopback client against it. The caller creates
 # one carrier loop with `Runtime.withCarrierLoop`, starts one carrier at executor index 1, and keeps worker 0's
-# LIFO slot occupied with a caller-thread pump (`lp.driveOnce true; e.tickFor 0; Runtime.spawn e .high next`).
+# LIFO slot occupied with a caller-thread pump (`lp.driveOnce true; e.tickFor 0; Runtime.Spawn.spawn e .high next`).
 # It serves one request through `Runtime.serveShared` on that loop; the handler sends a readiness chunk, waits for
 # the client's request through the accepted connection, sends the fixed response, stops the pump, and records the
 # thread each observation ran on. After the route returns the caller uses the same loop once, rebinds the

@@ -13,7 +13,7 @@ public section
 
 The runtime's time enters as a parameter. `Clock` is a record of the operations a computation needs from a clock:
 a monotone reading in nanoseconds, a one-shot wait, raw schedule/scheduleCancel arms, and whether read stall
-bounds are swept; `Runtime.sleep`/`Runtime.withTimeout` take one. `Clock.live` is today's composition: `IO.monoNanosNow` for the reading, and the libuv timer behind W1's
+bounds are swept; `Runtime.Time.sleep`/`Runtime.Time.withTimeout` take one. `Clock.live` is today's composition: `IO.monoNanosNow` for the reading, and the libuv timer behind W1's
 seam for the wait, so the production path is the same code it always was, reached through a record instead of
 directly.
 
@@ -96,14 +96,14 @@ def Clock.live (_hooks : Hooks) : Clock :=
       let retireNow : IO Unit := do
         let retire ← retireRef.atomically do get
         retire
-      match ← watchCancel ctx.cancel retireNow with
+      match ← Leaf.watchCancel ctx.cancel retireNow with
       | none =>
           -- The cancellation claimed the sleep before its timer existed, so there is nothing to retire: as
           -- before, nothing resumes the waiter, because the cancelled computation's own handle carries the
           -- outcome.
           pure ()
       | some registration =>
-          let unwatch : IO Unit := unwatchCancel ctx.cancel registration
+          let unwatch : IO Unit := Leaf.unwatchCancel ctx.cancel registration
           let fire : IO Unit := do
             unwatch
             unless ← Task.Cancel.isSet ctx.cancel do
@@ -356,16 +356,19 @@ operations are the private spec above, so no public eliminator reaches the token
 ordinary caller cannot pair an identity already in use with a state of its own. -/
 def HarnessClock : Type := (HarnessClock.spec).ty
 
-/-- A harness clock at virtual instant zero with nothing pending, carrying a fresh identity token of its own. -/
+/-- A harness clock at virtual instant zero with nothing pending, carrying a fresh identity token of its own.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def HarnessClock.new : IO HarnessClock := (HarnessClock.spec).create
 
-/-- The current virtual instant — the reading a scenario compares its stated instants against. -/
+/-- The current virtual instant — the reading a scenario compares its stated instants against.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def HarnessClock.now (hc : HarnessClock) : IO Nat := (HarnessClock.spec).now hc
 
 /-- How many deadlines the advance has not yet moved to: local timers and carrier-wheel markers alike. A
 carrier timer fires when its owner sweeps a `now` at or past its deadline; the marker is taken by the advance
 that moves the instant there, so a timer armed at the current instant may already have fired while its marker
-still counts until the next advance. -/
+still counts until the next advance.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def HarnessClock.pending (hc : HarnessClock) : IO Nat := (HarnessClock.spec).pending hc
 
 /-- **Schedule a fire at `instant`**, keeping the list sorted and FIFO among equal instants.
@@ -374,15 +377,18 @@ The insertion alone is not a wake. A harness instant lives in this list, not in 
 must reach a *local* deadline is the driver, parked on the executor's condition variable, and
 `HarnessClock.clockWithWake` is the composition that supplies that wake. A deadline armed on a carrier's own
 wheel takes that loop's route instead (`Io.armOnOwnCarrierLoop?`, whose `npUvCtxWheelWake` ends the owner's
-park) and is recorded by `scheduleWheel`, not here. -/
+park) and is recorded by `scheduleWheel`, not here.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def HarnessClock.scheduleId (hc : HarnessClock) (instant : Nat) (fire : IO Unit) : BaseIO Nat :=
   (HarnessClock.spec).scheduleId hc instant fire
 
+/-- **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def HarnessClock.schedule (hc : HarnessClock) (instant : Nat) (fire : IO Unit) : BaseIO Unit :=
   (HarnessClock.spec).schedule hc instant fire
 
 /-- Retire one harness timer by identity. A timer the driver has already taken is not here; its fire closure
-reads the token the caller set and runs `onCancel` itself. -/
+reads the token the caller set and runs `onCancel` itself.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def HarnessClock.cancelTimer (hc : HarnessClock) (id : Nat) : IO Unit :=
   (HarnessClock.spec).cancelTimer hc id
 
@@ -390,19 +396,22 @@ def HarnessClock.cancelTimer (hc : HarnessClock) (id : Nat) : IO Unit :=
 ones. The marker is only the instant the advance moves to and the fact that an owner must be woken; the
 `WheelTimer` itself stays on the carrier's loop, which is why nothing here is fired. A marker whose loop is
 torn down before the advance is harmless: the advance still moves to the armed instant, and the wake reaches
-whichever owners are still registered. -/
+whichever owners are still registered.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def HarnessClock.scheduleWheel (hc : HarnessClock) (instant : Nat) : BaseIO Nat :=
   (HarnessClock.spec).scheduleWheel hc instant
 
 /-- Drop one wheel marker by identity: the timer was retired on its loop, so the advance should not move to
-its instant for it. Like the local path, a marker the advance has already taken is not here. -/
+its instant for it. Like the local path, a marker the advance has already taken is not here.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def HarnessClock.cancelWheelTimer (hc : HarnessClock) (id : Nat) : IO Unit :=
   (HarnessClock.spec).cancelWheelTimer hc id
 
 /-- **Advance to the earliest pending deadline.** The instant moves forward (never back, even when a timer is
 armed behind an advance already in flight); a local deadline's fire runs here, outside the lock, exactly as
 before; a carrier-wheel deadline only moves the instant and wakes the owners, which fire it on their own
-thread. `false` when nothing is pending — the driver then parks as the live one does. -/
+thread. `false` when nothing is pending — the driver then parks as the live one does.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def HarnessClock.advance (hc : HarnessClock) : IO Bool := (HarnessClock.spec).advance hc
 
 /-- **The clock this harness drives.** Its `sleep` schedules a fire and returns: the wait is a deadline, and
@@ -443,7 +452,8 @@ def HarnessClock.clockWithWake (hc : HarnessClock) (push : Task.Item → BaseIO 
   (HarnessClock.spec).clockWithWake hc push
 
 /-- **Run a computation with a harness clock driving it.** The general driver with this clock's reading for the
-metered path and one advance per idle round for the pool-empty wait. -/
+metered path and one advance per idle round for the pool-empty wait.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def runVirtual (hc : HarnessClock) (e : Executor cap) (a : Task.Async α) : IO α :=
   runWith e (HarnessClock.now hc) (HarnessClock.advance hc) a
 

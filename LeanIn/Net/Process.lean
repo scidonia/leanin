@@ -172,7 +172,8 @@ or above `2^31` is refused locally, naming the option. A NUL byte in `file`, any
 environment key or value, or `=` in an environment key, is refused locally before any loop or native submission.
 A well-formed descriptor that is not open fails natively as `.spawnFailed` carrying libuv's status. The launch
 is submitted to the calling carrier's loop, or the default context when the thread owns no loop; the call yields
-until that loop reports the launch's outcome, so a live child never blocks the caller. -/
+until that loop reports the launch's outcome, so a live child never blocks the caller.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 public def spawn (file : String) (args : Array String := #[]) (cwd : String := "")
     (env : Option (Array (String × String)) := none)
     (stdinFd stdoutFd stderrFd : Option Nat := none) :
@@ -208,7 +209,8 @@ commit-point semantics: a launch cancelled before the delivery claim stays clean
 and tracked until reap; from the instant the delivery claim returns true with the completed-settlement
 reservation held, a later cancellation loses and the caller receives the handle; a cancellation that
 finalizes before the claim returns true leaves any live child cleanup-owned and the caller sees cancellation;
-and cancelling a returned handle's operations never signals the child. -/
+and cancelling a returned handle's operations never signals the child.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 public def spawnPinned (file : String) (args : Array String := #[]) (cwd : String := "")
     (env : Option (Array (String × String)) := none) :
     LeanIn.Task.EAsync SpawnError Process := do
@@ -223,13 +225,15 @@ public def spawnPinned (file : String) (args : Array String := #[]) (cwd : Strin
 
 /-- **Await a child's termination.** The result is the distinct `exited`/`signalled` variant; an already exited
 child still resolves, because the termination cell is created with the launch and the loop's exit event fills
-it. -/
+it.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 public def wait (process : Process) : LeanIn.Task.EAsync IO.Error Termination :=
   LeanIn.Runtime.Io.processWait process
 
 /-- **Deliver a signal to a live child.** `signal` defaults to `9` (SIGKILL). The child is named by its
 generation-bearing identity, so an exited or closing child is refused instead of a possibly reused pid being
-signalled. -/
+signalled.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 public def kill (process : Process) (signal : Nat := 9) : LeanIn.Task.EAsync IO.Error Unit := do
   if signal == 0 || signal > 64 then
     throw (.userError s!"Process.kill: signal {signal} is outside the supported 1..64 range")
@@ -348,7 +352,8 @@ finalizer would not run.
 The teardown kills with signal 9 and awaits the reap; a kill refusal carrying the documented already-terminated
 render (`signalling a child process failed: ESRCH`) is tolerated and the reap still completes through the
 retained termination result. `Runtime.Scope.cancelNow` and a VM abort on their own flip the token flag only and
-dispatch no finalizer, so they are outside the guarantee. -/
+dispatch no finalizer, so they are outside the guarantee.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 public def withSpawn (file : String) (args : Array String := #[]) (cwd : String := "")
     (env : Option (Array (String × String)) := none)
     (stdinFd stdoutFd stderrFd : Option Nat := none)
@@ -374,7 +379,8 @@ dispatch; a born-pinned wait wakes through the owner lane's pinned route recorde
 an already-retained terminal result resumes the waiter inline, so the teardown wait's wake lane is
 scheduler-dependent. The same exit-path guarantees, typed launch failure, already-terminated tolerance, and
 covered-failure boundaries as `withSpawn` apply; `Runtime.Scope.cancelNow` and VM abort on their own dispatch
-no finalizer. -/
+no finalizer.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 public def withSpawnPinned (file : String) (args : Array String := #[]) (cwd : String := "")
     (env : Option (Array (String × String)) := none)
     (body : Process → LeanIn.Task.EAsync IO.Error α) :
