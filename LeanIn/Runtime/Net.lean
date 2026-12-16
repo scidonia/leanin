@@ -219,7 +219,7 @@ sensible consumer, so that cancelable-read field is available and not expected t
 record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
 queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
 sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
-record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. -/
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the affinity voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the libuv loop has been stopped`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §7. -/
 def selfStdout : Task.EAsync IO.Error Conn :=
   Io.selfStdoutEntry
 
@@ -236,7 +236,7 @@ performs no adoption at all.
 whose `recv?` field is present, so cancelable reads are available on the input channel. A send on the returned
 connection, when used, follows the same whole-send rule as the output channels: one send is one `uv_write`, libuv
 queues concurrent writes in FIFO whole-request order, and grouping across separate sends is caller discipline
-rather than a runtime guarantee. -/
+rather than a runtime guarantee. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the affinity voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the libuv loop has been stopped`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §7. -/
 def selfStdin : Task.EAsync IO.Error Conn :=
   Io.selfStdinEntry
 
@@ -255,7 +255,7 @@ sensible consumer, so that cancelable-read field is available and not expected t
 record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
 queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
 sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
-record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. -/
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (plain `Runtime.run`'s fresh branch provides one only for the call's lifetime; a listener-bound run and any thread with no loop refuse with the affinity voice above), and the loop must outlive the adopted connection; see `docs/interface.md` §7. -/
 def selfStderr : Task.EAsync IO.Error Conn :=
   Io.selfStderrEntry
 
@@ -2234,7 +2234,7 @@ caller. The poll also watches the carriers themselves (`Carriers.anyFinished`), 
 program completes — an exception escaping its shift — ends the wait instead of leaving the caller polling for a
 completion that cannot arrive. The carriers are stopped and joined on every exit after they start, and a worker's
 own failure is raised by the join rather than reported as a clean run; a carrier that left without a result
-surfaces as the existing no-result error. -/
+surfaces as the existing no-result error. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop, and the calling thread itself owns no loop; see `docs/interface.md` §7. -/
 def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carriers cap × α) := do
   if p == 0 then throw (.userError "Runtime.runCarriersWait: at least one carrier is required")
   let c ← startCarriersFrom e 0 p
@@ -2675,7 +2675,7 @@ The result is the two-arm `PinnedBodyExit`: a body that returns `.ok v` reports 
 return is the redial arm, and a body-internal failure the caller does not want treated as redial is the body's
 to catch and encode in its return value. Body exit closes the connection on both arms, mirroring
 `PinnedConn.serve`'s close-on-return-and-failure rule; a close failure on the `.done` arm reports `.lost` with
-the close error, and on an already-`.lost` arm is appended to the body's cause. -/
+the close error, and on an already-`.lost` arm is appended to the body's cause. **Entry-form classification:** loop-required — the calling step must carry its owner-lane identity and the calling thread must own a registered carrier loop; the dial through `Io.connectPinnedChecked` refuses an absent identity, another lane's identity, or no loop rather than falling back to the default context; see `docs/interface.md` §7. -/
 def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000)
     (body : PinnedConn → Pinned (Except IO.Error α)) :
     Task.EAsync Io.ConnectFailure (PinnedBodyExit α) := do
@@ -3296,7 +3296,7 @@ being thrown by this route; this includes raw carrier exit, `c.stop` failure, an
 result. The returned error may come from cleanup or teardown rather than the original failure. On raw carrier
 exit, the route aborts accepts and closes the group's listeners before that carrier's loop is released. Direct
 `runCarriersWait`, `Carriers.join`, and `c.stop` calls remain throwing; startup/preflight failures remain outer
-IO exceptions. Calling `serveGroupCarriers` on an executor with pre-existing carriers remains unsupported. -/
+IO exceptions. Calling `serveGroupCarriers` on an executor with pre-existing carriers remains unsupported. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop, and accepted connections stay on the accepting carrier's loop and pinned lane; see `docs/interface.md` §7. -/
 def serveGroupCarriers (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
@@ -3310,7 +3310,7 @@ existing inner `.error` instead of being thrown; this includes raw carrier exit,
 that leaves without a result. The returned error may come from cleanup or teardown rather than the original
 failure. On raw carrier exit, the group aborts accepts and closes its listeners before that carrier's loop is
 released. Direct `runCarriersWait`, `Carriers.join`, and `c.stop` calls remain throwing; startup/preflight
-failures remain outer IO exceptions. Serving with pre-existing carriers remains unsupported. -/
+failures remain outer IO exceptions. Serving with pre-existing carriers remains unsupported. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop while handlers run on the shared inject rather than a pinned lane; see `docs/interface.md` §7. -/
 def serveGroupCarriersShared (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)

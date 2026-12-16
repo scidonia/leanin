@@ -796,7 +796,7 @@ the entry returns, and that client's next send is refused. Worker `0` is caller-
 carriers begin at index `1` and never take that client's deliveries. The entry promises that refusal about the
 caller-rooted client and its stored chain together with the caller-loop ownership above: the root runs on the
 calling thread, and that connection's submissions are serviced by this call's loop. A client first created by a
-continuation resumed on a carrier binds that continuation's loop, which this entry does not promise about. -/
+continuation resumed on a carrier binds that continuation's loop, which this entry does not promise about. **Entry-form classification:** plain-run-safe — the calling thread owns a registered carrier loop for the duration of this call and none after it, so a handle adopted on that loop works within the call and a post-return operation is refused; see `docs/interface.md` §7. -/
 def runFresh (e : Executor cap) (a : Task.Async α) : IO α := do
   let lp ← Io.CarrierLoop.new
   try
@@ -840,7 +840,7 @@ continuation OS-thread placement is promised, and a client first created by a co
 binds that continuation's loop. A handle that must outlive one operation is opened under `withCarrierLoop` and
 used through `runOn`. On the listener-bound branch the driver uses the default-context loop already bound for the
 listener, not a loop of this call's own, and that loop is not released when `run` returns: a client created
-inside such a run remains usable across later calls. -/
+inside such a run remains usable across later calls. **Entry-form classification:** plain-run-safe on both branches, conditional on the branch: the fresh branch registers the calling thread's carrier loop for this call and releases it on return, while the listener-bound branch drives the default-context loop, which is not the calling thread's registered carrier loop; see `docs/interface.md` §7. -/
 def run (e : Executor cap) (a : Task.Async α) : IO α := do
   if ← Io.hasListener then
     runDrivingShared e a (fun finished => blockOnIo e IO.monoNanosNow finished)
@@ -858,7 +858,7 @@ same `lp` can issue more of them.
 `lp` must be the calling thread's own registered loop; `withCarrierLoop` establishes that for the continuation it
 runs. The executor is the one whose worker `0` the computation's continuations resume through, so every `runOn`
 call in a chain passes the same executor and the same loop. The loop is not driven between calls: an operation
-left parked when a call returns is serviced when the next call drives the loop. -/
+left parked when a call returns is serviced when the next call drives the loop. **Entry-form classification:** loop-required — the calling thread must own the registered carrier loop `lp` (`withCarrierLoop` establishes it), because handles created on that loop keep submitting on it; see `docs/interface.md` §7. -/
 def runOn (lp : Io.CarrierLoop) (e : Executor cap) (a : Task.Async α) : IO α := do
   installOwnerWake e 0 lp
   runDrivingShared e a (fun finished => Driver.blockOnCarrierLoop e lp IO.monoNanosNow finished)
@@ -877,7 +877,7 @@ Runtime.withCarrierLoop fun lp => do
 
 Call it with no loop already registered for the calling thread: a nested call would replace the outer thread's
 registration, so it is refused instead. A listener bound before this entry keeps its own default-context loop, and
-that loop is untouched here. -/
+that loop is untouched here. **Entry-form classification:** loop-required for handles whose lifetime spans operations — this entry creates and registers the calling thread's carrier loop for the continuation and releases it at the end; see `docs/interface.md` §7. -/
 def withCarrierLoop (k : Io.CarrierLoop → IO α) : IO α := do
   if ← Io.ownsCarrierLoop then
     throw (IO.userError
@@ -906,7 +906,7 @@ first worker failure it reports; that failure is not returned as a clean run. Th
 caller-side error after `startCarriersFrom` returns is propagated. A carrier that exits before recording program
 completion can leave the completion wait unfulfilled. The returned capability is the one that was started; its
 recorded ids and loop observations stay
-readable after the join. -/
+readable after the join. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop, and the calling thread itself owns no loop; see `docs/interface.md` §7. -/
 def runCarriers (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carriers cap × α) := do
   let c ← startCarriersFrom e 0 p
   -- Everything after startup is under one cleanup: a failure in this thread — allocating the completion

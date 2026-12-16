@@ -1350,7 +1350,7 @@ release compare-exchange, and `joinValueAcquire` reads it with an acquire load.
 The cell keeps its own reference to the published value, dropped once by the finalizer when the last Lean value
 naming the cell is gone, and a traversal reports the value so marking the cell's graph multi-threaded reaches
 it too. It is marked multi-threaded at creation because a handle is handed to other carriers. The waiter list
-stays in Lean, behind the mutex beside it: only the already-published value lives in this cell. -/
+stays in Lean, behind the mutex beside it: only the already-published value lives in this cell. **Permanence.** A published slot is never replaced: `joinValuePublish` is a release compare-exchange against an empty slot (`c/netuv.c:683-691`), so a losing writer drops its reference and reports `false`; `Join.resolveFirst?`'s rule that a loser never replaces the value rests on that exchange. The model layer proves the analogous permanence for the one-shot descriptor slot of the delivery/route cell (`Model.Cell.publication_permanent`, `LeanIn/Model/Cell.lean:309-311`), not for `Task.Join`. -/
 private opaque JoinValueCell (α : Type) : Type
 
 /-- **An empty value cell**, marked multi-threaded at creation. -/
@@ -1481,7 +1481,7 @@ value.
 
 The winner is the one whose release compare-exchange finds the cell empty. It publishes the value and then takes
 the registered waiters and delivers them; a loser's reference is dropped by the publication rather than leaked,
-and it touches neither the cell nor the waiter list. -/
+and it touches neither the cell nor the waiter list. **Permanence.** A published value is never replaced: the release compare-exchange publishes only into an empty slot (`c/netuv.c:683-691`), so a loser never replaces the value, and the losing reference is dropped without touching the cell or its waiters. `Model.Cell.publication_permanent` (`LeanIn/Model/Cell.lean:309-311`) proves the analogous permanence for the one-shot descriptor slot of the delivery/route cell, not for `Task.Join`. -/
 def Join.resolveFirst? (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO Bool := do
   let cell := j.valueCell
   if ← joinValuePublish cell v then
