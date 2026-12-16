@@ -623,8 +623,8 @@ LEAN
       "$(cat "$tmp/Vm4Consumer.log")"
   fi
   local expected
-  for expected in VisPub.visControl VisPub.exposed VisPub.exposed.St VisPub.exposed.step \
-      VisPub.exposed.run VisPub.exposed.spawn VisPub.exposed.spawnAwait; do
+  for expected in "VisPub.visControl" "VisPub.exposed" "VisPub.exposed.St" "VisPub.exposed.step" \
+      "VisPub.exposed.run" "VisPub.exposed.spawn" "VisPub.exposed.spawnAwait"; do
     grep -qF "$expected" "$tmp/Vm4Consumer.log" ||
       setup_error "the consumer elaborated without checking the expected name $expected" \
         "$(cat "$tmp/Vm4Consumer.log")"
