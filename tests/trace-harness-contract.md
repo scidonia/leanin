@@ -1016,9 +1016,9 @@ worker.
 - Compiler-emitted finalizer code: the finalizer compiled side is a hand-written machine-shaped stand-in using
   `CompletionOf`, not compiler output, because no finalizer/finally source syntax exists at this base; a
   generated finalizer remains planned.
-- Completion-callback machine entries, computed inlining policy, merge-bound behavior, dead-capture
-  behavior and the declaration-size surface are pinned by `tests/machine-composition-contract.md` (MC1-MC7)
-  and `tests/machine-inlining-contract.md` (MI1-MI6); the oracle checks trace equivalence of the seven driven
+- Completion-callback machine entries, inlining policy, dead-capture behavior and the full emitted declaration
+  surface are checked by `tests/machine-inlining-contract.md` (MI1–MI6) and callback pairing by
+  `tests/machine-composition-contract.md` (MC1–MC7); the oracle checks trace equivalence of the seven driven
   bodies, not `.lake` source layout.
 
 ## Record capture commands

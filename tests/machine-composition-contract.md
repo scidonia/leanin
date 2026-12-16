@@ -2,13 +2,14 @@
 
 A `callback <name> : <R> := do <body>` declaration inside an `async def` follows the computed
 inlining policy: an unexported single-use callback without `recurse`/`halt` within the active merge
-bound is compiled into its caller's states, while a kept callback — exported, multi-use,
-unsafe-terminator, over-bound, or compiled with `LeanIn.Async.computedInlining` false — compiles to
-its own machine family (`<parent>.<name>.St`, `<parent>.<name>.step`, `<parent>.<name>.run`) with the
-captured enclosing parameters threaded in state 0 and direct `R → IO Unit` / `ε → IO Unit`
-continuations rather than a fresh `CompletionOf` cell. The scenarios below pin kept callback families
-and direct continuations; computed inlining, merge-bound and capture-lifetime behavior are pinned by
-`tests/machine-inlining-contract.md` (MI1-MI6). The callback shares the enclosing declaration's raise
+bound is compiled into its caller's states, while a kept callback — exported (roots kept), multi-use,
+unsafe-terminator (`recurse`/`halt`), over-bound, or compiled with `LeanIn.Async.computedInlining`
+false — compiles to its own machine family (`<parent>.<name>.St`, `<parent>.<name>.step`,
+`<parent>.<name>.run`) with the captured enclosing parameters threaded in state 0 and direct
+`R → IO Unit` / `ε → IO Unit` continuations rather than a fresh `CompletionOf` cell. The MC1–MC7
+scenarios use exported public-section hosts, so their callbacks remain kept; eligible unexported
+single-use callbacks inline under the computed-inlining policy pinned by
+`tests/machine-inlining-contract.md` (MI1–MI6). The callback shares the enclosing declaration's raise
 type, and a callback body that awaits a machine of another raise family or throws a value of another
 raise type is refused. The Process.reap-shaped callback (join wait, internal-task cancel/await, slot
 read, teardown throw) pairs byte-identically with a hand-written reference CPS body through the public
