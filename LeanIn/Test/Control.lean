@@ -12217,6 +12217,325 @@ private def udpContractUD3 : IO UInt32 := do
       else IO.println rec
   return 0
 
+/-! ## Compiled-versus-reference raise pairing -/
+
+/-- The small typed error vocabulary the raise-pair controls use. Constructors are distinct for the
+handler-selection, rethrow and close-tail outcomes, plus the ordinary control catch and an operation
+failure mapped by `IntoRaise`. -/
+inductive VePairError where
+  | handlerSelection
+  | rethrowInner
+  | rethrowOuter
+  | closeTail
+  | ordinaryCatch
+  | operationFailure
+
+instance : LeanIn.Runtime.IntoRaise VePairError where
+  ofIOError _ := .operationFailure
+
+instance : LeanIn.Runtime.OutOfRaise VePairError where
+  toIOError
+    | .handlerSelection => .userError "VePairError.handlerSelection"
+    | .rethrowInner => .userError "VePairError.rethrowInner"
+    | .rethrowOuter => .userError "VePairError.rethrowOuter"
+    | .closeTail => .userError "VePairError.closeTail"
+    | .ordinaryCatch => .userError "VePairError.ordinaryCatch"
+    | .operationFailure => .userError "VePairError.operationFailure"
+
+/-- The constructor names the trace reports for a terminal typed failure. -/
+def vePairErrorName : VePairError → String
+  | .handlerSelection => "handlerSelection"
+  | .rethrowInner => "rethrowInner"
+  | .rethrowOuter => "rethrowOuter"
+  | .closeTail => "closeTail"
+  | .ordinaryCatch => "ordinaryCatch"
+  | .operationFailure => "operationFailure"
+
+/-- Which side of a raise-pair case to run. -/
+inductive VePairSide where
+  | compiled
+  | reference
+
+/-- Parse a `--side` value. -/
+def VePairSide.parse? : String → Option VePairSide
+  | "compiled" => some .compiled
+  | "reference" => some .reference
+  | _ => none
+
+/-- The trace recorder shared by both sides: one `vmerrorpair-step` line per recorded label/value and
+one arm per line, then one `vmerrorpair-summary` line carrying the count. The side is never printed. -/
+structure VePairRecorder where
+  caseName : String
+  arms : IO.Ref Nat
+
+namespace VePairRecorder
+
+def new (caseName : String) : IO VePairRecorder := do
+  pure { caseName := caseName, arms := ← IO.mkRef 0 }
+
+def record (rec : VePairRecorder) (label value : String) : IO Unit := do
+  IO.println s!"vmerrorpair-step|case={rec.caseName}|step={label}|value={value}"
+  (← IO.getStdout).flush
+  rec.arms.modify (· + 1)
+
+def finish (rec : VePairRecorder) : IO Unit := do
+  let arms ← rec.arms.get
+  IO.println s!"vmerrorpair-summary|case={rec.caseName}|arms={arms}"
+  (← IO.getStdout).flush
+
+end VePairRecorder
+
+/-- One scripted in-process effect arm: record its label/value and deliver the value. No network,
+process or live clock is reached. -/
+def vePairArm (rec : VePairRecorder) (label value : String) : IO String := do
+  rec.record label value
+  pure value
+
+/-- Compiled handler selection: the inner typed handler observes the constructor while the outer
+handler does not run, and the post-try continuation continues. -/
+async def vePairHandlerSelection (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : VePairRecorder) : Unit raises VePairError := do
+  let _unused := u
+  let _outerStart : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (vePairArm rec "outer-start" "begin")))
+  let innerGuard : Bool := true
+  try
+    match innerGuard with
+    | true =>
+        try
+          let _innerBody : String := await (LeanIn.Async.awaitOp push
+            (LeanIn.Task.Async.ofIO (vePairArm rec "inner-body" "before-throw")))
+          throw VePairError.handlerSelection
+        catch e =>
+          match e with
+          | VePairError.handlerSelection =>
+              let _innerCatch : String := await (LeanIn.Async.awaitOp push
+                (LeanIn.Task.Async.ofIO (vePairArm rec "inner-catch" "handlerSelection")))
+          | _ => throw e
+    | false =>
+        throw VePairError.operationFailure
+    let _afterInner : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (vePairArm rec "after-inner" "continued")))
+  catch e =>
+    let _outerCatch : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (vePairArm rec "outer-catch" "unexpected")))
+  let _afterOuter : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (vePairArm rec "after-outer" "done")))
+  return ()
+
+/-- Reference CPS handler selection: ordinary do-notation try/catch over the same scripted arms. -/
+def vePairHandlerSelectionRef (u : Unit) (rec : VePairRecorder) : LeanIn.Task.EAsync VePairError Unit := do
+  let _unused := u
+  let _outerStart : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (vePairArm rec "outer-start" "begin"))
+  let innerGuard : Bool := true
+  try
+    match innerGuard with
+    | true =>
+        try
+          let _innerBody : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (vePairArm rec "inner-body" "before-throw"))
+          throw VePairError.handlerSelection
+        catch e =>
+          match e with
+          | VePairError.handlerSelection =>
+              let _innerCatch : String ← LeanIn.Task.EAsync.ofAsync
+                (LeanIn.Task.Async.ofIO (vePairArm rec "inner-catch" "handlerSelection"))
+              pure ()
+          | _ => throw e
+    | false =>
+        throw VePairError.operationFailure
+    let _afterInner : String ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (vePairArm rec "after-inner" "continued"))
+  catch e =>
+    let _outerCatch : String ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (vePairArm rec "outer-catch" "unexpected"))
+  let _afterOuter : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (vePairArm rec "after-outer" "done"))
+  return ()
+
+/-- Compiled rethrow: the inner handler throws a different typed constructor that the outer typed
+handler catches and matches, then the post-try continuation continues. -/
+async def vePairRethrow (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : VePairRecorder) : Unit raises VePairError := do
+  let _unused := u
+  let _outerStart : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (vePairArm rec "outer-start" "begin")))
+  let innerGuard : Bool := true
+  try
+    match innerGuard with
+    | true =>
+        try
+          let _innerBody : String := await (LeanIn.Async.awaitOp push
+            (LeanIn.Task.Async.ofIO (vePairArm rec "inner-body" "before-rethrow")))
+          throw VePairError.rethrowInner
+        catch e =>
+          match e with
+          | VePairError.rethrowInner =>
+              let _innerCatch : String := await (LeanIn.Async.awaitOp push
+                (LeanIn.Task.Async.ofIO (vePairArm rec "inner-catch" "rethrowInner")))
+              throw VePairError.rethrowOuter
+          | _ => throw e
+    | false =>
+        throw VePairError.operationFailure
+  catch e =>
+    match e with
+    | VePairError.rethrowOuter =>
+        let _outerCatch : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (vePairArm rec "outer-catch" "rethrowOuter")))
+    | _ => throw e
+  let _afterTry : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (vePairArm rec "after-try" "continued")))
+  return ()
+
+/-- Reference CPS rethrow: ordinary do-notation try/catch over the same scripted arms. -/
+def vePairRethrowRef (u : Unit) (rec : VePairRecorder) : LeanIn.Task.EAsync VePairError Unit := do
+  let _unused := u
+  let _outerStart : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (vePairArm rec "outer-start" "begin"))
+  let innerGuard : Bool := true
+  try
+    match innerGuard with
+    | true =>
+        try
+          let _innerBody : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (vePairArm rec "inner-body" "before-rethrow"))
+          throw VePairError.rethrowInner
+        catch e =>
+          match e with
+          | VePairError.rethrowInner =>
+              let _innerCatch : String ← LeanIn.Task.EAsync.ofAsync
+                (LeanIn.Task.Async.ofIO (vePairArm rec "inner-catch" "rethrowInner"))
+              throw VePairError.rethrowOuter
+          | _ => throw e
+    | false =>
+        throw VePairError.operationFailure
+  catch e =>
+    match e with
+    | VePairError.rethrowOuter =>
+        let _outerCatch : String ← LeanIn.Task.EAsync.ofAsync
+          (LeanIn.Task.Async.ofIO (vePairArm rec "outer-catch" "rethrowOuter"))
+        pure ()
+    | _ => throw e
+  let _afterTry : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (vePairArm rec "after-try" "continued"))
+  return ()
+
+/-- Compiled close-tail: the ordinary throw/catch control arm fires its catch, then the close tail
+throws a typed constructor after `closeRaw`; the enclosing catch would record `catch-fired` if it
+were reached. -/
+async def vePairCloseTail (c : LeanIn.Runtime.Conn) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : VePairRecorder) : Unit raises VePairError := do
+  try
+    let _controlBody : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (vePairArm rec "control-body" "before-throw")))
+    throw VePairError.ordinaryCatch
+  catch e =>
+    match e with
+    | VePairError.ordinaryCatch =>
+        let _controlCatch : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (vePairArm rec "control-catch" "ordinaryCatch")))
+    | _ => throw e
+  let _closeStart : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (vePairArm rec "close-start" "begin")))
+  try
+    let accepted : Bool := await (LeanIn.Runtime.Io.closeRaw c)
+    let _closed := accepted
+    throw VePairError.closeTail
+  catch _ =>
+    let _catchFired : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (vePairArm rec "catch-fired" "unexpected")))
+    return ()
+
+/-- Reference CPS close-tail: the same ordinary catch control arm, then the tail throw placed
+outside any catch handler as its semantic model of close-tail terminality. -/
+def vePairCloseTailRef (c : LeanIn.Runtime.Conn) (rec : VePairRecorder) : LeanIn.Task.EAsync VePairError Unit := do
+  try
+    let _controlBody : String ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (vePairArm rec "control-body" "before-throw"))
+    throw VePairError.ordinaryCatch
+  catch e =>
+    match e with
+    | VePairError.ordinaryCatch =>
+        let _controlCatch : String ← LeanIn.Task.EAsync.ofAsync
+          (LeanIn.Task.Async.ofIO (vePairArm rec "control-catch" "ordinaryCatch"))
+        pure ()
+    | _ => throw e
+  let _closeStart : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (vePairArm rec "close-start" "begin"))
+  let accepted ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (LeanIn.Runtime.Io.closeRaw c))
+  let _closed := accepted
+  throw VePairError.closeTail
+
+/-- Run one simple raise-pair case (handler selection or rethrow) on a fresh single-carrier executor. -/
+private def runVePairSimple (caseName : String) (side : VePairSide) (rec : VePairRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let outcome ← match caseName, side with
+    | "handler-selection", .compiled =>
+        LeanIn.Runtime.run e (vePairHandlerSelection () push rec)
+    | "handler-selection", .reference =>
+        LeanIn.Runtime.run e (vePairHandlerSelectionRef () rec)
+    | "rethrow", .compiled =>
+        LeanIn.Runtime.run e (vePairRethrow () push rec)
+    | "rethrow", .reference =>
+        LeanIn.Runtime.run e (vePairRethrowRef () rec)
+    | _, _ => throw (IO.userError s!"vm-errors-raise-pair: unknown case {caseName}")
+  match outcome with
+  | .ok () => pure ()
+  | .error err =>
+      throw (IO.userError s!"vm-errors-raise-pair: {caseName}: failed with {vePairErrorName err}")
+
+/-- Run the close-tail raise-pair case on a local pipe pair adopted on a fresh carrier loop and
+single-carrier executor; both sides record the terminal typed failure through the shared recorder. -/
+private def runVePairCloseTail (side : VePairSide) (rec : VePairRecorder) : IO Unit := do
+  LeanIn.Runtime.withCarrierLoop fun lp => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := LeanIn.Runtime.sharedPush e
+    let (left, right) ← LeanIn.Net.Pipe.pair
+    let adopted ← LeanIn.Runtime.runOn lp e (LeanIn.Net.Pipe.End.adopt left lp)
+    match adopted with
+    | .error err =>
+        LeanIn.Net.Pipe.End.dispose right
+        throw err
+    | .ok conn =>
+        let outcome ← match side with
+          | .compiled => LeanIn.Runtime.runOn lp e (vePairCloseTail conn push rec)
+          | .reference => LeanIn.Runtime.runOn lp e (vePairCloseTailRef conn rec)
+        LeanIn.Net.Pipe.End.dispose right
+        match outcome with
+        | .error VePairError.closeTail => rec.record "terminal" "closeTail"
+        | .ok () =>
+            throw (IO.userError "vm-errors-raise-pair: close-tail: machine completed instead of failing")
+        | .error err =>
+            rec.record "terminal" (vePairErrorName err)
+            throw (IO.userError s!"vm-errors-raise-pair: close-tail: unexpected failure {vePairErrorName err}")
+
+/-- Controls mode `--vm-errors-raise-pair <case> --side <compiled|reference>`: run one compiled or
+reference raise-pair case, printing its deterministic trace and arm summary. Unknown or missing
+arguments exit 2 with a stderr diagnostic and no trace stdout. -/
+def vmErrorsRaisePair (args : List String) : IO UInt32 := do
+  let parsed : Option (String × VePairSide) :=
+    match args with
+    | [caseName, "--side", side] =>
+        if ["handler-selection", "rethrow", "close-tail"].contains caseName then
+          (VePairSide.parse? side).map (fun pairSide => (caseName, pairSide))
+        else none
+    | _ => none
+  match parsed with
+  | none =>
+      IO.eprintln "controls --vm-errors-raise-pair <handler-selection|rethrow|close-tail> --side <compiled|reference>"
+      (← IO.getStderr).flush
+      return 2
+  | some (caseName, side) =>
+      let rec ← VePairRecorder.new caseName
+      match caseName with
+      | "close-tail" => runVePairCloseTail side rec
+      | _ => runVePairSimple caseName side rec
+      rec.finish
+      return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell

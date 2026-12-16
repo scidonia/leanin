@@ -11,6 +11,9 @@ nix develop -c bash tests/vm-errors-contract.sh VE3
 nix develop -c bash tests/vm-errors-contract.sh VE5
 nix develop -c bash tests/vm-errors-contract.sh VE6
 nix develop -c bash tests/vm-errors-contract.sh VE7
+nix develop -c bash tests/vm-errors-contract.sh VE8
+nix develop -c bash tests/vm-errors-contract.sh VE9
+nix develop -c bash tests/vm-errors-contract.sh VE10
 nix develop -c bash tests/vm-errors-contract.sh VE11
 ```
 
@@ -18,7 +21,7 @@ Exit status: `0` the selected scenario's Then holds; `1` the selected scenario's
 
 The probe is `tests/vm-errors-probe.lean`. Its elaboration half is `lake env lean tests/vm-errors-probe.lean` without any loader; the compile refusal is part of the scenario's own boundary. Its behaviour half uses the repository's existing static-archive interpreter loader idiom (`tests/pinned-api-contract.sh`): the fixture builds `LeanIn:static`, `netuv` and `pinned_cell`, links a scratch `lp-loader.so` into a temporary directory outside the tracked tree, and runs `lake env lean --load-dynlib=<tmp>/lp-loader.so --run tests/vm-errors-probe.lean VE<n>`. The scratch library is removed on exit and never committed. The machines use pure `IO` leaves: no socket, no clock, no external system.
 
-Each scenario reads the single `vmerrors|case=VE<n>|...` record line its probe run printed, binds each value to its own named field, and rejects a near miss through a detector exercised inside the same invocation: a well-formed record must be accepted, and records with a wrong field value, a missing, repeated, reordered or extra field, an empty value, or a wrong channel tag must be rejected. A detector that does not hold is a fixture defect (exit 2), never the scenario's Then.
+Each scenario reads the single `vmerrors|case=VE<n>|...` record line its probe run printed, binds each value to its own named field, and rejects a near miss through a detector exercised inside the same invocation: a well-formed record must be accepted, and records with a wrong field value, a missing, repeated, reordered or extra field, an empty value, or a wrong channel tag must be rejected. VE8–VE10 instead drive the public `controls --vm-errors-raise-pair <case> --side <compiled|reference>` mode through `tracePair record` and `tracePair pair`, asserting the recorded transcript, the declared `arms` column, empty stderr and the single pair verdict line. A detector that does not hold is a fixture defect (exit 2), never the scenario's Then.
 
 ## Scenarios
 
@@ -131,6 +134,107 @@ and the fixture reads each value from its own named field: the close-tail throw 
 where both numbers are the probe's own executed-arm counts (the value-Except form's counted boundaries are the five effect decodes, the five per-step dispatches, and the top-level cell decode; the raise form's are the drain attempt-outcome decode, the teardown attempt-outcome decode, and the session spawn-cell decode). The fixture reads each field from its own named field and asserts that `raise < value` strictly with both positive counts, `traces-equal=yes`, `refusals-caught=2` (settlement and teardown, each matched by its constructor), `recovery=1`, and `abort=aborted:IO.Error`; it also checks that the number of boundary detail lines per form equals the record's count for that form, that the expected boundary names are present, and that the probe's printed value-form and raise-form traces are identical and nonempty (the expected tokens are `submit:submitted`, `settle:refused:SessionError.settlementRefused:recovered`, `parse:parsed`, `drain:aborted:IO.Error`, `teardown:refused:ConverseError.teardownWithOpenStretch`).
 
 **Why.** The consumer's motivating claim is that the raise channel removes the defunctionalized `Except` plumbing: the same typed-error driver needs strictly fewer explicit `.ok`/`.error` match arms when errors raise and are caught at policy boundaries than when every effect threads an `Except` value, while the typed refusals, recovery, transport-abort tag, and semantic trace are unchanged. The counts are read from the probe's own runtime record, not grepped from source, so the collapse relation is bound to what actually ran.
+
+### VE8 — compiled and reference traces pair for handler selection
+
+**Actor.** The shell fixture `tests/vm-errors-contract.sh`, driving the public `.lake/build/bin/controls` executable through the public `.lake/build/bin/tracePair` record/pair instrument.
+
+**Boundary.** One invocation of `nix develop -c bash tests/vm-errors-contract.sh VE8`, which builds `controls` and `tracePair` as setup (`lake build controls tracePair`; timeout or build failure exits `2`) and runs `tracePair record` on the compiled side then `tracePair pair` on the reference side for `--vm-errors-raise-pair handler-selection`.
+
+**Given.** Fresh deterministic in-process scripted arms inside `controls`, sharing one `VePairRecorder` across the compiled `async def ... raises VePairError` machine and the hand-written reference CPS form; the record artifact lives under the fixture's scratch directory; no socket, live clock, model or external system is reached; the fixture watchdog is setup-only.
+
+**When.** The fixture records the compiled side with
+`.lake/build/bin/tracePair record --scenario VE8 --base c121fa5926b935b466d2160f9a281941951feb81 --out <tmp>/VE8.trace --column 'arms=vmerrorpair-summary|case=handler-selection|:arms' -- .lake/build/bin/controls --vm-errors-raise-pair handler-selection --side compiled`,
+then pairs the reference side with
+`.lake/build/bin/tracePair pair --record <tmp>/VE8.trace -- .lake/build/bin/controls --vm-errors-raise-pair handler-selection --side reference`.
+
+**Then.** The record artifact header binds `scenario=VE8`, `base=c121fa5926b935b466d2160f9a281941951feb81`, `exit=0`, `bytes-out` equal to the expected transcript byte length and `bytes-err=0`; the declared `arms` column is `arms=vmerrorpair-summary|case=handler-selection|:arms` with value `5`; the recorded compiled transcript is byte-equal to
+
+```text
+vmerrorpair-step|case=handler-selection|step=outer-start|value=begin
+vmerrorpair-step|case=handler-selection|step=inner-body|value=before-throw
+vmerrorpair-step|case=handler-selection|step=inner-catch|value=handlerSelection
+vmerrorpair-step|case=handler-selection|step=after-inner|value=continued
+vmerrorpair-step|case=handler-selection|step=after-outer|value=done
+vmerrorpair-summary|case=handler-selection|arms=5
+```
+
+so the inner typed handler observes and matches `handlerSelection`, the post-try continuation continues, the outer handler does not fire (`outer-catch|value=unexpected` is absent) and the recorded stderr is empty. `tracePair record` exits `0` and is quiet on stdout; `tracePair pair` exits `0` with exactly one stdout line `trace-pair|verdict=match|scenario=VE8|base=c121fa5926b935b466d2160f9a281941951feb81` bound by its named fields and empty stderr. The fixture's transcript, header, arms-column and verdict detectors accept the expected values in the same invocation and reject near misses: wrong arms, an extra `outer-catch|value=unexpected` line, a missing `inner-catch` line, a missing summary, a wrong caught constructor value, and header/column/verdict near misses. A detector control failure is a setup error (exit `2`), never the scenario's Then (exit `1`).
+
+**Why.** A compiled nested `try`/`catch` must select the inner typed handler with the same handler matching, post-try continuation and outer-handler non-execution as the reference CPS oracle; pairing both sides through `tracePair` binds the full trace and arm count rather than checking tokens in one side's output.
+
+**Reachability: `new surface`.** Base observation at `c121fa5926b935b466d2160f9a281941951feb81` in `## Base observations at c121fa59` below: the intended public pairing mode and `vmerrorpair`/`VePairRecorder` vocabulary are absent under any name, the base invocation falls through to the bridge-axiom controls without printing a `vmerrorpair` line, and no equivalent nested-handler-selection pairing exposure exists (`tracePair shape --shape trycatch` covers only one simple try/catch; VE5 is compiled-only). No cut is staged; the approved contract is pinned green on the final bytes.
+
+**Mock/fake shape.** In-process scripted arms inside `controls`, a local temp record artifact under the fixture scratch directory, and `tracePair record`/`pair` invocations; no socket, clock, network, model or external system.
+
+**Focused command.** `nix develop -c bash tests/vm-errors-contract.sh VE8`
+
+### VE9 — compiled and reference traces pair for rethrow
+
+**Actor.** The shell fixture `tests/vm-errors-contract.sh`, driving the public `.lake/build/bin/controls` executable through the public `.lake/build/bin/tracePair` record/pair instrument.
+
+**Boundary.** One invocation of `nix develop -c bash tests/vm-errors-contract.sh VE9`, which builds `controls` and `tracePair` as setup and runs `tracePair record` on the compiled side then `tracePair pair` on the reference side for `--vm-errors-raise-pair rethrow`.
+
+**Given.** Fresh deterministic in-process scripted arms inside `controls`, sharing one `VePairRecorder` across the compiled `async def ... raises VePairError` rethrow machine and the hand-written reference CPS form; no socket, live clock, model or external system is reached; the fixture watchdog is setup-only.
+
+**When.** The fixture records the compiled side with
+`.lake/build/bin/tracePair record --scenario VE9 --base c121fa5926b935b466d2160f9a281941951feb81 --out <tmp>/VE9.trace --column 'arms=vmerrorpair-summary|case=rethrow|:arms' -- .lake/build/bin/controls --vm-errors-raise-pair rethrow --side compiled`,
+then pairs the reference side with
+`.lake/build/bin/tracePair pair --record <tmp>/VE9.trace -- .lake/build/bin/controls --vm-errors-raise-pair rethrow --side reference`.
+
+**Then.** The record artifact header binds `scenario=VE9`, `base=c121fa5926b935b466d2160f9a281941951feb81`, `exit=0`, the expected transcript byte length and `bytes-err=0`; the declared `arms` column is `arms=vmerrorpair-summary|case=rethrow|:arms` with value `5`; the recorded compiled transcript is byte-equal to
+
+```text
+vmerrorpair-step|case=rethrow|step=outer-start|value=begin
+vmerrorpair-step|case=rethrow|step=inner-body|value=before-rethrow
+vmerrorpair-step|case=rethrow|step=inner-catch|value=rethrowInner
+vmerrorpair-step|case=rethrow|step=outer-catch|value=rethrowOuter
+vmerrorpair-step|case=rethrow|step=after-try|value=continued
+vmerrorpair-summary|case=rethrow|arms=5
+```
+
+so the inner handler rethrows a different typed constructor (`rethrowOuter`), the outer typed handler catches and matches it, the post-try continuation continues and stderr is empty. `tracePair record` exits `0` and is quiet on stdout; `tracePair pair` exits `0` with exactly one stdout line `trace-pair|verdict=match|scenario=VE9|base=c121fa5926b935b466d2160f9a281941951feb81` bound by its named fields and empty stderr. The fixture's transcript, header, arms-column and verdict detectors accept the expected values in the same invocation and reject near misses: a missing `outer-catch` line, a wrong arm count, a wrong outer-catch constructor value, a missing post-try continuation, and header/column/verdict near misses. A detector control failure is a setup error (exit `2`), never the scenario's Then (exit `1`).
+
+**Why.** A throw from inside a typed catch handler must rethrow to the enclosing typed handler with the same constructor identity and continuation as the reference CPS oracle; pairing both sides binds the full trace and arm count.
+
+**Reachability: `new surface`.** Base observation at `c121fa5926b935b466d2160f9a281941951feb81` in `## Base observations at c121fa59` below: the pairing mode and `vmerrorpair`/`VePairRecorder` vocabulary are absent under any name, the base invocation falls through to the bridge-axiom controls without a `vmerrorpair` line, and no equivalent rethrow pairing exposure exists. No cut is staged; the approved contract is pinned green on the final bytes.
+
+**Mock/fake shape.** In-process scripted arms inside `controls`, a local temp record artifact under the fixture scratch directory, and `tracePair record`/`pair` invocations; no socket, clock, network, model or external system.
+
+**Focused command.** `nix develop -c bash tests/vm-errors-contract.sh VE9`
+
+### VE10 — compiled and reference traces pair for close-tail terminality
+
+**Actor.** The shell fixture `tests/vm-errors-contract.sh`, driving the public `.lake/build/bin/controls` executable through the public `.lake/build/bin/tracePair` record/pair instrument.
+
+**Boundary.** One invocation of `nix develop -c bash tests/vm-errors-contract.sh VE10`, which builds `controls` and `tracePair` as setup and runs `tracePair record` on the compiled side then `tracePair pair` on the reference side for `--vm-errors-raise-pair close-tail`.
+
+**Given.** Fresh deterministic in-process scripted arms inside `controls`, sharing one `VePairRecorder` across the compiled `async def ... raises VePairError` close-tail machine and the hand-written reference CPS form. The compiled side adopts a local `LeanIn.Net.Pipe.pair` end on a `LeanIn.Runtime.withCarrierLoop` carrier loop; the reference CPS places the tail throw outside any catch handler; both sides include the same ordinary throw/catch control arm in the same run; no external network, live clock or model is reached; the fixture watchdog is setup-only.
+
+**When.** The fixture records the compiled side with
+`.lake/build/bin/tracePair record --scenario VE10 --base c121fa5926b935b466d2160f9a281941951feb81 --out <tmp>/VE10.trace --column 'arms=vmerrorpair-summary|case=close-tail|:arms' -- .lake/build/bin/controls --vm-errors-raise-pair close-tail --side compiled`,
+then pairs the reference side with
+`.lake/build/bin/tracePair pair --record <tmp>/VE10.trace -- .lake/build/bin/controls --vm-errors-raise-pair close-tail --side reference`.
+
+**Then.** The record artifact header binds `scenario=VE10`, `base=c121fa5926b935b466d2160f9a281941951feb81`, `exit=0`, the expected transcript byte length and `bytes-err=0`; the declared `arms` column is `arms=vmerrorpair-summary|case=close-tail|:arms` with value `4`; the recorded compiled transcript is byte-equal to
+
+```text
+vmerrorpair-step|case=close-tail|step=control-body|value=before-throw
+vmerrorpair-step|case=close-tail|step=control-catch|value=ordinaryCatch
+vmerrorpair-step|case=close-tail|step=close-start|value=begin
+vmerrorpair-step|case=close-tail|step=terminal|value=closeTail
+vmerrorpair-summary|case=close-tail|arms=4
+```
+
+so the ordinary typed throw/catch control fires its catch (`control-catch|value=ordinaryCatch` present in the same run), the post-close tail throw reaches the terminal typed failure (`terminal|value=closeTail`), the enclosing catch does not fire (`catch-fired` absent) and stderr is empty. `tracePair record` exits `0` and is quiet on stdout; `tracePair pair` exits `0` with exactly one stdout line `trace-pair|verdict=match|scenario=VE10|base=c121fa5926b935b466d2160f9a281941951feb81` bound by its named fields and empty stderr. The fixture's transcript, header, arms-column and verdict detectors accept the expected values in the same invocation and reject near misses: an added `catch-fired` branch, a missing `control-catch` affirmative control, a missing `terminal` line, a wrong arm count, and header/column/verdict near misses. A detector control failure is a setup error (exit `2`), never the scenario's Then (exit `1`).
+
+**Why.** A `throw` after `closeRaw` must stay terminal rather than be caught by an enclosing `try`, and the same run pairs that terminal outcome against the reference CPS model while its ordinary catch control demonstrates the detector still observes a firing handler.
+
+**Reachability: `new surface`.** Base observation at `c121fa5926b935b466d2160f9a281941951feb81` in `## Base observations at c121fa59` below: the pairing mode and `vmerrorpair`/`VePairRecorder` vocabulary are absent under any name, the base invocation falls through to the bridge-axiom controls without a `vmerrorpair` line, and no equivalent close-tail pairing exposure exists (`tracePair shape --shape trycatch` covers only one simple try/catch; VE6 is compiled-only). No cut is staged; the approved contract is pinned green on the final bytes.
+
+**Mock/fake shape.** In-process scripted arms inside `controls`, a local `Pipe.pair` under `withCarrierLoop` for the compiled close-tail, a temp record artifact under the fixture scratch directory, and `tracePair record`/`pair` invocations; no socket, clock, network, model or external system.
+
+**Focused command.** `nix develop -c bash tests/vm-errors-contract.sh VE10`
 
 ### VE11 — every generated state threads the distinct internal abort destination
 
@@ -901,3 +1005,138 @@ fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.Ou
 ```
 
 The base constructors carry only `__asyncDone : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit` (and the catch state's `VmErrorsProbeVE11.SessionError`), the caller step invokes `VmErrorsProbeVE11.ve11Callee.run c` with no abort argument, and every public `run` constructs state 0 with only `__asyncDone` and no `AbortDestination.unscoped` seed. The surface module was not reached because the dump assertion fails first; at base it would also refuse `LeanIn.Async.AbortDestination`, `AbortDestination.unscoped`, and `runWithAbort` as unknown identifiers. Reachability observed: `red`; classification: assertion red at VE11's own Then; no staged cut.
+
+### VE8–VE10 — the raise-pair public mode is absent at base
+
+Fresh throwaway extraction of the pre-item base `c121fa5926b935b466d2160f9a281941951feb81` outside the repository (leaving the item worktree untouched):
+
+```sh
+tmpbase=$(mktemp -d /tmp/ve8-base.XXXXXX)
+git -C /home/maren/.omp/wt/dag-0.20.0-9440fe8-run/worktrees/M2 archive c121fa5926b935b466d2160f9a281941951feb81 | tar -x -C "$tmpbase"
+cd "$tmpbase"
+```
+
+The archive and extraction both exited `0`.
+
+#### Absence evidence
+
+Search for the intended mode and vocabulary under any name at base:
+
+```sh
+grep -rnE -- '--vm-errors-raise-pair|vmerrorpair|VePairRecorder' LeanIn tests; echo "status=$?"
+```
+
+Exit status `1` from `grep`, no output; the count is `0`:
+
+```sh
+grep -rnE -- '--vm-errors-raise-pair|vmerrorpair|VePairRecorder' LeanIn tests | wc -l; echo "status=${PIPESTATUS[0]}"
+```
+
+```text
+0
+status=1
+```
+
+There is no `--vm-errors-raise-pair` dispatch, no `vmerrorpair` record vocabulary and no `VePairRecorder` at base under any name.
+
+#### Detector-validity control on the same search detector
+
+The same `grep -rnE` detector over the same extraction finds existing controls modes and the `tracePair` shape list:
+
+```sh
+grep -rnE -- '--pinned-lane-bench|--self-stdio|--loop-boundary' LeanIn/Exe/Controls.lean; echo "status=$?"
+```
+
+```text
+LeanIn/Exe/Controls.lean:14:/-- Entry point for the `controls` executable: `--pinned-lane-bench` runs the pinned lane's measurement
+LeanIn/Exe/Controls.lean:15:driver (`nix develop -c lake exe controls --pinned-lane-bench`), `--self-stdio <id>` runs the self-stdio
+LeanIn/Exe/Controls.lean:19:  | "--pinned-lane-bench" :: rest => LeanIn.Exe.PinnedLaneBench.run rest
+LeanIn/Exe/Controls.lean:20:  | "--self-stdio" :: rest => LeanIn.Exe.SelfStdioDriver.run rest
+LeanIn/Exe/Controls.lean:21:  | "--loop-boundary" :: rest => LeanIn.Exe.LoopBoundaryDriver.run rest
+status=0
+```
+
+```sh
+grep -nE 'shapeNames|trycatch' LeanIn/Test/TracePairing.lean; echo "status=$?"
+```
+
+```text
+670:def shapeNames : List String :=
+671:  ["linear", "result", "trycatch", "machinecall", "spawnawait", "finalizer", "timer"]
+674:def isKnownShape (name : String) : Bool := shapeNames.contains name
+736:    throw (IO.userError "trycatch-boom")
+800:    throw (IO.userError "trycatch-boom")
+1002:  | "trycatch" =>
+status=0
+```
+
+The base tools built with `timeout 1800 nix develop -c lake build controls tracePair`, exit status `0` (`Build completed successfully (135 jobs).`).
+
+#### Invocation detector at base and its validity control
+
+Invoking the new mode against the base `controls` binary:
+
+```sh
+timeout 180 .lake/build/bin/controls --vm-errors-raise-pair handler-selection --side compiled >base-mode.out 2>base-mode.err; echo "rc=$?"
+head -n 8 base-mode.out; echo '...'; tail -n 8 base-mode.out
+echo '---stderr---'; cat base-mode.err
+echo "stdout_bytes=$(wc -c <base-mode.out) stderr_bytes=$(wc -c <base-mode.err)"; grep -c 'vmerrorpair' base-mode.out || true
+```
+
+Output:
+
+```text
+rc=0
+controls for the bridge axioms
+  A3 (release without ownership) is not tested — see the header.
+
+  A7  10000 reads, 0 regressions, 10000 advances : monotone = true
+  A6  caller tid=812565  task tid=812566  distinct = true (a new OS thread)
+  A6  value written before the spawn, read in the task : 42 (happens-before = true)
+  A6  IO.wait returned the task's result : joinable = true
+  PW  witness before resolve : waiting  (not finished = true)
+...
+  A4  after the predicate becomes true      : finished
+vmabort|abort-bypasses-attempt=yes|abort-bypasses-tryE=yes|transport-aborts=yes|later-throw-ordinary=yes|unscoped-abort-loud=yes|scoped-runners-complete=yes
+timeoutOverlap|childStarted=true|timerAdvancedFromChild=true|childReturned=true|harnessAt=10000000|outcome=none|failureDetectedWhenPresent=true
+  A1  4 threads x 500000 increments = 2000000 expected
+  A1  unguarded → 2000000  (no loss observed this run — a race need not manifest)
+  A1  guarded   → 2000000  exact = true  (affirmative control)
+
+  done
+---stderr---
+stdout_bytes=1851 stderr_bytes=0
+0
+```
+
+The base `controls` binary ignores `--vm-errors-raise-pair` and falls through to the bridge-axiom suite (`LeanIn/Exe/Controls.lean:18-22` has only the three named modes and `_ => LeanIn.Test.main args`): no `vmerrorpair` line is printed and no exit-2 refusal is produced for the new mode.
+
+Validity control on the same invocation route at base:
+
+```sh
+timeout 60 .lake/build/bin/tracePair shape --shape trycatch --side compiled; echo "rc=$?"
+timeout 60 .lake/build/bin/tracePair shape --shape trycatch --side cps; echo "rc=$?"
+timeout 60 .lake/build/bin/controls --executor-single; echo "rc=$?"
+```
+
+```text
+rc=0
+shape-step|name=trycatch|step=body|value=attempt
+shape-step|name=trycatch|step=catch|value=trycatch-boom
+shape-summary|name=trycatch|arms=2
+rc=0
+shape-step|name=trycatch|step=body|value=attempt
+shape-step|name=trycatch|step=catch|value=trycatch-boom
+shape-summary|name=trycatch|arms=2
+rc=0
+controls for the bridge axioms
+exec|single|caller=812594|body=812594|sibling=812594|waker=812595|result=7|order=await-registered,sibling-done,gate-released,await-completed
+```
+
+Both existing invocations exit `0` and emit their declared record lines, so the invocation detector observes existing operations while the new mode is silently unrecognized.
+
+#### Equivalent-exposure check
+
+`tracePair shape --shape trycatch` covers only one simple single-level typed `IO.Error` throw/catch (`shapeTryCatch` / `shapeTryCatchRef` in `LeanIn/Test/TracePairing.lean`), and both of its sides produce the same two-step trace with `arms=2` shown above. The base shape list is exactly `["linear", "result", "trycatch", "machinecall", "spawnawait", "finalizer", "timer"]` (`LeanIn/Test/TracePairing.lean:671`); `grep -niE 'nested|rethrow|close.?tail|ve5|ve6' LeanIn/Test/TracePairing.lean` at base exits `1` with no matches, so no shape covers nested handler selection, rethrow or close-tail.
+
+VE5 and VE6 are compiled-only probes at base, not paired reference traces or arm-count comparisons: `grep -nE 'reference|EAsync|--side|tracePair|vm-errors-raise-pair' tests/vm-errors-probe.lean` matches only `Task.EAsync` type spellings in the VE4 entry-shape checks (no `reference`, `--side`, `tracePair` or `vm-errors-raise-pair`), and the VE5/VE6 machines (`ve5Caught`, `ve5Nested`, `ve5Reraise`, `ve5WhileCatch` and `ve6CloseTail`) are `async def ... raises SessionError` compiled machines run through `runCompletion`. The base contract script also has no `reference`, `--side`, `tracePair` or `vm-errors-raise-pair` occurrence (`grep` matches only `EAsync` spellings in VE4). Therefore no equivalent exposure of paired handler-selection, rethrow or close-tail traces and arm counts exists under another name at `c121fa5926b935b466d2160f9a281941951feb81`. Reachability observed for VE8–VE10: `new surface`; no cut is staged; the approved contracts are pinned green on the final bytes.

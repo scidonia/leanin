@@ -182,7 +182,7 @@ fi
 # --- Pinned totals -----------------------------------------------------------------------------------------
 check_equal "total M1" "$total_m1" 119
 check_equal "total M2" "$total_m2" 103
-check_equal "total M3a" "$total_m3a" 461
+check_equal "total M3a" "$total_m3a" 464
 check_equal "total M3b" "$total_m3b" 223
 
 # --- Ported-file arms --------------------------------------------------------------------------------------

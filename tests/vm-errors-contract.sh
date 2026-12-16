@@ -15,17 +15,17 @@
 #
 # Exit status: 0 the selected scenario's Then holds; 1 the selected scenario's own Then does not
 # hold (including a probe that does not elaborate and so prints no record line); 2 a setup error
-# before the assertion (the library or loader did not build, the scratch directory could not be
-# created, the bounded invocation did not finish, or the detector's own controls do not hold).
+# before the assertion (the library, controls, tracePair or loader did not build, the scratch
+# directory could not be created, the bounded invocation did not finish, or the detectors do not hold).
 #
-# Usage, from the repository root (VE1–VE7 and VE11):
+# Usage, from the repository root (VE1–VE11):
 #   nix develop -c bash tests/vm-errors-contract.sh VE1
 #   nix develop -c bash tests/vm-errors-contract.sh VE2
 #   nix develop -c bash tests/vm-errors-contract.sh VE3
 #   nix develop -c bash tests/vm-errors-contract.sh VE4
 #   nix develop -c bash tests/vm-errors-contract.sh VE5
 #   nix develop -c bash tests/vm-errors-contract.sh VE6
-#   nix develop -c bash tests/vm-errors-contract.sh VE7
+#   nix develop -c bash tests/vm-errors-contract.sh VE7   (VE8, VE9, VE10 and VE11 likewise)
 
 set -euo pipefail
 
@@ -37,9 +37,9 @@ cd "$repo_root" || {
 
 scenario="${1:-}"
 case "$scenario" in
-  VE1 | VE2 | VE3 | VE4 | VE5 | VE6 | VE7 | VE11) ;;
+  VE1 | VE2 | VE3 | VE4 | VE5 | VE6 | VE7 | VE8 | VE9 | VE10 | VE11) ;;
   *)
-    printf 'usage: %s VE1|VE2|VE3|VE4|VE5|VE6|VE7|VE11\n' "$0" >&2
+    printf 'usage: %s VE1|VE2|VE3|VE4|VE5|VE6|VE7|VE8|VE9|VE10|VE11\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -2019,6 +2019,403 @@ check_ve11() {
   printf 'VE11 ok: every generated state threads __asyncDone and __asyncAbort; the direct call inherits the caller abort through runWithAbort; typed raises jump to catch; close-tail throws stay direct; public run seeds the unscoped destination; CompletionOf keeps done and fail; public runWithAbort is accessible from an importing module and the private one is refused as an unknown identifier\n'
 }
 
+# --- VE8–VE10 helpers ------------------------------------------------------
+
+pair_base="c121fa5926b935b466d2160f9a281941951feb81"
+
+# build_pair_tools <label> — build the public `controls` and `tracePair` executables as setup. A
+# missing tool, a build failure or a build watchdog expiry is a setup error (exit 2).
+build_pair_tools() {
+  local label="$1" status=0
+  timeout "$build_watchdog_seconds" lake build controls tracePair \
+    >"$tmp/pair-tools-build.log" 2>&1 || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "$label: the controls/tracePair build did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$status" -ne 0 ]; then
+    setup_error "$label: controls and tracePair did not build" \
+      "$(tail -n 20 "$tmp/pair-tools-build.log")"
+  fi
+  [ -x "$repo_root/.lake/build/bin/controls" ] ||
+    setup_error "$label: missing built executable: $repo_root/.lake/build/bin/controls"
+  [ -x "$repo_root/.lake/build/bin/tracePair" ] ||
+    setup_error "$label: missing built executable: $repo_root/.lake/build/bin/tracePair"
+}
+
+# vpair_header_ok <header-line> <scenario> <bytes-out> — the record artifact header carries the
+# scenario, base, exit 0, the exact recorded stdout byte count and empty stderr in declared field
+# order. A wrong scenario/base/exit/bytes-out/bytes-err or missing/reordered field is rejected.
+vpair_header_ok() {
+  local header="$1" scenario="$2" bytes_out="$3" rest
+  case "$header" in
+    "trace-record|"*) rest="${header#trace-record|}" ;;
+    *) return 1 ;;
+  esac
+  record_is "$rest" scenario base exit bytes-out bytes-err || return 1
+  [ "$(field scenario "$rest")" = "$scenario" ] || return 1
+  [ "$(field base "$rest")" = "$pair_base" ] || return 1
+  [ "$(field exit "$rest")" = "0" ] || return 1
+  [ "$(field bytes-out "$rest")" = "$bytes_out" ] || return 1
+  [ "$(field bytes-err "$rest")" = "0" ]
+}
+
+# vpair_column_ok <column-lines> <case> <arms> — exactly one declared `arms` column line for the
+# case whose value equals the expected arm count.
+vpair_column_ok() {
+  local cols="$1" case_name="$2" arms="$3"
+  [ "$cols" = "trace-column|label=arms|where=vmerrorpair-summary|case=${case_name}|:arms|value=${arms}" ]
+}
+
+# vpair_transcript_ok <expected-file> <recorded-file> — the recorded transcript is byte-equal to
+# the expected transcript, including line order, values, arm summary and trailing newline.
+vpair_transcript_ok() {
+  cmp -s "$1" "$2"
+}
+
+# vpair_verdict_file_ok <pair-stdout-file> <scenario> — pair output is exactly one line binding
+# verdict=match, the scenario and the base in named fields, with no divergence or other line.
+vpair_verdict_file_ok() {
+  local file="$1" scenario="$2" rest
+  local -a lines=()
+  mapfile -t lines <"$file"
+  [ "${#lines[@]}" -eq 1 ] || return 1
+  case "${lines[0]}" in
+    "trace-pair|"*) rest="${lines[0]#trace-pair|}" ;;
+    *) return 1 ;;
+  esac
+  record_is "$rest" verdict scenario base || return 1
+  [ "$(field verdict "$rest")" = "match" ] || return 1
+  [ "$(field scenario "$rest")" = "$scenario" ] || return 1
+  [ "$(field base "$rest")" = "$pair_base" ]
+}
+
+# artifact_stdout_to <artifact> <out-file> — copy the recorded stdout bytes from the record
+# artifact's trace-stdout section into <out-file>.
+artifact_stdout_to() {
+  awk '
+    $0 == "trace-stdout" && !started { started = 1; next }
+    $0 == "trace-stderr" && started { exit }
+    started { print }
+  ' "$1" >"$2"
+}
+
+# artifact_stderr_to <artifact> <out-file> — copy the recorded stderr bytes from the record
+# artifact's trace-stderr section into <out-file>.
+artifact_stderr_to() {
+  awk '
+    $0 == "trace-stderr" { started = 1; next }
+    started { print }
+  ' "$1" >"$2"
+}
+
+# vpair_common_detector_controls <id> <case> <arms> <expected-file> — exercise the record-header,
+# arms-column and pair-verdict detectors: the expected header/column/verdict are accepted and
+# near misses are rejected. A control failure is a setup error (exit 2), never the Then.
+vpair_common_detector_controls() {
+  local id="$1" case_name="$2" arms="$3" expected_file="$4"
+  local good_bytes verdict_file near_verdict near_header near_col near_line
+  good_bytes="$(wc -c <"$expected_file" | tr -d '[:space:]')"
+  verdict_file="$tmp/${id}-control-verdict.out"
+  near_verdict="$tmp/${id}-control-verdict-near.out"
+
+  vpair_header_ok "trace-record|scenario=${id}|base=${pair_base}|exit=0|bytes-out=${good_bytes}|bytes-err=0" "$id" "$good_bytes" ||
+    setup_error "$id: the record header detector rejected a well-formed header" \
+      "the detector's own control, not the $id Then"
+  for near_header in \
+    "trace-record|scenario=${id}|base=${pair_base}|exit=1|bytes-out=${good_bytes}|bytes-err=0" \
+    "trace-record|scenario=${id}|base=${pair_base}|exit=0|bytes-out=$((good_bytes + 1))|bytes-err=0" \
+    "trace-record|scenario=${id}|base=${pair_base}|exit=0|bytes-out=${good_bytes}|bytes-err=1" \
+    "trace-record|scenario=VE0|base=${pair_base}|exit=0|bytes-out=${good_bytes}|bytes-err=0" \
+    "trace-record|scenario=${id}|base=other|exit=0|bytes-out=${good_bytes}|bytes-err=0"; do
+    if vpair_header_ok "$near_header" "$id" "$good_bytes"; then
+      setup_error "$id: the record header detector accepted a near miss" \
+        "header: [$near_header]" \
+        "the detector's own control, not the $id Then"
+    fi
+  done
+
+  vpair_column_ok "trace-column|label=arms|where=vmerrorpair-summary|case=${case_name}|:arms|value=${arms}" "$case_name" "$arms" ||
+    setup_error "$id: the arms column detector rejected a well-formed column" \
+      "the detector's own control, not the $id Then"
+  for near_col in \
+    "trace-column|label=arms|where=vmerrorpair-summary|case=${case_name}|:arms|value=$((arms + 1))" \
+    "trace-column|label=arms|where=vmerrorpair-summary|case=other|:arms|value=${arms}" \
+    "trace-column|label=arms|where=vmerrorpair-summary|case=${case_name}|:arms|value=${arms}"$'\n'"trace-column|label=arms|where=vmerrorpair-summary|case=${case_name}|:arms|value=${arms}" \
+    ""; do
+    if vpair_column_ok "$near_col" "$case_name" "$arms"; then
+      setup_error "$id: the arms column detector accepted a near miss" \
+        "column: [$near_col]" \
+        "the detector's own control, not the $id Then"
+    fi
+  done
+
+  printf '%s\n' "trace-pair|verdict=match|scenario=${id}|base=${pair_base}" >"$verdict_file"
+  vpair_verdict_file_ok "$verdict_file" "$id" ||
+    setup_error "$id: the pair verdict detector rejected a well-formed verdict" \
+      "the detector's own control, not the $id Then"
+  for near_line in \
+    "trace-pair|verdict=diverge|scenario=${id}|base=${pair_base}" \
+    "trace-pair|verdict=match|scenario=VE0|base=${pair_base}" \
+    "trace-pair|verdict=match|scenario=${id}|base=other" \
+    "trace-pair|verdict=match|scenario=${id}|base=${pair_base}"$'\n'"trace-diverge|kind=stdout|line=1"; do
+    printf '%s\n' "$near_line" >"$near_verdict"
+    if vpair_verdict_file_ok "$near_verdict" "$id"; then
+      setup_error "$id: the pair verdict detector accepted a near miss" \
+        "pair output: [$near_line]" \
+        "the detector's own control, not the $id Then"
+    fi
+  done
+  : >"$near_verdict"
+  if vpair_verdict_file_ok "$near_verdict" "$id"; then
+    setup_error "$id: the pair verdict detector accepted empty output" \
+      "the detector's own control, not the $id Then"
+  fi
+}
+
+# vpair_check <id> <case-name> <expected-arms> <expected-file> — build controls and tracePair, record
+# the compiled side through tracePair record with the declared arms column, assert the record exit
+# and header/column/transcript/stderr relations, then pair the reference side and assert the single
+# verdict=match line. Setup failures exit 2; an assertion or divergence exits 1.
+vpair_check() {
+  local id="$1" case_name="$2" arms="$3" expected_file="$4"
+  local artifact="$tmp/${id}.trace"
+  local rec_out="$tmp/${id}-record.out" rec_err="$tmp/${id}-record.err"
+  local pair_out="$tmp/${id}-pair.out" pair_err="$tmp/${id}-pair.err"
+  local recorded_out="$tmp/${id}-recorded.stdout" recorded_err="$tmp/${id}-recorded.stderr"
+  local status=0 expected_bytes=""
+
+  build_pair_tools "$id"
+
+  timeout "$watchdog_seconds" .lake/build/bin/tracePair record \
+    --scenario "$id" --base "$pair_base" --out "$artifact" \
+    --column "arms=vmerrorpair-summary|case=${case_name}|:arms" \
+    -- .lake/build/bin/controls --vm-errors-raise-pair "$case_name" --side compiled \
+    >"$rec_out" 2>"$rec_err" || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "$id: tracePair record did not finish within ${watchdog_seconds}s"
+  fi
+  if [ "$status" -eq 2 ]; then
+    setup_error "$id: tracePair record reported a setup failure (exit 2)" \
+      "stdout: [$(cat "$rec_out")]" "stderr: [$(cat "$rec_err")]"
+  fi
+  if [ "$status" -ne 0 ]; then
+    then_failed "$id Then: tracePair record exited $status, expected 0" \
+      "stdout: [$(cat "$rec_out")]" "stderr: [$(cat "$rec_err")]"
+  fi
+  if [ -s "$rec_out" ]; then
+    then_failed "$id Then: tracePair record was not quiet on stdout" \
+      "stdout: [$(cat "$rec_out")]"
+  fi
+  if [ ! -f "$artifact" ]; then
+    then_failed "$id Then: tracePair record exited 0 but did not write the record artifact" \
+      "expected artifact at $artifact"
+  fi
+
+  artifact_stdout_to "$artifact" "$recorded_out"
+  artifact_stderr_to "$artifact" "$recorded_err"
+  expected_bytes="$(wc -c <"$expected_file" | tr -d '[:space:]')"
+
+  if ! vpair_header_ok "$(head -n 1 "$artifact")" "$id" "$expected_bytes"; then
+    then_failed "$id Then: the record artifact header does not bind scenario=$id, base=$pair_base, exit=0, bytes-out=$expected_bytes and bytes-err=0" \
+      "header: $(head -n 1 "$artifact")"
+  fi
+  if ! vpair_column_ok "$(grep '^trace-column|' "$artifact" || true)" "$case_name" "$arms"; then
+    then_failed "$id Then: the declared arms column does not equal $arms for case $case_name" \
+      "column lines: $(grep '^trace-column|' "$artifact" || true)"
+  fi
+  if ! vpair_transcript_ok "$expected_file" "$recorded_out"; then
+    then_failed "$id Then: the recorded compiled transcript is not byte-equal to the expected transcript" \
+      "expected transcript:" "$(cat "$expected_file")" \
+      "recorded transcript:" "$(cat "$recorded_out")"
+  fi
+  if [ -s "$recorded_err" ]; then
+    then_failed "$id Then: the recorded compiled side wrote to stderr" \
+      "recorded stderr: $(cat "$recorded_err")"
+  fi
+
+  status=0
+  timeout "$watchdog_seconds" .lake/build/bin/tracePair pair --record "$artifact" \
+    -- .lake/build/bin/controls --vm-errors-raise-pair "$case_name" --side reference \
+    >"$pair_out" 2>"$pair_err" || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "$id: tracePair pair did not finish within ${watchdog_seconds}s"
+  fi
+  if [ "$status" -eq 2 ]; then
+    setup_error "$id: tracePair pair reported a setup failure (exit 2)" \
+      "stdout: [$(cat "$pair_out")]" "stderr: [$(cat "$pair_err")]"
+  fi
+  if [ "$status" -eq 1 ]; then
+    then_failed "$id Then: tracePair pair reported divergence between the compiled record and the reference side" \
+      "pair stdout: $(cat "$pair_out")" "pair stderr: $(cat "$pair_err")"
+  fi
+  if [ "$status" -ne 0 ]; then
+    then_failed "$id Then: tracePair pair exited $status, expected 0" \
+      "stdout: [$(cat "$pair_out")]" "stderr: [$(cat "$pair_err")]"
+  fi
+  if ! vpair_verdict_file_ok "$pair_out" "$id"; then
+    then_failed "$id Then: the pair verdict output does not carry exactly one verdict=match line for scenario=$id and base=$pair_base" \
+      "pair stdout: [$(cat "$pair_out")]"
+  fi
+  if [ -s "$pair_err" ]; then
+    then_failed "$id Then: tracePair pair wrote to stderr" \
+      "pair stderr: [$(cat "$pair_err")]"
+  fi
+  printf '%s tracePair ok: recorded compiled transcript byte-equal to expected (%s bytes) with declared arms=%s and empty stderr; reference side paired verdict=match for scenario=%s base=%s\n' \
+    "$id" "$expected_bytes" "$arms" "$id" "$pair_base"
+}
+
+ve8_detector_controls() {
+  local expected_file="$1" near_file="$tmp/ve8-near.expected" good_copy="$tmp/ve8-good-copy.expected"
+  cp "$expected_file" "$good_copy"
+  vpair_transcript_ok "$expected_file" "$good_copy" ||
+    setup_error "VE8: the transcript detector rejected the expected transcript" \
+      "the detector's own control, not the VE8 Then"
+
+  sed 's/|arms=5$/|arms=4/' "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE8: the transcript detector accepted a wrong arm count" \
+      "the detector's own control, not the VE8 Then"
+  fi
+  awk '{ if ($0 ~ /step=after-outer/) print "vmerrorpair-step|case=handler-selection|step=outer-catch|value=unexpected"; print }' \
+    "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE8: the transcript detector accepted an extra outer-catch unexpected line" \
+      "the detector's own control, not the VE8 Then"
+  fi
+  sed '/step=inner-catch|value=handlerSelection/d' "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE8: the transcript detector accepted a transcript missing the inner-catch line" \
+      "the detector's own control, not the VE8 Then"
+  fi
+  sed '/^vmerrorpair-summary|/d' "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE8: the transcript detector accepted a transcript missing its arm summary" \
+      "the detector's own control, not the VE8 Then"
+  fi
+  sed 's/|value=handlerSelection$/|value=wrongConstructor/' "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE8: the transcript detector accepted a wrong caught constructor value" \
+      "the detector's own control, not the VE8 Then"
+  fi
+  printf 'VE8 control: the detector accepted the expected transcript, header, arms column and verdict and rejected wrong arms, an extra outer-catch unexpected line, a missing inner-catch line, a missing summary, a wrong caught constructor value and header/column/verdict near misses\n'
+}
+
+ve9_detector_controls() {
+  local expected_file="$1" near_file="$tmp/ve9-near.expected" good_copy="$tmp/ve9-good-copy.expected"
+  cp "$expected_file" "$good_copy"
+  vpair_transcript_ok "$expected_file" "$good_copy" ||
+    setup_error "VE9: the transcript detector rejected the expected transcript" \
+      "the detector's own control, not the VE9 Then"
+
+  sed '/step=outer-catch|value=rethrowOuter/d' "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE9: the transcript detector accepted a transcript missing the outer-catch line" \
+      "the detector's own control, not the VE9 Then"
+  fi
+  sed 's/|arms=5$/|arms=4/' "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE9: the transcript detector accepted a wrong arm count" \
+      "the detector's own control, not the VE9 Then"
+  fi
+  sed 's/|value=rethrowOuter$/|value=rethrowInner/' "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE9: the transcript detector accepted a wrong outer-catch constructor value" \
+      "the detector's own control, not the VE9 Then"
+  fi
+  sed '/step=after-try|value=continued/d' "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE9: the transcript detector accepted a transcript missing the post-try continuation" \
+      "the detector's own control, not the VE9 Then"
+  fi
+  printf 'VE9 control: the detector accepted the expected transcript, header, arms column and verdict and rejected a missing outer-catch line, a wrong arm count, a wrong outer-catch constructor value, a missing post-try continuation and header/column/verdict near misses\n'
+}
+
+ve10_detector_controls() {
+  local expected_file="$1" near_file="$tmp/ve10-near.expected" good_copy="$tmp/ve10-good-copy.expected"
+  cp "$expected_file" "$good_copy"
+  vpair_transcript_ok "$expected_file" "$good_copy" ||
+    setup_error "VE10: the transcript detector rejected the expected transcript" \
+      "the detector's own control, not the VE10 Then"
+
+  awk '{ if ($0 ~ /step=terminal/) print "vmerrorpair-step|case=close-tail|step=catch-fired|value=unexpected"; print }' \
+    "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE10: the transcript detector accepted a catch-fired branch" \
+      "the detector's own control, not the VE10 Then"
+  fi
+  sed '/step=control-catch|value=ordinaryCatch/d' "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE10: the transcript detector accepted a transcript missing the ordinary control-catch" \
+      "the detector's own control, not the VE10 Then"
+  fi
+  sed '/step=terminal|value=closeTail/d' "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE10: the transcript detector accepted a transcript missing the terminal close-tail line" \
+      "the detector's own control, not the VE10 Then"
+  fi
+  sed 's/|arms=4$/|arms=3/' "$expected_file" >"$near_file"
+  if vpair_transcript_ok "$expected_file" "$near_file"; then
+    setup_error "VE10: the transcript detector accepted a wrong arm count" \
+      "the detector's own control, not the VE10 Then"
+  fi
+  printf 'VE10 control: the detector accepted the expected transcript, header, arms column and verdict and rejected a catch-fired branch, a missing control-catch affirmative control, a missing terminal line, a wrong arm count and header/column/verdict near misses\n'
+}
+
+check_ve8() {
+  local expected_file="$tmp/ve8.expected"
+  cat >"$expected_file" <<'EOF'
+vmerrorpair-step|case=handler-selection|step=outer-start|value=begin
+vmerrorpair-step|case=handler-selection|step=inner-body|value=before-throw
+vmerrorpair-step|case=handler-selection|step=inner-catch|value=handlerSelection
+vmerrorpair-step|case=handler-selection|step=after-inner|value=continued
+vmerrorpair-step|case=handler-selection|step=after-outer|value=done
+vmerrorpair-summary|case=handler-selection|arms=5
+EOF
+  ve8_detector_controls "$expected_file"
+  vpair_common_detector_controls VE8 handler-selection 5 "$expected_file"
+  vpair_check VE8 handler-selection 5 "$expected_file"
+  printf 'VE8 ok: handler selection compiled and reference sides trace the inner typed handler matching handlerSelection, the post-try continuation continuing and the outer handler not firing, byte-equal with arms=5 and verdict=match\n'
+}
+
+check_ve9() {
+  local expected_file="$tmp/ve9.expected"
+  cat >"$expected_file" <<'EOF'
+vmerrorpair-step|case=rethrow|step=outer-start|value=begin
+vmerrorpair-step|case=rethrow|step=inner-body|value=before-rethrow
+vmerrorpair-step|case=rethrow|step=inner-catch|value=rethrowInner
+vmerrorpair-step|case=rethrow|step=outer-catch|value=rethrowOuter
+vmerrorpair-step|case=rethrow|step=after-try|value=continued
+vmerrorpair-summary|case=rethrow|arms=5
+EOF
+  ve9_detector_controls "$expected_file"
+  vpair_common_detector_controls VE9 rethrow 5 "$expected_file"
+  vpair_check VE9 rethrow 5 "$expected_file"
+  printf 'VE9 ok: rethrow compiled and reference sides trace the inner handler rethrowing rethrowOuter to the outer typed handler, then the post-try continuation continuing, byte-equal with arms=5 and verdict=match\n'
+}
+
+check_ve10() {
+  local expected_file="$tmp/ve10.expected"
+  cat >"$expected_file" <<'EOF'
+vmerrorpair-step|case=close-tail|step=control-body|value=before-throw
+vmerrorpair-step|case=close-tail|step=control-catch|value=ordinaryCatch
+vmerrorpair-step|case=close-tail|step=close-start|value=begin
+vmerrorpair-step|case=close-tail|step=terminal|value=closeTail
+vmerrorpair-summary|case=close-tail|arms=4
+EOF
+  ve10_detector_controls "$expected_file"
+  vpair_common_detector_controls VE10 close-tail 4 "$expected_file"
+  vpair_check VE10 close-tail 4 "$expected_file"
+  if grep -q 'step=catch-fired' "$tmp/VE10-recorded.stdout"; then
+    then_failed "VE10 Then: the close-tail transcript contains a catch-fired step" \
+      "recorded transcript: $(cat "$tmp/VE10-recorded.stdout")"
+  fi
+  if ! grep -q 'step=control-catch|value=ordinaryCatch' "$tmp/VE10-recorded.stdout"; then
+    then_failed "VE10 Then: the close-tail transcript is missing the ordinary control-catch affirmative control" \
+      "recorded transcript: $(cat "$tmp/VE10-recorded.stdout")"
+  fi
+  printf 'VE10 ok: close-tail compiled and reference sides trace the ordinary catch control firing and the post-close tail throw reaching terminal closeTail without catch-fired, byte-equal with arms=4 and verdict=match\n'
+}
+
 case "$scenario" in
   VE1) check_ve1 ;;
   VE2) check_ve2 ;;
@@ -2027,5 +2424,8 @@ case "$scenario" in
   VE5) check_ve5 ;;
   VE6) check_ve6 ;;
   VE7) check_ve7 ;;
+  VE8) check_ve8 ;;
+  VE9) check_ve9 ;;
+  VE10) check_ve10 ;;
   VE11) check_ve11 ;;
 esac
