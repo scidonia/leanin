@@ -46,13 +46,15 @@ Grammar:
   `throw`, in the machine family's raise type) and then halts.
 - `callback <name> : <R> := do B` — a completion-callback declaration, a top-level item of an `async def`
   body (never inside control flow or another callback), invoked in await position as
-  `await (callback <name>)` from the enclosing body or acyclically from another declared callback; callbacks are emitted in dependency order and a cycle among declared callbacks is refused. The callback has no `raises` clause: it shares the enclosing declaration's
+  `await (callback <name>)` from the enclosing body or acyclically from another declared callback; kept callbacks are emitted in dependency order and a cycle among declared callbacks is refused. The callback has no `raises` clause: it shares the enclosing declaration's
   raise type `ε`, and a callback body that awaits a machine of another raise family is refused. The body
-  compiles to its own machine family `<parent>.<name>.St`, `<parent>.<name>.step`,
-  `<parent>.<name>.run` with the captured enclosing authored parameters in state 0 and direct
-  `R → IO Unit` / `ε → IO Unit` continuations in place of a `CompletionOf` cell; the invocation calls
-  `<parent>.<name>.run` directly with the connection, the current values of its captures, the done and
-  fail continuations, and the enclosing `__asyncAbort`.
+  follows the computed inlining policy: an unexported single-use callback without `recurse`/`halt` and
+  within `LeanIn.Async.mergeBound` compiles into the caller's states, while a kept callback compiles to
+  its own machine family `<parent>.<name>.St`, `<parent>.<name>.step`, `<parent>.<name>.run` with the
+  captured enclosing authored parameters in state 0 and direct `R → IO Unit` / `ε → IO Unit`
+  continuations in place of a `CompletionOf` cell; its invocation calls `<parent>.<name>.run` directly
+  with the connection, the current values of its captures, the done and fail continuations, and the
+  enclosing `__asyncAbort`.
 
 Every generated state threads the internal completion field `__asyncDone : CompletionOf ε R` and the
 internal abort destination `__asyncAbort : LeanIn.Async.AbortDestination` beside the authored parameters.
@@ -68,19 +70,26 @@ call invokes the generated internal `spawnWithAbort`/`spawnAwaitWithAbort` with 
 source's result value. A callback-style `.runMachine` call keeps its plain continuation argument because
 a tagged generated `run` ends in `CompletionOf`.
 
-A completion callback compiles to a separate family `<parent>.<name>.St`/`.step`/`.run` whose visibility
-follows the enclosing declaration; its constructors and fields are internal layout. Callbacks are emitted in dependency order, and a callback body may invoke another declared callback acyclically via `await (callback <name>)`. State 0 carries the
-captured enclosing authored parameters in authored order (the carried connection stays the step parameter;
-unused parameters are dropped), then the direct continuations `__asyncDone : R → IO Unit`,
-`__asyncFail : ε → IO Unit` and `__asyncAbort : LeanIn.Async.AbortDestination`. No `CompletionOf` value is
-constructed at the callback's entry or its call site, and the family has no `name` entry, `spawn`,
-`spawnAwait` or `runWithAbort`. Capture is limited to the enclosing declaration's authored parameters (a
-local binding is refused), and each callback's captures are closed over the callbacks it invokes and the
-type dependencies of its captured parameters. `return` applies `__asyncDone` directly and `throw` applies
-`__asyncFail` directly, routed to an enclosing `try` handler when inside one. Named diagnostics refuse a
-nested or duplicate callback, an unknown invocation, invocation arguments, an enclosing-local capture, a
-callback cycle, and a callback body that awaits a machine of a different raise family; a wrong-typed
-`throw` is rejected against `__asyncFail : ε → IO Unit`.
+An unexported single-use callback without `recurse`/`halt` and within the active merge bound is inlined
+into the caller's `St`/`step` by the computed inlining policy: its captures stay caller scope values,
+its states merge into the caller, and its returns, throws and transport aborts route through the
+caller's continuations and `__asyncAbort`. A kept callback compiles to a separate family
+`<parent>.<name>.St`/`.step`/`.run` whose visibility follows the enclosing declaration; its
+constructors and fields are internal layout. Kept callbacks are emitted in dependency order, and a
+callback body may invoke another declared callback acyclically via `await (callback <name>)`. For a
+kept callback, state 0 carries the captured enclosing authored parameters in authored order (the
+carried connection stays the step parameter; unused parameters are dropped), then the direct
+continuations `__asyncDone : R → IO Unit`, `__asyncFail : ε → IO Unit` and
+`__asyncAbort : LeanIn.Async.AbortDestination`. No `CompletionOf` value is constructed at the
+callback's entry or its call site, and the kept family has no `name` entry, `spawn`, `spawnAwait` or
+`runWithAbort`. Capture is limited to the enclosing declaration's authored parameters (a local binding
+is refused), and each callback's captures are closed over the callbacks it invokes and the type
+dependencies of its captured parameters. `return` applies the call-site continuation (or
+`__asyncDone` for a kept callback) and `throw` routes through the enclosing `try` handler or fail
+route (`__asyncFail` for a kept callback). Named diagnostics refuse a nested or duplicate callback, an
+unknown invocation, invocation arguments, an enclosing-local capture, a callback cycle, and a callback
+body that awaits a machine of a different raise family; a wrong-typed `throw` is rejected against
+`__asyncFail : ε → IO Unit`.
 
 Effects this cut resumes: `Io.recvRaw` (the byte payload continues on `.ok (some …)`; an end of stream or a
 failure closes), `Io.recvTimeoutRaw` (the full race outcome is delivered: `none` stalled, `some (.ok …)` read,
