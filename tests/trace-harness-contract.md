@@ -5,8 +5,8 @@ over the library surface `LeanIn.Test.TracePairing`. The harness records a child
 its base revision into a self-describing artifact, replays the child against that artifact on a ported tree, and
 fails on divergence — byte-exact stdout transcript comparison that names the first divergent line and its
 differing fields, declared arm-count columns compared alongside the bytes, recorded exit status, and stderr.
-The contract fixes the artifact format, the divergence report lines, the exit-code discipline, and six scenarios
-TH1–TH6 at the public executable boundary.
+The contract fixes the artifact format, the divergence report lines, the exit-code discipline, and thirteen
+scenarios TH1–TH13 at the public executable boundary.
 
 ```
 nix develop -c lake build tracePair bufReaderTest selfStdioLineTest
@@ -17,11 +17,21 @@ nix develop -c bash tests/trace-harness-contract.sh TH3
 nix develop -c bash tests/trace-harness-contract.sh TH4
 nix develop -c bash tests/trace-harness-contract.sh TH5
 nix develop -c bash tests/trace-harness-contract.sh TH6
+nix develop -c bash tests/trace-harness-contract.sh TH7
+nix develop -c bash tests/trace-harness-contract.sh TH8
+nix develop -c bash tests/trace-harness-contract.sh TH9
+nix develop -c bash tests/trace-harness-contract.sh TH10
+nix develop -c bash tests/trace-harness-contract.sh TH11
+nix develop -c bash tests/trace-harness-contract.sh TH12
+nix develop -c bash tests/trace-harness-contract.sh TH13
 ```
 
 No network service, model or live clock is reached: the scenarios drive a scripted bash fake in a temporary
-directory (TH1–TH4), canned stdin staged in that directory, or two existing drivers through their directly built
-binaries (TH5–TH6). Every subject invocation is bounded by the fixture watchdog (`LEANIN_WATCHDOG`, default 60 s).
+directory (TH1–TH4), canned stdin staged in that directory, two existing drivers through their directly built
+binaries (TH5–TH6), or the built `tracePair shape` subcommand over scripted in-process effects (TH7–TH13; the
+timer shape is driven on a fresh virtual `HarnessClock` under `Runtime.runVirtual`, and no shape spawns a child
+process or reads a live clock). Every subject invocation is bounded by the fixture watchdog (`LEANIN_WATCHDOG`,
+default 60 s).
 
 ## Command-line boundary
 
@@ -30,6 +40,7 @@ Flags precede `--`; everything after `--` is the child argv.
 ```
 tracePair record --scenario <id> --base <rev> --out <path> [--column <label>=<prefix>:<field>]... [--stdin-file <path>] -- <cmd> [args...]
 tracePair pair   --record <path> [--scenario <id>] [--stdin-file <path>] -- <cmd> [args...]
+tracePair shape --shape <linear|result|trycatch|machinecall|spawnawait|finalizer|timer> --side <compiled|cps>
 ```
 
 `pair` takes no `--column` flags: column declarations travel in the record artifact and are re-applied to the
@@ -38,6 +49,23 @@ replay transcript, so record and replay cannot drift apart. `record` refuses to 
 An argv element containing a literal newline is refused at record time (exit 2, naming the index). Without
 `--stdin-file` the child's stdin is null; with it the file's bytes are written to the child's stdin and closed.
 
+### Shape subcommand
+
+```
+tracePair shape --shape <linear|result|trycatch|machinecall|spawnawait|finalizer|timer> --side <compiled|cps>
+```
+
+The seven accepted shape names are `linear`, `result`, `trycatch`, `machinecall`, `spawnawait`, `finalizer` and
+`timer`; the two side names are `compiled` and `cps`. On a known shape and side the command exits `0` and prints
+`shape-step|name=<shape>|step=<label>|value=<v>` lines followed by one
+`shape-summary|name=<shape>|arms=<n>` line on stdout, with nothing on stderr; the side name is never printed, so
+both sides of a matching pair are byte-identical. An unknown shape, unknown side, missing flag, duplicate flag
+or extra argument exits `2` on stderr naming the problem and prints no stdout trace. `record` and `pair` keep
+their existing argument grammar, artifact format, exit statuses, verdict line and divergence lines unchanged
+(TH1–TH6). The `arms` column declaration `arms=shape-summary|name=<shape>|:arms` extracts `arms` from the first
+stdout line beginning with the literal prefix `shape-summary|name=<shape>|` (including its trailing `|`), which
+matches the summary line and never a `shape-step|...` line.
+
 ## Harness exit statuses
 
 | status | meaning |
@@ -45,6 +73,9 @@ An argv element containing a literal newline is refused at record time (exit 2, 
 | `0` | `record` wrote the artifact; `pair` found no divergence |
 | `1` | `pair` found a divergence, with the structured report below on stdout |
 | `2` | setup: usage, unparseable record, refused overwrite, child spawn failure, missing stdin file, header/`--scenario` mismatch, or record-integrity self-check mismatch (reported on stderr) |
+
+`shape` exits 0 with its trace and summary; setup failures (unknown shape/side, missing, duplicate or extra
+flags) exit 2 on stderr with no stdout trace.
 
 `record` stays quiet on stdout on success. `pair` prints a verdict record on **both** outcomes, exactly one stdout
 line before any `trace-diverge` lines:
@@ -428,6 +459,566 @@ executable and build command. **Focused command:**
 `nix develop -c bash tests/trace-harness-contract.sh TH6` (after
 `nix develop -c lake build tracePair selfStdioLineTest`).
 
+## Base observation (TH7–TH13)
+
+The nominated base is `335275db0d2047f8f732cf7fc52d538a5bfe8083`. All seven TH7–TH13 scenarios are `new surface`
+at that base; no pre-fix assertion red is manufactured and no cut is staged, and the approved contracts are pinned
+and green on the final bytes.
+
+* **Absence evidence.** On the base revision:
+  `git show 335275db0d2047f8f732cf7fc52d538a5bfe8083:LeanIn/Exe/TracePairing.lean | grep -c '"shape" ::'`
+  reports `0` (no `shape` subcommand dispatch at base);
+  `git show 335275db0d2047f8f732cf7fc52d538a5bfe8083:LeanIn/Test/TracePairing.lean | grep -Ec 'namespace Shapes|shapeLinear|shapeResult|shapeTryCatch|shapeMachineCall|shapeSpawnAwait|shapeFinalizer|shapeTimer|runShape|isKnownShape'`
+  reports `0` (no shape oracle or equivalent exposure under another name); and
+  `git ls-tree -r --name-only 335275db0d2047f8f732cf7fc52d538a5bfe8083 tests/trace-harness/records/ | grep -c 'shape-'`
+  reports `0` (no shape records at base). A base-tree search for the shape trace protocol (`shape-summary`,
+  `shape-step`, `--shape`) also finds no matches.
+* **Detector-validity control.** On the same detectors and base revision:
+  `git show 335275db0d2047f8f732cf7fc52d538a5bfe8083:LeanIn/Exe/TracePairing.lean | grep -c '"pair" ::'`
+  reports `1` and `'"record" ::'` reports `1` (the same dispatch detector finds the existing subcommands), and
+  `git ls-tree -r --name-only 335275db0d2047f8f732cf7fc52d538a5bfe8083 tests/trace-harness/records/ | grep -c 'bufreader-until-straddle.trace'`
+  reports `1` (the same records listing detector finds an existing record). The existing TH1–TH6 contract
+  scenarios and the `record`/`pair` routes are present at base and green on base.
+* **Equivalent-exposure check.** The identifier search covers the seven shape names, `namespace Shapes`, `runShape`
+  and `isKnownShape`, and the protocol search covers `shape-summary`, `shape-step` and `--shape`; no other route
+  at base emits the shape trace format or the `shape-summary|name=<shape>|arms=<n>` line. The shape-specific
+  record `tests/trace-harness/records/shape-<shape>.trace` and the
+  `shape --shape <shape> --side <compiled|cps>` invocation are absent at base under any name.
+
+**Reachability:** `new surface` (all seven scenarios). The approved contracts are pinned and green on the final
+bytes.
+
+## TH7 — linear shape
+
+**Actor.** The fixture driving `.lake/build/bin/tracePair`.
+
+**Boundary.** `tracePair pair` over the committed record `tests/trace-harness/records/shape-linear.trace`,
+replaying the child `.lake/build/bin/tracePair shape --shape linear --side compiled` (clean control) and
+`.lake/build/bin/tracePair shape --shape linear --side cps` (CPS arm); the record header, declared `arms` column,
+replay verdict fields and byte transcript are the observable outcomes.
+
+**Given.** The committed record captured from the compiled side with header
+`trace-record|scenario=shape-linear|base=335275db0d2047f8f732cf7fc52d538a5bfe8083|exit=0|bytes-out=<n>|bytes-err=0`;
+exactly one `trace-column|label=arms|where=shape-summary|name=linear|:arms|value=3`; raw stdout section byte-equal
+to:
+
+```
+shape-step|name=linear|step=step1|value=1
+shape-step|name=linear|step=step2|value=2
+shape-step|name=linear|step=step3|value=3
+shape-summary|name=linear|arms=3
+```
+
+**When.** The fixture runs `nix develop -c bash tests/trace-harness-contract.sh TH7`: it checks the record header,
+declared column, re-extracted column and pinned stdout, runs the clean control pair
+`tracePair pair --record tests/trace-harness/records/shape-linear.trace -- .lake/build/bin/tracePair shape --shape linear --side compiled`,
+then runs the CPS arm pair with `--side cps`; the control is read first.
+
+**Then.** Header fields bind `scenario=shape-linear`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`, `exit=0`,
+decimal `bytes-out` whose extracted raw stdout section has exactly that length, and `bytes-err=0`; exactly one
+`trace-column` line parses to `label=arms`, `where=shape-summary|name=linear|:arms` and decimal `value=3`;
+re-extracting `arms` from the record's own raw stdout by that `where` yields `3`; exactly one record stdout line
+begins with `shape-summary|name=linear|` and equals `shape-summary|name=linear|arms=3`; the record's raw stdout
+section is byte-equal to the pinned transcript above. The compiled clean control pair exits `0` with exactly one
+verdict line binding `verdict=match`, `scenario=shape-linear`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`
+and no `trace-diverge|` lines; the CPS arm pair exits `0` binding the same verdict fields with no divergence
+lines. Missing executable is setup exit `2` naming `nix develop -c lake build tracePair`; missing record is setup
+exit `2` naming the exact capture command for this shape.
+
+**Detector bindings.** Record header parsed by `parse_artifact_header` in named field order (`scenario`, `base`,
+`exit`, `bytes-out`, `bytes-err`); raw stdout extracted by `artifact_stdout` using the header's decimal
+`bytes-out`; `trace-column` line parsed by `parse_ordered` binding `label`, `where`, `value`; column
+re-extraction by `extract_column_value` on the record's raw stdout using the declared `where` (first line
+beginning `shape-summary|name=linear|`, first `arms=` token on that line, decimal required); summary-line
+uniqueness via a line scan for prefix `shape-summary|name=linear|`; pinned transcript comparison via `cmp -s`
+against a fixture-staged expected file; verdict line parsed by `parse_message` with protocol token `trace-pair`,
+required keys exactly `verdict`, `scenario`, `base` (via `check_pair_verdict_base`), values bound by name and
+compared to `match`, `shape-linear`, `335275db0d2047f8f732cf7fc52d538a5bfe8083`; the fixture also asserts no line
+begins with `trace-diverge|` and that the verdict is the only nonempty stdout line.
+
+**Affirmative control, same run.** The pinned expected transcript (nonempty, carrying the named `shape-step`
+lines and the `arms` summary line) is byte-compared with the record's raw stdout; the declared `arms` column is
+independently re-extracted from that same stdout and must equal `3` (proves the extractor found the summary line
+and a decimal value, not an absent line); the compiled-side clean pair runs first through the same verdict
+parser and must exit `0` with `verdict=match` before the CPS arm is read (proves the detector/parser reports a
+match on a matching replay, and a verdict that always diverges fails the control). Existing TH2–TH4 controls
+cover the harness's own divergence reports.
+
+**Mock shape.** None. The fixture stages only the expected-transcript file in its temporary directory; it drives
+the real built `.lake/build/bin/tracePair` executable through `pair` (the harness itself spawns the child as
+usual). The shape bodies use scripted in-process effects only: no network, no child spawn inside the shape, no
+live clock. No fake, no network service, no model.
+
+**Why.** The linear shape's compiled body and hand-written reference CPS body must run the same three sequential
+scripted arms in the same order and emit byte-identical trace lines and equal arm counts.
+
+**Reachability:** `new surface`. **Base observation:** see Base observation (TH7–TH13) above; at base the
+`shape --shape linear --side <compiled|cps>` invocation and `tests/trace-harness/records/shape-linear.trace` are
+absent under any name, while the existing `record`/`pair` routes and records satisfy the detector-validity
+control. **Focused command:** `nix develop -c bash tests/trace-harness-contract.sh TH7` (after
+`nix develop -c lake build tracePair`).
+
+## TH8 — result-bearing shape
+
+**Actor.** The fixture driving `.lake/build/bin/tracePair`.
+
+**Boundary.** `tracePair pair` over the committed record `tests/trace-harness/records/shape-result.trace`,
+replaying `.lake/build/bin/tracePair shape --shape result --side compiled` (clean control) and `--side cps`
+(CPS arm); the record header, declared `arms` column, replay verdict fields and byte transcript are the
+observable outcomes.
+
+**Given.** The committed record captured from the compiled side with header
+`trace-record|scenario=shape-result|base=335275db0d2047f8f732cf7fc52d538a5bfe8083|exit=0|bytes-out=<n>|bytes-err=0`;
+exactly one `trace-column|label=arms|where=shape-summary|name=result|:arms|value=2`; raw stdout section
+byte-equal to:
+
+```
+shape-step|name=result|step=seed|value=20
+shape-step|name=result|step=result|value=42
+shape-summary|name=result|arms=2
+```
+
+**When.** The fixture runs `nix develop -c bash tests/trace-harness-contract.sh TH8`: it checks the record and
+column, runs the clean control pair
+`tracePair pair --record tests/trace-harness/records/shape-result.trace -- .lake/build/bin/tracePair shape --shape result --side compiled`,
+then the CPS arm pair with `--side cps`; the control is read first.
+
+**Then.** Header fields bind `scenario=shape-result`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`, `exit=0`,
+decimal `bytes-out` matching the extracted stdout bytes, and `bytes-err=0`; the declared `arms` column parses
+`label=arms`, `where=shape-summary|name=result|:arms` and decimal `value=2`; re-extracting `arms` from the
+record stdout yields `2`; exactly one record stdout line begins with `shape-summary|name=result|` and equals
+`shape-summary|name=result|arms=2`; the raw stdout section is byte-equal to the pinned transcript above. Both
+pairs exit `0`, each prints exactly one verdict line binding `verdict=match`, `scenario=shape-result`,
+`base=335275db0d2047f8f732cf7fc52d538a5bfe8083`, with the verdict the only nonempty stdout line and no
+`trace-diverge|` lines. Missing executable is setup exit `2` naming `nix develop -c lake build tracePair`;
+missing record is setup exit `2` naming the exact capture command for this shape.
+
+**Detector bindings.** Record header parsed by `parse_artifact_header` in named field order (`scenario`, `base`,
+`exit`, `bytes-out`, `bytes-err`); raw stdout extracted by `artifact_stdout` using the header's decimal
+`bytes-out`; `trace-column` line parsed by `parse_ordered` binding `label`, `where`, `value`; column
+re-extraction by `extract_column_value` on the record's raw stdout using the declared `where` (first line
+beginning `shape-summary|name=result|`, first `arms=` token on that line, decimal required); summary-line
+uniqueness via a line scan for prefix `shape-summary|name=result|`; pinned transcript comparison via `cmp -s`
+against a fixture-staged expected file; verdict line parsed by `parse_message` with protocol token `trace-pair`,
+required keys exactly `verdict`, `scenario`, `base` (via `check_pair_verdict_base`), values bound by name and
+compared to `match`, `shape-result`, `335275db0d2047f8f732cf7fc52d538a5bfe8083`; the fixture also asserts no line
+begins with `trace-diverge|` and that the verdict is the only nonempty stdout line.
+
+**Affirmative control, same run.** The pinned expected transcript (nonempty, carrying the named `shape-step`
+lines and the `arms` summary line) is byte-compared with the record's raw stdout; the declared `arms` column is
+independently re-extracted from that same stdout and must equal `2` (proves the extractor found the summary line
+and a decimal value, not an absent line); the compiled-side clean pair runs first through the same verdict
+parser and must exit `0` with `verdict=match` before the CPS arm is read (proves the detector/parser reports a
+match on a matching replay, and a verdict that always diverges fails the control). Existing TH2–TH4 controls
+cover the harness's own divergence reports.
+
+**Mock shape.** None. The fixture stages only the expected-transcript file in its temporary directory; it drives
+the real built `.lake/build/bin/tracePair` executable through `pair` (the harness itself spawns the child as
+usual). The shape bodies use scripted in-process effects only: no network, no child spawn inside the shape, no
+live clock. No fake, no network service, no model.
+
+**Why.** A result-bearing body must return and print the same computed value on both sides, with byte-identical
+trace lines and equal arm counts.
+
+**Reachability:** `new surface`. **Base observation:** see Base observation (TH7–TH13) above; at base the
+`shape --shape result --side <compiled|cps>` invocation and `tests/trace-harness/records/shape-result.trace` are
+absent under any name, while the existing `record`/`pair` routes and records satisfy the detector-validity
+control. **Focused command:** `nix develop -c bash tests/trace-harness-contract.sh TH8` (after
+`nix develop -c lake build tracePair`).
+
+## TH9 — try/catch shape
+
+**Actor.** The fixture driving `.lake/build/bin/tracePair`.
+
+**Boundary.** `tracePair pair` over the committed record `tests/trace-harness/records/shape-trycatch.trace`,
+replaying `.lake/build/bin/tracePair shape --shape trycatch --side compiled` (clean control) and `--side cps`
+(CPS arm); the record header, declared `arms` column, replay verdict fields and byte transcript are the
+observable outcomes.
+
+**Given.** The committed record captured from the compiled side with header
+`trace-record|scenario=shape-trycatch|base=335275db0d2047f8f732cf7fc52d538a5bfe8083|exit=0|bytes-out=<n>|bytes-err=0`;
+exactly one `trace-column|label=arms|where=shape-summary|name=trycatch|:arms|value=2`; raw stdout section
+byte-equal to:
+
+```
+shape-step|name=trycatch|step=body|value=attempt
+shape-step|name=trycatch|step=catch|value=trycatch-boom
+shape-summary|name=trycatch|arms=2
+```
+
+The typed error is caught by the handler's scripted catch arm; there is no uncaught error line and no non-zero
+exit.
+
+**When.** The fixture runs `nix develop -c bash tests/trace-harness-contract.sh TH9`: it checks the record and
+column, runs the clean control pair
+`tracePair pair --record tests/trace-harness/records/shape-trycatch.trace -- .lake/build/bin/tracePair shape --shape trycatch --side compiled`,
+then the CPS arm pair with `--side cps`; the control is read first.
+
+**Then.** Header fields bind `scenario=shape-trycatch`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`,
+`exit=0`, decimal `bytes-out` matching the extracted stdout bytes, and `bytes-err=0`; the declared `arms` column
+parses `label=arms`, `where=shape-summary|name=trycatch|:arms` and decimal `value=2`; re-extracting `arms` from
+the record stdout yields `2`; exactly one record stdout line begins with `shape-summary|name=trycatch|` and
+equals `shape-summary|name=trycatch|arms=2`; the raw stdout section is byte-equal to the pinned transcript
+above. Both pairs exit `0`, each prints exactly one verdict line binding `verdict=match`,
+`scenario=shape-trycatch`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`, with the verdict the only nonempty
+stdout line and no `trace-diverge|` lines. Missing executable is setup exit `2` naming
+`nix develop -c lake build tracePair`; missing record is setup exit `2` naming the exact capture command for
+this shape.
+
+**Detector bindings.** Record header parsed by `parse_artifact_header` in named field order (`scenario`, `base`,
+`exit`, `bytes-out`, `bytes-err`); raw stdout extracted by `artifact_stdout` using the header's decimal
+`bytes-out`; `trace-column` line parsed by `parse_ordered` binding `label`, `where`, `value`; column
+re-extraction by `extract_column_value` on the record's raw stdout using the declared `where` (first line
+beginning `shape-summary|name=trycatch|`, first `arms=` token on that line, decimal required); summary-line
+uniqueness via a line scan for prefix `shape-summary|name=trycatch|`; pinned transcript comparison via `cmp -s`
+against a fixture-staged expected file; verdict line parsed by `parse_message` with protocol token `trace-pair`,
+required keys exactly `verdict`, `scenario`, `base` (via `check_pair_verdict_base`), values bound by name and
+compared to `match`, `shape-trycatch`, `335275db0d2047f8f732cf7fc52d538a5bfe8083`; the fixture also asserts no
+line begins with `trace-diverge|` and that the verdict is the only nonempty stdout line.
+
+**Affirmative control, same run.** The pinned expected transcript (nonempty, carrying the named `shape-step`
+lines and the `arms` summary line) is byte-compared with the record's raw stdout; the declared `arms` column is
+independently re-extracted from that same stdout and must equal `2` (proves the extractor found the summary line
+and a decimal value, not an absent line); the compiled-side clean pair runs first through the same verdict
+parser and must exit `0` with `verdict=match` before the CPS arm is read (proves the detector/parser reports a
+match on a matching replay, and a verdict that always diverges fails the control). Existing TH2–TH4 controls
+cover the harness's own divergence reports.
+
+**Mock shape.** None. The fixture stages only the expected-transcript file in its temporary directory; it drives
+the real built `.lake/build/bin/tracePair` executable through `pair` (the harness itself spawns the child as
+usual). The shape bodies use scripted in-process effects only: no network, no child spawn inside the shape, no
+live clock. No fake, no network service, no model.
+
+**Why.** A typed throw inside a body must be caught by the handler on both sides, producing the same body and
+catch arms, equal arm counts and a successful exit.
+
+**Reachability:** `new surface`. **Base observation:** see Base observation (TH7–TH13) above; at base the
+`shape --shape trycatch --side <compiled|cps>` invocation and
+`tests/trace-harness/records/shape-trycatch.trace` are absent under any name, while the existing `record`/`pair`
+routes and records satisfy the detector-validity control. **Focused command:**
+`nix develop -c bash tests/trace-harness-contract.sh TH9` (after `nix develop -c lake build tracePair`).
+
+## TH10 — machine-call shape
+
+**Actor.** The fixture driving `.lake/build/bin/tracePair`.
+
+**Boundary.** `tracePair pair` over the committed record `tests/trace-harness/records/shape-machinecall.trace`,
+replaying `.lake/build/bin/tracePair shape --shape machinecall --side compiled` (clean control) and `--side cps`
+(CPS arm); the record header, declared `arms` column, replay verdict fields and byte transcript are the
+observable outcomes.
+
+**Given.** The committed record captured from the compiled side with header
+`trace-record|scenario=shape-machinecall|base=335275db0d2047f8f732cf7fc52d538a5bfe8083|exit=0|bytes-out=<n>|bytes-err=0`;
+exactly one `trace-column|label=arms|where=shape-summary|name=machinecall|:arms|value=3`; raw stdout section
+byte-equal to:
+
+```
+shape-step|name=machinecall|step=parent-before|value=1
+shape-step|name=machinecall|step=child-step|value=5
+shape-step|name=machinecall|step=parent-after|value=5
+shape-summary|name=machinecall|arms=3
+```
+
+**When.** The fixture runs `nix develop -c bash tests/trace-harness-contract.sh TH10`: it checks the record and
+column, runs the clean control pair
+`tracePair pair --record tests/trace-harness/records/shape-machinecall.trace -- .lake/build/bin/tracePair shape --shape machinecall --side compiled`,
+then the CPS arm pair with `--side cps`; the control is read first.
+
+**Then.** Header fields bind `scenario=shape-machinecall`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`,
+`exit=0`, decimal `bytes-out` matching the extracted stdout bytes, and `bytes-err=0`; the declared `arms` column
+parses `label=arms`, `where=shape-summary|name=machinecall|:arms` and decimal `value=3`; re-extracting `arms`
+from the record stdout yields `3`; exactly one record stdout line begins with
+`shape-summary|name=machinecall|` and equals `shape-summary|name=machinecall|arms=3`; the raw stdout section is
+byte-equal to the pinned transcript above. Both pairs exit `0`, each prints exactly one verdict line binding
+`verdict=match`, `scenario=shape-machinecall`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`, with the verdict
+the only nonempty stdout line and no `trace-diverge|` lines. Missing executable is setup exit `2` naming
+`nix develop -c lake build tracePair`; missing record is setup exit `2` naming the exact capture command for
+this shape.
+
+**Detector bindings.** Record header parsed by `parse_artifact_header` in named field order (`scenario`, `base`,
+`exit`, `bytes-out`, `bytes-err`); raw stdout extracted by `artifact_stdout` using the header's decimal
+`bytes-out`; `trace-column` line parsed by `parse_ordered` binding `label`, `where`, `value`; column
+re-extraction by `extract_column_value` on the record's raw stdout using the declared `where` (first line
+beginning `shape-summary|name=machinecall|`, first `arms=` token on that line, decimal required); summary-line
+uniqueness via a line scan for prefix `shape-summary|name=machinecall|`; pinned transcript comparison via
+`cmp -s` against a fixture-staged expected file; verdict line parsed by `parse_message` with protocol token
+`trace-pair`, required keys exactly `verdict`, `scenario`, `base` (via `check_pair_verdict_base`), values bound
+by name and compared to `match`, `shape-machinecall`, `335275db0d2047f8f732cf7fc52d538a5bfe8083`; the fixture
+also asserts no line begins with `trace-diverge|` and that the verdict is the only nonempty stdout line.
+
+**Affirmative control, same run.** The pinned expected transcript (nonempty, carrying the named `shape-step`
+lines and the `arms` summary line) is byte-compared with the record's raw stdout; the declared `arms` column is
+independently re-extracted from that same stdout and must equal `3` (proves the extractor found the summary line
+and a decimal value, not an absent line); the compiled-side clean pair runs first through the same verdict
+parser and must exit `0` with `verdict=match` before the CPS arm is read (proves the detector/parser reports a
+match on a matching replay, and a verdict that always diverges fails the control). Existing TH2–TH4 controls
+cover the harness's own divergence reports.
+
+**Mock shape.** None. The fixture stages only the expected-transcript file in its temporary directory; it drives
+the real built `.lake/build/bin/tracePair` executable through `pair` (the harness itself spawns the child as
+usual). The shape bodies use scripted in-process effects only: no network, no child spawn inside the shape, no
+live clock. No fake, no network service, no model.
+
+**Why.** A machine-call await over a callee (no cell) must run the parent-before, child and parent-after arms in
+the same order with the returned value bound identically on both sides.
+
+**Reachability:** `new surface`. **Base observation:** see Base observation (TH7–TH13) above; at base the
+`shape --shape machinecall --side <compiled|cps>` invocation and
+`tests/trace-harness/records/shape-machinecall.trace` are absent under any name, while the existing
+`record`/`pair` routes and records satisfy the detector-validity control. **Focused command:**
+`nix develop -c bash tests/trace-harness-contract.sh TH10` (after `nix develop -c lake build tracePair`).
+
+## TH11 — spawn-await shape
+
+**Actor.** The fixture driving `.lake/build/bin/tracePair`.
+
+**Boundary.** `tracePair pair` over the committed record `tests/trace-harness/records/shape-spawnawait.trace`,
+replaying `.lake/build/bin/tracePair shape --shape spawnawait --side compiled` (clean control) and `--side cps`
+(CPS arm); the record header, declared `arms` column, replay verdict fields and byte transcript are the
+observable outcomes.
+
+**Given.** The committed record captured from the compiled side with header
+`trace-record|scenario=shape-spawnawait|base=335275db0d2047f8f732cf7fc52d538a5bfe8083|exit=0|bytes-out=<n>|bytes-err=0`;
+exactly one `trace-column|label=arms|where=shape-summary|name=spawnawait|:arms|value=3`; raw stdout section
+byte-equal to:
+
+```
+shape-step|name=spawnawait|step=parent-pre|value=1
+shape-step|name=spawnawait|step=child-step|value=5
+shape-step|name=spawnawait|step=parent-post|value=5
+shape-summary|name=spawnawait|arms=3
+```
+
+The executor is single-worker, so the ordering `parent-pre`, `child-step`, `parent-post` is deterministic.
+
+**When.** The fixture runs `nix develop -c bash tests/trace-harness-contract.sh TH11`: it checks the record and
+column, runs the clean control pair
+`tracePair pair --record tests/trace-harness/records/shape-spawnawait.trace -- .lake/build/bin/tracePair shape --shape spawnawait --side compiled`,
+then the CPS arm pair with `--side cps`; the control is read first.
+
+**Then.** Header fields bind `scenario=shape-spawnawait`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`,
+`exit=0`, decimal `bytes-out` matching the extracted stdout bytes, and `bytes-err=0`; the declared `arms` column
+parses `label=arms`, `where=shape-summary|name=spawnawait|:arms` and decimal `value=3`; re-extracting `arms` from
+the record stdout yields `3`; exactly one record stdout line begins with `shape-summary|name=spawnawait|` and
+equals `shape-summary|name=spawnawait|arms=3`; the raw stdout section is byte-equal to the pinned transcript
+above. Both pairs exit `0`, each prints exactly one verdict line binding `verdict=match`,
+`scenario=shape-spawnawait`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`, with the verdict the only
+nonempty stdout line and no `trace-diverge|` lines. Missing executable is setup exit `2` naming
+`nix develop -c lake build tracePair`; missing record is setup exit `2` naming the exact capture command for
+this shape.
+
+**Detector bindings.** Record header parsed by `parse_artifact_header` in named field order (`scenario`, `base`,
+`exit`, `bytes-out`, `bytes-err`); raw stdout extracted by `artifact_stdout` using the header's decimal
+`bytes-out`; `trace-column` line parsed by `parse_ordered` binding `label`, `where`, `value`; column
+re-extraction by `extract_column_value` on the record's raw stdout using the declared `where` (first line
+beginning `shape-summary|name=spawnawait|`, first `arms=` token on that line, decimal required); summary-line
+uniqueness via a line scan for prefix `shape-summary|name=spawnawait|`; pinned transcript comparison via
+`cmp -s` against a fixture-staged expected file; verdict line parsed by `parse_message` with protocol token
+`trace-pair`, required keys exactly `verdict`, `scenario`, `base` (via `check_pair_verdict_base`), values bound
+by name and compared to `match`, `shape-spawnawait`, `335275db0d2047f8f732cf7fc52d538a5bfe8083`; the fixture
+also asserts no line begins with `trace-diverge|` and that the verdict is the only nonempty stdout line.
+
+**Affirmative control, same run.** The pinned expected transcript (nonempty, carrying the named `shape-step`
+lines and the `arms` summary line) is byte-compared with the record's raw stdout; the declared `arms` column is
+independently re-extracted from that same stdout and must equal `3` (proves the extractor found the summary line
+and a decimal value, not an absent line); the compiled-side clean pair runs first through the same verdict
+parser and must exit `0` with `verdict=match` before the CPS arm is read (proves the detector/parser reports a
+match on a matching replay, and a verdict that always diverges fails the control). Existing TH2–TH4 controls
+cover the harness's own divergence reports.
+
+**Mock shape.** None. The fixture stages only the expected-transcript file in its temporary directory; it drives
+the real built `.lake/build/bin/tracePair` executable through `pair` (the harness itself spawns the child as
+usual). The shape bodies use scripted in-process effects only: no network, no child spawn inside the shape, no
+live clock. No fake, no network service, no model.
+
+**Why.** The spawn-await shape's compiled spawn-awaiter and hand-written reference CPS parent (genuine
+continuation lambda with direct step invocation) must produce the same arms in the same single-worker order and
+the same returned value.
+
+**Reachability:** `new surface`. **Base observation:** see Base observation (TH7–TH13) above; at base the
+`shape --shape spawnawait --side <compiled|cps>` invocation and
+`tests/trace-harness/records/shape-spawnawait.trace` are absent under any name, while the existing
+`record`/`pair` routes and records satisfy the detector-validity control. **Focused command:**
+`nix develop -c bash tests/trace-harness-contract.sh TH11` (after `nix develop -c lake build tracePair`).
+
+## TH12 — finalizer shape
+
+**Actor.** The fixture driving `.lake/build/bin/tracePair`.
+
+**Boundary.** `tracePair pair` over the committed record `tests/trace-harness/records/shape-finalizer.trace`,
+replaying `.lake/build/bin/tracePair shape --shape finalizer --side compiled` (clean control) and `--side cps`
+(CPS arm); the record header, declared `arms` column, replay verdict fields and byte transcript are the
+observable outcomes.
+
+**Given.** The committed record captured from the compiled side with header
+`trace-record|scenario=shape-finalizer|base=335275db0d2047f8f732cf7fc52d538a5bfe8083|exit=0|bytes-out=<n>|bytes-err=0`;
+exactly one `trace-column|label=arms|where=shape-summary|name=finalizer|:arms|value=4`; raw stdout section
+byte-equal to:
+
+```
+shape-step|name=finalizer|step=body-ok|value=ok
+shape-step|name=finalizer|step=fin-ok|value=ok
+shape-step|name=finalizer|step=result|value=ok
+shape-step|name=finalizer|step=body-raise|value=raise
+shape-step|name=finalizer|step=fin-raise|value=ok
+shape-step|name=finalizer|step=error|value=finalizer-raise-boom
+shape-summary|name=finalizer|arms=4
+```
+
+The `result` and `error` lines are recorder lines that do not increment the arm counter; the four scripted arms
+are `body-ok`, `fin-ok`, `body-raise` and `fin-raise`. The compiled side is the documented hand-written
+machine-shaped stand-in using `CompletionOf`, not compiler output, because no finalizer/finally source syntax
+exists at this base; the reference CPS side uses `Task.Async.«finally»`. Four arms and the exact line order above
+are pinned for both sides.
+
+**When.** The fixture runs `nix develop -c bash tests/trace-harness-contract.sh TH12`: it checks the record and
+column, runs the clean control pair
+`tracePair pair --record tests/trace-harness/records/shape-finalizer.trace -- .lake/build/bin/tracePair shape --shape finalizer --side compiled`,
+then the CPS arm pair with `--side cps`; the control is read first.
+
+**Then.** Header fields bind `scenario=shape-finalizer`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`,
+`exit=0`, decimal `bytes-out` matching the extracted stdout bytes, and `bytes-err=0`; the declared `arms` column
+parses `label=arms`, `where=shape-summary|name=finalizer|:arms` and decimal `value=4`; re-extracting `arms` from
+the record stdout yields `4`; exactly one record stdout line begins with `shape-summary|name=finalizer|` and
+equals `shape-summary|name=finalizer|arms=4`; the raw stdout section is byte-equal to the pinned transcript
+above. Both pairs exit `0`, each prints exactly one verdict line binding `verdict=match`,
+`scenario=shape-finalizer`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`, with the verdict the only nonempty
+stdout line and no `trace-diverge|` lines. Missing executable is setup exit `2` naming
+`nix develop -c lake build tracePair`; missing record is setup exit `2` naming the exact capture command for
+this shape.
+
+**Detector bindings.** Record header parsed by `parse_artifact_header` in named field order (`scenario`, `base`,
+`exit`, `bytes-out`, `bytes-err`); raw stdout extracted by `artifact_stdout` using the header's decimal
+`bytes-out`; `trace-column` line parsed by `parse_ordered` binding `label`, `where`, `value`; column
+re-extraction by `extract_column_value` on the record's raw stdout using the declared `where` (first line
+beginning `shape-summary|name=finalizer|`, first `arms=` token on that line, decimal required); summary-line
+uniqueness via a line scan for prefix `shape-summary|name=finalizer|`; pinned transcript comparison via
+`cmp -s` against a fixture-staged expected file; verdict line parsed by `parse_message` with protocol token
+`trace-pair`, required keys exactly `verdict`, `scenario`, `base` (via `check_pair_verdict_base`), values bound
+by name and compared to `match`, `shape-finalizer`, `335275db0d2047f8f732cf7fc52d538a5bfe8083`; the fixture
+also asserts no line begins with `trace-diverge|` and that the verdict is the only nonempty stdout line.
+
+**Affirmative control, same run.** The pinned expected transcript (nonempty, carrying the named `shape-step`
+lines and the `arms` summary line) is byte-compared with the record's raw stdout; the declared `arms` column is
+independently re-extracted from that same stdout and must equal `4` (proves the extractor found the summary line
+and a decimal value, not an absent line); the compiled-side clean pair runs first through the same verdict
+parser and must exit `0` with `verdict=match` before the CPS arm is read (proves the detector/parser reports a
+match on a matching replay, and a verdict that always diverges fails the control). Existing TH2–TH4 controls
+cover the harness's own divergence reports.
+
+**Mock shape.** None. The fixture stages only the expected-transcript file in its temporary directory; it drives
+the real built `.lake/build/bin/tracePair` executable through `pair` (the harness itself spawns the child as
+usual). The shape bodies use scripted in-process effects only: no network, no child spawn inside the shape, no
+live clock. No fake, no network service, no model.
+
+**Why.** A finalizer must run after its body on both the success path and the typed-raise path, with the finalizer
+arm executed and the preserved error reported identically on both sides. The compiled side is the documented M3
+stand-in, not compiler output; M3 replaces it with generated completion-callback code.
+
+**Reachability:** `new surface`. **Base observation:** see Base observation (TH7–TH13) above; at base the
+`shape --shape finalizer --side <compiled|cps>` invocation and
+`tests/trace-harness/records/shape-finalizer.trace` are absent under any name, while the existing
+`record`/`pair` routes and records satisfy the detector-validity control. **Focused command:**
+`nix develop -c bash tests/trace-harness-contract.sh TH12` (after `nix develop -c lake build tracePair`).
+
+## TH13 — timer shape
+
+**Actor.** The fixture driving `.lake/build/bin/tracePair`.
+
+**Boundary.** `tracePair pair` over the committed record `tests/trace-harness/records/shape-timer.trace`,
+replaying `.lake/build/bin/tracePair shape --shape timer --side compiled` (clean control) and `--side cps`
+(CPS arm); the record header, declared `arms` column, replay verdict fields and byte transcript are the
+observable outcomes.
+
+**Given.** The committed record captured from the compiled side with header
+`trace-record|scenario=shape-timer|base=335275db0d2047f8f732cf7fc52d538a5bfe8083|exit=0|bytes-out=<n>|bytes-err=0`;
+exactly one `trace-column|label=arms|where=shape-summary|name=timer|:arms|value=2`; raw stdout section
+byte-equal to:
+
+```
+shape-step|name=timer|step=pre|value=start
+shape-step|name=timer|step=post|value=done
+shape-summary|name=timer|arms=2
+```
+
+The shape is driven under `Runtime.runVirtual` with a fresh `HarnessClock`; the 5 ms deadline advances only
+through the virtual idle step, so no live clock is read. Only `pre` and `post` are recorded arms; the sleep
+itself is not an arm.
+
+**When.** The fixture runs `nix develop -c bash tests/trace-harness-contract.sh TH13`: it checks the record and
+column, runs the clean control pair
+`tracePair pair --record tests/trace-harness/records/shape-timer.trace -- .lake/build/bin/tracePair shape --shape timer --side compiled`,
+then the CPS arm pair with `--side cps`; the control is read first.
+
+**Then.** Header fields bind `scenario=shape-timer`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`, `exit=0`,
+decimal `bytes-out` matching the extracted stdout bytes, and `bytes-err=0`; the declared `arms` column parses
+`label=arms`, `where=shape-summary|name=timer|:arms` and decimal `value=2`; re-extracting `arms` from the record
+stdout yields `2`; exactly one record stdout line begins with `shape-summary|name=timer|` and equals
+`shape-summary|name=timer|arms=2`; the raw stdout section is byte-equal to the pinned transcript above. Both
+pairs exit `0`, each prints exactly one verdict line binding `verdict=match`, `scenario=shape-timer`,
+`base=335275db0d2047f8f732cf7fc52d538a5bfe8083`, with the verdict the only nonempty stdout line and no
+`trace-diverge|` lines. Missing executable is setup exit `2` naming `nix develop -c lake build tracePair`;
+missing record is setup exit `2` naming the exact capture command for this shape.
+
+**Detector bindings.** Record header parsed by `parse_artifact_header` in named field order (`scenario`, `base`,
+`exit`, `bytes-out`, `bytes-err`); raw stdout extracted by `artifact_stdout` using the header's decimal
+`bytes-out`; `trace-column` line parsed by `parse_ordered` binding `label`, `where`, `value`; column
+re-extraction by `extract_column_value` on the record's raw stdout using the declared `where` (first line
+beginning `shape-summary|name=timer|`, first `arms=` token on that line, decimal required); summary-line
+uniqueness via a line scan for prefix `shape-summary|name=timer|`; pinned transcript comparison via `cmp -s`
+against a fixture-staged expected file; verdict line parsed by `parse_message` with protocol token `trace-pair`,
+required keys exactly `verdict`, `scenario`, `base` (via `check_pair_verdict_base`), values bound by name and
+compared to `match`, `shape-timer`, `335275db0d2047f8f732cf7fc52d538a5bfe8083`; the fixture also asserts no
+line begins with `trace-diverge|` and that the verdict is the only nonempty stdout line.
+
+**Affirmative control, same run.** The pinned expected transcript (nonempty, carrying the named `shape-step`
+lines and the `arms` summary line) is byte-compared with the record's raw stdout; the declared `arms` column is
+independently re-extracted from that same stdout and must equal `2` (proves the extractor found the summary line
+and a decimal value, not an absent line); the compiled-side clean pair runs first through the same verdict
+parser and must exit `0` with `verdict=match` before the CPS arm is read (proves the detector/parser reports a
+match on a matching replay, and a verdict that always diverges fails the control). Existing TH2–TH4 controls
+cover the harness's own divergence reports.
+
+**Mock shape.** None. The fixture stages only the expected-transcript file in its temporary directory; it drives
+the real built `.lake/build/bin/tracePair` executable through `pair` (the harness itself spawns the child as
+usual). The shape bodies use scripted in-process effects only: no network, no child spawn inside the shape; the
+timer uses a fresh virtual `HarnessClock` under `Runtime.runVirtual` and reads no live clock. No fake, no network
+service, no model.
+
+**Why.** A sleep through the machine clock path and the reference `Runtime.Time.sleep` must produce the same
+pre-sleep and post-sleep arms on both sides, driven only by the virtual clock's idle deadline.
+
+**Reachability:** `new surface`. **Base observation:** see Base observation (TH7–TH13) above; at base the
+`shape --shape timer --side <compiled|cps>` invocation and `tests/trace-harness/records/shape-timer.trace` are
+absent under any name, while the existing `record`/`pair` routes and records satisfy the detector-validity
+control. **Focused command:** `nix develop -c bash tests/trace-harness-contract.sh TH13` (after
+`nix develop -c lake build tracePair`).
+
+## Shape coverage and limits
+
+**Covered shapes.** The seven shapes `linear` (3 arms), `result` (2), `trycatch` (2), `machinecall` (3),
+`spawnawait` (3), `finalizer` (4) and `timer` (2). Each is paired as a compiled-side body against a hand-written
+reference CPS body over shared scripted in-process effects, producing byte-identical trace lines and equal arm
+counts. The pair runs deterministically on a single-worker executor (`LeanIn.Sched.Executor.new … 1`). The timer
+shape is driven under `Runtime.runVirtual` with a fresh `HarnessClock`, whose virtual idle deadline fires the
+sleep, and reads no live clock; the spawn-await shape is ordered `parent-pre`, `child-step`, `parent-post` on one
+worker.
+
+**Cannot establish / does not cover.**
+
+- Layout or state-constructor/field ordering: only the driven trace bytes and declared arm counts are compared.
+- Paths not exercised by the driven traces.
+- Scheduling order, wall time, multiple carriers, preemption or live-clock behavior.
+- Network, process, socket or external I/O behavior: all effects are scripted in-process and the shapes spawn no
+  child.
+- Native abort / transport-abort channels: only typed `try/catch` through the machine raise channel is driven.
+- Pinned owner-lane delivery (M4) and multi-carrier wake routing.
+- Compiler-emitted finalizer code: the finalizer compiled side is a hand-written machine-shaped stand-in using
+  `CompletionOf`, not compiler output, because no finalizer/finally source syntax exists at this base; M3 replaces
+  it with generated completion-callback code.
+- Completion-callback machine entries, inlining policy, dead-capture behavior and the full emitted declaration
+  surface (M3); the oracle checks trace equivalence of the seven driven bodies, not `.lake` source layout.
+
 ## Record capture commands
 
 The two committed demonstration records are captured by the harness itself during implementation, on driver
@@ -441,6 +1032,34 @@ sources byte-identical to base, and committed under `tests/trace-harness/records
 The record header names the base revision as provenance; replay on a ported tree is expected to match it only
 while the ports preserve the observable trace, and a mismatch is the harness's intended failure.
 
+The seven shape records are captured by the harness itself from the compiled side at base
+`335275db0d2047f8f732cf7fc52d538a5bfe8083`, one per shape, and committed under `tests/trace-harness/records/`:
+
+```
+.lake/build/bin/tracePair record --scenario shape-linear --base 335275db0d2047f8f732cf7fc52d538a5bfe8083 --out tests/trace-harness/records/shape-linear.trace --column 'arms=shape-summary|name=linear|:arms' -- .lake/build/bin/tracePair shape --shape linear --side compiled
+.lake/build/bin/tracePair record --scenario shape-result --base 335275db0d2047f8f732cf7fc52d538a5bfe8083 --out tests/trace-harness/records/shape-result.trace --column 'arms=shape-summary|name=result|:arms' -- .lake/build/bin/tracePair shape --shape result --side compiled
+.lake/build/bin/tracePair record --scenario shape-trycatch --base 335275db0d2047f8f732cf7fc52d538a5bfe8083 --out tests/trace-harness/records/shape-trycatch.trace --column 'arms=shape-summary|name=trycatch|:arms' -- .lake/build/bin/tracePair shape --shape trycatch --side compiled
+.lake/build/bin/tracePair record --scenario shape-machinecall --base 335275db0d2047f8f732cf7fc52d538a5bfe8083 --out tests/trace-harness/records/shape-machinecall.trace --column 'arms=shape-summary|name=machinecall|:arms' -- .lake/build/bin/tracePair shape --shape machinecall --side compiled
+.lake/build/bin/tracePair record --scenario shape-spawnawait --base 335275db0d2047f8f732cf7fc52d538a5bfe8083 --out tests/trace-harness/records/shape-spawnawait.trace --column 'arms=shape-summary|name=spawnawait|:arms' -- .lake/build/bin/tracePair shape --shape spawnawait --side compiled
+.lake/build/bin/tracePair record --scenario shape-finalizer --base 335275db0d2047f8f732cf7fc52d538a5bfe8083 --out tests/trace-harness/records/shape-finalizer.trace --column 'arms=shape-summary|name=finalizer|:arms' -- .lake/build/bin/tracePair shape --shape finalizer --side compiled
+.lake/build/bin/tracePair record --scenario shape-timer --base 335275db0d2047f8f732cf7fc52d538a5bfe8083 --out tests/trace-harness/records/shape-timer.trace --column 'arms=shape-summary|name=timer|:arms' -- .lake/build/bin/tracePair shape --shape timer --side compiled
+```
+
+Each shape record header carries `scenario=shape-<shape>`, `base=335275db0d2047f8f732cf7fc52d538a5bfe8083`,
+`exit=0`, a decimal `bytes-out`, `bytes-err=0`, and exactly one
+`trace-column|label=arms|where=shape-summary|name=<shape>|:arms|value=<n>` line whose `<n>` is the shape's arm
+count:
+
+| shape | arms `<n>` |
+| --- | --- |
+| `linear` | 3 |
+| `result` | 2 |
+| `trycatch` | 2 |
+| `machinecall` | 3 |
+| `spawnawait` | 3 |
+| `finalizer` | 4 |
+| `timer` | 2 |
+
 ## Limits
 
 * The harness compares observable child I/O, exit status and declared stdout fields; it does not observe
@@ -451,3 +1070,5 @@ while the ports preserve the observable trace, and a mismatch is the harness's i
 * Records are captured from local executables with direct binary invocation; `lake exe` is not part of the trace
   boundary because its build-replay stderr and toolchain banner are not the program's output.
 * No scenario reaches a network service, language model or live clock.
+* The shape oracle's covered shapes and its cannot-cover list are stated in Shape coverage and limits; the oracle
+  compares only the seven driven traces and declared arm counts.

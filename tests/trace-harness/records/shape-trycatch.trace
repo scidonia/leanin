@@ -1,0 +1,13 @@
+trace-record|scenario=shape-trycatch|base=335275db0d2047f8f732cf7fc52d538a5bfe8083|exit=0|bytes-out=140|bytes-err=0
+trace-arg|0|.lake/build/bin/tracePair
+trace-arg|1|shape
+trace-arg|2|--shape
+trace-arg|3|trycatch
+trace-arg|4|--side
+trace-arg|5|compiled
+trace-column|label=arms|where=shape-summary|name=trycatch|:arms|value=2
+trace-stdout
+shape-step|name=trycatch|step=body|value=attempt
+shape-step|name=trycatch|step=catch|value=trycatch-boom
+shape-summary|name=trycatch|arms=2
+trace-stderr

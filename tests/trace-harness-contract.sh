@@ -11,11 +11,19 @@
 #   nix develop -c bash tests/trace-harness-contract.sh TH4
 #   nix develop -c bash tests/trace-harness-contract.sh TH5
 #   nix develop -c bash tests/trace-harness-contract.sh TH6
+#   nix develop -c bash tests/trace-harness-contract.sh TH7
+#   nix develop -c bash tests/trace-harness-contract.sh TH8
+#   nix develop -c bash tests/trace-harness-contract.sh TH9
+#   nix develop -c bash tests/trace-harness-contract.sh TH10
+#   nix develop -c bash tests/trace-harness-contract.sh TH11
+#   nix develop -c bash tests/trace-harness-contract.sh TH12
+#   nix develop -c bash tests/trace-harness-contract.sh TH13
 #
 # The fixture drives the public `tracePair` executable only. TH1-TH4 stage a bash fake driver in a temporary
 # directory (argument `good|bytes|count|loss`), record it, and pair it; TH5-TH6 pair two committed records of
-# existing drivers through their built binaries. No network service, model or live clock is reached; the only
-# inputs are local temporary files and the drivers themselves.
+# existing drivers through their built binaries; TH7-TH13 pair the seven shape records through the built
+# `tracePair` shape subcommand. No network service, model or live clock is reached; the only inputs are local
+# temporary files and the drivers themselves.
 #
 # Exit statuses classify a run exactly:
 #   0   the scenario's Then holds
@@ -39,6 +47,8 @@ cd "$repo_root" || {
 
 readonly WATCHDOG="${LEANIN_WATCHDOG:-60}"
 readonly BASE_REV="6a7559941ef82575429410f585c5abc7a54d3b5f"
+readonly SHAPE_BASE_REV="335275db0d2047f8f732cf7fc52d538a5bfe8083"
+readonly SHAPE_RECORD_PREFIX="tests/trace-harness/records/shape-"
 readonly EXE=".lake/build/bin/tracePair"
 readonly BUFREADER_EXE=".lake/build/bin/bufReaderTest"
 readonly SELFSTDIO_EXE=".lake/build/bin/selfStdioLineTest"
@@ -83,10 +93,10 @@ sigkill_terminated() {
 }
 
 case "$scenario" in
-TH1 | TH2 | TH3 | TH4 | TH5 | TH6) ;;
+TH1 | TH2 | TH3 | TH4 | TH5 | TH6 | TH7 | TH8 | TH9 | TH10 | TH11 | TH12 | TH13) ;;
 *)
   setup_error "expected one scenario id" \
-    "usage: nix develop -c bash tests/trace-harness-contract.sh <TH1|TH2|TH3|TH4|TH5|TH6>"
+    "usage: nix develop -c bash tests/trace-harness-contract.sh <TH1|TH2|TH3|TH4|TH5|TH6|TH7|TH8|TH9|TH10|TH11|TH12|TH13>"
   ;;
 esac
 
@@ -515,6 +525,91 @@ check_pair_verdict() {
     then_failed "$what: verdict base=[${MSG[base]}], expected $BASE_REV (line: [$line])"
 }
 
+# check_pair_verdict_base <file> <scenario> <expected verdict> <expected base> <what> — the additive
+# shape-summary helper: the same single-verdict-line parse as check_pair_verdict, with a caller-named base.
+check_pair_verdict_base() {
+  local file="$1" id="$2" want="$3" expected_base="$4" what="$5" line
+  select_unique_line "$file" "trace-pair|" ||
+    then_failed "$what: expected exactly one trace-pair| verdict line" "stdout: [$(text_of "$file")]"
+  line="$SELECTED"
+  parse_message "$line" trace-pair ||
+    then_failed "$what: malformed trace-pair verdict line: [$line]"
+  require_msg_keys "$what verdict line" verdict scenario base ||
+    then_failed "$what: verdict line must carry exactly verdict, scenario and base: [$line]"
+  [ "${MSG[verdict]}" = "$want" ] ||
+    then_failed "$what: verdict=[${MSG[verdict]}], expected $want (line: [$line])"
+  [ "${MSG[scenario]}" = "$id" ] ||
+    then_failed "$what: verdict scenario=[${MSG[scenario]}], expected $id (line: [$line])"
+  [ "${MSG[base]}" = "$expected_base" ] ||
+    then_failed "$what: verdict base=[${MSG[base]}], expected $expected_base (line: [$line])"
+}
+
+# write_shape_expected_stdout <shape> <outfile> — stage the pinned expected transcript for one shape.
+write_shape_expected_stdout() {
+  local shape="$1" outfile="$2"
+  case "$shape" in
+  linear)
+    printf '%s\n' \
+      'shape-step|name=linear|step=step1|value=1' \
+      'shape-step|name=linear|step=step2|value=2' \
+      'shape-step|name=linear|step=step3|value=3' \
+      'shape-summary|name=linear|arms=3' >"$outfile" ||
+      setup_error "cannot stage the expected transcript for shape [$shape]"
+    ;;
+  result)
+    printf '%s\n' \
+      'shape-step|name=result|step=seed|value=20' \
+      'shape-step|name=result|step=result|value=42' \
+      'shape-summary|name=result|arms=2' >"$outfile" ||
+      setup_error "cannot stage the expected transcript for shape [$shape]"
+    ;;
+  trycatch)
+    printf '%s\n' \
+      'shape-step|name=trycatch|step=body|value=attempt' \
+      'shape-step|name=trycatch|step=catch|value=trycatch-boom' \
+      'shape-summary|name=trycatch|arms=2' >"$outfile" ||
+      setup_error "cannot stage the expected transcript for shape [$shape]"
+    ;;
+  machinecall)
+    printf '%s\n' \
+      'shape-step|name=machinecall|step=parent-before|value=1' \
+      'shape-step|name=machinecall|step=child-step|value=5' \
+      'shape-step|name=machinecall|step=parent-after|value=5' \
+      'shape-summary|name=machinecall|arms=3' >"$outfile" ||
+      setup_error "cannot stage the expected transcript for shape [$shape]"
+    ;;
+  spawnawait)
+    printf '%s\n' \
+      'shape-step|name=spawnawait|step=parent-pre|value=1' \
+      'shape-step|name=spawnawait|step=child-step|value=5' \
+      'shape-step|name=spawnawait|step=parent-post|value=5' \
+      'shape-summary|name=spawnawait|arms=3' >"$outfile" ||
+      setup_error "cannot stage the expected transcript for shape [$shape]"
+    ;;
+  finalizer)
+    printf '%s\n' \
+      'shape-step|name=finalizer|step=body-ok|value=ok' \
+      'shape-step|name=finalizer|step=fin-ok|value=ok' \
+      'shape-step|name=finalizer|step=result|value=ok' \
+      'shape-step|name=finalizer|step=body-raise|value=raise' \
+      'shape-step|name=finalizer|step=fin-raise|value=ok' \
+      'shape-step|name=finalizer|step=error|value=finalizer-raise-boom' \
+      'shape-summary|name=finalizer|arms=4' >"$outfile" ||
+      setup_error "cannot stage the expected transcript for shape [$shape]"
+    ;;
+  timer)
+    printf '%s\n' \
+      'shape-step|name=timer|step=pre|value=start' \
+      'shape-step|name=timer|step=post|value=done' \
+      'shape-summary|name=timer|arms=2' >"$outfile" ||
+      setup_error "cannot stage the expected transcript for shape [$shape]"
+    ;;
+  *)
+    setup_error "unknown shape [$shape] for expected transcript staging"
+    ;;
+  esac
+}
+
 # --- TH1 — record->pair wiring over a scripted fake with canned stdin ------------------------------
 
 th1() {
@@ -811,6 +906,114 @@ th6() {
   check_pair_verdict "$out" selfstdio-sl1 match "TH6 pair"
 }
 
+# --- TH7-TH13 — shared shape-record scenario ------------------------------------------------------
+
+shape_scenario() {
+  local id="$1" shape="$2" expected_arms="$3"
+  local dir="$tmp/$id" rec="${SHAPE_RECORD_PREFIX}${shape}.trace"
+  local ctrl_out="$dir/control.out" ctrl_err="$dir/control.err"
+  local cps_out="$dir/cps.out" cps_err="$dir/cps.err"
+  local line declared_arms where_col summary_prefix summary_count=0 summary_line=""
+  local -a cols=()
+  mkdir -p "$dir" || setup_error "$id: cannot create the scenario directory"
+
+  [ -f "$rec" ] || setup_error "$id: missing committed record: $rec" \
+    ".lake/build/bin/tracePair record --scenario shape-$shape --base $SHAPE_BASE_REV --out $rec --column 'arms=shape-summary|name=$shape|:arms' -- .lake/build/bin/tracePair shape --shape $shape --side compiled"
+
+  parse_artifact_header "$rec" ||
+    setup_error "$id: committed record header is missing or malformed: [$rec]" \
+      "observed first line: [$(head -n1 "$rec" 2>/dev/null || true)]"
+  [ "$ART_SCENARIO" = "shape-$shape" ] ||
+    setup_error "$id: record header scenario=[$ART_SCENARIO], expected shape-$shape" "record: $rec"
+  [ "$ART_BASE" = "$SHAPE_BASE_REV" ] ||
+    setup_error "$id: record header base=[$ART_BASE], expected $SHAPE_BASE_REV" "record: $rec"
+  [ "$ART_EXIT" = 0 ] ||
+    setup_error "$id: record header exit=[$ART_EXIT], expected 0" "record: $rec"
+  is_decimal "$ART_BYTES_OUT" ||
+    setup_error "$id: record header bytes-out=[$ART_BYTES_OUT] is not decimal" "record: $rec"
+  is_decimal "$ART_BYTES_ERR" ||
+    setup_error "$id: record header bytes-err=[$ART_BYTES_ERR] is not decimal" "record: $rec"
+  [ "$ART_BYTES_ERR" = 0 ] ||
+    setup_error "$id: record header bytes-err=[$ART_BYTES_ERR], expected 0" "record: $rec"
+  artifact_stdout "$rec" "$ART_BYTES_OUT" "$dir/record.stdout" ||
+    setup_error "$id: record artifact stdout section does not match header bytes-out=$ART_BYTES_OUT" "record: $rec"
+
+  mapfile -t cols < <(artifact_column_lines "$rec")
+  [ "${#cols[@]}" -eq 1 ] ||
+    setup_error "$id: committed record must declare exactly one trace-column line, found ${#cols[@]}" "record: $rec"
+  line="${cols[0]}"
+  parse_ordered "$line" "trace-column|" label where value ||
+    setup_error "$id: malformed trace-column line: [$line]" "record: $rec"
+  [ "$P_label" = arms ] ||
+    setup_error "$id: trace-column label=[$P_label], expected arms (line: [$line])" "record: $rec"
+  where_col="$P_where"
+  declared_arms="$P_value"
+  [ "$where_col" = "shape-summary|name=$shape|:arms" ] ||
+    setup_error "$id: trace-column where=[$where_col], expected shape-summary|name=$shape|:arms (line: [$line])" "record: $rec"
+  is_decimal "$declared_arms" ||
+    setup_error "$id: trace-column value=[$declared_arms] is not decimal (line: [$line])" "record: $rec"
+  [ "$declared_arms" = "$expected_arms" ] ||
+    setup_error "$id: trace-column value=[$declared_arms], expected $expected_arms (line: [$line])" "record: $rec"
+
+  extract_column_value "$dir/record.stdout" "$where_col" ||
+    setup_error "$id: cannot re-extract column [arms] from the record stdout section: $EXTRACT_ERROR" "record: $rec"
+  [ "$COL_VALUE" = "$declared_arms" ] ||
+    setup_error "$id: record-integrity mismatch for column [arms]: declared [$declared_arms] re-extracted [$COL_VALUE]" "record: $rec"
+  [ "$COL_VALUE" = "$expected_arms" ] ||
+    setup_error "$id: re-extracted arms=[$COL_VALUE], expected $expected_arms" "record: $rec"
+
+  summary_prefix="shape-summary|name=$shape|"
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    case "$line" in
+    "$summary_prefix"*)
+      summary_count=$((summary_count + 1))
+      summary_line="$line"
+      ;;
+    esac
+  done < "$dir/record.stdout"
+  [ "$summary_count" -eq 1 ] ||
+    setup_error "$id: expected exactly one record stdout line beginning with [$summary_prefix], found $summary_count" "record: $rec"
+  [ "$summary_line" = "${summary_prefix}arms=$expected_arms" ] ||
+    setup_error "$id: summary line=[$summary_line], expected ${summary_prefix}arms=$expected_arms" "record: $rec"
+
+  write_shape_expected_stdout "$shape" "$dir/expected.stdout"
+  cmp -s "$dir/expected.stdout" "$dir/record.stdout" ||
+    setup_error "$id: recorded transcript is not the pinned expected trace for shape [$shape]" \
+      "expected: [$(text_of "$dir/expected.stdout")]" \
+      "observed: [$(text_of "$dir/record.stdout")]"
+
+  run_bounded "$ctrl_out" "$ctrl_err" "$SELF" pair --record "$rec" -- "$SELF" shape --shape "$shape" --side compiled
+  expect_pair_zero "$id clean-pair control arm" "$SUBJECT_RC" "$ctrl_out" "$ctrl_err"
+  check_pair_verdict_base "$ctrl_out" "shape-$shape" match "$SHAPE_BASE_REV" "$id clean-pair control arm"
+  [ "$(grep -c . "$ctrl_out")" -eq 1 ] ||
+    then_failed "$id clean-pair control arm: expected exactly one nonempty stdout line (the verdict)" \
+      "stdout: [$(text_of "$ctrl_out")]"
+  if grep -q '^trace-diverge|' "$ctrl_out"; then
+    then_failed "$id clean-pair control arm: unexpected trace-diverge line" \
+      "stdout: [$(text_of "$ctrl_out")]"
+  fi
+
+  run_bounded "$cps_out" "$cps_err" "$SELF" pair --record "$rec" -- "$SELF" shape --shape "$shape" --side cps
+  expect_pair_zero "$id CPS arm" "$SUBJECT_RC" "$cps_out" "$cps_err"
+  check_pair_verdict_base "$cps_out" "shape-$shape" match "$SHAPE_BASE_REV" "$id CPS arm"
+  [ "$(grep -c . "$cps_out")" -eq 1 ] ||
+    then_failed "$id CPS arm: expected exactly one nonempty stdout line (the verdict)" \
+      "stdout: [$(text_of "$cps_out")]"
+  if grep -q '^trace-diverge|' "$cps_out"; then
+    then_failed "$id CPS arm: unexpected trace-diverge line" \
+      "stdout: [$(text_of "$cps_out")]"
+  fi
+}
+
+th7() { shape_scenario TH7 linear 3; }
+th8() { shape_scenario TH8 result 2; }
+th9() { shape_scenario TH9 trycatch 2; }
+th10() { shape_scenario TH10 machinecall 3; }
+th11() { shape_scenario TH11 spawnawait 3; }
+th12() { shape_scenario TH12 finalizer 4; }
+th13() { shape_scenario TH13 timer 2; }
+
 case "$scenario" in
 TH1) th1 ;;
 TH2) th2 ;;
@@ -818,5 +1021,12 @@ TH3) th3 ;;
 TH4) th4 ;;
 TH5) th5 ;;
 TH6) th6 ;;
+TH7) th7 ;;
+TH8) th8 ;;
+TH9) th9 ;;
+TH10) th10 ;;
+TH11) th11 ;;
+TH12) th12 ;;
+TH13) th13 ;;
 esac
 note "trace-harness-contract: $scenario ok"

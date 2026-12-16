@@ -1,0 +1,14 @@
+trace-record|scenario=shape-linear|base=335275db0d2047f8f732cf7fc52d538a5bfe8083|exit=0|bytes-out=159|bytes-err=0
+trace-arg|0|.lake/build/bin/tracePair
+trace-arg|1|shape
+trace-arg|2|--shape
+trace-arg|3|linear
+trace-arg|4|--side
+trace-arg|5|compiled
+trace-column|label=arms|where=shape-summary|name=linear|:arms|value=3
+trace-stdout
+shape-step|name=linear|step=step1|value=1
+shape-step|name=linear|step=step2|value=2
+shape-step|name=linear|step=step3|value=3
+shape-summary|name=linear|arms=3
+trace-stderr
