@@ -5142,8 +5142,10 @@ import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
 import LeanIn.Async
+import LeanIn.Task.Sync
 
 open LeanIn
+open LeanIn.Task.Sync
 
 namespace Sc31Caller
 
@@ -5322,9 +5324,9 @@ async def amTimeoutJoinBody (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
 -- Render a receive result and a raced receive result (the channel clause's outcome field).
 def recvText (r : LeanIn.Task.Sync.RecvResult Nat) : String :=
   match r with
-  | .value v => s!"value:{v}"
-  | .empty => "empty"
-  | .closed => "closed"
+  | LeanIn.Task.Sync.RecvResult.value v => s!"value:{v}"
+  | LeanIn.Task.Sync.RecvResult.empty => "empty"
+  | LeanIn.Task.Sync.RecvResult.closed => "closed"
 
 def recvOutcomeText (r : Option (LeanIn.Task.Sync.RecvResult Nat)) : String :=
   match r with
@@ -5353,9 +5355,9 @@ async def amTimeoutChannelBody (u : Unit) (push : LeanIn.Task.Item → BaseIO Un
   let sent2 := await (LeanIn.Async.awaitOp push (Channel.send ch 42))
   let sent2Text :=
     match sent2 with
-    | .sent => "sent"
-    | .full => "full"
-    | .closed => "closed"
+    | LeanIn.Task.Sync.SendResult.sent => "sent"
+    | LeanIn.Task.Sync.SendResult.full => "full"
+    | LeanIn.Task.Sync.SendResult.closed => "closed"
   (do
     let wonAtOpt ← wonAtRef.atomically do get
     let pendingOpt ← pendingRef.atomically do get
