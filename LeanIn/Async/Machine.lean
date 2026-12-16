@@ -32,9 +32,11 @@ The LeanIn adapter stays where it was: `LeanIn.Async.Op.leanIn` builds the inter
 namespace LeanIn.Async
 
 /-- The two terminal channels of a compiled machine: a successful result and a raise of the machine's
-raise type `ε`. The callback syntax exposes this continuation directly; a result-bearing `async def`
-hides it behind the entry its backend generates. An abort is not one of these channels: it travels
-through the internal `AbortDestination` below. -/
+raise type `ε`. The callback syntax exposes this continuation directly: a compiled callback machine takes
+the done and fail continuations as direct `R → IO Unit` / `ε → IO Unit` parameters and constructs no
+`CompletionOf` value, while a result-bearing `async def` hides the record behind the entry its backend
+generates. `CompletionOf`'s public two-field shape is unchanged. An abort is not one of these channels: it
+travels through the internal `AbortDestination` below. -/
 structure CompletionOf (ε : Type) (α : Type) where
   /-- Deliver the machine's result. -/
   done : α → IO Unit

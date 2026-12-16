@@ -12536,6 +12536,370 @@ def vmErrorsRaisePair (args : List String) : IO UInt32 := do
       rec.finish
       return 0
 
+/-! ## Machine-composition contracts (`--machine-composition <case> --side <compiled|reference>`) -/
+
+/-- The raise vocabulary of the machine-composition contract driver. -/
+inductive McSessionError where
+  | callbackRefused
+  | calleeRefused
+  | sessionRefused
+  | teardownRefused
+
+instance : LeanIn.Runtime.IntoRaise McSessionError where
+  ofIOError _ := .sessionRefused
+
+instance : LeanIn.Runtime.OutOfRaise McSessionError where
+  toIOError
+    | .callbackRefused => .userError "McSessionError.callbackRefused"
+    | .calleeRefused => .userError "McSessionError.calleeRefused"
+    | .sessionRefused => .userError "McSessionError.sessionRefused"
+    | .teardownRefused => .userError "McSessionError.teardownRefused"
+
+/-- Render a typed failure for a driver diagnostic. -/
+def mcErrorName : McSessionError → String
+  | .callbackRefused => "callbackRefused"
+  | .calleeRefused => "calleeRefused"
+  | .sessionRefused => "sessionRefused"
+  | .teardownRefused => "teardownRefused"
+
+/-- The deliverable handle value the scripted reap slot may carry. -/
+structure McHandle where
+  label : String
+  deriving Inhabited
+
+/-- Which side of a machine-composition pairing case to run. -/
+inductive McPairSide where
+  | compiled
+  | reference
+
+/-- Parse a `--side` value. -/
+def McPairSide.parse? : String → Option McPairSide
+  | "compiled" => some .compiled
+  | "reference" => some .reference
+  | _ => none
+
+/-- The in-process trace recorder shared by both sides: one `mccomposition-step` line per recorded
+label/value and one arm per line, then one `mccomposition-summary` line carrying the count. The side
+is never printed. -/
+structure McRecorder where
+  caseName : String
+  arms : IO.Ref Nat
+
+namespace McRecorder
+
+def new (caseName : String) : IO McRecorder := do
+  pure { caseName := caseName, arms := ← IO.mkRef 0 }
+
+def record (rec : McRecorder) (label value : String) : IO Unit := do
+  IO.println s!"mccomposition-step|case={rec.caseName}|step={label}|value={value}"
+  (← IO.getStdout).flush
+  rec.arms.modify (· + 1)
+
+def finish (rec : McRecorder) : IO Unit := do
+  let arms ← rec.arms.get
+  IO.println s!"mccomposition-summary|case={rec.caseName}|arms={arms}"
+  (← IO.getStdout).flush
+
+end McRecorder
+
+/-- One scripted in-process effect arm: record its label/value and deliver the value. No network,
+process or live clock is reached. -/
+def mcArm (rec : McRecorder) (label value : String) : IO String := do
+  rec.record label value
+  pure value
+
+/-- Driver-local public-API join await: `Join` is not machine-awaitable, so a `Task.Async` waits on
+`Join.value?`/`Join.onReady` and is passed to `Machine.awaitOp`. -/
+def mcJoinAwait {α : Type} (j : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => do
+    match ← LeanIn.Task.Join.value? j with
+    | some v => k v ctx
+    | none => LeanIn.Task.Join.onReady j ctx k⟩
+
+/-- Compiled Process.reap-shaped host: `callback reap` awaits the publication join, cancels the
+internal task on `push`, awaits its settlement, reads the slot, returns on `none` or records the
+teardown refusal and throws `McSessionError.teardownRefused` on a delivered handle. -/
+async def mcReapHost (c : Unit) (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : McRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback reap : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (mcJoinAwait pubCell))
+    match published with
+    | some publishedTask =>
+        let activeTask : LeanIn.Task.Task Unit := publishedTask
+        let _join : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (mcArm rec "join-wait" "published-task")))
+        let _cancel : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            LeanIn.Task.Task.cancel activeTask push ()
+            mcArm rec "task-cancel" "requested"))
+        let _settledValue : Unit := await
+          (LeanIn.Async.awaitOp push (mcJoinAwait activeTask.cell))
+        let _settled : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (mcArm rec "task-settled" "settled")))
+        let handle? : Option McHandle := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            let held ← slot.get
+            match held with
+            | none =>
+                rec.record "slot-read" "none"
+                pure none
+            | some _ =>
+                rec.record "slot-read" "handle"
+                pure held))
+        match handle? with
+        | none =>
+            let _returned : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (mcArm rec "reap-return" "clean")))
+            return ()
+        | some _ =>
+            let _teardown : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (mcArm rec "teardown" "refused")))
+            throw McSessionError.teardownRefused
+    | none =>
+        throw McSessionError.sessionRefused
+  await (callback reap)
+  let _hostDone : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mcArm rec "host-done" "completed")))
+  return ()
+
+/-- Reference CPS Process.reap-shaped body over the same scripted effects and recorder. -/
+def mcReapRef (u : Unit) (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : McRecorder) : LeanIn.Task.EAsync McSessionError Unit := do
+  let _unit := u
+  let published : Option (LeanIn.Task.Task Unit) ← LeanIn.Task.EAsync.ofAsync (mcJoinAwait pubCell)
+  match published with
+  | some activeTask =>
+      let _join : String ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO (mcArm rec "join-wait" "published-task"))
+      let _cancel : String ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO do
+          LeanIn.Task.Task.cancel activeTask push ()
+          mcArm rec "task-cancel" "requested")
+      let _settledValue : Unit ← LeanIn.Task.EAsync.ofAsync (mcJoinAwait activeTask.cell)
+      let _settled : String ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO (mcArm rec "task-settled" "settled"))
+      let handle? : Option McHandle ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO do
+          let held ← slot.get
+          match held with
+          | none =>
+              rec.record "slot-read" "none"
+              pure none
+          | some _ =>
+              rec.record "slot-read" "handle"
+              pure held)
+      match handle? with
+      | none =>
+          let _returned : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (mcArm rec "reap-return" "clean"))
+          let _done : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (mcArm rec "host-done" "completed"))
+          pure ()
+      | some _ =>
+          let _teardown : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (mcArm rec "teardown" "refused"))
+          throw McSessionError.teardownRefused
+  | none =>
+      throw McSessionError.sessionRefused
+
+/-- Scripted publication join, task handle and slot for one reap side. -/
+private def mcReapSetup (caseName : String) :
+    IO (LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)) × IO.Ref (Option McHandle)) := do
+  let taskJoin ← LeanIn.Task.Join.resolved (α := Unit) ()
+  let token ← LeanIn.Task.Cancel.new
+  let activeTask : LeanIn.Task.Task Unit := ⟨taskJoin, token⟩
+  let pubCell ← LeanIn.Task.Join.resolved (α := Option (LeanIn.Task.Task Unit)) (some activeTask)
+  let slot ← match caseName with
+    | "reap-clean" => IO.mkRef (none : Option McHandle)
+    | _ => IO.mkRef (some (McHandle.mk "handle"))
+  pure (pubCell, slot)
+
+/-- Run one compiled or reference reap case on a fresh single-carrier executor. -/
+private def runMcReap (caseName : String) (side : McPairSide) (rec : McRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let (pubCell, slot) ← mcReapSetup caseName
+  let outcome ← match side with
+    | .compiled => LeanIn.Runtime.run e (mcReapHost () pubCell slot push rec)
+    | .reference => LeanIn.Runtime.run e (mcReapRef () pubCell slot push rec)
+  match caseName, outcome with
+  | "reap-clean", .ok () => pure ()
+  | "reap-clean", .error err =>
+      throw (IO.userError s!"machine-composition: reap-clean: failed with {mcErrorName err}")
+  | "reap-teardown", .ok () =>
+      throw (IO.userError "machine-composition: reap-teardown: completed instead of failing")
+  | "reap-teardown", .error err =>
+      match err with
+      | McSessionError.teardownRefused => rec.record "host-failed" "teardownRefused"
+      | _ => throw (IO.userError
+          s!"machine-composition: reap-teardown: unexpected failure {mcErrorName err}")
+  | _, _ =>
+      throw (IO.userError s!"machine-composition: unknown reap case {caseName}")
+
+/-- A same-family callee machine throwing `McSessionError.calleeRefused`. -/
+async def mcRaiseCallee (c : Unit) : Unit raises McSessionError := do
+  let _unit := c
+  throw McSessionError.calleeRefused
+
+/-- A host whose callback throws the enclosing `McSessionError` directly. -/
+async def mcRaiseDirectHost (c : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : McRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback failDirect : Unit := do
+    throw McSessionError.callbackRefused
+  await (callback failDirect)
+  let _after : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mcArm rec "direct-after" "continued")))
+  return ()
+
+/-- A host whose callback awaits a same-family callee that throws `calleeRefused`. -/
+async def mcRaiseCalleeHost (c : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : McRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback viaCallee : Unit := do
+    await (mcRaiseCallee.run ())
+    return ()
+  await (callback viaCallee)
+  let _after : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mcArm rec "callee-after" "continued")))
+  return ()
+
+/-- A clean affirmative-control host whose callback returns and whose continuation runs. -/
+async def mcRaiseCleanHost (c : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : McRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback clean : Unit := do
+    return ()
+  await (callback clean)
+  let _after : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mcArm rec "clean-after-callback" "returned")))
+  return ()
+
+/-- Run the three raise-share hosts through the public runner, matching outcomes by constructor. -/
+private def runMcRaiseShare (rec : McRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let direct ← LeanIn.Runtime.run e (mcRaiseDirectHost () push rec)
+  match direct with
+  | .error err =>
+      match err with
+      | McSessionError.callbackRefused =>
+          rec.record "direct-outcome" "error:callbackRefused"
+      | _ => throw (IO.userError
+          s!"machine-composition: raise-share: direct host failed with {mcErrorName err}")
+  | .ok () =>
+      throw (IO.userError "machine-composition: raise-share: direct host completed instead of failing")
+  let callee ← LeanIn.Runtime.run e (mcRaiseCalleeHost () push rec)
+  match callee with
+  | .error err =>
+      match err with
+      | McSessionError.calleeRefused =>
+          rec.record "callee-outcome" "error:calleeRefused"
+      | _ => throw (IO.userError
+          s!"machine-composition: raise-share: callee host failed with {mcErrorName err}")
+  | .ok () =>
+      throw (IO.userError "machine-composition: raise-share: callee host completed instead of failing")
+  let clean ← LeanIn.Runtime.run e (mcRaiseCleanHost () push rec)
+  match clean with
+  | .ok () => rec.record "clean-outcome" "ok"
+  | .error err =>
+      throw (IO.userError
+        s!"machine-composition: raise-share: clean host failed with {mcErrorName err}")
+
+/-- Compiled acyclic callback-chain host: `callback first` (declared before `second`) awaits
+`(callback second)` without naming `seed`; `second` captures `seed`, records its arms and returns it;
+`first` resumes with that result, records it and returns one more. -/
+async def mcChainHost (c : Unit) (label : String) (seed : Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : McRecorder) : Nat raises McSessionError := do
+  let _unit := c
+  callback first : Nat := do
+    let _start : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mcArm rec "first-start" label)))
+    let n : Nat := await (callback second)
+    let _resumed : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mcArm rec "first-resumed" (toString n))))
+    return n + 1
+  callback second : Nat := do
+    let _start : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mcArm rec "second-start" "inner")))
+    let _seed : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mcArm rec "second-seed" (toString seed))))
+    return seed
+  let result : Nat := await (callback first)
+  let _done : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mcArm rec "host-done" (toString result))))
+  return result
+
+/-- Reference CPS acyclic callback-chain body over the same scripted effects and recorder. -/
+def mcChainRef (u : Unit) (label : String) (seed : Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : McRecorder)
+    : LeanIn.Task.EAsync McSessionError Nat := do
+  let _unit := u
+  let _firstStart : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mcArm rec "first-start" label))
+  let _secondStart : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mcArm rec "second-start" "inner"))
+  let _secondSeed : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mcArm rec "second-seed" (toString seed)))
+  let n : Nat := seed
+  let _resumed : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mcArm rec "first-resumed" (toString n)))
+  let result : Nat := n + 1
+  let _hostDone : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mcArm rec "host-done" (toString result)))
+  pure result
+
+/-- Run one compiled or reference callback-chain case on a fresh single-carrier executor. -/
+private def runMcChain (side : McPairSide) (rec : McRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let outcome ← match side with
+    | .compiled => LeanIn.Runtime.run e (mcChainHost () "outer" 7 push rec)
+    | .reference => LeanIn.Runtime.run e (mcChainRef () "outer" 7 push rec)
+  match outcome with
+  | .ok 8 => pure ()
+  | .ok other =>
+      throw (IO.userError
+        s!"machine-composition: callback-chain: returned {other}, expected 8")
+  | .error err =>
+      throw (IO.userError
+        s!"machine-composition: callback-chain: failed with {mcErrorName err}")
+
+/-- Controls mode `--machine-composition <case> --side <compiled|reference>`: run one compiled or
+reference machine-composition case, printing its deterministic trace and arm summary. Unknown,
+missing or unsupported arguments exit 2 with a stderr diagnostic and no trace stdout. -/
+def machineComposition (args : List String) : IO UInt32 := do
+  let parsed : Option (String × McPairSide) :=
+    match args with
+    | [caseName, "--side", side] =>
+        let caseAllowed :=
+          match caseName with
+          | "reap-clean" | "reap-teardown" => true
+          | "raise-share" => side == "compiled"
+          | "callback-chain" => true
+          | _ => false
+        if caseAllowed then
+          (McPairSide.parse? side).map (fun pairSide => (caseName, pairSide))
+        else none
+    | _ => none
+  match parsed with
+  | none =>
+      IO.eprintln "controls --machine-composition <reap-clean|reap-teardown|raise-share|callback-chain> --side <compiled|reference>"
+      (← IO.getStderr).flush
+      return 2
+  | some (caseName, side) =>
+      let rec ← McRecorder.new caseName
+      match caseName with
+      | "raise-share" => runMcRaiseShare rec
+      | "callback-chain" => runMcChain side rec
+      | _ => runMcReap caseName side rec
+      rec.finish
+      return 0
+
 /-! ## Parked-lane attach (`--parked-lane PK1|PK2|PK3|PK4`) -/
 
 private def parkedLaneStage (caseId name : String) : IO Unit := do

@@ -41,6 +41,44 @@ async def afterTimer (u : Unit) (clock : LeanIn.Runtime.Clock) : Nat := do
 
 `tests/async-result.sh` runs an immediate return and a return after a timer. Results, `return`, machine-to-machine calls and compiler-owned failure delivery are present; the typed-raise and `try`/`catch` surface is pinned by `tests/vm-errors-contract.md` (VE4–VE11: VE5–VE7 typed-raise/try-catch behavior and arm-count collapse, VE8–VE10 compiled/reference raise pairing, VE11 emitted internal abort route).
 
+## Completion callbacks
+
+A body may declare a completion callback at its top level as `callback <name> : <R> := do …` and invoke it in await position as `await (callback <name>)`. The enclosing body or another declared callback may invoke it: a declared callback body may invoke another declared callback acyclically via `await (callback <name>)`, callbacks are emitted in dependency order, a cycle among declared callbacks is refused with a named diagnostic, and each callback's captures close over the callbacks it invokes. The declaration is a top-level item of the `async def` (not inside `if`, `match`, loops or `try`), the invocation takes no arguments, and the bound value has the callback's declared result type `R`. The callback body has no `raises` clause and shares the enclosing declaration's raise type `ε`: an awaited machine of another raise family is refused with a diagnostic naming the callback, the enclosing declaration, the callee and both raise types, and a `throw` of another type fails against the callback's `ε → IO Unit` fail continuation.
+
+The callback compiles to its own machine family `<parent>.<name>.St`, `<parent>.<name>.step` and `<parent>.<name>.run`, with the enclosing declaration's visibility. State 0 carries the enclosing declaration's authored parameters that the callback body or its declared result type uses (and that the callbacks it invokes or the types of its captures depend on) in authored order, then direct continuations `__asyncDone : R → IO Unit`, `__asyncFail : ε → IO Unit` and `__asyncAbort : LeanIn.Async.AbortDestination`. There is no `CompletionOf` cell in the callback family or at the invocation site, and the callback emits no `name` entry, `spawn`, `spawnAwait` or `runWithAbort`; `await (callback <name>)` calls `<parent>.<name>.run` directly with the connection, the current capture values, the done and fail continuations, and the enclosing `__asyncAbort`. The carried connection is the callback machine's step parameter rather than a capture, and capturing an enclosing local binding is refused. Constructors and fields are internal layout.
+
+A Process.reap-shaped callback — wait on the publication join, cancel and await an internal task, read the slot, and throw a typed teardown failure when a handle was delivered — is expressible as declared code:
+
+```lean
+async def reapHost (c : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option Handle)) (rec : Recorder) : Unit raises SessionError := do
+  callback reap : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (joinAwait pubCell))
+    match published with
+    | none => return ()
+    | some task =>
+      let _join : String := await (LeanIn.Async.awaitOp push
+        (LeanIn.Task.Async.ofIO (rec.note "join-wait" "published-task")))
+      let _cancel : String := await (LeanIn.Async.awaitOp push
+        (LeanIn.Task.Async.ofIO do
+          LeanIn.Task.Task.cancel task push ()
+          rec.note "task-cancel" "requested"))
+      let _settled : Unit := await (LeanIn.Async.awaitOp push (joinAwait task.cell))
+      let handle? : Option Handle := await (LeanIn.Async.awaitOp push
+        (LeanIn.Task.Async.ofIO slot.get))
+      match handle? with
+      | none => return ()
+      | some _ => throw SessionError.teardownRefused
+  await (callback reap)
+  let _hostDone : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (rec.note "host-done" "completed")))
+  return ()
+```
+
+`tests/machine-composition-contract.md` (MC1, MC2) pairs this compiled shape against a hand-written reference CPS body through `tracePair` with byte-identical traces and equal arm counts; MC3–MC7 pin the generated declarations, raise sharing, refusals and acyclic callback-to-callback pairing. Callback-body compilation does not change `Process.withSpawn`/`Process.withSpawnPinned` (their `reap` remains a CPS `Async` value), does not implement computed inlining or dead-capture elimination, and does not add compiled bracket/finalizer integration or cleanup policy.
+
 ## The effect set
 
 These are the forms that compile. Anything else in `await` position is rejected with `async: unsupported effect`. The naming convention (plain verbs, the machine-direct `_Raw` leaves, and `WithCompletion` forms) and the full per-verb awaitability table are stated once in [the interface page](interface.md#naming-and-awaitability).
@@ -56,6 +94,7 @@ These are the forms that compile. Anything else in `await` position is rejected 
 | `Foo.run c …`                                           | the callee machine's continuation payload         |
 | `Foo.spawn push c …`                                    | `RawCell payload` (the child's completion handle) |
 | `Foo.spawnAwait push c …`                                | the callee machine's result (no handle, no cell)  |
+| `callback <name>` (declared in the same body)           | the callback's declared result type `R`           |
 | `RawCell.await h`                                       | the cell's value                                  |
 | `RawCell.new` / `RawCell.resolve cell v`                | `RawCell α` / `Unit`                              |
 | `VM.selectRaw h0 h1`                                    | `Nat × α` (the winning index and value)           |
@@ -76,7 +115,7 @@ For the stock backend, a body writes `await (LeanIn.Async.Machine.awaitOp () pen
 
 **Direct-import compatibility.** `LeanIn.Async.Machine.awaitOp`, `Awaitable` and `MachineEntry` are declared in `LeanIn/Async/Machine.lean`; `LeanIn.Async.StdAsync` publicly imports that neutral API and provides the `Std.Async` instance and driver. This path does not import LeanIn runtime modules. `LeanIn.Async` still declares the compiler and the existing `LeanIn.Async.awaitOp` adapter over `LeanIn.Task.Async`, and retains its LeanIn runtime imports. `LeanIn.Async.Op` defines the operation interface and imports only `Std`; it does not declare that adapter. A module using the old spelling must import `LeanIn.Async` instead of `LeanIn.Async.Op`; a driver-only consumer can import `LeanIn.Async.StdAsync`, while an `async def` declaration still imports the compiler module `LeanIn.Async`. This adds a backend, not a compiler split.
 
-**Generated machine surface.** A compiled machine's generated `run`, the internal `runWithAbort`, `spawn`, `spawnAwait` and `step` names and its state type name (`name.St`) carry the authored declaration's visibility: an explicit `private` keeps the whole family unexported even inside a `public section`, an explicit `public` exports it, and an unmodified declaration follows the ambient module/`public section` visibility. Its constructors and fields are internal, including the `__asyncDone : CompletionOf ε R` and `__asyncAbort : LeanIn.Async.AbortDestination` fields carried in every state; `CompletionOf` keeps its public `done`/`fail` shape and the abort destination is separate, with no native abort source or observer emitted yet (M3A, #204). Nothing promises that layout across cuts, and a surface that is removed takes its generated names with it: the `LeanIn.Http.Server.drive` and `driveStream` machines, whose generated names this paragraph once pinned for LeanIO, went with the HTTP layer in 0.11.0.
+**Generated machine surface.** A compiled machine's generated `run`, the internal `runWithAbort`, `spawn`, `spawnAwait` and `step` names and its state type name (`name.St`) carry the authored declaration's visibility: an explicit `private` keeps the whole family unexported even inside a `public section`, an explicit `public` exports it, and an unmodified declaration follows the ambient module/`public section` visibility. Its constructors and fields are internal, including the `__asyncDone : CompletionOf ε R` and `__asyncAbort : LeanIn.Async.AbortDestination` fields carried in every state; `CompletionOf` keeps its public `done`/`fail` shape and the abort destination is separate, with no native abort source or observer emitted yet (M3A, #204). A completion callback declared inside the body adds `<parent>.<name>.St`, `<parent>.<name>.step` and `<parent>.<name>.run` with the enclosing declaration's visibility; its state 0 carries the captured authored parameters in authored order and direct continuations `R → IO Unit` and `ε → IO Unit` (no `CompletionOf` field or value), and its constructors and fields are internal layout. Nothing promises that layout across cuts, and a surface that is removed takes its generated names with it: the `LeanIn.Http.Server.drive` and `driveStream` machines, whose generated names this paragraph once pinned for LeanIO, went with the HTTP layer in 0.11.0.
 
 The compiled body's neutral `awaitOp` invokes the selected `Awaitable` instance with its route and the generated `resume`/`fail` callbacks; it captures no firing carrier or executor. Under the LeanIn instance, the existing `LeanIn.Async.awaitOp` starts a `Task.Async` under `push : LeanIn.Task.Item → BaseIO Unit`; an asynchronous completion is delivered through that inject, while a synchronous completion resumes in-step. In a service `LocalHandler` body, `LeanIn.Async.Service.Local.onOwner` keeps that LeanIn continuation on the entry's carrier without changing the wrapped operation's registration or wake path. The `Std.Async` instance uses route `Unit`; it resumes a `.pure` computation inline and chains an `.ofTask` continuation to the task. The driver returns `Std.Async.Async` and the caller runs it; the driver does not poll the stock loop.
 
@@ -298,6 +337,7 @@ A send returns its `Except IO.Error Unit` whether or not the body binds it: an u
 - A machine call whose name is not a compiled machine's tagged `run`, or whose arity is wrong.
 - A machine-call await whose callee has a different raise type: `async: machine-call await … crosses raise types …` — cross families through the value channel (`Task.EAsync` / `attempt`).
 - A spawn whose target is not the generated spawner of a tagged run.
+- A callback declaration nested inside control flow or another callback: `async: callback declarations are top-level items of the enclosing `async def` …`; a duplicate callback name: `async: duplicate callback …`; an invocation of an undeclared callback: `async: unknown callback …`; a callback invocation with arguments: `async: callback invocation … takes no arguments — await `(callback <name>)` only …`; a callback capturing an enclosing local binding: `async: callback … captures enclosing local …`; a callback body awaiting a machine of another raise family: `async: callback … awaits machine … with a different raise type …`; a callback invocation cycle: `async: callback invocation forms a cycle …`. A `throw` of another type inside a callback is a Lean type mismatch against `__asyncFail : ε → IO Unit`.
 - A `try` inside a `close` tail: ``async: only pure statements or a completion may follow `closeRaw` ``.
 - A `let` pattern: `async: destructuring let is not supported` — bind a name and project.
 - A path that can fall off the end: `async: a path does not end in recurse, a close, or halt`.
@@ -312,6 +352,7 @@ nix develop -c bash tests/async-diagnostics.sh
 ## Limits, stated
 
 - The effect set is closed except for the two public extensions: a pending computation through `LeanIn.Async.awaitOp push op`, and another compiled machine through its generated `run`/`spawn`. Anything else is `async: unsupported effect`; a body needing a different dynamic effect can still await a `VM.runAsync` of the interpreted machine, at the cost of an interpreter step.
+- A completion callback is a declaration surface inside `async def`, not a new public effect verb or a `LeanIn.Runtime.*`/`LeanIn.Async.*` classifier pattern; it shares the enclosing raise family, captures only the enclosing declaration's authored parameters closed over invoked callbacks and captured-parameter type dependencies, and compiles to a separate `<parent>.<name>.St`/`.step`/`.run` family; a declared callback body may invoke another declared callback acyclically via `await (callback <name>)`, callbacks are emitted in dependency order, and a cycle is refused. No computed inlining or dead-capture elimination runs, `Process.withSpawn`/`Process.withSpawnPinned` keep their CPS `reap`, and compiled bracket/finalizer integration and cleanup policy remain planned.
 - The service shell's cancellation is cooperative: it settles the entry and resolves the stop handle, but a handler that never awaits or polls that handle keeps running uncounted, and drain does not wait for it. The `IO` bridge runs its action inside the entry's first step on whichever carrier fires it — the dispatcher's local slot, a thief's ring take after displacement, or any carrier's shared-inject take — and blocks that carrier for the action's duration. Publication is the caller's effect; the shell starts it and counts it, and does not retry it.
 - Machine calls take one completion record last at the source and pass the caller's abort destination after it in the lowered internal `runWithAbort` call; `select` is over two cells of one type (no heterogeneous race). A race over a wider set — machine completions against a deadline — is the shared first-wins `RawCell` idiom, each arm resolving the one cell, with `timerRaw` as a direct timer arm (SC30).
 - A spawn-await's or timeout's bound result is typed by the classifier (the machine's result `R`; `Option α` with `α` the body's mapping), but `await` is do-item syntax: a conditional whose two branches await in different orders puts each await — and everything after it in that branch — inside its own branch do-item, the SC28 caller shape; there is no conditional-expression await to factor the orders out of.
