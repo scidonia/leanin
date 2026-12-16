@@ -1177,7 +1177,7 @@ private meta def timeoutStartTerm (ctx : Ctx) (body : Eff) : MacroM Term := do
     let fail ← timeoutFailTerm ctx
     `(fun k => LeanIn.Async.Machine.awaitOp $push $op k $fail)
   | .sleep sched d =>
-    `(fun (k : Unit) => LeanIn.Runtime.Io.sleepRaw $sched $d (k ()))
+    `(fun (k : Unit → IO Unit) => LeanIn.Runtime.Io.sleepRaw $sched $d (k ()))
   | .join h =>
     `(fun k => LeanIn.Runtime.RawCell.await $h k)
   | _ => Macro.throwError "async: internal: the `timeout` body is not Tier-1"
