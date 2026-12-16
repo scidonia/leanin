@@ -15142,6 +15142,502 @@ private def cancelHandlerCH3 : IO UInt32 := do
   IO.println (← ch3PhaseD)
   return 0
 
+/-! ## Drain combinator (`--drain-combinator DR1|DR2|DR3|DR4|DR5|DR6`)
+
+Public-boundary observations of `LeanIn.Runtime.Drain` and its `ParkedLane` composition. DR1 covers
+stop-accept, refusal, duplicate settlement, the close wait and idempotent close; DR2 the completion branch of
+the timeout policy with a `HarnessClock` and timer retirement; DR3 the deadline branch with a cancel action
+settling outside the lock; DR4 abort with refusal and cancel-failure accounting; DR5 a captured-lane
+close-drain composition; and DR6 a captured-lane timeout composition with `Home.cancel` as the registered
+cancel action. Each invocation prints one `record:draincombinator|case=<DRn>|...` line with fixed field order;
+all actors use public APIs, local executors, `IO.Promise`/channel gates and `HarnessClock` only, with no live
+clock or network. -/
+
+private def drainKindText : Runtime.Drain.CloseKind → String
+  | .closed => "closed"
+  | .timedOut => "timedOut"
+  | .aborted => "aborted"
+
+private def drainReportTail (r : Runtime.Drain.Report) : String :=
+  s!"kind={drainKindText r.kind}|accepted={r.accepted}|settled={r.settled}" ++
+  s!"|cancelRequested={r.cancelRequested}|cancelFailures={r.cancelFailures}"
+
+private def drainTicketOf (adm : Runtime.Drain.Admission) (what : String) :
+    Task.EAsync IO.Error Runtime.Drain.Ticket :=
+  match adm with
+  | .accepted t => pure t
+  | .refused => throw (IO.userError s!"{what}: Drain.admit refused")
+
+private def drainAwaitClose (d : Runtime.Drain) (policy : Runtime.Drain.Policy) :
+    Task.EAsync IO.Error Runtime.Drain.Report :=
+  Task.EAsync.ofAsync (Runtime.Drain.close d policy)
+
+private def drainGateNew : IO (Task.Sync.Channel Nat) :=
+  Task.Sync.Channel.new Nat 1
+
+private def drainGateMarker (gate : Task.Sync.Channel Nat) : Task.EAsync IO.Error Unit := do
+  let push ← Task.EAsync.ofAsync Task.Async.push
+  let _ ← monadLift (Task.Sync.Channel.trySend gate 1 push)
+  pure ()
+
+private def drainGateAwait (gate : Task.Sync.Channel Nat) : Task.EAsync IO.Error Unit := do
+  let r ← Task.EAsync.ofAsync (Task.Sync.Channel.recv gate)
+  match r with
+  | .value _ => pure ()
+  | _ => throw (IO.userError "drain gate: the marker channel closed")
+
+private def drainOfferOf {β : Type} (r : Runtime.ParkedLane.OfferResult β) (what : String) :
+    Task.EAsync IO.Error (Runtime.ParkedLane.Ticket β) :=
+  match r with
+  | .offered t => pure t
+  | _ => throw (IO.userError s!"{what}: ParkedLane offer refused")
+
+private def drainParkedWaiter (dt : Runtime.Drain.Ticket) (pt : Runtime.ParkedLane.Ticket Nat) :
+    Task.EAsync IO.Error (Except IO.Error Nat × Bool × Bool) := do
+  let r ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await pt)
+  let first ← monadLift (Runtime.Drain.Ticket.settle dt)
+  let again ← monadLift (Runtime.Drain.Ticket.settle dt)
+  pure (r, first, again)
+
+/-- **DR1 — stop-accept, refusal, duplicate settlement, close wait and idempotent close.** Three tickets are
+admitted; admission stops and one further `admit` is refused; ticket 1 settles twice; `close .settle` starts
+with tickets 2 and 3 unsettled and a channel-marker fence shows it is still unresolved; the remaining tickets
+settle; close reports `.closed` and a repeated close returns the same report; a late settlement is `false`. -/
+private def drainDR1 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.EAsync IO.Error String := do
+    let d ← monadLift (Runtime.Drain.new : IO Runtime.Drain)
+    let cancelCalls ← monadLift (Std.Mutex.new (0 : Nat))
+    let onCancel : IO Unit := cancelCalls.atomically do modify (· + 1)
+    let t1 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR1 setup: admit 1"
+    let t2 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR1 setup: admit 2"
+    let t3 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR1 setup: admit 3"
+    monadLift (Runtime.Drain.stopAccepting d)
+    let afterStop ← monadLift (Runtime.Drain.admit d onCancel)
+    let refused := match afterStop with
+      | .refused => true
+      | .accepted _ => false
+    let s1First ← monadLift (Runtime.Drain.Ticket.settle t1)
+    let s1Again ← monadLift (Runtime.Drain.Ticket.settle t1)
+    let gate ← monadLift (drainGateNew : IO (Task.Sync.Channel Nat))
+    -- Local spawns take the worker's LIFO slot, displacing the earlier task to the ring: spawn the gate
+    -- marker first so the close child holds the slot and its first step runs before the marker wakes us.
+    let _ ← Task.MonadAsync.spawn (drainGateMarker gate)
+    let closeHandle ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync (Runtime.Drain.close d .settle))
+    drainGateAwait gate
+    let closePending ← monadLift (show IO Bool from do
+      return (← Task.Join.value? closeHandle.cell).isNone)
+    let s2First ← monadLift (Runtime.Drain.Ticket.settle t2)
+    let s3First ← monadLift (Runtime.Drain.Ticket.settle t3)
+    let report ← Task.MonadAwait.await closeHandle
+    let report2 ← drainAwaitClose d .settle
+    let lateSettle ← monadLift (Runtime.Drain.Ticket.settle t3)
+    let cancels ← monadLift (parkedLaneGet cancelCalls)
+    return (s!"record:draincombinator|case=DR1" ++
+      s!"|stopped={parkedLaneBoolText refused}" ++
+      s!"|refused={parkedLaneBoolText refused}" ++
+      s!"|acceptedAfterRefusal={report.accepted}" ++
+      s!"|settle1First={parkedLaneBoolText s1First}" ++
+      s!"|settle1Again={parkedLaneBoolText s1Again}" ++
+      s!"|closeBeforeLastSettle={parkedLaneBoolText closePending}" ++
+      s!"|settle2First={parkedLaneBoolText s2First}" ++
+      s!"|settle3First={parkedLaneBoolText s3First}" ++
+      s!"|closeAgainSame={parkedLaneBoolText (report == report2)}" ++
+      s!"|lateSettle={parkedLaneBoolText lateSettle}" ++
+      s!"|cancelCalls={cancels}" ++
+      s!"|{drainReportTail report}")
+  let result ← try
+      Runtime.run e program
+    catch err => pure (.error (IO.userError (toString err)))
+  match result with
+  | .ok line =>
+      IO.println line
+      return 0
+  | .error err =>
+      IO.println s!"draincombinator|case=DR1|setupError={parkedLaneField (toString err)}"
+      return 2
+
+/-- **DR2 — timeout policy completion branch.** Two tickets are admitted; `close .cancelAfter clock 10` arms
+the harness timer; both tickets settle before the clock advances; the timer is retired and the advance sees
+nothing pending, so the report is `.closed` with no cancel call. -/
+private def drainDR2 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.EAsync IO.Error String := do
+    let d ← monadLift (Runtime.Drain.new : IO Runtime.Drain)
+    let cancelCalls ← monadLift (Std.Mutex.new (0 : Nat))
+    let onCancel : IO Unit := cancelCalls.atomically do modify (· + 1)
+    let t1 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR2 setup: admit 1"
+    let t2 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR2 setup: admit 2"
+    let gate ← monadLift (drainGateNew : IO (Task.Sync.Channel Nat))
+    -- The marker goes first; the close child takes the LIFO slot, so its step arms the timer before the
+    -- marker wakes the parent.
+    let _ ← Task.MonadAsync.spawn (drainGateMarker gate)
+    let closeHandle ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync
+        (Runtime.Drain.close d (.cancelAfter clock (Std.Time.Millisecond.Offset.ofNat 10))))
+    drainGateAwait gate
+    let pendingArmed ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let s1 ← monadLift (Runtime.Drain.Ticket.settle t1)
+    let s2 ← monadLift (Runtime.Drain.Ticket.settle t2)
+    let report ← Task.MonadAwait.await closeHandle
+    let pendingAfter ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let advanced ← monadLift (Runtime.HarnessClock.advance hc : IO Bool)
+    let now ← monadLift (Runtime.HarnessClock.now hc : IO Nat)
+    let cancels ← monadLift (parkedLaneGet cancelCalls)
+    return (s!"record:draincombinator|case=DR2" ++
+      s!"|timerArmed={parkedLaneBoolText (pendingArmed == 1)}" ++
+      s!"|timerPendingBefore={pendingArmed}" ++
+      s!"|timerPendingAfter={pendingAfter}" ++
+      s!"|advanced={parkedLaneBoolText advanced}" ++
+      s!"|clockNow={now}" ++
+      s!"|settle1={parkedLaneBoolText s1}" ++
+      s!"|settle2={parkedLaneBoolText s2}" ++
+      s!"|cancelCalls={cancels}" ++
+      s!"|{drainReportTail report}")
+  let result ← try
+      Runtime.runVirtual hc e program
+    catch err => pure (.error (IO.userError (toString err)))
+  match result with
+  | .ok line =>
+      IO.println line
+      return 0
+  | .error err =>
+      IO.println s!"draincombinator|case=DR2|setupError={parkedLaneField (toString err)}"
+      return 2
+
+/-- **DR3 — timeout policy cancellation branch.** Two tickets are admitted; ticket 1 settles before the
+deadline and ticket 2 is held. `close .cancelAfter clock 10` arms the harness timer, the clock advances to
+the deadline, and the held ticket's registered cancel action records its call and settles the ticket outside
+the lock, returning `true`; the report is `.timedOut` with one requested cancel and a repeat settle is
+`false`. -/
+private def drainDR3 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.EAsync IO.Error String := do
+    let d ← monadLift (Runtime.Drain.new : IO Runtime.Drain)
+    let cancelCalls ← monadLift (Std.Mutex.new (0 : Nat))
+    let t2Slot ← monadLift (Std.Mutex.new (none : Option Runtime.Drain.Ticket))
+    let cancelSettle ← monadLift (Std.Mutex.new (none : Option Bool))
+    let onCancel1 : IO Unit := cancelCalls.atomically do modify (· + 1)
+    let onCancel2 : IO Unit := do
+      cancelCalls.atomically do modify (· + 1)
+      match ← parkedLaneGet t2Slot with
+      | some t2 =>
+          let ok ← Runtime.Drain.Ticket.settle t2
+          parkedLaneSet cancelSettle (some ok)
+      | none => pure ()
+    let t1 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel1)) "DR3 setup: admit 1"
+    let t2 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel2)) "DR3 setup: admit 2"
+    monadLift (parkedLaneSet t2Slot (some t2))
+    let s1 ← monadLift (Runtime.Drain.Ticket.settle t1)
+    let gate ← monadLift (drainGateNew : IO (Task.Sync.Channel Nat))
+    let _ ← Task.MonadAsync.spawn (drainGateMarker gate)
+    let closeHandle ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync
+        (Runtime.Drain.close d (.cancelAfter clock (Std.Time.Millisecond.Offset.ofNat 10))))
+    drainGateAwait gate
+    let pendingBefore ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let advanced ← monadLift (Runtime.HarnessClock.advance hc : IO Bool)
+    let report ← Task.MonadAwait.await closeHandle
+    let pendingAfter ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let now ← monadLift (Runtime.HarnessClock.now hc : IO Nat)
+    let repeatSettle ← monadLift (Runtime.Drain.Ticket.settle t2)
+    let cancels ← monadLift (parkedLaneGet cancelCalls)
+    let settleResult? ← monadLift (parkedLaneGet cancelSettle)
+    let cancelSettleText := match settleResult? with
+      | some true => "yes"
+      | some false => "no"
+      | none => "none"
+    return (s!"record:draincombinator|case=DR3" ++
+      s!"|timerArmed={parkedLaneBoolText (pendingBefore == 1)}" ++
+      s!"|settle1Before={parkedLaneBoolText s1}" ++
+      s!"|advanced={parkedLaneBoolText advanced}" ++
+      s!"|clockNow={now}" ++
+      s!"|timerPendingAfter={pendingAfter}" ++
+      s!"|cancelCalls={cancels}" ++
+      s!"|cancelSettle={cancelSettleText}" ++
+      s!"|settleRepeat={parkedLaneBoolText repeatSettle}" ++
+      s!"|{drainReportTail report}")
+  let result ← try
+      Runtime.runVirtual hc e program
+    catch err => pure (.error (IO.userError (toString err)))
+  match result with
+  | .ok line =>
+      IO.println line
+      return 0
+  | .error err =>
+      IO.println s!"draincombinator|case=DR3|setupError={parkedLaneField (toString err)}"
+      return 2
+
+/-- **DR4 — abort path, refusal and cancel-failure accounting.** Two tickets are admitted and one further
+admit after `stopAccepting` is refused. `close .abort` requests both cancellations: one settles normally, one
+settles and then throws, which is counted in `cancelFailures` without aborting the close. The report is
+`.aborted` with both tickets settled exactly once, a repeated close returns the same report, and duplicate
+settlements are `false`. -/
+private def drainDR4 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.EAsync IO.Error String := do
+    let d ← monadLift (Runtime.Drain.new : IO Runtime.Drain)
+    let cancelCalls ← monadLift (Std.Mutex.new (0 : Nat))
+    let t1Slot ← monadLift (Std.Mutex.new (none : Option Runtime.Drain.Ticket))
+    let t2Slot ← monadLift (Std.Mutex.new (none : Option Runtime.Drain.Ticket))
+    let settle1Ref ← monadLift (Std.Mutex.new true)
+    let settle2Ref ← monadLift (Std.Mutex.new true)
+    let onCancel1 : IO Unit := do
+      cancelCalls.atomically do modify (· + 1)
+      match ← parkedLaneGet t1Slot with
+      | some t1 =>
+          let ok ← Runtime.Drain.Ticket.settle t1
+          parkedLaneSet settle1Ref ok
+      | none => pure ()
+    let onCancel2 : IO Unit := do
+      cancelCalls.atomically do modify (· + 1)
+      match ← parkedLaneGet t2Slot with
+      | some t2 =>
+          let ok ← Runtime.Drain.Ticket.settle t2
+          parkedLaneSet settle2Ref ok
+          throw (IO.userError "dr4-cancel-failure")
+      | none => pure ()
+    let t1 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel1)) "DR4 setup: admit 1"
+    let t2 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel2)) "DR4 setup: admit 2"
+    monadLift (parkedLaneSet t1Slot (some t1))
+    monadLift (parkedLaneSet t2Slot (some t2))
+    monadLift (Runtime.Drain.stopAccepting d)
+    let afterStop ← monadLift (Runtime.Drain.admit d (pure ()))
+    let refused := match afterStop with
+      | .refused => true
+      | .accepted _ => false
+    let report ← drainAwaitClose d .abort
+    let report2 ← drainAwaitClose d .settle
+    let again1 ← monadLift (Runtime.Drain.Ticket.settle t1)
+    let again2 ← monadLift (Runtime.Drain.Ticket.settle t2)
+    let cancels ← monadLift (parkedLaneGet cancelCalls)
+    let s1InCancel ← monadLift (parkedLaneGet settle1Ref)
+    let s2InCancel ← monadLift (parkedLaneGet settle2Ref)
+    return (s!"record:draincombinator|case=DR4" ++
+      s!"|stopped={parkedLaneBoolText refused}" ++
+      s!"|refused={parkedLaneBoolText refused}" ++
+      s!"|acceptedAfterRefusal={report.accepted}" ++
+      s!"|cancelCalls={cancels}" ++
+      s!"|cancelSettle1={parkedLaneBoolText s1InCancel}" ++
+      s!"|cancelSettle2={parkedLaneBoolText s2InCancel}" ++
+      s!"|settleAgain1={parkedLaneBoolText again1}" ++
+      s!"|settleAgain2={parkedLaneBoolText again2}" ++
+      s!"|closeAgainSame={parkedLaneBoolText (report == report2)}" ++
+      s!"|{drainReportTail report}")
+  let result ← try
+      Runtime.run e program
+    catch err => pure (.error (IO.userError (toString err)))
+  match result with
+  | .ok line =>
+      IO.println line
+      return 0
+  | .error err =>
+      IO.println s!"draincombinator|case=DR4|setupError={parkedLaneField (toString err)}"
+      return 2
+
+/-- **DR5 — ParkedLane close-drain composition on a captured lane.** Two items are admitted through the
+Drain gate and offered to a fresh capacity-2 home; each item's waiter awaits its parked ticket and settles its
+Drain ticket once (a repeat settle is `false`); admission stops and the home closes; the captured lane runs
+both items, `Drain.close .settle` reports `.closed` with both tickets counted, and `Lane.awaitExit` reports
+`.closed` stably. -/
+private def drainDR5 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let stepLog ← Std.Mutex.new ([] : List (Nat × Nat × Nat))
+  let cancelCalls ← Std.Mutex.new (0 : Nat)
+  let program : Task.EAsync IO.Error String := do
+    let d ← monadLift (Runtime.Drain.new : IO Runtime.Drain)
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let onCancel : IO Unit := do
+      cancelCalls.atomically do modify (· + 1)
+      Runtime.ParkedLane.Home.cancel h (.userError "dr5-cancel-reason")
+    let step : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => do
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        let out := a * 10 + 1
+        monadLift (parkedLaneAppendLog stepLog (a, out, tid))
+        pure (Runtime.ParkedLane.Step.continue out)
+    let lane ← Runtime.ParkedLane.attach h step
+    let dt10 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR5 setup: admit 10"
+    let pt10 ← drainOfferOf (← monadLift (Runtime.ParkedLane.Home.tryOffer h 10))
+      "DR5 setup: offer 10"
+    let w10 ← Task.MonadAsync.spawn (drainParkedWaiter dt10 pt10)
+    let dt20 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR5 setup: admit 20"
+    let pt20 ← drainOfferOf (← monadLift (Runtime.ParkedLane.Home.tryOffer h 20))
+      "DR5 setup: offer 20"
+    let w20 ← Task.MonadAsync.spawn (drainParkedWaiter dt20 pt20)
+    monadLift (Runtime.Drain.stopAccepting d)
+    let afterStop ← monadLift (Runtime.Drain.admit d onCancel)
+    let refused := match afterStop with
+      | .refused => true
+      | .accepted _ => false
+    monadLift (Runtime.ParkedLane.Home.close h)
+    let report ← drainAwaitClose d .settle
+    let ex1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let ex2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let res10 ← Task.MonadAwait.await w10
+    let res20 ← Task.MonadAwait.await w20
+    let (r10, first10, again10) := res10
+    let (r20, first20, again20) := res20
+    let logs : List (Nat × Nat × Nat) ← monadLift (parkedLaneGet stepLog)
+    let inputs := logs.map (fun r => r.1)
+    let outs := logs.map (fun r => r.2.1)
+    let tids := logs.map (fun r => r.2.2)
+    let ownerTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+    let ticketVals : List Nat := [r10, r20].filterMap (fun r =>
+      match r with
+      | .ok v => some v
+      | .error _ => none)
+    let valuesMatch := ticketVals == inputs.map (fun a => a * 10 + 1) && outs == ticketVals
+    let cancels ← monadLift (parkedLaneGet cancelCalls)
+    let exitText := parkedLaneExitText ex1
+    let exitAgainText := parkedLaneExitText ex2
+    return (s!"record:draincombinator|case=DR5" ++
+      s!"|stopped={parkedLaneBoolText refused}" ++
+      s!"|refused={parkedLaneBoolText refused}" ++
+      s!"|acceptedAfterRefusal={report.accepted}" ++
+      s!"|itemInputs={parkedLaneNatList inputs}|itemValues={parkedLaneNatList outs}" ++
+      s!"|ticketValues={parkedLaneTicketText r10},{parkedLaneTicketText r20}" ++
+      s!"|valuesMatchInputs={parkedLaneBoolText valuesMatch}" ++
+      s!"|drainSettleFirst={parkedLaneBoolText first10},{parkedLaneBoolText first20}" ++
+      s!"|drainSettleAgain={parkedLaneBoolText again10},{parkedLaneBoolText again20}" ++
+      s!"|ownerTid={ownerTid}|stepTids={parkedLaneNatList tids}" ++
+      s!"|allStepTidsOwner={parkedLaneBoolText (tids.all (fun t => t == ownerTid))}" ++
+      s!"|cancelCalls={cancels}" ++
+      s!"|exit={exitText}|exitAgain={exitAgainText}" ++
+      s!"|exitSame={parkedLaneBoolText (exitText == exitAgainText)}" ++
+      s!"|{drainReportTail report}")
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok line => pure (.ok line : Except String String)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"draincombinator|case=DR5|setupError=carrier join: {parkedLaneField je}"
+      return 2
+  | none, .ok line =>
+      IO.println line
+      return 0
+  | none, .error err =>
+      IO.println s!"draincombinator|case=DR5|setupError={parkedLaneField err}"
+      return 2
+
+/-- **DR6 — ParkedLane timeout composition with `Home.cancel` as the registered cancel action.** A
+capacity-2 home holds one in-flight gated step and one queued item, each with a Drain ticket whose cancel
+action is `Home.cancel h reason`. `close .cancelAfter clock 10` arms the harness timer; advancing to the
+deadline invokes the cancel action, which cancels the lane with the named reason and settles both parked
+tickets once; each item waiter settles its Drain ticket once. The report is `.timedOut` counting both
+accepted items and both requested cancels, and the lane exits `.cancelled reason`. -/
+private def drainDR6 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let hooks ← Runtime.Hooks.new
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let stepLog ← Std.Mutex.new ([] : List (Nat × Nat × Nat))
+  let cancelCalls ← Std.Mutex.new (0 : Nat)
+  let step10Started ← parkedLaneNewGate
+  let step10Release ← parkedLaneNewGate
+  let reason : IO.Error := .userError "dr6-cancel-reason"
+  let program : Task.EAsync IO.Error String := do
+    let d ← monadLift (Runtime.Drain.new : IO Runtime.Drain)
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let onCancel : IO Unit := do
+      cancelCalls.atomically do modify (· + 1)
+      Runtime.ParkedLane.Home.cancel h reason
+    let step : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => do
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        let out := a * 10 + 1
+        monadLift (parkedLaneAppendLog stepLog (a, out, tid))
+        if a == 10 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) step10Started : BaseIO Unit)
+          let _ ← Runtime.Leaf.awaitPromiseE hooks step10Release
+          pure ()
+        else pure ()
+        pure (Runtime.ParkedLane.Step.continue out)
+    let lane ← Runtime.ParkedLane.attach h step
+    let dt10 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR6 setup: admit 10"
+    let pt10 ← drainOfferOf (← monadLift (Runtime.ParkedLane.Home.tryOffer h 10))
+      "DR6 setup: offer 10"
+    let w10 ← Task.MonadAsync.spawn (drainParkedWaiter dt10 pt10)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks step10Started
+    let dt20 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR6 setup: admit 20"
+    let pt20 ← drainOfferOf (← monadLift (Runtime.ParkedLane.Home.tryOffer h 20))
+      "DR6 setup: offer 20"
+    let w20 ← Task.MonadAsync.spawn (drainParkedWaiter dt20 pt20)
+    let gate ← monadLift (drainGateNew : IO (Task.Sync.Channel Nat))
+    let _ ← Task.MonadAsync.spawn (drainGateMarker gate)
+    let closeHandle ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync
+        (Runtime.Drain.close d (.cancelAfter clock (Std.Time.Millisecond.Offset.ofNat 10))))
+    drainGateAwait gate
+    let pendingBefore ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let advanced ← monadLift (Runtime.HarnessClock.advance hc : IO Bool)
+    let report ← Task.MonadAwait.await closeHandle
+    let ex1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let ex2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    monadLift (parkedLaneResolve step10Release)
+    let res10 ← Task.MonadAwait.await w10
+    let res20 ← Task.MonadAwait.await w20
+    let (r10, first10, again10) := res10
+    let (r20, first20, again20) := res20
+    let logs : List (Nat × Nat × Nat) ← monadLift (parkedLaneGet stepLog)
+    let inputs := logs.map (fun r => r.1)
+    let outs := logs.map (fun r => r.2.1)
+    let cancels ← monadLift (parkedLaneGet cancelCalls)
+    let exitText := parkedLaneExitText ex1
+    let exitAgainText := parkedLaneExitText ex2
+    let t10Text := parkedLaneTicketText r10
+    let t20Text := parkedLaneTicketText r20
+    let reasonPresent := exitText.contains "dr6-cancel-reason"
+    let ticketsHaveReason := t10Text.contains "dr6-cancel-reason" &&
+      t20Text.contains "dr6-cancel-reason"
+    return (s!"record:draincombinator|case=DR6" ++
+      s!"|timerArmed={parkedLaneBoolText (pendingBefore == 1)}" ++
+      s!"|advanced={parkedLaneBoolText advanced}" ++
+      s!"|inFlightTicket={t10Text}|queuedTicket={t20Text}" ++
+      s!"|ticketsHaveReason={parkedLaneBoolText ticketsHaveReason}" ++
+      s!"|drainSettleFirst={parkedLaneBoolText first10},{parkedLaneBoolText first20}" ++
+      s!"|drainSettleAgain={parkedLaneBoolText again10},{parkedLaneBoolText again20}" ++
+      s!"|stepInputs={parkedLaneNatList inputs}|stepValues={parkedLaneNatList outs}" ++
+      s!"|cancelCalls={cancels}" ++
+      s!"|exit={exitText}|exitAgain={exitAgainText}" ++
+      s!"|exitSame={parkedLaneBoolText (exitText == exitAgainText)}" ++
+      s!"|reasonPresent={parkedLaneBoolText reasonPresent}" ++
+      s!"|{drainReportTail report}")
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok line => pure (.ok line : Except String String)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"draincombinator|case=DR6|setupError=carrier join: {parkedLaneField je}"
+      return 2
+  | none, .ok line =>
+      IO.println line
+      return 0
+  | none, .error err =>
+      IO.println s!"draincombinator|case=DR6|setupError={parkedLaneField err}"
+      return 2
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -15274,6 +15770,17 @@ def runMode (args : List String) : IO UInt32 := do
     | "PK4" :: _ => return ← parkedLanePK4
     | _ =>
         IO.eprintln "controls --parked-lane takes PK1, PK2, PK3 or PK4"
+        return 2
+  | "--drain-combinator" :: rest =>
+    match rest with
+    | [] | "DR1" :: _ => return ← drainDR1
+    | "DR2" :: _ => return ← drainDR2
+    | "DR3" :: _ => return ← drainDR3
+    | "DR4" :: _ => return ← drainDR4
+    | "DR5" :: _ => return ← drainDR5
+    | "DR6" :: _ => return ← drainDR6
+    | _ =>
+        IO.eprintln "controls --drain-combinator takes DR1, DR2, DR3, DR4, DR5 or DR6"
         return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=

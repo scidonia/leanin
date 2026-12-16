@@ -191,6 +191,369 @@ def exit (s : Scope) : IO Unit := do
 
 end Scope
 
+namespace Drain
+
+/-- How a `Drain.close` episode ended. -/
+inductive CloseKind where
+  | closed
+  | timedOut
+  | aborted
+  deriving BEq, Repr
+
+/-- The counted outcome of a `Drain.close` episode: the kind the first close claimed, the number of
+tickets admitted, the number settled first-wins, the number of unsettled tickets for which a timeout or
+abort policy requested cancellation, and the number of cancel actions that threw. -/
+structure Report where
+  kind : CloseKind
+  accepted : Nat
+  settled : Nat
+  cancelRequested : Nat
+  cancelFailures : Nat
+  deriving BEq, Repr
+
+/-- The terminal policy supplied to `Drain.close`: wait for all accepted tickets to settle, cancel any
+still-unsettled tickets after the supplied clock's deadline, or cancel them immediately. -/
+inductive Policy where
+  | settle
+  | cancelAfter (clock : Clock) (after : Std.Time.Millisecond.Offset)
+  | abort
+
+end Drain
+
+/-- One admitted ticket's bookkeeping on its episode: its identity and the one-way cancel action registered
+at admission. The action is taken and cleared by the first timeout/abort trigger that requests its
+cancellation, so each unsettled ticket is requested at most once. -/
+private structure DrainTicketEntry where
+  id : Nat
+  cancel : Option (IO Unit) := none
+
+/-- The episode state shared by a drain, its tickets and its close waiters, all under one lock. -/
+private structure DrainState where
+  /-- Whether admission is still open. `stopAccepting` and `close` clear it. -/
+  admitting : Bool := true
+  /-- Tickets admitted so far. -/
+  accepted : Nat := 0
+  /-- Tickets whose first `Ticket.settle` claimed settlement. -/
+  settled : Nat := 0
+  /-- Unsettled tickets for which timeout/abort requested cancellation. -/
+  cancelRequested : Nat := 0
+  /-- Cancel actions that threw `IO.Error`. -/
+  cancelFailures : Nat := 0
+  /-- Cancel actions taken by a timeout/abort trigger and not yet returned. -/
+  cancelActionsOutstanding : Nat := 0
+  /-- Unsettled tickets, each carrying its one-shot cancel action. -/
+  tickets : List DrainTicketEntry := []
+  /-- The next ticket identity. -/
+  nextTicketId : Nat := 0
+  /-- Whether the first `close` claimed the terminal policy. -/
+  closeClaimed : Bool := false
+  /-- The terminal kind once decided. `none` while a `.settle`/`.cancelAfter` close is still waiting for
+  every accepted ticket to settle. -/
+  kind : Option Drain.CloseKind := none
+  /-- Whether the terminal report has been published into the report cell. -/
+  reportPublished : Bool := false
+  /-- The shared delivery route captured from the first close's step, used to resolve the report cell from
+  whichever thread drives terminal completion. -/
+  sharedPush : Option (Task.Item → BaseIO Unit) := none
+  /-- The cancel token of a `.cancelAfter` deadline timer, when one was armed or about to be armed. -/
+  deadlineCancel : Option Task.Cancel := none
+  /-- Whether completion won the `.cancelAfter` timer race. -/
+  deadlineWon : Bool := false
+  /-- The retirement action returned by the clock's `scheduleCancel`, until completion takes it. -/
+  deadlineRetire : Option (IO Unit) := none
+
+/-- The value-level effects a state transition asks the caller to run outside the episode lock: cancel
+actions, timer retirement, and the terminal report publication. -/
+private structure DrainEffects where
+  cancels : List (IO Unit) := []
+  deadlineCancel : Option Task.Cancel := none
+  retire : Option (IO Unit) := none
+  finalize : Option Drain.Report := none
+  push : Option (Task.Item → BaseIO Unit) := none
+
+private structure DrainImpl where
+  state : Std.Mutex DrainState
+  reportCell : Task.Join Drain.Report
+
+private structure DrainSpec where
+  ty : Type
+  ofImpl : DrainImpl → ty
+  toImpl : ty → DrainImpl
+
+private def drainSpecImpl : DrainSpec where
+  ty := DrainImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque drainSpec : DrainSpec := drainSpecImpl
+
+/-- **An opaque drain combinator episode.** Produced only by `Drain.new`; admission, stopping, policy close
+and counted outcomes go through the operations below. -/
+def Drain : Type := drainSpec.ty
+
+private structure DrainTicketImpl where
+  drain : DrainImpl
+  id : Nat
+
+private structure DrainTicketSpec where
+  ty : Type
+  ofImpl : DrainTicketImpl → ty
+  toImpl : ty → DrainTicketImpl
+
+private def drainTicketSpecImpl : DrainTicketSpec where
+  ty := DrainTicketImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque drainTicketSpec : DrainTicketSpec := drainTicketSpecImpl
+
+/-- The terminal report, if the episode is complete and its cancel-action batch has finished, with the route
+needed to publish it. -/
+private def drainMaybeFinish (s : DrainState) :
+    DrainState × Option (Drain.Report × Option (Task.Item → BaseIO Unit)) :=
+  match s.kind, s.reportPublished with
+  | some k, false =>
+      if s.settled == s.accepted && s.cancelActionsOutstanding == 0 then
+        let r : Drain.Report :=
+          { kind := k, accepted := s.accepted, settled := s.settled,
+            cancelRequested := s.cancelRequested, cancelFailures := s.cancelFailures }
+        ({ s with reportPublished := true }, some (r, s.sharedPush))
+      else (s, none)
+  | _, _ => (s, none)
+
+/-- Fold a possible terminal completion into the transition's effects. -/
+private def drainFinish (s : DrainState) (fx : DrainEffects) : DrainState × DrainEffects :=
+  let (s', fin?) := drainMaybeFinish s
+  match fin? with
+  | some (r, push?) => (s', { fx with finalize := some r, push := push? })
+  | none => (s', fx)
+
+/-- Take the one-shot cancel action of every unsettled ticket and count the cancellations requested under
+the lock. The returned actions run outside the lock. -/
+private def drainTakeCancels (s : DrainState) : DrainState × List (IO Unit) :=
+  let acts := s.tickets.filterMap (fun t => t.cancel)
+  let tickets' := s.tickets.map (fun t => { t with cancel := none })
+  let n := acts.length
+  ({ s with tickets := tickets',
+             cancelRequested := s.cancelRequested + n,
+             cancelActionsOutstanding := s.cancelActionsOutstanding + n }, acts)
+
+private def drainResolveReport (reportCell : Task.Join Drain.Report)
+    (push? : Option (Task.Item → BaseIO Unit)) (r : Drain.Report) : IO Unit :=
+  match push? with
+  | some push => Task.Join.resolveFirst reportCell push r
+  | none => throw (IO.userError "Drain: the terminal report has no delivery route for its waiters")
+
+/-- Run a transition's outside-lock effects in order: stop the deadline timer when completion won, run the
+requested cancel actions one by one with failure accounting, and publish the terminal report when the
+episode is complete. -/
+private def drainRunEffects (impl : DrainImpl) (fx : DrainEffects) : IO Unit := do
+  if let some tok := fx.deadlineCancel then Task.Cancel.set tok
+  if let some retire := fx.retire then retire
+  for act in fx.cancels do
+    let failed ← try
+        act
+        pure false
+      catch _ => pure true
+    let fin? ← impl.state.atomically do
+      let s ← get
+      let outstanding := if s.cancelActionsOutstanding > 0 then s.cancelActionsOutstanding - 1 else 0
+      let s1 := { s with cancelActionsOutstanding := outstanding,
+                         cancelFailures := if failed then s.cancelFailures + 1 else s.cancelFailures }
+      let (s2, fin?) := drainMaybeFinish s1
+      set s2
+      return fin?
+    match fin? with
+    | some (rep, push?) => drainResolveReport impl.reportCell push? rep
+    | none => pure ()
+  match fx.finalize with
+  | some rep => drainResolveReport impl.reportCell fx.push rep
+  | none => pure ()
+
+/-- The deadline fire of a `.cancelAfter` close: if completion already claimed the episode, return without
+changing anything; if completion raced to all-settled, close `.closed`; otherwise claim `.timedOut`, request
+cancellation of every still-unsettled ticket once, and wait for their settlements. -/
+private def drainDeadlineFire (impl : DrainImpl) : IO Unit := do
+  let fx ← impl.state.atomically do
+    let s ← get
+    if s.reportPublished then
+      return ({} : DrainEffects)
+    else
+      match s.kind with
+      | some _ => return ({} : DrainEffects)
+      | none =>
+          if s.settled == s.accepted then
+            let oldRetire := s.deadlineRetire
+            let s1 := { s with kind := some .closed, deadlineWon := true, deadlineRetire := none }
+            let (s2, fx) := drainFinish s1 { deadlineCancel := s.deadlineCancel, retire := oldRetire }
+            set s2
+            return fx
+          else
+            let s1 := { s with kind := some .timedOut }
+            let (s2, cancels) := drainTakeCancels s1
+            let (s3, fx) := drainFinish s2 { cancels := cancels }
+            set s3
+            return fx
+  drainRunEffects impl fx
+
+namespace Drain
+
+private def ofImpl (i : DrainImpl) : Drain := drainSpec.ofImpl i
+private def toImpl (d : Drain) : DrainImpl := drainSpec.toImpl d
+
+/-- **An opaque drain ticket.** Produced only by an accepted `Drain.admit`; its sole operation is
+`Drain.Ticket.settle`. -/
+def Ticket : Type := drainTicketSpec.ty
+
+namespace Ticket
+
+private def ofImpl (i : DrainTicketImpl) : Ticket := drainTicketSpec.ofImpl i
+private def toImpl (t : Ticket) : DrainTicketImpl := drainTicketSpec.toImpl t
+
+/-- **Settle this ticket first-wins.** The first call under the episode lock claims settlement, counts it
+once, decrements the outstanding count once and wakes a close waiting on it, returning `true`; every later
+call returns `false` and changes no count.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def settle (t : Ticket) : IO Bool := do
+  let impl := Ticket.toImpl t
+  let core := impl.drain
+  let (won, fx) ← core.state.atomically do
+    let s ← get
+    if !(s.tickets.any (fun e => e.id == impl.id)) then
+      return (false, ({} : DrainEffects))
+    else
+      let s1 := { s with tickets := s.tickets.filter (fun e => e.id != impl.id),
+                         settled := s.settled + 1 }
+      let (s2, fx0) :=
+        if s1.closeClaimed && s1.kind.isNone && s1.settled == s1.accepted then
+          let oldRetire := s1.deadlineRetire
+          let sA := { s1 with kind := some .closed,
+                              deadlineWon := s1.deadlineCancel.isSome || s1.deadlineWon,
+                              deadlineRetire := none }
+          let fx : DrainEffects :=
+            if s1.deadlineCancel.isSome then
+              { deadlineCancel := s1.deadlineCancel, retire := oldRetire }
+            else
+              {}
+          (sA, fx)
+        else (s1, {})
+      let (s3, fx1) := drainFinish s2 fx0
+      set s3
+      return (true, fx1)
+  drainRunEffects core fx
+  return won
+
+end Ticket
+
+/-- What `Drain.admit` returns: an accepted ticket, or the named refusal `.refused` when admission has
+stopped or closed. A refused call counts nothing and registers no cancel action. -/
+inductive Admission where
+  | accepted (ticket : Ticket)
+  | refused
+
+/-- **Create an open drain episode** with zero accepted items and its terminal report cell empty.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def new : IO Drain := do
+  let state ← Std.Mutex.new ({} : DrainState)
+  let reportCell ← (Task.Join.new : IO (Task.Join Report))
+  return Drain.ofImpl { state := state, reportCell := reportCell }
+
+/-- **Admit one item atomically.** Under the episode lock, if admission is open it accepts: the accepted
+count increments and the ticket's one cancel action is registered, returning `.accepted ticket`. Otherwise
+it returns the named refusal `.refused`, counting nothing and registering no action. Acceptance is atomic
+with respect to `stopAccepting` and `close`, so a just-returned accepted ticket is always counted.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def admit (d : Drain) (onCancel : IO Unit) : IO Admission := do
+  let impl := Drain.toImpl d
+  let ticketId? ← impl.state.atomically do
+    let s ← get
+    if !s.admitting then
+      return (none : Option Nat)
+    else
+      let id := s.nextTicketId
+      set { s with accepted := s.accepted + 1, nextTicketId := id + 1,
+                    tickets := { id := id, cancel := some onCancel } :: s.tickets }
+      return (some id)
+  match ticketId? with
+  | some id => return .accepted (Ticket.ofImpl { drain := impl, id := id })
+  | none => return .refused
+
+/-- **Stop accepting new work.** Idempotent: clears admission so later `admit` calls return `.refused`. It
+does not cancel or wait for already-accepted items.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def stopAccepting (d : Drain) : IO Unit :=
+  (Drain.toImpl d).state.atomically (modify (fun s => { s with admitting := false }))
+
+/-- **Close the episode under the supplied policy.** First-wins and idempotent: the first call stops
+admission, claims the terminal policy once and owns the terminal wait/cancellation work; any later call
+(any policy) awaits and returns the same report. `.settle` waits until every accepted ticket settles and
+reports `.closed`. `.cancelAfter clock after` waits on only the supplied clock's deadline: completion before
+the deadline retires the timer and reports `.closed` with no cancel requests; the deadline wins by
+requesting cancellation once for each still-unsettled ticket and then waiting for every settlement, reporting
+`.timedOut`. `.abort` requests cancellation once for each still-unsettled ticket immediately and reports
+`.aborted`. Cancel actions run outside the episode lock so they may settle their own tickets; a cancel action
+that throws `IO.Error` is caught and counted in `cancelFailures` without settling its ticket or aborting the
+close, so an uncancellable item keeps the close waiting until its own `Ticket.settle` arrives. The returned
+report always has `settled == accepted`.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def close (d : Drain) (policy : Policy) : Task.Async Report :=
+  ⟨fun k ctx => do
+    let impl := Drain.toImpl d
+    let sharedPush : Task.Item → BaseIO Unit := ctx.resumeShared
+    let deadlineToken ← Task.Cancel.new
+    let claimedResult :
+        Bool × Option (Clock × Std.Time.Millisecond.Offset × Task.Cancel) × DrainEffects ←
+      impl.state.atomically do
+        let s ← get
+        if s.closeClaimed then
+          return (false, (none : Option (Clock × Std.Time.Millisecond.Offset × Task.Cancel)),
+                  ({} : DrainEffects))
+        else
+          let s0 := { s with admitting := false, closeClaimed := true, sharedPush := some sharedPush }
+          match policy with
+          | .settle =>
+              let s1 := if s0.settled == s0.accepted then { s0 with kind := some .closed } else s0
+              let (s2, fx) := drainFinish s1 {}
+              set s2
+              return (true, none, fx)
+          | .abort =>
+              let s1 := { s0 with kind := some .aborted }
+              let (s2, cancels) := drainTakeCancels s1
+              let (s3, fx) := drainFinish s2 { cancels := cancels }
+              set s3
+              return (true, none, fx)
+          | .cancelAfter clock after =>
+              if s0.settled == s0.accepted then
+                let s1 := { s0 with kind := some .closed }
+                let (s2, fx) := drainFinish s1 {}
+                set s2
+                return (true, none, fx)
+              else
+                set { s0 with deadlineCancel := some deadlineToken }
+                return (true, some (clock, after, deadlineToken), {})
+    let (_, arm?, fx) := claimedResult
+    match arm? with
+    | some (clock, after, token) =>
+        let retire ← clock.scheduleCancel after token (drainDeadlineFire impl) (pure ())
+        let retireNow ← impl.state.atomically do
+          let s ← get
+          if s.deadlineWon || s.kind.isSome then
+            set { s with deadlineRetire := none }
+            return true
+          else
+            set { s with deadlineRetire := some retire }
+            return false
+        if retireNow then
+          Task.Cancel.set token
+          retire
+    | none => pure ()
+    drainRunEffects impl fx
+    match ← impl.reportCell.value? with
+    | some r => k r ctx
+    | none => Task.Join.onReady impl.reportCell ctx k⟩
+
+end Drain
+
 end LeanIn.Runtime
 
 end
