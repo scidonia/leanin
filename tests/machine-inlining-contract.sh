@@ -29,9 +29,9 @@ cd "$repo_root" || {
 
 scenario="${1:-}"
 case "$scenario" in
-  MI1 | MI2 | MI3 | MI4 | MI5) ;;
+  MI1 | MI2 | MI3 | MI4 | MI5 | MI6) ;;
   *)
-    printf 'usage: %s MI1|MI2|MI3|MI4|MI5\n' "$0" >&2
+    printf 'usage: %s MI1|MI2|MI3|MI4|MI5|MI6\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -2447,10 +2447,377 @@ EOF
   printf '%s\n' "$(cat "$cap_out")"
 }
 
+# --- MI6 --------------------------------------------------------------------
+
+mi6_stale_hits() {
+  local pat='M3C implements callback-body compilation only|Computed inlining and dead-capture elimination \(the next section\) are not implemented|It is not implemented in M3C|no pass merges a callback into its invoker or removes a dead capture|The planned transform sees the whole machine graph|Capture lifetime is a planned M3 callback test|computed inlining, dead-capture elimination, compiled bracket/finalizer integration and cleanup policy are not implemented|does not implement computed inlining or dead-capture elimination|No computed inlining or dead-capture elimination runs'
+  local f
+  for f in "$@"; do
+    grep -nEi -- "$pat" "$f" 2>/dev/null || true
+  done
+}
+
+mi6_need_file_fixed() {
+  local file="$1" needle="$2" label="$3"
+  if ! grep -qF -- "$needle" "$file"; then
+    MI6_REASON="$label: missing [$needle] in $(basename "$file")"
+    return 1
+  fi
+  return 0
+}
+
+mi6_need_text_fixed() {
+  local text="$1" needle="$2" label="$3"
+  if ! grep -qF -- "$needle" <<<"$text"; then
+    MI6_REASON="$label: missing [$needle]"
+    return 1
+  fi
+  return 0
+}
+
+mi6_range() {
+  local file="$1" start="$2" end="$3"
+  awk -v s="$start" -v e="$end" 'NR >= s && (e == 0 || NR < e)' "$file"
+}
+
+mi6_docs_ok() {
+  local perf="$1" spec12="$2" spec07="$3" iface="$4" guide="$5" agents="$6"
+  local -a docs=("$perf" "$spec12" "$spec07" "$iface" "$guide")
+  local -a labels=(PERFORMANCE.md 12-machine-spec.md 07-compiled-machines.md interface.md async-guide.md)
+  local i f label needle opt n stale
+  MI6_REASON=""
+
+  for i in "${!docs[@]}"; do
+    f="${docs[$i]}"
+    label="${labels[$i]}"
+    for needle in 'inlining' 'inline' 'kept' 'mergeBound' 'pruneDeadCaptures' 'no bound applied' 'threaded-parameter' 'opt-in' '§11'; do
+      mi6_need_file_fixed "$f" "$needle" "$label policy/decision/reference" || return 1
+    done
+    if [ "$i" -eq 0 ]; then
+      if ! grep -qE 'tests/machine-inlining-contract\.(md|sh)' "$f"; then
+        MI6_REASON="$label policy/decision/reference: missing tests/machine-inlining-contract.md or .sh"
+        return 1
+      fi
+    else
+      mi6_need_file_fixed "$f" 'tests/machine-inlining-contract.md' "$label policy/decision/reference" || return 1
+    fi
+    if ! grep -qE 'unexported|single-use' "$f"; then
+      MI6_REASON="$label policy: missing unexported/single-use eligibility"
+      return 1
+    fi
+    if ! grep -qF -- 'exported' "$f" || ! grep -qE 'multi-use|unsafe|over-bound' "$f"; then
+      MI6_REASON="$label policy: missing kept-family reasons"
+      return 1
+    fi
+    if ! grep -qE 'computedInlining|reportInlining' "$f"; then
+      MI6_REASON="$label options: missing reportInlining/computedInlining"
+      return 1
+    fi
+  done
+  for i in 1 2 3 4; do
+    mi6_need_file_fixed "${docs[$i]}" 'PERFORMANCE.md' "${labels[$i]} reference" || return 1
+  done
+  for needle in 'not effect verbs or attributes'; do
+    n=0
+    for f in "${docs[@]}"; do
+      if grep -qiF -- "$needle" "$f"; then n=$((n + 1)); fi
+    done
+    if [ "$n" -lt 3 ]; then
+      MI6_REASON="option classification: [$needle] appears in only $n documentation surfaces (need >= 3)"
+      return 1
+    fi
+  done
+  for opt in reportInlining computedInlining mergeBound pruneDeadCaptures; do
+    n=0
+    for f in "${docs[@]}"; do
+      if grep -qF -- "$opt" "$f"; then n=$((n + 1)); fi
+    done
+    if [ "$n" -lt 3 ]; then
+      MI6_REASON="option documentation: [$opt] appears in only $n documentation surfaces (need >= 3)"
+      return 1
+    fi
+  done
+  for needle in 'tests/machine-inlining-contract.md' 'tests/machine-inlining-contract.sh' 'nix develop -c bash tests/machine-inlining-contract.sh MI1' 'controls --machine-inlining bench' 'controls --machine-inlining capture' 'mi-size' 'reportInlining' 'mergeBound' 'pruneDeadCaptures' 'no bound' 'threaded-parameter' 'opt-in'; do
+    mi6_need_file_fixed "$agents" "$needle" 'AGENTS.md contract/command/modes' || return 1
+  done
+
+  stale="$(mi6_stale_hits "$perf" "$spec12" "$spec07" "$iface" "$guide" "$agents")"
+  if [ -n "$stale" ]; then
+    MI6_REASON="stale inlining/dead-capture claim present: $(printf '%s\n' "$stale" | head -1)"
+    return 1
+  fi
+
+  mi6_need_file_fixed "$perf" '## 11. Computed inlining: graph, merge bound and capture lifetime (M3)' 'PERFORMANCE §11 heading' || return 1
+  local sec11 h111 h112 h113 h114 h115 sec_end
+  sec11="$(grep -m1 -nF '## 11. Computed inlining: graph, merge bound and capture lifetime (M3)' "$perf" | cut -d: -f1 || true)"
+  h111="$(grep -m1 -nE '^### 11\.1 ' "$perf" | cut -d: -f1 || true)"
+  h112="$(grep -m1 -nE '^### 11\.2 ' "$perf" | cut -d: -f1 || true)"
+  h113="$(grep -m1 -nE '^### 11\.3 ' "$perf" | cut -d: -f1 || true)"
+  h114="$(grep -m1 -nE '^### 11\.4 ' "$perf" | cut -d: -f1 || true)"
+  h115="$(grep -m1 -nE '^### 11\.5 ' "$perf" | cut -d: -f1 || true)"
+  for needle in "$sec11" "$h111" "$h112" "$h113" "$h114" "$h115"; do
+    if [ -z "$needle" ]; then
+      MI6_REASON='PERFORMANCE §11 heading or one of the 11.1-11.5 subsections is missing'
+      return 1
+    fi
+  done
+  if ! { [ "$sec11" -lt "$h111" ] && [ "$h111" -lt "$h112" ] && [ "$h112" -lt "$h113" ] && [ "$h113" -lt "$h114" ] && [ "$h114" -lt "$h115" ]; }; then
+    MI6_REASON='PERFORMANCE §11 subsection order is wrong (11.1 prediction must precede 11.2 size, 11.3 runtime, 11.4 decision and 11.5 capture)'
+    return 1
+  fi
+  sec_end="$(awk -v s="$sec11" 'NR > s && /^## / { print NR; exit }' "$perf")"
+  sec_end="${sec_end:-0}"
+  if [ "$sec_end" -ne 0 ] && [ "$sec_end" -le "$h115" ]; then
+    MI6_REASON='PERFORMANCE §11.5 lies outside the §11 section'
+    return 1
+  fi
+
+  local preamble sec111 sec112 sec113 sec114 sec115 line
+  preamble="$(mi6_range "$perf" "$sec11" "$h111")"
+  sec111="$(mi6_range "$perf" "$h111" "$h112")"
+  sec112="$(mi6_range "$perf" "$h112" "$h113")"
+  sec113="$(mi6_range "$perf" "$h113" "$h114")"
+  sec114="$(mi6_range "$perf" "$h114" "$h115")"
+  sec115="$(mi6_range "$perf" "$h115" "$sec_end")"
+
+  for needle in 'd329801f0fff2005e4a0a130dd9618b4fb915053' '2026-12-16T22:56:42Z' 'host load average 2.01' 'reportInlining' 'computedInlining' 'mergeBound' 'pruneDeadCaptures' 'not effect verbs or attributes' 'no awaitability table row changes'; do
+    mi6_need_text_fixed "$preamble" "$needle" 'PERFORMANCE §11 preamble' || return 1
+  done
+  for needle in 'prediction' 'before measurement' 'counted unit is one callback declaration' 'syntactic' 'invocation sites' 'exported callback families are roots kept' 'LeanIn.Test.miTwoWrapperHost' 'LeanIn.Test.miSharedHelperHost' 'LeanIn.Test.mcReapHost' 'reapA' 'reapB' 'single-use-local' 'multi-use' 'exported-root' 'Prediction, recorded before the measurements below' 'nix develop -c lake env lean -D LeanIn.Async.reportInlining=true LeanIn/Test/Control.lean' 'd329801' 'nodes=2' 'nodes=1' 'roots=LeanIn.Test.mcReapHost.reap' 'pubCell,slot,push,rec'; do
+    mi6_need_text_fixed "$sec111" "$needle" 'PERFORMANCE §11.1 prediction' || return 1
+  done
+  for needle in 'Generated code-size records' 'tests/machine-inlining-contract.sh MI3' 'measured on `d329801`' 'mi-size|shape=<shape>|arm=<arm>|decls=<n>|states=<n>|fields=<n>|typeBytes=<n>' 'strictly fewer declarations, states and fields' 'recorded and not asserted' '| two-wrapper | inline | 18 | 16 | 116 | 15735 |' '| two-wrapper | kept | 24 | 18 | 130 | 17101 |' '| merge-small | inline | 6 | 4 | 15 | 2500 |' '| merge-small | bound | 9 | 5 | 19 | 3017 |' '| merge-medium | inline | 10 | 8 | 31 | 4934 |' '| merge-medium | bound | 13 | 9 | 35 | 5167 |' '| merge-large | inline | 18 | 16 | 63 | 9754 |' '| merge-large | bound | 21 | 17 | 67 | 9407 |' 'd329801'; do
+    mi6_need_text_fixed "$sec112" "$needle" 'PERFORMANCE §11.2 code size' || return 1
+  done
+  for needle in 'Paired runtime cost' 'controls --machine-inlining bench --iterations 50 --pairs 7' 'measured on `d329801`' '2026-12-16T22:56:42Z' 'host load 2.01' 'inside the ±30% drift band' 'Withdrawn preliminary readings' 'uncommitted work on top of `5d98e06`' 'Signs flipped' 'uncommitted' 'withdrawn' 'superseded by the committed `d329801` rows' 'two-wrapper' 'merge-small' 'merge-medium' 'merge-large' 'capture-prune'; do
+    mi6_need_text_fixed "$sec113" "$needle" 'PERFORMANCE §11.3 runtime/withdrawn' || return 1
+  done
+  for needle in 'Merge-bound decision' 'default at `0`' 'no bound applied' 'did not support a positive bound' 'inside the ±30% drift band' 'merge-bound-exceeded' 'MI3' 'd329801'; do
+    mi6_need_text_fixed "$sec114" "$needle" 'PERFORMANCE §11.4 merge-bound decision' || return 1
+  done
+  for needle in 'Capture lifetime: state dumps, measurement and decision' 'tests/machine-inlining-contract.sh MI4' 'controls --machine-inlining capture' 'measured on `d329801`' 'default at `false`' 'documented threaded-parameter cost' 'opt-in pruning' 'inside the ±30% drift band' 'one field' 'MI4' '| capture | retained | 48 | 3 | 17 | 22513 |' '| capture | small | 48 | 3 | 17 | 22470 |' '| capture | pruned | 48 | 3 | 16 | 22492 |' '| capture | recurse | 48 | 3 | 18 | 23640 |' '| capture-retained | retained | 1025 | ok |' '| capture-small | small | 5 | ok |' '| capture-pruned | pruned | 1025 | ok |' '| capture-recurse | recurse | 1025 | ok |' 'd329801'; do
+    mi6_need_text_fixed "$sec115" "$needle" 'PERFORMANCE §11.5 capture' || return 1
+  done
+  line="$(grep -m1 -F -- 'LeanIn.Test.miCaptureHost.work.St' <<<"$sec115" || true)"
+  for needle in 's0' 's1' 'Array Nat' 'pruneDeadCaptures false' 'threaded-parameter cost'; do
+    mi6_need_text_fixed "$line" "$needle" 'PERFORMANCE §11.5 miCaptureHost relation' || return 1
+  done
+  line="$(grep -m1 -F -- 'LeanIn.Test.miCaptureSmallHost.work.St' <<<"$sec115" || true)"
+  for needle in 'scalar' 'instead of `Array Nat`'; do
+    mi6_need_text_fixed "$line" "$needle" 'PERFORMANCE §11.5 miCaptureSmallHost relation' || return 1
+  done
+  line="$(grep -m1 -F -- 'LeanIn.Test.miCapturePrunedHost.work.St' <<<"$sec115" || true)"
+  for needle in 's0' 's1' 'Array Nat' 'drops `Array Nat`' 'pruneDeadCaptures true'; do
+    mi6_need_text_fixed "$line" "$needle" 'PERFORMANCE §11.5 miCapturePrunedHost relation' || return 1
+  done
+  line="$(grep -m1 -F -- 'LeanIn.Test.miCaptureRecurseHost.poll.St' <<<"$sec115" || true)"
+  for needle in 's1' 'Array Nat' 'Nat before' 'recurse'; do
+    mi6_need_text_fixed "$line" "$needle" 'PERFORMANCE §11.5 miCaptureRecurseHost relation' || return 1
+  done
+  return 0
+}
+
+mi6_docs_dir_ok() {
+  local dir="$1"
+  mi6_docs_ok "$dir/perf.md" "$dir/spec12.md" "$dir/spec07.md" "$dir/interface.md" "$dir/guide.md" "$dir/agents.md"
+}
+
+mi6_detector_controls() {
+  local canonical_dir="$tmp/mi6-canonical" near_dir="$tmp/mi6-near"
+  local stale_file="$tmp/mi6-stale.md" limits_file="$tmp/mi6-limits.md"
+  mkdir -p "$canonical_dir"
+
+  cat >"$canonical_dir/perf.md" <<'EOF'
+# Performance
+The compiler options `LeanIn.Async.reportInlining`, `computedInlining`, `mergeBound` and `pruneDeadCaptures` are diagnostic and policy options, not effect verbs or attributes, and no awaitability table row changes. Inlining compiles eligible unexported single-use callbacks into the caller while kept exported, multi-use, unsafe and over-bound callbacks keep separate families. mergeBound defaults to 0 with no bound applied and pruneDeadCaptures defaults to false with the documented threaded-parameter cost and opt-in pruning. See §11 and `tests/machine-inlining-contract.md`.
+compiled bracket/finalizer integration and cleanup policy are not implemented; `Process.withSpawn`/`Process.withSpawnPinned` keep their CPS `reap`; state layout remains internal and is not promised.
+
+## 11. Computed inlining: graph, merge bound and capture lifetime (M3)
+
+All rows in this section were measured on commit `d329801` (`d329801f0fff2005e4a0a130dd9618b4fb915053`) at 2026-12-16T22:56:42Z, host load average 2.01. `typeBytes` is a text proxy; `decls`, `states` and `fields` are generated-declaration, state-constructor and constructor-field counts; state layout remains internal and is not promised. The compiler options `LeanIn.Async.reportInlining`, `computedInlining`, `mergeBound` and `pruneDeadCaptures` are diagnostic and policy options, not effect verbs or attributes, and no awaitability table row changes.
+
+### 11.1 Analysis graph definition and prediction (before measurement)
+
+The computed inlining graph is defined before any policy decision. The counted unit is one callback declaration, not an invocation site and not a specialized instance. A node's uses are the syntactic `await (callback <name>)` invocation sites across the enclosing body and every callback body, and exported callback families are roots kept. `LeanIn.Test.miTwoWrapperHost`, `LeanIn.Test.miSharedHelperHost`, `LeanIn.Test.mcReapHost`; `roots=-`, `nodes=2`, `nodes=1`, `roots=LeanIn.Test.mcReapHost.reap`; `reapA` 1, `reapB` 1; `pubCell,slot,push,rec`; `inline` / `single-use-local`, `keep` / `multi-use`, `keep` / `exported-root`.
+
+Report measured on `d329801` with command `nix develop -c lake env lean -D LeanIn.Async.reportInlining=true LeanIn/Test/Control.lean`:
+
+**Prediction, recorded before the measurements below (scenario MI2, measured on `d329801`).** Both independently declared single-use callbacks of the two-wrapper control are predicted `inline`/`single-use-local`; the shared helper invoked twice is predicted `keep`/`multi-use`; the exported root is predicted `keep`/`exported-root`.
+
+### 11.2 Generated code-size records
+
+Command `nix develop -c bash tests/machine-inlining-contract.sh MI3`, measured on `d329801`. The scrub meta probe prints one `mi-size|shape=<shape>|arm=<arm>|decls=<n>|states=<n>|fields=<n>|typeBytes=<n>` record per arm:
+
+| shape | arm | decls | states | fields | typeBytes |
+| --- | --- | --- | --- | --- | --- |
+| two-wrapper | inline | 18 | 16 | 116 | 15735 |
+| two-wrapper | kept | 24 | 18 | 130 | 17101 |
+| merge-small | inline | 6 | 4 | 15 | 2500 |
+| merge-small | bound | 9 | 5 | 19 | 3017 |
+| merge-medium | inline | 10 | 8 | 31 | 4934 |
+| merge-medium | bound | 13 | 9 | 35 | 5167 |
+| merge-large | inline | 18 | 16 | 63 | 9754 |
+| merge-large | bound | 21 | 17 | 67 | 9407 |
+
+All eight rows were measured on `d329801`. Every inline arm has strictly fewer declarations, states and fields than its paired kept/bound arm; `typeBytes` is recorded and not asserted.
+
+### 11.3 Paired runtime cost
+
+Command `.lake/build/bin/controls --machine-inlining bench --iterations 50 --pairs 7`, measured on `d329801` on 2026-12-16T22:56:42Z at host load 2.01.
+
+| shape | arm A (min ns/op) | arm B (min ns/op) | ratio B/A (paired minima) |
+| --- | --- | --- | --- |
+| two-wrapper | inlined 166728 | kept 161178 | 0.966 |
+| merge-small | inlined 192942 | bound-kept 193679 | 1.003 |
+| merge-medium | inlined 189843 | bound-kept 222747 | 1.173 |
+| merge-large | inlined 206520 | bound-kept 206792 | 1.001 |
+| capture-prune | retained 217934 | pruned 223866 | 1.027 |
+
+All five rows were measured on `d329801`. All five ratios lie inside the ±30% drift band; no runtime difference outside the band is observed.
+
+**Withdrawn preliminary readings, measured on uncommitted work on top of `5d98e06`.** Signs flipped between the two runs and the tree was uncommitted, so these are withdrawn as final rows and superseded by the committed `d329801` rows above.
+
+### 11.4 Merge-bound decision
+
+**Decision: keep `LeanIn.Async.mergeBound` default at `0` (no bound applied); the measured evidence did not support a positive bound.** On `d329801`, every paired runtime ratio stayed inside the ±30% drift band; a positive `set_option LeanIn.Async.mergeBound N` keeps callbacks with reason `merge-bound-exceeded`, pinned by scenario MI3.
+
+### 11.5 Capture lifetime: state dumps, measurement and decision
+
+Command `nix develop -c bash tests/machine-inlining-contract.sh MI4`, measured on `d329801`; runs `.lake/build/bin/controls --machine-inlining capture`.
+
+State-type dumps measured on `d329801` (scenario MI4):
+- `LeanIn.Test.miCaptureHost.work.St`: state `s0` and post-first-suspension state `s1` both retain `Array Nat` under the default `LeanIn.Async.pruneDeadCaptures false` (the documented threaded-parameter cost).
+- `LeanIn.Test.miCaptureSmallHost.work.St`: same state shape with a scalar `Nat` field instead of `Array Nat`.
+- `LeanIn.Test.miCapturePrunedHost.work.St`: state `s0` retains `Array Nat`; state `s1` drops `Array Nat` under opt-in `set_option LeanIn.Async.pruneDeadCaptures true`.
+- `LeanIn.Test.miCaptureRecurseHost.poll.St`: state `s1` retains `Array Nat` and the trailing `Nat before` under opt-in pruning because `recurse` jumps to state 0 and genuinely needs the capture.
+
+| shape | arm | decls | states | fields | typeBytes |
+| --- | --- | --- | --- | --- | --- |
+| capture | retained | 48 | 3 | 17 | 22513 |
+| capture | small | 48 | 3 | 17 | 22470 |
+| capture | pruned | 48 | 3 | 16 | 22492 |
+| capture | recurse | 48 | 3 | 18 | 23640 |
+
+| case | arm | steps | outcome |
+| --- | --- | --- | --- |
+| capture-retained | retained | 1025 | ok |
+| capture-small | small | 5 | ok |
+| capture-pruned | pruned | 1025 | ok |
+| capture-recurse | recurse | 1025 | ok |
+
+**Decision: keep `LeanIn.Async.pruneDeadCaptures` default at `false` (documented threaded-parameter cost); opt-in pruning is available.** The default retains the large capture, opt-in pruning drops it, the ratio is inside the ±30% drift band, pruning saves one field, and the decision is pinned by scenario MI4; all measured on `d329801`.
+EOF
+
+  cat >"$canonical_dir/spec12.md" <<'EOF'
+Inlining is implemented as a computed inlining policy: an unexported single-use callback without `recurse`/`halt` within the merge bound is inlined, while kept callbacks (exported, multi-use, unsafe terminator, over-bound, or `computedInlining` false) keep separate families. The compiler options `LeanIn.Async.reportInlining`, `computedInlining`, `mergeBound` and `pruneDeadCaptures` are diagnostic and policy options, not effect verbs or attributes; no awaitability table row changes. `LeanIn.Async.mergeBound` defaults to `0` with no bound applied; `LeanIn.Async.pruneDeadCaptures` defaults to `false` with the documented threaded-parameter cost and opt-in pruning. The measured decisions are recorded in `docs/PERFORMANCE.md` §11 and pinned by `tests/machine-inlining-contract.md`. compiled bracket/finalizer integration and cleanup policy are not implemented; `Process.withSpawn`/`Process.withSpawnPinned` keep their CPS `reap`; state layout remains internal and is not promised.
+EOF
+
+  cat >"$canonical_dir/spec07.md" <<'EOF'
+Eligible unexported single-use callbacks inline into the enclosing machine under the computed inlining policy, while kept exported, multi-use, unsafe or over-bound callbacks keep separate families; `LeanIn.Async.computedInlining` false keeps every callback. `LeanIn.Async.mergeBound` defaults to `0` (no bound applied; positive bounds are opt-in) and `LeanIn.Async.pruneDeadCaptures` defaults to `false` (threaded captures are retained in every state as the documented threaded-parameter cost; opt-in pruning drops a dead capture from states of a non-recursing family), both recorded in `docs/PERFORMANCE.md` §11 and pinned by `tests/machine-inlining-contract.md`. compiled bracket/finalizer integration and cleanup policy are not implemented; `Process.withSpawn`/`Process.withSpawnPinned` keep their CPS `reap`; state layout remains internal and is not promised.
+EOF
+
+  cat >"$canonical_dir/interface.md" <<'EOF'
+A completion callback is compiled by the computed inlining policy: an unexported, single-use callback inline into its caller, while a kept callback emits its separate family and kept exported or multi-use callbacks are kept. The options `LeanIn.Async.reportInlining`, `LeanIn.Async.computedInlining`, `LeanIn.Async.mergeBound` and `LeanIn.Async.pruneDeadCaptures` are compiler diagnostic and policy options, not effect verbs or attributes: no awaitability table row changes and no `@[inline_machine]` attribute exists. mergeBound default 0 = no bound applied; pruneDeadCaptures default false with documented threaded-parameter cost and opt-in pruning. The measurements and decisions are recorded in [docs/PERFORMANCE.md](PERFORMANCE.md) §11 and pinned by `tests/machine-inlining-contract.md`.
+EOF
+
+  cat >"$canonical_dir/guide.md" <<'EOF'
+A completion callback compiles according to the computed inlining policy: an unexported single-use callback inline into its caller, and a kept callback keeps its separate family; exported and multi-use callbacks are kept. The compiler options `LeanIn.Async.reportInlining`, `computedInlining`, `mergeBound` and `pruneDeadCaptures` are diagnostic and policy options, not effect verbs or attributes; no awaitability table row changes. mergeBound default 0 = no bound applied; pruneDeadCaptures default false retains threaded captures as the documented threaded-parameter cost with opt-in pruning. The measured decisions and records are in `docs/PERFORMANCE.md` §11 and pinned by `tests/machine-inlining-contract.md`.
+EOF
+
+  cat >"$canonical_dir/agents.md" <<'EOF'
+- The machine-inlining contract is `tests/machine-inlining-contract.md` with `tests/machine-inlining-contract.sh`: run one scenario with `nix develop -c bash tests/machine-inlining-contract.sh MI1`. It pins `LeanIn.Async.reportInlining`, merge-bound policy (`LeanIn.Async.mergeBound` default 0 = no bound) and capture lifetime (`LeanIn.Async.pruneDeadCaptures` default false documented threaded-parameter retention, opt-in pruning), plus the Process.reap-shaped two-wrapper control; measurement-only modes `controls --machine-inlining bench [--iterations N] [--pairs P]` and `controls --machine-inlining capture`; `mi-size|...` records are generated-declaration counts, not machine code.
+EOF
+
+  mi6_docs_dir_ok "$canonical_dir" ||
+    setup_error "MI6: the documentation detector rejected well-formed canonical docs" \
+      "$MI6_REASON" \
+      "the detector's own control, not the MI6 Then"
+
+  cat >"$stale_file" <<'EOF'
+M3C implements callback-body compilation only. Computed inlining and dead-capture elimination (the next section) are not implemented.
+EOF
+  if [ -z "$(mi6_stale_hits "$stale_file")" ]; then
+    setup_error "MI6: the stale-phrase detector accepted a canonical stale snippet" \
+      "the detector's own control, not the MI6 Then"
+  fi
+  cat >"$limits_file" <<'EOF'
+compiled bracket/finalizer integration and cleanup policy are not implemented, and `Process.withSpawn`/`Process.withSpawnPinned` keep their CPS `reap`; state layout and constructor names are internal and not promised.
+EOF
+  if [ -n "$(mi6_stale_hits "$limits_file")" ]; then
+    setup_error "MI6: the stale-phrase detector flagged legitimate remaining limits" \
+      "the detector's own control, not the MI6 Then"
+  fi
+
+  mi6_reset_near() {
+    rm -rf "$near_dir"
+    cp -R "$canonical_dir" "$near_dir"
+  }
+  mi6_expect_reject() {
+    if mi6_docs_dir_ok "$near_dir"; then
+      setup_error "MI6: the documentation detector accepted a near miss: $1" \
+        "the detector's own control, not the MI6 Then"
+    fi
+  }
+
+  mi6_reset_near
+  sed -i -e 's/^### 11\.1 /### 11\.X /' -e 's/^### 11\.2 /### 11\.1 /' -e 's/^### 11\.X /### 11\.2 /' "$near_dir/perf.md"
+  mi6_expect_reject "swapped prediction and measurement section order"
+
+  mi6_reset_near
+  sed -i -e 's/d329801f0fff2005e4a0a130dd9618b4fb915053/deadbeef/g' -e 's/d329801/deadbeef/g' "$near_dir/perf.md"
+  mi6_expect_reject "missing measured commit"
+
+  mi6_reset_near
+  sed -i 's/tests\/machine-inlining-contract.sh MI3/tests\/other.sh MI3/' "$near_dir/perf.md"
+  mi6_expect_reject "missing size-measurement command"
+
+  mi6_reset_near
+  sed -i 's/default at `0`/setting/' "$near_dir/perf.md"
+  mi6_expect_reject "missing merge-bound decision default"
+
+  mi6_reset_near
+  sed -i -e 's/Signs flipped between the two runs and the tree was uncommitted, so these are withdrawn/These are old/' -e 's/withdrawn//g' -e 's/uncommitted//g' "$near_dir/perf.md"
+  mi6_expect_reject "missing withdrawn-row reason"
+
+  mi6_reset_near
+  sed -i '1i Computed inlining and dead-capture elimination (the next section) are not implemented.' "$near_dir/guide.md"
+  mi6_expect_reject "stale phrase reintroduced"
+
+  mi6_reset_near
+  sed -i 's/§11//g' "$near_dir/spec07.md"
+  mi6_expect_reject "missing surface reference to §11"
+
+  mi6_reset_near
+  sed -i '/LeanIn\.Test\.miCapture/d' "$near_dir/perf.md"
+  mi6_expect_reject "fake §11 missing the four capture relations"
+
+  printf 'MI6 control: the documentation detector accepted the canonical six-surface set and rejected a swapped prediction/measurement section order, a missing measured commit, a missing size command, a missing merge-bound decision default, a missing withdrawn-row reason, a stale phrase reintroduced, a missing surface reference and a §11 record missing the capture relations; the stale detector accepted a stale snippet and did not flag legitimate remaining limits\n'
+}
+
+check_mi6() {
+  local perf="$repo_root/docs/PERFORMANCE.md"
+  local spec12="$repo_root/docs/design/12-machine-spec.md"
+  local spec07="$repo_root/docs/design/07-compiled-machines.md"
+  local iface="$repo_root/docs/interface.md"
+  local guide="$repo_root/docs/async-guide.md"
+  local agents="$repo_root/AGENTS.md"
+  mi6_detector_controls
+  if ! mi6_docs_ok "$perf" "$spec12" "$spec07" "$iface" "$guide" "$agents"; then
+    local heading_line=""
+    heading_line="$(grep -nF '## 11. Computed inlining: graph, merge bound and capture lifetime (M3)' "$perf" || true)"
+    then_failed "MI6 Then: the documentation surfaces and PERFORMANCE §11 measurement record do not bind the implemented policy, options, decisions, stale-phrase absence, prediction-before-measurement ordering and capture relations" \
+      "failure: $MI6_REASON" \
+      "stale hits:" "$(mi6_stale_hits "$perf" "$spec12" "$spec07" "$iface" "$guide" "$agents")" \
+      "§11 heading: ${heading_line:-missing}"
+  fi
+  printf 'MI6 ok: the six documentation surfaces state the implemented policy, options and measured decisions; stale inlining/dead-capture claims are absent while the legitimate remaining limits are not flagged; PERFORMANCE §11 records the prediction before the code-size and runtime measurements, measured commit d329801/full OID, date, load, commands, merge-bound and capture decisions and withdrawn 5d98e06 rows\n'
+}
+
 case "$scenario" in
   MI1) check_mi1 ;;
   MI2) check_mi2 ;;
   MI3) check_mi3 ;;
   MI4) check_mi4 ;;
   MI5) check_mi5 ;;
+  MI6) check_mi6 ;;
 esac

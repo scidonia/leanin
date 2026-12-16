@@ -19,6 +19,7 @@ nix develop -c bash tests/machine-inlining-contract.sh MI2
 nix develop -c bash tests/machine-inlining-contract.sh MI3
 nix develop -c bash tests/machine-inlining-contract.sh MI4
 nix develop -c bash tests/machine-inlining-contract.sh MI5
+nix develop -c bash tests/machine-inlining-contract.sh MI6
 ```
 
 Exit status: `0` the selected scenario's Then holds; `1` the selected scenario's own Then does not hold
@@ -405,3 +406,77 @@ check: a search over base `LeanIn/`, `tests/` and `docs/` for `pruneDeadCaptures
 `miCapturePrunedHost`, `miCaptureRecurseHost` and `mcinlining-capture` finds no surface, while an affirmative
 needle search for `machine-composition`/`machineComposition` finds existing hits. No cut is staged; the
 approved contract is pinned green on the final bytes.
+
+### MI6 — Documentation surfaces and measurement record reflect the implemented policy and decisions
+
+**Actor.** A reader/verifier of the six tracked documentation surfaces: `docs/PERFORMANCE.md`,
+`docs/design/12-machine-spec.md`, `docs/design/07-compiled-machines.md`, `docs/interface.md`,
+`docs/async-guide.md` and `AGENTS.md`.
+
+**Boundary.** One invocation of `nix develop -c bash tests/machine-inlining-contract.sh MI6`. The fixture
+performs a deterministic pure text/record scan over those six tracked files; it runs no executable, build,
+socket, network or clock and uses only its `mktemp` scratch directory for canonical and near-miss synthetic
+documents.
+
+**Given.** The six tracked documentation surfaces. The five docs surfaces are scanned for the implemented
+inlining policy (inline eligibility and kept exported/multi-use/unsafe/over-bound families), the compiler
+options (`reportInlining`, `computedInlining`, `mergeBound`, `pruneDeadCaptures`) documented across the
+surfaces as diagnostic/policy options not effect verbs or attributes, the merge-bound default-0 and
+capture-lifetime default-false documented threaded-parameter decisions with opt-in pruning, and references to
+`docs/PERFORMANCE.md` §11 and `tests/machine-inlining-contract.md`. `AGENTS.md` is scanned for the
+machine-inlining contract, the scenario command form, `mi-size` and the `controls --machine-inlining bench`
+and `controls --machine-inlining capture` modes.
+
+**When.** The fixture runs its stale-phrase scan (with a synthetic stale snippet as affirmative control and a
+synthetic legitimate-remaining-limits snippet that must not be flagged), parses the `docs/PERFORMANCE.md`
+§11 heading/subsection order, and checks the §11 record relations.
+
+**Then.**
+1. Every docs surface states the implemented policy, the relevant option names and diagnostic/policy
+   classification, the merge-bound default (`0`, no bound applied) and capture default (`false`, documented
+   threaded-parameter cost, opt-in pruning), and references `docs/PERFORMANCE.md` §11 and the
+   machine-inlining contract; all four option names appear across the surfaces, and the
+   not-effect-verbs-or-attributes classification appears across the surfaces. `AGENTS.md` names the
+   contract, its scenario command form, `mi-size`, and the bench/capture modes.
+2. The stale-phrase detector finds a hit in a canonical stale snippet (`M3C implements callback-body
+   compilation only`, `Computed inlining and dead-capture elimination ... are not implemented`, planned
+   transform/capture-lifetime wording, the pre-docs `does not implement computed inlining or dead-capture
+   elimination` / `No computed inlining or dead-capture elimination runs` claims) and finds zero hits across
+   the six real surfaces, while not flagging legitimate remaining limits (compiled bracket/finalizer
+   integration, cleanup-failure policy, state layout not promised, `Process.withSpawn` CPS `reap`).
+3. `docs/PERFORMANCE.md` has the `## 11. Computed inlining: graph, merge bound and capture lifetime (M3)`
+   heading and subsections 11.1–11.5 in order, with prediction 11.1 before code-size 11.2 and paired-runtime
+   11.3; the preamble binds measured commit full OID
+   `d329801f0fff2005e4a0a130dd9618b4fb915053`, timestamp `2026-12-16T22:56:42Z`, host load `2.01`, the
+   option list and the not-effect-verbs-or-attributes statement; §11.1 binds the graph definition, the actual
+   `LeanIn.Test.miTwoWrapperHost`/`miSharedHelperHost`/`mcReapHost` records, captures
+   `pubCell,slot,push,rec` and the prediction; §11.2 binds the MI3 command, measured commit, the eight
+   `mi-size` table rows (two-wrapper 18/16/116 vs 24/18/130; merge-small 6/4/15 vs 9/5/19; merge-medium
+   10/8/31 vs 13/9/35; merge-large 18/16/63 vs 21/17/67), the strict-reduction statement and the recorded
+   typeBytes note; §11.3 binds the `controls --machine-inlining bench --iterations 50 --pairs 7` command,
+   measured commit/date/load, the five shape rows, the inside-band finding and the withdrawn `5d98e06`
+   preliminary rows with their uncommitted/sign-flipped/superseded reason; §11.4 binds the merge-bound
+   default-0 decision, evidence and `merge-bound-exceeded` opt-in; §11.5 binds the MI4 and
+   `controls --machine-inlining capture` commands, measured commit, the four state-type relations (default
+   retained `s0`/`s1` `Array Nat`, scalar small shape, pruned `s1` dropping `Array Nat` with `s0` retaining
+   it, recursion `s1` retaining `Array Nat` and `Nat before`), the four capture size rows, capture steps
+   1025/5/1025/1025 with `ok`, and the default-false documented-cost decision.
+4. Detector self-controls accept a canonical six-surface synthetic set and reject swapped
+   prediction/measurement section order, a missing measured commit, a missing size command, a missing
+   merge-bound decision default, a missing withdrawn-row reason, a stale phrase reintroduced, a missing
+   surface reference and a §11 record missing the capture relations.
+
+**Why.** The documentation surfaces and measurement record are the durable statement of the implemented
+inlining policy, its options and its measured decisions; the check pins that they agree with the behaviour
+contracts and keep the superseded not-implemented claims out while preserving legitimate remaining limits.
+
+**Reachability.** `red` at pre-docs revision `d329801f0fff2005e4a0a130dd9618b4fb915053`.
+
+**Base observation.** At pre-docs revision `d329801f0fff2005e4a0a130dd9618b4fb915053` in an isolated
+throwaway extract, the documentation still carries stale inlining/dead-capture claims (e.g.
+`M3C implements callback-body compilation only`, `It is not implemented in M3C`, `computed inlining,
+dead-capture elimination, compiled bracket/finalizer integration and cleanup policy are not implemented`,
+`does not implement computed inlining or dead-capture elimination`, `No computed inlining or dead-capture
+elimination runs`) and `docs/PERFORMANCE.md` has no `## 11. Computed inlining: graph, merge bound and
+capture lifetime (M3)` heading. The fixture's own Then fails at exit `1` naming the stale hits and the missing
+§11 record; no cut is staged.
